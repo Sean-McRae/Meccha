@@ -260,7 +260,8 @@ pub fn client_builder() -> reqwest::ClientBuilder {
     builder
 }
 
-fn client() -> Result<reqwest::Client, VoiceError> {
+/// For fetching large files, under the person's own proxy settings.
+pub fn client() -> Result<reqwest::Client, VoiceError> {
     client_builder()
         .https_only(!cfg!(test))
         .read_timeout(Duration::from_secs(30))

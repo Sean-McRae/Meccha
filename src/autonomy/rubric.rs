@@ -62,7 +62,7 @@ fn signature(criteria: &[(String, String)]) -> String {
 /// The criteria to write a rubric for now, or None when the current rubric
 /// already covers them (or there is nothing to cover).
 pub fn needed(mission: &Mission) -> Option<(String, Vec<(String, String)>)> {
-    if !mission.is_live() {
+    if mission.goal.trim().is_empty() {
         return None;
     }
     let criteria = uncheckable(mission);
@@ -228,9 +228,6 @@ mod tests {
         m.criteria.push(c);
         assert!(needed(&m).is_some());
         assert_eq!(summary(&m).unwrap(), "hidden rubric: 2 items, not audited yet");
-        // A finished mission needs none.
-        m.status = "done".into();
-        assert!(needed(&m).is_none());
     }
 
     #[test]

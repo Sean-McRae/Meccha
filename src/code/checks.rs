@@ -563,20 +563,37 @@ async fn syntax_problems_unboxed(lang: &str, path: &Path, text: &str) -> Option<
         }
         "javascript" => {
             if let Some(node) = super::find_executable("node") {
+                // The copy that is checked stands apart from the project, whose
+                // package.json says whether a .js file is a module. So it may be
+                // either: wrong is what is wrong both ways.
                 let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("js");
-                let probe = std::env::temp_dir().join(format!("meccha-check-{}-{}.{ext}", std::process::id(), uuid::Uuid::new_v4().simple()));
-                if std::fs::write(&probe, text).is_ok() {
+                static MODULE: OnceLock<Regex> = OnceLock::new();
+                let module = MODULE.get_or_init(|| Regex::new(r#"(?m)^\s*(import[\s{*"']|export[\s{*])"#).unwrap()).is_match(text);
+                let ways: &[&str] = match (ext, module) {
+                    ("mjs" | "cjs", _) => &[],
+                    (_, true) => &["mjs", "cjs"],
+                    (_, false) => &["cjs", "mjs"],
+                };
+                let ways = if ways.is_empty() { vec![ext] } else { ways.to_vec() };
+                let mut first: Option<Problem> = None;
+                for way in ways {
+                    let probe = std::env::temp_dir().join(format!("meccha-check-{}-{}.{way}", std::process::id(), uuid::Uuid::new_v4().simple()));
+                    if std::fs::write(&probe, text).is_err() {
+                        break;
+                    }
                     let result = super::run_program(&node, &["--check".into(), probe.to_string_lossy().into_owned()], &dir, None, timeout).await;
                     let _ = std::fs::remove_file(&probe);
-                    if let Some((code, _, stderr)) = result {
-                        if code == 0 {
-                            return Some(("node --check".into(), Vec::new()));
-                        }
-                        let line = stderr.lines().next().and_then(|l| l.rsplit(':').next()).and_then(|n| n.trim().parse().ok()).unwrap_or(1);
-                        if let Some(message) = stderr.lines().find(|l| l.starts_with("SyntaxError")) {
-                            return Some(("node --check".into(), vec![Problem { line, column: 1, message: message.trim().to_string() }]));
-                        }
+                    let Some((code, _, stderr)) = result else { break };
+                    if code == 0 {
+                        return Some(("node --check".into(), Vec::new()));
                     }
+                    let line = stderr.lines().next().and_then(|l| l.rsplit(':').next()).and_then(|n| n.trim().parse().ok()).unwrap_or(1);
+                    if let Some(message) = stderr.lines().find(|l| l.starts_with("SyntaxError")) {
+                        first.get_or_insert(Problem { line, column: 1, message: message.trim().to_string() });
+                    }
+                }
+                if let Some(problem) = first {
+                    return Some(("node --check".into(), vec![problem]));
                 }
             }
         }
@@ -816,6 +833,22 @@ mod tests {
         assert_eq!(bracket_problems("rust", "fn a() {\n  x(1;\n}")[0].line, 3);
         assert!(bracket_problems("typescript", "const a = `${b}`;\nfunction f() {\n")[0].message.contains("never closed"));
         assert!(syntax_problems("markdown", Path::new("a.md"), "x").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_script_and_a_module_are_both_javascript() {
+        if crate::code::find_executable("node").is_none() {
+            return;
+        }
+        let of = |name: &'static str, text: &'static str| async move { syntax_problems("javascript", Path::new(name), text).await.unwrap().1 };
+        for good in ["export const a = 1;\n", "import {a} from './a.js';\nconst b = await a;\n", "const fs = require('fs');\nwith (Math) { max(1, 2); }\n", "let a = 1;\nawait a;\n"] {
+            assert!(of("a.js", good).await.is_empty(), "{good}");
+        }
+        // Wrong both ways: the message that fits how it is written.
+        let bad = of("a.js", "export const a = 1;\nconst b = ;\n").await;
+        assert!(bad.len() == 1 && bad[0].line == 2 && bad[0].message.contains("Unexpected token ';'"), "{:?}", bad.iter().map(|p| &p.message).collect::<Vec<_>>());
+        assert_eq!(of("a.js", "let a = 1;\nlet b = (;\n").await[0].line, 2);
+        assert_eq!(of("a.cjs", "export const a = 1;\n").await.len(), 1);
     }
 
     #[tokio::test]

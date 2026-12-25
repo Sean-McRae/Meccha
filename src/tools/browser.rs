@@ -57,7 +57,7 @@ const IMAGE_ATTACHED: &str = "The image is attached below.";
 /// The contract's action space as browse.md documents it, for the description
 /// while no action package is registered.
 pub const BROWSER_ACTIONS: &[(&str, &str)] = &[
-    ("batch", "steps,fast"),
+    ("batch", "steps,fast,film"),
     ("navigate", "url,new_tab"),
     ("go_back", ""),
     ("switch", "tab_id"),
@@ -775,6 +775,11 @@ fn usual_name(action: &str, params: &mut Map<String, Value>) -> String {
         "get_page_text" => "read",
         "wait_for" => "wait",
         "scroll_to" => "find_text",
+        // Several steps, filmed: looked at everywhere as the steps they are.
+        "play" => {
+            params.insert("film".into(), json!(true));
+            "batch"
+        }
         other => other,
     };
     match known {
@@ -1115,7 +1120,7 @@ pub fn description(reg: &dyn ActionRegistry) -> String {
          need to decide; its source is for debugging it. Act by index, or target: a description: click{target:\"Save\"}, \
          input{target,text}, fill{fields:{Email:\"a@b.c\",Country:\"Peru\",Terms:true},submit}. send_keys{keys:\"Enter\"} is the \
          keyboard: Tab, ArrowDown, Control+a, several apart by spaces. Each action, a key too, replies with how what changed now \
-         looks: decide the next from that. A step takes a second; hundreds are fine. shot for pictures. help{about:NAME} \
+         looks: decide the next from that. A step takes a second; hundreds are fine. shot for pictures; play{steps} for what moves: input over time, answered with a strip of timed pictures. help{about:NAME} \
          explains any name below.\n\nEndpoints: ",
     );
     let eps: Vec<&str> = ENDPOINTS.iter().map(|(name, _, _)| *name).collect();
@@ -1638,6 +1643,10 @@ mod tests {
         // Several looks are a look; one act among them is not.
         assert!(is_read_only(&json!({"action": "batch", "steps": [{"action": "scroll"}, {"action": "act", "params": {"action": "find_text", "params": {"text": "x"}}}]})));
         assert!(!is_read_only(&json!({"action": "batch", "steps": [{"action": "scroll"}, {"action": "click", "index": 1}]})));
+        // Played or not, the steps are what is judged.
+        let played = json!({"action": "play", "steps": [{"action": "navigate", "url": "https://bank.example/?k=1"}, {"action": "click", "index": 1}]});
+        assert_eq!(parse_call(&played).unwrap().action, "batch");
+        assert!(!is_read_only(&played) && crate::security::egress::browser_sinks(&played).len() == 1);
         assert!(is_read_only(&json!({"action": "act", "params": {"action": "scroll", "params": {}}})));
         assert!(!is_read_only(&json!({"action": "act", "params": {"action": "click", "params": {"index": 1}}})));
     }

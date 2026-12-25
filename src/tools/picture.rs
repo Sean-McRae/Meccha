@@ -1,6 +1,9 @@
 //! Pictures on their way to the model. The whole conversation goes to the
 //! server with every request, each attached picture again, so one is sent in
-//! the smallest form that shows exactly the same pixels.
+//! the smallest form that shows exactly the same pixels, or, where that is
+//! still large (a photograph, a rendered scene), as a fine JPEG. Measured on
+//! a home network: one screenshot of a 3D scene as PNG held up every reply
+//! by eight seconds, as JPEG by one. The file itself is never touched.
 
 use crate::provider::Block;
 use std::collections::HashMap;
@@ -8,9 +11,18 @@ use std::collections::HashMap;
 /// Below this a smaller file is not worth the work.
 const SMALL: usize = 8 * 1024;
 
-/// The block for a picture file, its pixels unchanged.
+/// Above this a picture is worth sending as a JPEG: drawings, pages and
+/// screens of text stay below it with every pixel.
+const LARGE: usize = 160 * 1024;
+const QUALITY: u8 = 90;
+
+/// The block for a picture file.
 pub fn block(bytes: &[u8], media_type: &str, source: String, width: u32, height: u32) -> Block {
-    let smaller = if media_type == "image/png" && bytes.len() > SMALL { smaller_png(bytes) } else { None };
+    let mut smaller = if media_type == "image/png" && bytes.len() > SMALL { smaller_png(bytes) } else { None };
+    let mut media_type = media_type;
+    if let Some(fine) = fine_jpeg(bytes, media_type, smaller.as_ref().map_or(bytes.len(), Vec::len)) {
+        (smaller, media_type) = (Some(fine), "image/jpeg");
+    }
     Block::Image {
         media_type: media_type.to_string(),
         data: super::fs_tools::base64(smaller.as_deref().unwrap_or(bytes)),
@@ -36,6 +48,29 @@ pub fn info(data: &str) -> Option<(&'static str, u32, u32)> {
 /// length of its base64 text.
 pub fn tokens(width: u32, height: u32) -> usize {
     ((width as usize * height as usize) / 750).clamp(100, 8_000)
+}
+
+/// A large picture as a JPEG of less than half of `now` bytes, in its full
+/// size and with its colours at full resolution. `None` where something
+/// would be lost that matters: see-through parts, more than one picture.
+fn fine_jpeg(bytes: &[u8], media_type: &str, now: usize) -> Option<Vec<u8>> {
+    if now <= LARGE || !matches!(media_type, "image/png" | "image/jpeg" | "image/webp") {
+        return None;
+    }
+    if media_type == "image/png" && png::Decoder::new(std::io::Cursor::new(bytes)).read_info().ok()?.info().animation_control.is_some() {
+        return None;
+    }
+    // A photograph that says which way is up keeps saying it.
+    if media_type != "image/png" && bytes[..bytes.len().min(64 * 1024)].windows(4).any(|w| w == b"Exif" || w == b"ANIM") {
+        return None;
+    }
+    let pixels = image::load_from_memory(bytes).ok()?;
+    if pixels.color().has_alpha() && pixels.to_rgba8().pixels().any(|p| p[3] < 255) {
+        return None;
+    }
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, QUALITY).encode_image(&pixels.to_rgb8()).ok()?;
+    (out.len() * 2 < now).then_some(out)
 }
 
 /// The same pixels as a PNG at least a tenth smaller: up to 256 colours as a
@@ -164,6 +199,26 @@ mod tests {
             assert!(shown == pixels, "picture {i} changed");
             assert!(smaller_png(&after).is_none(), "picture {i} is as small as it gets");
         }
+    }
+
+    #[test]
+    fn a_large_rendered_picture_is_sent_as_a_fine_jpeg_and_a_see_through_one_is_not() {
+        // Smooth light with grain, as in a photograph or a rendered scene.
+        let scene = |alpha: u8| image::RgbaImage::from_fn(960, 540, |x, y| {
+            let light = 90.0 + 70.0 * (x as f32 / 90.0).sin() * (y as f32 / 70.0).cos();
+            let grain = |c: u32| (((x + 960 * y) * 3 + c).wrapping_mul(2_654_435_761).rotate_left(13).wrapping_mul(1_103_515_245) >> 30) as f32;
+            image::Rgba([(light + grain(0)) as u8, (light * 0.8 + grain(1)) as u8, (200.0 - light + grain(2)) as u8, if x == 3 { alpha } else { 255 }])
+        });
+        let solid = plain_png(&scene(255));
+        let Block::Image { data, media_type, width, .. } = block(&solid, "image/png", "a.png".into(), 960, 540) else { panic!() };
+        assert_eq!((media_type.as_str(), width), ("image/jpeg", 960));
+        let sent = decoded(&data).unwrap();
+        assert!(sent.len() * 2 < smaller_png(&solid).map_or(solid.len(), |s| s.len()), "{}", sent.len());
+        let seen = image::load_from_memory(&sent).unwrap().into_rgb8();
+        let off: u64 = seen.pixels().zip(scene(255).pixels()).map(|(a, b)| (0..3).map(|i| u64::from(a[i].abs_diff(b[i]))).sum::<u64>()).sum();
+        assert!(off / (960 * 540 * 3) < 3, "looks the same: {off}");
+        let Block::Image { media_type, .. } = block(&plain_png(&scene(90)), "image/png", "b.png".into(), 960, 540) else { panic!() };
+        assert_eq!(media_type, "image/png");
     }
 
     #[test]

@@ -14,7 +14,7 @@ pub const PROBE_TTL_SECS: i64 = 600;
 
 /// Raised when the probe asks something new, so an older cached answer is
 /// asked again instead of trusted.
-pub const PROBE_REV: u32 = 2;
+pub const PROBE_REV: u32 = 3;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -24,6 +24,8 @@ pub struct ProbedModel {
     pub served_window: Option<usize>,
     /// The model's trained length (an upper bound only).
     pub trained_window: Option<usize>,
+    /// Bytes of memory each token of context takes, from the model's shape.
+    pub token_bytes: Option<usize>,
     pub max_output: Option<u32>,
     /// OpenRouter-style `supported_parameters`.
     pub supported_parameters: Vec<String>,
@@ -170,6 +172,7 @@ pub fn parse_model_list(body: &Value, report: &mut ProbeReport) {
                 .unwrap_or_default()
         };
         report.models.push(ProbedModel {
+            token_bytes: None,
             id: id.to_string(),
             served_window: first_number(item, SERVED_WINDOW_FIELDS),
             trained_window: first_number(item, TRAINED_WINDOW_FIELDS),
@@ -220,6 +223,11 @@ pub fn parse_ollama_show(body: &Value, model: &mut ProbedModel) {
     if let Some(info) = body.get("model_info").and_then(Value::as_object) {
         if let Some(len) = info.iter().find(|(k, _)| k.ends_with(".context_length")).and_then(|(_, v)| as_usize(v)) {
             model.trained_window = Some(len);
+        }
+        let of = |end: &str| info.iter().find(|(k, _)| k.ends_with(end)).and_then(|(_, v)| as_usize(v));
+        if let (Some(layers), Some(width), Some(heads)) = (of(".block_count"), of(".embedding_length"), of(".attention.head_count").filter(|h| *h > 0)) {
+            // A key and a value of two bytes each, in every layer.
+            model.token_bytes = Some(layers * of(".attention.head_count_kv").unwrap_or(heads) * (width / heads) * 4);
         }
     }
     if let Some(params) = body.get("parameters").and_then(Value::as_str) {
@@ -282,8 +290,9 @@ impl ProbeReport {
     /// for the model that was asked about says nothing about another one.
     pub fn served_window(&self, model: &str) -> Option<usize> {
         let same = self.model.is_empty() || super::table::normalize_id(&self.model) == super::table::normalize_id(model);
+        // Loaded with that much now; asked for with each request otherwise.
         self.ollama_loaded_ctx
-            .filter(|_| same)
+            .filter(|_| same && self.model_entry(model).is_none_or(|e| e.served_window.is_none()))
             .or(self.props.as_ref().and_then(|p| p.n_ctx))
             .or(self.model_entry(model).and_then(|e| e.served_window))
             .or(self.server_window.filter(|_| self.models.len() <= 1))

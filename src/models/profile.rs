@@ -139,9 +139,11 @@ impl Limits {
     }
 
     /// The output budget per request: the profile's default (else the
-    /// fallback), never above the model's maximum or half the window.
+    /// fallback, or a sixteenth of a large window: a whole file with the
+    /// thinking before it has to fit), never above the model's maximum or
+    /// half the window.
     pub fn output_budget(&self) -> u32 {
-        let mut budget = self.default_output.filter(|v| *v > 0).unwrap_or(self.fallback_output.max(256));
+        let mut budget = self.default_output.filter(|v| *v > 0).unwrap_or(self.fallback_output.max(256).max((self.window() / 16).min(65_536) as u32));
         if let Some(max) = self.max_output.filter(|v| *v > 0) {
             budget = budget.min(max);
         }

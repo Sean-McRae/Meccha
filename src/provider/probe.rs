@@ -85,7 +85,12 @@ impl ProviderClient {
                                 report.models.len() - 1
                             }
                         };
-                        mp::parse_ollama_show(&body, &mut report.models[index]);
+                        let entry = &mut report.models[index];
+                        mp::parse_ollama_show(&body, entry);
+                        if let (Some(trained), false) = (entry.trained_window, self.models.is_rejected(super::ollama::NATIVE)) {
+                            let room = super::ollama::window(trained, entry.token_bytes, super::ollama::free_memory(&root));
+                            entry.served_window = Some(room.max(entry.served_window.unwrap_or(0)).min(trained));
+                        }
                     }
                     Err(err) => report.notes.push(format!("/api/show: {err}")),
                 },
@@ -201,7 +206,8 @@ mod tests {
         client.models.set_probe(report);
         let resolved = client.models.resolve("qwen3:8b");
         assert_eq!(resolved.profile.server.as_deref(), Some("ollama"));
-        assert_eq!(resolved.profile.limits.window(), 8192);
+        // What is loaded now is not the limit: each request asks for its room.
+        assert_eq!(resolved.profile.limits.window(), 32_768);
         // The model's recommended sampling outranks the server's default.
         assert_eq!(resolved.profile.sampling.mode, crate::models::SamplingMode::Set);
         assert_eq!(resolved.profile.sampling.temperature, Some(0.6));

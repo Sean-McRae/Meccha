@@ -393,7 +393,7 @@ fn header_value(response: &reqwest::Response, name: reqwest::header::HeaderName)
 
 fn status_hint(status: u16) -> &'static str {
     match status {
-        401 | 403 => "The site refused automated access. Find the same facts in another source (official docs, the project's repository, its /llms.txt), or search for the page title.",
+        401 | 403 => "The site refused automated access, and that is its decision to make: do not ask for its pages again under another client name or with another tool. Find the same facts in another source (official docs, the project's repository, its /llms.txt), or search for the page title.",
         404 | 410 => "The page does not exist. Check the URL, or WebSearch for the page instead of guessing URLs.",
         429 => "The site is rate limiting. Use another source, or fetch this site again later.",
         500..=599 => "The server failed. Retry later or use another source.",

@@ -321,6 +321,22 @@ pub fn shape_body(
     added
 }
 
+/// A tool's inputs with one type each: text where that is one of them (it
+/// can carry the others), else the first that is not null.
+pub fn one_type(schema: &Value) -> Value {
+    match schema {
+        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| match v {
+            Value::Array(types) if k == "type" => {
+                let one = types.iter().find(|t| *t == "string").or_else(|| types.iter().find(|t| *t != "null")).or(types.first());
+                (k.clone(), one.cloned().unwrap_or(Value::from("string")))
+            }
+            v => (k.clone(), one_type(v)),
+        }).collect()),
+        Value::Array(a) => Value::Array(a.iter().map(one_type).collect()),
+        v => v.clone(),
+    }
+}
+
 /// The field a refusal names, among those Meccha added on its own: the
 /// longest one the error body mentions as a whole word.
 pub fn refused_field(error_body: &str, candidates: &[String]) -> Option<String> {

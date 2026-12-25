@@ -59,6 +59,44 @@ pub struct Isolated {
     pub subdir: String,
     pub description: String,
     pub owner: String,
+    /// The folder the work goes back to when `repo` is only a stand-in for a
+    /// folder without git.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<PathBuf>,
+}
+
+/// Most bytes and files copied to give a folder without git a stand-in.
+const STAND_IN_BYTES: u64 = 2 << 30;
+const STAND_IN_FILES: usize = 50_000;
+
+/// A repository with the files of a folder that has none, so attempts can be
+/// kept apart there too. The folder itself is not touched.
+fn stand_in(ctx: &ToolContext) -> Result<PathBuf, String> {
+    let from = std::fs::canonicalize(&ctx.cwd).unwrap_or(ctx.cwd.clone());
+    let to = ctx.session_dir.join("attempts").join(&uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let text = |e: std::io::Error| format!("cannot copy the folder for the attempts: {e}");
+    std::fs::create_dir_all(&to).map_err(text)?;
+    let to = std::fs::canonicalize(&to).map_err(text)?;
+    let (mut bytes, mut files) = (0u64, 0usize);
+    for entry in ignore::WalkBuilder::new(&from).hidden(false).filter_entry(|e| e.file_name() != ".meccha").build().flatten() {
+        let Ok(rel) = entry.path().strip_prefix(&from) else { continue };
+        if entry.path().starts_with(&to) || !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        bytes += entry.metadata().map_or(0, |m| m.len());
+        files += 1;
+        if bytes > STAND_IN_BYTES || files > STAND_IN_FILES {
+            let _ = std::fs::remove_dir_all(&to);
+            return Err(format!("{} is too large to copy for each attempt; start in the folder the work is in", from.display()));
+        }
+        let target = to.join(rel);
+        if let Some(dir) = target.parent() {
+            std::fs::create_dir_all(dir).map_err(text)?;
+        }
+        std::fs::copy(entry.path(), &target).map_err(text)?;
+    }
+    git(&to, &["init", "-q"])?;
+    Ok(to)
 }
 
 fn toplevel(cwd: &Path) -> Option<PathBuf> {
@@ -89,10 +127,16 @@ fn load_all(repo: &Path) -> Vec<Isolated> {
     out
 }
 
+/// Every isolated copy there is for this folder, the ones of folders
+/// without git included.
+fn known(ctx: &ToolContext) -> Vec<Isolated> {
+    let stand_ins = std::fs::read_dir(ctx.session_dir.join("attempts")).into_iter().flatten().flatten().map(|e| e.path());
+    toplevel(&ctx.cwd).into_iter().chain(stand_ins).flat_map(|repo| load_all(&repo)).collect()
+}
+
 fn load(ctx: &ToolContext, id: &str) -> Result<Isolated, String> {
-    let repo = toplevel(&ctx.cwd).ok_or("this workspace is not a git repository")?;
-    load_all(&repo).into_iter().find(|e| e.id == id).ok_or_else(|| {
-        let ids: Vec<String> = load_all(&repo).into_iter().map(|e| e.id).collect();
+    known(ctx).into_iter().find(|e| e.id == id).ok_or_else(|| {
+        let ids: Vec<String> = known(ctx).into_iter().map(|e| e.id).collect();
         if ids.is_empty() { format!("No isolated worktree '{id}'; there are none.") } else { format!("No isolated worktree '{id}'. Known: {}.", ids.join(", ")) }
     })
 }
@@ -159,7 +203,7 @@ fn create(ctx: &ToolContext, base: Option<&str>, description: &str) -> Result<Is
     let path = store_dir(&repo).join(&id);
     let branch = format!("meccha/agent/{id}");
     git(&repo, &["worktree", "add", "-q", "-b", &branch, &path.to_string_lossy(), &base])?;
-    let entry = Isolated { id, base, branch, path, repo, subdir, description: description.to_string(), owner: ctx.session_id.clone() };
+    let entry = Isolated { id, base, branch, path, repo, subdir, description: description.to_string(), owner: ctx.session_id.clone(), home: None };
     save(&entry);
     Ok(entry)
 }
@@ -212,9 +256,10 @@ fn apply(entry: &Isolated) -> Result<String, String> {
     let file = std::env::temp_dir().join(format!("meccha-{}.patch", entry.id));
     std::fs::write(&file, format!("{patch}\n")).map_err(|e| e.to_string())?;
     let file_text = file.to_string_lossy().to_string();
-    let plain = git(&entry.repo, &["apply", "--whitespace=nowarn", &file_text]);
+    let plain = git(entry.home.as_ref().unwrap_or(&entry.repo), &["apply", "--whitespace=nowarn", &file_text]);
     let result = match plain {
         Ok(_) => Ok("applied cleanly".to_string()),
+        Err(first) if entry.home.is_some() => Err(format!("the changes do not apply to the folder as it is now: {first}")),
         Err(first) => match git(&entry.repo, &["apply", "--3way", "--whitespace=nowarn", &file_text]) {
             Ok(_) => Ok("applied with a three-way merge".to_string()),
             Err(second) => {
@@ -348,10 +393,10 @@ pub fn worktree_tool<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a
 async fn worktree_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let action = input.get("action").and_then(|v| v.as_str()).unwrap_or("");
     if action == "list" {
-        let Some(repo) = toplevel(&ctx.cwd) else {
+        let all = known(ctx);
+        if all.is_empty() && toplevel(&ctx.cwd).is_none() {
             return ToolOutcome::ok("No isolated worktrees (this workspace is not a git repository).");
         };
-        let all = load_all(&repo);
         if all.is_empty() {
             return ToolOutcome::ok("No isolated worktrees.");
         }
@@ -418,19 +463,21 @@ async fn worktree_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome 
 pub fn best_of_def() -> ToolDef {
     ToolDef::new(
         "BestOf",
-        "Make several independent attempts at one task and keep the best: each attempt is a subagent in its own isolated worktree (all from the same snapshot of the workspace), the check command (tests, a build, a benchmark script; exit 0 = pass) judges each, and the winner — a passing attempt, the smallest change by default — is merged into the workspace. Use it for tasks where approaches can fail differently (a tricky bug, a flaky optimization). The other attempts are discarded; when none passes, all are kept for review with Worktree.",
+        "Make several separate attempts at one task and keep the best: each attempt is a subagent in its own copy of the folder, with or without git. With a check command (tests, a build, a benchmark; exit 0 = pass) that decides; without one, a judge who does not know whose is whose compares the results two at a time (pictures and pages as they are seen, beside the real examples at hand; anything else as text). The winner goes into the workspace. Use it where one line of attack may be the wrong one: a design, a picture, a text, a tricky bug, something to optimize, or work that small repairs no longer improve. When no attempt passes the check, all are kept for review with Worktree.",
         json!({
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "description": "The task, self-contained, as for Agent."},
-                "check": {"type": "string", "description": "Command run in each attempt's worktree; exit 0 means the attempt passes."},
-                "n": {"type": "integer", "minimum": 2, "maximum": 4, "description": "Number of attempts (default 2)."},
-                "select": {"type": "string", "enum": ["smallest_diff", "first_pass"], "description": "Among passing attempts: the smallest change (default) or the first to finish."},
+                "check": {"type": "string", "description": "Command run in each attempt's copy; exit 0 means the attempt passes. Leave out where no command can tell."},
+                "starts": {"type": "array", "items": {"type": "string"}, "description": "One line for each attempt on how it begins (another example, another construction, another idea), so they differ."},
+                "result": {"type": "string", "description": "The file each attempt makes, relative to the folder; judged when there is no check."},
+                "n": {"type": "integer", "minimum": 2, "maximum": 8, "description": "Number of attempts (default 2, or one for each start)."},
+                "select": {"type": "string", "enum": ["smallest_diff", "first_pass", "highest", "lowest"], "description": "Among passing attempts: the smallest change (default), the first to finish, or the highest or lowest number the check prints last."},
                 "subagent_type": {"type": "string", "description": "Agent type for the attempts (default general-purpose)."},
                 "apply": {"type": "boolean", "description": "Merge the winner into the workspace (default true); false keeps it as a worktree."},
                 "description": {"type": "string", "description": "Short description of the task."}
             },
-            "required": ["prompt", "check"]
+            "required": ["prompt"]
         }),
     )
 }
@@ -446,6 +493,29 @@ struct Attempt {
     finished: std::time::Instant,
 }
 
+/// The last number a check printed.
+fn last_number(text: &str) -> Option<f64> {
+    text.lines().filter(|l| !l.trim_start().starts_with("Exit code:")).flat_map(|l| l.split(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | 'e' | 'E' | '+'))))
+        .filter(|w| w.contains(|c: char| c.is_ascii_digit())).filter_map(|w| w.trim_end_matches('.').parse().ok()).last()
+}
+
+/// What an attempt made, for the judge: the named file, else the file it
+/// changed that a person would look at, and its changes and words.
+fn made_by(a: &Attempt, result: Option<&str>) -> crate::judge::Made {
+    let base = if a.entry.subdir.is_empty() { a.entry.path.clone() } else { a.entry.path.join(&a.entry.subdir) };
+    let named = result.map(|r| base.join(r)).filter(|p| p.is_file());
+    let changed = git(&a.entry.repo, &["diff", "--name-only", "--diff-filter=d", &a.entry.base, &a.entry.branch]).unwrap_or_default();
+    let file = named.or_else(|| {
+        let newest = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        changed.lines().map(|l| a.entry.path.join(l)).filter(|p| crate::judge::is_seen(p)).max_by_key(newest)
+    });
+    let text = match &file {
+        Some(f) if !crate::judge::is_seen(f) => std::fs::read_to_string(f).unwrap_or_default(),
+        _ => format!("{}\n\n{}", a.report, git(&a.entry.repo, &["diff", &a.entry.base, &a.entry.branch]).unwrap_or_default()),
+    };
+    crate::judge::Made { file, text }
+}
+
 pub fn best_of<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
     Box::pin(best_of_unboxed(ctx, input))
 }
@@ -454,15 +524,22 @@ async fn best_of_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(prompt) = input.get("prompt").and_then(|v| v.as_str()).filter(|p| !p.trim().is_empty()) else {
         return ToolOutcome::err("BestOf needs `prompt`.");
     };
-    let Some(check) = input.get("check").and_then(|v| v.as_str()).filter(|c| !c.trim().is_empty()) else {
-        return ToolOutcome::err("BestOf needs `check`: a command that passes (exit 0) for a good attempt.");
-    };
-    let n = input.get("n").and_then(|v| v.as_u64()).unwrap_or(2).clamp(2, 4) as usize;
+    let check = input.get("check").and_then(|v| v.as_str()).filter(|c| !c.trim().is_empty());
+    let starts: Vec<&str> = input.get("starts").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()).filter(|s| !s.trim().is_empty()).collect();
+    let n = input.get("n").and_then(|v| v.as_u64()).unwrap_or(starts.len().max(2) as u64).clamp(2, 8) as usize;
     let description = input.get("description").and_then(|v| v.as_str()).unwrap_or("best-of attempt");
     let agent_type = input.get("subagent_type").and_then(|v| v.as_str()).unwrap_or("general-purpose");
-    let Some(repo) = toplevel(&ctx.cwd) else {
-        return ToolOutcome::err("BestOf needs a git repository (each attempt runs in its own worktree); this workspace is not one.");
+    let (repo, home) = match toplevel(&ctx.cwd) {
+        Some(repo) => (repo, None),
+        None => match stand_in(ctx) {
+            Ok(repo) => (repo, Some(std::fs::canonicalize(&ctx.cwd).unwrap_or(ctx.cwd.clone()))),
+            Err(err) => return ToolOutcome::err(err),
+        },
     };
+    let mut from = ctx.clone();
+    if home.is_some() {
+        from.cwd = repo.clone();
+    }
     exclude(&repo);
     let base = match snapshot(&repo, "meccha: workspace snapshot for BestOf") {
         Ok(b) => b,
@@ -470,8 +547,12 @@ async fn best_of_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     };
     let mut entries = Vec::new();
     for i in 0..n {
-        match create(ctx, Some(&base), &format!("{description} (attempt {})", i + 1)) {
-            Ok(e) => entries.push(e),
+        match create(&from, Some(&base), &format!("{description} (attempt {})", i + 1)) {
+            Ok(mut e) => {
+                e.home = home.clone();
+                save(&e);
+                entries.push(e);
+            }
             Err(err) => {
                 entries.iter().for_each(remove);
                 return ToolOutcome::err(err);
@@ -483,7 +564,13 @@ async fn best_of_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         let sub = json!({
             "description": format!("{description} #{}", i + 1),
             "subagent_type": agent_type,
-            "prompt": format!("{prompt}\n\n[Attempt {} of {n}: other agents are trying the same task independently; take your own best approach. Your work is judged by running `{check}` in your worktree, so run it yourself before you finish.]{}", i + 1, isolation_note(entry)),
+            "prompt": format!("{prompt}\n\n[Attempt {} of {n}: other agents are trying the same task independently; take your own best approach.{}{}]{}", i + 1,
+                starts.get(i).map(|s| format!(" Begin like this: {s}.")).unwrap_or_default(),
+                match check {
+                    Some(check) => format!(" Your work is judged by running `{check}` in your copy, so run it yourself before you finish."),
+                    None => " Somebody who does not know whose is whose compares the finished results.".to_string(),
+                },
+                isolation_note(entry)),
         });
         let entry = entry.clone();
         async move {
@@ -495,21 +582,59 @@ async fn best_of_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             };
             let _ = settle(&entry);
             let (files, lines, _) = stat(&entry);
-            let (passed, check_tail) = if failed || files == 0 { (false, if files == 0 { "no changes".to_string() } else { String::new() }) } else { run_check(&wctx, &entry, check).await };
+            let (passed, check_tail) = if failed || files == 0 { (false, if files == 0 { "no changes".to_string() } else { String::new() }) } else {
+                match check {
+                    Some(check) => run_check(&wctx, &entry, check).await,
+                    None => (true, String::new()),
+                }
+            };
             Attempt { entry, report, failed, passed, check_tail, lines, files, finished }
         }
     });
     let attempts: Vec<Attempt> = futures_util::future::join_all(runs).await;
     let select = input.get("select").and_then(|v| v.as_str()).unwrap_or("smallest_diff");
-    let winner = attempts
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| a.passed)
-        .min_by(|(_, a), (_, b)| if select == "first_pass" { a.finished.cmp(&b.finished) } else { a.lines.cmp(&b.lines).then(a.finished.cmp(&b.finished)) })
-        .map(|(i, _)| i);
+    let result = input.get("result").and_then(|v| v.as_str()).map(str::trim).filter(|r| !r.is_empty());
+    let mut judged = String::new();
+    let winner = match check {
+        Some(_) => attempts
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.passed)
+            .min_by(|(_, a), (_, b)| {
+                let by_size = || a.lines.cmp(&b.lines).then(a.finished.cmp(&b.finished));
+                match select {
+                    "first_pass" => a.finished.cmp(&b.finished),
+                    // Without a number an attempt comes last either way.
+                    "highest" => last_number(&b.check_tail).unwrap_or(f64::NEG_INFINITY).total_cmp(&last_number(&a.check_tail).unwrap_or(f64::NEG_INFINITY)).then_with(by_size),
+                    "lowest" => last_number(&a.check_tail).unwrap_or(f64::INFINITY).total_cmp(&last_number(&b.check_tail).unwrap_or(f64::INFINITY)).then_with(by_size),
+                    _ => by_size(),
+                }
+            })
+            .map(|(i, _)| i),
+        None => {
+            // The best so far stays unless the next one is clearly better.
+            let mut best: Option<usize> = None;
+            for i in (0..attempts.len()).filter(|i| attempts[*i].passed) {
+                let Some(b) = best else {
+                    best = Some(i);
+                    continue;
+                };
+                let better = crate::judge::better(ctx, prompt, &made_by(&attempts[b], result), &made_by(&attempts[i], result)).await;
+                judged.push_str(&format!("\nAttempt {} against {}: {}", b + 1, i + 1, match better {
+                    Some(true) => format!("{} is better", i + 1),
+                    Some(false) => format!("{} is better", b + 1),
+                    None => format!("no clear difference, {} stays", b + 1),
+                }));
+                if better == Some(true) {
+                    best = Some(i);
+                }
+            }
+            best
+        }
+    };
     let mut out = String::new();
     for (i, a) in attempts.iter().enumerate() {
-        let verdict = if a.failed { "agent failed" } else if a.passed { "check passed" } else { "check failed" };
+        let verdict = if a.failed { "agent failed" } else if check.is_none() && a.passed { "finished" } else if a.passed { "check passed" } else { "check failed" };
         let first_line = a.report.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(200).collect::<String>();
         out.push_str(&format!("\nAttempt {} ({}): {verdict}; {} file(s), {} line(s){}\n  {first_line}\n", i + 1, a.entry.id, a.files, a.lines, if Some(i) == winner { " ← winner" } else { "" }));
         if !a.passed && !a.check_tail.is_empty() {
@@ -518,7 +643,8 @@ async fn best_of_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     let Some(w) = winner else {
         return ToolOutcome::err(format!(
-            "No attempt passed `{check}`. All {n} worktrees are kept for review (Worktree action=diff / merge / discard).{out}"
+            "No attempt {}. All {n} copies are kept for review (Worktree action=diff / merge / discard).{out}",
+            check.map_or("made anything".to_string(), |c| format!("passed `{c}`"))
         ));
     };
     for (i, a) in attempts.iter().enumerate() {
@@ -532,6 +658,9 @@ async fn best_of_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         match apply(&win.entry) {
             Ok(how) => {
                 remove(&win.entry);
+                if win.entry.home.is_some() {
+                    let _ = std::fs::remove_dir_all(&win.entry.repo);
+                }
                 format!("The winner, attempt {}, was merged into the workspace ({how}, uncommitted).", w + 1)
             }
             Err(err) => format!("The winner, attempt {} ({}), could not be merged: {err}. Its worktree is kept.", w + 1, win.entry.id),
@@ -539,7 +668,7 @@ async fn best_of_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     } else {
         format!("The winner is kept as worktree {}: Worktree(action=\"merge\", id=\"{}\") applies it.", win.entry.id, win.entry.id)
     };
-    ToolOutcome::ok(format!("{landed}\n{out}\nWinner's report:\n{}", super::truncate_text(&win.report, 8_000)))
+    ToolOutcome::ok(format!("{landed}\n{out}{judged}\n\nWinner's report:\n{}", super::truncate_text(&win.report, 8_000)))
 }
 
 #[cfg(test)]
@@ -634,6 +763,24 @@ mod tests {
         let results: Vec<String> = server.bodies.lock().unwrap().iter().filter_map(|b| b["messages"].as_array()?.last().map(|m| m["content"].to_string())).collect();
         assert!(!root.join("bad.txt").exists(), "{}\n{results:#?}", out.output);
         assert!(load_all(&root).is_empty(), "losers and the merged winner are cleaned up");
+    }
+
+    #[tokio::test]
+    async fn attempts_work_in_a_folder_without_git_and_the_better_number_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("score.txt"), "0\n").unwrap();
+        let write = |n: &str| crate::mock_server::Reply::Tool { name: "Bash".into(), input: json!({"command": format!("echo {n} > score.txt")}) };
+        let say = |t: &str| crate::mock_server::Reply::Text(t.into());
+        // The attempts share one server; whichever gets which number, 7 wins.
+        let server = crate::mock_server::MockServer::start(vec![write("3"), write("7"), say("done"), say("done")]).await;
+        let runtime = crate::tools::tests::test_runtime(dir.path(), &server.url, 100_000, 20);
+        let mut ctx = crate::tools::tests::test_context(dir.path());
+        ctx.runtime = runtime;
+        let out = best_of(&ctx, &json!({"prompt": "raise it", "check": "cat score.txt", "select": "highest", "starts": ["from below", "from above"]})).await;
+        assert!(!out.is_error && out.output.contains("merged into the workspace"), "{}", out.output);
+        assert_eq!(std::fs::read_to_string(dir.path().join("score.txt")).unwrap().trim(), "7", "{}", out.output);
+        assert!(!dir.path().join(".git").exists(), "the folder stays as it was");
+        assert_eq!((last_number("a 3\nscore: -4.5."), last_number("none")), (Some(-4.5), None));
     }
 
     #[tokio::test]

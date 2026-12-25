@@ -676,3 +676,31 @@ async fn only_the_folders_own_files_open() {
     assert!(!(r.output + &call("state", json!({})).await.output).contains("TOPSECRET"));
     a.stop().await;
 }
+
+// Input over time is answered with what the page showed meanwhile, by the
+// time it happened, and what it did wrong.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn playing_shows_what_happens_over_time() {
+    let game = "<canvas id=c width=600 height=300></canvas><script>let x=40,k=0;onkeydown=e=>{if(e.code=='ArrowRight')k=1;if(e.code=='KeyQ')k=2;if(e.key=='x')throw new Error('no such level')};onkeyup=()=>k=0;const g=c.getContext('2d');(function f(){x+=k*4;g.fillStyle='#fff';g.fillRect(0,0,600,300);g.fillStyle='#c00';g.fillRect(x,100,40,40);requestAnimationFrame(f)})()</script>";
+    let Some(a) = Agent::on(&[("/", game), ("/still", "<p>Nothing here</p>")]).await else { return };
+    a.go("/").await;
+    let r = a.call("play", json!({"steps": [{"action": "wait", "seconds": 0.3}, {"action": "key_hold", "key": "ArrowRight", "seconds": 0.8}, {"action": "key_press", "key": "x"}]})).await;
+    assert!(!r.is_error, "{}", r.output);
+    assert!(r.output.contains("ArrowRight") && r.output.contains("The page drew") && r.output.contains("no such level"), "{}", r.output);
+    let sheet = image::open(r.image_path.expect("a film")).unwrap().to_rgb8();
+    // The red square is somewhere else in the last picture than in the first.
+    let reds: std::collections::BTreeSet<u32> = sheet.enumerate_pixels().filter(|(_, _, p)| p[0] > 150 && p[1] < 60 && p[2] < 60).map(|(x, _, _)| x / 8).collect();
+    assert!(reds.len() > 12, "{reds:?} {}", r.output);
+    // What the control did is said, also for a key held by itself, and which
+    // keys the page knows were left out.
+    assert!(r.output.contains("What each did") && r.output.contains("changed, with no one direction"), "{}", r.output);
+    let held = a.ok("key_hold", json!({"key": "a", "seconds": 0.4})).await;
+    assert!(held.contains("nothing changed") && held.contains("not pressed in this run"), "{held}");
+    let failed = a.no("play", json!({"steps": [{"action": "key_press", "key": "a"}, {"action": "key_press", "key": "nokey"}, {"action": "wait", "seconds": 5}]})).await;
+    assert!(failed.contains("step 2"), "{failed}");
+    a.no("play", json!({"steps": [{"nothing": 1}]})).await;
+    a.go("/still").await;
+    let still = a.ok("play", json!({"steps": [], "seconds": 0.5})).await;
+    assert!(still.contains("Nothing on the page moved"), "{still}");
+    a.stop().await;
+}

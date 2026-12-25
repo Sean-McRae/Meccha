@@ -50,24 +50,44 @@ use std::time::Duration;
 
 pub use super::cft::download_chrome_for_testing;
 
-/// The contract's own flags (`STEALTH_ARGS`), in order. The ANGLE backend is
-/// platform-specific: Metal on macOS, Vulkan elsewhere.
+/// Whether pages are drawn by the graphics card. Under WSL the card is
+/// reached through the host's driver, where a fault can take the whole
+/// machine down, so there and where Linux has no driver it is the processor.
+fn drawn_by_card() -> bool {
+    match std::env::var("MECCHA_BROWSER_GRAPHICS").as_deref() {
+        Ok("card") => return true,
+        Ok("software") => return false,
+        _ => {}
+    }
+    if !cfg!(target_os = "linux") {
+        return true;
+    }
+    let node = std::fs::read_dir("/dev/dri").is_ok_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("renderD")));
+    let driver = ["/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d"].iter().any(|d| {
+        std::fs::read_dir(d).is_ok_and(|d| d.flatten().any(|e| !e.file_name().to_string_lossy().starts_with("lvp")))
+    });
+    node && driver && !Path::new("/dev/dxg").exists()
+}
+
+/// The contract's own flags (`STEALTH_ARGS`), in order, and how 3D is drawn:
+/// Metal on macOS, Chrome's own choice on Windows, Vulkan on Linux with a
+/// card. Without one Chrome has to be told to draw 3D in software: since it
+/// stopped falling back to that by itself, a page gets no WebGL at all.
 pub fn stealth_args() -> Vec<String> {
-    let angle = if cfg!(target_os = "macos") { "metal" } else { "vulkan" };
-    [
+    let mut args = vec![
         "--no-sandbox",
         "--disable-dev-shm-usage",
         "--disable-blink-features=AutomationControlled",
         "--ignore-certificate-errors",
-        "--use-gl=angle",
-        &format!("--use-angle={angle}"),
-        "--enable-gpu-rasterization",
         "--ignore-gpu-blocklist",
-        "--enable-zero-copy",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect()
+    ];
+    args.extend_from_slice(match drawn_by_card() {
+        false => &["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
+        true if cfg!(target_os = "macos") => &["--use-gl=angle", "--use-angle=metal", "--enable-gpu-rasterization", "--enable-zero-copy"],
+        true if cfg!(windows) => &["--enable-gpu-rasterization", "--enable-zero-copy"],
+        true => &["--use-gl=angle", "--use-angle=vulkan", "--disable-vulkan-surface", "--enable-gpu-rasterization", "--enable-zero-copy"],
+    });
+    args.into_iter().map(str::to_string).collect()
 }
 
 /// browser-use's `CHROME_DISABLED_COMPONENTS` (joined into one

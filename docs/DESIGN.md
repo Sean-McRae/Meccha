@@ -3931,8 +3931,8 @@ MCP tools through ToolSearch too.
 
 At session start the fixed prefix (system prompt plus the tool list exactly
 as the registry builds it) is measured for each tier, and the largest one
-whose prefix fits `limits.prefix_budget_pct` (15%) of the window and whose
-tools fit `limits.tool_budget_pct` (10%) is used, the smallest when none fits. That folds in two
+whose prefix fits `limits.prefix_budget_pct` (18%) of the window and whose
+tools fit `limits.tool_budget_pct` (12%) is used, the smallest when none fits. That folds in two
 earlier rules: "no chosen tool set and the standard tools over a tenth of
 the window means the lean set", and "below 32K tokens the Browser tool
 waits behind ToolSearch" (the Browser is heavy, so the tiers that fit a

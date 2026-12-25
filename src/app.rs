@@ -1382,6 +1382,45 @@ async fn run_doctor_model(prepared: &Prepared, probe: bool, reset_ledger: bool, 
     Ok(ok)
 }
 
+/// `meccha plugin`: needs no model, so it works before one is set up.
+async fn run_plugin(act: crate::plugins::Act, cwd: &Path, color: bool) -> Result<i32> {
+    use std::io::{BufRead as _, IsTerminal as _, Write as _};
+    let ask = |title: &str, runs: &[String]| {
+        if !std::io::stdin().is_terminal() {
+            return false;
+        }
+        cli_out::put(&format!("  {title}:\n"));
+        for run in runs {
+            cli_out::put(&format!("    {}\n", cli_out::muted(run, color)));
+        }
+        cli_out::raw("  Install it? [y/N] ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut line);
+        matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    };
+    let (listing, adding) = (act == crate::plugins::Act::List, matches!(act, crate::plugins::Act::Add { yes: false, .. }));
+    // A question and a moving line do not share the screen.
+    let spinner = (!adding).then(|| cli_out::Spinner::start("Working", color && std::io::stdout().is_terminal()));
+    let done = crate::plugins::act(&config_dir(), cwd, act, &ask).await;
+    drop(spinner);
+    let done = done.map_err(|why| anyhow!("{why}{}", if why.contains("By itself it would start") { "\nAdd --yes to install it" } else { "" }))?;
+    if done.rows.is_empty() {
+        cli_out::put(&theme::status_ok(&done.title, color));
+    } else {
+        cli_out::put(&cli_out::title(&done.title, color));
+        let rows: Vec<(String, String)> = done.rows.into_iter().map(|(name, fact, about)| (name, if fact.is_empty() { about } else { format!("{fact} · {about}") })).collect();
+        cli_out::put(&cli_out::name_list(&rows, color));
+    }
+    for note in &done.notes {
+        cli_out::put(&cli_out::next_step(note, 2, color));
+    }
+    if listing {
+        cli_out::put(&cli_out::next_step("`meccha plugin search` shows what there is", 2, color));
+    }
+    Ok(0)
+}
+
 async fn run_mcp_list(prepared: &Prepared, json_out: bool, color: bool) -> Result<()> {
     let statuses = prepared.runtime.mcp.statuses();
     let tool_defs = prepared.runtime.mcp.tool_defs();
@@ -2164,6 +2203,10 @@ async fn run(mut cli: Cli) -> Result<i32> {
             cli_out::raw_line(&format!("meccha {VERSION} ({}/{})", std::env::consts::OS, std::env::consts::ARCH));
             return Ok(0);
         }
+        Some(CliCommand::Plugin { action }) => {
+            quiet_broken_pipes();
+            return run_plugin(action.clone().unwrap_or(crate::plugins::Act::List), &resolve_cwd(&cli)?, color).await;
+        }
         Some(CliCommand::Init) => {
             run_init(&resolve_cwd(&cli)?, color)?;
             return Ok(0);
@@ -2325,6 +2368,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
                 Ok(0)
             }
             CliCommand::Update { .. }
+            | CliCommand::Plugin { .. }
             | CliCommand::Daemon { .. }
             | CliCommand::Mission { .. }
             | CliCommand::Inbox { .. }

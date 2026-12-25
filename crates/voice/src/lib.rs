@@ -39,6 +39,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
+pub use download::client as web_client;
 pub use error::{ErrorKind, VoiceError};
 
 /// Levels per second in [`Session::levels`]: one per 20 ms of sound.

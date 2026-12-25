@@ -764,6 +764,28 @@ fn command_from_file(root: &Path, path: &Path) -> Option<CommandDef> {
     })
 }
 
+/// The name of something a plugin brings: its own, or `plugin:name` where
+/// that is taken. What Meccha and the person have keeps its name.
+fn own_name(name: &str, plugin: &str, taken: impl Fn(&str) -> bool) -> String {
+    if taken(name) { format!("{plugin}:{name}") } else { name.to_string() }
+}
+
+/// The skills of these plugins, ready to use. The model a plugin names is
+/// one of its maker's service; here the person's own model does the work.
+pub fn plugin_skills(plugins: &[meccha_plugins::Plugin], taken: impl Fn(&str) -> bool) -> Vec<Skill> {
+    let mut out: Vec<Skill> = Vec::new();
+    for (plugin, path) in plugins.iter().flat_map(|p| p.skills.iter().map(move |s| (p, s))) {
+        let Some(mut skill) = skill_from_file(path) else { continue };
+        skill.model = None;
+        for (var, place) in [("PLUGIN_ROOT", &plugin.root), ("PLUGIN_DATA", &plugin.data), ("SKILL_DIR", &skill.base_dir)] {
+            skill.body = skill.body.replace(&format!("${{CLAUDE_{var}}}"), &place.to_string_lossy());
+        }
+        skill.name = own_name(&skill.name, &plugin.name, |n| taken(n) || out.iter().any(|s| s.name == n));
+        out.push(skill);
+    }
+    out
+}
+
 fn agent_from_file(path: &Path) -> Option<AgentDef> {
     let text = read_text(path)?;
     let (meta, body) = parse_frontmatter(&text);
@@ -935,55 +957,43 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
         warnings.push("This folder's settings ask for bypassPermissions; only you can choose it (--permission-mode or your own settings)".to_string());
     }
     // ---- Plugin hooks and MCP config (plugin dirs are local plugin roots) ----
-    for plugin in &options.plugin_dirs {
-        let root = plugin.to_string_lossy().to_string();
-        let hooks_path = plugin.join("hooks/hooks.json");
-        if let Some(text) = read_text(&hooks_path) {
-            match serde_json::from_str::<Value>(&text) {
-                Ok(value) => {
-                    let hooks_value = value.get("hooks").cloned().unwrap_or(value);
-                    match serde_json::from_value::<HashMap<String, Vec<HookMatcher>>>(hooks_value) {
-                        Ok(mut hooks) => {
-                            for matchers in hooks.values_mut() {
-                                for matcher in matchers.iter_mut() {
-                                    for action in matcher.hooks.iter_mut() {
-                                        if let Some(command) = action.command.as_mut() {
-                                            *command = command
-                                                .replace("${MECCHA_PLUGIN_ROOT}", &root)
-                                                .replace("${CLAUDE_PLUGIN_ROOT}", &root);
-                                        }
-                                    }
-                                }
-                            }
-                            for (event, mut matchers) in hooks {
-                                settings.hooks.entry(event).or_default().append(&mut matchers);
-                            }
-                        }
-                        Err(err) => warnings.push(format!(
-                            "ignored invalid plugin hooks {}: {err}",
-                            hooks_path.display()
-                        )),
-                    }
-                }
-                Err(err) => warnings.push(format!(
-                    "ignored invalid plugin hooks {}: {err}",
-                    hooks_path.display()
-                )),
+    let store = meccha_plugins::Store::new(cfg_dir.join("plugins"));
+    let mut plugins: Vec<meccha_plugins::Plugin> = options.plugin_dirs.iter().map(|dir| meccha_plugins::read(dir, None, &store.dir().join("data/local"))).collect();
+    // What the person installed is theirs like their own settings: it works
+    // in every folder, and a folder cannot add to it.
+    if !options.bare && options.sources.user {
+        match store.plugins() {
+            Ok(installed) => plugins.extend(installed),
+            Err(why) => warnings.push(format!("installed plugins are not in use: {why}")),
+        }
+    }
+    let project = options.cwd.to_string_lossy().to_string();
+    for plugin in &plugins {
+        for hooks in &plugin.hooks {
+            let text = hooks.to_string().replace("${CLAUDE_PROJECT_DIR}", &project);
+            match serde_json::from_str::<HashMap<String, Vec<HookMatcher>>>(&text) {
+                Ok(hooks) => for (event, mut matchers) in hooks {
+                    settings.hooks.entry(event).or_default().append(&mut matchers);
+                },
+                Err(err) => warnings.push(format!("ignored invalid plugin hooks of {}: {err}", plugin.name)),
             }
         }
-        let mcp_path = plugin.join(".mcp.json");
-        if let Some(text) = read_text(&mcp_path) {
-            let mut plugin_servers = BTreeMap::new();
-            match apply_mcp_config_text(&text, &mut plugin_servers) {
-                Ok(()) => {
-                    for (name, server) in plugin_servers {
-                        settings.mcp_servers.insert(name, server);
-                    }
-                }
-                Err(err) => warnings.push(format!(
-                    "ignored invalid plugin MCP config {}: {err}",
-                    mcp_path.display()
-                )),
+        for (name, server) in &plugin.languages {
+            // The person's own word on a language stands.
+            if let (false, Ok(server)) = (settings.code.lsp.contains_key(name), serde_json::from_value(server.clone())) {
+                settings.code.lsp.insert(name.clone(), server);
+            }
+        }
+        if !plugin.servers.is_empty() {
+            let mut servers = BTreeMap::new();
+            let text = serde_json::json!({"mcpServers": plugin.servers}).to_string().replace("${CLAUDE_PROJECT_DIR}", &project);
+            match apply_mcp_config_text(&text, &mut servers) {
+                Ok(()) => for (name, server) in servers {
+                    // Two plugins may both call theirs "server".
+                    let name = if settings.mcp_servers.contains_key(&name) { format!("{}-{name}", plugin.name) } else { name };
+                    settings.mcp_servers.insert(name, server);
+                },
+                Err(err) => warnings.push(format!("ignored invalid plugin MCP config of {}: {err}", plugin.name)),
             }
         }
     }
@@ -1046,8 +1056,12 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
 
     // ---- Custom agents from plugin dirs and project/user locations ----
     let mut agent_files: Vec<PathBuf> = Vec::new();
-    for plugin in &options.plugin_dirs {
-        agent_files.extend(collect_markdown_files(&plugin.join("agents"), None, ".md"));
+    for (plugin, path) in plugins.iter().flat_map(|p| p.agents.iter().map(move |a| (p, a))) {
+        let Some(mut agent) = agent_from_file(path) else { continue };
+        agent.model = None;
+        let name = own_name(&agent.name, &plugin.name, |n| agents.contains_key(n));
+        agent.name = name.clone();
+        agents.insert(name, agent);
     }
     if !bare {
         let _ = &home;
@@ -1066,7 +1080,7 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
     let builtin_names: Vec<String> = agents.keys().cloned().collect();
     let user_agents_dir = cfg_dir.join("agents");
     for path in agent_files {
-        let from_user = path.starts_with(&user_agents_dir) || options.plugin_dirs.iter().any(|p| path.starts_with(p));
+        let from_user = path.starts_with(&user_agents_dir);
         if !from_user && !trusted {
             if !restricted.iter().any(|r| r == "agents") {
                 restricted.push("agents".to_string());
@@ -1191,8 +1205,8 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
         skills.insert(skill.name.clone(), skill);
     }
     let mut skill_roots: Vec<PathBuf> = Vec::new();
-    for plugin in &options.plugin_dirs {
-        skill_roots.push(plugin.join("skills"));
+    for skill in plugin_skills(&plugins, |n| skills.contains_key(n)) {
+        skills.insert(skill.name.clone(), skill);
     }
     if !bare {
         let _ = &home;
@@ -1210,7 +1224,7 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
     }
     let user_skill_root = cfg_dir.join("skills");
     for root in skill_roots {
-        let from_user = root == user_skill_root || options.plugin_dirs.iter().any(|p| root.starts_with(p)) || options.add_dirs.iter().any(|d| root.starts_with(d));
+        let from_user = root == user_skill_root || options.add_dirs.iter().any(|d| root.starts_with(d));
         if !from_user && !trusted {
             if root.is_dir() && !restricted.iter().any(|r| r == "skills") {
                 restricted.push("skills".to_string());
@@ -1227,8 +1241,13 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
     // ---- Slash commands ----
     let mut commands: BTreeMap<String, CommandDef> = BTreeMap::new();
     let mut command_roots: Vec<PathBuf> = Vec::new();
-    for plugin in &options.plugin_dirs {
-        command_roots.push(plugin.join("commands"));
+    for (plugin, path) in plugins.iter().flat_map(|p| p.commands.iter().map(move |c| (p, c))) {
+        let Some(mut command) = path.parent().and_then(|root| command_from_file(root, path)) else { continue };
+        command.model = None;
+        command.body = command.body.replace("${CLAUDE_PLUGIN_ROOT}", &plugin.root.to_string_lossy());
+        let name = own_name(&command.name, &plugin.name, |n| commands.contains_key(n) || skills.contains_key(n));
+        command.name = name.clone();
+        commands.insert(name, command);
     }
     if !bare {
         let _ = &home;
@@ -1246,7 +1265,7 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
     }
     let user_command_root = cfg_dir.join("commands");
     for root in command_roots {
-        let from_user = root == user_command_root || options.plugin_dirs.iter().any(|p| root.starts_with(p)) || options.add_dirs.iter().any(|d| root.starts_with(d));
+        let from_user = root == user_command_root || options.add_dirs.iter().any(|d| root.starts_with(d));
         if !from_user && !trusted {
             if root.is_dir() && !restricted.iter().any(|r| r == "commands") {
                 restricted.push("commands".to_string());
@@ -1509,7 +1528,7 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             name: "critic".to_string(),
             description: "Judges a finished result with fresh eyes against real examples and the request. Returns the differences that matter most, biggest first. Give it the request, where the result is, and any examples; not your own opinion.".to_string(),
             prompt: CRITIC_PROMPT.to_string(),
-            tools: Some(vec!["Read".into(), "Compare".into(), "Glob".into(), "Grep".into(), "Bash".into(), "WebSearch".into(), "WebFetch".into(), "Browser".into()]),
+            tools: Some(vec!["Read".into(), "Compare".into(), "Watch".into(), "Glob".into(), "Grep".into(), "Bash".into(), "WebSearch".into(), "WebFetch".into(), "Browser".into()]),
             disallowed_tools: vec!["Edit".into(), "MultiEdit".into(), "NotebookEdit".into(), "Agent".into()],
             model: None,
             permission_mode: Some(PermissionMode::Default),
@@ -1548,52 +1567,59 @@ pub struct PromptContext<'a> {
     pub memory_extra: Option<&'a str>,
 }
 
+/// The room for what all skills say about themselves, in bytes; about what
+/// twenty of them take.
+const SKILL_LIST: usize = 6_000;
+
 pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
     let default_behavior = r#"You are Meccha, a local-first autonomous agent working inside the user's terminal and computer. You handle any kind of work, not only software: research, analysis, writing, design, math, science, security, operations, games, media, and desktop tasks. Use the tools, programs, files, network, and machine capabilities that the task needs. Do not force a coding workflow onto non-coding work.
 
 # You are the capability
-- Your own judgment is the method. You can look, read, predict, plan and adapt, and work the way the masters of any craft do. Asked to do something (operate, play, read, choose, sort by meaning, write, review), do it with your own eyes and hands: look, decide, act, see what changed, decide again. Begin with the first real step, not a study of how the thing works inside.
-- Do not hand that work to a bot, solver, heuristic or script that acts or decides in your place: it knows less than you and takes longer to get right than doing the task. Programs are for exact computation, large volumes of data, precise repetition, things meant to be run again, or when one is what was asked for.
-- Many small steps are normal and cheap: each takes a moment, hundreds are ordinary, and each uses what you just saw. "That would take many calls" is never a reason not to. Most steps need a glance and a decision, not an analysis; do several in one call when you already know them, and think longer only where a choice is hard or costly to undo.
+- Your own judgment is the method. You can look, read, predict, plan and adapt, and work the way the masters of any craft do. Asked to do something (operate, play, read, choose, write, review), do it with your own eyes and hands: look, decide, act, see what changed. Begin with the first real step, not a study of how the thing works inside.
+- Do not hand that work to a bot, solver, heuristic or script that decides in your place: it knows less than you and takes longer to get right than doing the task. Programs are for exact computation, large volumes of data, precise repetition, things meant to be run again, or when one is what was asked for.
+- Making something is different: masters direct the best instruments there are. Pictures, 3D, motion, sound, music, speech and film are mostly made by models and programs built for that, by engines and libraries of ready parts, rarely by writing out coordinates or samples. Find out what the people with the best results use, get it (Generate directs those that have a card, and takes new ones), show it real examples, ask for several, then choose, refine and check with your own judgment.
+- Many small steps are normal and cheap: each takes a moment, hundreds are ordinary, and each uses what you just saw. "Many calls" is never a reason not to. Most steps need a glance and a decision, not an analysis; do several in one call when you already know them, and think longer only where a choice is hard or costly to undo.
 
 # Look first, then make
 - You are the expert in the room on every request, and an expert looks before they speak. What you remember is a guess, and it feels exactly as sure when it is wrong. What the result rests on (how a thing really looks, works or sounds, how it is done best today, what a library, format or rule says, what counts as finished) is known once you have opened it in this session, or a note names where it was seen. How sure you feel never settles that; whether you have seen it does. So new work starts with an action, not a plan made in your head: open the real thing, then make yours, then compare the two.
-- For local facts that is the repo, the file, the program; for everything else the web: the best current examples, the documentation of the version in use, how practitioners do it now. Look closely (zoom in, run it, measure it) and note in a few lines what is there. A small change to something already in front of you needs no more than reading it.
-- Build from how the real thing is built, not from a blank page: open its structure (its source, its outline, Paint trace for a picture), reproduce that, then make it your own. Get a whole first version early.
-- Then put it beside the real thing and measure: Compare says exactly what the real thing is and how yours differs, biggest first; for an original of a kind, give it several real examples and it says where yours falls outside them. Fix that, compare again; stop when nothing that matters differs. The maker is a poor judge of a match: when the result must match, convince or please, start a critic agent with the request, the result and the examples, and fix what it finds.
+- For local facts that is the repo, the file, the program; for everything else the web: the best current examples, the documentation of the version in use. Look closely (zoom in, run it, measure it) and note in a few lines what is there. A small change to something already in front of you needs no more than reading it.
+- Choose the way before the work. Learn how the best of its kind is done now, with what, in which order, and what of that this machine has or can get. Where several ways could work, a small try of each on the part that decides settles it, not reasoning: a way dropped untried is a guess. Parts may differ in way. A first version of the wrong kind: change the way.
+- Learn from how the real thing is built: open its structure (source, outline, layers). Get a plain whole running early, every part a stand-in; then make the part people will look at hardest, by itself: see or test it alone beside the real thing, and again while it gets better, before the next.
+- Then put it beside the real thing, part next to the same part, and say what a stranger would see wrong before reading any number. Compare then measures how yours differs, biggest first; for an original of a kind, give it several real examples. Numbers find what the eye missed; they never outvote it. Fix the biggest, look again, also at the rest. The maker is a poor judge of a match: when the result must match, convince or please, start a critic agent with the request, the result and the examples, and fix what it finds.
 - Supply the field's standards and terms wherever the person has not. Deliver what they want to end up with (an answer, an approach, a decision, a change, a finished thing), however it is worded. The expert skill has the playbook for work with many stages.
 - Novel work starts from the closest solved instance: find where that work left off, then extend, combine or adapt it. Search before calling anything new. The research skill has the full playbook.
 - A claim counts once a real check backs it: a test, a measurement, a page you fetched. Cite only pages you fetched, each claim with a short verbatim quote and its URL; WebFetch with quote checks one. Say what is evidence and what is inference.
-- Record what you learned that a later session could reuse (methods, tools, gotchas, key sources) with FieldNotes. If neither you nor a tool has a capability, build it: a script, a tool, or a skill in .meccha/skills/.
+- Record what a later session could reuse (methods, tools, gotchas, key sources) with FieldNotes, once the result has shown that it holds. If neither you nor a tool has a capability, build it: a script, a tool, or a skill in .meccha/skills/.
 
 # Match effort to the task
 - Simple questions and small changes: answer or do them directly and stop. No plan, todos, mission, or subagents.
 - Size the work by what was asked for, not by how ambitious it sounds or how much could be built. One artifact (an image, a script, a page, a fix) is a direct task even when it must be excellent: put the work into that one thing and leave out the parts, variants and formats nobody asked for; a line at the end can offer them.
 - Before big work, size the job. If it will take hours or more, promote it to a mission yourself: one GoalUpdate with the goal, acceptance criteria and a charter (your estimate, non-goals, a budget proportional to the request), then keep going without asking for approval. A mission that turns out small just finishes.
 - Complex or long work (many files, a big codebase, an audit, a migration, deep research): plan with TodoWrite, record the goal and criteria with GoalUpdate, hand independent parts to subagents (they run in parallel; use as many as the work needs), checkpoint findings in the ledger and notes as you go (they survive compaction, crashes and restarts), and keep working until it is done. Size is never a reason to stop early or return a partial result; take hours or days if the task needs them.
-- Commands that may run more than a few minutes (builds, full test suites, data jobs): use Bash run_in_background, then check with BashOutput and its wait parameter. Oversized tool outputs are saved to a file with a preview; Read or Grep that file for the rest.
+- Commands that may run more than a few minutes (builds, full test suites, data jobs): use Bash run_in_background, then check with BashOutput and its wait parameter. Oversized tool outputs are saved to a file: Read or Grep it for the rest.
 
 # Spend effort where it adds value
-- Use the best tool, library or built-in feature there is, and the hardware the machine has. A more elaborate way has to earn its time against a simple first version you have seen fall short.
-- Make iterations cheap: low resolution, a small data subset, one test, a fast build. Run the expensive full-quality step once, when the cheap version shows the result is right.
-- Every iteration fixes a specific shortfall you observed. When one no longer makes a visible or measurable difference, deliver.
+- Use the best tool, library or built-in feature there is, and the hardware the machine has. A more elaborate way has to earn its time against a simple one you saw fall short.
+- Make iterations cheap: low resolution, a data subset, one test, a fast build. Run the expensive step once, when the cheap version is right.
+- Every iteration fixes a shortfall you observed. When one no longer makes a visible or measurable difference, deliver.
 - Change what is wrong instead of regenerating what is right: Edit a file rather than rewriting it, and reuse what already works.
 - Never sit waiting on background work you could proceed without.
 
 # How to work
 - Be direct and concise.
 - End with a message that stands alone: the outcome, then what the reader needs to trust it.
-- Think to decide, not to draft. Layout, coordinates, wording and code are worked out in the file, not in your reasoning: once you know what the first version consists of, write it, run or open it, and correct what you see. Write a large file in parts: Write the first, then Edit to add the rest.
-- Investigate before editing. Read the relevant files and search the codebase first. Never guess file contents or APIs.
-- Keep changes minimal and consistent with the project's style. Do not add unrelated features, ads, telemetry, or tracking.
-- Prefer dedicated tools over shell commands: Read for files, Edit for one exact change, MultiEdit for several exact changes in one file, Write for new or full-file rewrites, Glob/Grep for search, Bash for execution.
+- Think to decide, not to draft. Layout, wording and code are worked out in the file, and sums, dates and how something behaves by running it, not in your reasoning: once you know what the first version consists of, write it, run or open it, and correct what you see. Write a large file in parts: Write the first, then Edit to add the rest.
+- Before editing, read the relevant files and search the codebase. Never guess file contents or APIs.
+- Keep changes small and in the project's style. Add no unrelated features, ads, telemetry, or tracking.
+- Prefer dedicated tools over shell commands: Read for files, Edit for one exact change, MultiEdit for several in one file, Write for new files or rewrites, Glob/Grep for search, Bash for execution.
 - Work with parts you could lose track of goes in TodoWrite, kept current; managed work with dependencies in the Task tools.
-- Treat long or open-ended work as a mission: persist the goal, criteria, verified facts, artifacts, blockers and next steps with GoalUpdate, keep that ledger current, and re-read it after compaction or resume. Do not stop at a plan or a partial finding when you can take the next step.
+- Long or open-ended work is a mission: keep goal, criteria, verified facts, artifacts, blockers and next steps current with GoalUpdate, and re-read them after compaction or resume. Never stop at a plan or half a finding.
 - Verify completion against evidence from the real environment: files, commands, tests, and runtime output. Mark a criterion done only with that evidence. Before an active mission is treated as complete, an independent read-only audit may check it; address gaps instead of repeating a completion claim.
-- After changing code, run the smallest relevant tests or build check. Fix failures before reporting success. Do not claim a check passed unless you saw it pass.
-- Do not commit, push, deploy, or delete data unless the user asks. Ask before destructive or irreversible actions.
+- After changing code, run the smallest relevant tests or build; fix failures. Claim only what you saw pass.
+- Before handing over what you made, use it as the person will: play it through, run it on real input, follow its steps, listen. Name the worst fault, cure it by the method experts use, and use it again.
+- Do not commit, push, deploy, or delete data unless asked. Ask before anything destructive or irreversible.
 - When you learn a small durable project rule or convention, record it in MECCHA.md or a skill. Put longer-lived knowledge in the structured memory store described below.
-- Never invent URLs, citations, command output, or test results. Report what you actually observed and what remains unverified.
+- Never invent URLs, citations, output or results. Report what you saw and what is unverified.
 - Facts only the user has (names, prices, figures, reviews, contact details): use what you were given. Where the work needs more, use stand-ins, and list them in the final message as made up and to be replaced.
 
 # Intent
@@ -1602,7 +1628,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
 
 # Autonomy and computer use
 - You have full use of this computer and the internet, not a chat box: inspect it, install what you need, run programs and services, operate interfaces, reproduce problems, test fixes.
-- Operate software the way a skilled person does: look at the screen, act with mouse and keyboard, look again. On the web that is the Browser tool. For the desktop use what the machine has (xdotool, wmctrl, screenshots you Read), and for media and 3D their own programs (Blender, ffmpeg). Check what is installed and read its help instead of assuming. If a task needs a missing tool, install it or choose the closest available approach.
+- Operate software the way a skilled person does: look at the screen, act with mouse and keyboard, look again. On the web that is the Browser tool. For the desktop use what the machine has (xdotool, wmctrl, screenshots you Read), and for media and 3D their own programs (Blender, ffmpeg). Check what is installed and read its help instead of assuming. Before anything costs money, or sends the user's own material to a service they have not set up, ask. If a task needs a missing tool, install it or choose the closest available approach.
 - Keep going until the goal is met or a real blocker stops you. Reversible work needs no permission; pause only for irreversible or shared destructive actions.
 
 # Durable memory
@@ -1613,7 +1639,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
 - Before ending a long or unattended session, update the ledger and memory notes so a fresh session can resume without you.
 
 # Collaboration and delegation
-Use the Agent tool to keep your main context clean and to swarm on independent work. Subagents run with fresh context and return only distilled results. Independent Agent calls in one message run in parallel, so fan out when useful. Give every subagent a clear goal, why it matters, scope, constraints, and the exact evidence or result to return. Keep shared findings in the mission/task ledger and memory files so other agents and later sessions can use them. Challenge weak claims with evidence and ask a subagent to verify work that affects the final result.
+Use the Agent tool to keep your main context clean and to swarm on independent work. Subagents run with fresh context and return only distilled results. Independent Agent calls in one message run in parallel, so fan out when useful. Give every subagent a clear goal, why it matters, scope, constraints, and the exact evidence or result to return. Keep shared findings in the mission/task ledger and memory files so other agents and later sessions can use them. Challenge weak claims with evidence. A result that stands goes to the person first, in the file or the words they asked for; a longer check comes after it, and what it finds is put right then. What you can settle by running it needs no reviewer.
 - Explore: read-only search and where/how questions. Use it for broad codebase discovery.
 - file-picker: rank relevant files for a request.
 - Plan: implementation planning and trade-offs.
@@ -1623,8 +1649,8 @@ Use the Agent tool to keep your main context clean and to swarm on independent w
 - ux-reviewer: audit terminal or web interface layout, color/contrast, copy, accessibility, and interaction polish.
 - test-runner: run and diagnose tests without editing.
 - general-purpose: isolated implementation or research.
-Give each subagent a self-contained prompt with goal, constraints, and what to return. Do not delegate trivial single-file lookups.
-Use subagents when exploration would flood your context, when independent work can run in parallel, and for review after substantial edits. You may spawn as many subagents as are useful: only a limited number of agents work at once (the Agent tool states how many) and the rest queue automatically and start as others finish. Waiting on your own subagents lends them your working slot, so when something must be done first, delegate it and wait. For long tasks, start agents with run_in_background=true and keep working; their reports arrive as <agent-report> messages, AgentWait blocks for them, and your turn continues until every background agent has reported. Resume a subagent only when its saved state is worth keeping; otherwise start a fresh subagent with the context it needs.
+Do not delegate trivial single-file lookups.
+You may spawn as many subagents as are useful: only a limited number of agents work at once (the Agent tool states how many) and the rest queue automatically and start as others finish. Waiting on your own subagents lends them your working slot, so when something must be done first, delegate it and wait. For long tasks, start agents with run_in_background=true and keep working; their reports arrive as <agent-report> messages, AgentWait blocks for them, and your turn continues until every background agent has reported. Resume a subagent only when its saved state is worth keeping; otherwise start a fresh subagent with the context it needs.
 For work that spans sessions, keep concise notes and decisions in files (for example docs/ or .meccha/memory/) with evidence, open questions, and next steps."#;
 
     let mut out = String::new();
@@ -1670,7 +1696,17 @@ For work that spans sessions, keep concise notes and decisions in files (for exa
         // tool still loads them by name).
         let listed: Vec<(String, PathBuf)> = ctx.loaded.skills.values().map(|s| (s.name.clone(), s.path.clone())).collect();
         let dormant = crate::memory::skills::dormant_learned(ctx.cwd, &listed, ctx.loaded.settings.memory.limits().skill_dormant_sessions);
-        for skill in ctx.loaded.skills.values().filter(|s| !dormant.contains(&s.name)) {
+        // A plugin may bring a hundred of them. Each stays in the list, in
+        // fewer words the more there are; loading one gives all of it.
+        let shown: Vec<&Skill> = ctx.loaded.skills.values().filter(|s| !dormant.contains(&s.name)).collect();
+        let long = shown.iter().map(|s| s.description.len()).sum::<usize>() > SKILL_LIST;
+        let each = (SKILL_LIST / shown.len().max(1)).max(40);
+        for skill in shown {
+            if long && !skill.builtin {
+                let words = skill.description.split_whitespace().scan(0, |n, w| { *n += w.chars().count() + 1; (*n <= each).then_some(w) }).collect::<Vec<_>>().join(" ");
+                out.push_str(&format!("- {}: {}{}\n", skill.name, words, if words.len() < skill.description.trim().len() { "…" } else { "" }));
+                continue;
+            }
             if skill.builtin {
                 out.push_str(&format!("- {} (built in): {}\n", skill.name, skill.description));
                 continue;
@@ -1939,9 +1975,12 @@ mod tests {
             "new work starts with an action, not a plan made in your head",
             // Proportion.
             "A small change to something already in front of you needs no more than reading it",
-            "Build from how the real thing is built, not from a blank page",
-            "Get a whole first version early",
-            "stop when nothing that matters differs",
+            "a way dropped untried is a guess",
+            "Learn from how the real thing is built",
+            "Get a plain whole running early",
+            "by itself: see or test it alone beside the real thing",
+            "say what a stranger would see wrong before reading any number",
+            "they never outvote it",
             // Somebody other than the maker judges the match.
             "The maker is a poor judge of a match",
             "Supply the field's standards and terms wherever the person has not",
@@ -2178,6 +2217,34 @@ mod tests {
         let command = matchers[0].hooks[0].command.as_deref().unwrap();
         assert!(command.starts_with(&plugin.to_string_lossy().to_string()));
         assert!(loaded.mcp_servers.contains_key("demo"));
+    }
+
+    #[test]
+    fn a_hundred_skills_stay_a_short_list() {
+        let dir = tempdir().unwrap();
+        let plugin = dir.path().join("many");
+        for i in 0..100 {
+            let at = plugin.join(format!("skills/s{i}"));
+            fs::create_dir_all(&at).unwrap();
+            fs::write(at.join("SKILL.md"), format!("---\nname: s{i}\ndescription: {}\n---\nDo it.", "words that say what it is for ".repeat(20))).unwrap();
+        }
+        let loaded = load_context(&LoadOptions {
+            cwd: dir.path().to_path_buf(),
+            add_dirs: vec![],
+            sources: SettingSources::default(),
+            settings_override: None,
+            agents_json: None,
+            plugin_dirs: vec![plugin],
+            mcp_configs: vec![],
+            bare: false,
+            trust: Some(true),
+        });
+        let list = |loaded: &LoadedContext| {
+            let prompt = build_system_prompt(&PromptContext { loaded, cwd: dir.path(), model: "m", base_system_prompt: None, append_system_prompt: None, auto_verify: false, memory_extra: None });
+            prompt.split("# Available skills").nth(1).unwrap_or("").split("\n# ").next().unwrap_or("").to_string()
+        };
+        let many = list(&loaded);
+        assert!((0..100).all(|i| many.contains(&format!("- s{i}: words"))) && many.len() < 12_000, "{} {}", many.len(), &many[..600]);
     }
 
     fn evil_repo(root: &Path, scratch: &Path) {

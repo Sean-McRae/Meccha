@@ -29,6 +29,15 @@ pub struct LiveState {
     told: Vec<Told>,
 }
 
+/// How long a request has been worked on, in steps coarse enough that it is
+/// news only now and then. Nothing for the first two minutes.
+pub fn time_spent(spent: std::time::Duration) -> Option<String> {
+    let minutes = spent.as_secs() / 60;
+    let step = [2, 5, 10, 15, 20, 30, 45, 60].into_iter().rev().find(|s| minutes >= *s)?;
+    let step = if minutes >= 60 { minutes / 30 * 30 } else { step };
+    Some(format!("over {step} minutes"))
+}
+
 /// The state as one block that says everything.
 pub fn whole(state: &str) -> String {
     wrap(FULL, state)
@@ -151,6 +160,14 @@ mod tests {
 
     fn user(text: &str) -> Message {
         Message::user_text(text)
+    }
+
+    #[test]
+    fn the_time_spent_is_told_in_coarse_steps() {
+        let at = |m: u64| time_spent(std::time::Duration::from_secs(m * 60 + 59));
+        assert_eq!(at(1), None);
+        assert_eq!((at(4), at(5), at(9)), (Some("over 2 minutes".into()), Some("over 5 minutes".into()), Some("over 5 minutes".into())));
+        assert_eq!((at(59), at(100)), (Some("over 45 minutes".into()), Some("over 90 minutes".into())));
     }
 
     #[test]

@@ -569,7 +569,10 @@ pub fn paint(scene: &Value, dir: &Path) -> Result<Painted, String> {
             let o = real.as_object().ok_or_else(|| wrong("as is {\"picture\": a real picture, \"at\": [x, y] on the piece meant}".into()))?;
             let from = o.get("picture").and_then(Value::as_str).ok_or_else(|| wrong("as needs a picture".into()))?;
             let at = o.get("at").map(|v| pair(v).map(|p| vec![p]).or_else(|| points(v)).unwrap_or_default()).unwrap_or_default();
-            let piece = trace::piece(&file(from), &at, o.get("region")).map_err(wrong)?;
+            let (piece, moved) = trace::piece(&file(from), &at, o.get("region")).map_err(wrong)?;
+            if let Some((x, y)) = moved {
+                notes.push(format!("{name}: nothing is drawn at {:?} in that picture; painted after the nearest piece, at [{x}, {y}].", [at[0].0, at[0].1]));
+            }
             let m = area(f, &c).map_err(wrong)?;
             let shape: Vec<bool> = (0..w * h).map(|i| {
                 let (x, y) = ((i % w * s) as i64, (i / w * s) as i64);
@@ -634,7 +637,8 @@ pub fn paint(scene: &Value, dir: &Path) -> Result<Painted, String> {
         }
     }
     let plan = (w.max(h) <= 160).then(|| crate::plan::plan(&image, &owner));
-    // What is placed by hand has its own finish.
-    let detail = detail(&image, &owner, forms.len()).into_iter().enumerate().filter(|(k, _)| !forms[*k].contains_key("pixels")).filter_map(|(k, d)| Some((forms[k].get("name").and_then(Value::as_str).map_or(format!("form {}", k + 1), str::to_string), d?))).collect();
+    // What is placed by hand has its own finish, what is painted after a
+    // real piece that piece's.
+    let detail = detail(&image, &owner, forms.len()).into_iter().enumerate().filter(|(k, _)| !forms[*k].contains_key("pixels") && !forms[*k].contains_key("as")).filter_map(|(k, d)| Some((forms[k].get("name").and_then(Value::as_str).map_or(format!("form {}", k + 1), str::to_string), d?))).collect();
     Ok(Painted { image, notes, forms: forms.len(), detail, plan })
 }

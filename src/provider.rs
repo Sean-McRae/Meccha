@@ -3,6 +3,7 @@
 
 #[cfg(test)]
 mod golden;
+pub mod ollama;
 pub mod probe;
 pub mod shape;
 pub mod think;
@@ -188,8 +189,14 @@ pub const MAX_ATTACHED_IMAGES: usize = 3;
 /// How much the older ones may add. Every request uploads them again, which
 /// soon costs more than one re-read of the prompt after dropping them.
 const OLDER_IMAGE_TOKENS: usize = 6_000;
-const OLDER_IMAGE_BYTES: usize = 512 * 1024;
+const OLDER_IMAGE_BYTES: usize = 1024 * 1024;
 const OLDER_IMAGES: usize = 12;
+/// The pictures the work started with (the person's own, or the real thing
+/// it is held against) stay in sight to the end. Dropping one would also
+/// make the server read everything after it again: over a minute, measured.
+const OPENING_IMAGES: usize = 4;
+/// Refused by a server that wants one type for each input of a tool.
+const MIXED_TYPES: &str = "tool inputs of several types";
 /// Refused by a server that takes images, but not this many.
 const MANY_IMAGES: &str = "images.many";
 
@@ -208,16 +215,19 @@ fn attached_images(messages: &[Message], render: &shape::Render) -> Vec<bool> {
     if !render.images {
         return vec![false; sizes.len()];
     }
-    let mut first = 0;
-    for end in 1..=sizes.len() {
-        let newest = end.saturating_sub(MAX_ATTACHED_IMAGES);
+    let opening = messages.iter().take_while(|m| m.role != "assistant").flat_map(|m| &m.content).filter(|b| matches!(b, Block::Image { .. })).count();
+    // A server that refused many images gets the newest ones only.
+    let opening = if render.older_image_tokens == 0 { 0 } else { opening.min(OPENING_IMAGES) };
+    let mut first = opening;
+    for end in opening + 1..=sizes.len() {
+        let newest = end.saturating_sub(MAX_ATTACHED_IMAGES).max(opening);
         let older = &sizes[first.min(newest)..newest];
         let (bytes, tokens) = older.iter().fold((0, 0), |sum, size| (sum.0 + size.0, sum.1 + size.1));
         if bytes > OLDER_IMAGE_BYTES || tokens > render.older_image_tokens || older.len() > OLDER_IMAGES {
             first = newest;
         }
     }
-    (0..sizes.len()).map(|i| i >= first).collect()
+    (0..sizes.len()).map(|i| i < opening || i >= first).collect()
 }
 
 /// Drop the pixels of all but the newest images for good: for when the
@@ -895,6 +905,12 @@ impl ProviderClient {
                         return Err(anyhow::Error::new(ProviderError::Overflow { limit, used, body: body.clone() }));
                     }
                 }
+                // A server that knows only one type for each tool input
+                // refuses every request with a tool that has more.
+                if matches!(status, 400 | 422) && !self.models.is_rejected(MIXED_TYPES) && body.contains("type") && req.tools.iter().any(|t| shape::one_type(&t.input_schema) != t.input_schema) {
+                    self.models.reject(MIXED_TYPES, &req.model);
+                    continue;
+                }
                 // A field Meccha added that this server does not take: drop
                 // it for the rest of the session and send again.
                 if matches!(status, 400 | 422) && refusals < 8 {
@@ -1086,7 +1102,7 @@ impl ProviderClient {
                         json!({
                             "name": t.name,
                             "description": t.description,
-                            "input_schema": t.input_schema,
+                            "input_schema": if self.models.is_rejected(MIXED_TYPES) { shape::one_type(&t.input_schema) } else { t.input_schema.clone() },
                         })
                     })
                     .collect(),
@@ -1128,7 +1144,7 @@ impl ProviderClient {
                             "function": {
                                 "name": t.name,
                                 "description": t.description,
-                                "parameters": t.input_schema,
+                                "parameters": if self.models.is_rejected(MIXED_TYPES) { shape::one_type(&t.input_schema) } else { t.input_schema.clone() },
                             }
                         })
                     })
@@ -1192,7 +1208,7 @@ impl ProviderClient {
         self.before_send(&req.model, opts, &body);
         let url = self.endpoint();
         let response = self.send_stream_request(&url, &body).await?;
-        self.read_reply(response, AnthropicReply::new(&req.model, resolved.profile.calls.repair), on_delta).await
+        self.read_reply(response, AnthropicReply::new(&req.model, resolved.profile.calls.repair), None, on_delta).await
     }
 
     async fn stream_openai(
@@ -1205,10 +1221,27 @@ impl ProviderClient {
         let resolved = self.profile(&req.model);
         let (body, fields) = self.openai_body(req, opts, &resolved);
         *added.lock().unwrap() = fields;
+        let grammar = OpenAiReply::new(&req.model, resolved.profile.calls.repair);
+        if resolved.profile.server.as_deref() == Some("ollama") && !self.models.is_rejected(ollama::NATIVE) {
+            let root = probe::server_root(&self.config.base_url);
+            let room = ollama::room(&format!("{root} {}", req.model), ollama::need(&body), resolved.profile.limits.window());
+            let body = ollama::body(&body, room);
+            self.before_send(&req.model, opts, &body);
+            match self.send_stream_request(&format!("{root}/api/chat"), &body).await {
+                Ok(response) => return self.read_reply(response, grammar, Some(ollama::Lines::default()), on_delta).await,
+                // Also its answer for a model it does not have: the other
+                // address says that then.
+                Err(e) if matches!(e.downcast_ref::<ProviderError>(), Some(ProviderError::Http { status: 404 | 405, body, .. }) if !body.contains("model")) => {
+                    self.models.reject(ollama::NATIVE, &req.model);
+                    self.models.learn_window(&req.model, 4_096);
+                }
+                Err(e) => return Err(e),
+            }
+        }
         self.before_send(&req.model, opts, &body);
         let url = self.endpoint();
         let response = self.send_stream_request(&url, &body).await?;
-        self.read_reply(response, OpenAiReply::new(&req.model, resolved.profile.calls.repair), on_delta).await
+        self.read_reply(response, grammar, None, on_delta).await
     }
 
     /// Read a reply: to its protocol's last event, or to the end of the
@@ -1221,6 +1254,7 @@ impl ProviderClient {
         &self,
         response: reqwest::Response,
         grammar: G,
+        mut lines: Option<ollama::Lines>,
         on_delta: DeltaCallback<'_>,
     ) -> Result<LlmResponse> {
         let content_type = response
@@ -1229,7 +1263,7 @@ impl ProviderClient {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let mut reader = ReplyReader::new(grammar, &content_type);
+        let mut reader = ReplyReader::new(grammar, if lines.is_some() { "text/event-stream" } else { &content_type });
         let mut stream = response.bytes_stream();
         let stall = self.retry.stall;
         let mut deadline = tokio::time::Instant::now() + stall;
@@ -1246,6 +1280,10 @@ impl ProviderClient {
             };
             let Some(chunk) = next else { break };
             let chunk = chunk.map_err(|e| ProviderError::Stream(network_error_text(&e)))?;
+            let chunk = match &mut lines {
+                Some(lines) => lines.feed(&chunk).into(),
+                None => chunk,
+            };
             if reader.feed(&chunk, on_delta)? {
                 deadline = tokio::time::Instant::now() + stall;
             }
@@ -1257,6 +1295,9 @@ impl ProviderClient {
                 tokio::spawn(tokio::time::timeout(BODY_END_GRACE, async move { while let Some(Ok(_)) = stream.next().await {} }));
                 break;
             }
+        }
+        if let Some(lines) = &mut lines {
+            reader.feed(&lines.finish(), on_delta)?;
         }
         reader.finish(on_delta)
     }
@@ -1566,6 +1607,9 @@ fn parse_openai_completion_with(value: &Value, repair: bool) -> Result<LlmRespon
 /// model what happened instead. Resampling would not help: the same long
 /// reply would be cut off again.
 pub const INCOMPLETE_ARGS_KEY: &str = "__meccha_incomplete_arguments";
+/// The text itself of a call the output limit cut off, for the agent loop,
+/// which takes it out again.
+pub const PARTIAL_ARGS_KEY: &str = "__meccha_partial_arguments";
 
 /// A tool call's arguments: parsed as sent; else repaired from the common
 /// slips (invalid escapes, fences, trailing commas…, marked so the agent
@@ -1573,7 +1617,11 @@ pub const INCOMPLETE_ARGS_KEY: &str = "__meccha_incomplete_arguments";
 /// broke under [`INCOMPLETE_ARGS_KEY`] (or of the cut-off, when the output
 /// limit ended it).
 fn tool_arguments(raw: &str, cut_off: bool, repair: bool) -> Value {
-    crate::models::repair::parse_arguments(raw, cut_off, repair, INCOMPLETE_ARGS_KEY)
+    let mut value = crate::models::repair::parse_arguments(raw, cut_off, repair, INCOMPLETE_ARGS_KEY);
+    if cut_off && raw.len() > 400 && value.get(INCOMPLETE_ARGS_KEY).is_some() {
+        value[PARTIAL_ARGS_KEY] = json!(raw);
+    }
+    value
 }
 
 /// Reasoning deltas of an OpenAI-style reply, by the field they came in:
@@ -1669,8 +1717,16 @@ fn merge_details(details: Vec<Value>) -> Vec<Value> {
     out
 }
 
+/// What the harness says while the work goes on: its turn context, a judge's
+/// findings, a helper's report, a decision about a held action. Nobody asked
+/// anything new, so the reasoning so far still counts.
 fn is_turn_context(block: &Block) -> bool {
-    matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN))
+    matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN) || text.starts_with(crate::judge::OPEN) || text.starts_with("<agent-report ") || text.starts_with(crate::agent::CUT_OFF_OPEN) || text.starts_with(crate::agent::REPORT_OPEN) || text.starts_with(crate::witness::OPEN) || crate::mission::is_notice(text))
+}
+
+/// A message of its own that holds only what the harness said.
+fn only_harness(message: &Message) -> bool {
+    message.role == "user" && message.content.iter().any(is_turn_context) && message.content.iter().all(|b| is_turn_context(b) || matches!(b, Block::Image { .. }))
 }
 
 /// Turn context that came with tool results moved into the last of them.
@@ -1684,10 +1740,18 @@ fn fold_turn_context(messages: &[Message]) -> std::borrow::Cow<'_, [Message]> {
     let folds = |m: &Message| {
         m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })) && m.content.iter().any(is_turn_context)
     };
-    if !messages.iter().any(folds) {
+    let results = |m: &Message| m.role == "user" && m.content.iter().any(|b| matches!(b, Block::ToolResult { .. }));
+    let follows = |i: usize| i > 0 && only_harness(&messages[i]) && results(&messages[i - 1]);
+    if !messages.iter().any(folds) && !(1..messages.len()).any(follows) {
         return std::borrow::Cow::Borrowed(messages);
     }
-    let mut out = messages.to_vec();
+    let mut out: Vec<Message> = Vec::with_capacity(messages.len());
+    for message in messages {
+        match out.last_mut().filter(|last| results(last) && only_harness(message)) {
+            Some(last) => last.content.extend(message.content.iter().cloned()),
+            None => out.push(message.clone()),
+        }
+    }
     for message in out.iter_mut().filter(|m| folds(m)) {
         let (contexts, rest): (Vec<Block>, Vec<Block>) = std::mem::take(&mut message.content).into_iter().partition(is_turn_context);
         message.content = rest;
@@ -2187,6 +2251,17 @@ mod tests {
     }
 
     #[test]
+    fn what_the_harness_says_meanwhile_does_not_end_the_tool_loop() {
+        let result = |id: &str| Message::user_blocks(vec![Block::ToolResult { tool_use_id: id.into(), content: "done".into(), is_error: false }]);
+        let messages = vec![Message::user_text("make a lamp"), result("a"), Message::user_text(format!("{}\ntoo dark\n</blind_judge>", crate::judge::OPEN)), result("b")];
+        assert_eq!(current_tool_loop_start(&messages), 1);
+        let sent = fold_turn_context(&messages);
+        assert_eq!(sent.len(), 3);
+        assert!(matches!(&sent[1].content[..], [Block::ToolResult { content, .. }] if content.contains("too dark")));
+        assert_eq!(current_tool_loop_start(&[Message::user_text("a"), result("a"), Message::user_text("now blue")]), 3);
+    }
+
+    #[test]
     fn only_the_current_tool_loop_replays_thinking_to_other_servers() {
         let think = |t: &str| Block::Thinking { thinking: t.into(), signature: Some("sig".into()), field: None, raw: None };
         let messages = vec![
@@ -2535,6 +2610,13 @@ mod tests {
             }
         }
         assert_eq!(cuts, [16, 29]);
+        // The picture the work started with stays through every cut.
+        for count in [5, 16, 39] {
+            let mut messages = vec![Message::user_blocks(vec![Block::Text { text: "like this".into() }, image("goal.png")])];
+            messages.extend(read(count));
+            let converted = anthropic_messages(&messages, false, true);
+            assert_eq!(converted[0]["content"][1]["type"], "image", "{count}: {}", converted[0]);
+        }
         // The history is read again anyway: only the newest stay.
         let mut rewritten = read(6);
         drop_older_images(&mut rewritten);

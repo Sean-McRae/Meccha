@@ -465,6 +465,10 @@ pub struct AppConfigFile {
     /// (`crate::first_look`); on unless set to false.
     #[serde(rename = "lookFirst", default, skip_serializing_if = "Option::is_none")]
     pub look_first: Option<bool>,
+    /// Hold a finish against what was seen to happen (`crate::witness`); on
+    /// unless set to false.
+    #[serde(rename = "finishCheck", default, skip_serializing_if = "Option::is_none")]
+    pub finish_check: Option<bool>,
     /// Voice (`crate::dictate::Settings`: on, microphone, language, send,
     /// animation), kept as raw JSON. Only ever read from this file, never
     /// from a project's settings.

@@ -287,6 +287,12 @@ pub enum CliCommand {
         #[command(subcommand)]
         action: McpAction,
     },
+    /// Add capabilities: find, install, update and remove plugins
+    #[command(alias = "plugins", after_help = PLUGIN_EXAMPLES)]
+    Plugin {
+        #[command(subcommand)]
+        action: Option<crate::plugins::Act>,
+    },
     /// List available subagents
     Agents {
         /// Print machine-readable JSON
@@ -566,6 +572,15 @@ const MAIN_EXAMPLES: &[(&str, &str)] = &[
     ("meccha -p --output-format json \"…\"", "One JSON result for scripts"),
     ("meccha doctor --full", "Check the provider end to end"),
 ];
+
+const PLUGIN_EXAMPLES: &str = "\
+Examples:
+  meccha plugin search video                     Look for something
+  meccha plugin add mcp-for-blender              Install it by name
+  meccha plugin add owner/name                   Install from any repository
+  meccha plugin market add owner/name            Look in one more marketplace
+
+Plugins and marketplaces made for Claude Code work as they are.";
 
 const DOCTOR_EXAMPLES: &str = "\
 Examples:

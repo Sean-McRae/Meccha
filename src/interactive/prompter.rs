@@ -145,6 +145,7 @@ fn permission_view(tool: &str, input: &Value) -> PermissionView {
         "WebFetch" => view.title = "Open a web page".into(),
         "WebSearch" => view.title = "Search the web".into(),
         "Compare" => view.title = "Compare files".into(),
+        "Watch" => view.title = "Watch a file".into(),
         "Browser" => {
             let sites = crate::tools::browser::site_names(input);
             view.title = "Use the browser".into();
@@ -835,7 +836,7 @@ impl Prompter for InteractivePrompter {
             let row = format!(
                 "{} {}",
                 theme::paint_hex(theme::MUTED, &format!("{header}:"), color),
-                theme::paint_hex(theme::TEXT, answer, color)
+                theme::paint_hex(theme::TEXT, if parsed[i].secret { "kept, not shown" } else { answer }, color)
             );
             if i == 0 {
                 summary.push_str(&outcome_line(&row, color));
@@ -853,6 +854,8 @@ struct Question {
     question: String,
     options: Vec<(String, String)>,
     multi: bool,
+    /// The answer is a key: never written on the screen again.
+    secret: bool,
 }
 
 impl Question {
@@ -872,6 +875,7 @@ impl Question {
                 })
                 .unwrap_or_default(),
             multi: item.get("multiSelect").and_then(|v| v.as_bool()).unwrap_or(false),
+            secret: item.get("secret").and_then(|v| v.as_bool()).unwrap_or(false),
         }
     }
 }
