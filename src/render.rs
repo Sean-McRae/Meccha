@@ -1,6 +1,7 @@
 //! Event rendering for headless formats and the interactive terminal.
 
 use crate::agent::{AgentEvent, TurnResult};
+use crate::line::{self, Working};
 use crate::permissions::permission_target;
 use crate::provider::content_blocks_to_json;
 use crate::theme;
@@ -43,7 +44,14 @@ fn stdout_write(text: &str) {
     crate::input::write_stdout(text);
 }
 
+/// Activity of a `--verbose` run and notes about it: at the margin every
+/// command keeps on a terminal, as they are when redirected.
 fn stderr_write(text: &str) {
+    if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        let text: String = text.lines().map(|line| if line.is_empty() { "\n".to_string() } else { format!("  {line}\n") }).collect();
+        crate::cli_out::put_err(&text);
+        return;
+    }
     let mut err = std::io::stderr().lock();
     let _ = err.write_all(text.as_bytes());
     let _ = err.flush();
@@ -96,10 +104,14 @@ fn one_line(text: &str, max: usize) -> String {
 
 /// Headless stdout: raw bytes, no canvas painting or live-region handling,
 /// so pipes receive exactly the answer (or the JSON).
+/// With no reader left the run stops: nobody would see the rest.
 fn plain_stdout_write(text: &str) {
     let mut out = std::io::stdout().lock();
-    let _ = out.write_all(text.as_bytes());
-    let _ = out.flush();
+    let written = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+    drop(out);
+    if written.is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) {
+        crate::input::exit_on_broken_pipe();
+    }
 }
 
 /// The stream-json `assistant` event: the message plus, when known, the
@@ -125,6 +137,22 @@ fn assistant_event_json(
         "session_id": session_id,
         "parent_tool_use_id": null,
     })
+}
+
+/// `  ⎿  text` under a `--verbose` tool line, wrapped under itself on a
+/// terminal so its rows never fall back to the first column.
+fn activity_rows(text: &str, is_error: bool, color: bool) -> String {
+    let hex = if is_error { theme::ERROR } else { theme::MUTED };
+    let rows = match std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        true => theme::wrap_plain(text, theme::content_width().saturating_sub(8).max(20)),
+        false => vec![text.to_string()],
+    };
+    let mut out = String::new();
+    for (i, row) in rows.iter().enumerate() {
+        let lead = if i == 0 { theme::paint_hex(theme::MUTED, theme::glyph::RESULT, color) } else { " ".to_string() };
+        out.push_str(&format!("  {lead}  {}\n", theme::paint_hex(hex, row, color)));
+    }
+    out
 }
 
 fn emit_stream_json(value: &serde_json::Value) {
@@ -239,7 +267,7 @@ fn is_missing_key(message: &str) -> bool {
         || m.contains("missing authentication")
 }
 
-fn capitalize(text: &str) -> String {
+pub(crate) fn capitalize(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
         Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
@@ -284,6 +312,9 @@ const KEY_HINT: &str = "Check the API key or run `meccha config set-provider`";
 
 fn static_error_hint(message: &str) -> Option<&'static str> {
     let m = message.to_ascii_lowercase();
+    if m.contains("of retries") {
+        return Some("Wait longer with `--max-retry-time 1h`, or check the provider with `meccha doctor`");
+    }
     if m.contains("error sending request")
         || m.contains("could not reach")
         || m.contains("can't reach")
@@ -337,6 +368,9 @@ pub fn repl_error_hint(message: &str) -> Option<String> {
 
 /// `✗ message` + muted detail lines + muted hint, for stderr.
 pub fn error_block(message: &str, details: &[String], color: bool) -> String {
+    if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        return error_for_person(message, details, theme::content_width(), color);
+    }
     let shown = capitalize(&friendly_error(message));
     // Wrapped under its own text on a terminal, whole when captured.
     let room = std::io::IsTerminal::is_terminal(&std::io::stderr()).then(|| theme::content_width().saturating_sub(5).max(20));
@@ -363,6 +397,16 @@ pub fn error_block(message: &str, details: &[String], color: bool) -> String {
         }
     }
     out
+}
+
+/// The same error for a person: what failed, muted details, and what to do
+/// on a line of its own after `→`.
+fn error_for_person(message: &str, details: &[String], width: usize, color: bool) -> String {
+    let shown = capitalize(&friendly_error(message));
+    let details: Vec<String> = details.iter().map(|d| friendly_error(d).trim().to_string()).filter(|d| !d.is_empty() && !shown.contains(d.as_str())).collect();
+    let all = std::iter::once(message).chain(details.iter().map(String::as_str)).collect::<Vec<_>>().join("\n");
+    let next = error_hint(&all).or_else(|| error_hint(&shown));
+    crate::cli_out::error_text(&shown, &details, next.as_deref(), width, color)
 }
 
 /// Consume agent events and write them in the requested format. This task is
@@ -401,7 +445,7 @@ pub fn retry_status_text(reason: &str, secs: Option<u64>, attempt: u32, discarde
 }
 
 /// `Connection lost · retrying in 30s`.
-fn retry_countdown(reason: &str, secs: Option<u64>) -> String {
+pub(crate) fn retry_countdown(reason: &str, secs: Option<u64>) -> String {
     let when = match secs {
         None | Some(0) => "retrying now".to_string(),
         Some(s) if s < 120 => format!("retrying in {s}s"),
@@ -533,6 +577,10 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                     } else {
                         format!("{name}({})", one_line(&target, 120))
                     };
+                    let title = match std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+                        true => theme::truncate_visible(&title, theme::content_width().saturating_sub(5).max(20)),
+                        false => title,
+                    };
                     stderr_write(&format!(
                         "{} {}\n",
                         theme::paint_hex(theme::MUTED, theme::glyph::BULLET, color),
@@ -562,12 +610,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                     if extra > 0 {
                         preview.push_str(&format!(" {}", theme::more_lines(extra)));
                     }
-                    let body = if is_error {
-                        theme::paint_hex(theme::ERROR, &preview, color)
-                    } else {
-                        muted(&preview)
-                    };
-                    stderr_write(&format!("  {}  {body}\n", muted(theme::glyph::RESULT)));
+                    stderr_write(&activity_rows(&preview, is_error, color));
                 }
             }
             AgentEvent::SubagentStart {
@@ -597,12 +640,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 if verbose_text && kind != "prompt" {
                     let label = name.unwrap_or_else(|| kind.clone());
                     let line = format!("{agent_type} {label}: {}", one_line(&text, 160));
-                    let body = if is_error {
-                        theme::paint_hex(theme::ERROR, &line, color)
-                    } else {
-                        muted(&line)
-                    };
-                    stderr_write(&format!("  {}  {body}\n", muted(theme::glyph::RESULT)));
+                    stderr_write(&activity_rows(&line, is_error, color));
                 }
             }
             AgentEvent::SubagentEnd {
@@ -662,7 +700,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 match opts.format {
                     // Always shown: otherwise a print run waiting out an
                     // outage looks hung.
-                    OutputFormat::Text => stderr_write(&format!(
+                    OutputFormat::Text | OutputFormat::Json => stderr_write(&format!(
                         "{}\n",
                         muted(&format!("· {}", retry_status_text(&reason, Some(delay_ms.div_ceil(1000)), attempt, discarded_partial)))
                     )),
@@ -677,7 +715,6 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                         "discarded_partial": discarded_partial,
                         "session_id": session_id,
                     })),
-                    OutputFormat::Json => {}
                 }
             }
             AgentEvent::Compacting => match opts.format {
@@ -704,7 +741,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 })),
                 _ => {}
             },
-            AgentEvent::Notice(message) => match opts.format {
+            AgentEvent::Notice(message) | AgentEvent::Checking(message) => match opts.format {
                 OutputFormat::Text => {
                     if opts.verbose {
                         stderr_write(&format!("{}\n", muted(&format!("· {message}"))));
@@ -730,7 +767,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                             if opts.verbose {
                                 details.push(result.subtype.clone());
                             }
-                            stderr_write(&error_block(&result.result, &details, color));
+                            crate::cli_out::put_err(&error_block(&result.result, &details, color));
                         } else {
                             let text = result.result.trim_end();
                             if !text.is_empty() {
@@ -883,7 +920,7 @@ pub fn interrupted_line(color: bool) -> String {
     format!(
         "{lead}  {}  {}{}\n",
         theme::paint_hex(theme::SUBTLE, theme::glyph::RESULT, color),
-        theme::paint_hex(theme::ERROR, "Interrupted", color),
+        theme::paint_hex(theme::MUTED, "Interrupted", color),
         theme::paint_hex(theme::MUTED, &format!("{counts} · What should Meccha do instead?"), color)
     )
 }
@@ -892,24 +929,8 @@ pub fn interrupted_line(color: bool) -> String {
 /// (scrollback sequence after printing it, the counts in parentheses).
 static INTERRUPTED_AGENT_ROW: std::sync::Mutex<Option<(u64, String)>> = std::sync::Mutex::new(None);
 
-const SPINNER_VERBS: &[&str] = &[
-    "Brewing", "Calibrating", "Cogitating", "Conjuring", "Deliberating", "Distilling",
-    "Finagling", "Forging", "Gearing up", "Mulling", "Noodling", "Percolating", "Pondering",
-    "Puzzling", "Ruminating", "Scheming", "Simmering", "Sleuthing", "Spelunking", "Tinkering",
-    "Untangling", "Weaving", "Whirring", "Whittling", "Wrangling", "Moseying", "Synthesizing",
-    "Tightening bolts", "Assembling", "Sculpting",
-];
-
 const COLLAPSE_HINT: &str = "(ctrl+o to expand)";
 const RESULT_INDENT: &str = "     ";
-
-fn pick_verb() -> &'static str {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as usize ^ d.as_secs() as usize)
-        .unwrap_or(0);
-    SPINNER_VERBS[nanos % SPINNER_VERBS.len()]
-}
 
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
@@ -938,40 +959,8 @@ pub fn short_elapsed(secs: u64) -> String {
     }
 }
 
-/// Remove control characters and escape sequences from tool output so it
-/// cannot move the cursor or recolor the transcript. A carriage return keeps
-/// only what was drawn last, like a terminal would.
-pub fn sanitize(line: &str) -> String {
-    let line = line.rsplit('\r').find(|part| !part.is_empty()).unwrap_or("");
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\x1b' => {
-                if chars.peek() == Some(&'[') {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if ('@'..='~').contains(&next) {
-                            break;
-                        }
-                    }
-                } else if chars.peek() == Some(&']') {
-                    for next in chars.by_ref() {
-                        if next == '\x07' {
-                            break;
-                        }
-                    }
-                } else {
-                    chars.next();
-                }
-            }
-            '\t' => out.push_str("    "),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
+/// Tool output as a terminal would have left it, without what it obeys.
+pub use meccha_stage::clean::clean as sanitize;
 
 fn clip(text: &str, max: usize) -> String {
     theme::truncate_visible(text, max.max(4))
@@ -1023,7 +1012,7 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
         "Glob" => ("Find".into(), search_target(input, cwd)),
         "WebFetch" => ("Fetch".into(), input_str(input, "url").to_string()),
         "WebSearch" => ("Web Search".into(), format!("\"{}\"", flat(input_str(input, "query")))),
-        "Browser" => ("Browser".into(), browser::action_phrase(input)),
+        "Browser" => ("Browser".into(), browser::header(input)),
         "Agent" => ("Task".into(), flat(input_str(input, "description"))),
         "TodoWrite" => ("Update Todos".into(), String::new()),
         // Its result shows the mission; raw criteria JSON says nothing here.
@@ -1151,7 +1140,8 @@ fn is_path_tool(name: &str) -> bool {
 
 /// `● Verb(target)` fitted to one row of `width`, with the bullet in
 /// `bullet_hex`. When the target does not fit, `alt` (the call's own short
-/// description, if it has one) is shown instead of a cut-off target.
+/// description, if it has one) follows its start: the words are the model's,
+/// so they never stand in for what runs.
 fn header_line(
     name: &str,
     verb: &str,
@@ -1167,16 +1157,17 @@ fn header_line(
         return format!("{bullet} {verb_styled}");
     }
     let room = width.saturating_sub(theme::str_width(verb) + 5).max(8);
+    // Room for the description, once the target keeps enough of its own.
+    let said = if is_path_tool(name) || alt.is_empty() || theme::str_width(target) <= room { 0 } else { theme::str_width(alt).min(room * 2 / 5) };
+    let said = if said >= 8 && room >= said + 3 + 16 { said } else { 0 };
     let shown = if is_path_tool(name) {
         theme::fit_path(target, room)
-    } else if theme::str_width(target) > room && !alt.is_empty() {
-        // A call that says what it does reads better than a cut-off target.
-        clip(alt, room)
     } else {
-        clip(target, room)
+        clip(target, room - if said > 0 { said + 3 } else { 0 })
     };
+    let after = if said > 0 { theme::paint_hex(theme::MUTED, &format!(" · {}", clip(alt, said)), color) } else { String::new() };
     format!(
-        "{bullet} {verb_styled}{}",
+        "{bullet} {verb_styled}{}{after}",
         theme::paint_hex(theme::TEXT, &format!("({shown})"), color)
     )
 }
@@ -1248,10 +1239,10 @@ fn denial_rows(name: &str, output: &str, width: usize, color: bool) -> Option<(&
     if rest.contains("stopped the turn") {
         let row = format!(
             "{}{}",
-            theme::paint_hex(theme::ERROR, "Interrupted", color),
+            theme::paint_hex(theme::MUTED, "Interrupted", color),
             muted(" · What should Meccha do instead?")
         );
-        return Some((theme::ERROR, under(vec![row], color)));
+        return Some((theme::MUTED, under(vec![row], color)));
     }
     let note = rest.split_once("The user said: ").map(|(_, note)| flat(note));
     let label = if plan { muted("Kept planning") } else { theme::paint_hex(theme::ERROR, "Denied", color) };
@@ -1388,7 +1379,8 @@ impl ResultCtx<'_> {
 
 /// Rows under a tool header (already connected with `⎿`).
 fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String> {
-    let out = output.trim_end();
+    // The marks around third-party content are for the model.
+    let out = crate::security::provenance::body(output.trim_end());
     // Not a failure: it waits for the user.
     if let Some((_, reason)) = crate::mission::parse_held_line(out) {
         let row = format!("{}{}", theme::paint_hex(theme::WARNING, "Held for you", ctx.color), ctx.muted(&format!(" · {}", flat(reason))));
@@ -1396,6 +1388,7 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
     }
     let rows = match ctx.name {
         "Bash" => bash_rows(ctx, out, is_error),
+        "Browser" => browser::result_rows(ctx.input, out, is_error, ctx.width.max(12), ctx.verbose, ctx.color),
         _ if is_error => error_rows(ctx, out),
         "BashOutput" => bash_output_rows(ctx, out),
         "Read" => read_rows(ctx, out),
@@ -1407,13 +1400,28 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
         "GoalUpdate" => goal_rows(ctx),
         "WebSearch" => web_search_rows(ctx, out),
         "WebFetch" => web_fetch_rows(ctx, out),
-        "Browser" => browser::result_rows(out, ctx.width.max(12), ctx.verbose, ctx.color),
         "Skill" => vec![ctx.muted("Loaded skill instructions")],
         "AskUserQuestion" if out.starts_with(crate::mission::QUESTIONS_RECORDED) => question_rows(ctx, out),
         // These outputs are instructions to the model; the user sees what changed.
         "EnterPlanMode" => vec![ctx.muted("Plan mode on · no edits until the plan is approved")],
-        "ExitPlanMode" if out.contains("auto-accepted") => vec![ctx.muted("Plan approved · edits auto-accepted")],
-        "ExitPlanMode" => vec![ctx.muted("Plan approved")],
+        // The plan stays readable: the work is checked against it.
+        "ExitPlanMode" if out.starts_with("Plan approved") => {
+            let onward = if out.contains("auto-accepted") {
+                " · edits run without asking"
+            } else if out.contains("from before the plan") {
+                " · back in the mode you had chosen"
+            } else {
+                ""
+            };
+            let mut rows = vec![ctx.muted(&format!("Plan approved{onward}"))];
+            let plan = theme::reveal_controls(input_str(ctx.input, "plan"));
+            if !plan.trim().is_empty() {
+                rows.push(String::new());
+                rows.extend(crate::interactive::markdown_preview(plan.trim(), ctx.width, ctx.color));
+            }
+            rows
+        }
+        "ExitPlanMode" => vec![ctx.muted("Plan mode was not on, so there was nothing to approve")],
         "Agent" if output.starts_with("Queued background agent") => {
             vec![ctx.muted("Queued · starts when a model slot frees up")]
         }
@@ -1743,7 +1751,7 @@ fn render_diff_row(
     let pad = body_width.saturating_sub(theme::str_width(&body));
     // The band spans the whole row: line number, sign, text, and padding to
     // the content width, so every changed row is one solid bar.
-    let mut out = theme::style_hex(Some(theme::MUTED), Some(bg), "", &format!("{number:>gutter$} "), color);
+    let mut out = theme::style_hex(None, Some(bg), "", &format!("{number:>gutter$} "), color);
     // Emphasis offsets are relative to `text`; the body starts with "± ".
     let mut current_word = None;
     let mut run = String::new();
@@ -1923,7 +1931,18 @@ fn bash_rows(ctx: &ResultCtx, out: &str, is_error: bool) -> Vec<String> {
     let mut exit_code: Option<String> = None;
     let mut saved: Option<String> = None;
     let mut structured = false;
+    let mut held: Option<String> = None;
     for line in out.lines() {
+        // The line above the prompt says that commands are sandboxed; here
+        // it matters when the sandbox stopped one.
+        match crate::tools::sandbox::note_words(line) {
+            Some(_) if ctx.verbose => {}
+            Some(words) => {
+                held = held.or(words);
+                continue;
+            }
+            None => {}
+        }
         match line.trim_end() {
             marker @ ("stdout:" | "stderr:") => {
                 // The blank row before a section marker separates the
@@ -1981,6 +2000,9 @@ fn bash_rows(ctx: &ResultCtx, out: &str, is_error: bool) -> Vec<String> {
     // error that made it fail), so a long result shows its tail.
     let max = if ctx.verbose { 40 } else if result.is_empty() { 4 } else { 3 };
     result.extend(collapse_tail(rows, max, color));
+    if let Some(held) = held {
+        result.push(theme::paint_hex(theme::WARNING, &clip(&held, ctx.width), color));
+    }
     if let Some(path) = saved {
         result.push(ctx.muted(&format!("Full output saved to {}", theme::display_path(&path, ctx.cwd))));
     }
@@ -2229,7 +2251,7 @@ fn web_search_rows(ctx: &ResultCtx, out: &str) -> Vec<String> {
                 format!(
                     "{} {}",
                     theme::paint_hex(theme::MUTED, &title, color),
-                    theme::paint_hex(theme::SUBTLE, &format!("· {host}"), color)
+                    theme::paint_hex(theme::MUTED, &format!("· {host}"), color)
                 )
             }
         })
@@ -3438,7 +3460,7 @@ pub fn subagent_block(
     let width = width.saturating_sub(5);
     let label = match status {
         "done" => theme::paint_hex(theme::TEXT, "Done", color),
-        "interrupted" => theme::paint_hex(theme::ERROR, "Interrupted", color),
+        "interrupted" => theme::paint_hex(theme::MUTED, "Interrupted", color),
         "stopped" => theme::paint_hex(theme::ERROR, "Stopped", color),
         _ => theme::paint_hex(theme::ERROR, "Failed", color),
     };
@@ -3572,7 +3594,6 @@ struct InteractiveUi {
     opts: RenderOptions,
     color: bool,
     turn_started: Instant,
-    verb: String,
     active_form: Option<String>,
     /// Older history is being summarized (automatic compaction).
     compacting: bool,
@@ -3594,7 +3615,6 @@ struct InteractiveUi {
     /// The last printed block, when it is a run of Read/search results.
     read_group: Option<ReadGroup>,
     queued_steers: usize,
-    composing: bool,
     /// A model request is waiting to be retried: (reason, attempt, when).
     retry: Option<(String, u32, Instant)>,
     /// When the model last produced anything (a token, a tool call) or a
@@ -3606,9 +3626,9 @@ struct InteractiveUi {
     /// Replaying a recorded session: the time of the event being handled,
     /// so durations read as they did live.
     clock: Option<Instant>,
-    /// The status line's last hint (`esc to interrupt` in the main view).
+    /// What stops the work (`esc to stop` in the main view).
     stop_hint: &'static str,
-    /// Replaces the spinner verb (a queued subagent waiting for a slot).
+    /// Replaces the verb (a queued subagent waiting for a slot).
     verb_override: Option<String>,
     /// The last printed block is a call still waiting for its result (or
     /// nothing was printed): a closing line hangs under it.
@@ -3617,6 +3637,9 @@ struct InteractiveUi {
     /// the live region is redrawn on every tick, and a long line or a
     /// buffered table is expensive to lay out again.
     preview_cache: Option<PreviewCache>,
+    trail: crate::trail::Watch,
+    /// What Meccha is at while it checks a finished goal.
+    checking: Option<String>,
 }
 
 /// A laid-out preview and exactly what it was laid out from.
@@ -3659,7 +3682,6 @@ impl InteractiveUi {
             opts,
             color,
             turn_started: Instant::now(),
-            verb: pick_verb().to_string(),
             active_form: None,
             last_todos: None,
             compacting: false,
@@ -3675,15 +3697,16 @@ impl InteractiveUi {
             prompt_active: false,
             read_group: None,
             queued_steers: 0,
-            composing: false,
             retry: None,
             last_activity: Instant::now(),
             sink,
             clock: None,
-            stop_hint: "esc to interrupt",
+            stop_hint: "esc to stop",
             verb_override: None,
             hangs: true,
             preview_cache: None,
+            trail: Default::default(),
+            checking: None,
         }
     }
 
@@ -3907,7 +3930,7 @@ impl InteractiveUi {
         state.text.push_str(text);
         if verbose {
             if fresh {
-                let header = theme::style_hex(Some(theme::MUTED), None, "3", "✻ Thinking…", self.color);
+                let header = theme::style_hex(Some(theme::MUTED), None, "3", "● Thinking…", self.color);
                 self.print_block(&[header]);
             }
             self.print_thinking_lines(false);
@@ -3950,9 +3973,9 @@ impl InteractiveUi {
             return;
         }
         let line = if self.opts.verbose {
-            format!("✻ Thought for {}", short_elapsed(secs))
+            format!("✓ Thought for {}", short_elapsed(secs))
         } else {
-            format!("✻ Thought for {} (ctrl+o to show thinking)", short_elapsed(secs))
+            format!("✓ Thought for {} (ctrl+o to show thinking)", short_elapsed(secs))
         };
         let styled = theme::paint_hex(theme::MUTED, &line, self.color);
         if self.opts.verbose {
@@ -4409,12 +4432,6 @@ impl InteractiveUi {
             self.print_block(&rows);
             return;
         }
-        if let Some(text) = message.strip_prefix(crate::polish::POLISHED_NOTICE) {
-            // Under the steer it polished, as part of that block.
-            let rows = crate::polish::polished_rows(text, self.width(), color);
-            self.print_rows(&rows);
-            return;
-        }
         if let Some(rest) = message.strip_prefix("Steering applied") {
             // The `> steer` echo already shows what changed; just settle state.
             self.end_thinking();
@@ -4495,7 +4512,7 @@ impl InteractiveUi {
         if secs >= 30 {
             let line = theme::paint_hex(
                 theme::MUTED,
-                &format!("✻ Worked for {}", short_elapsed(secs)),
+                &format!("✓ Worked for {}", short_elapsed(secs)),
                 color,
             );
             self.print_block(&[line]);
@@ -4564,114 +4581,81 @@ impl InteractiveUi {
 
     // ── Live region ──
 
-    fn status_line(&self, width: usize) -> String {
-        let color = self.color;
-        let elapsed_ms = self.since(self.turn_started).as_millis() as u64;
-        let frames = theme::glyph::SPINNER;
-        let glyph = frames[(elapsed_ms / 120) as usize % frames.len()];
-        let verb = if self.compacting {
-            "Compacting conversation".to_string()
+    /// What the harness or the agent says it is doing, if either does.
+    fn saying(&self) -> Option<String> {
+        self.checking.clone().or_else(|| self.verb_override.clone()).or_else(|| self.active_form.clone())
+    }
+
+    /// What is happening now, in plain words.
+    fn doing(&self) -> String {
+        let agents = self.subagents.iter().filter(|s| s.done_at.is_none()).count();
+        let tools: Vec<&ToolCall> = self.tools.iter().filter(|t| t.name != "Agent").collect();
+        let running = tools.len();
+        if let [tool] = tools.as_slice() {
+            return crate::panel::activity_phrase(&tool.name, &activity_target(&tool.name, &tool.input));
+        }
+        let mut verbs: Vec<String> = tools.iter().map(|t| crate::panel::activity_verb(&t.name)).collect();
+        verbs.dedup();
+        match verbs.as_slice() {
+            [] if agents == 1 => "Working with 1 agent".to_string(),
+            [] if agents > 1 => format!("Working with {agents} agents"),
+            [] if self.md.is_some() => "Writing".to_string(),
+            [] => "Thinking".to_string(),
+            [verb] => verb.clone(),
+            _ => format!("Running {running} tools"),
+        }
+    }
+
+    /// What is being done, for the row over the prompt, and what the line
+    /// under it shows.
+    pub(crate) fn working(&self) -> (Working, line::State) {
+        let now = self.now();
+        let label = if self.compacting {
+            "Compacting the conversation".to_string()
+        } else if let Some((reason, _, _)) = &self.retry {
+            reason.clone()
         } else {
-            self.verb_override.clone().or_else(|| self.active_form.clone()).unwrap_or_else(|| self.verb.clone())
+            self.saying().unwrap_or_else(|| self.doing())
         };
-        let verb = format!("{}…", verb.trim_end_matches('…').trim_end_matches("..."));
-        // Waiting out an outage: the reason and a countdown replace the verb.
-        let countdown = self.retry.as_ref().map(|(_, _, at)| {
-            let left = at.saturating_duration_since(self.now());
-            retry_countdown("", (!left.is_zero()).then(|| left.as_millis().div_ceil(1000) as u64))
-        });
-        let verb = match (&self.retry, &countdown) {
-            (Some((reason, _, _)), Some(when)) => format!("{reason}{when}"),
-            _ => verb,
-        };
-        // (priority, hint): the elapsed time always stays and "esc to
-        // interrupt" goes last; the rest drop lowest priority first.
-        let mut hints: Vec<(u8, String)> = vec![(0, short_elapsed(elapsed_ms / 1000))];
+        let label = label.trim_end_matches('…').trim_end_matches("...").to_string();
+        let mut state = line::State::Working { since: self.turn_started };
+        // The most important first.
+        let mut facts: Vec<String> = Vec::new();
+        if let Some((_, attempt, until)) = &self.retry {
+            facts.push(format!("attempt {attempt}"));
+            state = line::State::Retry { from: now, until: *until };
+        } else if crate::mission::waiting_for_answer() {
+            facts.push("waiting for your answer".to_string());
+            state = line::State::Needs { since: now };
+        } else if self.waiting_for_model() {
+            // Nothing has arrived for a while: say so instead of showing a
+            // token count that looks frozen.
+            facts.push("waiting for the model".to_string());
+        }
         // How far along the plan is, while one is open.
         if let Some(todos) = self.last_todos.as_ref().and_then(|v| v.as_array()) {
             let done = todos.iter().filter(|t| input_str(t, "status") == "completed").count();
             if done < todos.len() {
-                hints.push((2, format!("{done}/{} done", todos.len())));
+                facts.push(format!("{done} of {} done", todos.len()));
+                if matches!(state, line::State::Working { .. }) {
+                    state = line::State::Filled { since: self.turn_started, from: 0.0, to: done as f32 / todos.len() as f32, at: now };
+                }
             }
         }
+        // Read aloud, a count that runs would drown everything else.
         let tokens = self.streamed_chars / 4;
-        if tokens > 0 {
-            hints.push((3, format!("↓ {} tokens", theme::format_tokens(tokens))));
+        if tokens > 0 && !crate::motion::screen_reader() {
+            facts.push(format!("↓ {} tokens", theme::format_tokens(tokens)));
         }
-        if self.thinking.is_some() {
-            hints.push((5, "thinking".to_string()));
-        }
-        if self.queued_steers > 0 {
-            hints.push((4, format!("{} queued", self.queued_steers)));
-        }
-        if let Some((_, attempt, _)) = &self.retry {
-            hints.push((2, format!("attempt {attempt}")));
-        } else if crate::mission::waiting_for_answer() {
-            hints.push((2, "waiting for your answer".to_string()));
-        } else if self.waiting_for_model() {
-            // Nothing has arrived for a while: say so instead of showing a
-            // token count that looks frozen.
-            hints.push((2, "waiting for model".to_string()));
-        }
-        // While someone speaks those keys are for their dictation.
-        if !crate::dictate::running() {
-            hints.push((1, self.stop_hint.to_string()));
-        }
-        let paren_w = |hints: &[(u8, String)]| {
-            theme::str_width(&hints.iter().map(|(_, h)| h.as_str()).collect::<Vec<_>>().join(" · ")) + 3
+        let working = Working {
+            label,
+            started: self.turn_started,
+            retry: self.retry.as_ref().map(|(_, _, until)| *until),
+            facts,
+            // While someone speaks those keys are for their dictation.
+            stop: if crate::dictate::running() { "" } else { self.stop_hint },
         };
-        // Drop hints lowest priority first, but keep `esc to interrupt`
-        // while a shortened verb (at least a word's worth) still fits.
-        const MIN_VERB: usize = 12;
-        let verb_w = theme::str_width(&verb);
-        let fits = |hints: &[(u8, String)], verb_w: usize| 2 + verb_w + paren_w(hints) <= width;
-        while !fits(&hints, verb_w) {
-            let keep_esc = fits(&hints, verb_w.min(MIN_VERB));
-            let drop = hints
-                .iter()
-                .enumerate()
-                .filter(|(_, (p, _))| *p > 1 || (*p == 1 && !keep_esc))
-                .max_by_key(|(_, (p, _))| *p)
-                .map(|(i, _)| i);
-            match drop {
-                Some(i) if !(keep_esc && hints[i].0 <= 1) => {
-                    hints.remove(i);
-                }
-                _ => break,
-            }
-        }
-        let verb = if fits(&hints, verb_w) {
-            verb
-        } else {
-            let room = width.saturating_sub(2 + paren_w(&hints)).max(MIN_VERB.min(verb_w));
-            // Short of room, a retry keeps its countdown: the reason is cut.
-            match (&self.retry, &countdown) {
-                (Some((reason, _, _)), Some(when)) if room >= theme::str_width(when) + 6 => {
-                    format!("{}{when}", theme::truncate_visible(reason, room - theme::str_width(when)))
-                }
-                (Some(_), Some(when)) => theme::truncate_visible(when.trim_start_matches(" · "), room),
-                _ => theme::truncate_visible(&verb, room),
-            }
-        };
-        let shimmer_pos = (elapsed_ms / 90) as usize % (verb.chars().count() + 12);
-        let verb_styled: String = if color {
-            verb.chars()
-                .enumerate()
-                .map(|(i, ch)| {
-                    let near = (i as isize - shimmer_pos as isize).abs() <= 1;
-                    theme::paint_hex(if near { theme::BRAND_BRIGHT } else { theme::BRAND }, &ch.to_string(), color)
-                })
-                .collect()
-        } else {
-            verb.clone()
-        };
-        let hints: Vec<String> = hints.into_iter().map(|(_, h)| h).collect();
-        format!(
-            "{} {} {}",
-            theme::paint_hex(theme::BRAND, glyph, color),
-            verb_styled,
-            theme::paint_hex(theme::MUTED, &format!("({})", hints.join(" · ")), color)
-        )
+        (working, state)
     }
 
     /// The model has been silent for a while with nothing else running: no
@@ -4685,8 +4669,6 @@ impl InteractiveUi {
     }
 
     fn running_tool_rows(&self, width: usize) -> Vec<String> {
-        let blink = (self.since(self.turn_started).as_millis() / 500) % 2 == 0;
-        let bullet = if blink { theme::MUTED } else { theme::SUBTLE };
         let mut rows = Vec::new();
         for tool in &self.tools {
             if tool.name == "Agent" && self.subagents.iter().any(|s| s.tool_id.as_deref() == Some(tool.id.as_str())) {
@@ -4702,7 +4684,7 @@ impl InteractiveUi {
                 continue;
             }
             rows.push(String::new());
-            rows.push(self.header_for(tool, bullet));
+            rows.push(self.header_for(tool, theme::BRAND));
             rows.extend(self.tool_live_rows(tool, width));
         }
         rows
@@ -4711,6 +4693,10 @@ impl InteractiveUi {
     /// Under a running tool's header: its latest output, or `Running… (5s)`
     /// alone once it has run a while without printing anything.
     fn tool_live_rows(&self, tool: &ToolCall, width: usize) -> Vec<String> {
+        // The finished result is printed once and whole.
+        if crate::motion::screen_reader() {
+            return Vec::new();
+        }
         if !tool.tail.is_empty() {
             return self.tail_rows(tool, width);
         }
@@ -4735,7 +4721,7 @@ impl InteractiveUi {
             .collect();
         let secs = self.since(tool.started).as_secs();
         if secs >= 2 {
-            lines.push(theme::paint_hex(theme::SUBTLE, &format!("Running… ({})", short_elapsed(secs)), self.color));
+            lines.push(theme::paint_hex(theme::MUTED, &format!("Running… ({})", short_elapsed(secs)), self.color));
         }
         under(lines, self.color)
     }
@@ -4781,7 +4767,10 @@ impl InteractiveUi {
             return crate::panel::Layout::default();
         }
         let (focused, selected) = crate::panel::focus_state();
-        let frame = (self.since(self.turn_started).as_millis() / 120) as usize;
+        // Its clocks and counts run: for a screen reader only while used.
+        if crate::motion::screen_reader() && !focused {
+            return crate::panel::Layout::default();
+        }
         let peek = crate::panel::peek_target().map(|t| {
             let rows = crate::panel::peek_rows(&t, width, self.color);
             (t, rows)
@@ -4793,7 +4782,6 @@ impl InteractiveUi {
             width,
             selected.as_ref(),
             focused,
-            frame,
             self.color,
             peek.as_ref().map(|(t, rows)| (t, rows.as_slice())),
         );
@@ -4803,7 +4791,7 @@ impl InteractiveUi {
     }
 
     fn thinking_preview(&self, width: usize) -> Vec<String> {
-        if self.opts.verbose {
+        if self.opts.verbose || crate::motion::screen_reader() {
             return Vec::new();
         }
         let Some(state) = self.thinking.as_ref() else { return Vec::new() };
@@ -4845,78 +4833,63 @@ impl InteractiveUi {
         let width = crate::input::screen_cols().saturating_sub(1).clamp(20, theme::MAX_CONTENT_WIDTH);
         let height = crate::input::terminal_height();
         let color = self.color;
-        let steer = crate::input::steer_snapshot(width, color);
-        self.composing = steer.as_ref().map(|s| !s.shown.text.is_empty()).unwrap_or(false);
-        let mut rows = self.live_rows(width, height, &crate::input::queued_steers());
-        // `/commands` typed mid-turn run when it ends.
-        for queued in crate::input::queued_commands() {
-            let text = format!("↳ after turn: {}", flat(&queued));
-            rows.push(theme::paint_hex(theme::MUTED, &clip(&text, width.saturating_sub(2)), color));
-        }
+        let mut rows = self.live_rows(width, height, &[]);
+        let (working, state) = self.working();
         // What needs the user, here or in an attached mission: one line,
         // and they can act on it any time, mid-turn included.
+        self.mission_row(width, height, &mut rows);
         let needing = crate::attention::needs_you();
         if let Some(line) = crate::attention::styled_line(&needing, chrono::Utc::now(), width.saturating_sub(2), color) {
+            rows.extend((!rows.is_empty()).then(String::new));
             rows.push(line);
         }
-        let show_cursor = false;
         // The agent panel sits under the composer and gets what is left of
         // the screen, up to two fifths of it.
-        let menu = if steer.is_some() && !crate::panel::focused() { crate::input::steer_menu_rows(width, color) } else { None };
-        let below = menu.as_ref().or(steer.as_ref().and_then(|s| s.voice.as_ref())).map_or(0, |rows| rows.len().saturating_sub(1));
-        let composer_rows = if steer.is_some() { 5 + below } else { 0 };
-        let room = height.saturating_sub(2 + rows.len() + composer_rows + 1);
+        let composer = crate::composer::rows();
+        let room = height.saturating_sub(2 + rows.len() + composer.unwrap_or(0) + 1);
         let budget = room.min((height * 2 / 5).max(4)).max(2);
-        let panel = if steer.is_some() { self.panel_rows(width, budget) } else { crate::panel::Layout::default() };
+        let panel = if composer.is_some() { self.panel_rows(width, budget) } else { crate::panel::Layout::default() };
         let (focused, _) = crate::panel::focus_state();
-        if let Some(steer) = steer {
-            let queued = steer.queued;
+        let hint = if focused {
             let armed = crate::panel::stop_armed().map(|id| format!("Press ctrl+x again to stop {}", crate::panel::name_of(&id)));
-            let idle = steer.shown.text.is_empty() && queued == 0;
-            let hint = if focused {
-                armed.as_deref().or(Some("↑↓ select · space to peek · enter to view · esc to go back"))
-            } else if panel.rows.len() > 2 && idle {
-                Some("↓ to view agents")
-            } else {
-                None
-            };
-            // Same width as the idle composer (`composer_width`).
-            let rule_width = crate::input::screen_cols().saturating_sub(1).clamp(1, theme::MAX_CONTENT_WIDTH);
-            let draft = Draft { shown: &steer.shown, listening: steer.open, least_rows: steer.least_rows };
-            let mut composer = turn_composer(TURN_PLACEHOLDER, draft, queued, width, rule_width, color, hint, !focused);
-            // `/` opens the command menu in place of the footer, as in the
-            // idle composer; a dictation has its status there.
-            let voice = steer.voice.filter(|_| !focused || steer.speaking);
-            if let Some(menu) = if steer.speaking { voice.or(menu) } else { menu.or(voice) } {
-                composer.pop();
-                composer.extend(menu);
-            }
-            rows.extend(composer);
-        }
-        let first = rows.len();
-        let mut targets = Vec::new();
-        for (index, target) in panel.targets.into_iter().enumerate() {
-            if let Some(target) = target {
-                targets.push((first + index, target));
-            }
-        }
-        rows.extend(panel.rows);
+            armed.or(Some("↑↓ select · space to peek · enter to view · esc to go back".to_string()))
+        } else {
+            (panel.rows.len() > 2).then(|| "↓ to view agents".to_string())
+        };
+        let targets = panel.targets.into_iter().enumerate().filter_map(|(index, target)| Some((index, target?))).collect();
         crate::panel::publish(targets);
-        if crate::input::set_live_region(rows, show_cursor) {
-            crate::input::draw_bottom_line();
+        crate::bottom::set_live_region(rows);
+        crate::bottom::set_below(panel.rows);
+        crate::composer::turn(hint, focused);
+        crate::composer::work(working, state);
+        crate::bottom::draw();
+    }
+
+    /// The running mission, one row: its goal, trail and time.
+    fn mission_row(&mut self, width: usize, height: usize, rows: &mut Vec<String>) {
+        let tool = self.tools.last().map(|t| (crate::panel::activity_phrase(&t.name, &activity_target(&t.name, &t.input)), t.started));
+        crate::trail::set_doing(tool.or_else(|| Some((self.saying().unwrap_or_else(|| self.doing()), self.turn_started))));
+        if height < 16 {
+            return;
+        }
+        if let Some(face) = crate::attention::session_face().filter(|f| matches!(f.stage, crate::trail::Stage::Working)) {
+            let moment = self.trail.moment(&face, Instant::now());
+            rows.push(String::new());
+            rows.push(face.row(width, chrono::Utc::now(), moment, self.color));
         }
     }
 
     /// The live region above the composer, the same in every view: the
     /// partial line of prose being streamed, running tools (with a Bash
-    /// command's last lines), the status line, the thinking preview, and the
-    /// messages queued for the agent.
+    /// command's last lines), the thinking preview, and the messages queued
+    /// for the agent.
     fn live_rows(&mut self, width: usize, height: usize, queued: &[String]) -> Vec<String> {
         let color = self.color;
         self.queued_steers = queued.len();
         let mut rows: Vec<String> = Vec::new();
         self.sync_text_width();
-        if let Some(md) = self.md.as_ref() {
+        // A screen reader gets each paragraph once, when it is complete.
+        if let Some(md) = self.md.as_ref().filter(|_| !crate::motion::screen_reader()) {
             let preview = cached_preview(&mut self.preview_cache, md, &self.text_buf);
             let max = (height / 3).max(3);
             let skip = preview.len().saturating_sub(max);
@@ -4928,12 +4901,14 @@ impl InteractiveUi {
             rows.extend(preview.iter().skip(skip).cloned());
         }
         rows.extend(self.running_tool_rows(width));
-        rows.push(String::new());
-        rows.push(self.status_line(width));
-        rows.extend(self.thinking_preview(width));
+        let thinking = self.thinking_preview(width);
+        if !thinking.is_empty() {
+            rows.push(String::new());
+            rows.extend(thinking);
+        }
         // Queued steering messages wait here, dim, until they are applied.
         for queued in queued {
-            let text = format!("↳ queued: {}", flat(queued));
+            let text = format!("↳ queued: {}", flat(&crate::composer::paste::shown(queued)));
             rows.push(theme::paint_hex(theme::MUTED, &clip(&text, width.saturating_sub(2)), color));
         }
         rows
@@ -4952,6 +4927,9 @@ impl InteractiveUi {
                 | AgentEvent::SubagentEnd { .. }
         ) {
             self.last_activity = self.now();
+        }
+        if matches!(event, AgentEvent::TextDelta(_) | AgentEvent::ThinkingDelta(_) | AgentEvent::ToolStart { .. }) {
+            self.checking = None;
         }
         match event {
             AgentEvent::Init { .. } | AgentEvent::AssistantMeta { .. } => {}
@@ -5000,6 +4978,8 @@ impl InteractiveUi {
                 self.tool_result(&tool_use_id, &name, &output, is_error)
             }
             AgentEvent::Notice(message) => self.notice(&message),
+            // The status line says it, in place; the ending says how it went.
+            AgentEvent::Checking(message) => self.checking = Some(message),
             AgentEvent::Compacting => {
                 self.end_thinking();
                 self.end_text();
@@ -5008,7 +4988,7 @@ impl InteractiveUi {
             AgentEvent::Compacted { summarized } => {
                 self.compacting = false;
                 if summarized > 0 {
-                    let line = theme::paint_hex(theme::MUTED, &format!("✻ {}", compacted_text(summarized)), self.color);
+                    let line = theme::paint_hex(theme::MUTED, &format!("✓ {}", compacted_text(summarized)), self.color);
                     self.print_block(&[line]);
                 }
             }
@@ -5036,8 +5016,9 @@ impl InteractiveUi {
             AgentEvent::Result(result) => {
                 self.retry = None;
                 if self.on_terminal() {
-                    crate::input::clear_bottom_line();
+                    crate::composer::finished(!result.is_error);
                 }
+                self.clear_live();
                 self.print_result(&result);
                 return true;
             }
@@ -5049,9 +5030,19 @@ impl InteractiveUi {
         self.end_thinking();
         self.end_text();
         self.flush_unfinished(None);
+        self.clear_live();
         if self.on_terminal() {
-            crate::input::clear_bottom_line();
             crate::panel::publish_agents(None);
+        }
+    }
+
+    /// The turn is over: what stood around the prompt goes, the prompt
+    /// stays.
+    fn clear_live(&self) {
+        if self.on_terminal() {
+            crate::bottom::set_live_region(Vec::new());
+            crate::bottom::set_below(Vec::new());
+            crate::bottom::draw();
         }
     }
 }
@@ -5063,11 +5054,15 @@ impl InteractiveUi {
 /// drawn under at once.
 const FRAME: Duration = Duration::from_millis(33);
 
+/// How often the rows are made anew while nothing arrives: often enough for
+/// their seconds. What moves has the clock of the screen.
+const BEAT: Duration = Duration::from_millis(250);
+
 async fn render_interactive_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOptions) {
     crate::input::begin_live_region();
     screen::configure(&opts);
     let mut ui = InteractiveUi::new(opts);
-    let mut ticker = tokio::time::interval(Duration::from_millis(50));
+    let mut ticker = tokio::time::interval(BEAT);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     // When the live region was last drawn, whether events since then still
     // wait to be drawn, and when the last event came.
@@ -5118,8 +5113,7 @@ async fn render_interactive_events(mut rx: UnboundedReceiver<AgentEvent>, opts: 
                 drawn_at = tokio::time::Instant::now();
                 pending = false;
             }
-            // The spinner and timers move on their own (skipped when a frame
-            // was just drawn).
+            // Rows that tell the time (skipped when a frame was just drawn).
             _ = ticker.tick() => {
                 if drawn_at.elapsed() >= FRAME {
                     ui.refresh_live();
@@ -5174,248 +5168,8 @@ fn split_numbered_item(text: &str) -> Option<(&str, &str)> {
     Some((&text[..digits], body))
 }
 
-/// Placeholder in the composer while a turn runs.
-const TURN_PLACEHOLDER: &str = "Message Meccha while it works";
-
-/// Wrap the draft into rows of at most `room` columns without changing a
-/// byte, so the cursor maps onto the screen: each row is a byte range of
-/// `text` (a row's trailing `\n` is not included). Rows break after the last
-/// space that fits, or mid-word when a word is longer than a row. Returns the
-/// rows and the cursor's (row, byte index). A cursor at the end of a full
-/// row moves to a new, empty row so its cell never overflows.
-fn wrap_draft(text: &str, cursor: usize, room: usize) -> (Vec<(usize, usize)>, (usize, usize)) {
-    let room = room.max(1);
-    let mut rows: Vec<(usize, usize)> = Vec::new();
-    let mut line_start = 0;
-    for line in text.split('\n') {
-        let line_end = line_start + line.len();
-        let mut start = line_start;
-        loop {
-            // Longest prefix of [start, line_end) that fits.
-            let mut width = 0;
-            let mut end = start;
-            let mut last_space: Option<usize> = None;
-            for (offset, ch) in text[start..line_end].char_indices() {
-                let w = theme::char_width(ch).max(if ch == '\t' { 1 } else { 0 });
-                if width + w > room {
-                    break;
-                }
-                width += w;
-                end = start + offset + ch.len_utf8();
-                if ch == ' ' {
-                    last_space = Some(end);
-                }
-            }
-            if end < line_end {
-                if let Some(space) = last_space.filter(|s| *s > start) {
-                    end = space;
-                }
-                if end == start {
-                    // A single character wider than the row.
-                    end = start + text[start..].chars().next().map(char::len_utf8).unwrap_or(1);
-                }
-                rows.push((start, end));
-                start = end;
-            } else {
-                rows.push((start, line_end));
-                break;
-            }
-        }
-        line_start = line_end + 1;
-    }
-    // The cursor's row: the first row that contains it, or ends at it as
-    // the last row of its line.
-    let mut cursor_row = rows.len() - 1;
-    for (index, (start, end)) in rows.iter().copied().enumerate() {
-        let line_ends_here = end == text.len() || text[end..].starts_with('\n');
-        if cursor >= start && (cursor < end || (cursor == end && line_ends_here)) {
-            cursor_row = index;
-            break;
-        }
-    }
-    let (start, end) = rows[cursor_row];
-    if cursor == end && theme::str_width(&text[start..end]) >= room {
-        rows.insert(cursor_row + 1, (end, end));
-        cursor_row += 1;
-    }
-    (rows, (cursor_row, cursor))
-}
-
-/// Rows of a draft shown at once while a turn runs.
-const MAX_DRAFT_ROWS: usize = 4;
-
-/// Columns a draft's text gets in a composer `width` wide.
-fn draft_room(width: usize) -> usize {
-    width.saturating_sub(3).max(10)
-}
-
-/// Rows the live composer shows of this draft.
-pub(crate) fn draft_rows(text: &str, cursor: usize, width: usize) -> usize {
-    wrap_draft(text, cursor.min(text.len()), draft_room(width)).0.len().min(MAX_DRAFT_ROWS)
-}
-
-/// What the live composer holds.
-#[derive(Clone, Copy)]
-pub(crate) struct Draft<'a> {
-    pub shown: &'a crate::dictate::words::Shown,
-    /// The microphone is open: the rules say so.
-    pub listening: bool,
-    /// Rows the text takes at least (blank ones below it).
-    pub least_rows: usize,
-}
-
-/// Rows of the composer kept on screen while a turn runs, so the user can
-/// always type, steer, or queue a follow-up: a blank line, a rule, the `❯`
-/// draft (wrapped, newest rows kept) with a drawn cursor, a rule, and a footer.
-/// The real cursor stays hidden; the live region owns the cursor position.
-/// `placeholder` shows in an empty one. `hint` replaces the footer's left
-/// side (the agent panel's keys); `cursor` is false while focus is in the agent panel.
-/// The rules span `rule_width` columns, the idle composer's width, so the
-/// frame does not change size when a turn starts or ends.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn turn_composer(
-    placeholder: &str,
-    draft: Draft,
-    queued: usize,
-    width: usize,
-    rule_width: usize,
-    color: bool,
-    hint: Option<&str>,
-    cursor: bool,
-) -> Vec<String> {
-    let Draft { shown: draft, listening, least_rows } = draft;
-    let (buffer, cursor_at, marks) = (draft.text.as_str(), draft.cursor, draft.marks.as_slice());
-    let draw_cursor = cursor;
-    let cursor = |ch: &str| {
-        if !draw_cursor {
-            ch.to_string()
-        } else if color {
-            format!("\x1b[7m{ch}\x1b[27m")
-        } else {
-            format!("\x1b[7m{ch}\x1b[0m")
-        }
-    };
-    let pointer = theme::paint_bold(theme::BRAND, theme::glyph::POINTER, color);
-    let tint = if listening { theme::MODE_VOICE } else { theme::SUBTLE };
-    let rule = theme::paint_hex(tint, &"─".repeat(rule_width.max(width)), color);
-    let mut rows = vec![String::new(), rule.clone()];
-    if buffer.is_empty() && listening {
-        rows.push(format!("{pointer} {}", cursor(" ")));
-    } else if buffer.is_empty() {
-        let mut chars = placeholder.chars();
-        let first = chars.next().map(String::from).unwrap_or_else(|| " ".into());
-        rows.push(format!("{pointer} {}{}", cursor(&first), theme::paint_hex(theme::SUBTLE, chars.as_str(), color)));
-    } else {
-        let (lines, (cursor_row, cursor_at)) = wrap_draft(buffer, cursor_at.min(buffer.len()), draft_room(width));
-        let skip = lines.len().saturating_sub(MAX_DRAFT_ROWS).min(cursor_row);
-        for (index, (start, end)) in lines.iter().copied().enumerate().skip(skip).take(MAX_DRAFT_ROWS) {
-            let lead = if index == 0 {
-                format!("{pointer} ")
-            } else if index == skip {
-                theme::paint_hex(theme::SUBTLE, "… ", color)
-            } else {
-                "  ".to_string()
-            };
-            let shown = |text: &str| text.replace(['\n', '\t', '\r'], " ");
-            let paint = |from: usize, to: usize| {
-                crate::dictate::words::paint(&shown(&buffer[from..to]), from, marks, color, &|text| theme::paint_hex(theme::TEXT, text, color))
-            };
-            let line = if index == cursor_row {
-                let at = cursor_at.clamp(start, end);
-                let (under, after) = match buffer[at..end].chars().next() {
-                    Some(ch) if ch != '\n' => (shown(&ch.to_string()), at + ch.len_utf8()),
-                    _ => (" ".to_string(), end),
-                };
-                format!("{}{}{}", paint(start, at), cursor(&under), paint(after, end))
-            } else {
-                paint(start, end)
-            };
-            rows.push(format!("{lead}{line}"));
-        }
-    }
-    while rows.len() < 2 + least_rows {
-        rows.push(String::new());
-    }
-    rows.push(rule);
-    let left = if let Some(hint) = hint {
-        hint
-    } else if !buffer.trim().is_empty() {
-        "enter to send · ctrl+c to clear"
-    } else if queued > 0 {
-        "↑ to edit queued"
-    } else {
-        ""
-    };
-    let left = format!("  {}", theme::paint_hex(theme::MUTED, left, color));
-    let right = crate::input::turn_mode()
-        .map(|(text, hex)| theme::paint_hex(hex, &text, color))
-        .unwrap_or_default();
-    let lw = theme::visible_width(&left);
-    let rw = theme::visible_width(&right);
-    rows.push(if rw > 0 && lw + rw + 2 <= width {
-        format!("{left}{}{right}", " ".repeat(width - lw - rw))
-    } else if rw > 0 && lw <= 2 {
-        format!("  {right}")
-    } else {
-        left
-    });
-    rows
-}
-
 #[cfg(test)]
 mod tests {
-    fn composer(text: &str, cursor: usize, queued: usize, width: usize, color: bool) -> Vec<String> {
-        let shown = crate::dictate::words::Shown { text: text.into(), cursor, marks: Vec::new() };
-        let draft = super::Draft { shown: &shown, listening: false, least_rows: 0 };
-        super::turn_composer(super::TURN_PLACEHOLDER, draft, queued, width, width, color, None, true)
-    }
-
-    #[test]
-    fn turn_composer_is_always_drawn() {
-        let empty = composer("", 0, 0, 60, false);
-        assert_eq!(empty.len(), 5, "{empty:#?}");
-        assert!(empty[2].contains("Message Meccha while it works") || empty[2].contains("essage Meccha"));
-        let typed = composer("fix the test", 12, 0, 60, false);
-        assert!(typed[2].starts_with("❯ fix the test"), "{typed:#?}");
-        assert!(typed[4].contains("enter to send"));
-        let queued = composer("", 0, 2, 60, false);
-        assert!(queued[4].contains("↑ to edit queued"));
-    }
-
-    #[test]
-    fn turn_composer_keeps_the_newest_rows_of_a_long_draft() {
-        let long = "word ".repeat(200);
-        let rows = composer(&long, long.len(), 0, 40, false);
-        // blank, rule, at most 4 draft rows, rule, footer
-        assert!(rows.len() <= 8, "{rows:#?}");
-        assert!(rows[2].starts_with("… "), "{rows:#?}");
-    }
-
-    #[test]
-    fn draft_wrapping_keeps_every_byte_and_finds_the_cursor() {
-        let text = "fix the typo in the parser\nand tests";
-        let (rows, (row, at)) = super::wrap_draft(text, 2, 12);
-        let joined: String = rows.iter().map(|(s, e)| &text[*s..*e]).collect::<Vec<_>>().join("|");
-        assert_eq!(joined, "fix the |typo in the |parser|and tests");
-        assert_eq!((row, at), (0, 2));
-        // End of a row that wrapped: the cursor is at the start of the next.
-        assert_eq!(super::wrap_draft(text, 8, 12).1 .0, 1);
-        // End of a logical line stays on it.
-        assert_eq!(super::wrap_draft(text, 26, 12).1 .0, 2);
-        // A full last row moves the cursor cell to a new row.
-        let (rows, (row, _)) = super::wrap_draft("abcd", 4, 4);
-        assert_eq!((rows.len(), row), (2, 1));
-        // A long word breaks mid-word.
-        let (rows, _) = super::wrap_draft("abcdefghij", 0, 4);
-        assert_eq!(rows, vec![(0, 4), (4, 8), (8, 10)]);
-    }
-
-    #[test]
-    fn mid_turn_cursor_is_drawn_where_it_is() {
-        let rows = composer("fix teh typo", 5, 0, 60, true);
-        assert!(rows[2].contains("\x1b[7me\x1b[27m"), "{rows:#?}");
-    }
-
     use super::*;
 
     #[test]
@@ -5565,6 +5319,18 @@ mod tests {
     }
 
     #[test]
+    fn a_sandboxed_result_says_so_only_when_the_sandbox_stopped_it() {
+        let input = serde_json::json!({"command": "x"});
+        let ctx = ResultCtx { name: "Bash", input: &input, cwd: Path::new("/w"), width: 80, verbose: false, color: false };
+        let label = "workspace-write · net allowlist · landlock";
+        assert_eq!(bash_rows(&ctx, &format!("stdout:\nhi\n\nExit code: 0\n[sandbox: {label}]"), false), vec!["hi"]);
+        let hint = crate::tools::sandbox::denial_hint(label, "Permission denied", crate::tools::sandbox::denial_mark()).unwrap();
+        let rows = bash_rows(&ctx, &format!("stderr:\nPermission denied\n\nExit code: 1\n\n{hint}\n[sandbox: {label}]"), true);
+        assert_eq!(rows, vec!["Error: Exit code 1", "Permission denied", "It ran in the sandbox, which may be what stopped it"]);
+        assert_eq!(crate::tools::sandbox::note_words("[sandbox (x) refused connections to a.example, b.example: add the host"), Some(Some("The sandbox refused connections to a.example, b.example".into())));
+    }
+
+    #[test]
     fn stdout_and_stderr_read_as_one_block_without_a_gap() {
         let input = serde_json::json!({"command": "x"});
         let ctx = ResultCtx { name: "Bash", input: &input, cwd: Path::new("/w"), width: 80, verbose: false, color: false };
@@ -5582,7 +5348,15 @@ mod tests {
         let rows = tool_result_rows(&ctx("EnterPlanMode"), "Plan mode is now on. Explore and produce a concrete plan. Do not edit files.", false);
         assert_eq!(rows, vec!["  ⎿  Plan mode on · no edits until the plan is approved"]);
         let approved = "Plan approved. Plan mode is off and file edits are auto-accepted. Implement the plan.";
-        assert_eq!(tool_result_rows(&ctx("ExitPlanMode"), approved, false), vec!["  ⎿  Plan approved · edits auto-accepted"]);
+        assert_eq!(tool_result_rows(&ctx("ExitPlanMode"), approved, false), vec!["  ⎿  Plan approved · edits run without asking"]);
+        // The plan stays, and nothing is called approved that nobody was asked about.
+        let input = serde_json::json!({"plan": "# Fix it\n\n1. Read `app.py`"});
+        let with = ResultCtx { name: "ExitPlanMode", input: &input, cwd: Path::new("/w"), width: 80, verbose: false, color: false };
+        let rows = tool_result_rows(&with, "Plan approved. Plan mode is off. You can now implement the plan.", false).join("\n");
+        assert!(rows.contains("Fix it") && rows.contains("1. Read app.py"), "{rows}");
+        let idle = tool_result_rows(&with, "Plan mode is not active. Continue with implementation.", false).join("\n");
+        assert!(!idle.contains("approved"), "{idle}");
+        let rows = tool_result_rows(&ctx("EnterPlanMode"), "Plan mode is now on. Explore and produce a concrete plan. Do not edit files.", false);
         assert!(rows.iter().all(|r| !r.contains('…')));
     }
 
@@ -5645,7 +5419,7 @@ mod tests {
     }
 
     #[test]
-    fn long_targets_fall_back_to_the_description_on_one_row() {
+    fn long_targets_show_their_start_and_the_description_on_one_row() {
         let cwd = Path::new("/work/proj");
         let long = "python3 -m pytest -q tests/test_store.py tests/test_cli.py -k 'search or overdue' --maxfail=1";
         for width in [40, 60, 80, 120] {
@@ -5653,9 +5427,8 @@ mod tests {
             let line = tool_header("Bash", &input, cwd, false, theme::SUCCESS, width, false);
             assert!(theme::str_width(&line) <= width, "{width}: {line}");
             assert!(!line.contains('\n'));
-            if width < 100 {
-                assert_eq!(line, "● Bash(Run store and CLI tests)");
-            }
+            assert!(line.starts_with("● Bash(python3 -m py"), "{width}: {line}");
+            assert_eq!(line.contains(" · Run s"), width < 100, "{width}: {line}");
             // Any tool with a description gets the same treatment.
             let mcp = serde_json::json!({"query": long, "description": "Search issues"});
             let line = tool_header("mcp__gh__search", &mcp, cwd, false, theme::SUCCESS, width, false);
@@ -5958,11 +5731,16 @@ mod tests {
         let mut ui = test_ui();
         ui.retry = Some(("Can't reach 127.0.0.1:18931 (connection refused)".into(), 3, ui.now() + std::time::Duration::from_secs(16)));
         for width in [40, 50, 60, 78, 120] {
-            let line = ui.status_line(width);
+            let line = says(&ui, width);
             assert!(theme::str_width(&line) <= width, "{width}: {line}");
             assert!(line.contains("retrying in 1"), "{width}: {line}");
         }
-        assert!(ui.status_line(78).contains("Can't reach"), "{}", ui.status_line(78));
+        assert!(says(&ui, 78).contains("Can't reach"), "{}", says(&ui, 78));
+        assert!(matches!(ui.working().1, line::State::Retry { .. }));
+    }
+
+    fn says(ui: &InteractiveUi, width: usize) -> String {
+        meccha_stage::clean::strip(&ui.working().0.row(width, false, Instant::now()).0)
     }
 
     #[test]
@@ -5975,7 +5753,7 @@ mod tests {
         let narrow = tool_result_block_rows("AskUserQuestion", &input, &asked, false, Path::new("/w"), 50, false, false);
         assert!(narrow[0].contains("default SQLite in 5m"), "the subject is cut, not the time: {narrow:?}");
         let push = serde_json::json!({"command": "git push"});
-        let held = crate::mission::hold(&mut mission, "h1a2", "Bash", &push, "pushes to a remote");
+        let held = crate::mission::hold(&mut mission, "h1a2", "Bash", &push, "pushes to a remote", Default::default());
         let rows = finished_tool_block("Bash", &push, &held, true, false, Path::new("/w"), 80, false);
         assert_eq!(rows[1..], ["  ⎿  Held for you · pushes to a remote"]);
         assert_eq!(result_bullet(&held, true), theme::WARNING, "it waits; it did not fail");
@@ -5992,32 +5770,51 @@ mod tests {
     }
 
     #[test]
-    fn status_line_shortens_the_verb_before_dropping_esc() {
+    fn the_working_row_keeps_its_time_and_what_stops_it() {
         let mut ui = test_ui();
         ui.active_form = Some("Adding a search subcommand that filters tasks by substring and tag".into());
         ui.streamed_chars = 40_000;
         for width in [50, 60, 80, 100, 160] {
-            let line = ui.status_line(width);
+            let line = says(&ui, width);
             assert!(theme::str_width(&line) <= width, "{width}: {line}");
-            assert!(line.contains("esc to interrupt"), "{width}: {line}");
+            assert!(line.ends_with("0s · esc to stop"), "{width}: {line}");
         }
-        assert!(ui.status_line(160).contains("tokens"));
+        assert!(says(&ui, 160).contains("tokens"));
         // Too narrow for both: the elapsed time always stays.
-        let tiny = ui.status_line(24);
-        assert!(tiny.contains("(0s)"), "{tiny}");
+        assert!(says(&ui, 24).contains("0s"), "{}", says(&ui, 24));
+        // A plan is known progress.
+        ui.last_todos = Some(serde_json::json!([{"status": "completed"}, {"status": "in_progress"}, {"status": "pending"}, {"status": "pending"}]));
+        assert!(says(&ui, 160).contains("1 of 4 done"));
+        assert!(matches!(ui.working().1, line::State::Filled { to, .. } if to == 0.25));
+    }
+
+    #[test]
+    fn the_status_says_what_is_happening() {
+        let mut ui = test_ui();
+        ui.sink = Sink::Buffer { rows: Vec::new(), seq: 0, width: 80 };
+        let says = |ui: &InteractiveUi, what: &str| assert_eq!(ui.working().0.label, what);
+        says(&ui, "Thinking");
+        ui.handle_event(AgentEvent::TextDelta("It is in".into()));
+        says(&ui, "Writing");
+        ui.handle_event(AgentEvent::ToolStart { id: "1".into(), name: "Read".into(), input: serde_json::json!({"file_path": "a"}) });
+        says(&ui, "Reading a");
+        ui.handle_event(AgentEvent::ToolStart { id: "2".into(), name: "Bash".into(), input: serde_json::json!({"command": "ls"}) });
+        says(&ui, "Running 2 tools");
+        ui.active_form = Some("Fixing the parser".into());
+        says(&ui, "Fixing the parser");
     }
 
     #[test]
     fn silence_reads_waiting_for_model() {
         let mut ui = test_ui();
         ui.streamed_chars = 236;
-        assert!(!ui.status_line(120).contains("waiting for model"));
+        assert!(!says(&ui, 120).contains("waiting for the model"));
         ui.last_activity = Instant::now() - MODEL_SILENCE;
-        assert!(ui.status_line(120).contains("↓ 59 tokens · waiting for model"), "{}", ui.status_line(120));
+        assert!(says(&ui, 120).contains("waiting for the model · ↓ 59 tokens"), "{}", says(&ui, 120));
         // A running tool is not the model's silence.
         ui.tool_start("1".into(), "Bash".into(), serde_json::json!({"command": "sleep 9"}));
         ui.last_activity = Instant::now() - MODEL_SILENCE;
-        assert!(!ui.status_line(120).contains("waiting for model"));
+        assert!(!says(&ui, 120).contains("waiting for the model"));
     }
 
     #[test]
@@ -6085,7 +5882,7 @@ mod tests {
     fn sanitize_strips_control_sequences() {
         assert_eq!(sanitize("\x1b[31mred\x1b[0m"), "red");
         assert_eq!(sanitize("10%\r50%\r100%"), "100%");
-        assert_eq!(sanitize("a\tb"), "a    b");
+        assert_eq!(sanitize("a\tb"), "a       b");
     }
 
     #[test]

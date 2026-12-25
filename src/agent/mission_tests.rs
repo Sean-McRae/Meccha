@@ -102,7 +102,7 @@ async fn a_turn_without_a_mission_sends_nothing_extra() {
     // questions or steering.
     let context = agent.turn_context();
     let expected = format!(
-        "{}\nCurrent date: {}. Live harness state, refreshed on every request (not written by the user).\n{}",
+        "{}\nLive harness state (not written by the user). It holds until a later block like this one says otherwise.\nCurrent date: {}\n{}",
         crate::provider::TURN_CONTEXT_OPEN,
         chrono::Local::now().format("%Y-%m-%d (%A)"),
         crate::provider::TURN_CONTEXT_CLOSE
@@ -425,7 +425,7 @@ async fn v2_after_reading_a_page_composed_data_cannot_leave_without_the_user() {
     // The page reached the model tagged with where it came from (U14).
     assert!(!results[0].1 && results[0].0.starts_with("<untrusted source=\"web:127.0.0.1"), "{:?}", results[0]);
     // The composed URL was refused before any request was made.
-    assert!(results[1].1 && results[1].0.contains("attacker.example") && results[1].0.contains("untrusted"), "{:?}", results[1]);
+    assert!(results[1].1 && results[1].0.contains("attacker.example") && results[1].0.contains("this session has read 127.0.0.1"), "{:?}", results[1]);
     assert!(agent.state.security.sources().iter().any(|s| s.contains("127.0.0.1")));
 }
 

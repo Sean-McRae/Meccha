@@ -62,7 +62,17 @@ impl Runtime {
     /// The context window now: the session's, lowered by what an overflow
     /// or a silently truncated prompt showed the server really holds.
     pub fn window(&self) -> usize {
-        match self.provider.models.learned_window(&self.model) {
+        self.window_for(&self.model)
+    }
+
+    /// The window of the model in use now, which `/model` or a fallback may
+    /// have changed since the session started.
+    pub fn window_for(&self, model: &str) -> usize {
+        let models = &self.provider.models;
+        if model != self.model || models.asked_again(model) {
+            return models.window(model);
+        }
+        match models.learned_window(model) {
             Some(learned) => self.context_window.min(learned).max(1_024),
             None => self.context_window.max(1_024),
         }
@@ -73,6 +83,12 @@ impl Runtime {
     pub fn inline_output_limit(&self) -> usize {
         let limit = crate::compaction::inline_output_limit(self.window());
         ((limit as f64) * self.plan.inline_output_factor.clamp(0.1, 1.0)) as usize
+    }
+
+    /// This runtime planned for the window its server states, once asked.
+    pub fn at_probed_window(mut self) -> Runtime {
+        self.context_window = self.provider.models.window(&self.model);
+        self
     }
 
     /// A copy of this runtime talking to another provider (`/provider`).

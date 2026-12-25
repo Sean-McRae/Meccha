@@ -1,6 +1,5 @@
 //! Prompt polish end to end against the mock model server: the agent gets
-//! the polished prompt and the original verbatim, steers are polished, and a
-//! failing translator never blocks the message.
+//! the polished prompt and the original verbatim, and steers go out as typed.
 
 use super::*;
 use crate::mock_server::{MockServer, Reply};
@@ -62,46 +61,14 @@ async fn a_polished_prompt_reaches_the_agent_with_the_original_verbatim() {
 }
 
 #[tokio::test]
-async fn a_steer_is_polished_and_keeps_the_original() {
+async fn a_steer_reaches_the_agent_as_typed_without_a_model_call() {
     let dir = tempfile::tempdir().unwrap();
     let server = MockServer::start(vec![Reply::Text("Ok, switching to the tests.".into())]).await;
-    *server.router.lock().unwrap() = Some(Box::new(|body: &Value| {
-        is_translation(body).then(|| Reply::Text("Stop editing the parser and run the test suite first.".into()))
-    }));
     let mut agent = agent_on(dir.path(), &server.url, json!("on"));
     crate::agent_control::steer(&agent.session_id, "wait stop doing the parser thing run the tests first");
     agent.run_turn("Refactor the parser.", &None).await;
-    let sent = agent_user_texts(&server).join("\n");
-    assert!(sent.contains("<steer>\\nStop editing the parser and run the test suite first.\\n</steer>"), "{sent}");
-    assert!(sent.contains("<original_message>\\nwait stop doing the parser thing run the tests first\\n</original_message>"), "{sent}");
-    let translations: Vec<Value> = server.bodies.lock().unwrap().iter().filter(|b| is_translation(b)).cloned().collect();
-    assert_eq!(translations.len(), 1);
-    // The translator saw the conversation the steer refers to.
-    assert!(translations[0].to_string().contains("Refactor the parser."));
-}
-
-#[tokio::test]
-async fn a_failing_translator_sends_the_steer_as_typed() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = MockServer::start(vec![Reply::Text("Ok.".into())]).await;
-    *server.router.lock().unwrap() = Some(Box::new(|body: &Value| {
-        is_translation(body).then(|| Reply::Status { code: 400, headers: vec![], body: "{\"error\":{\"message\":\"bad\"}}".into() })
-    }));
-    let mut agent = agent_on(dir.path(), &server.url, json!("on"));
-    crate::agent_control::steer(&agent.session_id, "also do the docs thing pls");
-    agent.run_turn("Refactor the parser.", &None).await;
-    let sent = agent_user_texts(&server).join("\n");
-    assert!(sent.contains("<steer>\\nalso do the docs thing pls\\n</steer>"), "{sent}");
-    assert!(!sent.contains("<original_message>"), "{sent}");
-}
-
-#[tokio::test]
-async fn polish_off_sends_steers_untouched_without_a_model_call() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = MockServer::start(vec![Reply::Text("Ok.".into())]).await;
-    let mut agent = agent_on(dir.path(), &server.url, json!("off"));
-    crate::agent_control::steer(&agent.session_id, "also do the docs thing pls");
-    agent.run_turn("Refactor the parser.", &None).await;
     assert!(server.bodies.lock().unwrap().iter().all(|b| !is_translation(b)));
-    assert!(agent_user_texts(&server).join("\n").contains("<steer>\\nalso do the docs thing pls\\n</steer>"));
+    let sent = agent_user_texts(&server).join("\n");
+    assert!(sent.contains("<steer>\\nwait stop doing the parser thing run the tests first\\n</steer>"), "{sent}");
+    assert!(!sent.contains("<original_message>"), "{sent}");
 }

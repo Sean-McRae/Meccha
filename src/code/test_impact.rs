@@ -17,6 +17,7 @@ use super::outline;
 use super::{int_arg, language_of, rel};
 use crate::provider::ToolDef;
 use crate::tools::{AppState, ToolContext, ToolOutcome};
+use futures_util::future::BoxFuture;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -725,7 +726,11 @@ pub fn commands(root: &Path, selected: &[Selected]) -> Vec<TestCommand> {
 // The tool
 // ---------------------------------------------------------------------------
 
-pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(run_unboxed(ctx, input))
+}
+
+async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let given: Option<Vec<PathBuf>> = input.get("files").and_then(Value::as_array).map(|items| items.iter().filter_map(Value::as_str).map(|p| crate::config::resolve_user_path(p, &ctx.cwd)).collect());
     let max = int_arg(input, "max_tests", 30, 1, 200) as usize;
     let changed = changed_files(&ctx.cwd, &ctx.state, given).await;

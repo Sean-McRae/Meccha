@@ -19,6 +19,7 @@
 
 pub mod aim;
 mod board;
+pub mod hide;
 pub mod page;
 pub mod steps;
 pub mod watch;
@@ -81,8 +82,6 @@ struct Tab {
 #[derive(Default)]
 pub struct Pilot {
     tabs: Mutex<HashMap<String, Tab>>,
-    /// The last dialog the agent was told about.
-    dialog: Mutex<Value>,
 }
 
 /// Whether the tool answers this call through this layer.
@@ -284,8 +283,12 @@ impl Drive<'_> {
             }
         }
         let listens = json!({"expression": TAKES_KEYS_JS, "includeCommandLineAPI": true, "returnByValue": true});
-        let (tree, metrics, keys) =
-            tokio::join!(page.frame_tree(), page.send("Page.getLayoutMetrics", Value::Null), page.send("Runtime.evaluate", listens));
+        let (tree, metrics, keys, tabs) =
+            tokio::join!(page.frame_tree(), page.send("Page.getLayoutMetrics", Value::Null), page.send("Runtime.evaluate", listens), self.inst.refresh_targets());
+        // Chrome does not always say when a page got its title.
+        if let Some(t) = tabs.unwrap_or_default().into_iter().find(|t| t.target_id == page.target_id() && t.url == v.url && t.url != "about:blank" && !t.title.is_empty()) {
+            v.title = t.title;
+        }
         v.takes_keys = keys.is_ok_and(|k| k.pointer("/result/value") == Some(&Value::Bool(true)));
         let tree = tree.unwrap_or(Value::Null);
         if let Ok(m) = metrics {
@@ -297,25 +300,23 @@ impl Drive<'_> {
             }
         }
         v.document = tree.pointer("/frame/loaderId").and_then(Value::as_str).unwrap_or("").to_string();
+        // A password shown in clear is still one.
+        let known = self.tab(page.target_id());
+        if known.latest.as_ref().is_some_and(|l| l.document == v.document) {
+            let secret = |l: &&mut Line| !l.secret && l.index.and_then(|i| known.seen.get(&i)).is_some_and(|k| k.secret);
+            v.lines.iter_mut().chain(&mut v.covered).filter(secret).for_each(Line::conceal);
+        }
         let v = Arc::new(v);
         self.update(page.target_id(), |t| {
             let same = t.latest.as_ref().is_some_and(|l| l.document == v.document);
             let mut seen = if same { (*t.seen).clone() } else { BTreeMap::new() };
-            seen.extend(v.lines.iter().chain(&v.covered).filter_map(|l| l.index.map(|i| (i, l.clone()))));
+            seen.extend(v.controls().filter_map(|l| l.index.map(|i| (i, l.clone()))));
             t.seen = Arc::new(seen);
             t.latest = Some(v.clone());
         });
         // What is shown of the page is the page's, not ours.
         net::report_provenance(self.state, "GET /state", vec![v.url.clone()]);
         Ok((v, body))
-    }
-
-    /// Whether this dialog is news (and now it is told).
-    fn untold(&self, d: &Value) -> bool {
-        let mut told = self.pilot.dialog.lock().unwrap();
-        let new = *told != *d;
-        *told = d.clone();
-        new
     }
 
     /// The last capture, or a first one.
@@ -365,9 +366,6 @@ impl Drive<'_> {
                 head.insert(k.into(), x.clone());
             }
         }
-        if let Some(d) = body.get("last_dialog").filter(|d| truthy(d) && self.untold(d)) {
-            head.insert("last_dialog".into(), d.clone());
-        }
         let frames: Vec<Value> = body
             .get("cross_origin_frames")
             .and_then(Value::as_array)
@@ -378,7 +376,9 @@ impl Drive<'_> {
         if !frames.is_empty() {
             head.insert("frames".into(), json!(frames));
         }
-        let mut below = format!("--- page ---\n{}", v.show(STATE_BUDGET));
+        let mut told = watch::answered_dialogs(self.state, &self.inst);
+        told.push(format!("--- page ---\n{}", v.show(STATE_BUDGET)));
+        let mut below = told.join("\n");
         if v.lines.is_empty() {
             below.push_str(if v.pictures { "(no text or controls: the page is drawn, see shot)" } else { "(the page is empty)" });
         } else if v.pictures {
@@ -399,6 +399,7 @@ impl Drive<'_> {
         let mut watch = Watch::open(self.state, &self.inst, &page);
         self.state.ext::<Watched>().0.store(true, Ordering::Relaxed);
         let mut notes = Vec::new();
+        let _brisk = matches!(call.action.as_str(), "fill" | "batch").then(|| self.inst.cursor().map(|c| c.brisk()));
         let mut outcome = match call.action.as_str() {
             "fill" => self.fill(&call, &mut watch, &mut notes).await,
             "batch" => self.batch(&call, &mut watch, &mut notes).await,
@@ -426,6 +427,18 @@ impl Drive<'_> {
             "scroll" => self.scroll(&call).await,
             "select_dropdown" => self.select(&call, notes).await,
             "input" if self.disabled(&call) => Outcome::failed("that field is disabled; nothing typed"),
+            "click" => {
+                let mut o = self.send(&call).await;
+                // What was hit by the name the page view gives it, not by its markup.
+                let line = call.params.get("index").and_then(aim::as_index).and_then(|i| self.line(i)).filter(|l| !l.name.is_empty());
+                if let (Some(l), Some(Value::String(said))) = (line, o.body.get_mut("extracted_content")) {
+                    if let Some(desc) = said.strip_prefix("Clicked ") {
+                        let after = desc.find(". Automatically switched").map_or("", |i| &desc[i..]);
+                        *said = format!("Clicked {} \"{}\"{after}", l.role, page::cap(&l.name, 80));
+                    }
+                }
+                o
+            }
             _ => self.send(&call).await,
         }
     }
@@ -433,7 +446,6 @@ impl Drive<'_> {
     /// Wait for the page to come to rest and say what is different.
     async fn after(&self, page: &Page, before: Option<Arc<View>>, watch: &mut Watch, outcome: &Outcome, notes: Vec<String>) -> String {
         watch.settle(self.state).await;
-        let mut out = notes;
         let mut same_tab = true;
         if let Ok(now) = self.focused().await {
             if now.target_id() != page.target_id() {
@@ -450,7 +462,8 @@ impl Drive<'_> {
         if outcome.ok && same_tab && quiet(&looked, &before) && watch.linger(self.state, PATIENCE).await {
             looked = self.look().await;
         }
-        out.extend(watch.facts(self.state).await);
+        // What happened first: the notes can hold a whole page.
+        let mut out = watch.facts(self.state).await;
         for (id, url) in watch.new_tabs() {
             let tab = crate::browser::session::tab_id(&id);
             if self.inst.focused_target().as_deref() != Some(id.as_str()) {
@@ -463,15 +476,14 @@ impl Drive<'_> {
                 if watch.dialogs.is_empty() {
                     out.push(format!("({e})"));
                 }
+                out.extend(notes);
                 return out.join("\n");
             }
         };
         if let Some(n) = body.get("observer_note").and_then(|n| n.get("text")).and_then(Value::as_str) {
             out.push(format!("observer note: {n}"));
         }
-        if let Some(d) = body.get("last_dialog").filter(|d| truthy(d)) {
-            self.untold(d);
-        }
+        out.extend(notes);
         let before = if same_tab { before } else { self.inst.focused_target().and_then(|t| self.tab(&t).shown) };
         self.shown(&v);
         let around = outcome.body.get("found").and_then(Value::as_str).filter(|_| before.as_ref().is_some_and(|b| b.document == v.document));
@@ -562,7 +574,7 @@ const READ_JS: &str = r#"(() => {
     if (t === 'iframe') { try { if (n.contentDocument && n.contentDocument.body) n.contentDocument.body.childNodes.forEach(walk); } catch (_) {} }
     else if (n.shadowRoot) n.shadowRoot.childNodes.forEach(walk);
     else if (t === 'slot' && n.assignedNodes().length) n.assignedNodes().forEach(walk);
-    else if (t === 'textarea' || t === 'input') out.push(esc(n.type === 'password' ? '' : n.value || ''));
+    else if (t === 'textarea' || t === 'input') out.push(esc(n.type === 'password' || /(current|new)-password/i.test(n.getAttribute('autocomplete') || '') ? '' : n.value || ''));
     else n.childNodes.forEach(walk);
     out.push(`</${t}>`);
   };

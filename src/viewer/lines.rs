@@ -490,42 +490,7 @@ pub fn subagent_events(record: &SubagentRecord) -> Vec<Event> {
 
 // ── Text primitives ─────────────────────────────────────────────────────────
 
-/// Remove ANSI CSI escape sequences.
-pub fn strip_ansi(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for next in chars.by_ref() {
-                    if next.is_ascii_alphabetic() || next == '~' {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(ch);
-    }
-    out
-}
-
-/// Make arbitrary tool output safe to paint: drop control characters (other
-/// than tabs, which become spaces) and any escape sequences it carries.
-pub fn sanitize(text: &str) -> String {
-    let stripped = strip_ansi(text);
-    let mut out = String::with_capacity(stripped.len());
-    for ch in stripped.chars() {
-        match ch {
-            '\t' => out.push_str("    "),
-            '\n' => out.push('\n'),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
+pub use meccha_stage::clean::{clean as sanitize, strip as strip_ansi};
 
 /// Wrap text that may contain SGR styling to `width` columns. Explicit newlines
 /// are kept; words wrap at spaces and long tokens hard-break. Styling active at
@@ -1210,7 +1175,7 @@ pub fn compacted_block(ctx: &RenderCtx) -> Vec<String> {
 }
 
 pub fn thinking_block(text: &str, ctx: &RenderCtx) -> Vec<String> {
-    let mut out = vec![theme::style_hex(Some(theme::MUTED), None, "3", "✻ Thinking", ctx.color)];
+    let mut out = vec![theme::style_hex(Some(theme::MUTED), None, "3", "● Thinking", ctx.color)];
     let clean = sanitize(text);
     for line in clean.trim().lines() {
         if line.trim().is_empty() {

@@ -342,7 +342,11 @@ pub fn settle(q: &PendingQuestion, votes: &[Vote]) -> Settled {
 
 /// Decide `q` collectively (see the module docs). The caller takes the
 /// checkpoint and records the decision.
-pub async fn decide(ctx: &ToolContext, q: &PendingQuestion, auditor: &dyn Auditor) -> DecisionRecord {
+pub fn decide<'a>(ctx: &'a ToolContext, q: &'a PendingQuestion, auditor: &'a dyn Auditor) -> BoxFuture<'a, DecisionRecord> {
+    Box::pin(decide_unboxed(ctx, q, auditor))
+}
+
+async fn decide_unboxed(ctx: &ToolContext, q: &PendingQuestion, auditor: &dyn Auditor) -> DecisionRecord {
     let settings = ctx.runtime.loaded.settings.missions.clone();
     let question = format!("{} ({}): {}", q.id, q.header, q.question);
     let mut record = DecisionRecord { question_id: q.id.clone(), question: question.clone(), options: q.labels(), method: "collective".into(), ..Default::default() };

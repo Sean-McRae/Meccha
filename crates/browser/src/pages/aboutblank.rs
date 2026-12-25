@@ -20,6 +20,7 @@ pub fn valid_pages(instance: &BrowserInstance) -> Vec<super::super::session::Tar
                 || u == "about:blank"
                 || u.starts_with("http://")
                 || u.starts_with("https://")
+                || u.starts_with("file://")
         })
         .collect()
 }

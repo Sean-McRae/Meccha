@@ -99,7 +99,7 @@ impl Agent {
         for item in items {
             let m = &item.msg;
             if matches!(m.data, Some(Data::Steer)) && human(&m.author) {
-                self.apply_steer(tx, &m.text).await;
+                self.apply_steer(tx, &m.text);
                 auto_ack.push(m.id);
                 continue;
             }
@@ -203,12 +203,16 @@ impl Agent {
                     if !ours {
                         continue;
                     }
-                    match self.resolve_held_action(&held.id, action == "approve").await {
+                    if action == crate::mission::ALWAYS {
+                        self.allow_like_held(&held.id);
+                    }
+                    let approve = action != "deny";
+                    match self.resolve_held_action(&held.id, approve).await {
                         Some((note, _, ok)) => {
                             // A denial confirmed on screen when it was given
                             // needs no second line; what an approval did does.
                             let what = crate::theme::truncate_visible(held.summary.trim_matches('`'), 60);
-                            let line = match (action == "approve", ok) {
+                            let line = match (approve, ok) {
                                 (true, true) => Some(format!("Approved · ran {what}")),
                                 (true, false) => Some(format!("Approved · it did not succeed · {what}")),
                                 _ => (!crate::mission::acknowledged(store, m.id)).then(|| format!("Denied · {what}")),
@@ -257,6 +261,15 @@ impl Agent {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// "Allow for this mission" on held action `id`: calls like it run too.
+    /// Nothing for a call that is approved one at a time.
+    pub fn allow_like_held(&self, id: &str) {
+        let pending = crate::daemon::held::pending(&self.root_session_dir());
+        if let Some(h) = pending.iter().find(|h| h.id == id && !h.reach.for_call(&h.tool, &h.input, &self.runtime.cwd).is_once()) {
+            self.allow_for_mission(&h.tool, &h.input);
         }
     }
 
@@ -499,6 +512,10 @@ impl Agent {
             Some(Data::Held { action: held }) => {
                 let approve = match a.to_ascii_lowercase().as_str() {
                     "approve" | "yes" | "run" | "ok" => true,
+                    crate::mission::ALWAYS if m.actions.iter().any(|x| x.id == crate::mission::ALWAYS) => {
+                        self.allow_like_held(&held.id);
+                        true
+                    }
                     "deny" | "no" | "reject" => false,
                     other => return Err(anyhow!("{} takes approve or deny (got \"{other}\")", held.id)),
                 };

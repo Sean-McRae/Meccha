@@ -206,9 +206,9 @@ async fn shot_blank_flags_white_not_painted_and_clips_are_viewport_space() {
     assert!(body["bytes"].as_u64().unwrap() > 0);
     let path = body["path"].as_str().unwrap();
     assert_eq!(std::fs::metadata(path).unwrap().len(), body["bytes"].as_u64().unwrap());
-    assert!(path.ends_with("screenshot.png"), "fixed output path: {path}");
+    assert!(path.ends_with("screenshot-1.png"), "a numbered file: {path}");
     let again = d.shot(&[]).await;
-    assert_eq!(again["path"], body["path"], "the same file is overwritten");
+    assert!(again["path"].as_str().unwrap().ends_with("screenshot-2.png"), "the first picture stays: {again}");
 
     d.goto("painted.html").await;
     let body = d.shot(&[]).await;
@@ -324,7 +324,7 @@ async fn shot_rides_the_live_frame_store() {
     d.goto("animate.html").await;
     let first = d.shot(&[]).await;
     assert_eq!(first["frame"]["source"], "screencast", "{first}");
-    assert!(first["path"].as_str().unwrap().ends_with("screenshot.jpg"), "{first}");
+    assert!(first["path"].as_str().unwrap().ends_with(".jpg"), "{first}");
     let o = open(first["path"].as_str().unwrap());
     assert_eq!((o.width, o.height), (1280, 800));
     let asked = Instant::now();

@@ -445,3 +445,99 @@ async fn the_automatic_review_is_given_the_users_request() {
     assert_eq!(reviews.len(), 1, "one review of the turn");
     assert!(reviews[0].contains("<request>\\nadd two files:\\n  c.txt\\n  d.txt\\n</request>"), "{}", reviews[0]);
 }
+
+/// Asked for approval, it fails the test: nobody is at this dialog.
+struct NoDialogs;
+
+impl crate::ui::Prompter for NoDialogs {
+    fn ask_permission(&self, tool: &str, input: &Value, _reason: &str) -> crate::ui::PermissionChoice {
+        panic!("a dialog opened for {tool} {input}");
+    }
+    fn ask_question(&self, _questions: &Value) -> std::result::Result<String, String> {
+        panic!("a question opened");
+    }
+}
+
+/// A steward with a person at the prompt.
+fn attended(dir: &Path, url: &str) -> Agent {
+    let mut agent = steward_with(dir, url, |rt| {
+        rt.auto_verify = true;
+        rt.interactive = true;
+        rt.unattended = false;
+    });
+    agent.interactive = true;
+    agent.prompter = Arc::new(NoDialogs);
+    agent
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..400 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("never: {what}");
+}
+
+const REVIEWER: &str = "You check changes before they reach";
+const STEWARD: &str = "You are the steward under test.";
+
+#[tokio::test]
+async fn with_a_person_the_review_runs_beside_the_prompt_and_gives_way_to_it() {
+    let dir = repo(&[("a.txt", "one\n")]);
+    let server = MockServer::start(vec![]).await;
+    let endless = Reply::Trickle { content_type: "text/event-stream".into(), head: Vec::new(), piece: b": ping\n\n".to_vec(), every: std::time::Duration::from_millis(50) };
+    let seen = route(&server, vec![
+        (REVIEWER, vec![endless, text("c.txt:1 says two where three was asked")]),
+        (STEWARD, vec![
+            tool("Write", json!({"file_path": dir.path().join("c.txt"), "content": "two\n"})),
+            tool("Write", json!({"file_path": dir.path().join("d.txt"), "content": "two\n"})),
+            text("Both files are written."),
+            text("It says two."),
+            text("Fixed."),
+        ]),
+    ]);
+    let mut agent = attended(dir.path(), &server.url);
+    // The reviewer never answers, and the turn is over all the same.
+    let turn = agent.run_turn("write c and d", &None).await;
+    assert_eq!(turn.result, "Both files are written.");
+    until("the review starts", || bodies_for(&seen, REVIEWER).len() == 1).await;
+    assert!(agent.state.review.is_running());
+    // The next message stops it, and its files join the review after that.
+    let turn = agent.run_turn("what does d say?", &None).await;
+    assert_eq!(turn.result, "It says two.");
+    until("the second review ends", || agent.state.review.note().is_some()).await;
+    let reviews = bodies_for(&seen, REVIEWER);
+    assert_eq!(reviews.len(), 2);
+    assert!(reviews[1].contains("write c and d") && reviews[1].contains("what does d say?") && reviews[1].contains("- c.txt\\n- d.txt"), "{}", reviews[1]);
+    assert_eq!(agent.state.review.take_note(), Some(crate::agent::side_review::ReviewNote::Findings { files: 2 }));
+    // It started nothing by itself: the findings come with the next message.
+    assert_eq!(bodies_for(&seen, STEWARD).len(), 4);
+    agent.run_turn("carry on", &None).await;
+    let last = bodies_for(&seen, STEWARD).pop().unwrap();
+    let (asked, found) = (last.find("carry on").unwrap(), last.find("says two where three was asked").unwrap());
+    assert!(asked < found, "{last}");
+}
+
+#[tokio::test]
+async fn a_review_beside_the_prompt_never_opens_a_dialog() {
+    let dir = repo(&[("a.txt", "one\n")]);
+    let server = MockServer::start(vec![]).await;
+    let seen = route(&server, vec![
+        (REVIEWER, vec![tool("Bash", json!({"command": "touch made-by-review"})), text("No blocking issues found")]),
+        (STEWARD, vec![
+            tool("Write", json!({"file_path": dir.path().join("c.txt"), "content": "two\n"})),
+            tool("Write", json!({"file_path": dir.path().join("d.txt"), "content": "two\n"})),
+            text("Done."),
+        ]),
+    ]);
+    let mut agent = attended(dir.path(), &server.url);
+    agent.permissions.set_mode(PermissionMode::AcceptEdits);
+    agent.run_turn("write c and d", &None).await;
+    until("the review ends", || agent.state.review.note().is_some()).await;
+    assert_eq!(agent.state.review.take_note(), Some(crate::agent::side_review::ReviewNote::Clean { files: 2 }));
+    assert!(bodies_for(&seen, REVIEWER)[1].contains("cannot ask the user for approval"));
+    assert!(!dir.path().join("made-by-review").exists());
+    assert!(!crate::tools::registry::has_notices(&agent.session_id));
+}

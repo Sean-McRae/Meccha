@@ -7,6 +7,7 @@ use super::store::{Moved, Post};
 use super::Binding;
 use crate::provider::ToolDef;
 use crate::tools::{ToolContext, ToolOutcome};
+use futures_util::future::BoxFuture;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 
@@ -130,7 +131,11 @@ pub fn me(ctx: &ToolContext) -> Option<Binding> {
     None
 }
 
-pub async fn talk_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn talk_tool<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(talk_tool_unboxed(ctx, input))
+}
+
+async fn talk_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(me) = me(ctx) else {
         return ToolOutcome::err("Talk is only for missions and organizations: there is no one to talk to in this session.");
     };

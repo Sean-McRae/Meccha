@@ -14,6 +14,7 @@ use super::transport::{self, Framed, Inbox, Spawn};
 use super::{int_arg, language_of, rel, str_arg};
 use crate::provider::ToolDef;
 use crate::tools::{ToolContext, ToolOutcome};
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -614,7 +615,11 @@ fn launch_arguments(adapter: &str, program: &Path, args: &[String], cwd: &Path, 
     Value::Object(base)
 }
 
-pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(run_unboxed(ctx, input))
+}
+
+async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(action) = str_arg(input, "action") else { return ToolOutcome::err("Debug requires 'action'.") };
     let timeout = Duration::from_secs(int_arg(input, "timeout", 30, 1, 600));
     match action {

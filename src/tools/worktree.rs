@@ -12,6 +12,7 @@
 
 use super::{ToolContext, ToolOutcome};
 use crate::provider::ToolDef;
+use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -251,7 +252,11 @@ pub fn wants_isolation(input: &Value) -> bool {
 }
 
 /// `Agent` with `isolation: "worktree"`.
-pub async fn run_isolated(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn run_isolated<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(run_isolated_unboxed(ctx, input))
+}
+
+async fn run_isolated_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     if input.get("resume").and_then(|v| v.as_str()).is_some_and(|r| !r.trim().is_empty()) {
         return ToolOutcome::err("isolation=worktree starts a new agent; to continue one, resume it without isolation (it keeps working in its worktree).");
     }
@@ -336,7 +341,11 @@ async fn run_check(ctx: &ToolContext, entry: &Isolated, check: &str) -> (bool, S
     (!out.is_error && code == Some(0), tail.join("\n"))
 }
 
-pub async fn worktree_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn worktree_tool<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(worktree_tool_unboxed(ctx, input))
+}
+
+async fn worktree_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let action = input.get("action").and_then(|v| v.as_str()).unwrap_or("");
     if action == "list" {
         let Some(repo) = toplevel(&ctx.cwd) else {
@@ -437,7 +446,11 @@ struct Attempt {
     finished: std::time::Instant,
 }
 
-pub async fn best_of(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn best_of<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(best_of_unboxed(ctx, input))
+}
+
+async fn best_of_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(prompt) = input.get("prompt").and_then(|v| v.as_str()).filter(|p| !p.trim().is_empty()) else {
         return ToolOutcome::err("BestOf needs `prompt`.");
     };

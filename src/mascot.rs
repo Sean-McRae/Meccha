@@ -12,14 +12,11 @@
 //! ([`INTRO`]): the fox drops in from above, lands with a squash, turns a
 //! circle like a cat, and curls up. After that a [`Timeline`] adds idle life.
 //!
-//! The [`Animator`] repaints only the fox's cells while the composer waits
-//! for input. Each frame is one `write()` of `ESC 7`, cursor moves, the
-//! changed rows, `ESC 8`, so it never interleaves with rustyline's own
-//! writes and never moves the cursor.
+//! [`alive`] makes it a picture for the bottom of the screen
+//! (`crate::bottom`), which repaints its cells in place on the one clock.
 
 use std::io::IsTerminal;
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Canvas width in pixels (terminal columns).
@@ -150,39 +147,90 @@ const TAIL_FLICK: Patch = Patch { body: Body::Curled, x: 0, y: 6, rows: &["NN", 
 
 const PATCHES: [&Patch; 4] = [&STRIDE, &INHALE, &EAR_TWITCH, &TAIL_FLICK];
 
-pub type Rgb = (u8, u8, u8);
+use crate::theme::color::{mix, rgb_to_256};
+pub use crate::theme::color::Rgb;
 
 /// Eye-glow levels, brightest first.
 pub const GLOW_LEVELS: u8 = 5;
 
-fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
-    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    (f(a.0, b.0), f(a.1, b.1), f(a.2, b.2))
-}
+/// A coat: the color of each pixel character. `F` and `H` are the eyes and
+/// the gem at their dimmest, `1` to `3` the sleep "z"s, fading as they rise.
+pub type Coat = &'static [(u8, Rgb)];
+
+pub const TEAL: Coat = &[
+    (b'N', (0x20, 0x2a, 0x41)),
+    (b'T', (0x77, 0xd9, 0xd3)),
+    (b'L', (0xa9, 0xef, 0xe6)),
+    (b'D', (0x58, 0x9c, 0xb1)),
+    (b'B', (0x3e, 0x6f, 0x8b)),
+    (b'O', (0xf3, 0xbe, 0x75)),
+    (b'o', (0xd9, 0x89, 0x4a)),
+    (b'M', (0x1b, 0x30, 0x40)),
+    (b'E', (0xb4, 0xfe, 0xfc)),
+    (b'F', (0x6c, 0xd2, 0xdc)),
+    (b'e', (0x3f, 0x8f, 0xa0)),
+    (b'W', (0xf3, 0xf3, 0xee)),
+    (b'K', (0x19, 0x16, 0x28)),
+    (b'G', (0xff, 0xcf, 0x6a)),
+    (b'H', (0xd0, 0x8e, 0x34)),
+    (b'1', (0x9f, 0xdc, 0xe6)),
+    (b'2', (0x6f, 0xa9, 0xbf)),
+    (b'3', (0x4f, 0x78, 0x93)),
+];
+
+/// Drawn in ink, the gem its one color.
+pub const INK: Coat = &[
+    (b'N', (0x38, 0x34, 0x2d)),
+    (b'T', (0xb5, 0xad, 0x9d)),
+    (b'L', (0xd6, 0xcf, 0xc0)),
+    (b'D', (0x8a, 0x83, 0x74)),
+    (b'B', (0x66, 0x60, 0x54)),
+    (b'O', (0xd6, 0xcf, 0xc0)),
+    (b'o', (0x8a, 0x83, 0x74)),
+    (b'M', (0x2b, 0x28, 0x22)),
+    (b'E', (0xfb, 0xf6, 0xe8)),
+    (b'F', (0xd0, 0xc9, 0xb8)),
+    (b'e', (0x7a, 0x73, 0x65)),
+    (b'W', (0xf3, 0xef, 0xe4)),
+    (b'K', (0x1b, 0x1a, 0x17)),
+    (b'G', (0xe3, 0xad, 0x62)),
+    (b'H', (0xb0, 0x7c, 0x38)),
+    (b'1', (0xbd, 0xb6, 0xa7)),
+    (b'2', (0x96, 0x8f, 0x81)),
+    (b'3', (0x73, 0x6d, 0x61)),
+];
+
+pub const BLUE: Coat = &[
+    (b'N', (0x15, 0x24, 0x38)),
+    (b'T', (0x56, 0xb4, 0xe9)),
+    (b'L', (0x9b, 0xd4, 0xf5)),
+    (b'D', (0x2f, 0x7f, 0xb8)),
+    (b'B', (0x1f, 0x5a, 0x8a)),
+    (b'O', (0xff, 0x9a, 0x3d)),
+    (b'o', (0xd8, 0x74, 0x1a)),
+    (b'M', (0x10, 0x20, 0x33)),
+    (b'E', (0xff, 0xf6, 0xb8)),
+    (b'F', (0xf0, 0xdc, 0x5a)),
+    (b'e', (0x4a, 0x86, 0xb0)),
+    (b'W', (0xf3, 0xf6, 0xfa)),
+    (b'K', (0x0e, 0x13, 0x1a)),
+    (b'G', (0xff, 0x9a, 0x3d)),
+    (b'H', (0xc8, 0x6a, 0x18)),
+    (b'1', (0x9b, 0xd4, 0xf5)),
+    (b'2', (0x5f, 0x9c, 0xc4)),
+    (b'3', (0x44, 0x70, 0x92)),
+];
 
 /// Color of a pixel character at a glow level (0 = brightest).
-pub fn palette(ch: u8, glow: u8) -> Option<Rgb> {
+fn palette(coat: Coat, ch: u8, glow: u8) -> Option<Rgb> {
+    let of = |ch: u8| coat.iter().find(|(name, _)| *name == ch).map(|(_, rgb)| *rgb);
+    let dim = match ch {
+        b'E' => b'F',
+        b'G' => b'H',
+        _ => return of(ch),
+    };
     let t = glow.min(GLOW_LEVELS - 1) as f32 / (GLOW_LEVELS - 1) as f32;
-    Some(match ch {
-        b'N' => (0x20, 0x2a, 0x41),
-        b'T' => (0x77, 0xd9, 0xd3),
-        b'L' => (0xa9, 0xef, 0xe6),
-        b'D' => (0x58, 0x9c, 0xb1),
-        b'B' => (0x3e, 0x6f, 0x8b),
-        b'O' => (0xf3, 0xbe, 0x75),
-        b'o' => (0xd9, 0x89, 0x4a),
-        b'M' => (0x1b, 0x30, 0x40),
-        b'E' => mix((0xb4, 0xfe, 0xfc), (0x6c, 0xd2, 0xdc), t),
-        b'e' => (0x3f, 0x8f, 0xa0),
-        b'W' => (0xf3, 0xf3, 0xee),
-        b'K' => (0x19, 0x16, 0x28),
-        b'G' => mix((0xff, 0xcf, 0x6a), (0xd0, 0x8e, 0x34), t),
-        // Sleep "z"s, fading as they rise.
-        b'1' => (0x9f, 0xdc, 0xe6),
-        b'2' => (0x6f, 0xa9, 0xbf),
-        b'3' => (0x4f, 0x78, 0x93),
-        _ => return None,
-    })
+    Some(mix(of(ch)?, of(dim)?, t))
 }
 
 // ── Poses ───────────────────────────────────────────────────────────────────
@@ -383,30 +431,7 @@ pub enum Depth {
     Ansi256,
 }
 
-/// Nearest xterm-256 color (the 6×6×6 cube or the grey ramp).
-pub fn rgb_to_256((r, g, b): Rgb) -> u8 {
-    const LEVELS: [i32; 6] = [0, 95, 135, 175, 215, 255];
-    let near = |v: u8| {
-        (0..6)
-            .min_by_key(|&i| (LEVELS[i] - v as i32).abs())
-            .unwrap_or(0)
-    };
-    let (ri, gi, bi) = (near(r), near(g), near(b));
-    let cube = (LEVELS[ri], LEVELS[gi], LEVELS[bi]);
-    let dist = |c: (i32, i32, i32)| {
-        (c.0 - r as i32).pow(2) + (c.1 - g as i32).pow(2) + (c.2 - b as i32).pow(2)
-    };
-    let avg = (r as i32 + g as i32 + b as i32) / 3;
-    let grey_index = ((avg - 8).max(0) / 10).min(23);
-    let grey = 8 + grey_index * 10;
-    if dist((grey, grey, grey)) < dist(cube) {
-        232 + grey_index as u8
-    } else {
-        16 + 36 * ri as u8 + 6 * gi as u8 + bi as u8
-    }
-}
-
-/// Hand-picked xterm-256 colors where the nearest one would blur shades
+/// Hand-picked xterm-256 colors of the teal coat where the nearest one would blur shades
 /// together or shift their hue (the outline and mask would both become one
 /// grey, the deep shade purple).
 const ANSI256: [(u8, u8); 6] = [(b'N', 236), (b'M', 234), (b'L', 159), (b'D', 67), (b'B', 24), (b'O', 215)];
@@ -416,7 +441,7 @@ fn sgr_color(rgb: Rgb, depth: Depth, fg: bool) -> String {
     match depth {
         Depth::TrueColor => format!("{lead};2;{};{};{}", rgb.0, rgb.1, rgb.2),
         Depth::Ansi256 => {
-            let picked = ANSI256.iter().find(|(ch, _)| palette(*ch, 0) == Some(rgb)).map(|&(_, n)| n);
+            let picked = ANSI256.iter().find(|(ch, _)| palette(TEAL, *ch, 0) == Some(rgb)).map(|&(_, n)| n);
             format!("{lead};5;{}", picked.unwrap_or_else(|| rgb_to_256(rgb)))
         }
     }
@@ -429,6 +454,7 @@ pub struct Painter {
     /// The theme's canvas color, used for transparent pixels (else the
     /// terminal's default background).
     pub canvas: Option<Rgb>,
+    pub coat: Coat,
 }
 
 impl Painter {
@@ -444,7 +470,7 @@ impl Painter {
     }
 
     fn render(&self, grid: &Grid, glow: u8) -> Vec<String> {
-        let color = |ch: u8| palette(ch, glow);
+        let color = |ch: u8| palette(self.coat, ch, glow);
         let clear_bg = match self.canvas {
             Some(rgb) => sgr_color(rgb, self.depth, false),
             None => "49".to_string(),
@@ -504,10 +530,10 @@ pub fn motion(color: bool, tty: bool, no_animation: bool) -> Motion {
 pub fn current_motion(color: bool) -> Motion {
     // The fox is drawn in color; monochrome terminals get the text-only box.
     let color = color && !crate::theme::monochrome();
-    let off = std::env::var("MECCHA_NO_ANIMATION")
-        .map(|v| !v.is_empty() && v != "0")
-        .unwrap_or(false);
-    motion(color, std::io::stdout().is_terminal(), off)
+    if crate::motion::screen_reader() || crate::theme::choice().theme.coat.is_none() {
+        return Motion::Hidden;
+    }
+    motion(color, std::io::stdout().is_terminal(), !crate::motion::travels())
 }
 
 /// The terminal's height, if known.
@@ -518,15 +544,7 @@ pub fn term_rows() -> Option<usize> {
 /// The painter for this terminal.
 pub fn current_painter() -> Painter {
     let depth = if crate::theme::use_truecolor() { Depth::TrueColor } else { Depth::Ansi256 };
-    let canvas = crate::theme::active_background().and_then(|hex| {
-        let hex = hex.trim_start_matches('#');
-        let parse = |s: &str| u8::from_str_radix(s, 16).ok();
-        if hex.len() != 6 {
-            return None;
-        }
-        Some((parse(&hex[0..2])?, parse(&hex[2..4])?, parse(&hex[4..6])?))
-    });
-    Painter { depth, canvas }
+    Painter { depth, canvas: crate::theme::active_canvas(), coat: crate::theme::choice().theme.coat.unwrap_or(TEAL) }
 }
 
 // ── Intro ───────────────────────────────────────────────────────────────────
@@ -840,58 +858,6 @@ pub fn printed_rows(text: &str, cols: usize) -> usize {
         .sum()
 }
 
-/// True when the fox's top row is still on screen. `rows_up` is how far the
-/// fox's top row is above the prompt row; `extent` is the most rows the
-/// composer has ever drawn below the prompt row (scrolling only happens when
-/// those run past the bottom, and then the prompt row sits at
-/// `rows - 1 - extent` at the highest).
-pub fn fits(term_rows: usize, rows_up: usize, extent: usize) -> bool {
-    term_rows > rows_up + extent
-}
-
-/// Where the fox sits relative to the composer's prompt row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Placement {
-    /// Rows from the fox's top row down to the prompt row.
-    pub rows_up: usize,
-    /// Zero-based column of the fox's left edge.
-    pub col: usize,
-}
-
-/// What the composer looks like right now (read by the animator each tick).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Gate {
-    /// Nothing typed, no search, no paste: the fox may move.
-    pub idle: bool,
-    /// The cursor is on the prompt row (input fits on one row).
-    pub on_prompt_row: bool,
-    /// Most rows ever drawn below the prompt row.
-    pub extent: usize,
-    /// Anything that changes what rustyline draws; a frame is painted only
-    /// when this was the same one tick earlier, so the cursor has settled.
-    pub key: String,
-}
-
-/// The escape sequence that paints `rows` (changed ones only) `rows_up`
-/// rows above the cursor, leaving the cursor where it was.
-pub fn frame_bytes(previous: &[String], rows: &[String], place: Placement) -> Option<String> {
-    let changed: Vec<usize> = (0..rows.len()).filter(|&i| previous.get(i) != Some(&rows[i])).collect();
-    if changed.is_empty() {
-        return None;
-    }
-    let mut out = String::from("\x1b7");
-    for i in changed {
-        let up = place.rows_up.saturating_sub(i);
-        if up == 0 {
-            continue;
-        }
-        out.push_str(&format!("\x1b8\x1b[{up}A\x1b[{}G", place.col + 1));
-        out.push_str(&rows[i]);
-    }
-    out.push_str("\x1b8");
-    Some(out)
-}
-
 fn term_size() -> Option<(usize, usize)> {
     for fd in [libc::STDOUT_FILENO, libc::STDIN_FILENO, libc::STDERR_FILENO] {
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
@@ -902,224 +868,83 @@ fn term_size() -> Option<(usize, usize)> {
     None
 }
 
-/// One `write()` so the frame never interleaves with other writers.
-fn write_once(bytes: &[u8]) {
-    let mut done = 0;
-    // A tty write is atomic against other writers; only retry on EINTR or a
-    // short write (rare, and then the rest still lands in order).
-    while done < bytes.len() {
-        let n = unsafe { libc::write(libc::STDOUT_FILENO, bytes[done..].as_ptr().cast(), bytes.len() - done) };
-        if n < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
+// ── Life ────────────────────────────────────────────────────────────────────
+
+/// Left alone this long after a session opens, the fox falls asleep: nothing
+/// moves, and an idle session writes nothing.
+const AWAKE_MS: u64 = 60_000;
+/// Frame interval during the intro (~18 fps) and while idling.
+const INTRO_TICK: u64 = 55;
+const TICK: u64 = 100;
+
+/// The fox moving on the screen's clock.
+struct Life {
+    timeline: Timeline,
+    started: Instant,
+    /// The pose that follows, once it was looked up.
+    coming: Option<(u64, Pose)>,
+    pose: Pose,
+}
+
+impl Life {
+    /// The pose at `now`, and when the next one follows. `typed`: something
+    /// stands in the prompt, so the fox holds still, and what is left of the
+    /// intro is skipped.
+    fn at(&mut self, now: Instant, typed: bool) -> (Pose, Option<Instant>) {
+        let t = now.saturating_duration_since(self.started).as_millis() as u64;
+        let asleep = Pose { lids: Lids::Closed, ..Pose::default() };
+        if typed || t >= AWAKE_MS {
+            self.timeline.finish_intro(t);
+            self.coming = None;
+            self.pose = if typed { Pose::default() } else { asleep };
+            return (self.pose, None);
+        }
+        match self.coming {
+            Some((at, pose)) if t >= at => self.pose = pose,
+            Some((at, _)) => return (self.pose, Some(self.started + Duration::from_millis(at))),
+            None => self.pose = self.timeline.pose(t),
+        }
+        // Look ahead to the next change, so nothing wakes up for a frame
+        // that looks the same.
+        let mut at = t;
+        let next = loop {
+            at += if self.timeline.in_intro(at) { INTRO_TICK } else { TICK };
+            if at >= AWAKE_MS {
+                break (AWAKE_MS, asleep);
             }
-            return;
-        }
-        done += n as usize;
-    }
-}
-
-// ── Animator ────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Run {
-    Running,
-    Paused,
-    Stopped,
-}
-
-struct State {
-    run: Run,
-    /// Rows as last painted on screen.
-    shown: Vec<String>,
-    /// Gate key seen on the previous tick.
-    last_key: Option<String>,
-}
-
-struct Inner {
-    state: Mutex<State>,
-    wake: Condvar,
-    place: Placement,
-    painter: Painter,
-    size: (usize, usize),
-    gate: Box<dyn Fn() -> Gate + Send + Sync>,
-}
-
-impl Inner {
-    /// Paint `rows` at `place` if the fox is still on screen.
-    fn paint(&self, state: &mut State, rows: Vec<String>, place: Placement, extent: usize) {
-        let Some(size) = term_size() else { return };
-        // Visibility depends on the prompt row, wherever the cursor is now.
-        if size != self.size || !fits(size.1, self.place.rows_up, extent) {
-            return;
-        }
-        if let Some(bytes) = frame_bytes(&state.shown, &rows, place) {
-            write_once(bytes.as_bytes());
-            state.shown = rows;
-        }
-    }
-}
-
-/// Animates the fox in place while the composer is idle.
-pub struct Animator {
-    inner: Arc<Inner>,
-    thread: Option<JoinHandle<()>>,
-}
-
-/// Frame interval during the intro (~18 fps).
-const INTRO_TICK: Duration = Duration::from_millis(55);
-/// Frame interval while idling; most ticks change nothing and write nothing.
-const TICK: Duration = Duration::from_millis(100);
-
-impl Animator {
-    /// Start animating, paused. `shown` is the frame already on screen;
-    /// `gate` reports the composer's state.
-    pub fn start(
-        place: Placement,
-        painter: Painter,
-        shown: Vec<String>,
-        gate: Box<dyn Fn() -> Gate + Send + Sync>,
-    ) -> Option<Animator> {
-        let size = term_size()?;
-        let inner = Arc::new(Inner {
-            state: Mutex::new(State { run: Run::Paused, shown, last_key: None }),
-            wake: Condvar::new(),
-            place,
-            painter,
-            size,
-            gate,
-        });
-        let worker = inner.clone();
-        let thread = std::thread::Builder::new()
-            .name("meccha-fox".into())
-            .spawn(move || animate(worker))
-            .ok()?;
-        Some(Animator { inner, thread: Some(thread) })
-    }
-
-    /// Let the fox move (the composer is on screen).
-    pub fn resume(&self) {
-        let mut state = self.inner.state.lock().unwrap();
-        if state.run == Run::Paused {
-            state.run = Run::Running;
-            state.last_key = None;
-        }
-        self.inner.wake.notify_all();
-    }
-
-    /// Stop painting until [`resume`](Self::resume). When this returns no
-    /// frame is being written.
-    pub fn pause(&self) {
-        let mut state = self.inner.state.lock().unwrap();
-        if state.run == Run::Running {
-            state.run = Run::Paused;
-        }
-        self.inner.wake.notify_all();
-    }
-
-    /// Stop for good, first putting the resting frame back if anything else
-    /// is showing (mid-intro, a blink, a doze). `rows_up` is how far the
-    /// fox's top row now is above the cursor.
-    pub fn settle(mut self, rows_up: usize) {
-        {
-            let mut state = self.inner.state.lock().unwrap();
-            state.run = Run::Stopped;
-            let rest = self.inner.painter.rows(Pose::default());
-            if state.shown != rest {
-                let extent = (self.inner.gate)().extent;
-                let place = Placement { rows_up, ..self.inner.place };
-                self.inner.paint(&mut state, rest, place, extent);
+            let pose = self.timeline.pose(at);
+            if pose != self.pose {
+                break (at, pose);
             }
-            self.inner.wake.notify_all();
-        }
-        self.join();
-    }
-
-    /// Stop for good without painting.
-    pub fn stop(mut self) {
-        self.halt();
-    }
-
-    fn halt(&mut self) {
-        if let Ok(mut state) = self.inner.state.lock() {
-            state.run = Run::Stopped;
-        }
-        self.inner.wake.notify_all();
-        self.join();
-    }
-
-    fn join(&mut self) {
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-impl Drop for Animator {
-    fn drop(&mut self) {
-        self.halt();
-    }
-}
-
-fn animate(inner: Arc<Inner>) {
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x5eed);
-    let mut timeline = Timeline::new(seed);
-    let started = Instant::now();
-    // Rendering is skipped when the pose has not changed.
-    let mut last: Option<(Pose, Vec<String>)> = None;
-    let mut state = inner.state.lock().unwrap();
-    loop {
-        match state.run {
-            Run::Stopped => return,
-            Run::Paused => {
-                state = inner.wake.wait(state).unwrap();
-                continue;
-            }
-            Run::Running => {}
-        }
-        let gate = (inner.gate)();
-        // A resize reflows the screen, and a fox scrolled off the top never
-        // comes back (the composer's extent only grows): stop for good.
-        if term_size() != Some(inner.size) || !fits(inner.size.1, inner.place.rows_up, gate.extent) {
-            state.run = Run::Stopped;
-            return;
-        }
-        let t = started.elapsed().as_millis() as u64;
-        // Typing holds the fox at rest, and skips whatever is left of the
-        // intro.
-        let pose = if gate.idle {
-            timeline.pose(t)
-        } else {
-            timeline.finish_intro(t);
-            Pose::default()
         };
-        let settled = state.last_key.as_deref() == Some(gate.key.as_str());
-        state.last_key = Some(gate.key.clone());
-        if settled && gate.on_prompt_row {
-            let rows = match &last {
-                Some((shown, rows)) if *shown == pose => rows.clone(),
-                _ => inner.painter.rows(pose),
-            };
-            last = Some((pose, rows.clone()));
-            inner.paint(&mut state, rows, inner.place, gate.extent);
-        }
-        let tick = if timeline.in_intro(t) { INTRO_TICK } else { TICK };
-        state = inner.wake.wait_timeout(state, tick).unwrap().0;
+        self.coming = Some(next);
+        (self.pose, Some(self.started + Duration::from_millis(next.0)))
     }
+}
+
+/// The fox as something that moves in the text above the prompt: its first
+/// row is `up` rows above the region, its left edge in column `col`.
+/// `typed` tells whether something stands in the prompt.
+pub(crate) fn alive(up: usize, col: usize, painter: Painter, shown: Vec<String>, typed: fn() -> bool) -> meccha_stage::Picture {
+    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0x5eed, |d| d.as_nanos() as u64);
+    let life = Mutex::new(Life { timeline: Timeline::new(seed), started: Instant::now(), coming: None, pose: Pose::default() });
+    let rest = painter.rows(Pose::default());
+    let draw = move |now: Instant| {
+        let (pose, next) = life.lock().unwrap_or_else(|p| p.into_inner()).at(now, typed());
+        (painter.rows(pose), next)
+    };
+    meccha_stage::Picture { up, col, draw: Arc::new(draw), rest, shown }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const TRUE: Painter = Painter { depth: Depth::TrueColor, canvas: None };
+    const TRUE: Painter = Painter { depth: Depth::TrueColor, canvas: None, coat: TEAL };
     const BODIES: [Body; 5] = [Body::Front, Body::Crouch, Body::Side, Body::Back, Body::Curled];
 
     fn known(c: u8) -> bool {
-        c == b'.' || palette(c, 0).is_some()
+        c == b'.' || [TEAL, INK, BLUE].iter().all(|coat| palette(coat, c, 0).is_some())
     }
 
     #[test]
@@ -1166,7 +991,7 @@ mod tests {
         // Ear tips: the outline color under the transparent background.
         let ears = &rows[REST_Y as usize / 2];
         assert!(ears.contains("\x1b[0;38;2;32;42;65;49m▄"), "{ears:?}");
-        let mut p = Painter { depth: Depth::TrueColor, canvas: Some((1, 2, 3)) };
+        let mut p = Painter { depth: Depth::TrueColor, canvas: Some((1, 2, 3)), coat: TEAL };
         assert!(p.rows(Pose::default())[0].starts_with("\x1b[0;48;2;1;2;3m "));
         p.depth = Depth::Ansi256;
         let rows = p.rows(Pose::default());
@@ -1348,31 +1173,22 @@ mod tests {
     }
 
     #[test]
-    fn fits_needs_room_for_fox_and_composer() {
-        // Fox top 12 rows above the prompt, rule and footer below: 15 rows.
-        assert!(fits(15, 12, 2));
-        assert!(!fits(14, 12, 2));
-        // A menu that once opened 10 rows below needs that room too.
-        assert!(!fits(20, 12, 10));
-    }
-
-    #[test]
-    fn frames_repaint_changed_rows_relative_to_the_cursor() {
-        let place = Placement { rows_up: 14, col: 2 };
-        let rest = TRUE.rows(Pose::default());
-        let blink = TRUE.rows(Pose { lids: Lids::Closed, ..Pose::default() });
-        assert_eq!(frame_bytes(&rest, &rest, place), None);
-        let bytes = frame_bytes(&rest, &blink, place).unwrap();
-        assert!(bytes.starts_with("\x1b7"));
-        assert!(bytes.ends_with("\x1b8"));
-        // Eyes are on sprite rows 5-6, canvas rows 6-7: terminal row 3.
-        let eye_row = (REST_Y as usize + 5) / 2;
-        assert!(bytes.contains(&format!("\x1b8\x1b[{}A\x1b[3G", 14 - eye_row)), "{bytes:?}");
-        assert!(!bytes.contains('\n'));
-        assert!(!bytes.contains("\x1b[14A"));
-        // Nothing painted on screen yet: every row.
-        let all = frame_bytes(&[], &rest, place).unwrap();
-        assert_eq!(all.matches("\x1b8\x1b[").count(), ROWS);
+    fn the_fox_wakes_only_to_change_and_then_rests_for_good() {
+        let started = Instant::now();
+        let mut life = Life { timeline: Timeline::new(7), started, coming: None, pose: Pose::default() };
+        let (mut now, mut last, mut frames) = (started, None, 0);
+        while let (pose, Some(next)) = life.at(now, false) {
+            assert_ne!(Some(pose), last, "woke for nothing");
+            assert!(next > now);
+            (now, last, frames) = (next, Some(pose), frames + 1);
+        }
+        assert!(frames > 40, "{frames}");
+        assert_eq!(life.at(now + Duration::from_secs(3600), false), (Pose { lids: Lids::Closed, ..Pose::default() }, None));
+        // Typing puts it to rest at once.
+        let mut life = Life { timeline: Timeline::new(7), started, coming: None, pose: Pose::default() };
+        life.at(started, false);
+        assert_eq!(life.at(started + Duration::from_millis(80), true), (Pose::default(), None));
+        assert!(!life.timeline.in_intro(90));
     }
 
     #[test]
@@ -1408,7 +1224,7 @@ mod preview {
     #[test]
     #[ignore]
     fn preview_frames() {
-        let painter = Painter { depth: Depth::TrueColor, canvas: None };
+        let painter = Painter { depth: Depth::TrueColor, canvas: None, coat: TEAL };
         let intro: Vec<Vec<String>> =
             (0..intro_ms()).step_by(110).map(|t| painter.rows(intro_pose(t).unwrap())).collect();
         for chunk in intro.chunks(6) {

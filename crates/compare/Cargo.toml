@@ -1,0 +1,12 @@
+[package]
+name = "meccha-compare"
+version.workspace = true
+edition.workspace = true
+description = "Exact facts about a file, and the exact differences between two"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+serde_json = { version = "=1.0.134", features = ["preserve_order"] }
+similar = "=2.6.0"

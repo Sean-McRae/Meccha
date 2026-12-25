@@ -14,6 +14,7 @@
 use super::{board, discovery, worktree, Assignment, OrgState, Scope};
 use crate::context::AgentDef;
 use crate::tools::ToolContext;
+use futures_util::future::BoxFuture;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -598,7 +599,11 @@ fn guidance_for(ctx: &ToolContext, org: &OrgState, task: &board::Task, scope: &[
 
 /// `Board action=run`: run the planner's ready tasks, round after round,
 /// until none is ready (or `limit` tasks ran).
-pub async fn run(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<String> {
+pub fn run<'a>(ctx: &'a ToolContext, org: &'a OrgState, input: &'a Value) -> BoxFuture<'a, Result<String>> {
+    Box::pin(run_unboxed(ctx, org, input))
+}
+
+async fn run_unboxed(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<String> {
     let settings = ctx.runtime.loaded.settings.org.clone();
     let dir = org.path();
     let parent = planner_task(ctx)?;
@@ -1005,7 +1010,11 @@ pub(crate) async fn run_one_in(ctx: &ToolContext, cwd: &Path, description: &str,
 /// `Board action=brainstorm`: blind generation, pooled (near-duplicates of
 /// each other and of the graveyard dropped), ranked by a pairwise
 /// tournament judged against the charter.
-pub async fn brainstorm(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<String> {
+pub fn brainstorm<'a>(ctx: &'a ToolContext, org: &'a OrgState, input: &'a Value) -> BoxFuture<'a, Result<String>> {
+    Box::pin(brainstorm_unboxed(ctx, org, input))
+}
+
+async fn brainstorm_unboxed(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<String> {
     if ctx.depth != 0 {
         bail!("only the steward brainstorms");
     }
@@ -1121,7 +1130,11 @@ pub async fn brainstorm(ctx: &ToolContext, org: &OrgState, input: &Value) -> Res
 
 /// `Board action=investigate`: one read-only investigator per hypothesis,
 /// each looking for evidence for and against its own.
-pub async fn investigate(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<String> {
+pub fn investigate<'a>(ctx: &'a ToolContext, org: &'a OrgState, input: &'a Value) -> BoxFuture<'a, Result<String>> {
+    Box::pin(investigate_unboxed(ctx, org, input))
+}
+
+async fn investigate_unboxed(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<String> {
     if ctx.depth != 0 && super::dispatch::planner_task(ctx).is_err() {
         bail!("only the steward and sub-stewards start investigations");
     }

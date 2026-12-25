@@ -10,9 +10,10 @@
 use crate::browser::dom::clickable::is_interactive;
 use crate::browser::dom::filter::{SimpIdx, SimplifiedTree};
 use crate::browser::dom::selector_map::SelectorMap;
-use crate::browser::dom::snapshot::DomRect;
 use crate::browser::dom::tree::{DomTree, NodeIdx, DOCUMENT_FRAGMENT_NODE, ELEMENT_NODE, TEXT_NODE};
+use crate::browser::input::secret::is_secret;
 use crate::browser::pyfmt::py_str;
+use super::board::Placed;
 use std::collections::HashMap;
 
 /// Longest name or text printed for one control.
@@ -27,6 +28,10 @@ const OPTIONS_SHOWN: usize = 12;
 const GRID_SEARCH: usize = 1_500;
 /// What a line that holds a whole grid calls itself.
 const GRID: &str = "grid";
+/// A changed grid longer than this shows only the rows that differ.
+const GRID_WHOLE: usize = 1_500;
+/// The value of a secret field that has one.
+pub const FILLED: &str = "(filled)";
 
 /// One line of the view.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -44,6 +49,10 @@ pub struct Line {
     pub also: Vec<String>,
     /// It has the keyboard focus.
     pub focused: bool,
+    /// What is typed into it is a secret.
+    pub secret: bool,
+    /// Row and column, for a control that is a cell of a grid.
+    pub cell: Option<(usize, usize)>,
 }
 
 impl Line {
@@ -72,7 +81,17 @@ impl Line {
 
     /// The same control in another render of the page.
     pub fn same_control(&self, o: &Line) -> bool {
-        self.role == o.role && self.name == o.name
+        self.role == o.role && self.name == o.name && self.cell == o.cell
+    }
+
+    /// Whatever the page shows of a secret now, its value is not repeated.
+    pub fn conceal(&mut self) {
+        self.secret = true;
+        if let Some(at) = self.text.find(" = \"").map(|i| i + 4) {
+            if let Some(end) = self.text[at..].rfind('"') {
+                self.text.replace_range(at..at + end, FILLED);
+            }
+        }
     }
 }
 
@@ -91,6 +110,8 @@ pub struct View {
     pub takes_keys: bool,
     /// Controls something opaque is painted over.
     pub covered: Vec<Line>,
+    /// Controls that are cells of a grid: the grid's own line prints them.
+    pub cells: Vec<Line>,
     /// There is a canvas or video: what it shows is not in the lines.
     pub pictures: bool,
 }
@@ -113,6 +134,7 @@ struct Render<'a> {
     /// Text not yet printed, and whether a cell boundary was crossed.
     run: String,
     covered: Vec<Line>,
+    cells: Vec<Line>,
     pictures: bool,
 }
 
@@ -299,8 +321,11 @@ impl Render<'_> {
             also.push(own.clone());
         }
         let snap = n.snapshot.as_ref();
-        let value = if role == "password" {
-            snap.and_then(|s| s.input_value.as_ref()).filter(|v| !v.is_empty()).map(|_| "(filled)".to_string())
+        let secret = is_secret(n.attr("type"), n.attr("autocomplete")) && matches!(n.tag.as_str(), "input" | "textarea");
+        let value = if secret {
+            let has = |v: Option<&String>| v.is_some_and(|v| !v.is_empty());
+            let filled = has(n.ax_node.as_ref().and_then(|a| a.value.as_ref())) || has(snap.and_then(|s| s.input_value.as_ref()));
+            filled.then(|| FILLED.to_string())
         } else if editable {
             Some(own.clone())
         } else if n.tag == "select" {
@@ -401,7 +426,7 @@ impl Render<'_> {
         if let Some(l) = label.filter(|l| *l != name) {
             also.push(l);
         }
-        Line { index: sn.selector_index, depth, text: t, role, name, also, focused: on("focused") }
+        Line { index: sn.selector_index, depth, text: t, role, name, also, focused: on("focused"), secret, cell: None }
     }
 
     fn options(&self, i: NodeIdx, out: &mut Vec<String>) {
@@ -419,31 +444,74 @@ impl Render<'_> {
         }
     }
 
-    /// The texts under `s` with where they stand, or `None` when it holds a
-    /// control: that keeps its own line and number.
-    fn placed_texts(&self, s: SimpIdx, out: &mut Vec<(DomRect, String)>) -> Option<()> {
+    /// A control as a cell of a board: a square, a key, a day. Not a field,
+    /// which needs its own line, nor one with controls inside.
+    fn cell(&self, s: SimpIdx) -> Option<(Placed, Line)> {
+        let bounds = self.tree.node(self.simp.nodes[s].original).snapshot.as_ref()?.bounds?;
+        let l = self.control(s, 0);
+        if l.is_field() || l.role == "iframe" || self.holds_control(s) {
+            return None;
+        }
+        let mut own = String::new();
+        self.own_text(s, &mut own);
+        let own = squash(&own);
+        let fits = |t: &&str| t.chars().count() <= super::board::CELL_CAP;
+        let mut text = Some(l.name.as_str()).filter(fits).or(Some(own.as_str()).filter(|t| !t.is_empty()).filter(fits))?.to_string();
+        for state in l.text.rsplit('"').next().unwrap_or("").split(' ') {
+            if matches!(state, "disabled" | "pressed" | "selected" | "current" | "expanded") {
+                text = format!("{text} {state}").trim_start().to_string();
+            }
+        }
+        Some((Placed { at: bounds, text, index: l.index }, l))
+    }
+
+    fn holds_control(&self, s: SimpIdx) -> bool {
+        self.simp.nodes[s].children.iter().any(|&c| {
+            self.simp.nodes[c].selector_index.is_some() && !self.merges(c) && !self.layout(c) || self.holds_control(c)
+        })
+    }
+
+    /// The texts and plain controls under `s` with where they stand, or
+    /// `None` when it holds anything that cannot be a cell.
+    fn placed(&self, s: SimpIdx, out: &mut Vec<Placed>, cells: &mut Vec<Line>) -> Option<()> {
         for &c in &self.simp.nodes[s].children {
             if let Some(t) = self.shown_text(c) {
+                let text = squash(t);
+                // Prose: no need to look any further.
+                if text.chars().count() > super::board::CELL_CAP {
+                    return None;
+                }
                 let n = self.tree.node(self.simp.nodes[c].original);
-                out.push((n.snapshot.as_ref()?.bounds?, squash(t)));
+                out.push(Placed { at: n.snapshot.as_ref()?.bounds?, text, index: None });
                 continue;
             }
             let i = self.simp.nodes[c].original;
-            if self.simp.nodes[c].selector_index.is_some() && !self.merges(c) && !self.layout(c) || matches!(self.tree.node(i).tag.as_str(), "iframe" | "frame") {
+            if self.simp.nodes[c].selector_index.is_some() && !self.merges(c) && !self.layout(c) {
+                let (at, line) = self.cell(c)?;
+                // A board's squares are all of one kind.
+                if cells.first().is_some_and(|l| l.role != line.role) {
+                    return None;
+                }
+                out.push(at);
+                cells.push(line);
+                continue;
+            }
+            if matches!(self.tree.node(i).tag.as_str(), "iframe" | "frame") {
                 return None;
             }
-            self.placed_texts(c, out)?;
+            self.placed(c, out, cells)?;
         }
         Some(())
     }
 
-    /// What `s` holds, read as a grid, when it is laid out as one.
-    fn grid(&self, s: SimpIdx) -> Option<String> {
+    /// What `s` holds, read as a grid, when it is laid out as one, and the
+    /// controls that are its cells.
+    fn grid(&self, s: SimpIdx) -> Option<(String, Vec<Line>)> {
         if self.simp.nodes[s].children.is_empty() {
             return None;
         }
-        let mut texts = Vec::new();
-        self.placed_texts(s, &mut texts)?;
+        let (mut texts, mut cells) = (Vec::new(), Vec::new());
+        self.placed(s, &mut texts, &mut cells)?;
         let (mut boxes, mut todo) = (Vec::new(), vec![self.simp.nodes[s].original]);
         let mut seen = 0;
         while let Some(i) = todo.pop() {
@@ -460,7 +528,15 @@ impl Render<'_> {
                 boxes.extend(n.snapshot.as_ref().and_then(|s| s.bounds));
             }
         }
-        super::board::read(&boxes, &texts)
+        let board = super::board::read(&boxes, &texts)?;
+        // Of two controls in one place, the one on top is the cell.
+        cells.retain_mut(|l| {
+            l.cell = board.cells.iter().find(|(i, _, _)| Some(*i) == l.index).map(|(_, r, c)| (*r, *c));
+            l.also.extend(l.cell.map(|(r, c)| format!("row {r} column {c}")));
+            l.cell.is_some()
+        });
+        let what = cells.first().map_or_else(String::new, |l| format!("[n] {}, ", l.role));
+        Some((format!("grid of {} rows, {} columns ({what}· is empty):\n{}", board.rows, board.columns, board.text), cells))
     }
 
     fn children(&mut self, s: SimpIdx, depth: usize, prefix: &str) {
@@ -556,6 +632,13 @@ impl Render<'_> {
             self.flush(depth + 1, "");
             if self.out.len() > at || what == "iframe" {
                 let name = if name.is_empty() { String::new() } else { format!(" \"{}\"", cap(&name, NAME_CAP)) };
+                // One sentence stands beside what it is.
+                if let (true, [one]) = (what != "iframe", &mut self.out[at..]) {
+                    if one.index.is_none() && one.role.is_empty() && !one.text.contains('\n') {
+                        *one = Line::plain(depth, format!("{what}{name}: {}", one.text));
+                        return;
+                    }
+                }
                 self.out.insert(at, Line::plain(depth, format!("{what}{name}:")));
             }
             return;
@@ -585,7 +668,8 @@ impl Render<'_> {
             return;
         }
         self.flush(depth, prefix);
-        if let Some(text) = heading.is_empty().then(|| self.grid(s)).flatten() {
+        if let Some((text, cells)) = heading.is_empty().then(|| self.grid(s)).flatten() {
+            self.cells.extend(cells);
             self.out.push(Line { depth, text, role: GRID.into(), ..Line::default() });
             return;
         }
@@ -612,26 +696,33 @@ impl View {
             out: Vec::new(),
             run: String::new(),
             covered: Vec::new(),
+            cells: Vec::new(),
             pictures: false,
         };
         if let Some(root) = map.simp.root {
             r.node(root, 0, "");
             r.flush(0, "");
         }
-        let (mut lines, covered, mut pictures) = (without_labels(r.out), r.covered, r.pictures);
+        let (mut lines, covered, cells, mut pictures) = (without_labels(r.out), r.covered, r.cells, r.pictures);
         lines.extend(tail_lines(tail));
         // The simplified tree leaves out what has no text or control.
         pictures = pictures || map.tree.nodes.iter().any(|n| matches!(n.tag.as_str(), "canvas" | "video") && n.is_visible == Some(true));
         View {
             lines,
             covered,
+            cells,
             pictures,
             ..View::default()
         }
     }
 
     pub fn line(&self, index: u64) -> Option<&Line> {
-        self.lines.iter().chain(&self.covered).find(|l| l.index == Some(index))
+        self.controls().find(|l| l.index == Some(index))
+    }
+
+    /// Every line, and the controls that are not lines of their own.
+    pub fn controls(&self) -> impl Iterator<Item = &Line> {
+        self.lines.iter().chain(&self.covered).chain(&self.cells)
     }
 
     /// The whole view within `budget` characters.
@@ -717,7 +808,7 @@ fn tail_lines(tail: &str) -> Vec<Line> {
                 role: role.into(),
                 name,
                 also: attrs.get("id").map(|i| i.to_string()).into_iter().collect(),
-                focused: false,
+                ..Line::default()
             });
         }
     }
@@ -735,6 +826,21 @@ pub struct Change {
     pub kept: usize,
 }
 
+/// The rows of a large grid that differ from `old`, the same grid before.
+fn rows_changed(old: &Line, new: &Line) -> Option<String> {
+    if old.role != GRID || new.role != GRID || new.text.len() <= GRID_WHOLE {
+        return None;
+    }
+    let (head, body) = new.text.split_once(":\n")?;
+    let (was_head, was) = old.text.split_once(":\n")?;
+    if head != was_head {
+        return None;
+    }
+    let rows: Vec<String> =
+        body.lines().zip(was.lines()).enumerate().filter(|(_, (a, b))| a != b).map(|(i, (a, _))| format!("row {}: {a}", i + 1)).collect();
+    Some(format!("{head}, changed rows:\n{}", rows.join("\n")))
+}
+
 impl Change {
     pub fn between(old: &View, new: &View) -> Change {
         let key = |l: &Line| (l.index, l.text.clone());
@@ -749,7 +855,10 @@ impl Change {
                     *n -= 1;
                     out.kept += 1;
                 }
-                _ => out.lines.push(l.clone()),
+                _ => out.lines.push(match old.lines.iter().find_map(|o| rows_changed(o, l)) {
+                    Some(text) => Line { text, ..l.clone() },
+                    None => l.clone(),
+                }),
             }
         }
         // A control that is still there with another state is not gone, nor

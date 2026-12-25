@@ -56,18 +56,28 @@ fn parse_row(line: &str) -> Option<Lesson> {
 }
 
 fn append_rows(cwd: &Path, rows: &str) -> Result<()> {
-    let path = feedback_path(cwd);
+    append_rows_to(&feedback_path(cwd), rows)?;
+    crate::context::exclude_private_dir_from_git(cwd);
+    Ok(())
+}
+
+/// Add a lesson as it is, with its day, to the feedback note at `path`:
+/// a project's, or the user's own for every project.
+pub fn add_lesson_at(path: &Path, lesson: &Lesson) -> Result<()> {
+    append_rows_to(path, &lesson_row(lesson))
+}
+
+fn append_rows_to(path: &Path, rows: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let existing = fs::read_to_string(path).unwrap_or_default();
     let mut text = if existing.trim().is_empty() { FEEDBACK_HEADER.to_string() } else { existing };
     if !text.ends_with('\n') {
         text.push('\n');
     }
     text.push_str(rows);
-    fs::write(&path, text)?;
-    crate::context::exclude_private_dir_from_git(cwd);
+    fs::write(path, text)?;
     Ok(())
 }
 
@@ -108,7 +118,12 @@ fn load_feedback(cwd: &Path) -> Vec<Lesson> {
 
 /// The lessons with their row as the memory view shows it (without `- `).
 pub fn feedback_rows(cwd: &Path) -> Vec<(String, Lesson)> {
-    let Ok(text) = fs::read_to_string(feedback_path(cwd)) else {
+    feedback_rows_at(&feedback_path(cwd))
+}
+
+/// [`feedback_rows`] of the feedback note at `path`.
+pub fn feedback_rows_at(path: &Path) -> Vec<(String, Lesson)> {
+    let Ok(text) = fs::read_to_string(path) else {
         return Vec::new();
     };
     let (_, body) = crate::memory::notes::parse_frontmatter(&text);
@@ -140,26 +155,31 @@ pub fn record_lesson_in(cwd: &Path, lesson: &str, session: &str, mem: &crate::me
 /// Remove one lesson (matched by text and day) from the feedback note.
 /// Returns false when it was not there.
 pub fn remove_lesson(cwd: &Path, lesson: &Lesson) -> Result<bool> {
-    let path = feedback_path(cwd);
-    let Ok(text) = fs::read_to_string(&path) else {
+    replace_lesson_at(&feedback_path(cwd), lesson, None)
+}
+
+/// Put `new` in the place of `lesson` in the feedback note at `path`, or
+/// with `None` take it out. False when it was not there.
+pub fn replace_lesson_at(path: &Path, lesson: &Lesson, new: Option<&Lesson>) -> Result<bool> {
+    let Ok(text) = fs::read_to_string(path) else {
         return Ok(false);
     };
     let day = |l: &Lesson| l.created_at.get(..10).unwrap_or("").to_string();
-    let mut removed = false;
+    let mut found = false;
     let mut kept = String::new();
     for line in text.lines() {
-        let matches = !removed && parse_row(line).is_some_and(|l| l.lesson == lesson.lesson && day(&l) == day(lesson));
-        if matches {
-            removed = true;
+        if !found && parse_row(line).is_some_and(|l| l.lesson == lesson.lesson && day(&l) == day(lesson)) {
+            found = true;
+            kept.push_str(&new.map(lesson_row).unwrap_or_default());
         } else {
             kept.push_str(line);
             kept.push('\n');
         }
     }
-    if removed {
-        fs::write(&path, kept)?;
+    if found {
+        fs::write(path, kept)?;
     }
-    Ok(removed)
+    Ok(found)
 }
 
 /// The user's lessons, oldest first (migrating a legacy file first).
@@ -312,7 +332,12 @@ mod tests {
         let lessons = load_lessons(cwd);
         assert_eq!(lessons.len(), 40);
         assert_eq!(lessons[3].created_at, "2026-11-04T00:00:00Z");
+        // All of them load: the first ones are often the most basic rules.
         let limits = crate::memory::MemorySettings::default().limits();
+        let view = crate::memory::view::render(&crate::memory::project_root(cwd), crate::memory::Scope::Project, &limits, chrono::Utc::now()).unwrap();
+        assert!((0..40).all(|i| view.contains(&format!("- lesson number {i} ("))) && !view.contains("older lessons"), "{view}");
+        // Past a limit the oldest wait on disk, and the view says so.
+        let limits = crate::memory::MemorySettings { view_feedback: Some(30), ..Default::default() }.limits();
         let view = crate::memory::view::render(&crate::memory::project_root(cwd), crate::memory::Scope::Project, &limits, chrono::Utc::now()).unwrap();
         assert!(view.contains("### Lessons from the user (notes/feedback.md"), "{view}");
         assert!(view.contains("- lesson number 39 (2026-11-12)") && !view.contains("- lesson number 9 ("), "newest {} only: {view}", limits.view_feedback);

@@ -67,12 +67,28 @@ fn yes_no(v: &Value) -> Option<bool> {
     }
 }
 
-fn as_text(v: &Value) -> String {
+pub(super) fn as_text(v: &Value) -> String {
     v.as_str().map_or_else(|| if v.is_null() { String::new() } else { v.to_string() }, str::to_string)
 }
 
+/// What `fill` sets: each field as it is named, and its value.
+pub(super) fn fields_of(c: &Call) -> Vec<(Value, Value)> {
+    match c.params.get("fields") {
+        Some(Value::Object(m)) => m.iter().map(|(k, v)| (json!(k), v.clone())).collect(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(|f| {
+                let o = f.as_object()?;
+                let get = |ks: &[&str]| ks.iter().find_map(|k| o.get(*k)).cloned();
+                Some((get(&["target", "index", "field", "label", "name"])?, get(&["value", "text", "checked", "option", "path"]).unwrap_or(Value::Null)))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 impl Drive<'_> {
-    fn line(&self, index: u64) -> Option<Line> {
+    pub(super) fn line(&self, index: u64) -> Option<Line> {
         let t = self.inst.focused_target()?;
         self.tab(&t).seen.get(&index).cloned()
     }
@@ -140,6 +156,7 @@ impl Drive<'_> {
             offered.lines.retain(|l| {
                 l.index != Some(index) && (matches!(l.role.as_str(), "option" | "menuitem" | "menuitemradio" | "menuitemcheckbox" | "treeitem") || fresh.iter().any(|f| f.index.is_some() && f.index == l.index))
             });
+            offered.cells.retain(|l| !before.cells.iter().any(|b| b.index == l.index));
             match offered.pick(text, Want::Any) {
                 Picked::One(i) => {
                     let o = self.send(&call("click", json!({"index": i}))).await;
@@ -284,18 +301,7 @@ impl Drive<'_> {
 
     /// `fill {fields, submit?}`.
     pub(super) async fn fill(&self, c: &Call, watch: &mut Watch, notes: &mut Vec<String>) -> Outcome {
-        let fields: Vec<(Value, Value)> = match c.params.get("fields") {
-            Some(Value::Object(m)) => m.iter().map(|(k, v)| (json!(k), v.clone())).collect(),
-            Some(Value::Array(a)) => a
-                .iter()
-                .filter_map(|f| {
-                    let o = f.as_object()?;
-                    let get = |ks: &[&str]| ks.iter().find_map(|k| o.get(*k)).cloned();
-                    Some((get(&["target", "index", "field", "label", "name"])?, get(&["value", "text", "checked", "option", "path"]).unwrap_or(Value::Null)))
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
+        let fields = fields_of(c);
         if fields.is_empty() {
             return Outcome::failed("fill needs fields: {\"Email\": \"a@b.c\", \"I agree\": true} (names as on the page, or [index] numbers)");
         }
@@ -310,7 +316,7 @@ impl Drive<'_> {
                 return Outcome::failed(format!("{}: {}\n{done}{left}", name(target), o.text()));
             }
             if o.text().contains("differs from typed text") {
-                notes.push(format!("{}: {}", name(target), o.text().lines().last().unwrap_or("")));
+                notes.push(format!("{}: {}", name(target), o.text().lines().find(|l| l.contains("differs from typed text")).unwrap_or("")));
             }
             set.push(name(target));
             watch.breathe(self.state).await;

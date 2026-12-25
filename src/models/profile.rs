@@ -165,6 +165,9 @@ pub enum Replay {
     /// Only within the current tool loop (since the last real prompt).
     #[default]
     CurrentLoop,
+    /// What was sent stays, so a new prompt changes nothing the server has
+    /// read; older loops' reasoning goes when the history is rewritten.
+    UntilCompaction,
     /// Every turn (template-rendering servers decide what to show).
     All,
 }

@@ -11,6 +11,7 @@
 use super::registry::Access;
 use super::{ToolContext, ToolOutcome};
 use crate::provider::ToolDef;
+use futures_util::future::BoxFuture;
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -48,6 +49,9 @@ struct Session {
     pending_line: Mutex<String>,
     last_used: Mutex<Instant>,
     size: Mutex<(u16, u16)>,
+    /// It runs in the OS sandbox: a line typed into one that does not is not
+    /// held by it either.
+    sandboxed: bool,
 }
 
 static SESSIONS: Mutex<Vec<Arc<Session>>> = Mutex::new(Vec::new());
@@ -149,7 +153,11 @@ pub fn access(input: &Value) -> Access {
             if command.trim().is_empty() {
                 return Access::ReadOnly;
             }
-            Access::Like("Bash".to_string(), json!({ "command": command }))
+            let mut probe = json!({ "command": command });
+            if session.as_ref().is_some_and(|s| !s.sandboxed) {
+                probe["sandbox"] = json!(false);
+            }
+            Access::Like("Bash".to_string(), probe)
         }
         _ => Access::ReadOnly,
     }
@@ -181,7 +189,11 @@ fn reap_idle() {
     }
 }
 
-pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(run_unboxed(ctx, input))
+}
+
+async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     reap_idle();
     let action = str_of(input, "action");
     if action == "list" {
@@ -326,6 +338,7 @@ async fn start(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         pending_line: Mutex::new(String::new()),
         last_used: Mutex::new(Instant::now()),
         size: Mutex::new((rows, cols)),
+        sandboxed: wrapped.label.is_some(),
     });
     spawn_reader(&session, reader);
     SESSIONS.lock().unwrap().push(session.clone());

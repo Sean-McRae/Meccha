@@ -35,10 +35,6 @@ pub fn now() -> f64 {
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub data_dir: PathBuf,
-    /// `screenshot.png`
-    pub shot: PathBuf,
-    /// `screenshot.jpg`
-    pub shot_jpg: PathBuf,
     /// `session.har` (the default `har` of /start)
     pub default_har: PathBuf,
     /// `files` (browser-use FileSystem base; its data dir is
@@ -55,12 +51,12 @@ pub struct Paths {
 impl Paths {
     pub fn new(data_dir: PathBuf) -> Self {
         Paths {
-            shot: data_dir.join("screenshot.png"),
-            shot_jpg: data_dir.join("screenshot.jpg"),
             default_har: data_dir.join("session.har"),
             fs_dir: data_dir.join("files"),
             latency_log: data_dir.join("latency.jsonl"),
-            memory: data_dir.join("memory.json"),
+            // Kept for later sessions, which have a data dir of their own.
+            memory: if data_dir == super::launch::default_data_dir() { super::launch::shared_data_dir() } else { data_dir.clone() }
+                .join("memory.json"),
             downloads: data_dir.join("downloads"),
             data_dir,
         }
@@ -160,6 +156,7 @@ pub struct DaemonState {
 impl DaemonState {
     pub fn new(browser: Arc<Browser>) -> Arc<Self> {
         let paths = Paths::new(browser.config().data_dir.clone());
+        super::net::files::install(&browser);
         Arc::new(DaemonState {
             browser,
             paths,
@@ -234,7 +231,7 @@ mod tests {
         *st.ext::<MyPackageState>().hits.lock().unwrap() += 1;
         assert_eq!(*st.ext::<MyPackageState>().hits.lock().unwrap(), 2);
         assert!(!st.browser.is_running());
-        assert!(st.paths.shot.ends_with("meccha-browser/screenshot.png"));
+        assert!(st.paths.memory.ends_with("meccha-browser/memory.json"), "outlives the session");
     }
 
     #[test]

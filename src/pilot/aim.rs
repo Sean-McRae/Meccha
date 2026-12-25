@@ -173,7 +173,7 @@ impl View {
         // The last lines of text above a control: its row, its label.
         let mut near = String::new();
         let mut best: Vec<(u8, &Line)> = Vec::new();
-        for l in self.lines.iter().chain(&self.covered) {
+        for l in self.controls() {
             if l.index.is_none() {
                 near = low(&l.text);
                 continue;
@@ -209,6 +209,9 @@ impl View {
 
     /// The text above a control that says which one it is.
     fn beside(&self, index: u64) -> String {
+        if let Some((r, c)) = self.line(index).and_then(|l| l.cell) {
+            return format!("row {r} column {c}");
+        }
         let mut near = "";
         for l in &self.lines {
             if l.index == Some(index) {
@@ -294,7 +297,11 @@ impl Drive<'_> {
                         .take(8)
                         .map(|l| {
                             let near = view.beside(l.index.unwrap_or(0));
-                            let near = if near.is_empty() { String::new() } else { format!(" (after \"{near}\")") };
+                            let near = match (near.is_empty(), l.cell) {
+                                (true, _) => String::new(),
+                                (_, Some(_)) => format!(" ({near})"),
+                                _ => format!(" (after \"{near}\")"),
+                            };
                             format!("{}{near}", Line { depth: 0, ..l.clone() }.show())
                         })
                         .collect();
@@ -338,7 +345,7 @@ impl Drive<'_> {
     fn nothing(&self, q: &str, view: &View, want: Want) -> String {
         let w = wanted(q);
         let words: Vec<&str> = w.bare.split(' ').filter(|x| x.chars().count() > 2).collect();
-        let controls = || view.lines.iter().filter(|l| l.index.is_some() && !l.name.is_empty() && (want == Want::Any || l.is_field()));
+        let controls = || view.lines.iter().chain(&view.cells).filter(|l| l.index.is_some() && !l.name.is_empty() && (want == Want::Any || l.is_field()));
         let mut near: Vec<String> = controls()
             .filter(|l| words.iter().any(|x| low(&format!("{} {}", l.name, l.also.join(" "))).contains(x)))
             .take(6)
@@ -387,7 +394,7 @@ impl Drive<'_> {
         let Some(was) = known else {
             return Err(format!("[{index}] is not an element of this page; the page is as state shows it"));
         };
-        let now: Vec<&Line> = view.lines.iter().filter(|l| l.index.is_some() && l.same_control(&was)).collect();
+        let now: Vec<&Line> = view.lines.iter().chain(&view.cells).filter(|l| l.index.is_some() && l.same_control(&was)).collect();
         match now.as_slice() {
             [l] => {
                 let i = l.index.unwrap_or(0);

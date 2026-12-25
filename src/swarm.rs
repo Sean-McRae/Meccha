@@ -10,6 +10,9 @@
 //! AgentWait, or the end of a turn with background agents still running)
 //! *lends* its slot: it releases it, the children use it, and the parent
 //! re-acquires with priority over fresh queued agents once they report back.
+//! A subagent whose tools take a while lends it the same way, after a moment
+//! ([`Pool::patience`]): on a server that keeps one cached prompt, handing the
+//! model to another agent costs a full re-read of its prompt on return.
 //! Since every slot holder either makes progress or lends its slot, nested
 //! trees never deadlock, even with N = 1.
 //!
@@ -26,7 +29,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
@@ -40,6 +43,12 @@ pub const REMOTE_DEFAULT: usize = 8;
 /// refreshed only when they move into the window, so a queue of thousands
 /// costs O(window) events per dispatch instead of O(queue).
 const POSITION_WINDOW: usize = 32;
+/// The shortest and the longest an agent keeps its slot while its tools run
+/// (see [`Pool::patience`]).
+const LEND_AFTER: Duration = Duration::from_millis(500);
+const LEND_AFTER_MOST: Duration = Duration::from_secs(30);
+/// The longest it does before the first switch on a server was seen.
+const LEND_FIRST: Duration = Duration::from_secs(2);
 
 // ─────────────────────────────── Setting ───────────────────────────────
 
@@ -124,6 +133,20 @@ struct PoolInner {
     priority: VecDeque<Waiter>,
     fresh: VecDeque<Waiter>,
     next_ticket: u64,
+    /// Slots handed out so far.
+    grants: u64,
+    after_switch: AfterSwitch,
+}
+
+/// What the server still had cached of an agent's prompt after another agent
+/// had used the model in between, as last seen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AfterSwitch {
+    Unknown,
+    /// All of it: it keeps several prompts.
+    Kept,
+    /// Only the start the agents share, so many tokens.
+    KeptUpTo(u64),
 }
 
 impl PoolInner {
@@ -143,6 +166,7 @@ impl PoolInner {
             // queue (under this lock) before its receiver goes away.
             if waiter.tx.send(()).is_ok() {
                 self.in_use += 1;
+                self.grants += 1;
             }
             moved = true;
         }
@@ -238,6 +262,8 @@ impl Pool {
                 priority: VecDeque::new(),
                 fresh: VecDeque::new(),
                 next_ticket: 1,
+                grants: 0,
+                after_switch: AfterSwitch::Unknown,
             }),
         })
     }
@@ -249,6 +275,7 @@ impl Pool {
             let mut inner = self.inner.lock().unwrap();
             if inner.in_use < inner.capacity && (inner.priority.is_empty() && (priority || inner.fresh.is_empty())) {
                 inner.in_use += 1;
+                inner.grants += 1;
                 drop(inner);
                 notifier.state(SubagentState::Running);
                 return Permit { pool: self.clone() };
@@ -293,6 +320,22 @@ impl Pool {
         inner.dispatch();
     }
 
+    /// How long an agent with a prompt of `prompt` tokens keeps its slot while
+    /// its tools run, before others may use the model meanwhile. Handing it
+    /// over is only worth it when the wait is longer than reading again what
+    /// the server forgets (at `tokens_per_second`), and a wait that has lasted
+    /// that long is likely to go on. What it forgets is not known before the
+    /// first switch, so that one is tried soon.
+    pub fn patience(&self, prompt: u64, tokens_per_second: Option<f64>) -> Duration {
+        let (reread, most) = match self.inner.lock().unwrap().after_switch {
+            AfterSwitch::Unknown => (prompt, LEND_FIRST),
+            AfterSwitch::Kept => (0, LEND_AFTER),
+            AfterSwitch::KeptUpTo(tokens) => (prompt.saturating_sub(tokens), LEND_AFTER_MOST),
+        };
+        let seconds = tokens_per_second.filter(|speed| *speed > 0.0).map_or(0.0, |speed| reread as f64 / speed);
+        Duration::try_from_secs_f64(seconds).unwrap_or(most).clamp(LEND_AFTER, most)
+    }
+
     pub fn set_capacity(&self, capacity: usize) {
         let mut inner = self.inner.lock().unwrap();
         inner.capacity = capacity.max(1);
@@ -324,6 +367,10 @@ pub struct AgentSlot {
     pool: Arc<Pool>,
     notifier: Notifier,
     permit: Mutex<Option<Permit>>,
+    /// Another agent used the model since this one's last reply.
+    displaced: AtomicBool,
+    /// Tokens of the prompt that reply answered.
+    prompt: AtomicU64,
 }
 
 impl AgentSlot {
@@ -332,6 +379,8 @@ impl AgentSlot {
             pool,
             notifier,
             permit: Mutex::new(None),
+            displaced: AtomicBool::new(false),
+            prompt: AtomicU64::new(0),
         })
     }
 
@@ -365,6 +414,44 @@ impl AgentSlot {
         let out = fut.await;
         self.acquire(true).await;
         out
+    }
+
+    /// See [`Pool::patience`].
+    pub fn patience(&self, tokens_per_second: Option<f64>) -> Duration {
+        self.pool.patience(self.prompt.load(Ordering::SeqCst), tokens_per_second)
+    }
+
+    /// Run `fut` (tools that need no model). Once it has taken `patience`,
+    /// others may have the slot until it is done.
+    pub async fn lend_after<F: Future>(&self, patience: Duration, fut: F) -> F::Output {
+        tokio::pin!(fut);
+        tokio::select! {
+            biased;
+            out = &mut fut => return out,
+            _ = tokio::time::sleep(patience) => {}
+        }
+        let Some(permit) = self.permit.lock().unwrap().take() else {
+            return fut.await;
+        };
+        let before = self.pool.inner.lock().unwrap().grants;
+        drop(permit);
+        // The agent still shows the tool it runs: it is not waiting on others.
+        let out = fut.await;
+        if self.pool.inner.lock().unwrap().grants != before {
+            self.displaced.store(true, Ordering::SeqCst);
+        }
+        self.acquire(true).await;
+        out
+    }
+
+    /// After a reply: how much of the agent's prompt was still cached, which
+    /// says what handing over the slot costs on this server.
+    pub fn note_reuse(&self, cached: u64, prompt: u64) {
+        let before = self.prompt.swap(prompt, Ordering::SeqCst);
+        if self.displaced.swap(false, Ordering::SeqCst) {
+            let kept = cached >= before - before / 20;
+            self.pool.inner.lock().unwrap().after_switch = if kept { AfterSwitch::Kept } else { AfterSwitch::KeptUpTo(cached) };
+        }
     }
 }
 
@@ -1098,6 +1185,46 @@ mod tests {
             }
             done.fetch_add(1, Ordering::SeqCst);
         })
+    }
+
+    #[tokio::test]
+    async fn an_agent_lends_its_slot_only_when_its_tools_take_a_while() {
+        let ms = Duration::from_millis;
+        let pool = Pool::new(1);
+        let slot = AgentSlot::new(pool.clone(), quiet());
+        slot.acquire(false).await;
+        let mut other = Box::pin(async {
+            let _permit = pool.acquire(false, &quiet()).await;
+            tokio::time::sleep(ms(50)).await;
+        });
+        assert!(futures_util::poll!(&mut other).is_pending());
+        // A quick command keeps the slot: no switch.
+        tokio::select! {
+            _ = slot.lend_after(ms(2_000), tokio::time::sleep(ms(30))) => {}
+            _ = &mut other => panic!("the slot was handed over"),
+        }
+        assert!(slot.held() && pool.stats().queued == 1);
+        // A long one hands it over, and the agent has it back afterwards.
+        tokio::join!(slot.lend_after(ms(30), tokio::time::sleep(ms(400))), other);
+        assert!(slot.held());
+    }
+
+    /// What a reply after a switch reuses says what the next one costs.
+    #[test]
+    fn patience_follows_what_the_server_forgets() {
+        let slot = AgentSlot::new(Pool::new(1), quiet());
+        let speed = Some(1_000.0);
+        let reply = |switched: bool, cached: u64, prompt: u64| {
+            slot.displaced.store(switched, Ordering::SeqCst);
+            slot.note_reuse(cached, prompt);
+            slot.patience(speed)
+        };
+        assert_eq!(reply(false, 0, 10_000), LEND_FIRST, "not known yet: try it soon");
+        assert_eq!(slot.patience(None), LEND_AFTER, "nor how fast it reads");
+        assert_eq!(reply(true, 9_900, 11_000), LEND_AFTER, "it was all there");
+        assert_eq!(reply(true, 5_000, 12_000), Duration::from_secs(7), "only the shared start was");
+        assert_eq!(reply(false, 11_900, 15_000), Duration::from_secs(10), "no switch: nothing new about that");
+        assert_eq!(reply(true, 0, 900_000), LEND_AFTER_MOST);
     }
 
     #[tokio::test]

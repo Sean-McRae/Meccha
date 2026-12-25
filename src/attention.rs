@@ -24,6 +24,9 @@
 //! ([`Model`] implements it), [`InboxEntry`] is a neutral row shape, and
 //! [`resolve`] acts on an item from any surface.
 
+pub mod prompts;
+pub mod rows;
+
 use crate::harness::Mission;
 use crate::tools::{AppState, SubagentRecord};
 use chrono::{DateTime, Utc};
@@ -151,6 +154,15 @@ pub struct Item {
     /// and id there, so it is listed once ([`not_listed`]).
     #[serde(skip)]
     pub mirrors: Option<(Kind, String)>,
+    /// Another session of this project asked it: it is answered there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elsewhere: bool,
+    /// The tool a held action calls.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool: String,
+    /// How far an approval of a held action may go.
+    #[serde(default, skip_serializing_if = "crate::mission::Reach::is_once")]
+    pub reach: crate::mission::Reach,
 }
 
 /// The agent row for this session's own agent.
@@ -327,20 +339,28 @@ fn question_item(q: &crate::mission::PendingQuestion, place: Item) -> Item {
     }
 }
 
+/// A call that is not a shell command, by what it acts on.
+fn tool_title(tool: &str, input: &serde_json::Value) -> String {
+    let target = crate::permissions::permission_target_full(tool, input);
+    if target.is_empty() { format!("{tool} {input}") } else { format!("{tool} {target}") }
+}
+
 /// A held action as an item of the mission and agent in `place`.
 fn held_item(h: &crate::mission::HeldAction, place: Item) -> Item {
     let key = if place.mission.is_empty() { "local" } else { &place.mission };
     let command = h.input.get("command").and_then(|v| v.as_str()).map(str::to_string);
-    let title = command.clone().unwrap_or_else(|| h.summary.trim_matches('`').to_string());
+    let title = command.clone().unwrap_or_else(|| tool_title(&h.tool, &h.input));
     Item {
         id: format!("h:{key}:{}", h.id),
         kind: Kind::Held,
         title: clip(&title, 200),
         detail: command.unwrap_or_else(|| format!("{} {}", h.tool, h.input)),
+        tool: h.tool.clone(),
         reason: h.reason.clone(),
         local_id: h.id.clone(),
         since: h.at.clone(),
         critical: true,
+        reach: h.reach.for_call(&h.tool, &h.input, std::path::Path::new(&place.cwd)),
         ..place
     }
 }
@@ -350,17 +370,24 @@ fn held_item(h: &crate::mission::HeldAction, place: Item) -> Item {
 /// answered from the project), other threads as [`Kind::Talk`]. For a shell
 /// (`meccha inbox`), which has no session of its own.
 pub fn project_items(store: &crate::talk::Store, cwd: &str) -> Vec<Item> {
+    as_asked(store, talk_items(store, cwd), cwd)
+}
+
+/// Talk items that carry a question or a held action, as that.
+fn as_asked(store: &crate::talk::Store, items: Vec<Item>, cwd: &str) -> Vec<Item> {
     use crate::talk::Data;
-    talk_items(store, cwd)
+    let shown = |t: &str| crate::security::secrets::redact(t).into_owned();
+    items
         .into_iter()
         .map(|item| {
             let place = Item { agent: item.agent.clone(), cwd: cwd.to_string(), ..Default::default() };
             let top = crate::talk::cli::parse_id(&item.local_id).ok().and_then(|id| store.message(id));
-            match top.and_then(|m| m.data) {
+            let asked = match top.and_then(|m| m.data) {
                 Some(Data::Ask { question }) => question_item(&question, place),
                 Some(Data::Held { action }) => held_item(&action, place),
-                _ => item,
-            }
+                _ => return item,
+            };
+            Item { title: shown(&asked.title), detail: shown(&asked.detail), reason: shown(&asked.reason), ..asked }
         })
         .collect()
 }
@@ -392,7 +419,9 @@ pub fn from_held_file(actions: &[crate::daemon::held::HeldAction], known: &[Item
                 deadline: None,
                 critical: true,
                 cwd: cwd.to_string(),
-                mirrors: None,
+                tool: a.tool.clone(),
+                reach: a.reach.for_call(&a.tool, &a.input, std::path::Path::new(cwd)),
+                ..Default::default()
             }
         })
         .collect()
@@ -449,6 +478,7 @@ pub fn daemon_items(missions: &[DaemonMission]) -> Vec<Item> {
                 critical: true,
                 cwd: cwd.to_string(),
                 mirrors: None,
+                ..Default::default()
             });
         }
         if m.status == "done" && !m.reviewed {
@@ -470,6 +500,7 @@ pub fn daemon_items(missions: &[DaemonMission]) -> Vec<Item> {
                 critical: false,
                 cwd: cwd.to_string(),
                 mirrors: None,
+                ..Default::default()
             });
         }
         out.extend(items);
@@ -497,12 +528,24 @@ struct Session {
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 static REMOTE: Mutex<Vec<Item>> = Mutex::new(Vec::new());
+static REMOTE_FACES: Mutex<Vec<crate::trail::Face>> = Mutex::new(Vec::new());
 static PERMISSIONS: Mutex<Vec<Item>> = Mutex::new(Vec::new());
 static FEEDS: Mutex<Vec<Box<dyn Feed>>> = Mutex::new(Vec::new());
 static PERMISSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 /// Items the human resolved here whose source has not caught up yet (an
 /// answer queued for the running turn, a reply on its way to the daemon).
 static RESOLVED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+static SESSION_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+/// Where this session is saved (it changes when another one is resumed).
+pub fn set_session_dir(dir: &std::path::Path) {
+    *SESSION_DIR.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir.to_path_buf());
+}
+
+pub fn session_dir() -> Option<std::path::PathBuf> {
+    SESSION_DIR.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
 
 /// This REPL's session: its mission ledger is the local source.
 pub fn set_session(state: &Arc<AppState>, cwd: &std::path::Path) {
@@ -514,6 +557,26 @@ pub fn set_remote(items: Vec<Item>) {
     *REMOTE.lock().unwrap_or_else(|p| p.into_inner()) = items;
 }
 
+/// The daemon's missions as the trail shows them.
+pub fn set_remote_faces(faces: Vec<crate::trail::Face>) {
+    *REMOTE_FACES.lock().unwrap_or_else(|p| p.into_inner()) = faces;
+}
+
+/// The session's own mission as the trail shows it.
+pub fn session_face() -> Option<crate::trail::Face> {
+    let state = SESSION.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|s| s.state.upgrade())?;
+    let guard = state.mission.lock().unwrap_or_else(|p| p.into_inner());
+    guard.as_ref().map(|m| crate::trail::Face::of(m, "", "").at_rest(!crate::input::turn_running()))
+}
+
+/// Every mission this session knows: its own, then the background ones.
+pub fn faces() -> Vec<crate::trail::Face> {
+    let cwd = SESSION.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|s| s.cwd.clone()).unwrap_or_default();
+    let mut out: Vec<crate::trail::Face> = session_face().map(|f| crate::trail::Face { cwd, ..f }).into_iter().collect();
+    out.extend(REMOTE_FACES.lock().unwrap_or_else(|p| p.into_inner()).iter().cloned());
+    out
+}
+
 pub fn register_feed(feed: Box<dyn Feed>) {
     FEEDS.lock().unwrap_or_else(|p| p.into_inner()).push(feed);
 }
@@ -521,6 +584,7 @@ pub fn register_feed(feed: Box<dyn Feed>) {
 /// A permission dialog is open: it is an item until the guard drops.
 pub struct PermissionWait {
     id: String,
+    _published: Option<prompts::Published>,
 }
 
 impl Drop for PermissionWait {
@@ -549,11 +613,13 @@ pub fn permission_waiting(target: &str, agent: &str) -> PermissionWait {
         since: crate::daemon::now_iso(),
         deadline: None,
         critical: true,
-        cwd: String::new(),
+        cwd: SESSION.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|s| s.cwd.clone()).unwrap_or_default(),
         mirrors: None,
+        ..Default::default()
     };
+    let published = (!item.cwd.is_empty()).then(|| prompts::publish(&item)).flatten();
     PERMISSIONS.lock().unwrap_or_else(|p| p.into_inner()).push(item);
-    PermissionWait { id }
+    PermissionWait { id, _published: published }
 }
 
 /// This REPL's mission ledger (a copy), when it has one.
@@ -608,6 +674,7 @@ fn local_review(mission: &Mission, cwd: &str) -> Option<Item> {
         critical: false,
         cwd: cwd.to_string(),
         mirrors: None,
+        ..Default::default()
     })
 }
 
@@ -623,7 +690,9 @@ pub fn items() -> Vec<Item> {
     let cwd = SESSION.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|s| s.cwd.clone());
     if let Some(cwd) = cwd {
         let talk = talk_items(&crate::talk::store_for(std::path::Path::new(&cwd)), &cwd);
-        all.extend(not_listed(talk, &all));
+        let store = crate::talk::store_for(std::path::Path::new(&cwd));
+        let others = not_listed(talk, &all);
+        all.extend(as_asked(&store, others, &cwd).into_iter().map(|i| Item { elsewhere: i.kind != Kind::Talk, ..i }));
     }
     drop_decided(&mut all);
     {
@@ -667,7 +736,7 @@ pub fn waiting_decisions() -> Vec<String> {
             let decided = decided_elsewhere(i)?;
             Some(match (i.kind, decided.as_str()) {
                 (Kind::Question, answer) => format!("{} answered: {}", i.local_id, clip(answer, 60)),
-                (_, "approve") => format!("{} approved", i.local_id),
+                (_, "approve" | crate::mission::ALWAYS) => format!("{} approved", i.local_id),
                 _ => format!("{} denied", i.local_id),
             })
         })
@@ -740,7 +809,8 @@ pub fn mark_resolved(id: &str) {
 /// Needs-you first, oldest first; FYI after, newest first.
 pub fn sort(items: &mut [Item]) {
     items.sort_by(|a, b| {
-        let class = |i: &Item| if i.needs_you() { 0 } else { 1 };
+        // What a session that may be long gone asked comes after this one's.
+        let class = |i: &Item| if !i.needs_you() { 2 } else { i.elsewhere as u8 };
         class(a).cmp(&class(b)).then_with(|| {
             if a.needs_you() {
                 a.since.cmp(&b.since)
@@ -867,11 +937,11 @@ pub fn inbox_available() -> bool {
 }
 
 /// [`attention_line`] painted to `room` columns: what needs you in
-/// LAVENDER, hints MUTED.
+/// amber, hints MUTED.
 pub fn styled_line(items: &[Item], now: DateTime<Utc>, room: usize, color: bool) -> Option<String> {
     let (head, tail) = line_parts(items, now, inbox_available(), room)?;
     let needs = items.iter().any(Item::needs_you);
-    let hex = if needs { crate::theme::LAVENDER } else { crate::theme::SUCCESS };
+    let hex = if needs { crate::theme::WARNING } else { crate::theme::SUCCESS };
     let line = format!("{}{}", crate::theme::paint_hex(hex, &head, color), crate::theme::paint_hex(crate::theme::MUTED, &tail, color));
     Some(crate::theme::truncate_visible(&line, room))
 }
@@ -945,7 +1015,20 @@ pub enum Resolution {
     /// An option label or free text.
     Answer(String),
     Approve,
+    /// Approve it, and calls like it for the rest of the mission.
+    ApproveAlways,
     Deny,
+}
+
+impl Resolution {
+    /// A held action's decision as Talk, the daemon and the shell name it.
+    pub fn decision(&self) -> &'static str {
+        match self {
+            Resolution::Approve => "approve",
+            Resolution::ApproveAlways => crate::mission::ALWAYS,
+            _ => "deny",
+        }
+    }
 }
 
 /// How a resolution was carried out.
@@ -981,12 +1064,22 @@ fn route(item: &Item, resolution: &Resolution, turn_running: bool) -> anyhow::Re
             (Kind::Question, Resolution::Answer(text)) => {
                 serde_json::json!({"op": "answer", "id": item.mission, "q": item.local_id, "text": text})
             }
-            (Kind::Held, Resolution::Approve) => serde_json::json!({"op": "held", "id": item.mission, "h": item.local_id, "decision": "approve"}),
-            (Kind::Held, Resolution::Deny) => serde_json::json!({"op": "held", "id": item.mission, "h": item.local_id, "decision": "deny"}),
+            (Kind::Held, Resolution::Approve | Resolution::ApproveAlways | Resolution::Deny) => {
+                serde_json::json!({"op": "held", "id": item.mission, "h": item.local_id, "decision": resolution.decision()})
+            }
             (Kind::Escalation | Kind::Budget, _) => serde_json::json!({"op": "resume", "id": item.mission}),
             _ => anyhow::bail!("that does not apply to {}", item.headline(Utc::now())),
         };
         crate::daemon::client::request(&dir, &body)?;
+        return Ok(Routed::Sent);
+    }
+    if item.elsewhere {
+        let cwd = std::path::Path::new(&item.cwd);
+        match (item.kind, resolution) {
+            (Kind::Question, Resolution::Answer(text)) => crate::cli_inbox::send_answer(item, text, cwd)?,
+            (Kind::Held, Resolution::Approve | Resolution::ApproveAlways | Resolution::Deny) => crate::cli_inbox::decide(item, resolution.decision(), cwd)?,
+            _ => anyhow::bail!("that does not apply to {}", item.headline(Utc::now())),
+        }
         return Ok(Routed::Sent);
     }
     match (item.kind, resolution) {
@@ -1005,8 +1098,8 @@ fn route(item: &Item, resolution: &Resolution, turn_running: bool) -> anyhow::Re
         }
         // Mid-turn a press is recorded on Talk like one from any other
         // surface: the mission applies it at its next step, not after the turn.
-        (Kind::Held, Resolution::Approve | Resolution::Deny) => {
-            let action = if *resolution == Resolution::Approve { "approve" } else { "deny" };
+        (Kind::Held, Resolution::Approve | Resolution::ApproveAlways | Resolution::Deny) => {
+            let action = resolution.decision();
             if turn_running {
                 if let Some(me) = crate::talk::binding(crate::mission::MAIN) {
                     if let Some(m) = crate::talk::held_message(&me.store, &item.local_id) {
@@ -1099,6 +1192,7 @@ pub(crate) mod tests {
             critical: false,
             cwd: String::new(),
             mirrors: None,
+            ..Default::default()
         }
     }
 
@@ -1231,6 +1325,7 @@ pub(crate) mod tests {
             at: "2026-12-23T10:01:00Z".into(),
             status: "pending".into(),
             result: String::new(),
+            reach: Default::default(),
         });
         let items = from_ledger(&mission, "m1", "m1", "perf", "/w");
         assert_eq!(items.len(), 2);

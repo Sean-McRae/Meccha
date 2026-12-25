@@ -4,6 +4,7 @@
 
 use super::LspClient;
 use crate::code::{find_executable, CodeSettings};
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -296,7 +297,11 @@ pub enum Start<'a> {
 }
 
 /// The running client for `file`, starting it when `start` allows.
-pub async fn client_for(settings: &CodeSettings, cwd: &Path, file: &Path, start: Start<'_>) -> Lookup {
+pub fn client_for<'a>(settings: &'a CodeSettings, cwd: &'a Path, file: &'a Path, start: Start<'a>) -> BoxFuture<'a, Lookup> {
+    Box::pin(client_for_unboxed(settings, cwd, file, start))
+}
+
+async fn client_for_unboxed(settings: &CodeSettings, cwd: &Path, file: &Path, start: Start<'_>) -> Lookup {
     let (spec, program, root) = match resolve(settings, cwd, file).await {
         Resolution::Server { spec, program, root } => (spec, program, root),
         Resolution::Missing { hint } => return Lookup::Missing { hint },

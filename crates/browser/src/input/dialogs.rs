@@ -43,6 +43,8 @@ struct Inner {
     /// `{type, message, session_id}`.
     pending: Option<Value>,
     last: Option<Value>,
+    /// Dialogs answered without anyone asked, until [`take_answered`].
+    answered: Vec<Value>,
     /// browser-use `_closed_popup_messages`: `[type] message` per dialog.
     closed_popup_messages: Vec<String>,
     handler: Option<JoinHandle<()>>,
@@ -55,6 +57,7 @@ impl Default for Inner {
             mode: "auto".into(),
             pending: None,
             last: None,
+            answered: Vec::new(),
             closed_popup_messages: Vec::new(),
             handler: None,
         }
@@ -130,6 +133,15 @@ pub fn closed_popup_messages(state: &DaemonState, inst: &Arc<BrowserInstance>) -
     dialogs(state).with(inst, |d| d.closed_popup_messages.clone())
 }
 
+/// The dialogs `auto` mode has answered since this was last asked, each
+/// `{type, message, resolved}`: whoever acts on the page is owed them.
+pub fn take_answered(state: &DaemonState, inst: &Arc<BrowserInstance>) -> Vec<Value> {
+    dialogs(state).with(inst, |d| std::mem::take(&mut d.answered))
+}
+
+/// A page that opens dialogs in a loop is not kept word for word.
+const ANSWERED_KEPT: usize = 20;
+
 async fn on_dialog(state: &Arc<DialogState>, inst: &Arc<BrowserInstance>, params: &Value, session_id: Option<String>) {
     let dialog_type = match params.get("type") {
         Some(Value::String(s)) => s.clone(),
@@ -157,6 +169,17 @@ async fn on_dialog(state: &Arc<DialogState>, inst: &Arc<BrowserInstance>, params
         return;
     }
     let should_accept = DIALOG_AUTO_ACCEPT.contains(&dialog_type.as_str());
+    let answered = json!({
+        "type": dialog_type,
+        "message": message,
+        "resolved": if should_accept { "accept" } else { "dismiss" },
+    });
+    // Before the page goes on, so what it does next finds this told.
+    state.with_owner(inst, |d| {
+        if d.answered.len() < ANSWERED_KEPT {
+            d.answered.push(answered.clone());
+        }
+    });
     let _ = inst
         .cdp()
         .send_timeout(
@@ -166,13 +189,7 @@ async fn on_dialog(state: &Arc<DialogState>, inst: &Arc<BrowserInstance>, params
             DIALOG_ACK_TIMEOUT,
         )
         .await;
-    state.with_owner(inst, |d| {
-        d.last = Some(json!({
-            "type": dialog_type,
-            "message": message,
-            "resolved": if should_accept { "accept" } else { "dismiss" },
-        }));
-    });
+    state.with_owner(inst, |d| d.last = Some(answered));
 }
 
 /// (re)install the

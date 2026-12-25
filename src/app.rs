@@ -3,7 +3,7 @@
 
 use anyhow::{anyhow, Context as _, Result};
 
-use crate::agent::{create_main_agent, estimate_tokens, Agent, AgentEvent, TurnResult};
+use crate::agent::{create_main_agent, estimate_tokens, Agent, AgentEvent};
 use crate::cli_out;
 use crate::cli::{
     Cli, CliCommand, ConfigAction, DaemonAction, EvolveArgs, McpAction, SessionsAction, SetProviderArgs,
@@ -21,7 +21,7 @@ use crate::interactive::{run_repl, term_color_enabled, InteractivePrompter};
 use crate::mcp::McpManager;
 use crate::permissions::PermissionEngine;
 use crate::provider::{ChatRequest, Message, ProviderClient, ToolDef};
-use crate::render::{render_events, InputFormat, OutputFormat, RenderOptions};
+use crate::render::{InputFormat, OutputFormat, RenderOptions};
 use crate::runtime::{resolved_provider_summary, Runtime};
 use crate::sessions::{export_markdown, list_sessions, SessionStore};
 use crate::ui::{DenyPrompter, Prompter};
@@ -35,7 +35,6 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::mpsc::unbounded_channel;
 
 struct Prepared {
     runtime: Arc<Runtime>,
@@ -82,6 +81,20 @@ fn split_tool_patterns(values: &[String]) -> Vec<String> {
     out
 }
 
+/// How long a one-shot run waits out a failing server by default.
+const PRINT_RETRY_TIME: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// `--max-retry-time`, else `MECCHA_MAX_RETRY_TIME`, else the default;
+/// `None` for no limit.
+fn max_retry_time(cli: &Cli) -> Result<Option<std::time::Duration>> {
+    let env = std::env::var("MECCHA_MAX_RETRY_TIME").ok().filter(|v| !v.trim().is_empty());
+    match (&cli.max_retry_time, env) {
+        (Some(limit), _) => Ok(limit.0),
+        (None, Some(raw)) => Ok(raw.parse::<crate::cli::RetryTime>().map_err(|e| anyhow!("MECCHA_MAX_RETRY_TIME: {e}"))?.0),
+        (None, None) => Ok(Some(PRINT_RETRY_TIME)),
+    }
+}
+
 async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Prepared> {
     let process_cwd = std::env::current_dir().context("getting current directory")?;
     let cwd = resolve_cwd(cli)?;
@@ -91,7 +104,6 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         .add_dirs
         .iter()
         .map(|p| resolve_user_path(&p.to_string_lossy(), &process_cwd))
-        .filter(|p| p.is_dir())
         .collect();
     let plugin_dirs: Vec<PathBuf> = cli
         .plugin_dirs
@@ -128,8 +140,7 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
             local: false,
         };
     }
-    let trust = decide_trust(cli, &cwd, interactive && start_session);
-    let mut loaded = load_context(&LoadOptions {
+    let mut options = LoadOptions {
         cwd: cwd.clone(),
         add_dirs: add_dirs.clone(),
         sources,
@@ -138,8 +149,11 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         plugin_dirs,
         mcp_configs: cli.mcp_configs.clone(),
         bare: cli.bare,
-        trust,
-    });
+        trust: None,
+    };
+    crate::context::check_command_line(&mut options)?;
+    options.trust = decide_trust(cli, &cwd, interactive && start_session);
+    let mut loaded = load_context(&options);
     if !loaded.restricted.is_empty() {
         // The remedy names the command that works where the user is: the
         // slash command in a session, `meccha trust` (this folder) outside.
@@ -154,7 +168,10 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         .clone()
         .or_else(|| loaded.settings.model.clone())
         .unwrap_or_else(|| resolved.config.model.clone());
-    let provider = ProviderClient::new(resolved.config.clone())?;
+    let mut provider = ProviderClient::new(resolved.config.clone())?;
+    if start_session && !interactive && provider.retry.max_retries.is_none() {
+        provider.retry.max_retry_time = max_retry_time(cli)?;
+    }
     // The passive model probe (model list, server props; cached a few
     // minutes) runs while MCP servers connect.
     let (mcp, _) = tokio::join!(McpManager::connect_all(&loaded.mcp_servers, &cwd), async {
@@ -224,6 +241,11 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
             "--max-budget-usd requires provider.pricing in config.json (input_per_million, output_per_million, cache_read_per_million, cache_creation_per_million). Meccha does not invent prices."
         ));
     }
+    let known: Vec<&str> = crate::tools::builtin_tools().iter().map(|t| t.name.as_str()).collect();
+    let rules = &loaded.settings.permissions;
+    let named = rules.deny.iter().chain(&rules.ask).chain(&rules.allow).chain(&disallowed_patterns).chain(&allowed_patterns).chain(tools_patterns.iter().flatten());
+    let unknown = PermissionEngine::unknown_tool_warnings(named.map(String::as_str), &known);
+    loaded.warnings.extend(unknown);
     let permissions = Arc::new(PermissionEngine::new(
         cwd.clone(),
         add_dirs.clone(),
@@ -233,6 +255,7 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         &allowed_patterns,
         &disallowed_patterns,
     ));
+    permissions.start_in(mode);
     let sandbox = crate::tools::sandbox::configure(&permissions, &loaded.settings.sandbox, &cwd, &add_dirs);
     let hooks = Arc::new(HookEngine::new(
         loaded.settings.hooks.clone(),
@@ -411,16 +434,7 @@ fn decide_trust(cli: &Cli, cwd: &Path, can_ask: bool) -> Option<bool> {
         return None;
     }
     let color = cli_out::stdout_color(cli.no_color);
-    match trust::ask(cwd, &state, color) {
-        Some(true) => {
-            if let Err(err) = trust::trust(&config, cwd) {
-                eprintln!("could not record trust: {err}");
-            }
-            Some(true)
-        }
-        Some(false) => Some(false),
-        None => None,
-    }
+    trust::ask(&config, cwd, &state, color)
 }
 
 /// `meccha trust [DIR] [--revoke] [--list]`.
@@ -430,7 +444,7 @@ fn run_trust(cli: &Cli, dir: Option<PathBuf>, revoke: bool, list: bool, color: b
     if list {
         let store = trust::load(&config);
         if store.folders.is_empty() {
-            println!("{}", cli_out::muted("  No trusted folders", color));
+            cli_out::put(&format!("{}\n", cli_out::muted("  No trusted folders", color)));
         }
         if !store.folders.is_empty() {
             let rows: Vec<Vec<String>> = store
@@ -443,7 +457,7 @@ fn run_trust(cli: &Cli, dir: Option<PathBuf>, revoke: bool, list: bool, color: b
                     vec![when, theme::short_path(Path::new(folder))]
                 })
                 .collect();
-            print!("{}", cli_out::table(&["TRUSTED", "FOLDER"], &rows, &[false, false], color));
+            cli_out::put(&cli_out::table(&["TRUSTED", "FOLDER"], &rows, &[false, false], color));
         }
         return Ok(0);
     }
@@ -460,14 +474,17 @@ fn run_trust(cli: &Cli, dir: Option<PathBuf>, revoke: bool, list: bool, color: b
     if revoke {
         let removed = trust::revoke(&config, &dir)?;
         let line = if removed { format!("Stopped trusting {}", dir.display()) } else { format!("{} was not trusted", dir.display()) };
-        print!("{}", cli_out::check_row(cli_out::Check::Ok, &line, None, "", color));
+        cli_out::put(&cli_out::check_row(cli_out::Check::Ok, &line, None, "", color));
         return Ok(0);
     }
     trust::trust(&config, &dir)?;
     crate::security::audit::record("trusted", "trust", &dir.display().to_string(), "");
     let files = trust::ignored_summary(&dir);
-    print!("{}", cli_out::check_row(cli_out::Check::Ok, &format!("Trusted {}", dir.display()), None, &format!("{} file{} of its own", files.len(), if files.len() == 1 { "" } else { "s" }), color));
-    print!("{}", cli_out::follow_up("Its settings, hooks, MCP servers and agents load from now on · a change to them asks again", 4, color));
+    cli_out::put(&cli_out::check_row(cli_out::Check::Ok, &format!("Trusted {}", dir.display()), None, &format!("{} file{} of its own", files.len(), if files.len() == 1 { "" } else { "s" }), color));
+    for row in trust::does_rows(&trust::does(&dir, None), theme::content_width().saturating_sub(6).max(20), color) {
+        cli_out::put(&format!("    {row}\n"));
+    }
+    cli_out::put(&cli_out::follow_up("Its settings, hooks, MCP servers and agents load from now on · a change to them asks again", 4, color));
     Ok(0)
 }
 
@@ -478,11 +495,11 @@ fn run_audit(verify: bool, lines: usize, json_out: bool, color: bool) -> Result<
     if verify {
         return match audit::verify(&dir) {
             Ok(count) => {
-                print!("{}", cli_out::check_row(cli_out::Check::Ok, "Audit log intact", None, &format!("{count} events"), color));
+                cli_out::put(&cli_out::check_row(cli_out::Check::Ok, "Audit log intact", None, &format!("{count} events"), color));
                 Ok(0)
             }
             Err(problem) => {
-                print!("{}", cli_out::check_row(cli_out::Check::Fail, "Audit log was changed", None, &problem, color));
+                cli_out::put(&cli_out::check_row(cli_out::Check::Fail, "Audit log was changed", None, &problem, color));
                 Ok(1)
             }
         };
@@ -493,18 +510,18 @@ fn run_audit(verify: bool, lines: usize, json_out: bool, color: bool) -> Result<
         return Ok(0);
     }
     if records.is_empty() {
-        println!("{}", cli_out::muted("  No security events yet", color));
+        cli_out::put(&format!("{}\n", cli_out::muted("  No security events yet", color)));
     }
     for record in records {
         let (when, what) = audit::line(&record);
         // One line each on a terminal, whole when piped.
         let what = cli_out::layout_width().map_or(what.clone(), |w| theme::truncate_visible(&what, w.saturating_sub(18)));
-        println!("  {}  {what}", cli_out::muted(&when, color));
+        cli_out::put(&format!("  {}  {what}\n", cli_out::muted(&when, color)));
     }
     Ok(0)
 }
 
-fn runs_interactive(cli: &Cli) -> bool {
+pub(crate) fn runs_interactive(cli: &Cli) -> bool {
     !cli.print
         && cli.input_format == InputFormat::Text
         && std::io::stdin().is_terminal()
@@ -513,7 +530,7 @@ fn runs_interactive(cli: &Cli) -> bool {
 
 fn print_json(value: &Value) {
     if let Ok(text) = serde_json::to_string_pretty(value) {
-        println!("{text}");
+        cli_out::raw_line(&text);
     }
 }
 
@@ -581,12 +598,14 @@ fn print_session_list(cwd: &Path, all: bool, json_out: bool, color: bool) -> Res
         return Ok(());
     }
     if sessions.is_empty() {
-        if all {
-            println!("  No saved sessions");
-        } else {
-            println!("  No saved sessions in this directory");
-            print!("{}", cli_out::follow_up("Use --all to list every directory", 2, color));
+        cli_out::put(if all { "  No saved sessions\n" } else { "  No saved sessions in this directory\n" });
+        if !all {
+            cli_out::put(&cli_out::next_step(cli_out::pick("`meccha sessions list --all` lists every directory", "Use --all to list every directory"), 2, color));
         }
+        return Ok(());
+    }
+    if let Some(width) = cli_out::layout_width() {
+        cli_out::put(&session_rows(&sessions, cwd, all, chrono::Utc::now(), width, color));
         return Ok(());
     }
     let now = chrono::Utc::now();
@@ -614,12 +633,44 @@ fn print_session_list(cwd: &Path, all: bool, json_out: bool, color: bool) -> Res
     } else {
         (vec!["ID", "UPDATED", "MSGS", "TITLE"], vec![false, false, true, false])
     };
-    print!("{}", cli_out::table(&headers, &rows, &right, color));
-    print!(
-        "{}",
-        cli_out::follow_up(&format!("Resume with `meccha -r <id>` · {} session{}", sessions.len(), if sessions.len() == 1 { "" } else { "s" }), 2, color)
-    );
+    cli_out::put(&cli_out::table(&headers, &rows, &right, color));
+    cli_out::put(&cli_out::follow_up(&format!("Resume with `meccha -r <id>` · {} session{}", sessions.len(), if sessions.len() == 1 { "" } else { "s" }), 2, color));
     Ok(())
+}
+
+/// The sessions for a person: when, what it was about, and how it ended,
+/// which tells sessions with the same title apart.
+fn session_rows(sessions: &[crate::sessions::SessionInfo], cwd: &Path, all: bool, now: chrono::DateTime<chrono::Utc>, width: usize, color: bool) -> String {
+    let flat = |text: &str| crate::render::sanitize(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+    let place = |path: &str| theme::short_path(Path::new(path));
+    // What is left beside the id, the age and the gaps, shared out.
+    let dir_w = if all { sessions.iter().map(|i| theme::str_width(&place(&i.cwd))).max().unwrap_or(0).min(width / 4) } else { 0 };
+    let room = width.saturating_sub(2 + 8 + 3 + 6 + 3 + 1 + if all { dir_w + 3 } else { 0 });
+    let title_w = sessions.iter().map(|i| theme::str_width(&flat(&i.title))).max().unwrap_or(0).min(room * 3 / 5).max(8);
+    let end_w = room.saturating_sub(title_w + 3);
+    let mut out = cli_out::title_with(
+        &if all { "Sessions".to_string() } else { format!("Sessions · {}", cwd.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| place(&cwd.display().to_string()))) },
+        &theme::format_number(sessions.len()),
+        width,
+        color,
+    );
+    out.push('\n');
+    let cell = |text: &str, w: usize| theme::pad_visible(&theme::truncate_visible(text, w), w);
+    for info in sessions {
+        let id = theme::pad_visible(&theme::truncate_visible(&short_id(&info.id), 8), 8);
+        let title = if info.title.trim().is_empty() { "(untitled)".to_string() } else { flat(&info.title) };
+        let end = match &info.last_reply {
+            Some(reply) => cli_out::muted(&theme::truncate_visible(&crate::render::format_inline(flat(reply).trim_start_matches(['#', '>', ' ']), false), end_w), color),
+            None => theme::paint_hex(theme::WARNING, &theme::truncate_visible("not finished", end_w), color),
+        };
+        let dir = if all { format!("{}   ", cli_out::muted(&theme::pad_visible(&theme::fit_path(&place(&info.cwd), dir_w), dir_w), color)) } else { String::new() };
+        let row = format!("  {}   {}   {dir}{}   {end}", cli_out::muted(&id, color), cli_out::muted(&cell(&cli_out::age(&info.updated_at, now), 6), color), cell(&title, title_w));
+        out.push_str(row.trim_end());
+        out.push('\n');
+    }
+    out.push('\n');
+    out.push_str(&cli_out::next_step(&format!("`meccha -r {}` resumes one", sessions.first().map(|i| short_id(&i.id)).unwrap_or_default()), 2, color));
+    out
 }
 
 fn latest_or(cwd: &Path, id: Option<String>) -> Result<(SessionStore, Vec<Message>)> {
@@ -638,7 +689,7 @@ fn run_sessions(action: SessionsAction, cwd: &Path, color: bool) -> Result<()> {
             if json {
                 print_json(&json!({"meta": store.meta, "messages": messages}));
             } else {
-                print!("{}", export_markdown(&messages, Some(&store.meta)));
+                cli_out::raw(&export_markdown(&messages, Some(&store.meta)));
             }
             Ok(())
         }
@@ -650,13 +701,11 @@ fn run_sessions(action: SessionsAction, cwd: &Path, color: bool) -> Result<()> {
             }
             std::fs::write(&path, export_markdown(&messages, Some(&store.meta)))
                 .with_context(|| format!("writing {}", path.display()))?;
-            print!(
-                "{}",
-                theme::status_ok(
-                    &format!("Exported session {} to {}", short_id(store.id()), theme::display_path(&path.display().to_string(), cwd)),
-                    color
-                )
-            );
+            let shown = theme::display_path(&path.display().to_string(), cwd);
+            // The path stays in one piece, so it can be copied.
+            let ok = theme::paint_hex(theme::SUCCESS, theme::glyph::CHECK, color);
+            let to = cli_out::pick("\n    ", " to ");
+            cli_out::put(&format!("  {ok} Exported session {}{to}{shown}\n", short_id(store.id())));
             Ok(())
         }
     }
@@ -698,7 +747,7 @@ fn source_label(source: &str) -> &str {
 fn run_config(action: ConfigAction, cli: &Cli, color: bool) -> Result<()> {
     match action {
         ConfigAction::Path => {
-            println!("{}", config_file().display());
+            cli_out::raw_line(&config_file().display().to_string());
             Ok(())
         }
         ConfigAction::Show { json } => {
@@ -716,25 +765,28 @@ fn run_config(action: ConfigAction, cli: &Cli, color: bool) -> Result<()> {
                 return Ok(());
             }
             if let Err(err) = &parsed {
-                print!("{}", theme::status_warn(&format!("{err:#}"), color));
-                println!();
+                cli_out::put(&theme::status_warn(&format!("{err:#}"), color));
+                cli_out::put("\n");
             }
-            println!(
-                "  {}  {}",
+            cli_out::put(&format!("  {}  {}\n",
                 theme::paint_bold(theme::TEXT, "Provider", color),
                 cli_out::muted(source_label(&resolved.source), color)
-            );
+            ));
             // The same words as `doctor`: "no API key" is not "none".
             let mut rows = provider_rows(&provider);
             if let Some(row) = rows.iter_mut().find(|(key, _)| *key == "auth") {
                 row.1 = crate::setup::auth_status(&resolved.config, &resolved.source).1;
             }
-            print!("{}", theme::kv_rows(&rows, color));
+            cli_out::put(&theme::kv_rows(&rows, color));
             if let Some(problem) = crate::setup::provider_problem(&resolved.config, &resolved.source) {
-                print!("{}", theme::status_warn(&format!("{} · {}", problem.summary(), problem.next_step()), color));
+                if cli_out::layout_width().is_some() {
+                    cli_out::put(&format!("{}{}", theme::status_warn(&problem.summary(), color), cli_out::next_step(&problem.next_step(), 4, color)));
+                } else {
+                    cli_out::put(&theme::status_warn(&format!("{} · {}", problem.summary(), problem.next_step()), color));
+                }
             }
-            println!();
-            print!("{}", cli_out::title("Defaults", color));
+            cli_out::put("\n");
+            cli_out::put(&cli_out::title("Defaults", color));
             let default = |v: Option<String>, d: &str| {
                 v.unwrap_or_else(|| {
                     if d == "default" {
@@ -744,9 +796,7 @@ fn run_config(action: ConfigAction, cli: &Cli, color: bool) -> Result<()> {
                     }
                 })
             };
-            print!(
-                "{}",
-                theme::kv_rows(
+            cli_out::put(&theme::kv_rows(
                     &[
                         ("permissions", default(app.permission_mode.map(|m| m.to_string()), "default")),
                         ("auto-review", default(app.auto_verify.map(|v| if v { "on".into() } else { "off".into() }), "on")),
@@ -765,14 +815,12 @@ fn run_config(action: ConfigAction, cli: &Cli, color: bool) -> Result<()> {
                         ("theme", default(app.theme.clone(), "default")),
                     ],
                     color
-                )
-            );
-            println!();
-            println!(
-                "  {}  {}",
+                ));
+            cli_out::put("\n");
+            cli_out::put(&format!("  {}  {}\n",
                 cli_out::muted("Config file", color),
                 fit_for_kv(&theme::short_path(&config_file()))
-            );
+            ));
             Ok(())
         }
         ConfigAction::SetProvider(args) => set_provider(args, color),
@@ -848,24 +896,20 @@ fn set_provider(args: SetProviderArgs, color: bool) -> Result<()> {
     let forgot_key = !names_key && provider.auth.as_deref() != Some("none") && provider.forget_key_of(&previous_url);
     app.provider = Some(provider);
     save_app_config(&app)?;
-    print!(
-        "{}",
-        theme::status_ok(&format!("Saved provider to {}", theme::short_path(&config_file())), color)
-    );
+    cli_out::put(&theme::status_ok(&format!("Saved provider to {}", theme::short_path(&config_file())), color));
     if let Some(provider) = &app.provider {
-        println!(
-            "{}",
-            cli_out::muted(
-                &format!(
-                    "    {} · {} · {} · check it with `meccha doctor`",
-                    provider.protocol, provider.base_url, provider.model
-                ),
-                color
-            )
-        );
+        let saved = format!("{} · {} · {}", provider.protocol, provider.base_url, provider.model);
+        if cli_out::layout_width().is_some() {
+            cli_out::put(&cli_out::follow_up(&saved, 4, color));
+        } else {
+            cli_out::put(&cli_out::follow_up(&format!("{saved} · check it with `meccha doctor`"), 4, color));
+        }
     }
     if forgot_key {
-        println!("{}", cli_out::muted("    No key goes to this server: the one configured before was for another. Set its own with --api-key-env <VAR>", color));
+        cli_out::put(&format!("{}\n", cli_out::muted("    No key goes to this server: the one configured before was for another. Set its own with --api-key-env <VAR>", color)));
+    }
+    if cli_out::layout_width().is_some() {
+        cli_out::put(&cli_out::next_step("Check it with `meccha doctor`", 4, color));
     }
     Ok(())
 }
@@ -900,6 +944,10 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
     let runtime = &prepared.runtime;
     let provider = &runtime.provider;
     let live = color && !json_out;
+    // Laid out for a person, or the lines a pipe has always had.
+    let person = cli_out::layout_width().filter(|_| !json_out);
+    // What to do about a failure, said last.
+    let mut next: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = runtime.loaded.warnings.clone();
     let mut model_list_ok = false;
     let mut models: Vec<crate::provider::ModelInfo> = Vec::new();
@@ -907,21 +955,21 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
     let mut model_error: Option<String> = None;
     let started = Instant::now();
 
-    if !json_out {
-        println!(
-            "  {} {}",
+    if person.is_some() {
+        let version = format!("Meccha {VERSION} · {}/{}", std::env::consts::OS, std::env::consts::ARCH);
+        cli_out::put(&format!("  {}  {}\n\n", theme::paint_bold(theme::TEXT, "Doctor", color), cli_out::muted(&version, color)));
+    } else if !json_out {
+        cli_out::put(&format!("  {} {}\n",
             theme::paint_bold(theme::TEXT, "Doctor", color),
             cli_out::muted(&format!("· Meccha v{VERSION} · {}/{}", std::env::consts::OS, std::env::consts::ARCH), color)
-        );
-        println!();
+        ));
+        cli_out::put("\n");
         let small = runtime.small_model.as_deref().filter(|s| *s != runtime.model);
         let model = match small {
             Some(small) => format!("{} {}", runtime.model, cli_out::muted(&format!("· small {small}"), color)),
             None => crate::setup::shown_model(&runtime.model).unwrap_or("not set").to_string(),
         };
-        print!(
-            "{}",
-            theme::kv_rows(
+        cli_out::put(&theme::kv_rows(
                 &[
                     (
                         "provider",
@@ -941,30 +989,38 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
                     ("directory", fit_for_kv(&theme::short_path(&runtime.cwd))),
                 ],
                 color
-            )
-        );
-        println!();
+            ));
+        cli_out::put("\n");
     }
 
     let mut passed = 0usize;
     let mut failed = 0usize;
-    let mut row = |state: cli_out::Check, label: &str, ms: Option<u64>, detail: &str| {
+    // `shown` is the detail for a person, who has no list of settings above.
+    let mut row = |state: cli_out::Check, label: &str, ms: Option<u64>, detail: &str, shown: &str| {
         match state {
             cli_out::Check::Ok => passed += 1,
             cli_out::Check::Fail => failed += 1,
             _ => {}
         }
-        if !json_out {
-            print!("{}", cli_out::check_row(state, label, ms, detail, color));
+        match person {
+            Some(width) => cli_out::put(&doctor_line(state, label, ms, shown, width, color)),
+            None if !json_out => cli_out::put(&cli_out::check_row(state, label, ms, detail, color)),
+            None => {}
         }
     };
+    let model_shown = |tail: &str| {
+        let small = runtime.small_model.as_deref().filter(|s| *s != runtime.model).map(|s| format!(" · small {s}")).unwrap_or_default();
+        format!("{}{small}{tail}", crate::setup::shown_model(&runtime.model).unwrap_or("not set"))
+    };
+    let address = provider.config.base_url.split_once("://").map_or(provider.config.base_url.as_str(), |(_, rest)| rest);
+    let provider_shown = format!("{} · {address} · {}", provider.config.protocol, crate::setup::auth_status(&provider.config, &prepared.resolved.source).1);
 
     // Config file parses
     let config_error = load_app_config().err().map(|e| format!("{e:#}"));
     if let Some(err) = &config_error {
-        row(cli_out::Check::Warn, "Config file", None, "could not be parsed; using defaults");
+        row(cli_out::Check::Warn, "Config file", None, "could not be parsed; using defaults", "could not be parsed; using defaults");
         if !json_out {
-            print!("{}", cli_out::check_detail(err, true, color));
+            cli_out::put(&cli_out::check_detail(err, true, color));
         }
     }
 
@@ -972,9 +1028,11 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
     // API) fails here with the next step, before any network round trip.
     let problem = crate::setup::provider_problem(&provider.config, &prepared.resolved.source);
     if let Some(problem) = &problem {
-        row(cli_out::Check::Fail, "Provider", None, &problem.summary());
-        if !json_out {
-            print!("{}", cli_out::check_detail(&problem.next_step(), false, color));
+        row(cli_out::Check::Fail, "Provider", None, &problem.summary(), &problem.summary());
+        if person.is_some() {
+            next.push(crate::render::capitalize(&problem.next_step()));
+        } else if !json_out {
+            cli_out::put(&cli_out::check_detail(&problem.next_step(), false, color));
         }
         model_error = Some(problem.summary());
     } else {
@@ -994,7 +1052,8 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
         }
         if model_list_ok {
             let detail = server_version.as_ref().map(|v| format!("server {v}")).unwrap_or_default();
-            row(cli_out::Check::Ok, "Provider reachable", Some(list_ms), &detail);
+            let server = if detail.is_empty() { String::new() } else { format!(" · {detail}") };
+            row(cli_out::Check::Ok, "Provider reachable", Some(list_ms), &detail, &format!("{provider_shown}{server}"));
             if !models.is_empty() {
                 let listed = models.iter().any(|m| m.id == runtime.model);
                 let names: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
@@ -1004,20 +1063,28 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
                         Some(ctx) => format!("{} · {} context", runtime.model, theme::format_tokens(ctx as usize)),
                         None => runtime.model.clone(),
                     };
-                    row(cli_out::Check::Ok, "Model available", None, &detail);
+                    let context = info.and_then(|m| m.context_window).map(|ctx| format!(" · {} context", theme::format_tokens(ctx as usize))).unwrap_or_default();
+                    row(cli_out::Check::Ok, "Model available", None, &detail, &model_shown(&context));
                 } else {
-                    row(cli_out::Check::Warn, "Model available", None, &format!("'{}' is not listed", runtime.model));
+                    row(cli_out::Check::Warn, "Model available", None, &format!("'{}' is not listed", runtime.model), &model_shown(" · not in the provider's list"));
                     if !json_out {
-                        print!("{}", cli_out::check_detail(&format!("Provider lists: {}", names.join(", ")), false, color));
+                        cli_out::put(&cli_out::check_detail(&format!("Provider lists: {}", names.join(", ")), false, color));
                     }
                 }
+            } else if person.is_some() {
+                cli_out::put(&doctor_line(cli_out::Check::Info, "Model available", None, &model_shown(""), theme::content_width(), color));
             }
         } else {
             let raw = model_error.clone().unwrap_or_default();
-            row(cli_out::Check::Fail, "Provider reachable", Some(list_ms), "");
+            row(cli_out::Check::Fail, "Provider reachable", Some(list_ms), "", &provider_shown);
             if !json_out {
-                print!("{}", cli_out::check_detail(&crate::render::friendly_error(&raw), true, color));
-                print!("{}", cli_out::check_detail(&crate::setup::provider_hint(&raw, &prepared.resolved.source, &prepared.resolved.config), false, color));
+                cli_out::put(&cli_out::check_detail(&crate::render::friendly_error(&raw), true, color));
+                let hint = crate::setup::provider_hint(&raw, &prepared.resolved.source, &prepared.resolved.config);
+                if person.is_some() {
+                    next.push(hint.split_once(":\n").map(|(what, command)| format!("{what} `{command}`")).unwrap_or(hint));
+                } else {
+                    cli_out::put(&cli_out::check_detail(&hint, false, color));
+                }
             }
         }
     }
@@ -1059,11 +1126,11 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
             }
         }
         if chat_ok == Some(true) {
-            row(cli_out::Check::Ok, "Chat completion", Some(chat_ms), "");
+            row(cli_out::Check::Ok, "Chat completion", Some(chat_ms), "", "answers");
         } else {
-            row(cli_out::Check::Fail, "Chat completion", Some(chat_ms), "");
+            row(cli_out::Check::Fail, "Chat completion", Some(chat_ms), "", "");
             if let (Some((msg, _)), false) = (&chat_problem, json_out) {
-                print!("{}", cli_out::check_detail(msg, true, color));
+                cli_out::put(&cli_out::check_detail(msg, true, color));
             }
         }
 
@@ -1119,15 +1186,12 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
             }
         }
         if tool_call_ok == Some(true) {
-            row(cli_out::Check::Ok, "Tool call", Some(tool_ms), "ping(7)");
+            row(cli_out::Check::Ok, "Tool call", Some(tool_ms), "ping(7)", "ping(7)");
         } else {
-            row(cli_out::Check::Fail, "Tool call", Some(tool_ms), "");
+            row(cli_out::Check::Fail, "Tool call", Some(tool_ms), "", "");
             if let (Some(msg), false) = (&tool_problem, json_out) {
-                print!("{}", cli_out::check_detail(msg, true, color));
-                print!(
-                    "{}",
-                    cli_out::check_detail("Meccha needs tool calls to read, edit, and run commands; try another model", false, color)
-                );
+                cli_out::put(&cli_out::check_detail(msg, true, color));
+                cli_out::put(&cli_out::check_detail("Meccha needs tool calls to read, edit, and run commands; try another model", false, color));
             }
         }
     }
@@ -1145,17 +1209,18 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
             if good { cli_out::Check::Ok } else { cli_out::Check::Fail },
             &format!("MCP {}", status.name),
             None,
+            &if good { detail.clone() } else { status.status.clone() },
             &if good { detail } else { status.status.clone() },
         );
         if let (Some(err), false) = (&status.error, json_out) {
-            print!("{}", cli_out::check_detail(err, true, color));
+            cli_out::put(&cli_out::check_detail(err, true, color));
         }
     }
     for warning in &runtime.mcp.warnings {
         if let Some((name, reason)) = mcp_failure(warning) {
-            row(cli_out::Check::Fail, &format!("MCP {name}"), None, "not connected");
+            row(cli_out::Check::Fail, &format!("MCP {name}"), None, "not connected", "not connected");
             if !json_out {
-                print!("{}", cli_out::check_detail(&reason, true, color));
+                cli_out::put(&cli_out::check_detail(&reason, true, color));
             }
         }
     }
@@ -1208,50 +1273,64 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
         plural(runtime.loaded.commands.len(), "command"),
         plural(runtime.loaded.agents.len(), "agent"),
     );
-    print!("{}", cli_out::check_row(cli_out::Check::Info, "Context", None, &context, color));
-    print!(
-        "{}",
-        cli_out::check_row(
-            cli_out::Check::Info,
-            "Permissions",
-            None,
-            &format!(
-                "{} · auto-review {}",
-                runtime.permissions.current_mode(),
-                if runtime.auto_verify { "on" } else { "off" }
-            ),
-            color
-        )
-    );
+    let permissions = format!("{} · auto-review {}", runtime.permissions.current_mode(), if runtime.auto_verify { "on" } else { "off" });
+    if let Some(width) = person {
+        let line = |label: &str, detail: &str| cli_out::put(&doctor_line(cli_out::Check::Ok, label, None, detail, width, color));
+        line("Permissions", &permissions);
+        line("Context", &context);
+        let source = if prepared.resolved.source == "config" { String::new() } else { format!(" · provider {}", source_label(&prepared.resolved.source)) };
+        if config_error.is_none() {
+            line("Config", &format!("{}{source}", fit_for_kv(&theme::short_path(&config_file()))));
+        }
+        line("Folder", &fit_for_kv(&theme::short_path(&runtime.cwd)));
+    } else {
+        cli_out::put(&cli_out::check_row(cli_out::Check::Info, "Context", None, &context, color));
+        cli_out::put(&cli_out::check_row(cli_out::Check::Info, "Permissions", None, &permissions, color));
+    }
     for warning in &warnings {
         let already_shown = mcp_failure(warning).is_some()
             || mcp_statuses.iter().any(|s| s.error.as_deref().map(|e| warning.contains(e)).unwrap_or(false));
         if !already_shown {
-            print!("{}", theme::status_warn(warning, color));
+            cli_out::put(&theme::status_warn(warning, color));
         }
     }
-    println!();
-    if ok {
-        print!(
-            "{}",
-            theme::status_ok(
-                &format!(
-                    "Ready {}",
-                    cli_out::muted(&format!("· {} passed · {}", plural(passed, "check"), theme::format_duration(total_ms)), color)
-                ),
-                color
-            )
-        );
+    cli_out::put("\n");
+    let took = theme::format_duration(total_ms);
+    if person.is_some() {
+        if ok {
+            cli_out::put(&format!("  {}\n", theme::paint_bold(theme::SUCCESS, "Ready", color)));
+            if !full {
+                next.push("`meccha doctor --full` also tests chat and tool calls".to_string());
+            }
+        } else {
+            let failed = format!("{} failed", plural(failed.max(1), "check"));
+            cli_out::put(&format!("  {}  {}\n", theme::paint_bold(theme::ERROR, "Not ready", color), cli_out::muted(&failed, color)));
+        }
+        for step in &next {
+            cli_out::put(&cli_out::next_step(step, 4, color));
+        }
+    } else if ok {
+        let ready = format!("Ready {}", cli_out::muted(&format!("· {} passed · {took}", plural(passed, "check")), color));
+        cli_out::put(&theme::status_ok(&ready, color));
         if !full {
-            print!("{}", cli_out::follow_up("Run `meccha doctor --full` to also test chat and tool calls", 4, color));
+            cli_out::put(&cli_out::follow_up("Run `meccha doctor --full` to also test chat and tool calls", 4, color));
         }
     } else {
-        print!(
-            "{}",
-            theme::status_err(&format!("Not ready · {} failed", plural(failed.max(1), "check")), color)
-        );
+        cli_out::put(&theme::status_err(&format!("Not ready · {} failed", plural(failed.max(1), "check")), color));
     }
     Ok(ok)
+}
+
+/// A doctor row for a person: a short label, then what was found.
+fn doctor_line(state: cli_out::Check, label: &str, ms: Option<u64>, detail: &str, width: usize, color: bool) -> String {
+    let label = match label {
+        "Provider reachable" => "Provider",
+        "Model available" => "Model",
+        "Chat completion" => "Chat",
+        "Config file" => "Config",
+        other => other,
+    };
+    cli_out::check_line(state, label, 11, detail, ms, width, color)
 }
 
 /// `meccha doctor --model`: the resolved model profile with the source of
@@ -1263,7 +1342,7 @@ async fn run_doctor_model(prepared: &Prepared, probe: bool, reset_ledger: bool, 
     if reset_ledger {
         let removed = crate::models::ledger::reset(provider.models.base_url(), Some(&runtime.model));
         if !json_out {
-            println!("  {}", cli_out::muted(&format!("Forgot {removed} ledger file{} for {}", if removed == 1 { "" } else { "s" }, runtime.model), color));
+            cli_out::put(&format!("  {}\n", cli_out::muted(&format!("Forgot {removed} ledger file{} for {}", if removed == 1 { "" } else { "s" }, runtime.model), color)));
         }
     }
     let (rows, mut report) = crate::models::doctor::report(runtime);
@@ -1279,23 +1358,26 @@ async fn run_doctor_model(prepared: &Prepared, probe: bool, reset_ledger: bool, 
         print_json(&report);
         return Ok(ok);
     }
-    println!(
-        "  {} {}",
+    cli_out::put(&format!("  {} {}\n",
         theme::paint_bold(theme::TEXT, "Model", color),
         cli_out::muted(&format!("· {} · {}", runtime.model, provider.endpoint()), color)
-    );
-    println!();
+    ));
+    cli_out::put("\n");
     let shown: Vec<(&str, String)> = rows.iter().map(|(k, v)| (*k, v.clone())).collect();
-    print!("{}", cli_out::kv_rows(&shown, color));
+    cli_out::put(&cli_out::kv_rows(&shown, color));
     if !findings.is_empty() {
-        println!();
+        cli_out::put("\n");
+        let name_w = findings.iter().map(|f| theme::str_width(f.name)).max().unwrap_or(0);
         for finding in &findings {
             let state = if finding.ok { cli_out::Check::Ok } else { cli_out::Check::Warn };
-            print!("{}", cli_out::check_row(state, finding.name, None, &finding.detail, color));
+            cli_out::put(&match cli_out::layout_width() {
+                Some(width) => cli_out::check_line(state, finding.name, name_w, &finding.detail, None, width, color),
+                None => cli_out::check_row(state, finding.name, None, &finding.detail, color),
+            });
         }
     } else if !probe {
-        println!();
-        print!("{}", cli_out::follow_up("Run `meccha doctor --model --probe` to also test parallel calls, reasoning and escapes live", 4, color));
+        cli_out::put("\n");
+        cli_out::put(&cli_out::next_step("Run `meccha doctor --model --probe` to also test parallel calls, reasoning and escapes live", 4, color));
     }
     Ok(ok)
 }
@@ -1313,24 +1395,21 @@ async fn run_mcp_list(prepared: &Prepared, json_out: bool, color: bool) -> Resul
     }
     let failures: Vec<(String, String)> = prepared.runtime.mcp.warnings.iter().filter_map(|w| mcp_failure(w)).collect();
     if statuses.is_empty() && failures.is_empty() {
-        println!("  No MCP servers configured");
+        cli_out::put("  No MCP servers configured\n");
         let global = theme::short_path(&config_dir().join("mcp.json"));
-        print!(
-            "{}",
-            cli_out::follow_up(&format!("Add servers to .meccha/mcp.json or {global}, or pass --mcp-config <FILE>"), 2, color)
-        );
+        cli_out::put(&cli_out::next_step(&format!("Add servers to .meccha/mcp.json or {global}, or pass --mcp-config <FILE>"), 2, color));
     }
     for (i, status) in statuses.iter().enumerate() {
         if i > 0 {
-            println!();
+            cli_out::put("\n");
         }
         let count = format!("{} tool{}", status.tools, if status.tools == 1 { "" } else { "s" });
         let line = format!("{} {}", theme::paint_bold(theme::TEXT, &status.name, color), cli_out::muted(&format!("· {count}"), color));
         match &status.error {
-            None => print!("{}", theme::status_ok(&line, color)),
+            None => cli_out::put(&theme::status_ok(&line, color)),
             Some(err) => {
-                print!("{}", theme::status_err(&status.name, color));
-                print!("{}", cli_out::check_detail(err, true, color));
+                cli_out::put(&theme::status_err(&status.name, color));
+                cli_out::put(&cli_out::check_detail(err, true, color));
             }
         }
         let prefix = format!("mcp__{}__", status.name);
@@ -1340,22 +1419,18 @@ async fn run_mcp_list(prepared: &Prepared, json_out: bool, color: bool) -> Resul
             .filter(|t| t.name.starts_with(&prefix))
             .map(|t| (t.name.trim_start_matches(&prefix).to_string(), t.description.trim_start_matches(&tag).to_string()))
             .collect();
-        print!("{}", cli_out::name_list(&rows, color));
+        cli_out::put(&cli_out::name_list(&rows, color));
     }
     for (name, reason) in &failures {
         if !statuses.is_empty() {
-            println!();
+            cli_out::put("\n");
         }
-        print!(
-            "{}",
-            theme::status_err(&format!("{name} {}", cli_out::muted("· not connected", color)), color)
-        );
-        print!("{}", cli_out::check_detail(&reason, true, color));
+        cli_out::put(&theme::status_err(&format!("{name} {}", cli_out::muted("· not connected", color)), color));
+        cli_out::put(&cli_out::check_detail(&reason, true, color));
     }
-    let stderr_color = crate::render::stderr_color_enabled(!color);
     for warning in &prepared.runtime.mcp.warnings {
         if mcp_failure(warning).is_none() {
-            eprint!("{}", theme::status_warn(warning, stderr_color));
+            cli_out::warn(warning);
         }
     }
     Ok(())
@@ -1364,13 +1439,13 @@ async fn run_mcp_list(prepared: &Prepared, json_out: bool, color: bool) -> Resul
 fn run_init(cwd: &Path, color: bool) -> Result<()> {
     let path = cwd.join("MECCHA.md");
     if path.exists() {
-        println!("  {} MECCHA.md already exists (left unchanged)", cli_out::muted(theme::glyph::DOT, color));
+        cli_out::put(&format!("  {} MECCHA.md already exists (left unchanged)\n", cli_out::muted(theme::glyph::DOT, color)));
         return Ok(());
     }
     let content = "# Project guide for Meccha\n\n## Overview\nDescribe what this project does and who uses it.\n\n## Architecture\n- Key directories:\n- Important modules:\n\n## Commands\n- Build:\n- Test:\n- Lint / format:\n\n## Conventions\n- Style and naming rules:\n- Generated files that must not be edited:\n\n## Gotchas\n- Environment or setup constraints:\n";
     std::fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
-    print!("{}", theme::status_ok("Created MECCHA.md", color));
-    print!("{}", cli_out::follow_up("Fill it in, or run /init inside Meccha for an AI-written guide", 4, color));
+    cli_out::put(&theme::status_ok("Created MECCHA.md", color));
+    cli_out::put(&cli_out::next_step("Fill it in, or run /init inside Meccha for an AI-written guide", 4, color));
     Ok(())
 }
 
@@ -1380,8 +1455,8 @@ async fn run_evolve(prepared: &Prepared, args: EvolveArgs, color: bool) -> Resul
         // A lesson is followed as the user's own words.
         crate::security::daemon_guard::refuse_from_agent("record a lesson").map_err(|e| anyhow!(e))?;
         let entry = record_lesson(cwd, &lesson)?;
-        print!("{}", theme::status_ok(&format!("Lesson recorded: {}", entry.lesson), color));
-        print!("{}", cli_out::follow_up("Loads into project memory in future sessions", 4, color));
+        cli_out::put(&theme::status_ok(&format!("Lesson recorded: {}", entry.lesson), color));
+        cli_out::put(&cli_out::follow_up("Loads into project memory in future sessions", 4, color));
         return Ok(());
     }
     let (store, messages) = match &args.from_session {
@@ -1410,33 +1485,27 @@ async fn run_evolve(prepared: &Prepared, args: EvolveArgs, color: bool) -> Resul
     if args.apply {
         let trust = crate::memory::skills::session_trust(cwd, store.id());
         let path = crate::memory::skills::propose(cwd, &name, &markdown, &evidence, trust)?;
-        print!(
-            "{}",
-            theme::status_ok(
+        cli_out::put(&theme::status_ok(
                 &format!("Proposed skill {name} in {} {}", theme::display_path(&path.display().to_string(), cwd), cli_out::muted(&format!("· {took}"), color)),
                 color
-            )
-        );
-        println!("{}", cli_out::muted(&format!("    Adopt it with /memory adopt {name} (it rests on {})", evidence.join(", ")), color));
+            ));
+        cli_out::put(&cli_out::next_step(&format!("Adopt it with /memory adopt {name} (it rests on {})", evidence.join(", ")), 4, color));
     } else {
-        print!("{}", theme::status_ok(&format!("Proposed skill {name} {}", cli_out::muted(&format!("· {took}"), color)), color));
-        print!("{}", cli_out::rule(color));
+        cli_out::put(&theme::status_ok(&format!("Proposed skill {name} {}", cli_out::muted(&format!("· {took}"), color)), color));
+        cli_out::put(&cli_out::rule(color));
         let wrap_at = cli_out::layout_width().map(|w| w.saturating_sub(3).max(20));
         for line in markdown.trim_end().lines() {
             match wrap_at {
                 Some(width) if theme::str_width(line) > width => {
                     for part in theme::wrap_plain(line, width) {
-                        println!("  {part}");
+                        cli_out::put(&format!("  {part}\n"));
                     }
                 }
-                _ => println!("  {line}"),
+                _ => cli_out::put(&format!("  {line}\n")),
             }
         }
-        print!("{}", cli_out::rule(color));
-        print!(
-            "{}",
-            cli_out::follow_up(&format!("Preview only · re-run with `--name {name} --apply` to propose it (then /memory adopt {name})"), 2, color)
-        );
+        cli_out::put(&cli_out::rule(color));
+        cli_out::put(&cli_out::next_step(&format!("Preview only · re-run with `--name {name} --apply` to propose it (then /memory adopt {name})"), 2, color));
     }
     Ok(())
 }
@@ -1528,7 +1597,7 @@ async fn run_download_update(no_color: bool, color: bool) -> Result<i32> {
                 label = format!("Downloading meccha {version}");
                 if !color {
                     let size = size.map(|s| format!(" ({})", format_bytes(s))).unwrap_or_default();
-                    println!("  Downloading {asset}{size}");
+                    cli_out::put(&format!("  Downloading {asset}{size}\n"));
                 }
             }
             UpdateEvent::Progress { done, total } => {
@@ -1545,7 +1614,7 @@ async fn run_download_update(no_color: bool, color: bool) -> Result<i32> {
             }
             UpdateEvent::Fallback { asset, reason } => {
                 line.clear();
-                print!("{}", theme::status_warn(&format!("{asset} can't be used here: {reason}; trying the next build"), color));
+                cli_out::put(&theme::status_warn(&format!("{asset} can't be used here: {reason}; trying the next build"), color));
             }
         }
     })
@@ -1557,34 +1626,28 @@ async fn run_download_update(no_color: bool, color: bool) -> Result<i32> {
     let took = cli_out::muted(&format!("(downloaded in {})", theme::format_duration(started.elapsed().as_millis() as u64)), color);
     match result {
         Ok(Outcome::UpToDate { current }) => {
-            print!("{}", theme::status_ok(&format!("meccha {current} is already the latest release"), color));
+            cli_out::put(&theme::status_ok(&format!("meccha {current} is already the latest release"), color));
             Ok(0)
         }
         Ok(Outcome::Ahead { current, latest }) => {
-            print!(
-                "{}",
-                theme::status_ok(&format!("meccha {current} is newer than the latest release ({latest}); nothing to update"), color)
-            );
+            cli_out::put(&theme::status_ok(&format!("meccha {current} is newer than the latest release ({latest}); nothing to update"), color));
             Ok(0)
         }
         Ok(Outcome::Installed { from, to, installed, .. }) => {
             let change = format!("Updated meccha {from} {} {to}", theme::glyph::ARROW);
-            print!(
-                "{}",
-                theme::status_ok(&format!("{change} {took} {}", cli_out::muted(&fit_for_kv(&theme::short_path(&installed)), color)), color)
-            );
+            cli_out::put(&theme::status_ok(&format!("{change} {took} {}", cli_out::muted(&fit_for_kv(&theme::short_path(&installed)), color)), color));
             Ok(0)
         }
         Err(err) => {
-            let source_helps = !matches!(&err, UpdateError::Failed(_));
-            let mut text = match &err {
-                UpdateError::Failed(_) => format!("Update failed: {err}"),
-                _ => err.to_string(),
-            };
-            if source_helps {
-                text.push_str(" · build from source with `meccha update --source`");
+            let failed = matches!(&err, UpdateError::Failed(_));
+            let what = if failed { format!("Update failed: {err}") } else { err.to_string() };
+            let next = if failed { "Try again, or build from source with `meccha update --source`" } else { "Build from source with `meccha update --source`" };
+            if std::io::stderr().is_terminal() {
+                cli_out::put_err(&cli_out::error_text(&what, &[], Some(next), theme::content_width(), crate::render::stderr_color_enabled(no_color)));
+            } else {
+                let text = if failed { what } else { format!("{what} · build from source with `meccha update --source`") };
+                cli_out::put_err(&theme::status_err(&text, false));
             }
-            eprint!("{}", theme::status_err(&text, crate::render::stderr_color_enabled(no_color)));
             Ok(1)
         }
     }
@@ -1602,10 +1665,7 @@ async fn run_source_update(source: Option<PathBuf>, color: bool) -> Result<i32> 
     // Say exactly what is being built: the checkout as it is, whatever
     // branch it is on, not necessarily a release.
     let checkout = git_checkout_summary(&src).map(|c| format!(" · {c}")).unwrap_or_default();
-    print!(
-        "{}",
-        theme::status_note(&format!("Building meccha from {}{checkout}", theme::short_path(&src)), color)
-    );
+    cli_out::put(&theme::status_note(&format!("Building meccha from {}{checkout}", theme::short_path(&src)), color));
     // With a terminal, cargo runs quietly under a spinner (errors still
     // print); without one, cargo's own progress lines pass through.
     let t = Instant::now();
@@ -1631,17 +1691,11 @@ async fn run_source_update(source: Option<PathBuf>, color: bool) -> Result<i32> 
             built.display()
         ));
     }
-    print!(
-        "{}",
-        theme::status_ok(&format!("Built in {}", theme::format_duration(t.elapsed().as_millis() as u64)), color)
-    );
+    cli_out::put(&theme::status_ok(&format!("Built in {}", theme::format_duration(t.elapsed().as_millis() as u64)), color));
     let installed = crate::update::installed_binary()?;
     let new_version = crate::update::probe_version(&built).await.unwrap_or_else(|_| "?".to_string());
     if std::fs::canonicalize(&built).unwrap_or_else(|_| built.clone()) == installed {
-        print!(
-            "{}",
-            theme::status_ok(&format!("meccha {new_version} is running from the build output {}", cli_out::muted(&theme::short_path(&built), color)), color)
-        );
+        cli_out::put(&theme::status_ok(&format!("meccha {new_version} is running from the build output {}", cli_out::muted(&theme::short_path(&built), color)), color));
         return Ok(0);
     }
     // Stage the new binary next to the installed one, then rename it over
@@ -1661,10 +1715,7 @@ async fn run_source_update(source: Option<PathBuf>, color: bool) -> Result<i32> 
     } else {
         format!("Updated meccha {VERSION} {} {version}", theme::glyph::ARROW)
     };
-    print!(
-        "{}",
-        theme::status_ok(&format!("{change} {}", cli_out::muted(&fit_for_kv(&theme::short_path(&installed)), color)), color)
-    );
+    cli_out::put(&theme::status_ok(&format!("{change} {}", cli_out::muted(&fit_for_kv(&theme::short_path(&installed)), color)), color));
     Ok(0)
 }
 
@@ -1676,6 +1727,13 @@ fn hours_text(h: f64) -> String {
     } else {
         format!("{h:.1}h")
     }
+}
+
+/// A mission's status, amber when it waits on the user.
+fn mission_status(mission: &Value, color: bool) -> String {
+    let status = mission["status"].as_str().unwrap_or("");
+    let waits = status == "needs you" || mission["attention"].is_string() || mission["held"].as_u64().unwrap_or(0) > 0;
+    if waits { theme::paint_hex(theme::WARNING, status, color) } else { status.to_string() }
 }
 
 fn daemon_status_text(status: &Value, color: bool) -> String {
@@ -1693,7 +1751,11 @@ fn daemon_status_text(status: &Value, color: bool) -> String {
     ));
     let missions = status["missions"].as_array().cloned().unwrap_or_default();
     if missions.is_empty() {
-        out.push_str(&cli_out::muted("  No missions · start one with `meccha mission \"<goal>\"`\n", color));
+        if cli_out::layout_width().is_some() {
+            out.push_str(&cli_out::next_step("No missions · start one with `meccha mission \"<goal>\"`", 2, color));
+        } else {
+            out.push_str("  No missions · start one with `meccha mission \"<goal>\"`\n");
+        }
         return out;
     }
     out.push('\n');
@@ -1713,7 +1775,7 @@ fn daemon_status_text(status: &Value, color: bool) -> String {
             }
             vec![
                 m["id"].as_str().unwrap_or("").chars().take(8).collect(),
-                m["status"].as_str().unwrap_or("").to_string(),
+                mission_status(m, color),
                 hours_text(m["spend"]["hours"].as_f64().unwrap_or(0.0)),
                 cli_out::first_sentence(m["goal"].as_str().unwrap_or("")),
                 detail,
@@ -1734,9 +1796,14 @@ fn resolve_mission_id(state_dir: &Path, prefix: &str) -> Result<String> {
     let matches: Vec<&String> = ids.iter().filter(|id| id.starts_with(prefix)).collect();
     match matches.as_slice() {
         [one] => Ok((*one).clone()),
-        [] => Ok(prefix.to_string()), // an agent id, or the daemon says it is unknown
-        _ => Err(anyhow!("'{prefix}' matches {} missions · give more of the id", matches.len())),
+        [] => Ok(prefix.to_string()), // an agent inside one, or the daemon says it is unknown
+        _ => Err(cli_out::error_next(format!("'{prefix}' matches {} missions", matches.len()), "give more of the id")),
     }
+}
+
+fn resume_hint(id: &str) -> String {
+    let id: String = id.chars().take(8).collect();
+    cli_out::pick(format!("`meccha daemon resume {id}` continues it"), format!("meccha daemon resume {id} continues it"))
 }
 
 async fn run_daemon(action: DaemonAction, color: bool) -> Result<i32> {
@@ -1749,16 +1816,16 @@ async fn run_daemon(action: DaemonAction, color: bool) -> Result<i32> {
         DaemonAction::Start => {
             let (_, started) = tokio::task::spawn_blocking(move || client::start(&state_dir)).await??;
             let line = if started { "Daemon started" } else { "Daemon already running" };
-            print!("{}", cli_out::check_row(cli_out::Check::Ok, line, None, "", color));
-            print!("{}", cli_out::follow_up("It keeps running after this terminal closes · meccha daemon status", 4, color));
+            cli_out::put(&cli_out::check_row(cli_out::Check::Ok, line, None, "", color));
+            cli_out::put(&cli_out::next_step(cli_out::pick("`meccha daemon status` shows it; it keeps running after this terminal closes", "It keeps running after this terminal closes · meccha daemon status"), 4, color));
             Ok(0)
         }
         DaemonAction::Stop => {
             if tokio::task::spawn_blocking(move || client::stop(&state_dir)).await?? {
-                print!("{}", cli_out::check_row(cli_out::Check::Ok, "Daemon stopped", None, "", color));
-                print!("{}", cli_out::follow_up("Running missions resume when it starts again", 4, color));
+                cli_out::put(&cli_out::check_row(cli_out::Check::Ok, "Daemon stopped", None, "", color));
+                cli_out::put(&cli_out::follow_up("Running missions resume when it starts again", 4, color));
             } else {
-                print!("{}", cli_out::check_row(cli_out::Check::Info, "The daemon was not running", None, "", color));
+                cli_out::put(&cli_out::check_row(cli_out::Check::Info, "The daemon was not running", None, "", color));
             }
             Ok(0)
         }
@@ -1770,40 +1837,40 @@ async fn run_daemon(action: DaemonAction, color: bool) -> Result<i32> {
                     return Ok(1);
                 }
                 Err(_) => {
-                    print!("{}", cli_out::check_row(cli_out::Check::Info, "Daemon not running", None, "", color));
-                    print!("{}", cli_out::follow_up("Start it with `meccha daemon start`", 4, color));
+                    cli_out::put(&cli_out::check_row(cli_out::Check::Info, "Daemon not running", None, "", color));
+                    cli_out::put(&cli_out::next_step("Start it with `meccha daemon start`", 4, color));
                     return Ok(1);
                 }
             };
             if json {
                 print_json(&status);
             } else {
-                print!("{}", daemon_status_text(&status, color));
+                cli_out::put(&daemon_status_text(&status, color));
             }
             Ok(0)
         }
         DaemonAction::Steer { id, text } => {
             let id = resolve_mission_id(&state_dir, &id).map_err(|e| if client::running(&state_dir) { e } else { not_running() })?;
             client::steer(&state_dir, &id, &text.join(" "))?;
-            print!("{}", cli_out::check_row(cli_out::Check::Ok, "Sent", None, &id.chars().take(8).collect::<String>(), color));
+            cli_out::put(&cli_out::check_row(cli_out::Check::Ok, "Sent", None, &id.chars().take(8).collect::<String>(), color));
             Ok(0)
         }
         DaemonAction::Cancel { id } => {
             let id = resolve_mission_id(&state_dir, &id).map_err(|e| if client::running(&state_dir) { e } else { not_running() })?;
             client::stop_agent(&state_dir, &id)?;
-            print!("{}", cli_out::check_row(cli_out::Check::Ok, "Mission stopped", None, &id.chars().take(8).collect::<String>(), color));
+            cli_out::put(&cli_out::check_row(cli_out::Check::Ok, "Mission stopped", None, &id.chars().take(8).collect::<String>(), color));
             Ok(0)
         }
         DaemonAction::Resume { id } if id == "all" => {
             let count = client::all_missions(&state_dir, false).map_err(|_| not_running())?;
             let line = if count == 0 { "Nothing was paused".to_string() } else { format!("Resumed {count} mission{}", if count == 1 { "" } else { "s" }) };
-            print!("{}", cli_out::check_row(cli_out::Check::Ok, &line, None, "", color));
+            cli_out::put(&cli_out::check_row(cli_out::Check::Ok, &line, None, "", color));
             Ok(0)
         }
         DaemonAction::Resume { id } => {
             let id = resolve_mission_id(&state_dir, &id).map_err(|e| if client::running(&state_dir) { e } else { not_running() })?;
             client::request(&state_dir, &json!({"op": "resume", "id": id}))?;
-            print!("{}", cli_out::check_row(cli_out::Check::Ok, "Mission resumed", None, &id.chars().take(8).collect::<String>(), color));
+            cli_out::put(&cli_out::check_row(cli_out::Check::Ok, "Mission resumed", None, &id.chars().take(8).collect::<String>(), color));
             Ok(0)
         }
         // `freeze` is `pause` for every mission, under the name people reach
@@ -1813,185 +1880,38 @@ async fn run_daemon(action: DaemonAction, color: bool) -> Result<i32> {
             None => {
                 let count = client::all_missions(&state_dir, true).map_err(|_| not_running())?;
                 let line = if count == 0 { "Nothing to pause".to_string() } else { format!("Paused {count} mission{}", if count == 1 { "" } else { "s" }) };
-                print!("{}", cli_out::check_row(cli_out::Check::Ok, &line, None, "", color));
+                cli_out::put(&cli_out::check_row(cli_out::Check::Ok, &line, None, "", color));
                 if count > 0 {
-                    print!("{}", cli_out::follow_up("meccha daemon resume all continues them", 4, color));
+                    cli_out::put(&cli_out::next_step(cli_out::pick("`meccha daemon resume all` continues them", "meccha daemon resume all continues them"), 4, color));
                 }
                 Ok(0)
             }
             Some(id) => {
                 let id = resolve_mission_id(&state_dir, &id).map_err(|e| if client::running(&state_dir) { e } else { not_running() })?;
                 client::request(&state_dir, &json!({"op": "pause", "id": id}))?;
-                print!("{}", cli_out::check_row(cli_out::Check::Ok, "Mission paused", None, &id.chars().take(8).collect::<String>(), color));
-                print!("{}", cli_out::follow_up(&format!("meccha daemon resume {} continues it", id.chars().take(8).collect::<String>()), 4, color));
+                cli_out::put(&cli_out::check_row(cli_out::Check::Ok, "Mission paused", None, &id.chars().take(8).collect::<String>(), color));
+                cli_out::put(&cli_out::next_step(&resume_hint(&id), 4, color));
                 Ok(0)
             }
         },
     }
 }
 
-/// `meccha inbox | answer | approve | deny`: what needs you, answered from
-/// any shell (or a phone running one). The daemon's missions, and whatever
-/// a session in this project asked.
-fn run_inbox(command: CliCommand, cwd: &Path, color: bool) -> Result<i32> {
-    use crate::attention::Kind;
-    use crate::daemon::client;
-    let state_dir = crate::daemon::state_dir();
-    let store = crate::talk::store_for(cwd);
-    let running = client::attention(&state_dir);
-    let daemon = running.is_ok();
-    let mut items = running.unwrap_or_default();
-    let mine = crate::attention::project_items(&store, &cwd.display().to_string());
-    // A daemon mission's question is on its project's Talk too.
-    items.extend(mine.into_iter().filter(|m| !items.iter().any(|i| i.kind == m.kind && i.local_id == m.local_id && i.since == m.since)).collect::<Vec<_>>());
-    crate::attention::sort(&mut items);
-    let short = |id: &str| id.chars().take(8).collect::<String>();
-    match command {
-        CliCommand::Inbox { json } => {
-            if json {
-                print_json(&json!({"running": daemon, "items": items}));
-            } else {
-                print!("{}", inbox_text(&items, chrono::Utc::now(), color));
-            }
-            Ok(0)
-        }
-        CliCommand::Answer { words } => {
-            let (mission, question, answer) = answer_words(&words)?;
-            let item = waiting_item(&items, Kind::Question, mission, question)?;
-            let answer = item.chosen(&answer);
-            if item.mission.is_empty() {
-                let thread = crate::talk::question_thread(&store, &item.local_id, &item.since).ok_or_else(|| anyhow!("no question {question} waits for you here"))?;
-                let post = crate::talk::Post {
-                    author: crate::talk::YOU.into(),
-                    text: answer.clone(),
-                    reply_to: Some(thread),
-                    data: Some(crate::talk::Data::Answer { question: item.local_id.clone(), answer: answer.clone() }),
-                    ..Default::default()
-                };
-                crate::talk::cli::call(&store, crate::talk::cli::Op::Post { post: Box::new(post) }, Some(&state_dir))?;
-            } else {
-                client::request(&state_dir, &json!({"op": "answer", "id": item.mission, "q": item.local_id, "text": answer}))?;
-            }
-            let to = if item.mission.is_empty() { item.agent.clone() } else { short(&item.mission) };
-            print!("{}", cli_out::check_row(cli_out::Check::Ok, &format!("Answered {}", item.local_id), None, &format!("{to} · {answer}"), color));
-            Ok(0)
-        }
-        CliCommand::Approve { ref ids } | CliCommand::Deny { ref ids } => {
-            let approve = matches!(command, CliCommand::Approve { .. });
-            let (mission, held) = match ids.as_slice() {
-                [held] => (None, held.as_str()),
-                [mission, held, ..] => (Some(mission.as_str()), held.as_str()),
-                [] => return Err(anyhow!("name the held action · meccha inbox lists them")),
-            };
-            let item = waiting_item(&items, Kind::Held, mission, held)?;
-            let decision = if approve { "approve" } else { "deny" };
-            if item.mission.is_empty() {
-                let msg = crate::talk::held_message(&store, &item.local_id).ok_or_else(|| anyhow!("no action {held} is held for you here"))?;
-                crate::talk::cli::call(&store, crate::talk::cli::Op::Press { who: crate::talk::YOU.into(), msg: msg.id, action: decision.into() }, Some(&state_dir))?;
-            } else {
-                client::request(&state_dir, &json!({"op": "held", "id": item.mission, "h": item.local_id, "decision": decision}))?;
-            }
-            let line = format!("{} {}", if approve { "Approved" } else { "Denied" }, item.local_id);
-            let detail = if approve { "it runs once, at the mission's next step" } else { "it will not run" };
-            print!("{}", cli_out::check_row(cli_out::Check::Ok, &line, None, detail, color));
-            print!("{}", cli_out::follow_up(&item.title, 4, color));
-            Ok(0)
-        }
-        _ => Ok(0),
-    }
-}
-
-/// `[MISSION] Q3 <answer…>` apart: the first word that is a question id
-/// (among the first two) splits it.
-fn answer_words(words: &[String]) -> Result<(Option<&str>, &str, String)> {
-    let is_question = |w: &String| w.strip_prefix(['Q', 'q']).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    let (mission, rest) = match words {
-        [q, rest @ ..] if is_question(q) => (None, (q, rest)),
-        [m, q, rest @ ..] if is_question(q) => (Some(m.as_str()), (q, rest)),
-        _ => return Err(anyhow!("name the question first: meccha answer Q3 <answer> · meccha inbox lists them")),
-    };
-    let answer = rest.1.join(" ");
-    if answer.trim().is_empty() {
-        return Err(anyhow!("an answer needs text: an option label or your own words"));
-    }
-    Ok((mission, rest.0, answer))
-}
-
-/// The one waiting item of `kind` that `raw` names, in `mission` (an id or
-/// the start of one) when given.
-fn waiting_item<'a>(items: &'a [crate::attention::Item], kind: crate::attention::Kind, mission: Option<&str>, raw: &str) -> Result<&'a crate::attention::Item> {
-    let there: Vec<&crate::attention::Item> = items.iter().filter(|i| i.kind == kind && mission.is_none_or(|m| i.mission.starts_with(m))).collect();
-    let mut found: Vec<&crate::attention::Item> = there.iter().copied().filter(|i| i.local_id.eq_ignore_ascii_case(raw)).collect();
-    if found.is_empty() {
-        if let Some(id) = crate::daemon::held::named(there.iter().map(|i| i.local_id.as_str()), raw).filter(|_| kind == crate::attention::Kind::Held) {
-            found = there.into_iter().filter(|i| i.local_id == id).collect();
-        }
-    }
-    let what = if kind == crate::attention::Kind::Question { "question" } else { "held action" };
-    match found.as_slice() {
-        [one] => Ok(one),
-        [] => {
-            let place = mission.map(|m| format!(" in mission {m}")).unwrap_or_default();
-            Err(anyhow!("no {what} {raw} waits for you{place} · meccha inbox lists what does"))
-        }
-        many => {
-            let ids: Vec<String> = many.iter().map(|i| if i.mission.is_empty() { "this project".to_string() } else { i.mission.chars().take(8).collect() }).collect();
-            Err(anyhow!("{} missions have a {what} {raw} ({}) · put the mission's id first", many.len(), ids.join(", ")))
-        }
-    }
-}
-
-/// `meccha inbox` in the command-line grammar: one row per item, the
-/// command that answers it under it.
-fn inbox_text(items: &[crate::attention::Item], now: chrono::DateTime<chrono::Utc>, color: bool) -> String {
-    let needing: Vec<&crate::attention::Item> = items.iter().filter(|i| i.needs_you()).collect();
-    let review: Vec<&crate::attention::Item> = items.iter().filter(|i| i.kind == crate::attention::Kind::Review).collect();
-    if needing.is_empty() && review.is_empty() {
-        return cli_out::check_row(cli_out::Check::Ok, "Nothing needs you", None, "", color);
-    }
-    let mut parts = Vec::new();
-    if !needing.is_empty() {
-        parts.push(format!("{} need{} you", needing.len(), if needing.len() == 1 { "s" } else { "" }));
-    }
-    if !review.is_empty() {
-        parts.push(format!("{} ready for review", review.len()));
-    }
-    let mut out = cli_out::title(&format!("Inbox · {}", parts.join(" · ")), color);
-    let name_w = needing.iter().chain(&review).map(|i| crate::theme::str_width(&i.agent)).max().unwrap_or(0).min(16);
-    let width = cli_out::layout_width().unwrap_or(100);
-    for item in needing.iter().chain(&review) {
-        let name = crate::theme::pad_visible(&crate::theme::truncate_visible(&item.agent, name_w), name_w);
-        let waited = item.since_time().map(|since| (now - since).num_seconds()).filter(|w| *w >= 60 && item.needs_you());
-        let waited = waited.map(|w| format!(" · waiting {}", crate::mission::short_duration(w))).unwrap_or_default();
-        let glyph = crate::theme::paint_hex(if item.needs_you() { crate::theme::LAVENDER } else { crate::theme::SUCCESS }, item.glyph(), color);
-        let room = width.saturating_sub(4 + name_w + 2);
-        // The subject is cut, never the time it has left.
-        let mut text = item.headline_in(now, room);
-        if crate::theme::str_width(&text) + crate::theme::str_width(&waited) <= room {
-            text.push_str(&waited);
-        }
-        out.push_str(&format!("  {glyph} {name}  {}\n", crate::theme::truncate_visible(&text, room)));
-        let reply = match item.kind {
-            crate::attention::Kind::Question => item.shell_command().map(|r| format!("{r} <answer>")),
-            crate::attention::Kind::Held => item.shell_command().map(|r| format!("{r} · or deny")),
-            crate::attention::Kind::Review => Some("open `meccha` here, then /diff mission".to_string()),
-            _ => item.shell_command(),
-        };
-        if let Some(reply) = reply {
-            out.push_str(&format!("    {}{}\n", " ".repeat(name_w + 2), cli_out::muted(&reply, color)));
-        }
-    }
-    out
-}
-
-fn run_mission(cwd: &Path, goal: String, model: Option<String>, mode: Option<PermissionMode>, json_out: bool, color: bool) -> Result<i32> {
+fn run_mission(cwd: &Path, goal: String, model: Option<String>, mode: Option<PermissionMode>, allow_commands: bool, json_out: bool, color: bool) -> Result<i32> {
     use crate::daemon::client;
     if goal.trim().is_empty() {
         return Err(anyhow!("say what the mission is for: meccha mission \"port the renderer to wgpu\""));
     }
+    if allow_commands {
+        crate::security::daemon_guard::refuse_from_agent("allow a mission's commands").map_err(|e| anyhow!(e))?;
+    }
     let state_dir = crate::daemon::state_dir();
+    // Asked once, before anything starts; a script says it with the flag.
+    let asks = !allow_commands && crate::interactive::allow::worth_asking(mode.unwrap_or_else(crate::daemon::DaemonConfig::configured_mode));
+    let here = asks && !json_out && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && crate::security::daemon_guard::own_agent_session().is_none();
+    let allow_commands = allow_commands || here && crate::interactive::allow::ask_commands(color).unwrap_or(false);
     let (_, started) = client::start(&state_dir)?;
-    let spec = crate::daemon::mission::MissionSpec { goal, cwd: cwd.to_path_buf(), model, permission_mode: mode, ledger: true };
+    let spec = crate::daemon::mission::MissionSpec { goal, cwd: cwd.to_path_buf(), model, permission_mode: mode, ledger: true, allow_commands };
     // Bypass through the socket needs the user's say (U13): a one-time
     // token, minted only here at their own terminal, never from inside a
     // Meccha session's shell.
@@ -2005,8 +1925,21 @@ fn run_mission(cwd: &Path, goal: String, model: Option<String>, mode: Option<Per
     }
     let id: String = mission["id"].as_str().unwrap_or("").chars().take(8).collect();
     let detail = if started { "daemon started" } else { "" };
-    print!("{}", cli_out::check_row(cli_out::Check::Ok, &format!("Mission {id} started"), None, detail, color));
-    print!("{}", cli_out::follow_up("Runs unattended · watch and steer it in `meccha` · meccha daemon status", 4, color));
+    cli_out::put(&cli_out::check_row(cli_out::Check::Ok, &format!("Mission {id} started"), None, detail, color));
+    let waits = match (asks, allow_commands) {
+        (false, false) => "Pushes, deploys and messages wait for you",
+        (_, true) => "Commands in this project run without asking · pushes, deploys and messages wait for you",
+        (true, false) => "Commands wait for you, tests and builds too · meccha inbox shows them · --allow-commands lets them run",
+    };
+    let users_bypass = mode.unwrap_or_else(crate::daemon::DaemonConfig::configured_mode) == PermissionMode::BypassPermissions;
+    if !users_bypass {
+        cli_out::put(&cli_out::follow_up(waits, 4, color));
+    }
+    cli_out::put(&cli_out::next_step(
+        cli_out::pick("`meccha` here to watch and steer it, or `meccha daemon status`; it runs unattended", "Runs unattended · watch and steer it in `meccha` · meccha daemon status"),
+        4,
+        color,
+    ));
     Ok(0)
 }
 
@@ -2054,117 +1987,13 @@ async fn run_session_end(agent: &Agent, reason: &str, verbose: bool) {
         )
         .await;
     for message in &outcome.system_messages {
-        eprintln!("{message}");
+        cli_out::note_as(message, &format!("{message}\n"));
     }
     if verbose {
         for warning in &outcome.warnings {
-            eprintln!("Hook warning: {warning}");
+            cli_out::warn_as(&format!("Hook warning: {warning}"), &format!("Hook warning: {warning}\n"));
         }
     }
-}
-
-async fn run_headless_turn(agent: &mut Agent, prompt: &str, opts: RenderOptions) -> TurnResult {
-    // SIGTERM / SIGINT / SIGHUP stop the commands this run started, too.
-    crate::input::install_headless_exit_handlers();
-    let (tx, rx) = unbounded_channel();
-    let warn_color = opts.color && std::io::stderr().is_terminal();
-    // Plain `-p` is silent on stderr until the answer; on a terminal, show a
-    // self-erasing status line so long runs do not look hung. stdout stays
-    // byte-clean, and pipes or redirected stderr never see it.
-    let status_line = opts.format == OutputFormat::Text
-        && !opts.verbose
-        && std::io::stderr().is_terminal();
-    let renderer = if status_line {
-        let (forward_tx, forward_rx) = unbounded_channel();
-        let color = opts.color;
-        let render = tokio::spawn(render_events(forward_rx, opts));
-        tokio::spawn(async move {
-            headless_status(rx, forward_tx, color).await;
-            let _ = render.await;
-        })
-    } else {
-        tokio::spawn(render_events(rx, opts))
-    };
-    let maybe_tx = Some(tx);
-    let result = agent.run_turn(prompt, &maybe_tx).await;
-    crate::input::hold_if_exiting().await;
-    drop(maybe_tx);
-    let _ = renderer.await;
-    // What a script or a person reading the output must know is on stderr in
-    // every format.
-    if result.stop_reason.as_deref() == Some("max_tokens") {
-        eprintln!("{}", theme::status_warn(&crate::agent::cut_off_note(agent.runtime.max_tokens), warn_color));
-    }
-    agent.save_unsaved();
-    if let Some(why) = &agent.unsaved {
-        eprintln!("{}", theme::status_warn(&format!("Session not fully saved: {why}"), warn_color));
-    }
-    crate::context::exclude_private_dir_from_git(&agent.runtime.cwd);
-    result
-}
-
-/// `✻ Working… (1m 12s · 3 tool uses)` for headless runs.
-fn headless_status_text(elapsed_ms: u64, tool_uses: usize) -> String {
-    let mut detail = theme::format_duration(elapsed_ms);
-    if tool_uses > 0 {
-        detail.push_str(&format!(" · {tool_uses} tool use{}", if tool_uses == 1 { "" } else { "s" }));
-    }
-    format!("✻ Working… ({detail})")
-}
-
-/// Forward render events while keeping one status line on stderr, rewritten
-/// in place each second and erased before the result is printed.
-async fn headless_status(
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
-    forward: tokio::sync::mpsc::UnboundedSender<AgentEvent>,
-    color: bool,
-) {
-    use std::io::Write as _;
-    let started = Instant::now();
-    let mut tool_uses = 0usize;
-    let mut shown = false;
-    let mut done = false;
-    let mut tick = tokio::time::interval(std::time::Duration::from_millis(1000));
-    let clear = |shown: &mut bool| {
-        if *shown {
-            let mut err = std::io::stderr().lock();
-            let _ = err.write_all(b"\r\x1b[2K");
-            let _ = err.flush();
-            *shown = false;
-        }
-    };
-    loop {
-        tokio::select! {
-            event = rx.recv() => {
-                let Some(event) = event else { break };
-                match &event {
-                    AgentEvent::ToolStart { .. } => tool_uses += 1,
-                    AgentEvent::Result(_) => {
-                        clear(&mut shown);
-                        done = true;
-                    }
-                    _ => {}
-                }
-                if forward.send(event).is_err() {
-                    break;
-                }
-            }
-            _ = tick.tick() => {
-                let elapsed = started.elapsed().as_millis() as u64;
-                if done || elapsed < 1500 {
-                    continue;
-                }
-                let text = headless_status_text(elapsed, tool_uses);
-                let width = theme::terminal_width().saturating_sub(1).max(10);
-                let line = theme::paint_hex(theme::MUTED, &theme::truncate_visible(&text, width), color);
-                let mut err = std::io::stderr().lock();
-                let _ = write!(err, "\r\x1b[2K{line}");
-                let _ = err.flush();
-                shown = true;
-            }
-        }
-    }
-    clear(&mut shown);
 }
 
 /// How long a prompt argument waits for piped stdin to start (or close)
@@ -2182,7 +2011,8 @@ fn read_piped_stdin(have_argument: bool) -> Result<Option<String>> {
         // SAFETY: one valid pollfd for stdin, which stays open.
         let ready = unsafe { libc::poll(&mut fd, 1, STDIN_WAIT_MS) };
         if ready == 0 {
-            eprintln!("meccha: stdin sent nothing in {}s; running without it", STDIN_WAIT_MS / 1000);
+            let text = format!("stdin sent nothing in {}s; running without it", STDIN_WAIT_MS / 1000);
+            cli_out::warn_as(&crate::render::capitalize(&text), &format!("meccha: {text}\n"));
             return Ok(None);
         }
     }
@@ -2247,12 +2077,19 @@ fn quiet_broken_pipes() {
     }
 }
 
-/// `✗ message`, indented causes, and a hint when one is known.
+/// `✗ message`, indented causes, and the next step when one is known.
 fn print_error(err: &anyhow::Error, no_color: bool) {
     let color = crate::render::stderr_color_enabled(no_color);
     let mut causes: Vec<String> = err.chain().skip(1).map(|c| c.to_string()).collect();
     causes.dedup();
-    eprint!("{}", crate::render::error_block(&err.to_string(), &causes, color));
+    if let (Some(known), true) = (err.downcast_ref::<cli_out::WithNext>(), std::io::stderr().is_terminal()) {
+        let what = crate::render::capitalize(&known.what);
+        // A command keeps its name as it is typed.
+        let next = if known.next.starts_with("meccha ") { known.next.clone() } else { crate::render::capitalize(&known.next) };
+        cli_out::put_err(&cli_out::error_text(&what, &[], Some(&next), theme::content_width(), color));
+        return;
+    }
+    cli_out::put_err(&crate::render::error_block(&err.to_string(), &causes, color));
 }
 
 /// Blank this process's visible command line after parsing, leaving only the
@@ -2298,7 +2135,7 @@ pub fn main() {
 
 #[tokio::main]
 async fn async_main() {
-    let cli = crate::cli::parse();
+    let cli = crate::cli_help::parse();
     hide_arguments();
     let no_color = cli.no_color;
     let code = match run(cli).await {
@@ -2308,6 +2145,7 @@ async fn async_main() {
             1
         }
     };
+    cli_out::close();
     // Commands this session started (and what they left running) never
     // outlive it.
     crate::tools::shell::stop_all_commands();
@@ -2323,7 +2161,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
         Some(CliCommand::Update { source }) => return run_update(source.clone(), cli.no_color, color).await,
         Some(CliCommand::Version) => {
             quiet_broken_pipes();
-            println!("meccha {VERSION} ({}/{})", std::env::consts::OS, std::env::consts::ARCH);
+            cli_out::raw_line(&format!("meccha {VERSION} ({}/{})", std::env::consts::OS, std::env::consts::ARCH));
             return Ok(0);
         }
         Some(CliCommand::Init) => {
@@ -2333,17 +2171,17 @@ async fn run(mut cli: Cli) -> Result<i32> {
         Some(CliCommand::Inbox { .. }) | Some(CliCommand::Answer { .. }) | Some(CliCommand::Approve { .. }) | Some(CliCommand::Deny { .. }) => {
             quiet_broken_pipes();
             let cwd = resolve_cwd(&cli)?;
-            return run_inbox(command.unwrap(), &cwd, color);
+            return crate::cli_inbox::run(command.unwrap(), &cwd, color);
         }
         Some(CliCommand::Bench { action }) => {
-            return crate::bench::cli::run(action.clone(), &resolve_cwd(&cli)?, cli.model.clone()).await;
+            return crate::bench::cli::run(action.clone(), &resolve_cwd(&cli)?, cli.model.clone(), color).await;
         }
         Some(CliCommand::Daemon { .. }) | Some(CliCommand::Mission { .. }) => {
             quiet_broken_pipes();
             return match command {
                 Some(CliCommand::Daemon { action }) => run_daemon(action, color).await,
-                Some(CliCommand::Mission { goal, mission_model, mission_mode, json }) => {
-                    run_mission(&resolve_cwd(&cli)?, goal.join(" "), mission_model, mission_mode, json, color)
+                Some(CliCommand::Mission { goal, mission_model, mission_mode, allow_commands, json }) => {
+                    run_mission(&resolve_cwd(&cli)?, goal.join(" "), mission_model, mission_mode, allow_commands, json, color)
                 }
                 _ => unreachable!(),
             };
@@ -2385,6 +2223,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
     }
     let start_session = command.is_none();
     let probe_model = start_session || matches!(command, Some(CliCommand::Doctor { .. }));
+    let _listening = (start_session && runs_interactive(&cli)).then(theme::backdrop::ask);
     let prepared = prepare(&cli, start_session, probe_model).await?;
 
     if let Some(command) = command {
@@ -2422,11 +2261,8 @@ async fn run(mut cli: Cli) -> Result<i32> {
                 if json {
                     print_json(&serde_json::to_value(&skills)?);
                 } else if skills.is_empty() {
-                    println!("  No skills found");
-                    print!(
-                        "{}",
-                        cli_out::follow_up("Add .meccha/skills/<name>/SKILL.md, or run `meccha evolve --apply` after a session", 2, color)
-                    );
+                    cli_out::put("  No skills found\n");
+                    cli_out::put(&cli_out::next_step("Add .meccha/skills/<name>/SKILL.md, or run `meccha evolve --apply` after a session", 2, color));
                 } else {
                     let rows: Vec<(String, String)> = skills
                         .iter()
@@ -2437,8 +2273,8 @@ async fn run(mut cli: Cli) -> Result<i32> {
                             )
                         })
                         .collect();
-                    print!("{}", cli_out::title("Skills", color));
-                    print!("{}", cli_out::name_list(&rows, color));
+                    cli_out::put(&cli_out::title("Skills", color));
+                    cli_out::put(&cli_out::name_list(&rows, color));
                 }
                 Ok(0)
             }
@@ -2475,12 +2311,12 @@ async fn run(mut cli: Cli) -> Result<i32> {
                     };
                     let custom = group(false);
                     if !custom.is_empty() {
-                        print!("{}", cli_out::title("Custom agents", color));
-                        print!("{}", cli_out::name_list(&custom, color));
-                        println!();
+                        cli_out::put(&cli_out::title("Custom agents", color));
+                        cli_out::put(&cli_out::name_list(&custom, color));
+                        cli_out::put("\n");
                     }
-                    print!("{}", cli_out::title("Built-in agents", color));
-                    print!("{}", cli_out::name_list(&group(true), color));
+                    cli_out::put(&cli_out::title("Built-in agents", color));
+                    cli_out::put(&cli_out::name_list(&group(true), color));
                 }
                 Ok(0)
             }
@@ -2551,15 +2387,11 @@ async fn run(mut cli: Cli) -> Result<i32> {
     }
 
     if interactive {
-        for message in &startup_messages {
-            println!("· {message}");
-        }
-        for warning in &runtime.loaded.warnings {
-            if warning.starts_with("MCP") || warning.starts_with("ignored") {
-                println!("warning: {warning}");
-            }
-        }
         let color = term_color_enabled(cli.no_color);
+        for message in &startup_messages {
+            cli_out::raw(&theme::status_note(&cli_out::as_typed(message), color));
+        }
+        // The session shows the warnings itself, under the welcome box.
         let first = (!cli.prompt.is_empty()).then(|| cli.prompt.join(" "));
         run_repl(agent, cli.verbose, color, first).await?;
         return Ok(0);
@@ -2575,8 +2407,13 @@ async fn run(mut cli: Cli) -> Result<i32> {
     };
     if cli.verbose && cli.output_format == OutputFormat::Text {
         for message in &startup_messages {
-            eprintln!("· {message}");
+            cli_out::note_as(message, &format!("· {message}\n"));
         }
+    }
+    // Rules, settings or servers that are not in effect: a script must be
+    // able to see that, whatever the output format.
+    for warning in &runtime.loaded.warnings {
+        cli_out::warn(&crate::render::capitalize(warning));
     }
 
     if cli.input_format == InputFormat::StreamJson {
@@ -2597,20 +2434,20 @@ async fn run(mut cli: Cli) -> Result<i32> {
                 Ok(value) => {
                     let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("user");
                     if !matches!(kind, "user" | "prompt") {
-                        eprintln!("meccha: ignoring stream input type '{kind}'");
+                        cli_out::warn_as(&format!("Ignoring stream input type '{kind}'"), &format!("meccha: ignoring stream input type '{kind}'\n"));
                         continue;
                     }
                     match extract_stream_prompt(&value) {
                         Some(prompt) => prompt,
                         None => {
-                            eprintln!("meccha: stream input message had no text content");
+                            cli_out::warn_as("A stream input message had no text content", "meccha: stream input message had no text content\n");
                             continue;
                         }
                     }
                 }
                 Err(_) => line.to_string(),
             };
-            let result = run_headless_turn(&mut agent, &prompt, render_opts.clone()).await;
+            let result = crate::oneshot::run_turn(&mut agent, &prompt, render_opts.clone(), cli.no_color).await;
             if result.is_error {
                 exit_code = 1;
                 break;
@@ -2627,15 +2464,13 @@ async fn run(mut cli: Cli) -> Result<i32> {
         read_piped_stdin(!argument.trim().is_empty())?
     };
     if argument.trim().is_empty() && piped.is_none() && std::io::stdin().is_terminal() {
-        return Err(anyhow!(
-            "no prompt given · pass one (meccha -p \"…\"), pipe it on stdin, or drop -p for an interactive session"
-        ));
+        return Err(cli_out::error_next("no prompt given", "pass one (meccha -p \"…\"), pipe it on stdin, or drop -p for an interactive session"));
     }
     let prompt = join_prompt(&argument, piped.as_deref().unwrap_or(""));
     if prompt.is_empty() {
-        return Err(anyhow!("prompt is empty · pass one with meccha -p \"…\", or pipe text on stdin"));
+        return Err(cli_out::error_next("prompt is empty", "pass one with meccha -p \"…\", or pipe text on stdin"));
     }
-    let result = run_headless_turn(&mut agent, &prompt, render_opts).await;
+    let result = crate::oneshot::run_turn(&mut agent, &prompt, render_opts, cli.no_color).await;
     let is_error = result.is_error;
     run_session_end(&agent, if is_error { "error" } else { "exit" }, cli.verbose).await;
     Ok(if is_error { 1 } else { 0 })
@@ -2649,63 +2484,6 @@ fn _event_type(_: AgentEvent, _: AppState, _: BTreeMap<String, Value>, _: Atomic
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_inbox_lists_what_needs_you_with_the_command_that_answers_it() {
-        use crate::attention::{Item, Kind, Opt};
-        let now = chrono::Utc::now();
-        let question = Item {
-            id: "q:3f2a9c01:Q3".into(),
-            kind: Kind::Question,
-            mission: "3f2a9c01aa".into(),
-            agent_id: "3f2a9c01aa".into(),
-            agent: "perf".into(),
-            title: "Q3 Store: SQLite or Postgres".into(),
-            options: vec![Opt { label: "SQLite".into(), description: String::new() }],
-            local_id: "Q3".into(),
-            since: (now - chrono::Duration::hours(3)).to_rfc3339(),
-            critical: true,
-            ..Default::default()
-        };
-        let held = Item {
-            id: "h:a81b77:H1".into(),
-            kind: Kind::Held,
-            mission: "a81b7700".into(),
-            agent: "release".into(),
-            title: "git push origin meccha/perf".into(),
-            local_id: "H1".into(),
-            since: now.to_rfc3339(),
-            ..Default::default()
-        };
-        let text = crate::viewer::lines::strip_ansi(&inbox_text(&[question, held], now, false));
-        assert!(text.trim_start().starts_with("Inbox · 2 need you"), "{text}");
-        assert!(text.contains("? perf     Q3 Store: SQLite or Postgres · waits for you · waiting 3h"), "{text}");
-        assert!(text.contains("meccha answer 3f2a9c01 Q3 <answer>"), "{text}");
-        assert!(text.contains("meccha approve a81b7700 H1 · or deny"), "{text}");
-        assert!(strip(&inbox_text(&[], now, false)).contains("Nothing needs you"));
-    }
-
-    #[test]
-    fn answer_and_approve_take_a_mission_only_when_two_have_the_same_id() {
-        use crate::attention::{Item, Kind};
-        let words = |t: &str| t.split(' ').map(str::to_string).collect::<Vec<_>>();
-        assert_eq!(answer_words(&words("Q3 use SQLite")).unwrap(), (None, "Q3", "use SQLite".to_string()));
-        assert_eq!(answer_words(&words("3f2a q3 2")).unwrap(), (Some("3f2a"), "q3", "2".to_string()));
-        assert!(answer_words(&words("SQLite please")).unwrap_err().to_string().contains("name the question first"));
-        assert!(answer_words(&words("3f2a Q3")).unwrap_err().to_string().contains("needs text"));
-        let item = |kind, mission: &str, id: &str| Item { kind, mission: mission.into(), local_id: id.into(), ..Default::default() };
-        let items = [item(Kind::Question, "", "Q1"), item(Kind::Question, "3f2a9c", "Q1"), item(Kind::Question, "3f2a9c", "Q2"), item(Kind::Held, "", "h3f2a9c1e")];
-        assert_eq!(waiting_item(&items, Kind::Question, None, "q2").unwrap().mission, "3f2a9c");
-        assert_eq!(waiting_item(&items, Kind::Question, Some("3f"), "Q1").unwrap().mission, "3f2a9c");
-        let both = waiting_item(&items, Kind::Question, None, "Q1").unwrap_err().to_string();
-        assert!(both.contains("2 missions have a question Q1") && both.contains("this project"), "{both}");
-        assert_eq!(waiting_item(&items, Kind::Held, None, "h3f").unwrap().local_id, "h3f2a9c1e");
-        assert!(waiting_item(&items, Kind::Held, None, "h9").unwrap_err().to_string().contains("meccha inbox lists"));
-    }
-
-    fn strip(text: &str) -> String {
-        crate::viewer::lines::strip_ansi(text)
-    }
 
     #[test]
     fn piped_input_follows_the_prompt_argument() {

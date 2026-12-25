@@ -90,3 +90,25 @@ fn a_bad_policy_never_runs_the_command_unsandboxed() {
     assert_eq!(out.status.code(), Some(125));
     assert!(String::from_utf8_lossy(&out.stderr).contains("bad policy"));
 }
+
+#[test]
+fn a_managed_job_is_held_by_the_same_sandbox() {
+    if !landlock() {
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let command = format!("printf '%s' \"it's $NOTE\" > '{}'; echo hi > '{}'", work.path().join("ok.txt").display(), outside.path().join("no.txt").display());
+    let line = meccha::tools::sandbox::Wrapped {
+        program: env!("CARGO_BIN_EXE_meccha").to_string(),
+        args: ["__sandbox", &policy("WorkspaceWrite", "Off", &[work.path()]).to_string(), "--", "bash", "-lc", &command].map(String::from).to_vec(),
+        env: vec![("NOTE".to_string(), "a 'quoted' $HOME".to_string())],
+        label: Some("test".to_string()),
+    }
+    .shell_line();
+    // The way the daemon's job wrapper runs it.
+    let out = Command::new("bash").args(["-lc", &line]).output().unwrap();
+    assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read_to_string(work.path().join("ok.txt")).unwrap(), "it's a 'quoted' $HOME");
+    assert!(!outside.path().join("no.txt").exists());
+}

@@ -96,7 +96,7 @@ pub fn record_history(state: &DaemonState, via: &str, action: &Value, params: &V
     rec.insert("ts".into(), json!(py_round(now(), 3)));
     rec.insert("via".into(), json!(via));
     rec.insert("action".into(), action.clone());
-    rec.insert("params".into(), json!(params_digest(params)));
+    rec.insert("params".into(), json!(params_digest(&crate::input::secret::masked(state, params))));
     rec.insert("ok".into(), json!(ok));
     rec.insert("url".into(), json!(url));
     rec.insert("ms".into(), json!(py_round(total_ms, 1)));

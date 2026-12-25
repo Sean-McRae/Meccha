@@ -8,6 +8,7 @@ use crate::research::chain::{self, Pace, Report};
 use crate::research::cache::{self, PageDecision, PageEntry, SearchEntry};
 use crate::research::rank::{self, Ranked};
 use crate::research::{self, chunks, citations, html, pdf, registry, ResearchConfig, SearchQuery};
+use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -52,7 +53,7 @@ fn same_site(a: &reqwest::Url, b: &reqwest::Url) -> bool {
 
 /// Follows redirects within a site; a redirect to another host is returned
 /// to the caller (it may need its own permission).
-fn fetch_client() -> Result<reqwest::Client, String> {
+pub(super) fn fetch_client() -> Result<reqwest::Client, String> {
     let policy = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 10 {
             return attempt.error("too many redirects");
@@ -254,7 +255,27 @@ fn string_list(input: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub async fn web_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn web_search<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(async move {
+        let found = web_search_unboxed(ctx, input).await;
+        if found.is_error || input.get("pictures").and_then(Value::as_bool) != Some(true) {
+            return found;
+        }
+        // The pages found, in their order: the lines that are only an address.
+        let pages: Vec<String> = found.output.lines().map(str::trim).filter(|l| l.starts_with("http") && !l.contains(' ')).map(str::to_string).collect();
+        with_pictures(ctx, found, input["query"].as_str().unwrap_or(""), &pages).await
+    })
+}
+
+/// `outcome` with the pictures of `pages` under it.
+async fn with_pictures(ctx: &ToolContext, mut outcome: ToolOutcome, query: &str, pages: &[String]) -> ToolOutcome {
+    let seen = super::pictures::gather(ctx, query, pages).await;
+    outcome.output = format!("{}\n\n{}", outcome.output.trim_end(), seen.output);
+    outcome.image = seen.image;
+    outcome
+}
+
+async fn web_search_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(query) = input.get("query").and_then(|v| v.as_str()).map(str::trim).filter(|q| !q.is_empty()) else {
         return ToolOutcome::err("WebSearch requires 'query'.");
     };
@@ -441,7 +462,7 @@ enum Fetched {
     Error(String),
 }
 
-async fn read_limited(mut response: reqwest::Response, max: usize) -> Result<(Vec<u8>, bool), String> {
+pub(super) async fn read_limited(mut response: reqwest::Response, max: usize) -> Result<(Vec<u8>, bool), String> {
     let mut body = Vec::new();
     loop {
         match response.chunk().await {
@@ -679,7 +700,27 @@ async fn llms_note(client: &reqwest::Client, url: &str, prompt: &str) -> Option<
     None
 }
 
-pub async fn web_fetch(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn web_fetch<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(async move {
+        let mut found = web_fetch_unboxed(ctx, input).await;
+        let url = input.get("url").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let is_picture = found.is_error && found.output.contains(" is image/");
+        if !is_picture && input.get("pictures").and_then(Value::as_bool) != Some(true) {
+            return found;
+        }
+        let query = input.get("prompt").and_then(Value::as_str).filter(|p| !p.trim().is_empty()).map(str::to_string).unwrap_or_else(|| crate::research::pictures::file_name(url));
+        let seen = super::pictures::gather(ctx, &query, &[url.to_string()]).await;
+        // A page that refuses to be read can still have answered with its pictures.
+        if found.is_error {
+            return seen;
+        }
+        found.output = format!("{}\n\n{}", found.output.trim_end(), seen.output);
+        found.image = seen.image;
+        found
+    })
+}
+
+async fn web_fetch_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(url) = input.get("url").and_then(|v| v.as_str()).map(str::trim) else {
         return ToolOutcome::err("WebFetch requires 'url'.");
     };

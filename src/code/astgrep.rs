@@ -16,6 +16,7 @@
 use super::{apply_changes, int_arg, language_of, rel, str_arg, FileChange};
 use crate::provider::ToolDef;
 use crate::tools::{ToolContext, ToolOutcome};
+use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -488,7 +489,11 @@ fn apply_found(text: &str, found: &[Found]) -> String {
     out
 }
 
-pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(run_unboxed(ctx, input))
+}
+
+async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(pattern) = input.get("pattern").and_then(Value::as_str).filter(|p| !p.trim().is_empty()) else {
         return ToolOutcome::err("AstGrep requires 'pattern'.");
     };

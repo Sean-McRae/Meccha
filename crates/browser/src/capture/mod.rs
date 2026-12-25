@@ -52,10 +52,11 @@ use super::session::Page;
 use super::traits::{ActionError, FrameSource, IndexSource};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 /// `_resolve_target(session, index=N)` as `/shot?clip_index=` and the
@@ -103,6 +104,8 @@ pub struct CaptureState {
     links: RwLock<CaptureLinks>,
     /// The `screenshot` action's `_shot_seq['n']`.
     pub shot_seq: AtomicU64,
+    /// `/shot`'s own count, and the files it still keeps.
+    pub(crate) pictures: Mutex<(u64, VecDeque<PathBuf>)>,
 }
 
 /// Set the links (the control package calls this when it composes the packages, and again

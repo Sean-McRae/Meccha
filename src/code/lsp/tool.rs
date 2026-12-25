@@ -10,6 +10,7 @@ use crate::code::transport::{path_to_uri, uri_to_path};
 use crate::code::{int_arg, language_of, rel, settings, str_arg, FileChange};
 use crate::provider::ToolDef;
 use crate::tools::{ToolContext, ToolOutcome};
+use futures_util::future::BoxFuture;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -48,7 +49,11 @@ struct Target {
     name: String,
 }
 
-pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(run_unboxed(ctx, input))
+}
+
+async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(action) = str_arg(input, "action") else {
         return ToolOutcome::err("Lsp requires 'action' (definition, references, hover, symbols, workspace_symbols, implementations, type_definition, incoming_calls, outgoing_calls, rename, diagnostics, restart).");
     };

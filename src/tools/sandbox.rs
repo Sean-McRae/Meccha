@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// `"sandbox": {…}` in settings.json.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SandboxSettings {
     /// `off` (default), `read-only` or `workspace-write`.
@@ -110,6 +110,16 @@ pub struct Policy {
 }
 
 impl Policy {
+    /// As sandbox mode needs it: it always contains the network, and what it
+    /// contains runs without a question.
+    pub fn enforced(mut self) -> Self {
+        self.auto_allow = true;
+        if self.network == Net::On {
+            self.network = Net::Off;
+        }
+        self
+    }
+
     /// `workspace-write · net off · landlock`
     pub fn label(&self) -> String {
         let level = match self.level {
@@ -275,6 +285,36 @@ pub fn resolve(settings: &SandboxSettings, cwd: &Path, extra_dirs: &[PathBuf]) -
     Resolved::Active(Policy { level, network, writable, hosts, backend, auto_allow: settings.auto_allow.unwrap_or(true), proxy_port: None })
 }
 
+/// The sandbox of the permission mode of that name: writes in the workspace,
+/// temp directories and caches, and no network. Where connections can be held
+/// to the proxy they go there and are refused at once by name; a closed
+/// network only looks like a bad line, which programs wait for. `None` where
+/// this system has no sandbox.
+pub fn for_mode(cwd: &Path, extra_dirs: &[PathBuf]) -> Option<Policy> {
+    let network = if landlock_abi() >= 4 { "allowlist" } else { "off" };
+    let settings = SandboxSettings { mode: Some("workspace-write".into()), network: Some(network.into()), ..Default::default() };
+    match resolve(&settings, cwd, extra_dirs) {
+        Resolved::Active(mut policy) => {
+            policy.hosts.clear();
+            Some(policy)
+        }
+        _ => None,
+    }
+}
+
+static IN_USE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether commands of the agent that is about to ask run in a sandbox, so
+/// that its dialog can say when one does not.
+pub fn note_in_use(on: bool) {
+    IN_USE.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A call that leaves the sandbox its session's commands run in.
+pub fn leaves(input: &Value) -> bool {
+    IN_USE.load(std::sync::atomic::Ordering::SeqCst) && !wants_sandbox(input)
+}
+
 /// Resolve the settings and install the policy in `engine` (every agent's
 /// commands then run in it). Returns what it came to, for a notice.
 pub fn configure(engine: &crate::permissions::PermissionEngine, settings: &SandboxSettings, cwd: &Path, extra_dirs: &[PathBuf]) -> Resolved {
@@ -312,8 +352,8 @@ pub fn auto_allows(policy: &Policy, mode: PermissionMode, input: &Value) -> bool
         return false;
     }
     match policy.level {
-        Level::ReadOnly => matches!(mode, PermissionMode::Default | PermissionMode::AcceptEdits | PermissionMode::DontAsk),
-        Level::WorkspaceWrite => mode == PermissionMode::AcceptEdits,
+        Level::ReadOnly => !matches!(mode, PermissionMode::Plan | PermissionMode::BypassPermissions),
+        Level::WorkspaceWrite => mode.edits_freely(),
     }
 }
 
@@ -351,6 +391,23 @@ pub fn bash(ctx: &crate::tools::ToolContext, command: &str, input: &Value) -> (t
     let mut cmd = tokio::process::Command::new(&w.program);
     cmd.args(&w.args).envs(w.env);
     (cmd, w.label)
+}
+
+/// `command` as a shell line that runs it in the agent's sandbox, for a job
+/// another program starts; `None` when no sandbox applies.
+pub fn as_shell_line(ctx: &crate::tools::ToolContext, command: &str, input: &Value) -> Option<String> {
+    let w = wrap_for(ctx, &["bash".to_string(), "-lc".to_string(), command.to_string()], input, Tty::No);
+    w.label.as_ref()?;
+    Some(w.shell_line())
+}
+
+impl Wrapped {
+    /// The same program, arguments and environment as one shell line.
+    pub fn shell_line(&self) -> String {
+        let quoted = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+        let env = self.env.iter().map(|(name, value)| format!("{name}={}", quoted(value)));
+        env.chain(std::iter::once(quoted(&self.program))).chain(self.args.iter().map(|arg| quoted(arg))).collect::<Vec<_>>().join(" ")
+    }
 }
 
 /// Wrap `argv` for the agent's sandbox (Terminal, Repl).
@@ -523,6 +580,21 @@ pub fn denial_hint(policy_label: &str, output: &str, since: usize) -> Option<Str
     Some(format!(
         "[this command ran in the sandbox ({policy_label}): writes outside the workspace, temp dirs and caches, and network beyond what the policy allows, are refused. If that is what failed, add the path to sandbox.allowWrite or the host to sandbox.allowHosts in settings.json, or rerun with sandbox: false (asks for approval)]"
     ))
+}
+
+/// What a line Meccha added to a sandboxed command's result says to a
+/// person: `Some(None)` for the label every result carries, `None` for any
+/// other line.
+pub fn note_words(line: &str) -> Option<Option<String>> {
+    if line.starts_with("[sandbox: ") && line.ends_with(']') {
+        return Some(None);
+    }
+    if line.starts_with("[this command ran in the sandbox (") {
+        return Some(Some("It ran in the sandbox, which may be what stopped it".to_string()));
+    }
+    let (_, rest) = line.strip_prefix("[sandbox (")?.split_once(") refused connections to ")?;
+    let hosts = rest.split_once(": add the host").map(|(hosts, _)| hosts).unwrap_or(rest);
+    Some(Some(format!("The sandbox refused connections to {hosts}")))
 }
 
 /// Number of proxy denials so far (pass it to [`denial_hint`] later).

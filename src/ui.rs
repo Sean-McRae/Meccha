@@ -15,6 +15,8 @@ pub enum PermissionChoice {
     Deny,
     /// Deny, with the user's note on what to do instead.
     DenyWithFeedback(String),
+    /// Nobody answered and the user is away (`ask_permission_while_there`).
+    Away,
     /// Deny and stop the running turn so the user can say what to do
     /// instead (Esc, Ctrl+C, or the deny row with no note).
     Interrupt,
@@ -85,6 +87,14 @@ pub trait Prompter: Send + Sync {
     /// A subagent (e.g. `Explore`) needs approval; same dialog, labeled.
     fn ask_subagent_permission(&self, _agent: &str, tool: &str, input: &Value, reason: &str) -> PermissionChoice {
         self.ask_permission(tool, input, reason)
+    }
+    /// The same question, given up ([`PermissionChoice::Away`]) once the
+    /// user has been away for the away limit.
+    fn ask_permission_while_there(&self, agent: Option<&str>, tool: &str, input: &Value, reason: &str) -> PermissionChoice {
+        match agent {
+            Some(agent) => self.ask_subagent_permission(agent, tool, input, reason),
+            None => self.ask_permission(tool, input, reason),
+        }
     }
     fn ask_question(&self, questions: &Value) -> Result<String, String>;
 }

@@ -9,6 +9,7 @@ use super::outline::{self, Symbol};
 use super::{apply_changes, rel, str_arg, FileChange};
 use crate::provider::ToolDef;
 use crate::tools::{ToolContext, ToolOutcome};
+use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 
 pub fn tool_def() -> ToolDef {
@@ -50,7 +51,11 @@ fn starts_with_preamble(text: &str) -> bool {
     ["///", "//", "/*", "#[", "@", "#", "--", "<!--", "\"\"\""].iter().any(|p| first.starts_with(p))
 }
 
-pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(run_unboxed(ctx, input))
+}
+
+async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(raw) = str_arg(input, "file_path") else { return ToolOutcome::err("SymbolEdit requires 'file_path'.") };
     let Some(query) = str_arg(input, "symbol") else { return ToolOutcome::err("SymbolEdit requires 'symbol' (name, Type::method or Class.method).") };
     let action = str_arg(input, "action").unwrap_or("");

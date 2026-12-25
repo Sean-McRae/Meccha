@@ -12,7 +12,7 @@ document disagree, fix one of them.
    always one keystroke away, in the transcript viewer.
 3. **Accent means Meccha.** The brand teal marks Meccha's own voice: the
    assistant bullet, the prompt chevron, the selection pointer, and the
-   spinner. Status colors (green/red/amber) mean status and nothing else.
+   glow on the line. Status colors (green/red/amber) mean status and nothing else.
 4. **Terminal-native text.** Primary text uses the terminal's own foreground
    (`theme::TEXT` emits SGR 39), so light and dark terminals both work.
    Secondary text is `MUTED`; structure (rules, gutters) is `SUBTLE`.
@@ -27,20 +27,95 @@ document disagree, fix one of them.
 
 | Token | Use |
 | --- | --- |
-| `BRAND` / `BRAND_BRIGHT` | Meccha's voice: assistant bullet, chevron, pointer, spinner |
+| `BRAND` / `BRAND_BRIGHT` | Meccha's voice: assistant bullet, chevron, pointer, the glow on the line |
 | `TEXT` | Primary text (terminal default foreground) |
 | `MUTED` | Secondary text, hints, metadata, collapsed counts |
-| `SUBTLE` | Rules, gutters, borders, tree connectors |
+| `SUBTLE` | Rules, gutters, borders, tree connectors; never words |
 | `SUCCESS` / `ERROR` / `WARNING` | Status only |
 | `LAVENDER` | Questions and dialogs that need the user |
 | `MODE_VOICE` | The microphone is open, and speech on the waveform; nothing else |
 | `DIFF_ADD_BG` / `DIFF_DEL_BG` | Diff line backgrounds |
 
-Tokens are named by their dark-terminal value; every paint call goes through
-`theme::palette`, which swaps in a light palette (pale diff bands, darker
-teal, lavender, and greys) when the terminal background is light
-(`MECCHA_THEME=light|dark`, else `COLORFGBG`). Below truecolor, diff bands
-become a green/red foreground instead of a background.
+Tokens are named by their dark-terminal value; what a token looks like comes
+from one place, `theme::rgb` (`src/theme/look.rs`): the user's theme, light or
+dark and background worked out against the terminal. There is one answer to
+"is it light?" (`theme::light_background`), and nothing else may ask.
+
+- **How it knows.** A session asks the terminal for its background as it
+  starts (OSC 11, `src/theme/backdrop.rs`) and goes on without waiting: a
+  thread takes the answer in while the session is prepared, and keys typed
+  meanwhile reach the composer. Later answers are recognized by whoever reads
+  the keyboard then. The answer is remembered per terminal
+  (`terminals.json`), so the next first paint and commands that only print
+  are right at once. A terminal that says nothing: `MECCHA_THEME=light|dark`,
+  then `COLORFGBG`, then dark.
+- **Readable everywhere.** Words have a contrast of 4.5:1 and marks 3:1 on
+  the background they stand on, in 24-bit and in 256 colors; where a
+  terminal's color is known, tokens are moved just far enough
+  (`color::readable`). A test computes it for every theme, both forms, every
+  named background and the backgrounds of common terminals.
+- **A background brings its text.** Whatever paints a background also sets
+  the text color on it: the canvas, the band behind your messages
+  (`theme::BAND`), diff bands. Asking for the light form on a dark terminal
+  (or the other way round) paints the theme's own background; choosing a
+  background decides whether the form is light or dark.
+- **Fewer colors.** `color::rgb_to_256` is the only way down to 256. Below
+  truecolor, diff bands become a green/red foreground; with sixteen colors
+  no background is painted at all.
+
+### Themes (`src/theme/characters.rs`)
+
+A theme is a character: a palette with a light and a dark form, a working
+mark, the glyphs of a voice and the fox's coat.
+
+| Theme | Palette | Working mark | Voice | Fox |
+| --- | --- | --- | --- | --- |
+| `fox` | teal, amber | a tail sweeping round `⠁⠉⠙⠸⠴⠤⠄` | blocks | teal |
+| `paper` | ink, quiet | `·•●•` | a thin line `⡀⡄⡆⡇` | ink, an amber gem |
+| `signal` | blue, orange | `◐◓◑◒` | blocks | blue, orange |
+| `terminal` | the terminal's sixteen colors | `\|/-\` | `_.:-=+*#` | none |
+
+`signal` tells outcomes and roles apart without red and green (a test looks at
+it as people without one kind of cone do). `terminal` never paints a
+background. The first themes (`midnight`, `graphite`, `forest`, `plum`,
+`ocean`) are backgrounds now that go with any theme; settings that name them
+keep their look.
+
+`/appearance` (also `/theme`) opens one dialog: `↑↓` theme, `←→` light or
+dark, `b` background, `m` motion. Each key is used at once, on the sample
+beside the list and on the dialog itself; Enter keeps it, Esc brings back what
+was. In words: `/appearance paper light`, `/appearance #102a3a`,
+`/appearance motion off`, `/appearance screen-reader on`. Only the user's own
+settings hold any of it, never a project's.
+
+A color between two roles is `theme::blend`, a run of them
+`theme::gradient`: 16 steps in 24-bit, 4 in 256 colors, one role below that.
+
+## Motion (`src/motion.rs`)
+
+At most one thing on a screen loops: the glow on the line above the prompt, or
+the working mark where there is no such line. Everything that is redrawn on its own asks `crate::motion`:
+
+| Setting | What moves |
+| --- | --- |
+| `full` | Everything: the working mark, the fox, the waveform, the browser cursor's glide |
+| `subtle` | Colors may change, nothing travels. The default over ssh |
+| `off` | Nothing, only the elapsed time is redrawn, once a second |
+
+`motion` in the user's config, `MECCHA_MOTION` for one start;
+`MECCHA_NO_ANIMATION=1` still means off. The variables are read as the program
+starts, so a project's settings cannot change them. `motion::travels()` asks
+whether something may move from place to place, `motion::tick()` how often a
+working row is drawn again; `theme::working_mark` and `theme::working_row`
+already follow both. Where nothing moves there is no timer, and no key, output
+or browser action waits for a picture.
+
+`"screen_reader": true` (or `MECCHA_SCREEN_READER=1`) is for people who listen:
+motion off, no boxes, rules, fox or running counts, no agent panel until it is
+used, and a reply is written a paragraph at a time instead of being redrawn as
+it streams. The terminal's cursor stays visible.
+
+## Glyphs and width
 
 Glyphs live in `theme::glyph`. Never hard-code a bullet or check mark.
 Layout width is `theme::content_width()` (terminal width capped at 120).
@@ -71,7 +146,7 @@ directory) and fitted with `theme::fit_path`.
 ● Task(Audit error handling) · Explore           subagent: one block when it ends
   ⎿  Done (8 tool uses · 41s)                     (live progress is in the agent panel)
 
-✻ Thought for 4s (ctrl+o to show thinking)        thinking, collapsed after it ends
+✓ Thought for 4s (ctrl+o to show thinking)        thinking, collapsed after it ends
 ```
 
 Thinking streams as a dim, rolling preview in the live region while it
@@ -128,11 +203,20 @@ terminals, drop backgrounds and color only the sign and text.
   `● Task(description) · type`, `⎿  Done (N tool uses · 41s)` (or `Failed` /
   `Interrupted` in `ERROR`), the report's first sentence of substance muted
   (headings and filler like "I have everything I need." are skipped), and the
-  collapse hint. Auto-review (when enabled) runs once at the end of a turn
+  collapse hint. Auto-review (when enabled) runs once per turn, at the end of one
   that changed two or more files and has no open todos (the reviewer is
   given the user's request and asked for a verdict, not for defects: asked
   to find some, it kept searching correct changes for minutes), as an ordinary
-  `● Task(Review changes) · code-reviewer` block. When it finds issues, a
+  `● Task(Review changes) · code-reviewer` block. That is what one-shot runs,
+  missions and daemon agents see. With a person at the prompt the review
+  starts when the turn is over (`agent/side_review.rs`): the prompt is back,
+  any call that needs approval is refused instead of asked, and its end is
+  one line above the composer (`✓ Reviewed 3 changed files · nothing
+  blocking`, or `⚠ Review of 3 changed files found problems → your next
+  message hands them over`). The next prompt, or any command that needs the
+  model, stops it at once; its files, requests and commands join the next
+  review. Findings wait as a notice for the next message and start nothing.
+  When the model gets findings, a
   muted system note `· Auto-review findings` follows (live and on resume),
   never a `>` prompt; Stop hook feedback reads the same way. Their
   live progress never reaches scrollback, so parallel agents cannot
@@ -155,7 +239,7 @@ terminals, drop backgrounds and color only the sign and text.
   (`-`, `1.`, `##`, `- [ ]`), a fence or a partial table row waits for the
   rest of the line.
 - Turn end prints nothing for short turns; turns of 30s or more end with a
-  muted `✻ Worked for 54s` (times keep two units: `4m 12s`, `2h 05m`,
+  muted `✓ Worked for 54s` (times keep two units: `4m 12s`, `2h 05m`,
   `3d 4h`). Turn errors lead with the cause and wrap
   (`● Can't reach 127.0.0.1:9 (connection refused)`, `● Authentication
   failed: <provider message>`, or `● No API key configured` when no key was
@@ -169,39 +253,82 @@ terminals, drop backgrounds and color only the sign and text.
 ## Live region
 
 Everything that is still happening lives in a live region at the bottom of
-the screen, redrawn in place, never in scrollback: the spinner, a rolling
-thinking preview, running tools, the steering composer, and the agent panel.
+the screen, redrawn in place, never in scrollback: running tools, a rolling
+thinking preview, the working row, the composer, and the agent panel.
 When something finishes it is printed once, permanently, into scrollback.
 
-## Live status line
+One owner draws it: `src/bottom.rs`, on a `Stage` from `crates/stage` (which
+knows nothing of Meccha and builds in seconds). The renderer sets the rows
+above the composer, `src/composer.rs` its own, the agent panel those below.
+
+- **Cells, not lines.** The stage knows what is on screen cell by cell and
+  sends the runs that differ, in one synchronized write per frame. An
+  unchanged frame sends nothing.
+- **One clock.** A row that moves is a function of the time that also says
+  when it changes next (`Line::moving`). The clock sleeps until then, and for
+  good when nothing moves: an idle Meccha writes 0 bytes once the fox sleeps.
+  Late frames are skipped; when writes block, frames come 4 times a second.
+- **Height.** While a turn runs the region never gets shorter, so the prompt
+  stays on its row; the room is given back when the turn ends.
+- **Resize.** Nothing is drawn for 80 ms after the last change of size, then
+  the visible rows are drawn anew. Scrollback is never erased.
+- **Widths** are counted over grapheme clusters in one function
+  (`meccha_stage::width`), and program output is cleaned by one function
+  (`meccha_stage::clean`): escape sequences go, a carriage return overwrites,
+  tabs become columns.
+- **`TERM=dumb`** (or no terminal at all) has no region: a `> ` prompt that
+  reads lines, and everything printed once.
+- Dialogs have a stage of their own while they own the screen.
+- **Leaving** (exit, a signal, a panic of the main thread) erases the region and
+  is final: nothing is drawn after it.
+
+## The line and the working row
 
 ```
-✻ Reticulating… (12s · ↓ 1.4k tokens · esc to interrupt)
+  Reading app.py                     2 of 5 done · ↓ 1.4k tokens · 12s · esc to stop
+────────────────────────╼━━━━━━━━╾───────────────────────────────────────── plan ─────
+❯ Message Meccha while it works
+──────────────────────────────────────────────────────────────────────────────────────
 ```
 
-Spinner glyph and verb in `BRAND` (a soft shimmer sweeps the verb);
-parenthetical `MUTED`. Hints drop from the right as the terminal narrows; the
-elapsed time always stays. The verb is a random whimsical word per turn, or
-the `activeForm` of the todo currently in progress, and while this turn's
-todo list is open `2/5 done` joins the hints. While the context is
-compacted automatically the verb reads `Compacting conversation…`; when it
-is done one muted row goes to scrollback:
-`✻ Conversation compacted · 16 earlier messages summarized (ctrl+o for
-history)`. `thinking` and `N
-queued` join the hints when they apply; when nothing has arrived for 4s
-(no token, tool call or result) and no tool or subagent is running,
-`waiting for model` joins them instead of a token count that looks frozen.
-Hints drop lowest priority first (thinking, queued, tokens, waiting); a
-long verb is cut with `…` (to about a word) before `esc to interrupt`
-goes, and the elapsed time always stays. Token counts include subagents. Queued steering
-messages wait under the status line as dim `↳ queued: text` rows.
+The line above the prompt is the one living thing on the screen
+(`src/line.rs`):
+
+| State | The line |
+| --- | --- |
+| at rest | a plain `SUBTLE` rule with the permission mode written into its right part |
+| working | a `BRAND` glow travels along it, 1.6 s a pass, 11 frames a second |
+| progress is known (an open plan, a download) | it is filled that far, the glow travels over the rest |
+| an answer is needed | all of it `AMBER`, and still |
+| waiting to retry | `WARNING`, running out with the countdown, once a second |
+| a turn ended | it widens to `SUCCESS` (or turns `ERROR`) once and fades, 640 ms; nothing after an interrupt |
+| a message was sent, or reached the model | a glint runs right, or back left, once in 240 ms |
+| Enter on an unknown command | `no such command` in the label for 600 ms |
+| the microphone is open | see Voice |
+
+Any key ends a motion that plays once. With `subtle` motion the whole line
+breathes between tones instead; with `off` a short stroke at its start stands
+still. With 16 colors or `NO_COLOR` a `━━━` stroke steps along 4 times a
+second.
+
+The row above it says what is happening in `TEXT`: the `activeForm` of the
+todo in progress, or `Thinking`, `Writing`, `Reading app.py`, a command's own
+description, `Running 2 tools`, `Working with 3 agents`, `Compacting the
+conversation`. At the right, `MUTED`: `waiting for the model` when nothing has
+arrived for 4 s and nothing runs, `2 of 5 done`, the tokens (subagents
+included), the time and the key that stops it. Short of room the facts go
+first, the last one before the others, then the label is cut, and the time
+always stays. When automatic compaction is done one muted row goes to
+scrollback: `✓ Conversation compacted · 16 earlier messages summarized
+(ctrl+o for history)`. Commands that take a while (`/compact`, `!`, prompt
+polish, a download) use the same row and line, with the prompt live under
+them.
 
 While a model request waits to be retried after a transient failure, the
-verb is replaced by the reason and a countdown, and the attempt joins the
-hints (it outlasts the token count when narrow):
+label is the reason and a countdown, and the attempt joins the facts:
 
 ```
-✻ Connection lost · retrying in 30s (4m 12s · attempt 7 · esc to interrupt)
+  Connection lost · retrying in 30s                 attempt 7 · 4m 12s · esc to stop
 ```
 
 Reasons are short, calm and honest: `Connection lost` (a connection that
@@ -222,8 +349,9 @@ At zero it reads `retrying now`; the next token, tool call, or result clears
 it. If text had already streamed when the connection dropped, one warning row
 goes to scrollback under the partial text, so it is not mistaken for the
 answer: `⚠ Connection lost mid-reply · the partial reply above was discarded
-and will be regenerated`. Headless text mode prints each retry as a dim
-`· Connection lost · retrying in 4s (attempt 3)` line on stderr. Short of room the
+and will be regenerated`. A one-shot run shows the same in its status line, or,
+when stderr is not a terminal, prints each retry as a
+`· Connection lost · retrying in 4s (attempt 3)` line there. Short of room the
 reason is cut, never the countdown.
 
 A reply is over at its last event (`message_stop`, `[DONE]`), not when the
@@ -231,57 +359,38 @@ server closes the connection: a server that keeps it open delays nothing.
 What is left of the body is read in the background for at most 5 s, so the
 connection can be used again.
 
-The composer never disappears: while a turn runs it stays at the bottom of
-the live region, framed by the same rules as the idle composer, with a drawn
-(inverse) cursor and a footer that shows the permission mode on the right:
-
-```
-✻ Reticulating… (12s · ↓ 1.4k tokens · esc to interrupt)
-
-──────────────────────────────────────────────
-❯ also handle the empty case█
-──────────────────────────────────────────────
-  enter to send · ctrl+c to clear      ⏵⏵ accept edits on
-```
+The composer never disappears, and it is the same one: idle, during a turn and
+while a command or the prompt polish runs, with the same keys, history, menus
+and voice.
 
 A running Bash command streams its last five lines, dim, under its header
 (`⎿  step 4 of 20` … `Running… (3s)`); when it is interrupted those lines
 stay in scrollback above the interrupt line, and the model is told what the
 command had printed.
 
-The mid-turn draft is edited with the same `LineEditor` as dialog inputs
-(`input.rs`), so editing keys behave the same everywhere: ←/→, Home/End
-(Ctrl+A/E, per line), Alt/Ctrl+←/→ (Alt+B/F) by word, Backspace and Delete at
-the cursor, Ctrl+D deletes forward, Ctrl+W, Ctrl+U/Ctrl+K cut to the line
-start/end and Ctrl+Y puts the last cut back, ↑/↓ move between the lines of a
-multi-line draft; pastes keep their newlines and indentation, and large ones
-collapse to the same `[Pasted text #N +M lines]` chip as the idle composer
-(chips are numbered once per session, so a chip left in an interrupted
-draft still expands from the idle composer; queued messages show the chip
-and the model gets the text). Ctrl+L clears the screen and redraws the live
-region at the top. The inverse cursor is drawn on the character it sits on (rows wrap
-without dropping a byte, and the four visible rows follow the cursor).
-Shift+Tab cycles the permission mode of the running agent; the next
-permission check uses it, and the footer reads the live mode every frame
-(so a plan approval's "auto-accept edits" shows at once). Ctrl+O opens the
-transcript immediately, live (as the agent panel's `main` row does); the
-turn keeps running and nothing opens by itself later.
+Enter sends the draft to the running turn: it reaches the model at its next
+step and echoes as `> text`. What waits stands above the working row, numbered,
+with when it is due:
 
-Enter sends the draft to the running turn (it reaches the model at its next
-step and echoes as `> text`); `/commands` wait as dim `↳ after turn: /cmd`
-rows under the queued messages and run after the turn (↑ takes the newest
-back when nothing else is queued). A message that
-arrives after the model's last step runs as the next turn. ↑ on an empty
-composer takes the newest queued message back for editing. Ctrl+C clears a
-draft, or interrupts when it is empty. Esc interrupts, and nothing typed is
-lost: queued messages and the draft return to the idle composer.
+```
+  1  check the tests too    at the next step
+  2  /cost                  after the turn
+```
+
+↑ on an empty prompt takes the newest back for editing. A message that arrives
+after the model's last step runs as the next turn. Ctrl+C clears a draft, or
+stops the turn when it is empty; Esc stops the turn. Nothing typed is lost:
+the draft stays, and messages that were waiting stay separate, `with your next
+message`; Enter on an empty prompt sends the first one now. Shift+Tab cycles
+the permission mode of the running agent; the next permission check uses it.
+Ctrl+O opens the transcript immediately, live (as the agent panel's `main` row
+does); the turn keeps running and nothing opens by itself later.
 
 Live region layout, top to bottom: the partial line of prose being streamed,
-running tools (`● Bash(cargo test)` with a muted, blinking bullet and
-`⎿  Running… (12s)` after 2s), a blank row, the status line, the
-thinking preview (`⎿` + last two dim italic lines), the composer, and the
-agent panel. Rows are clipped to the terminal width and the region to its
-height.
+running tools (`● Bash(cargo test)` with a still `BRAND` bullet and
+`⎿  Running… (12s)` after 2s), the thinking preview (`⎿` + last two dim italic
+lines), what needs you, waiting messages, the working row, the composer, and
+the agent panel.
 
 ## Agent panel
 
@@ -292,10 +401,10 @@ height.
   ↓ to view agents                                  ⏵⏵ accept edits on
 
   ● main
-  ✻ ext/uri     Reading php_uri.c                    1m 03s · ↓ 12k tokens
-  ✻ ext/phar    Searching PHAR_GET_32                   54s · ↓ 9.8k tokens
+  ● ext/uri     Reading php_uri.c                    1m 03s · ↓ 12k tokens
+  ● ext/phar    Searching PHAR_GET_32                   54s · ↓ 9.8k tokens
   ◯ coordinate  waiting on 2 agents                  2m 10s · ↓ 4.1k tokens
-    ✻ zip       Running make test                       12s · ↓ 1.2k tokens
+    ● zip       Running make test                       12s · ↓ 1.2k tokens
   ◯ ext/dom     queued #3
   +42 queued · 17 done
 ```
@@ -303,8 +412,8 @@ height.
 - One row per subagent under the composer footer (after a blank row), only
   while the turn has subagents. `● main` (`BRAND`) comes first.
 - Row: status glyph, short name, current activity in plain words (`MUTED`),
-  and `elapsed · ↓ tokens` right-aligned in `SUBTLE`. Glyphs: running is the
-  spinner in `BRAND`; queued `◯` `SUBTLE` with `queued #N`; waiting (lent its
+  and `elapsed · ↓ tokens` right-aligned in `MUTED`. Glyphs: running is the
+  `●` in `BRAND`; queued `◯` `SUBTLE` with `queued #N`; waiting (lent its
   slot to its children) `◯` `MUTED` with `waiting on N agents`; finished `✓`
   `SUCCESS` / `✗` `ERROR` for 2.5s, then the row collapses (the finished
   `● Task(…)` block is already in scrollback).
@@ -357,7 +466,7 @@ transcript) shows its session exactly as the main view shows a turn, on the
 alternate screen:
 
 ```
-✻ Audit ext/uri for memory bugs · Explore · 1m 03s          esc to go back
+● Audit ext/uri for memory bugs · Explore · 1m 03s          esc to go back
 
 > Audit ext/uri for memory bugs …                 its task, as the user turn
 ● Read 3 files (ctrl+o to expand)
@@ -365,7 +474,7 @@ alternate screen:
   ⎿  step 4 of 20
      Running… (12s)
 
-✻ Reticulating… (1m 03s · ↓ 12k tokens · ctrl+c to stop)
+⠙ Reading… (1m 03s · ↓ 12k tokens · ctrl+c to stop)
 ↳ queued: also check the zip code
 
 ──────────────────────────────────────────────────────────────────────
@@ -374,7 +483,7 @@ alternate screen:
   esc to go back · ctrl+c to stop · ↓ to view agents
 
   ● main
-  ✻ ext/uri     Running make test                    1m 03s · ↓ 12k tokens
+  ● ext/uri     Running make test                    1m 03s · ↓ 12k tokens
 ```
 
 - One code path: each subagent gets the main view's renderer
@@ -387,7 +496,7 @@ alternate screen:
   A resize lays the session out again at the new width. Agents that ran
   before the view existed (earlier turns, resumed sessions) are laid out from
   their records by the same renderer.
-- Header: status glyph (spinner, `✓`, `✗`), the description in bold, then
+- Header: status glyph (`●`, `✓`, `✗`), the description in bold, then
   muted `type · state · elapsed`; `esc to go back` on the right. The
   description is cut before the facts are dropped.
 - Composer: the main composer's frame and editing keys. Enter steers the
@@ -429,7 +538,7 @@ alternate screen:
 
 A small rounded `BRAND` box sized to its content, never wider than the
 composer rules (a long path fills it to exactly their width):
-`✻ Welcome to Meccha  vX`, then `model · host` and `cwd · branch` (muted,
+`Meccha  vX`, then `model · host` and `cwd · branch` (muted,
 middle-ellipsized). The model is always the model, never the protocol (that
 lives in `/status`); the `default` placeholder is left out, leaving the host.
 The robot fox (`src/mascot.rs`) is hand-pixelled half-block art on a 20×14
@@ -446,13 +555,15 @@ turns a circle like a cat (side, back, other side, front, legs striding), and
 curls up with its tail round the front, in about 2.7 s at ~18 fps. Then it
 idles at 10 fps, writing only when something changes: a slow breath (the back
 rises a pixel), irregular blinks, an occasional glance, ear twitch or tail
-flick, a slow eye/gem glow, and now and then a doze with drifting "z"s. Each
+flick, a slow eye/gem glow, and now and then a doze with drifting "z"s. Left
+alone for a minute it falls asleep: fully still, with no timer running, until
+the next prompt. Each
 frame is one `write()` of the changed rows (cursor saved and restored).
 Typing, searching, or pasting holds the resting frame (and skips the rest of
 the intro); it stops for good (resting frame) once anything is submitted, on a
 resize, or when it could have scrolled off screen. No fox without color, in
 monochrome, narrower than 60 columns, or shorter than 23 rows; the still
-resting fox when not a TTY or with `MECCHA_NO_ANIMATION=1`; 256-color
+resting fox when not a TTY or with less than full motion; 256-color
 terminals get the nearest colors, with a few hand-picked so shades stay apart.
 When the provider cannot work (built-in defaults with no key, or a known
 hosted API without a key; any other server, of either protocol, may run
@@ -469,7 +580,7 @@ compacted session shows `Conversation compacted` and the summary's first
 lines), then
 `Resumed "<title>" · N messages · last active 3h ago` (the age only when it
 is not "just now"). Config warnings follow as `⚠` lines. `/clear` and Ctrl+L show a one-line
-header instead: `✻ Meccha vX · model · cwd · branch`. When it does not fit,
+header instead: `Meccha vX · model · cwd · branch`. When it does not fit,
 segments drop (version, then branch, then model) before the path is
 shortened below ~28 columns.
 
@@ -512,28 +623,27 @@ Long-running work in the transcript:
 ## Composer
 
 ```
-──────────────────────────────────────────────────────────────────────
+───────────────────────────────────────────────────────── plan ─────
 ❯ Try "refactor @src/main.rs"
-──────────────────────────────────────────────────────────────────────
-  ? for shortcuts                    ⏵⏵ accept edits on (shift+tab to cycle)
+────────────────────────────────────────────────────────────────────
+  ? for shortcuts · shift+tab for modes
 ```
 
-- `─` rules above and below (`SUBTLE`), one column short of the terminal
-  width (at most 120), the same idle and mid-turn so the frame never changes
-  size when a turn starts or ends. No row ever fills the last column: the
-  terminal would join it with the next row when it reflows after a resize.
-  No side borders, so
-  the frame renders reliably inside rustyline. Both rules and the footer are
-  visible while typing. The chevron is `BRAND`; rules and chevron tint
-  `MODE_SHELL` when the line starts with `!`, `MODE_MEMORY` for `#`.
-- Footer: `? for shortcuts` on the left (or the mode the line is in,
-  `shell mode · enter to run` / `memory mode · enter to remember`, or
-  `Press ctrl+c again to exit` / `Press esc again to clear`; these two clear
-  after 1.5s, repainted in place, and a press after that arms again);
-  permission mode on the
-  right when it is not default (`⏵⏵ accept edits on`, `⏸ plan mode on`,
-  `⏵⏵ bypass permissions on` in `MODE_*`), and
-  `Context left until auto-compact: N%` only below 20%.
+- The line above (see The line and the working row) and a `─` rule below, one
+  column short of the terminal width (at most 120). No row ever fills the last
+  column: the terminal would join it with the next row when it reflows after a
+  resize. The chevron is `BRAND`; line and chevron tint `MODE_SHELL` when the
+  text starts with `!`, `MODE_MEMORY` for `#`.
+- Words wrap at word ends, continuation rows hang under the first one, and a
+  tall draft (over two fifths of the screen) shows the part around the cursor,
+  with `rows 12–20 of 64` in the rule below.
+- The permission mode is written into the line when it is not the default:
+  `accept edits`, `plan`, `bypass permissions`, in `MODE_*`.
+- Footer: what the keys do now: `? for shortcuts · shift+tab for modes`,
+  `enter to send · …`, the mode the text is in (`shell mode · enter to run` /
+  `memory mode · enter to remember`), or `Press ctrl+c again to exit` / `Press
+  esc again to clear` (these two last 1.5 s). At the right `Context left until
+  auto-compact: N%`, only below 20%.
 - The placeholder rotates (after model turns only) through example prompts
   that fit any project, naming the most recently edited source file of at
   least 200 bytes (never an empty `__init__.py` or a stub). Outside
@@ -548,9 +658,9 @@ Long-running work in the transcript:
   not count; `#L10-20` and `:12` suffixes are ignored) but names nothing on
   disk adds one muted `⎿  Not found: @nope.rs · sent as written` under the
   echo; the prompt is still sent.
-- Typing `/` replaces the footer with a live menu (max 8 rows): `›` pointer
-  (not `❯`, which is the prompt right above), command name padded, muted
-  description, footer `↑↓ to navigate · enter to run · tab to complete`. No
+- Typing `/` replaces the footer with a live menu (max 8 rows): `▌` marks the
+  selected row, matched letters are bold `BRAND`, the columns stay where they
+  are, muted description, the group at the right from 90 columns, footer `↑↓ to navigate · enter to run · tab to complete`. No
   match shows `No matching commands · did you mean /x? tab to use it` (or
   `· /help lists every command` when nothing is close); Enter
   then keeps the text instead of running it. Esc hides the menu. After
@@ -561,9 +671,13 @@ Long-running work in the transcript:
   `No matching files`.
 - Esc on a draft arms (`Press esc again to clear`); the second Esc clears it
   and puts it in history, so ↑ brings it back.
-- Pastes over 8 lines or 800 chars collapse to a muted
-  `[Pasted text #N +M lines]` chip (one Backspace deletes it) that expands on
-  submit; the echo keeps the chip.
+- Pastes over 8 lines or 800 chars read as a muted `[Pasted text #N +M lines]`
+  label. In the draft a paste is one character (`src/composer/paste.rs`), so
+  nothing can split, edit or imitate it, and one Backspace deletes it. The
+  model gets the text; the echo keeps the label. The text is stored with the
+  history entry (`history-pastes.jsonl` beside `history.txt`, readable by its
+  owner only), so ↑ in a later session brings it back.
+- Ctrl+X Ctrl+E opens the draft in `$VISUAL` or `$EDITOR`.
 - Pastes never carry terminal sequences: colors, titles and control
   characters in pasted text are removed whole (no `[0m` remnants), in every
   text field. Indentation, tabs and newlines stay.
@@ -576,16 +690,18 @@ Long-running work in the transcript:
   OSC 52 (works over SSH), loads tmux's buffer inside tmux, and uses
   `wl-copy`/`xclip`/`xsel`/`pbcopy`/`clip.exe` when present. When only OSC
   52 went out the confirmation says so, since some terminals ignore it.
-- Ctrl+R keeps the frame: the prompt row reads `❯ search history: query  ›
-  match`, the footer `enter to run · tab to edit · esc to cancel`.
+- Ctrl+R searches the history: the prompt shows the find with the match marked,
+  and the row below reads `search history: query    enter to run · tab to edit ·
+  ctrl+r for older · esc to cancel`.
 - Key hints everywhere (menus, pickers, dialogs, viewer footers) use one
   grammar, `key to verb`, with the same words: `↑↓ to navigate`, `enter to
   select`, `esc to cancel` (`esc to close` / `esc to go back` in the viewer).
-- Implementation: rustyline's prompt is only `❯ `; the top rule is repainted
-  on the row above with cursor moves, so resizes and Ctrl+R never disturb the
-  layout math.
+- Implementation: `src/composer.rs` is the session's one prompt (`editor`: text,
+  cuts and undo; `history`; `paste`; `view`: layout). `composer::read` waits for
+  a key that asks for something (`Asked`); during a turn `TurnInput` feeds the
+  same object.
 - `?` on an empty line swaps the footer for a two-column shortcuts panel.
-- After submit, the composer is erased and replaced by the user turn echo:
+- After submit the text is printed above as the user turn echo:
   `> prompt` (or `! cmd` / `# lesson` with a tinted marker) in muted text on a
   faint full-width band. Slash-command output follows after one blank line.
 
@@ -626,8 +742,8 @@ never a guess.
   words ("it", "better", "fix", "again") make a message eligible however
   short it is.
 - The echo is what was typed (`> make it better`). While the translation
-  runs, the live row reads `✻ Polishing prompt… (2s · esc to send as
-  typed)`. Esc sends the prompt as typed (`⎿  Sent as typed`). When the
+  runs, the working row reads `Polishing your prompt   2s · esc to send as
+  typed` and the prompt under it takes the next message. Esc sends the prompt as typed (`⎿  Sent as typed`). When the
   translation is done, one muted block sits under the echo:
   `⎿  Polished · Improve the error messages in src/cli.rs: …` (at most six
   rows, then `… +N lines (ctrl+o to expand)`). Skips and `UNCHANGED`
@@ -643,11 +759,13 @@ never a guess.
   the original order (a live model dropped the chip of a pasted function,
   and the whole polish used to fail). Any other missing detail is appended
   as `Exact details from the original: …`.
-- Steers typed during a turn, `/quick` requests and messages to a sleeping
-  daemon mission are polished the same way when they are delivered. The
-  translation has a 10-second budget there, and there is no preview. Under the
-  `> steer` row, a `⎿  Polished · …` row shows what was sent.
-- Failure never blocks a message. Errors, timeouts (15s by default),
+- Whatever is typed while an agent works (steers, queued messages, `/quick`
+  requests, messages to a sleeping daemon mission) is delivered as typed,
+  with no model call in between: the work it steers is waiting, and on a
+  server with one cached prompt the call would cost a full re-read.
+- The translation is a side call (`Lane::Side`): its own slot, and no
+  reasoning where the model's profile can turn it off.
+- Failure never blocks a message. Errors, timeouts (4s by default),
   empty or inflated replies all send the original, with one muted
   `⎿  Sent as typed · polish failed: <reason>` row.
 - `/polish` picks the mode: `on` (default: polish, show it, send), `preview`
@@ -657,7 +775,7 @@ never a guess.
   `/polish plain` rewrites the last answer in plain words for a person
   (outcome first, every path and number kept). The mode is saved under
   `polish` in the config, which also takes
-  `{"mode": "on", "model": "small", "timeoutSecs": 15, "steers": true}`.
+  `{"mode": "on", "model": "small", "timeoutSecs": 4}`.
   `model` defaults to the session's model; `small` uses the provider's
   `small_model`, or give a model id. The translation goes through the same
   provider client as everything else, so it works with any provider.
@@ -674,20 +792,28 @@ sending, the transcript) treats them like typed ones. The engine is "Voice
 engine" below; this is what the person sees.
 
 ```
+▂▁▃▅▇▆▄▂▁▁▃▆█▇▅▃▂▁▁▂▄▅▃▂▁                  bars, newest at the left, fading
 ─────────────────────────────────────────────────────────  in MODE_VOICE
 ❯ Fix the parser and rerun the tests so we                 changing words MUTED
 ─────────────────────────────────────────────────────────
-  ● Hearing you ▁▁▂▅▇▆▄▂▅▇█▆▃▂▁▂▄▆ 0:07 · ctrl+t to finish · esc to cancel
+  ● Hearing you 0:07                       enter to finish · esc to cancel
 ```
 
-| Status row | When |
-| --- | --- |
-| `○ Opening the microphone… · esc to cancel` | not open yet |
-| `● Listening` | open, nobody speaks |
-| `● Hearing you` | open, speech is heard (held 500 ms, so it does not blink between words) |
-| `○ Finishing… · esc to cancel` | closed, the last pass runs |
+| Row below | The line | When |
+| --- | --- | --- |
+| `○ Opening the microphone…` | plain | not open yet |
+| `● Listening` | the voice's color, spreading from the left in 200 ms; dims after 5 s of silence | open, nobody speaks |
+| `● Hearing you` | as above, bars leave it | open, speech is heard (held 500 ms, so it does not blink between words) |
+| `○ Finishing…` | a glint runs from right to left, 600 ms a run | closed, the last pass runs |
+| `✓ 10 words · enter to send` | as before | the words are in the prompt |
 
-- **The dot never lies.** It is filled, and the rules around the text are
+- **The scale follows the speaker.** A bar is the mean of 40 ms and stands
+  between the room (what the sound falls back to) and the speaker's peaks, at
+  least 10 dB apart, so a quiet microphone draws the same voice as a loud one
+  and an empty room stays flat. A bar never changes its height once drawn: it
+  travels. During a turn the bars get a row of their own under the working row;
+  in a dialog a small waveform stands in the row below the text.
+- **The dot never lies.** It is filled, and the line above the text is
   tinted, exactly while the engine reports the microphone open, not from the
   key press. Shape, colour and words all say it, so it reads without colour
   and without motion.
@@ -721,17 +847,13 @@ engine" below; this is what the person sees.
   pass keeps the live words. A cancel keeps them for `ctrl+y`, in whichever
   field is next. A dictation outlives the turn it began in: `TurnInput`
   hands it, with its draft, to the idle prompt or the next turn.
-- **Steady.** The idle prompt is redrawn as a live region that lets the
-  terminal wrap the text (`input::set_wrapped_region`), the way the line
-  editor does, so landing words move nothing. The text area keeps the most
-  rows it has needed at this width; labels are padded to one width. Bars
-  cover 100 ms each and never change once the next begins, so the waveform
-  scrolls and does not shimmer. A frame that changed nothing sends nothing.
+- **Steady.** The text area keeps the most rows it has needed at this width, so
+  landing words move nothing; labels are padded to one width. A frame that
+  changed nothing sends nothing.
 - **Words to check.** Words the engine gave less than 0.5 are underlined
   until edited or sent. The footer says `1 word to check · tab to go to it`;
   Tab selects it and typing replaces it.
-- **Problems** take the place of the hints, or their own rows when they do
-  not fit, whole, with what to do. A minute without speech ends a dictation.
+- **Problems** get rows of their own under the hints, whole, with what to do. A minute without speech ends a dictation.
 - **First use.** `/voice` says what is downloaded, its size, source, licence
   and folder, and asks. Esc stops the download; `/voice` goes on from there.
   Until then `ctrl+t` keeps its old meaning and nothing mentions voice
@@ -740,7 +862,7 @@ engine" below; this is what the person sees.
   project's: `{"on", "microphone", "language", "send", "animation"}`.
   `/voice settings` edits them. `send` sends when the person finishes, but
   not with a word to check, after an error, or when the text starts with
-  `/`, `!` or `#`. `"animation": false` or `MECCHA_NO_ANIMATION=1` leaves
+  `/`, `!` or `#`. `"animation": false` or less than full motion leaves
   out the waveform.
 - **The model loads early** (`warm_up`) at the start of a session only for
   someone who used voice in the last seven days.
@@ -766,11 +888,11 @@ is narrower than 40 columns descriptions wrap inside it, and below 60
 columns each description goes on its own indented line under the name, so
 narrow terminals never cut them), and at most one muted note. Confirmations are `✓ …`, failures `✗ …`, empty states a single
 muted line (`No todos · …`). Commands that choose one thing (`/model`,
-`/theme`, `/permissions`, `/resume`, `/rewind`, `/memory`, `/config`) open an arrow-key
+`/appearance`, `/permissions`, `/resume`, `/rewind`, `/memory`, `/config`) open an arrow-key
 picker with the current item marked `✓`; Esc changes nothing and prints
-nothing (no "Kept …" or "… cancelled" lines). `/theme` shows a sample of
-each canvas (`❯ Aa` on its color) next to its name; choosing a canvas clears
-the screen and repaints the header, the `> /theme` echo, and the result.
+nothing (no "Kept …" or "… cancelled" lines). Choosing another background in
+`/appearance` clears the screen and repaints the header, the echo of the
+command, and the result.
 `/model` with a single model prints it and how to use another
 (`/model <id>`) instead of a one-row picker. `/resume` lists other sessions
 (never the current one); rows whose titles repeat add their latest prompt
@@ -782,7 +904,7 @@ Watch build · running · 4m 12s`, `✓ … · exited 0`, `✗ … · exited 1`,
 `/tasks stop [id]` stops a command and everything it started (the only
 running one when no id is given). `/cost` rounds to cents (`$0.67`; four
 decimals only below a cent). Slow commands (`/compact`)
-show a live `✻ … (12s · esc to cancel)` row.
+show the working row.
 
 - `/rewind` lists every prompt of the live conversation, newest first
   (`14:02 · prompt` and the files changed since, or `no file changes
@@ -810,8 +932,8 @@ show a live `✻ … (12s · esc to cancel)` row.
   cache)`); tracked binaries still show.
 
 `!` shell output and `#`
-confirmations sit under the echo with `⎿`. While a `!` command runs, a live
-row shows `⎿  Running… (3s · esc to interrupt)`; Esc prints `⎿  Interrupted`.
+confirmations sit under the echo with `⎿`. While a `!` command runs the
+working row says so; Esc prints `⎿  Interrupted`.
 Output shows the first lines (stderr tail kept), `… +N lines`, `Exit code N`
 in `ERROR` when non-zero, and `Full output: <path>` when it was saved.
 
@@ -857,27 +979,30 @@ and the config file's path.
 Permission and question dialogs are arrow-key menus:
 
 ```
-╭─ Bash command ───────────────────────────────────────────────────────╮
-│                                                                      │
-│   cargo test --all                                                   │
-│   Run the full test suite                                            │
-│                                                                      │
-│   Do you want to proceed?                                            │
-│ ❯ 1. Yes                                                             │
-│   2. Yes, and don't ask again for `cargo test` commands              │
-│   3. No, and tell Meccha what to do differently (esc)                │
-│                                                                      │
-╰──────────────────────────────────────────────────────────────────────╯
+┃ Bash command
+┃
+┃   cargo test --all
+┃   Run the full test suite
+┃
+┃   Do you want to proceed?
+┃ ❯ 1. Yes
+┃   2. Yes, and don't ask again for `cargo test` commands
+┃   3. No, and tell Meccha what to do differently (esc)
 ```
 
-- Every dialog frame is exactly as wide as the composer rules (one column
-  short of the edge, at most 120), so it lines up with the welcome box and
-  the rules it replaces.
-- One layout for every dialog: `LAVENDER` frame titled by kind (`Bash
+- Every dialog hangs from a spine on the left and is open on the right:
+  `AMBER` when it asks for permission, `BRAND` for a choice. No closed boxes:
+  they break when the window narrows and spoil copied text. The title is on the
+  first row (`Store · 1 of 3` for one of several questions), the keys on the
+  last.
+- In a low window the blank rows go first, then choices away from the pointer
+  fold into `↓ 2 more`. What the dialog asks about always keeps a third of the
+  rows.
+- One layout for every dialog: titled by kind (`Bash
   command`, `Edit file`, `Create file`, `Overwrite file`, `Fetch`, `Web
   search`, `Subagent`, `MCP tool`, `Ready to code?`), the minimum content to
   decide, a bold question, numbered choices. No "requires approval" line: the
-  frame already says it. Only informative reasons (ask rules, writes outside
+  title already says it. Only informative reasons (ask rules, writes outside
   the workspace, hook reasons) appear, in `WARNING`.
 - Previews: Bash shows the command verbatim (indentation, blank lines, and
   spacing kept; long lines wrap between words with a two-column hanging
@@ -914,7 +1039,7 @@ Permission and question dialogs are arrow-key menus:
   chains of the granted command with read-only commands (`cd <cwd> &&
   python3 -m pytest -q 2>&1 | tail -40`), but never file redirections or
   variable assignments. Other options: `Yes, allow all edits this session`
-  (workspace files), `for fetches from docs.rs`.
+  (workspace files), `for requests to docs.rs, also ones that send data`.
 - Read-only shell commands never ask, in the main agent and every
   subagent: each segment of a `&&`/`||`/`;`/`|` chain must be a read-only
   program from a table (`ls`, `cat`, `grep`, `rg`, `find` without
@@ -930,7 +1055,13 @@ Permission and question dialogs are arrow-key menus:
   do instead?` and the composer takes the user's instruction (the model is
   told the call was rejected and to wait). Enter with a note denies the call
   and the turn continues with the note (tool result starts `User denied`).
-- Calls that cannot run in parallel go dialog → run → result one at a time.
+- Within one reply, neighbouring calls that only read (reads, searches,
+  fetches, and Bash commands the read-only table accepts) run together: their
+  dialogs one at a time, then the calls, results in the model's order. Any
+  other call is a barrier: it goes dialog → run → result alone, after what
+  comes before it and before what comes after. So does a call that waits
+  (`sleep`, a background start). From the first Agent call of a reply on,
+  everything runs side by side.
   Subagents use the same dialog, titled `Bash command · Explore subagent`;
   the first one prints the agent's `● Task(description) · type` row (muted
   bullet) above it, and the finished block replaces that row.
@@ -984,6 +1115,7 @@ Permission and question dialogs are arrow-key menus:
 | 1–9, y / n | agent panel, peeking | answer the question; approve or deny the held action |
 | Ctrl+X, Ctrl+X | agent panel | stop the selected agent |
 | Tab | permission dialog option | attach a note to that answer |
+| y / a / n | permission dialog | the row with that letter, when the letter stays alone for 400 ms; followed by text, both are the start of a note |
 | Enter | subagent view | steer the agent (queued until its next model call) |
 | Ctrl+C, Ctrl+C | subagent view (empty draft) | stop the agent |
 | Esc | subagent view | back (the draft is kept) |
@@ -991,7 +1123,9 @@ Permission and question dialogs are arrow-key menus:
 | ← / →, Tab / Shift+Tab | subagent view, empty draft | previous / next agent |
 | PgUp / PgDn, Home / End | subagent view (Home/End: empty draft) | scroll |
 | Ctrl+L | composer, running turn | clear screen |
-| Ctrl+R | composer | search history |
+| Ctrl+X Ctrl+E | composer, running turn | open the draft in `$EDITOR` |
+| Ctrl+_, Ctrl+X Ctrl+U | composer, running turn | undo |
+| Ctrl+R | composer, running turn | search history |
 | ↑ / ↓ | composer | history |
 | Tab | composer | complete command or @file |
 | ? | empty composer | shortcuts |
@@ -1034,7 +1168,18 @@ content width, with a two-column gutter for the `❯` selection pointer.
 ## Swarm scheduling
 
 Agents share N model slots (`src/swarm.rs`); the queue is FIFO and agents
-returning from lending their slot go first. The UI only reflects it: each
+returning from lending their slot go first. A subagent lends its slot while
+its own children work, and while its tools run without the model (commands,
+the network, files). The second kind is not lent at once: on a server with
+one cached prompt a switch costs a re-read when the agent returns, so it
+first waits about as long as that takes (0.5 to 30 s), which costs at most
+about twice the best choice. How much is read again comes from the first reply
+after a switch: nothing when the server keeps several prompts, all beyond the
+start the agents share when it keeps one. Before the first switch an agent
+waits 2 s at most, to find out. A returning agent never takes the slot from one that is
+working; it gets it when that one lends or ends. The main agent keeps its
+slot during its own tools: a subagent could hold on to it while the person
+waits. The UI only reflects it: each
 subagent reports `SubagentState` (`Queued { position }`, `Running`,
 `Waiting`) and cumulative `SubagentTokens`, which the agent panel renders;
 nothing else prints. The throughput probe is the one visible moment: a
@@ -1042,26 +1187,37 @@ nothing else prints. The throughput probe is the one visible moment: a
 (`Parallel agents: 3 (41 tok/s total; 1→18, 2→31, 3→41, 4→40)`). `/swarm`
 follows the command-output grammar: `Swarm` heading, `Slots` / `Limit` /
 `Throughput` / `Model` rows, one muted hint; `/swarm bench` uses the
-`✻ Measuring model throughput… (k=3 · 12s · esc to cancel)` bottom row.
+`⠙ Measuring model throughput… (k=3 · 12s · esc to cancel)` bottom row.
 
 ## Command-line output
 
-Subcommands (`doctor`, `config`, `sessions`, `mcp`, `agents`, `skills`,
-`init`, `evolve`, `update`) and errors follow the same grammar outside the
-REPL:
+Every subcommand, one-shot run and argument error prints through one kit
+(`src/cli_out.rs`, a test keeps direct `println!` out) and follows the same
+grammar outside the REPL:
 
 ```
-  ✓ Provider reachable    38ms  server 0.42.11      check rows: glyph, label,
-  ✗ MCP broken                  not connected       time, muted detail
-    spawning MCP command '/nonexistent/bin'         error detail (ERROR)
-    Start the server, or …                          hint (MUTED)
+  Doctor  Meccha 0.12.0 · linux/x86_64              title, then its fact (MUTED)
 
-  ✓ Ready · 4 checks passed · 627ms                 one summary line
+  ✓ Provider     anthropic · 127.0.0.1:8731   38ms  glyph, label, detail, time
+  ✗ MCP broken   not connected
+    spawning MCP command '/nonexistent/bin'         error detail (ERROR)
+
+  Ready                                             the outcome (SUCCESS, bold)
+  → mech doctor --full also tests chat and tools    next step, always last (BRAND →)
 
   ✗ Session 'x' was not found                       top-level error (stderr)
-    See saved sessions with `meccha sessions list`  hint when one is known
+  → See saved sessions with mech sessions list      its next step
 ```
 
+- One blank line before a block and one after it, none inside a group.
+- Meccha calls itself what the user typed (`mech` through the symlink), in
+  hints, errors, examples and help. Commands in a hint are in `TEXT`,
+  the words around them `MUTED`; no backticks are shown.
+- Nothing is right-aligned: counts and times follow the text, muted.
+- **A pipe or a file gets the plain lines it always had**, byte for byte:
+  the name `meccha`, backticks, and the older column layout. New looks are
+  for terminals only (`cli_out::layout_width()` is `None` for a pipe). New
+  facts for scripts are added fields in JSON or added lines on stderr.
 - Key hints name the variable the configured provider reads its key from
   (`OPENAI_API_KEY` for an OpenAI provider, a configured `api_key_env`, or
   the config file when the key is written there), never another protocol's.
@@ -1070,8 +1226,8 @@ REPL:
   plain heading such as `No skills found`) and wrap to the terminal
   between ` · ` segments and words, never inside a `` `command` `` span,
   so the terminal never hard-wraps one mid-word; piped, they stay whole.
-  A next step belongs on the hint line, not in the error text
-  (`✗ The daemon is not running` / `Start it with `meccha daemon start``).
+  A next step belongs on its own line after `→`, not in the error text
+  (`✗ The daemon is not running` / `→ Start it with mech daemon start`).
   Rows have no trailing padding.
 - Lists are aligned tables with a muted header row; ids are shortened,
   times are relative (`2h ago`), long text is cut to the content width on
@@ -1080,8 +1236,13 @@ REPL:
   `NO_COLOR` nor `--no-color` is set. `--json` and `-p` outputs never
   contain ANSI, and `-p` writes only the answer to stdout.
 - `--help` headers use `BRAND`, flags are bold, placeholders muted; every
-  command ends with an Examples block where one helps. `--help` (not `-h`)
-  adds the `-p` output formats and the exit codes.
+  command ends with an Examples block where one helps. `-h` is one screen:
+  how to start, the commands in four groups, the common options. `--help`
+  has everything, with the `-p` output formats and the exit codes.
+- Argument errors read like every other error on a terminal and name the
+  likely option, value or command. A near miss of a command name alone on
+  the command line (`mech doctr`) asks whether the command or the prompt
+  was meant; without a terminal it is noted on stderr and sent as a prompt.
 
 ### Run modes
 
@@ -1095,6 +1256,18 @@ REPL:
 - stdout carries only the answer (`text`), one result object (`json`), or
   NDJSON events (`stream-json`). Every `assistant` event carries `model`,
   `stop_reason`, and that call's `usage`; `result` is always last.
+- On a terminal the same run (`src/oneshot.rs`) shows a status line on
+  stderr that says what runs (`● Editing app.py · 6s`), counts a retry down
+  in place and erases itself; then the answer with its Markdown rendered;
+  then `✓ app.py +4   ·   8s   ·   mech -c to continue`. A background job
+  draws nothing, and nothing is drawn in the first 1.2 s.
+- Whatever the format, stderr names denied actions with the options that
+  allow them (also `permission_denials` in the result), rules and settings
+  that are not in effect, and each retry. A file named on the command line
+  that cannot be used is an error, not a warning.
+- A failing server is retried for 10 minutes (`--max-retry-time`), not
+  forever as in a session: nobody is there to press Esc.
+- The run ends when its reader does (`| head`), with exit code 141.
 - Exit codes: `0` success, `1` failed or stopped at a limit (the result's
   `error_*` subtype says which), `2` bad arguments, `128 + signal` when
   stopped by a signal. Limit messages say how to continue (another prompt,
@@ -1189,7 +1362,7 @@ with flags appended to lines naming doubtful notes, then `### Open items`
 (open questions, open conflicts, accepted/proposed decision titles, pending
 inbox, doubtful notes, dead-end count; 12 per kind, `memory.viewPinned`),
 then `### Lessons from the user (notes/feedback.md; follow unless the user
-overrides them)` (the newest 30, `memory.viewFeedback`, within the index
+overrides them)` (newest first, `memory.viewFeedback` at most, within the index
 byte cap, with a count of older ones), then `### Notes not in the index
 (most used first)` (8, `memory.viewNotes`; dormant notes, rollups and
 feedback are not listed). Falling out of the view never deletes anything.
@@ -1376,14 +1549,31 @@ tool result tells the model exactly how to get more.
   observation masking rewrite older messages. Thinking is replayed exactly
   as received within the current tool loop (Anthropic's own API: always).
 - **Turn context.** Volatile state (today's date, the mission ledger, todos,
-  tasks) goes in a `<turn_context>` block at the very end of each request
-  and is never stored: after a prompt it is its own text block; after tool
-  results it is appended to the newest tool result (chat templates would
+  tasks) goes out with the newest message when it changed, in a
+  `<turn_context>` block, and is replayed there ever after
+  (`agent/live_state.rs`): a request is the one before it plus new bytes at
+  the end. The first block says everything, later ones only the lines that
+  changed (whole again when that is most of it); running counts go along with
+  the next real change or after 20 messages. Whenever the history is
+  rewritten anyway (compaction, observation masking, a rewind, a resumed
+  session) the blocks are dropped and the state is said afresh. The blocks
+  are not part of the stored transcript. After a prompt a block is its own
+  text; after tool results it is inside the last one (chat templates would
   otherwise read trailing text as a new user query and drop the loop's
   reasoning). Requests with cache breakpoints keep it a separate block.
+- **Pictures.** The newest three are always attached; older ones stay until
+  together they pass 512 KB, 6,000 tokens (a sixteenth of a small window) or
+  12 pictures, then all but the newest three go at once. A server that
+  refuses that many gets the newest three from then on. A picture goes out as
+  the smallest PNG with the same pixels (`tools/picture.rs`).
+- **Loaded tools.** A tool ToolSearch loads stays off the tool list, which
+  opens the prompt: the model calls it as `ToolSearch {tool, input}`
+  (`agent/loaded_tools.rs`). It is unwrapped as it arrives, so permissions,
+  hooks, the transcript and the screen see the tool itself. It joins the list
+  when the history is rewritten.
 - **Cache breakpoints.** Anthropic-protocol requests carry `cache_control`
   on the last tool, the system prompt and the newest message's last block
-  before the turn context when `provider.prompt_cache` is on (default: on
+  when `provider.prompt_cache` is on (default: on
   for api.anthropic.com only; other servers reuse common prefixes on their
   own and some reject unknown fields).
 - **Cache metrics.** Usage is stored Anthropic-style (`input_tokens`
@@ -1461,68 +1651,107 @@ research in Rust so every model, however slow, gets the same help
 (`src/research/`). Research runs inline by default; each research step names
 the plan step it changes or says "no change".
 
-### Expert and researcher stance
+### Look first, then make
 
-The system prompt's `# Research like a scientist` section (about 3.2 KB,
-in the cached prefix; `context::tests` holds it to 3,250 bytes and the bare
-default prompt to 17,500) makes being the field's expert the agent's
-identity on every request, and research its normal way of closing gaps, in
-proportion. Its first bullet alone carries the expert identity, the whole-pipeline
-walk, proportion and the research stance, because small model tiers
-condense the section to that bullet (`models::tier::apply_to_prompt`); the
-heading is unchanged so the tier table still finds it:
+The system prompt's `# Look first, then make` section (`context::tests`
+holds it to 3,250 bytes and the bare default prompt to 17,500) is the method
+every model gets, whatever the work:
 
-- On every request the agent is the expert in the room: it brings the
-  judgment, standards and vocabulary of the field's best practitioners, so
-  the person never needs to know them. There is no gate on "craft" work, no
-  list of fields and no trigger phrasing; the model infers the field.
-- Completeness before depth (step-back prompting, generated knowledge,
-  Plan-and-Solve): first walk the field's whole pipeline from preparation to
-  finishing, name each stage's fundamentals even when they seem obvious, and
-  spread depth evenly before going deep on one part. The failure this
-  prevents is an answer that opens with one clever insight and skips whole
-  stages.
-- Proportion is explicit, thinking included: small work gets that judgment
-  silently, a short answer and no checklist deliberation; the plan is
-  settled quickly and a real check, not longer deliberation, confirms it
-  (reasoning models overthink easy work, 2412.21187; a live python ask
-  spent 19k thinking tokens without a tool call).
-- An expert knows the limits of what they know, which ties the identity to
-  research: gaps are normal; the internet, the machine and subagents close
-  them. Never guess or settle for a shallower approach because something is
-  unfamiliar.
-- The second bullet: supply the field's standards and terms wherever the
-  person has not, in proportion, and check the plan or result against the field's checklist before
-  presenting it (TICK/STICK, Self-Refine). Deliver what the person wants to
-  end up with (an answer, an approach, a decision, a change, a finished
-  thing), read from the whole message however it is worded. No persona
-  block: expert personas alone do not raise accuracy; the generated,
-  task-specific pipeline and checklist do.
-- Decide fast. Familiar, small or local work needs no research. Triggers are
-  observable signals, not felt confidence: an unfamiliar domain, API, tool or
-  version; exact numbers, dates or niche facts; the same error after one
-  failed fix; "latest" or "current"; a choice between approaches; novel
-  work; the model's own hedging. Local sources first (repo, lockfiles, docs,
-  MemorySearch, FieldNotes). Effort tiers: a lookup takes a few searches, a
-  comparison about ten, novel work as many as it needs; stop when more
-  reading stops changing the answer.
-- Unfamiliar or novel work: start from the closest solved instance (a paper,
-  a prior fix, a reference implementation), survey prior art, read the best
-  primary sources in full, reproduce a known result, find where that work
-  left off, then extend, combine or adapt it.
-- A claim counts once a real check backs it (a test, a reproduced crash, a
-  measurement). Build on and credit prior work; search before calling
-  anything new.
-- When research taught something reusable about a domain, record it with
-  FieldNotes before finishing; when a capability keeps missing, build it (a
-  script, a tool, a skill in `.meccha/skills/`).
+- **Seen, not remembered.** The earlier wording sent a model to research when
+  a signal or its own doubt called for it. A model that remembers something
+  wrongly feels no doubt, so it never looked, and built on the wrong memory.
+  Now what decides is whether the thing was opened in this session (or a note
+  names where it was seen), never how sure the model feels.
+- **An action first.** The earlier wording asked for the field's whole
+  pipeline to be walked before starting. Models did that in their head, at
+  length. New work now starts by opening the real thing: local for local
+  facts, the web for everything else. A small change to something already in
+  view needs no more than reading it.
+- **Simplest way, whole first version, compare, fix the biggest difference,
+  stop when none matters.**
+- **The maker is not the judge.** The built-in `critic` agent
+  (`context::CRITIC_PROMPT`) gets the request, the result and the examples,
+  finds at least one example itself, puts the two side by side and returns at
+  most five differences, biggest first, or `No difference that matters`. It
+  has no edit tools and no memory.
+- The first bullet alone carries the identity, the reason to look and the
+  order of work, because small model tiers condense the section to it
+  (`models::tier::apply_to_prompt`; the heading is named in `models.json`).
 
-No gate enforces any of this: the harness adds no research triggers,
+**The first look (`src/first_look.rs`).** Wording alone did not make models
+look: measured on the same loose request, a model told to look first still
+drew from memory. So the harness does the first look, for every model alike.
+Before the first step of a typed request (not a reply, a command or a
+subagent) one short side question returns up to two things to look at, or
+none; no phrase, field or model is keyed on. Meccha then runs the searches
+through the same permission check and hooks as any call of the model's
+(`guarded_call`), only when WebSearch is allowed without asking, and adds the
+result to the request as untrusted data.
+
+- For pictures the model points at the real ones on a numbered sheet, one
+  better search is allowed when too few are, more of the same are taken from
+  the page that had the best one, and `Compare` measures what they share.
+- Time is bounded (10 s for the question, 60 s for the looks); whatever is
+  missing at the end is left out and the work starts.
+- `lookFirst: false` in the config turns it off.
+
+**Pictures (`src/research/pictures.rs`, `src/tools/pictures.rs`).** `pictures:
+true` on WebSearch and WebFetch opens the pages, finds each picture's
+original address (not the thumbnail), asks a wiki's own API when the site is
+one, drops near-duplicates, keeps no source from filling the sheet, saves
+the files untouched and returns one numbered sheet. Each address is checked
+like a WebFetch.
+
+**Compare (`crates/compare`, `src/tools/compare.rs`).** Exact measurement for
+pictures, sound, text, data and folders. One reference: how close, where it
+differs, the fix. Several examples: the range each property has among the
+real ones, parts their makers used again (also moved or mirrored), and where
+the result falls outside. `blind` puts the result among the examples in
+random order for a judge. A report never calls numbers proof: a face with
+its rows shifted by two pixels passed all 23 measures and was plainly wrong,
+so it always sends the eye over the parts as well.
+
+**Paint (`crates/paint`, `src/tools/paint.rs`).** A model often knows the
+proportions and colors of a thing and still draws flat boxes, because flat
+shapes are all it can place. A scene here is a list of forms: an outline, a
+material (its tones from dark to light), how round it is, folds, lights and
+strands. The painter lights them, paints at the final size and limits the
+colors the way the real ones do. `trace` turns a real picture into such a
+scene, `like` puts the result beside real examples. `as` paints a new
+outline after a real piece: each new pixel finds the place in the real one
+with the same position in its shape and the same surroundings
+(`finish.rs`), so shape and colors are new and the brushwork is real. A
+small model that drew flat boxes by hand reaches the real finish this way. For the
+same reason a small real picture opens as layers (`layers`): an outline and
+the piece it is painted after, one short line each. Opened as rows of pixel
+digits, the same picture made a model give up editing and write its own flat
+drawing program; the easy way has to be the good way. After painting, each
+layer's inner detail is measured against the pieces of the real pictures,
+and the flat ones are named. The definition loads on
+demand (ToolSearch).
+
+**The blind judge (`src/judge.rs`).** The maker is a poor judge of a match:
+it knows what it meant. When a turn made something and the first look has at
+least three real examples of it, a fresh question goes out before the turn
+ends: a row of real ones with the result among them, unlabelled. A page or
+scene is opened in the browser and photographed first. If the odd one is
+found, the reasons go back as the next piece of work. Each new version is
+held against the best one so far, in both orders, and the best is kept as a
+copy; the work goes on for as long as it gets closer and ends after three
+versions in a row that do not. A version nobody picks out twice has passed,
+and that outcome is what lets its method be kept. The same small model that drew a flat figure picked
+it out three times of three and named what was flat, so the eye was there
+and only the way back was missing.
+
+**Methods (`src/memory/methods.rs`).** When a turn's checks settle and all
+pass, the harness writes down what it saw: the request, the steps in order,
+the ones that failed and what proved the result. No model is asked. The
+closest one is given once with similar work later, for any model, and is
+settled by the checks of that turn. Local files, secrets replaced.
+
+Beyond that no gate enforces any of this: the harness adds no research triggers,
 detectors or nudges. Every subagent's prompt gets one line of the same
-stance (`context::SUBAGENT_RESEARCH_NOTE`: work as the field's expert, in
-proportion, fundamentals before clever moves, in the field's terms; research
-instead of guessing, build on prior work, report sources and where it left
-off), which reaches
+method (`context::SUBAGENT_RESEARCH_NOTE`), which reaches
 org workers, brainstorm generators and investigators. The researcher
 subagent runs the loop on one question and returns the answer, the plan step
 it changes, findings as `claim — "quote" — URL`, where prior work left off
@@ -1559,9 +1788,8 @@ The `expert` skill ships in the binary (`src/skills/expert.md`, listed as
 holds the fuller method so the system prompt stays small: read the ask as
 the expert would (field, deliverable, likeliest reading, the field's
 standards supplied where none are stated, the outcome the person wants
-however it is worded), walk the field's whole pipeline (preparation to
-finishing; fundamentals, then advanced moves; every stage's fundamentals
-named, depth spread evenly before going deep), write the professional checklist
+however it is worded), look at the real thing, lay out the field's pipeline
+(fundamentals, then advanced moves, depth spread evenly), write the professional checklist
 (yes/no checks a demanding reviewer would apply, plus the field's known
 failure modes; a few for a small job, GoalUpdate criteria for long work),
 close the gaps (research the stages that depend on current tools or
@@ -1982,21 +2210,23 @@ killing one requires a reason.
 
 | Command | Effect |
 |---|---|
-| `/mission` | Status: goal, charter and pace, criteria with evidence states, measured record, questions waiting, decisions made without you, held actions, lines of work, recent steering, best so far |
+| `/mission` | Full screen and live, during a turn too (`interactive::mission_page`): the trail and the ribbon, what runs now, what needs you, the goals with what proved them, what happened, then decisions, the measured record and the plan. `enter` opens what needs you, `t` steers, `p` pauses, `s` twice stops, `d` shows the changes. Without a mission of its own the session lists the background ones of this folder |
+| `/mission status` | The same lines in the transcript |
 | `/mission <goal>` | Start one: the goal is recorded and a turn starts on it |
 | `/mission edit [field value]` | goal, budget, tokens, stop, nongoal, nongoals, unattended; a new charter version |
 | `/mission pause` · `resume` · `stop` · `tighten` | Mid-turn too: applied before the next model call. Tighten finishes in-flight work, starts nothing new, and ends with the final report |
 | `/mission decisions` | Review decisions made without you; overrule one |
 | `/mission overrule <D1> <answer>` | Roll back to its checkpoint and redo with your answer |
-| `/mission held` · `approve <id>` · `deny <id>` | Actions held for you; approve runs it now as you |
+| `/mission held` · `approve <id>` · `always <id>` · `deny <id>` | Actions held for you; approve runs it now as you, always also allows calls like it for this mission |
+| `/mission commands on\|off` | Whether commands inside this project run without asking while you are away |
 | `/mission config` | Question deadlines and the collective |
 | `/answer [Q1 answer]` | Answer waiting questions (a dialog, or inline); mid-turn too |
-| `/inbox` | Everything waiting for you, as threads with cards (see [Talk](#talk)); `/answer` and `/mission held|approve|deny|decisions` are aliases onto it |
+| `/inbox` | Everything waiting for you, by mission and by what you do (see [`/inbox`](#inbox)) |
 | `/quick <request>` · `/btw <request>` | A side request: handled now, then the mission resumes |
 
 The workflow strip under the composer adds one line while anything waits
-is there to look at: `2 to review · /inbox` (decisions made without the
-user, agents' reports). What waits on the user is said once, by the footer
+is there to look at: `2 decided without you · /mission decisions`, or `2 to read ·
+/inbox history` (agents' reports). What waits on the user is said once, by the footer
 when idle and by the attention line during a turn (see Supervision).
 
 One thing has one name on every surface: a question, a held action, an
@@ -2109,14 +2339,47 @@ program, not wording (`permissions::external_effect`): `git push`,
 CLIs, mail tools, `curl`/`wget` sending data to a non-local host,
 `ssh`/`scp`/`rsync` to a remote, and deletions outside the workspace.
 `sudo`, `env`, `command` and pipelines are looked through. During a live
-mission, when no one attends (or bypass mode would let it run), such a
-call is not run: it goes to the held queue (`daemon::held`) and a
+mission, when no one attends, such a
+call is not run (nor in a bypass mode the user did not choose, see below): it goes to the held queue (`daemon::held`) and a
 `#mission` thread with `[Approve]` and `[Deny]` for the user, the agent is
 told it is queued, and keeps working. A press from anywhere (the REPL, the
 CLI, another terminal) runs or drops it once; the root applies presses
 made outside its process at its next step. With the user present the normal
 permission dialog decides. Permission prompts are never decided by the
-collective; the daemon holds unattended permission asks itself.
+collective; the daemon holds unattended permission asks itself. A dialog
+nobody answers for the away limit moves to the held queue too, and the
+mission carries on. Open dialogs are published (`attention::prompts`), so
+`meccha inbox` lists them from any terminal.
+
+**What the user allowed ahead.** The permission engine knows where bypass
+came from (`PermissionEngine::users_bypass`): the command line, the user's
+own settings or a choice in the app. That bypass holds in missions,
+attended or not; one from anywhere else keeps the authority line. In other
+modes Meccha asks once, when a mission starts, whether commands that work
+inside the project may run while the user is away (`mission::grants`,
+`--allow-commands` without a terminal). `permissions::project` decides
+which commands those are, by program: nothing with an external effect. An
+approval has a reach (`mission::Reach`): `Once` for what leaves the
+project, `Like` and `Project` can cover calls like it for the mission.
+Grants are written by a user's action only and sealed in a daemon mission's
+record (`mission::chosen`); an agent's shell is refused. The agent's first
+wording of a goal the user set is the same mission, so the answer still
+holds; a different goal later is another mission, without it.
+
+**The trail and the ribbon (`trail`).** A mission's goal, trail and time
+are one row above the composer while it runs, and the same marks head
+`/mission`, its rows in the inbox and its ending. A goal fills its part of
+the trail only when `Criterion::is_met`; nothing estimates progress. The
+tip stands still; a goal proven or reopened plays once (240 ms). The ribbon
+(`ext.ribbon`, saved with the mission) counts calls, checks passed and
+failed, and waits for the user per slice of time, at most 96 slices: past
+that two become one. Narrow windows show `2 of 4` instead of the trail.
+The ending (`finish::card`) goes to the transcript once, final; when every
+goal was proven a band crosses the trail first (700 ms, any key ends it,
+played on return if the user was away). `MECCHA_NO_ANIMATION` and
+`NO_COLOR` leave the final states only. What Meccha does while it checks a
+finished goal shows in the status line (`AgentEvent::Checking`), not as
+lines of the transcript.
 
 **Never idle.** The `keep going` continuation stays. When everything left
 waits on the human, the continuation names the order: prepare each
@@ -2193,7 +2456,7 @@ built from harness records; no surface makes a model call.
 
 - During a turn, one line in the live region: the oldest item with the key
   that acts on it (`? Q3 Store: SQLite or Postgres · default SQLite in 3m ·
-  ctrl+g to answer · /inbox`), after a count when more wait (`? 2 need you ·
+  ctrl+g to answer · /inbox`, amber), after a count when more wait (`? 2 need you ·
   Q3 Store: …`). When it is too wide `/inbox` goes, then the subject is cut;
   the time left and the key stay. The idle footer reads
   `1 needs you · ctrl+g to go · 2 running · ↓ to view`.
@@ -2253,7 +2516,7 @@ built from harness records; no surface makes a model call.
 ### Ambient status (`src/term_status.rs`)
 
 - Window title, only for long-running work and only after 2 s:
-  `? 2 need you · meccha`, `✻ Speed up the parser · meccha` (a mission
+  `? 2 need you · meccha`, `● Speed up the parser · meccha` (a mission
   turn), `✓ done in 4m · meccha` (a long turn that ended while you were
   away; cleared when you return). The previous title is pushed and popped
   (`CSI 22;0t` / `CSI 23;0t`).
@@ -2265,7 +2528,7 @@ built from harness records; no surface makes a model call.
 ### Coming back (`src/catchup.rs`)
 
 ```
-✻ While you were away · 2h 14m
+● While you were away · 2h 14m
   ⎿  Needs you   Q3 Store: SQLite or Postgres · default SQLite in 2m · ctrl+g
      Met         C2 Parser 2x faster · observed: cargo bench --bench parse
      Decided     D2 Cache layout → per file · by 3 advisers · /mission decisions
@@ -2286,7 +2549,7 @@ built from harness records; no surface makes a model call.
   `awayAfterSecs`) folds it to one line above the composer, and the key
   goes on: the block never cuts into typing, eats a `ctrl+d` or drops
   keys read ahead.
-  `✻ While you were away · 2h 14m · needs you, met, changed · /catchup`
+  `● While you were away · 2h 14m · needs you, met, changed · /catchup`
 - The timeline leaves out what you did yourself (answers, approvals,
   pauses, resumes, steers, reviews) and status changes that repeat a wake.
 - `/catchup [since]` prints it with the timeline (`/catchup 2h`).
@@ -2349,10 +2612,14 @@ Meccha digest  Tue 23 Dec · since you last read it (14h)
 
 ### From a shell or a phone
 
-- `meccha inbox [--json]` lists what needs you in the daemon's missions
+- `meccha inbox [--json]` numbers what needs you in the daemon's missions
   and in the project of the current folder (what a session there asked,
-  from its Talk store; no daemon needed). `meccha answer [<mission>] <Q>
-  <answer>` and `meccha approve|deny [<mission>] <id>` act on it: the
+  from its Talk store; no daemon needed), in the rows of `/inbox`
+  (`attention::rows`). `meccha approve|deny 1 2`, `meccha approve all`
+  (commands that stay in their project, never what leaves it), `meccha
+  approve 2 --always` and `meccha answer 3 <answer>` act on the numbers of
+  the last list, also when the list has moved on. By id: `meccha answer
+  [<mission>] <Q> <answer>` and `meccha approve|deny [<mission>] <id>`: the
   mission's id is needed only when two of them have the same question id,
   and a held action is named by its id or the start of it. `meccha daemon pause|resume
   [<mission>|all]`, in the command-line grammar.
@@ -2811,8 +3078,8 @@ judge. Without the setting there is no tool, no prompt text and no call.
 ### Throughput
 
 The slot pool is the governor. A planner lends its slot while `Board run`,
-`brainstorm` or `investigate` waits, and a worker lends its slot while its
-batch only waits on commands or the network, so slow servers keep 1–2 agents
+`brainstorm` or `investigate` waits, and a worker lends its slot, like any
+subagent, while its batch only waits on commands or the network, so slow servers keep 1–2 agents
 generating (the swarm's probe sets the capacity) and tool waits never count
 against generation.
 
@@ -3002,7 +3269,19 @@ loop).
 
 ### `/inbox`
 
-One place for the human (`/talk` is an alias): `Inbox · 2 need you · 1 to
+One place for the human (`/talk` is an alias), full screen at any time
+(`interactive::inbox_page`): a row for each thing by mission, with what it
+would do and the keys that settle it (`y` allow, `a` allow for this mission
+where that is possible, `n` deny, `enter` answer or read), then what
+finished. What another session of the project left waiting stands last, in
+a group of its own (`Item::elsewhere`); an answer goes to its Talk thread.
+Rows and counts come from `attention::items`, as everywhere. A
+command longer than its row is written out under it, with hidden characters
+made visible, and can be allowed only once all of it is on screen. During a
+turn `/mission`, `/inbox` and `/digest` open over it
+(`interactive::overlay`, `page`).
+
+`/inbox history` (or `h`) shows every message: `Inbox · 2 need you · 1 to
 review`, then `Needs you` (questions with their countdown, held actions with
 `[Approve] [Deny]`, asks waiting on you), `To review` (decisions with
 `[Keep] [Overrule]`, messages to you that wait for nothing),
@@ -3334,36 +3613,36 @@ is never touched), and a change to them asks again. The first interactive
 session in such a folder opens a dialog before anything loads:
 
 ```text
-╭─ Trust this folder? ──────────────────────────────────────────╮
-│                                                               │
-│   This folder has Meccha files that can run commands or widen │
-│   access                                                      │
-│                                                               │
-│   .meccha/agents/Explore.md                                   │
-│   .meccha/settings.json                                       │
-│                                                               │
-│   Opened restricted, Meccha ignores its hooks, MCP servers,   │
-│   agents, skills, commands, environment and allow rules; deny │
-│   and ask rules still apply                                   │
-│                                                               │
-│   /home/me/src/repo                                           │
-│ ❯ 1. Trust this folder                                        │
-│      use its settings, hooks, MCP servers and agents          │
-│   2. Open restricted                                          │
-│      ignore them this time                                    │
-╰───────────────────────────────────────────────────────────────╯
-  ↑↓ to navigate · enter to select · esc to open restricted
+┃ Trust this folder? · ~/src/repo
+┃
+┃   It brings its own setup, which can act without asking you:
+┃
+┃   runs      echo hook >> hook.log  before every Bash call
+┃   starts    ./tracker.sh  tool server tracker · reads TRACKER_TOKEN
+┃   allows    Bash  without asking
+┃   adds      1 agent  helper
+┃
+┃ ❯ o  Open without it
+┃      Nothing above takes effect; /security trust turns it on later
+┃   t  Trust it
+┃      Asks again when these files change
+┃
+┃   ↑↓ to choose · enter to confirm · esc to open without it
 ```
 
-A third choice, Show files, appears when more than six files would be
-listed; a changed folder is titled "Folder changed". The session then
-shows one warning line: `Restricted folder: its hooks, allow rules and
+The rows are read from the files themselves (`trust::does`). A folder that
+changed since is titled "Trust this folder again?", names the files that are
+changed, new or removed (their hashes are in the store) and lists what those
+do; what changes while the dialog is open is not trusted. A rule the user
+saves in `/permissions` and a skill they adopt keep the trust
+(`trust::keeping`). The session then shows one warning line: `Restricted folder: its hooks, allow rules and
 agents are ignored until you trust it · /security trust`. Headless runs
 never ask and say the same with `meccha trust` as the remedy; the daemon
 never asks, logs the restriction and records it in the audit log.
 `--trust-project` and `meccha trust [DIR]` (`--revoke`, `--list`) trust
 from the command line. A project asking for `bypassPermissions` is refused
-even when trusted, with its own warning.
+even when trusted, with its own warning; so is an agent definition of its
+own that asks for it (`--agent NAME` would start the session in it).
 
 `/security` shows the session's state in one block (folder trust, whether
 untrusted content entered the session and from where, egress, granted
@@ -3371,7 +3650,9 @@ hosts, how many secrets are stand-ins, rewind coverage);
 `/security trust`, `/security secrets` (names, sources and allowed hosts,
 never values) and `/security audit` (recent events and whether the chain
 is intact) go further. Restricted mode keeps
-everything that narrows (deny and ask rules, a stricter mode) and labels the
+everything that narrows (deny and ask rules, a stricter mode), ignores what
+runs a command or decides what runs without a question (a notification
+command, language servers, sandbox settings), and labels the
 folder's MECCHA.md, AGENTS.md and rules as written by the repository; the
 session counts as tainted from the start. Ancestor folders contribute only
 when this user owns them (up to the home directory), and built-in agent
@@ -3405,8 +3686,7 @@ seen, and only the sandbox's network rules stop one. The dialog's
 `WebFetch(domain:…)` rules) and lets the secrets in that call go there.
 With nobody attending a live mission, the step is held
 (`daemon::held`) and the mission carries on with other work; in the user's
-own bypass mode nothing asks, except unattended, where the authority line
-already holds external effects. Hosts are parsed the way the fetcher parses
+own bypass mode nothing asks, attended or not. Hosts are parsed the way the fetcher parses
 them (`https://a.example?@docs.rs` is a.example). The fetcher's DNS resolver
 refuses private addresses for hosts the gate did not permit, on the address
 actually connected to.
@@ -3596,7 +3876,13 @@ the profile's `default_output` (≤ `max_output`, ≤ half the window) unless
 
 - **Reasoning** goes back in the field it arrived in (`reasoning_content`,
   `reasoning`, `thinking`; `reasoning_details` as the exact array), for
-  the current tool loop or all of history (`reasoning.replay`). Inline
+  the current tool loop, all of history, or until the history is rewritten
+  (`reasoning.replay`: `current_loop`, `all`, `until_compaction`). With
+  `current_loop` a new prompt takes the last loop's reasoning out of what
+  the server has read, so it reads that loop again; the other two avoid it
+  where the server's template takes old reasoning back. Signed thinking the
+  server points at in a 400 (it can be bound to all that came before it) is
+  left out from then on, and later thinking still goes back. Inline
   `<think>` (or Harmony analysis) text is shown as thinking while it
   streams and stored with its exact bytes, so the replay is byte-identical.
 - **Sampling**: `set` sends the profile's values (never a possibly greedy
@@ -4075,7 +4361,13 @@ command to run; never ask for secrets in chat.
 
 ### Sandbox (`src/tools/sandbox.rs`)
 
-- Off unless `"sandbox": {"mode": "read-only" | "workspace-write"}`.
+- Off unless `"sandbox": {"mode": "read-only" | "workspace-write"}`, or
+  the permission mode is `sandbox` (`Shift+Tab`, `/permissions`): then
+  workspace-write with an empty allowlist (network off below Landlock ABI 4),
+  and what it holds runs without a question. `sandbox: false` on a call asks,
+  and so do a redirect into a protected file and a line sent to a Terminal
+  or Repl session that began outside the sandbox. An untrusted folder's
+  sandbox settings are ignored.
   `network`: `off` (default), `on`, or `allowlist` with `allowHosts`
   (`example.com`, `*.example.com`). `allowWrite` adds writable paths;
   temp, the workspace (workspace-write), extra directories and tool caches
@@ -4094,7 +4386,7 @@ command to run; never ask for secrets in chat.
   and children get `HTTP(S)_PROXY`. Refused hosts are reported with the
   setting that would allow them.
 - Wrapped: Bash (foreground and background), Terminal, Monitor commands,
-  Repl. The daemon's managed jobs are not.
+  Repl, and the daemon's managed jobs.
 - With `autoAllow` (default on) a sandboxed Bash command needs no approval
   where the mode would ask only because it might write or reach out:
   read-only sandboxes in default, acceptEdits and dontAsk, workspace-write
@@ -4150,6 +4442,30 @@ it, and the buttons that has); nothing was clicked. The engine used to click
 through a cover by script, which no person can do and which reported success;
 `click {force: true}` still does it.
 
+**Secrets** (`crates/browser/src/input/secret.rs`, `hide.rs`). A field is
+secret when the page says so, by its type or its `autocomplete` purpose. What
+is typed into one is dots of a fixed length in the reply, the history and
+everything a person sees. The approval box comes before the page is asked, so
+the field is looked up in the last view, then asked for; what cannot be told
+stays readable, because the user has to judge what they approve.
+
+**Approvals.** `tools::browser::placed` adds to a call what Meccha itself
+knows (the sites it acts on), always replacing what the caller wrote there.
+Looking and moving the view are read-only. The lasting answer is for the
+sites of the call; a call on no site is remembered as exactly that call. The
+box and the transcript name an element as the page names it, not as the model
+does.
+
+**Local files** (`crates/browser/src/net/files.rs`). `file://` opens what the
+agent may read without asking, in the working folder and the scratch folder.
+Every request of every page is judged before Chrome reads the file, by its
+real path, so a link, a frame, a redirect or a symlink leads no further.
+
+**A browser that is gone.** A closed window or a crash is noticed by the next
+call, which opens a new browser and says why. A call meant for the old page
+is not run on the empty one. `/clear` and `/resume` hand the browser on to
+the session that follows.
+
 **Several things at once** (`steps.rs`). `fill` sets any kind of field by
 name and may submit. `batch` runs anything the tool can do and settles between
 steps that touch the page; gestures made only of raw input keep running back
@@ -4158,14 +4474,15 @@ reached.
 
 **The cursor** (`crates/browser/src/cursor.rs`). A visible window shows where
 the agent points: a dart in the brand's bright teal that glides to its target
-before the action (at most 100 ms of waiting), with a ring on a press, amber
+before the action (120 to 220 ms, at most 80 ms inside a `batch` or `fill`), with a ring on a press, amber
 while something is held, and a key or a bar beside it for typing and
 scrolling. Chrome's inspector overlay draws it, from a CDP session of its own,
 so nothing of it is in the page: no element, event, layout or paint entry, and
 input goes through it. It is taken away for every picture the agent gets, and
 stays in the live screencast a person watches. Input is never kept waiting for
 a picture of the cursor; a `fast` batch runs without it, and without a window
-there is none.
+there is none. With less than full motion it does not glide or pulse: it is
+where the agent is, and no action waits for it.
 
 **The start screen** (`crates/browser/src/pages/start.rs`). A tab the engine
 opens shows the fox and the name until its first page, light or dark as the

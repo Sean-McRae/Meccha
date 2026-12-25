@@ -135,7 +135,7 @@ pub fn build_attributes_string(tree: &DomTree, i: NodeIdx, include: &[&str], tex
     }
     let is_password = node.tag == "input"
         && !node.attributes.is_empty()
-        && node.attr_or_empty("type").to_lowercase() == "password";
+        && crate::input::secret::is_secret(node.attr("type"), node.attr("autocomplete"));
     if let Some(props) = node.ax_node.as_ref().and_then(|a| a.properties.as_ref()) {
         for p in props {
             if !include.contains(&p.name.as_str()) || p.value.is_null() {

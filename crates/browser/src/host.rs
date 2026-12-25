@@ -35,6 +35,18 @@ pub fn on_capture(f: fn(&Value)) {
     let _ = ON_CAPTURE.set(f);
 }
 
+static CURSOR_TRAVELS: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// Ask `f` whether the cursor may glide and pulse. Where it may not, it is
+/// just where the agent is; no action waits for it.
+pub fn cursor_travels(f: fn() -> bool) {
+    let _ = CURSOR_TRAVELS.set(f);
+}
+
+pub(crate) fn still_cursor() -> bool {
+    CURSOR_TRAVELS.get().is_some_and(|travels| !travels())
+}
+
 pub(crate) fn captured(har: &Value) {
     if let Some(f) = ON_CAPTURE.get() {
         f(har);

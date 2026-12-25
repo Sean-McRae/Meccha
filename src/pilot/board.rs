@@ -9,7 +9,7 @@
 use crate::browser::dom::snapshot::DomRect;
 
 /// Longest text a cell may hold; longer is prose, read as lines.
-const CELL_CAP: usize = 24;
+pub(super) const CELL_CAP: usize = 24;
 /// Most rows or columns.
 const SIDE: usize = 40;
 /// Smallest cell worth the name, in CSS pixels.
@@ -36,16 +36,35 @@ fn lane(lanes: &[f64], x: f64, near: f64) -> Option<usize> {
     lanes.iter().position(|l| (l - x).abs() <= near)
 }
 
+/// Something that stands in a cell: a text, or a control with its index.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Placed {
+    pub at: DomRect,
+    pub text: String,
+    pub index: Option<u64>,
+}
+
+/// Things that stand in a grid.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Board {
+    pub rows: usize,
+    pub columns: usize,
+    /// One row per line; a control's cell starts with its `[index]`.
+    pub text: String,
+    /// Index, row and column of each control, counted from 1.
+    pub cells: Vec<(u64, usize, usize)>,
+}
+
 /// The grid `texts` stand in, one row per line, or `None` when they do not
 /// stand in one. `boxes` are the visible elements around them; `texts` come
 /// in paint order, and of two on top of each other the last is seen.
-pub fn read(boxes: &[DomRect], texts: &[(DomRect, String)]) -> Option<String> {
-    if texts.is_empty() || texts.iter().any(|(_, t)| t.chars().count() > CELL_CAP || t.contains('\n')) {
+pub(super) fn read(boxes: &[DomRect], texts: &[Placed]) -> Option<Board> {
+    if texts.is_empty() || texts.iter().any(|t| t.text.chars().count() > 2 * CELL_CAP || t.text.contains('\n')) {
         return None;
     }
     let boxes: Vec<DomRect> = boxes.iter().filter(|b| b.width >= MIN_CELL && b.height >= MIN_CELL).copied().collect();
     let mut tried: Vec<(f64, f64)> = Vec::new();
-    let mut best: Option<(usize, String)> = None;
+    let mut best: Option<(usize, Board)> = None;
     for b in &boxes {
         let like = |w: f64, h: f64| (b.width - w).abs() <= w * 0.08 && (b.height - h).abs() <= h * 0.08;
         if tried.iter().any(|&(w, h)| like(w, h)) {
@@ -55,9 +74,9 @@ pub fn read(boxes: &[DomRect], texts: &[(DomRect, String)]) -> Option<String> {
             break;
         }
         tried.push((b.width, b.height));
-        if let Some((n, text)) = of_size(&boxes, texts, b.width, b.height) {
+        if let Some((n, board)) = of_size(&boxes, texts, b.width, b.height) {
             if best.as_ref().is_none_or(|(m, _)| n > *m) {
-                best = Some((n, text));
+                best = Some((n, board));
             }
         }
     }
@@ -65,7 +84,7 @@ pub fn read(boxes: &[DomRect], texts: &[(DomRect, String)]) -> Option<String> {
 }
 
 /// The grid whose cells measure `w` by `h`, and how many it has.
-fn of_size(boxes: &[DomRect], texts: &[(DomRect, String)], w: f64, h: f64) -> Option<(usize, String)> {
+fn of_size(boxes: &[DomRect], texts: &[Placed], w: f64, h: f64) -> Option<(usize, Board)> {
     let cells: Vec<&DomRect> = boxes.iter().filter(|b| (b.width - w).abs() <= w * 0.08 && (b.height - h).abs() <= h * 0.08).collect();
     if cells.len() < 4 {
         return None;
@@ -92,27 +111,36 @@ fn of_size(boxes: &[DomRect], texts: &[(DomRect, String)], w: f64, h: f64) -> Op
         return None;
     }
     // Every text stands in a cell, or this is not the grid they are in.
-    let mut said: Vec<Vec<&(DomRect, String)>> = vec![Vec::new(); held.len()];
+    let mut said: Vec<Vec<&Placed>> = vec![Vec::new(); held.len()];
+    let mut index: Vec<Option<u64>> = vec![None; held.len()];
     for text in texts {
-        let (x, y) = centre(&text.0);
+        let (x, y) = centre(&text.at);
         let inside = |c: &DomRect| x >= c.x && x <= c.x + c.width && y >= c.y && y <= c.y + c.height;
         let (x, y) = centre(cells.iter().find(|c| inside(c))?);
-        let here = &mut said[lane(&rows, y, near_y)? * cols.len() + lane(&cols, x, near_x)?];
-        here.retain(|had| !over(&had.0, &text.0));
-        here.push(text);
+        let place = lane(&rows, y, near_y)? * cols.len() + lane(&cols, x, near_x)?;
+        index[place] = text.index.or(index[place]);
+        if !text.text.is_empty() {
+            said[place].retain(|had| !over(&had.at, &text.at));
+            said[place].push(text);
+        }
     }
-    let line = |r: usize| {
-        (0..cols.len())
-            .map(|c| match (&said[r * cols.len() + c][..], held[r * cols.len() + c]) {
-                ([], true) => "·".into(),
-                ([], false) => " ".into(),
-                (here, _) => here.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join(" "),
-            })
-            .collect::<Vec<_>>()
-            .join(" | ")
+    let cell = |at: usize| {
+        let texts = said[at].iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ");
+        let texts = match (texts.is_empty(), held[at]) {
+            (true, true) => "·".to_string(),
+            (true, false) => " ".into(),
+            _ => texts,
+        };
+        index[at].map_or_else(|| texts.clone(), |i| format!("[{i}] {texts}"))
     };
-    let body = (0..rows.len()).map(line).collect::<Vec<_>>().join("\n");
-    Some((count, format!("grid of {} rows, {} columns (· is empty):\n{body}", rows.len(), cols.len())))
+    let line = |r: usize| (0..cols.len()).map(|c| cell(r * cols.len() + c)).collect::<Vec<_>>().join(" | ");
+    let board = Board {
+        rows: rows.len(),
+        columns: cols.len(),
+        text: (0..rows.len()).map(line).collect::<Vec<_>>().join("\n"),
+        cells: index.iter().enumerate().filter_map(|(at, i)| Some(((*i)?, at / cols.len() + 1, at % cols.len() + 1))).collect(),
+    };
+    Some((count, board))
 }
 
 /// Whether one lies on top of the other, rather than beside it (a name
@@ -131,15 +159,20 @@ mod tests {
         DomRect::new(100.0 + col as f64 * 60.0, 200.0 + row as f64 * 60.0, 52.0, 52.0)
     }
 
-    fn text(cell: DomRect, t: &str) -> (DomRect, String) {
-        (DomRect::new(cell.x + 20.0, cell.y + 18.0, 12.0, 16.0), t.into())
+    fn text(cell: DomRect, t: &str) -> Placed {
+        Placed { at: DomRect::new(cell.x + 20.0, cell.y + 18.0, 12.0, 16.0), text: t.into(), index: None }
+    }
+
+    fn rows(boxes: &[DomRect], texts: &[Placed]) -> Option<String> {
+        read(boxes, texts).map(|b| b.text)
     }
 
     #[test]
     fn a_grid_reads_as_rows_with_its_empty_places() {
         let boxes: Vec<DomRect> = (0..9).map(|i| at(i % 3, i / 3)).collect();
         let texts = [text(at(2, 0), "X"), text(at(0, 2), "O")];
-        assert_eq!(read(&boxes, &texts).as_deref(), Some("grid of 3 rows, 3 columns (· is empty):\n· | · | X\n· | · | ·\nO | · | ·"));
+        let b = read(&boxes, &texts).unwrap();
+        assert_eq!((b.rows, b.columns, b.text.as_str()), (3, 3, "· | · | X\n· | · | ·\nO | · | ·"));
         // Pieces placed over the empty cells by hand, in any order.
         let mut placed = boxes.clone();
         placed.extend([at(0, 2), at(2, 0)]);
@@ -147,14 +180,25 @@ mod tests {
     }
 
     #[test]
+    fn squares_that_can_be_clicked_keep_their_numbers() {
+        let boxes: Vec<DomRect> = (0..4).map(|i| at(i % 2, i / 2)).collect();
+        let square = |n: u64, col, row, t: &str| Placed { at: at(col, row), text: t.into(), index: Some(n) };
+        // The piece on the last square is an element of its own, on top.
+        let placed = [square(5, 0, 0, ""), square(6, 1, 0, "♙"), square(7, 0, 1, ""), square(8, 1, 1, ""), square(9, 1, 1, "♚")];
+        let b = read(&boxes, &placed).unwrap();
+        assert_eq!(b.text, "[5] · | [6] ♙\n[7] · | [9] ♚");
+        assert_eq!(b.cells, [(5, 1, 1), (6, 1, 2), (7, 2, 1), (9, 2, 2)]);
+    }
+
+    #[test]
     fn what_lies_on_top_is_what_is_read() {
         let mut boxes: Vec<DomRect> = (0..4).map(|i| at(i % 2, i / 2)).collect();
         boxes.extend([at(1, 1), at(1, 1)]);
-        assert_eq!(read(&boxes, &[text(at(1, 1), "2"), text(at(1, 1), "4")]).as_deref(), Some("grid of 2 rows, 2 columns (· is empty):\n· | ·\n· | 4"));
+        assert_eq!(rows(&boxes, &[text(at(1, 1), "2"), text(at(1, 1), "4")]).as_deref(), Some("· | ·\n· | 4"));
         // Two texts beside each other in one cell are both read.
         let c = at(0, 0);
-        let two = [(DomRect::new(c.x, c.y, 40.0, 16.0), "Ada".to_string()), (DomRect::new(c.x, c.y + 20.0, 20.0, 16.0), "12".to_string())];
-        assert_eq!(read(&boxes[..4], &two).as_deref(), Some("grid of 2 rows, 2 columns (· is empty):\nAda 12 | ·\n· | ·"));
+        let half = |y: f64, w: f64, t: &str| Placed { at: DomRect::new(c.x, y, w, 16.0), text: t.into(), index: None };
+        assert_eq!(rows(&boxes[..4], &[half(c.y, 40.0, "Ada"), half(c.y + 20.0, 20.0, "12")]).as_deref(), Some("Ada 12 | ·\n· | ·"));
     }
 
     #[test]
@@ -162,7 +206,7 @@ mod tests {
         let cells: Vec<DomRect> = (0..4).map(|i| at(i % 2, i / 2)).collect();
         // A text outside the cells; prose; a list; boxes far apart.
         assert_eq!(read(&cells, &[text(at(0, 0), "a"), text(at(7, 7), "b")]), None);
-        assert_eq!(read(&cells, &[text(at(0, 0), "a sentence that is far too long")]), None);
+        assert_eq!(read(&cells, &[text(at(0, 0), "a sentence that is far too long to stand in one cell")]), None);
         let list: Vec<DomRect> = (0..5).map(|i| at(0, i)).collect();
         assert_eq!(read(&list, &[text(at(0, 1), "a")]), None);
         let far: Vec<DomRect> = (0..4).map(|i| at((i % 2) * 5, (i / 2) * 5)).collect();

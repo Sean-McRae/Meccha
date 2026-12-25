@@ -2,6 +2,43 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.13.0 (2026-12-25)
+
+### Mastery with any model
+- Meccha looks at the real thing before it starts. A request that rests on something real gets its pages and original pictures up front, whichever model you run. It opens the site that keeps the originals, not only what a search shows of it. `"lookFirst": false` turns it off.
+- Finished pictures, pages and scenes are shown to a blind judge among real examples before you get them. If yours can be told apart, the reasons go back and the work goes on for as long as it gets better. The best version is always kept.
+- `Paint` paints sprites, icons, textures and illustrations in layers. A new shape can be painted the way a real piece is painted (its strokes, folds, edges and light) in your own colors, and any real picture opens as layers you can reshape. It names the layers that are flatter than the real thing.
+- `Compare` holds a result against the real thing: pictures, sound, text, data and folders. Give it several real examples and it says where yours falls outside what they share, and whether it is only a recolored copy.
+- `WebSearch` and `WebFetch` take `pictures`: originals at full size, saved untouched, on one numbered sheet.
+- A `critic` agent judges finished work against the real thing, also blind.
+- What worked is kept on your machine when a real check proved it, and similar work later starts from it with any model.
+
+### Faster
+- The prompt is back as soon as the answer is there; the automatic review runs beside it and shows one line.
+- What you type while Meccha works goes out at once, as you typed it.
+- Calls that only read run together, also when the same reply changes something.
+- Todos, date and mission reach the model only when they changed, so the server reads far less again.
+- The context window follows the model that is really running, never a fixed number.
+
+### A new face
+- One prompt everywhere: the same editor, history, menus and voice while Meccha works as when it waits. The line above it shows what is going on, and glows, fills or stands still with it.
+- Themes that are readable on light and dark terminals (`/appearance`), one setting for motion, and a screen reader mode.
+- Approvals are one calm card: what will happen in plain words, what cannot be taken back, the exact command, and `y`, `a`, `n`.
+- `/` is grouped and searchable, `/config` holds every setting on one page, `/memory` shows, edits and forgets what is remembered, and `/help` explains one thing at a time.
+- `/mission` opens full screen with its goals, proof and history; `/inbox` settles waiting questions with one key, also from a shell (`meccha approve 1`).
+- `mech -p` shows its answer rendered on a terminal, and says what it was not allowed to do.
+- Browser results read as sentences, approvals name the site and the button, and passwords are never shown.
+
+### Safer
+- New permission mode `sandbox`: edits and commands run without asking, but commands write only in the folder, temp folders and caches, and have no network.
+- Bypass is a true bypass when you choose it, and no folder can choose it for you, also not through its agent files.
+- A folder you have not trusted can no longer set a notification command, language servers, debug adapters or the sandbox. When a trusted folder's setup changes, Meccha asks again and names the files.
+
+### Changed
+- A settings, MCP or agents file named on the command line that is missing or broken is now an error.
+- A one-shot gives up on a failing server after 10 minutes (`--max-retry-time`).
+- Three rarely used line-editing keys are gone: numeric arguments, quoted insert and character search.
+
 ## v0.12.0 (2026-12-24)
 
 ### Agents do the work themselves

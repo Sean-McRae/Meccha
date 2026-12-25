@@ -16,6 +16,7 @@
 use super::registry::Access;
 use super::{ToolContext, ToolOutcome};
 use crate::provider::ToolDef;
+use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -108,7 +109,11 @@ pub(crate) enum Act {
     Key(Vec<String>),
 }
 
-pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(run_unboxed(ctx, input))
+}
+
+async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let backend = match pick(input) {
         Ok(b) => b,
         Err(e) => return ToolOutcome::err(e),
@@ -212,7 +217,7 @@ async fn screenshot(backend: Backend, display: &str, key: &str, label: &str) -> 
     ToolOutcome {
         output: format!("{label} ({size_note}; {backend:?}). Give coordinates in this image's pixels. {}", super::fs_tools::IMAGE_ATTACHED),
         is_error: false,
-        image: Some(crate::provider::Block::Image { media_type: "image/png".into(), data: super::fs_tools::base64(&data), source: "screen".into(), width: shown.width(), height: shown.height() }),
+        image: Some(super::picture::block(&data, "image/png", "screen".into(), shown.width(), shown.height())),
     }
 }
 

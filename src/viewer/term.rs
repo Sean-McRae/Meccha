@@ -94,10 +94,14 @@ impl Screen {
                 frame.push_str("\r\n");
             }
             frame.push_str("\x1b[0m");
-            frame.push_str(&crate::theme::paint_canvas(row, color));
-            frame.push_str("\x1b[0m\x1b[K");
+            // On a canvas the row is painted to its end; erasing again would
+            // put the terminal's own background there.
+            let row = crate::theme::paint_canvas(&format!("{row}\x1b[0m\x1b[K"), color);
+            frame.push_str(&row);
         }
-        frame.push_str("\x1b[0m\x1b[J\x1b[?2026l");
+        frame.push_str("\x1b[0m");
+        frame.push_str(&crate::theme::paint_canvas("\x1b[J", color));
+        frame.push_str("\x1b[0m\x1b[?2026l");
         let mut out = std::io::stdout().lock();
         let _ = out.write_all(frame.as_bytes());
         let _ = out.flush();

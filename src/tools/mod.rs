@@ -1,10 +1,14 @@
 //! Built-in tool definitions, shared tool state, checkpoints, and dispatch.
 
 pub mod browser;
+pub mod compare;
+pub mod paint;
+pub mod pictures;
 pub mod computer;
 pub mod context_tools;
 pub mod fs_tools;
 pub mod monitor;
+pub mod picture;
 pub mod readers;
 pub mod registry;
 pub mod repl;
@@ -22,6 +26,7 @@ use crate::permissions::PermissionEngine;
 use crate::provider::{ToolDef, Usage};
 use crate::runtime::Runtime;
 use crate::ui::Prompter;
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -268,14 +273,21 @@ pub struct AppState {
     /// session, and whether they allowed them: what Meccha may run itself
     /// as a check (`security::check_gate`).
     pub decided_commands: Mutex<HashMap<String, bool>>,
+    /// Calls refused this turn because nobody could be asked (see
+    /// `TurnResult::permission_denials`).
+    pub denials: Mutex<Vec<crate::permissions::Denial>>,
     pub read_files: Mutex<HashSet<PathBuf>>,
     pub edited_files: Mutex<HashSet<PathBuf>>,
     pub edited_this_turn: Mutex<HashSet<PathBuf>>,
     pub subagents: Mutex<Vec<SubagentRecord>>,
     pub usage: Mutex<Usage>,
     pub loaded_tools: Mutex<HashSet<String>>,
+    /// The real examples this session's work is held against (`crate::judge`).
+    pub held: Mutex<Option<crate::judge::Held>>,
     /// Subagents started with `run_in_background` and their unread reports.
     pub background_agents: crate::swarm::BackgroundAgents,
+    /// The automatic review that runs beside the prompt (attended sessions).
+    pub review: crate::agent::side_review::SideReview,
     /// What every tool call returned, for confirming evidence (see `evidence`).
     pub observations: Mutex<crate::evidence::ObservationLog>,
     /// Durable-memory bookkeeping: episode ids, command outcomes, taint.
@@ -294,6 +306,7 @@ impl Default for AppState {
         Self {
             mission: Mutex::new(None),
             decided_commands: Mutex::new(HashMap::new()),
+            denials: Mutex::new(Vec::new()),
             todos: Mutex::new(Vec::new()),
             tasks: Mutex::new(Vec::new()),
             next_task_id: AtomicU64::new(1),
@@ -307,7 +320,9 @@ impl Default for AppState {
             subagents: Mutex::new(Vec::new()),
             usage: Mutex::new(Usage::default()),
             loaded_tools: Mutex::new(HashSet::new()),
+            held: Mutex::new(None),
             background_agents: crate::swarm::BackgroundAgents::default(),
+            review: Default::default(),
             observations: Mutex::new(crate::evidence::ObservationLog::default()),
             memory: crate::memory::SessionMemory::default(),
             daemon: crate::daemon::AgentHooks::default(),
@@ -961,7 +976,18 @@ pub fn list_background_tasks(state: &AppState) -> String {
     lines.join("\n")
 }
 
-pub async fn execute_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolOutcome {
+/// Run one tool call.
+///
+/// The future is boxed here, and wherever else a large `async fn` is awaited
+/// from other modules (the `_unboxed` functions), to keep builds fast: an
+/// optimized build compiles an async body again in every codegen unit that
+/// polls it by value, along with all it awaits by value. Behind `dyn` it is
+/// compiled once, in its own module.
+pub fn execute_tool<'a>(ctx: &'a ToolContext, name: &'a str, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(execute_tool_unboxed(ctx, name, input))
+}
+
+async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> ToolOutcome {
     let value = if input.is_object() {
         input.clone()
     } else {
@@ -1049,7 +1075,7 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "Talk" => crate::talk::tool::talk_tool(ctx, &value).await,
         "Consult" => crate::org::consult::consult_tool(ctx, &value).await,
         "EnterPlanMode" => {
-            ctx.permissions.set_mode(PermissionMode::Plan);
+            ctx.permissions.enter_plan();
             ToolOutcome::ok(
                 "Plan mode is now on. Explore and produce a concrete plan. Do not edit files or run mutating commands. When the plan is ready, call ExitPlanMode.",
             )
@@ -1089,10 +1115,21 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
                 Err(err) => ToolOutcome::err(format!("MCP tool error: {err:#}")),
             }
         }
-        other => ToolOutcome::err(format!(
-            "Unknown tool '{other}'. Call one of the tools in your tool list by its exact name; MCP tools that are not loaded yet can be found with ToolSearch."
-        )),
+        other => ToolOutcome::err(unknown_tool(ctx, other).unwrap_or_else(|| format!("Tool '{other}' cannot run here."))),
     }
+}
+
+/// Why `name` cannot run, when no tool has that name. Checked before anyone
+/// is asked to approve the call.
+pub fn unknown_tool(ctx: &ToolContext, name: &str) -> Option<String> {
+    let known = builtin_tools().iter().any(|def| def.name == name)
+        || registry::find(name).is_some()
+        || (crate::mcp::McpManager::is_mcp_tool(name) && ctx.runtime.mcp.has_tool(name));
+    (!known).then(|| {
+        format!(
+            "Unknown tool '{name}'. Call one of the tools in your tool list by its exact name; MCP tools that are not loaded yet can be found with ToolSearch."
+        )
+    })
 }
 
 fn handle_todo_write(ctx: &ToolContext, input: &Value) -> ToolOutcome {
@@ -1169,7 +1206,10 @@ fn handle_tool_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         .unwrap_or(5)
         .clamp(1, 20) as usize;
     if query.is_empty() {
-        return ToolOutcome::err("ToolSearch requires a non-empty 'query'.");
+        if let Some(tool) = input.get("tool").and_then(Value::as_str) {
+            return ToolOutcome::err(format!("'{tool}' is not a tool you can use. Search with 'query' to see what there is."));
+        }
+        return ToolOutcome::err("ToolSearch requires a non-empty 'query' (or 'tool' and 'input' to call a loaded tool).");
     }
     let found = registry::search(registry::catalog(ctx), &query, max_results);
     if found.is_empty() {
@@ -1177,6 +1217,7 @@ fn handle_tool_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     let mut loaded = ctx.state.loaded_tools.lock().unwrap();
     let mut out = String::new();
+    let names: Vec<String> = found.iter().map(|def| def.name.clone()).collect();
     for def in found {
         loaded.insert(def.name.clone());
         out.push_str(&format!(
@@ -1186,7 +1227,10 @@ fn handle_tool_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             serde_json::to_string_pretty(&def.input_schema).unwrap_or_default()
         ));
     }
-    ToolOutcome::ok(format!("Loaded tools (available on the next model call):\n\n{out}"))
+    ToolOutcome::ok(format!(
+        "Loaded {}.\nCall one that is not in your tool list as ToolSearch {{\"tool\": NAME, \"input\": {{…}}}}.\n\n{out}",
+        names.join(", ")
+    ))
 }
 
 /// `Known tasks: T1, T2.`, for a not-found error.
@@ -1362,6 +1406,9 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             for (run, text) in runs.iter().zip(&ran_for) {
                 let id = mission.criteria.iter().find(|c| c.text.eq_ignore_ascii_case(text)).map(|c| c.id.clone()).unwrap_or_default();
                 let check = harness::CheckRun::from_observation(format!("{id} {text}").trim(), run, false);
+                if check.exit_code.is_some() {
+                    crate::mission::beat(mission, if check.passed { crate::trail::Beat::CheckPassed } else { crate::trail::Beat::CheckFailed });
+                }
                 mission.measured.record_check(check.clone());
                 checked.push((id, check));
             }
@@ -1382,6 +1429,11 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let announcement = ctx.state.mission.lock().unwrap().as_mut().and_then(crate::mission::take_announcement);
     if let (Some(line), Some(tx)) = (announcement, &ctx.event_tx) {
         let _ = tx.send(AgentEvent::Notice(line));
+        // What will wait, said while the user is there to change it.
+        let allowed = ctx.state.mission.lock().unwrap().as_ref().is_some_and(|m| crate::mission::grants::commands_allowed(m, &ctx.session_dir));
+        if ctx.depth == 0 && !allowed && !ctx.unattended_mission() && matches!(ctx.permissions.current_mode(), PermissionMode::Default | PermissionMode::AcceptEdits) {
+            let _ = tx.send(AgentEvent::Notice("Its commands wait for you while you are away · /mission commands on lets those in this project run".to_string()));
+        }
     }
     // A charter that asks for an organization starts one (root only).
     if ctx.depth == 0 {
@@ -1859,7 +1911,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "WebFetch",
-            "Fetch a public HTTP(S) URL and return its main content as Markdown (navigation and page chrome removed; PDFs as text). Small pages come back whole. Large pages return an outline plus the sections that best match prompt, with char offsets: pass offset (and limit) to read any part. Pages are cached, so re-reading is cheap. GitHub file pages are read raw. Prefer it to curl or wget for reading pages: it returns the readable text instead of raw markup, only the sections relevant to prompt on large pages, PDFs as text, and repeats from the cache. With quote, nothing is fetched: it checks that the URL was fetched in this session and the quoted text appears on the cached page (use it before citing).",
+            "Fetch a public HTTP(S) URL and return its main content as Markdown (navigation and page chrome removed; PDFs as text). Small pages come back whole. Large pages return an outline plus the sections that best match prompt, with char offsets: pass offset (and limit) to read any part. Pages are cached, so re-reading is cheap. GitHub file pages are read raw. Prefer it to curl or wget for reading pages: it returns the readable text instead of raw markup, only the sections relevant to prompt on large pages, PDFs as text, and repeats from the cache. With quote, nothing is fetched: it checks that the URL was fetched in this session and the quoted text appears on the cached page (use it before citing). The address of a picture shows it and saves it.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1868,6 +1920,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
                     "offset": {"type": "integer", "minimum": 0, "description": "Char position to read from (from the outline, a section range, or a previous footer)."},
                     "limit": {"type": "integer", "minimum": 200, "description": "Chars to read from offset (default 12000, max 40000)."},
                     "raw": {"type": "boolean", "description": "Whole page text without main-content extraction."},
+                    "pictures": {"type": "boolean", "description": "Also collect the page's pictures: one numbered sheet to look at, each saved at full quality."},
                     "refresh": {"type": "boolean", "description": "Revalidate the cached copy with the server now."},
                     "quote": {"type": "string", "description": "Verify a citation instead of fetching: the exact text you quote from this URL."}
                 },
@@ -1876,11 +1929,12 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "WebSearch",
-            "Search the public web: results from several engines, merged and ranked (first-party docs, registries, project repos, papers and public bodies first), with title, URL, snippet, engine and date. Package questions also get the registry's facts (latest version, docs, repo, the version this project locks). Recent identical searches are answered from the research cache. Use short, broad queries first, then narrow, in the words a page on the subject would use. Follow up with WebFetch to read a result. Use allowed_domains or blocked_domains to scope results (not both).",
+            "Search the public web: results from several engines, merged and ranked (first-party docs, registries, project repos, papers and public bodies first), with title, URL, snippet, engine and date. Package questions also get the registry's facts (latest version, docs, repo, the version this project locks). Recent identical searches are answered from the research cache. Use short, broad queries first, then narrow, in the words a page on the subject would use. Follow up with WebFetch to read a result. Use allowed_domains or blocked_domains to scope results (not both). With pictures, you also see what the pages show: when how something looks matters, look.",
             json!({
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Search query."},
+                    "pictures": {"type": "boolean", "description": "Also collect the pictures on the pages found: one numbered sheet to look at, each saved at full quality."},
                     "allowed_domains": {"type": "array", "items": {"type": "string"}},
                     "blocked_domains": {"type": "array", "items": {"type": "string"}}
                 },
@@ -2129,14 +2183,15 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "ToolSearch",
-            "Search the tool catalog and load deferred tools (MCP tools, and any built-in tool listed below as deferred) into context. Use when you need a capability not currently listed, or when more than a few MCP tools exist. Query matches tool names and descriptions; `select:ToolName,OtherTool` loads exact names. Returns full schemas; loaded tools become available on the next model call.",
+            "Find and load deferred tools (MCP tools, and the built-in ones listed below). Use when you need a capability not in your list. Query matches tool names and descriptions; `select:ToolName,OtherTool` loads exact names. Returns full schemas. Call a loaded tool that is not in your list by passing `tool` and `input` here.",
             json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Keywords describing the capability, or select:Name1,Name2 for exact names."},
-                    "max_results": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Maximum tools to load (default 5)."}
-                },
-                "required": ["query"]
+                    "query": {"type": "string", "description": "Keywords, or select:Name1,Name2."},
+                    "max_results": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Default 5."},
+                    "tool": {"type": "string", "description": "Call this loaded tool."},
+                    "input": {"type": "object", "description": "Its input."}
+                }
             }),
         ),
         ToolDef::new(

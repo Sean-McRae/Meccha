@@ -39,10 +39,7 @@ impl Daemon {
             .missions()
             .into_iter()
             .filter(|r| {
-                !r.status.is_finished()
-                    || chrono::DateTime::parse_from_rfc3339(&r.updated_at)
-                        .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_hours() < 24)
-                        .unwrap_or(false)
+                !r.status.is_finished() || ended_recently(r)
             })
             .collect();
         let missions: Vec<DaemonMission> = records
@@ -70,6 +67,34 @@ impl Daemon {
         crate::attention::drop_decided(&mut items);
         crate::attention::sort(&mut items);
         items
+    }
+
+    /// The missions as the trail shows them: the open ones, and those that
+    /// ended in the last day.
+    pub fn faces(&self) -> Vec<crate::trail::Face> {
+        use crate::trail::{Face, Stage};
+        self.missions()
+            .iter()
+            .filter(|r| !r.status.is_finished() || paused_by_you(r) || ended_recently(r))
+            .map(|r| {
+                let cwd = r.cwd.display().to_string();
+                let mut face = match self.ledger(r) {
+                    Some(ledger) => Face::of(&ledger, &r.id, &cwd),
+                    None => Face { mission: r.id.clone(), goal: r.goal.lines().next().unwrap_or("").to_string(), started_at: r.created_at.clone(), cwd, ..Default::default() },
+                };
+                face.stage = match r.status {
+                    Status::Queued | Status::Running => Stage::Working,
+                    Status::Parked | Status::NeedsHuman => Stage::Resting,
+                    Status::Stopped if paused_by_you(r) => Stage::Resting,
+                    Status::Stopped => Stage::Stopped,
+                    Status::Done => Stage::Done,
+                };
+                if matches!(face.stage, Stage::Done | Stage::Stopped) && face.ended_at.is_none() {
+                    face.ended_at = Some(r.updated_at.clone());
+                }
+                face
+            })
+            .collect()
     }
 
     /// The human answered question `q` of mission `id`. A live mission gets
@@ -126,8 +151,9 @@ impl Daemon {
 
     /// The human approved or denied held action `h` of mission `id`. An
     /// approval allows that exact call once: the agent is told to run it
-    /// again and the permission check lets it through.
-    pub fn held(self: &Arc<Self>, id: &str, h: &str, approve: bool) -> Result<()> {
+    /// again and the permission check lets it through. `always` allows calls
+    /// like it for the rest of the mission too.
+    pub fn held(self: &Arc<Self>, id: &str, h: &str, approve: bool, always: bool) -> Result<()> {
         let record = self.mission(id).ok_or_else(|| anyhow!("no mission '{id}'"))?;
         let dir = record.session_dir.clone().ok_or_else(|| anyhow!("that mission has not started yet"))?;
         let queued = super::super::held::pending(&dir);
@@ -141,22 +167,33 @@ impl Daemon {
             (None, Some(m)) => (m.id.clone(), m.tool.clone(), m.summary.clone()),
             (None, None) => return Err(anyhow!("no held action {h} in that mission")),
         };
+        let always = match (always, &in_file) {
+            (false, _) => None,
+            (true, Some(a)) if !a.reach.for_call(&a.tool, &a.input, &record.cwd).is_once() => Some(crate::permissions::session_grant(&a.tool, &a.input, &record.cwd)),
+            (true, _) => return Err(anyhow!("{label} is approved one at a time")),
+        };
         if in_file.is_some() {
             super::super::held::resolve(&dir, &hid, if approve { "allowed" } else { "rejected" });
         }
         // The ledger's mirror, live or saved.
         let live = self.live.lock().unwrap().get(id).cloned();
         let state = live.as_ref().and_then(|l| l.state.lock().unwrap().clone());
+        let settle = |mission: &mut crate::harness::Mission| {
+            crate::mission::resolve_held(mission, &hid, approve, "");
+            if let Some(grant) = &always {
+                crate::mission::grants::allow(mission, &dir, crate::mission::grants::Allowed::Like(grant.clone()));
+            }
+        };
         match state {
             Some(state) => {
                 if let Some(mission) = state.mission.lock().unwrap().as_mut() {
-                    crate::mission::resolve_held(mission, &hid, approve, "");
+                    settle(mission);
                 }
             }
             None => {
                 let mut saved = crate::harness::SessionState::load(&dir);
                 if let Some(mission) = saved.mission.as_mut() {
-                    crate::mission::resolve_held(mission, &hid, approve, "");
+                    settle(mission);
                     let _ = saved.save(&dir);
                 }
             }
@@ -219,15 +256,16 @@ impl Daemon {
         let err = |e: anyhow::Error| json!({"ok": false, "error": format!("{e:#}")});
         let field = |key: &str| request.get(key).and_then(Value::as_str).unwrap_or("").to_string();
         Some(match op {
-            "attention" => json!({"ok": true, "items": self.attention()}),
+            "attention" => json!({"ok": true, "items": self.attention(), "missions": self.faces()}),
             "answer" => self.answer(id, &field("q"), &field("text")).map(|_| json!({"ok": true})).unwrap_or_else(err),
             "held" => {
-                let approve = match field("decision").as_str() {
-                    "approve" => true,
-                    "deny" => false,
-                    other => return Some(json!({"ok": false, "error": format!("decision must be approve or deny, not '{other}'")})),
+                let (approve, always) = match field("decision").as_str() {
+                    "approve" => (true, false),
+                    crate::mission::ALWAYS => (true, true),
+                    "deny" => (false, false),
+                    other => return Some(json!({"ok": false, "error": format!("decision must be approve, always or deny, not '{other}'")})),
                 };
-                self.held(id, &field("h"), approve).map(|_| json!({"ok": true})).unwrap_or_else(err)
+                self.held(id, &field("h"), approve, always).map(|_| json!({"ok": true})).unwrap_or_else(err)
             }
             "pause" => self.pause_one(id).map(|_| json!({"ok": true})).unwrap_or_else(err),
             "resume_all" => json!({"ok": true, "count": self.resume_all()}),
@@ -237,6 +275,10 @@ impl Daemon {
             _ => return None,
         })
     }
+}
+
+fn ended_recently(record: &MissionRecord) -> bool {
+    chrono::DateTime::parse_from_rfc3339(&record.updated_at).is_ok_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_hours() < 24)
 }
 
 /// Paused by `pause_all` (not stopped for good).
@@ -318,5 +360,9 @@ mod held_note_tests {
         let denied = super::held_note("H1", "Bash(git push)", false);
         assert!(denied.contains("status=\"denied\"") && denied.contains(crate::ui::DENIAL_GUIDANCE), "{denied}");
         assert!(!super::held_note("H1", "Bash(git push)", true).contains(crate::ui::DENIAL_GUIDANCE));
+        // A person reading the messages sees what was decided, not the tag.
+        let said = |approve| crate::mission::said(&super::held_note("H1", "Bash(git push)", approve)).into_owned();
+        assert_eq!((said(true).as_str(), said(false).as_str()), ("approved Bash(git push)", "denied Bash(git push)"));
+        assert_eq!(crate::mission::said("use <b>SQLite</b>"), "use <b>SQLite</b>");
     }
 }

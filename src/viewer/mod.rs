@@ -1070,6 +1070,11 @@ fn run(mut app: App) {
 /// Set by [`request_close`]; the open viewer closes at its next tick.
 static CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+/// Something asked the open viewer to close (asked once, answered once).
+pub(crate) fn close_requested() -> bool {
+    CLOSE_REQUESTED.swap(false, Ordering::SeqCst)
+}
+
 /// Ask an open viewer to close (a dialog needs the screen).
 pub fn request_close() {
     CLOSE_REQUESTED.store(true, Ordering::SeqCst);

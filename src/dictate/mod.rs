@@ -20,6 +20,7 @@ mod demo;
 pub(crate) mod status;
 pub(crate) mod vocabulary;
 mod wave;
+pub(crate) use wave::blocks;
 pub(crate) mod words;
 
 use crate::input::{Key, LineEditor};
@@ -166,15 +167,23 @@ pub(crate) fn downloaded() {
 pub(crate) struct Note {
     pub text: String,
     pub hex: &'static str,
+    /// It says that the words are in the field.
+    pub landed: bool,
 }
 
 impl Note {
     fn quiet(text: impl Into<String>) -> Self {
-        Self { text: text.into(), hex: theme::MUTED }
+        Self { text: text.into(), hex: theme::MUTED, landed: false }
+    }
+
+    /// `✓ 10 words`.
+    fn landed(words: &str) -> Self {
+        let count = words.split_whitespace().count();
+        Self { landed: true, ..Self::quiet(format!("✓ {count} word{}", if count == 1 { "" } else { "s" })) }
     }
 
     fn problem(error: &VoiceError) -> Self {
-        Self { text: error.to_string(), hex: theme::ERROR }
+        Self { text: error.to_string(), hex: theme::ERROR, landed: false }
     }
 }
 
@@ -337,6 +346,8 @@ pub(crate) struct Dictation {
     press: Option<Press>,
     /// The end has been asked for.
     finishing: bool,
+    /// Since when the last words are being worked out.
+    finishing_since: Option<Instant>,
     /// Keys pressed since, for after the words.
     keys: Vec<Key>,
     note: Option<Note>,
@@ -409,6 +420,7 @@ impl Dictation {
             spoke: now,
             press: pressed.then_some(Press { at: now, last: now, repeating: false, released: false, settle: None }),
             finishing: false,
+            finishing_since: None,
             keys: Vec::new(),
             note: None,
             settings,
@@ -514,6 +526,9 @@ impl Dictation {
                     if self.open_in(state) && self.since.is_none() {
                         self.since = Some(now);
                         self.spoke = now;
+                    }
+                    if state == State::Finishing {
+                        self.finishing_since.get_or_insert(now);
                     }
                     self.heard |= state == State::Speech;
                     self.state = state;
@@ -757,7 +772,8 @@ fn land(landing: Landing, editor: &mut LineEditor, wants_send: bool) -> Ended {
     // A command or a shell line is never run by speech.
     let runs_something = editor.text.trim_start().starts_with(['!', '/', '#']);
     let send = wants_send && landing.finished && sure && !runs_something && landing.keys.is_empty() && landing.note.is_none() && !landing.words.is_empty();
-    post(landing.note, &editor.text);
+    let note = landing.note.or_else(|| (sure && !send && !landing.words.is_empty()).then(|| Note::landed(&landing.words)));
+    post(note, &editor.text);
     Ended { keys: landing.keys, send }
 }
 

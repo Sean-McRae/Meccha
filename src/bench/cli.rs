@@ -3,7 +3,9 @@
 use super::evolve::{Archive, EvalStats, EvolveOptions, Evaluator, Proposer};
 use super::run::{load_runs, run_suite, Factory, RunOptions, RunRecord};
 use super::tasks::{bench_root, list_suites, load_tasks, save_tasks, upsert_tasks, Split};
+use crate::cli_out::{self, Check};
 use crate::config::PermissionMode;
+use crate::theme;
 use anyhow::{anyhow, Result};
 use clap::Subcommand;
 use std::path::{Path, PathBuf};
@@ -138,7 +140,7 @@ pub fn configured_factory(model: Option<String>, mode: Option<PermissionMode>) -
         let config = config.clone();
         let model = model.clone();
         Box::pin(async move {
-            let spec = crate::daemon::mission::MissionSpec { goal: "bench".into(), cwd: cwd.clone(), model: model.clone(), permission_mode: Some(config.permission_mode), ledger: true };
+            let spec = crate::daemon::mission::MissionSpec { goal: "bench".into(), cwd: cwd.clone(), model: model.clone(), permission_mode: Some(config.permission_mode), ledger: true, allow_commands: false };
             let record = crate::daemon::mission::MissionRecord::new(&spec);
             let rt = crate::daemon::server::build_runtime(&cwd, &record, &config).await?;
             let mut rt = (*rt).with_cwd(cwd, Vec::new());
@@ -175,7 +177,55 @@ fn line(rec: &RunRecord) -> String {
     )
 }
 
-pub async fn run(action: BenchAction, cwd: &Path, model: Option<String>) -> Result<i32> {
+/// `text` for a person, or the plain line a pipe has always had.
+fn say(state: Check, text: &str, piped: &str, color: bool) {
+    cli_out::put(&match cli_out::layout_width() {
+        Some(_) => cli_out::check_row(state, text, None, "", color),
+        None => format!("{piped}\n"),
+    });
+}
+
+/// One finished run: `✓ parse-dates  trial 1 · claimed done · 1200 tok · 31s`.
+fn run_line(rec: &RunRecord, indent: &str, color: bool) -> String {
+    let Some(width) = cli_out::layout_width() else { return format!("{indent}{}\n", line(rec)) };
+    let state = match rec.outcome.as_str() {
+        _ if rec.hacked => Check::Warn,
+        "pass" => Check::Ok,
+        _ => Check::Fail,
+    };
+    let facts = line(rec);
+    let facts = facts.split_once("trial ").map_or(facts.clone(), |(_, rest)| format!("trial {}", rest.split(" · ").map(str::trim).collect::<Vec<_>>().join(" · ")));
+    cli_out::check_line(state, &rec.task, 22, &facts, None, width, color)
+}
+
+/// Whether a task's grader was seen to work, in a word and its color.
+fn validity(valid: Option<bool>, color: bool) -> String {
+    match valid {
+        Some(true) => theme::paint_hex(theme::SUCCESS, "✓ valid", color),
+        Some(false) => theme::paint_hex(theme::ERROR, "✗ invalid", color),
+        None => cli_out::muted("· unvalidated", color),
+    }
+}
+
+fn validated(t: &super::tasks::BenchTask, color: bool) {
+    let ok = t.valid == Some(true);
+    cli_out::put(&match cli_out::layout_width() {
+        Some(width) => cli_out::check_line(if ok { Check::Ok } else { Check::Fail }, &t.id, 22, &t.validation, None, width, color),
+        None => format!("  {} {} · {}\n", if ok { "valid  " } else { "invalid" }, t.id, t.validation),
+    });
+}
+
+/// A report for a person sits at the margin under a bold title.
+fn report_text(report: &super::report::Report, color: bool) -> String {
+    let text = super::report::render(report);
+    if cli_out::layout_width().is_none() {
+        return text;
+    }
+    let (head, rest) = text.split_once('\n').unwrap_or((&text, ""));
+    format!("{}\n{rest}", cli_out::title(head, color))
+}
+
+pub async fn run(action: BenchAction, cwd: &Path, model: Option<String>, color: bool) -> Result<i32> {
     let config_dir = crate::config::config_dir();
     let root = bench_root(&config_dir);
     match action {
@@ -188,23 +238,29 @@ pub async fn run(action: BenchAction, cwd: &Path, model: Option<String>) -> Resu
             opts.scan = scan;
             opts.max_tasks = max_tasks;
             let (mut tasks, skipped) = super::mine::mine(&opts)?;
-            println!("Mined {} task{} from {} ({} commits skipped)", tasks.len(), if tasks.len() == 1 { "" } else { "s" }, repo.display(), skipped.len());
+            let mined = format!("Mined {} task{} from {} ({} commits skipped)", tasks.len(), if tasks.len() == 1 { "" } else { "s" }, repo.display(), skipped.len());
+            say(Check::Ok, &mined, &mined, color);
             if !no_validate {
                 let scratch = config_dir.join("bench-work").join("validate");
                 for t in tasks.iter_mut() {
                     super::mine::validate(t, &scratch.join(&t.id), crate::harness::check_timeout_secs()).await;
-                    println!("  {} {} · {}", if t.valid == Some(true) { "valid  " } else { "invalid" }, t.id, t.validation);
+                    validated(t, color);
                 }
             }
             let added = upsert_tasks(&root, &suite, tasks)?;
-            println!("Suite {suite}: {added} new · {}", super::tasks::tasks_path(&root, &suite).display());
+            let path = super::tasks::tasks_path(&root, &suite);
+            say(Check::Ok, &format!("Suite {suite}: {added} new · {}", theme::short_path(&path)), &format!("Suite {suite}: {added} new · {}", path.display()), color);
             Ok(0)
         }
         BenchAction::Builtin => {
             let tasks = super::builtin::build(&root)?;
             let n = tasks.len();
             save_tasks(&root, super::builtin::SUITE, &tasks)?;
-            println!("Built-in suite written: {n} tasks · run `meccha bench validate` then `meccha bench run`");
+            let written = format!("Built-in suite written: {n} tasks");
+            say(Check::Ok, &written, &format!("{written} · run `meccha bench validate` then `meccha bench run`"), color);
+            if cli_out::layout_width().is_some() {
+                cli_out::put(&cli_out::next_step("`meccha bench validate`, then `meccha bench run`", 4, color));
+            }
             Ok(0)
         }
         BenchAction::Validate { suite } => {
@@ -217,10 +273,11 @@ pub async fn run(action: BenchAction, cwd: &Path, model: Option<String>) -> Resu
             for t in tasks.iter_mut() {
                 super::mine::validate(t, &scratch.join(&t.id), crate::harness::check_timeout_secs()).await;
                 bad += (t.valid != Some(true)) as usize;
-                println!("  {} {} · {}", if t.valid == Some(true) { "valid  " } else { "invalid" }, t.id, t.validation);
+                validated(t, color);
             }
             save_tasks(&root, &suite, &tasks)?;
-            println!("{} of {} valid", tasks.len() - bad, tasks.len());
+            let summary = format!("{} of {} valid", tasks.len() - bad, tasks.len());
+            say(if bad > 0 { Check::Fail } else { Check::Ok }, &summary, &summary, color);
             Ok(if bad > 0 { 1 } else { 0 })
         }
         BenchAction::List { suite } => {
@@ -229,13 +286,26 @@ pub async fn run(action: BenchAction, cwd: &Path, model: Option<String>) -> Resu
                 None => list_suites(&root),
             };
             if suites.is_empty() {
-                println!("  No suites yet · `meccha bench builtin` or `meccha bench mine`");
+                cli_out::put(cli_out::pick("  No suites yet\n", "  No suites yet · `meccha bench builtin` or `meccha bench mine`\n"));
+                if cli_out::layout_width().is_some() {
+                    cli_out::put(&cli_out::next_step("`meccha bench builtin` or `meccha bench mine` makes one", 2, color));
+                }
             }
-            for s in suites {
+            for (i, s) in suites.into_iter().enumerate() {
                 let tasks = load_tasks(&root, &s);
-                println!("  {s} · {} tasks · {} runs recorded", tasks.len(), load_runs(&root, &s).len());
+                let runs = load_runs(&root, &s).len();
+                let kind = |t: &super::tasks::BenchTask| format!("{:?}", t.kind).to_ascii_lowercase();
+                if let Some(width) = cli_out::layout_width() {
+                    let facts = format!("{} task{} · {runs} run{}", tasks.len(), if tasks.len() == 1 { "" } else { "s" }, if runs == 1 { "" } else { "s" });
+                    let rows: Vec<Vec<String>> = tasks.iter().map(|t| vec![t.id.clone(), kind(t), t.split.label().to_string(), validity(t.valid, color)]).collect();
+                    let gap = if i > 0 { "\n" } else { "" };
+                    let table = cli_out::table(&["TASK", "KIND", "SPLIT", "GRADER"], &rows, &[false; 4], color);
+                    cli_out::put(&format!("{gap}{}\n{table}", cli_out::title_with(&s, &facts, width, color)));
+                    continue;
+                }
+                cli_out::put(&format!("  {s} · {} tasks · {runs} runs recorded\n", tasks.len()));
                 for t in tasks {
-                    println!("    {:<22} {:<8} {:<10} {}", t.id, format!("{:?}", t.kind).to_ascii_lowercase(), t.split.label(), match t.valid { Some(true) => "valid", Some(false) => "invalid", None => "unvalidated" });
+                    cli_out::put(&format!("    {:<22} {:<8} {:<10} {}\n", t.id, kind(&t), t.split.label(), match t.valid { Some(true) => "valid", Some(false) => "invalid", None => "unvalidated" }));
                 }
             }
             Ok(0)
@@ -255,16 +325,17 @@ pub async fn run(action: BenchAction, cwd: &Path, model: Option<String>) -> Resu
             let batch = opts.batch.clone();
             let runs = run_suite(&opts, &factory, &|r| {
                 if !json {
-                    println!("{}", line(r));
+                    cli_out::put(&run_line(r, "", color));
                 }
             })
             .await?;
             let report = super::report::summarize(&runs);
             if json {
-                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"batch": batch, "report": report, "runs": runs}))?);
+                cli_out::raw_line(&serde_json::to_string_pretty(&serde_json::json!({"batch": batch, "report": report, "runs": runs}))?);
             } else {
-                print!("{}", super::report::render(&report));
-                println!("  batch {batch} · results in {}", super::tasks::runs_path(&root, &suite).display());
+                cli_out::put(cli_out::pick("\n", ""));
+                cli_out::put(&report_text(&report, color));
+                cli_out::put(&format!("  batch {batch} · results in {}\n", super::tasks::runs_path(&root, &suite).display()));
             }
             Ok(0)
         }
@@ -275,10 +346,11 @@ pub async fn run(action: BenchAction, cwd: &Path, model: Option<String>) -> Resu
             }
             let reports = super::report::group(&runs, batch.as_deref());
             if json {
-                println!("{}", serde_json::to_string_pretty(&reports)?);
+                cli_out::raw_line(&serde_json::to_string_pretty(&reports)?);
             } else {
-                for r in &reports {
-                    print!("{}", super::report::render(r));
+                for (i, r) in reports.iter().enumerate() {
+                    cli_out::put(if i > 0 { cli_out::pick("\n", "") } else { "" });
+                    cli_out::put(&report_text(r, color));
                 }
             }
             Ok(0)
@@ -304,7 +376,7 @@ pub async fn run(action: BenchAction, cwd: &Path, model: Option<String>) -> Resu
                 opts.batch = format!("evolve-{id}-{}", split.label());
                 opts.timeout_min = timeout;
                 Box::pin(async move {
-                    match run_suite(&opts, &factory, &|r| println!("    {}", line(r))).await {
+                    match run_suite(&opts, &factory, &|r| cli_out::put(&run_line(r, "    ", color))).await {
                         Ok(runs) => Ok(EvalStats::from_runs(&runs)),
                         // A split with no tasks measures nothing.
                         Err(_) => Ok(EvalStats::default()),
@@ -326,8 +398,8 @@ pub async fn run(action: BenchAction, cwd: &Path, model: Option<String>) -> Resu
                 })
             });
             let opts = EvolveOptions { model: model.clone(), provider, suite: suite.clone(), iterations, seed, base, write_to: (!dry_run).then(|| config_dir.clone()) };
-            let summary = super::evolve::evolve(&mut archive, &opts, &evaluator, Some(&proposer), &|m| println!("  {m}")).await?;
-            println!(
+            let summary = super::evolve::evolve(&mut archive, &opts, &evaluator, Some(&proposer), &|m| cli_out::put(&format!("  {m}\n"))).await?;
+            let done = format!(
                 "Evolution · {} iteration{} · {} variants · accepted {} · incumbent {}",
                 summary.iterations,
                 if summary.iterations == 1 { "" } else { "s" },
@@ -335,18 +407,20 @@ pub async fn run(action: BenchAction, cwd: &Path, model: Option<String>) -> Resu
                 if summary.accepted.is_empty() { "none".to_string() } else { summary.accepted.join(", ") },
                 summary.incumbent
             );
+            say(Check::Ok, &done, &done, color);
             if let Some(path) = summary.written {
-                println!("  harness section written for {model}: {path}");
+                cli_out::put(&cli_out::follow_up(&format!("harness section written for {model}: {path}"), cli_out::pick(4, 2), color));
             }
-            println!("  archive: {}", archive.path.display());
+            cli_out::put(&cli_out::follow_up(&format!("archive: {}", archive.path.display()), cli_out::pick(4, 2), color));
             Ok(0)
         }
         BenchAction::Practice { tasks, mode } => {
             let factory = configured_factory(model, mode)?;
             let report = super::practice::cycle(cwd, &config_dir, &factory, tasks).await?;
-            println!("Practice · suite {} · {} newly mined · {} valid · {} run · {} proposed to memory", report.suite, report.mined, report.valid, report.ran.len(), report.proposed);
+            let done = format!("Practice · suite {} · {} newly mined · {} valid · {} run · {} proposed to memory", report.suite, report.mined, report.valid, report.ran.len(), report.proposed);
+            say(Check::Ok, &done, &done, color);
             for r in &report.ran {
-                println!("  {}", line(r));
+                cli_out::put(&run_line(r, "  ", color));
             }
             Ok(0)
         }

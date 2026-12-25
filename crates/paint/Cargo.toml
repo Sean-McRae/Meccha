@@ -1,0 +1,11 @@
+[package]
+name = "meccha-paint"
+version.workspace = true
+edition.workspace = true
+description = "Paints a described scene: lit forms in real materials, at any size, down to exact pixels"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+serde_json = { version = "=1.0.134", features = ["preserve_order"] }

@@ -24,6 +24,7 @@
 use super::lsp::{self, servers, LspClient};
 use super::{language_of, rel, settings, FileChange};
 use crate::tools::{fs_tools, ToolContext, ToolOutcome};
+use futures_util::future::BoxFuture;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -35,7 +36,11 @@ use std::time::Duration;
 const MAX_PER_FILE: usize = 10;
 
 /// Write, Edit, MultiEdit and NotebookEdit, with the checks around them.
-pub async fn edit_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolOutcome {
+pub fn edit_tool<'a>(ctx: &'a ToolContext, name: &'a str, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(edit_tool_unboxed(ctx, name, input))
+}
+
+async fn edit_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> ToolOutcome {
     if name == "NotebookEdit" {
         return fs_tools::notebook_edit(ctx, input);
     }
@@ -330,7 +335,11 @@ impl Before {
 
     /// Format (if on) and check every file now on disk; the report to add
     /// to the tool's result ("" when nothing was checked).
-    pub async fn finish(self, ctx: &ToolContext) -> String {
+    pub fn finish<'a>(self, ctx: &'a ToolContext) -> BoxFuture<'a, String> {
+        Box::pin(self.finish_unboxed(ctx))
+    }
+
+    async fn finish_unboxed(self, ctx: &ToolContext) -> String {
         let code = settings(ctx);
         let mut notes: Vec<String> = Vec::new();
         let mut engines: Vec<String> = Vec::new();
@@ -484,7 +493,11 @@ impl Problem {
 
 /// Syntax problems in `text` (the contents of `path`) and the engine that
 /// found them; `None` when nothing can check this language here.
-pub async fn syntax_problems(lang: &str, path: &Path, text: &str) -> Option<(String, Vec<Problem>)> {
+pub fn syntax_problems<'a>(lang: &'a str, path: &'a Path, text: &'a str) -> BoxFuture<'a, Option<(String, Vec<Problem>)>> {
+    Box::pin(syntax_problems_unboxed(lang, path, text))
+}
+
+async fn syntax_problems_unboxed(lang: &str, path: &Path, text: &str) -> Option<(String, Vec<Problem>)> {
     let dir = path.parent().filter(|d| d.is_dir()).map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir);
     let timeout = Duration::from_secs(10);
     match lang {

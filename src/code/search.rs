@@ -15,6 +15,7 @@ use super::outline;
 use super::{int_arg, language_of, rel, str_arg};
 use crate::provider::ToolDef;
 use crate::tools::{ToolContext, ToolOutcome};
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -294,7 +295,11 @@ fn matching_lines(lines: &[&str], chunk: &Chunk, terms: &HashSet<String>) -> Vec
     picked
 }
 
-pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(run_unboxed(ctx, input))
+}
+
+async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(query) = str_arg(input, "query") else { return ToolOutcome::err("CodeSearch requires 'query'.") };
     let max = int_arg(input, "max_results", 10, 1, 50) as usize;
     let include_code = input.get("include_code").and_then(Value::as_bool).unwrap_or(false);

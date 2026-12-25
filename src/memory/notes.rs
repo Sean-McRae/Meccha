@@ -201,7 +201,7 @@ impl NoteInfo {
         flags.join(" ")
     }
 
-    fn doubtful(&self) -> bool {
+    pub fn doubtful(&self) -> bool {
         self.stale || self.suspect || self.status != Status::Current
     }
 }

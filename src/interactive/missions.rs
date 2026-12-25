@@ -5,16 +5,6 @@
 use super::*;
 use crate::mission::{self as m, Control};
 
-/// A section heading after a blank line.
-fn section(title: &str, detail: &str, color: bool) {
-    write_out("\n");
-    if detail.is_empty() {
-        out_heading(title, color);
-    } else {
-        out_heading_with(title, detail, color);
-    }
-}
-
 fn dot_row(text: &str, color: bool) {
     let width = out_width().saturating_sub(8);
     for (index, part) in theme::wrap_plain(text, width).iter().enumerate() {
@@ -23,186 +13,66 @@ fn dot_row(text: &str, color: bool) {
     }
 }
 
-pub(crate) fn print_mission(agent: &Agent, color: bool) {
-    let state = agent.harness_state();
-    let Some(mission) = &state.mission else {
+/// No mission of this session's own: the background ones in this folder.
+fn print_background(agent: &Agent, color: bool) {
+    let here: Vec<crate::trail::Face> = crate::attention::faces().into_iter().filter(|f| std::path::Path::new(&f.cwd) == agent.runtime.cwd).collect();
+    if here.is_empty() {
         out_note("No mission · /mission <goal> starts one", color);
         return;
+    }
+    let now = chrono::Utc::now();
+    let items = crate::attention::items();
+    out_heading_with("Missions", "in the background", color);
+    for face in &here {
+        let waiting = items.iter().filter(|i| i.needs_you() && i.mission == face.mission).count();
+        let mut facts: Vec<String> = [face.count(), Some(face.time(now))].into_iter().flatten().collect();
+        facts.push(face.stage.word().to_string());
+        let facts = facts.join(" · ");
+        let room = out_width().saturating_sub(4 + theme::str_width(&facts) + 3).max(16);
+        let waits = if waiting > 0 { theme::paint_hex(theme::WARNING, &format!(" · {waiting} need{} you", if waiting == 1 { "s" } else { "" }), color) } else { String::new() };
+        write_out(&format!("    {}   {}{waits}\n", theme::paint_hex(theme::TEXT, &theme::truncate_visible(&face.goal, room), color), theme::paint_hex(theme::MUTED, &facts, color)));
+    }
+    write_out("\n");
+    out_note("↓ opens one · /inbox shows what waits for you", color);
+}
+
+/// `/mission`: full screen and live, or as lines where there is no screen.
+async fn show_mission(agent: &mut Agent, verbose: bool, color: bool) -> Result<()> {
+    if agent.state.mission.lock().unwrap().is_none() {
+        print_background(agent, color);
+        return Ok(());
+    }
+    crate::attention::set_session_dir(&agent.session_dir);
+    let mut page = super::mission_page::MissionPage::new(false, &agent.runtime.cwd, color);
+    if !crate::page::show(&mut page, color) {
+        print_mission(agent, color);
+        return Ok(());
+    }
+    if let Some(item) = page.left.open {
+        Box::pin(super::supervise::attend_item(agent, item, verbose, color)).await?;
+    }
+    for command in page.left.commands {
+        Box::pin(handle_slash(agent, &command, color, verbose)).await?;
+    }
+    Ok(())
+}
+
+/// `/mission status`: the page's lines, in the transcript.
+pub(crate) fn print_mission(agent: &Agent, color: bool) {
+    use super::mission_page as page;
+    let state = agent.harness_state();
+    let Some(mission) = &state.mission else {
+        print_background(agent, color);
+        return;
     };
-    let total = mission.criteria.len();
-    let done = mission.done_criteria();
-    let mut detail = Vec::new();
-    if total > 0 {
-        detail.push(format!("{done} of {total} met"));
-    }
-    if mission.status != "active" {
-        detail.push(mission.status.clone());
-    }
-    if mission.ext.tighten && mission.is_live() {
-        detail.push("tightening".to_string());
-    }
-    let facts = mission.facts.len() + mission.artifacts.len();
-    if facts > 0 {
-        detail.push(format!("{facts} finding{} recorded", if facts == 1 { "" } else { "s" }));
-    }
-    out_heading_with("Mission", &detail.join(" · "), color);
-    let width = out_width().saturating_sub(8);
-    for part in theme::wrap_plain(mission.goal.trim(), width + 2) {
-        write_out(&format!("    {}\n", theme::paint_hex(theme::TEXT, &part, color)));
-    }
-    if mission.status == "impossible" && !mission.outcome.is_empty() {
-        for part in theme::wrap_plain(&format!("Judged impossible: {}", mission.outcome.trim()), width + 2) {
-            write_out(&format!("    {}\n", theme::paint_hex(theme::WARNING, &part, color)));
-        }
-    }
-    if let Some(charter) = &mission.ext.charter {
-        write_out("\n");
-        let mut rows: Vec<(&str, String)> = Vec::new();
-        let by = if charter.promoted { "sized by Meccha" } else { "set by you" };
-        rows.push(("charter", format!("v{} · {by}", charter.version)));
-        if !charter.estimate.is_empty() {
-            rows.push(("estimate", charter.estimate.clone()));
-        }
-        if let Some(pace) = m::pace_line(mission) {
-            rows.push(("budget", pace));
-        }
-        if !charter.stop_rule.is_empty() {
-            rows.push(("stop rule", charter.stop_rule.clone()));
-        }
-        if !charter.non_goals.is_empty() {
-            rows.push(("non-goals", charter.non_goals.join(" · ")));
-        }
-        if mission.ext.unattended {
-            rows.push(("unattended", "on · questions are decided at once".to_string()));
-        }
-        if !charter.mode.is_empty() {
-            let cycle = mission.ext.org.as_ref().map(|o| format!(" · cycle {}", o.cycle)).unwrap_or_default();
-            rows.push(("mode", format!("{}{cycle} · /org", charter.mode)));
-        }
-        if !charter.oracles.is_empty() {
-            rows.push(("oracles", charter.oracles.join(" · ")));
-        }
-        if !charter.metric.is_empty() {
-            rows.push(("metric", format!("{} ({})", charter.metric, if charter.metric_goal == "min" { "lower is better" } else { "higher is better" })));
-        }
-        out_kv(&rows, color);
-    }
-    if !mission.criteria.is_empty() {
-        write_out("\n");
-        for criterion in mission.criteria.iter().take(12) {
-            let (status, note) = if criterion.is_met() {
-                ("done", String::new())
-            } else if criterion.status == "done" {
-                ("in_progress", format!("  {}", criterion.state_label().trim_start_matches("done · ")))
-            } else {
-                (criterion.status.as_str(), String::new())
-            };
-            let text = theme::truncate_visible(&criterion.text, width.saturating_sub(theme::str_width(&note)));
-            write_out(&format!(
-                "    {}{}\n",
-                crate::render::checklist_row(status, &text, color),
-                theme::paint_hex(theme::MUTED, &note, color)
-            ));
-        }
-        if mission.criteria.len() > 12 {
-            write_out(&theme::status_note(&format!("  … +{} more", mission.criteria.len() - 12), color));
-        }
-    }
-    // What Meccha measured itself, beside the agent's claims above.
-    if mission.measured.tool_calls > 0 || !mission.measured.checks.is_empty() || mission.sealed_checks > 0 {
-        section("Measured", "by Meccha, not claimed", color);
-        for line in mission.measured.detail_lines(mission).iter().take(8) {
-            dot_row(line, color);
-        }
-        if mission.sealed_checks > 0 {
-            dot_row(&format!("{} sealed check{} · run by Meccha at the audit", mission.sealed_checks, if mission.sealed_checks == 1 { "" } else { "s" }), color);
-        }
-        // The last harness-observed progress (accounting, never a stop rule).
-        if let Some(progress) = mission.measured.last_progress.as_ref() {
-            if let Some(age) = crate::harness::progress_age(progress, chrono::Utc::now()) {
-                dot_row(&format!("Last progress  {age} · {}", progress.what), color);
-            }
-        }
-    }
-    // What stands between the criteria above and done.
-    if let Some(audit) = mission.autonomy.audits.last().filter(|a| a.verdict != "met" && mission.is_live()) {
-        use crate::autonomy::audit::AssertionResult;
-        section("Last audit", &format!("round {} · not confirmed", audit.round), color);
-        let failed = audit.assertions.iter().filter(|a| a.result != AssertionResult::Passed).map(|a| {
-            let what = if a.expect.is_empty() { &a.evidence } else { &a.expect };
-            format!("{} {}{}", a.id, if a.result == AssertionResult::Failed { "failed" } else { "untested" }, if what.is_empty() { String::new() } else { format!(" · {what}") })
-        });
-        let gaps: Vec<String> = failed.chain(audit.omitted.iter().map(|o| format!("Omitted · {o}"))).collect();
-        for gap in gaps.iter().take(5) {
-            dot_row(gap, color);
-        }
-        if gaps.is_empty() {
-            dot_row(&pluralize(audit.gaps, "gap"), color);
-        } else if gaps.len() > 5 {
-            write_out(&theme::status_note(&format!("  … +{} more", gaps.len() - 5), color));
-        }
-    }
-    let pending = mission.ext.pending_questions();
-    if !pending.is_empty() {
-        section("Needs you", "/answer", color);
-        let store = crate::talk::store_for(&agent.runtime.cwd);
-        for q in pending {
-            let when = if let Some(answer) = store.exists().then(|| crate::talk::human_answer(&store, &q.id, &q.asked_at)).flatten() {
-                format!("answered: {answer} · Meccha reads it at its next step")
-            } else if q.status == "awaiting_human" {
-                "critical, stays with you".to_string()
-            } else {
-                let left = q.remaining_secs();
-                if left > 0 { format!("default {} in {}", q.default, m::short_duration(left)) } else { format!("deciding · default {}", q.default) }
-            };
-            dot_row(&format!("{} {}: {} · {when}", q.id, q.header, q.question), color);
-        }
-    }
-    if !mission.ext.decisions.is_empty() {
-        let unseen = mission.ext.unseen_decisions().len();
-        section("Decided without you", &if unseen > 0 { format!("{unseen} new · /mission decisions") } else { "/mission decisions".to_string() }, color);
-        for d in mission.ext.decisions.iter().rev().take(4) {
-            let state = if d.overruled.is_empty() { String::new() } else { format!(" · overruled: {}", d.overruled) };
-            dot_row(&format!("{} {} → {}{state}", d.id, d.question, d.decision), color);
-        }
-    }
-    let held = mission.ext.pending_held();
-    if !held.is_empty() {
-        section("Held for you", "/mission held", color);
-        for h in held {
-            dot_row(&format!("{} {} · {}", h.id, h.summary, h.reason), color);
-        }
-    }
-    let lines: Vec<&m::LineOfWork> = mission.ext.lines.iter().filter(|l| l.status == "active").collect();
-    if !lines.is_empty() {
-        section("Lines of work", "", color);
-        for l in lines {
-            let kill = if l.kill.is_empty() { String::new() } else { format!(" · kill if {}", l.kill) };
-            dot_row(&format!("{}{kill}", l.name), color);
-        }
-    }
-    let steers: Vec<&m::LogEntry> = mission.ext.log.iter().filter(|e| e.kind == "steer").collect();
-    if !steers.is_empty() {
-        section("Steering", "in the decision log for every agent", color);
-        for e in steers.iter().rev().take(3).collect::<Vec<_>>().into_iter().rev() {
-            dot_row(&format!("{} {}", m::clock(&e.at), e.text), color);
-        }
-    }
-    if !mission.ext.best.is_empty() {
-        section("Best so far", "", color);
-        dot_row(&mission.ext.best, color);
-    }
-    for (label, items) in [("Next", &mission.next_steps), ("Blocked by", &mission.blockers)] {
-        if items.is_empty() || mission.status == "done" {
-            continue;
-        }
-        section(label, "", color);
-        for item in items.iter().take(5) {
-            dot_row(item, color);
-        }
-        if items.len() > 5 {
-            write_out(&theme::status_note(&format!("  … +{} more", items.len() - 5), color));
-        }
+    crate::attention::set_session_dir(&agent.session_dir);
+    let shown = page::Shown { mission, face: crate::trail::Face::of(mission, "", &agent.runtime.cwd.display().to_string()).at_rest(true), items: page::own_items(), now: None, at: chrono::Utc::now() };
+    let width = out_width();
+    let mut lines = page::head(&shown, None, width, color);
+    lines.push(String::new());
+    lines.extend(page::body(&shown, width, color));
+    for line in lines {
+        write_out(&format!("{line}\n"));
     }
     write_out("\n");
     if mission.is_live() {
@@ -217,7 +87,7 @@ pub(crate) fn print_mission(agent: &Agent, color: bool) {
 /// `/mission` subcommands (name and arguments, description): the usage line
 /// and the composer's argument menu both come from here.
 pub(crate) const SUBCOMMANDS: &[(&str, &str)] = &[
-    ("status", "Show the mission, its lines, and what it waits on"),
+    ("status", "Print the mission here (/mission alone opens it full screen)"),
     ("edit [field value]", "Change the charter: goal, budget, done-when, mode"),
     ("pause", "Pause the running mission"),
     ("resume", "Continue a paused mission"),
@@ -227,8 +97,10 @@ pub(crate) const SUBCOMMANDS: &[(&str, &str)] = &[
     ("overrule <D1> <answer>", "Overrule a decision and redo the work after it"),
     ("held", "Actions held for your approval"),
     ("approve <id>", "Approve a held action"),
+    ("always <id>", "Approve it, and calls like it for this mission"),
     ("deny <id>", "Deny a held action"),
-    ("unattended on|off", "Let the mission run without asking"),
+    ("commands on|off", "Run commands in this project without asking while you are away"),
+    ("unattended on|off", "Decide questions without waiting for you"),
     ("config", "Show the mission settings"),
     ("seal <command>", "Add a check Meccha runs at the audit, hidden from agents"),
     ("unseal", "Remove the sealed checks"),
@@ -249,7 +121,8 @@ pub(crate) async fn mission_command(agent: &mut Agent, args: &str, verbose: bool
         out_note("No mission · /mission <goal> starts one", color);
     };
     match head.to_ascii_lowercase().as_str() {
-        "" | "status" | "show" => print_mission(agent, color),
+        "" => show_mission(agent, verbose, color).await?,
+        "status" | "show" => print_mission(agent, color),
         "help" => out_usage(&usage(), color),
         "clear" | "off" | "reset" => {
             if !has_mission {
@@ -298,6 +171,16 @@ pub(crate) async fn mission_command(agent: &mut Agent, args: &str, verbose: bool
                 out_ok(&format!("Charter updated · {}", change.unwrap_or_default()), color);
             }
         }
+        "commands" if !has_mission => needs_mission(color),
+        "commands" => {
+            let on = !matches!(rest.to_ascii_lowercase().as_str(), "off" | "no" | "false");
+            agent.allow_commands(on);
+            if on {
+                out_ok_hint("Commands in this project run while you are away", "pushes, deploys and messages still wait for you", color);
+            } else {
+                out_ok("Commands wait for you while you are away", color);
+            }
+        }
         "decisions" => decisions_command(agent, verbose, color).await?,
         "overrule" => {
             let (id, answer) = rest.split_once(char::is_whitespace).map(|(a, b)| (a.trim(), b.trim())).unwrap_or((rest, ""));
@@ -308,11 +191,14 @@ pub(crate) async fn mission_command(agent: &mut Agent, args: &str, verbose: bool
             }
         }
         "held" => held_command(agent, color).await?,
-        "approve" | "deny" => {
+        "approve" | "deny" | m::ALWAYS => {
+            if head.eq_ignore_ascii_case(m::ALWAYS) {
+                agent.allow_like_held(rest);
+            }
             if rest.is_empty() {
                 out_usage("/mission approve <id> · /mission deny <id>", color);
             } else {
-                resolve_held(agent, rest, head.eq_ignore_ascii_case("approve"), color).await?;
+                resolve_held(agent, rest, !head.eq_ignore_ascii_case("deny"), color).await?;
             }
         }
         "seal" if rest.is_empty() => out_usage("/mission seal <command> · a check Meccha runs itself at the audit, hidden from agents", color),
@@ -325,7 +211,11 @@ pub(crate) async fn mission_command(agent: &mut Agent, args: &str, verbose: bool
             out_ok("Sealed checks removed", color);
         }
         _ => {
+            let allowed = allow::worth_asking(agent.permissions.current_mode()) && allow::ask_commands(color).unwrap_or(false);
             agent.set_mission_goal(trimmed)?;
+            if allowed {
+                agent.allow_commands(true);
+            }
             out_ok_hint("Mission started", "Meccha works until an audit confirms the goal is met", color);
             run_one_interactive_turn(agent, trimmed, verbose, color).await;
         }
@@ -397,13 +287,6 @@ fn print_mission_settings(agent: &Agent, color: bool) {
 }
 
 /// The settings row `/config` shows.
-pub(crate) fn mission_settings_line(agent: &Agent) -> String {
-    let s = &agent.runtime.loaded.settings.missions;
-    let attended = s.deadline_secs(false);
-    let wait = if attended == 0 { "decided at once".to_string() } else { format!("wait {} while you're here", m::short_duration(attended as i64)) };
-    format!("{wait}, then {} advisers decide", s.collective())
-}
-
 async fn decisions_command(agent: &mut Agent, verbose: bool, color: bool) -> Result<()> {
     let decisions: Vec<m::DecisionRecord> = agent.state.mission.lock().unwrap().as_ref().map(|m| m.ext.decisions.clone()).unwrap_or_default();
     if decisions.is_empty() {
@@ -523,24 +406,27 @@ async fn held_command(agent: &mut Agent, color: bool) -> Result<()> {
 /// Approve (run it now, as the user) or deny a held action; the agent is
 /// told either way. The same as pressing it in `/inbox`.
 async fn resolve_held(agent: &mut Agent, id: &str, approve: bool, color: bool) -> Result<()> {
+    // Named by what it does; its id is for the shell.
+    let what = agent.state.mission.lock().unwrap().as_ref().and_then(|mi| mi.ext.held.iter().find(|h| h.id.starts_with(id)).map(|h| h.summary.trim_matches('`').to_string()));
+    let what = theme::truncate_visible(&what.unwrap_or_else(|| id.to_string()), out_width().saturating_sub(24).max(20));
     let Some((note, result, ok)) = agent.resolve_held_action(id, approve).await else {
         out_note(&format!("No held action {id} · /inbox lists them"), color);
         return Ok(());
     };
     agent.add_context_message(note);
     if let Some(refused) = result.strip_prefix("Not run: ").filter(|_| approve && !ok) {
-        out_err(&format!("{id} cannot run · {refused}"), color);
+        out_err(&format!("Not run · {what} · {refused}"), color);
     } else if approve {
         if ok {
-            out_ok(&format!("Approved {id} · ran it"), color);
+            out_ok(&format!("Allowed · ran {what}"), color);
         } else {
-            out_err(&format!("Approved {id} · it failed"), color);
+            out_err(&format!("Allowed, but it failed · {what}"), color);
         }
         for line in crate::tools::truncate_text(&result, 800).lines().take(12) {
             write_out(&format!("    {}\n", theme::paint_hex(theme::MUTED, line, color)));
         }
     } else {
-        out_ok(&format!("Denied {id}"), color);
+        out_ok(&format!("Denied · {what}"), color);
     }
     Ok(())
 }
@@ -613,11 +499,13 @@ pub(crate) async fn answer_command(agent: &mut Agent, args: &str, verbose: bool,
 }
 
 /// One line under the open-work strip when something is there to look at:
-/// `2 to review · /inbox` (decisions made without you, agents' reports).
+/// decisions made without you, else agents' reports.
 /// What needs you is the footer's.
 pub(crate) fn mission_review(agent: &Agent) -> Option<String> {
     let unseen = agent.state.mission.lock().unwrap().as_ref().map_or(0, |m| m.ext.unseen_decisions().len());
-    // Before anything reached Talk (or outside git), the mission's own count.
-    let n = super::inbox::to_review(agent).max(unseen);
-    (n > 0).then(|| format!("{n} to review · /inbox"))
+    if unseen > 0 {
+        return Some(format!("{unseen} decided without you · /mission decisions"));
+    }
+    let n = super::inbox::to_review(agent);
+    (n > 0).then(|| format!("{n} to read · /inbox history"))
 }

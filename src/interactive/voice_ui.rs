@@ -1,243 +1,10 @@
-//! Voice in the idle prompt, and `/voice`.
-//!
-//! The line editor cannot redraw by itself, so while someone speaks the
-//! prompt is a live region with the same rows in the same places: the text
-//! is wrapped by the terminal, as the line editor's is, and nothing moves
-//! when the words land and the editor takes over again.
+//! `/voice`: turning speech on, its settings, and what the engine should
+//! know about the project. The dictation itself is part of the prompt
+//! ([`crate::composer`]).
 
 use super::*;
-use crate::dictate::words::{self, Shown};
-use crate::dictate::{self, Dictation, Fed};
-use crate::input::{Key, KeyReader, LineEditor};
+use crate::dictate;
 use crate::voice::{DownloadEvent, Microphone, ModelOffer, Readiness};
-use std::ops::Range;
-
-/// What the prompt holds once a dictation is over.
-pub(crate) struct Spoken {
-    pub text: String,
-    pub cursor: usize,
-    /// A key pressed meanwhile that asks for more than editing.
-    pub action: Option<ComposerAction>,
-    /// Send it now (the person chose that).
-    pub send: bool,
-    /// Keeps keys unseen until the line editor reads again.
-    pub _quiet: crate::input::QuietTypeahead,
-}
-
-/// Speak into the idle prompt: a new dictation, or one that a turn handed
-/// over. The cursor is on the spacer row above the prompt; the last frame
-/// stays there until the next output.
-pub(crate) fn talk(shared: &Shared, mut slot: Option<Dictation>, mut editor: LineEditor, pressed: bool) -> Spoken {
-    let quiet = crate::input::quiet_typeahead();
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let mut ended = dictate::Ended::default();
-    if let Some(mut reader) = KeyReader::open() {
-        if slot.is_none() {
-            dictate::begin(&mut slot, &editor, pressed);
-        }
-        while slot.is_some() {
-            draw(shared, slot.as_ref(), &editor);
-            let fed = match reader.read(dictate::FRAME) {
-                Ok(Some(Key::BackTab)) => {
-                    let mut state = shared.state.lock().unwrap();
-                    state.mode = next_mode(state.mode, state.bypass_allowed);
-                    Fed::Used
-                }
-                Ok(Some(key)) => dictate::feed(&mut slot, &key, &mut editor),
-                Ok(None) => Fed::Used,
-                Err(()) => {
-                    if let Some(voice) = slot.take() {
-                        words::insert(&mut editor, &voice.words_so_far());
-                    }
-                    break;
-                }
-            };
-            let done = match fed {
-                Fed::Ended(done) => Some(done),
-                _ => dictate::tick(&mut slot, &mut editor),
-            };
-            if let Some(done) = done {
-                ended = done;
-                break;
-            }
-        }
-        let before = editor.text.clone();
-        let mut action = None;
-        for key in ended.keys {
-            match action_for(&key) {
-                Some(asked) => action = action.or(Some(asked)),
-                None if key == Key::Tab => editor.next_doubt(),
-                None => {
-                    if !crate::input::composer_edit(&mut editor, &key, &cwd) {
-                        let _ = editor.apply(&key);
-                    }
-                }
-            }
-        }
-        dictate::note_follows(&before, &editor.text);
-        draw(shared, None, &editor);
-        crate::input::release_live_region();
-        shared.state.lock().unwrap().doubts = editor.doubts.clone();
-        return Spoken { cursor: editor.cursor, text: editor.text, action, send: ended.send, _quiet: quiet };
-    }
-    Spoken { cursor: editor.cursor, text: editor.text, action: None, send: false, _quiet: quiet }
-}
-
-/// [`talk`], with the text the prompt was going to open with.
-pub(crate) fn speak(shared: &Shared, handed_over: Option<(Dictation, LineEditor)>, pending: Option<(String, usize)>, pressed: bool) -> Spoken {
-    let (voice, mut draft) = match handed_over {
-        Some((voice, draft)) => (Some(voice), draft),
-        None => (None, LineEditor::multiline()),
-    };
-    if let Some((text, cursor)) = pending {
-        // Unsent text a turn gave back goes before its draft.
-        let (joined, cursor) = if draft.text.is_empty() {
-            (text, cursor)
-        } else {
-            let joined = format!("{text}\n{}", draft.text);
-            let at = joined.len() - draft.text.len() + draft.cursor;
-            (joined, at)
-        };
-        draft.set(joined);
-        draft.cursor = cursor.min(draft.text.len());
-    }
-    draft.doubts.merge(&shared.state.lock().unwrap().doubts, &draft.text);
-    talk(shared, voice, draft, pressed)
-}
-
-/// Let someone still speaking finish before the screen goes to something
-/// that would not show the open microphone.
-pub(crate) fn finish_speaking(shared: &Shared, pending: &mut Option<(String, usize)>) {
-    if let Some(running) = crate::input::take_dictation() {
-        let said = speak(shared, Some(running), pending.take(), false);
-        *pending = (!said.text.trim().is_empty()).then_some((said.text, said.cursor));
-    }
-}
-
-fn action_for(key: &Key) -> Option<ComposerAction> {
-    match key {
-        Key::Ctrl('l') => Some(ComposerAction::ClearScreen),
-        Key::Ctrl('o') => Some(ComposerAction::Transcript),
-        Key::Ctrl('z') => Some(ComposerAction::Suspend),
-        Key::Ctrl('g') if crate::attention::oldest().is_some() => Some(ComposerAction::Attention),
-        _ => None,
-    }
-}
-
-fn draw(shared: &Shared, voice: Option<&Dictation>, editor: &LineEditor) {
-    let (cols, height, color) = (real_cols(), crate::input::terminal_height(), shared.color);
-    let mut state = shared.state.lock().unwrap();
-    state.width = composer_width();
-    let width = state.width;
-    let shown = voice.map(|v| v.shown(editor)).unwrap_or_else(|| Shown::of(editor));
-    let mode = |compact| mode_indicator(state.mode, compact).map(|(text, hex)| theme::paint_hex(hex, &text, color));
-    let status = match voice {
-        Some(voice) => voice.rows(width, mode(true).as_deref(), color),
-        None => dictate::status::after_rows(&editor.text, &editor.doubts, mode(false).as_deref(), width, color)
-            .unwrap_or_else(|| vec![footer(&state, &editor.text, color)]),
-    };
-    let open = voice.is_some_and(|v| v.open());
-    let room = height.saturating_sub(5 + status.len()).max(1);
-    let rows = rows_of(&shown.text, cols).len().min(room);
-    let frame = Frame {
-        shown: &shown,
-        least_rows: voice.map_or(rows, |v| v.steady_rows(rows, cols)).min(room),
-        placeholder: if open { "" } else { &state.placeholder },
-        status: &status,
-        open,
-    };
-    let (lines, wrapped) = frame.lines(cols, width, room, color);
-    let below = lines[2..].iter().map(|line| layout_rows(line, cols)).sum::<usize>().saturating_sub(1);
-    state.drawn_below = state.drawn_below.max(below);
-    drop(state);
-    crate::input::set_wrapped_region(lines, wrapped);
-}
-
-/// The prompt as the live region draws it.
-struct Frame<'a> {
-    shown: &'a Shown,
-    least_rows: usize,
-    placeholder: &'a str,
-    status: &'a [String],
-    open: bool,
-}
-
-/// Where each screen row of the prompt's text begins, in bytes, as the line
-/// editor lays it out: the chevron takes the first two columns, and a text
-/// that fills its last row leaves the cursor on the next one.
-fn rows_of(text: &str, cols: usize) -> Vec<usize> {
-    let mut starts = vec![0];
-    let mut col = theme::str_width(RAW_PROMPT);
-    for (at, ch) in text.char_indices() {
-        if ch == '\n' {
-            starts.push(at + 1);
-            col = 0;
-            continue;
-        }
-        let w = if ch == '\t' { TAB_STOP - (col % TAB_STOP) } else { theme::char_width(ch) };
-        col += w;
-        if col > cols {
-            starts.push(at);
-            col = w;
-        }
-    }
-    if col >= cols {
-        starts.push(text.len());
-    }
-    starts
-}
-
-impl Frame<'_> {
-    /// The region's lines and which of them the terminal wraps. At most
-    /// `room` rows of text: the ones around the cursor.
-    fn lines(&self, cols: usize, width: usize, room: usize, color: bool) -> (Vec<String>, Range<usize>) {
-        let tint = if self.open { theme::MODE_VOICE } else { theme::SUBTLE };
-        let mut lines = vec![String::new(), rule(width, tint, color)];
-        let text = self.shown.text.as_str();
-        let chevron = theme::paint_bold(theme::BRAND, theme::glyph::POINTER, color);
-        let starts = rows_of(text, cols);
-        let (from, to) = if starts.len() > room {
-            let row = starts.iter().rposition(|at| *at <= self.shown.cursor).unwrap_or(0);
-            let first = (row + 1).saturating_sub(room);
-            let cut = |at: usize| text[..at].strip_suffix('\n').map_or(at, str::len);
-            (starts[first], starts.get(first + room).map_or(text.len(), |at| cut(*at)))
-        } else {
-            (0, text.len())
-        };
-        let mut at = from;
-        let mut rows = 0;
-        for piece in text[from..to].split('\n') {
-            let mut line = if at == 0 { format!("{chevron} ") } else { String::new() };
-            line.push_str(&self.paint(at, at + piece.len(), color));
-            if text.is_empty() && !self.placeholder.is_empty() {
-                line = format!("{chevron} {}", theme::paint_hex(theme::MUTED, &theme::truncate_visible(self.placeholder, width.saturating_sub(3)), color));
-            }
-            rows += layout_rows(&line, cols);
-            lines.push(line);
-            at += piece.len() + 1;
-        }
-        let wrapped = 2..lines.len();
-        for _ in rows..self.least_rows {
-            lines.push(String::new());
-        }
-        lines.push(rule(width, tint, color));
-        lines.extend(self.status.iter().map(|row| theme::truncate_visible(row, width)));
-        (lines, wrapped)
-    }
-
-    /// Bytes `from..to` of the text, with the cursor's cell if it is there.
-    fn paint(&self, from: usize, to: usize, color: bool) -> String {
-        let Shown { text, cursor, marks } = self.shown;
-        let plain = |text: &str| if color { highlight_mentions(text) } else { text.to_string() };
-        let paint = |from: usize, to: usize| words::paint(&text[from..to], from, marks, color, &plain);
-        if !(from..=to).contains(cursor) {
-            return paint(from, to);
-        }
-        let under = text[*cursor..to].chars().next();
-        let after = cursor + under.map_or(0, char::len_utf8);
-        format!("{}\x1b[7m{}\x1b[27m{}", paint(from, *cursor), under.unwrap_or(' '), paint(after, to))
-    }
-}
 
 // ── What the engine should know about this project ──────────────────────────
 
@@ -366,34 +133,25 @@ fn offered(offer: &ModelOffer, color: bool) -> bool {
     matches!(dialog.select(&spec), crate::select::SelectOutcome::Chosen { index: 0, .. })
 }
 
-/// `  ⠋ Downloading the speech model ━━━━━───── 42% · 62 of 148 MB · esc to pause`
-fn download_row(done: u64, total: u64, width: usize, color: bool) -> String {
-    const BAR: usize = 20;
-    let part = if total == 0 { 0.0 } else { (done as f64 / total as f64).min(1.0) };
-    let full = (part * BAR as f64).round() as usize;
-    let bar = format!("{}{}", theme::paint_hex(theme::BRAND, &"━".repeat(full), color), theme::paint_hex(theme::SUBTLE, &"─".repeat(BAR - full), color));
-    let head = theme::paint_hex(theme::TEXT, "Downloading", color);
-    let percent = format!("{:>3}%", (part * 100.0).floor() as u64);
-    let amount = theme::paint_hex(theme::MUTED, &format!("{} of {}", megabytes(done).trim_end_matches(" MB").trim_end_matches(" GB"), megabytes(total)), color);
-    let esc = theme::key_hints(&[("esc", "to pause")], color);
-    let sep = theme::paint_hex(theme::MUTED, " · ", color);
-    let rows = [
-        format!("  {head} {bar} {percent}{sep}{amount}{sep}{esc}"),
-        format!("  {head} {percent}{sep}{amount}{sep}{esc}"),
-        format!("  {head} {percent}{sep}{esc}"),
-    ];
-    rows.iter().find(|row| theme::visible_width(row) <= width).unwrap_or(&rows[2]).clone()
+/// `Downloading the speech model   42% · 62 of 148 MB · 9s · esc to pause`
+/// over a line that fills.
+fn downloading(done: u64, total: u64, started: std::time::Instant) -> (Working, State) {
+    let part = if total == 0 { 0.0 } else { (done as f32 / total as f32).min(1.0) };
+    let amount = format!("{} of {}", megabytes(done).trim_end_matches(" MB").trim_end_matches(" GB"), megabytes(total));
+    let facts = vec![format!("{}%", (part * 100.0).floor() as u64), amount];
+    let working = Working { started, facts, ..Working::new("Downloading the speech model", "esc to pause") };
+    (working, State::Filled { since: started, from: 0.0, to: part, at: std::time::Instant::now() })
 }
 
 /// Fetch the model with a progress row. True when it is ready to use.
 async fn download(color: bool) -> bool {
-    let input = crate::input::TurnInput::start(false);
+    let input = crate::input::TurnInput::start(true);
     let session = input.as_ref().map(|input| input.session());
     let mut download = dictate::engine().download();
-    let show = |row: String| {
-        if crate::input::set_bottom_line(Some(row)) {
-            crate::input::draw_bottom_line();
-        }
+    let started = std::time::Instant::now();
+    let show = |(working, state): (Working, State)| {
+        crate::composer::work(working, state);
+        crate::input::draw_bottom_line();
     };
     let mut got = (0u64, 0u64);
     let end = {
@@ -409,9 +167,9 @@ async fn download(color: bool) -> bool {
                 event = download.next() => match event {
                     Some(DownloadEvent::Progress { done, total }) => {
                         got = (done, total);
-                        show(download_row(done, total, out_width(), color));
+                        show(downloading(done, total, started));
                     }
-                    Some(DownloadEvent::Checking) => show(format!("  {}", theme::paint_hex(theme::TEXT, "Checking the download…", color))),
+                    Some(DownloadEvent::Checking) => show((Working { started, ..Working::new("Checking the download", "") }, State::Working { since: started })),
                     Some(DownloadEvent::Done) => break Ok(true),
                     Some(DownloadEvent::Failed(error)) => break Err(error),
                     None => break Ok(false),
@@ -421,7 +179,6 @@ async fn download(color: bool) -> bool {
         }
     };
     drop(download);
-    crate::input::clear_bottom_line();
     drop(input);
     match end {
         Ok(true) => return true,
@@ -610,38 +367,6 @@ fn choose_language(color: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dictate::words::Look;
-
-    fn frame(text: &str, cursor: usize, cols: usize, room: usize) -> Vec<String> {
-        let shown = Shown { text: text.into(), cursor, marks: vec![(0..0, Look::Changing)] };
-        let status = vec!["  status".to_string()];
-        let frame = Frame { shown: &shown, least_rows: 1, placeholder: "Try it", status: &status, open: false };
-        frame.lines(cols, cols - 1, room, false).0.iter().map(|l| strip_ansi(l)).collect()
-    }
-
-    #[test]
-    fn the_prompt_keeps_the_line_editors_rows() {
-        let rule = "─".repeat(19);
-        assert_eq!(frame("", 0, 20, 10), ["", &rule, "❯ Try it", &rule, "  status"]);
-        assert_eq!(frame("one\ntwo", 7, 20, 10), ["", &rule, "❯ one", "two ", &rule, "  status"]);
-        // 18 characters fill the first row; the cursor's cell opens the next.
-        let full = "a".repeat(18);
-        let lines = frame(&full, 18, 20, 10);
-        assert_eq!(layout_rows(&lines[2], 20), 2);
-        assert_eq!(layout_rows(&lines[2], 20), layout_end_row(&format!("{RAW_PROMPT}{full}"), 20) + 1);
-    }
-
-    #[test]
-    fn a_text_taller_than_the_screen_shows_the_rows_around_the_cursor() {
-        let text = (0..12).map(|n| format!("row {n}")).collect::<Vec<_>>().join("\n");
-        let lines = frame(&text, text.len(), 20, 3);
-        assert_eq!(&lines[2..5], ["row 9", "row 10", "row 11 "]);
-        let lines = frame(&text, 0, 20, 3);
-        assert_eq!(&lines[2..5], ["❯ row 0", "row 1", "row 2"]);
-        let long = "word ".repeat(40);
-        let lines = frame(&long, long.len(), 20, 4);
-        assert_eq!(lines[2..lines.len() - 2].iter().map(|l| layout_rows(l, 20)).sum::<usize>(), 4, "{lines:?}");
-    }
 
     #[test]
     fn languages_are_found_by_name_code_and_locale() {
@@ -654,11 +379,14 @@ mod tests {
 
     #[test]
     fn the_download_row_fits_and_counts() {
+        let started = std::time::Instant::now();
+        let (working, state) = downloading(62_000_000, 148_000_000, started);
+        assert!(matches!(state, State::Filled { to, .. } if (0.41..0.42).contains(&to)));
         for width in [40, 60, 100] {
-            let row = download_row(62_000_000, 148_000_000, width, false);
-            assert!(theme::visible_width(&row) <= width, "{row}");
-            assert!(row.contains("41%") && row.contains("esc"), "{row}");
+            let row = working.row(width, false, started).0;
+            assert!(theme::str_width(&row) <= width && row.contains("esc to pause"), "{row}");
         }
-        assert_eq!(megabytes(1_620_000_000), "1.6 GB");
+        let row = working.row(100, false, started).0;
+        assert!(row.contains("41% · 62 of 148 MB"), "{row}");
     }
 }

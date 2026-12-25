@@ -1,6 +1,7 @@
 //! Bash tool with timeout, truncation, saved overflow, and background tasks.
 
 use super::{human_bytes, line_preview, thousands, BackgroundTask, ToolContext, ToolOutcome};
+use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::fs;
 use std::process::Stdio;
@@ -140,13 +141,18 @@ pub fn take_partial_output() -> Option<String> {
     PARTIAL_OUTPUT.lock().unwrap().take()
 }
 
-/// The last `max` bytes of a file (empty when it can't be read).
-/// How long a new background command is watched before its result is
+/// The longest a new background command is watched before its result is
 /// returned, so a command that dies at startup is reported as failed.
 const BACKGROUND_SETTLE: Duration = Duration::from_millis(1500);
+/// Once it has printed something and then nothing for this long, it is
+/// under way: its result is returned without waiting for the rest.
+const BACKGROUND_QUIET: Duration = Duration::from_millis(200);
+/// How often a new background command is looked at.
+const BACKGROUND_POLL: Duration = Duration::from_millis(20);
 /// Output of a new background command shown in its start result.
 const BACKGROUND_EARLY_BYTES: usize = 4_000;
 
+/// The last `max` bytes of a file (empty when it can't be read).
 fn file_tail(path: &std::path::Path, max: usize) -> Vec<u8> {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = fs::File::open(path) else {
@@ -162,44 +168,14 @@ fn file_tail(path: &std::path::Path, max: usize) -> Vec<u8> {
     buf
 }
 
-/// The last `max` non-empty lines of raw terminal output: carriage returns
-/// keep only the text after them (progress bars), ANSI escapes are dropped.
+/// The last `max` non-empty lines of raw terminal output, as a terminal
+/// would show them (a progress bar in its last state).
 pub(crate) fn output_tail(bytes: &[u8], max: usize) -> Vec<String> {
-    let text = String::from_utf8_lossy(bytes);
-    let mut lines: Vec<String> = text
-        .split('\n')
-        .map(|line| {
-            let line = line.trim_end_matches('\r');
-            let line = line.rsplit('\r').next().unwrap_or("");
-            strip_escapes(line).replace('\t', "    ").trim_end().to_string()
-        })
-        .filter(|line| !line.trim().is_empty())
-        .collect();
+    let text = meccha_stage::clean::clean(&String::from_utf8_lossy(bytes));
+    let mut lines: Vec<String> = text.split('\n').map(|line| line.trim_end().to_string()).filter(|line| !line.is_empty()).collect();
     let skip = lines.len().saturating_sub(max);
     lines.drain(..skip);
     lines
-}
-
-fn strip_escapes(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        if !ch.is_control() {
-            out.push(ch);
-        }
-    }
-    out
 }
 
 fn benign_exit_one(command: &str) -> bool {
@@ -400,7 +376,11 @@ fn run_dir(ctx: &ToolContext) -> Result<(std::path::PathBuf, Option<String>), To
     Ok((stand_in, Some(note)))
 }
 
-pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn run_bash<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(run_bash_unboxed(ctx, input))
+}
+
+async fn run_bash_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let (dir, dir_note) = match run_dir(ctx) {
         Ok(found) => found,
         Err(outcome) => return outcome,
@@ -469,7 +449,8 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
         };
         let child = if managed {
             drop((log_file, stderr_file));
-            crate::daemon::jobs::spawn_managed(&ctx.session_dir, dir, &ctx.session_id, &id, command, &description, &output_path)
+            let run = crate::tools::sandbox::as_shell_line(ctx, command, input);
+            crate::daemon::jobs::spawn_managed(&ctx.session_dir, dir, &ctx.session_id, &id, command, run.as_deref(), &description, &output_path)
                 .map(|(child, _)| child)
         } else {
             crate::tools::sandbox::bash(ctx, command, input)
@@ -496,8 +477,11 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
         let waiter_slot = child_slot.clone();
         let waiter_status = status.clone();
         tokio::spawn(async move {
+            let born = Instant::now();
             loop {
-                tokio::time::sleep(Duration::from_millis(150)).await;
+                // Closely while its start is watched, then now and then.
+                let pause = if born.elapsed() < BACKGROUND_SETTLE { BACKGROUND_POLL } else { Duration::from_millis(150) };
+                tokio::time::sleep(pause).await;
                 let mut guard = waiter_slot.lock().unwrap();
                 let done = if let Some(child) = guard.as_mut() {
                     match child.try_wait() {
@@ -544,9 +528,17 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
         // A command that fails at startup (port in use, missing module, typo)
         // exits within moments: wait briefly so the result says so, rather
         // than reporting it as running while the model goes on to use it.
+        // One that has said what it has to say is not waited for any longer.
         let settle = Instant::now();
+        let mut printed = (0u64, settle);
         while settle.elapsed() < BACKGROUND_SETTLE && status.lock().unwrap().as_str() == "running" {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let size = fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
+            if size != printed.0 {
+                printed = (size, Instant::now());
+            } else if size > 0 && printed.1.elapsed() >= BACKGROUND_QUIET {
+                break;
+            }
+            tokio::time::sleep(BACKGROUND_POLL).await;
         }
         let state = status.lock().unwrap().clone();
         let early = file_tail(&output_path, BACKGROUND_EARLY_BYTES);
@@ -570,6 +562,9 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
         }
         if !early.is_empty() {
             text.push_str(&format!("\nOutput so far:\n{early}"));
+        }
+        if let Some(rest) = BACKGROUND_SETTLE.checked_sub(settle.elapsed()) {
+            tokio::spawn(report_early_failure(ctx.session_id.clone(), id, status, output_path, read_offset, seen, rest));
         }
         return ToolOutcome::ok(text);
     }
@@ -693,6 +688,39 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
         out.output.push_str(&format!("\n[sandbox: {label}]"));
     }
     out
+}
+
+/// A background command whose start was reported before the whole settle
+/// time (`rest` of it is left) may still fail within it: the agent is told
+/// before its next step, unless it has looked at the command since.
+async fn report_early_failure(
+    session: String,
+    id: String,
+    status: Arc<Mutex<String>>,
+    output: std::path::PathBuf,
+    read_offset: Arc<std::sync::atomic::AtomicU64>,
+    seen: u64,
+    rest: Duration,
+) {
+    let until = Instant::now() + rest;
+    let state = loop {
+        let state = status.lock().unwrap().clone();
+        if state != "running" {
+            break state;
+        }
+        if Instant::now() >= until {
+            return;
+        }
+        tokio::time::sleep(BACKGROUND_POLL).await;
+    };
+    let offset = std::sync::atomic::Ordering::SeqCst;
+    if matches!(state.as_str(), "exited 0" | "stopped") || read_offset.load(offset) != seen {
+        return;
+    }
+    let tail = file_tail(&output, BACKGROUND_EARLY_BYTES);
+    read_offset.store(fs::metadata(&output).map(|m| m.len()).unwrap_or(seen), offset);
+    let tail = String::from_utf8_lossy(&tail).trim_end().to_string();
+    super::registry::post_notice(&session, format!("<background-task id=\"{id}\" status=\"{state}\">\nThe background command {id} failed right after it started.\nOutput:\n{tail}\n</background-task>"));
 }
 
 /// The longest a foreground command may run.
@@ -821,6 +849,25 @@ mod tests {
         let next = execute_tool(&ctx, "BashOutput", &json!({"task_id": "bg_2"})).await;
         assert!(!next.output.split("New output:").nth(1).unwrap_or("").contains("listening"), "{}", next.output);
         let _ = execute_tool(&ctx, "TaskStop", &json!({"task_id": "bg_2"})).await;
+    }
+
+    #[tokio::test]
+    async fn a_background_start_returns_once_the_command_has_spoken() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = test_context(dir.path());
+        ctx.session_id = format!("bg-start-{}", uuid::Uuid::new_v4().simple());
+        let started = Instant::now();
+        let server = execute_tool(&ctx, "Bash", &json!({"command": "echo listening; sleep 30", "run_in_background": true})).await;
+        assert!(server.output.contains("listening") && !server.is_error, "{}", server.output);
+        assert!(started.elapsed() < Duration::from_millis(1200), "{:?}", started.elapsed());
+        let _ = execute_tool(&ctx, "TaskStop", &json!({"task_id": "bg_1"})).await;
+        // It spoke, went quiet, and then failed: that still reaches the agent.
+        let late = execute_tool(&ctx, "Bash", &json!({"command": "echo starting; sleep 0.7; echo 'port in use' >&2; exit 1", "run_in_background": true})).await;
+        assert!(late.output.starts_with("Command started in the background."), "{}", late.output);
+        assert!(!crate::tools::registry::has_notices(&ctx.session_id), "a stopped command is no failure");
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let told = crate::tools::registry::take_notices(&ctx.session_id).join("\n");
+        assert!(told.contains("bg_2") && told.contains("exited 1") && told.contains("port in use"), "{told}");
     }
 
     #[tokio::test]

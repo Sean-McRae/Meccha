@@ -31,6 +31,7 @@
 //! `Cursor` at all.
 
 use super::actions::common::{element_coordinates, CdpSession};
+use super::host::still_cursor;
 use super::cdp::{CdpClient, CdpError, EventFilter, EventStream, Sent};
 use super::input::frames::frame_box;
 use super::session::{BrowserEvent, TargetRegistry};
@@ -52,9 +53,12 @@ pub enum Show {
     Always,
 }
 
-/// The longest an action waits for the cursor to arrive.
-pub const GLIDE_MAX: Duration = Duration::from_millis(100);
-const GLIDE_MIN: Duration = Duration::from_millis(70);
+/// The longest an action waits for the cursor to arrive: long enough to be
+/// followed by eye across a wide page.
+pub const GLIDE_MAX: Duration = Duration::from_millis(220);
+const GLIDE_MIN: Duration = Duration::from_millis(120);
+/// The same for the steps of one call, which nobody follows one by one.
+const GLIDE_BRISK: Duration = Duration::from_millis(80);
 /// Input that jumps is drawn as a short glide nobody waits for.
 const CATCH_UP: Duration = Duration::from_millis(90);
 const FRAME: Duration = Duration::from_millis(16);
@@ -131,6 +135,8 @@ struct State {
     /// Pictures being taken or watched by the agent, fast batches running.
     covered: usize,
     quiet: usize,
+    /// Calls of several steps running.
+    brisk: usize,
     /// Input commands not yet answered, and since when there are any.
     busy: usize,
     busy_since: Option<Instant>,
@@ -255,7 +261,22 @@ impl Drop for Covered {
     }
 }
 
+/// Keeps the glides short until dropped.
+pub struct Brisk(Arc<Cursor>);
+
+impl Drop for Brisk {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().brisk -= 1;
+    }
+}
+
 impl Cursor {
+    /// Several steps come in one call: do not linger over each.
+    pub fn brisk(self: &Arc<Self>) -> Brisk {
+        self.state.lock().unwrap().brisk += 1;
+        Brisk(self.clone())
+    }
+
     /// The cursor for a browser that has just started, and the task that
     /// draws it; `None` when there is nobody to see it.
     pub(crate) fn start(
@@ -294,13 +315,13 @@ impl Cursor {
         }
         let from = st.at(now);
         let far = (to.0 - from.0).hypot(to.1 - from.1);
-        if st.hidden() || far < 1.0 {
+        if st.hidden() || far < 1.0 || still_cursor() {
             st.head_for(to, Duration::ZERO, now);
             drop(st);
             self.wake.notify_one();
             return Duration::ZERO;
         }
-        let wait = (GLIDE_MIN + Duration::from_secs_f64(far / 10_000.0)).min(GLIDE_MAX);
+        let wait = (GLIDE_MIN + Duration::from_secs_f64(far / 10_000.0)).min(if st.brisk > 0 { GLIDE_BRISK } else { GLIDE_MAX });
         st.head_for(to, wait + lead, now);
         drop(st);
         self.wake.notify_one();
@@ -346,6 +367,8 @@ impl Cursor {
     /// Input on its way to the page. Nothing waits for this.
     fn input(self: &Arc<Self>, sid: Option<&str>, to: Option<Point>, held: Option<bool>, cue: Option<Cue>) -> Covered {
         let now = Instant::now();
+        let still = still_cursor();
+        let cue = cue.filter(|_| !still);
         // A frame of another process has coordinates of its own; the action
         // has said where on the page it is.
         let page = to.and(sid).filter(|s| self.registry.by_session(s).is_some_and(|t| t.is_page()));
@@ -358,13 +381,13 @@ impl Cursor {
             // Already on its way there, or there.
             if (st.to.0 - to.0).hypot(st.to.1 - to.1) >= 1.0 {
                 let at = st.at(now);
-                let jump = (at.0 - to.0).hypot(at.1 - to.1) > 40.0 && !st.hidden();
+                let jump = (at.0 - to.0).hypot(at.1 - to.1) > 40.0 && !st.hidden() && !still;
                 st.head_for(to, if jump { CATCH_UP } else { Duration::ZERO }, now);
             }
         }
         if let Some(down) = held {
             st.held = down;
-            st.press = if down { Some(now) } else { st.press };
+            st.press = if down && !still { Some(now) } else { st.press };
         }
         if let Some(c) = cue {
             st.cue = Some((c, now));
@@ -890,6 +913,11 @@ addEventListener('mousemove', () => { moves++; open = true; ch.port2.postMessage
         }
         tokio::time::sleep(GLIDE_MAX + lead).await;
         assert_eq!(c.head_for("s", (30.0, 20.0), lead), Duration::ZERO, "there already");
+        let brisk = c.brisk();
+        assert!(c.head_for("s", (1900.0, 1000.0), lead) <= GLIDE_BRISK, "one of several steps");
+        drop(brisk);
+        c.head_for("s", (30.0, 20.0), lead);
+        tokio::time::sleep(GLIDE_MAX + lead).await;
         let quiet = c.quiet();
         assert_eq!(c.head_for("s", (900.0, 20.0), lead), Duration::ZERO, "a fast batch");
         drop(quiet);

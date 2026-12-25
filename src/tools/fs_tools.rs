@@ -255,13 +255,7 @@ fn read_image(ctx: &ToolContext, path: &Path, bytes: &[u8], (media_type, width, 
     ToolOutcome {
         output: format!("{about}. {IMAGE_ATTACHED}"),
         is_error: false,
-        image: Some(crate::provider::Block::Image {
-            media_type: media_type.to_string(),
-            data: base64(bytes),
-            source: shown,
-            width,
-            height,
-        }),
+        image: Some(super::picture::block(bytes, media_type, shown, width, height)),
     }
 }
 
@@ -600,6 +594,28 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             ))
         }
     }
+}
+
+/// Saves a file a tool made (a picture, data): the rules of Write for what
+/// may be replaced, its checkpoint, its place in what was edited.
+pub(super) fn save_made(ctx: &ToolContext, path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if path.is_dir() {
+        return Err(format!("'{}' is a directory, not a file.", path.display()));
+    }
+    if let Some(outcome) = fs::metadata(path).ok().and_then(|meta| not_regular(ctx, path, &meta)) {
+        return Err(outcome.output);
+    }
+    if path.exists() && !ctx.state.read_files.lock().unwrap().contains(path) {
+        return Err(format!("'{}' already exists and was not opened in this session. Read it first, or give another name.", rel_display(&ctx.cwd, path)));
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Cannot create directory {}: {e}", parent.display()))?;
+    }
+    checkpoint_file(ctx, path).map_err(|e| format!("Cannot create checkpoint for {}: {e}", path.display()))?;
+    replace_contents(path, bytes).map_err(|e| format!("Cannot write {}: {e}. The file was left as it was.", path.display()))?;
+    ctx.state.read_files.lock().unwrap().insert(path.to_path_buf());
+    ctx.state.mark_edited(&path.to_path_buf());
+    Ok(())
 }
 
 /// Memory files pass through the memory guard: harness-written files are

@@ -79,7 +79,7 @@
     const e = o.e;
     if (!o.c) return (e.getAttribute('aria-label') || e.innerText || e.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 240);
     let s = `${role(e)} "${(names(e)[0] || '').slice(0, 120)}"`;
-    if (e.matches('input,textarea') && !/checkbox|radio|file|password/.test(e.type) && e.value) s += ` = "${e.value.slice(0, 80)}"`;
+    if (e.matches('input,textarea') && !/checkbox|radio|file|password/.test(e.type) && !/(current|new)-password/i.test(e.getAttribute('autocomplete') || '') && e.value) s += ` = "${e.value.slice(0, 80)}"`;
     if (e.matches('a[href]')) s += ` ${e.href.startsWith(location.origin) ? e.href.slice(location.origin.length) : e.href}`.slice(0, 160);
     const r = row(e);
     return r && o.k > 0 || keep.length > 1 && r ? `${s} in "${r.slice(0, 80)}"` : s;

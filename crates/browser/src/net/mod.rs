@@ -50,6 +50,7 @@ pub mod apis;
 pub mod console;
 pub mod downloads;
 pub mod fetch;
+pub mod files;
 pub mod har;
 pub mod permissions;
 pub mod security;
@@ -469,6 +470,7 @@ pub async fn on_session_start(
         tasks: Mutex::new(Vec::new()),
     });
     net.tabs.seed(instance);
+    net.add_task(files::judge(state, instance));
     // Lifecycle listener first, so nothing created from here on is missed.
     net.add_task(tokio::spawn(watch_browser_events(
         Arc::downgrade(state),
@@ -545,7 +547,7 @@ pub async fn on_tab_created(state: &Arc<DaemonState>, target_id: &str, url: &str
         pages::start::show(&inst, target_id).await;
     }
     net.downloads.attach_to_target(&inst, target_id).await;
-    security::on_tab_created(&inst, target_id, url).await;
+    security::on_tab_created(state, &inst, target_id, url).await;
 }
 
 /// browser-use `NavigationCompleteEvent` for a tab: the downloads watchdog's
@@ -560,7 +562,7 @@ pub async fn on_navigation_complete(state: &Arc<DaemonState>, target_id: &str, u
     net.downloads
         .on_navigation_complete(&inst, target_id, url)
         .await;
-    security::on_navigation_complete(&inst, target_id, url).await;
+    security::on_navigation_complete(state, &inst, target_id, url).await;
 }
 
 /// browser-use DownloadsWatchdog `on_BrowserStateRequestEvent`: every

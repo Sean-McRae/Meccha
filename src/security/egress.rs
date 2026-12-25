@@ -537,6 +537,15 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+/// Where an address of that kind is, in words.
+pub fn kind_words(kind: &str) -> &'static str {
+    match kind {
+        "loopback" => "this computer",
+        "private network" => "your private network",
+        _ => "an internal address",
+    }
+}
+
 /// What kind of private address `ip` is, or `None` for a public one.
 pub fn private_kind(ip: IpAddr) -> Option<&'static str> {
     match ip {

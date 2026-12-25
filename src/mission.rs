@@ -35,7 +35,9 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+pub mod chosen;
 pub mod collective;
+pub mod grants;
 
 fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
@@ -459,6 +461,41 @@ pub struct HeldAction {
     pub status: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub result: String,
+    /// What the user may allow beyond this one call.
+    #[serde(default, skip_serializing_if = "Reach::is_once")]
+    pub reach: Reach,
+}
+
+/// How far an approval of a held call may go.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reach {
+    /// This call only: it leaves the project (a push, a message, a deploy)
+    /// or was stopped for what it would send.
+    #[default]
+    Once,
+    /// Calls like it may be allowed for the mission.
+    Like,
+    /// A command that works inside the project: "approve all" covers it too.
+    Project,
+}
+
+/// The decision that approves a held call and calls like it for the rest of
+/// the mission.
+pub const ALWAYS: &str = "always";
+
+impl Reach {
+    /// The reach recorded with a held call, checked against the call itself:
+    /// what leaves the project is approved one at a time, whatever its
+    /// record says.
+    pub fn for_call(self, tool: &str, input: &Value, cwd: &Path) -> Reach {
+        let within = |p: &Path| p.starts_with(cwd);
+        if !self.is_once() && crate::permissions::external_effect(tool, input, cwd, &within).is_some() { Reach::Once } else { self }
+    }
+
+    pub fn is_once(&self) -> bool {
+        *self == Reach::Once
+    }
 }
 
 /// A line of work with its own kill criterion.
@@ -563,6 +600,12 @@ pub struct Extras {
     /// Charter version the last shift saw.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub charter_seen: u64,
+    /// What was done in each slice of its time (`trail`).
+    #[serde(default, skip_serializing_if = "crate::trail::Ribbon::is_empty")]
+    pub ribbon: crate::trail::Ribbon,
+    /// What the user allowed this mission to do without asking.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<grants::MissionGrant>,
     /// The organization running this mission (`crate::org`), once its
     /// charter asked for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1200,6 +1243,7 @@ pub fn ask(mission: &mut Mission, mut questions: Vec<PendingQuestion>, deadline_
             mission.ext.record("assumption", "agent", &format!("{} {}: assumed \"{}\" (benign, not asked)", q.id, q.question, q.default));
             lines.push(format!("{} (benign): not asked. Assumed \"{}\" and logged it; continue with it.", q.id, q.default));
         } else if q.impact == "critical" && !q.reversible {
+            beat(mission, crate::trail::Beat::NeedsYou);
             q.status = "awaiting_human".into();
             mission.ext.record("question", "agent", &format!("{} {} (critical, irreversible: waits for the human)", q.id, q.question));
             lines.push(format!(
@@ -1207,6 +1251,7 @@ pub fn ask(mission: &mut Mission, mut questions: Vec<PendingQuestion>, deadline_
                 q.id
             ));
         } else {
+            beat(mission, crate::trail::Beat::NeedsYou);
             mission.ext.record("question", "agent", &format!("{} {}", q.id, q.question));
             let when = if deadline_secs == 0 {
                 if unattended { "now (no one is attending this mission)".to_string() } else { "now".to_string() }
@@ -1395,9 +1440,15 @@ pub fn record_decision(mission: &mut Mission, mut record: DecisionRecord) -> Str
 
 // ───────────────────────────── held actions ─────────────────────────────
 
+/// Count `beat` in the mission's ribbon, now.
+pub fn beat(mission: &mut Mission, beat: crate::trail::Beat) {
+    let since = parse_time(&mission.created_at).map_or(0, |t| (chrono::Utc::now() - t).num_seconds());
+    mission.ext.ribbon.add(since, beat);
+}
+
 /// Mirror an action queued with `daemon::held::hold` (id `id`) in the
 /// ledger, so every agent sees it is held. Returns the tool result.
-pub fn hold(mission: &mut Mission, id: &str, tool: &str, input: &Value, reason: &str) -> String {
+pub fn hold(mission: &mut Mission, id: &str, tool: &str, input: &Value, reason: &str, reach: Reach) -> String {
     let summary = held_summary(tool, input);
     if let Some(existing) = mission.ext.held.iter().find(|h| h.status == "pending" && h.tool == tool && h.input == *input) {
         return format!(
@@ -1406,6 +1457,7 @@ pub fn hold(mission: &mut Mission, id: &str, tool: &str, input: &Value, reason: 
         );
     }
     mission.ext.record("held", "harness", &format!("{id} {summary}: {reason}"));
+    beat(mission, crate::trail::Beat::NeedsYou);
     mission.ext.held.push(HeldAction {
         id: id.to_string(),
         tool: tool.to_string(),
@@ -1415,10 +1467,11 @@ pub fn hold(mission: &mut Mission, id: &str, tool: &str, input: &Value, reason: 
         at: now_iso(),
         status: "pending".into(),
         result: String::new(),
+        reach,
     });
     mission.touch();
     format!(
-        "{}\nDuring a mission no one takes irreversible or external actions in the user's absence, so it did not run; it is queued as {id} for the user to approve or deny (/mission held), and they were notified. Do not retry it or work around it; continue with everything else and prepare so it can be applied the moment it is approved.",
+        "{}\nIt needs the user, who is not there to decide, so it did not run; it is queued as {id} for them to approve or deny, and they were notified. Do not retry it or work around it; continue with everything else and prepare so it can be applied the moment it is approved.",
         held_line(id, &summary, reason)
     )
 }
@@ -1550,6 +1603,18 @@ pub fn is_notice(text: &str) -> bool {
     text.starts_with(FROM_AN_AGENT) || (text.starts_with("<held-action ") && text.ends_with("</held-action>"))
 }
 
+/// A delivered message as a person reads it: what Meccha wrote for the
+/// agent about a decision of theirs, in a few words, the rest as it is.
+pub fn said(text: &str) -> std::borrow::Cow<'_, str> {
+    let held = text.trim().strip_prefix("<held-action ").and_then(|t| t.strip_suffix("</held-action>")).and_then(|t| t.split_once(">\n"));
+    let Some((_, body)) = held else { return text.into() };
+    let decided = [". Run that exact", ". It will not run", "; Meccha ran"].iter().filter_map(|end| body.find(end)).min().map_or(body.trim(), |at| &body[..at]);
+    // `The user approved h1a2 Bash(git push)`: without the id.
+    let mut words = decided.trim_start_matches("The user ").splitn(3, ' ');
+    let (did, _, what) = (words.next().unwrap_or(""), words.next(), words.next().unwrap_or(""));
+    format!("{did} {what}").into()
+}
+
 /// Steer identity `to` (the mission's root is [`crate::talk::STEWARD`])
 /// of the project at `cwd`: a durable, acked message on Talk, delivered
 /// before its next model call (or when the daemon wakes it).
@@ -1601,8 +1666,17 @@ pub fn close_questions(mission: &mut Mission) -> Vec<PendingQuestion> {
     open
 }
 
+/// The controls waiting for agent `keys`, oldest first. Of pause, resume and
+/// stop only the last one is left (it is what the user wants now), and it
+/// comes after the rest, because it can end the turn.
 pub fn drain_controls(keys: &[&str]) -> Vec<Control> {
-    with_queues(|q| keys.iter().flat_map(|k| q.controls.remove(*k).unwrap_or_default()).collect())
+    let mut all: Vec<Control> = with_queues(|q| keys.iter().flat_map(|k| q.controls.remove(*k).unwrap_or_default()).collect());
+    let runs = |c: &Control| matches!(c, Control::Pause | Control::Resume | Control::Stop);
+    if let Some(last) = all.iter().rfind(|c| runs(c)).cloned() {
+        all.retain(|c| !runs(c));
+        all.push(last);
+    }
+    all
 }
 
 /// Any control waiting for agent `keys`?
@@ -1765,9 +1839,9 @@ mod tests {
         assert_eq!(states, ["Q1 assumed spaces", "Q2 waits for you", "Q3 default SQLite in 5m"], "{text}");
         let now = ask(&mut m, vec![qs[2].clone()], 0, true);
         assert_eq!(recorded_questions(&now)[0].1, "deciding · default SQLite", "{now}");
-        let held = hold(&mut m, "h1a2", "Bash", &json!({"command": "git push"}), "pushes to a\nremote");
+        let held = hold(&mut m, "h1a2", "Bash", &json!({"command": "git push"}), "pushes to a\nremote", Reach::Once);
         assert_eq!(parse_held_line(&held), Some(("h1a2", "pushes to a remote")), "{held}");
-        let again = hold(&mut m, "h9", "Bash", &json!({"command": "git push"}), "x");
+        let again = hold(&mut m, "h9", "Bash", &json!({"command": "git push"}), "x", Reach::Once);
         assert_eq!(parse_held_line(&again).unwrap().0, "h1a2", "the one already queued");
         assert_eq!(parse_held_line("Held for the user (not run):"), None);
     }

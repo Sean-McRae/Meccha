@@ -2,7 +2,7 @@
 //!
 //! ```text
 //!   ● main
-//!   ✻ ext/uri    Reading php_uri.c                         1m 03s · ↓ 12k tokens
+//!   ● ext/uri    Reading php_uri.c                         1m 03s · ↓ 12k tokens
 //!   ◯ ext/phar   queued #3
 //!   +42 queued · 17 done
 //! ```
@@ -217,6 +217,17 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// What a call of this tool does, without its target: `Reading`,
+/// `Running a command`.
+pub fn activity_verb(tool: &str) -> String {
+    match tool {
+        "Bash" => "Running a command".to_string(),
+        "WebSearch" => "Searching the web".to_string(),
+        "Glob" => "Finding files".to_string(),
+        other => activity_phrase(other, ""),
+    }
+}
+
 /// What a tool call is doing, in plain words: `Reading php_uri.c`,
 /// `Searching PHAR_GET_32`, `Running cargo test`. `target` is the activity
 /// target the agent loop reports (`render::activity_target`).
@@ -252,6 +263,8 @@ pub fn activity_phrase(tool: &str, target: &str) -> String {
         "CodeMap" => "Mapping the code".to_string(),
         "Memory" => "Updating memory".to_string(),
         "FieldNotes" => with("Field notes", target),
+        "Compare" => with("Comparing", target),
+        "Paint" => with("Painting", target),
         "Skill" => with("Using skill", target),
         "Talk" if target.starts_with("wait") => "Waiting for a mention on Talk".to_string(),
         "Talk" => with("Talk", target),
@@ -333,7 +346,7 @@ fn open_children(agents: &[AgentRow], id: &str) -> usize {
 /// rows (at least 2) and `width` columns. When agents do not fit, the most
 /// relevant are shown (running, waiting, just finished, queued) and a
 /// summary row counts the rest, plus `finished` agents already collapsed.
-/// `frame` animates the running glyph; `selected` is highlighted when
+/// `selected` is highlighted when
 /// `focused`.
 pub fn layout(
     agents: &[AgentRow],
@@ -342,10 +355,9 @@ pub fn layout(
     width: usize,
     selected: Option<&Target>,
     focused: bool,
-    frame: usize,
     color: bool,
 ) -> Layout {
-    layout_with_peek(agents, finished, budget, width, selected, focused, frame, color, None)
+    layout_with_peek(agents, finished, budget, width, selected, focused, color, None)
 }
 
 /// [`layout`] with a peek open under one row (`space` in the panel): its
@@ -358,7 +370,6 @@ pub fn layout_with_peek(
     width: usize,
     selected: Option<&Target>,
     focused: bool,
-    frame: usize,
     color: bool,
     peek: Option<(&Target, &[String])>,
 ) -> Layout {
@@ -460,13 +471,12 @@ pub fn layout_with_peek(
         }
     };
     push_peek(&mut out, &Target::Main);
-    let spinner = glyph::SPINNER;
     for ((index, depth), name) in shown.iter().zip(&names) {
         let agent = &agents[*index];
         let target = Target::Agent(agent.id.clone());
         let sel = is_sel(&target);
         let (mark, mark_hex) = match &agent.phase {
-            Phase::Running => (spinner[frame % spinner.len()], theme::BRAND),
+            Phase::Running => (glyph::BULLET, theme::BRAND),
             Phase::Queued(_) => (glyph::AGENT_IDLE, theme::SUBTLE),
             Phase::Waiting => (glyph::AGENT_IDLE, theme::MUTED),
             Phase::Done { ok: true } => (glyph::CHECK, theme::SUCCESS),
@@ -481,7 +491,7 @@ pub fn layout_with_peek(
         let name_cell = theme::truncate_visible(&name_cell, name_w);
         let pad = name_w.saturating_sub(theme::str_width(&name_cell));
         let (activity, activity_hex) = match &agent.phase {
-            Phase::Queued(position) => (format!("queued #{position}"), theme::SUBTLE),
+            Phase::Queued(position) => (format!("queued #{position}"), theme::MUTED),
             Phase::Waiting => {
                 let n = open_children(agents, &agent.id);
                 let text = match n {
@@ -552,7 +562,7 @@ pub fn layout_with_peek(
         );
         if right_w > 0 {
             row.push_str(&" ".repeat(gap.max(2)));
-            row.push_str(&theme::paint_hex(theme::SUBTLE, &right, color));
+            row.push_str(&theme::paint_hex(theme::MUTED, &right, color));
         }
         out.rows.push(theme::truncate_visible(&row, width));
         out.targets.push(Some(target.clone()));
@@ -632,13 +642,13 @@ struct Nav {
     selected: Option<Target>,
     /// Selectable targets in display order, as last drawn.
     targets: Vec<Target>,
-    /// (index in the live region's lines, target) of the drawn panel rows.
+    /// (index in the rows below the prompt, target) of the drawn panel rows.
     lines: Vec<(usize, Target)>,
     /// A click waiting for the cursor position report: screen row (1-based).
     pending_click: Option<usize>,
-    /// Live-region geometry when the cursor report was requested:
-    /// (line index of the first visible row, visible rows).
-    click_geometry: Option<(usize, usize)>,
+    /// Where the region stood when the cursor report was requested: see
+    /// `crate::bottom::request_cursor_report`.
+    click_geometry: Option<(usize, Vec<Option<usize>>)>,
     /// The row whose peek is open (`space`).
     peek: Option<Target>,
     /// `ctrl+x` pressed once on this agent, and when.
@@ -746,7 +756,7 @@ pub fn peek_target() -> Option<Target> {
 pub fn stop_key() -> Option<String> {
     let Some(Target::Agent(id)) = selected() else { return None };
     let stop = with_nav(|nav| match &nav.stop_armed {
-        Some((armed, at)) if *armed == id && at.elapsed() < crate::interactive::complete::ARMED_FOR => {
+        Some((armed, at)) if *armed == id && at.elapsed() < crate::composer::ARMED_FOR => {
             nav.stop_armed = None;
             true
         }
@@ -765,7 +775,7 @@ pub fn stop_key() -> Option<String> {
 /// The name `ctrl+x` is armed to stop, while armed.
 pub fn stop_armed() -> Option<String> {
     with_nav(|nav| match &nav.stop_armed {
-        Some((id, at)) if at.elapsed() < crate::interactive::complete::ARMED_FOR => Some(id.clone()),
+        Some((id, at)) if at.elapsed() < crate::composer::ARMED_FOR => Some(id.clone()),
         _ => None,
     })
 }
@@ -826,12 +836,12 @@ pub fn mouse_off_sequence() -> &'static str {
 }
 
 /// A left click at screen row `row` (1-based). The live region's position on
-/// screen is not known, so ask the terminal where the cursor is (it rests at
-/// the end of the region's last row) and finish in [`cursor_report`].
+/// screen is not known, so ask the terminal where the cursor is and finish
+/// in [`cursor_report`].
 pub fn click(row: usize) {
     let geometry = crate::input::request_cursor_report();
     with_nav(|nav| {
-        nav.pending_click = geometry.map(|_| row);
+        nav.pending_click = geometry.as_ref().map(|_| row);
         nav.click_geometry = geometry;
     });
 }
@@ -841,13 +851,9 @@ pub fn click(row: usize) {
 pub fn cursor_report(row: usize) -> Option<Target> {
     with_nav(|nav| {
         let click = nav.pending_click.take()?;
-        let (first_line, visible) = nav.click_geometry.take()?;
-        let top = (row + 1).checked_sub(visible)?;
-        let offset = click.checked_sub(top)?;
-        if offset >= visible {
-            return None;
-        }
-        let line = first_line + offset;
+        let (cursor, lines) = nav.click_geometry.take()?;
+        let top = row.checked_sub(cursor)?;
+        let line = (*lines.get(click.checked_sub(top)?)?)?;
         let target = nav.lines.iter().find(|(l, _)| *l == line).map(|(_, t)| t.clone())?;
         nav.selected = Some(target.clone());
         Some(target)
@@ -1191,6 +1197,24 @@ pub fn close_viewer_and_wait() {
     }
 }
 
+/// Run a full-screen view over whatever is on screen: output that arrives
+/// meanwhile is deferred and printed afterwards.
+pub fn over_the_turn<T>(view: impl FnOnce() -> T) -> T {
+    let mouse = MOUSE_ON.load(Ordering::SeqCst);
+    set_mouse(false);
+    VIEWER_OPEN.store(true, Ordering::SeqCst);
+    crate::input::set_viewer_active(true);
+    crate::input::clear_bottom_line();
+    let shown = view();
+    crate::input::set_viewer_active(false);
+    crate::input::flush_deferred_output();
+    VIEWER_OPEN.store(false, Ordering::SeqCst);
+    if mouse && focused() {
+        set_mouse(true);
+    }
+    shown
+}
+
 /// Open `target` in the full-screen viewer, blocking until the user leaves
 /// it. Agents open live (the session keeps updating while it runs); `main`
 /// opens the transcript. Output that arrives meanwhile is deferred and
@@ -1204,11 +1228,6 @@ pub fn open(target: &Target) -> bool {
     if !crate::viewer::available() {
         return false;
     }
-    let mouse = MOUSE_ON.load(Ordering::SeqCst);
-    set_mouse(false);
-    VIEWER_OPEN.store(true, Ordering::SeqCst);
-    crate::input::set_viewer_active(true);
-    crate::input::clear_bottom_line();
     let snapshot = {
         let state = state.clone();
         move || -> Vec<SubagentRecord> { state.subagents.lock().unwrap().clone() }
@@ -1219,7 +1238,7 @@ pub fn open(target: &Target) -> bool {
         let note = record_of(id).zip(crate::attention::last_seen(id)).and_then(|(record, (at, seen))| crate::catchup::since_last_looked(&record, at, seen, chrono::Utc::now()));
         crate::viewer::set_since_note(id, note);
     }
-    let shown = match target {
+    let shown = over_the_turn(|| match target {
         Target::Agent(id) => crate::viewer::open_live_subagent(Box::new(snapshot), id, &cwd, color),
         Target::Main => {
             // The session log has every message of this turn so far.
@@ -1231,13 +1250,7 @@ pub fn open(target: &Target) -> bool {
                 .unwrap_or(messages);
             crate::viewer::open_live_transcript(&current, log.as_deref(), Box::new(snapshot), &cwd, color)
         }
-    };
-    crate::input::set_viewer_active(false);
-    crate::input::flush_deferred_output();
-    VIEWER_OPEN.store(false, Ordering::SeqCst);
-    if mouse && focused() {
-        set_mouse(true);
-    }
+    });
     // Looked at: no longer unread, and the next look starts from here.
     if let Some(record) = match target {
         Target::Agent(id) => record_of(id),
@@ -1315,13 +1328,13 @@ mod tests {
             agent("c", "Audit ext/zip for memory bugs", Phase::Waiting),
         ];
         for width in [20, 39, 40, 60, 80, 120, 200] {
-            let l = layout(&agents, 0, 10, width, None, false, 0, true);
+            let l = layout(&agents, 0, 10, width, None, false, true);
             assert_eq!(l.rows.len(), 4);
             for row in &l.rows {
                 assert!(theme::visible_width(row) <= width, "{width}: {row:?}");
             }
         }
-        let wide = plain(&layout(&agents, 0, 10, 100, None, false, 0, false));
+        let wide = plain(&layout(&agents, 0, 10, 100, None, false, false));
         assert_eq!(wide[0], "  ● main");
         assert!(wide[1].contains("ext/uri") && wide[1].contains("Reading php_uri.c"), "{wide:#?}");
         assert!(wide[1].ends_with("1m 03s · ↓ 12k tokens"), "{wide:#?}");
@@ -1330,7 +1343,7 @@ mod tests {
         let pos = |s: &str| wide.iter().position(|r| r.contains(s)).unwrap();
         assert!(pos("ext/uri") < pos("ext/zip") && pos("ext/zip") < pos("ext/phar"));
         // Narrow: tokens drop first, then the time.
-        let narrow = plain(&layout(&agents, 0, 10, 44, None, false, 0, false));
+        let narrow = plain(&layout(&agents, 0, 10, 44, None, false, false));
         assert!(!narrow[1].contains("tokens") && narrow[1].contains("1m 03s"), "{narrow:#?}");
     }
 
@@ -1341,7 +1354,7 @@ mod tests {
             let phase = if i % 10 == 0 { Phase::Running } else { Phase::Queued(i) };
             agents.push(agent(&format!("id{i}"), &format!("Task number {i}"), phase));
         }
-        let l = layout(&agents, 17, 8, 100, None, false, 0, false);
+        let l = layout(&agents, 17, 8, 100, None, false, false);
         assert_eq!(l.rows.len(), 8);
         let rows = plain(&l);
         // main + 6 agents (all 5 running first) + summary.
@@ -1357,7 +1370,7 @@ mod tests {
             agents.push(agent(&format!("id{i}"), &format!("Task number {i}"), Phase::Queued(i + 1)));
         }
         let sel = Target::Agent("id19".into());
-        let l = layout(&agents, 0, 5, 80, Some(&sel), true, 0, false);
+        let l = layout(&agents, 0, 5, 80, Some(&sel), true, false);
         let rows = plain(&l);
         let row = rows.iter().find(|r| r.starts_with("❯")).expect("selected row");
         assert!(row.contains("19"), "{rows:#?}");
@@ -1371,7 +1384,7 @@ mod tests {
         let mut child = agent("c", "Check uri", Phase::Running);
         child.parent_id = "p".into();
         let other = agent("o", "Other work", Phase::Running);
-        let l = plain(&layout(&[parent, other, child], 0, 10, 100, None, false, 0, false));
+        let l = plain(&layout(&[parent, other, child], 0, 10, 100, None, false, false));
         let p = l.iter().position(|r| r.contains("coordinate")).unwrap();
         assert!(l[p].contains("waiting on 1 agent"), "{l:#?}");
         assert!(l[p + 1].contains("  check"), "{l:#?}");
@@ -1390,11 +1403,12 @@ mod tests {
         assert_eq!(selected(), Some(Target::Main));
         assert!(!step(-1));
         assert!(!focused());
-        // Clicks map screen rows to panel rows: the region shows lines 3..=12
-        // (10 rows) and the cursor sits on screen row 30, so line 11 is row 29.
+        // Clicks map screen rows to panel rows: the cursor stands on screen
+        // row 30, six rows below the region's first; the panel's line 11 is
+        // on the region's sixth row, screen row 29.
         with_nav(|nav| {
             nav.pending_click = Some(29);
-            nav.click_geometry = Some((3, 10));
+            nav.click_geometry = Some((6, vec![None, None, None, None, Some(10), Some(11), Some(12)]));
         });
         assert_eq!(cursor_report(30), Some(Target::Agent("a".into())));
         publish(Vec::new());
@@ -1410,13 +1424,13 @@ mod tests {
         let asleep = agent("s1", "bench", Phase::Asleep("Asleep · wakes at 09:00".into()));
         let running = agent("a1", "lexer", Phase::Running);
         let rows = vec![asleep, running, paused, review, needs];
-        let l = plain(&layout(&rows, 0, 12, 100, None, false, 0, false));
+        let l = plain(&layout(&rows, 0, 12, 100, None, false, false));
         let at = |name: &str| l.iter().position(|r| r.contains(name)).unwrap_or(usize::MAX);
         assert!(at("perf") < at("docs") && at("docs") < at("lexer") && at("lexer") < at("port") && at("port") < at("bench"), "{l:#?}");
         assert!(l[at("perf")].contains("? perf") && l[at("perf")].contains("Q3 Store"), "{l:#?}");
         assert!(l[at("docs")].contains("✓ docs") && l[at("port")].contains("⏸ port") && l[at("bench")].contains("◯ bench"), "{l:#?}");
         // Unread names are bold when coloured.
-        let coloured = layout(&rows, 0, 12, 100, None, false, 0, true);
+        let coloured = layout(&rows, 0, 12, 100, None, false, true);
         assert!(coloured.rows.iter().any(|r| (r.contains("\x1b[1m") || r.contains("\x1b[1;")) && crate::viewer::lines::strip_ansi(r).contains("perf")), "{:#?}", coloured.rows);
         // A peek on the question: numbered options and the keys.
         let item = crate::attention::tests::question("Q3", "2026-12-23T10:00:00Z");
@@ -1425,7 +1439,7 @@ mod tests {
         assert!(text.contains("1. SQLite") && text.contains("(default)") && text.contains("2. Postgres"), "{text}");
         assert!(text.contains("1-2 to answer") && text.contains("space to close"), "{text}");
         let target = Target::Agent("q1".into());
-        let with = plain(&layout_with_peek(&rows, 0, 20, 100, Some(&target), true, 0, false, Some((&target, &peek))));
+        let with = plain(&layout_with_peek(&rows, 0, 20, 100, Some(&target), true, false, Some((&target, &peek))));
         let row = with.iter().position(|r| r.contains("perf")).unwrap();
         assert!(with[row + 1].contains("Which store"), "{with:#?}");
         // A held command: y and n decide.

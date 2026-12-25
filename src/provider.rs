@@ -9,6 +9,7 @@ pub mod think;
 
 use crate::config::{Protocol, ProviderConfig};
 use crate::models::{CallOptions, Lane};
+use futures_util::future::BoxFuture;
 use anyhow::{anyhow, Context as _, Result};
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -125,28 +126,12 @@ impl Message {
     }
 }
 
-/// Opens the per-request block of volatile harness state (date, mission
-/// ledger, todos). It rides at the very end of the request and is never
-/// stored in the history, so everything before it stays byte-identical
-/// from one request to the next and the server's prompt cache keeps
-/// matching.
+/// Opens a block of volatile harness state (date, mission ledger, todos).
+/// It goes out with the newest message when the state changed and is
+/// replayed there ever after (see `agent::live_state`), so everything the
+/// server has read stays byte-identical and its prompt cache keeps matching.
 pub const TURN_CONTEXT_OPEN: &str = "<turn_context>";
 pub const TURN_CONTEXT_CLOSE: &str = "</turn_context>";
-
-/// `messages` with `context` (already wrapped in the turn-context tags)
-/// appended to the newest message, which is always the user's side when a
-/// request is sent. The history itself is left untouched.
-pub fn with_turn_context(messages: &[Message], context: &str) -> Vec<Message> {
-    let mut out = messages.to_vec();
-    if context.trim().is_empty() {
-        return out;
-    }
-    match out.last_mut() {
-        Some(last) if last.role == "user" => last.content.push(Block::Text { text: context.to_string() }),
-        _ => {}
-    }
-    out
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -195,21 +180,67 @@ pub enum Block {
     },
 }
 
-/// Only the most recent images are sent: each costs as much context as a
-/// long file, and older views are superseded by newer ones. Earlier images
-/// become a line of text naming them, so the model can Read one again.
+/// The newest images are always sent. Older ones stay too, so the prompt
+/// keeps the bytes the server has read, until they are worth dropping: then
+/// all but the newest go at once (see [`attached_images`]). A dropped image
+/// becomes a line of text naming it, so the model can Read it again.
 pub const MAX_ATTACHED_IMAGES: usize = 3;
+/// How much the older ones may add. Every request uploads them again, which
+/// soon costs more than one re-read of the prompt after dropping them.
+const OLDER_IMAGE_TOKENS: usize = 6_000;
+const OLDER_IMAGE_BYTES: usize = 512 * 1024;
+const OLDER_IMAGES: usize = 12;
+/// Refused by a server that takes images, but not this many.
+const MANY_IMAGES: &str = "images.many";
 
 /// Whether each `Block::Image` in `messages`, in order, is sent with its
-/// pixels: only the last [`MAX_ATTACHED_IMAGES`], and none when the server
-/// does not take images.
-fn attached_images(messages: &[Message], images: bool) -> Vec<bool> {
-    let total = messages
+/// pixels. Depends only on the images up to each cut, so one more image
+/// never brings back or drops an earlier one unless a cut is due.
+fn attached_images(messages: &[Message], render: &shape::Render) -> Vec<bool> {
+    let sizes: Vec<(usize, usize)> = messages
         .iter()
         .flat_map(|m| &m.content)
-        .filter(|b| matches!(b, Block::Image { .. }))
-        .count();
-    (0..total).map(|i| images && i + MAX_ATTACHED_IMAGES >= total).collect()
+        .filter_map(|b| match b {
+            Block::Image { data, width, height, .. } => Some((data.len(), crate::tools::picture::tokens(*width, *height))),
+            _ => None,
+        })
+        .collect();
+    if !render.images {
+        return vec![false; sizes.len()];
+    }
+    let mut first = 0;
+    for end in 1..=sizes.len() {
+        let newest = end.saturating_sub(MAX_ATTACHED_IMAGES);
+        let older = &sizes[first.min(newest)..newest];
+        let (bytes, tokens) = older.iter().fold((0, 0), |sum, size| (sum.0 + size.0, sum.1 + size.1));
+        if bytes > OLDER_IMAGE_BYTES || tokens > render.older_image_tokens || older.len() > OLDER_IMAGES {
+            first = newest;
+        }
+    }
+    (0..sizes.len()).map(|i| i >= first).collect()
+}
+
+/// Drop the pixels of all but the newest images for good: for when the
+/// server reads the history again anyway.
+pub fn drop_older_images(messages: &mut [Message]) {
+    let mut left = messages.iter().flat_map(|m| &m.content).filter(|b| matches!(b, Block::Image { .. })).count();
+    for message in messages {
+        let mut kept: Vec<Block> = Vec::with_capacity(message.content.len());
+        for block in std::mem::take(&mut message.content) {
+            if let Block::Image { source, .. } = &block {
+                left -= 1;
+                if left >= MAX_ATTACHED_IMAGES {
+                    if let Some(Block::ToolResult { content, .. }) = kept.last_mut() {
+                        content.push('\n');
+                        content.push_str(&image_placeholder(source, true));
+                        continue;
+                    }
+                }
+            }
+            kept.push(block);
+        }
+        message.content = kept;
+    }
 }
 
 fn image_placeholder(source: &str, images: bool) -> String {
@@ -220,9 +251,9 @@ fn image_placeholder(source: &str, images: bool) -> String {
     }
 }
 
-/// True when the request carries image pixels to the server.
-fn sends_images(messages: &[Message]) -> bool {
-    messages.iter().flat_map(|m| &m.content).any(|b| matches!(b, Block::Image { .. }))
+/// How many images the request holds.
+fn images_in(messages: &[Message]) -> usize {
+    messages.iter().flat_map(|m| &m.content).filter(|b| matches!(b, Block::Image { .. })).count()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -500,6 +531,10 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
 pub struct RetryPolicy {
     /// Transient retries before giving up; `None` retries until it works.
     pub max_retries: Option<u32>,
+    /// How long one request may keep failing before giving up, counted from
+    /// its first failure; `None` for as long as it takes. Set for one-shot
+    /// runs, where nobody is there to stop the wait.
+    pub max_retry_time: Option<Duration>,
     pub base_delay: Duration,
     pub max_delay: Duration,
     /// Fresh samples after a looping or malformed response.
@@ -517,6 +552,7 @@ impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
             max_retries: None,
+            max_retry_time: None,
             base_delay: Duration::from_secs(1),
             max_delay: Duration::from_secs(60),
             max_resamples: 2,
@@ -764,7 +800,17 @@ impl ProviderClient {
     /// refuses is dropped and the request sent again at once (and the
     /// ledger remembers it); a prompt larger than the window comes back as
     /// [`ProviderError::Overflow`] for the caller to compact.
-    pub async fn stream_with_options(
+    pub fn stream_with_options<'a>(
+        &'a self,
+        req: &'a ChatRequest,
+        opts: CallOptions,
+        on_delta: DeltaCallback<'a>,
+        on_retry: RetryCallback<'a>,
+    ) -> BoxFuture<'a, Result<LlmResponse>> {
+        Box::pin(self.stream_with_options_unboxed(req, opts, on_delta, on_retry))
+    }
+
+    async fn stream_with_options_unboxed(
         &self,
         req: &ChatRequest,
         opts: CallOptions,
@@ -777,6 +823,8 @@ impl ProviderClient {
         let mut refusals = 0u32;
         // When connecting first failed, while this provider has never answered.
         let mut unreached_since: Option<std::time::Instant> = None;
+        // When this request first failed in a way that is retried.
+        let mut failing_since: Option<std::time::Instant> = None;
         let resolved = self.profile(&req.model);
         loop {
             let emitted = AtomicBool::new(false);
@@ -820,14 +868,24 @@ impl ProviderClient {
             if crate::daemon::breaker::gate_open(&self.config.base_url) {
                 return Err(err.context("the provider circuit is open (repeated outages)"));
             }
+            if let ProviderError::Http { status: 400, body, .. } = perr {
+                if self.drops_refused_thinking(body, req, &resolved) {
+                    continue;
+                }
+            }
             // A server that does not take images rejects the whole request:
-            // resend it with the images as text, and keep doing so.
-            if matches!(perr, ProviderError::Http { status: 400 | 413 | 415 | 422, .. })
-                && self.images_allowed()
-                && sends_images(&req.messages)
-            {
-                self.models.reject("images", &req.model);
-                continue;
+            // resend it with the images as text, and keep doing so. With more
+            // than the newest in it, it may only have been too many.
+            if matches!(perr, ProviderError::Http { status: 400 | 413 | 415 | 422, .. }) && self.images_allowed() {
+                let images = images_in(&req.messages);
+                if images > MAX_ATTACHED_IMAGES && !self.models.is_rejected(MANY_IMAGES) {
+                    self.models.reject(MANY_IMAGES, &req.model);
+                    continue;
+                }
+                if images > 0 {
+                    self.models.reject("images", &req.model);
+                    continue;
+                }
             }
             if let ProviderError::Http { status, body, .. } = perr {
                 if *status >= 400 && *status != 429 && *status != 401 && *status != 403 {
@@ -876,6 +934,17 @@ impl ProviderClient {
                 RetryClass::Resample => resamples < policy.max_resamples,
                 RetryClass::Transient => policy.max_retries.map(|max| retries < max).unwrap_or(true),
             };
+            let mut left = None;
+            if let (RetryClass::Transient, true, Some(limit)) = (class, allowed, policy.max_retry_time) {
+                let rest = limit.saturating_sub(failing_since.get_or_insert_with(std::time::Instant::now).elapsed());
+                if rest.is_zero() {
+                    return Err(err.context(format!("gave up after {} of retries", whole_duration(limit))));
+                }
+                if let Some(after) = perr.retry_after().filter(|after| *after > rest) {
+                    return Err(err.context(format!("the server asks to wait {}, past the {} of retries allowed", whole_duration(after), whole_duration(limit))));
+                }
+                left = Some(rest);
+            }
             if !allowed {
                 if let ProviderError::Http { status, .. } = perr {
                     if class == RetryClass::Fatal {
@@ -898,7 +967,8 @@ impl ProviderClient {
             let attempt = retries + resamples;
             let delay = match class {
                 RetryClass::Resample => Duration::from_millis(250),
-                _ => policy.delay(retries, perr.retry_after()),
+                // The last attempt comes at the limit, not a backoff past it.
+                _ => policy.delay(retries, perr.retry_after()).min(left.unwrap_or(Duration::MAX)),
             };
             on_retry(RetryStatus {
                 attempt,
@@ -931,8 +1001,13 @@ impl ProviderClient {
         if !tags.is_empty() {
             response.content = think::split_inline(std::mem::take(&mut response.content), tags);
         }
+        let total = started.elapsed();
+        let wait = first_token.map_or(total, |first| first.duration_since(started));
+        self.models.record_call(crate::models::calls::Call::new(opts.lane, &req.model, wait, total, &response.usage));
         if opts.lane == Lane::Main {
-            self.models.cache_after(&req.model, response.usage.cache_read_input_tokens as usize);
+            let usage = &response.usage;
+            let prompt = usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens;
+            self.models.cache_after(&req.model, usage.cache_read_input_tokens as usize, prompt as usize);
         }
         if response.timings.is_none() {
             let end = std::time::Instant::now();
@@ -1314,9 +1389,8 @@ fn add_cache_breakpoints(body: &mut Value) {
     };
     let target = blocks.iter_mut().rev().find(|b| {
         let kind = b.get("type").and_then(|t| t.as_str()).unwrap_or("");
-        let context = b.get("text").and_then(|t| t.as_str()).map(|t| t.starts_with(TURN_CONTEXT_OPEN)).unwrap_or(false);
         // Thinking blocks cannot carry a breakpoint.
-        !context && !matches!(kind, "thinking" | "redacted_thinking")
+        !matches!(kind, "thinking" | "redacted_thinking")
     });
     if let Some(block) = target {
         block["cache_control"] = mark;
@@ -1599,28 +1673,120 @@ fn is_turn_context(block: &Block) -> bool {
     matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN))
 }
 
-/// The turn context moved into the newest tool result when the newest
-/// message carries tool results. Servers render messages through chat
-/// templates, and many treat any user text after tool results as a new
-/// user query: they would drop the reasoning of the tool loop in progress,
-/// which the model needs and which the server's cache already holds, so
-/// every request would re-read the loop. Inside the tool result it is not
-/// a new query. (With explicit cache breakpoints it stays a separate block,
-/// so the breakpoint can sit just before it.)
+/// Turn context that came with tool results moved into the last of them.
+/// Servers render messages through chat templates, and many treat any user
+/// text after tool results as a new user query: they would drop the
+/// reasoning of the tool loop in progress, which the model needs and which
+/// the server's cache already holds, so every request would re-read the
+/// loop. Inside the tool result it is not a new query. (With explicit cache
+/// breakpoints it stays a separate block.)
 fn fold_turn_context(messages: &[Message]) -> std::borrow::Cow<'_, [Message]> {
-    let Some(last) = messages.last() else { return std::borrow::Cow::Borrowed(messages) };
-    let has_results = last.content.iter().any(|b| matches!(b, Block::ToolResult { .. }));
-    let Some(at) = last.content.iter().position(is_turn_context).filter(|_| has_results) else {
-        return std::borrow::Cow::Borrowed(messages);
+    let folds = |m: &Message| {
+        m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })) && m.content.iter().any(is_turn_context)
     };
+    if !messages.iter().any(folds) {
+        return std::borrow::Cow::Borrowed(messages);
+    }
     let mut out = messages.to_vec();
-    let last = out.last_mut().unwrap();
-    let Block::Text { text: context } = last.content.remove(at) else { unreachable!() };
-    if let Some(Block::ToolResult { content, .. }) = last.content.iter_mut().rev().find(|b| matches!(b, Block::ToolResult { .. })) {
-        content.push_str("\n\n");
-        content.push_str(&context);
+    for message in out.iter_mut().filter(|m| folds(m)) {
+        let (contexts, rest): (Vec<Block>, Vec<Block>) = std::mem::take(&mut message.content).into_iter().partition(is_turn_context);
+        message.content = rest;
+        if let Some(Block::ToolResult { content, .. }) = message.content.iter_mut().rev().find(|b| matches!(b, Block::ToolResult { .. })) {
+            for context in contexts {
+                if let Block::Text { text } = context {
+                    content.push_str("\n\n");
+                    content.push_str(&text);
+                }
+            }
+        }
     }
     std::borrow::Cow::Owned(out)
+}
+
+/// Estimated tokens (chars/4) of `messages` as they are sent: the reasoning
+/// the replay policy leaves out and the pictures no longer attached are not
+/// counted. Follows [`anthropic_messages_with`] and [`openai_messages_with`].
+fn sent_tokens(system: &str, messages: &[Message], render: &shape::Render, protocol: Protocol) -> usize {
+    let loop_start = current_tool_loop_start(messages);
+    let mut attach = attached_images(messages, render).into_iter();
+    let mut chars = system.len();
+    for (index, message) in messages.iter().enumerate() {
+        let keep = render.keeps_reasoning(index, loop_start);
+        for block in &message.content {
+            chars += match block {
+                Block::Thinking { field: Some(field), raw, .. } if field == think::INLINE_FIELD => {
+                    raw.as_ref().and_then(Value::as_str).map_or(0, str::len)
+                }
+                Block::Thinking { .. } if !keep => 0,
+                Block::Thinking { thinking, signature, field, raw } => match protocol {
+                    Protocol::Anthropic if signature.as_ref().map_or(render.replay_unsigned, |sig| !render.stale_thinking.contains(sig)) => thinking.len(),
+                    Protocol::Anthropic => 0,
+                    Protocol::Openai => match field.as_deref().or(render.default_field.as_deref()).unwrap_or("reasoning_content") {
+                        f if render.blocked_fields.iter().any(|b| b == f) => 0,
+                        "reasoning_details" => raw.as_ref().map_or(0, |r| r.to_string().len()),
+                        _ => thinking.len(),
+                    },
+                },
+                Block::Image { source, .. } if !attach.next().unwrap_or(false) => image_placeholder(source, render.images).len(),
+                other => crate::agent::block_chars(other),
+            };
+        }
+    }
+    chars / 4 + 1
+}
+
+impl ProviderClient {
+    /// Estimated tokens (chars/4) of a request to `model`, counting what is
+    /// really sent.
+    pub fn estimate_sent(&self, model: &str, system: &str, messages: &[Message]) -> usize {
+        let render = shape::Render::from_profile(&self.models.resolve(model), &self.models, self.images_allowed());
+        sent_tokens(system, messages, &render, self.config.protocol)
+    }
+}
+
+impl ProviderClient {
+    /// Signed thinking can be bound to everything before it, so a server may
+    /// refuse it once the history was rewritten (masked output, a dropped
+    /// picture, a tool that joined the list). When the error points at a
+    /// thinking block, what was sent so far is left out from now on; later
+    /// thinking goes back as usual.
+    fn drops_refused_thinking(&self, body: &str, req: &ChatRequest, resolved: &crate::models::Resolved) -> bool {
+        if self.config.protocol != Protocol::Anthropic {
+            return false;
+        }
+        let sent = anthropic_messages_with(&req.messages, &shape::Render::from_profile(resolved, &self.models, self.images_allowed()), &mut Vec::new());
+        let points_at_thinking = body.match_indices("messages.").any(|(at, prefix)| {
+            let mut path = body[at + prefix.len()..].split(|c: char| c != '_' && !c.is_ascii_alphanumeric());
+            let mut next = || path.next().unwrap_or("");
+            let (message, content, block) = (next().parse::<usize>(), next(), next().parse::<usize>());
+            match (message, content, block) {
+                (Ok(message), "content", Ok(block)) => sent.get(message).is_some_and(|m| m["content"][block]["type"] == "thinking"),
+                _ => false,
+            }
+        });
+        let signatures = req.messages.iter().flat_map(|m| &m.content).filter_map(|b| match b {
+            Block::Thinking { signature, .. } => signature.clone(),
+            _ => None,
+        });
+        points_at_thinking && self.models.drop_thinking(signatures.collect())
+    }
+
+    /// The history is read again anyway: where the model's profile keeps
+    /// reasoning only until then, drop that of the loops before this one.
+    pub fn drop_older_reasoning(&self, model: &str, messages: &mut [Message]) {
+        if self.models.resolve(model).profile.reasoning.replay != crate::models::Replay::UntilCompaction {
+            return;
+        }
+        let current = current_tool_loop_start(messages);
+        for message in &mut messages[..current] {
+            // Written inline it is part of the text, and a message needs
+            // something to say.
+            let own = |b: &Block| matches!(b, Block::Thinking { field, .. } if field.as_deref() != Some(think::INLINE_FIELD));
+            if !message.content.iter().all(own) {
+                message.content.retain(|b| !own(b));
+            }
+        }
+    }
 }
 
 /// Index of the first message of the current tool loop: just after the last
@@ -1671,7 +1837,7 @@ fn call_names(messages: &[Message]) -> HashMap<&str, &str> {
 /// unsigned and inline reasoning, tool-call ids, text-mode calls.
 fn anthropic_messages_with(messages: &[Message], render: &shape::Render, _fields: &mut Vec<String>) -> Vec<Value> {
     let loop_start = current_tool_loop_start(messages);
-    let mut attach = attached_images(messages, render.images).into_iter();
+    let mut attach = attached_images(messages, render).into_iter();
     let names = if render.text_calls { call_names(messages) } else { HashMap::new() };
     let mut out = Vec::new();
     for (index, message) in messages.iter().enumerate() {
@@ -1697,7 +1863,7 @@ fn anthropic_messages_with(messages: &[Message], render: &shape::Render, _fields
                 Block::Thinking { field: Some(field), raw: Some(Value::String(raw)), .. } if field == think::INLINE_FIELD => {
                     inline.push_str(raw);
                 }
-                Block::Thinking { signature: Some(sig), thinking, .. } if keep_thinking => {
+                Block::Thinking { signature: Some(sig), thinking, .. } if keep_thinking && !render.stale_thinking.contains(sig) => {
                     flush(&mut inline, &mut content);
                     content.push(json!({"type": "thinking", "thinking": thinking, "signature": sig}));
                 }
@@ -1775,7 +1941,7 @@ fn openai_messages(messages: &[Message], images: bool) -> Vec<Value> {
 /// a server that refuses one can be retried without it.
 fn openai_messages_with(messages: &[Message], render: &shape::Render, fields: &mut Vec<String>) -> Vec<Value> {
     let loop_start = current_tool_loop_start(messages);
-    let mut attach = attached_images(messages, render.images).into_iter();
+    let mut attach = attached_images(messages, render).into_iter();
     let names = if render.text_calls { call_names(messages) } else { HashMap::new() };
     let mut out = Vec::new();
     for (index, message) in messages.iter().enumerate() {
@@ -1972,6 +2138,42 @@ mod tests {
         }
     }
 
+    /// The size estimate counts what goes over the wire: for every replay
+    /// policy, adding reasoning or pictures changes it as much as the body.
+    #[test]
+    fn what_is_counted_is_what_is_sent() {
+        use crate::models::Replay;
+        let think = |signature: Option<&str>| Block::Thinking { thinking: "considering ".repeat(500), signature: signature.map(str::to_string), field: None, raw: None };
+        let history = |thinking: bool, signature: Option<&str>| {
+            let mut out = Vec::new();
+            for i in 0..3 {
+                out.push(Message::user_text(&format!("ask {i}")));
+                let mut blocks = if thinking { vec![think(signature)] } else { vec![] };
+                blocks.push(Block::ToolUse { id: format!("t{i}"), name: "Read".into(), input: json!({"file_path": "a"}) });
+                out.push(Message::assistant_blocks(blocks));
+                out.push(Message { role: "user".into(), content: vec![Block::ToolResult { tool_use_id: format!("t{i}"), content: "seen".into(), is_error: false }] });
+            }
+            out
+        };
+        for replay in [Replay::None, Replay::CurrentLoop, Replay::All] {
+            for unsigned in [false, true] {
+                for signature in [None, Some("sig")] {
+                    let render = shape::Render { replay, replay_unsigned: unsigned, ..shape::Render::plain(false, true) };
+                    let (with, without) = (history(true, signature), history(false, signature));
+                    let body = |m: &[Message], p: Protocol| match p {
+                        Protocol::Anthropic => serde_json::to_string(&anthropic_messages_with(m, &render, &mut Vec::new())).unwrap().len() / 4,
+                        Protocol::Openai => serde_json::to_string(&openai_messages_with(m, &render, &mut Vec::new())).unwrap().len() / 4,
+                    };
+                    for protocol in [Protocol::Anthropic, Protocol::Openai] {
+                        let sent = body(&with, protocol) as i64 - body(&without, protocol) as i64;
+                        let counted = sent_tokens("", &with, &render, protocol) as i64 - sent_tokens("", &without, &render, protocol) as i64;
+                        assert!((sent - counted).abs() < 60, "{replay:?} unsigned {unsigned} {signature:?} {protocol:?}: sent {sent}, counted {counted}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn sampling_is_never_left_to_a_possibly_greedy_server_default() {
         let local = ProviderConfig { base_url: "http://10.0.0.5:8000".into(), ..ProviderConfig::default() };
@@ -2066,6 +2268,19 @@ mod tests {
             assert!(err.contains(&format!("HTTP {code}")), "{err}");
             assert_eq!(server.hits.load(Ordering::SeqCst), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn a_time_limit_gives_up_and_says_how_long_it_tried() {
+        let server = MockServer::start((0..200).map(|_| status(500, vec![])).collect()).await;
+        let mut client = mock_client(&server.url);
+        client.retry.max_retry_time = Some(Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        let (result, retries, _) = run(&client).await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("gave up after") && err.contains("of retries") && err.contains("HTTP 500"), "{err}");
+        assert!(retries.len() >= 2, "{}", retries.len());
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]
@@ -2298,9 +2513,35 @@ mod tests {
     }
 
     #[test]
-    fn a_tools_image_rides_in_its_result_and_only_recent_images_are_sent() {
-        let messages: Vec<Message> =
-            (0..MAX_ATTACHED_IMAGES + 1).flat_map(|i| read_with_image(&format!("t{i}"), &format!("r{i}.png"))).collect();
+    fn a_tools_image_rides_in_its_result_and_old_images_are_dropped_together() {
+        let read = |count: usize| -> Vec<Message> {
+            (0..count).flat_map(|i| read_with_image(&format!("t{i}"), &format!("r{i}.png"))).collect()
+        };
+        // Reading picture after picture: each request is the one before it
+        // with new bytes at the end, except where a batch is dropped.
+        let sent = |messages: &[Message]| -> [String; 2] {
+            [json!(anthropic_messages(messages, false, true)).to_string(), json!(openai_messages(messages, true)).to_string()]
+        };
+        let mut cuts = Vec::new();
+        for count in 2..40 {
+            let (before, now) = (sent(&read(count - 1)), sent(&read(count)));
+            let appended = (0..2).all(|i| now[i].starts_with(before[i].trim_end_matches(']')));
+            let attached = now[0].matches("AAAA").count();
+            assert_eq!(attached, now[1].matches("base64,AAAA").count());
+            assert!((MAX_ATTACHED_IMAGES.min(count)..=MAX_ATTACHED_IMAGES + OLDER_IMAGES).contains(&attached), "{count}: {attached}");
+            if !appended {
+                assert_eq!(attached, MAX_ATTACHED_IMAGES);
+                cuts.push(count);
+            }
+        }
+        assert_eq!(cuts, [16, 29]);
+        // The history is read again anyway: only the newest stay.
+        let mut rewritten = read(6);
+        drop_older_images(&mut rewritten);
+        assert_eq!(images_in(&rewritten), MAX_ATTACHED_IMAGES);
+        assert!(matches!(&rewritten[1].content[..], [Block::ToolResult { content, .. }] if content.contains("r0.png is no longer attached")));
+
+        let messages = read(MAX_ATTACHED_IMAGES + OLDER_IMAGES + 1);
         let converted = anthropic_messages(&messages, false, true);
         let oldest = &converted[1]["content"][0];
         assert_eq!(oldest["type"], "tool_result");
@@ -2356,6 +2597,61 @@ mod tests {
         assert!(bodies[0].contains("AAAA"));
         assert!(!bodies[1].contains("AAAA") && bodies[1].contains("does not accept images"));
         assert!(!bodies[2].contains("AAAA"));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_takes_only_a_few_images_keeps_getting_those() {
+        let server = MockServer::start(vec![status(400, vec![]), Reply::Text("seen".into())]).await;
+        let client = mock_client(&server.url);
+        let mut request = req();
+        request.messages = (0..5).flat_map(|i| read_with_image(&format!("t{i}"), "shot.png")).collect();
+        assert_eq!(client.complete(&request).await.unwrap().text(), "seen");
+        let sent: Vec<usize> = server.bodies.lock().unwrap().iter().map(|b| b.to_string().matches("AAAA").count()).collect();
+        assert_eq!(sent, [5, MAX_ATTACHED_IMAGES]);
+        assert!(client.images_allowed());
+    }
+
+    #[tokio::test]
+    async fn thinking_a_server_no_longer_takes_back_is_left_out_and_later_thinking_is_not() {
+        let refused = Reply::Status { code: 400, headers: vec![], body: r#"{"error":{"message":"messages.1.content.0: The block does not belong here"}}"#.into() };
+        let server = MockServer::start(vec![refused, Reply::Text("ok".into()), Reply::Text("ok".into())]).await;
+        let mut client = mock_client(&server.url);
+        client.config.profile = Some(json!({"reasoning": {"replay": "all"}}));
+        let mut client = ProviderClient::new(client.config).unwrap();
+        client.retry = mock_client(&server.url).retry;
+        let turn = |sig: &str| {
+            let thought = Block::Thinking { thinking: "hm".into(), signature: Some(sig.into()), field: None, raw: None };
+            [Message::assistant_blocks(vec![thought, Block::Text { text: "a".into() }]), Message::user_text("next")]
+        };
+        let mut request = req();
+        request.messages = vec![Message::user_text("hi")];
+        request.messages.extend(turn("old"));
+        // A picture in the request has nothing to do with it.
+        request.messages.extend(read_with_image("t", "a.png"));
+        client.complete(&request).await.unwrap();
+        assert!(client.images_allowed());
+        request.messages.extend(turn("new"));
+        client.complete(&request).await.unwrap();
+        let bodies = server.bodies.lock().unwrap();
+        let has = |i: usize, sig: &str| bodies[i].to_string().contains(&format!("\"signature\":\"{sig}\""));
+        assert!(has(0, "old") && !has(1, "old"));
+        assert!(!has(2, "old") && has(2, "new"));
+    }
+
+    #[test]
+    fn a_pictures_base64_text_is_not_counted_as_prompt() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        let noise = image::RgbImage::from_fn(300, 300, |x, y| image::Rgb([(x * 31 ^ y * 17) as u8, (x * y) as u8, (x + y * 7) as u8]));
+        image::DynamicImage::ImageRgb8(noise).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::tools::fs_tools::base64(&png.into_inner());
+        assert!(data.len() > 50_000);
+        let mut messages = read_with_image("t", "a.png");
+        messages[1].content[1] = Block::Image { media_type: "image/png".into(), data, source: "a.png".into(), width: 300, height: 300 };
+        for rendered in [anthropic_messages(&messages, false, true), openai_messages(&messages, true)] {
+            let units = shape::prefix_units(&json!({"messages": rendered}));
+            let chars: usize = units.iter().map(|(_, chars)| chars).sum();
+            assert!((480..1_500).contains(&chars), "{chars} characters for a picture of 120 tokens");
+        }
     }
 
     #[tokio::test]
@@ -2434,27 +2730,31 @@ mod tests {
     }
 
     #[test]
-    fn the_turn_context_rides_on_the_newest_message_only() {
+    fn turn_context_after_tool_results_goes_inside_the_last_one() {
         let history = vec![
             Message::user_text("task"),
             Message::assistant_blocks(vec![Block::ToolUse { id: "t".into(), name: "Bash".into(), input: json!({}) }]),
             Message::user_blocks(vec![Block::ToolResult { tool_use_id: "t".into(), content: "ok".into(), is_error: false }]),
         ];
-        let sent = with_turn_context(&history, "<turn_context>\nstate\n</turn_context>");
-        assert_eq!(serde_json::to_string(&sent[..2]).unwrap(), serde_json::to_string(&history[..2]).unwrap());
-        assert_eq!(sent[2].content.len(), 2);
-        assert!(matches!(&sent[2].content[1], Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN)));
-        assert_eq!(history[2].content.len(), 1, "the history is never changed");
+        let told = |messages: &[Message]| {
+            let mut out = messages.to_vec();
+            out.last_mut().unwrap().content.push(Block::Text { text: "<turn_context>\nstate\n</turn_context>".into() });
+            out
+        };
+        let mut sent = told(&history);
+        // An older one, further on: it stays folded where it is.
+        sent.push(Message::assistant_text("done"));
+        sent.push(Message::user_text("next"));
         // Servers without breakpoints get it inside the newest tool result,
         // so templates do not see a new user query and keep the loop's thinking.
         let folded = fold_turn_context(&sent);
         assert_eq!(folded[2].content.len(), 1);
         assert!(matches!(&folded[2].content[0], Block::ToolResult { content, .. } if content == "ok\n\n<turn_context>\nstate\n</turn_context>"));
-        assert_eq!(current_tool_loop_start(&sent), 1, "the turn context is not a new prompt");
-        let openai = openai_messages(&folded, true);
+        assert_eq!(current_tool_loop_start(&sent[..3]), 1, "the turn context is not a new prompt");
+        let openai = openai_messages(&folded[..3], true);
         assert_eq!(openai.last().unwrap()["role"], "tool");
         // A plain prompt keeps it as its own block.
-        let prompt_only = with_turn_context(&history[..1], "<turn_context>\nx\n</turn_context>");
+        let prompt_only = told(&history[..1]);
         assert_eq!(fold_turn_context(&prompt_only)[0].content.len(), 2);
         // The person's prompt is the first block; harness blocks after it are not.
         let prompt = Message::user_blocks(vec![
@@ -2468,10 +2768,8 @@ mod tests {
     #[tokio::test]
     async fn cache_breakpoints_mark_the_stable_prefix_when_enabled() {
         let server = MockServer::start(vec![Reply::Text("ok".into())]).await;
-        let messages = with_turn_context(
-            &[Message::user_text("first"), Message::assistant_text("a"), Message::user_text("second")],
-            "<turn_context>\nDate\n</turn_context>",
-        );
+        let mut messages = vec![Message::user_text("first"), Message::assistant_text("a"), Message::user_text("second")];
+        messages[2].content.push(Block::Text { text: "<turn_context>\nDate\n</turn_context>".into() });
         let tools = vec![
             ToolDef::new("Read", "read", json!({"type": "object"})),
             ToolDef::new("Bash", "run", json!({"type": "object"})),
@@ -2491,8 +2789,8 @@ mod tests {
         assert!(body["tools"][0].get("cache_control").is_none());
         assert_eq!(body["tools"][1]["cache_control"], json!({"type": "ephemeral"}));
         let last = body["messages"].as_array().unwrap().last().unwrap()["content"].as_array().unwrap().clone();
-        assert_eq!(last[0]["cache_control"], json!({"type": "ephemeral"}), "on the prompt, before the turn context");
-        assert!(last[1].get("cache_control").is_none());
+        assert!(last[0].get("cache_control").is_none());
+        assert_eq!(last[1]["cache_control"], json!({"type": "ephemeral"}), "at the very end: all of it is sent again as it is");
         assert_eq!(body.to_string().matches("cache_control").count(), 3);
         assert!(ProviderConfig { base_url: "https://api.anthropic.com".into(), ..ProviderConfig::default() }.prompt_cache());
     }

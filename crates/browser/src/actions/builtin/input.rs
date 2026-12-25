@@ -15,6 +15,7 @@ use crate::actions::common::{
 use crate::actions::js;
 use crate::actions::model::{Field, ParamModel, Ty};
 use crate::actions::registry::py_strip;
+use crate::input::secret::{is_secret_node, DOTS};
 use crate::pyfmt::{py_json, py_str, truthy};
 use crate::traits::{ActionCtx, ActionResult, EnhancedNode, ParamKind, ParamSpec};
 use serde_json::{json, Map, Value};
@@ -85,13 +86,19 @@ async fn input(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult>
             on_type_text(ctx, &node, &text, clear),
         )
         .await?;
-        let mut msg = format!("Typed '{text}'");
+        let secret = is_secret_node(&node);
+        if secret {
+            crate::input::secret::typed(&ctx.state, &text);
+        }
+        let quoted = |t: &str| if secret { DOTS.to_string() } else { format!("'{t}'") };
+        let mut msg = format!("Typed {}", quoted(&text));
         let actual = metadata.as_mut().and_then(|m| m.remove("actual_value"));
         if let Some(actual) = actual.filter(|v| !v.is_null()) {
             if actual.as_str() != Some(text.as_str()) {
                 msg.push_str(&format!(
-                    "\n\u{26a0}\u{fe0f} Note: the field's actual value '{}' differs from typed text '{text}'. The page may have reformatted or autocompleted your input.",
-                    py_str(&actual)
+                    "\n\u{26a0}\u{fe0f} Note: the field's actual value {} differs from typed text {}. The page may have reformatted or autocompleted your input.",
+                    quoted(&py_str(&actual)),
+                    quoted(&text)
                 ));
             }
         }

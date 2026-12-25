@@ -228,6 +228,12 @@ impl Daemon {
     /// Submit a mission (API for `meccha mission` and `/mission`). It starts
     /// at once unless a budget says otherwise.
     pub fn submit(self: &Arc<Self>, spec: MissionSpec) -> Result<MissionRecord> {
+        self.submit_as(spec, false)
+    }
+
+    /// [`Daemon::submit`]; `by_user` once the request is known to be the
+    /// user's own (`daemon_guard::check_submit`), so what it chose is theirs.
+    pub fn submit_as(self: &Arc<Self>, spec: MissionSpec, by_user: bool) -> Result<MissionRecord> {
         if spec.goal.trim().is_empty() {
             return Err(anyhow!("a mission needs a goal"));
         }
@@ -235,6 +241,10 @@ impl Daemon {
             return Err(anyhow!("{} is not a directory", spec.cwd.display()));
         }
         let mut record = MissionRecord::new(&spec);
+        if by_user {
+            let bypass = spec.permission_mode == Some(crate::config::PermissionMode::BypassPermissions);
+            crate::mission::chosen::seal(&mut record, &self.state_dir, bypass, spec.allow_commands);
+        }
         record.event("submitted", record.goal.clone());
         mission::save(&self.state_dir, &record)?;
         self.missions.lock().unwrap().insert(record.id.clone(), record.clone());
@@ -405,6 +415,7 @@ impl Daemon {
             *agent.state.daemon.mission_id.lock().unwrap() = Some(record.id.clone());
             if record.ledger {
                 agent.set_mission_goal(&record.goal)?;
+                self.carry_grants(record, &agent);
             }
             return Ok((agent, Vec::new()));
         }
@@ -424,6 +435,25 @@ impl Daemon {
             }
         }
         Ok((agent, recovered))
+    }
+
+    /// What the user allowed the mission, in its new session's ledger: their
+    /// answer at the start, and what they allowed a session it replaces.
+    fn carry_grants(&self, record: &MissionRecord, agent: &Agent) {
+        use crate::mission::grants::{allow, likes, Allowed};
+        let mut allowed: Vec<Allowed> = Vec::new();
+        if crate::mission::chosen::commands(record, &self.state_dir) {
+            allowed.push(Allowed::Commands);
+        }
+        if let Some((dir, old)) = record.session_dir.as_deref().and_then(|dir| Some((dir, crate::harness::SessionState::load(dir).mission?))) {
+            allowed.extend(likes(&old, dir).into_iter().map(Allowed::Like));
+        }
+        if let Some(mission) = agent.state.mission.lock().unwrap().as_mut() {
+            for what in allowed {
+                allow(mission, &agent.session_dir, what);
+            }
+        }
+        let _ = agent.persist_harness_state();
     }
 
     async fn run_activation(self: Arc<Self>, id: String, activation: Activation, root: Arc<Mutex<SubagentRecord>>) -> Outcome {
@@ -470,17 +500,6 @@ impl Daemon {
             .map(|r| r.pending_steers.clone())
             .unwrap_or_default();
         self.update(&id, |r| r.pending_steers.clear());
-        // Messages to a sleeping mission are polished like any steer; the
-        // original rides along verbatim (`crate::polish`).
-        let mut polished_steers = Vec::with_capacity(steers.len());
-        for steer in steers {
-            let outcome = crate::polish::polish_message(&agent.runtime, &agent.model, crate::polish::PolishKind::Steer, &steer, &agent.messages).await;
-            polished_steers.push(match outcome.polished() {
-                Some(polished) => crate::polish::for_agent(polished, &steer),
-                None => steer,
-            });
-        }
-        let steers = polished_steers;
         *agent.state.daemon.pace.lock().unwrap() = self.pace(&id);
         // Its own name on the project's Talk, before anything is said: what
         // the user answers this mission reaches no other.
@@ -573,7 +592,7 @@ impl Daemon {
                 } else if let Some(gap) = first_gap(&result.result) {
                     Outcome::NeedsHuman(format!("the audit still finds something missing: {gap}"))
                 } else {
-                    Outcome::NeedsHuman("its turn ended with the goal still open and nothing to wait on".to_string())
+                    Outcome::NeedsHuman("It stopped before finishing. Tell it what to do next, or resume".to_string())
                 }
             }
             "error_during_execution" => Outcome::Crash(result.result),
@@ -965,8 +984,17 @@ impl Daemon {
             return Ok(());
         }
         // A subagent inside one of the missions.
+        self.known_agent(id)?;
         crate::agent_control::steer(id, text);
         Ok(())
+    }
+
+    /// `id` is an agent working inside a live mission.
+    fn known_agent(&self, id: &str) -> Result<()> {
+        let known = self.live.lock().unwrap().values().any(|live| {
+            live.state.lock().unwrap().as_ref().is_some_and(|state| state.subagents.lock().unwrap().iter().any(|a| a.id == id))
+        });
+        if known { Ok(()) } else { Err(anyhow!("no mission {id} · `meccha daemon status` lists them")) }
     }
 
     pub fn stop(self: &Arc<Self>, id: &str) -> Result<()> {
@@ -983,6 +1011,7 @@ impl Daemon {
             });
             return Ok(());
         }
+        self.known_agent(id)?;
         crate::agent_control::stop(id);
         Ok(())
     }
@@ -1091,7 +1120,7 @@ impl Daemon {
                         if spec.permission_mode == Some(crate::config::PermissionMode::BypassPermissions) {
                             crate::security::audit::record("bypass-mission", "submit", &peer.describe(), &spec.goal);
                         }
-                        match self.submit(spec) {
+                        match self.submit_as(spec, peer.agent_session.is_none()) {
                             Ok(record) => json!({"ok": true, "mission": record}),
                             Err(e) => err(e),
                         }
@@ -1166,7 +1195,7 @@ impl Daemon {
             };
             if request.get("op").and_then(Value::as_str) == Some("subscribe") {
                 let (tx, mut rx) = unbounded_channel::<String>();
-                let first = json!({"type": "records", "records": self.records(), "attention": self.attention()}).to_string();
+                let first = json!({"type": "records", "records": self.records(), "attention": self.attention(), "missions": self.faces()}).to_string();
                 let _ = tx.send(first);
                 self.subscribers.lock().unwrap().push(tx);
                 // The client reports whether its user is present.
@@ -1233,7 +1262,7 @@ impl Daemon {
             if now != seen || text != attention {
                 seen = now;
                 attention = text;
-                self.broadcast(json!({"type": "records", "records": self.records(), "attention": items}).to_string());
+                self.broadcast(json!({"type": "records", "records": self.records(), "attention": items, "missions": self.faces()}).to_string());
             }
         }
     }
@@ -1362,6 +1391,15 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
         &[],
         &[],
     ));
+    // Bypass is the user's when their config sets it or they started this
+    // mission with it; written into a record by anything else, it is not.
+    let users = match record.permission_mode {
+        None => true,
+        Some(_) => crate::mission::chosen::bypass(record, &super::state_dir()),
+    };
+    if users {
+        permissions.set_users_mode(mode);
+    }
     let _ = crate::tools::sandbox::configure(&permissions, &loaded.settings.sandbox, cwd, &[]);
     let hooks = Arc::new(crate::hooks::HookEngine::new(loaded.settings.hooks.clone(), cwd.to_path_buf(), false));
     let mut provider = crate::provider::ProviderClient::new(resolved.config.clone())?;
@@ -1786,6 +1824,28 @@ mod tests {
         assert!(daemon.records().iter().any(|r| r.id == record.id && r.entries.iter().any(|e| e.text.starts_with("Paused by you"))));
         assert_eq!(daemon.handle(json!({"op": "resume_all"}), &me).await["count"], json!(1));
         assert_ne!(daemon.mission(&record.id).unwrap().status, Status::Stopped);
+        let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
+    }
+
+    #[tokio::test]
+    async fn unknown_ids_are_errors_and_an_agent_allows_nothing_for_the_user() {
+        super::super::notify::silence_for_tests();
+        let (work, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let server = MockServer::start(vec![Reply::Text("done".into())]).await;
+        let daemon = Daemon::new(state.path().into(), test_config(), factory(server.url.clone()), crate::swarm::Pool::new(1));
+        let me = crate::security::daemon_guard::Peer { uid: None, pid: None, agent_session: None };
+        for op in ["stop", "steer", "resume", "pause"] {
+            let answer = daemon.handle(json!({"op": op, "id": "zzzz", "text": "hello"}), &me).await;
+            assert!(answer["ok"] == json!(false) && answer["error"].as_str().unwrap().contains("zzzz"), "{op}: {answer}");
+        }
+        let submit = json!({"op": "submit", "goal": "g", "cwd": work.path(), "ledger": false, "allow_commands": true});
+        let agent = crate::security::daemon_guard::Peer { agent_session: Some("s1".into()), ..me.clone() };
+        let refused = daemon.handle(submit.clone(), &agent).await;
+        assert!(refused["ok"] == json!(false) && daemon.missions().is_empty(), "{refused}");
+        let started = daemon.handle(submit, &me).await;
+        assert_eq!(started["ok"], json!(true), "{started}");
+        assert!(crate::mission::chosen::commands(&daemon.missions()[0], state.path()));
+        until(&daemon, started["mission"]["id"].as_str().unwrap(), Status::Done, 30).await;
         let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
     }
 

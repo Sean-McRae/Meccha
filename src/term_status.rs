@@ -3,7 +3,7 @@
 //! no attention until glanced at and stay visible while other windows
 //! cover the terminal.
 //!
-//! - `✻ refactor the parser · meccha` while a turn runs (only once it has
+//! - `● refactor the parser · meccha` while a turn runs (only once it has
 //!   run 2 s, so a quick turn never flickers the title);
 //! - `? 1 needs you · meccha` while something waits on the user;
 //! - `✓ done in 4m 12s · meccha` after a long turn ended while they were
@@ -96,7 +96,7 @@ pub fn compute(f: &Facts) -> Wanted {
     let title = if f.needs_you > 0 {
         Some(format!("? {} need{} you · meccha", f.needs_you, if f.needs_you == 1 { "s" } else { "" }))
     } else if let Some((text, _)) = turn {
-        Some(format!("✻ {} · meccha", label(text, 48)))
+        Some(format!("● {} · meccha", label(text, 48)))
     } else if let Some(took) = f.done_while_away {
         Some(format!("✓ done in {} · meccha", crate::mission::short_duration(took.as_secs() as i64)))
     } else {
@@ -163,8 +163,7 @@ static STATUS: Mutex<Option<Status>> = Mutex::new(None);
 
 /// Configure from settings and the detected terminal (REPL start).
 pub fn configure(settings: &TerminalSettings, terminal: &crate::alerts::Terminal) {
-    use std::io::IsTerminal as _;
-    let tty = std::io::stdout().is_terminal();
+    let tty = !crate::bottom::plain();
     let progress_on = match settings.progress.as_deref() {
         Some("on") => true,
         Some("off") => false,
@@ -277,7 +276,7 @@ mod tests {
         let quick = Facts { turn: Some(("fix the typo".into(), Duration::from_millis(1500))), ..Default::default() };
         assert_eq!(compute(&quick), Wanted { title: None, progress: Progress::Hidden });
         let long = Facts { turn: Some(("refactor the parser".into(), Duration::from_secs(3))), ..Default::default() };
-        assert_eq!(compute(&long), Wanted { title: Some("✻ refactor the parser · meccha".into()), progress: Progress::Indeterminate });
+        assert_eq!(compute(&long), Wanted { title: Some("● refactor the parser · meccha".into()), progress: Progress::Indeterminate });
         assert_eq!(compute(&Facts::default()), Wanted { title: None, progress: Progress::Hidden });
     }
 
@@ -295,7 +294,7 @@ mod tests {
 
     #[test]
     fn title_and_progress_bytes() {
-        assert_eq!(title_bytes("✻ x · meccha", true), "\x1b[22;0t\x1b]2;✻ x · meccha\x07");
+        assert_eq!(title_bytes("● x · meccha", true), "\x1b[22;0t\x1b]2;● x · meccha\x07");
         assert_eq!(title_bytes("a\x07b", false), "\x1b]2;ab\x07");
         assert_eq!(progress_bytes(Progress::Indeterminate, false), "\x1b]9;4;3;0\x07");
         assert_eq!(progress_bytes(Progress::Value(40), false), "\x1b]9;4;1;40\x07");

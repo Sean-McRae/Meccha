@@ -10,6 +10,7 @@
 //! twice on an empty one, stops the agent. Esc goes back; nothing typed is
 //! lost (drafts are kept per agent).
 
+use crate::composer::view;
 use crate::input::{Key, LineEditor};
 use crate::panel::{self, Target};
 use crate::render::screen::{AgentScreen, Ending};
@@ -58,7 +59,6 @@ pub(super) struct LiveView {
     target_rows: Vec<(usize, Target)>,
     armed: Option<Instant>,
     stop_requested: bool,
-    opened: Instant,
     /// Where dragged-in paths are made relative to.
     cwd: std::path::PathBuf,
     /// When ↑/↓ last scrolled the transcript.
@@ -106,7 +106,6 @@ impl LiveView {
             target_rows: Vec::new(),
             armed: None,
             stop_requested: false,
-            opened: Instant::now(),
             cwd: cwd.to_path_buf(),
             scrolled_at: None,
             max_scroll: 0,
@@ -211,29 +210,27 @@ impl LiveView {
             Some(voice) => voice.shown(&self.editor),
             None => crate::dictate::words::Shown::of(&self.editor),
         };
-        let draft = crate::render::Draft {
-            shown: &shown,
-            listening: self.voice.as_ref().is_some_and(|v| v.open()),
-            least_rows: self.voice.as_ref().map_or(0, |v| v.steady_rows(crate::render::draft_rows(&shown.text, shown.cursor, width), width)),
-        };
-        let mut composer = crate::render::turn_composer(placeholder, draft, queued, width, width, color, Some(&hint), running && !self.focus);
         let status = match &self.voice {
-            Some(voice) => Some(voice.rows(width, None, color)),
-            None => crate::dictate::status::after_rows(&self.editor.text, &self.editor.doubts, None, width, color).filter(|_| !self.focus),
+            Some(voice) => Some(voice.rows(width, false, color)),
+            None => crate::dictate::status::after_rows(&self.editor.text, &self.editor.doubts, width, color).filter(|_| !self.focus),
         };
-        if let Some(status) = status {
-            composer.pop();
-            composer.extend(status);
+        let status = status.unwrap_or_else(|| vec![format!("  {}", theme::paint_hex(theme::MUTED, &hint, color))]);
+        let listening = self.voice.as_ref().is_some_and(|v| v.open());
+        let line = self.voice.as_ref().map_or_else(|| screen.line(), |v| v.line());
+        let bars = self.voice.as_ref().and_then(|v| v.bars(width, color));
+        let mut field = view::Field { shown: &shown, placeholder, found: None, width, most: (rows * 2 / 5).max(3), least: 1, scroll: 0, listening, color };
+        if let Some(voice) = &self.voice {
+            field.least = voice.steady_rows(field.lay().rows.len(), width);
         }
+        let composer = view::boxed(field, line, bars, running && !self.focus, status);
         // The agent panel: up to two fifths of the screen, as in the main view.
         let room = avail.saturating_sub(composer.len() + 2);
         let mut panel_rows = Vec::new();
         let mut panel_targets = Vec::new();
         if has_panel && (room >= 3 || self.focus) {
             let budget = room.min((rows * 2 / 5).max(3)).max(2);
-            let frame = (self.opened.elapsed().as_millis() / 120) as usize;
             let selected = if self.focus { self.selected.clone() } else { Some(Target::Agent(self.id.clone())) };
-            let layout = panel::layout(&agents, finished, budget, width, selected.as_ref(), self.focus, frame, color);
+            let layout = panel::layout(&agents, finished, budget, width, selected.as_ref(), self.focus, color);
             panel_rows.push(String::new());
             panel_targets.push(None);
             panel_rows.extend(layout.rows);
@@ -284,15 +281,12 @@ impl LiveView {
         out.into_iter().map(|row| theme::truncate_visible(&row, cols)).collect()
     }
 
-    /// `✻ Audit ext/uri for memory bugs · Explore` and how to get back.
+    /// `● Audit ext/uri for memory bugs · Explore` and how to get back.
     fn header(&self, record: Option<&SubagentRecord>, screen: &AgentScreen, cols: usize, color: bool) -> String {
         let resting = record.filter(|r| r.status != "running" && screen.ending().is_none()).map(|r| r.status.clone());
         let (mark, hex) = match screen.ending() {
             None if resting.is_some() => (glyph::BULLET, theme::MUTED),
-            None => {
-                let frames = glyph::SPINNER;
-                (frames[(self.opened.elapsed().as_millis() / 120) as usize % frames.len()], theme::BRAND)
-            }
+            None => (glyph::BULLET, theme::BRAND),
             Some(Ending::Finished { ok: true }) => (glyph::CHECK, theme::SUCCESS),
             Some(_) => (glyph::CROSS, theme::ERROR),
         };
@@ -405,7 +399,7 @@ impl LiveView {
             Key::Enter => {
                 let text = self.editor.text.trim().to_string();
                 if running && !text.is_empty() {
-                    self.editor.clear();
+                    self.editor.take();
                     crate::agent_control::steer(&self.id, &text);
                     self.scroll = 0;
                 }
@@ -436,13 +430,11 @@ impl LiveView {
             Key::End if empty => self.scroll = 0,
             Key::Left | Key::BackTab if empty => return Action::Switch(-1),
             Key::Right | Key::Tab if empty => return Action::Switch(1),
-            Key::Tab => self.editor.next_doubt(),
+            Key::Tab => drop(self.editor.next_doubt()),
             Key::Mouse { button, row, press, .. } => return self.mouse(button, row, press),
             Key::CursorPos { .. } | Key::Unknown | Key::Release(_) | Key::BackTab => {}
             key if running => {
-                if !crate::input::composer_edit(&mut self.editor, &key, &self.cwd) {
-                    let _ = self.editor.apply(&key);
-                }
+                crate::input::composer_edit(&mut self.editor, &key, &self.cwd);
             }
             _ => {}
         }
@@ -609,7 +601,8 @@ mod tests {
         let mut view = LiveView::new(&rec, false, dir.path());
         let big: String = (0..20).map(|i| format!("line {i}\n")).collect();
         view.handle(Key::Paste(big));
-        assert!(view.editor.text.starts_with("[Pasted text #") && view.editor.text.ends_with(" +20 lines]"), "{}", view.editor.text);
+        let shown = crate::composer::paste::shown(&view.editor.text);
+        assert!(shown.starts_with("[Pasted text #") && shown.ends_with(" +20 lines]"), "{shown}");
         view.handle(Key::Backspace);
         assert_eq!(view.editor.text, "");
         view.handle(Key::Paste(dir.path().join("notes.md").display().to_string()));

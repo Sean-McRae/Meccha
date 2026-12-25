@@ -32,6 +32,7 @@ pub mod episodes;
 pub mod history;
 pub mod jit;
 pub mod maintain;
+pub mod methods;
 pub mod notes;
 pub mod pointers;
 pub mod recall;
@@ -114,7 +115,7 @@ pub struct MemorySettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_pinned: Option<usize>,
     /// Lessons (`notes/feedback.md`) shown in the loaded view, newest
-    /// first (default 30).
+    /// first (default: all that fit `indexMaxBytes`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_feedback: Option<usize>,
     /// Tool results always kept unmasked, counted back from the newest
@@ -152,6 +153,10 @@ pub struct MemorySettings {
     /// calls a day per project, none when no note is in doubt).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_when_idle: Option<bool>,
+    /// Keep how work was done when a real check proved it, on this machine,
+    /// and give it to similar work later (default true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_methods: Option<bool>,
 }
 
 impl MemorySettings {
@@ -178,7 +183,8 @@ impl MemorySettings {
             disable_on_external_context,
             skill_dormant_sessions,
             dormant_after_days,
-            verify_when_idle
+            verify_when_idle,
+            keep_methods
         );
     }
 
@@ -200,6 +206,7 @@ impl MemorySettings {
             skill_dormant_sessions: self.skill_dormant_sessions.unwrap_or(d.skill_dormant_sessions),
             dormant_after_days: self.dormant_after_days.filter(|d| *d > 0).unwrap_or(d.dormant_after_days),
             verify_when_idle: self.verify_when_idle.unwrap_or(d.verify_when_idle),
+            keep_methods: self.keep_methods.unwrap_or(d.keep_methods),
         }
     }
 }
@@ -221,6 +228,7 @@ pub struct Limits {
     pub skill_dormant_sessions: usize,
     pub dormant_after_days: i64,
     pub verify_when_idle: bool,
+    pub keep_methods: bool,
 }
 
 impl Limits {
@@ -240,7 +248,7 @@ impl Default for Limits {
             consolidate_at_compaction: true,
             view_notes: 8,
             view_pinned: 12,
-            view_feedback: 30,
+            view_feedback: usize::MAX,
             mask_keep_tool_uses: 3,
             mask_min_free_tokens: None,
             cache_cold_after_secs: None,
@@ -249,6 +257,7 @@ impl Default for Limits {
             skill_dormant_sessions: 10,
             dormant_after_days: 45,
             verify_when_idle: true,
+            keep_methods: true,
         }
     }
 }

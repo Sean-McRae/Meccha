@@ -231,6 +231,33 @@ pub async fn shot(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Re
     super::super::pages::start::without(page.as_ref().ok(), shot_of(state, req)).await
 }
 
+/// Pictures of one session that are kept; older ones go.
+const PICTURES_KEPT: usize = 200;
+
+/// Write a picture as a file of its own, `screenshot-<n>.png`: one taken
+/// later never changes what an earlier path shows.
+fn keep_picture(state: &DaemonState, data: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    let dir = &state.paths.data_dir;
+    crate::launch::create_private_dir(dir)?;
+    let cap = state.ext::<CaptureState>();
+    let mut kept = cap.pictures.lock().unwrap();
+    let ext = if img::is_jpeg(data) { "jpg" } else { "png" };
+    loop {
+        kept.0 += 1;
+        // A data dir of the user's own holds those of earlier sessions.
+        if ["png", "jpg"].iter().any(|e| dir.join(format!("screenshot-{}.{e}", kept.0)).exists()) {
+            continue;
+        }
+        let path = dir.join(format!("screenshot-{}.{ext}", kept.0));
+        std::fs::write(&path, data)?;
+        kept.1.push_back(path.clone());
+        if kept.1.len() > PICTURES_KEPT {
+            let _ = kept.1.pop_front().map(std::fs::remove_file);
+        }
+        return Ok(path);
+    }
+}
+
 async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Response, ActionError> {
     let links = links(&state);
     let scale = parse_scale(req.query_get("scale"));
@@ -296,13 +323,7 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
         data = d;
         marks_out = Some(m);
     }
-    let path = if img::is_jpeg(&data) {
-        &state.paths.shot_jpg
-    } else {
-        &state.paths.shot
-    };
-    let _ = std::fs::create_dir_all(&state.paths.data_dir);
-    std::fs::write(path, &data).map_err(|e| ActionError::new("OSError", e.to_string()))?;
+    let path = keep_picture(&state, &data).map_err(|e| ActionError::new("OSError", e.to_string()))?;
     let mut out = Map::new();
     out.insert("ok".into(), Value::Bool(true));
     out.insert("path".into(), Value::String(path.to_string_lossy().into_owned()));

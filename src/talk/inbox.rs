@@ -169,7 +169,7 @@ fn row_detail(f: &Folded, t: &ThreadState, reader: &str, live_questions: &[crate
     if let Some(m) = last {
         let who = if m.author == reader { "you".to_string() } else { format!("@{}", m.author) };
         if parts.is_empty() {
-            parts.push(format!("{who}: {}", clip(&m.text, 70)));
+            parts.push(format!("{who}: {}", clip(&crate::mission::said(&m.text), 70)));
         } else {
             parts.push(who);
         }
@@ -356,7 +356,7 @@ pub fn unverified_line(r: &super::store::Unverified) -> String {
 /// What a pressed action did, in the past tense.
 fn past(action: &str) -> &str {
     match action {
-        "approve" => "approved",
+        "approve" | crate::mission::ALWAYS => "approved",
         "deny" => "denied",
         "keep" => "kept",
         other => other,
@@ -529,7 +529,7 @@ fn card(f: &Folded, m: &Message, reader: &str, live_questions: &[crate::mission:
         Some(Data::Finding { kind, paths, evidence, untrusted }) => {
             let trust = if *untrusted { " · untrusted" } else { "" };
             out.push((Tone::Text, format!("{ind}{kind} · {}{trust}", paths.join(", "))));
-            push_wrapped(out, Tone::Text, ind, &m.text);
+            push_wrapped(out, Tone::Text, ind, &crate::mission::said(&m.text));
             if !evidence.is_empty() {
                 out.push((Tone::Muted, format!("{ind}evidence: {}", evidence.join(", "))));
             }
@@ -538,7 +538,7 @@ fn card(f: &Folded, m: &Message, reader: &str, live_questions: &[crate::mission:
         _ => {}
     }
     if !matches!(m.data, Some(Data::Ask { .. } | Data::Decision { .. } | Data::Held { .. })) || m.data.is_none() {
-        push_wrapped(out, if m.by_harness() { Tone::Muted } else { Tone::Text }, ind, &m.text);
+        push_wrapped(out, if m.by_harness() { Tone::Muted } else { Tone::Text }, ind, &crate::mission::said(&m.text));
     }
     if !m.actions.is_empty() {
         match f.pressed.get(&m.id) {

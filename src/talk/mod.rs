@@ -490,16 +490,18 @@ pub fn post_held(store: &Store, author: &str, held: &crate::mission::HeldAction)
     if let Some(m) = existing {
         return Ok(m.id);
     }
+    let mut actions = vec![Action { id: "approve".into(), label: "Approve and run it".into(), for_: vec![YOU.into()] }];
+    if !held.reach.is_once() {
+        actions.push(Action { id: crate::mission::ALWAYS.into(), label: "Allow for this mission".into(), for_: vec![YOU.into()] });
+    }
+    actions.push(Action { id: "deny".into(), label: "Deny".into(), for_: vec![YOU.into()] });
     let posted = store.post(Post {
         author: author.to_string(),
         channel: "mission".into(),
         text: format!("{} held for you: {} — {}. It did not run.", held.id, held.summary, held.reason),
         to: vec![YOU.into()],
         data: Some(Data::Held { action: held.clone() }),
-        actions: vec![
-            Action { id: "approve".into(), label: "Approve and run it".into(), for_: vec![YOU.into()] },
-            Action { id: "deny".into(), label: "Deny".into(), for_: vec![YOU.into()] },
-        ],
+        actions,
         title: Some(format!("{} {}", held.id, store::clip(&held.summary, 60))),
         waiting_on: Some((YOU.into(), format!("approve or deny {}", held.id))),
         ..Default::default()

@@ -12,6 +12,7 @@
 use super::{apply_changes, rel, FileChange};
 use crate::provider::ToolDef;
 use crate::tools::{ToolContext, ToolOutcome};
+use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -260,14 +261,22 @@ pub fn from_shell_command(command: &str) -> Option<&str> {
     Some(trimmed)
 }
 
-pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(run_unboxed(ctx, input))
+}
+
+async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(text) = input.get("patch").and_then(Value::as_str).or_else(|| input.get("input").and_then(Value::as_str)) else {
         return ToolOutcome::err("ApplyPatch requires 'patch': the text from *** Begin Patch to *** End Patch.");
     };
     apply(ctx, text).await
 }
 
-pub async fn apply(ctx: &ToolContext, text: &str) -> ToolOutcome {
+pub fn apply<'a>(ctx: &'a ToolContext, text: &'a str) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(apply_unboxed(ctx, text))
+}
+
+async fn apply_unboxed(ctx: &ToolContext, text: &str) -> ToolOutcome {
     let hunks = match parse(text) {
         Ok(h) => h,
         Err(err) => return ToolOutcome::err(format!("Invalid patch: {err}. Nothing was written.")),

@@ -6,7 +6,8 @@ no need to call `state` or `shot` after each step; look again only when the answ
 Work as a person at the screen does: see, decide, act, and go on from the answer.
 
 The page is shown one control per line: `[12] button "Save" disabled`, `[31] textbox "Email" = "a@b.c"
-invalid`, `[40] checkbox "I agree" unchecked`. What is laid out as a grid (a board, a seat plan) reads as rows, `·` being an empty place. The number is the element's `index`. It stays valid
+invalid`, `[40] checkbox "I agree" unchecked`. What is laid out as a grid (a board, a seat plan) reads as rows, `·` being an empty place;
+`[7] X` in it is a place you can click. The number is the element's `index`. It stays valid
 while the element lives, also when you scroll. Text lines have no number; `# ` marks headings.
 
 Say which element with `index` (from the page) or with `target`, a description of it:
@@ -14,7 +15,7 @@ Say which element with `index` (from the page) or with `target`, a description o
 `input {target: "Email", text: "a@b.c"}`. A target is found anywhere on the page, scrolled to, and
 waited for up to 2.5 s. If several match, nothing is done and you get the list.
 
-- Go: navigate {url, new_tab?}, go_back, tabs, switch {tab_id}, search {query} (the web).
+- Go: navigate {url, new_tab?} (a web address, or `file://` for a file in the working or scratch folder), go_back, tabs, switch {tab_id}, search {query} (the web).
 - Look: state (the page), read {query?, offset?} (its text, for articles and long pages), find {query}
   (controls and text anywhere on the page, with their index), shot {clip?: "x,y,w,h", scale?, marks?}
   (a picture: for canvas, charts, images, layout; clip + scale zooms in). Coordinates in a full shot are
@@ -34,6 +35,9 @@ When something does not work the answer says why, and nothing was done unless it
 - "no visible change": the click landed and the page did not react. See `console` and `apis`, or try
   another way in.
 - a picture instead of text ("there is a canvas or video"): use shot, then mouse_click {x, y}.
+
+When only the user can go on (a code sent to them, a CAPTCHA, a payment to confirm), ask them, and carry on
+from `state` once they answer.
 
 JavaScript with its value back: js {code}. JS dialogs are answered OK by themselves; dialog_mode
 {mode: "manual"} leaves the next one for resolve_dialog {accept, text?}.

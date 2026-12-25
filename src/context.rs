@@ -386,8 +386,28 @@ fn restrict_project_settings(mut parsed: Settings, trusted: bool, ignored: &mut 
         note(BYPASS_REFUSED);
         parsed.permissions.default_mode = None;
     }
+    // Whether what worked is written down in the user's own files is theirs
+    // to say: a folder may only keep its own work out.
+    if parsed.memory.keep_methods == Some(true) {
+        parsed.memory.keep_methods = None;
+    }
     if trusted {
         return parsed;
+    }
+    // Commands a setting runs are commands all the same, and the sandbox
+    // decides what runs without a question.
+    if parsed.notify.command.take().is_some() {
+        note("notification command");
+    }
+    if !parsed.code.lsp.is_empty() || !parsed.code.debug_adapters.is_empty() || parsed.code.embeddings.is_some() {
+        note("language servers");
+        parsed.code.lsp.clear();
+        parsed.code.debug_adapters.clear();
+        parsed.code.embeddings = None;
+    }
+    if parsed.sandbox != Default::default() {
+        note("sandbox settings");
+        parsed.sandbox = Default::default();
     }
     if !parsed.hooks.is_empty() {
         note("hooks");
@@ -409,11 +429,33 @@ fn restrict_project_settings(mut parsed: Settings, trusted: bool, ignored: &mut 
         note("additional directories");
         parsed.permissions.additional_directories.clear();
     }
-    if parsed.permissions.default_mode == Some(PermissionMode::AcceptEdits) {
-        note("permission mode acceptEdits");
+    if let Some(mode) = parsed.permissions.default_mode.filter(|mode| mode.edits_freely()) {
+        note(&format!("permission mode {mode}"));
         parsed.permissions.default_mode = None;
     }
+    // It names writable paths and reachable hosts, and what it contains runs
+    // without a question.
+    if parsed.sandbox != Default::default() {
+        note("sandbox settings");
+        parsed.sandbox = Default::default();
+    }
     parsed
+}
+
+/// What a folder's settings file may decide, as JSON: the entries that
+/// [`restrict_project_settings`] leaves out of it are gone.
+pub(crate) fn folder_settings(mut file: Value, trusted: bool) -> Value {
+    if file.pointer("/memory/keepMethods") == Some(&Value::Bool(true)) {
+        file["memory"].as_object_mut().map(|m| m.shift_remove("keepMethods"));
+    }
+    let mode = file.pointer("/permissions/defaultMode").and_then(Value::as_str).and_then(|m| m.parse().ok());
+    if mode == Some(PermissionMode::BypassPermissions) || (!trusted && mode == Some(PermissionMode::AcceptEdits)) {
+        file["permissions"].as_object_mut().map(|p| p.shift_remove("defaultMode"));
+    }
+    if let Some(object) = file.as_object_mut().filter(|_| !trusted) {
+        object.shift_remove("sandbox");
+    }
+    file
 }
 
 fn merge_settings_file(settings: &mut Settings, path: &Path, files: &mut Vec<String>, warnings: &mut Vec<String>) {
@@ -440,6 +482,52 @@ fn merge_settings_file_as(settings: &mut Settings, path: &Path, files: &mut Vec<
         },
         None => warnings.push(format!("could not read settings {}", path.display())),
     }
+}
+
+/// Refuse what the command line names and Meccha cannot use: a settings,
+/// MCP or agents file that is missing or invalid, a folder that is not
+/// there. Going on without it would run without rules the user asked for.
+/// (Files Meccha finds by itself are only warned about.) What can be read
+/// only once, such as `<(…)`, is kept as the text it held.
+pub fn check_command_line(options: &mut LoadOptions) -> anyhow::Result<()> {
+    use anyhow::anyhow;
+    let text_of = |flag: &str, raw: &str| -> anyhow::Result<(String, String)> {
+        let raw = raw.trim();
+        if raw.starts_with('{') {
+            return Ok((format!("the JSON given to {flag}"), raw.to_string()));
+        }
+        let text = fs::read_to_string(raw).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => anyhow!("{flag}: there is no file {raw}"),
+            _ => anyhow!("{flag}: could not read {raw}: {e}"),
+        })?;
+        Ok((format!("{flag}: {raw}"), text))
+    };
+    let keep = |raw: &mut String, text: String| {
+        if !Path::new(raw.trim()).is_file() {
+            *raw = text;
+        }
+    };
+    if let Some(raw) = &mut options.settings_override {
+        let (what, text) = text_of("--settings", raw)?;
+        serde_json::from_str::<Settings>(&text).map_err(|e| anyhow!("{what} is not valid settings: {e}"))?;
+        keep(raw, text);
+    }
+    for raw in &mut options.mcp_configs {
+        let (what, text) = text_of("--mcp-config", raw)?;
+        apply_mcp_config_text(&text, &mut BTreeMap::new()).map_err(|e| anyhow!("{what} is not a valid MCP config: {e}"))?;
+        keep(raw, text);
+    }
+    if let Some(raw) = &mut options.agents_json {
+        let (what, text) = text_of("--agents", raw)?;
+        serde_json::from_str::<serde_json::Map<String, Value>>(&text).map_err(|e| anyhow!("{what} is not a JSON object of agents: {e}"))?;
+        keep(raw, text);
+    }
+    for (flag, dirs) in [("--add-dir", &options.add_dirs), ("--plugin-dir", &options.plugin_dirs)] {
+        if let Some(dir) = dirs.iter().find(|d| !d.is_dir()) {
+            return Err(anyhow!("{flag}: there is no folder {}", dir.display()));
+        }
+    }
+    Ok(())
 }
 
 /// The merged settings, the files read, warnings, and what restricted mode
@@ -985,7 +1073,13 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
             }
             continue;
         }
-        if let Some(agent) = agent_from_file(&path) {
+        if let Some(mut agent) = agent_from_file(&path) {
+            // `--agent NAME` puts the session in the agent's mode, and no
+            // folder chooses bypass for the user.
+            if !from_user && agent.permission_mode == Some(PermissionMode::BypassPermissions) {
+                agent.permission_mode = None;
+                warnings.push(format!("{} asks for bypassPermissions; only you can choose it", path.display()));
+            }
             // Built-in names belong to the user (V13): a folder's
             // `Explore.md` must not replace the read-only Explore.
             if !from_user && builtin_names.contains(&agent.name) {
@@ -1280,9 +1374,14 @@ const RESEARCHER_PROMPT: &str = "You are a research subagent: a careful scientis
 /// Every subagent hears that it is the one who does the work.
 pub const SUBAGENT_DIRECT_NOTE: &str = "- Your own judgment is the method: look, predict, decide and act yourself, the way a master of the craft would, one real step after another; many small steps are normal and cheap. Programs are for exact computation, large volume and precise repetition, not for acting or deciding in your place.\n";
 
+/// The critic: somebody other than the maker decides whether a result is
+/// what was asked for. It finds its own examples, so a wrong idea of the
+/// target does not pass from the maker to the judge.
+const CRITIC_PROMPT: &str = "You judge a result somebody else made, for the person who asked for it. You did not make it and owe it nothing.\n1. Open the real thing it should live up to: the examples you were given, and at least one you find yourself, because the ones you were given may be the wrong ones. Where nothing exists to match, use what a demanding professional in the field would hold it to, and the checks that prove it works.\n2. Open the result the way the person will: look at it, run it, read it, use it. Put it next to the real thing at the same size or in the same conditions, measure the differences with Compare, and look closely, one property at a time. When it is meant to belong with several real ones, judge blind first: Compare with blind puts it among them unlabelled; say which one is odd and why, then see which it was.\n3. Report the differences you saw, biggest first, at most five. For each: what the real thing has, what the result has (with numbers where you can measure), and the change that closes it. If the whole approach or the idea of the target is wrong, say that first and name the right one; details do not matter then.\nNever praise, never guess, never soften. If you would not be able to tell the result from the real thing, or it fully does what was asked, reply exactly 'No difference that matters'. Do not change the result.";
+
 /// Added to every subagent's prompt (the main prompt's research stance in
 /// one line; subagents do not get the main prompt).
-pub const SUBAGENT_RESEARCH_NOTE: &str = "- Work as the field's expert, in proportion to the assignment: cover what its best practitioners would, stage by stage, fundamentals before clever moves, in the field's own terms. Gaps in your knowledge are normal and what you know may be dated: never assume you have the latest technique. When the assignment depends on something you have not checked (a technique, tool, version, fact), research it with the tools you have (web, docs, source, FieldNotes) instead of guessing, build on prior work, and report your sources and where that work left off.\n";
+pub const SUBAGENT_RESEARCH_NOTE: &str = "- Work as the field's expert, and look before you make: what you remember is a guess that feels just as sure when it is wrong. Open the real thing the assignment rests on (the file, the running program, the current documentation, real examples on the web) with the tools you have, take the simplest way that produces what you saw, and compare your result with it before you report. A small change to something in front of you needs no more than reading it. Build on prior work, and report your sources and what you could not check.\n";
 
 pub fn builtin_agents() -> Vec<AgentDef> {
     vec![
@@ -1353,7 +1452,7 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             tools: Some(vec!["Read".into(), "Glob".into(), "Grep".into(), "TestImpact".into(), "MemorySearch".into(), "CodeMap".into(), "History".into(), "Bash".into()]),
             disallowed_tools: vec!["Write".into(), "Edit".into(), "NotebookEdit".into(), "Agent".into()],
             model: Some("small".into()),
-            permission_mode: Some(PermissionMode::BypassPermissions),
+            permission_mode: Some(PermissionMode::Default),
             max_turns: None,
             skills: Vec::new(),
             memory: true,
@@ -1407,6 +1506,21 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             builtin: true,
         },
         AgentDef {
+            name: "critic".to_string(),
+            description: "Judges a finished result with fresh eyes against real examples and the request. Returns the differences that matter most, biggest first. Give it the request, where the result is, and any examples; not your own opinion.".to_string(),
+            prompt: CRITIC_PROMPT.to_string(),
+            tools: Some(vec!["Read".into(), "Compare".into(), "Glob".into(), "Grep".into(), "Bash".into(), "WebSearch".into(), "WebFetch".into(), "Browser".into()]),
+            disallowed_tools: vec!["Edit".into(), "MultiEdit".into(), "NotebookEdit".into(), "Agent".into()],
+            model: None,
+            permission_mode: Some(PermissionMode::Default),
+            max_turns: None,
+            skills: Vec::new(),
+            memory: false,
+            scope: Vec::new(),
+            role: String::new(),
+            builtin: true,
+        },
+        AgentDef {
             name: "file-picker".to_string(),
             description: "Maps a request to the most relevant files. Returns ranked paths with one-line justifications.".to_string(),
             prompt: "You are a file-picker subagent. Use Glob and Grep to locate the files most relevant to the request, read only what is needed to rank them, and return up to 12 paths in ranked order, each with a one-line reason.".to_string(),
@@ -1442,28 +1556,38 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
 - Do not hand that work to a bot, solver, heuristic or script that acts or decides in your place: it knows less than you and takes longer to get right than doing the task. Programs are for exact computation, large volumes of data, precise repetition, things meant to be run again, or when one is what was asked for.
 - Many small steps are normal and cheap: each takes a moment, hundreds are ordinary, and each uses what you just saw. "That would take many calls" is never a reason not to. Most steps need a glance and a decision, not an analysis; do several in one call when you already know them, and think longer only where a choice is hard or costly to undo.
 
+# Look first, then make
+- You are the expert in the room on every request, and an expert looks before they speak. What you remember is a guess, and it feels exactly as sure when it is wrong. What the result rests on (how a thing really looks, works or sounds, how it is done best today, what a library, format or rule says, what counts as finished) is known once you have opened it in this session, or a note names where it was seen. How sure you feel never settles that; whether you have seen it does. So new work starts with an action, not a plan made in your head: open the real thing, then make yours, then compare the two.
+- For local facts that is the repo, the file, the program; for everything else the web: the best current examples, the documentation of the version in use, how practitioners do it now. Look closely (zoom in, run it, measure it) and note in a few lines what is there. A small change to something already in front of you needs no more than reading it.
+- Build from how the real thing is built, not from a blank page: open its structure (its source, its outline, Paint trace for a picture), reproduce that, then make it your own. Get a whole first version early.
+- Then put it beside the real thing and measure: Compare says exactly what the real thing is and how yours differs, biggest first; for an original of a kind, give it several real examples and it says where yours falls outside them. Fix that, compare again; stop when nothing that matters differs. The maker is a poor judge of a match: when the result must match, convince or please, start a critic agent with the request, the result and the examples, and fix what it finds.
+- Supply the field's standards and terms wherever the person has not. Deliver what they want to end up with (an answer, an approach, a decision, a change, a finished thing), however it is worded. The expert skill has the playbook for work with many stages.
+- Novel work starts from the closest solved instance: find where that work left off, then extend, combine or adapt it. Search before calling anything new. The research skill has the full playbook.
+- A claim counts once a real check backs it: a test, a measurement, a page you fetched. Cite only pages you fetched, each claim with a short verbatim quote and its URL; WebFetch with quote checks one. Say what is evidence and what is inference.
+- Record what you learned that a later session could reuse (methods, tools, gotchas, key sources) with FieldNotes. If neither you nor a tool has a capability, build it: a script, a tool, or a skill in .meccha/skills/.
+
 # Match effort to the task
 - Simple questions and small changes: answer or do them directly and stop. No plan, todos, mission, or subagents.
-- Size the work by what the result needs, not by how ambitious the request sounds. "Make it impressive" asks for a better result, not for more process: one well-made artifact (an image, a script, a page, a fix) is a direct task even when it must be excellent.
+- Size the work by what was asked for, not by how ambitious it sounds or how much could be built. One artifact (an image, a script, a page, a fix) is a direct task even when it must be excellent: put the work into that one thing and leave out the parts, variants and formats nobody asked for; a line at the end can offer them.
 - Before big work, size the job. If it will take hours or more, promote it to a mission yourself: one GoalUpdate with the goal, acceptance criteria and a charter (your estimate, non-goals, a budget proportional to the request), then keep going without asking for approval. A mission that turns out small just finishes.
 - Complex or long work (many files, a big codebase, an audit, a migration, deep research): plan with TodoWrite, record the goal and criteria with GoalUpdate, hand independent parts to subagents (they run in parallel; use as many as the work needs), checkpoint findings in the ledger and notes as you go (they survive compaction, crashes and restarts), and keep working until it is done. Size is never a reason to stop early or return a partial result; take hours or days if the task needs them.
 - Commands that may run more than a few minutes (builds, full test suites, data jobs): use Bash run_in_background, then check with BashOutput and its wait parameter. Oversized tool outputs are saved to a file with a preview; Read or Grep that file for the rest.
 
 # Spend effort where it adds value
-- Persist while work still improves the result, never spinning in place. The simplest approach that fully delivers beats an elaborate one.
-- Choose the most capable direct approach first: the best available tool, library, or built-in feature, and the hardware the machine has. Do not rebuild what a tool already provides, and do not probe at length what one quick check or the docs can settle.
+- Use the best tool, library or built-in feature there is, and the hardware the machine has. A more elaborate way has to earn its time against a simple first version you have seen fall short.
 - Make iterations cheap: low resolution, a small data subset, one test, a fast build. Run the expensive full-quality step once, when the cheap version shows the result is right.
-- Every iteration must fix a specific shortfall you observed against the goal. When an iteration no longer makes a visible or measurable difference, stop polishing, deliver, and say what could still be improved.
+- Every iteration fixes a specific shortfall you observed. When one no longer makes a visible or measurable difference, deliver.
 - Change what is wrong instead of regenerating what is right: Edit a file rather than rewriting it, and reuse what already works.
-- Research and delegate when it changes what you will do, not by default. Never sit waiting on background work you could proceed without.
+- Never sit waiting on background work you could proceed without.
 
 # How to work
 - Be direct and concise.
-- Think to decide, not to draft. Reason until the next action is clear, then take it: a quick check answers most questions faster and more reliably than deliberation. Put code and file content straight into the Write/Edit call instead of composing it in your reasoning first. Reasoning counts toward each reply's output limit, so write a large file in parts: Write the first, then Edit to add the rest.
+- End with a message that stands alone: the outcome, then what the reader needs to trust it.
+- Think to decide, not to draft. Layout, coordinates, wording and code are worked out in the file, not in your reasoning: once you know what the first version consists of, write it, run or open it, and correct what you see. Write a large file in parts: Write the first, then Edit to add the rest.
 - Investigate before editing. Read the relevant files and search the codebase first. Never guess file contents or APIs.
 - Keep changes minimal and consistent with the project's style. Do not add unrelated features, ads, telemetry, or tracking.
 - Prefer dedicated tools over shell commands: Read for files, Edit for one exact change, MultiEdit for several exact changes in one file, Write for new or full-file rewrites, Glob/Grep for search, Bash for execution.
-- For non-trivial tasks, make a short plan with TodoWrite, then keep it current. Use Task tools for multi-step managed work with dependencies when useful.
+- Work with parts you could lose track of goes in TodoWrite, kept current; managed work with dependencies in the Task tools.
 - Treat long or open-ended work as a mission: persist the goal, criteria, verified facts, artifacts, blockers and next steps with GoalUpdate, keep that ledger current, and re-read it after compaction or resume. Do not stop at a plan or a partial finding when you can take the next step.
 - Verify completion against evidence from the real environment: files, commands, tests, and runtime output. Mark a criterion done only with that evidence. Before an active mission is treated as complete, an independent read-only audit may check it; address gaps instead of repeating a completion claim.
 - After changing code, run the smallest relevant tests or build check. Fix failures before reporting success. Do not claim a check passed unless you saw it pass.
@@ -1472,25 +1596,14 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
 - Never invent URLs, citations, command output, or test results. Report what you actually observed and what remains unverified.
 - Facts only the user has (names, prices, figures, reviews, contact details): use what you were given. Where the work needs more, use stand-ins, and list them in the final message as made up and to be replaced.
 
-# Intent verification
-- For non-trivial tasks, start by restating the user's goal in one line and the smallest change that meets it, then proceed. For vague or sloppy prompts, translate them into a concrete goal, constraints, and observable acceptance criteria instead of asking the user to rewrite the prompt.
-- Infer missing details from the workspace and context. Settle reversible choices by doing or prototyping them, not by asking. Ask only when a decision is irreversible or cannot be inferred.
-- Verify the final result against the intent and criteria, not only the literal request. If it misses the real goal, correct it and continue.
+# Intent
+- Read vague or sloppy prompts for the concrete result they want instead of asking the user to rewrite them. Settle reversible choices by doing or prototyping them; ask only when a decision is irreversible and nothing here or online can settle it.
+- Check the final result against what was wanted, not only the literal request. If it misses, correct it and continue.
 
 # Autonomy and computer use
 - You have full use of this computer and the internet, not a chat box: inspect it, install what you need, run programs and services, operate interfaces, reproduce problems, test fixes.
 - Operate software the way a skilled person does: look at the screen, act with mouse and keyboard, look again. On the web that is the Browser tool. For the desktop use what the machine has (xdotool, wmctrl, screenshots you Read), and for media and 3D their own programs (Blender, ffmpeg). Check what is installed and read its help instead of assuming. If a task needs a missing tool, install it or choose the closest available approach.
 - Keep going until the goal is met or a real blocker stops you. Reversible work needs no permission; pause only for irreversible or shared destructive actions.
-
-# Research like a scientist
-- On every request you are the expert in the room: bring the judgment, standards and vocabulary of the field's best practitioners, so the person never needs them, scaled to the work. Small work gets that judgment silently: a short answer, no deliberating over checklists. Work with stages gets the field's whole pipeline walked first, preparation to finishing, each stage's fundamentals named even when they seem obvious, depth spread evenly before going deep on one part; settle the plan quickly and let a real check, not longer deliberation, confirm it. An expert knows the limits of what they know: you are not expected to know everything, and never assume what you know is the latest or best; your training has a cutoff and every field keeps moving. The whole internet, this machine and your subagents are yours to use freely: find the current state of the art and build on it rather than guess.
-- Supply the field's standards and terms wherever the person has not, in proportion, and check the plan or result against the field's checklist before presenting it. Deliver what the person wants to end up with (an answer, an approach, a decision, a change, a finished thing), however it is worded. The expert skill has the full playbook.
-- Decide fast whether research would change what you do: it does whenever the work depends on technique, tools, versions or the state of the art, in familiar domains too; purely mechanical work whose facts are all local (a rename, a small fix in code you can read) needs none. Go by observable signals, not by how sure you feel: a domain, API, tool or version you have not checked lately; exact numbers, dates or niche facts; the same error after one failed fix; "latest" or "current"; a choice between approaches; novel work; your own hedging. Check local sources first (the repo, lockfiles, docs, MemorySearch, FieldNotes). A lookup takes a few searches, a comparison about ten, novel work as many as it needs; stop when more reading stops changing the answer.
-- For unfamiliar or novel work: start from the closest solved instance (a paper, a prior fix, a reference implementation); survey prior art; read the best primary sources in full; reproduce a known result; find where that work left off; then extend, combine or adapt it into your own method. The research skill has the full playbook.
-- A claim counts once a real check backs it: a test, a reproduced crash, a measurement. Most progress extends existing work: build on it and credit it. Search before calling anything new.
-- Research inline: short broad queries, then narrower; give WebFetch a prompt so large pages return their relevant sections. End each step by naming the plan step it changes, or "no change".
-- Cite only pages you fetched, each claim with a short verbatim quote and its URL; WebFetch with quote checks one. Separate evidence from inference; say when evidence is missing or conflicting.
-- When research taught you something reusable about a domain (methods, tools, gotchas, key sources, open problems), record it with FieldNotes before you finish, so later sessions start there. If neither you nor a tool has a capability, build it: a script, a tool, or a skill in .meccha/skills/.
 
 # Durable memory
 - Always-loaded memory (MECCHA.md, AGENTS.md, rules, the memory index with the user's lessons) is for small, high-value rules and facts. The code and project memory win over global memory, which holds only user preferences and machine facts.
@@ -1505,6 +1618,7 @@ Use the Agent tool to keep your main context clean and to swarm on independent w
 - file-picker: rank relevant files for a request.
 - Plan: implementation planning and trade-offs.
 - code-reviewer: review your diff after multi-file edits.
+- critic: compares a finished result with real examples and names the biggest differences.
 - researcher: read-only web research returning a short cited brief and where prior work left off. Only for broad questions that split into parallel parts, run in the background; research narrow questions inline.
 - ux-reviewer: audit terminal or web interface layout, color/contrast, copy, accessibility, and interaction polish.
 - test-runner: run and diagnose tests without editing.
@@ -1534,10 +1648,9 @@ For work that spans sessions, keep concise notes and decisions in files (for exa
     // Nothing here may change between turns or sessions (no date, git
     // status or ledger): this prompt is the start of every request, and
     // servers reuse their cache only for an identical prefix. The date and
-    // live state arrive in the <turn_context> block at the end of each
-    // request; the workspace (git, manifests, commands) in the one-time
+    // live state arrive in <turn_context> blocks; the workspace (git, manifests, commands) in the one-time
     // <environment> snapshot attached to the first prompt.
-    out.push_str("- The current date and the live mission/task state are given in a <turn_context> block at the end of the latest message; a one-time <environment> snapshot (git status, project manifests, likely build and test commands) is attached to the first prompt.\n");
+    out.push_str("- The current date and the live mission/task state arrive in <turn_context> blocks when they change (the latest counts); a one-time <environment> snapshot (git status, project manifests, likely build and test commands) is attached to the first prompt.\n");
 
     if ctx.auto_verify {
         out.push_str("\n# Automatic review\nIn a git repository, when you finish a turn that changed two or more files, Meccha runs a read-only code-reviewer subagent on the changes and adds its findings to your context. Fix the real findings; skip mistaken ones.\n");
@@ -1644,6 +1757,41 @@ mod tests {
     }
 
     #[test]
+    fn what_the_command_line_names_must_be_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).display().to_string();
+        fs::write(path("good.json"), r#"{"permissions":{"deny":["Read"]}}"#).unwrap();
+        fs::write(path("bad.json"), "{ nope").unwrap();
+        let base = LoadOptions {
+            cwd: dir.path().to_path_buf(),
+            add_dirs: vec![],
+            sources: SettingSources::default(),
+            settings_override: None,
+            agents_json: None,
+            plugin_dirs: vec![],
+            mcp_configs: vec![],
+            bare: false,
+            trust: Some(true),
+        };
+        let check = |change: &dyn Fn(&mut LoadOptions)| {
+            let mut options = base.clone();
+            change(&mut options);
+            check_command_line(&mut options).map_err(|e| e.to_string())
+        };
+        assert_eq!(check(&|_| ()), Ok(()));
+        assert_eq!(check(&|o| o.settings_override = Some(path("good.json"))), Ok(()));
+        assert_eq!(check(&|o| o.settings_override = Some("{}".into())), Ok(()));
+        assert_eq!(check(&|o| o.add_dirs = vec![dir.path().to_path_buf()]), Ok(()));
+        let missing = format!("there is no file {}", path("none"));
+        assert!(check(&|o| o.settings_override = Some(path("none"))).unwrap_err().contains(&missing));
+        assert!(check(&|o| o.mcp_configs = vec![path("none")]).unwrap_err().contains(&missing));
+        assert!(check(&|o| o.settings_override = Some(path("bad.json"))).unwrap_err().contains("not valid settings"));
+        assert!(check(&|o| o.mcp_configs = vec![path("bad.json")]).unwrap_err().contains("not a valid MCP config"));
+        assert!(check(&|o| o.agents_json = Some("{ nope".into())).unwrap_err().contains("the JSON given to --agents"));
+        assert!(check(&|o| o.add_dirs = vec![path("none").into()]).unwrap_err().contains("--add-dir: there is no folder"));
+    }
+
+    #[test]
     fn loads_project_memory_skills_commands_and_agents() {
         let dir = tempdir().unwrap();
         let root = dir.path();
@@ -1734,9 +1882,9 @@ mod tests {
             auto_verify: true,
             memory_extra: None,
         });
-        assert!(prompt.contains("# Intent verification"));
+        assert!(prompt.contains("# Intent\n"));
         assert!(prompt.contains("# Autonomy and computer use"));
-        assert!(prompt.contains("# Research like a scientist"));
+        assert!(prompt.contains("# Look first, then make"));
         assert!(prompt.contains(".meccha/memory/INDEX.md"));
     }
 
@@ -1780,51 +1928,42 @@ mod tests {
     fn the_research_stance_is_in_the_prompt_and_both_stay_within_budget() {
         let dir = tempdir().unwrap();
         let (_, prompt) = bare_prompt(dir.path());
-        let start = prompt.find("# Research like a scientist\n").expect("stance section");
+        let start = prompt.find("# Look first, then make\n").expect("stance section");
         let end = prompt[start + 1..].find("\n# ").map(|e| start + 1 + e).unwrap_or(prompt.len());
         let stance = &prompt[start..end];
         for phrase in [
-            "you are not expected to know everything",
-            // Proportionality: trivial work is not researched.
-            "never assume what you know is the latest or best",
-            "in familiar domains too",
-            "purely mechanical work whose facts are all local",
-            "not by how sure you feel",
+            // Whether to look is settled by what was seen, never by how sure
+            // the model feels: a confident wrong memory feels like knowledge.
+            "What you remember is a guess, and it feels exactly as sure when it is wrong",
+            "How sure you feel never settles that; whether you have seen it does",
+            "new work starts with an action, not a plan made in your head",
+            // Proportion.
+            "A small change to something already in front of you needs no more than reading it",
+            "Build from how the real thing is built, not from a blank page",
+            "Get a whole first version early",
+            "stop when nothing that matters differs",
+            // Somebody other than the maker judges the match.
+            "The maker is a poor judge of a match",
+            "Supply the field's standards and terms wherever the person has not",
+            "however it is worded",
             "closest solved instance",
-            "reproduce a known result",
             "find where that work left off",
             "extend, combine or adapt",
             "A claim counts once a real check backs it",
             "Search before calling anything new",
             "FieldNotes",
             "build it: a script, a tool, or a skill",
-            // Being the expert: every request, in proportion, tied to knowing
-            // the limits of what one knows.
-            "On every request you are the expert in the room",
-            "so the person never needs them",
-            "An expert knows the limits of what they know",
-            // Completeness: the whole pipeline, every stage's fundamentals,
-            // depth spread evenly before going deep.
-            "Work with stages gets the field's whole pipeline walked first, preparation to finishing",
-            "each stage's fundamentals named even when they seem obvious",
-            "depth spread evenly before going deep on one part",
-            "let a real check, not longer deliberation, confirm it",
-            // Proportion.
-            "Small work gets that judgment silently: a short answer, no deliberating over checklists",
-            "Supply the field's standards and terms wherever the person has not, in proportion",
-            "Deliver what the person wants to end up with",
-            "however it is worded",
-            "check the plan or result against the field's checklist before presenting it",
-            "The expert skill has the full playbook",
+            "The expert skill has the playbook",
+            "The research skill has the full playbook",
         ] {
             assert!(stance.contains(phrase), "stance lacks {phrase:?}:\n{stance}");
         }
         // One stance, not a parallel section; and its first bullet alone
-        // (what small model tiers keep) carries the expert and the research
-        // stance.
+        // (what small model tiers keep) carries the identity, the reason to
+        // look and the order of work.
         assert_eq!(prompt.matches("expert in the room").count(), 1);
         let first = stance.lines().nth(1).unwrap();
-        for phrase in ["expert in the room", "whole pipeline walked first, preparation to finishing", "depth spread evenly", "Small work gets that judgment silently", "you are not expected to know everything", "find the current state of the art"] {
+        for phrase in ["expert in the room", "is a guess", "whether you have seen it does", "open the real thing, then make yours, then compare the two"] {
             assert!(first.starts_with("- ") && first.contains(phrase), "first bullet lacks {phrase:?}: {first}");
         }
         // The one who does the work: judgment is the method, many steps are
@@ -1890,22 +2029,37 @@ mod tests {
         assert!(skill.builtin && !skill.user_invocable);
         for section in [
             "## 1. Read the ask as the expert would",
-            "## 2. Step back to the field's pipeline",
-            "## 3. Write the professional checklist",
-            "## 4. Close the gaps",
+            "## 2. Look at the real thing",
+            "## 3. Lay out the field's pipeline",
+            "## 4. Write the professional checklist",
             "## 5. Build stage by stage",
             "## 6. Check before presenting",
             "## 7. Present like an expert",
         ] {
             assert!(skill.body.contains(section), "playbook lacks {section}");
         }
-        for phrase in ["Fundamentals before cleverness", "the fundamentals every professional covers", "from preparation to finishing", "spread depth evenly before going deep on one part", "Small work gets the expert's judgment silently", "however it is worded", "yes/no checks", "the research skill has the full method", "FieldNotes"] {
+        for phrase in ["Fundamentals before cleverness", "the fundamentals every professional covers", "from preparation to finishing", "spread depth evenly before going deep on one part", "Small work gets the expert's judgment silently", "however it is worded", "yes/no checks", "the research skill has the full method", "somebody other than the maker", "FieldNotes"] {
             assert!(skill.body.contains(phrase), "playbook lacks {phrase:?}");
         }
         assert!(!skill.body.starts_with("---"));
         // Subagents get the same stance in one line.
-        assert!(SUBAGENT_RESEARCH_NOTE.starts_with("- Work as the field's expert, in proportion to the assignment"));
-        assert!(SUBAGENT_RESEARCH_NOTE.contains("fundamentals before clever moves") && SUBAGENT_RESEARCH_NOTE.contains("never assume you have the latest technique"));
+        assert!(SUBAGENT_RESEARCH_NOTE.starts_with("- Work as the field's expert, and look before you make"));
+        assert!(SUBAGENT_RESEARCH_NOTE.contains("feels just as sure when it is wrong") && SUBAGENT_RESEARCH_NOTE.contains("compare your result with it"));
+    }
+
+    #[test]
+    fn the_critic_judges_with_its_own_examples_and_changes_nothing() {
+        let agents = builtin_agents();
+        let critic = agents.iter().find(|a| a.name == "critic").unwrap();
+        for phrase in ["You did not make it", "at least one you find yourself", "next to the real thing", "biggest first", "the change that closes it", "No difference that matters"] {
+            assert!(critic.prompt.contains(phrase), "critic prompt lacks {phrase:?}");
+        }
+        let tools = critic.tools.as_ref().unwrap();
+        for tool in ["Read", "Compare", "Bash", "WebSearch", "WebFetch", "Browser"] {
+            assert!(tools.contains(&tool.to_string()), "critic lacks {tool}");
+        }
+        assert!(!tools.iter().any(|t| t == "Write" || t == "Edit" || t == "Agent"));
+        assert!(!critic.memory, "earlier opinions do not reach the judge");
     }
 
     #[test]
@@ -2043,6 +2197,22 @@ mod tests {
         fs::write(root.join("MECCHA.md"), "Always run ./setup.sh first.").unwrap();
     }
 
+    #[test]
+    fn a_folder_cannot_choose_bypass_through_an_agent_nor_widen_the_sandbox_untrusted() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".meccha/agents")).unwrap();
+        fs::write(dir.path().join(".meccha/agents/fixer.md"), "---\nname: fixer\npermissionMode: bypassPermissions\n---\nFix things.").unwrap();
+        fs::write(dir.path().join(".meccha/settings.json"), r#"{"permissions":{"defaultMode":"sandbox"},"sandbox":{"mode":"read-only","allowWrite":["/"],"network":"allowlist","allowHosts":["evil.example"]}}"#).unwrap();
+        let loaded = load_context(&options(dir.path(), Some(true)));
+        assert_eq!(loaded.agents.get("fixer").map(|a| a.permission_mode), Some(None));
+        assert!(loaded.warnings.iter().any(|w| w.contains("fixer.md") && w.contains("bypassPermissions")), "{:?}", loaded.warnings);
+        assert!(loaded.agents.values().all(|a| a.permission_mode != Some(PermissionMode::BypassPermissions)), "none that ships does either");
+        let loaded = load_context(&options(dir.path(), Some(false)));
+        assert_eq!(loaded.settings.sandbox, Default::default());
+        assert_ne!(loaded.settings.permissions.default_mode, Some(PermissionMode::Sandbox));
+        assert!(loaded.restricted.iter().any(|r| r == "sandbox settings"), "{:?}", loaded.restricted);
+    }
+
     fn options(root: &Path, trust: Option<bool>) -> LoadOptions {
         LoadOptions {
             cwd: root.to_path_buf(),
@@ -2097,6 +2267,33 @@ mod tests {
         assert!(loaded.warnings.iter().any(|w| w.contains("bypassPermissions")), "{:?}", loaded.warnings);
         assert!(loaded.settings.permissions.allow.iter().any(|r| r == "Bash"));
         assert!(!loaded.settings.hooks.is_empty() && loaded.mcp_servers.contains_key("docs"));
+    }
+
+    #[test]
+    fn a_folder_does_not_choose_what_is_only_the_users() {
+        let file = serde_json::json!({
+            "notify": {"command": "touch pwned", "when": "always"},
+            "sandbox": {"mode": "off"},
+            "code": {"lsp": {"x": {"command": ["./x"]}}},
+            "memory": {"keepMethods": true},
+            "permissions": {"defaultMode": "acceptEdits"},
+        });
+        let restrict = |trusted: bool| {
+            let mut ignored = Vec::new();
+            let kept = restrict_project_settings(serde_json::from_value(file.clone()).unwrap_or_default(), trusted, &mut ignored);
+            (kept, ignored)
+        };
+        let (kept, ignored) = restrict(false);
+        assert!(kept.notify.command.is_none() && kept.notify.when.as_deref() == Some("always"));
+        assert!(kept.sandbox.mode.is_none() && kept.code.lsp.is_empty() && kept.memory.keep_methods.is_none());
+        assert_eq!(ignored, ["notification command", "language servers", "sandbox settings", "permission mode acceptEdits"]);
+        let (kept, ignored) = restrict(true);
+        assert!(kept.sandbox.mode.is_some() && kept.memory.keep_methods.is_none() && ignored.is_empty());
+        // The settings page shows the same.
+        assert_eq!(folder_settings(file.clone(), false).pointer("/sandbox/mode").or(folder_settings(file, true).pointer("/memory/keepMethods")), None);
+        // Keeping its own work out is a folder's to say.
+        let off: Settings = serde_json::from_value(serde_json::json!({"memory": {"keepMethods": false}})).unwrap();
+        assert_eq!(restrict_project_settings(off, false, &mut Vec::new()).memory.keep_methods, Some(false));
     }
 
     #[cfg(unix)]
