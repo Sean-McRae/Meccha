@@ -152,6 +152,9 @@ struct Learned {
     rejected: BTreeSet<String>,
     /// Signatures of thinking the server no longer takes back.
     stale_thinking: BTreeSet<String>,
+    /// This server binds signed thinking to what came before it: for each
+    /// signature the messages it followed, once that is known to matter.
+    bound_thinking: Option<HashMap<String, u64>>,
     windows: HashMap<String, usize>,
     /// The window the server stated when it was asked again.
     stated: HashMap<String, usize>,
@@ -528,13 +531,44 @@ impl Registry {
         });
     }
 
+    /// Send again what was refused for a reason that may have been another.
+    pub fn allow(&self, field: &str, model: &str) {
+        self.learned.lock().unwrap().rejected.remove(field);
+        let field = field.to_string();
+        self.observe(model, move |e| {
+            e.rejected_fields.remove(&field);
+        });
+    }
+
     /// Leave these signed thinking blocks out from now on. False when all
     /// of them already were.
     pub fn drop_thinking(&self, signatures: Vec<String>) -> bool {
-        let stale = &mut self.learned.lock().unwrap().stale_thinking;
-        let before = stale.len();
-        stale.extend(signatures);
-        stale.len() > before
+        let mut learned = self.learned.lock().unwrap();
+        learned.bound_thinking.get_or_insert_with(HashMap::new);
+        let before = learned.stale_thinking.len();
+        learned.stale_thinking.extend(signatures);
+        learned.stale_thinking.len() > before
+    }
+
+    /// Whether the server ever refused thinking for what came before it.
+    pub fn thinking_is_bound(&self) -> bool {
+        self.learned.lock().unwrap().bound_thinking.is_some()
+    }
+
+    /// New thinking came after the messages that hash to `before`.
+    pub fn bind_thinking(&self, signature: &str, before: u64) {
+        if let Some(bound) = self.learned.lock().unwrap().bound_thinking.as_mut() {
+            bound.insert(signature.to_string(), before);
+        }
+    }
+
+    /// The messages before this thinking hash to `before` now: when that is
+    /// not what it followed, it would be refused, so it is left out.
+    pub fn check_thinking(&self, signature: &str, before: u64) {
+        let mut learned = self.learned.lock().unwrap();
+        if learned.bound_thinking.as_ref().and_then(|bound| bound.get(signature)).is_some_and(|then| *then != before) {
+            learned.stale_thinking.insert(signature.to_string());
+        }
     }
 
     pub fn stale_thinking(&self) -> BTreeSet<String> {

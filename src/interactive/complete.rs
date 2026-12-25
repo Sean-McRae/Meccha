@@ -45,7 +45,8 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Long runs", "/tasks [stop <id>]", "Commands running in the background"),
     ("Long runs", "/subagents [id]", "Watch the agents at work and read what each one did"),
     ("Long runs", "/todos", "The steps Meccha is working through"),
-    ("Long runs", "/quick <request>", "A side request; the running mission goes on after it"),
+    ("Long runs", "/rules [remove <number>]", "What you want kept to, in your words; strike what no longer holds"),
+    ("Long runs", "/quick <request>", "A side request, answered at once; the work goes on after it"),
     ("Long runs", "/answer [Q1 answer]", "Answer the questions a mission is waiting on"),
     ("Long runs", "/digest [all]", "What background missions did since you last read it"),
     ("Long runs", "/org [start|journal]", "The team behind a big mission: board, agents, cycle"),
@@ -72,7 +73,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
 /// Commands left out of the list a bare `/` opens: another one covers them
 /// or leads to them. Typing or searching finds them, and `/help all`.
 const QUIET: &[&str] = &[
-    "/verify", "/spec", "/ux", "/checkpoints", "/workflow", "/transcript", "/sessions", "/context", "/cost", "/quick", "/answer", "/digest", "/org",
+    "/verify", "/spec", "/ux", "/checkpoints", "/workflow", "/transcript", "/sessions", "/context", "/cost", "/rules", "/quick", "/answer", "/digest", "/org",
     "/pause all", "/resume all", "/security", "/notify", "/swarm", "/browser", "/hooks", "/learn", "/evolve",
 ];
 

@@ -67,9 +67,9 @@ pub mod review;
 pub mod research;
 #[cfg(test)]
 mod robustness;
+pub mod rules;
 pub mod runtime;
 pub mod schema;
-pub mod second_run;
 pub mod security;
 pub mod select;
 pub mod shell;
@@ -85,6 +85,7 @@ pub mod term_status;
 pub mod tools;
 pub mod trail;
 pub mod ui;
+pub mod last_word;
 pub mod unseen;
 pub mod update;
 pub mod viewer;

@@ -63,6 +63,12 @@ impl Usage {
 pub struct Message {
     pub role: String,
     pub content: Vec<Block>,
+    /// What the person typed, word for word, when `content` carries it
+    /// (reworded, wrapped, or with context beside it); empty when Meccha
+    /// wrote the message. Never sent. None on tool results, on the model's
+    /// messages, and in logs older than this mark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 impl Message {
@@ -70,13 +76,79 @@ impl Message {
         Self {
             role: "user".to_string(),
             content: vec![Block::Text { text: text.into() }],
+            said: None,
         }
+    }
+
+    /// `text` as the model gets it, for what the person typed as `said`.
+    pub fn from_person(text: impl Into<String>, said: impl Into<String>) -> Self {
+        Self { said: Some(said.into()), ..Self::user_text(text) }
+    }
+
+    /// A message in the person's place that Meccha wrote.
+    pub fn from_meccha(text: impl Into<String>) -> Self {
+        Self::from_person(text, "")
+    }
+
+    /// The person's own words in this message, if it holds any. A log from
+    /// before the mark is read by its tags.
+    pub fn person_said(&self) -> Option<String> {
+        if self.role != "user" {
+            return None;
+        }
+        let words = match &self.said {
+            Some(said) => said.trim().to_string(),
+            None if self.typed_in_old_log().is_some() => self.typed_in_old_log().unwrap_or_default(),
+            None if self.content.iter().any(|b| matches!(b, Block::ToolResult { .. })) => return None,
+            None => {
+                let text = self.prompt_text();
+                let text = text.split("\n\n<session_resumed>").next().unwrap_or("").trim();
+                match text.strip_prefix("<steer>").and_then(|t| t.strip_suffix("</steer>")) {
+                    Some(steer) => steer.trim().to_string(),
+                    None if text.starts_with('<') || UNTAGGED.iter().any(|open| text.starts_with(open)) => return None,
+                    None => text.to_string(),
+                }
+            }
+        };
+        (!words.is_empty()).then_some(words)
+    }
+
+    /// The prompt this message was, as typed. None for what was sent while a
+    /// turn ran and for what Meccha wrote.
+    pub fn prompt_shown(&self) -> Option<String> {
+        self.person_said().filter(|_| !self.is_steer())
+    }
+
+    fn tagged(&self, tag: &str) -> Option<String> {
+        self.content.iter().find_map(|b| match b {
+            Block::Text { text } => Some(text.strip_prefix(&format!("<{tag}>\n"))?.split(&format!("\n</{tag}>")).next()?.trim().to_string()),
+            _ => None,
+        })
+    }
+
+    /// Up to 0.15 a reworded prompt was sent in place of the typed one,
+    /// which stood in a block of its own.
+    pub fn typed_in_old_log(&self) -> Option<String> {
+        self.tagged("original_message")
+    }
+
+    /// The rewording that went along with what was typed (`crate::polish`).
+    pub fn reworded(&self) -> Option<String> {
+        self.tagged("reworded_message").or_else(|| self.typed_in_old_log().map(|_| self.prompt_text().trim().to_string()))
+    }
+
+    /// Whether the person sent it while a turn ran.
+    pub fn is_steer(&self) -> bool {
+        let wrapped = |text: &str| ["<steer>\n", "<quick_request>\n"].iter().any(|open| text.starts_with(open));
+        let opens = matches!(self.content.first(), Some(Block::Text { text }) if wrapped(text.trim_start()));
+        opens && !self.said.as_deref().is_some_and(wrapped)
     }
 
     pub fn assistant_text(text: impl Into<String>) -> Self {
         Self {
             role: "assistant".to_string(),
             content: vec![Block::Text { text: text.into() }],
+            said: None,
         }
     }
 
@@ -84,6 +156,7 @@ impl Message {
         Self {
             role: "user".to_string(),
             content,
+            said: None,
         }
     }
 
@@ -91,6 +164,7 @@ impl Message {
         Self {
             role: "assistant".to_string(),
             content,
+            said: None,
         }
     }
 
@@ -126,6 +200,9 @@ impl Message {
         self.content.iter().any(|b| matches!(b, Block::ToolUse { .. }))
     }
 }
+
+/// How messages Meccha wrote began in logs from before they were marked.
+const UNTAGGED: [&str; 4] = ["Stop hook feedback", "Auto-review findings", "Your final response did not match", "Repeated tool call"];
 
 /// Opens a block of volatile harness state (date, mission ledger, todos).
 /// It goes out with the newest message when the state changed and is
@@ -199,6 +276,8 @@ const OPENING_IMAGES: usize = 4;
 const MIXED_TYPES: &str = "tool inputs of several types";
 /// Refused by a server that takes images, but not this many.
 const MANY_IMAGES: &str = "images.many";
+/// Pictures were left out once after a refusal that did not name them.
+const DOUBTED_IMAGES: &str = "images, once";
 
 /// Whether each `Block::Image` in `messages`, in order, is sent with its
 /// pixels. Depends only on the images up to each cut, so one more image
@@ -837,11 +916,13 @@ impl ProviderClient {
         let mut retries = 0u32;
         let mut resamples = 0u32;
         let mut refusals = 0u32;
+        let mut doubted = false;
         // When connecting first failed, while this provider has never answered.
         let mut unreached_since: Option<std::time::Instant> = None;
         // When this request first failed in a way that is retried.
         let mut failing_since: Option<std::time::Instant> = None;
         let resolved = self.profile(&req.model);
+        self.leave_out_moved_thinking(&req.messages);
         loop {
             let emitted = AtomicBool::new(false);
             let first_token: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
@@ -870,8 +951,15 @@ impl ProviderClient {
             }
             let err = match result {
                 Ok(response) => {
+                    if doubted {
+                        self.models.allow("images", &req.model);
+                    }
                     crate::daemon::breaker::record(&self.config.base_url, Ok(()));
                     let first = *first_token.lock().unwrap();
+                    if self.models.thinking_is_bound() {
+                        let before = req.messages.iter().fold(0, content_hash);
+                        signatures(&response.content).for_each(|signature| self.models.bind_thinking(signature, before));
+                    }
                     return Ok(self.finish_response(req, opts, &resolved, response, started, first));
                 }
                 Err(err) => err,
@@ -899,7 +987,19 @@ impl ProviderClient {
                     continue;
                 }
                 if images > 0 {
+                    let named = matches!(perr, ProviderError::Http { body, .. } if ["image", "picture", "vision", "multimodal", "media"].iter().any(|w| body.to_lowercase().contains(w)));
                     self.models.reject("images", &req.model);
+                    if let ProviderError::Http { status, body, .. } = perr {
+                        let why: String = body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
+                        self.models.notice_once(&format!("refused:images:{status}"), format!("The server refused a request with pictures ({status}: {why}); it was sent again without them."));
+                    }
+                    // A refusal that does not speak of pictures may have had
+                    // any reason. They go along again with the next request;
+                    // refused then too, it was them.
+                    if !named && !self.models.is_rejected(DOUBTED_IMAGES) {
+                        self.models.reject(DOUBTED_IMAGES, &req.model);
+                        doubted = true;
+                    }
                     continue;
                 }
             }
@@ -921,7 +1021,10 @@ impl ProviderClient {
                 // it for the rest of the session and send again.
                 if matches!(status, 400 | 422) && refusals < 8 {
                     let candidates = added.lock().unwrap().clone();
-                    if let Some(field) = shape::refused_field(body, &candidates) {
+                    // With marks the system prompt is a list of blocks, which
+                    // is what a server that wants plain text complains of.
+                    let marks = || candidates.iter().find(|f| *f == CACHE_MARK && shape::refused_field(body, &["system".to_string()]).is_some()).cloned();
+                    if let Some(field) = shape::refused_field(body, &candidates).or_else(marks) {
                         refusals += 1;
                         self.models.reject(&field, &req.model);
                         self.models.notice_once(
@@ -1085,7 +1188,7 @@ impl ProviderClient {
     fn anthropic_body(&self, req: &ChatRequest, opts: CallOptions, resolved: &crate::models::Resolved) -> (Value, Vec<String>) {
         let render = shape::Render::from_profile(resolved, &self.models, self.images_allowed());
         let mut message_fields = Vec::new();
-        let messages = if self.config.prompt_cache() {
+        let messages = if self.config.context_stands_apart() {
             anthropic_messages_with(&req.messages, &render, &mut message_fields)
         } else {
             anthropic_messages_with(&fold_turn_context(&req.messages), &render, &mut message_fields)
@@ -1114,12 +1217,14 @@ impl ProviderClient {
                     .collect(),
             );
         }
-        if self.config.prompt_cache() {
+        let marked = self.config.prompt_cache() && !self.models.is_rejected(CACHE_MARK);
+        if marked {
             add_cache_breakpoints(&mut body);
         }
         let effort = resolved.profile.effort.default;
         let mut fields = shape::shape_body(&mut body, Protocol::Anthropic, resolved, &self.models, &req.model, opts, req.temperature, native_tools, effort).fields;
         fields.extend(message_fields);
+        fields.extend(marked.then(|| CACHE_MARK.to_string()));
         (body, fields)
     }
 
@@ -1415,32 +1520,36 @@ fn merge_anthropic_usage(target: &mut Usage, value: &Value) {
     }
 }
 
+const CACHE_MARK: &str = "cache_control";
+
 /// Prompt-cache breakpoints on an Anthropic request body: the last tool,
-/// the system prompt, and the newest message's last block before the
-/// per-request turn context. The stable prefix (tools, system, history) is
-/// then cached once and read back on every later request. Three of the
-/// four breakpoints a request may carry.
+/// the system prompt, the end of the newest message, and the end of the
+/// message the request before this one ended with. A server looks back only
+/// some twenty blocks from a breakpoint, and one step with many calls is
+/// longer than that; the older mark is where the cache was written last. So
+/// everything sent before is read back. These are the four breakpoints a
+/// request may carry.
 fn add_cache_breakpoints(body: &mut Value) {
     let mark = json!({"type": "ephemeral"});
     if let Some(last) = body.get_mut("tools").and_then(|t| t.as_array_mut()).and_then(|t| t.last_mut()) {
-        last["cache_control"] = mark.clone();
+        last[CACHE_MARK] = mark.clone();
     }
-    if let Some(system) = body.get("system").and_then(|s| s.as_str()).map(str::to_string) {
+    if let Some(system) = body.get("system").and_then(|s| s.as_str()).filter(|s| !s.trim().is_empty()).map(str::to_string) {
         body["system"] = json!([{"type": "text", "text": system, "cache_control": mark.clone()}]);
     }
-    let Some(last) = body.get_mut("messages").and_then(|m| m.as_array_mut()).and_then(|m| m.last_mut()) else {
-        return;
-    };
-    let Some(blocks) = last.get_mut("content").and_then(|c| c.as_array_mut()) else {
-        return;
-    };
-    let target = blocks.iter_mut().rev().find(|b| {
-        let kind = b.get("type").and_then(|t| t.as_str()).unwrap_or("");
-        // Thinking blocks cannot carry a breakpoint.
-        !matches!(kind, "thinking" | "redacted_thinking")
-    });
-    if let Some(block) = target {
-        block["cache_control"] = mark;
+    let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) else { return };
+    let ends = messages.iter_mut().rev().enumerate().filter(|(i, m)| *i == 0 || m["role"] == "user").map(|(_, m)| m).take(2);
+    for message in ends {
+        let Some(blocks) = message.get_mut("content").and_then(|c| c.as_array_mut()) else { continue };
+        // Thinking and empty text cannot carry a breakpoint.
+        let target = blocks.iter_mut().rev().find(|b| match b["type"].as_str().unwrap_or("") {
+            "thinking" | "redacted_thinking" => false,
+            "text" => b["text"].as_str().is_some_and(|t| !t.trim().is_empty()),
+            _ => true,
+        });
+        if let Some(block) = target {
+            block[CACHE_MARK] = mark.clone();
+        }
     }
 }
 
@@ -1727,7 +1836,7 @@ fn merge_details(details: Vec<Value>) -> Vec<Value> {
 /// findings, a helper's report, a decision about a held action. Nobody asked
 /// anything new, so the reasoning so far still counts.
 fn is_turn_context(block: &Block) -> bool {
-    matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN) || text.starts_with(crate::judge::OPEN) || text.starts_with(crate::apart::OPEN) || text.starts_with(crate::first_look::OPEN) || text.starts_with("<agent-report ") || text.starts_with(crate::agent::CUT_OFF_OPEN) || text.starts_with(crate::agent::REPORT_OPEN) || text.starts_with(crate::witness::OPEN) || crate::mission::is_notice(text))
+    matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN) || text.starts_with(crate::judge::OPEN) || text.starts_with(crate::apart::OPEN) || text.starts_with(crate::first_look::OPEN) || text.starts_with("<agent-report ") || text.starts_with(crate::agent::CUT_OFF_OPEN) || text.starts_with(crate::agent::REPORT_OPEN) || text.starts_with(crate::agent::GO_ON_OPEN) || text.starts_with(crate::agent::ONLY_THOUGHT_OPEN) || text.starts_with(crate::witness::OPEN) || crate::mission::is_notice(text))
 }
 
 /// A message of its own that holds only what the harness said.
@@ -1814,6 +1923,25 @@ impl ProviderClient {
     }
 }
 
+fn signatures(content: &[Block]) -> impl Iterator<Item = &str> {
+    content.iter().filter_map(|b| match b {
+        Block::Thinking { signature, .. } => signature.as_deref(),
+        _ => None,
+    })
+}
+
+/// `before` and what `message` says after it, thinking aside.
+fn content_hash(before: u64, message: &Message) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    before.hash(&mut hasher);
+    message.role.hash(&mut hasher);
+    for block in message.content.iter().filter(|b| !matches!(b, Block::Thinking { .. })) {
+        serde_json::to_string(block).unwrap_or_default().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 impl ProviderClient {
     /// Signed thinking can be bound to everything before it, so a server may
     /// refuse it once the history was rewritten (masked output, a dropped
@@ -1834,11 +1962,19 @@ impl ProviderClient {
                 _ => false,
             }
         });
-        let signatures = req.messages.iter().flat_map(|m| &m.content).filter_map(|b| match b {
-            Block::Thinking { signature, .. } => signature.clone(),
-            _ => None,
+        points_at_thinking && self.models.drop_thinking(req.messages.iter().flat_map(|m| signatures(&m.content)).map(str::to_string).collect())
+    }
+
+    /// Where the server once refused thinking because the history before it
+    /// had been rewritten, thinking that moved since is not sent again.
+    fn leave_out_moved_thinking(&self, messages: &[Message]) {
+        if self.config.protocol != Protocol::Anthropic || !self.models.thinking_is_bound() {
+            return;
+        }
+        messages.iter().fold(0, |before, message| {
+            signatures(&message.content).for_each(|signature| self.models.check_thinking(signature, before));
+            content_hash(before, message)
         });
-        points_at_thinking && self.models.drop_thinking(signatures.collect())
     }
 
     /// The history is read again anyway: where the model's profile keeps
@@ -2223,7 +2359,7 @@ mod tests {
                 let mut blocks = if thinking { vec![think(signature)] } else { vec![] };
                 blocks.push(Block::ToolUse { id: format!("t{i}"), name: "Read".into(), input: json!({"file_path": "a"}) });
                 out.push(Message::assistant_blocks(blocks));
-                out.push(Message { role: "user".into(), content: vec![Block::ToolResult { tool_use_id: format!("t{i}"), content: "seen".into(), is_error: false }] });
+                out.push(Message { role: "user".into(), content: vec![Block::ToolResult { tool_use_id: format!("t{i}"), content: "seen".into(), is_error: false }], said: None });
             }
             out
         };
@@ -2671,12 +2807,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_refusing_images_gets_them_as_text_from_then_on() {
-        let server = MockServer::start(vec![
-            status(400, vec![]),
-            Reply::Text("seen".into()),
-            Reply::Text("again".into()),
-        ])
-        .await;
+        let refused = Reply::Status { code: 400, headers: vec![], body: r#"{"error":{"message":"image input is not supported"}}"#.into() };
+        let server = MockServer::start(vec![refused, Reply::Text("seen".into()), Reply::Text("again".into())]).await;
         let client = mock_client(&server.url);
         let mut request = req();
         request.messages = read_with_image("t1", "shot.png");
@@ -2687,6 +2819,20 @@ mod tests {
         assert!(bodies[0].contains("AAAA"));
         assert!(!bodies[1].contains("AAAA") && bodies[1].contains("does not accept images"));
         assert!(!bodies[2].contains("AAAA"));
+    }
+
+    #[tokio::test]
+    async fn one_refusal_for_another_reason_does_not_blind_the_session() {
+        let server = MockServer::start(vec![status(400, vec![]), Reply::Text("a".into()), Reply::Text("b".into()), status(400, vec![]), Reply::Text("c".into()), Reply::Text("d".into())]).await;
+        let client = mock_client(&server.url);
+        let mut request = req();
+        request.messages = read_with_image("t1", "shot.png");
+        for _ in 0..4 {
+            client.complete(&request).await.unwrap();
+        }
+        let sent: Vec<bool> = server.bodies.lock().unwrap().iter().map(|b| b.to_string().contains("AAAA")).collect();
+        // Refused, left out, sent again; refused once more: then it is them.
+        assert_eq!(sent, [true, false, true, true, false, false]);
     }
 
     #[tokio::test]
@@ -2726,6 +2872,20 @@ mod tests {
         let has = |i: usize, sig: &str| bodies[i].to_string().contains(&format!("\"signature\":\"{sig}\""));
         assert!(has(0, "old") && !has(1, "old"));
         assert!(!has(2, "old") && has(2, "new"));
+    }
+
+    #[test]
+    fn thinking_behind_a_rewritten_message_is_not_sent_to_a_server_that_refused_it_once() {
+        let client = mock_client("http://127.0.0.1:9");
+        let thought = Block::Thinking { thinking: "hm".into(), signature: Some("s".into()), field: None, raw: None };
+        let mut messages = vec![Message::user_text("hi"), Message::assistant_blocks(vec![thought]), Message::user_text("next")];
+        client.models.drop_thinking(Vec::new());
+        client.models.bind_thinking("s", content_hash(0, &messages[0]));
+        client.leave_out_moved_thinking(&messages);
+        assert!(client.models.stale_thinking().is_empty(), "nothing moved");
+        messages[0] = Message::user_text("hi, shortened");
+        client.leave_out_moved_thinking(&messages);
+        assert!(client.models.stale_thinking().contains("s"));
     }
 
     #[test]
@@ -2865,9 +3025,8 @@ mod tests {
             ToolDef::new("Bash", "run", json!({"type": "object"})),
         ];
         let request = ChatRequest::new("mock", "You are Meccha.", messages, tools, 100);
-        // Off by default for servers other than Anthropic's own.
-        let plain = mock_client(&server.url);
-        assert!(!plain.config.prompt_cache());
+        let mut plain = mock_client(&server.url);
+        plain.config.prompt_cache = Some(false);
         plain.complete(&request).await.unwrap();
         let mut cached = mock_client(&server.url);
         cached.config.prompt_cache = Some(true);
@@ -2881,7 +3040,26 @@ mod tests {
         let last = body["messages"].as_array().unwrap().last().unwrap()["content"].as_array().unwrap().clone();
         assert!(last[0].get("cache_control").is_none());
         assert_eq!(last[1]["cache_control"], json!({"type": "ephemeral"}), "at the very end: all of it is sent again as it is");
-        assert_eq!(body.to_string().matches("cache_control").count(), 3);
-        assert!(ProviderConfig { base_url: "https://api.anthropic.com".into(), ..ProviderConfig::default() }.prompt_cache());
+        // And where the request before this one ended.
+        assert_eq!(body["messages"][0]["content"][0]["cache_control"], json!({"type": "ephemeral"}));
+        assert_eq!(body.to_string().matches("cache_control").count(), 4);
+        // Whatever the address: a gateway passes them on.
+        for base_url in ["https://api.anthropic.com", "http://127.0.0.1:8790"] {
+            assert!(ProviderConfig { base_url: base_url.into(), ..ProviderConfig::default() }.prompt_cache());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_refuses_cache_marks_gets_none_from_then_on() {
+        for why in ["tools.0.cache_control: Extra inputs are not permitted", "system: Input should be a valid string"] {
+            let refused = Reply::Status { code: 400, headers: vec![], body: json!({"error": {"message": why}}).to_string() };
+            let server = MockServer::start(vec![refused, Reply::Text("ok".into()), Reply::Text("ok".into())]).await;
+            let client = mock_client(&server.url);
+            let request = ChatRequest::new("mock", "You are Meccha.", vec![Message::user_text("hi")], Vec::new(), 100);
+            client.complete(&request).await.unwrap();
+            client.complete(&request).await.unwrap();
+            let marked: Vec<bool> = server.bodies.lock().unwrap().iter().map(|b| b.to_string().contains("cache_control")).collect();
+            assert_eq!(marked, [true, false, false], "{why}");
+        }
     }
 }

@@ -43,6 +43,135 @@ pub enum SessionRecord {
     /// Full replacement history written after compaction or other rewrites.
     #[serde(rename = "snapshot")]
     Snapshot { messages: Vec<Message> },
+    /// What a finished call of a batch returned, while others of the batch
+    /// still run. The message with all of them follows and replaces these.
+    #[serde(rename = "result")]
+    Result { blocks: Vec<Block> },
+    /// A piece of a reply still being written, or (`over`) the first piece
+    /// of another try at it. The message with the whole of it follows.
+    #[serde(rename = "piece")]
+    Piece {
+        text: String,
+        #[serde(default)]
+        over: bool,
+    },
+}
+
+/// What a log holds of a step its process did not live to finish.
+#[derive(Default)]
+struct Unfinished {
+    results: Vec<Block>,
+    reply: String,
+}
+
+/// Ends a reply that was cut off because the process ended.
+pub const REPLY_CUT: &str = "[The reply stops here: the session ended while it was being written.]";
+
+impl Unfinished {
+    fn note(&mut self, record: SessionRecord) {
+        match record {
+            SessionRecord::Result { blocks } => self.results.extend(blocks),
+            SessionRecord::Piece { text, over } => {
+                if over {
+                    self.reply.clear();
+                }
+                self.reply.push_str(&text);
+            }
+            _ => {}
+        }
+    }
+
+    /// Put it at the end of `messages`, ahead of `next` (the message the log
+    /// goes on with), unless that one holds it already.
+    fn settle(&mut self, messages: &mut Vec<Message>, next: Option<&mut Message>) {
+        if self.results.is_empty() && self.reply.is_empty() {
+            return;
+        }
+        let Unfinished { mut results, reply } = std::mem::take(self);
+        let ids = |m: &Message| -> Vec<String> {
+            m.content.iter().filter_map(|b| match b {
+                Block::ToolUse { id, .. } | Block::ToolResult { tool_use_id: id, .. } => Some(id.clone()),
+                _ => None,
+            }).collect()
+        };
+        if next.as_ref().is_some_and(|m| m.role == "assistant") {
+            return;
+        }
+        let open = messages.last().filter(|m| m.role == "assistant").map(ids).unwrap_or_default();
+        let known = next.as_ref().map(|m| ids(m)).unwrap_or_default();
+        // A picture stays with the result it belongs to.
+        let mut wanted = false;
+        results.retain(|b| {
+            if let Block::ToolResult { tool_use_id, .. } = b {
+                wanted = open.contains(tool_use_id) && !known.contains(tool_use_id);
+            }
+            wanted
+        });
+        if !results.is_empty() {
+            match next {
+                Some(next) => {
+                    results.append(&mut next.content);
+                    next.content = results;
+                }
+                None => messages.push(Message::user_blocks(results)),
+            }
+        } else if !reply.trim().is_empty() && messages.last().is_some_and(|m| m.role == "user") {
+            messages.push(Message::assistant_text(format!("{}\n\n{REPLY_CUT}", reply.trim_end())));
+        }
+    }
+}
+
+/// Collects a reply while it is written and puts it in the log every so
+/// often, so that what had been said is there after any kind of end.
+pub struct ReplyLog {
+    path: PathBuf,
+    unsaved: String,
+    over: bool,
+    saved: std::time::Instant,
+}
+
+/// Every reply being written now, for the exit signal.
+static REPLIES: std::sync::Mutex<Vec<std::sync::Weak<std::sync::Mutex<ReplyLog>>>> = std::sync::Mutex::new(Vec::new());
+const REPLY_SAVED_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl ReplyLog {
+    pub fn start(path: PathBuf) -> std::sync::Arc<std::sync::Mutex<Self>> {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Self { path, unsaved: String::new(), over: false, saved: std::time::Instant::now() }));
+        let mut all = REPLIES.lock().unwrap_or_else(|p| p.into_inner());
+        all.retain(|one| one.strong_count() > 0);
+        all.push(std::sync::Arc::downgrade(&log));
+        log
+    }
+
+    pub fn push(&mut self, text: &str) {
+        self.unsaved.push_str(text);
+        if self.saved.elapsed() >= REPLY_SAVED_EVERY {
+            self.save();
+        }
+    }
+
+    /// The reply starts over: another try.
+    pub fn restart(&mut self) {
+        self.unsaved.clear();
+        self.over = true;
+    }
+
+    pub(crate) fn save(&mut self) {
+        self.saved = std::time::Instant::now();
+        if self.unsaved.is_empty() && !self.over {
+            return;
+        }
+        // Not on a full disk, where the next message says so.
+        let _ = append_log_record(&self.path, &SessionRecord::Piece { text: std::mem::take(&mut self.unsaved), over: std::mem::take(&mut self.over) });
+    }
+}
+
+/// Save what every reply being written has so far (Meccha is ending).
+pub fn save_replies() {
+    let all = std::mem::take(&mut *REPLIES.lock().unwrap_or_else(|p| p.into_inner()));
+    for log in all.iter().filter_map(std::sync::Weak::upgrade) {
+        log.lock().unwrap_or_else(|p| p.into_inner()).save();
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -69,6 +198,9 @@ pub struct SessionStore {
     /// Set when a loaded history stopped mid-turn (the process died or the
     /// turn was cut off): the next turn tells the model it is resuming.
     pub resumed_mid_turn: bool,
+    /// How many messages at the end of a loaded history are not in the log:
+    /// what was found out about the step it stopped in.
+    pub not_logged: usize,
 }
 
 pub fn sessions_root() -> PathBuf {
@@ -156,7 +288,8 @@ fn last_snapshot_line(path: &Path) -> Result<Option<usize>> {
     Ok(last)
 }
 
-type ParsedSession = (SessionMeta, Vec<Message>, Option<String>, Option<String>);
+/// The last is how many of the messages the log itself holds.
+type ParsedSession = (SessionMeta, Vec<Message>, Option<String>, Option<String>, usize);
 
 /// Stream a session log line by line: memory holds one line plus the live
 /// history (a compaction snapshot resets it), never the whole file. Messages
@@ -181,6 +314,7 @@ fn parse_records_from(path: &Path, skip_to: Option<usize>) -> Result<Option<Pars
     let mut title: Option<String> = None;
     let mut summary: Option<String> = None;
     let mut snapshot_unreadable = false;
+    let mut unfinished = Unfinished::default();
     for_each_line(path, |index, line| {
         if line.is_empty() || snapshot_unreadable {
             return;
@@ -202,10 +336,17 @@ fn parse_records_from(path: &Path, skip_to: Option<usize>) -> Result<Option<Pars
                     meta = Some(m);
                 }
             }
-            SessionRecord::Message { message, .. } => messages.push(message),
+            SessionRecord::Message { mut message, .. } => {
+                unfinished.settle(&mut messages, Some(&mut message));
+                messages.push(message);
+            }
             SessionRecord::Title { title: t } => title = Some(t),
             SessionRecord::Summary { summary: s } => summary = Some(s),
-            SessionRecord::Snapshot { messages: snapshot } => messages = snapshot,
+            SessionRecord::Snapshot { messages: snapshot } => {
+                unfinished = Unfinished::default();
+                messages = snapshot;
+            }
+            loose @ (SessionRecord::Result { .. } | SessionRecord::Piece { .. }) => unfinished.note(loose),
         }
     })?;
     if snapshot_unreadable {
@@ -215,7 +356,9 @@ fn parse_records_from(path: &Path, skip_to: Option<usize>) -> Result<Option<Pars
     if let Some(t) = &title {
         meta.title = Some(t.clone());
     }
-    Ok(Some((meta, messages, title, summary)))
+    let logged = messages.len();
+    unfinished.settle(&mut messages, None);
+    Ok(Some((meta, messages, title, summary, logged)))
 }
 
 /// The record lines `append_record` writes, serialized from borrowed data
@@ -316,18 +459,26 @@ fn record_line(record: &SessionRecord) -> Result<String> {
 pub fn read_message_log(path: &Path) -> Result<Vec<Message>> {
     let read = |skip_to: Option<usize>| -> Result<Option<Vec<Message>>> {
         let mut messages = Vec::new();
+        let mut unfinished = Unfinished::default();
         let mut snapshot_unreadable = false;
         for_each_line(path, |index, line| {
             if snapshot_unreadable || (skip_to.is_some_and(|at| index < at) && (line.starts_with(MESSAGE_PREFIX) || line.starts_with(SNAPSHOT_PREFIX))) {
                 return;
             }
             match serde_json::from_str::<SessionRecord>(line) {
-                Ok(SessionRecord::Message { message, .. }) => messages.push(message),
-                Ok(SessionRecord::Snapshot { messages: snapshot }) => messages = snapshot,
-                Ok(_) => {}
+                Ok(SessionRecord::Message { mut message, .. }) => {
+                    unfinished.settle(&mut messages, Some(&mut message));
+                    messages.push(message);
+                }
+                Ok(SessionRecord::Snapshot { messages: snapshot }) => {
+                    unfinished = Unfinished::default();
+                    messages = snapshot;
+                }
+                Ok(other) => unfinished.note(other),
                 Err(_) => snapshot_unreadable = skip_to == Some(index),
             }
         })?;
+        unfinished.settle(&mut messages, None);
         Ok((!snapshot_unreadable).then_some(messages))
     };
     let mut messages = match last_snapshot_line(path)? {
@@ -338,6 +489,9 @@ pub fn read_message_log(path: &Path) -> Result<Vec<Message>> {
         None => read(None)?.unwrap_or_default(),
     };
     close_dangling_tool_calls(&mut messages);
+    if let Some(dir) = path.parent() {
+        tell_commands(&mut messages, dir);
+    }
     Ok(messages)
 }
 
@@ -412,6 +566,9 @@ fn closing_reply(line: &str) -> Option<String> {
         return None;
     }
     let text = message.text();
+    if crate::witness::stands(&text) {
+        return None;
+    }
     let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
     (!line.is_empty()).then_some(line)
 }
@@ -444,9 +601,8 @@ fn count_messages_in_full(path: &Path) -> Result<usize> {
 fn derive_title(messages: &[Message]) -> String {
     for message in messages {
         if message.role == "user" {
-            let text = message.text();
-            let trimmed = text.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with('<') {
+            if let Some(text) = message.prompt_shown() {
+                let trimmed = text.trim();
                 let line = trimmed.lines().next().unwrap_or("").trim();
                 let mut title: String = line.chars().take(80).collect();
                 if line.chars().count() > 80 {
@@ -488,7 +644,7 @@ impl SessionStore {
         let path = session_file(cwd, &id);
         append_log_record(&path, &SessionRecord::Meta { meta: meta.clone() })
             .with_context(|| format!("creating session {}", path.display()))?;
-        Ok(Self { meta, path, resumed_mid_turn: false })
+        Ok(Self { meta, path, resumed_mid_turn: false, not_logged: 0 })
     }
 
     pub fn open(cwd: &Path, id: &str) -> Result<(Self, Vec<Message>)> {
@@ -508,16 +664,17 @@ impl SessionStore {
             }
             candidate = found.ok_or_else(|| anyhow!("session '{id}' was not found"))?;
         }
-        let (meta, mut messages, _, _) = parse_records(&candidate)?;
-        let resumed_mid_turn = ended_mid_turn(&mut messages);
-        Ok((
-            Self {
-                meta,
-                path: candidate,
-                resumed_mid_turn,
-            },
-            messages,
-        ))
+        let (meta, messages, _, _, logged) = parse_records(&candidate)?;
+        Ok(Self::loaded(meta, candidate, messages, logged))
+    }
+
+    /// A session as it goes on from its log: the step it stopped in closed.
+    fn loaded(meta: SessionMeta, path: PathBuf, mut messages: Vec<Message>, logged: usize) -> (Self, Vec<Message>) {
+        let settled = messages.len() > logged;
+        let unanswered = messages.last().is_some_and(|m| m.role == "assistant" && m.has_tool_use());
+        let resumed_mid_turn = ended_mid_turn(&mut messages) || settled;
+        tell_commands(&mut messages, &path.with_extension("files"));
+        (Self { meta, path, resumed_mid_turn, not_logged: usize::from(settled || unanswered) }, messages)
     }
 
     pub fn latest(cwd: &Path) -> Result<Option<(Self, Vec<Message>)>> {
@@ -545,14 +702,13 @@ impl SessionStore {
                 Ok(scan) if scan.message_count > 0 => {}
                 _ => continue,
             }
-            let Ok((meta, mut messages, _, _)) = parse_records(&path) else {
+            let Ok((meta, messages, _, _, logged)) = parse_records(&path) else {
                 continue;
             };
             if messages.is_empty() {
                 continue;
             }
-            let resumed_mid_turn = ended_mid_turn(&mut messages);
-            return Ok(Some((Self { meta, path, resumed_mid_turn }, messages)));
+            return Ok(Some(Self::loaded(meta, path, messages, logged)));
         }
         Ok(None)
     }
@@ -604,6 +760,7 @@ impl SessionStore {
     }
 
     pub fn save_snapshot(&mut self, messages: &[Message]) -> Result<()> {
+        self.not_logged = 0;
         append_line(&self.path, &RecordRef::Snapshot { messages })
             .with_context(|| format!("opening session {}", self.path.display()))
     }
@@ -841,7 +998,26 @@ pub const DANGLING_RESULT: &str = "This tool call did not finish: the session en
 
 /// The note that opens the first turn after a session that stopped
 /// mid-turn is resumed.
-pub const RESUMED_NOTE: &str = "<session_resumed>\nThis session was restored after the previous run stopped mid-task (the process exited, the machine restarted, or the turn was cut off). The persisted mission, todos and tasks are in the <turn_context> block. Tool calls that were running did not finish, and background processes from that run may be gone. Check the real state first (files, git status, running processes, background task logs), then carry on with the open work.\n</session_resumed>";
+pub const RESUMED_NOTE: &str = "<session_resumed>\nThis session was restored after the previous run stopped mid-task (the process exited, the machine restarted, or the turn was cut off). The persisted mission, todos and tasks are in the <turn_context> block. Each tool result says whether its call finished: one that did is done and needs no second run, one that did not may be half done. Check the real state of those first (files, git status, running processes), then carry on with the open work.\n</session_resumed>";
+
+/// Say of each command that did not finish what is known about it: whether
+/// it still runs, and what it had printed.
+fn tell_commands(messages: &mut [Message], dir: &Path) {
+    let Some([asked, answered]) = messages.last_chunk_mut::<2>().map(|pair| {
+        let (a, b) = pair.split_at_mut(1);
+        [&mut a[0], &mut b[0]]
+    }) else { return };
+    let commands: std::collections::HashMap<&str, &str> = asked.content.iter().filter_map(|b| match b {
+        Block::ToolUse { id, name, input } if name == "Bash" => Some((id.as_str(), input.get("command")?.as_str()?)),
+        _ => None,
+    }).collect();
+    for block in answered.content.iter_mut() {
+        let Block::ToolResult { tool_use_id, content, .. } = block else { continue };
+        if let (true, Some(command)) = (content == DANGLING_RESULT, commands.get(tool_use_id.as_str())) {
+            content.push_str(&crate::tools::running::what_became_of(dir, command));
+        }
+    }
+}
 
 /// Close tool calls that never got a result (a session killed mid-tool), so
 /// the history is valid for the next request. Missing results are added at
@@ -977,13 +1153,9 @@ pub fn prompt_timeline(path: &Path) -> Vec<(DateTime<Utc>, String)> {
             continue;
         }
         // Steering (`<steer>`) belongs to the running turn's prompt.
-        let text = message.prompt_text();
-        let trimmed = text.trim();
-        if trimmed.is_empty() || trimmed.starts_with('<') {
-            continue;
-        }
+        let Some(shown) = message.prompt_shown() else { continue };
         if let Ok(time) = DateTime::parse_from_rfc3339(&timestamp) {
-            out.push((time.with_timezone(&Utc), trimmed.to_string()));
+            out.push((time.with_timezone(&Utc), shown));
         }
     }
     out
@@ -1111,6 +1283,7 @@ mod tests {
                 name: "Bash".into(),
                 input: serde_json::json!({"command": "ls"}),
             }],
+            said: None,
         }
     }
 
@@ -1154,6 +1327,7 @@ mod tests {
                         input: serde_json::json!({"file_path": "/work/proj/src/x.rs"}),
                     },
                 ],
+                said: None,
             },
             Message::user_blocks(vec![Block::ToolResult {
                 tool_use_id: "a".into(),

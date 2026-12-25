@@ -14,10 +14,12 @@ pub mod picture;
 pub mod readers;
 pub mod registry;
 pub mod repl;
+pub mod running;
 pub mod sandbox;
 pub mod script;
 pub mod shell;
 pub mod solid;
+pub mod stops;
 pub mod terminal;
 pub mod watch;
 pub mod web;
@@ -309,6 +311,8 @@ pub struct AppState {
     pub org: crate::org::OrgHooks,
     /// What the session saw, by origin, for the egress gate (`security`).
     pub security: crate::security::SessionSecurity,
+    /// What the person wants kept to, for every agent of the session.
+    pub rules: crate::rules::Register,
 }
 
 impl Default for AppState {
@@ -340,6 +344,7 @@ impl Default for AppState {
             daemon: crate::daemon::AgentHooks::default(),
             org: crate::org::OrgHooks::default(),
             security: crate::security::SessionSecurity::default(),
+            rules: Default::default(),
         }
     }
 }
@@ -1165,6 +1170,12 @@ fn handle_todo_write(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
     }
     *ctx.state.todos.lock().unwrap() = todos.clone();
+    // A mission's next steps are this same list.
+    if ctx.depth == 0 {
+        if let Some(mission) = ctx.state.mission.lock().unwrap().as_mut().filter(|m| m.is_live()) {
+            mission.next_steps = todos.iter().filter(|t| t["status"] != "completed").filter_map(|t| t["content"].as_str().map(str::to_string)).collect();
+        }
+    }
     let _ = persist_state(ctx);
     let mut lines = vec![format!("Updated {} todos:", todos.len())];
     for todo in todos {
@@ -1375,7 +1386,20 @@ pub(crate) fn persist_state(ctx: &ToolContext) -> anyhow::Result<()> {
 /// Apply a GoalUpdate. Before a criterion is marked done, the harness runs
 /// its `check` command itself when the permission mode lets it run without
 /// asking; the result decides the criterion either way.
+/// Whether the words a model quotes stand in what the person wrote.
+fn person_wrote(said: &str, quote: &str) -> bool {
+    let plain = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let quote = plain(quote);
+    quote.chars().count() >= 8 && plain(said).contains(&quote)
+}
+
 async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let mut input = input.clone();
+    if let Some(charter) = input.get_mut("charter").and_then(Value::as_object_mut).filter(|c| c.contains_key("mode")) {
+        let asked = charter.get("askedFor").and_then(Value::as_str).is_some_and(|quote| person_wrote(&ctx.state.security.user_text(), quote));
+        charter.insert("askedFor".into(), Value::Bool(asked));
+    }
+    let input = &input;
     let wanted = {
         let mission = ctx.state.mission.lock().unwrap();
         harness::checks_to_run(&mission, input)
@@ -1580,6 +1604,8 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     while std::time::Instant::now() < deadline
         && size(&task.output_path) <= offset
         && task.status.lock().unwrap().as_str() == "running"
+        // What the person writes goes before what is waited for.
+        && !agent::person_waits(ctx)
     {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
@@ -1955,7 +1981,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "GoalUpdate",
-            "Create or update the persistent long-horizon mission ledger. Use for open-ended, long, or multi-step missions. Record the goal, acceptance criteria with evidence, verified facts, artifacts, next steps, and blockers. State survives compaction, resume, and restarts; Meccha uses it to continue autonomously and to audit completion. Start a mission with `goal`; mark a criterion done only with observed evidence in its `proof` (tool call id, command, file, or fetched quote), which Meccha confirms. Set status active, blocked, or done. When you size a request as hours of work or more, promote it to a mission yourself in one call (goal, criteria, charter with your estimate, non-goals and a budget proportional to the request) and keep working without asking; a mission that turns out small just finishes.",
+            "Create or update the persistent long-horizon mission ledger. Use for open-ended, long, or multi-step missions. Record the goal, acceptance criteria with evidence, verified facts, artifacts, and blockers; the steps to get there stay in TodoWrite, which is saved with it. State survives compaction, resume, and restarts; Meccha uses it to continue autonomously and to audit completion. Start a mission with `goal`; mark a criterion done only with observed evidence in its `proof` (tool call id, command, file, or fetched quote), which Meccha confirms. Set status active, blocked, or done. When you size a request as hours of work or more, promote it to a mission yourself in one call (goal, criteria, charter with your estimate, non-goals and a budget proportional to the request) and keep working without asking; a mission that turns out small just finishes.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1986,7 +2012,6 @@ fn core_tool_defs() -> Vec<ToolDef> {
                     "facts": {"type": "array", "description": "Append durable findings (deduplicated): a string (recorded as inferred), or {\"text\": \"…\", \"proof\": [...], \"derivedFrom\": [\"F1\"]} (observed when the proof is confirmed)."},
                     "retract": {"type": "array", "items": {"type": "object"}, "description": "Mark facts wrong: [{\"id\": \"F3\", \"reason\": \"…\", \"proof\": [...]}]. Needs observed evidence; facts derived from it become suspect."},
                     "artifacts": {"type": "array", "items": {"type": "string"}, "description": "Append created or modified files/artifacts (deduplicated)."},
-                    "nextSteps": {"type": "array", "items": {"type": "string"}, "description": "Replace the ordered next actions. Keep this current so work never stops short."},
                     "blockers": {"type": "array", "items": {"type": "string"}, "description": "Replace known blockers or missing user inputs."},
                     "charter": {
                         "type": "object",
@@ -1997,7 +2022,8 @@ fn core_tool_defs() -> Vec<ToolDef> {
                             "budgetMinutes": {"type": "integer", "description": "Wall-clock budget. The time the person gave, when they gave one: less what already went by. Else proportional to the request (generous, not tight)."},
                             "budgetTokens": {"type": "integer"},
                             "stopRule": {"type": "string", "description": "For open-ended goals: when to stop (e.g. no gain in 3 tries)."},
-                            "mode": {"type": "string", "enum": ["organized", "discovery"], "description": "Big work only: run as an organization (discovery: open-ended research)."},
+                            "mode": {"type": "string", "enum": ["organized", "discovery"], "description": "Only when the person asked for an organization of many agents (discovery: one for open-ended research). However big the work is, never your own choice."},
+                            "askedFor": {"type": "string", "description": "With mode: the words they asked for it with, copied exactly."},
                             "oracles": {"type": "array", "items": {"type": "string"}, "description": "Check commands gating merges."},
                             "metric": {"type": "string", "description": "Command printing the score."},
                             "metricGoal": {"type": "string", "enum": ["max", "min"]}
@@ -2259,6 +2285,8 @@ pub(crate) mod tests {
             base_url: base_url.to_string(),
             model: "test".to_string(),
             auth: Some("none".to_string()),
+            // Requests are compared word for word; the marks move on.
+            prompt_cache: Some(false),
             ..Default::default()
         };
         let _ = ProviderOverrides::default();

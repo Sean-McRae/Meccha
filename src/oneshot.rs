@@ -56,6 +56,7 @@ pub async fn run_turn(agent: &mut Agent, prompt: &str, opts: RenderOptions, no_c
     let (forward_tx, forward_rx) = unbounded_channel();
     let text = opts.format == OutputFormat::Text && agent.output_schema.is_none();
     let render = tokio::spawn(render_events(forward_rx, opts));
+    crate::input::set_exit_hint(continue_command(agent).map(|command| format!("Stopped. What was done and said so far is kept: `{command}` goes on from there.")));
     let present = tokio::spawn(present(rx, forward_tx, show, text));
     let maybe_tx = Some(tx);
     let result = agent.run_turn(prompt, &maybe_tx).await;
@@ -97,14 +98,17 @@ struct Status {
     running: usize,
     /// A wait before the next attempt: why, until when, which attempt.
     retry: Option<(String, Instant, u32)>,
+    /// When something last came.
+    heard: Instant,
 }
 
 impl Status {
     fn new() -> Self {
-        Self { started: Instant::now(), doing: "Working".to_string(), running: 0, retry: None }
+        Self { started: Instant::now(), doing: "Working".to_string(), running: 0, retry: None, heard: Instant::now() }
     }
 
     fn note(&mut self, event: &AgentEvent) {
+        self.heard = Instant::now();
         match event {
             AgentEvent::Retrying { attempt, delay_ms, reason, discarded_partial, .. } => {
                 let cut = if *discarded_partial { " mid-reply" } else { "" };
@@ -133,6 +137,9 @@ impl Status {
                 let left = until.saturating_duration_since(now).as_millis().div_ceil(1000) as u64;
                 format!("{} · {elapsed}", crate::render::retry_status_text(reason, Some(left), *attempt, false))
             }
+            None if self.running == 0 && now.duration_since(self.heard) >= crate::render::LONG_SILENCE => {
+                format!("Nothing from the model for {} · {elapsed}", crate::render::short_elapsed(now.duration_since(self.heard).as_secs()))
+            }
             None => format!("{} · {elapsed}", self.doing),
         }
     }
@@ -142,7 +149,11 @@ impl Status {
 /// already has instead of nothing.
 fn note_answer(event: &AgentEvent) {
     match event {
+        // As far as it got, when it is stopped in the middle of answering.
+        AgentEvent::TextDelta(text) => crate::input::add_exit_partial(text),
+        AgentEvent::Retrying { .. } => crate::input::clear_exit_partial(),
         AgentEvent::AssistantMessage(message) => {
+            crate::input::clear_exit_partial();
             let calls = message.content.iter().any(|b| matches!(b, crate::provider::Block::ToolUse { .. }));
             let said: Vec<&str> = message.content.iter().filter_map(|b| match b {
                 crate::provider::Block::Text { text } => Some(text.as_str()),
@@ -153,7 +164,10 @@ fn note_answer(event: &AgentEvent) {
                 crate::input::set_exit_note(Some(crate::render::sanitize(&said)));
             }
         }
-        AgentEvent::Result(_) => crate::input::set_exit_note(None),
+        AgentEvent::Result(_) => {
+            crate::input::set_exit_note(None);
+            crate::input::set_exit_hint(None);
+        }
         _ => {}
     }
 }
@@ -409,6 +423,7 @@ mod tests {
         status.note(&start("1", "Edit", json!({"file_path": "src/app.py"})));
         let at = status.started + Duration::from_secs(6);
         assert_eq!(status.text(at), "Editing app.py · 6s");
+        assert_eq!(Status::new().text(Instant::now() + Duration::from_millis(70_300)), "Nothing from the model for 1m 10s · 1m 10s");
         status.note(&AgentEvent::ToolResult { tool_use_id: "1".into(), name: "Edit".into(), output: String::new(), is_error: false });
         assert_eq!(status.text(at), "Working · 6s");
         status.note(&AgentEvent::Retrying { attempt: 3, max_retries: None, delay_ms: 3000, reason: "Server error 500".into(), error: String::new(), status: Some(500), discarded_partial: false });

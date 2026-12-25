@@ -298,6 +298,9 @@ async fn start(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     builder.env("TERM", "xterm-256color");
     builder.env("MECCHA", "1");
     builder.env("MECCHA_SESSION_ID", &ctx.session_id);
+    for (k, v) in super::stops::env(ctx, &command) {
+        builder.env(k, v);
+    }
     for (k, v) in &wrapped.env {
         builder.env(k, v);
     }

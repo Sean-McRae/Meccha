@@ -189,6 +189,23 @@ pub fn set_exit_note(note: Option<String>) {
     *EXIT_NOTE.lock().unwrap_or_else(|p| p.into_inner()) = note;
 }
 
+/// An answer still being written, printed when a signal cuts it off and no
+/// whole one is there; and how to go on, said on stderr.
+static EXIT_PARTIAL: Mutex<String> = Mutex::new(String::new());
+static EXIT_HINT: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn add_exit_partial(text: &str) {
+    EXIT_PARTIAL.lock().unwrap_or_else(|p| p.into_inner()).push_str(text);
+}
+
+pub fn clear_exit_partial() {
+    EXIT_PARTIAL.lock().unwrap_or_else(|p| p.into_inner()).clear();
+}
+
+pub fn set_exit_hint(hint: Option<String>) {
+    *EXIT_HINT.lock().unwrap_or_else(|p| p.into_inner()) = hint;
+}
+
 /// An exit signal arrived; the watcher thread is stopping commands.
 static EXITING: AtomicBool = AtomicBool::new(false);
 
@@ -302,12 +319,18 @@ fn install_exit_handlers_for(signals: &[libc::c_int]) {
             if n == 1 && byte == libc::SIGWINCH as u8 {
                 crate::bottom::resized();
             } else if n == 1 {
+                crate::sessions::save_replies();
                 crate::tools::shell::stop_all_commands();
                 restore_terminal();
-                if let Some(note) = EXIT_NOTE.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                let partial = crate::render::sanitize(&EXIT_PARTIAL.lock().unwrap_or_else(|p| p.into_inner()));
+                let whole = EXIT_NOTE.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                if let Some(note) = whole.or(Some(partial).filter(|p| !p.trim().is_empty())) {
                     let mut out = std::io::stdout().lock();
                     let _ = writeln!(out, "{note}");
                     let _ = out.flush();
+                }
+                if let Some(hint) = EXIT_HINT.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                    eprintln!("{hint}");
                 }
                 std::process::exit(128 + byte as i32);
             }

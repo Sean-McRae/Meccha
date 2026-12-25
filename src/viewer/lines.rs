@@ -236,10 +236,21 @@ impl EventBuilder {
 
     fn message(&mut self, message: &Message) {
         let assistant = message.role == "assistant";
-        for block in &message.content {
+        // Marked as the person's, a text that opens with a tag is theirs.
+        let old = message.typed_in_old_log();
+        let typed = message.said.as_deref().map(str::trim).filter(|said| !said.is_empty());
+        for (index, block) in message.content.iter().enumerate() {
             match block {
                 Block::Text { text } => {
                     if text.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some(typed) = old.as_ref().filter(|_| index == 0) {
+                        self.events.push(Event::User(typed.clone()));
+                        continue;
+                    }
+                    if let Some(said) = typed.filter(|said| index == 0 && is_meta_text(text) && (message.is_steer() || text.trim_start().starts_with(said))) {
+                        self.events.push(Event::User(said.to_string()));
                         continue;
                     }
                     if !assistant {

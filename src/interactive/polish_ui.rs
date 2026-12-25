@@ -17,19 +17,19 @@ pub(crate) enum PolishDecision {
 
 /// Polish a submitted prompt. `shown` is the line as typed (pastes still
 /// folded, so the translator never retypes pasted text);
-/// `edited_from` is set when this line is a polished text the person edited
-/// in preview, which is sent as it is, with that original.
+/// `edited` is set when this line is a polished text the person edited in
+/// preview: their own words now, sent as they are.
 pub(crate) async fn polish_prompt(
     agent: &Agent,
     shown: &str,
-    edited_from: Option<String>,
+    edited: bool,
     color: bool,
 ) -> PolishDecision {
     // A new prompt is what the model is for now, from its first call on.
     agent.state.review.pause().await;
     let expanded = expand_pastes(shown);
-    if let Some(original) = edited_from {
-        return PolishDecision::Send { prompt: expanded, original: Some(original) };
+    if edited {
+        return PolishDecision::Send { prompt: expanded, original: None };
     }
     let settings = polish::settings(&agent.runtime.app_config);
     if settings.mode == PolishMode::Off || polish::skip_reason(&crate::composer::paste::shown(shown), PolishKind::Prompt).is_some() {

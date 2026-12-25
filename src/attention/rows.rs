@@ -52,6 +52,8 @@ impl Row {
         let (consequence, look) = match item.kind {
             Kind::Question => (item.when(now).unwrap_or_default(), item.critical),
             Kind::Held if item.reach == Reach::Project => ("stays in this project".to_string(), false),
+            // What leaves while something is open may leave without it.
+            Kind::Held if !item.open.is_empty() => (format!("{} · not settled yet: {}", item.reason, item.open), true),
             Kind::Held => (item.reason.clone(), item.reach.is_once()),
             Kind::Permission => ("asked in its own window".to_string(), false),
             Kind::Escalation => ("stopped".to_string(), false),

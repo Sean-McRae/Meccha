@@ -126,6 +126,7 @@ pub fn spawn_managed(
         .env("MECCHA", "1")
         .env("MECCHA_SESSION_ID", session_id)
         .env("MECCHA_JOB_ID", id)
+        .envs(crate::tools::stops::session_env(session_dir, session_id))
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(err_file))

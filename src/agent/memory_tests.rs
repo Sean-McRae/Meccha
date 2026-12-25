@@ -26,7 +26,7 @@ fn session_agent_with(dir: &Path, url: &str, context_window: usize, memory: crat
         parent_id: None,
         summary: None,
     };
-    let store = SessionStore { meta, path: path.clone(), resumed_mid_turn: false };
+    let store = SessionStore { meta, path: path.clone(), resumed_mid_turn: false, not_logged: 0 };
     Agent::build(
         runtime.clone(),
         runtime.permissions.clone(),

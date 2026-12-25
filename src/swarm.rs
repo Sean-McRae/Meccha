@@ -39,6 +39,8 @@ use tokio::sync::{oneshot, watch};
 pub const MAX_SLOTS: usize = 16;
 /// Slots used for hosted APIs (never probed: probing costs money).
 pub const REMOTE_DEFAULT: usize = 8;
+/// Agents at once on a local model whose speed could not be measured.
+const UNMEASURED: usize = 3;
 /// Queue positions beyond this are announced once (when enqueued) and then
 /// refreshed only when they move into the window, so a queue of thousands
 /// costs O(window) events per dispatch instead of O(queue).
@@ -736,8 +738,10 @@ async fn measure_streams(client: &ProviderClient, model: &str, k: usize) -> Opti
         tokens: u64,
         first: Option<Instant>,
         last: Option<Instant>,
+        /// Output tokens as the server counted them.
+        counted: u64,
     }
-    let tally = Mutex::new(Tally { tokens: 0, first: None, last: None });
+    let tally = Mutex::new(Tally { tokens: 0, first: None, last: None, counted: 0 });
     let failed = AtomicU64::new(0);
     let started = Instant::now();
     let futures = (0..k).map(|i| {
@@ -761,8 +765,15 @@ async fn measure_streams(client: &ProviderClient, model: &str, k: usize) -> Opti
                 t.first.get_or_insert(now);
                 t.last = Some(now);
             };
-            if client.stream(&request, &count).await.is_err() {
-                failed.fetch_add(1, Ordering::Relaxed);
+            match client.stream(&request, &count).await {
+                Ok(response) => {
+                    let mut t = tally.lock().unwrap();
+                    t.counted += response.usage.output_tokens;
+                    t.last = Some(Instant::now());
+                }
+                Err(_) => {
+                    failed.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     });
@@ -790,7 +801,14 @@ async fn measure_streams(client: &ProviderClient, model: &str, k: usize) -> Opti
         return None;
     };
     let secs = last.duration_since(first).as_secs_f64();
-    (t.tokens > 1 && secs > 0.05).then(|| t.tokens as f64 / secs)
+    if t.tokens > 1 && secs > 0.05 {
+        return Some(t.tokens as f64 / secs);
+    }
+    // All of it came in one burst (a model that thinks unseen first): then
+    // the whole time counts, and what the server says it wrote.
+    let whole = last.duration_since(started).as_secs_f64();
+    let tokens = t.counted.max(t.tokens);
+    (tokens > 1 && whole > 0.05).then(|| tokens as f64 / whole)
 }
 
 /// Measure this endpoint now. `on_step(k)` reports progress.
@@ -921,6 +939,9 @@ fn apply_auto(control: &Control) {
         pool().set_capacity(REMOTE_DEFAULT);
     } else if let Some(measured) = &control.measured {
         pool().set_capacity(measured.k);
+    } else if control.failed_key.is_some() && control.failed_key == control.key {
+        // It could not be measured, which says nothing against several.
+        pool().set_capacity(UNMEASURED);
     } else {
         // Unknown until measured: one at a time is always safe on a local box.
         pool().set_capacity(1);
@@ -1002,8 +1023,10 @@ pub async fn bench<S: FnMut(usize)>(config: &ProviderConfig, model: &str, on_ste
             line
         }
         None => {
-            control().lock().unwrap().failed_key = Some(key);
-            "Parallel agents: 1 (throughput probe got no answer from the model)".to_string()
+            let mut control = control().lock().unwrap();
+            control.failed_key = Some(key);
+            apply_auto(&control);
+            format!("Parallel agents: {} (the model's speed could not be measured; `/swarm N` sets another number)", pool().stats().capacity)
         }
     }
 }
@@ -1357,6 +1380,26 @@ mod tests {
         assert_eq!(r.k, 2);
         // Nothing answered.
         assert!(probe_with(&[(1, None)]).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_model_that_thinks_unseen_first_is_measured_all_the_same() {
+        // Nothing for a while, then the whole reply at once.
+        let events = [
+            r#"{"type":"message_start","message":{"id":"m","role":"assistant","content":[],"usage":{"input_tokens":5,"output_tokens":0}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"one"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":192}}"#,
+            r#"{"type":"message_stop"}"#,
+        ];
+        let burst: String = events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", serde_json::from_str::<serde_json::Value>(e).unwrap()["type"].as_str().unwrap())).collect();
+        let reply = crate::mock_server::Reply::Chunks { content_type: Some("text/event-stream".into()), pieces: vec![b": thinking\n\n".to_vec(), burst.into_bytes()], gap: Duration::from_millis(200) };
+        let server = crate::mock_server::MockServer::start(vec![reply]).await;
+        let config = ProviderConfig { base_url: server.url.clone(), model: "mock".into(), auth: Some("none".into()), ..Default::default() };
+        let client = ProviderClient::new(config).unwrap();
+        let speed = measure_streams(&client, "mock", 1).await.expect("measured");
+        assert!(speed > 100.0 && speed < 1_000.0, "{speed}");
     }
 
     #[tokio::test]

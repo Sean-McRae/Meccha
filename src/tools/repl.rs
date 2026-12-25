@@ -276,6 +276,7 @@ async fn start(ctx: &ToolContext, language: &str, name: &str, input: &Value) -> 
         .current_dir(&ctx.cwd)
         .env("MECCHA_REPL_TOKEN", &token)
         .env("MECCHA", "1")
+        .envs(super::stops::env(ctx, ""))
         .env("PYTHONUNBUFFERED", "1")
         .env("PYTHONIOENCODING", "utf-8")
         .env("MPLBACKEND", "Agg")

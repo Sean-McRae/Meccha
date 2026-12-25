@@ -72,6 +72,9 @@ const MAX_OUTAGES: u32 = 12;
 
 /// Stalls in a row before the user hears of it. The mission goes on trying.
 const TELL_AFTER_STALLS: u32 = 4;
+/// Stalls in a row after which it ends, unfinished, and says what was tried:
+/// with the pauses between them, most of a day.
+const END_AFTER_STALLS: u32 = 8;
 /// The longest pause between two tries.
 const MAX_STALL_PAUSE_SECS: u64 = 6 * 3600;
 
@@ -104,6 +107,11 @@ fn open_ended(record: &MissionRecord, ledger: Option<&crate::harness::Mission>, 
     let no_further = record.stalls > 0 && ledger.done_criteria() <= record.proven;
     if !theirs.is_empty() && (no_further || crate::mission::blocked_on_human(ledger)) {
         return Outcome::NeedsHuman(format!("only you can settle what is left: {}", theirs.join("; ")));
+    }
+    // It was sent on once and still says it needs this from them.
+    let needs = crate::attention::in_the_way(ledger);
+    if !needs.is_empty() && no_further {
+        return Outcome::NeedsHuman(format!("it cannot go on without this: {needs}"));
     }
     Outcome::Stalled(why)
 }
@@ -454,6 +462,11 @@ impl Daemon {
             let store = SessionStore::create(&record.cwd, &runtime.model, None, Some(title), None)?;
             let mut agent = create_main_agent(runtime, Some(store), Vec::new(), prompter, None, None, Vec::new(), true)?;
             *agent.state.daemon.mission_id.lock().unwrap() = Some(record.id.clone());
+            // What the person wants kept to goes over to the new session.
+            agent.state.rules.open(&agent.session_dir);
+            if let Some(old) = record.session_dir.as_deref() {
+                agent.state.rules.carry_from(old);
+            }
             if record.ledger {
                 agent.set_mission_goal(&record.goal)?;
                 self.carry_grants(record, &agent);
@@ -547,6 +560,13 @@ impl Daemon {
         let store = crate::talk::store_for(&record.cwd);
         let name = crate::talk::keep_steward(&store, &session_id, record.talk_name.as_deref());
         self.update(&id, |r| r.talk_name = Some(name));
+        // What of the prompt below is the person's.
+        agent.typed = Some(match &activation {
+            Activation::Wake(_) => steers.iter().map(|s| crate::mission::answered_need(s).unwrap_or(s)).collect::<Vec<_>>().join("\n\n"),
+            Activation::Start | Activation::Restart { .. } if fresh => record.goal.clone(),
+            Activation::Restart { cold: true } => record.goal.clone(),
+            _ => String::new(),
+        });
         let mut prompt = match &activation {
             Activation::Start if fresh => mission::start_prompt(&record.goal),
             Activation::Start => mission::restart_prompt(&record.goal, false, &recovered),
@@ -636,7 +656,9 @@ impl Daemon {
                 } else if let Some(gap) = first_gap(&result.result) {
                     open_ended(&record, ledger.as_ref(), format!("the audit still finds something missing: {gap}"))
                 } else {
-                    open_ended(&record, ledger.as_ref(), "it stopped before finishing".to_string())
+                    // What it said last is why, in its own words.
+                    let said = result.result.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| crate::tools::truncate_text(l, 160));
+                    open_ended(&record, ledger.as_ref(), said.map_or("it stopped before finishing".to_string(), |s| format!("it stopped before finishing and said: {s}")))
                 }
             }
             "error_during_execution" => Outcome::Crash(result.result),
@@ -767,6 +789,24 @@ impl Daemon {
             Outcome::Stalled(why) => {
                 let proven = self.mission(id).and_then(|r| self.ledger(&r)).map_or(0, |m| m.done_criteria());
                 let base = self.config.stall_pause_secs;
+                // A server that is down says nothing about the goal: that is
+                // waited out. Everything else ends some time.
+                let tried = self.mission(id).filter(|r| r.stalls + 1 >= END_AFTER_STALLS && proven <= r.proven && r.outages == 0).map(|r| {
+                    self.ledger(&r).map(|m| crate::autonomy::attempts::ground_lines(&m, 5)).unwrap_or_default()
+                });
+                if let Some(tried) = tried {
+                    let tried = if tried.is_empty() { String::new() } else { format!("\nWhat was tried:\n- {}", tried.join("\n- ")) };
+                    let ended = self.update(id, |r| {
+                        r.stalls += 1;
+                        r.stalled_on = why.clone();
+                        r.waits.clear();
+                        r.set_status(Status::Stopped, &format!("ended with its goal not reached after {} tries in a row that got no further: {why}{tried}", r.stalls));
+                    });
+                    if let Some(r) = ended {
+                        super::notify::notify(super::notify::Kind::Warning, "A Meccha mission ended without reaching its goal", &format!("{}: {why}. What it has is in {}; `/mission` shows what was tried.", r.goal, r.cwd.display()));
+                    }
+                    return;
+                }
                 let stalled = self.update(id, |r| {
                     r.stalls = if proven > r.proven { 1 } else { r.stalls + 1 };
                     r.proven = r.proven.max(proven);
@@ -1069,7 +1109,9 @@ impl Daemon {
                 return Ok(());
             }
             let paused = attend::paused_by_you(&record);
-            if record.status == Status::Stopped && !paused {
+            // One that ended by itself goes on at a word, like a finished one.
+            let gave_up = record.stalls >= END_AFTER_STALLS;
+            if record.status == Status::Stopped && !paused && !gave_up {
                 return Err(anyhow!("that mission was stopped; resume it first"));
             }
             crate::mission::steer(&record.cwd, record.steward(), text)?;
@@ -1081,7 +1123,7 @@ impl Daemon {
             self.update(id, |r| {
                 r.stalls = 0;
                 r.event("steer", text.to_string());
-                if r.status == Status::NeedsHuman || r.status == Status::Done {
+                if gave_up || r.status == Status::NeedsHuman || r.status == Status::Done {
                     r.status = Status::Parked;
                 }
             });
@@ -1150,6 +1192,12 @@ impl Daemon {
                     .map(|t| t.elapsed().as_millis() as u64)
                     .unwrap_or(0);
                 let hours = (m.spend.wall_ms + in_turn_ms) as f64 / 3_600_000.0;
+                let now = match m.status {
+                    Status::Running => self.ledger(&m).map(|l| l.now_line()).unwrap_or_default(),
+                    Status::Parked if m.stalls > 0 => format!("no further after {} tr{}, another way next: {}", m.stalls, if m.stalls == 1 { "y" } else { "ies" }, m.stalled_on),
+                    Status::Stopped if m.stalls >= END_AFTER_STALLS => format!("ended, goal not reached: {}", m.stalled_on),
+                    _ => String::new(),
+                };
                 json!({
                     "id": m.id,
                     "goal": m.goal,
@@ -1160,6 +1208,7 @@ impl Daemon {
                     "updated_at": m.updated_at,
                     "waits": m.waits.iter().map(|w| w.condition.describe()).collect::<Vec<_>>(),
                     "attention": m.attention,
+                    "now": now,
                     "spend": {"tokens": m.spend.tokens, "hours": hours, "usd": m.spend.usd},
                     "restarts": m.restarts,
                     "held": held.len(),
@@ -1761,7 +1810,7 @@ mod tests {
         assert_eq!(pool.stats().in_use, 0);
         let hits_parked = server.hits.load(Ordering::SeqCst);
         let done = until(&daemon, &record.id, Status::Done, 30).await;
-        assert!(done.last_result.contains("finished"), "{}", done.last_result);
+        assert_eq!(done.last_result, "finished: trained", "what is said after the wake-up");
         assert_eq!(server.hits.load(Ordering::SeqCst), hits_parked + 1, "no model calls while asleep");
         let bodies = server.bodies.lock().unwrap().clone();
         let woke = bodies.last().unwrap().to_string();
@@ -1934,6 +1983,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_answer_reaches_a_mission_after_the_default_was_taken_and_where_it_only_said_what_it_needs() {
+        super::super::notify::silence_for_tests();
+        let (work, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let server = MockServer::start(vec![
+            Reply::Tool { name: "GoalUpdate".into(), input: json!({"goal": "Make the flyer", "status": "blocked", "blockers": ["The opening date"]}) },
+            Reply::Text("I need the opening date.".into()),
+        ])
+        .await;
+        let daemon = Daemon::new(state.path().into(), test_config(), factory(server.url.clone()), crate::swarm::Pool::new(1));
+        let mut wanted = spec(work.path());
+        wanted.ledger = true;
+        let id = daemon.submit(wanted).unwrap().id;
+        let parked = until(&daemon, &id, Status::Parked, 60).await;
+        assert!(parked.stalled_on.contains("I need the opening date."), "{}", parked.stalled_on);
+        // What it needs is there to be answered, by the short id or none.
+        let item = daemon.attention().into_iter().find(|i| i.local_id == crate::attention::IN_THE_WAY).expect("asked in the inbox");
+        assert_eq!(item.detail, "The opening date");
+        let answered = daemon.handle_attend("answer", "", &json!({"q": "Q0", "text": "3 May 2027"})).unwrap();
+        assert_eq!((answered["ok"].clone(), answered["question"].clone()), (json!(true), json!("The opening date")), "{answered}");
+        until(&daemon, &id, Status::Parked, 60).await;
+        assert!(server.bodies.lock().unwrap().iter().any(|b| b["messages"].to_string().contains("Answer: 3 May 2027")), "it heard the answer");
+        let ledger = daemon.ledger(&daemon.mission(&id).unwrap()).unwrap();
+        assert!(ledger.status == "active" && ledger.blockers.is_empty(), "settled: {} {:?}", ledger.status, ledger.blockers);
+        assert!(!daemon.attention().iter().any(|i| i.local_id == crate::attention::IN_THE_WAY));
+        // A question whose default was taken meanwhile still takes one.
+        let dir = daemon.mission(&id).unwrap().session_dir.unwrap();
+        let mut saved = crate::harness::SessionState::load(&dir);
+        saved.mission.as_mut().unwrap().ext.questions.push(crate::mission::PendingQuestion { id: "Q1".into(), question: "When does it open?".into(), status: "decided".into(), answer: "Placeholder".into(), ..Default::default() });
+        saved.save(&dir).unwrap();
+        assert!(daemon.handle_attend("attention", "", &json!({})).unwrap()["decided"][0].as_str().unwrap().contains("When does it open? Placeholder"));
+        assert_eq!(daemon.asked_in(&id[..6], "q1").unwrap(), (id.clone(), "When does it open?".to_string()));
+        assert!(daemon.asked_in("", "Q7").is_err());
+        daemon.stop(&id).unwrap();
+        let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
+    }
+
+    #[tokio::test]
     async fn unknown_ids_are_errors_and_an_agent_allows_nothing_for_the_user() {
         super::super::notify::silence_for_tests();
         let (work, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1984,6 +2070,13 @@ mod tests {
         }
         ledger.ext.held.clear();
         assert!(stalls(open_ended(&record, Some(&ledger), "x".into())));
+        // What it says it needs from them, after another try, is theirs.
+        ledger.status = "blocked".into();
+        ledger.blockers = vec!["The opening date".into()];
+        match open_ended(&record, Some(&ledger), "x".into()) {
+            Outcome::NeedsHuman(why) => assert!(why.contains("cannot go on without this: The opening date"), "{why}"),
+            other => panic!("{other:?}"),
+        }
         ledger.status = "impossible".into();
         assert!(matches!(open_ended(&record, Some(&ledger), "x".into()), Outcome::NeedsHuman(_)));
     }
@@ -2018,6 +2111,15 @@ mod tests {
         let bodies: Vec<String> = server.bodies.lock().unwrap().iter().map(|b| b["messages"].to_string()).collect();
         assert!(bodies.iter().any(|b| b.contains("stopped short of its goal once in a row") && b.contains("take another way")), "the second try hears why");
         assert!(bodies.iter().any(|b| b.contains("<stalled>") && b.contains("Use the prebuilt weights")), "the third hears its advisers");
+        // It does not go on for ever: it ends as what it is, asks nothing,
+        // and a word sets it going again.
+        daemon.update(&id, |r| r.stalls = END_AFTER_STALLS - 1);
+        let ended = until(&daemon, &id, Status::Stopped, 60).await;
+        assert!(ended.attention.is_none() && ended.waits.is_empty(), "{ended:?}");
+        assert!(ended.events.iter().any(|e| e.text.contains("goal not reached")), "{:?}", ended.events);
+        assert!(daemon.status_json()["missions"][0]["now"].as_str().unwrap().contains("ended, goal not reached"));
+        daemon.steer(&id, "Try the other library.").unwrap();
+        assert_ne!(daemon.mission(&id).unwrap().status, Status::Stopped);
         daemon.stop(&id).unwrap();
         let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
     }

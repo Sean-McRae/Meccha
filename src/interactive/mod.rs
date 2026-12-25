@@ -164,8 +164,18 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
 }
 
 
+/// A turn of instructions that stand for `line`, the command the person
+/// typed (empty when Meccha starts it by itself).
+pub(crate) async fn run_command_turn(agent: &mut Agent, line: &str, prompt: &str, verbose: bool, color: bool) -> bool {
+    agent.typed = Some(line.trim().to_string());
+    let interrupted = run_one_interactive_turn(agent, prompt, verbose, color).await;
+    agent.typed = None;
+    interrupted
+}
+
 pub(crate) async fn run_one_interactive_turn_with(
     agent: &mut Agent,
+    line: &str,
     prompt: &str,
     allowed_tools: Option<Vec<String>>,
     model: Option<String>,
@@ -180,7 +190,7 @@ pub(crate) async fn run_one_interactive_turn_with(
     if let Some(model) = model {
         agent.model = agent.runtime.model_for(Some(&model));
     }
-    let _ = run_one_interactive_turn(agent, prompt, verbose, color).await;
+    run_command_turn(agent, line, prompt, verbose, color).await;
     agent.allowed_tools = previous_tools;
     agent.model = previous_model;
 }
@@ -755,7 +765,7 @@ impl Repl {
         // Translate it into a clear prompt (`crate::polish`). What was typed
         // while Meccha worked goes out as typed.
         let decision = if typed {
-            polish_prompt(&self.agent, line, self.polish_edit.take(), color).await
+            polish_prompt(&self.agent, line, self.polish_edit.take().is_some(), color).await
         } else {
             self.agent.state.review.pause().await;
             PolishDecision::Send { prompt: expanded.clone(), original: None }

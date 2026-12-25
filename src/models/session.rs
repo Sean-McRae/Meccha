@@ -129,7 +129,9 @@ mod tests {
         assert!(start.system_prompt.contains("# Durable memory"));
         assert!(start.system_prompt.contains("make them in the same reply"));
         assert_eq!(start.plan.window, 1_000_000);
-        assert!(start.plan.tier.deferred.is_empty());
+        // Only what is rarely used waits in ToolSearch.
+        assert!(start.plan.defers("NotebookEdit") && start.plan.defers("TaskCreate"));
+        assert!(["Read", "Bash", "WebFetch", "Agent"].iter().all(|n| !start.plan.defers(n)), "{:?}", start.plan.tier.deferred);
     }
 
     #[test]

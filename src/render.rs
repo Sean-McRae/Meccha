@@ -3584,6 +3584,8 @@ struct SubagentView {
 
 /// Silence after which the status line says `waiting for model`.
 const MODEL_SILENCE: Duration = Duration::from_secs(4);
+/// Silence so long that the person is told how long it has lasted.
+pub(crate) const LONG_SILENCE: Duration = Duration::from_secs(30);
 
 /// How long a finished agent stays in the panel.
 const DONE_LINGER: Duration = Duration::from_millis(2500);
@@ -4641,7 +4643,8 @@ impl InteractiveUi {
         } else if self.waiting_for_model() {
             // Nothing has arrived for a while: say so instead of showing a
             // token count that looks frozen.
-            facts.push("waiting for the model".to_string());
+            let quiet = self.since(self.last_activity);
+            facts.push(if quiet < LONG_SILENCE { "waiting for the model".to_string() } else { format!("nothing from the model for {}", short_elapsed(quiet.as_secs())) });
         }
         // How far along the plan is, while one is open.
         if let Some(todos) = self.last_todos.as_ref().and_then(|v| v.as_array()) {
@@ -5827,6 +5830,8 @@ mod tests {
         assert!(!says(&ui, 120).contains("waiting for the model"));
         ui.last_activity = Instant::now() - MODEL_SILENCE;
         assert!(says(&ui, 120).contains("waiting for the model · ↓ 59 tokens"), "{}", says(&ui, 120));
+        ui.last_activity = Instant::now() - Duration::from_secs(70);
+        assert!(says(&ui, 120).contains("nothing from the model for 1m 10s"), "{}", says(&ui, 120));
         // A running tool is not the model's silence.
         ui.tool_start("1".into(), "Bash".into(), serde_json::json!({"command": "sleep 9"}));
         ui.last_activity = Instant::now() - MODEL_SILENCE;

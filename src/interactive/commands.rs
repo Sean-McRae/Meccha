@@ -56,7 +56,7 @@ fn report_revert(agent: &mut Agent, command: &str, headline: &str, files: &[(Pat
         "<system-reminder>\nThe user ran {command} and reverted these files on disk: {}. Earlier tool results and edits for them are out of date; re-read a file before changing it, and do not recreate a deleted file unless asked.\n</system-reminder>",
         list.join("; ")
     );
-    let message = crate::provider::Message::user_text(note);
+    let message = crate::provider::Message::from_meccha(note);
     agent.messages.push(message.clone());
     agent.persist_message(&message);
 }
@@ -405,17 +405,6 @@ pub(crate) struct RewindPoint {
     pub files: Vec<(PathBuf, bool)>,
 }
 
-/// True for a prompt the user typed (not a tool result, steering, or text
-/// Meccha injected, which starts with a tag).
-fn is_user_prompt(message: &crate::provider::Message) -> bool {
-    if message.role != "user" || message.content.iter().any(|b| matches!(b, crate::provider::Block::ToolResult { .. })) {
-        return false;
-    }
-    let text = message.text();
-    let trimmed = text.trim();
-    !trimmed.is_empty() && !trimmed.starts_with('<')
-}
-
 /// Every prompt in the live conversation, oldest first, with the file
 /// changes made since each one.
 pub(crate) fn rewind_points(agent: &Agent) -> Vec<RewindPoint> {
@@ -428,10 +417,10 @@ pub(crate) fn rewind_points(agent: &Agent) -> Vec<RewindPoint> {
         .messages
         .iter()
         .enumerate()
-        .filter(|(_, m)| is_user_prompt(m))
-        .map(|(index, m)| RewindPoint {
+        .filter_map(|(index, m)| Some((index, m.prompt_shown()?)))
+        .map(|(index, prompt)| RewindPoint {
             index,
-            prompt: m.prompt_text().trim().to_string(),
+            prompt,
             time: None,
             changes: 0,
             files: Vec::new(),
@@ -567,12 +556,8 @@ fn resume_rows(cwd: &Path, sessions: &[crate::sessions::SessionInfo]) -> Vec<(St
 /// First line of the newest typed prompt in a conversation.
 fn last_prompt(messages: &[crate::provider::Message]) -> Option<String> {
     messages.iter().rev().filter(|m| m.role == "user").find_map(|m| {
-        let text = m.text();
-        // Messages sent mid-turn are stored wrapped in `<steer>` tags.
-        let text = text.trim();
-        let text = text.strip_prefix("<steer>").and_then(|t| t.strip_suffix("</steer>")).unwrap_or(text);
-        let line = text.trim().lines().next()?.trim().to_string();
-        (!line.is_empty() && !line.starts_with('<')).then_some(line)
+        let shown = if m.is_steer() { m.person_said() } else { m.prompt_shown() }?;
+        shown.lines().next().map(|line| line.trim().to_string())
     })
 }
 
@@ -864,6 +849,29 @@ async fn swarm_command(agent: &mut Agent, args: &str, color: bool) -> Result<()>
     Ok(())
 }
 
+/// `/rules`: what the person wants kept to, and striking from it.
+async fn rules_command(agent: &mut Agent, args: &str, color: bool) {
+    agent.open_rules();
+    let register = &agent.state.rules;
+    if let Some(number) = args.trim().strip_prefix("remove") {
+        match number.trim().parse().ok().and_then(|n| register.strike(n)) {
+            Some(gone) => out_note(&format!("No longer held to: {}", gone.text), color),
+            None => out_usage("/rules remove <number> · the numbers are in /rules", color),
+        }
+        return;
+    }
+    let read = register.bring_up_to_date(&agent.runtime, &agent.state, &agent.model).await;
+    let rules = register.all();
+    for (i, rule) in rules.iter().enumerate() {
+        out_note(&format!("{}. {}", i + 1, rule.text), color);
+    }
+    out_note(match (rules.is_empty(), read) {
+        (_, false) => "Your last messages could not be read for new ones just now",
+        (true, _) => "Nothing you wrote so far goes on holding for later work",
+        _ => "In your words, for every helper and after every shortening · /rules remove <number> strikes one",
+    }, color);
+}
+
 pub(crate) async fn handle_slash(
     agent: &mut Agent,
     line: &str,
@@ -1081,7 +1089,7 @@ pub(crate) async fn handle_slash(
                 let prompt = format!(
                     "Enter plan mode with EnterPlanMode, investigate the codebase, and produce a concrete implementation plan for this request. Do not edit files.\n\nRequest: {args}"
                 );
-                run_one_interactive_turn(agent, &prompt, verbose, color).await;
+                run_command_turn(agent, line, &prompt, verbose, color).await;
             }
         }
         "review" => {
@@ -1093,18 +1101,18 @@ pub(crate) async fn handle_slash(
             let prompt = format!(
                 "Review the current uncommitted changes in this repository. Run `git status` and `git diff` first (or inspect recent files if this is not a git repository). You may use the code-reviewer Agent for an isolated review. Report severity-ranked, actionable findings with file and line or symbol, failure scenario, and fix. Do not modify files.{focus}"
             );
-            run_one_interactive_turn(agent, &prompt, verbose, color).await;
+            run_command_turn(agent, line, &prompt, verbose, color).await;
         }
         "init" => {
             let prompt = "Analyze this repository and create or update MECCHA.md at the project root. Include: project purpose, architecture and key directories, build/test/lint commands, important conventions, and gotchas. Read existing MECCHA.md/AGENTS.md first if present and preserve accurate content. Keep it concise and factual. Do not include secrets.";
-            run_one_interactive_turn(agent, prompt, verbose, color).await;
+            run_command_turn(agent, line, prompt, verbose, color).await;
         }
         "research" => {
             if args.trim().is_empty() {
                 out_usage("/research <question>", color);
             } else {
                 let prompt = research_command_prompt(agent.runtime.loaded.skills.get("research"), args.trim());
-                run_one_interactive_turn(agent, &prompt, verbose, color).await;
+                run_command_turn(agent, line, &prompt, verbose, color).await;
             }
         }
         "workflow" => print_workflow_overview(color),
@@ -1116,7 +1124,7 @@ pub(crate) async fn handle_slash(
                     "Create a concise, implementation-ready specification for the request below.\n\nRequest: {}\n\nInspect the relevant repository files first so the spec is grounded in the actual codebase. Save it to `.meccha/specs/<short-slug>.md` (create the directory if needed), then summarize it briefly in your reply. Only ask the user a question if a missing decision truly blocks the spec; otherwise choose the smallest reasonable assumption and state it explicitly.\n\nInclude only what the task needs from:\n- Goal and user-visible outcome\n- Constraints and non-goals\n- Acceptance criteria (observable checks)\n- Affected components or files\n- Test and verification plan\n- Risks, edge cases, and open questions\n\nDo not implement code in this turn. Keep it minimal for small tasks and expand only when the work needs it.",
                     args.trim()
                 );
-                run_one_interactive_turn(agent, &prompt, verbose, color).await;
+                run_command_turn(agent, line, &prompt, verbose, color).await;
             }
         }
         "verify" => {
@@ -1128,7 +1136,7 @@ pub(crate) async fn handle_slash(
             let prompt = format!(
                 "Verify {focus} in this repository.\n\n1. Inspect the working tree and recent changes to choose the smallest checks that prove behavior.\n2. Run the relevant build, tests, lint, and runtime checks; for UI/UX changes, exercise the actual interface and capture evidence.\n3. If a check fails because of the current changes, fix the cause and rerun that same check. Do not weaken tests, skip assertions, or hide errors to make a check pass.\n4. Use the test-runner or ux-reviewer Agent when isolation helps.\n5. Report exact commands run, what passed or failed, evidence paths or observed behavior, and what remains unverified or risky. Never claim a check passed unless you saw it pass."
             );
-            run_one_interactive_turn(agent, &prompt, verbose, color).await;
+            run_command_turn(agent, line, &prompt, verbose, color).await;
         }
         "ship" => {
             let wants_push = args
@@ -1147,7 +1155,7 @@ pub(crate) async fn handle_slash(
                     "Do not push; leave the commit local until the user asks."
                 }
             );
-            run_one_interactive_turn(agent, &prompt, verbose, color).await;
+            run_command_turn(agent, line, &prompt, verbose, color).await;
         }
         "goal" | "mission" => mission_command(agent, args, verbose, color).await?,
         "org" => org::org_command(agent, args, color)?,
@@ -1155,13 +1163,14 @@ pub(crate) async fn handle_slash(
         "inbox" | "talk" => super::inbox::inbox_command(agent, args, verbose, color).await?,
         "quick" => {
             if args.trim().is_empty() {
-                out_usage("/quick <request> · a side request; a running mission resumes after it", color);
+                out_usage("/quick <request> · a side request: answered at once, and the work goes on after it", color);
             } else {
                 run_one_interactive_turn(agent, args.trim(), verbose, color).await;
             }
         }
         "compact" => compact_with_spinner(agent, color).await,
         "polish" => polish_command(agent, args, color).await?,
+        "rules" => rules_command(agent, args, color).await,
         "voice" => voice_command(args, color).await?,
         "browser" => super::browser_ui::browser_command(args, color).await?,
         "swarm" => swarm_command(agent, args, color).await?,
@@ -1185,7 +1194,7 @@ pub(crate) async fn handle_slash(
             let prompt = format!(
                 "Audit the current interface and terminal UX of this project. Use the ux-reviewer Agent for an isolated review (or inspect directly if the project is small). Evaluate visual hierarchy, spacing, alignment, color and contrast, theme/background behavior, copy, empty/loading/error states, keyboard flow, and interaction polish. Report prioritized, concrete findings with exact files or lines and specific fixes. Do not modify files.{focus}"
             );
-            run_one_interactive_turn(agent, &prompt, verbose, color).await;
+            run_command_turn(agent, line, &prompt, verbose, color).await;
         }
         "context" => status::print_context(agent, color),
         "cost" => status::print_usage(agent, color),
@@ -1769,6 +1778,7 @@ pub(crate) async fn handle_slash(
                 let prompt = crate::skill_text::command(&agent.tool_context(), &command, args).await;
                 run_one_interactive_turn_with(
                     agent,
+                    line,
                     &prompt,
                     command.allowed_tools.clone(),
                     command.model.clone(),
@@ -1786,6 +1796,7 @@ pub(crate) async fn handle_slash(
                     let prompt = crate::skill_text::skill(&agent.tool_context(), &skill, args).await;
                     run_one_interactive_turn_with(
                         agent,
+                        line,
                         &prompt,
                         skill.allowed_tools.clone(),
                         skill.model.clone(),
@@ -2048,6 +2059,9 @@ fn print_permissions(agent: &Agent, entries: &[PermissionEntry], color: bool) {
 
 /// The text of the last answer: the newest assistant message with text.
 pub(crate) fn last_answer(agent: &Agent) -> Option<String> {
+    if let Some((_, text)) = agent.last_word.as_ref().filter(|(at, text)| *at == agent.messages.len() && !text.trim().is_empty()) {
+        return Some(text.trim().to_string());
+    }
     agent.messages.iter().rev().filter(|m| m.role == "assistant").find_map(|message| {
         let text: Vec<&str> = message
             .content

@@ -139,6 +139,7 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             let (mut cmd, _) = super::sandbox::bash(ctx, &value, input);
             cmd.current_dir(&ctx.cwd)
                 .env("MECCHA", "1")
+                .envs(super::stops::env(ctx, &value))
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
