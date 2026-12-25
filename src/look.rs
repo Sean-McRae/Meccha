@@ -16,6 +16,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
@@ -33,11 +34,28 @@ const APART: usize = 3;
 pub struct Looks {
     began: SystemTime,
     kept: Mutex<Kept>,
+    /// Something made for the present request was looked at.
+    stands: AtomicBool,
+}
+
+impl Looks {
+    /// A new request begins.
+    pub fn begin(&self) {
+        self.stood(false);
+    }
+
+    pub fn stood(&self, stands: bool) {
+        self.stands.store(stands, Ordering::Relaxed);
+    }
+
+    pub fn stands(&self) -> bool {
+        self.stands.load(Ordering::Relaxed)
+    }
 }
 
 impl Default for Looks {
     fn default() -> Self {
-        Looks { began: SystemTime::now(), kept: Mutex::default() }
+        Looks { began: SystemTime::now(), kept: Mutex::default(), stands: AtomicBool::new(false) }
     }
 }
 
@@ -232,6 +250,17 @@ pub async fn after(ctx: &ToolContext, name: &str, input: &Value, outcome: &mut T
     row
 }
 
+/// Whether a file is a real one put beside the work: an example, or a copy
+/// of a picture found on the web.
+fn is_copy(ctx: &ToolContext, file: &Path) -> bool {
+    let examples = ctx.state.held.lock().unwrap().as_ref().map(|h| h.examples.clone()).unwrap_or_default();
+    let found = crate::permissions::scratch_dir().unwrap_or(&ctx.session_dir).join("pictures");
+    let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).ok();
+    let (long, bytes) = (size(file), std::fs::read(file).ok());
+    let same = |p: &Path| p == file || (size(p) == long && std::fs::read(p).ok() == bytes);
+    examples.iter().any(|p| same(p)) || walkdir::WalkDir::new(found).max_depth(2).into_iter().flatten().any(|e| e.file_type().is_file() && same(e.path()))
+}
+
 /// One look at the agent's own work: what to say, and what to show with it.
 fn look(ctx: &ToolContext, mut at: Spot, file: &Path, now: Vec<u8>, size: (u32, u32), web: bool, solid: Option<PathBuf>) -> Option<(Vec<String>, Option<Block>)> {
     let written = std::fs::metadata(file).and_then(|m| m.modified()).ok();
@@ -255,11 +284,16 @@ fn look(ctx: &ToolContext, mut at: Spot, file: &Path, now: Vec<u8>, size: (u32, 
             examples = if at.part.is_empty() { held.examples.clone() } else { Vec::new() };
         }
     }
+    let copy = !web && !looks.stands() && is_copy(ctx, file);
     let mut kept = looks.kept.lock().unwrap();
     let Kept { views, eyes } = &mut *kept;
     let eyes = eyes.entry(ctx.session_id.clone()).or_default();
     eyes.looks += 1;
     let run = written.filter(|_| !web).and_then(|w| eyes.made_by(w));
+    // What a command fetched is somebody else's.
+    if !copy && run.as_ref().is_none_or(|(command, _)| crate::research::shell_fetch::fetcher(command).is_none()) {
+        looks.stood(true);
+    }
     let mine = |v: &View| v.who == ctx.session_id && v.at.part == at.part;
     // The same thing: reached the same way, or by the same command again.
     let again = |v: &View| mine(v) && (v.at == at || (run.is_some() && no_digits(&v.at.place) == no_digits(&at.place) && v.run.as_ref().zip(run.as_ref()).is_some_and(|(a, b)| a.0 == b.0 && a.1 != b.1)));
@@ -394,6 +428,27 @@ mod tests {
         async fn go(&self, input: Value) {
             self.call("Browser", input, None).await;
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_look_at_something_made_here_says_that_it_stands() {
+        let desk = Desk::new(true);
+        let stands = || desk.ctx.state.looks.stands();
+        desk.read("a.png").await;
+        desk.put("copy.png", &room(90, 150));
+        desk.read("copy.png").await;
+        assert!(!stands(), "real ones");
+        desk.put("photo.png", &room(60, 120));
+        let input = json!({"command": "curl -s -o photo.png https://a.example/photo.png"});
+        after(&desk.ctx, "Bash", &input, &mut ToolOutcome { output: String::new(), is_error: false, image: None }).await;
+        desk.read("photo.png").await;
+        assert!(!stands(), "fetched");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        desk.put("out.png", &room(90, 100));
+        desk.read("out.png").await;
+        assert!(stands());
+        desk.ctx.state.looks.begin();
+        assert!(!stands(), "a new request has its own");
     }
 
     #[tokio::test]

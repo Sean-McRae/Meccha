@@ -213,6 +213,12 @@ impl EffortProfile {
         self.steps.filter(|_| after_a_result && self.default.is_none())
     }
 
+    /// As [`EffortProfile::step`], or less where the caller asks for less and
+    /// this model is paced at all.
+    pub fn paced(&self, after_a_result: bool, less: Option<Effort>) -> Option<Effort> {
+        less.filter(|_| self.step(true).is_some()).or_else(|| self.step(after_a_result))
+    }
+
     pub fn patch(&self, effort: Effort) -> Option<&Value> {
         self.levels.get(effort.as_str()).filter(|v| v.is_object())
     }

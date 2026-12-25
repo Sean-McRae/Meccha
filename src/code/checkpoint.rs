@@ -50,6 +50,11 @@ fn snapshot_name(raw: &str) -> String {
     format!("{PREFIX}{clean}")
 }
 
+/// Save the workspace under `name`, as the tool does, for the harness.
+pub fn save(session_dir: &std::path::Path, cwd: &std::path::Path, name: &str) -> anyhow::Result<String> {
+    crate::snapshot::take(session_dir, cwd, &snapshot_name(name))
+}
+
 pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
     Box::pin(run_unboxed(ctx, input))
 }
@@ -67,7 +72,7 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
         "save" => {
             let Some(name) = str_arg(input, "name") else { return ToolOutcome::err("save needs 'name'.") };
-            match crate::snapshot::take(&ctx.session_dir, &ctx.cwd, &snapshot_name(name)) {
+            match save(&ctx.session_dir, &ctx.cwd, name) {
                 Ok(commit) => ToolOutcome::ok(format!("Saved the workspace as `{name}` ({}). Restore with action=restore, name={name}.", &commit[..commit.len().min(10)])),
                 Err(err) => ToolOutcome::err(format!("Could not save a snapshot: {err}")),
             }

@@ -687,6 +687,11 @@ pub fn coerce_to_schema(value: &mut Value, schema: &Value) {
     match value {
         Value::Object(map) => {
             if let Some(Value::Object(props)) = schema.get("properties") {
+                if let Some((sent, meant)) = misnamed(map, props, &schema["required"]) {
+                    if let Some(child) = map.remove(&sent) {
+                        map.insert(meant, child);
+                    }
+                }
                 for (key, child) in map.iter_mut() {
                     if let Some(child_schema) = props.get(key) {
                         coerce_to_schema(child, child_schema);
@@ -703,6 +708,24 @@ pub fn coerce_to_schema(value: &mut Value, schema: &Value) {
         }
         _ => {}
     }
+}
+
+/// The one argument sent under a name the tool does not know, and the one
+/// required argument that is missing, where they can only be the same: both
+/// alone, of one kind, and with a word in common (`new_text`, `new_string`).
+fn misnamed(map: &serde_json::Map<String, Value>, props: &serde_json::Map<String, Value>, required: &Value) -> Option<(String, String)> {
+    let mut missing = required.as_array()?.iter().filter_map(Value::as_str).filter(|k| !map.contains_key(*k));
+    let mut unknown = map.iter().filter(|(k, _)| !props.contains_key(*k));
+    let (Some(meant), None, Some((sent, value)), None) = (missing.next(), missing.next(), unknown.next(), unknown.next()) else { return None };
+    let kind = match value {
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+        _ => return None,
+    };
+    let words = |name: &str| name.to_lowercase().split('_').filter(|w| !w.is_empty()).map(String::from).collect::<Vec<_>>();
+    let shared = words(sent).iter().any(|w| words(meant).contains(w));
+    (shared && props.get(meant)?["type"] == kind).then(|| (sent.clone(), meant.to_string()))
 }
 
 /// `2310` → `2,310`.
@@ -1165,6 +1188,12 @@ fn handle_todo_write(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
     }
     *ctx.state.todos.lock().unwrap() = todos.clone();
+    // A mission's next steps are this same list.
+    if ctx.depth == 0 {
+        if let Some(mission) = ctx.state.mission.lock().unwrap().as_mut().filter(|m| m.is_live()) {
+            mission.next_steps = todos.iter().filter(|t| t["status"] != "completed").filter_map(|t| t["content"].as_str().map(str::to_string)).collect();
+        }
+    }
     let _ = persist_state(ctx);
     let mut lines = vec![format!("Updated {} todos:", todos.len())];
     for todo in todos {
@@ -1375,7 +1404,20 @@ pub(crate) fn persist_state(ctx: &ToolContext) -> anyhow::Result<()> {
 /// Apply a GoalUpdate. Before a criterion is marked done, the harness runs
 /// its `check` command itself when the permission mode lets it run without
 /// asking; the result decides the criterion either way.
+/// Whether the words a model quotes stand in what the person wrote.
+fn person_wrote(said: &str, quote: &str) -> bool {
+    let plain = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let quote = plain(quote);
+    quote.chars().count() >= 8 && plain(said).contains(&quote)
+}
+
 async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let mut input = input.clone();
+    if let Some(charter) = input.get_mut("charter").and_then(Value::as_object_mut).filter(|c| c.contains_key("mode")) {
+        let asked = charter.get("askedFor").and_then(Value::as_str).is_some_and(|quote| person_wrote(&ctx.state.security.user_text(), quote));
+        charter.insert("askedFor".into(), Value::Bool(asked));
+    }
+    let input = &input;
     let wanted = {
         let mission = ctx.state.mission.lock().unwrap();
         harness::checks_to_run(&mission, input)
@@ -1955,7 +1997,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "GoalUpdate",
-            "Create or update the persistent long-horizon mission ledger. Use for open-ended, long, or multi-step missions. Record the goal, acceptance criteria with evidence, verified facts, artifacts, next steps, and blockers. State survives compaction, resume, and restarts; Meccha uses it to continue autonomously and to audit completion. Start a mission with `goal`; mark a criterion done only with observed evidence in its `proof` (tool call id, command, file, or fetched quote), which Meccha confirms. Set status active, blocked, or done. When you size a request as hours of work or more, promote it to a mission yourself in one call (goal, criteria, charter with your estimate, non-goals and a budget proportional to the request) and keep working without asking; a mission that turns out small just finishes.",
+            "Create or update the persistent long-horizon mission ledger. Use for open-ended, long, or multi-step missions. Record the goal, acceptance criteria with evidence, verified facts, artifacts, and blockers; the steps to get there stay in TodoWrite, which is saved with it. State survives compaction, resume, and restarts; Meccha uses it to continue autonomously and to audit completion. Start a mission with `goal`; mark a criterion done only with observed evidence in its `proof` (tool call id, command, file, or fetched quote), which Meccha confirms. Set status active, blocked, or done. When you size a request as hours of work or more, promote it to a mission yourself in one call (goal, criteria, charter with your estimate, non-goals and a budget proportional to the request) and keep working without asking; a mission that turns out small just finishes.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1986,7 +2028,6 @@ fn core_tool_defs() -> Vec<ToolDef> {
                     "facts": {"type": "array", "description": "Append durable findings (deduplicated): a string (recorded as inferred), or {\"text\": \"…\", \"proof\": [...], \"derivedFrom\": [\"F1\"]} (observed when the proof is confirmed)."},
                     "retract": {"type": "array", "items": {"type": "object"}, "description": "Mark facts wrong: [{\"id\": \"F3\", \"reason\": \"…\", \"proof\": [...]}]. Needs observed evidence; facts derived from it become suspect."},
                     "artifacts": {"type": "array", "items": {"type": "string"}, "description": "Append created or modified files/artifacts (deduplicated)."},
-                    "nextSteps": {"type": "array", "items": {"type": "string"}, "description": "Replace the ordered next actions. Keep this current so work never stops short."},
                     "blockers": {"type": "array", "items": {"type": "string"}, "description": "Replace known blockers or missing user inputs."},
                     "charter": {
                         "type": "object",
@@ -1997,7 +2038,8 @@ fn core_tool_defs() -> Vec<ToolDef> {
                             "budgetMinutes": {"type": "integer", "description": "Wall-clock budget. The time the person gave, when they gave one: less what already went by. Else proportional to the request (generous, not tight)."},
                             "budgetTokens": {"type": "integer"},
                             "stopRule": {"type": "string", "description": "For open-ended goals: when to stop (e.g. no gain in 3 tries)."},
-                            "mode": {"type": "string", "enum": ["organized", "discovery"], "description": "Big work only: run as an organization (discovery: open-ended research)."},
+                            "mode": {"type": "string", "enum": ["organized", "discovery"], "description": "Only when the person asked for an organization of many agents (discovery: one for open-ended research). However big the work is, never your own choice."},
+                            "askedFor": {"type": "string", "description": "With mode: the words they asked for it with, copied exactly."},
                             "oracles": {"type": "array", "items": {"type": "string"}, "description": "Check commands gating merges."},
                             "metric": {"type": "string", "description": "Command printing the score."},
                             "metricGoal": {"type": "string", "enum": ["max", "min"]}
@@ -2259,6 +2301,8 @@ pub(crate) mod tests {
             base_url: base_url.to_string(),
             model: "test".to_string(),
             auth: Some("none".to_string()),
+            // Requests are compared word for word; the marks move on.
+            prompt_cache: Some(false),
             ..Default::default()
         };
         let _ = ProviderOverrides::default();
@@ -2540,6 +2584,23 @@ pub(crate) mod tests {
 
     #[allow(dead_code)]
     fn _keep_imports(_: LoadOptions, _: SettingSources) {}
+
+    #[test]
+    fn an_argument_under_a_name_that_can_only_mean_one_is_taken() {
+        let edit = json!({"type": "object", "properties": {"old_string": {"type": "string"}, "new_string": {"type": "string"}, "all": {"type": "boolean"}}, "required": ["old_string", "new_string"]});
+        let schema = json!({"type": "object", "properties": {"edits": {"type": "array", "items": edit}}, "required": ["edits"]});
+        let through = |edit: Value| {
+            let mut input = json!({"edits": [edit]});
+            coerce_to_schema(&mut input, &schema);
+            input["edits"][0].clone()
+        };
+        assert_eq!(through(json!({"old_string": "a", "new_text": "b"})), json!({"old_string": "a", "new_string": "b"}));
+        // Two that are unknown or missing, another kind, no word in common,
+        // or nothing missing: the tool says what it lacks.
+        for odd in [json!({"old_string": "a", "new_text": "b", "note": "c"}), json!({"new_text": "b"}), json!({"old_string": "a", "new_text": 3}), json!({"old_string": "a", "replacement": "b"}), json!({"old_string": "a", "new_string": "b", "new_text": "c"})] {
+            assert_eq!(through(odd.clone()), odd);
+        }
+    }
 
     #[test]
     fn tool_arguments_are_coerced_to_the_schema_only_when_unambiguous() {

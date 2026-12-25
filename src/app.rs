@@ -1810,7 +1810,11 @@ fn daemon_status_text(status: &Value, color: bool) -> String {
                 detail = a.to_string();
             }
             if m["held"].as_u64().unwrap_or(0) > 0 {
-                detail = format!("{} held for you · {detail}", m["held"]);
+                let held = format!("{} held for you", m["held"]);
+                detail = if detail.is_empty() { held } else { format!("{held} · {detail}") };
+            }
+            if let Some(now) = m["now"].as_str().filter(|n| !n.is_empty()) {
+                detail = if detail.is_empty() { now.to_string() } else { format!("{detail} · {now}") };
             }
             vec![
                 m["id"].as_str().unwrap_or("").chars().take(8).collect(),
@@ -2105,6 +2109,13 @@ fn extract_stream_prompt(value: &Value) -> Option<String> {
 }
 
 
+/// The daemon itself and its supervisor: they write to what missions start
+/// (tools, MCP servers, hooks), and one of those closing early must not end
+/// every mission.
+fn runs_missions(command: Option<&CliCommand>) -> bool {
+    matches!(command, Some(CliCommand::Daemon { action: DaemonAction::Serve | DaemonAction::Supervise }))
+}
+
 /// Restore the default SIGPIPE behavior so `meccha sessions list | head`
 /// exits quietly instead of panicking. Only for commands that never write to
 /// child-process pipes (MCP servers, hooks, tools), where SIG_DFL would kill
@@ -2220,7 +2231,9 @@ async fn run(mut cli: Cli) -> Result<i32> {
             return crate::bench::cli::run(action.clone(), &resolve_cwd(&cli)?, cli.model.clone(), color).await;
         }
         Some(CliCommand::Daemon { .. }) | Some(CliCommand::Mission { .. }) => {
-            quiet_broken_pipes();
+            if !runs_missions(command.as_ref()) {
+                quiet_broken_pipes();
+            }
             return match command {
                 Some(CliCommand::Daemon { action }) => run_daemon(action, color).await,
                 Some(CliCommand::Mission { goal, mission_model, mission_mode, allow_commands, json }) => {
@@ -2535,6 +2548,14 @@ mod tests {
         assert_eq!(join_prompt("", " task from stdin \n"), "task from stdin");
         assert_eq!(join_prompt("just this", "  "), "just this");
         assert_eq!(join_prompt(" ", ""), "");
+    }
+
+    #[test]
+    fn a_closed_pipe_ends_a_listing_but_never_the_daemon() {
+        use clap::Parser;
+        let runs = |args: &[&str]| runs_missions(Cli::parse_from([&["meccha"], args].concat()).command.as_ref());
+        assert!(runs(&["daemon", "serve"]) && runs(&["daemon", "supervise"]));
+        assert!(!runs(&["daemon", "status"]) && !runs(&["mission", "x"]));
     }
 }
 

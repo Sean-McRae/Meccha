@@ -33,6 +33,13 @@ fn repo() -> tempfile::TempDir {
     dir
 }
 
+/// The person started a mission and made it an organization (`/org start`).
+pub(super) fn started_by_the_person(agent: &Agent, goal: &str, mode: &str) {
+    let mut mission = crate::harness::Mission::new(goal);
+    crate::mission::edit_charter(&mut mission, "mode", mode).unwrap();
+    *agent.state.mission.lock().unwrap() = Some(mission);
+}
+
 fn steward(dir: &Path, url: &str, org: crate::org::OrgSettings) -> Agent {
     crate::daemon::notify::silence_for_tests();
     let mut runtime = crate::tools::tests::test_runtime(dir, url, 200_000, usize::MAX);
@@ -157,6 +164,7 @@ async fn a_steward_cycle_runs_workers_in_worktrees_gates_merges_and_starts_the_n
         ],
     );
     let mut agent = steward(root, &server.url, crate::org::OrgSettings { maintenance: Some(false), ..Default::default() });
+    started_by_the_person(&agent, "Write the alpha and beta files", "organized");
     let (tx, mut rx) = unbounded_channel();
     let _ = agent.run_turn("Write the alpha and beta files", &Some(tx)).await;
     let mut notices = Vec::new();
@@ -286,6 +294,7 @@ async fn a_discovery_mission_kills_a_line_into_the_graveyard_and_refuses_its_nea
     ])
     .await;
     let mut agent = steward(dir.path(), &server.url, crate::org::OrgSettings { maintenance: Some(false), ..Default::default() });
+    started_by_the_person(&agent, "Make the parser faster", "discovery");
     agent.max_turns = 9;
     let _ = agent.run_turn("Make the parser faster", &None).await;
     let r = results(&agent);
@@ -333,6 +342,7 @@ async fn blind_brainstorm_generators_never_see_each_other_or_the_hypotheses() {
         ],
     );
     let mut agent = steward(dir.path(), &server.url, crate::org::OrgSettings { maintenance: Some(false), ..Default::default() });
+    started_by_the_person(&agent, "Make the parser faster", "discovery");
     agent.max_turns = 5;
     let _ = agent.run_turn("Make the parser faster", &None).await;
     let log = seen.lock().unwrap().clone();
@@ -392,4 +402,25 @@ async fn ordinary_turns_and_missions_get_no_board_and_no_org_text() {
         assert!(!last.contains("Organization"), "{last}");
     }
     assert!(!dir.path().join(".meccha/org").exists());
+}
+
+/// However big the work: an organization starts when the person asked for
+/// one in their own words, and not when a model would like one.
+#[tokio::test]
+async fn an_organization_starts_only_when_the_person_asked_for_one() {
+    for (request, quote, starts) in [
+        ("Build the parser. Run it as an organization of many agents.", json!("run it as an organization of many agents"), true),
+        ("Build the whole parser, however long it takes.", json!("run it as an organization of many agents"), false),
+        ("Build the whole parser, however long it takes.", json!(true), false),
+        ("Build the whole parser, however long it takes.", Value::Null, false),
+    ] {
+        let dir = repo();
+        let goal = json!({"goal": "Build the parser", "criteria": [{"text": "it parses"}], "charter": {"mode": "organized", "askedFor": quote, "budgetMinutes": 900}});
+        let server = MockServer::start(vec![tool("GoalUpdate", goal), text("Planned.")]).await;
+        let mut agent = steward(dir.path(), &server.url, crate::org::OrgSettings { maintenance: Some(false), ..Default::default() });
+        agent.max_turns = 2;
+        let _ = agent.run_turn(request, &None).await;
+        let organized = agent.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.ext.org.is_some());
+        assert_eq!(organized, starts, "{request} / {quote}");
+    }
 }

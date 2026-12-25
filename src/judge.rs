@@ -290,8 +290,12 @@ const BETTER_READ: &str = "Two people did the same task, X and Y. Decide which r
 
 /// The choice in a judge's reply.
 fn choice(reply: &str, key: &str) -> Option<char> {
+    choice_of(reply, key, &['X', 'Y'])
+}
+
+pub(crate) fn choice_of(reply: &str, key: &str, of: &[char]) -> Option<char> {
     let after = reply.rsplit_once("</think>").map_or(reply, |(_, r)| r);
-    after.rsplit_once(&format!("\"{key}\"")).and_then(|(_, r)| r.chars().find(|c| matches!(c, 'X' | 'Y')))
+    after.rsplit_once(&format!("\"{key}\"")).and_then(|(_, r)| r.chars().find(|c| of.contains(c)))
 }
 
 /// Whether `new` is better than `old` for this task, asked in both orders:
@@ -478,7 +482,7 @@ pub async fn versions(ctx: &ToolContext, rounds: &mut Rounds) -> Option<Message>
     let files: Vec<Vec<u8>> = real.iter().chain(shown.iter().map(|v| &v.1)).filter_map(|p| std::fs::read(p).ok()).collect();
     let picture = tokio::task::spawn_blocking(move || meccha_compare::row(&files)).await.ok().flatten().and_then(|p| crate::tools::paint::attach(p, "real ones, then every version".into()))?;
     let list = shown.iter().enumerate().map(|(i, (copy, _))| format!("{}. {}", i + 1, copy.display())).collect::<Vec<_>>().join("\n");
-    Some(Message::user_blocks(vec![Block::Text { text: format!("{OPEN}\nBefore this is handed over: attached are {} real ones, then every version you made, oldest first:\n{list}\nThe last is not always the best. Look at them as somebody who sees them for the first time: which belongs best among the real ones, whole and well made? If it is not the last, copy it to where the result belongs, and what is made from it with it. Then finish; no new round is needed for this.\n</blind_judge>", real.len()) }, picture]))
+    Some(Message::user_blocks(vec![Block::Text { text: format!("{OPEN}\nBefore this is handed over: attached are {} real ones, then every version you made, oldest first:\n{list}\nThe last is not always the best. Look at them as somebody who sees them for the first time: which belongs best among the real ones, whole and well made? If it is not the last, copy it to where the result belongs, and what is made from it with it, and give the full answer again. If the last stays, reply with only OK. No new round is needed for this.\n</blind_judge>", real.len()) }, picture]))
 }
 
 /// What the maker is told. `early`: while it is still at work.
@@ -499,8 +503,9 @@ pub async fn feedback(ctx: &ToolContext, verdict: &Verdict, rounds: &Rounds, ear
     };
     let view = ctx.state.held.lock().unwrap().as_ref().is_some_and(|h| h.made.is_none());
     let place = if view { String::new() } else { format!(" Keep the result in {name}.") };
+    let end = if early { "" } else { " Then give the person the full answer: they know nothing of this. If you change nothing, reply with only OK, and the answer above goes out as it is." };
     let mut content = vec![Block::Text { text: format!(
-        "{OPEN}\n{when}, somebody who had seen neither it nor this conversation was shown {name} among the real examples, unlabelled. They picked it out twice.{places} That says where to look, not what is wrong.\n\nAttached: real ones, yours at the right end. Look yourself, part by part: the same part of two real ones and of yours, enlarged, next to each other. Say what differs, also what nobody pointed at: gaps, lost or doubled pieces, a part that reads as something else. Change what the pictures show to be wrong and leave alone what is right; then look at the whole again. If the way you make it cannot reach that finish, change the way.{place}{since}\n</blind_judge>"
+        "{OPEN}\n{when}, somebody who had seen neither it nor this conversation was shown {name} among the real examples, unlabelled. They picked it out twice.{places} That says where to look, not what is wrong.\n\nAttached: real ones, yours at the right end. Look yourself, part by part: the same part of two real ones and of yours, enlarged, next to each other. Say what differs, also what nobody pointed at: gaps, lost or doubled pieces, a part that reads as something else. Change what the pictures show to be wrong and leave alone what is right; then look at the whole again. If the way you make it cannot reach that finish, change the way.{place}{since}{end}\n</blind_judge>"
     ) }];
     let mut files: Vec<Vec<u8>> = examples.iter().take(4).filter_map(|p| std::fs::read(p).ok()).collect();
     let now = seen(ctx, &verdict.file).await;
