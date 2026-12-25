@@ -71,6 +71,62 @@ pub async fn probe(provider: &ProviderClient, model: &str) -> Option<String> {
     report.server_version.clone()
 }
 
+/// A session whose prompt is open while the server is still being asked about
+/// itself: what its plan is made from once the answer is there, before the
+/// first call.
+pub struct Opening {
+    /// True when the server has answered, or will not.
+    asked: tokio::sync::watch::Receiver<bool>,
+    /// The output budget the command line sets.
+    max_tokens: Option<u32>,
+    /// Before a tier took anything out of it.
+    system_prompt: String,
+    tools: Vec<ToolDef>,
+}
+
+/// Ask the server about itself in the background; false when what it said a
+/// short while ago is used.
+pub fn ask(provider: &ProviderClient, model: &str) -> Option<tokio::sync::watch::Receiver<bool>> {
+    let mode = std::env::var("MECCHA_MODEL_PROBE").unwrap_or_default();
+    let (done, asked) = tokio::sync::watch::channel(false);
+    let (provider, model) = (provider.duplicate(), model.to_string());
+    if !mode.eq_ignore_ascii_case("refresh") {
+        if let Some(mut report) = provider.remembered(&model) {
+            report.server_kind = provider.models.kind_for(Some(&report));
+            provider.models.set_probe(report);
+            return None;
+        }
+    }
+    tokio::spawn(async move {
+        provider.start_session(&model, false).await;
+        let _ = done.send(true);
+    });
+    Some(asked)
+}
+
+impl Opening {
+    pub fn new(asked: tokio::sync::watch::Receiver<bool>, max_tokens: Option<u32>, system_prompt: String, tools: Vec<ToolDef>) -> Opening {
+        Opening { asked, max_tokens, system_prompt, tools }
+    }
+
+    /// Resolves when nothing more is to be waited for.
+    pub fn answered(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut asked = self.asked.clone();
+        async move {
+            let _ = asked.wait_for(|done| *done).await;
+        }
+    }
+
+    pub fn is_answered(&self) -> bool {
+        *self.asked.borrow()
+    }
+
+    pub fn plan(&self, provider: &ProviderClient, model: &str, tools: &ToolSettings) -> SessionStart {
+        let budget = self.max_tokens.or(Some(provider.config.max_tokens)).filter(|m| *m > 0);
+        plan(provider, model, budget, &self.system_prompt, &self.tools, tools)
+    }
+}
+
 /// Fix the session's plan. `explicit_max_tokens` is the CLI's or the
 /// config's output budget, when set; otherwise the profile's.
 pub fn plan(provider: &ProviderClient, model: &str, explicit_max_tokens: Option<u32>, system_prompt: &str, tools: &[ToolDef], tool_settings: &ToolSettings) -> SessionStart {

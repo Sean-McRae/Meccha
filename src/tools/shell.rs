@@ -22,6 +22,32 @@ static PARTIAL_OUTPUT: Mutex<Option<String>> = Mutex::new(None);
 /// Every group still alive is stopped when Meccha exits, however it exits.
 static COMMAND_GROUPS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
+/// Background commands the person wants to go on after Meccha exits: process
+/// group and command. They are not in `COMMAND_GROUPS`.
+static KEPT: Mutex<Vec<(i32, String)>> = Mutex::new(Vec::new());
+
+/// Whether this call starts something that is to outlive Meccha.
+pub(crate) fn stays(input: &Value) -> bool {
+    let set = |key: &str| input.get(key).and_then(Value::as_bool).unwrap_or(false);
+    set("run_in_background") && set("keep")
+}
+
+/// What was left running on purpose and how to stop it, for the last lines
+/// before the exit; `None` when nothing was.
+pub fn kept_note() -> Option<String> {
+    let kept = KEPT.lock().unwrap_or_else(|p| p.into_inner());
+    let lines: Vec<String> = kept
+        .iter()
+        .filter(|(pgid, _)| unsafe { libc::kill(-pgid, 0) } == 0)
+        .map(|(pgid, command)| {
+            let command = command.split_whitespace().collect::<Vec<_>>().join(" ");
+            let command = crate::security::secrets::redact(&command);
+            format!("Still running: {} · process {pgid} · to stop it: kill -- -{pgid}", crate::theme::truncate_visible(&command, 80))
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 pub(crate) fn register_group(pid: Option<u32>) -> Option<i32> {
     let pgid = pid? as i32;
     COMMAND_GROUPS.lock().unwrap_or_else(|p| p.into_inner()).push(pgid);
@@ -469,8 +495,11 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
             Ok(c) => c,
             Err(err) => return ToolOutcome::err(format!("Failed to start background command: {err}. Bash must be installed and on PATH.")),
         };
-        if !managed {
-            register_group(child.id());
+        let kept = child.id().filter(|_| stays(input) && !managed).map(|pid| pid as i32);
+        match kept {
+            Some(pgid) => KEPT.lock().unwrap_or_else(|p| p.into_inner()).push((pgid, command.to_string())),
+            None if !managed => drop(register_group(child.id())),
+            None => {}
         }
         let child_slot = Arc::new(Mutex::new(Some(child)));
         let status = Arc::new(Mutex::new("running".to_string()));
@@ -559,6 +588,9 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
         );
         if managed {
             text.push_str(&format!("\nThis is a managed job: it keeps running across daemon restarts. To sleep until it ends without spending tokens, call Wait with condition {{\"type\": \"job\", \"job\": \"{id}\"}}."));
+        }
+        if let Some(pgid) = kept {
+            text.push_str(&format!("\nIt goes on after Meccha exits. Tell the person where to reach it, that it is process {pgid}, and that `kill -- -{pgid}` stops it."));
         }
         if !early.is_empty() {
             text.push_str(&format!("\nOutput so far:\n{early}"));
@@ -849,6 +881,29 @@ mod tests {
         let next = execute_tool(&ctx, "BashOutput", &json!({"task_id": "bg_2"})).await;
         assert!(!next.output.split("New output:").nth(1).unwrap_or("").contains("listening"), "{}", next.output);
         let _ = execute_tool(&ctx, "TaskStop", &json!({"task_id": "bg_2"})).await;
+    }
+
+    #[tokio::test]
+    async fn a_kept_command_is_named_at_exit_and_not_among_those_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let ours = |mark: &str| kept_note().unwrap_or_default().lines().find(|l| l.contains(mark)).map(str::to_string);
+        execute_tool(&ctx, "Bash", &json!({"command": "echo up; sleep 31.5", "run_in_background": true})).await;
+        assert_eq!(ours("sleep 31.5"), None, "an ordinary one ends with Meccha");
+        let kept = execute_tool(&ctx, "Bash", &json!({"command": "echo up; sleep 32.5", "run_in_background": true, "keep": true})).await;
+        let line = ours("sleep 32.5").expect("named at exit");
+        let pgid: i32 = line.rsplit("kill -- -").next().unwrap().parse().unwrap();
+        assert!(kept.output.contains(&format!("kill -- -{pgid}")), "{}", kept.output);
+        assert!(!COMMAND_GROUPS.lock().unwrap().contains(&pgid));
+        for task in ["bg_1", "bg_2"] {
+            execute_tool(&ctx, "TaskStop", &json!({"task_id": task})).await;
+        }
+        let gone = Instant::now();
+        while ours("sleep 32.5").is_some() {
+            assert!(gone.elapsed() < Duration::from_secs(10), "a stopped one is not named");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!stays(&json!({"command": "ls", "keep": true})), "only in the background");
     }
 
     #[tokio::test]

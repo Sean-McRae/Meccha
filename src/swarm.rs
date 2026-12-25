@@ -478,11 +478,14 @@ pub struct AgentReport {
     pub text: String,
 }
 
+/// How every report in a message begins.
+pub const REPORT_OPEN: &str = "<agent-report id=";
+
 impl AgentReport {
     /// The user-side message the parent sees.
     pub fn to_message_text(&self) -> String {
         format!(
-            "<agent-report id=\"{}\" description=\"{}\" status=\"{}\">\n{}\n</agent-report>",
+            "{REPORT_OPEN}\"{}\" description=\"{}\" status=\"{}\">\n{}\n</agent-report>",
             self.id,
             self.description.replace('"', "'"),
             self.status,
@@ -913,6 +916,14 @@ pub fn limit() -> Limit {
     control().lock().unwrap().limit
 }
 
+/// Agents at once on a local server nobody has measured. Every server takes
+/// two calls, at worst one after the other, and with no more than that there
+/// is nothing a measurement could tell.
+pub const UNMEASURED: usize = 2;
+
+/// The row shown while the server is being measured.
+pub const MEASURING: &str = "Finding out how many agents can work at once";
+
 fn apply_auto(control: &Control) {
     if control.limit != Limit::Auto {
         return;
@@ -922,8 +933,7 @@ fn apply_auto(control: &Control) {
     } else if let Some(measured) = &control.measured {
         pool().set_capacity(measured.k);
     } else {
-        // Unknown until measured: one at a time is always safe on a local box.
-        pool().set_capacity(1);
+        pool().set_capacity(UNMEASURED);
     }
 }
 
@@ -964,7 +974,7 @@ pub fn snapshot() -> Snapshot {
     }
 }
 
-/// Before a fan-out (more than one agent at once): in auto mode on a local
+/// Before a fan-out (more than `UNMEASURED` agents at once): in auto mode on a local
 /// model that was never measured, run the probe first. Returns the result
 /// line to show when a probe ran.
 pub async fn ensure_measured(config: &ProviderConfig, model: &str) -> Option<String> {
@@ -993,7 +1003,10 @@ pub async fn bench<S: FnMut(usize)>(config: &ProviderConfig, model: &str, on_ste
     match probe_provider(config, model, on_step).await {
         Some(result) => {
             save_cache_entry(&key, &result);
-            let line = format!("Parallel agents: {}", result.summary());
+            let line = match result.k {
+                1 => "One agent works at a time: more would not get done sooner on this server".to_string(),
+                k => format!("{k} agents work at once on this server"),
+            };
             let mut control = control().lock().unwrap();
             control.key = Some(key);
             control.remote = !is_local_endpoint(&config.base_url);
@@ -1003,7 +1016,7 @@ pub async fn bench<S: FnMut(usize)>(config: &ProviderConfig, model: &str, on_ste
         }
         None => {
             control().lock().unwrap().failed_key = Some(key);
-            "Parallel agents: 1 (throughput probe got no answer from the model)".to_string()
+            format!("{UNMEASURED} agents work at once: the server did not answer when it was measured")
         }
     }
 }

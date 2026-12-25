@@ -176,8 +176,11 @@ pub enum PolishOutcome {
     /// The model judged the message already clear.
     Unchanged,
     Skipped(Skip),
-    /// Error, timeout or a rejected answer: the original is sent.
+    /// Timeout or a rejected answer: the original is sent.
     Failed(String),
+    /// The server refused the call. The original is sent, and that call says
+    /// what is wrong.
+    Refused(String),
 }
 
 impl PolishOutcome {
@@ -265,6 +268,16 @@ pub fn looks_clean(text: &str) -> bool {
         .all(|sentence| sentence.split_whitespace().count() <= 35)
 }
 
+/// A few plain words: nothing in them to put in order. Whether they need the
+/// model cannot be asked of the model, that call is the wait being saved. The
+/// numbers are a judgement, not a measurement: three words name a thing and
+/// what to do with it, and 24 characters is about as much in writing without
+/// spaces. Being wrong is cheap: the words reach the agent as typed, as they
+/// do beside every polished prompt.
+fn is_brief(text: &str) -> bool {
+    text.chars().count() <= 24 && text.split_whitespace().count() <= 3 && !words(text).iter().any(|w| SLANG.contains(&w.as_str()) || VAGUE.contains(&w.as_str()))
+}
+
 /// Whether to send `text` as typed without asking the model, and why.
 pub fn skip_reason(text: &str, kind: PolishKind) -> Option<Skip> {
     let trimmed = text.trim();
@@ -282,7 +295,7 @@ pub fn skip_reason(text: &str, kind: PolishKind) -> Option<Skip> {
     if lowered.is_empty() || REPLIES.contains(&lowered.as_str()) || lowered.chars().all(|c| c.is_ascii_digit() || c.is_whitespace()) {
         return Some(Skip::Reply);
     }
-    if kind != PolishKind::PlainSummary && looks_clean(trimmed) {
+    if kind != PolishKind::PlainSummary && (looks_clean(trimmed) || is_brief(trimmed)) {
         return Some(Skip::Clean);
     }
     None
@@ -735,7 +748,7 @@ pub async fn polish_with(
     let options = crate::models::side::separate_options(None);
     match tokio::time::timeout(timeout, provider.stream_with_options(&request, options, &|_| {}, &|_| {})).await {
         Err(_) => PolishOutcome::Failed(format!("no answer in {}s", timeout.as_secs())),
-        Ok(Err(err)) => PolishOutcome::Failed(short_error(&err)),
+        Ok(Err(err)) => PolishOutcome::Refused(short_error(&err)),
         Ok(Ok(response)) => match accept_reply(&held, &blocks, &response.text(), kind) {
             Ok(Some(polished)) => match invented_file(&polished, text, context) {
                 Some(file) => PolishOutcome::Failed(format!("the rewrite named {file}, which you did not")),
@@ -889,6 +902,9 @@ mod tests {
             Some(Skip::Clean)
         );
         assert_eq!(skip_reason(&"x".repeat(MAX_POLISH_CHARS + 1), PolishKind::Prompt), Some(Skip::Large));
+        for brief in ["hello", "hi there", "guten morgen", "what is rust"] {
+            assert_eq!(skip_reason(brief, PolishKind::Prompt), Some(Skip::Clean), "{brief}");
+        }
     }
 
     #[test]
@@ -1176,8 +1192,8 @@ mod tests {
     async fn errors_and_timeouts_send_the_original() {
         let server = MockServer::start(vec![Reply::Status { code: 401, headers: vec![], body: "{\"error\":{\"message\":\"bad key\"}}".into() }]).await;
         let outcome = polish_with(&client(&server.url), "test", PolishKind::Prompt, "make it better", "", Duration::from_secs(5)).await;
-        assert!(matches!(outcome, PolishOutcome::Failed(_)), "{outcome:?}");
-        assert!(sent_as_typed_note(&outcome).unwrap().starts_with("Sent as typed · polish failed"));
+        assert!(matches!(outcome, PolishOutcome::Refused(_)), "{outcome:?}");
+        assert_eq!(sent_as_typed_note(&outcome), None, "the request's own call says it");
         // A server that never answers: the timeout wins.
         let silent = MockServer::start(vec![Reply::Hangup]).await;
         let outcome = polish_with(&client(&silent.url), "test", PolishKind::Prompt, "make it better", "", Duration::from_millis(300)).await;

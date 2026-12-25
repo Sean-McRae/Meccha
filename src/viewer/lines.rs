@@ -1047,6 +1047,15 @@ fn result_body(call: &ToolCall, result: &str, ctx: &RenderCtx) -> Vec<String> {
         "TodoWrite" => todo_rows(&call.input, ctx.width, color),
         "Skill" => vec![theme::paint_hex(theme::MUTED, "Loaded skill instructions", color)],
         "Agent" => markdown(&ctx.relative(strip_agent_hint(out)), ctx.width, color),
+        // Each report under what its agent was asked to do.
+        "AgentWait" if out.contains(crate::swarm::REPORT_OPEN) => {
+            let plain = |line: &str| match line.strip_prefix(crate::swarm::REPORT_OPEN).and_then(|rest| rest.split("description=\"").nth(1)) {
+                Some(rest) => format!("**{}**\n", rest.split('"').next().unwrap_or_default()),
+                None => line.to_string(),
+            };
+            let text = out.lines().filter(|l| *l != "</agent-report>").map(plain).collect::<Vec<_>>().join("\n");
+            markdown(&ctx.relative(&text), ctx.width, color)
+        }
         _ if out.trim().is_empty() => vec![theme::paint_hex(theme::MUTED, "(No content)", color)],
         _ => muted_all(out),
     }

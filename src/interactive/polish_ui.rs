@@ -107,7 +107,16 @@ fn preview_rows(polished: &str, width: usize, color: bool) -> Vec<String> {
 async fn polish_with_spinner(agent: &Agent, shown: &str) -> Option<PolishOutcome> {
     let text = crate::composer::paste::shown(shown);
     let work = polish::polish_message(&agent.runtime, &agent.model, PolishKind::Prompt, &text, &agent.messages);
-    let outcome = while_working(work, Working::new("Polishing your prompt", "esc to send as typed"), |_| {}).await?;
+    // A server that is not there is said at once: the turn goes on to it, and
+    // to the command that changes it.
+    let work = async {
+        let reach = &agent.runtime.provider.reach;
+        tokio::select! {
+            outcome = reach.while_open(&agent.model, work, |_| {}) => Some(outcome.unwrap_or_else(|t| PolishOutcome::Refused(t.retry.reason))),
+            _ = crate::input::command_waits(changes_server) => None,
+        }
+    };
+    let outcome = while_working(work, Working::new("Polishing your prompt", "esc to send as typed"), |_| {}).await??;
     Some(match outcome {
         PolishOutcome::Polished { polished } => PolishOutcome::Polished { polished: crate::composer::paste::marks_back(&polished, shown) },
         other => other,
@@ -197,7 +206,7 @@ async fn plain_summary(agent: &mut Agent, color: bool) -> Result<()> {
             }
         }
         PolishOutcome::Unchanged => out_note("The last answer is already plain", color),
-        PolishOutcome::Failed(reason) => out_err(&format!("Could not rewrite the last answer: {reason}"), color),
+        PolishOutcome::Failed(reason) | PolishOutcome::Refused(reason) => out_err(&format!("Could not rewrite the last answer: {reason}"), color),
         PolishOutcome::Skipped(_) => out_note("No answer yet to rewrite", color),
     }
     Ok(())

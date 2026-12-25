@@ -82,6 +82,9 @@ serde = { version = "=1.0.217", features = ["derive"] }
 serde_json = { version = "=1.0.134", features = ["preserve_order", "unbounded_depth"] }
 url = "=2.5.9"
 similar = "=2.6.0"
+# The connector of the HTTP client is wrapped (src/provider/reach.rs);
+# already in the tree via reqwest.
+tower = { version = "=0.5.3", default-features = false }
 thiserror = "=2.0.9"
 unicode-width = "=0.1.14"
 tokio = { version = "=1.43.0", features = ["rt-multi-thread", "macros", "process", "fs", "io-util", "io-std", "signal", "time", "sync", "net"] }

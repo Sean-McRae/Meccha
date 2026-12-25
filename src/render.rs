@@ -995,6 +995,15 @@ fn citation_footer_rows(message: &str, width: usize, color: bool) -> Vec<String>
     rows
 }
 
+/// Whom an `AgentWait` waits for: `2 agents`.
+fn waited_for(input: &serde_json::Value) -> String {
+    match input.get("ids").and_then(|v| v.as_array()).map_or(0, |ids| ids.len()) {
+        0 if input_str(input, "ids").is_empty() && input_str(input, "id").is_empty() => "its agents".into(),
+        0 | 1 => "1 agent".into(),
+        n => format!("{n} agents"),
+    }
+}
+
 fn flat(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -1014,6 +1023,7 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
         "WebSearch" => ("Web Search".into(), format!("\"{}\"", flat(input_str(input, "query")))),
         "Browser" => ("Browser".into(), browser::header(input)),
         "Agent" => ("Task".into(), flat(input_str(input, "description"))),
+        "AgentWait" => ("Wait".into(), waited_for(input)),
         "TodoWrite" => ("Update Todos".into(), String::new()),
         // Its result shows the mission; raw criteria JSON says nothing here.
         "GoalUpdate" => ("Update Goal".into(), String::new()),
@@ -1076,7 +1086,7 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
 /// directory the command runs in anyway.
 pub fn bash_display(command: &str, cwd: &Path) -> String {
     let flat = flat(command);
-    strip_cd_prefix(&flat, cwd).unwrap_or(&flat).to_string()
+    crate::permissions::name_scratch(strip_cd_prefix(&flat, cwd).unwrap_or(&flat))
 }
 
 fn strip_cd_prefix<'a>(command: &'a str, cwd: &Path) -> Option<&'a str> {
@@ -1190,7 +1200,7 @@ pub fn activity_target(name: &str, input: &serde_json::Value) -> String {
             }
         }
         "Grep" | "Glob" => search_target(input, &std::env::current_dir().unwrap_or_default()),
-        "FieldNotes" | "Browser" => tool_label(name, input, Path::new(""), false).1,
+        "FieldNotes" | "Browser" | "AgentWait" => tool_label(name, input, Path::new(""), false).1,
         _ => permission_target(name, input),
     }
 }
@@ -1434,6 +1444,12 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
             vec![ctx.muted("Running in the background · its report arrives when it finishes")]
         }
         "Agent" => vec![theme::paint_hex(theme::TEXT, "Done", ctx.color)],
+        // The reports are for the model, which says what is in them.
+        "AgentWait" if out.contains(crate::swarm::REPORT_OPEN) => {
+            let count = out.matches(crate::swarm::REPORT_OPEN).count();
+            let more = if out.contains("Still running: ") { " · others still work" } else { "" };
+            vec![theme::paint_hex(theme::TEXT, &format!("{} in{more}", crate::interactive::pluralize(count, "report")), ctx.color)]
+        }
         _ => generic_rows(ctx, out),
     };
     under(rows, ctx.color)
@@ -3606,6 +3622,8 @@ struct InteractiveUi {
     /// same plan print only what changed.
     last_todos: Option<serde_json::Value>,
     streamed_chars: usize,
+    /// Something was done this turn that may have changed something.
+    acted: bool,
     md: Option<Markdown>,
     text_buf: String,
     thinking: Option<ThinkingState>,
@@ -3691,6 +3709,7 @@ impl InteractiveUi {
             last_todos: None,
             compacting: false,
             streamed_chars: 0,
+            acted: false,
             md: None,
             text_buf: String::new(),
             thinking: None,
@@ -4258,10 +4277,9 @@ impl InteractiveUi {
             view.started = now;
         }
         match kind {
+            "writing" => view.activity = "Writing".to_string(),
             "thinking" => {
-                if view.activity.is_empty() || view.activity == "Starting" {
-                    view.activity = "Thinking".to_string();
-                }
+                view.activity = "Thinking".to_string();
                 // Subagent output counts toward the turn's streamed tokens.
                 self.streamed_chars += text.chars().count();
             }
@@ -4521,11 +4539,10 @@ impl InteractiveUi {
         }
         let secs = result.duration_ms / 1000;
         if secs >= 30 {
-            let line = theme::paint_hex(
-                theme::MUTED,
-                &format!("✓ Worked for {}", short_elapsed(secs)),
-                color,
-            );
+            // No sign of success on work that left everything as it was: the
+            // answer may say otherwise.
+            let line = if self.acted { format!("✓ Worked for {}", short_elapsed(secs)) } else { format!("Took {} · nothing was changed", short_elapsed(secs)) };
+            let line = theme::paint_hex(theme::MUTED, &line, color);
             self.print_block(&[line]);
         }
     }
@@ -4950,6 +4967,8 @@ impl InteractiveUi {
                     self.prompt_opening();
                 } else {
                     self.prompt_active = false;
+                    // It may be another server now.
+                    self.retry = None;
                 }
             }
             AgentEvent::TextDelta(text) => {
@@ -4986,6 +5005,10 @@ impl InteractiveUi {
                 self.tool_start(id, name, input)
             }
             AgentEvent::ToolResult { tool_use_id, name, output, is_error } => {
+                let input = self.tools.iter().find(|t| t.id == tool_use_id).map(|t| &t.input);
+                let hands = |input: &serde_json::Value| name == "Computer" || (name == "Browser" && !crate::tools::browser::is_read_only(input)) || (crate::look::works(&name) && !crate::agent::only_reads(&name, input, &self.cwd()));
+                let acts = !is_error && input.is_none_or(hands);
+                self.acted |= acts;
                 self.tool_result(&tool_use_id, &name, &output, is_error)
             }
             AgentEvent::Notice(message) => self.notice(&message),
@@ -4998,6 +5021,7 @@ impl InteractiveUi {
             }
             AgentEvent::Compacted { summarized } => {
                 self.compacting = false;
+                self.retry = None;
                 if summarized > 0 {
                     let line = theme::paint_hex(theme::MUTED, &format!("✓ {}", compacted_text(summarized)), self.color);
                     self.print_block(&[line]);
@@ -5213,6 +5237,17 @@ mod tests {
     fn splits_table_cells_with_inline_code_pipes() {
         let cells = split_table_cells("| `a | b` | result |");
         assert_eq!(cells, vec!["`a | b`".to_string(), "result".to_string()]);
+    }
+
+    #[test]
+    fn waiting_for_agents_shows_no_inner_names_or_markup() {
+        let input = serde_json::json!({"ids": ["a1", "a2"]});
+        assert_eq!(tool_label("AgentWait", &input, Path::new("/w"), false), ("Wait".into(), "2 agents".into()));
+        assert_eq!(crate::panel::activity_phrase("AgentWait", &super::activity_target("AgentWait", &input)), "Waiting for 2 agents");
+        assert_eq!(crate::panel::activity_phrase("AgentWait", &super::activity_target("AgentWait", &serde_json::json!({}))), "Waiting for its agents");
+        let out = "<agent-report id=\"a1\" description=\"x\" status=\"done\">\nfine\n</agent-report>";
+        let rows = super::tool_result_block_rows("AgentWait", &input, out, false, Path::new("/w"), 80, false, false).join("\n");
+        assert!(rows.contains("1 report in") && !rows.contains("agent-report"), "{rows}");
     }
 
     #[test]

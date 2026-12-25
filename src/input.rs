@@ -148,6 +148,7 @@ pub fn restore_terminal() {
     }
     crate::oneshot::erase_status();
     if !crate::bottom::plain() {
+        crate::bottom::settle();
         // The prompt goes, so the shell's does not stand under a dead one.
         let mut seq = crate::bottom::leave();
         let erased = !seq.is_empty();
@@ -308,6 +309,9 @@ fn install_exit_handlers_for(signals: &[libc::c_int]) {
                     let mut out = std::io::stdout().lock();
                     let _ = writeln!(out, "{note}");
                     let _ = out.flush();
+                }
+                if let Some(note) = crate::tools::shell::kept_note() {
+                    let _ = writeln!(std::io::stderr(), "{note}");
                 }
                 std::process::exit(128 + byte as i32);
             }
@@ -985,7 +989,7 @@ impl SessionState {
     /// A line sent while the turn runs. Pastes stay folded while it waits;
     /// they expand when the message reaches the model.
     fn send(&self, message: String) {
-        let after = |message| QUEUED_COMMANDS.lock().unwrap().push(message);
+        let after = |message: String| queue_command(&message);
         if crate::mission::quick_request(&message).is_some() {
             // `/quick …` (`/btw …`): a side request, delivered now.
             self.composer().messages.push_back(message);
@@ -1001,7 +1005,8 @@ impl SessionState {
             // `/mission`, `/inbox` and `/digest` opened over it.
         } else if names_command(&message) || message.starts_with(['!', '#']) {
             // Commands, shell lines and lessons are the person's own, never
-            // sent to the model: they run after the turn.
+            // sent to the model: they run after the turn, or at its next
+            // step ([`take_setup_command`]).
             after(message);
         } else {
             sent(&message);
@@ -1100,9 +1105,37 @@ impl SessionState {
 /// `/command` lines typed during a turn, in order.
 static QUEUED_COMMANDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+static COMMAND_QUEUED: Notify = Notify::const_new();
+
 /// Run `/command` after the turn ends (a held approval from the panel).
 pub fn queue_command(command: &str) {
     QUEUED_COMMANDS.lock().unwrap().push(command.to_string());
+    COMMAND_QUEUED.notify_waiters();
+}
+
+/// The oldest line that sets Meccha up, for a turn that is between two steps.
+pub(crate) fn take_setup_command() -> Option<String> {
+    let mut commands = QUEUED_COMMANDS.lock().unwrap();
+    let at = commands.iter().position(|c| crate::interactive::sets_up(c))?;
+    Some(commands.remove(at))
+}
+
+/// What a waiting line may do has changed: see [`command_waits`].
+pub(crate) fn look_again() {
+    COMMAND_QUEUED.notify_waiters();
+}
+
+/// Until a line waits that `wanted` picks.
+pub(crate) async fn command_waits(wanted: impl Fn(&str) -> bool) {
+    loop {
+        let queued = COMMAND_QUEUED.notified();
+        tokio::pin!(queued);
+        queued.as_mut().enable();
+        if QUEUED_COMMANDS.lock().unwrap().iter().any(|c| wanted(c)) {
+            return;
+        }
+        queued.await;
+    }
 }
 
 /// Drain the `/command` lines typed during the turn, oldest first.

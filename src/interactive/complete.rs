@@ -362,8 +362,9 @@ fn entry_named<'a>(entries: &'a [SlashEntry], name: &str) -> Option<&'a SlashEnt
 /// Indices of commands matching `query` (without the slash), best first:
 /// the one it names (`/usage` names `/cost`), then the start of a name,
 /// then the start of another name for it, then the looser matches of
-/// [`match_rank`]. Within a rank the everyday commands come first, in
-/// registry order.
+/// [`match_rank`]. The last two only while no name begins with what is
+/// typed: another letter then never makes the list longer. Within a rank the
+/// everyday commands come first, in registry order.
 pub(crate) fn filter_commands(entries: &[SlashEntry], query: &str) -> Vec<usize> {
     let query = query.to_ascii_lowercase();
     let named = entry_named(entries, &query).map(|e| e.command_plain().to_string());
@@ -384,6 +385,9 @@ pub(crate) fn filter_commands(entries: &[SlashEntry], query: &str) -> Vec<usize>
         })
         .collect();
     hits.sort();
+    if hits.first().is_some_and(|(rank, ..)| *rank <= 1) {
+        hits.retain(|(rank, ..)| *rank <= 1);
+    }
     hits.into_iter().map(|(_, _, index)| index).collect()
 }
 
@@ -393,6 +397,9 @@ pub(crate) fn filter_subcommands(subcommands: Subcommands, query: &str) -> Vec<u
     let word = |name: &'static str| name.split_whitespace().next().unwrap_or("");
     let mut hits: Vec<(u8, usize)> = subcommands.iter().enumerate().filter_map(|(at, (name, what))| Some((match_rank(&query, word(name), what)?, at))).collect();
     hits.sort();
+    if hits.first().is_some_and(|(rank, _)| *rank == 0) {
+        hits.retain(|(rank, _)| *rank == 0);
+    }
     hits.into_iter().map(|(_, index)| index).collect()
 }
 
@@ -1221,6 +1228,14 @@ mod tests {
         let save = names("save");
         assert_eq!(save, ["/export"]);
         assert_eq!(names("commit")[0], "/ship");
+        // A letter more never makes the list longer, for any name.
+        for entry in &e {
+            let name = entry.command_plain();
+            for end in 1..name.len() {
+                let (short, long) = (names(&name[..end]), names(&name[..end + 1]));
+                assert!(long.iter().all(|n| short.contains(n)), "{name} {end}: {short:?} then {long:?}");
+            }
+        }
         // Nothing anywhere.
         assert!(names("xyz").is_empty());
         assert!(names("qqqqqq").is_empty());

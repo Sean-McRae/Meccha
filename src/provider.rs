@@ -5,6 +5,7 @@
 mod golden;
 pub mod ollama;
 pub mod probe;
+pub mod reach;
 pub mod shape;
 pub mod think;
 
@@ -199,6 +200,8 @@ const OPENING_IMAGES: usize = 4;
 const MIXED_TYPES: &str = "tool inputs of several types";
 /// Refused by a server that takes images, but not this many.
 const MANY_IMAGES: &str = "images.many";
+/// Pictures were left out once after a refusal that did not name them.
+const DOUBTED_IMAGES: &str = "images, once";
 
 /// Whether each `Block::Image` in `messages`, in order, is sent with its
 /// pixels. Depends only on the images up to each cut, so one more image
@@ -696,12 +699,15 @@ pub struct ProviderClient {
     /// are sent as text naming them, so a text-only model keeps working
     /// after a tool showed it a picture). Shared by every copy.
     pub models: std::sync::Arc<crate::models::Registry>,
+    /// Whether the server answers, shared the same way.
+    pub reach: std::sync::Arc<reach::Reach>,
 }
 
 impl ProviderClient {
     pub fn new(config: ProviderConfig) -> Result<Self> {
+        let reach = std::sync::Arc::new(reach::Reach::default());
         let client = Client::builder()
-            .connect_timeout(Duration::from_secs(20))
+            .connector_layer(reach::Patience(reach.clone()))
             // No total timeout: a slow local model may stream one long reply
             // for many minutes. A server that goes silent mid-request (no
             // bytes at all, not even SSE pings or the first token) for this
@@ -712,7 +718,7 @@ impl ProviderClient {
             .context("building HTTP client")?;
         let retry = RetryPolicy::from_config(&config);
         let models = std::sync::Arc::new(crate::models::Registry::new(&config));
-        Ok(Self { config, retry, client, models })
+        Ok(Self { config, retry, client, models, reach })
     }
 
     pub fn endpoint(&self) -> String {
@@ -727,6 +733,7 @@ impl ProviderClient {
             retry: self.retry.clone(),
             client: self.client.clone(),
             models: self.models.clone(),
+            reach: self.reach.clone(),
         }
     }
 
@@ -837,11 +844,13 @@ impl ProviderClient {
         let mut retries = 0u32;
         let mut resamples = 0u32;
         let mut refusals = 0u32;
+        let mut doubted = false;
         // When connecting first failed, while this provider has never answered.
         let mut unreached_since: Option<std::time::Instant> = None;
         // When this request first failed in a way that is retried.
         let mut failing_since: Option<std::time::Instant> = None;
         let resolved = self.profile(&req.model);
+        self.reach.begin();
         loop {
             let emitted = AtomicBool::new(false);
             let first_token: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
@@ -870,7 +879,11 @@ impl ProviderClient {
             }
             let err = match result {
                 Ok(response) => {
+                    if doubted {
+                        self.models.allow("images", &req.model);
+                    }
                     crate::daemon::breaker::record(&self.config.base_url, Ok(()));
+                    self.reach.clear();
                     let first = *first_token.lock().unwrap();
                     return Ok(self.finish_response(req, opts, &resolved, response, started, first));
                 }
@@ -899,7 +912,19 @@ impl ProviderClient {
                     continue;
                 }
                 if images > 0 {
+                    let named = matches!(perr, ProviderError::Http { body, .. } if ["image", "picture", "vision", "multimodal", "media"].iter().any(|w| body.to_lowercase().contains(w)));
                     self.models.reject("images", &req.model);
+                    if let ProviderError::Http { status, body, .. } = perr {
+                        let why: String = body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
+                        self.models.notice_once(&format!("refused:images:{status}"), format!("The server refused a request with pictures ({status}: {why}); it was sent again without them."));
+                    }
+                    // A refusal that does not speak of pictures may have had
+                    // any reason. They go along again with the next request;
+                    // refused then too, it was them.
+                    if !named && !self.models.is_rejected(DOUBTED_IMAGES) {
+                        self.models.reject(DOUBTED_IMAGES, &req.model);
+                        doubted = true;
+                    }
                     continue;
                 }
             }
@@ -935,6 +960,23 @@ impl ProviderClient {
             let class = perr.retry_class();
             if class == RetryClass::Overflow {
                 return Err(err);
+            }
+            let status = match perr {
+                ProviderError::Http { status, .. } => Some(*status),
+                _ => None,
+            };
+            let failed = |attempt: u32, delay: Duration| RetryStatus {
+                attempt,
+                max_retries: policy.max_retries,
+                delay,
+                reason: perr.short_reason(),
+                error: perr.to_string(),
+                status,
+                discarded_partial: emitted.load(Ordering::SeqCst),
+            };
+            let shut = matches!(perr, ProviderError::Connect(_)) || matches!(status, Some(401 | 403 | 404));
+            if shut {
+                self.reach.note(&req.model, failed(retries + 1, Duration::ZERO), true);
             }
             // A provider that has never answered in this process and still
             // cannot be connected to is most likely down or misconfigured:
@@ -992,18 +1034,11 @@ impl ProviderClient {
                 // The last attempt comes at the limit, not a backoff past it.
                 _ => policy.delay(retries, perr.retry_after()).min(left.unwrap_or(Duration::MAX)),
             };
-            on_retry(RetryStatus {
-                attempt,
-                max_retries: policy.max_retries,
-                delay,
-                reason: perr.short_reason(),
-                error: perr.to_string(),
-                status: match perr {
-                    ProviderError::Http { status, .. } => Some(*status),
-                    _ => None,
-                },
-                discarded_partial: emitted.load(Ordering::SeqCst),
-            });
+            let status = failed(attempt, delay);
+            if !shut && class == RetryClass::Transient {
+                self.reach.note(&req.model, status.clone(), false);
+            }
+            on_retry(status);
             tokio::time::sleep(delay).await;
         }
     }
@@ -2671,12 +2706,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_refusing_images_gets_them_as_text_from_then_on() {
-        let server = MockServer::start(vec![
-            status(400, vec![]),
-            Reply::Text("seen".into()),
-            Reply::Text("again".into()),
-        ])
-        .await;
+        let refused = Reply::Status { code: 400, headers: vec![], body: r#"{"error":{"message":"image input is not supported"}}"#.into() };
+        let server = MockServer::start(vec![refused, Reply::Text("seen".into()), Reply::Text("again".into())]).await;
         let client = mock_client(&server.url);
         let mut request = req();
         request.messages = read_with_image("t1", "shot.png");
@@ -2687,6 +2718,20 @@ mod tests {
         assert!(bodies[0].contains("AAAA"));
         assert!(!bodies[1].contains("AAAA") && bodies[1].contains("does not accept images"));
         assert!(!bodies[2].contains("AAAA"));
+    }
+
+    #[tokio::test]
+    async fn one_refusal_for_another_reason_does_not_blind_the_session() {
+        let server = MockServer::start(vec![status(400, vec![]), Reply::Text("a".into()), Reply::Text("b".into()), status(400, vec![]), Reply::Text("c".into()), Reply::Text("d".into())]).await;
+        let client = mock_client(&server.url);
+        let mut request = req();
+        request.messages = read_with_image("t1", "shot.png");
+        for _ in 0..4 {
+            client.complete(&request).await.unwrap();
+        }
+        let sent: Vec<bool> = server.bodies.lock().unwrap().iter().map(|b| b.to_string().contains("AAAA")).collect();
+        // Refused, left out, sent again; refused once more: then it is them.
+        assert_eq!(sent, [true, false, true, true, false, false]);
     }
 
     #[tokio::test]

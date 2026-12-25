@@ -1016,13 +1016,25 @@ pub(crate) async fn handle_slash(
                 }
             } else {
                 let id = args.trim();
-                switch_model(agent, id, color).await;
-                // Allowed (servers do not always list every name they
-                // serve), but a typo should not wait for the next turn.
-                if let Ok(list) = agent.runtime.provider.list_models().await {
-                    if !list.models.is_empty() && !list.models.iter().any(|m| m.id == id) {
-                        out_note(&format!("The provider does not list {} · /model shows what it does", id), color);
+                // Servers do not always list every name they serve, so one
+                // that is not listed may be used, but not by a typo.
+                let listed: Vec<String> = agent.runtime.provider.list_models().await.map(|l| l.models.into_iter().map(|m| m.id).collect()).unwrap_or_default();
+                if listed.is_empty() || listed.iter().any(|m| m == id) {
+                    switch_model(agent, id, color).await;
+                } else if picker_available() {
+                    let mut rows: Vec<(String, String)> = near_names(id, &listed).into_iter().map(|m| (m, String::new())).collect();
+                    let names = rows.len();
+                    rows.push((format!("Use {id} all the same"), "it may be served without being listed".to_string()));
+                    rows.push((format!("Stay with {}", agent.model), String::new()));
+                    match pick_with("Select model", Some(&format!("The server does not list {id}. Which one is meant?")), &rows, None, color) {
+                        Picked::Chosen(at) if at < names => switch_model(agent, &rows[at].0.clone(), color).await,
+                        Picked::Chosen(at) if at == names => switch_model(agent, id, color).await,
+                        _ => out_note(&format!("Still using {}", agent.model), color),
                     }
+                } else {
+                    switch_model(agent, id, color).await;
+                    let near = near_names(id, &listed).join(", ");
+                    out_note(&format!("The provider does not list {id} · {}", if near.is_empty() { "/model shows what it does".to_string() } else { format!("near it: {near}") }), color);
                 }
             }
         }
@@ -1096,8 +1108,11 @@ pub(crate) async fn handle_slash(
             run_one_interactive_turn(agent, &prompt, verbose, color).await;
         }
         "init" => {
-            let prompt = "Analyze this repository and create or update MECCHA.md at the project root. Include: project purpose, architecture and key directories, build/test/lint commands, important conventions, and gotchas. Read existing MECCHA.md/AGENTS.md first if present and preserve accurate content. Keep it concise and factual. Do not include secrets.";
-            run_one_interactive_turn(agent, prompt, verbose, color).await;
+            let prompt = "Analyze this repository and create or update MECCHA.md at the project root. Include: project purpose, architecture and key directories, build/test/lint commands, important conventions, and gotchas. Read existing MECCHA.md/AGENTS.md first if present and preserve accurate content. Keep it concise and factual. Do not include secrets. What the files say is enough: nothing is run or installed for this.";
+            // It reads and writes one file. With a shell it would try the
+            // tests out and install what they need, asking each time.
+            let tools = ["Read", "Glob", "Grep", "Write", "Edit"].map(String::from).to_vec();
+            run_one_interactive_turn_with(agent, prompt, Some(tools), None, verbose, color).await;
         }
         "research" => {
             if args.trim().is_empty() {
@@ -1169,7 +1184,7 @@ pub(crate) async fn handle_slash(
         "diff" if args.trim() == "mission" || args.trim() == "since" || args.trim().starts_with("since ") => {
             supervise::diff_review(agent, args.trim(), color)
         }
-        "diff" => print_git_diff(&agent.runtime.cwd, args.trim(), color),
+        "diff" => print_diff(agent, args.trim(), color),
         "catchup" => supervise::catchup_command(agent, args, color),
         "notify" => supervise::notify_command(args, color),
         "pause" if args.trim() == "all" => supervise::all_missions(agent, true, verbose, color).await?,
@@ -2048,6 +2063,9 @@ fn print_permissions(agent: &Agent, entries: &[PermissionEntry], color: bool) {
 
 /// The text of the last answer: the newest assistant message with text.
 pub(crate) fn last_answer(agent: &Agent) -> Option<String> {
+    if let Some((_, text)) = agent.last_word.as_ref().filter(|(at, text)| *at == agent.messages.len() && !text.trim().is_empty()) {
+        return Some(text.trim().to_string());
+    }
     agent.messages.iter().rev().filter(|m| m.role == "assistant").find_map(|message| {
         let text: Vec<&str> = message
             .content

@@ -1060,6 +1060,23 @@ pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
+/// The names of `listed` that `typed` may stand for, nearest first: those
+/// that hold it, and those a few wrong letters away.
+pub(crate) fn near_names(typed: &str, listed: &[String]) -> Vec<String> {
+    let typed = typed.to_lowercase();
+    let mut near: Vec<(usize, &String)> = listed
+        .iter()
+        .filter_map(|name| {
+            let low = name.to_lowercase();
+            let away = edit_distance(&typed, &low);
+            let holds = low.contains(&typed) || typed.contains(&low);
+            (holds || away * 3 <= typed.chars().count().max(3)).then_some((if holds { 0 } else { away }, name))
+        })
+        .collect();
+    near.sort_by_key(|(away, _)| *away);
+    near.into_iter().take(5).map(|(_, name)| name.clone()).collect()
+}
+
 pub(crate) fn suggest_command(name: &str, entries: &[SlashEntry]) -> Option<String> {
     let mut best: Option<(usize, String)> = None;
     for entry in entries {
@@ -1267,20 +1284,65 @@ pub(crate) fn diff_counts(adds: usize, dels: usize, binary: bool, color: bool) -
     parts.join(" ")
 }
 
-pub(crate) fn print_git_diff(cwd: &Path, path: &str, color: bool) {
-    let (files, hidden) = match working_tree_diff(cwd, path) {
-        Ok(found) => found,
-        Err(err) => {
-            out_err(&err, color);
-            return;
+/// What Meccha changed, from the copies it keeps to undo with: each file as
+/// it was before the first change against how it is now.
+fn checkpoint_diff(changes: &[crate::tools::Checkpoint], cwd: &Path, only: &str) -> Vec<FileDiff> {
+    let within = (!only.is_empty()).then(|| crate::config::resolve_user_path(only, cwd));
+    let mut firsts: Vec<&crate::tools::Checkpoint> = Vec::new();
+    for change in changes.iter().filter(|c| within.as_ref().is_none_or(|w| c.path.starts_with(w))) {
+        if !firsts.iter().any(|first| first.path == change.path) {
+            firsts.push(change);
         }
-    };
+    }
+    let read = |path: &Path| std::fs::read(path).unwrap_or_default();
+    firsts
+        .into_iter()
+        .filter_map(|first| {
+            let there = first.path.is_file();
+            let (old, new) = (first.backup.as_deref().map(read).unwrap_or_default(), read(&first.path));
+            if first.existed == there && old == new || !first.existed && !there {
+                return None;
+            }
+            let path = first.path.strip_prefix(cwd).unwrap_or(&first.path).display().to_string();
+            let status = if !first.existed { 'A' } else if !there { 'D' } else { 'M' };
+            let mut file = FileDiff { path, status, adds: 0, dels: 0, body: String::new(), binary: false };
+            match (String::from_utf8(old), String::from_utf8(new)) {
+                (Ok(old), Ok(new)) if !old.contains('\0') && !new.contains('\0') => {
+                    (file.adds, file.dels) = crate::code::change_counts(&old, &new);
+                    let diff = crate::code::unified_diff(&old, &new, usize::MAX);
+                    file.body = diff.find("@@").map(|at| format!("{}\n", &diff[at..])).unwrap_or_default();
+                }
+                _ => file.binary = true,
+            }
+            Some(file)
+        })
+        .collect()
+}
+
+/// `/diff`: against the last commit, or, in a folder without git, what
+/// Meccha itself changed.
+pub(crate) fn print_diff(agent: &Agent, path: &str, color: bool) {
+    let cwd = &agent.runtime.cwd;
+    let versioned = git_output(cwd, &["rev-parse", "--is-inside-work-tree"]).is_ok_and(|out| out.trim() == "true");
+    if versioned {
+        match working_tree_diff(cwd, path) {
+            Ok((files, hidden)) => print_files(&files, hidden, path, "Diff", "No changes in the working tree", color),
+            Err(err) => out_err(&err, color),
+        }
+        return;
+    }
+    let changes = agent.state.checkpoints.lock().unwrap().clone();
+    let files = checkpoint_diff(&changes, cwd, path);
+    print_files(&files, 0, path, "What Meccha changed", "Meccha has changed nothing here in this session", color);
+}
+
+fn print_files(files: &[FileDiff], hidden: usize, path: &str, title: &str, none: &str, color: bool) {
     let hidden_note = (hidden > 0).then(|| {
         format!("{} not shown (binary or cache)", pluralize(hidden, "untracked file"))
     });
     if files.is_empty() {
         let mut note = if path.is_empty() {
-            "No changes in the working tree".to_string()
+            none.to_string()
         } else {
             format!("No changes in {path}")
         };
@@ -1294,7 +1356,7 @@ pub(crate) fn print_git_diff(cwd: &Path, path: &str, color: bool) {
     let adds: usize = files.iter().map(|f| f.adds).sum();
     let dels: usize = files.iter().map(|f| f.dels).sum();
     out_heading_with(
-        "Diff",
+        title,
         &format!(
             "{} · {}",
             pluralize(files.len(), "file"),
@@ -1309,7 +1371,7 @@ pub(crate) fn print_git_diff(cwd: &Path, path: &str, color: bool) {
         .max()
         .unwrap_or(0)
         .min(width.saturating_sub(20).max(12));
-    for file in &files {
+    for file in files {
         let hex = match file.status {
             'A' => theme::SUCCESS,
             'D' => theme::ERROR,
@@ -2086,6 +2148,39 @@ mod tests {
         assert_eq!(groups[1].files, vec![(PathBuf::from("/w/a.rs"), false), (PathBuf::from("/w/new.rs"), true)]);
         assert_eq!(groups[2].first, 4);
         assert_eq!(files_summary(&groups[1].files, Path::new("/w"), 80), "a.rs, new.rs (new)");
+    }
+
+    #[test]
+    fn a_model_name_with_a_slip_finds_the_one_meant() {
+        let listed = ["qwen3-coder:30b", "llama3.1:8b", "gpt-oss:20b"].map(String::from);
+        assert_eq!(near_names("qwen3-codr:30b", &listed), ["qwen3-coder:30b"]);
+        assert_eq!(near_names("LLAMA", &listed), ["llama3.1:8b"]);
+        assert!(near_names("wrong-name", &listed).is_empty());
+    }
+
+    #[test]
+    fn without_git_the_diff_is_what_meccha_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let kept = |name: &str, text: &str| { let p = cwd.join(name); std::fs::write(&p, text).unwrap(); p };
+        let change = |name: &str, backup: Option<std::path::PathBuf>| crate::tools::Checkpoint {
+            path: cwd.join(name), existed: backup.is_some(), backup, created_at: String::new(), after: None, during_command: false,
+        };
+        kept("calc.py", "a\nnew\nc\n");
+        kept("made.txt", "one\n");
+        kept("same.txt", "x\n");
+        let changes = [
+            change("calc.py", Some(kept("1.bak", "a\nb\nc\n"))),
+            change("calc.py", Some(kept("2.bak", "a\nhalf\nc\n"))),
+            change("made.txt", None),
+            change("same.txt", Some(kept("3.bak", "x\n"))),
+            change("gone.txt", Some(kept("4.bak", "y\n"))),
+        ];
+        let files = checkpoint_diff(&changes, cwd, "");
+        let seen: Vec<_> = files.iter().map(|f| (f.path.as_str(), f.status, f.adds, f.dels)).collect();
+        assert_eq!(seen, [("calc.py", 'M', 1, 1), ("made.txt", 'A', 1, 0), ("gone.txt", 'D', 0, 1)]);
+        assert!(files[0].body.starts_with("@@") && files[0].body.contains("-b\n+new"), "{}", files[0].body);
+        assert_eq!(checkpoint_diff(&changes, cwd, "made.txt").len(), 1);
     }
 
     #[test]

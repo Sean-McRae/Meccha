@@ -1696,7 +1696,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
     vec![
         ToolDef::new(
             "Read",
-            &format!("Read a file from the local filesystem. Text comes back as lines with 1-based line numbers; use offset and limit for large files. Read a file before editing it. Images (PNG, JPEG, GIF, WebP) are shown to you, so you can look at a render, plot or screenshot you made. Video and sound are opened as timed frames, measured movement, loudness and pitch, so you can check what moves or sounds. 3D files (GLB, glTF, OBJ, STL, PLY) are drawn from all sides and measured: size, parts, holes, what floats or crosses; part or from looks closer.{} Other binary files and secret .env files are refused.", readers::DESCRIPTION_NOTE),
+            &format!("Read a file. Text comes back as lines with 1-based line numbers; use offset and limit for large files. Read a file before editing it. Images (PNG, JPEG, GIF, WebP) are shown to you, so you can look at a render, plot or screenshot you made. Video and sound are opened as timed frames, measured movement, loudness and pitch, so you can check what moves or sounds. 3D files (GLB, glTF, OBJ, STL, PLY) are drawn from all sides and measured: size, parts, holes, what floats or crosses; part or from looks closer.{} Other binary files and secret .env files are refused.", readers::DESCRIPTION_NOTE),
             {
                 let mut schema = json!({
                     "type": "object",
@@ -1788,7 +1788,8 @@ fn core_tool_defs() -> Vec<ToolDef> {
                     "command": {"type": "string", "description": "Shell command to execute."},
                     "timeout": {"type": "integer", "minimum": 1000, "maximum": 3600000, "description": "Timeout in milliseconds (default 120000)."},
                     "description": {"type": "string", "description": "Short human-readable description of what the command does."},
-                    "run_in_background": {"type": "boolean", "description": "Start the command in the background and return a task id."}
+                    "run_in_background": {"type": "boolean", "description": "Run it in the background and return a task id."},
+                    "keep": {"type": "boolean", "description": "Outlives Meccha. Background only, for what the person goes on using."}
                 },
                 "required": ["command"]
             }),

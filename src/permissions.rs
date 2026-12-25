@@ -775,6 +775,19 @@ pub fn scratch_dir() -> Option<&'static Path> {
     SCRATCH_DIR.get().map(PathBuf::as_path)
 }
 
+/// `text` with the path of the scratch directory in words: nobody can judge
+/// a folder by a name made of random letters.
+pub fn name_scratch(text: &str) -> String {
+    match scratch_dir() {
+        Some(dir) => named_in(text, dir),
+        None => text.to_string(),
+    }
+}
+
+fn named_in(text: &str, dir: &Path) -> String {
+    text.replace(&dir.display().to_string(), "<Meccha's scratch folder>")
+}
+
 impl PermissionEngine {
     pub fn new(
         cwd: PathBuf,
@@ -2652,5 +2665,11 @@ mod tests {
             def("helper", false, None),
         ]);
         assert_eq!(names, vec!["Plan".to_string(), "lookup".to_string()]);
+    }
+
+    #[test]
+    fn the_scratch_directory_is_shown_by_what_it_is() {
+        let dir = Path::new("/tmp/meccha-ann/6ff66469-0000");
+        assert_eq!(named_in("S=/tmp/meccha-ann/6ff66469-0000; python3 $S/a.py", dir), "S=<Meccha's scratch folder>; python3 $S/a.py");
     }
 }

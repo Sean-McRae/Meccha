@@ -46,6 +46,7 @@ struct Prepared {
     tools_patterns: Option<Vec<String>>,
     startup_messages: Vec<String>,
     persist: bool,
+    opening: Option<crate::models::session::Opening>,
 }
 
 fn split_tool_patterns(values: &[String]) -> Vec<String> {
@@ -173,9 +174,11 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         provider.retry.max_retry_time = max_retry_time(cli)?;
     }
     // The passive model probe (model list, server props; cached a few
-    // minutes) runs while MCP servers connect.
+    // minutes) runs while MCP servers connect, and in a session at the
+    // terminal while the person already types.
+    let asked = (probe_model && start_session && interactive).then(|| crate::models::session::ask(&provider, &model)).flatten();
     let (mcp, _) = tokio::join!(McpManager::connect_all(&loaded.mcp_servers, &cwd), async {
-        if probe_model {
+        if probe_model && !(start_session && interactive) {
             crate::models::session::probe(&provider, &model).await;
         }
     });
@@ -368,6 +371,7 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
     let mut tool_defs = crate::tools::builtin_tool_defs();
     tool_defs.extend(mcp.tool_defs());
     let start = crate::models::session::plan(&provider, &model, explicit_max_tokens, &system_prompt, &tool_defs, &loaded.settings.tools);
+    let opening = asked.map(|asked| crate::models::session::Opening::new(asked, cli.max_tokens, system_prompt, tool_defs));
     let system_prompt = start.system_prompt;
     let runtime = Arc::new(Runtime {
         provider,
@@ -410,6 +414,7 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         tools_patterns,
         startup_messages,
         persist,
+        opening,
     })
 }
 
@@ -1812,6 +1817,9 @@ fn daemon_status_text(status: &Value, color: bool) -> String {
             if m["held"].as_u64().unwrap_or(0) > 0 {
                 detail = format!("{} held for you · {detail}", m["held"]);
             }
+            if let Some(now) = m["now"].as_str().filter(|n| !n.is_empty()) {
+                detail = if detail.is_empty() { now.to_string() } else { format!("{detail} · {now}") };
+            }
             vec![
                 m["id"].as_str().unwrap_or("").chars().take(8).collect(),
                 mission_status(m, color),
@@ -2186,8 +2194,11 @@ async fn async_main() {
     };
     cli_out::close();
     // Commands this session started (and what they left running) never
-    // outlive it.
+    // outlive it, but for those the person wanted to keep.
     crate::tools::shell::stop_all_commands();
+    if let Some(note) = crate::tools::shell::kept_note() {
+        cli_out::put_err(&format!("{note}\n"));
+    }
     std::process::exit(code);
 }
 
@@ -2402,6 +2413,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
         tools_patterns,
         startup_messages,
         persist,
+        opening,
     } = prepared;
 
     let mut agent = create_main_agent(
@@ -2414,6 +2426,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
         disallowed_patterns,
         persist,
     )?;
+    agent.opening = opening;
     apply_main_agent_option(&mut agent, &cli)?;
     if let Some(raw) = &cli.json_schema {
         let text = if raw.trim_start().starts_with('{') {

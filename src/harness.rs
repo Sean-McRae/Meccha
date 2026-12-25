@@ -277,6 +277,30 @@ pub struct MeasuredRecord {
     /// progress). Display accounting only, never in a prompt.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub best_passed: std::collections::BTreeMap<String, u64>,
+    /// What runs showed so far (hashed, times left out), to know news from
+    /// the same again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outcomes: Vec<String>,
+    /// How often a run showed something new or progress was noted.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub news: u64,
+    /// Failures in a row that showed only what an earlier one had shown,
+    /// whatever was run and changed between them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub standing: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// What a run said, without the parts that differ each time (times, dates,
+/// durations, addresses). Empty when it said nothing.
+pub(crate) fn outcome(output: &str) -> String {
+    static VARYING: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let varying = VARYING.get_or_init(|| regex::Regex::new(r"\d{4}-\d\d-\d\d\S*|\d+:\d\d\S*|\b\d+(\.\d+)?\s?(ms|µs|us|ns|s|secs?|seconds?)\b|0x[0-9a-fA-F]+").expect("a fixed pattern"));
+    let said: Vec<&str> = output.lines().map(str::trim).filter(|l| !l.is_empty() && !matches!(*l, "stdout:" | "stderr:") && !l.starts_with("Exit code:")).collect();
+    varying.replace_all(&said.join("\n"), "").into_owned()
 }
 
 /// One observed progress event.
@@ -297,6 +321,7 @@ const RECENT_COMMANDS: usize = 30;
 const MAX_FILES_CHANGED: usize = 2_000;
 const MAX_TEST_COMMANDS: usize = 20;
 const MAX_CHECKS: usize = 60;
+const MAX_OUTCOMES: usize = 400;
 const MAX_PROTECTED: usize = 60;
 
 fn cap_front<T>(items: &mut Vec<T>, max: usize) {
@@ -326,6 +351,21 @@ impl MeasuredRecord {
                 excerpt: if failed { evidence::tail_excerpt(&observation.excerpt, 240) } else { String::new() },
             });
             cap_front(&mut self.recent_commands, RECENT_COMMANDS);
+            let said = outcome(&observation.excerpt);
+            if observation.exit_code.is_some() && !said.is_empty() {
+                let mut key = evidence::sha256_hex(format!("{failed} {said}").as_bytes());
+                key.truncate(16);
+                if !self.outcomes.contains(&key) {
+                    self.outcomes.push(key);
+                    cap_front(&mut self.outcomes, MAX_OUTCOMES);
+                    self.news += 1;
+                    if failed {
+                        self.standing = 0;
+                    }
+                } else if failed {
+                    self.standing += 1;
+                }
+            }
             if observation.exit_code.is_some() && evidence::is_test_command(command) {
                 let key = truncate_chars(command, 300);
                 let entry = match self.tests.iter().position(|t| t.command == key) {
@@ -386,6 +426,8 @@ impl MeasuredRecord {
     pub fn progress(&mut self, at: &str, what: &str) {
         let at = if at.is_empty() { now_iso() } else { at.to_string() };
         self.last_progress = Some(Progress { at, what: what.to_string() });
+        self.news += 1;
+        self.standing = 0;
     }
 
     fn best_passed(&self, command: &str) -> Option<u64> {
@@ -412,6 +454,13 @@ impl MeasuredRecord {
         self.checks.retain(|c| c.label != run.label);
         self.checks.push(run);
         cap_front(&mut self.checks, MAX_CHECKS);
+    }
+
+    /// The last line of the latest failed run.
+    pub fn last_failure(&self) -> Option<String> {
+        let run = self.recent_commands.iter().rev().find(|c| c.exit_code.is_some_and(|e| e != 0))?;
+        let line = run.excerpt.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("Exit code:") && !matches!(*l, "stdout:" | "stderr:"))?;
+        Some(truncate_chars(line, 160))
     }
 
     /// (test commands whose last run passed, test commands seen)
@@ -564,6 +613,26 @@ impl Mission {
     pub fn touch(&mut self) {
         self.updated_at = now_iso();
         self.revisions += 1;
+    }
+
+    /// How it stands right now, in one line for the user, from what Meccha
+    /// saw: a run of the same failure first, else goals and last progress.
+    pub fn now_line(&self) -> String {
+        let mut parts = Vec::new();
+        let m = &self.measured;
+        if m.standing >= 2 {
+            parts.push(format!("the same failure {} times in a row: {}", m.standing + 1, m.last_failure().unwrap_or_default()));
+        }
+        if self.autonomy.fresh_starts > 0 {
+            parts.push(format!("began again {}", if self.autonomy.fresh_starts == 1 { "once".to_string() } else { format!("{} times", self.autonomy.fresh_starts) }));
+        }
+        if !self.criteria.is_empty() {
+            parts.push(format!("{} of {} goals proven", self.done_criteria(), self.criteria.len()));
+        }
+        if let Some((p, age)) = m.last_progress.as_ref().and_then(|p| Some((p, progress_age(p, chrono::Utc::now())?))) {
+            parts.push(format!("{} {age}", p.what));
+        }
+        parts.join(" · ")
     }
 
     /// A criterion newly met is observed progress (display only).
@@ -2480,5 +2549,24 @@ mod tests {
         assert!(m.recent_commands.iter().all(|c| !c.command.starts_with("passed:")));
         let at = chrono::DateTime::parse_from_rfc3339("2026-12-23T12:30:00Z").unwrap().with_timezone(&chrono::Utc);
         assert_eq!(progress_age(m.last_progress.as_ref().unwrap(), at).as_deref(), Some("2h ago"));
+    }
+
+    #[test]
+    fn the_same_failure_is_counted_whatever_was_run_and_news_ends_the_count() {
+        let mut mission = Mission::new("Make it pass");
+        let run = |command: &str, exit: i32, said: &str| Observation { tool: "Bash".into(), command: Some(command.into()), exit_code: Some(exit), excerpt: format!("stdout:\n{said}\n\nExit code: {exit}"), ..Default::default() };
+        for n in 0..4 {
+            mission.measured.record(&run(&format!("echo {n}; ./check"), 1, &format!("expected 5, got 4 in 0.{n}1s at 10:0{n}:11")), None);
+        }
+        assert_eq!((mission.measured.standing, mission.measured.news), (3, 1));
+        assert!(mission.now_line().contains("the same failure 4 times in a row: expected 5, got 4"), "{}", mission.now_line());
+        // A look elsewhere is news and no way out; another failure is.
+        mission.measured.record(&run("cat a", 0, "a"), None);
+        assert_eq!((mission.measured.standing, mission.measured.news), (3, 2));
+        // Nothing found, nothing said: no failure to count.
+        mission.measured.record(&run("grep x a", 1, ""), None);
+        assert_eq!(mission.measured.standing, 3);
+        mission.measured.record(&run("./check", 1, "expected 5, got 3"), None);
+        assert_eq!((mission.measured.standing, mission.measured.news), (0, 3));
     }
 }

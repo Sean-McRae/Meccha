@@ -412,6 +412,9 @@ fn closing_reply(line: &str) -> Option<String> {
         return None;
     }
     let text = message.text();
+    if crate::witness::stands(&text) {
+        return None;
+    }
     let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
     (!line.is_empty()).then_some(line)
 }

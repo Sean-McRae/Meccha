@@ -176,7 +176,7 @@ pub fn facts(cwd: &Path, request: &str, messages: &[Message], from: usize, since
     let mut stale = BTreeSet::new();
     for (i, s) in steps.iter().enumerate().filter(|(i, s)| *i > last_run && !s.failed && matches!(s.name, "Write" | "Edit" | "MultiEdit" | "SymbolEdit")) {
         let Some(name) = s.input["file_path"].as_str().map(name_of) else { continue };
-        if runs.iter().any(|(j, _, c)| *j < i && c.contains(name)) {
+        if runs.iter().any(|(j, _, c)| *j < i && c.contains(name)) && !only_words(s, name) {
             stale.insert(name);
         }
     }
@@ -289,19 +289,56 @@ fn never_used(cwd: &Path, steps: &[Step], last_run: usize, ran: bool, stale: &BT
             out.push(format!("{names} takes what a person presses, clicks or types, and {} in it{}.", if ever { "nothing was tried" } else { "nothing was ever pressed or clicked" }, if ever { " since its last change" } else { "" }));
         }
     }
-    let idle: BTreeSet<&str> = made.iter().filter(|(i, _, n)| is_program(n) && !web(n) && !stale.contains(n) && (!ran || *i > last_run)).map(|(_, _, n)| *n)
+    let idle: BTreeSet<&str> = made.iter().filter(|(i, _, n)| is_program(n) && !only_words(&steps[*i], n) && !web(n) && !stale.contains(n) && (!ran || *i > last_run)).map(|(_, _, n)| *n)
         .filter(|n| !steps.iter().skip(last_run).any(|s| matches!(s.name, "Agent" | "Script" | "Repl" | "Terminal") && s.text.contains(n))).collect();
     if !idle.is_empty() {
         let names = idle.into_iter().take(6).collect::<Vec<_>>().join(", ");
-        out.push(format!("{names}: written or changed, and nothing was run after it."));
+        out.push(format!("{names} {NOT_RUN}"));
     }
     out
+}
+
+/// Whether an edit left the program as it was: comments, docstrings and
+/// empty lines are for people, and running them shows nothing.
+fn only_words(s: &Step, name: &str) -> bool {
+    static DOC: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let doc = DOC.get_or_init(|| regex::Regex::new(r#"(?ms)^[ \t]*[rRuU]?(?:""".*?"""|'''.*?''')[ \t]*$"#).unwrap());
+    let hash = matches!(name.rsplit('.').next().unwrap_or(""), "py" | "sh" | "bash" | "rb" | "pl" | "ps1" | "r" | "R" | "jl");
+    let code = |text: &str| -> Vec<String> {
+        let text = if name.ends_with(".py") { doc.replace_all(text, "").into_owned() } else { text.to_string() };
+        let speaks = |l: &str| if hash { l.starts_with('#') && !l.starts_with("#!") } else { l.starts_with("//") || (l.starts_with("/*") && l.ends_with("*/")) };
+        text.lines().filter(|l| !l.trim().is_empty() && !speaks(l.trim())).map(|l| l.trim_end().to_string()).collect()
+    };
+    let same = |edit: &Value| edit["old_string"].as_str().zip(edit["new_string"].as_str()).is_some_and(|(old, new)| code(old) == code(new));
+    match s.name {
+        "Edit" => same(s.input),
+        "MultiEdit" => s.input["edits"].as_array().is_some_and(|edits| !edits.is_empty() && edits.iter().all(same)),
+        _ => false,
+    }
+}
+
+/// A command that failed to show how it fails: nothing was changed in
+/// `turn`, and the answer speaks of the very error (`outcome`).
+pub fn shows_a_failure(turn: &[Message], outcome: &str, answer: &str) -> bool {
+    if !written(&steps(turn.iter())).is_empty() {
+        return false;
+    }
+    let names = |w: &&str| w.len() > 5 && (w.contains('_') || w.chars().skip(1).any(char::is_uppercase)) && w.chars().any(char::is_lowercase);
+    outcome.split(|c: char| !c.is_alphanumeric() && c != '_').filter(names).any(|w| answer.contains(w))
+}
+
+const NOT_RUN: &str = "was written or changed, and nothing has run it since.";
+
+/// A fact that stays as it is once the model has said that it means nothing:
+/// the same file changed again in a later request is not brought up again.
+pub fn may_stay(fact: &str) -> bool {
+    fact.ends_with(NOT_RUN)
 }
 
 /// The facts as the model gets them.
 pub fn message(facts: &[String]) -> String {
     format!(
-        "{OPEN}\nBefore this goes to the person, what Meccha saw happen:\n{}\nIf this means that something in the answer or the files is not right yet, put that right now (work out what was assumed, run what was changed) and then give the full answer. If it means nothing here, reply with only OK, and the answer above goes out as it is.\n</what_happened>",
+        "{OPEN}\nBefore this goes to the person, what Meccha saw happen:\n{}\nIf this means that something in the answer or the files is not right yet, put that right now (work out what was assumed, run what was changed) and then give the person the full answer: they know nothing of this message. If it means nothing here, reply with only OK, and the answer above goes out as it is.\n</what_happened>",
         facts.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n")
     )
 }
@@ -354,6 +391,26 @@ mod tests {
     }
 
     #[test]
+    fn words_changed_in_a_program_need_no_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let since = SystemTime::now() - std::time::Duration::from_secs(60);
+        let edit = |old: &str, new: &str, name: &str| facts(dir.path(), "", &call("1", "Edit", json!({"file_path": name, "old_string": old, "new_string": new}), "ok", false), 0, since);
+        assert!(edit("def f(a):\n    return a", "def f(a):\n    \"\"\"What a is.\n\n    More.\"\"\"\n    return a", "mod1.py").is_empty());
+        assert!(edit("x = 1", "# why one\n\nx = 1", "a.py").is_empty());
+        assert!(edit("let x = 1;", "// why one\nlet x = 1;", "a.rs").is_empty());
+        assert_eq!(edit("return a", "return a or 0", "mod1.py").len(), 1);
+        assert_eq!(edit("int a;", "#define B 1\nint a;", "a.c").len(), 1);
+        // A question answered by letting it fail.
+        let ran = call("1", "Bash", json!({"command": "python3 -c 'mean([])'"}), "ZeroDivisionError: division by zero", true);
+        let says = "ZeroDivisionError: division by zero";
+        assert!(shows_a_failure(&ran, says, "It raises a `ZeroDivisionError`."));
+        assert!(!shows_a_failure(&ran, says, "It returns 0."));
+        let mut fixed = ran.to_vec();
+        fixed.extend(call("2", "Write", json!({"file_path": "calc.py", "content": "x"}), "ok", false));
+        assert!(!shows_a_failure(&fixed, says, "The ZeroDivisionError is gone."), "after a change it has to be run");
+    }
+
+    #[test]
     fn what_was_made_and_never_used_is_said() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path();
@@ -363,7 +420,8 @@ mod tests {
         // A program nobody started; a note is no program.
         let mut turn = wrote("1", "count.py", "print(1)").to_vec();
         turn.extend(wrote("2", "notes.md", "# a"));
-        assert_eq!(said(&turn), ["count.py: written or changed, and nothing was run after it."]);
+        assert_eq!(said(&turn), ["count.py was written or changed, and nothing has run it since."]);
+        assert!(may_stay(&said(&turn)[0]) && !may_stay("The last command failed: python3 count.py"));
         turn.extend(call("3", "Bash", json!({"command": "python3 count.py"}), "1", false));
         assert!(said(&turn).is_empty(), "{:?}", said(&turn));
         // A page that takes keys: opened is not tried, tried before the last

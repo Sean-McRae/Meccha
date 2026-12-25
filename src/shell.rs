@@ -1379,9 +1379,10 @@ pub fn relativize_paths(text: &str, cwd: &Path) -> String {
 }
 
 /// What a permission dialog shows for a Bash command: verbatim, minus a
-/// leading `cd <cwd> &&`, with paths under `cwd` relative.
+/// leading `cd <cwd> &&`, with paths under `cwd` relative and the scratch
+/// directory named.
 pub fn display_command(command: &str, cwd: &Path) -> String {
-    relativize_paths(strip_cd_cwd(command.trim_end(), cwd), cwd)
+    crate::permissions::name_scratch(&relativize_paths(strip_cd_cwd(command.trim_end(), cwd), cwd))
 }
 
 #[cfg(test)]
