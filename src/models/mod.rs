@@ -271,7 +271,7 @@ impl Registry {
             .filter(|(_, _, server)| *server)
             .map(|(_, e, _)| e)
             .chain(table::builtin().servers.iter())
-            .find(|e| e.detect.matches(&facts))
+            .find(|e| !e.detect.is_empty() && e.detect.matches(&facts))
             .map(|e| e.name.clone())
     }
 
@@ -331,7 +331,9 @@ impl Registry {
         let builtin_servers = table.servers.iter().map(|e| (format!("server:{}", e.name), e));
         for (label, entry) in builtin_servers.chain(user_servers) {
             if entry.detect.matches(&facts) {
-                server.get_or_insert_with(|| entry.name.clone());
+                if !entry.detect.is_empty() {
+                    server.get_or_insert_with(|| entry.name.clone());
+                }
                 matched.push(entry.name.clone());
                 apply(&mut merged, &entry.profile, &label);
             }
@@ -841,7 +843,7 @@ mod tests {
         assert_eq!(anthropic.profile.limits.window(), 200_000);
         let local = registry("http://192.168.1.20:8731", Protocol::Anthropic).build("my-model", None, None);
         assert_eq!(local.profile.server, None);
-        assert!(local.profile.matched.is_empty());
+        assert_eq!(local.profile.matched, ["anthropic_compatible"], "how to speak to it is known, not what it is");
         assert_eq!(local.profile.sampling.temperature, Some(0.7));
         assert_eq!(local.profile.limits.window(), 32_768, "unknown and unprobed: the fallback, not 200k");
         // A Claude model behind a gateway keeps the server's sampling.

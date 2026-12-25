@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/single-native-binary-2dd4bf?style=for-the-badge" alt="Single native binary" />
   <img src="https://img.shields.io/badge/local--first-no_telemetry-38bdf8?style=for-the-badge" alt="Local-first, no telemetry" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=for-the-badge" alt="Apache-2.0 license" />
-  <img src="https://img.shields.io/badge/version-v0.13.0-a78bfa?style=for-the-badge" alt="Version 0.13.0" />
+  <img src="https://img.shields.io/badge/version-v0.14.0-a78bfa?style=for-the-badge" alt="Version 0.14.0" />
 </p>
 
 <h1 align="center">Meccha</h1>
@@ -103,8 +103,8 @@ If there is no build for the platform, the machine is offline, or the rate limit
 Release binaries come from `.github/workflows/release.yml`, which runs on every pushed `v*` tag (and when a release is published, or by hand for an existing tag). It builds for x86_64 and aarch64 Linux (glibc 2.35+, plus a static x86_64 musl build), and x86_64 and aarch64 macOS (on Windows, run the Linux build under WSL), then uploads each archive and its `.sha256` file to the tag's release. It creates the release if it is missing and never changes existing release notes. To give a release cut from this machine a binary for it before CI finishes:
 
 ```bash
-git checkout v0.13.0 && cargo build --release
-scripts/upload-release-asset.sh v0.13.0    # needs gh, logged in; the release must exist
+git checkout v0.14.0 && cargo build --release
+scripts/upload-release-asset.sh v0.14.0    # needs gh, logged in; the release must exist
 ```
 
 Run the unit tests:
@@ -471,6 +471,7 @@ Meccha's interactive mode is an inline terminal UI: one calm, left-aligned colum
 | `/spec [TASK]` | Write a concise spec to `.meccha/specs/` with assumptions, non-goals, acceptance criteria, and test plan |
 | `/research <QUESTION>` | Investigate a question with the built-in research playbook (prior art, primary sources, replicate then extend), then report with citations |
 | `/voice [settings\|off]` | Speak instead of typing; `settings` picks the microphone and language |
+| `/browser [private\|keep\|forget]` | Whether the browser keeps your logins between sessions; `forget` deletes them |
 | `/polish [on\|preview\|off\|plain]` | Prompt polish mode; `plain` rewrites the last answer in plain words |
 | `/verify [FOCUS]` | Run focused checks, fix failures caused by the changes, and report evidence, gaps, and residual risk |
 | `/ship [MESSAGE]` | Verify, review, and create a clean local commit; add `push` to push |
@@ -520,13 +521,13 @@ This layer is provider-, language-, and repo-agnostic. It uses only Meccha's own
 
 ### Prompt polish
 
-Loose prompts ("make the stats thing better its kinda bad") become precise ones ("Improve stats.py: fix any correctness bugs or edge cases in the existing code and clean up the implementation, without adding new features.") before the agent sees them. Polish keeps what you want to end up with (an answer, an approach, a change, a finished thing), however you worded it. You never need a field's vocabulary: the agent works as the field's expert on every request, walking its whole pipeline with each stage's fundamentals before going deep, researching what may have moved, and checking the result against the field's checklist, while small work stays a short answer. The polished text is shown under your message (`⎿  Polished · …`), and the agent receives both it and your original. Slash commands, short replies and already-clean messages pass through untouched; an error, or a rewrite that takes longer than 4 seconds, sends what you typed. What you type while Meccha works goes out as typed, at once. `/polish preview` shows the rewrite first so you can send, edit or discard it; `/polish off` turns it off. Settings live under `polish` in the config (mode, `model`, `timeoutSecs`).
+Loose prompts ("make the stats thing better its kinda bad") become precise ones ("Improve stats.py: fix any correctness bugs or edge cases in the existing code and clean up the implementation, without adding new features.") before the agent sees them. Polish keeps what you want to end up with (an answer, an approach, a change, a finished thing), however you worded it. You never need a field's vocabulary: the agent works as the field's expert on every request, walking its whole pipeline with each stage's fundamentals before going deep, researching what may have moved, and checking the result against the field's checklist, while small work stays a short answer. The polished text is shown under your message (`⎿  Polished · …`), and the agent receives both it and your original. Slash commands, short replies and already-clean messages pass through untouched; an error, or a rewrite that takes longer than 4 seconds, sends what you typed. What you type while Meccha works goes in at once, as typed; its polished reading joins it when it is ready, and nothing waits for that. `/polish preview` shows the rewrite first so you can send, edit or discard it; `/polish off` turns it off. Settings live under `polish` in the config (mode, `model`, `timeoutSecs`).
 
 ### Looking first, comparing, and keeping what worked
 
 One attempt shows a model's floor, not its ceiling. Most of the distance to a result that stands beside the best is method, so Meccha brings the method to whichever model you run:
 
-- **It looks before it starts.** When a request rests on something real (a game's art, a paper's style, a library's current API), Meccha finds that thing on the web and puts it in front of the model before the first step: pages, and for anything visual the original pictures, saved as they are, with what they have in common measured. It takes seconds, is skipped for work that needs nothing from outside, and searches only when web search is allowed without asking. `/config` turns it off (`"lookFirst": false` in your config).
+- **It looks before it starts.** When a request rests on something real (a game's art, a paper's style, a library's current API), Meccha finds that thing on the web and puts it in front of the model before the first step: pages, and for anything visual the original pictures, saved as they are, with what they have in common measured. Work starts with the first sight of it; the rest arrives while it goes on. It is skipped for work that needs nothing from outside, and searches only when web search is allowed without asking. `/config` turns it off (`"lookFirst": false` in your config).
 - **It measures instead of admiring.** `Compare` holds a result against the real thing: pictures, sound, text, data, whole folders. Against one reference it says how close the two are and what to fix first. Against several real examples it says where the result falls outside what they share, which is how something original is made to belong with them. A judge can ask for the same row unlabelled and say which one is odd before knowing.
 - **The maker is not the judge.** The built-in `critic` agent gets the request, the result and the examples, and returns at most five differences, biggest first.
 - **What worked is kept.** When a real check proves a result, Meccha writes down the steps that led there, on this machine only and without asking a model. Similar work later starts from it, whichever model does it, and one that stops helping is dropped. `/memory` lists what was kept and forgets any of it; `/config` turns it off (`"memory": {"keepMethods": false}` in settings). A project's settings can keep its own work out, but not turn it on for you.
@@ -579,7 +580,7 @@ Meccha's built-in tools are listed below. The core set is always offered; the he
 
 | Tool | Behavior |
 | --- | --- |
-| `Read` | Read text files with line numbers (`offset`/`limit`; refuses binary files; `.env` values show as stand-ins), PDF pages, notebooks, images (crop, zoom, downscale) and docx/pptx/xlsx/odf |
+| `Read` | Read text files with line numbers (`offset`/`limit`; refuses binary files; `.env` values show as stand-ins), PDF pages, notebooks, images (crop, zoom, downscale), docx/pptx/xlsx/odf, and 3D files (glb, gltf, obj, stl, ply: drawn from all sides and measured; `part`, `from` look closer) |
 | `Write` | Create/overwrite files; stores a checkpoint; parent directories are created |
 | `Edit` | Exact string replacement with uniqueness checks and a diff; requires a prior `Read` of that file |
 | `MultiEdit` | Apply ordered exact edits to one file in one call; atomic on failure, one checkpoint, unified diff |
@@ -590,15 +591,15 @@ Meccha's built-in tools are listed below. The core set is always offered; the he
 | `BashOutput` | Status, elapsed time, and new output of a background Bash task since the last check; `wait` blocks until new output or exit |
 | `WebFetch` | Fetch an HTTP(S) URL and convert HTML to readable text; `pictures` saves the page's pictures at full size and shows them on one numbered sheet, as it does for `WebSearch` |
 | `WebSearch` | Search the web without a key or setup: several independent engines at once, merged and ranked, with a fallback for each. Queries go to those services (Exa, Parallel, Firecrawl, Mwmbl, Marginalia, DuckDuckGo, arXiv); `research.backends` in the config picks which |
-| `Compare` | Hold a picture, sound, text, data file or folder against the real thing, or against several real examples: how close, where it differs, what to fix first |
-| `Paint` | Paint a picture at its exact final size from layers (a sprite, icon, texture or illustration): each shape lit and shaded, or painted the way a real piece is painted; `trace` opens a real picture as such a scene to learn from |
+| `Compare` | Hold a picture, 3D file, sound, text, data file or folder against the real thing, or against several real examples: how close, where it differs, what to fix first |
+| `Paint` | Paint a picture at its exact final size from layers (a sprite, icon, texture or illustration): each shape lit and shaded, or painted the way a real piece is painted; `trace` opens a real picture as such a scene, to study it or to change one of your own |
 | `Agent` | Run an isolated subagent and receive only its final report; `run_in_background` returns an id at once and delivers the report later |
 | `AgentWait` | Wait for background subagents (all, or the given `ids`, optional `timeout_s`) and return their reports |
 | `Skill` | Load a skill's full instructions by name |
 | `TodoWrite` | Replace the session todo list |
 | `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`, `TaskStop` | Managed task list plus background process and background subagent stop; managed tasks persist across resume |
 | `GoalUpdate` | Persistent long-horizon mission ledger: goal, criteria with evidence, facts, artifacts, blockers, next steps |
-| `AskUserQuestion` | Ask one to four multiple-choice questions in interactive mode; unavailable headless |
+| `AskUserQuestion` | Ask one to four multiple-choice questions. With no answer in five minutes (`missions.questionDeadlineSecs`) the work goes on with the best-supported choice, and says which and why; what cannot be undone is left for you. Unavailable headless |
 | `EnterPlanMode`, `ExitPlanMode` | Enter plan mode or request approval to leave it |
 | `ListMcpResourcesTool`, `ReadMcpResourceTool` | List/read resources across connected MCP servers |
 | `FieldNotes` | Sourced, searchable notes on what a domain taught the agent (methods, tools, gotchas, key sources), kept across sessions |
@@ -914,10 +915,13 @@ meccha plugin market add owner/name # look in one more marketplace
 meccha plugin update                # newer versions
 meccha plugin off NAME              # keep it without using it
 meccha plugin remove NAME
+meccha plugin set NAME KEY VALUE    # a setting the plugin asks for
 ```
 
-- **Meccha's own marketplace** is [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json) in this repository. Each entry is somebody else's work, listed at the exact commit that was looked at. A copy ships with Meccha; `meccha plugin update` fetches the newest list.
+- **Meccha's own marketplace** is [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json) in this repository. Most entries are somebody else's work, listed at the exact commit that was looked at; where one needs a big download, a strong machine or has a licence with limits, its description says so. The rest are Meccha's own, in [`plugins/`](plugins): speech, music, timing, 3D from a photo, ComfyUI, game engines, pixel art, surfaces and landscapes. The list and Meccha's own plugins ship inside the program; `meccha plugin update` fetches the newest.
 - **Nothing a plugin brings runs while it is installed.** If it will start programs by itself later (tool servers, language servers, hooks), you see each command first and decide. An update that wants to start something new asks again.
+- **Commands inside a skill** (`` !`command` ``) run when the skill is opened, never before, and under the same rules and questions as any other command. One that was refused or failed is named in the text.
+- **Big plugins** take one line of the prompt each once the lists would grow long; the model opens one by its name to see its skills, commands and agents.
 - **It is somebody else's code.** Once installed it works with your rights, in every folder. A project folder cannot install one or switch one on.
 - **Names.** Where a plugin's skill, agent or command has the name of one you already have, yours stays and the plugin's is `plugin:name`. Its agents run on your model, whatever model they name.
 - **Where it is kept:** `plugins/` in Meccha's configuration folder.
@@ -1011,7 +1015,7 @@ or `/evolve my-workflow` in the REPL. Meccha sends a compact transcript to the m
 - Skills loaded through the `Skill` tool return instructions; their `allowed-tools`/`model` overrides apply to direct `/skill-name` invocation, not to model-initiated `Skill` calls.
 - MCP HTTP supports Streamable HTTP request/response (JSON and SSE); it does not open a long-lived GET stream.
 - How many tools load up front depends on the context window: `meccha doctor --model` shows the chosen tier. The rest are listed in `ToolSearch` and load in one step.
-- A plugin installed in a running session gives its skills at once; its tool servers, hooks, commands, agents and language servers are there from the next start. Plugins that come as an npm package or an archive are not fetched yet, and output styles, workflows and themes of a plugin are not used.
+- A plugin installed in a running session gives its skills at once; its tool servers, hooks, commands, agents and language servers are there from the next start. Plugins that come as an npm package or an archive are not fetched yet, and output styles, workflows, themes, channels and monitors of a plugin are not used, nor hooks that are a prompt or an agent, or for events Meccha does not have. What is left out is named when you install. A skill's `allowed-tools` does not spare you a question here, and `context: fork`, `paths` and hooks written into a skill are not followed.
 - Fallback model switching happens once per turn after the primary model's retries fail. SDK-style programmatic custom tool callbacks are not exposed.
 - There is no native Windows build; on Windows, run the Linux binary under WSL. The macOS builds have had no hands-on testing: CI starts the Intel one, and cross-compiles the Apple Silicon one without starting it.
 - Subagent transcripts are appended to `transcript.jsonl` under the session directory as they run, so a crashed subagent can be resumed; its in-memory activity trace (the live view) keeps only the recent part.

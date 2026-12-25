@@ -541,3 +541,77 @@ async fn a_review_beside_the_prompt_never_opens_a_dialog() {
     assert!(!dir.path().join("made-by-review").exists());
     assert!(!crate::tools::registry::has_notices(&agent.session_id));
 }
+
+/// Work done after written rules is tried by somebody who knows only the
+/// request and the rules; what it finds goes back to the maker, once.
+#[tokio::test]
+async fn work_after_written_rules_is_tried_by_a_helper_that_works_alone() {
+    let dir = repo(&[("rules.txt", "Names have capitals.\n"), ("list.csv", "ann\nbob\n")]);
+    let list = dir.path().join("list.csv");
+    let root = crate::memory::project_root(dir.path());
+    crate::memory::registers::dead_end(&root, "cleaning list.csv by the rules in rules.txt", "the maker's own thoughts", &[], "main", crate::memory::Trust::Trusted).unwrap();
+    let write = |text: &str| tool("Write", json!({"file_path": list, "content": text}));
+    let run = |found: &str| {
+        let (found, dir, list) = (found.to_string(), dir.path().to_path_buf(), list.clone());
+        let maker = vec![
+            tool("Read", json!({"file_path": dir.join("rules.txt")})),
+            tool("Read", json!({"file_path": list})),
+            write("Ann\nbob\n"),
+            text("The list is clean."),
+            write("Ann\nBob\n"),
+            text("Clean now, Bob too."),
+        ];
+        let helper = vec![maker[0].clone(), maker[1].clone(), text(&found)];
+        async move {
+            let server = MockServer::start(vec![]).await;
+            let seen = route(&server, vec![("You are the steward under test.", maker), ("Leave the work closed until step 3", helper)]);
+            let mut agent = steward_with(&dir, &server.url, |rt| {
+                rt.auto_verify = true;
+                rt.app_config.finish_check = Some(true);
+            });
+            let turn = agent.run_turn("Clean list.csv the way the rules say", &None).await;
+            (turn.result, bodies_for(&seen, "Leave the work closed until step 3"), bodies_for(&seen, "You are the steward under test."))
+        }
+    };
+    let (result, helper, maker) = run("\"Names have capitals\": bob came out as bob, not Bob.").await;
+    assert_eq!(result, "Clean now, Bob too.");
+    assert_eq!(helper.len(), 3, "one try in a turn");
+    assert!(helper[0].contains("Clean list.csv the way the rules say") && helper[0].contains("rules.txt word by word"), "{}", helper[0]);
+    for told in ["the maker's own thoughts", crate::memory::pointers::HEADING, "Persistent memory for this agent", "\"MemorySearch\"", "The list is clean."] {
+        assert!(!helper[0].contains(told), "it works alone, and was told {told}");
+    }
+    assert!(maker.last().unwrap().contains("bob came out as bob, not Bob"));
+
+    // Nothing found: the answer stands and nobody is asked again.
+    git(dir.path(), &["checkout", "-q", "list.csv"]);
+    let (result, helper, maker) = run("All cases come out as the words say.").await;
+    assert_eq!((result.as_str(), helper.len(), maker.len()), ("The list is clean.", 3, 4));
+}
+
+/// Figures in an answer that nothing showed go back once, and the person is
+/// told of those that stay.
+#[tokio::test]
+async fn figures_from_nowhere_are_asked_about_once_and_named_if_they_stay() {
+    let dir = repo(&[("trips.csv", "a\nb\n")]);
+    let play = |replies: Vec<Reply>| {
+        let dir = dir.path().to_path_buf();
+        async move {
+            let server = MockServer::start(vec![]).await;
+            let mut all = vec![tool("Read", json!({"file_path": dir.join("trips.csv")}))];
+            all.extend(replies);
+            let seen = route(&server, vec![("You are the steward under test.", all)]);
+            let mut agent = steward_with(&dir, &server.url, |rt| rt.app_config.finish_check = Some(true));
+            let turn = agent.run_turn("How many trips are there?", &None).await;
+            (turn.result, bodies_for(&seen, "You are the steward under test."))
+        }
+    };
+    let (result, bodies) = play(vec![text("There are 1000 trips."), text("There are 2.")]).await;
+    assert_eq!(result, "There are 2.");
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[2].contains("never worked out at all: 1000."), "{}", bodies[2]);
+    let (result, bodies) = play(vec![text("There are 1000 trips."), text("OK"), text("not reached")]).await;
+    assert_eq!(result, "There are 1000 trips.\n\nNot found in anything that was read or run for this answer: 1000.");
+    assert_eq!(bodies.len(), 3);
+    let (result, bodies) = play(vec![text("There are 2 trips.")]).await;
+    assert_eq!((result.as_str(), bodies.len()), ("There are 2 trips.", 2));
+}

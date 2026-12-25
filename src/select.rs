@@ -151,7 +151,7 @@ pub struct SelectSpec<'a> {
     /// for something else (see `is_type_ahead`).
     pub opened_by_key: bool,
     /// Checked while no key comes: `true` closes the dialog unanswered.
-    pub give_up: Option<fn() -> bool>,
+    pub give_up: Option<&'a dyn Fn() -> bool>,
 }
 
 /// Placeholder of the note row `tab` opens (see `SelectSpec::note_on_tab`).
@@ -403,6 +403,12 @@ impl Dialog {
                     }
                     None if state.voice.is_none() && spec.give_up.is_some_and(|f| f()) => {
                         self.painter.erase();
+                        // What they had begun to write is theirs to go on with.
+                        for (editor, choice) in state.editors.iter().zip(&spec.choices) {
+                            if choice.input.as_ref().is_none_or(|input| !input.secret) && !editor.text.trim().is_empty() {
+                                crate::input::append_to_draft(editor.text.trim());
+                            }
+                        }
                         return SelectOutcome::GaveUp;
                     }
                     None => continue,

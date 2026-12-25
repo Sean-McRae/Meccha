@@ -797,6 +797,8 @@ async fn frames_js_focus_and_tabs() {
 
     // /focus
     s.goto(&format!("{base}/focus.html")).await;
+    // Chrome gives the autofocus with the first frame it draws, not with the load.
+    poll(10, async || (s.get("/focus", &[]).await.1["node_name"] == "INPUT").then_some(())).await;
     let (code, f) = s.get("/focus", &[]).await;
     assert_eq!(code, 200);
     assert_eq!(

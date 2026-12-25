@@ -1402,6 +1402,11 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
         "WebFetch" => web_fetch_rows(ctx, out),
         "Skill" => vec![ctx.muted("Loaded skill instructions")],
         "AskUserQuestion" if out.starts_with(crate::mission::QUESTIONS_RECORDED) => question_rows(ctx, out),
+        // What was chosen for them, and why.
+        "AskUserQuestion" if out.starts_with(crate::tools::UNANSWERED) => {
+            let settled = out.lines().filter_map(|l| l.strip_prefix("- ")).flat_map(|l| theme::wrap_plain(&flat(l), ctx.width.max(12)));
+            settled.map(|row| theme::paint_hex(theme::TEXT, &row, ctx.color)).collect()
+        }
         // These outputs are instructions to the model; the user sees what changed.
         "EnterPlanMode" => vec![ctx.muted("Plan mode on · no edits until the plan is approved")],
         // The plan stays readable: the work is checked against it.
@@ -4432,6 +4437,12 @@ impl InteractiveUi {
             self.print_block(&rows);
             return;
         }
+        if let Some(text) = message.strip_prefix(crate::polish::POLISHED_NOTICE) {
+            // Under the steer it is about, as part of that block.
+            let rows = crate::polish::polished_rows(text, self.width(), color);
+            self.print_rows(&rows);
+            return;
+        }
         if let Some(rest) = message.strip_prefix("Steering applied") {
             // The `> steer` echo already shows what changed; just settle state.
             self.end_thinking();
@@ -5757,6 +5768,11 @@ mod tests {
         let rows = finished_tool_block("Bash", &push, &held, true, false, Path::new("/w"), 80, false);
         assert_eq!(rows[1..], ["  ⎿  Held for you · pushes to a remote"]);
         assert_eq!(result_bullet(&held, true), theme::WARNING, "it waits; it did not fail");
+        // Outside a mission nobody answered: what was chosen, not the
+        // instructions around it.
+        let out = format!("{} within 5m, so the work goes on without them.\n- Which store? \"SQLite\": 3 of 3 advisers; it is one file.\nTell them at the end.", crate::tools::UNANSWERED);
+        let rows = finished_tool_block("AskUserQuestion", &input, &out, false, false, Path::new("/w"), 80, false);
+        assert_eq!(rows[1..], ["  ⎿  Which store? \"SQLite\": 3 of 3 advisers; it is one file."]);
     }
 
     #[test]

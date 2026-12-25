@@ -197,11 +197,22 @@ pub struct EffortProfile {
     /// Effort for side calls (summaries, titles) that do not share the main
     /// prefix, when `levels` maps it.
     pub side_calls: Option<Effort>,
+    /// Effort for a step in the middle of work: the model has a result in
+    /// front of it and says what to do next. Nothing limits how many steps
+    /// there are; what a step does not settle, the next one sees settled.
+    /// Unset: like the rest of the session.
+    pub steps: Option<Effort>,
     /// Effort level → JSON merge patch applied to the request body.
     pub levels: BTreeMap<String, Value>,
 }
 
 impl EffortProfile {
+    /// The effort for the next call of the main loop. An effort the person
+    /// chose holds for every call.
+    pub fn step(&self, after_a_result: bool) -> Option<Effort> {
+        self.steps.filter(|_| after_a_result && self.default.is_none())
+    }
+
     pub fn patch(&self, effort: Effort) -> Option<&Value> {
         self.levels.get(effort.as_str()).filter(|v| v.is_object())
     }

@@ -200,7 +200,7 @@ pub fn credential_file(path: &str) -> bool {
     env || [".netrc", ".git-credentials", ".pgpass", "credentials", "credentials.json", "id_rsa", "id_ed25519", "id_ecdsa"].contains(&name)
         || name.ends_with(".pem")
         || name.ends_with(".key")
-        || ["/.ssh/", "/.aws/", "/.gnupg/", "/.kube/", "/.docker/config.json", "/.config/gcloud/", "/.config/gh/"].iter().any(|d| lower.contains(d))
+        || ["/.ssh/", "/.aws/", "/.gnupg/", "/.kube/", "/.docker/config.json", "/.config/gcloud/", "/.config/gh/", "/meccha/browser/profile"].iter().any(|d| lower.contains(d))
 }
 
 /// Network destinations of a shell command: literal URLs given to a

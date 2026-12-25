@@ -1,11 +1,11 @@
 [workspace]
-members = ["crates/browser", "crates/compare", "crates/instrument", "crates/paint", "crates/plugins", "crates/stage", "crates/voice", "crates/watch"]
-default-members = [".", "crates/browser", "crates/compare", "crates/instrument", "crates/paint", "crates/plugins", "crates/stage", "crates/voice", "crates/watch"]
+members = ["crates/browser", "crates/compare", "crates/instrument", "crates/paint", "crates/plugins", "crates/stage", "crates/things", "crates/voice", "crates/watch"]
+default-members = [".", "crates/browser", "crates/compare", "crates/instrument", "crates/paint", "crates/plugins", "crates/stage", "crates/things", "crates/voice", "crates/watch"]
 # Worktrees kept inside the checkout are checkouts of their own.
 exclude = [".claude", ".meccha"]
 
 [workspace.package]
-version = "0.13.0"
+version = "0.14.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/Sean-McRae/Meccha"
@@ -41,6 +41,7 @@ meccha-instrument = { path = "crates/instrument" }
 meccha-paint = { path = "crates/paint" }
 meccha-plugins = { path = "crates/plugins" }
 meccha-stage = { path = "crates/stage" }
+meccha-things = { path = "crates/things" }
 meccha-voice = { path = "crates/voice" }
 meccha-watch = { path = "crates/watch" }
 anyhow = "=1.0.95"
@@ -105,6 +106,9 @@ meccha-browser = { path = "crates/browser", features = ["testkit"] }
 opt-level = 2
 
 [profile.dev.package.meccha-paint]
+opt-level = 2
+
+[profile.dev.package.meccha-things]
 opt-level = 2
 
 [profile.dev.package.meccha-watch]

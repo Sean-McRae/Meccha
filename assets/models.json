@@ -36,6 +36,7 @@
     "effort": {
       "default": null,
       "side_calls": "off",
+      "steps": null,
       "levels": {}
     },
     "sampling": {
@@ -293,6 +294,37 @@
   ],
   "servers": [
     {
+      "name": "anthropic_compatible",
+      "detect": {
+        "protocol": "anthropic"
+      },
+      "profile": {
+        "effort": {
+          "steps": "medium",
+          "levels": {
+            "off": {
+              "thinking": {
+                "type": "enabled",
+                "budget_tokens": 1024
+              }
+            },
+            "low": {
+              "thinking": {
+                "type": "enabled",
+                "budget_tokens": 1024
+              }
+            },
+            "medium": {
+              "thinking": {
+                "type": "enabled",
+                "budget_tokens": 4096
+              }
+            }
+          }
+        }
+      }
+    },
+    {
       "name": "anthropic_api",
       "detect": {
         "hosts": [
@@ -312,10 +344,13 @@
         },
         "effort": {
           "side_calls": null,
+          "steps": null,
           "levels": {
+            "off": null,
             "low": {
               "thinking": {
-                "type": "adaptive"
+                "type": "adaptive",
+                "budget_tokens": null
               },
               "output_config": {
                 "effort": "low"
@@ -323,7 +358,8 @@
             },
             "medium": {
               "thinking": {
-                "type": "adaptive"
+                "type": "adaptive",
+                "budget_tokens": null
               },
               "output_config": {
                 "effort": "medium"

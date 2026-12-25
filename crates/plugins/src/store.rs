@@ -9,9 +9,11 @@
 //! plugins/data/…              what a plugin stores; kept across updates
 //! ```
 
+use crate::bundled;
 use crate::git::{self, Place};
 use crate::market::{self, Entry, Market, Source, MARKETS};
 use crate::plugin::{self, Plugin};
+use crate::search;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -60,6 +62,9 @@ pub struct Known {
     pub place: Place,
     #[serde(default)]
     pub commit: String,
+    /// The version of Meccha that fetched its list.
+    #[serde(default)]
+    pub by: String,
 }
 
 /// One result of a search.
@@ -68,6 +73,8 @@ pub struct Found {
     pub market: String,
     pub entry: Entry,
     pub installed: bool,
+    /// How much of what was asked for it answers, 0 to 1.
+    pub share: f64,
 }
 
 /// What is to be installed, worked out from what a person said.
@@ -104,6 +111,11 @@ fn join(a: &str, b: &str) -> String {
     [a, b].iter().map(|p| p.trim_start_matches("./").trim_matches('/')).filter(|p| !p.is_empty() && *p != ".").collect::<Vec<_>>().join("/")
 }
 
+/// The mark of a plugin this program carries itself.
+fn carried(place: &Place) -> Option<String> {
+    (place.url == OWN_PLACE && place.sha.is_empty() && place.at.is_empty()).then(|| bundled::mark(&place.path)).flatten()
+}
+
 impl Store {
     /// `dir` is the `plugins` folder of the person's own settings.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
@@ -119,7 +131,7 @@ impl Store {
     /// The marketplaces, Meccha's own first.
     pub fn known(&self) -> Result<Vec<(String, Known)>, String> {
         let mut added: BTreeMap<String, Known> = read(&self.dir.join("marketplaces.json"))?;
-        let own = added.remove(OWN).unwrap_or(Known { place: Place { url: OWN_PLACE.into(), ..Default::default() }, commit: String::new() });
+        let own = added.remove(OWN).unwrap_or(Known { place: Place { url: OWN_PLACE.into(), ..Default::default() }, commit: String::new(), by: String::new() });
         Ok(std::iter::once((OWN.to_string(), own)).chain(added).collect())
     }
 
@@ -139,17 +151,19 @@ impl Store {
     pub fn market(&self, name: &str) -> Result<Market, String> {
         let kept = std::fs::read_to_string(self.list_file(name)).ok();
         if name == OWN {
-            // A list fetched before this version was made may be the older one.
-            let own = market::parse(OWN_LIST).map(|(m, _)| m)?;
-            let kept = kept.and_then(|t| market::parse(&t).ok()).map(|(m, _)| m);
-            return Ok(match kept {
-                Some(mut kept) => {
-                    let more: Vec<Entry> = own.entries.into_iter().filter(|e| !kept.entries.iter().any(|k| k.name == e.name)).collect();
-                    kept.entries.extend(more);
-                    kept
+            let mut own = market::parse(OWN_LIST).map(|(m, _)| m)?;
+            for entry in &mut own.entries {
+                if let Source::Here(path) = &entry.source {
+                    entry.source = Source::Bundled(join("", path));
                 }
-                None => own,
-            });
+            }
+            let Some(kept) = kept.and_then(|t| market::parse(&t).ok()).map(|(m, _)| m) else { return Ok(own) };
+            // A list another version of Meccha fetched may be the older one.
+            let mine = self.known()?.iter().any(|(n, k)| n == OWN && k.by == env!("CARGO_PKG_VERSION"));
+            let (mut first, more) = if mine { (kept, own) } else { (own, kept) };
+            let more: Vec<Entry> = more.entries.into_iter().filter(|e| !first.entries.iter().any(|k| k.name == e.name)).collect();
+            first.entries.extend(more);
+            return Ok(first);
         }
         let text = kept.ok_or_else(|| format!("There is no marketplace {name} here"))?;
         market::parse(&text).map(|(m, _)| m)
@@ -186,7 +200,7 @@ impl Store {
             }
         }
         write(&self.list_file(&found.name), &text)?;
-        self.know(&found.name, Some(Known { place: place.clone(), commit }))?;
+        self.know(&found.name, Some(Known { place: place.clone(), commit, by: env!("CARGO_PKG_VERSION").into() }))?;
         Ok((found, bad))
     }
 
@@ -210,26 +224,19 @@ impl Store {
     /// Entries that have to do with `words`, best first; all without words.
     pub fn search(&self, words: &str) -> Result<Vec<Found>, String> {
         let installed = self.installed()?;
-        let words: Vec<String> = words.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 1).map(str::to_string).collect();
-        let mut out: Vec<(usize, Found)> = Vec::new();
+        let mut all: Vec<Found> = Vec::new();
         for (market, _) in self.known()? {
             let Ok(list) = self.market(&market) else { continue };
-            for entry in list.entries {
-                let (name, about) = (entry.name.to_lowercase(), format!("{} {}", entry.description, entry.category).to_lowercase());
-                // `animations` finds `animation`: the beginning decides.
-                let stem = |w: &str| w.chars().take(w.chars().count().saturating_sub(2).max(4)).collect::<String>();
-                let score: usize = words.iter().map(|w| {
-                    let stem = stem(w);
-                    let starts = |text: &str| text.split(|c: char| !c.is_alphanumeric()).any(|t| t.starts_with(&stem));
-                    3 * usize::from(starts(&name)) + 2 * usize::from(entry.words.iter().any(|k| starts(k))) + usize::from(starts(&about))
-                }).sum();
-                if score > 0 || words.is_empty() {
-                    let here = installed.iter().any(|i| i.name == entry.name && i.market == market);
-                    out.push((score, Found { market: market.clone(), entry, installed: here }));
-                }
-            }
+            all.extend(list.entries.into_iter().map(|entry| Found { installed: installed.iter().any(|i| i.name == entry.name && i.market == market), market: market.clone(), entry, share: 1.0 }));
         }
-        out.sort_by(|a, b| b.0.cmp(&a.0));
+        if words.trim().is_empty() {
+            return Ok(all);
+        }
+        let scores = search::scores(&all.iter().map(|f| &f.entry).collect::<Vec<_>>(), words);
+        let best = scores.iter().map(|s| s.0).fold(0.0, f64::max);
+        // What shares only a common word with the best is no answer.
+        let mut out: Vec<(f64, Found)> = scores.into_iter().zip(all).filter(|(s, _)| s.0 > 0.0 && s.0 >= best * 0.3).map(|((s, share), f)| (s, Found { share, ..f })).collect();
+        out.sort_by(|a, b| b.0.total_cmp(&a.0));
         Ok(out.into_iter().map(|(_, f)| f).collect())
     }
 
@@ -253,6 +260,25 @@ impl Store {
         plugin
     }
 
+    /// Keep a value the plugin asks for; an empty one takes it away.
+    pub fn set(&self, one: &Installed, key: &str, value: &str) -> Result<(), String> {
+        let plugin = self.read(one);
+        if !plugin.settings.iter().any(|s| s.key == key) {
+            let known = plugin.settings.iter().map(|s| format!("{} ({})", s.key, s.about)).collect::<Vec<_>>().join(", ");
+            return Err(if known.is_empty() { format!("{} asks for nothing", one.name) } else { format!("{} asks for: {known}", one.name) });
+        }
+        let path = self.data(&one.id()).join(plugin::VALUES);
+        let mut all: BTreeMap<String, Value> = read(&path)?;
+        if value.is_empty() { all.remove(key) } else { all.insert(key.into(), value.into()) };
+        write(&path, &serde_json::to_string_pretty(&all).unwrap_or_default())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     /// The plugins in use.
     pub fn plugins(&self) -> Result<Vec<Plugin>, String> {
         Ok(self.installed()?.iter().filter(|i| i.enabled && i.root.is_dir()).map(|i| self.read(i)).collect())
@@ -263,6 +289,7 @@ impl Store {
             Source::Instrument(card) => return Ok(Wanted::Instrument(card.clone())),
             Source::Other(kind) => return Err(format!("{} comes as \"{kind}\", which Meccha cannot fetch yet", entry.name)),
             Source::Git(place) => place.clone(),
+            Source::Bundled(path) => Place { url: OWN_PLACE.into(), path: path.clone(), ..Default::default() },
             Source::Here(path) => {
                 let known = self.known()?.into_iter().find(|(n, _)| n == market).map(|(_, k)| k).ok_or("Its marketplace is not known here")?;
                 // The plugin as it was when the list was fetched.
@@ -281,7 +308,7 @@ impl Store {
             let mut hits: Vec<Found> = Vec::new();
             for (market, _) in self.known()?.into_iter().filter(|(m, _)| from.is_none_or(|f| f == m)) {
                 let list = self.market(&market)?;
-                hits.extend(list.entries.into_iter().filter(|e| e.name.eq_ignore_ascii_case(name)).map(|entry| Found { market: market.clone(), entry, installed: false }));
+                hits.extend(list.entries.into_iter().filter(|e| e.name.eq_ignore_ascii_case(name)).map(|entry| Found { market: market.clone(), entry, installed: false, share: 1.0 }));
             }
             return match &hits[..] {
                 [] => Err(format!("No marketplace here has {said}. Give its repository (owner/name) or address instead, or look with search")),
@@ -320,7 +347,10 @@ impl Store {
         } else {
             let into = git::scratch(&self.dir);
             let only: Vec<&str> = [place.path.as_str()].into_iter().filter(|p| !p.trim_start_matches("./").is_empty() && *p != ".").collect();
-            let commit = git::fetch(place, &only, &into)?;
+            let commit = match carried(place) {
+                Some(mark) => bundled::put(&place.path, &into).map(|_| mark)?,
+                None => git::fetch(place, &only, &into)?,
+            };
             let home = self.dir.join("cache").join(market).join(name).join(&commit[..commit.len().min(12)]);
             let put = (|| {
                 let _ = std::fs::remove_dir_all(&home);
@@ -364,6 +394,8 @@ impl Store {
         all.push(one.clone());
         all.sort_by_key(|i| i.id());
         self.save(&all)?;
+        // Its programs expect their folder to be there.
+        let _ = std::fs::create_dir_all(self.data(&one.id()));
         if let Some(old) = old.filter(|o| o.root != one.root) {
             self.discard(&old);
         }
@@ -411,6 +443,14 @@ impl Store {
             if let Wanted::Plugin { place: p, entry: e, .. } = self.from_market(&one.market, now)? {
                 (place, entry) = (p, e);
             }
+        }
+        // A list and its plugins in one repository: any change there is a new
+        // commit, so the version it names says whether this one changed.
+        if entry["source"].is_string() && entry["version"].is_string() && entry["version"] == one.entry["version"] {
+            return Ok(None);
+        }
+        if let Some(mark) = carried(&place) {
+            return Ok((mark != one.commit).then_some((place, entry)));
         }
         let commit = if place.sha.is_empty() { git::newest(&place)? } else { place.sha.clone() };
         if commit == one.commit {

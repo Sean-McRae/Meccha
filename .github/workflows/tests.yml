@@ -1,0 +1,60 @@
+# The whole test suite on Linux, in parts that run side by side, and a program
+# to try the version with. Branches under try/ are work on its way to main.
+name: Tests
+
+on:
+  push:
+    branches: [main, "try/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  tests:
+    name: ${{ matrix.part }}
+    # As old as the oldest system the program is tried on.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: library
+            run: cargo test --locked -p meccha --lib --no-fail-fast
+          - part: program
+            run: cargo test --locked -p meccha --bins --test '*' --no-fail-fast
+          - part: crates
+            run: cargo test --locked --workspace --exclude meccha --exclude meccha-browser --no-fail-fast
+          - part: browser
+            run: cargo test --locked -p meccha-browser --no-fail-fast -- --test-threads=1
+          - part: build
+            run: cargo build --locked --release -p meccha
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: tests-${{ matrix.part }}
+      - run: ${{ matrix.run }}
+      - if: matrix.part == 'build'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: meccha-linux
+          path: target/release/meccha
+          retention-days: 3

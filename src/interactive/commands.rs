@@ -1163,6 +1163,7 @@ pub(crate) async fn handle_slash(
         "compact" => compact_with_spinner(agent, color).await,
         "polish" => polish_command(agent, args, color).await?,
         "voice" => voice_command(args, color).await?,
+        "browser" => super::browser_ui::browser_command(args, color).await?,
         "swarm" => swarm_command(agent, args, color).await?,
         "appearance" => look_command(agent, args.trim(), line.trim(), color)?,
         "diff" if args.trim() == "mission" || args.trim() == "since" || args.trim().starts_with("since ") => {
@@ -1765,7 +1766,7 @@ pub(crate) async fn handle_slash(
         }
         other => {
             if let Some(command) = agent.runtime.loaded.commands.get(other).cloned() {
-                let prompt = expand_command_body(&command.body, args);
+                let prompt = crate::skill_text::command(&agent.tool_context(), &command, args).await;
                 run_one_interactive_turn_with(
                     agent,
                     &prompt,
@@ -1782,7 +1783,7 @@ pub(crate) async fn handle_slash(
                         color,
                     );
                 } else {
-                    let prompt = skill_invocation_prompt(&skill, args);
+                    let prompt = crate::skill_text::skill(&agent.tool_context(), &skill, args).await;
                     run_one_interactive_turn_with(
                         agent,
                         &prompt,

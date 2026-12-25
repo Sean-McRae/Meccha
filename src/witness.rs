@@ -31,8 +31,8 @@ struct Step<'a> {
     failed: bool,
 }
 
-fn steps(turn: &[Message]) -> Vec<Step<'_>> {
-    let blocks = || turn.iter().flat_map(|m| &m.content);
+fn steps<'a>(turn: impl Iterator<Item = &'a Message> + Clone) -> Vec<Step<'a>> {
+    let blocks = || turn.clone().flat_map(|m| &m.content);
     let results: BTreeMap<&str, (&str, bool)> = blocks().filter_map(|b| match b {
         Block::ToolResult { tool_use_id, content, is_error } => Some((tool_use_id.as_str(), (content.as_str(), *is_error))),
         _ => None,
@@ -68,7 +68,7 @@ fn clip(text: &str) -> String {
 }
 
 /// Files under `cwd` that were made or changed since `since`.
-fn changed(cwd: &Path, since: SystemTime) -> Vec<PathBuf> {
+pub(crate) fn changed(cwd: &Path, since: SystemTime) -> Vec<PathBuf> {
     ignore::WalkBuilder::new(cwd).max_depth(Some(4)).build().flatten().take(5_000)
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()) && e.metadata().ok().and_then(|m| m.modified().ok()).is_some_and(|m| m >= since))
         .map(|e| e.into_path()).take(60).collect()
@@ -99,7 +99,7 @@ fn broken(path: &Path) -> Option<String> {
 
 /// File names a request mentions. Names that read as an address or a
 /// library are left out.
-fn named(request: &str) -> Vec<&str> {
+pub(crate) fn named(request: &str) -> Vec<&str> {
     request.split(|c: char| c.is_whitespace() || "\"'`()[]{}<>,;:!?“”‘’«»".contains(c))
         .map(|w| w.trim_end_matches('.'))
         .filter(|w| {
@@ -118,7 +118,7 @@ fn there(cwd: &Path, name: &str) -> bool {
 /// What was seen that a finish may have missed: `messages` is the whole
 /// conversation, the turn at hand starts at `from`.
 pub fn facts(cwd: &Path, request: &str, messages: &[Message], from: usize, since: SystemTime) -> Vec<String> {
-    let steps = steps(&messages[from.min(messages.len())..]);
+    let steps = steps(messages[from.min(messages.len())..].iter());
     // Every call so far, also of earlier requests, and what it brought.
     let touched = |name: &str| messages.iter().flat_map(|m| &m.content).any(|b| match b {
         Block::ToolUse { input, .. } => input.to_string().contains(name),
@@ -186,7 +186,7 @@ pub fn facts(cwd: &Path, request: &str, messages: &[Message], from: usize, since
 }
 
 /// What runs when somebody starts it.
-fn is_program(name: &str) -> bool {
+pub(crate) fn is_program(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, e)| matches!(e.to_ascii_lowercase().as_str(), "py" | "sh" | "bash" | "ps1" | "rb" | "pl" | "php" | "lua" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "r" | "jl" | "go" | "rs" | "c" | "cc" | "cpp" | "java" | "kt" | "swift" | "cs"))
 }
 
@@ -200,32 +200,91 @@ fn takes_input(source: &str) -> bool {
     RE.get_or_init(|| regex::Regex::new(r#"(?i)<(button|input|select|textarea|form)\b|\bon(click|key(down|up|press)|input|submit|pointer\w+|mouse(down|up|move)|touch\w+)\b|['"](click|key(down|up|press)|pointer(down|up|move)|mouse(down|up|move)|touch(start|move|end))['"]"#).unwrap()).is_match(source)
 }
 
+/// The files written in these steps: which step, the path, the name.
+fn written<'a>(steps: &[Step<'a>]) -> Vec<(usize, &'a str, &'a str)> {
+    steps.iter().enumerate()
+        .filter(|(_, s)| !s.failed && matches!(s.name, "Write" | "Edit" | "MultiEdit" | "SymbolEdit"))
+        .filter_map(|(i, s)| { let path = s.input["file_path"].as_str()?; Some((i, path, name_of(path))) }).collect()
+}
+
+fn source(cwd: &Path, path: &str) -> String {
+    let path = crate::config::resolve_user_path(path, cwd);
+    std::fs::metadata(&path).ok().filter(|m| m.len() < 4 << 20).and_then(|_| std::fs::read_to_string(&path).ok()).unwrap_or_default()
+}
+
+/// Part of a page, where pages were written.
+fn is_web(name: &str, pages: bool) -> bool {
+    is_page(name) || (pages && [".js", ".mjs", ".ts", ".css"].iter().any(|e| name.ends_with(e)))
+}
+
+/// A command that opens pages itself, or runs a written program that does.
+fn drives(cwd: &Path, s: &Step, made: &[(usize, &str, &str)]) -> bool {
+    let drives = |text: &str| ["playwright", "puppeteer", "selenium", "webdriver", "cypress", "testing-library", "Input.dispatch"].iter().any(|w| text.contains(w));
+    s.name == "Bash" && (drives(&s.text) || made.iter().any(|(_, path, n)| s.text.contains(n) && drives(&source(cwd, path))))
+}
+
+fn opens(cwd: &Path, s: &Step, made: &[(usize, &str, &str)]) -> bool {
+    matches!(s.name, "Browser" | "Computer" | "Agent" | "Compare") || drives(cwd, s, made)
+}
+
+/// So many files, and so much written, is a lot to build on something
+/// nobody has seen work: at most models' speed a minute or more.
+const UNSEEN_WRITES: usize = 4;
+const UNSEEN_CHARS: usize = 16_000;
+
+/// While the work goes on: files a person will look at, or run, of which a
+/// lot was written since anything was last opened or run. `turn` is what
+/// happened since the request.
+pub fn not_opened_yet<'a>(cwd: &Path, turn: impl Iterator<Item = &'a Message> + Clone) -> Option<String> {
+    let steps = steps(turn);
+    let made = written(&steps);
+    if made.len() < UNSEEN_WRITES {
+        return None;
+    }
+    let pages = made.iter().any(|(_, _, n)| is_page(n));
+    let ran = |s: &Step| matches!(s.name, "Agent" | "Script" | "Repl" | "Terminal") || command(s).is_some_and(|c| !crate::shell::with_cwd(cwd, || crate::shell::is_read_only(c)));
+    let since = |web: bool| {
+        let last = steps.iter().rposition(|s| if web { opens(cwd, s, &made) } else { ran(s) });
+        let new: Vec<_> = made.iter().filter(|(i, _, n)| last.is_none_or(|l| *i > l) && if web { is_web(n, pages) } else { is_program(n) && !is_web(n, pages) }).collect();
+        let chars: usize = new.iter().map(|(i, _, _)| steps[*i].text.len()).sum();
+        if new.len() < UNSEEN_WRITES || chars < UNSEEN_CHARS {
+            return None;
+        }
+        let mut names: Vec<&str> = Vec::new();
+        new.iter().for_each(|(_, _, n)| if !names.contains(n) { names.push(n) });
+        let more = names.len().saturating_sub(8);
+        let list = names.iter().take(8).copied().collect::<Vec<_>>().join(", ") + &if more > 0 { format!(" and {more} more") } else { String::new() };
+        Some(match (web, last) {
+            (true, None) => format!("Written and not opened yet: {list}."),
+            (true, _) => format!("Written since anything was last opened: {list}."),
+            (false, None) => format!("Written and not run yet: {list}."),
+            (false, _) => format!("Written since anything was last run: {list}."),
+        })
+    };
+    since(true).filter(|_| pages).or_else(|| since(false))
+}
+
 /// What was made and not used once as the person will use it: seen, not
 /// supposed, and only what was made in this turn.
 fn never_used(cwd: &Path, steps: &[Step], last_run: usize, ran: bool, stale: &BTreeSet<&str>) -> Vec<String> {
-    let made: Vec<(usize, &str, &str)> = steps.iter().enumerate()
-        .filter(|(_, s)| !s.failed && matches!(s.name, "Write" | "Edit" | "MultiEdit" | "SymbolEdit"))
-        .filter_map(|(i, s)| { let path = s.input["file_path"].as_str()?; Some((i, path, name_of(path))) }).collect();
-    let source = |path: &str| std::fs::metadata(crate::config::resolve_user_path(path, cwd)).ok().filter(|m| m.len() < 4 << 20)
-        .and_then(|_| std::fs::read_to_string(crate::config::resolve_user_path(path, cwd)).ok()).unwrap_or_default();
+    let made = written(steps);
     let mut out = Vec::new();
     let pages: BTreeSet<&str> = made.iter().filter(|(_, _, n)| is_page(n)).map(|(_, _, n)| *n).collect();
-    let web = |n: &str| is_page(n) || (!pages.is_empty() && [".js", ".mjs", ".ts", ".css"].iter().any(|e| n.ends_with(e)));
+    let web = |n: &str| is_web(n, !pages.is_empty());
     let last_page = made.iter().filter(|(_, _, n)| web(n)).map(|(i, _, _)| *i).max();
     if let Some(last) = last_page {
         // Pressed or clicked in the browser, or by a program that drives one.
-        let drives = |text: &str| ["playwright", "puppeteer", "selenium", "webdriver", "cypress", "testing-library", "Input.dispatch"].iter().any(|w| text.contains(w));
         let acts = |s: &Step| match s.name {
             "Browser" => !s.failed && !crate::tools::browser::is_read_only(s.input) && crate::tools::browser::parse_call(s.input).is_ok_and(|c| !matches!(c.action.as_str(), "navigate" | "start" | "stop" | "js" | "evaluate" | "memory")),
-            "Bash" => drives(&s.text) || made.iter().any(|(_, path, n)| s.text.contains(n) && drives(&source(path))),
+            "Bash" => drives(cwd, s, &made),
             "Computer" | "Agent" => true,
             _ => false,
         };
-        let opened = steps.iter().any(|s| matches!(s.name, "Browser" | "Computer" | "Agent" | "Compare") || (s.name == "Bash" && acts(s)));
+        let opened = steps.iter().any(|s| opens(cwd, s, &made));
         let names = pages.iter().copied().collect::<Vec<_>>().join(", ");
         if !opened {
             out.push(format!("{names} was made and never opened."));
-        } else if !steps[last..].iter().any(acts) && made.iter().filter(|(_, _, n)| web(n)).map(|(_, p, _)| *p).collect::<BTreeSet<_>>().into_iter().any(|p| takes_input(&source(p))) {
+        } else if !steps[last..].iter().any(acts) && made.iter().filter(|(_, _, n)| web(n)).map(|(_, p, _)| *p).collect::<BTreeSet<_>>().into_iter().any(|p| takes_input(&source(cwd, p))) {
             let ever = steps.iter().any(acts);
             out.push(format!("{names} takes what a person presses, clicks or types, and {} in it{}.", if ever { "nothing was tried" } else { "nothing was ever pressed or clicked" }, if ever { " since its last change" } else { "" }));
         }
@@ -320,6 +379,26 @@ mod tests {
         assert!(said(&turn)[0].ends_with("nothing was tried in it since its last change."), "{:?}", said(&turn));
         turn.extend(call("6", "Bash", json!({"command": "node -e \"require('playwright')\""}), "ok", false));
         assert!(said(&turn).is_empty(), "{:?}", said(&turn));
+        // While the work goes on: said once a lot was built and nothing opened.
+        let early = |turn: &[Message]| not_opened_yet(cwd, turn.iter());
+        let long = "x();\n".repeat(1_200);
+        let mut turn = wrote("1", "index.html", "<script src=a.js></script>").to_vec();
+        for (id, name) in [("2", "a.js"), ("3", "b.js")] {
+            turn.extend(wrote(id, name, &long));
+        }
+        assert_eq!(early(&turn), None, "a small page is opened soon enough");
+        turn.extend(wrote("4", "c.js", &long));
+        assert_eq!(early(&turn).unwrap(), "Written and not opened yet: index.html, a.js, b.js, c.js.");
+        turn.extend(call("5", "Bash", json!({"command": "python3 -m http.server"}), "ok", false));
+        assert!(early(&turn).is_some(), "served is not seen");
+        turn.extend(call("6", "Browser", json!({"action": "shot"}), "ok", false));
+        assert_eq!(early(&turn), None);
+        for (id, name) in [("7", "a.js"), ("8", "a.js"), ("9", "b.js"), ("10", "c.js")] {
+            turn.extend(wrote(id, name, &long));
+        }
+        assert_eq!(early(&turn).unwrap(), "Written since anything was last opened: a.js, b.js, c.js.");
+        let turn: Vec<Message> = ["a.py", "b.py", "c.py", "d.py"].iter().flat_map(|n| wrote(n, n, &long)).collect();
+        assert_eq!(early(&turn).unwrap(), "Written and not run yet: a.py, b.py, c.py, d.py.");
         // A page to read needs no trying.
         let mut turn = wrote("1", "page.html", "<h1>Hello</h1>").to_vec();
         turn.extend(call("2", "Browser", json!({"action": "navigate", "url": "file:///x/page.html"}), "ok", false));

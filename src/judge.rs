@@ -35,53 +35,48 @@ pub struct Held {
     /// The newest picture the agent took of its own work, running or
     /// rendered: a page's opening says little about what comes after it.
     pub view: Option<PathBuf>,
-    /// Whether the browser is on a page of this computer.
-    local: bool,
     /// How the real ones read at a glance.
     glances: Option<Vec<[f64; 3]>>,
-}
-
-/// The page a browser call opens, wherever in the call it stands.
-fn opens(input: &Value) -> Option<bool> {
-    match input {
-        Value::Object(map) => map.iter().filter_map(|(k, v)| match v.as_str() {
-            Some(url) if k == "url" => Some(url.starts_with("file:") || url::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h == "localhost" || h == "[::1]" || h == "0.0.0.0" || h.starts_with("127."))).unwrap_or(false)),
-            _ => opens(v),
-        }).last(),
-        Value::Array(list) => list.iter().filter_map(opens).last(),
-        _ => None,
-    }
-}
-
-/// The agent looked at a picture of its own work: remember it as what there
-/// is to judge, and say how it reads beside the real ones where that is
-/// plainly different. Measured, no opinion.
-pub fn own_look(held: &std::sync::Mutex<Option<Held>>, tool: &str, input: &Value, image: Option<&Block>) -> Option<String> {
-    let mut guard = held.lock().unwrap();
-    let held = guard.as_mut()?;
-    if tool == "Browser" {
-        held.local = opens(input).unwrap_or(held.local);
-    }
-    let Some(Block::Image { source, .. }) = image else { return None };
-    let file = PathBuf::from(source);
-    let mine = match tool {
-        "Browser" => held.local,
-        "Read" => std::fs::metadata(&file).and_then(|m| m.modified()).is_ok_and(|t| t >= held.since) && !held.examples.contains(&file),
-        _ => false,
-    };
-    if !mine || !file.is_file() {
-        return None;
-    }
-    let examples = &held.examples;
-    let real = held.glances.get_or_insert_with(|| examples.iter().take(8).filter_map(|p| meccha_compare::glance(p)).collect());
-    let said = meccha_compare::at_a_glance(&std::fs::read(&file).ok()?, real);
-    held.view = Some(file);
-    (!said.is_empty()).then(|| format!("Measured beside the real ones ({}): {}. Meant so by what this view shows, or a fault?", held.what, said.join("; ")))
+    /// What was measured beside them last.
+    said: String,
 }
 
 impl Held {
     pub fn new(what: &str, examples: Vec<PathBuf>, alike: bool) -> Held {
-        Held { what: what.to_string(), examples, alike, since: SystemTime::now(), made: None, view: None, local: false, glances: None }
+        Held { what: what.to_string(), examples, alike, since: SystemTime::now(), made: None, view: None, glances: None, said: String::new() }
+    }
+
+    /// Written since these examples were found: the agent's own work.
+    pub fn is_newer(&self, written: Option<SystemTime>) -> bool {
+        written.is_some_and(|t| t >= self.since)
+    }
+
+    /// The agent looked at a picture of its own work: remember it as what
+    /// there is to judge, and say how the `whole` of it reads beside the real
+    /// ones where that is plainly different. Measured, no opinion, and not
+    /// the same thing twice in a row.
+    pub fn looked(&mut self, file: &Path, whole: Option<&[u8]>) -> Option<String> {
+        if is_seen(file) {
+            self.view = Some(file.to_path_buf());
+        }
+        let examples = &self.examples;
+        let real = self.glances.get_or_insert_with(|| examples.iter().take(8).filter_map(|p| meccha_compare::glance(p)).collect());
+        let said = meccha_compare::at_a_glance(whole?, real).join("; ");
+        if said == self.said {
+            return None;
+        }
+        self.said = said;
+        (!self.said.is_empty()).then(|| format!("Measured beside the real ones ({}): {}. Meant so by what this view shows, or a fault?", self.what, self.said))
+    }
+
+    /// The agent looked at a 3D file. Its sheet of many views is nothing to
+    /// hold against a picture of a real one: judged is one `view` of it, unless
+    /// the maker took a picture of this version.
+    pub fn looked_at_solid(&mut self, view: PathBuf) {
+        let made = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        if view.is_file() && self.view.as_deref().and_then(made) < made(&view) {
+            self.view = Some(view);
+        }
     }
 
     /// A new request in the same conversation: the examples stay for the piece
@@ -546,29 +541,6 @@ mod tests {
         assert_eq!((r.count, r.best.clone().unwrap().0), (61, PathBuf::from("b19")), "only a better one replaces the best");
         (0..STALE).for_each(|_| r.settle(Step::Even, copy("x")));
         assert!(!r.open());
-    }
-
-    #[test]
-    fn a_look_at_ones_own_running_work_is_what_is_judged_and_is_measured_beside_the_real_ones() {
-        let dir = tempfile::tempdir().unwrap();
-        let picture = |name: &str, tone: fn(u32, u32) -> [u8; 3]| {
-            let at = dir.path().join(name);
-            image::RgbImage::from_fn(96, 96, |x, y| image::Rgb(tone(x, y))).save(&at).unwrap();
-            at
-        };
-        let real: Vec<PathBuf> = ["a.png", "b.png", "c.png"].map(|n| picture(n, |x, y| [(x * 2) as u8, 90, (y * 2) as u8])).into();
-        let dark = picture("dark.png", |_, _| [2, 2, 2]);
-        let look = |p: &Path| Block::Image { media_type: "image/png".into(), data: String::new(), source: p.display().to_string(), width: 96, height: 96 };
-        let held = std::sync::Mutex::new(Some(Held::new("lamps", real.clone(), true)));
-        let go = |url: &str| own_look(&held, "Browser", &json!({"action": "batch", "params": {"steps": [{"action": "navigate", "params": {"url": url}}]}}), None);
-        let shot = |p: &Path| own_look(&held, "Browser", &json!({"action": "shot"}), Some(&look(p)));
-        go("https://example.com/lamps");
-        assert_eq!(shot(&dark), None, "a page of the web is not the agent's work");
-        go("http://127.0.0.1:8000/index.html");
-        let said = shot(&dark).unwrap();
-        assert!(said.contains("100% of it is almost black, of the real ones 0 to ") && said.contains("one even tone"), "{said}");
-        assert_eq!(held.lock().unwrap().as_ref().unwrap().result(dir.path()), Some(dark));
-        assert_eq!(shot(&real[0]), None, "like the real ones: nothing to say");
     }
 
     #[test]

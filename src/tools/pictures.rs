@@ -192,12 +192,10 @@ pub async fn gather(ctx: &ToolContext, query: &str, pages: &[String]) -> ToolOut
     ctx.state.read_files.lock().unwrap().extend(read);
     out.push_str("The ones that show the real thing are your references: Read one closely, Compare measures it exactly, and Compare with several of them as reference tells whether your own piece belongs with them; Paint with trace opens one as a scene you can build from. WebSearch or WebFetch with pictures on a better page finds more of one kind.");
     let sheet = pictures::sheet(&got.iter().map(|g| g.img.clone()).collect::<Vec<_>>());
-    let image = sheet.map(|png| {
-        let side = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap_or_default());
-        let (width, height) = (side(16), side(20));
+    let image = sheet.and_then(|png| {
         let path = dir.join("sheet.png");
         let _ = std::fs::write(&path, &png);
-        crate::provider::Block::Image { media_type: "image/png".into(), data: super::fs_tools::base64(&png), source: path.display().to_string(), width, height }
+        super::paint::attach(png, path.display().to_string())
     });
     ToolOutcome { output: out, is_error: false, image }
 }

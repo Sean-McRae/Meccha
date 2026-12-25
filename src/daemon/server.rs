@@ -58,14 +58,55 @@ enum Outcome {
     ProviderDown(String),
     Done(String),
     NeedsHuman(String),
+    /// The turn ended with the goal open and nothing only the user can
+    /// settle: it tries another way after a pause.
+    Stalled(String),
     Crash(String),
     /// A budget ran out during the turn.
     OverBudget,
 }
 
-/// Failed activations in a row, with nothing answered, before the user hears
-/// that the server is up but does not work.
+/// Failed activations in a row, with nothing answered, before the server
+/// counts as one that is up but does not work: the pauses grow from there.
 const MAX_OUTAGES: u32 = 12;
+
+/// Stalls in a row before the user hears of it. The mission goes on trying.
+const TELL_AFTER_STALLS: u32 = 4;
+/// The longest pause between two tries.
+const MAX_STALL_PAUSE_SECS: u64 = 6 * 3600;
+
+/// How long a mission pauses after its `n`th stall in a row with no new goal
+/// proven: a minute, then four times as long each time, up to six hours. A
+/// goal that cannot be met so costs a few turns a day.
+fn stall_pause(base: u64, n: u32) -> u64 {
+    base.saturating_mul(4u64.saturating_pow(n.saturating_sub(1).min(12))).min(MAX_STALL_PAUSE_SECS)
+}
+
+/// What only the user can settle in this ledger: decisions that cannot be
+/// undone and actions held for their permission.
+fn only_theirs(ledger: &crate::harness::Mission) -> Vec<String> {
+    let asked = ledger.ext.questions.iter().filter(|q| q.status == "awaiting_human").map(|q| format!("{} {}", q.id, q.question));
+    asked.chain(ledger.ext.pending_held().into_iter().map(|h| format!("{} {}", h.id, h.summary))).collect()
+}
+
+/// A turn that ended with the goal still open. The user is needed only when
+/// what is left is theirs to settle: the ledger says everything waits on it,
+/// or another try with it pending got no further.
+fn open_ended(record: &MissionRecord, ledger: Option<&crate::harness::Mission>, why: String) -> Outcome {
+    let Some(ledger) = ledger else { return Outcome::Stalled(why) };
+    // Ended by their word, by its own budget or by an audit that found the
+    // goal cannot be met as it stands: only they can change that.
+    if matches!(ledger.status.as_str(), "stopped" | "paused" | "impossible") {
+        let said = ledger.outcome.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
+        return Outcome::NeedsHuman(if ledger.status == "impossible" { format!("the audit found the goal cannot be met as it stands: {said}") } else { why });
+    }
+    let theirs = only_theirs(ledger);
+    let no_further = record.stalls > 0 && ledger.done_criteria() <= record.proven;
+    if !theirs.is_empty() && (no_further || crate::mission::blocked_on_human(ledger)) {
+        return Outcome::NeedsHuman(format!("only you can settle what is left: {}", theirs.join("; ")));
+    }
+    Outcome::Stalled(why)
+}
 
 struct Live {
     abort: tokio::task::AbortHandle,
@@ -506,7 +547,7 @@ impl Daemon {
         let store = crate::talk::store_for(&record.cwd);
         let name = crate::talk::keep_steward(&store, &session_id, record.talk_name.as_deref());
         self.update(&id, |r| r.talk_name = Some(name));
-        let prompt = match &activation {
+        let mut prompt = match &activation {
             Activation::Start if fresh => mission::start_prompt(&record.goal),
             Activation::Start => mission::restart_prompt(&record.goal, false, &recovered),
             Activation::Restart { cold } if fresh || *cold => mission::restart_prompt(&record.goal, true, &recovered),
@@ -547,6 +588,9 @@ impl Daemon {
                 !matches!(me.verdict(&record, &spent()), Verdict::Within)
             })
         });
+        if let Some(more) = self.another_way(&record, &agent).await {
+            prompt.push_str(&format!("\n\n{more}"));
+        }
         let result = agent.run_turn(&prompt, &Some(tx)).await;
         self.turn_started.lock().unwrap().remove(&id);
         let _ = forward.await;
@@ -577,27 +621,59 @@ impl Daemon {
             // Up when asked, down for every request: waiting will not help.
             let outages = self.update(&id, |r| r.outages += 1).map(|r| r.outages).unwrap_or(0);
             if outages > MAX_OUTAGES {
-                self.update(&id, |r| r.outages = 0);
-                return Outcome::NeedsHuman(format!("the model server failed {outages} times in a row: {}", result.result.lines().next().unwrap_or("no answer")));
+                return Outcome::Stalled(format!("the model server failed {outages} times in a row: {}", result.result.lines().next().unwrap_or("no answer")));
             }
             return Outcome::ProviderDown(base_url);
         }
+        let ledger = agent.harness_state().mission;
         match result.subtype.as_str() {
             "success" => {
-                let done = !record.ledger || agent.harness_state().mission.map(|m| m.status == "done").unwrap_or(false);
+                let done = !record.ledger || ledger.as_ref().is_some_and(|m| m.status == "done");
                 if done {
                     Outcome::Done(result.result)
                 } else if over_budget {
                     Outcome::OverBudget
                 } else if let Some(gap) = first_gap(&result.result) {
-                    Outcome::NeedsHuman(format!("the audit still finds something missing: {gap}"))
+                    open_ended(&record, ledger.as_ref(), format!("the audit still finds something missing: {gap}"))
                 } else {
-                    Outcome::NeedsHuman("It stopped before finishing. Tell it what to do next, or resume".to_string())
+                    open_ended(&record, ledger.as_ref(), "it stopped before finishing".to_string())
                 }
             }
             "error_during_execution" => Outcome::Crash(result.result),
+            // The turn ended, not the work.
+            "error_max_turns" | "error_empty_response" | "error_invalid_output" if !over_budget => {
+                open_ended(&record, ledger.as_ref(), result.result.lines().next().unwrap_or("the turn ended").to_string())
+            }
             _ => Outcome::NeedsHuman(result.result.lines().next().unwrap_or("stopped").to_string()),
         }
+    }
+
+    /// What a mission that stalled is told as it starts again: how the last
+    /// try ended, not to repeat it, and from the second stall on what
+    /// independent advisers would try instead.
+    async fn another_way(&self, record: &MissionRecord, agent: &Agent) -> Option<String> {
+        if record.stalls == 0 {
+            return None;
+        }
+        // It called itself blocked with nothing only the user can settle.
+        if let Some(m) = agent.state.mission.lock().unwrap().as_mut().filter(|m| m.status == "blocked" && only_theirs(m).is_empty()) {
+            m.status = "active".into();
+            m.touch();
+        }
+        let why = record.stalled_on.as_str();
+        if record.outages > 0 {
+            return Some(format!("<stalled>\nThe last try ended because {why}. Go on from the ledger.\n</stalled>"));
+        }
+        let open = agent.harness_state().open_work_lines();
+        let mut out = format!("<stalled>\nThis mission stopped short of its goal {} in a row, the last time because {why}. Do not repeat what was tried: read the ledger and the workspace, find out what really stands in the way, and take another way.\n", if record.stalls == 1 { "once".to_string() } else { format!("{} times", record.stalls) });
+        if record.stalls > 1 {
+            let ways = crate::mission::collective::other_ways(&agent.tool_context(), &record.goal, &open, why).await;
+            if !ways.is_empty() {
+                out.push_str(&format!("Advisers who looked at it on their own, none seeing the others' answers, would try this. Weigh it against what you see:\n{}\n", ways.join("\n")));
+            }
+        }
+        out.push_str("If something left truly takes the user (permission, credentials, money, a decision that cannot be undone), ask exactly that with AskUserQuestion, impact critical, reversible false, naming the criteria it blocks. Nothing else waits for them.\n</stalled>");
+        Some(out)
     }
 
     fn pace(&self, id: &str) -> Option<String> {
@@ -686,6 +762,34 @@ impl Daemon {
                     r.set_status(Status::NeedsHuman, &why);
                 }) {
                     super::notify::notify(super::notify::Kind::Escalation, "Meccha mission needs you", &format!("{}: {why}", r.goal));
+                }
+            }
+            Outcome::Stalled(why) => {
+                let proven = self.mission(id).and_then(|r| self.ledger(&r)).map_or(0, |m| m.done_criteria());
+                let base = self.config.stall_pause_secs;
+                let stalled = self.update(id, |r| {
+                    r.stalls = if proven > r.proven { 1 } else { r.stalls + 1 };
+                    r.proven = r.proven.max(proven);
+                    r.stalled_on = why.clone();
+                    let secs = stall_pause(base, r.stalls);
+                    let at = (chrono::Utc::now() + chrono::Duration::seconds(secs as i64)).to_rfc3339();
+                    r.waits = vec![Wait {
+                        id: "another-try".into(),
+                        condition: Condition::Time { at, boot: wake::BootDeadline::after(secs) },
+                        reason: why.clone(),
+                        then: Then::Park,
+                        registered_at: super::now_iso(),
+                        last_checked: 0,
+                    }];
+                    r.parked = Some(mission::snapshot(&r.cwd, r.session_dir.as_deref(), &r.model));
+                    r.set_status(Status::Parked, &format!("{why} · tries another way in {}", crate::mission::short_duration(secs as i64)));
+                });
+                if let Some(r) = stalled.filter(|r| r.stalls == TELL_AFTER_STALLS) {
+                    super::notify::notify(
+                        super::notify::Kind::Warning,
+                        "A Meccha mission is not getting further",
+                        &format!("{}: {why}. It keeps trying other ways, less and less often; a word from you may help.", r.goal),
+                    );
                 }
             }
             Outcome::OverBudget => {
@@ -975,6 +1079,7 @@ impl Daemon {
                 return Ok(());
             }
             self.update(id, |r| {
+                r.stalls = 0;
                 r.event("steer", text.to_string());
                 if r.status == Status::NeedsHuman || r.status == Status::Done {
                     r.status = Status::Parked;
@@ -1024,6 +1129,7 @@ impl Daemon {
         }
         self.update(id, |r| {
             r.crashes.clear();
+            r.stalls = 0;
             r.status = Status::Parked;
         });
         self.activate(id, Activation::Wake(vec!["The human resumed the mission".to_string()]));
@@ -1854,6 +1960,66 @@ mod tests {
         let report = "Long-horizon note: …\n\nAUDIT: NOT MET\nGaps:\n- `cargo test` fails in parser::tests\n- no docs";
         assert_eq!(first_gap(report).as_deref(), Some("`cargo test` fails in parser::tests"));
         assert!(first_gap("AUDIT: MET\n- all good").is_none() && first_gap("done").is_none());
+    }
+
+    #[test]
+    fn pauses_grow_and_only_what_is_the_users_waits_for_them() {
+        assert_eq!([1, 2, 3, 4, 5, 6, 40].map(|n| stall_pause(60, n)), [60, 240, 960, 3840, 15360, 21600, 21600]);
+        let mut record = MissionRecord::new(&spec(Path::new("/w")));
+        let mut ledger = crate::harness::Mission::new("Ship it");
+        let stalls = |o: Outcome| matches!(o, Outcome::Stalled(_));
+        assert!(stalls(open_ended(&record, None, "x".into())));
+        assert!(stalls(open_ended(&record, Some(&ledger), "x".into())));
+        // Blocked in its own words, with nothing that is the user's.
+        ledger.status = "blocked".into();
+        assert!(stalls(open_ended(&record, Some(&ledger), "x".into())));
+        // A push held for them: one more try, then it is theirs.
+        ledger.status = "active".into();
+        crate::mission::hold(&mut ledger, "h1", "Bash", &json!({"command": "git push"}), "pushes to a remote", Default::default());
+        assert!(stalls(open_ended(&record, Some(&ledger), "x".into())));
+        record.stalls = 1;
+        match open_ended(&record, Some(&ledger), "x".into()) {
+            Outcome::NeedsHuman(why) => assert!(why.contains("only you can settle") && why.contains("git push"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        ledger.ext.held.clear();
+        assert!(stalls(open_ended(&record, Some(&ledger), "x".into())));
+        ledger.status = "impossible".into();
+        assert!(matches!(open_ended(&record, Some(&ledger), "x".into()), Outcome::NeedsHuman(_)));
+    }
+
+    #[tokio::test]
+    async fn a_mission_that_stops_short_tries_another_way_with_advice_instead_of_calling_the_user() {
+        super::super::notify::silence_for_tests();
+        let (work, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let server = MockServer::start(Vec::new()).await;
+        // It gives up at once, every time; its advisers have an idea.
+        *server.router.lock().unwrap() = Some(Box::new(|body: &Value| {
+            let first = body["messages"].to_string();
+            Some(Reply::Text(if first.contains("You are adviser") { "Use the prebuilt weights: they need no training.".into() } else { "I stop here.".into() }))
+        }));
+        let mut config = test_config();
+        config.stall_pause_secs = 1;
+        let daemon = Daemon::new(state.path().into(), config, factory(server.url.clone()), crate::swarm::Pool::new(1));
+        let mut wanted = spec(work.path());
+        wanted.ledger = true;
+        let id = daemon.submit(wanted).unwrap().id;
+        let first = until(&daemon, &id, Status::Parked, 60).await;
+        assert_eq!((first.stalls, first.attention.is_none()), (1, true), "{:?}", first.events);
+        assert!(matches!(first.waits[0].condition, Condition::Time { .. }));
+        assert!(first.events.iter().any(|e| e.text.contains("tries another way")), "{:?}", first.events);
+        assert!(!daemon.attention().iter().any(|i| i.needs_you()), "nothing is asked of the user");
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while daemon.mission(&id).unwrap().stalls < 3 {
+            assert!(Instant::now() < deadline, "{:?}", daemon.mission(&id).unwrap().events);
+            daemon.tick().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let bodies: Vec<String> = server.bodies.lock().unwrap().iter().map(|b| b["messages"].to_string()).collect();
+        assert!(bodies.iter().any(|b| b.contains("stopped short of its goal once in a row") && b.contains("take another way")), "the second try hears why");
+        assert!(bodies.iter().any(|b| b.contains("<stalled>") && b.contains("Use the prebuilt weights")), "the third hears its advisers");
+        daemon.stop(&id).unwrap();
+        let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
     }
 
     #[tokio::test]

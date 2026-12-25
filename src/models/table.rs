@@ -84,7 +84,9 @@ pub struct ServerFacts {
 }
 
 impl Detect {
-    fn is_empty(&self) -> bool {
+    /// Told by no sign of its own: at most every server of one protocol,
+    /// which says how to speak to it and not what it is.
+    pub fn is_empty(&self) -> bool {
         self.hosts.is_empty() && self.ports.is_empty() && self.owned_by.is_empty() && self.fields.is_empty() && !self.props
     }
 

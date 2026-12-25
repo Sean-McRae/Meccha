@@ -212,6 +212,8 @@ impl Item {
             },
             Kind::Held => format!("Held: {}", self.title),
             Kind::Talk => format!("{} · {}", self.agent, self.title),
+            // A question in its own dialog, not the mission's.
+            Kind::Permission if !self.header.is_empty() => format!("{}: {}", self.header, self.title),
             Kind::Permission => format!("Permission: {}", self.title),
             Kind::Escalation | Kind::Budget => self.title.clone(),
             Kind::Review => format!("Ready for review · {}", self.title),
@@ -596,6 +598,15 @@ impl Drop for PermissionWait {
 /// Register the open permission dialog for `target` (`Bash(cargo bench)`)
 /// asked by `agent` ("" for the main agent).
 pub fn permission_waiting(target: &str, agent: &str) -> PermissionWait {
+    dialog_waiting("", target, agent)
+}
+
+/// The same for an open question dialog.
+pub fn question_waiting(question: &str) -> PermissionWait {
+    dialog_waiting("Question", question, "")
+}
+
+fn dialog_waiting(header: &str, target: &str, agent: &str) -> PermissionWait {
     let id = format!("perm:{}", PERMISSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let item = Item {
         id: id.clone(),
@@ -603,7 +614,7 @@ pub fn permission_waiting(target: &str, agent: &str) -> PermissionWait {
         mission: String::new(),
         agent_id: if agent.is_empty() { MAIN.to_string() } else { agent.to_string() },
         agent: if agent.is_empty() { MAIN.to_string() } else { agent.to_string() },
-        header: String::new(),
+        header: header.to_string(),
         title: clip(target, 200),
         detail: target.to_string(),
         reason: String::new(),

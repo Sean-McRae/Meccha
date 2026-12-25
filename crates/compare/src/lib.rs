@@ -8,6 +8,7 @@
 //! real ones and says where it falls outside what they share. The kind of file decides how ([`Kind`]); the caller never
 //! has to say what the work is about.
 
+mod copies;
 mod data;
 mod folder;
 mod picture;
@@ -16,6 +17,8 @@ mod sound;
 mod text;
 
 use std::path::{Path, PathBuf};
+
+pub use copies::originals;
 
 /// Several pictures of any size in one, to look at together.
 pub fn contact_sheet(files: &[&[u8]]) -> Option<Vec<u8>> {
@@ -213,6 +216,19 @@ pub fn glance(path: &Path) -> Option<[f64; 3]> {
 pub fn row(pictures: &[Vec<u8>]) -> Option<Vec<u8>> {
     let all: Vec<&[u8]> = pictures.iter().map(Vec::as_slice).collect();
     if all.last().is_some_and(|p| all.len() > 1 && picture::is_large(p)) { picture::tiles(&all) } else { picture::line_up(&all) }
+}
+
+pub use picture::Change;
+
+/// Pictures beside each other in one small one, to see at once how they
+/// differ: the file, its type, width and height. At most about 530 tokens.
+pub fn glimpse(pictures: &[Vec<u8>]) -> Option<(Vec<u8>, &'static str, u32, u32)> {
+    picture::glimpse(&pictures.iter().map(Vec::as_slice).collect::<Vec<_>>())
+}
+
+/// What a person can see differ between two looks at one thing.
+pub fn change(before: &[u8], now: &[u8]) -> Option<Change> {
+    picture::change(before, now)
 }
 
 fn mix(seed: u64, text: &str) -> u64 {
@@ -474,5 +490,67 @@ mod tests {
         let florid = "Notwithstanding the considerable, multifaceted and unquestionably transformative undertaking which our organization has embarked upon, there nevertheless remain, as one might reasonably anticipate, innumerable opportunities for comprehensive enhancement!".repeat(6);
         let off = compare_with_examples(&real, &dir.put("florid.md", florid)).unwrap();
         assert!(!off.fits && off.text.contains("words in a sentence"), "{}", off.text);
+    }
+
+    #[test]
+    fn two_looks_at_one_thing_say_what_a_person_would_see_change() {
+        // A page: a dark box with a line of marks on a light ground.
+        let page = |ink: [u8; 3], x0: u32, grain: u8| {
+            png(&RgbaImage::from_fn(960, 600, |x, y| {
+                let [r, g, b] = match (x, y) {
+                    _ if (x0..x0 + 200).contains(&x) && (100..220).contains(&y) => if x / 5 % 2 == 0 { ink } else { [250, 250, 250] },
+                    _ => [225, 228, 230],
+                };
+                let n = if grain > 0 { (x * 31 + y * 17) as u8 % grain } else { 0 };
+                Rgba([r + n, g + n, b + n, 255])
+            }))
+        };
+        let before = page([40, 60, 90], 300, 0);
+        assert_eq!(change(&before, &before).unwrap().share, 0.0);
+        assert_eq!(change(&before, &page([40, 60, 90], 300, 3)).unwrap().share, 0.0, "grain nobody sees");
+        let tones = change(&before, &page([140, 30, 40], 300, 0)).unwrap();
+        assert!(tones.tones && tones.area == [300, 96, 198, 126] && (0.03..0.06).contains(&tones.share), "{tones:?}");
+        let moved = change(&before, &page([40, 60, 90], 322, 0)).unwrap();
+        assert!(!moved.tones && moved.share > 0.0, "{moved:?}");
+        // One pixel of a small drawing is seen; of a large one it is not.
+        let mut dot = figure();
+        dot.put_pixel(6, 10, Rgba([0, 0, 255, 255]));
+        assert_eq!(change(&png(&figure()), &png(&dot)).unwrap().area, [6, 10, 1, 1]);
+        assert_eq!(change(&png(&figure()), &before).unwrap().was, Some((20, 30)));
+        assert!(change(b"no picture", &before).is_none());
+    }
+
+    #[test]
+    fn a_glimpse_is_small_whatever_the_pictures_are() {
+        let photo = |w: u32, h: u32| png(&RgbaImage::from_fn(w, h, |x, y| Rgba([(x / 5) as u8, (y / 4) as u8, ((x * y) / 900) as u8, 255])));
+        let (_, kind, w, h) = glimpse(&[photo(1600, 900), photo(700, 1000), photo(1280, 720), photo(1280, 720)]).unwrap();
+        assert_eq!(kind, "image/jpeg");
+        assert!(w > h && w * h <= 400_000 && w < 900, "two by two: {w}×{h}");
+        let (_, _, w, h) = glimpse(&[photo(1600, 900), photo(400, 900), photo(400, 900)]).unwrap();
+        assert!(w * h <= 400_000 && h > 300, "tall ones in a row: {w}×{h}");
+        let (bytes, kind, w, h) = glimpse(&[png(&figure()), png(&enlarge(&figure(), 9))]).unwrap();
+        assert!(kind == "image/png" && w * h <= 400_000 && h > 250, "small ones enlarged: {w}×{h}");
+        assert!(image::load_from_memory(&bytes).is_ok());
+    }
+
+    /// What a look costs: `cargo test --release -p meccha-compare cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn cost() {
+        // A rendered scene as a browser saves it: light, shapes, grain.
+        let scene = |seed: u32| {
+            png(&RgbaImage::from_fn(1280, 800, |x, y| {
+                let grain = ((x * 7919 + y * 104_729 + seed).wrapping_mul(2_654_435_761) >> 28) as u8;
+                let wall = if (x / 40 + y / 50 + seed) % 3 == 0 { 70 } else { 10 };
+                Rgba([(x / 9) as u8 + grain + wall, (y / 6) as u8 + grain, ((x + y) / 12) as u8 + wall, 255])
+            }))
+        };
+        let (real, before, now) = ([scene(1), scene(2)], scene(3), scene(4));
+        let start = std::time::Instant::now();
+        let change = change(&before, &now).unwrap();
+        println!("change: {:?}, {change:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        let (bytes, _, w, h) = glimpse(&[real[0].clone(), real[1].clone(), before, now.clone()]).unwrap();
+        println!("row: {:?}, {w}×{h}, {} tokens, {} bytes as sent; the picture itself {}", start.elapsed(), w * h / 750, bytes.len() * 4 / 3, now.len() * 4 / 3);
     }
 }

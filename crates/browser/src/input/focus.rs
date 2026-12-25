@@ -22,6 +22,33 @@ use super::super::traits::{ActionCtx, ActionError};
 use super::frames::frame_world;
 use super::targeting::{cdp_for, send};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::Duration;
+
+/// Longest wait for a page to draw one frame: a busy machine without a graphics
+/// card takes over half a second for one. Where none came last time, as in a
+/// frame scrolled out of sight, the next wait is short.
+const DRAWN_PATIENCE: [Duration; 2] = [Duration::from_millis(150), Duration::from_secs(2)];
+static DREW: AtomicBool = AtomicBool::new(true);
+
+/// Wait until the page has drawn its next frame. A game looks at its keys and
+/// buttons once per frame, so what was pressed and let go between two frames
+/// never happened to it, and how long a frame takes is the page's business:
+/// 16 ms for one, 200 ms for a scene drawn without a graphics card. A hidden
+/// page draws nothing and is not waited for.
+pub async fn drawn(cdp: &CdpClient, session_id: &str, context_id: Option<i64>) {
+    let mut p = json!({
+        "expression": "document.hidden || new Promise((r) => requestAnimationFrame(() => r(true)))",
+        "awaitPromise": true,
+        "returnByValue": true,
+    });
+    if let Some(id) = context_id {
+        p["contextId"] = json!(id);
+    }
+    let patience = DRAWN_PATIENCE[DREW.load(Relaxed) as usize];
+    let came = tokio::time::timeout(patience, send(cdp, "Runtime.evaluate", p, Some(session_id))).await;
+    DREW.store(came.is_ok(), Relaxed);
+}
 
 /// Verbatim.
 pub const FOCUS_SUMMARY_JS: &str = r"(() => { const a = document.activeElement; if (!a || a === document.body) return 'BODY (nothing focused)';
@@ -52,6 +79,11 @@ impl KeySession {
     /// a no-op for the main document. CDP errors propagate.
     pub async fn refocus(&self) -> Result<(), ActionError> {
         self.refocus_for(1).await
+    }
+
+    /// [`drawn`], for the document the keys go to.
+    pub async fn drawn(&self) {
+        drawn(&self.cdp, &self.session_id, self.refocus.as_ref().map(|r| r.context_id)).await;
     }
 
     /// [`KeySession::refocus`], guarding the next `events` key events (2 for

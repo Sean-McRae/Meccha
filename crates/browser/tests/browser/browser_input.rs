@@ -1275,13 +1275,15 @@ async fn visual_change_screenshot_and_batch() {
         }
     };
     let (cx, cy) = center(&rig).await;
+    let set_off = std::time::Instant::now();
     rig.js("window.__mecchaTriggerColorChange(1500)").await;
     let r = rig
         .act_json("wait_for_visual_change", json!({"x": cx, "y": cy, "w": 20, "h": 20, "timeout_seconds": 60, "threshold": 30}))
         .await;
     assert!(r["changed"] == true, "{r}");
-    // Woken by the change 1.5 s in, not by the timeout.
-    assert!((1200.0..=30_000.0).contains(&f(&r["elapsed_ms"])), "{r}");
+    // Woken by the change 1.5 s in, not before and not by the timeout. (Its
+    // own clock starts later, when the first picture is there.)
+    assert!(set_off.elapsed() >= Duration::from_millis(1500) && f(&r["elapsed_ms"]) <= 30_000.0, "{r}");
     assert!(f(&r["after"][1]) - f(&r["before"][1]) > 50.0, "{r}");
     let keys: Vec<&String> = r.as_object().unwrap().keys().collect();
     assert_eq!(keys, ["changed", "elapsed_ms", "before", "after"]);
@@ -1453,6 +1455,32 @@ async fn visual_change_screenshot_and_batch() {
     let e = rig.action("batch").run(&ctx, json!({"steps": []}).as_object().cloned().unwrap()).await.unwrap_err();
     assert_eq!(e.to_string(), "RuntimeError: batch is unavailable: no step dispatcher was wired up");
 
+    rig.shutdown().await;
+}
+
+/// A game that looks at its keys and buttons once per frame, and takes 120 ms
+/// for a frame, as 3D without a graphics card does: no press falls between two
+/// frames, and two presses are two.
+#[tokio::test]
+async fn a_slow_game_misses_no_press() {
+    let Some(rig) = Rig::start().await else { return };
+    rig.fixture("widget.html").await;
+    rig.js(
+        "(() => { const s = window.game = {z: 0, b: 0}, down = {}, was = {}; \
+addEventListener('keydown', (e) => { down[e.key] = true; }, true); addEventListener('keyup', (e) => { down[e.key] = false; }, true); \
+addEventListener('mousedown', () => { down.b = true; }, true); addEventListener('mouseup', () => { down.b = false; }, true); \
+const frame = () => { for (const k of ['z', 'b']) { if (down[k] && !was[k]) s[k]++; was[k] = down[k]; } \
+const t = performance.now(); while (performance.now() - t < 120); requestAnimationFrame(frame); }; requestAnimationFrame(frame); })()",
+    )
+    .await;
+    for _ in 0..4 {
+        rig.act("key_press", json!({"key": "z"})).await.unwrap();
+    }
+    rig.act("key_down", json!({"key": "z"})).await.unwrap();
+    rig.act("key_up", json!({"key": "z"})).await.unwrap();
+    rig.act("mouse_click", json!({"x": 400, "y": 300})).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(rig.js("JSON.stringify(window.game)").await, r#"{"z":5,"b":1}"#);
     rig.shutdown().await;
 }
 

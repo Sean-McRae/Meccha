@@ -4,7 +4,7 @@
     "name": "Meccha",
     "url": "https://github.com/Sean-McRae/Meccha"
   },
-  "description": "Plugins checked to work in Meccha. Each is somebody else's work, at the exact version that was checked.",
+  "description": "Plugins checked to work in Meccha. Most are somebody else's work, at the exact version that was checked; the rest are Meccha's own.",
   "plugins": [
     {
       "name": "z-image-turbo",
@@ -786,6 +786,334 @@
           }
         }
       }
+    },
+    {
+      "name": "game-studios",
+      "description": "From an idea to a playable game: asks what you want, builds a first version for the browser, then helps it grow with a studio of 49 helpers for design, code, art, sound and testing, also for Godot, Unity and Unreal. Large; it copies its own folder into your project when it starts. Its automatic checks are not switched on.",
+      "category": "games",
+      "keywords": [
+        "game",
+        "prototype",
+        "studio",
+        "design",
+        "level",
+        "story",
+        "testing",
+        "godot",
+        "unity",
+        "unreal"
+      ],
+      "license": "MIT",
+      "homepage": "https://github.com/Donchitos/Claude-Code-Game-Studios",
+      "source": {
+        "source": "github",
+        "repo": "Donchitos/Claude-Code-Game-Studios",
+        "sha": "abc0de79d6ceb0b5d7aa693945849b3937afbe6a"
+      }
+    },
+    {
+      "name": "unity",
+      "description": "Build and change a game in a running Unity editor: scenes, objects, scripts, materials, tests and pictures of the result. Needs Unity 2021.3 or newer (its own licence) and uv; the project also needs the package https://github.com/CoplayDev/unity-mcp.git?path=/MCPForUnity#v10.3.0. The server's usage reports are switched off here; the package in Unity has a switch of its own.",
+      "category": "games",
+      "keywords": [
+        "unity",
+        "game",
+        "scene",
+        "script",
+        "editor",
+        "c#"
+      ],
+      "license": "MIT",
+      "homepage": "https://github.com/CoplayDev/unity-mcp",
+      "source": {
+        "source": "git-subdir",
+        "url": "CoplayDev/unity-mcp",
+        "path": "unity-mcp-skill",
+        "sha": "504ac098d1e97062a31e7a8c30707e83c7e7722c"
+      },
+      "mcpServers": {
+        "unity": {
+          "command": "uvx",
+          "args": [
+            "--from",
+            "mcpforunityserver==10.3.0",
+            "mcp-for-unity",
+            "--transport",
+            "stdio"
+          ],
+          "env": {
+            "DISABLE_TELEMETRY": "true"
+          }
+        }
+      }
+    },
+    {
+      "name": "explainer-video",
+      "description": "Explaining videos drawn by code in 132 looks modelled on well-known YouTube channels, with a narrator, captions and sound. Needs Node, FFmpeg and Python. For its first film it downloads its newest version, about 230 MB, so that part is not held at the checked one. The narrator uses an online Microsoft voice unless you choose otherwise.",
+      "category": "video",
+      "keywords": [
+        "explain",
+        "video",
+        "youtube",
+        "animation",
+        "narration",
+        "thumbnail",
+        "shorts"
+      ],
+      "license": "MIT",
+      "homepage": "https://github.com/doorlessai/explainer-video",
+      "source": {
+        "source": "git-subdir",
+        "url": "doorlessai/explainer-video",
+        "path": "skills",
+        "sha": "54f8e68ff3c52dd3625be3bac966ed9ecfcc5336"
+      }
+    },
+    {
+      "name": "lemo-opuscar",
+      "description": "Short films made entirely by code in 99 styles, from oil paint and watercolour to neon and satellite pictures, with music and a narrator. Films you make are yours, also for sale; its guides may not be resold (CC BY-NC). Needs Node 20, FFmpeg 7 and Python 3.11. It downloads its newest library (about 16 MB), a browser and packages when first used, and a film takes 30 to 60 minutes.",
+      "category": "video",
+      "keywords": [
+        "film",
+        "video",
+        "animation",
+        "style",
+        "painting",
+        "story",
+        "music"
+      ],
+      "license": "MIT AND CC-BY-NC-4.0",
+      "homepage": "https://github.com/lemomo-ai/lemo-opuscar",
+      "source": {
+        "source": "git-subdir",
+        "url": "lemomo-ai/lemo-opuscar",
+        "path": "plugin",
+        "sha": "439b98af08b04400f8fd8a8dd19cd773c0c96532"
+      }
+    },
+    {
+      "name": "ai-motion-studio",
+      "description": "A guide to free tools for moving pictures: which one for titles, charts, 3D shots, cutting, subtitles or splitting music, with small starting points and scripts that finish a video for the web. Its installer fetches each tool's newest version; some tools it names are not free for business, and it says which.",
+      "category": "video",
+      "keywords": [
+        "motion",
+        "video",
+        "titles",
+        "subtitles",
+        "editing",
+        "export",
+        "stems",
+        "3d"
+      ],
+      "license": "MIT",
+      "homepage": "https://github.com/gmidave/ai-motion-studio",
+      "source": {
+        "source": "github",
+        "repo": "gmidave/ai-motion-studio",
+        "sha": "749a2ed51f5e18c78816aa4c536bf24c218c3e25"
+      }
+    },
+    {
+      "name": "openmotion",
+      "description": "Motion videos you can go on editing in a visual studio in the browser: from a template, from your idea, or after a video you like. Works with its own program running on this computer (Node 22.18 or newer, about 250 MB before packages) or with an account at its online service, which it suggests first. It reports usage unless OPENMOTION_TELEMETRY=0 is set.",
+      "category": "video",
+      "keywords": [
+        "motion",
+        "video",
+        "template",
+        "studio",
+        "edit",
+        "animation"
+      ],
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/nexu-io/openmotion",
+      "source": {
+        "source": "git-subdir",
+        "url": "nexu-io/openmotion",
+        "path": "skills",
+        "sha": "ce1962a7ffdfd0d911e898508786a9c339bd5499"
+      },
+      "mcpServers": {
+        "openmotion": {
+          "type": "http",
+          "url": "http://127.0.0.1:4173/mcp"
+        }
+      }
+    },
+    {
+      "name": "phaser",
+      "description": "2D games for the browser with Phaser 4, by its makers: 33 guides, each checked against the engine, from first scene to physics, maps, sound, touch and effects, and moving a game over from Phaser 3.",
+      "category": "games",
+      "keywords": [
+        "phaser",
+        "2d",
+        "game",
+        "browser",
+        "platformer",
+        "sprite",
+        "tilemap",
+        "arcade"
+      ],
+      "license": "MIT",
+      "homepage": "https://github.com/phaserjs/phaser",
+      "source": {
+        "source": "git-subdir",
+        "url": "phaserjs/phaser",
+        "path": "skills",
+        "sha": "f23171b8caf432b53c2600fe4bfdb40a608ea08e"
+      }
+    },
+    {
+      "name": "local-voice",
+      "description": "Speech from text on this computer, in English and 22 other languages, also in a voice copied from a short recording: narration, talking characters, reading aloud. A processor is enough for English. About 3 GB for the voice, more for its packages. The voice model still works but gets no more updates.",
+      "category": "sound",
+      "keywords": [
+        "voice",
+        "speech",
+        "talk",
+        "narrator",
+        "read aloud",
+        "character",
+        "dialogue"
+      ],
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/resemble-ai/chatterbox",
+      "source": "./plugins/local-voice",
+      "version": "1.0.0"
+    },
+    {
+      "name": "word-and-beat-timing",
+      "description": "Finds the exact moment of every spoken word and every beat of the music: subtitles, writing down what was said, lips that move with speech, cuts that land on the beat. Works without a graphics card.",
+      "category": "sound",
+      "keywords": [
+        "subtitles",
+        "captions",
+        "transcribe",
+        "lip sync",
+        "beat",
+        "tempo",
+        "rhythm",
+        "timing"
+      ],
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/m-bain/whisperX",
+      "source": "./plugins/word-and-beat-timing",
+      "version": "1.0.0"
+    },
+    {
+      "name": "music-model",
+      "description": "Whole songs and background music from a description, with or without singing, made on this computer by a model. Wants a graphics card with 4 GB or more and 10 GB of disk; very slow without a card.",
+      "category": "sound",
+      "keywords": [
+        "music",
+        "song",
+        "singing",
+        "lyrics",
+        "soundtrack",
+        "jingle",
+        "loop"
+      ],
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/ace-step/ACE-Step-1.5",
+      "source": "./plugins/music-model",
+      "version": "1.0.0"
+    },
+    {
+      "name": "photo-to-3d",
+      "description": "One picture of a thing becomes a 3D model file with its colours and surfaces. Needs Linux, an NVIDIA card with 24 GB and about 40 GB of disk; one of its parts is not free for business, and two need a Hugging Face account. Without such a machine it says so and offers another way.",
+      "category": "3d",
+      "keywords": [
+        "photo",
+        "picture",
+        "image",
+        "3d",
+        "model",
+        "object",
+        "glb"
+      ],
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/microsoft/TRELLIS.2",
+      "source": "./plugins/photo-to-3d",
+      "version": "1.0.0"
+    },
+    {
+      "name": "comfyui",
+      "description": "Runs ComfyUI workflows for pictures, video, sound and 3D on this computer from commands, without its window: start it, change settings, make many versions, collect the results. Wants a graphics card; models are 2 to 30 GB each and have their own licences.",
+      "category": "pictures",
+      "keywords": [
+        "comfyui",
+        "workflow",
+        "image",
+        "video",
+        "generate",
+        "model",
+        "batch"
+      ],
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/Comfy-Org/ComfyUI",
+      "source": "./plugins/comfyui",
+      "version": "1.0.0"
+    },
+    {
+      "name": "game-engines",
+      "description": "Setting up and testing games: which engine for the browser (three.js, Babylon.js, Phaser), Godot run from commands, things that fall and collide, enemies that find their way, explosions and other effects. Knows which versions fit together.",
+      "category": "games",
+      "keywords": [
+        "game",
+        "engine",
+        "physics",
+        "collision",
+        "pathfinding",
+        "explosion",
+        "effects",
+        "particles",
+        "godot",
+        "three.js",
+        "babylon"
+      ],
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/Sean-McRae/Meccha",
+      "source": "./plugins/game-engines",
+      "version": "1.0.0"
+    },
+    {
+      "name": "pixel-and-block-art",
+      "description": "Small pictures and boxy models for games: pixel characters with animation and sprite sheets, and creatures or furniture made of blocks, saved for Pixelorama, Blockbench and any engine. Needs only Python.",
+      "category": "pictures",
+      "keywords": [
+        "pixel art",
+        "sprite",
+        "animation",
+        "voxel",
+        "blocky",
+        "minecraft",
+        "low-poly",
+        "icon"
+      ],
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/Sean-McRae/Meccha",
+      "source": "./plugins/pixel-and-block-art",
+      "version": "1.0.0"
+    },
+    {
+      "name": "materials-and-terrain",
+      "description": "Surfaces and landscapes for games and 3D scenes: seamless brick, wood, rock and rust from recipes, and hills, islands and painted ground for Godot. The surface maker needs a graphics card.",
+      "category": "3d",
+      "keywords": [
+        "texture",
+        "surface",
+        "material",
+        "seamless",
+        "terrain",
+        "landscape",
+        "mountain",
+        "ground",
+        "island"
+      ],
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/Sean-McRae/Meccha",
+      "source": "./plugins/materials-and-terrain",
+      "version": "1.0.0"
     }
   ]
 }

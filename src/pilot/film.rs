@@ -162,6 +162,7 @@ impl Drive<'_> {
             Ok(p) => p,
             Err(e) => return Outcome::failed(e),
         };
+        let before = stream_state(self.state).frames.frame().map_or(0, |f| f.id);
         let guard = ConsumerGuard::new(self.state).await;
         if guard.acquire().await.is_err() {
             guard.release().await;
@@ -173,6 +174,9 @@ impl Drive<'_> {
         let store = &stream.frames;
         // The cursor leaves the picture first, which is no movement.
         tokio::time::sleep(Duration::from_millis(150)).await;
+        // And nothing starts before the camera runs: a busy machine takes most
+        // of a second for its first picture, and half the movement was over.
+        store.wait_frame_after(before, Duration::from_secs(1)).await;
         let over = AtomicBool::new(false);
         let from = clock();
         let film = async {

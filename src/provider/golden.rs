@@ -124,6 +124,15 @@ fn cases() -> Vec<Case> {
             lane: Lane::Main,
         },
         Case {
+            name: "anthropic_unknown_server_side_call_thinks_briefly",
+            protocol: Protocol::Anthropic,
+            model: "my-model",
+            routes: vec![],
+            config: no_config,
+            history: history(None, Some("sig")),
+            lane: Lane::Side,
+        },
+        Case {
             name: "anthropic_claude_model_with_configured_sampling",
             protocol: Protocol::Anthropic,
             model: "claude-sonnet-4-5",

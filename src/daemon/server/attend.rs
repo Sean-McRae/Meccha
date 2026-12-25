@@ -140,6 +140,7 @@ impl Daemon {
         self.update(id, |r| r.event("answer", format!("{} answered by the human: {text}", question.id)));
         if !paused && !self.live.lock().unwrap().contains_key(id) {
             self.update(id, |r| {
+                r.stalls = 0;
                 if matches!(r.status, Status::NeedsHuman | Status::Done) {
                     r.status = Status::Parked;
                 }

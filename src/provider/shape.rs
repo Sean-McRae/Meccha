@@ -257,6 +257,11 @@ pub fn shape_body(
     };
     if let Some(patch) = effort.and_then(|e| p.effort.patch(e)) {
         merge_patch(body, patch);
+        // Thinking may not have more room than the whole reply.
+        let room = body["max_tokens"].as_u64().unwrap_or(u64::MAX);
+        if body["thinking"]["budget_tokens"].as_u64().is_some_and(|b| b >= room) {
+            body.as_object_mut().map(|m| m.remove("thinking"));
+        }
         for key in patch.as_object().map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default() {
             if !resolved.user_set(&format!("effort.levels.{}", effort.map(|e| e.as_str()).unwrap_or(""))) {
                 added.push(&key);
@@ -437,6 +442,32 @@ mod tests {
         let mut body = json!({});
         shape_body(&mut body, Protocol::Anthropic, &resolved, &reg, "claude-sonnet-4-5", CallOptions::default(), None, true, None);
         assert_eq!(body, json!({"temperature": 0.2}));
+    }
+
+    #[test]
+    fn a_side_call_thinks_briefly_on_any_server_of_the_protocol() {
+        let side = |url: &str, protocol: Protocol, max_tokens: u64, effort| {
+            let reg = Registry::with_user(&ProviderConfig { base_url: url.into(), protocol, ..ProviderConfig::default() }, vec![], vec![]);
+            let resolved = reg.build("m", None, None);
+            let mut body = json!({"max_tokens": max_tokens});
+            shape_body(&mut body, protocol, &resolved, &reg, "m", CallOptions { lane: Lane::Side, effort }, None, false, None);
+            body
+        };
+        use crate::models::Effort;
+        let house = "http://10.0.0.9:8731";
+        assert_eq!(side(house, Protocol::Anthropic, 4_000, Some(Effort::Low))["thinking"], json!({"type": "enabled", "budget_tokens": 1024}));
+        assert!(side(house, Protocol::Anthropic, 1_000, Some(Effort::Low)).get("thinking").is_none(), "less room than the thinking would take");
+        assert!(side(house, Protocol::Anthropic, 4_000, Some(Effort::High)).get("thinking").is_none(), "only where little is asked for");
+        assert!(side(house, Protocol::Openai, 4_000, Some(Effort::Low)).get("thinking").is_none());
+        assert_eq!(side("https://api.anthropic.com", Protocol::Anthropic, 4_000, Some(Effort::Low))["thinking"], json!({"type": "adaptive"}));
+        assert!(side("https://api.anthropic.com", Protocol::Anthropic, 4_000, None).get("thinking").is_none());
+        // A step after a result; a first answer and a chosen effort are left alone.
+        let effort = |url: &str, chosen: Option<&str>| {
+            let config = ProviderConfig { base_url: url.into(), effort: chosen.map(str::to_string), ..ProviderConfig::default() };
+            Registry::with_user(&config, vec![], vec![]).build("m", None, None).profile.effort
+        };
+        assert_eq!(effort(house, None).step(true), Some(Effort::Medium));
+        assert_eq!((effort(house, None).step(false), effort(house, Some("high")).step(true), effort("https://api.anthropic.com", None).step(true)), (None, None, None));
     }
 
     #[test]

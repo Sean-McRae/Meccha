@@ -112,7 +112,8 @@ pub fn report(runtime: &Runtime) -> (Vec<(&'static str, String)>, Value) {
         None => "server default".to_string(),
     };
     let side = p.effort.side_calls.map(|e: Effort| format!(" · summaries {}", e.as_str())).unwrap_or_default();
-    rows.push(("effort", format!("{effort}{side} · levels: {}", if levels.is_empty() { "none".to_string() } else { levels.join(", ") })));
+    let steps = p.effort.step(true).map(|e| format!(" · steps {}", e.as_str())).unwrap_or_default();
+    rows.push(("effort", format!("{effort}{steps}{side} · levels: {}", if levels.is_empty() { "none".to_string() } else { levels.join(", ") })));
     let parallel = match p.request.parallel_tool_calls {
         Some(true) => "parallel calls asked for",
         Some(false) => "one call per reply",

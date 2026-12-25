@@ -204,30 +204,36 @@ const MANY_IMAGES: &str = "images.many";
 /// pixels. Depends only on the images up to each cut, so one more image
 /// never brings back or drops an earlier one unless a cut is due.
 fn attached_images(messages: &[Message], render: &shape::Render) -> Vec<bool> {
-    let sizes: Vec<(usize, usize)> = messages
+    // The real thing may be found while the work goes on; it stays as well.
+    let started = messages.iter().take_while(|m| m.role != "assistant").count();
+    let found = |m: &Message| matches!(m.content.first(), Some(Block::Text { text }) if text.starts_with(crate::first_look::OPEN));
+    let sizes: Vec<(usize, usize, bool)> = messages
         .iter()
-        .flat_map(|m| &m.content)
-        .filter_map(|b| match b {
-            Block::Image { data, width, height, .. } => Some((data.len(), crate::tools::picture::tokens(*width, *height))),
+        .enumerate()
+        .flat_map(|(i, m)| m.content.iter().map(move |b| (i < started || found(m), b)))
+        .filter_map(|(opening, b)| match b {
+            Block::Image { data, width, height, .. } => Some((data.len(), crate::tools::picture::tokens(*width, *height), opening)),
             _ => None,
         })
         .collect();
     if !render.images {
         return vec![false; sizes.len()];
     }
-    let opening = messages.iter().take_while(|m| m.role != "assistant").flat_map(|m| &m.content).filter(|b| matches!(b, Block::Image { .. })).count();
     // A server that refused many images gets the newest ones only.
-    let opening = if render.older_image_tokens == 0 { 0 } else { opening.min(OPENING_IMAGES) };
-    let mut first = opening;
-    for end in opening + 1..=sizes.len() {
-        let newest = end.saturating_sub(MAX_ATTACHED_IMAGES).max(opening);
+    let mut room = if render.older_image_tokens == 0 { 0 } else { OPENING_IMAGES };
+    let stays: Vec<bool> = sizes.iter().map(|s| { let stays = s.2 && room > 0; room -= usize::from(stays); stays }).collect();
+    let sizes: Vec<(usize, usize)> = sizes.iter().zip(&stays).filter(|(_, stays)| !**stays).map(|(s, _)| (s.0, s.1)).collect();
+    let mut first = 0;
+    for end in 1..=sizes.len() {
+        let newest = end.saturating_sub(MAX_ATTACHED_IMAGES);
         let older = &sizes[first.min(newest)..newest];
         let (bytes, tokens) = older.iter().fold((0, 0), |sum, size| (sum.0 + size.0, sum.1 + size.1));
         if bytes > OLDER_IMAGE_BYTES || tokens > render.older_image_tokens || older.len() > OLDER_IMAGES {
             first = newest;
         }
     }
-    (0..sizes.len()).map(|i| i < opening || i >= first).collect()
+    let mut others = 0..sizes.len();
+    stays.iter().map(|stays| *stays || others.next().is_some_and(|i| i >= first)).collect()
 }
 
 /// Drop the pixels of all but the newest images for good: for when the
@@ -1048,7 +1054,7 @@ impl ProviderClient {
         response
     }
 
-    fn images_allowed(&self) -> bool {
+    pub(crate) fn images_allowed(&self) -> bool {
         !self.models.is_rejected("images")
     }
 
@@ -1721,7 +1727,7 @@ fn merge_details(details: Vec<Value>) -> Vec<Value> {
 /// findings, a helper's report, a decision about a held action. Nobody asked
 /// anything new, so the reasoning so far still counts.
 fn is_turn_context(block: &Block) -> bool {
-    matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN) || text.starts_with(crate::judge::OPEN) || text.starts_with("<agent-report ") || text.starts_with(crate::agent::CUT_OFF_OPEN) || text.starts_with(crate::agent::REPORT_OPEN) || text.starts_with(crate::witness::OPEN) || crate::mission::is_notice(text))
+    matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN) || text.starts_with(crate::judge::OPEN) || text.starts_with(crate::apart::OPEN) || text.starts_with(crate::first_look::OPEN) || text.starts_with("<agent-report ") || text.starts_with(crate::agent::CUT_OFF_OPEN) || text.starts_with(crate::agent::REPORT_OPEN) || text.starts_with(crate::witness::OPEN) || crate::mission::is_notice(text))
 }
 
 /// A message of its own that holds only what the harness said.
@@ -1971,7 +1977,9 @@ fn anthropic_messages_with(messages: &[Message], render: &shape::Render, _fields
                     // result, where every Anthropic-style server takes it.
                     match content.last_mut() {
                         Some(last) if last["type"] == "tool_result" => {
-                            if let Value::String(text) = last["content"].take() {
+                            // Several may follow one result: the first makes the list.
+                            if last["content"].is_string() {
+                                let text = last["content"].take();
                                 last["content"] = json!([{"type": "text", "text": text}]);
                             }
                             if let Some(parts) = last["content"].as_array_mut() {

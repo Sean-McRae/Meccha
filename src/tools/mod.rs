@@ -1,5 +1,6 @@
 //! Built-in tool definitions, shared tool state, checkpoints, and dispatch.
 
+mod ask;
 pub mod browser;
 pub mod compare;
 pub mod paint;
@@ -16,10 +17,13 @@ pub mod repl;
 pub mod sandbox;
 pub mod script;
 pub mod shell;
+pub mod solid;
 pub mod terminal;
 pub mod watch;
 pub mod web;
 pub mod worktree;
+
+pub(crate) use ask::{ask_person, UNANSWERED};
 
 use crate::agent::{self, AgentEvent};
 use crate::config::{resolve_user_path, PermissionMode};
@@ -286,6 +290,10 @@ pub struct AppState {
     pub loaded_tools: Mutex<HashSet<String>>,
     /// The real examples this session's work is held against (`crate::judge`).
     pub held: Mutex<Option<crate::judge::Held>>,
+    /// What sets the best of this request's kind apart (`crate::apart`).
+    pub apart: Mutex<Option<crate::apart::Apart>>,
+    /// How the work looked the last time each part of it was looked at.
+    pub looks: crate::look::Looks,
     /// Subagents started with `run_in_background` and their unread reports.
     pub background_agents: crate::swarm::BackgroundAgents,
     /// The automatic review that runs beside the prompt (attended sessions).
@@ -323,6 +331,8 @@ impl Default for AppState {
             usage: Mutex::new(Usage::default()),
             loaded_tools: Mutex::new(HashSet::new()),
             held: Mutex::new(None),
+            apart: Mutex::new(None),
+            looks: Default::default(),
             background_agents: crate::swarm::BackgroundAgents::default(),
             review: Default::default(),
             observations: Mutex::new(crate::evidence::ObservationLog::default()),
@@ -1029,9 +1039,11 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         }
     }
     match name {
-        "Read" => match value["file_path"].as_str().map(|p| crate::config::resolve_user_path(p, &ctx.cwd)).filter(|p| watch::unfolds(p) && p.is_file()) {
-            Some(path) => watch::open(ctx, &path).await,
-            None => fs_tools::read_file(ctx, &value),
+        "Read" => match value["file_path"].as_str().map(|p| crate::config::resolve_user_path(p, &ctx.cwd)).filter(|p| p.is_file()) {
+            Some(path) if watch::unfolds(&path) => watch::open(ctx, &path).await,
+            // Asked for by line, one that is text is read as text.
+            Some(path) if solid::reads(&path) && value["offset"].is_null() && value["limit"].is_null() => solid::open(ctx, &path, &value).await,
+            _ => fs_tools::read_file(ctx, &value),
         },
         "MemorySearch" => crate::memory::tool::memory_search(ctx, &value),
         "Memory" => crate::memory::tool::memory_tool(ctx, &value),
@@ -1073,8 +1085,8 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "AgentWait" => ToolOutcome::ok(agent::agent_wait(ctx, &value).await),
         "GoalUpdate" => handle_goal_update(ctx, &value).await,
         "BashOutput" => handle_bash_output(ctx, &value).await,
-        "Skill" => handle_skill(ctx, &value),
-        "AskUserQuestion" => handle_ask_user(ctx, &value),
+        "Skill" => handle_skill(ctx, &value).await,
+        "AskUserQuestion" => ask::ask_user(ctx, &value).await,
         "Wait" => crate::daemon::wake::wait_tool(ctx, &value).await,
         "Board" => crate::org::board_tool(ctx, &value).await,
         "Talk" => crate::talk::tool::talk_tool(ctx, &value).await,
@@ -1608,12 +1620,22 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     ))
 }
 
-fn handle_skill(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+async fn handle_skill(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(name) = input.get("skill").and_then(|v| v.as_str()) else {
         return ToolOutcome::err("Skill requires 'skill'.");
     };
+    let name = name.trim().trim_start_matches('/');
+    let args = input.get("args").and_then(|v| v.as_str()).unwrap_or("");
+    let loaded = &ctx.runtime.loaded;
     let later = if ctx.runtime.skill(name).is_none() { crate::plugins::skill(&ctx.config_dir, name) } else { None };
     let Some(skill) = ctx.runtime.skill(name).or(later.as_ref()) else {
+        // A plugin's own name shows what it brings; its commands open as skills do.
+        if let Some(command) = loaded.commands.get(name).filter(|c| c.plugin.is_some()) {
+            return ToolOutcome::ok(crate::skill_text::command(ctx, command, args).await);
+        }
+        if let Some(text) = crate::context::plugin_contents(loaded, name) {
+            return ToolOutcome::ok(text);
+        }
         let available: String = if ctx.runtime.loaded.skills.is_empty() {
             "(none)".to_string()
         } else {
@@ -1629,128 +1651,12 @@ fn handle_skill(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             "Skill '{name}' not found. Available skills: {available}"
         ));
     };
-    let args = input.get("args").and_then(|v| v.as_str()).unwrap_or("");
-    let mut out = String::new();
-    out.push_str(&format!("<skill_content name=\"{}\">\n", skill.name));
-    if !skill.builtin {
-        out.push_str(&format!("Base directory: {}\n", skill.base_dir.display()));
-    }
-    if !args.trim().is_empty() {
-        out.push_str(&format!("Arguments: {}\n", args.trim()));
-    }
-    if let Some(tools) = &skill.allowed_tools {
-        out.push_str(&format!("Allowed tools: {}\n", tools.join(", ")));
-    }
-    out.push_str("\n");
-    out.push_str(&skill.body);
-    if skill.builtin {
-        out.push_str("\n</skill_content>");
-    } else {
-        out.push_str("\n\nPaths inside this skill (scripts/, references/, assets/) resolve from the base directory above.\n</skill_content>");
+    let mut out = crate::skill_text::skill(ctx, skill, args).await;
+    // The skill a plugin is named after stands for all of it.
+    if let Some(all) = loaded.plugins.iter().find(|p| p.name == skill.name && p.skills.len() > 1) {
+        out.push_str(&format!("\nThis plugin also has the skills {}.", all.skills.iter().filter(|s| **s != skill.name).cloned().collect::<Vec<_>>().join(", ")));
     }
     ToolOutcome::ok(out)
-}
-
-fn handle_ask_user(ctx: &ToolContext, input: &Value) -> ToolOutcome {
-    let live = ctx.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live());
-    if live {
-        return ask_during_mission(ctx, input);
-    }
-    if !ctx.interactive {
-        if ctx.runtime.unattended && ctx.depth == 0 {
-            // Nobody will answer: each question's default applies now.
-            return match crate::mission::parse_questions(input) {
-                Ok(questions) => {
-                    let lines: Vec<String> = questions.iter().map(|q| format!("- {}: \"{}\"", q.header, q.default)).collect();
-                    ToolOutcome::ok(format!(
-                        "No one can answer now (unattended run), so each question's default applies:\n{}\nContinue with these and list them as assumptions in your final answer.",
-                        lines.join("\n")
-                    ))
-                }
-                Err(err) => ToolOutcome::err(format!("{err:#}")),
-            };
-        }
-        return ToolOutcome::err(
-            "AskUserQuestion is unavailable in non-interactive mode. Make a reasonable assumption, state it, and continue.",
-        );
-    }
-    let Some(questions) = input.get("questions") else {
-        return ToolOutcome::err("AskUserQuestion requires 'questions'.");
-    };
-    match ask_person(ctx, questions) {
-        Ok(answer) => ToolOutcome::ok(format!("User answers:\n{answer}")),
-        Err(err) => ToolOutcome::err(format!("Could not get user answers: {err}")),
-    }
-}
-
-/// Put questions to the person and wait.
-pub(crate) fn ask_person(ctx: &ToolContext, questions: &Value) -> Result<String, String> {
-    if let Some(tx) = &ctx.event_tx {
-        crate::dictate::wait_until_finished();
-        let _ = tx.send(AgentEvent::PromptActive(true));
-    }
-    let answer = ctx.prompter.ask_question(questions);
-    if let Some(tx) = &ctx.event_tx {
-        let _ = tx.send(AgentEvent::PromptActive(false));
-    }
-    answer
-}
-
-/// AskUserQuestion during a mission: recorded with a deadline, never
-/// waited on (see `mission::ask`).
-fn ask_during_mission(ctx: &ToolContext, input: &Value) -> ToolOutcome {
-    let questions = match crate::mission::parse_questions(input) {
-        Ok(questions) => questions,
-        Err(err) => return ToolOutcome::err(format!("{err:#}")),
-    };
-    let settings = &ctx.runtime.loaded.settings.missions;
-    let (text, shown, asked) = {
-        let mut guard = ctx.state.mission.lock().unwrap();
-        let Some(mission) = guard.as_mut() else {
-            return ToolOutcome::err("The mission ended; make a reasonable assumption and continue.");
-        };
-        // Attended means present: focused or typing, or an attached client
-        // that is, for daemon missions.
-        let unattended = !crate::presence::attended_for_question(ctx.runtime.unattended, mission.ext.unattended, ctx.state.daemon.in_daemon());
-        let before = mission.ext.questions.len();
-        let text = crate::mission::ask(mission, questions, settings.deadline_secs(unattended), unattended);
-        let shown: Vec<String> = mission.ext.questions[before..]
-            .iter()
-            .filter(|q| q.is_pending())
-            .map(|q| {
-                let when = if q.status == "awaiting_human" {
-                    "needs you".to_string()
-                } else {
-                    let left = q.remaining_secs();
-                    if left > 0 { format!("default {} in {}", q.default, crate::mission::short_duration(left)) } else { format!("deciding now · default {}", q.default) }
-                };
-                format!("{} {}: {} · {when}", q.id, q.header, q.question)
-            })
-            .collect();
-        let asked: Vec<crate::mission::PendingQuestion> = mission.ext.questions[before..].iter().filter(|q| q.is_pending()).cloned().collect();
-        (text, shown, asked)
-    };
-    let _ = persist_state(ctx);
-    // Each question is a #mission thread waiting on the user (the answer is
-    // a reply in it).
-    if !asked.is_empty() {
-        if let Some(me) = crate::talk::tool::me(ctx).or_else(|| crate::talk::speaker(&ctx.session_id)) {
-            for q in &asked {
-                let _ = crate::talk::post_question(&me.store, &me.name, q);
-            }
-        }
-    }
-    if !shown.is_empty() {
-        crate::daemon::notify::notify(crate::daemon::notify::Kind::Question, "Meccha has a question", &shown.join("\n"));
-        // The root's own question is on screen as its tool call; a
-        // subagent's is not, so it gets a line.
-        if let Some(tx) = ctx.event_tx.as_ref().filter(|_| ctx.depth > 0) {
-            for line in &shown {
-                let _ = tx.send(AgentEvent::Notice(format!("{line} · ctrl+g to answer")));
-            }
-        }
-    }
-    ToolOutcome::ok(text)
 }
 
 /// Built-in tool schemas. Descriptions are intentionally explicit because they
@@ -1790,14 +1696,14 @@ fn core_tool_defs() -> Vec<ToolDef> {
     vec![
         ToolDef::new(
             "Read",
-            &format!("Read a file from the local filesystem. Text comes back as lines with 1-based line numbers; use offset and limit for large files. Read a file before editing it. Images (PNG, JPEG, GIF, WebP) are shown to you, so you can look at a render, plot or screenshot you made. Video and sound are opened as timed frames, measured movement, loudness and pitch, so you can check what moves or sounds.{} Other binary files and secret .env files are refused.", readers::DESCRIPTION_NOTE),
+            &format!("Read a file from the local filesystem. Text comes back as lines with 1-based line numbers; use offset and limit for large files. Read a file before editing it. Images (PNG, JPEG, GIF, WebP) are shown to you, so you can look at a render, plot or screenshot you made. Video and sound are opened as timed frames, measured movement, loudness and pitch, so you can check what moves or sounds. 3D files (GLB, glTF, OBJ, STL, PLY) are drawn from all sides and measured: size, parts, holes, what floats or crosses; part or from looks closer.{} Other binary files and secret .env files are refused.", readers::DESCRIPTION_NOTE),
             {
                 let mut schema = json!({
                     "type": "object",
                     "properties": {
                         "file_path": {"type": "string", "description": "Absolute or cwd-relative file path. ~ is expanded."},
-                        "offset": {"type": "integer", "minimum": 1, "description": "1-based first line to return."},
-                        "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of lines to return (default 2000)."}
+                        "offset": {"type": "integer", "description": "1-based first line to return."},
+                        "limit": {"type": "integer", "description": "Maximum number of lines to return (default 2000)."}
                     },
                     "required": ["file_path"]
                 });
@@ -2140,7 +2046,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "AskUserQuestion",
-            "Ask the user one to four multiple-choice questions when requirements are ambiguous and cannot be resolved by investigation (explore first). One decision per question: split compound questions. Give each a default (the option to use if unanswered) and its impact; benign ones are never asked, only logged. During a mission this never blocks: it returns at once, the question waits for the user until its deadline, then independent advisers decide reversible ones (critical irreversible ones stay with the user); keep working on what it does not block.",
+            "Ask the user one to four multiple-choice questions when requirements are ambiguous and cannot be resolved by investigation (explore first). One decision per question: split compound questions. Give each a default (the option to use if unanswered) and its impact; benign ones are never asked, only logged. It waits a few minutes; if nobody answers, independent advisers decide what can be undone and the work goes on (what cannot stays with the user). During a mission it returns at once and they decide at the deadline; keep working on what it does not block.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2370,6 +2276,7 @@ pub(crate) mod tests {
             skills: BTreeMap::new(),
             commands: BTreeMap::new(),
             agents: BTreeMap::new(),
+            plugins: vec![],
             mcp_servers: BTreeMap::new(),
             setting_files: vec![],
             warnings: vec![],

@@ -201,6 +201,7 @@ pub async fn mouse_click(
             json!({"type": "mousePressed", "x": x, "y": y, "button": button, "buttons": bit, "clickCount": n, "modifiers": mods}),
         )
         .await?;
+        super::focus::drawn(&cdp, &sid, None).await;
         mouse_event(
             &cdp,
             &sid,

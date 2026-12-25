@@ -90,6 +90,18 @@ pub struct HookAction {
     pub url: Option<String>,
     #[serde(default)]
     pub prompt: Option<String>,
+    /// With these the command is a program, started without a shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    /// What a plugin's script finds in its environment.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub env: HashMap<String, String>,
+    /// A permission rule: only for the calls it matches.
+    #[serde(default, rename = "if", skip_serializing_if = "Option::is_none")]
+    pub only: Option<String>,
+    /// Started, not waited for.
+    #[serde(default, rename = "async", skip_serializing_if = "std::ops::Not::not")]
+    pub apart: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -277,10 +289,44 @@ pub struct Skill {
     /// Ships inside the binary (no file on disk); a skill file of the same
     /// name replaces it.
     pub builtin: bool,
+    /// In the list the model sees; one kept out still opens by its name.
+    pub listed: bool,
+    /// Names for the words given with it, in order.
+    pub arguments: Vec<String>,
+    pub plugin: Option<PluginPart>,
+}
+
+/// The plugin something came with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginPart {
+    pub name: String,
+    pub root: PathBuf,
+    /// The folder of a project it was taken from, such as `.claude`.
+    pub home: Option<&'static str>,
+}
+
+impl From<&meccha_plugins::Plugin> for PluginPart {
+    fn from(p: &meccha_plugins::Plugin) -> Self {
+        Self { name: p.name.clone(), root: p.root.clone(), home: p.home }
+    }
+}
+
+/// What one plugin in use brings to a session, by the names it has there.
+#[derive(Clone, Debug, Default)]
+pub struct Brought {
+    pub name: String,
+    pub description: String,
+    pub skills: Vec<String>,
+    pub commands: Vec<String>,
+    pub agents: Vec<String>,
+    /// Its own programs for the shell.
+    pub bin: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
 pub struct CommandDef {
+    pub arguments: Vec<String>,
+    pub plugin: Option<PluginPart>,
     pub name: String,
     pub description: String,
     pub body: String,
@@ -337,6 +383,7 @@ pub struct LoadedContext {
     pub skills: BTreeMap<String, Skill>,
     pub commands: BTreeMap<String, CommandDef>,
     pub agents: BTreeMap<String, AgentDef>,
+    pub plugins: Vec<Brought>,
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
     pub setting_files: Vec<String>,
     pub warnings: Vec<String>,
@@ -658,6 +705,11 @@ fn split_list(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Names set apart by spaces or commas: `arguments: [issue, branch]`.
+fn names(meta: &HashMap<String, String>, key: &str) -> Vec<String> {
+    meta.get(key).map(|v| v.split(|c: char| c == ',' || c.is_whitespace()).filter(|n| !n.is_empty()).map(str::to_string).collect()).unwrap_or_default()
+}
+
 fn sanitize_env_placeholders(value: &str) -> String {
     let mut out = value.to_string();
     for (key, val) in std::env::vars() {
@@ -684,10 +736,14 @@ fn skill_from_text(text: &str, path: &Path) -> Option<Skill> {
         .cloned()
         .filter(|v| !v.is_empty())
         .unwrap_or(parent_name);
-    let description = meta
+    let mut description = meta
         .get("description")
         .cloned()
         .unwrap_or_else(|| body.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(120).collect());
+    if let Some(when) = meta.get("when_to_use").filter(|w| !w.is_empty()) {
+        description = format!("{description} {when}").trim().to_string();
+    }
+    let on = |key: &str| meta.get(key).is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"));
     let allowed_tools = meta
         .get("allowed-tools")
         .or_else(|| meta.get("allowedtools"))
@@ -710,6 +766,9 @@ fn skill_from_text(text: &str, path: &Path) -> Option<Skill> {
         model: meta.get("model").cloned(),
         user_invocable,
         builtin: false,
+        listed: !on("disable-model-invocation"),
+        arguments: names(&meta, "arguments"),
+        plugin: None,
     })
 }
 
@@ -754,6 +813,8 @@ fn command_from_file(root: &Path, path: &Path) -> Option<CommandDef> {
         .or_else(|| meta.get("allowed_tools"))
         .map(|v| split_list(v));
     Some(CommandDef {
+        arguments: names(&meta, "arguments"),
+        plugin: None,
         name,
         description,
         body,
@@ -777,12 +838,30 @@ pub fn plugin_skills(plugins: &[meccha_plugins::Plugin], taken: impl Fn(&str) ->
     for (plugin, path) in plugins.iter().flat_map(|p| p.skills.iter().map(move |s| (p, s))) {
         let Some(mut skill) = skill_from_file(path) else { continue };
         skill.model = None;
-        for (var, place) in [("PLUGIN_ROOT", &plugin.root), ("PLUGIN_DATA", &plugin.data), ("SKILL_DIR", &skill.base_dir)] {
-            skill.body = skill.body.replace(&format!("${{CLAUDE_{var}}}"), &place.to_string_lossy());
+        // The tools it names are ones its maker's agent need not ask for;
+        // here they are asked for as always, and the others stay usable.
+        skill.allowed_tools = None;
+        skill.body = plugin.fill(&skill.body);
+        // A plugin that is one skill without a name lies in a folder named
+        // after its commit.
+        if skill.base_dir == plugin.root && plugin.root.file_name().is_some_and(|n| *n == *skill.name) {
+            skill.name = plugin.name.clone();
         }
+        skill.plugin = Some(plugin.into());
         skill.name = own_name(&skill.name, &plugin.name, |n| taken(n) || out.iter().any(|s| s.name == n));
         out.push(skill);
     }
+    for skill in &mut out {
+        skill.body = skill.body.replace("${CLAUDE_SKILL_DIR}", &skill.base_dir.to_string_lossy());
+    }
+    out
+}
+
+/// The tools a plugin's agent names, by the names they have here.
+fn plugin_tools(tools: Vec<String>, plugin: &meccha_plugins::Plugin) -> Vec<String> {
+    // `Bash(git *)` is the tool Bash; what of it needs a yes is settled here.
+    let mut out: Vec<String> = tools.iter().map(|t| plugin.fill(t.split('(').next().unwrap_or(t).trim())).map(|t| if t == "Task" { "Agent".into() } else { t }).filter(|t| !t.is_empty() && !t.contains(')')).collect();
+    out.dedup();
     out
 }
 
@@ -967,10 +1046,11 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
             Err(why) => warnings.push(format!("installed plugins are not in use: {why}")),
         }
     }
-    let project = options.cwd.to_string_lossy().to_string();
+    // As it stands inside a JSON text.
+    let project = serde_json::to_string(&options.cwd.to_string_lossy()).unwrap_or_default().trim_matches('"').to_string();
     for plugin in &plugins {
         for hooks in &plugin.hooks {
-            let text = hooks.to_string().replace("${CLAUDE_PROJECT_DIR}", &project);
+            let text = plugin.fill(&hooks.to_string()).replace("${CLAUDE_PROJECT_DIR}", &project);
             match serde_json::from_str::<HashMap<String, Vec<HookMatcher>>>(&text) {
                 Ok(hooks) => for (event, mut matchers) in hooks {
                     settings.hooks.entry(event).or_default().append(&mut matchers);
@@ -1056,11 +1136,19 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
 
     // ---- Custom agents from plugin dirs and project/user locations ----
     let mut agent_files: Vec<PathBuf> = Vec::new();
+    let mut brought: HashMap<PathBuf, Brought> = HashMap::new();
     for (plugin, path) in plugins.iter().flat_map(|p| p.agents.iter().map(move |a| (p, a))) {
         let Some(mut agent) = agent_from_file(path) else { continue };
         agent.model = None;
+        agent.prompt = plugin.fill(&agent.prompt);
+        agent.tools = agent.tools.map(|t| plugin_tools(t, plugin)).filter(|t| !t.is_empty());
+        // One tool taken away in part is not taken away.
+        agent.disallowed_tools = plugin_tools(agent.disallowed_tools.into_iter().filter(|t| !t.contains('(')).collect(), plugin);
+        // How much is asked is the person's to say.
+        agent.permission_mode = None;
         let name = own_name(&agent.name, &plugin.name, |n| agents.contains_key(n));
         agent.name = name.clone();
+        brought.entry(plugin.root.clone()).or_default().agents.push(name.clone());
         agents.insert(name, agent);
     }
     if !bare {
@@ -1100,6 +1188,8 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
                 warnings.push(format!("ignored {}: the agent name {} is built in (define it in your own agents folder to replace it)", path.display(), agent.name));
                 continue;
             }
+            // The person's own stands in the plugin's place, also in the lists.
+            brought.values_mut().for_each(|b| b.agents.retain(|n| *n != agent.name));
             agents.insert(agent.name.clone(), agent);
         }
     }
@@ -1206,6 +1296,9 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
     }
     let mut skill_roots: Vec<PathBuf> = Vec::new();
     for skill in plugin_skills(&plugins, |n| skills.contains_key(n)) {
+        if let Some(part) = &skill.plugin {
+            brought.entry(part.root.clone()).or_default().skills.push(skill.name.clone());
+        }
         skills.insert(skill.name.clone(), skill);
     }
     if !bare {
@@ -1242,13 +1335,20 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
     let mut commands: BTreeMap<String, CommandDef> = BTreeMap::new();
     let mut command_roots: Vec<PathBuf> = Vec::new();
     for (plugin, path) in plugins.iter().flat_map(|p| p.commands.iter().map(move |c| (p, c))) {
-        let Some(mut command) = path.parent().and_then(|root| command_from_file(root, path)) else { continue };
-        command.model = None;
-        command.body = command.body.replace("${CLAUDE_PLUGIN_ROOT}", &plugin.root.to_string_lossy());
+        let usual = plugin.root.join("commands");
+        let Some(mut command) = Some(usual.as_path()).filter(|u| path.starts_with(u)).or(path.parent()).and_then(|root| command_from_file(root, path)) else { continue };
+        (command.model, command.allowed_tools) = (None, None);
+        command.body = plugin.fill(&command.body);
+        command.plugin = Some(plugin.into());
         let name = own_name(&command.name, &plugin.name, |n| commands.contains_key(n) || skills.contains_key(n));
         command.name = name.clone();
+        brought.entry(plugin.root.clone()).or_default().commands.push(name.clone());
         commands.insert(name, command);
     }
+    let brought: Vec<Brought> = plugins.iter().map(|p| {
+        let about = Some(p.description.clone()).filter(|d| !d.is_empty()).unwrap_or_else(|| p.brings());
+        Brought { name: p.name.clone(), description: about, bin: p.bin.clone(), ..brought.remove(&p.root).unwrap_or_default() }
+    }).collect();
     if !bare {
         let _ = &home;
         if sources.user {
@@ -1373,6 +1473,7 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
     }
 
     LoadedContext {
+        plugins: brought,
         settings,
         memory,
         memory_files,
@@ -1570,6 +1671,42 @@ pub struct PromptContext<'a> {
 /// The room for what all skills say about themselves, in bytes; about what
 /// twenty of them take.
 const SKILL_LIST: usize = 6_000;
+/// The same for the agents, and for the commands, that plugins bring.
+const PLUGIN_LIST: usize = 3_000;
+
+/// The plugins that stand in the prompt as one line each, for one of the
+/// three lists: the biggest first, until the rest has room to say what each
+/// thing is for. None in a set-up that fits.
+fn folded<'a>(plugins: &'a [Brought], total: usize, room: usize, size: impl Fn(&Brought) -> (usize, usize)) -> Vec<&'a str> {
+    let mut left = total;
+    let mut by_size: Vec<(usize, &Brought)> = plugins.iter().map(|p| (size(p), p)).filter(|((count, _), _)| *count > 1).map(|((_, chars), p)| (chars, p)).collect();
+    by_size.sort_by(|a, b| b.0.cmp(&a.0));
+    by_size.into_iter().take_while(|(chars, _)| {
+        let over = left > room;
+        left = left.saturating_sub(*chars);
+        over
+    }).map(|(_, p)| p.name.as_str()).collect()
+}
+
+fn folded_line(plugin: &Brought, count: usize, what: &str) -> String {
+    let about: String = plugin.description.chars().take(300).collect();
+    format!("- {} ({count} {what}): {about}{} Open it by this name with the Skill tool to see them.\n", plugin.name, if about.ends_with(['.', '!']) { "" } else { "." })
+}
+
+/// What a plugin brings, for whoever opens it by its name.
+pub fn plugin_contents(loaded: &LoadedContext, name: &str) -> Option<String> {
+    let plugin = loaded.plugins.iter().find(|p| p.name == name)?;
+    let cut = |text: &str| { let short: String = text.chars().take(400).collect(); if short.len() < text.len() { format!("{short}…") } else { short } };
+    let list = |title: &str, rows: Vec<(String, &str)>| if rows.is_empty() { String::new() } else { format!("\n{title}\n{}", rows.into_iter().map(|(n, d)| format!("- {n}: {}\n", cut(d))).collect::<String>()) };
+    Some(format!(
+        "{}: {}\n{}{}{}",
+        plugin.name,
+        plugin.description,
+        list("Skills (open one with the Skill tool before you use it):", plugin.skills.iter().filter_map(|n| loaded.skills.get(n)).map(|s| (s.name.clone(), s.description.as_str())).collect()),
+        list("Commands (open them the same way):", plugin.commands.iter().filter_map(|n| loaded.commands.get(n)).map(|c| (c.name.clone(), c.description.as_str())).collect()),
+        list("Agents (for the Agent tool):", plugin.agents.iter().filter_map(|n| loaded.agents.get(n)).map(|a| (a.name.clone(), a.description.as_str())).collect()),
+    ))
+}
 
 pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
     let default_behavior = r#"You are Meccha, a local-first autonomous agent working inside the user's terminal and computer. You handle any kind of work, not only software: research, analysis, writing, design, math, science, security, operations, games, media, and desktop tasks. Use the tools, programs, files, network, and machine capabilities that the task needs. Do not force a coding workflow onto non-coding work.
@@ -1684,8 +1821,14 @@ For work that spans sessions, keep concise notes and decisions in files (for exa
 
     if !ctx.loaded.agents.is_empty() {
         out.push_str("\n# Available subagents (Agent tool)\n");
-        for agent in ctx.loaded.agents.values() {
+        let chars = |p: &Brought| p.agents.iter().filter_map(|n| ctx.loaded.agents.get(n)).map(|a| a.description.len() + a.name.len()).sum::<usize>();
+        let fold = folded(&ctx.loaded.plugins, ctx.loaded.plugins.iter().map(chars).sum(), PLUGIN_LIST, |p| (p.agents.len(), chars(p)));
+        let away: HashSet<&String> = ctx.loaded.plugins.iter().filter(|p| fold.contains(&p.name.as_str())).flat_map(|p| &p.agents).collect();
+        for agent in ctx.loaded.agents.values().filter(|a| !away.contains(&a.name)) {
             out.push_str(&format!("- {}: {}\n", agent.name, agent.description));
+        }
+        for plugin in ctx.loaded.plugins.iter().filter(|p| fold.contains(&p.name.as_str())) {
+            out.push_str(&folded_line(plugin, plugin.agents.len(), "agents"));
         }
     }
 
@@ -1698,7 +1841,14 @@ For work that spans sessions, keep concise notes and decisions in files (for exa
         let dormant = crate::memory::skills::dormant_learned(ctx.cwd, &listed, ctx.loaded.settings.memory.limits().skill_dormant_sessions);
         // A plugin may bring a hundred of them. Each stays in the list, in
         // fewer words the more there are; loading one gives all of it.
-        let shown: Vec<&Skill> = ctx.loaded.skills.values().filter(|s| !dormant.contains(&s.name)).collect();
+        let mut shown: Vec<&Skill> = ctx.loaded.skills.values().filter(|s| s.listed && !dormant.contains(&s.name)).collect();
+        // A big plugin is one line then, and opens by its name.
+        let chars = |p: &Brought| p.skills.iter().filter_map(|n| ctx.loaded.skills.get(n)).filter(|s| s.listed).map(|s| s.description.len()).sum::<usize>();
+        let fold = folded(&ctx.loaded.plugins, shown.iter().map(|s| s.description.len()).sum(), SKILL_LIST, |p| (p.skills.len(), chars(p)));
+        shown.retain(|s| !s.plugin.as_ref().is_some_and(|p| fold.contains(&p.name.as_str())));
+        for plugin in ctx.loaded.plugins.iter().filter(|p| fold.contains(&p.name.as_str())) {
+            out.push_str(&folded_line(plugin, plugin.skills.len(), "skills"));
+        }
         let long = shown.iter().map(|s| s.description.len()).sum::<usize>() > SKILL_LIST;
         let each = (SKILL_LIST / shown.len().max(1)).max(40);
         for skill in shown {
@@ -1722,8 +1872,13 @@ For work that spans sessions, keep concise notes and decisions in files (for exa
 
     if !ctx.loaded.commands.is_empty() {
         out.push_str("\n# Project commands\n");
-        for command in ctx.loaded.commands.values() {
+        let chars = |p: &Brought| p.commands.iter().filter_map(|n| ctx.loaded.commands.get(n)).map(|c| c.description.len() + c.name.len()).sum::<usize>();
+        let fold = folded(&ctx.loaded.plugins, ctx.loaded.plugins.iter().map(chars).sum(), PLUGIN_LIST, |p| (p.commands.len(), chars(p)));
+        for command in ctx.loaded.commands.values().filter(|c| !c.plugin.as_ref().is_some_and(|p| fold.contains(&p.name.as_str()))) {
             out.push_str(&format!("- /{}: {}\n", command.name, command.description));
+        }
+        for plugin in ctx.loaded.plugins.iter().filter(|p| fold.contains(&p.name.as_str())) {
+            out.push_str(&folded_line(plugin, plugin.commands.len(), "commands"));
         }
     }
 
@@ -2219,32 +2374,69 @@ mod tests {
         assert!(loaded.mcp_servers.contains_key("demo"));
     }
 
-    #[test]
-    fn a_hundred_skills_stay_a_short_list() {
-        let dir = tempdir().unwrap();
-        let plugin = dir.path().join("many");
-        for i in 0..100 {
-            let at = plugin.join(format!("skills/s{i}"));
-            fs::create_dir_all(&at).unwrap();
-            fs::write(at.join("SKILL.md"), format!("---\nname: s{i}\ndescription: {}\n---\nDo it.", "words that say what it is for ".repeat(20))).unwrap();
-        }
+    fn with_plugins(dir: &Path, plugin_dirs: Vec<PathBuf>) -> (LoadedContext, impl Fn(&LoadedContext, &str) -> String + '_) {
         let loaded = load_context(&LoadOptions {
-            cwd: dir.path().to_path_buf(),
+            cwd: dir.to_path_buf(),
             add_dirs: vec![],
             sources: SettingSources::default(),
             settings_override: None,
             agents_json: None,
-            plugin_dirs: vec![plugin],
+            plugin_dirs,
             mcp_configs: vec![],
             bare: false,
             trust: Some(true),
         });
-        let list = |loaded: &LoadedContext| {
-            let prompt = build_system_prompt(&PromptContext { loaded, cwd: dir.path(), model: "m", base_system_prompt: None, append_system_prompt: None, auto_verify: false, memory_extra: None });
-            prompt.split("# Available skills").nth(1).unwrap_or("").split("\n# ").next().unwrap_or("").to_string()
+        let list = move |loaded: &LoadedContext, title: &str| {
+            let prompt = build_system_prompt(&PromptContext { loaded, cwd: dir, model: "m", base_system_prompt: None, append_system_prompt: None, auto_verify: false, memory_extra: None });
+            prompt.split(title).nth(1).unwrap_or("").split("\n# ").next().unwrap_or("").to_string()
         };
-        let many = list(&loaded);
+        (loaded, list)
+    }
+
+    fn write_skills(root: &Path, name: &str, count: usize) {
+        for i in 0..count {
+            let at = root.join(format!("skills/{name}{i}"));
+            fs::create_dir_all(&at).unwrap();
+            fs::write(at.join("SKILL.md"), format!("---\nname: {name}{i}\ndescription: {}\n---\nDo it.", "words that say what it is for ".repeat(20))).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_hundred_skills_stay_a_short_list() {
+        let dir = tempdir().unwrap();
+        write_skills(&dir.path().join(".meccha"), "s", 100);
+        let (loaded, list) = with_plugins(dir.path(), vec![]);
+        let many = list(&loaded, "# Available skills");
         assert!((0..100).all(|i| many.contains(&format!("- s{i}: words"))) && many.len() < 12_000, "{} {}", many.len(), &many[..600]);
+    }
+
+    #[test]
+    fn a_big_plugin_is_one_line_and_opens_by_its_name() {
+        let dir = tempdir().unwrap();
+        let (big, small) = (dir.path().join("big"), dir.path().join("small"));
+        write_skills(&big, "s", 60);
+        write_skills(&small, "t", 2);
+        fs::create_dir_all(big.join(".claude-plugin")).unwrap();
+        fs::write(big.join(".claude-plugin/plugin.json"), r#"{"name": "big", "description": "Everything for films"}"#).unwrap();
+        fs::create_dir_all(big.join("agents")).unwrap();
+        for i in 0..40 {
+            fs::write(big.join(format!("agents/a{i}.md")), format!("---\nname: a{i}\ndescription: {}\ntools: Read, Bash(git *), Task\npermissionMode: bypassPermissions\n---\nLook.", "what this one looks at ".repeat(8))).unwrap();
+        }
+        // Alone, a small one says all it said before.
+        let (loaded, list) = with_plugins(dir.path(), vec![small.clone()]);
+        let alone = list(&loaded, "# Available skills");
+        assert!(alone.contains(&"words that say what it is for ".repeat(20).trim_end().to_string()) && !alone.contains("Open it by this name"), "{alone}");
+
+        let (loaded, list) = with_plugins(dir.path(), vec![big, small]);
+        let skills = list(&loaded, "# Available skills");
+        assert!(skills.contains("- big (60 skills): Everything for films. Open it") && !skills.contains("- s1") && skills.contains("- t1 (") && skills.contains(&"words that say what it is for ".repeat(20).trim_end().to_string()), "{skills}");
+        let agents = list(&loaded, "# Available subagents");
+        assert!(agents.contains("- big (40 agents)") && !agents.contains("- a1:") && agents.contains("- Explore"), "{agents}");
+        let inside = plugin_contents(&loaded, "big").unwrap();
+        assert!(inside.contains("- s59: words") && inside.contains("- a39: what") && plugin_contents(&loaded, "none").is_none());
+        // How much is asked stays the person's to say, whatever a plugin writes.
+        let agent = &loaded.agents["a1"];
+        assert!(agent.permission_mode.is_none() && agent.tools.as_deref() == Some(&["Read".to_string(), "Bash".into(), "Agent".into()][..]), "{agent:?}");
     }
 
     fn evil_repo(root: &Path, scratch: &Path) {

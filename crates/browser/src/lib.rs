@@ -74,6 +74,7 @@
 // The core.
 pub mod cdp;
 pub mod host;
+pub mod kept;
 pub mod cft;
 pub mod cursor;
 pub mod daemon_state;

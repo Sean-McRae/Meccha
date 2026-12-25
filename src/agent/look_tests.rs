@@ -1,0 +1,146 @@
+//! The first look beside the work, end to end against the mock model server.
+
+use super::*;
+use crate::first_look::tests::{asks, set_web, sheet_of};
+use crate::mock_server::{MockServer, Reply};
+use std::time::Duration;
+
+fn agent_on(dir: &Path, url: &str) -> Agent {
+    let mut runtime = crate::tools::tests::test_runtime(dir, url, 200_000, usize::MAX);
+    Arc::get_mut(&mut runtime).expect("fresh runtime").app_config.look_first = Some(true);
+    Agent::build(
+        runtime.clone(),
+        runtime.permissions.clone(),
+        Arc::new(AppState::default()),
+        None,
+        format!("look-test-{}", uuid::Uuid::new_v4().simple()),
+        dir.join(".meccha-test/session"),
+        Vec::new(),
+        Arc::new(crate::ui::DenyPrompter),
+        false,
+        0,
+        usize::MAX,
+        "You are a test agent.".to_string(),
+        "test".to_string(),
+        None,
+        Vec::new(),
+    )
+}
+
+/// A web where every search brings the same four pictures after `wait`.
+fn lamps(dir: &Path, wait: Duration) {
+    let at = dir.to_path_buf();
+    set_web(dir, Arc::new(move |name, _| {
+        let at = at.join("found");
+        match name {
+            "WebSearch" => Some(Box::pin(async move { tokio::time::sleep(wait).await; sheet_of(&at, &[1, 2, 3, 4]) })),
+            "WebFetch" => Some(Box::pin(async { crate::tools::ToolOutcome::err("refused") })),
+            _ => None,
+        }
+    }));
+}
+
+const LAMP: &str = r#"{"hard": false, "look": [{"for": "the lamp", "search": "lamps", "pictures": true}], "made": ""}"#;
+
+/// The requests of the work itself, as sent.
+fn work(server: &MockServer) -> Vec<String> {
+    server.bodies.lock().unwrap().iter().filter(|b| asks(b) == "work").map(|b| b["messages"].to_string()).collect()
+}
+
+fn route(server: &MockServer, what: &'static str, mut steps: Vec<Reply>) {
+    steps.reverse();
+    *server.router.lock().unwrap() = Some(Box::new(move |body| Some(match asks(body) {
+        "what" => Reply::Text(what.into()),
+        "choose" => Reply::Text(r#"{"real": ["A1", "A2", "A3", "A4"]}"#.into()),
+        "method" => Reply::Text(r#"{"supplies": [], "methods": [{"gives": "it glows", "method": "washi lamination", "search": ""}]}"#.into()),
+        _ => if steps.len() > 1 { steps.pop().unwrap() } else { steps[0].clone() },
+    })));
+}
+
+fn glob() -> Reply {
+    Reply::Tool { name: "Glob".into(), input: json!({"pattern": "*.none"}) }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_starts_before_a_slow_look_and_sees_it_before_its_second_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![Reply::Text("Done.".into())]).await;
+    // Longer than the start waits, which is under a second in tests.
+    lamps(dir.path(), Duration::from_millis(1_500));
+    route(&server, LAMP, vec![glob(), Reply::Text("Done.".into())]);
+    let result = agent_on(dir.path(), &server.url).run_turn("draw a paper lamp", &None).await;
+    assert_eq!(result.result, "Done.");
+    let sent = work(&server);
+    assert!(sent[0].contains("comes as a message with your next step") && !sent[0].contains("Looked for"), "{}", sent[0]);
+    assert!(sent[1].contains("Looked for: the lamp") && sent[1].contains("\"image\""), "{}", sent[1]);
+    // What the server has read stays as it was.
+    assert!(sent[1].starts_with(sent[0].trim_end_matches("]}]")), "{}", sent[1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_given_without_the_look_is_checked_against_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![Reply::Text("Done.".into())]).await;
+    lamps(dir.path(), Duration::from_millis(1_500));
+    route(&server, LAMP, vec![Reply::Text("It is round.".into()), Reply::Text("OK".into())]);
+    let result = agent_on(dir.path(), &server.url).run_turn("what shape is that lamp", &None).await;
+    // Nothing had to be changed: the person keeps the answer they have.
+    assert_eq!(result.result, "It is round.");
+    let sent = work(&server);
+    assert!(sent[1].contains("Looked for: the lamp") && sent[1].contains("reply with only OK"), "{}", sent[1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quick_look_is_there_at_the_start_and_a_small_request_costs_one_question() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![Reply::Text("Done.".into())]).await;
+    lamps(dir.path(), Duration::ZERO);
+    route(&server, LAMP, vec![Reply::Text("Done.".into())]);
+    agent_on(dir.path(), &server.url).run_turn("draw a paper lamp", &None).await;
+    assert!(work(&server)[0].contains("Looked for: the lamp"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![Reply::Text("Done.".into())]).await;
+    route(&server, r#"{"hard": false, "look": [], "made": ""}"#, vec![Reply::Text("Renamed.".into())]);
+    agent_on(dir.path(), &server.url).run_turn("rename the function foo to bar", &None).await;
+    let sent = work(&server);
+    assert!(sent.len() == 1 && !sent[0].contains("first_look"), "{sent:?}");
+    assert_eq!(server.hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hard_problem_without_anything_to_see_still_gets_the_names_of_the_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![Reply::Text("Done.".into())]).await;
+    lamps(dir.path(), Duration::ZERO);
+    route(&server, r#"{"hard": true, "look": [], "made": ""}"#, vec![Reply::Text("42".into())]);
+    agent_on(dir.path(), &server.url).run_turn("count the tilings of the floor", &None).await;
+    assert!(work(&server)[0].contains("- washi lamination: it glows"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn where_searches_would_ask_the_names_still_come_and_talk_costs_nothing() {
+    let ask = |dir: &Path, url: &str| {
+        let mut agent = agent_on(dir, url);
+        let settings = serde_json::from_value(json!({"ask": ["WebSearch"]})).unwrap();
+        let permissions = Arc::new(crate::permissions::PermissionEngine::new(dir.to_path_buf(), vec![], crate::config::PermissionMode::Default, false, &settings, &[], &[]));
+        agent.permissions = permissions;
+        agent
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![Reply::Text("Done.".into())]).await;
+    set_web(dir.path(), Arc::new(|name, _| panic!("{name} was called")));
+    let wait = Reply::Tool { name: "Glob".into(), input: json!({"pattern": "*.none"}) };
+    route(&server, LAMP, vec![wait.clone(), wait.clone(), wait.clone(), wait, Reply::Text("Done.".into())]);
+    ask(dir.path(), &server.url).run_turn("draw a paper lamp", &None).await;
+    let sent = work(&server);
+    assert!(!sent[0].contains("first_look"), "{}", sent[0]);
+    assert!(sent.last().unwrap().contains("- washi lamination: it glows"), "{}", sent.last().unwrap());
+    assert_eq!(server.bodies.lock().unwrap().iter().filter(|b| asks(b) == "what").count(), 0);
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![Reply::Text("Done.".into())]).await;
+    route(&server, LAMP, vec![Reply::Text("Good evening.".into())]);
+    ask(dir.path(), &server.url).run_turn("good evening to you", &None).await;
+    assert_eq!(server.hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

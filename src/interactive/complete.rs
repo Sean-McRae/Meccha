@@ -55,6 +55,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Setup", "/permissions [mode]", "What Meccha may do without asking"),
     ("Setup", "/appearance [name|light|dark|auto|motion …]", "Theme, light or dark, background and motion, with a live preview"),
     ("Setup", "/polish [on|preview|off|plain]", "Turn what you type into a clear prompt"),
+    ("Setup", "/browser [private|keep|forget]", "The logins the browser keeps: none for now, or delete them"),
     ("Setup", "/skills", "What Meccha knows how to do"),
     ("Setup", "/agents", "The kinds of agents it can call on"),
     ("Setup", "/plugins [search|add|remove|update|market]", "Add what Meccha cannot do yet: find and install plugins"),
@@ -72,7 +73,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
 /// or leads to them. Typing or searching finds them, and `/help all`.
 const QUIET: &[&str] = &[
     "/verify", "/spec", "/ux", "/checkpoints", "/workflow", "/transcript", "/sessions", "/context", "/cost", "/quick", "/answer", "/digest", "/org",
-    "/pause all", "/resume all", "/security", "/notify", "/swarm", "/hooks", "/learn", "/evolve",
+    "/pause all", "/resume all", "/security", "/notify", "/swarm", "/browser", "/hooks", "/learn", "/evolve",
 ];
 
 pub(crate) type Subcommands = &'static [(&'static str, &'static str)];
@@ -155,6 +156,7 @@ pub(crate) fn builtin_subcommands(command: &str) -> Subcommands {
         "/inbox" => super::inbox::SUBCOMMANDS,
         "/polish" => super::polish_ui::SUBCOMMANDS,
         "/voice" => super::voice_ui::SUBCOMMANDS,
+        "/browser" => super::browser_ui::SUBCOMMANDS,
         "/memory" => super::commands::MEMORY_SUBCOMMANDS,
         "/tasks" => super::commands::TASKS_SUBCOMMANDS,
         "/security" => super::commands::SECURITY_SUBCOMMANDS,

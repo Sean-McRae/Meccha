@@ -20,7 +20,9 @@ pub fn schema_properties() -> Value {
         "cells": {"type": "string", "description": "Notebook cells to read, e.g. \"4\" or \"1-10\"; one cell shows its image output."},
         "sheet": {"type": "string", "description": "Spreadsheet sheet to read, by name or 1-based number (default: all)."},
         "region": {"type": "object", "description": "Image crop in pixels of the original image.", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "width": {"type": "integer"}, "height": {"type": "integer"}}},
-        "zoom": {"type": "number", "minimum": 0.05, "maximum": 8, "description": "Image scale factor (0.5 halves, 2 doubles), applied after region."}
+        "zoom": {"type": "number", "description": "Image scale factor, 0.05 to 8 (0.5 halves, 2 doubles), applied after region."},
+        "part": {"type": "string", "description": "3D file: only the parts with this in their name."},
+        "from": {"type": "string", "description": "3D file: one large look from this point, \"x, y, z\", or from one point at another, \"x, y, z, x, y, z\"."}
     })
 }
 

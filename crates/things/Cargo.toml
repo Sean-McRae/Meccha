@@ -1,0 +1,11 @@
+[package]
+name = "meccha-things"
+version.workspace = true
+edition.workspace = true
+description = "Exact facts about 3D files, and a drawing of them from every side"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+serde_json = { version = "=1.0.134", features = ["preserve_order"] }
