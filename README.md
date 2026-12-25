@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/single-native-binary-2dd4bf?style=for-the-badge" alt="Single native binary" />
   <img src="https://img.shields.io/badge/local--first-no_telemetry-38bdf8?style=for-the-badge" alt="Local-first, no telemetry" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=for-the-badge" alt="Apache-2.0 license" />
-  <img src="https://img.shields.io/badge/version-v0.14.0-a78bfa?style=for-the-badge" alt="Version 0.14.0" />
+  <img src="https://img.shields.io/badge/version-v0.15.0-a78bfa?style=for-the-badge" alt="Version 0.15.0" />
 </p>
 
 <h1 align="center">Meccha</h1>
@@ -103,8 +103,8 @@ If there is no build for the platform, the machine is offline, or the rate limit
 Release binaries come from `.github/workflows/release.yml`, which runs on every pushed `v*` tag (and when a release is published, or by hand for an existing tag). It builds for x86_64 and aarch64 Linux (glibc 2.35+, plus a static x86_64 musl build), and x86_64 and aarch64 macOS (on Windows, run the Linux build under WSL), then uploads each archive and its `.sha256` file to the tag's release. It creates the release if it is missing and never changes existing release notes. To give a release cut from this machine a binary for it before CI finishes:
 
 ```bash
-git checkout v0.14.0 && cargo build --release
-scripts/upload-release-asset.sh v0.14.0    # needs gh, logged in; the release must exist
+git checkout v0.15.0 && cargo build --release
+scripts/upload-release-asset.sh v0.15.0    # needs gh, logged in; the release must exist
 ```
 
 Run the unit tests:
@@ -1010,7 +1010,7 @@ or `/evolve my-workflow` in the REPL. Meccha sends a compact transcript to the m
 - Legacy GET-only MCP SSE servers are not supported; use stdio or Streamable HTTP.
 - `type: "command"` and `type: "http"` hooks execute. `prompt`, `agent`, `mcp_tool`, and async hooks are not executed; unsupported action types produce warnings. Hook events not listed above (such as `PermissionRequest`, `FileChanged`, `ConfigChange`, `PreModelSwitch`) are not emitted.
 - `AskUserQuestion` is unavailable in non-interactive mode and returns a guidance error; the model should assume and continue.
-- `/undo` and `/rewind` cover file changes made since 0.10.1; a session from an older version has no copies to restore. Files over 4 MB changed by a shell command are not restorable.
+- `/undo` and `/rewind` cover file changes made since 0.10.1; a session from an older version has no copies to restore. What a shell command deleted or changed comes back too; what cannot (for example a file of over 64 MB written over in place) is named with the reason.
 - Memory and context estimates use a character-based heuristic, not a provider-specific tokenizer.
 - Skills loaded through the `Skill` tool return instructions; their `allowed-tools`/`model` overrides apply to direct `/skill-name` invocation, not to model-initiated `Skill` calls.
 - MCP HTTP supports Streamable HTTP request/response (JSON and SSE); it does not open a long-lived GET stream.

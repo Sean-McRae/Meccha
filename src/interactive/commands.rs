@@ -17,6 +17,11 @@ fn print_kept(agent: &Agent, undone: &crate::tools::Undone, how: &str, color: bo
         out_note(&format!("Left {}{more} alone · changed since Meccha's edit, and undoing would lose that", names.join(", ")), color);
         out_note(how, color);
     }
+    // By name, all of it: what is not said here is taken to be back.
+    for (path, why) in undone.lost() {
+        let what = if path == *cwd { why } else { format!("{} · {why}", nice_path(&path, cwd)) };
+        out_note(&format!("Not brought back: {what}"), color);
+    }
     match undone.copies.as_slice() {
         [] => {}
         [(path, copy)] => out_note(&format!("What {} held is kept in {}", nice_path(path, cwd), nice_path(copy, cwd)), color),
@@ -26,7 +31,8 @@ fn print_kept(agent: &Agent, undone: &crate::tools::Undone, how: &str, color: bo
 
 /// Print what a restore did and tell the model, so it does not trust stale
 /// tool results about these files.
-fn report_revert(agent: &mut Agent, command: &str, headline: &str, files: &[(PathBuf, bool)], list: bool, tell_model: bool, color: bool) {
+fn report_revert(agent: &mut Agent, command: &str, headline: &str, undone: &crate::tools::Undone, list: bool, tell_model: bool, color: bool) {
+    let files = &undone.files();
     let cwd = agent.runtime.cwd.clone();
     out_ok(headline, color);
     let width = out_width().saturating_sub(14);
@@ -38,7 +44,7 @@ fn report_revert(agent: &mut Agent, command: &str, headline: &str, files: &[(Pat
             theme::paint_hex(theme::TEXT, &theme::fit_path(&nice_path(path, &cwd), width), color)
         ));
     }
-    if !tell_model {
+    if !tell_model || files.is_empty() {
         return;
     }
     let list: Vec<String> = files
@@ -52,9 +58,11 @@ fn report_revert(agent: &mut Agent, command: &str, headline: &str, files: &[(Pat
             }
         })
         .collect();
+    let lost: Vec<String> = undone.lost().iter().map(|(path, why)| format!("{} ({why})", nice_path(path, &cwd))).collect();
     let note = format!(
-        "<system-reminder>\nThe user ran {command} and reverted these files on disk: {}. Earlier tool results and edits for them are out of date; re-read a file before changing it, and do not recreate a deleted file unless asked.\n</system-reminder>",
-        list.join("; ")
+        "<system-reminder>\nThe user ran {command} and reverted these files on disk: {}. Earlier tool results and edits for them are out of date; re-read a file before changing it, and do not recreate a deleted file unless asked.{}\n</system-reminder>",
+        list.join("; "),
+        if lost.is_empty() { String::new() } else { format!(" Not brought back: {}.", lost.join("; ")) }
     );
     let message = crate::provider::Message::user_text(note);
     agent.messages.push(message.clone());
@@ -446,7 +454,7 @@ pub(crate) fn rewind_points(agent: &Agent) -> Vec<RewindPoint> {
             cursor = found;
         }
     }
-    let checkpoints: Vec<(Option<chrono::DateTime<chrono::Utc>>, PathBuf, bool)> = agent
+    let checkpoints: Vec<(Option<chrono::DateTime<chrono::Utc>>, Option<PathBuf>, bool)> = agent
         .state
         .checkpoints
         .lock()
@@ -454,7 +462,8 @@ pub(crate) fn rewind_points(agent: &Agent) -> Vec<RewindPoint> {
         .iter()
         .map(|c| {
             let time = chrono::DateTime::parse_from_rfc3339(&c.created_at).ok().map(|t| t.with_timezone(&chrono::Utc));
-            (time, c.path.clone(), !c.existed)
+            // A folder a tool works in is no changed file.
+            (time, Some(c.path.clone()).filter(|p| !c.aside || p.is_file()), !c.existed)
         })
         .collect();
     for point in points.iter_mut() {
@@ -466,6 +475,7 @@ pub(crate) fn rewind_points(agent: &Agent) -> Vec<RewindPoint> {
         };
         point.changes = checkpoints.len() - first;
         for (_, path, created) in &checkpoints[first..] {
+            let Some(path) = path else { continue };
             match point.files.iter_mut().find(|(p, _)| p == path) {
                 Some(_) => {}
                 None => point.files.push((path.clone(), *created)),
@@ -1410,7 +1420,7 @@ pub(crate) async fn handle_slash(
                 Ok(undone) => {
                     let files = undone.files();
                     match files.as_slice() {
-                        [] if !undone.kept().is_empty() => {}
+                        [] if !undone.kept().is_empty() || !undone.lost().is_empty() => {}
                         [] => match undone.steps.first() {
                             Some(crate::tools::Reverted::Gone(path)) => {
                                 out_note(&format!("{} is already gone · /undo again for the change before it", nice_path(path, &agent.runtime.cwd)), color)
@@ -1424,9 +1434,9 @@ pub(crate) async fn handle_slash(
                             } else {
                                 format!("Restored {shown}")
                             };
-                            report_revert(agent, "/undo", &headline, &files, false, true, color);
+                            report_revert(agent, "/undo", &headline, &undone, false, true, color);
                         }
-                        _ => report_revert(agent, "/undo", "Undid the last change", &files, true, true, color),
+                        _ => report_revert(agent, "/undo", "Undid the last change", &undone, true, true, color),
                     }
                     print_kept(agent, &undone, "/undo force undoes it anyway and keeps a copy of the file as it is now", color);
                 }
@@ -1436,7 +1446,7 @@ pub(crate) async fn handle_slash(
         "rewind" => {
             if let Ok(value) = args.trim().parse::<usize>() {
                 // `/rewind <n>`: the newest n file changes, conversation kept.
-                let total = agent.state.checkpoints.lock().unwrap().len();
+                let total = agent.state.checkpoints.lock().unwrap().iter().filter(|c| !c.aside).count();
                 if value == 0 || total == 0 {
                     if total == 0 {
                         out_note("No file changes to rewind", color);
@@ -1452,7 +1462,7 @@ pub(crate) async fn handle_slash(
                         let files = undone.files();
                         if undone.count() > 0 {
                             let headline = format!("Rewound {} · {}", pluralize(undone.count(), "change"), pluralize(files.len(), "file"));
-                            report_revert(agent, "/rewind", &headline, &files, true, true, color);
+                            report_revert(agent, "/rewind", &headline, &undone, true, true, color);
                         }
                         print_kept(agent, &undone, "/undo force undoes the newest one anyway and keeps a copy", color);
                     }
@@ -1532,7 +1542,7 @@ pub(crate) async fn handle_slash(
             let mut undone = crate::tools::Undone::default();
             if code {
                 let ctx = agent.tool_context();
-                match rewind_checkpoints(&ctx, point.changes) {
+                match crate::tools::rewind_entries(&ctx, point.changes) {
                     Ok(result) => undone = result,
                     Err(err) => {
                         out_err(&format!("Rewind failed: {err:#}"), color);
@@ -1579,7 +1589,7 @@ pub(crate) async fn handle_slash(
             if code {
                 // After a conversation rewind the model never saw the edits,
                 // so there is nothing stale to warn it about.
-                report_revert(agent, "/rewind", &headline, &files, true, !conversation, color);
+                report_revert(agent, "/rewind", &headline, &undone, true, !conversation, color);
                 print_kept(agent, &undone, "/undo force undoes the newest one anyway and keeps a copy", color);
             } else {
                 out_ok(&headline, color);
@@ -1600,7 +1610,7 @@ pub(crate) async fn handle_slash(
                     color,
                 );
             } else {
-                let changes = agent.state.checkpoints.lock().unwrap().len();
+                let changes = agent.state.checkpoints.lock().unwrap().iter().filter(|c| !c.aside).count();
                 out_heading_with(
                     "Checkpoints",
                     &format!("{} · {}", pluralize(groups.len(), "prompt"), pluralize(changes, "file change")),
@@ -2048,6 +2058,9 @@ fn print_permissions(agent: &Agent, entries: &[PermissionEntry], color: bool) {
 
 /// The text of the last answer: the newest assistant message with text.
 pub(crate) fn last_answer(agent: &Agent) -> Option<String> {
+    if let Some((_, text)) = agent.last_word.as_ref().filter(|(at, text)| *at == agent.messages.len() && !text.trim().is_empty()) {
+        return Some(text.trim().to_string());
+    }
     agent.messages.iter().rev().filter(|m| m.role == "assistant").find_map(|message| {
         let text: Vec<&str> = message
             .content

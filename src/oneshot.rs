@@ -255,7 +255,7 @@ struct Changed {
 fn changed_files(agent: &Agent, before: usize) -> Vec<Changed> {
     let checkpoints = agent.state.checkpoints.lock().unwrap();
     let mut out: Vec<Changed> = Vec::new();
-    for c in checkpoints.iter().skip(before) {
+    for c in checkpoints.iter().skip(before).filter(|c| c.lost.is_none()) {
         if out.iter().any(|f| f.path == c.path) {
             continue; // the first copy is what the file was
         }

@@ -159,7 +159,7 @@
       "mcp_catalog_over": 12,
       "keep_tools": [],
       "keep_only": false,
-      "defer_tools": [],
+      "defer_tools": ["NotebookEdit", "ListMcpResourcesTool", "ReadMcpResourceTool", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "History", "CodeMap"],
       "defer_over_tokens": null,
       "drop_sections": [],
       "condense_sections": [],

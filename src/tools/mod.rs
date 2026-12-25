@@ -69,7 +69,7 @@ impl ToolOutcome {
     }
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Checkpoint {
     pub path: PathBuf,
     pub backup: Option<PathBuf>,
@@ -84,6 +84,25 @@ pub struct Checkpoint {
     /// changed it, so undoing keeps a copy.
     #[serde(default)]
     pub during_command: bool,
+    /// The file's permissions before, where its backup has others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+    /// The topmost folder that was made for the file: it goes with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_dir: Option<PathBuf>,
+    /// Undoing does not bring this back, and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<String>,
+    /// Not a change to undo, only something to know when undoing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aside: bool,
+}
+
+/// How many of the newest entries hold the last `count` changes, with what
+/// there is to know beside them.
+pub fn newest_changes(list: &[Checkpoint], count: usize) -> usize {
+    let mut changes = list.iter().rev().enumerate().filter(|(_, c)| !c.aside).map(|(n, _)| n + 1);
+    changes.nth(count.saturating_sub(1)).unwrap_or(list.len())
 }
 
 /// What undoing one change came to.
@@ -96,6 +115,8 @@ pub enum Reverted {
     Gone(PathBuf),
     /// Left alone: it changed after Meccha's edit.
     Kept(PathBuf),
+    /// Not brought back, and why.
+    Lost(PathBuf, String),
 }
 
 /// The result of `/undo`, `/rewind` and the Checkpoint tool.
@@ -107,9 +128,22 @@ pub struct Undone {
 }
 
 impl Undone {
-    /// Changes undone (not those left alone).
+    /// Changes undone (not those left alone or lost).
     pub fn count(&self) -> usize {
-        self.steps.iter().filter(|s| !matches!(s, Reverted::Kept(_))).count()
+        self.steps.iter().filter(|s| !matches!(s, Reverted::Kept(_) | Reverted::Lost(..))).count()
+    }
+
+    /// What was not brought back, each once, and why.
+    pub fn lost(&self) -> Vec<(PathBuf, String)> {
+        let mut out: Vec<(PathBuf, String)> = Vec::new();
+        for step in &self.steps {
+            if let Reverted::Lost(path, why) = step {
+                if !out.iter().any(|(p, w)| p == path && w == why) {
+                    out.push((path.clone(), why.clone()));
+                }
+            }
+        }
+        out
     }
 
     /// Each file put back, once, and whether it was deleted.
@@ -154,11 +188,14 @@ impl std::fmt::Display for Undone {
                 Reverted::Restored(p) => format!("Restored {}", p.display()),
                 Reverted::Removed(p) => format!("Removed newly created file {}", p.display()),
                 Reverted::Gone(p) => format!("Nothing to restore for {}", p.display()),
-                Reverted::Kept(_) => continue,
+                Reverted::Kept(_) | Reverted::Lost(..) => continue,
             });
         }
         for path in self.kept() {
             lines.push(format!("Left alone {}: it changed after Meccha's edit (by the user or another program), so undoing would lose that change", path.display()));
+        }
+        for (path, why) in self.lost() {
+            lines.push(format!("Not brought back: {}: {why}", path.display()));
         }
         match self.copies.as_slice() {
             [] => {}
@@ -804,6 +841,7 @@ pub fn truncate_text(text: &str, max_chars: usize) -> String {
 }
 
 pub fn checkpoint_file(ctx: &ToolContext, path: &std::path::Path) -> anyhow::Result<()> {
+    let made_dir = path.ancestors().skip(1).take_while(|d| !d.as_os_str().is_empty() && !d.exists()).last().map(PathBuf::from);
     let existed = path.is_file();
     let backup = if existed {
         let dir = ctx.session_dir.join("checkpoints");
@@ -821,8 +859,8 @@ pub fn checkpoint_file(ctx: &ToolContext, path: &std::path::Path) -> anyhow::Res
         backup,
         existed,
         created_at: chrono::Utc::now().to_rfc3339(),
-        after: None,
-        during_command: false,
+        made_dir,
+        ..Default::default()
     });
     save_checkpoints(&ctx.state);
     Ok(())
@@ -872,13 +910,20 @@ pub fn open_checkpoints(state: &AppState, session_dir: &std::path::Path) {
 /// Undo the newest file change. `force` also undoes one whose file changed
 /// since, keeping a copy of what it replaces.
 pub fn undo_last_checkpoint(ctx: &ToolContext, force: bool) -> anyhow::Result<Undone> {
-    revert_checkpoints(ctx, 1, force)
+    let newest = newest_changes(&ctx.state.checkpoints.lock().unwrap(), 1);
+    revert_checkpoints(ctx, newest, force)
 }
 
 /// Roll back the last `count` file mutations, newest first. A file that
 /// changed after Meccha's edit is left alone.
 pub fn rewind_checkpoints(ctx: &ToolContext, count: usize) -> anyhow::Result<Undone> {
-    revert_checkpoints(ctx, count.max(1), false)
+    let newest = newest_changes(&ctx.state.checkpoints.lock().unwrap(), count.max(1));
+    revert_checkpoints(ctx, newest, false)
+}
+
+/// Roll back the newest `entries` of the list, whatever they are.
+pub fn rewind_entries(ctx: &ToolContext, entries: usize) -> anyhow::Result<Undone> {
+    revert_checkpoints(ctx, entries, false)
 }
 
 /// A change leaves the list only once it is undone: one left alone, or that
@@ -886,12 +931,23 @@ pub fn rewind_checkpoints(ctx: &ToolContext, count: usize) -> anyhow::Result<Und
 fn revert_checkpoints(ctx: &ToolContext, count: usize, force: bool) -> anyhow::Result<Undone> {
     let mut done = Undone::default();
     let mut failed = None;
+    // Files as a command left them, whose content before it is lost: an
+    // older copy is still better, and nobody else's change is in the way.
+    let mut as_left: HashSet<PathBuf> = HashSet::new();
     {
         let mut list = ctx.state.checkpoints.lock().unwrap();
         let start = list.len().saturating_sub(count);
         for index in (start..list.len()).rev() {
-            match restore_checkpoint(&list[index], &ctx.session_dir, force, &mut done.copies) {
+            let path = list[index].path.clone();
+            match restore_checkpoint(&list[index], &ctx.session_dir, force || as_left.contains(&path), &mut done.copies) {
                 Ok(step) => {
+                    match step {
+                        Reverted::Lost(..) if !list[index].aside && list[index].after.as_ref() == Some(&fingerprint(&path)) => {
+                            as_left.insert(path);
+                        }
+                        Reverted::Restored(_) | Reverted::Removed(_) => done.steps.retain(|s| !matches!(s, Reverted::Lost(p, _) if *p == path)),
+                        _ => {}
+                    }
                     if !matches!(step, Reverted::Kept(_)) {
                         list.remove(index);
                     }
@@ -923,7 +979,7 @@ pub fn list_checkpoints(ctx: &ToolContext) -> String {
             "- #{} {} ({})",
             index + 1,
             checkpoint.path.display(),
-            if checkpoint.existed { "restore previous" } else { "remove created" }
+            if checkpoint.lost.is_some() { "cannot be brought back" } else if checkpoint.existed { "restore previous" } else { "remove created" }
         ));
     }
     lines.join("\n")
@@ -931,6 +987,17 @@ pub fn list_checkpoints(ctx: &ToolContext) -> String {
 
 fn restore_checkpoint(checkpoint: &Checkpoint, session_dir: &std::path::Path, force: bool, copies: &mut Vec<(PathBuf, PathBuf)>) -> anyhow::Result<Reverted> {
     let path = &checkpoint.path;
+    if let Some(why) = &checkpoint.lost {
+        return Ok(Reverted::Lost(path.clone(), why.clone()));
+    }
+    // A folder a command made and left empty: it goes if it still is.
+    if checkpoint.during_command && !checkpoint.existed && path.is_dir() {
+        if fs::remove_dir(path).is_err() {
+            return Ok(Reverted::Kept(path.clone()));
+        }
+        remove_made_dirs(checkpoint);
+        return Ok(Reverted::Removed(path.clone()));
+    }
     let now = fingerprint(path);
     let backup = match (checkpoint.existed, &checkpoint.backup) {
         (true, None) => anyhow::bail!("checkpoint has no backup file"),
@@ -958,13 +1025,29 @@ fn restore_checkpoint(checkpoint: &Checkpoint, session_dir: &std::path::Path, fo
                 fs::create_dir_all(parent)?;
             }
             fs::copy(backup, path)?;
+            #[cfg(unix)]
+            if let Some(mode) = checkpoint.mode {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+            }
             Ok(Reverted::Restored(path.clone()))
         }
         None if path.exists() => {
             fs::remove_file(path)?;
+            remove_made_dirs(checkpoint);
             Ok(Reverted::Removed(path.clone()))
         }
         None => Ok(Reverted::Gone(path.clone())),
+    }
+}
+
+/// The folders made for a file go with it, those with nothing else in them.
+fn remove_made_dirs(checkpoint: &Checkpoint) {
+    let Some(top) = &checkpoint.made_dir else { return };
+    for dir in checkpoint.path.ancestors().skip(1).take_while(|d| d.starts_with(top)) {
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
     }
 }
 
@@ -1165,6 +1248,12 @@ fn handle_todo_write(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
     }
     *ctx.state.todos.lock().unwrap() = todos.clone();
+    // A mission's next steps are this same list.
+    if ctx.depth == 0 {
+        if let Some(mission) = ctx.state.mission.lock().unwrap().as_mut().filter(|m| m.is_live()) {
+            mission.next_steps = todos.iter().filter(|t| t["status"] != "completed").filter_map(|t| t["content"].as_str().map(str::to_string)).collect();
+        }
+    }
     let _ = persist_state(ctx);
     let mut lines = vec![format!("Updated {} todos:", todos.len())];
     for todo in todos {
@@ -1375,7 +1464,20 @@ pub(crate) fn persist_state(ctx: &ToolContext) -> anyhow::Result<()> {
 /// Apply a GoalUpdate. Before a criterion is marked done, the harness runs
 /// its `check` command itself when the permission mode lets it run without
 /// asking; the result decides the criterion either way.
+/// Whether the words a model quotes stand in what the person wrote.
+fn person_wrote(said: &str, quote: &str) -> bool {
+    let plain = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let quote = plain(quote);
+    quote.chars().count() >= 8 && plain(said).contains(&quote)
+}
+
 async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let mut input = input.clone();
+    if let Some(charter) = input.get_mut("charter").and_then(Value::as_object_mut).filter(|c| c.contains_key("mode")) {
+        let asked = charter.get("askedFor").and_then(Value::as_str).is_some_and(|quote| person_wrote(&ctx.state.security.user_text(), quote));
+        charter.insert("askedFor".into(), Value::Bool(asked));
+    }
+    let input = &input;
     let wanted = {
         let mission = ctx.state.mission.lock().unwrap();
         harness::checks_to_run(&mission, input)
@@ -1955,7 +2057,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "GoalUpdate",
-            "Create or update the persistent long-horizon mission ledger. Use for open-ended, long, or multi-step missions. Record the goal, acceptance criteria with evidence, verified facts, artifacts, next steps, and blockers. State survives compaction, resume, and restarts; Meccha uses it to continue autonomously and to audit completion. Start a mission with `goal`; mark a criterion done only with observed evidence in its `proof` (tool call id, command, file, or fetched quote), which Meccha confirms. Set status active, blocked, or done. When you size a request as hours of work or more, promote it to a mission yourself in one call (goal, criteria, charter with your estimate, non-goals and a budget proportional to the request) and keep working without asking; a mission that turns out small just finishes.",
+            "Create or update the persistent long-horizon mission ledger. Use for open-ended, long, or multi-step missions. Record the goal, acceptance criteria with evidence, verified facts, artifacts, and blockers; the steps to get there stay in TodoWrite, which is saved with it. State survives compaction, resume, and restarts; Meccha uses it to continue autonomously and to audit completion. Start a mission with `goal`; mark a criterion done only with observed evidence in its `proof` (tool call id, command, file, or fetched quote), which Meccha confirms. Set status active, blocked, or done. When you size a request as hours of work or more, promote it to a mission yourself in one call (goal, criteria, charter with your estimate, non-goals and a budget proportional to the request) and keep working without asking; a mission that turns out small just finishes.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1986,7 +2088,6 @@ fn core_tool_defs() -> Vec<ToolDef> {
                     "facts": {"type": "array", "description": "Append durable findings (deduplicated): a string (recorded as inferred), or {\"text\": \"…\", \"proof\": [...], \"derivedFrom\": [\"F1\"]} (observed when the proof is confirmed)."},
                     "retract": {"type": "array", "items": {"type": "object"}, "description": "Mark facts wrong: [{\"id\": \"F3\", \"reason\": \"…\", \"proof\": [...]}]. Needs observed evidence; facts derived from it become suspect."},
                     "artifacts": {"type": "array", "items": {"type": "string"}, "description": "Append created or modified files/artifacts (deduplicated)."},
-                    "nextSteps": {"type": "array", "items": {"type": "string"}, "description": "Replace the ordered next actions. Keep this current so work never stops short."},
                     "blockers": {"type": "array", "items": {"type": "string"}, "description": "Replace known blockers or missing user inputs."},
                     "charter": {
                         "type": "object",
@@ -1997,7 +2098,8 @@ fn core_tool_defs() -> Vec<ToolDef> {
                             "budgetMinutes": {"type": "integer", "description": "Wall-clock budget. The time the person gave, when they gave one: less what already went by. Else proportional to the request (generous, not tight)."},
                             "budgetTokens": {"type": "integer"},
                             "stopRule": {"type": "string", "description": "For open-ended goals: when to stop (e.g. no gain in 3 tries)."},
-                            "mode": {"type": "string", "enum": ["organized", "discovery"], "description": "Big work only: run as an organization (discovery: open-ended research)."},
+                            "mode": {"type": "string", "enum": ["organized", "discovery"], "description": "Only when the person asked for an organization of many agents (discovery: one for open-ended research). However big the work is, never your own choice."},
+                            "askedFor": {"type": "string", "description": "With mode: the words they asked for it with, copied exactly."},
                             "oracles": {"type": "array", "items": {"type": "string"}, "description": "Check commands gating merges."},
                             "metric": {"type": "string", "description": "Command printing the score."},
                             "metricGoal": {"type": "string", "enum": ["max", "min"]}
@@ -2259,6 +2361,8 @@ pub(crate) mod tests {
             base_url: base_url.to_string(),
             model: "test".to_string(),
             auth: Some("none".to_string()),
+            // Requests are compared word for word; the marks move on.
+            prompt_cache: Some(false),
             ..Default::default()
         };
         let _ = ProviderOverrides::default();

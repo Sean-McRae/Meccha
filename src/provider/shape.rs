@@ -146,18 +146,25 @@ pub fn system_and_tools(req: &crate::provider::ChatRequest, render: &Render) -> 
 pub fn prefix_units(body: &Value) -> Vec<(u64, usize)> {
     let hash = |text: &str| u64::from_str_radix(&crate::models::probe::fnv1a(text), 16).unwrap_or(0);
     let unit = |v: &Value| {
-        let text = v.to_string();
+        let text = unmarked(v);
         let (written, cost) = pictures(v);
         (hash(&text), text.len() - written + cost)
     };
     let mut head = String::new();
-    head.push_str(&body.get("system").map(Value::to_string).unwrap_or_default());
-    head.push_str(&body.get("tools").map(Value::to_string).unwrap_or_default());
+    head.push_str(&body.get("system").map(unmarked).unwrap_or_default());
+    head.push_str(&body.get("tools").map(unmarked).unwrap_or_default());
     let mut units = vec![(hash(&head), head.len())];
     if let Some(messages) = body.get("messages").and_then(Value::as_array) {
         units.extend(messages.iter().map(unit));
     }
     units
+}
+
+/// `v` as text without its cache marks: they move on with every request and
+/// change nothing of what the server has read.
+fn unmarked(v: &Value) -> String {
+    const MARK: &str = r#""cache_control":{"type":"ephemeral"}"#;
+    v.to_string().replace(&format!("{MARK},"), "").replace(&format!(",{MARK}"), "")
 }
 
 /// The characters of base64 text in `v`, and what those pictures cost in the

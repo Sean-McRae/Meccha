@@ -1548,6 +1548,7 @@ pub(crate) fn checkpoint_groups(agent: &Agent) -> Vec<CheckpointGroup> {
         .lock()
         .unwrap()
         .iter()
+        .filter(|c| !c.aside)
         .map(|c| {
             let time = chrono::DateTime::parse_from_rfc3339(&c.created_at)
                 .map(|t| t.with_timezone(&chrono::Utc))

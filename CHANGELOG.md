@@ -2,6 +2,30 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.15.0 (2026-12-25)
+
+### The answer you were meant to get
+- A reply to one of Meccha's own checks no longer takes the place of the answer. What comes after news from outside (a server is ready, a command has ended, a helper reports) is the answer.
+- The second run after the answer is gone: measured, it did harm in six cases and helped in none. One reader looks at each tried version beside the work instead, and names only what is missing most.
+- A page that was opened and never looked at is said so.
+
+### Faster to begin
+- What is looked up comes in while the work is under way, when the work is at it. The first step waits half a minute at most, and starts with about a quarter of the text.
+- Reference pictures are sent small: 0.4 instead of 2.3 MB. On a home network the first word came after 6 seconds instead of 19.
+- Prompt caching for every server that speaks the Anthropic protocol. Tools that are rarely used wait in ToolSearch.
+
+### Long and unattended work
+- A mission that stands still begins again another way, with what failed in view, and keeps its best version.
+- The question a mission really has reaches you in the inbox and can still be answered after a default was taken. Nothing with a placeholder in it is offered to be sent out.
+- An action you approved goes ahead, however its description is worded the second time.
+- An organization starts only when you ask for one.
+
+### Fixed
+- A reply that is nothing but thought up to the output limit is no longer asked for again unchanged, over and over until the work ends: the model gets the end of its thought back and does one piece.
+- The first click into a freshly loaded embedded page of another site no longer gets lost.
+- One refused request no longer keeps all pictures from the model for the rest of the session.
+- A connection that breaks off no longer ends the background service.
+
 ## v0.14.0 (2026-12-25)
 
 ### Plugins
@@ -46,9 +70,6 @@ All notable changes to Meccha, newest first.
 - A key pressed in a game page is never lost between two of its frames, and filming starts with the first picture.
 - 3D pages were blank in current versions of Chrome on machines without a graphics driver. They are drawn in software there; under WSL the graphics card is used only with `MECCHA_BROWSER_GRAPHICS=card`.
 - A JavaScript module is no longer reported as broken when it is not.
-
-### Known
-- The first click into a freshly loaded embedded page of another site can get lost; the second one arrives. Being fixed.
 
 ## v0.13.0 (2026-12-25)
 
