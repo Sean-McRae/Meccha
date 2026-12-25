@@ -10,6 +10,7 @@ use super::super::pyfmt::{py_json, py_repr_str, py_round, truthy};
 use super::super::traits::{ActionCtx, ActionError, ActionResult};
 use super::frames::{deepest_frame_at, frame_world, py_type};
 use super::num::PyNum;
+use super::reach::{pressed, reach};
 use super::state::{held_mods, mouse_pos, set_mouse_pos};
 use super::stealth_timer::report_stealth_delay;
 use super::targeting::{cdp_for, resolve_target_ctx, send};
@@ -90,7 +91,7 @@ pub fn combined_mods(ctx: &ActionCtx, modifiers: Option<&Value>) -> Result<i64, 
     combined_mods_value(held_mods(ctx), modifiers)
 }
 
-async fn mouse_event(cdp: &super::super::cdp::CdpClient, sid: &str, params: Value) -> Result<(), ActionError> {
+pub(super) async fn mouse_event(cdp: &super::super::cdp::CdpClient, sid: &str, params: Value) -> Result<(), ActionError> {
     send(cdp, "Input.dispatchMouseEvent", params, Some(sid)).await.map(|_| ())
 }
 
@@ -155,7 +156,7 @@ pub struct TargetArgs {
 }
 
 impl TargetArgs {
-    async fn resolve(&self, ctx: &ActionCtx) -> Result<super::targeting::Target, ActionError> {
+    pub(super) async fn resolve(&self, ctx: &ActionCtx) -> Result<super::targeting::Target, ActionError> {
         resolve_target_ctx(
             ctx,
             self.index,
@@ -174,6 +175,7 @@ pub async fn mouse_move(ctx: &ActionCtx, t: &TargetArgs, straight: bool) -> Resu
     let tgt = t.resolve(ctx).await?;
     let (cx, cy) = (tgt.cx, tgt.cy);
     move_to(ctx, &cdp, &sid, cx, cy, 0, straight, 0).await?;
+    let (cx, cy, _) = reach(ctx, &cdp, &sid, t, cx, cy, 0, 0).await?;
     Ok(ActionResult::content(format!("mouseMoved to ({cx},{cy})")))
 }
 
@@ -193,6 +195,7 @@ pub async fn mouse_click(
     let bit = button_bit(button)?;
     let mods = combined_mods(ctx, modifiers)?;
     move_to(ctx, &cdp, &sid, cx, cy, 0, straight, mods).await?;
+    let (cx, cy, ear) = reach(ctx, &cdp, &sid, t, cx, cy, 0, mods).await?;
     let (x, y) = (cx.to_json(), cy.to_json());
     for n in 1..=clicks.max(1) {
         mouse_event(
@@ -209,6 +212,7 @@ pub async fn mouse_click(
         )
         .await?;
     }
+    pressed(&ear, cx, cy).await?;
     Ok(ActionResult::content(format!(
         "mouse {button} click x{clicks} at ({cx},{cy})"
     )))
@@ -228,12 +232,14 @@ pub async fn mouse_down(
     let bit = button_bit(button)?;
     let mods = combined_mods(ctx, modifiers)?;
     move_to(ctx, &cdp, &sid, cx, cy, 0, straight, mods).await?;
+    let (cx, cy, ear) = reach(ctx, &cdp, &sid, t, cx, cy, 0, mods).await?;
     mouse_event(
         &cdp,
         &sid,
         json!({"type": "mousePressed", "x": cx.to_json(), "y": cy.to_json(), "button": button, "buttons": bit, "clickCount": 1, "modifiers": mods}),
     )
     .await?;
+    pressed(&ear, cx, cy).await?;
     Ok(ActionResult::content(format!("mouse {button} down at ({cx},{cy})")))
 }
 
@@ -251,6 +257,7 @@ pub async fn mouse_up(
     let bit = button_bit(button)?;
     let mods = combined_mods(ctx, modifiers)?;
     move_to(ctx, &cdp, &sid, cx, cy, bit, straight, mods).await?;
+    let (cx, cy, _) = reach(ctx, &cdp, &sid, t, cx, cy, bit, mods).await?;
     mouse_event(
         &cdp,
         &sid,
@@ -283,9 +290,11 @@ pub async fn mouse_drag(
     let start = from.resolve(ctx).await?;
     let end = to.resolve(ctx).await?;
     let (sx, sy) = (start.cx, start.cy);
-    let (ex, ey) = (end.cx, end.cy);
     let mods = combined_mods(ctx, modifiers)?;
+    // The end first: with the button down it is too late to wait for it.
+    let (ex, ey, _) = reach(ctx, &cdp, &sid, to, end.cx, end.cy, 0, mods).await?;
     move_to(ctx, &cdp, &sid, sx, sy, 0, straight, mods).await?;
+    let (sx, sy, ear) = reach(ctx, &cdp, &sid, from, sx, sy, 0, mods).await?;
     mouse_event(
         &cdp,
         &sid,
@@ -333,6 +342,7 @@ pub async fn mouse_drag(
         json!({"type": "mouseReleased", "x": ex.to_json(), "y": ey.to_json(), "button": "left", "buttons": 0, "clickCount": 1, "modifiers": mods}),
     )
     .await?;
+    pressed(&ear, sx, sy).await?;
     Ok(ActionResult::content(format!("dragged ({sx},{sy})->({ex},{ey})")))
 }
 
@@ -361,8 +371,8 @@ pub async fn drag_native(ctx: &ActionCtx, from: &TargetArgs, to: &TargetArgs, st
     let (cdp, sid) = cdp_for(ctx).await;
     let start = from.resolve(ctx).await?;
     let end = to.resolve(ctx).await?;
-    let (sx, sy) = (start.cx, start.cy);
-    let (ex, ey) = (end.cx, end.cy);
+    let (ex, ey, _) = reach(ctx, &cdp, &sid, to, end.cx, end.cy, 0, 0).await?;
+    let (sx, sy, ear) = reach(ctx, &cdp, &sid, from, start.cx, start.cy, 0, 0).await?;
     let steps = steps.max(2);
     let mut drags = cdp.subscribe(super::super::cdp::EventFilter::method("Input.dragIntercepted").session(sid.clone()));
     let mut own = false;
@@ -437,6 +447,7 @@ pub async fn drag_native(ctx: &ActionCtx, from: &TargetArgs, to: &TargetArgs, st
     // `finally:` an error here replaces the body's, as in Python.
     send(&cdp, "Input.setInterceptDrags", json!({"enabled": false}), Some(&sid)).await?;
     body?;
+    pressed(&ear, sx, sy).await?;
     set_mouse_pos(ctx, ex, ey);
     Ok(ActionResult::content(py_json(&json!({
         "from": [sx.to_json(), sy.to_json()],
@@ -464,6 +475,7 @@ pub async fn mouse_hold(
     let bit = button_bit(button)?;
     let mods = combined_mods(ctx, modifiers)?;
     move_to(ctx, &cdp, &sid, cx, cy, 0, straight, mods).await?;
+    let (cx, cy, ear) = reach(ctx, &cdp, &sid, t, cx, cy, 0, mods).await?;
     mouse_event(
         &cdp,
         &sid,
@@ -481,6 +493,7 @@ pub async fn mouse_hold(
         json!({"type": "mouseReleased", "x": cx.to_json(), "y": cy.to_json(), "button": button, "buttons": 0, "clickCount": 1, "modifiers": mods}),
     )
     .await?;
+    pressed(&ear, cx, cy).await?;
     Ok(ActionResult::content(py_json(&json!({
         "held": py_round(held, 3),
         "x": cx.to_json(),

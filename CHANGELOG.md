@@ -2,15 +2,19 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+### Plugins
+- More of what plugins made for Claude Code rely on works: commands inside a skill (run only when it is opened, under the usual rules and questions), arguments by number and name, a plugin's own settings, programs, dependencies and agents in subfolders, and hooks with `if`, `args` and `async`.
+- A big plugin takes one line of the prompt instead of crowding everything else out, and opens by its name. Small set-ups are unchanged.
+- Fifteen more entries in Meccha's marketplace. Eight are Meccha's own and ship inside the program: speech, music, word and beat timing, 3D from a photo, ComfyUI, game engines, pixel and block art, surfaces and landscapes.
+- `meccha plugin search` understands everyday words, and says so and shows everything when little fits.
+
 ## v0.14.0 (2026-12-25)
 
 ### Plugins
 - `meccha plugin`, `/plugins`, and a tool the model uses itself. Plugins and marketplaces made for Claude Code work as they are, and any repository with skills can be installed by its name.
-- Meccha's own marketplace: 40 entries for making (3D, games, video, music, sound), documents, security and research, each pinned to the exact commit that was read. What will start programs by itself is shown before it is installed.
-- More of what plugins made for Claude Code rely on works: commands inside a skill (run only when it is opened, under the usual rules and questions), arguments by number and name, a plugin's own settings, programs, dependencies and agents in subfolders, and hooks with `if`, `args` and `async`.
-- A big plugin takes one line of the prompt instead of crowding everything else out, and opens by its name. Small set-ups are unchanged.
-- Eight of the 40 entries are Meccha's own and ship inside the program: speech, music, word and beat timing, 3D from a photo, ComfyUI, game engines, pixel and block art, surfaces and landscapes.
-- `meccha plugin search` understands everyday words, and says so and shows everything when little fits.
+- Meccha's own marketplace: 25 entries for making (3D, games, video, music, sound), documents, security and research, each pinned to the exact commit that was read. What will start programs by itself is shown before it is installed.
 
 ### You need not know a field's terms
 - Before work starts the model names what sets the best of its kind apart and looks each up, together with what the best work with and look at. Creative work is made from nothing, with the program the trade uses.
@@ -46,9 +50,6 @@ All notable changes to Meccha, newest first.
 - A key pressed in a game page is never lost between two of its frames, and filming starts with the first picture.
 - 3D pages were blank in current versions of Chrome on machines without a graphics driver. They are drawn in software there; under WSL the graphics card is used only with `MECCHA_BROWSER_GRAPHICS=card`.
 - A JavaScript module is no longer reported as broken when it is not.
-
-### Known
-- The first click into a freshly loaded embedded page of another site can get lost; the second one arrives. Being fixed.
 
 ## v0.13.0 (2026-12-25)
 
