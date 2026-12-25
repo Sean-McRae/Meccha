@@ -98,13 +98,16 @@ const WRAPPER: &str = r#"bash -lc "$1"; code=$?; printf '%s' "$code" > "$2.tmp" 
 
 /// Start `command` as a managed job: own process group, not stopped when
 /// Meccha exits, exit code recorded. Returns the child (its waiter keeps the
-/// in-process status current while this process lives) and the record.
+/// in-process status current while this process lives) and the record. `run`
+/// is what runs in its place when a sandbox holds it.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_managed(
     session_dir: &Path,
     cwd: &Path,
     session_id: &str,
     id: &str,
     command: &str,
+    run: Option<&str>,
     description: &str,
     log: &Path,
 ) -> std::io::Result<(tokio::process::Child, JobRecord)> {
@@ -117,7 +120,7 @@ pub fn spawn_managed(
         .arg("-c")
         .arg(WRAPPER)
         .arg("meccha-job")
-        .arg(command)
+        .arg(run.unwrap_or(command))
         .arg(&exit_file)
         .current_dir(cwd)
         .env("MECCHA", "1")
@@ -244,7 +247,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("bg_1.log");
         let (mut child, record) =
-            spawn_managed(dir.path(), dir.path(), "s", "bg_1", "echo hi; exit 7", "", &log).unwrap();
+            spawn_managed(dir.path(), dir.path(), "s", "bg_1", "echo hi; exit 7", None, "", &log).unwrap();
         assert!(record.pid > 0);
         assert_eq!(load(dir.path(), "bg_1").unwrap(), record);
         let status = child.wait().await.unwrap();
@@ -259,7 +262,7 @@ mod tests {
     async fn jobs_are_reattached_into_the_background_table() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("bg_4.log");
-        let (mut child, _) = spawn_managed(dir.path(), dir.path(), "s", "bg_4", "sleep 30", "", &log).unwrap();
+        let (mut child, _) = spawn_managed(dir.path(), dir.path(), "s", "bg_4", "sleep 30", None, "", &log).unwrap();
         let state = AppState::default();
         assert_eq!(restore_background(&state, dir.path()), vec!["bg_4".to_string()]);
         assert_eq!(state.background.lock().unwrap()["bg_4"].status.lock().unwrap().as_str(), "running");

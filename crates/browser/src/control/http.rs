@@ -306,7 +306,7 @@ pub fn daemon_for_port(config: LaunchConfig, port: u16) -> Daemon {
 /// Exits on SIGINT/SIGTERM after killing the browsers it launched.
 pub async fn run_daemon(port: u16) -> std::io::Result<()> {
     let config = LaunchConfig::from_env();
-    std::fs::create_dir_all(&config.data_dir)?;
+    crate::launch::create_private_dir(&config.data_dir)?;
     let daemon = daemon_for_port(config, port);
     super::stop::startup_sweep(&daemon.state);
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;

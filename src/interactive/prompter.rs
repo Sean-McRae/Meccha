@@ -1,9 +1,10 @@
 //! Permission and question dialogs.
 //!
-//! Both are arrow-key menus drawn by [`crate::select`]. Every dialog has the
-//! same shape — a lavender frame titled by kind, the minimum content needed to
-//! decide, one question, numbered choices — and collapses to a single
-//! `⎿` line recording the decision once answered.
+//! Both are arrow-key menus drawn by [`crate::select`]. A permission dialog
+//! says in plain words what will happen, first what cannot be taken back or
+//! leaves the project, then shows the command or the change itself, and the
+//! answers with the letter that gives each. It collapses to a single `⎿`
+//! line recording the decision once answered.
 
 use super::*;
 use crate::permissions::{session_grant, SessionGrant};
@@ -52,8 +53,10 @@ fn file_name(raw: &str) -> String {
 
 /// What a permission dialog shows for one tool call.
 struct PermissionView {
+    /// What will happen, in plain words.
     title: String,
-    question: String,
+    /// Muted after the title: how much, where, who asks.
+    aside: Vec<String>,
     /// Offer "don't ask again" (not for one-off approvals like plans).
     allow_always: bool,
     yes_label: String,
@@ -62,87 +65,146 @@ struct PermissionView {
 
 /// The deny row. Enter (or Esc) with no note stops the turn so the user can
 /// answer in the prompt; a typed note is sent to the model instead.
-const NOTE_PLACEHOLDER: &str = "Optional note · enter alone stops the turn";
+const NOTE_PLACEHOLDER: &str = "What to do instead · enter alone stops the turn";
+
+/// The engine's reason for asking about a plan, and with `, then ` the mode
+/// the user had chosen before it, which an approval goes back to.
+const PLAN_REASON: &str = "approve the plan and leave plan mode";
 
 impl PermissionView {
-    /// Approving options in order, with what each one means.
-    fn approvals(&self, grant: &SessionGrant) -> Vec<(String, PermissionChoice)> {
-        if self.title == "Ready to code?" {
-            // Plans: approving also picks how edits are reviewed next.
+    /// Approving options in order: the letter that gives each, its label and
+    /// what it means.
+    fn approvals(&self, tool: &str, grant: &SessionGrant, reason: &str) -> Vec<(char, String, PermissionChoice)> {
+        if tool == "ExitPlanMode" {
+            // Plans: approving also picks how the work is reviewed next.
+            let onward = match reason.strip_prefix(PLAN_REASON).and_then(|rest| rest.strip_prefix(", then ")) {
+                Some(mode) => format!("Yes, and go back to {mode}"),
+                None => "Yes, and accept its edits without asking".to_string(),
+            };
             return vec![
-                ("Yes, and auto-accept edits".to_string(), PermissionChoice::AllowAlways),
-                ("Yes, and manually approve edits".to_string(), PermissionChoice::Allow),
+                ('a', onward, PermissionChoice::AllowAlways),
+                ('y', "Yes, and ask me about each edit".to_string(), PermissionChoice::Allow),
             ];
         }
-        let mut options = vec![(self.yes_label.clone(), PermissionChoice::Allow)];
-        if self.allow_always {
-            options.push((grant.option_label(), PermissionChoice::AllowAlways));
+        let mut options = vec![('y', self.yes_label.clone(), PermissionChoice::Allow)];
+        if self.allow_always && !always_asks(reason) {
+            options.push(('a', grant.option_label(), PermissionChoice::AllowAlways));
         }
         options
     }
+
+    fn aside(&self) -> Option<String> {
+        (!self.aside.is_empty()).then(|| self.aside.join(" · "))
+    }
 }
+
+/// The user's own ask rule asks every time: "don't ask again" would promise
+/// what it does not do.
+fn always_asks(reason: &str) -> bool {
+    reason.starts_with(ASK_RULE)
+}
+
+const ASK_RULE: &str = "ask rule `";
 
 fn mcp_parts(tool: &str) -> Option<(&str, &str)> {
     tool.strip_prefix("mcp__").and_then(|rest| rest.split_once("__"))
 }
 
+/// `create` or `overwrite`, for a file about to be written.
+fn writes(raw: &str) -> &'static str {
+    if crate::config::resolve_user_path(raw, &cwd()).exists() {
+        "Overwrite"
+    } else {
+        "Create"
+    }
+}
+
 fn permission_view(tool: &str, input: &Value) -> PermissionView {
-    let proceed = "Do you want to proceed?".to_string();
     let mut view = PermissionView {
         title: tool.to_string(),
-        question: proceed.clone(),
+        aside: Vec::new(),
         allow_always: true,
         yes_label: "Yes".to_string(),
-        no_label: "No, and tell Meccha what to do differently (esc)".to_string(),
+        no_label: "No, and tell Meccha what to do instead".to_string(),
     };
+    if let Some((file, _)) = crate::tools::registry::makes(tool, input) {
+        view.title = format!("{} {}", writes(&file), file_name(&file));
+        view.title = theme::reveal_controls(&view.title);
+        return view;
+    }
     match tool {
-        "Bash" => view.title = "Bash command".into(),
-        "Edit" | "MultiEdit" => {
-            view.title = "Edit file".into();
-            view.question = format!("Do you want to make this edit to {}?", file_name(str_field(input, "file_path")));
-        }
-        "NotebookEdit" => {
-            view.title = "Edit notebook".into();
-            view.question = format!("Do you want to make this edit to {}?", file_name(str_field(input, "notebook_path")));
-        }
+        "Bash" => view.title = "Run a command".into(),
+        "Edit" | "MultiEdit" => view.title = format!("Edit {}", file_name(str_field(input, "file_path"))),
+        "NotebookEdit" => view.title = format!("Edit {}", file_name(str_field(input, "notebook_path"))),
         "Write" => {
             let raw = str_field(input, "file_path");
-            let exists = crate::config::resolve_user_path(raw, &cwd()).exists();
-            view.title = if exists { "Overwrite file" } else { "Create file" }.into();
-            view.question = if exists {
-                format!("Do you want to overwrite {}?", file_name(raw))
-            } else {
-                format!("Do you want to create {}?", file_name(raw))
-            };
+            view.title = format!("{} {}", writes(raw), file_name(raw));
         }
-        "Read" => view.title = "Read file".into(),
-        "Glob" | "Grep" => view.title = "Search".into(),
-        "WebFetch" => view.title = "Fetch".into(),
-        "WebSearch" => view.title = "Web search".into(),
-        "Browser" => view.title = "Browser".into(),
-        "Agent" => view.title = "Subagent".into(),
-        "Skill" => view.title = "Skill".into(),
+        "Read" => view.title = format!("Read {}", file_name(str_field(input, "file_path"))),
+        "Glob" | "Grep" => view.title = "Search files".into(),
+        "WebFetch" => view.title = "Open a web page".into(),
+        "WebSearch" => view.title = "Search the web".into(),
+        "Compare" => view.title = "Compare files".into(),
+        "Browser" => {
+            let sites = crate::tools::browser::site_names(input);
+            view.title = "Use the browser".into();
+            match sites.as_slice() {
+                [] => {}
+                [a, b] => view.aside.push(format!("{a}, {b}")),
+                [a] => view.aside.push(a.to_string()),
+                [a, rest @ ..] => view.aside.push(format!("{a} and {} more", rest.len())),
+            }
+        }
+        "Agent" => view.title = "Start another agent".into(),
+        "Skill" => view.title = format!("Use the skill {}", str_field(input, "skill")),
         "ExitPlanMode" => {
-            view.title = "Ready to code?".into();
-            view.question = "Would you like to proceed with this plan?".into();
+            view.title = "Start on this plan?".into();
             view.allow_always = false;
-            view.no_label = "No, keep planning (esc)".into();
+            view.no_label = "No, keep planning".into();
         }
-        name if mcp_parts(name).is_some() => view.title = "MCP tool".into(),
-        _ => {}
+        name => match mcp_parts(name) {
+            Some((server, action)) => {
+                view.title = format!("Use {server}");
+                view.aside.push(action.to_string());
+            }
+            None => {
+                if let Some((label, _)) = crate::tools::registry::label(name, input) {
+                    view.title = label;
+                }
+            }
+        },
+    }
+    view.title = theme::reveal_controls(&view.title);
+    for aside in &mut view.aside {
+        *aside = theme::reveal_controls(aside);
     }
     view
+}
+
+/// What makes this call more than a step in the project: what it does that
+/// cannot be taken back or that leaves the project, then why Meccha asks
+/// when that is not simply that nobody allowed it yet.
+fn warnings(tool: &str, input: &Value, reason: &str) -> Vec<String> {
+    let cwd = cwd();
+    let inside = |path: &Path| crate::config::normalize_path(path).starts_with(&cwd);
+    let sentence = |text: &str| {
+        let mut chars = text.chars();
+        chars.next().map(|first| first.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
+    };
+    let effects = crate::permissions::external_effects(tool, input, &cwd, &inside).into_iter().map(|effect| sentence(&effect));
+    let unconfined = (tool == "Bash" && crate::tools::sandbox::leaves(input)).then(|| "Runs outside the sandbox: it can change any file and use the network".to_string());
+    effects.chain(unconfined).chain(informative_reason(reason)).map(|text| theme::reveal_controls(&text)).collect()
 }
 
 /// Reasons worth showing: the title already says "approval needed", so the
 /// generic "<Tool> requires approval" is dropped.
 fn informative_reason(reason: &str) -> Option<String> {
     let reason = reason.trim();
-    if reason.is_empty()
-        || reason.ends_with("requires approval")
-        || reason == "approve the plan and leave plan mode"
-    {
+    if reason.is_empty() || reason.ends_with("requires approval") || reason.starts_with(PLAN_REASON) {
         return None;
+    }
+    if let Some((rule, rest)) = reason.strip_prefix(ASK_RULE).and_then(|rest| rest.split_once('`')) {
+        return Some(format!("Your rule {rule} asks every time{rest}"));
     }
     let mut chars = reason.chars();
     let first = chars.next()?.to_uppercase().collect::<String>();
@@ -151,6 +213,10 @@ fn informative_reason(reason: &str) -> Option<String> {
 
 /// Content lines (without indent) laid out for `width` columns.
 fn permission_body(tool: &str, input: &Value, reason: &str, width: usize, color: bool) -> Vec<String> {
+    // A carriage return or an escape sequence in a command could otherwise
+    // draw something else over what will run.
+    let warnings = warnings(tool, input, reason);
+    let input = &theme::reveal_controls_in(input);
     let mut lines: Vec<String> = Vec::new();
     let text = |s: &str| theme::paint_hex(theme::TEXT, s, color);
     let muted = |s: &str| theme::paint_hex(theme::MUTED, s, color);
@@ -164,6 +230,41 @@ fn permission_body(tool: &str, input: &Value, reason: &str, width: usize, color:
             lines.push(muted(&theme::more_lines(total - max)));
         }
     };
+    // First what it leads to: a long command must not push it off.
+    for warning in warnings {
+        let mark = format!("{} ", theme::glyph::WARN);
+        let hang = theme::str_width(&mark);
+        for (i, part) in theme::wrap_plain(&warning, width.saturating_sub(hang).max(10)).into_iter().enumerate() {
+            let lead = if i == 0 { mark.clone() } else { " ".repeat(hang) };
+            lines.push(theme::paint_hex(theme::WARNING, &format!("{lead}{part}"), color));
+        }
+    }
+    if !lines.is_empty() {
+        lines.push(String::new());
+    }
+    // The title names the file; where it is, when that says more.
+    let place = |raw: &str| {
+        let shown = shown_path(raw);
+        (shown != file_name(raw)).then(|| muted(&theme::fit_path(&shown, width)))
+    };
+    // Every value of the call, under its name.
+    let values = |map: &serde_json::Map<String, Value>| -> Vec<String> {
+        let mut rows = Vec::new();
+        for line in named_values(map, 0) {
+            let said = line.trim_start();
+            let pad = " ".repeat(line.len() - said.len());
+            rows.extend(theme::wrap_plain(said, width.saturating_sub(pad.len())).iter().map(|part| muted(&format!("{pad}{part}"))));
+        }
+        rows
+    };
+    if let Some((file, from)) = crate::tools::registry::makes(tool, input) {
+        lines.extend(place(&file));
+        if !from.is_empty() {
+            push_wrapped(&mut lines, &format!("Made from {}", from.iter().map(|f| shown_path(f)).collect::<Vec<_>>().join(", ")), &text, usize::MAX);
+        }
+        lines.extend(input.as_object().map(values).unwrap_or_default());
+        return lines;
+    }
     match tool {
         "Bash" => {
             // Verbatim: the user approves exactly what runs. Only a leading
@@ -172,19 +273,21 @@ fn permission_body(tool: &str, input: &Value, reason: &str, width: usize, color:
             for part in theme::wrap_verbatim(shown.trim_start_matches(['\n', '\r']), width, 2) {
                 lines.push(text(&part));
             }
+            // The model's words, never in place of the command.
             let description = str_field(input, "description");
             if !description.trim().is_empty() {
-                push_wrapped(&mut lines, description.trim(), &muted, 3);
+                lines.push(String::new());
+                push_wrapped(&mut lines, &format!("Meccha says: {}", description.trim()), &muted, 3);
             }
         }
         "Edit" | "MultiEdit" => {
             let raw = str_field(input, "file_path");
-            lines.push(theme::paint_bold(theme::TEXT, &theme::fit_path(&shown_path(raw), width), color));
+            lines.extend(place(raw));
             lines.extend(edit_preview(tool, input, width, color));
         }
         "Write" => {
             let raw = str_field(input, "file_path");
-            lines.push(theme::paint_bold(theme::TEXT, &theme::fit_path(&shown_path(raw), width), color));
+            lines.extend(place(raw));
             let content = str_field(input, "content");
             let path = crate::config::resolve_user_path(raw, &cwd());
             match std::fs::read_to_string(&path) {
@@ -194,7 +297,7 @@ fn permission_body(tool: &str, input: &Value, reason: &str, width: usize, color:
         }
         "NotebookEdit" => {
             let raw = str_field(input, "notebook_path");
-            lines.push(theme::paint_bold(theme::TEXT, &theme::fit_path(&shown_path(raw), width), color));
+            lines.extend(place(raw));
             push_wrapped(&mut lines, str_field(input, "new_source"), &text, usize::MAX);
         }
         "Read" | "Glob" | "Grep" => {
@@ -209,7 +312,10 @@ fn permission_body(tool: &str, input: &Value, reason: &str, width: usize, color:
             }
         }
         "WebFetch" => {
-            push_wrapped(&mut lines, str_field(input, "url"), &text, 4);
+            push_wrapped(&mut lines, str_field(input, "url"), &text, usize::MAX);
+            if input.get("pictures").and_then(Value::as_bool) == Some(true) {
+                lines.push(muted("Its pictures too: Meccha looks at them and keeps a copy"));
+            }
             let prompt = str_field(input, "prompt");
             if !prompt.trim().is_empty() {
                 push_wrapped(&mut lines, prompt.trim(), &muted, 2);
@@ -220,13 +326,15 @@ fn permission_body(tool: &str, input: &Value, reason: &str, width: usize, color:
             // user agrees to.
             push_wrapped(&mut lines, &crate::render::browser::action_phrase(input), &text, 4);
             if let Ok(call) = crate::tools::browser::parse_call(input) {
-                for (k, v) in &call.params {
-                    let v = v.as_str().map_or_else(|| v.to_string(), str::to_string);
-                    push_wrapped(&mut lines, &format!("{k}: {v}"), &muted, usize::MAX);
-                }
+                lines.extend(values(&call.params));
             }
         }
-        "WebSearch" => push_wrapped(&mut lines, &format!("\"{}\"", str_field(input, "query")), &text, 4),
+        "WebSearch" => {
+            push_wrapped(&mut lines, &format!("\"{}\"", str_field(input, "query")), &text, usize::MAX);
+            if input.get("pictures").and_then(Value::as_bool) == Some(true) {
+                lines.push(muted("Opens the pages it finds too, to look at their pictures"));
+            }
+        }
         "Agent" => {
             let kind = input
                 .get("subagent_type")
@@ -244,38 +352,54 @@ fn permission_body(tool: &str, input: &Value, reason: &str, width: usize, color:
                 push_wrapped(&mut lines, prompt.trim(), &muted, usize::MAX);
             }
         }
-        "Skill" => {
-            push_wrapped(&mut lines, str_field(input, "skill"), &text, 2);
-            let args = str_field(input, "args");
-            if !args.is_empty() {
-                push_wrapped(&mut lines, args, &muted, 2);
-            }
-        }
+        "Skill" => push_wrapped(&mut lines, str_field(input, "args"), &text, usize::MAX),
         "ExitPlanMode" => {
             let plan = str_field(input, "plan");
             if !plan.trim().is_empty() {
                 lines.extend(markdown_preview(plan.trim(), width, color));
             }
         }
-        _ => {
-            if let Some((server, name)) = mcp_parts(tool) {
-                lines.push(format!("{} {}", text(name), muted(&format!("· {server}"))));
-            }
-            lines.extend(params_preview(input, width, color));
-        }
+        _ => lines.extend(input.as_object().map(values).unwrap_or_default()),
     }
-    if let Some(reason) = informative_reason(reason) {
-        if !lines.is_empty() {
-            lines.push(String::new());
-        }
-        push_wrapped(&mut lines, &reason, &|s: &str| theme::paint_hex(theme::WARNING, s, color), 3);
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
     }
     lines
 }
 
+/// Every value of a call under its name: a nested one indented below it, the
+/// items of a list numbered. Nothing is left out.
+fn named_values(map: &serde_json::Map<String, Value>, depth: usize) -> Vec<String> {
+    let pad = "  ".repeat(depth);
+    let mut out = Vec::new();
+    for (k, v) in map {
+        match v {
+            Value::Object(o) if !o.is_empty() => {
+                out.push(format!("{pad}{k}:"));
+                out.extend(named_values(o, depth + 1));
+            }
+            Value::Array(a) if a.iter().any(Value::is_object) => {
+                out.push(format!("{pad}{k}:"));
+                for (i, item) in a.iter().enumerate() {
+                    match item.as_object() {
+                        Some(o) => {
+                            let inside: Vec<String> = named_values(o, 0).iter().map(|l| l.trim().to_string()).filter(|l| l != "params:").collect();
+                            out.push(format!("{pad}  {}. {}", i + 1, inside.join(" · ")));
+                        }
+                        None => out.push(format!("{pad}  {}. {item}", i + 1)),
+                    }
+                }
+            }
+            Value::String(s) => out.push(format!("{pad}{k}: {s}")),
+            v => out.push(format!("{pad}{k}: {v}")),
+        }
+    }
+    out
+}
+
 /// Light markdown for plan previews: headings bold, list items with a
 /// hanging indent, inline `code`/**bold** styled.
-fn markdown_preview(source: &str, width: usize, color: bool) -> Vec<String> {
+pub(crate) fn markdown_preview(source: &str, width: usize, color: bool) -> Vec<String> {
     let mut lines = Vec::new();
     for raw in source.lines() {
         let line = raw.trim_end();
@@ -317,26 +441,6 @@ fn markdown_preview(source: &str, width: usize, color: bool) -> Vec<String> {
     }
     while lines.last().is_some_and(|l| l.is_empty()) {
         lines.pop();
-    }
-    lines
-}
-
-/// `key: value` rows for tools without a dedicated preview.
-fn params_preview(input: &Value, width: usize, color: bool) -> Vec<String> {
-    let Some(map) = input.as_object() else {
-        return Vec::new();
-    };
-    let mut lines = Vec::new();
-    for (key, value) in map.iter().take(6) {
-        let shown = match value {
-            Value::String(s) => s.replace('\n', " "),
-            other => other.to_string(),
-        };
-        let row = format!("{} {}", theme::paint_hex(theme::MUTED, &format!("{key}:"), color), shown);
-        lines.push(theme::truncate_visible(&row, width));
-    }
-    if map.len() > 6 {
-        lines.push(theme::paint_hex(theme::MUTED, &format!("… +{} more", map.len() - 6), color));
     }
     lines
 }
@@ -475,7 +579,7 @@ pub(crate) fn diff_preview(old: &str, new: &str, width: usize, color: bool) -> V
     rows
 }
 
-/// A new file with a muted line-number gutter. with a muted line-number gutter.
+/// A new file with a muted line-number gutter.
 fn file_preview(content: &str, width: usize, color: bool) -> Vec<String> {
     if content.is_empty() {
         return vec![theme::paint_hex(theme::MUTED, "(empty file)", color)];
@@ -498,18 +602,15 @@ fn file_preview(content: &str, width: usize, color: bool) -> Vec<String> {
 /// Plain numbered prompt for terminals where the arrow-key menu cannot run.
 fn fallback_permission(tool: &str, input: &Value, reason: &str, view: &PermissionView, grant: &SessionGrant, color: bool) -> PermissionChoice {
     let width = theme::content_width().saturating_sub(4);
-    let mut out = format!("\n  {}\n", theme::paint_bold(theme::LAVENDER, &view.title, color));
-    let body = permission_body(tool, input, reason, width, color);
-    for line in body.iter().take(PREVIEW_LINES) {
+    let aside = view.aside().map(|aside| theme::paint_hex(theme::MUTED, &format!(" · {aside}"), color)).unwrap_or_default();
+    let mut out = format!("\n  {}{aside}\n\n", theme::paint_bold(theme::AMBER, &view.title, color));
+    // All of it: nothing here can be opened to show the rest.
+    for line in permission_body(tool, input, reason, width, color) {
         out.push_str(&format!("  {line}\n"));
     }
-    if body.len() > PREVIEW_LINES {
-        let more = theme::more_lines(body.len() - PREVIEW_LINES);
-        out.push_str(&format!("  {}\n", theme::paint_hex(theme::MUTED, &more, color)));
-    }
-    out.push_str(&format!("\n  {}\n", view.question));
-    let approvals = view.approvals(grant);
-    for (i, (label, _)) in approvals.iter().enumerate() {
+    out.push('\n');
+    let approvals = view.approvals(tool, grant, reason);
+    for (i, (_, label, _)) in approvals.iter().enumerate() {
         out.push_str(&format!("  {}. {label}\n", i + 1));
     }
     let deny_number = approvals.len() + 1;
@@ -522,10 +623,11 @@ fn fallback_permission(tool: &str, input: &Value, reason: &str, view: &Permissio
     };
     let lower = answer.to_ascii_lowercase();
     if let Some(n) = lower.parse::<usize>().ok().filter(|n| (1..=approvals.len()).contains(n)) {
-        return approvals[n - 1].1.clone();
+        return approvals[n - 1].2.clone();
     }
-    if lower == "y" || lower == "yes" {
-        return approvals[0].1.clone();
+    let letter = if lower == "yes" { "y" } else { lower.as_str() };
+    if let Some((_, _, choice)) = approvals.iter().find(|(key, _, _)| letter.chars().eq([*key])) {
+        return choice.clone();
     }
     if lower.is_empty() || lower == "n" || lower == "no" || lower.parse::<usize>().is_ok() {
         return PermissionChoice::Interrupt;
@@ -535,7 +637,7 @@ fn fallback_permission(tool: &str, input: &Value, reason: &str, view: &Permissio
 }
 
 impl InteractivePrompter {
-    fn permission_dialog(&self, agent: Option<&str>, tool: &str, input: &Value, reason: &str) -> PermissionChoice {
+    fn permission_dialog(&self, agent: Option<&str>, tool: &str, input: &Value, reason: &str, while_there: bool) -> PermissionChoice {
         // A call checked as another (a terminal or REPL running a command is
         // checked as Bash) is shown as that call: the user approves exactly
         // what runs, and "don't ask again" names what it grants.
@@ -548,33 +650,37 @@ impl InteractivePrompter {
         let color = self.color;
         let mut view = permission_view(tool, input);
         if let Some(shown_as) = shown_as {
-            view.title = format!("{shown_as} · {}", view.title);
+            view.aside.insert(0, format!("in {shown_as}"));
         }
         if let Some(agent) = agent {
-            view.title = format!("{} · {agent} subagent", view.title);
+            view.aside.push(format!("asked by the {agent} agent"));
         }
         let grant = session_grant(tool, input, &cwd());
         let Some(mut dialog) = Dialog::open(color) else {
             return fallback_permission(tool, input, reason, &view, &grant, color);
         };
-        let approvals = view.approvals(&grant);
+        let approvals = view.approvals(tool, &grant, reason);
         // While the dialog waits it is something that needs the user (a
         // notification after 6 s when they are away).
         let target = crate::permissions::permission_target(tool, input);
         let label = if target.is_empty() { tool.to_string() } else { format!("{tool}({target})") };
         let _waiting = crate::attention::permission_waiting(&label, agent.unwrap_or(""));
-        let mut choices: Vec<Choice> = approvals.iter().map(|(label, _)| Choice::new(label.clone())).collect();
+        let mut choices: Vec<Choice> = approvals.iter().map(|(_, label, _)| Choice::new(label.clone())).collect();
         let deny_index = choices.len();
         choices.push(Choice::new(view.no_label.clone()).editable(NOTE_PLACEHOLDER));
         let mut spec = SelectSpec::new(choices, color);
         spec.title = Some(view.title.clone());
-        spec.question = Some(view.question.clone());
-        // No letter shortcuts: text typed for the composer as a dialog appears
-        // must never approve ("yes…") or deny ("…no…") a tool. Arrows,
-        // Enter, number keys, and Esc answer; letters only type once the
-        // note row is focused.
-        let _ = deny_index;
+        spec.title_right = view.aside();
+        spec.asks = true;
+        // Text typed for the composer as a dialog appears must never approve
+        // ("yes…") or deny ("no…") a tool: a letter answers only alone, at a
+        // dialog that has been up for a moment (`select::Lone`).
+        spec.hotkeys = approvals.iter().enumerate().map(|(row, (key, ..))| (*key, row)).chain([('n', deny_index)]).collect();
         spec.type_to_edit = false;
+        spec.hints = vec![("↑↓", "to choose"), ("tab", "to add a note"), ("enter", "to confirm"), ("esc", "to stop")];
+        if tool == "ExitPlanMode" {
+            spec.hints = vec![("↑↓", "to choose"), ("enter", "to confirm"), ("esc", "to keep planning")];
+        }
         // `tab` on an approval attaches a note: `Yes · "and use --release"`
         // (the dialog looks the same until then).
         spec.note_on_tab = tool != "ExitPlanMode";
@@ -584,7 +690,14 @@ impl InteractivePrompter {
         let reason_owned = reason.to_string();
         spec.body = Some(Box::new(move |width| permission_body(&tool_owned, &input_owned, &reason_owned, width, color)));
 
+        if while_there {
+            spec.give_up = Some(|| !crate::presence::local().attended());
+        }
+
         let outcome = dialog.select(&spec);
+        if outcome == SelectOutcome::GaveUp {
+            return PermissionChoice::Away;
+        }
         let muted = |s: &str| theme::paint_hex(theme::MUTED, s, color);
         // Approvals leave no trace: the header bullet turns green when the
         // tool succeeds. A note leaves one line; stopping leaves none here,
@@ -593,9 +706,9 @@ impl InteractivePrompter {
         let choice = match outcome {
             SelectOutcome::Chosen { index, text } if index < approvals.len() && !text.trim().is_empty() => PermissionChoice::AllowWithNote {
                 note: text.trim().to_string(),
-                always: approvals[index].1 == PermissionChoice::AllowAlways,
+                always: approvals[index].2 == PermissionChoice::AllowAlways,
             },
-            SelectOutcome::Chosen { index, .. } if index < approvals.len() => approvals[index].1.clone(),
+            SelectOutcome::Chosen { index, .. } if index < approvals.len() => approvals[index].2.clone(),
             SelectOutcome::Chosen { text, .. } if !text.trim().is_empty() => {
                 PermissionChoice::DenyWithFeedback(text.trim().to_string())
             }
@@ -627,8 +740,9 @@ impl InteractivePrompter {
                 dialog.print(&outcome_line(&format!("{denied}{}", muted(&format!(" · \"{shown}\""))), color));
             }
             PermissionChoice::Interrupt => {
+                // Their own decision, not a fault.
                 if tool != "ExitPlanMode" && agent.is_none() {
-                    dialog.recolor_header(theme::ERROR);
+                    dialog.recolor_header(theme::MUTED);
                 }
                 dialog.interrupt_turn();
             }
@@ -642,11 +756,15 @@ impl InteractivePrompter {
 
 impl Prompter for InteractivePrompter {
     fn ask_permission(&self, tool: &str, input: &Value, reason: &str) -> PermissionChoice {
-        self.permission_dialog(None, tool, input, reason)
+        self.permission_dialog(None, tool, input, reason, false)
     }
 
     fn ask_subagent_permission(&self, agent: &str, tool: &str, input: &Value, reason: &str) -> PermissionChoice {
-        self.permission_dialog(Some(agent), tool, input, reason)
+        self.permission_dialog(Some(agent), tool, input, reason, false)
+    }
+
+    fn ask_permission_while_there(&self, agent: Option<&str>, tool: &str, input: &Value, reason: &str) -> PermissionChoice {
+        self.permission_dialog(agent, tool, input, reason, true)
     }
 
     fn ask_question(&self, questions: &Value) -> Result<String, String> {
@@ -673,7 +791,7 @@ impl Prompter for InteractivePrompter {
             choices.push(Choice::new("Other").editable("Type your answer"));
             let mut spec = SelectSpec::new(choices, color);
             spec.title = Some(q.header.clone());
-            spec.title_right = (total > 1).then(|| format!("{}/{}", qi + 1, total));
+            spec.title_right = (total > 1).then(|| format!("{} of {total}", qi + 1));
             spec.question = Some(q.question.clone());
             spec.multi = q.multi;
             // Least important first: narrow screens drop from the front.
@@ -696,7 +814,7 @@ impl Prompter for InteractivePrompter {
                     .filter(|s| !s.trim().is_empty())
                     .collect::<Vec<_>>()
                     .join(", "),
-                SelectOutcome::Cancelled => {
+                SelectOutcome::Cancelled | SelectOutcome::GaveUp => {
                     // Under the agent's question, this records the answer;
                     // a dialog the person opened themselves just closes.
                     if crate::input::turn_running() {
@@ -817,14 +935,28 @@ mod tests {
 
     #[test]
     fn titles_follow_tool_kind() {
-        assert_eq!(permission_view("Bash", &json!({"command": "ls"})).title, "Bash command");
-        assert_eq!(permission_view("Edit", &json!({"file_path": "a.rs"})).title, "Edit file");
+        assert_eq!(permission_view("Bash", &json!({"command": "ls"})).title, "Run a command");
+        assert_eq!(permission_view("Edit", &json!({"file_path": "src/a.rs"})).title, "Edit a.rs");
         assert_eq!(
             permission_view("Write", &json!({"file_path": "/definitely/not/here.txt"})).title,
-            "Create file"
+            "Create here.txt"
         );
-        assert_eq!(permission_view("mcp__github__create_issue", &json!({})).title, "MCP tool");
+        let mcp = permission_view("mcp__github__create_issue", &json!({}));
+        assert_eq!((mcp.title.as_str(), mcp.aside().as_deref()), ("Use github", Some("create_issue")));
+        assert_eq!(permission_view("Paint", &json!({"to": "art/fox.png"})).title, "Create fox.png");
         assert!(!permission_view("ExitPlanMode", &json!({})).allow_always);
+    }
+
+    #[test]
+    fn nothing_in_a_command_can_draw_over_it() {
+        let command = "rm -rf build\r echo ok\u{1b}[2K\u{202e} \u{200b}x";
+        let rows = permission_body("Bash", &json!({"command": command}), "", 80, false).join("\n");
+        assert_eq!(rows, "rm -rf build␍ echo ok␛[2K⟨U+202E⟩ ⟨U+200B⟩x");
+        assert_eq!(crate::permissions::permission_target_full("Bash", &json!({"command": command})), rows);
+        // Line ends, tabs and joined emoji are ordinary text.
+        assert_eq!(theme::reveal_controls("a\r\n\tb 👩‍💻 é"), "a\n\tb 👩‍💻 é");
+        let fields = permission_body("mcp__s__t", &json!({"note": "a\u{1b}]0;x\u{7}b"}), "", 80, false).join("\n");
+        assert!(!fields.contains('\u{1b}') && fields.contains('␛'), "{fields:?}");
     }
 
     #[test]
@@ -835,7 +967,55 @@ mod tests {
             cwd.display()
         );
         let rows = permission_body("Bash", &json!({"command": command, "description": "Probe"}), "", 60, false);
-        assert_eq!(rows, vec!["python3 - <<'PY'", "import sys", "", "def f():", "    return  1", "PY", "Probe"]);
+        assert_eq!(rows, vec!["python3 - <<'PY'", "import sys", "", "def f():", "    return  1", "PY", "", "Meccha says: Probe"]);
+    }
+
+    #[test]
+    fn what_leaves_the_project_is_said_first() {
+        let push = json!({"command": "git push origin main", "description": "Save the work"});
+        let rows = permission_body("Bash", &push, "Bash requires approval", 60, false);
+        assert_eq!(rows, vec!["⚠ Pushes to a remote repository", "", "git push origin main", "", "Meccha says: Save the work"]);
+        let rows = permission_body("Bash", &json!({"command": "rm -rf /srv/other"}), "", 60, false);
+        assert_eq!(rows[0], "⚠ Deletes files outside the project");
+        assert_eq!(permission_body("Bash", &json!({"command": "touch a"}), "Bash requires approval", 60, false), vec!["touch a"]);
+    }
+
+    #[test]
+    fn every_value_of_an_unknown_tool_is_shown_in_full() {
+        let long = "word ".repeat(40);
+        let input = json!({"a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": long, "notify": true, "items": [{"to": "x"}]});
+        let rows = permission_body("mcp__s__t", &input, "", 60, false);
+        assert!(rows.contains(&"notify: true".to_string()) && rows.iter().any(|r| r.contains("to: x")), "{rows:#?}");
+        assert_eq!(rows.iter().map(|r| r.matches("word").count()).sum::<usize>(), 40);
+        assert!(rows.iter().all(|r| theme::str_width(r) <= 60));
+    }
+
+    #[test]
+    fn a_picture_made_from_others_names_them_and_grants_like_any_file() {
+        let input = json!({"to": "art/fox.png", "trace": "ref/real.png"});
+        let rows = permission_body("Paint", &input, "Write requires approval", 60, false);
+        assert_eq!(rows[..2], ["art/fox.png", "Made from ref/real.png"]);
+        assert_eq!(session_grant("Paint", &input, &cwd()), SessionGrant::WorkspaceEdits);
+    }
+
+    #[test]
+    fn dont_ask_again_is_not_offered_where_a_rule_asks_every_time() {
+        let input = json!({"command": "cargo test"});
+        let (view, grant) = (permission_view("Bash", &input), session_grant("Bash", &input, Path::new("/tmp")));
+        let keys = |reason: &str| view.approvals("Bash", &grant, reason).iter().map(|a| a.0).collect::<String>();
+        assert_eq!((keys("Bash requires approval").as_str(), keys("ask rule `Bash(cargo:*)`").as_str()), ("ya", "y"));
+        assert_eq!(informative_reason("ask rule `Bash(cargo:*)`").as_deref(), Some("Your rule Bash(cargo:*) asks every time"));
+    }
+
+    #[test]
+    fn a_browser_step_shows_every_value_under_its_name() {
+        let fill = json!({"action": "fill", "fields": {"Name": "Ada", "Business": true}, "submit": "Book"});
+        assert_eq!(permission_body("Browser", &fill, "", 60, false)[1..], ["fields:", "  Name: Ada", "  Business: true", "submit: Book"]);
+        let batch = json!({"action": "batch", "steps": [{"action": "click", "params": {"index": 4}}, {"action": "input", "target": "City", "text": "Oslo"}]});
+        assert_eq!(
+            permission_body("Browser", &batch, "", 60, false)[1..],
+            ["steps:", "  1. action: click · index: 4", "  2. action: input · target: City · text: Oslo"]
+        );
     }
 
     #[test]
@@ -887,10 +1067,13 @@ mod tests {
     fn plan_dialog_offers_edit_modes() {
         let view = permission_view("ExitPlanMode", &json!({"plan": "do it"}));
         let grant = session_grant("ExitPlanMode", &json!({}), Path::new("/tmp"));
-        let labels: Vec<(String, PermissionChoice)> = view.approvals(&grant);
-        assert_eq!(labels[0], ("Yes, and auto-accept edits".to_string(), PermissionChoice::AllowAlways));
-        assert_eq!(labels[1], ("Yes, and manually approve edits".to_string(), PermissionChoice::Allow));
-        assert_eq!(view.no_label, "No, keep planning (esc)");
+        let labels = view.approvals("ExitPlanMode", &grant, PLAN_REASON);
+        assert_eq!(labels[0], ('a', "Yes, and accept its edits without asking".to_string(), PermissionChoice::AllowAlways));
+        assert_eq!(labels[1], ('y', "Yes, and ask me about each edit".to_string(), PermissionChoice::Allow));
+        assert_eq!(view.no_label, "No, keep planning");
+        // Where the user had chosen a wider mode, the answer names it.
+        let back = view.approvals("ExitPlanMode", &grant, "approve the plan and leave plan mode, then bypass permissions");
+        assert_eq!(back[0].1, "Yes, and go back to bypass permissions");
     }
 
     #[test]

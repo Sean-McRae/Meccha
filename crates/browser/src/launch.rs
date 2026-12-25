@@ -31,7 +31,9 @@
 //!   ([`super::cursor`]); `MECCHA_BROWSER_CURSOR=0` or `browser.cursor: false`
 //!   turns it off.
 //! - **Data dir**: `MECCHA_BROWSER_DATA_DIR` (or `browser.data_dir`), default
-//!   `<tmp>/meccha-browser`: downloads, HAR, screenshots, uploads.
+//!   a private folder per process, `<tmp>/meccha-browser-<pid>-<random>`:
+//!   downloads, HAR, screenshots, uploads. Only the memory store outlives it,
+//!   in `<tmp>/meccha-browser`.
 //!
 //! The transport is `--remote-debugging-pipe` (no port, nothing listening):
 //! the child's fd 3 is our command pipe and fd 4 its answer pipe. Chrome is
@@ -199,6 +201,9 @@ pub const OWNED_PROFILE_PREFIX: &str = "browser-use-user-data-dir-meccha-";
 /// The contract's viewport.
 pub const DEFAULT_VIEWPORT: (u32, u32) = (1280, 800);
 
+/// The height of Chrome's own bars, as [`WINDOW_GEOMETRY_STEALTH_JS`] reports it.
+const WINDOW_FRAME: u32 = 87;
+
 /// Where Chrome's profile lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProfileMode {
@@ -308,8 +313,56 @@ impl Default for LaunchConfig {
     }
 }
 
-fn default_data_dir() -> PathBuf {
+/// `<tmp>/meccha-browser`: what outlives a session when no data dir is set
+/// (the memory store).
+pub fn shared_data_dir() -> PathBuf {
     std::env::temp_dir().join("meccha-browser")
+}
+
+/// `<tmp>/meccha-browser-<pid>-<random>`: this process's own pictures and
+/// downloads. Named once, created by the first that writes there.
+pub fn default_data_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let own: String = (0..8).map(|_| char::from(rand::random_range(b'a'..=b'z'))).collect();
+        shared_data_dir().with_file_name(format!("{OWN_DATA_PREFIX}{}-{own}", std::process::id()))
+    })
+    .clone()
+}
+
+const OWN_DATA_PREFIX: &str = "meccha-browser-";
+/// How long what a finished session left behind is kept.
+const DATA_KEPT: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Create `dir` and what is missing above it for this user alone: pages,
+/// pictures and downloads are nobody else's business.
+pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(dir)
+}
+
+/// Remove what sessions long over left in `tmp`, but for files the user had
+/// them download.
+fn sweep_old_data(tmp: &Path, kept: Duration) {
+    for e in std::fs::read_dir(tmp).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let pid = name.strip_prefix(OWN_DATA_PREFIX).and_then(|r| r.split('-').next()?.parse::<u32>().ok());
+        let old = || e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a > kept));
+        if !pid.is_some_and(|p| !pid_alive(p)) || !old() {
+            continue;
+        }
+        for f in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
+            if f.file_name() != "downloads" {
+                let _ = if f.path().is_dir() { std::fs::remove_dir_all(f.path()) } else { std::fs::remove_file(f.path()) };
+            }
+        }
+        // Only when they are empty.
+        let _ = std::fs::remove_dir(e.path().join("downloads"));
+        let _ = std::fs::remove_dir(e.path());
+    }
 }
 
 /// The contract's `MECCHA_BROWSER_HEADLESS` test: `strip().lower() in ('1','true','yes')`.
@@ -683,10 +736,11 @@ pub fn build_args(
     if headless {
         pre.extend(CHROME_HEADLESS_ARGS.iter().map(|s| s.to_string()));
     } else {
-        // browser-use: window_size = screen (1920x1080 without a probe),
-        // window_position = 0,0.
-        pre.push("--window-size=1920,1080".into());
-        pre.push("--window-position=0,0".into());
+        // Large enough for the page and no more, and where the window system
+        // puts it: it opens beside what the user is looking at (a terminal),
+        // not over it.
+        let (w, h) = cfg.viewport.unwrap_or(DEFAULT_VIEWPORT);
+        pre.push(format!("--window-size={w},{}", h + WINDOW_FRAME));
     }
     if let Some(dirs) = extension_dirs {
         pre.extend(super::extensions::extension_args(dirs));
@@ -767,6 +821,7 @@ pub fn prepare_profile(mode: &ProfileMode) -> Result<ProfileDir> {
         }
         ProfileMode::Temporary => {
             sweep_orphan_profiles(&std::env::temp_dir());
+            sweep_old_data(&std::env::temp_dir(), DATA_KEPT);
             // mkdtemp-style: 8 characters of [a-z0-9_], mode 0700.
             const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789_";
             let path = loop {
@@ -1126,9 +1181,32 @@ mod tests {
         assert_eq!(cfg.chrome_path, None);
         assert_eq!(cfg.headless, None);
         assert_eq!(cfg.profile, ProfileMode::Temporary);
-        assert_eq!(cfg.data_dir, std::env::temp_dir().join("meccha-browser"));
+        assert_eq!(cfg.data_dir, default_data_dir());
+        assert_ne!(cfg.data_dir, shared_data_dir(), "a session's pictures are its own");
         assert_eq!(cfg.viewport, Some(DEFAULT_VIEWPORT));
         assert!(cfg.engine_cross_origin);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_s_files_are_private_and_old_ones_go() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("meccha-data-test-{}", std::process::id()));
+        // No process has this number.
+        let old = tmp.join(format!("{OWN_DATA_PREFIX}{}-abc", u32::MAX / 2 - 7));
+        let mine = tmp.join(format!("{OWN_DATA_PREFIX}{}-abc", std::process::id()));
+        for d in [&old, &mine] {
+            create_private_dir(&d.join("downloads")).unwrap();
+            std::fs::write(d.join("screenshot-1.png"), "x").unwrap();
+        }
+        assert_eq!(std::fs::metadata(&mine).unwrap().permissions().mode() & 0o777, 0o700);
+        std::fs::write(old.join("downloads/report.pdf"), "x").unwrap();
+        sweep_old_data(&tmp, DATA_KEPT);
+        assert!(old.join("screenshot-1.png").exists(), "not old yet");
+        sweep_old_data(&tmp, Duration::ZERO);
+        assert!(!old.join("screenshot-1.png").exists() && old.join("downloads/report.pdf").exists());
+        assert!(mine.join("screenshot-1.png").exists(), "still running");
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]
@@ -1172,9 +1250,9 @@ mod tests {
         let headful = build_args(&cfg, false, Path::new("/u"), None, false, Some(&dirs));
         assert!(!headful.iter().any(|a| a.starts_with("--headless")));
         let pos = |a: &str| headful.iter().position(|x| x == a).unwrap();
-        assert!(pos("--profile-directory=Default") < pos("--window-size=1920,1080"));
-        assert!(pos("--window-size=1920,1080") < pos("--window-position=0,0"));
-        assert!(pos("--window-position=0,0") < pos("--load-extension=/e1,/e2"));
+        assert!(pos("--profile-directory=Default") < pos("--window-size=1280,887"));
+        assert!(!args.iter().any(|a| a.starts_with("--window-position")), "the window system places it");
+        assert!(pos("--window-size=1280,887") < pos("--load-extension=/e1,/e2"));
         assert!(headful.contains(&"--enable-extensions".to_string()));
         assert!(!headful.iter().any(|a| a.starts_with("--screen-info")));
     }

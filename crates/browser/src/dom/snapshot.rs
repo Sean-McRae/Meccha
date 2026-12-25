@@ -133,7 +133,8 @@ fn is_sensitive_input(strings: &[Value], nodes: &Value, snapshot_index: usize) -
         if name == "type" && matches!(value.as_str(), "password" | "file" | "hidden") {
             return true;
         }
-        if name == "autocomplete" && (value.starts_with("cc-") || value.starts_with("one-time-code")) {
+        let password = crate::input::secret::is_secret(None, Some(&value));
+        if name == "autocomplete" && (value.starts_with("cc-") || value.starts_with("one-time-code") || password) {
             return true;
         }
     }

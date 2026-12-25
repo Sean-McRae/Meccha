@@ -37,6 +37,9 @@ pub struct HeldAction {
     /// Untrusted sources the session had read when it was held.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
+    /// How far an approval may go.
+    #[serde(default, skip_serializing_if = "crate::mission::Reach::is_once")]
+    pub reach: crate::mission::Reach,
     /// Proof that Meccha itself recorded the approval (`status` "allowed").
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mac: String,
@@ -76,11 +79,13 @@ pub fn held_path(session_dir: &Path) -> PathBuf {
 /// Queue an action for the human and notify them. Returns the tool result
 /// the agent sees.
 pub fn hold(session_dir: &Path, session_id: &str, mission_id: Option<&str>, tool: &str, input: &Value, reason: &str) -> String {
-    hold_with_sources(session_dir, session_id, mission_id, tool, input, reason, &[])
+    hold_with_sources(session_dir, session_id, mission_id, tool, input, reason, &[], Default::default())
 }
 
-/// [`hold`], recording the untrusted sources the session had read.
-pub fn hold_with_sources(session_dir: &Path, session_id: &str, mission_id: Option<&str>, tool: &str, input: &Value, reason: &str, sources: &[String]) -> String {
+/// [`hold`], recording the untrusted sources the session had read and how
+/// far an approval may go.
+#[allow(clippy::too_many_arguments)]
+pub fn hold_with_sources(session_dir: &Path, session_id: &str, mission_id: Option<&str>, tool: &str, input: &Value, reason: &str, sources: &[String], reach: crate::mission::Reach) -> String {
     let target = crate::permissions::permission_target(tool, input);
     let action = HeldAction {
         id: format!("h{}", uuid::Uuid::new_v4().simple().to_string().chars().take(8).collect::<String>()),
@@ -94,6 +99,7 @@ pub fn hold_with_sources(session_dir: &Path, session_id: &str, mission_id: Optio
         status: held(),
         full_target: crate::permissions::permission_target_full(tool, input),
         sources: sources.to_vec(),
+        reach,
         mac: String::new(),
     };
     let _ = super::append_jsonl_synced(&held_path(session_dir), &action);
@@ -162,7 +168,7 @@ pub fn find_allowed(session_dir: &Path, tool: &str, input: &serde_json::Value) -
 /// it was held for, nothing more, so deny rules and PreToolUse hooks are
 /// checked again now (a rule added since, a hook that blocks it).
 pub async fn recheck(permissions: &crate::permissions::PermissionEngine, hooks: &crate::hooks::HookEngine, session_id: &str, action: &HeldAction) -> Result<(), String> {
-    if let crate::permissions::Decision::Deny(reason) = permissions.check(&action.tool, &action.input) {
+    if let crate::permissions::Decision::Deny(reason) = permissions.check(&action.tool, &crate::tools::browser::placed(session_id, &action.tool, &action.input)) {
         return Err(reason);
     }
     let mode = permissions.current_mode().to_string();

@@ -93,24 +93,11 @@ pub(crate) struct Doubts {
 }
 
 impl Doubts {
-    pub(crate) const fn new() -> Self {
-        Self { text: String::new(), ranges: Vec::new(), picked: None }
-    }
-
     pub(crate) fn mark(&mut self, text: &str, ranges: impl IntoIterator<Item = Range<usize>>) {
         self.follow(text);
         self.text = text.to_string();
         self.ranges.extend(ranges.into_iter().filter(|r| !r.is_empty()));
         self.ranges.sort_by_key(|r| r.start);
-    }
-
-    /// Take over the marks of another field whose text ends up in this one.
-    pub(crate) fn merge(&mut self, other: &Doubts, text: &str) {
-        let mut other = other.clone();
-        other.follow(text);
-        self.follow(text);
-        other.ranges.retain(|r| !self.ranges.contains(r));
-        self.mark(text, other.ranges);
     }
 
     pub(crate) fn ranges(&self) -> &[Range<usize>] {

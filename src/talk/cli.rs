@@ -239,8 +239,9 @@ pub enum TalkAction {
 
 /// The inbox's `/inbox …` hints, as the commands of this CLI.
 fn for_cli(lines: Vec<super::inbox::Line>) -> Vec<super::inbox::Line> {
-    let hints = [("/inbox reply ", "meccha talk post --reply-to "), ("/inbox press ", "meccha talk press "), ("/inbox redeliver", "meccha talk redeliver"), ("/inbox adopt", "meccha talk adopt")];
-    lines.into_iter().map(|(tone, text)| (tone, hints.iter().fold(text, |t, (from, to)| t.replace(from, to)))).collect()
+    let hints = [("/inbox reply ", "talk post --reply-to "), ("/inbox press ", "talk press "), ("/inbox redeliver", "talk redeliver"), ("/inbox adopt", "talk adopt")];
+    let program = crate::cli_out::program_name();
+    lines.into_iter().map(|(tone, text)| (tone, hints.iter().fold(text, |t, (from, to)| t.replace(from, &format!("{program} {to}"))))).collect()
 }
 
 /// `t12`, `m12`, `12`.
@@ -255,6 +256,9 @@ pub async fn run(args: TalkArgs, cwd: &Path, color: bool) -> Result<i32> {
     let store = super::store_for(cwd);
     let json = args.json || !std::io::stdout().is_terminal();
     let state = crate::daemon::state_dir();
+    if !json {
+        crate::cli_out::begin();
+    }
     let mut out = std::io::stdout();
     run_with(&store, args, json, color, Some(&state), &mut out).await
 }
@@ -350,7 +354,7 @@ pub async fn run_with(store: &Store, args: TalkArgs, json: bool, color: bool, st
             identity.roles = roles;
             identity.scope = scope;
             let value = call(store, Op::Join { identity }, state)?;
-            emit(out, value, format!("@{who} is on the store · `meccha talk inbox --as {who}` shows what is for it"))?;
+            emit(out, value, format!("@{who} is on the store · {} talk inbox --as {who} shows what is for it", crate::cli_out::program_name()))?;
         }
         TalkAction::Adopt { yes } => {
             let records = store.unverified();
@@ -366,16 +370,21 @@ pub async fn run_with(store: &Store, args: TalkArgs, json: bool, color: bool, st
                 if records.len() > 40 {
                     text.push_str(&format!("  … and {} more\n", records.len() - 40));
                 }
-                write!(out, "{}", crate::security::secrets::redact(&text))?;
+                let text = crate::security::secrets::redact(&text).to_string();
+                if json {
+                    write!(out, "{text}")?;
+                } else {
+                    emit(out, Value::Null, text)?;
+                }
                 if !std::io::stdin().is_terminal() {
                     bail!("`meccha talk adopt` asks first; run it in your terminal, or pass --yes");
                 }
-                write!(out, "Adopt them? [y/N] ")?;
+                write!(out, "{}Adopt them? [y/N] ", if json { "" } else { "  " })?;
                 out.flush()?;
                 let mut answer = String::new();
                 std::io::stdin().read_line(&mut answer)?;
                 if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                    writeln!(out, "Left as they are · they stay unverified and are never acted on")?;
+                    writeln!(out, "{}Left as they are · they stay unverified and are never acted on", if json { "" } else { "  " })?;
                     return Ok(1);
                 }
             }

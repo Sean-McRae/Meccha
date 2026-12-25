@@ -2,12 +2,38 @@
 
 use crate::config::{PermissionMode, Protocol};
 use crate::render::{InputFormat, OutputFormat};
-use clap::builder::styling::{Ansi256Color, Color, RgbColor, Style, Styles};
+use clap::builder::styling::{Ansi256Color, AnsiColor, Color, RgbColor, Style, Styles};
 use clap::{Args, ColorChoice, CommandFactory, Parser, Subcommand};
 use std::path::PathBuf;
 
 fn parse_protocol(value: &str) -> Result<Protocol, String> {
     value.parse::<Protocol>().map_err(|e| e.to_string())
+}
+
+/// `--max-retry-time`: how long, or `None` for no limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetryTime(pub Option<std::time::Duration>);
+
+impl std::str::FromStr for RetryTime {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, String> {
+        let text = raw.trim().to_ascii_lowercase();
+        if matches!(text.as_str(), "unlimited" | "none") {
+            return Ok(Self(None));
+        }
+        let (number, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len()));
+        let scale = match unit.trim() {
+            "" | "s" => 1,
+            "m" => 60,
+            "h" => 3600,
+            _ => 0,
+        };
+        match number.parse::<u64>().ok().and_then(|n| n.checked_mul(scale)) {
+            Some(secs) if scale > 0 => Ok(Self(Some(std::time::Duration::from_secs(secs)))),
+            _ => Err(format!("'{}' is not a time such as 90s, 10m or 2h, or 'unlimited'", raw.trim())),
+        }
+    }
 }
 
 fn parse_permission_mode(value: &str) -> Result<PermissionMode, String> {
@@ -102,7 +128,7 @@ pub struct Cli {
     pub effort: Option<String>,
 
     // ── Permissions ──────────────────────────────────────────────────────
-    /// default, acceptEdits, plan, bypassPermissions, or dontAsk
+    /// default, acceptEdits, sandbox, plan, bypassPermissions, or dontAsk
     #[arg(global = true, long = "permission-mode", value_name = "MODE", value_parser = parse_permission_mode, help_heading = H_PERMISSIONS)]
     pub permission_mode: Option<PermissionMode>,
 
@@ -176,6 +202,10 @@ pub struct Cli {
     /// Stop when the estimated cost reaches this many USD (needs provider pricing)
     #[arg(long = "max-budget-usd", value_name = "USD", help_heading = H_LIMITS, hide_short_help = true)]
     pub max_budget_usd: Option<f64>,
+
+    /// With -p: how long a request to a failing server is retried, e.g. 90s, 2h or unlimited [default: 10m]
+    #[arg(long = "max-retry-time", value_name = "TIME", help_heading = H_LIMITS, hide_short_help = true)]
+    pub max_retry_time: Option<RetryTime>,
 
     // ── Context ──────────────────────────────────────────────────────────
     /// Replace the default system prompt
@@ -300,6 +330,9 @@ pub enum CliCommand {
         /// Permission mode for the mission [default: acceptEdits]
         #[arg(long = "mission-mode", value_name = "MODE", value_parser = parse_permission_mode)]
         mission_mode: Option<PermissionMode>,
+        /// Run commands in this project without asking; pushes, deploys and messages still wait for you [default: ask at a terminal, else hold them]
+        #[arg(long)]
+        allow_commands: bool,
         /// Print machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -339,24 +372,27 @@ pub enum CliCommand {
         json: bool,
     },
     /// Answer a mission's question (an option label or your own words)
-    #[command(after_help = INBOX_EXAMPLES, override_usage = "meccha answer [MISSION] <QUESTION> <ANSWER>...")]
+    #[command(after_help = INBOX_EXAMPLES, override_usage = "meccha answer <NUMBER> <ANSWER>...\n       meccha answer [MISSION] <QUESTION> <ANSWER>...")]
     Answer {
-        /// The question (Q3) and the answer; a mission id (or prefix) goes first when more than one mission asks
+        /// The question (its number in `meccha inbox`, or its id) and the answer; a mission id goes first when two missions use the same id
         #[arg(required = true, num_args = 2.., value_name = "QUESTION ANSWER")]
         words: Vec<String>,
     },
-    /// Approve an action a mission held for you (it runs once)
-    #[command(after_help = INBOX_EXAMPLES, override_usage = "meccha approve [MISSION] <ACTION>")]
+    /// Approve what a mission held for you (it runs once)
+    #[command(after_help = INBOX_EXAMPLES, override_usage = "meccha approve <NUMBER>...|all\n       meccha approve [MISSION] <ACTION>")]
     Approve {
-        /// The held action's id (or prefix), after its mission's when more than one holds something
-        #[arg(required = true, num_args = 1..=2, value_name = "ACTION")]
+        /// Numbers from `meccha inbox`, `all` for the commands that stay in their project, or an action's id (or prefix), after its mission's
+        #[arg(required = true, num_args = 1.., value_name = "ACTION")]
         ids: Vec<String>,
+        /// Allow calls like it for the rest of the mission too (never what leaves the project)
+        #[arg(long)]
+        always: bool,
     },
     /// Deny an action a mission held for you
-    #[command(after_help = INBOX_EXAMPLES, override_usage = "meccha deny [MISSION] <ACTION>")]
+    #[command(after_help = INBOX_EXAMPLES, override_usage = "meccha deny <NUMBER>...\n       meccha deny [MISSION] <ACTION>")]
     Deny {
-        /// The held action's id (or prefix), after its mission's when more than one holds something
-        #[arg(required = true, num_args = 1..=2, value_name = "ACTION")]
+        /// Numbers from `meccha inbox`, or an action's id (or prefix), after its mission's
+        #[arg(required = true, num_args = 1.., value_name = "ACTION")]
         ids: Vec<String>,
     },
     /// Measure the harness offline: mined, curated and canary tasks
@@ -440,7 +476,7 @@ pub enum SessionsAction {
         /// Session id or unique prefix [default: latest here]
         #[arg(value_name = "ID")]
         id: Option<String>,
-        /// Output file [default: ./meccha-session-<id>.md]
+        /// Output file [default: exports/<id>-<title>.md in the config directory]
         #[arg(short = 'o', long = "output", value_name = "FILE")]
         output: Option<PathBuf>,
     },
@@ -557,10 +593,12 @@ Examples:
 const INBOX_EXAMPLES: &str = "\
 Examples:
   meccha inbox                            What needs you, here and in the daemon's missions
-  meccha answer Q3 SQLite                 Answer a question (an option or your own words)
-  meccha answer 3f2a Q3 SQLite            The same when two missions have a Q3
-  meccha approve h3f2                     Run a held action once (its id, or the start of it)
-  meccha deny h3f2                        Refuse it";
+  meccha approve 1                        Run what it lists as 1, once
+  meccha approve all                      Run every command that stays in its project (never a push)
+  meccha approve 2 --always               Run it, and calls like it for the rest of the mission
+  meccha deny 1                           Refuse it
+  meccha answer 3 SQLite                  Answer a question (an option or your own words)
+  meccha answer 3f2a Q3 SQLite            By id: mission 3f2a's question Q3";
 
 const BENCH_EXAMPLES: &str = "\
 Examples:
@@ -573,6 +611,7 @@ Examples:
 const MISSION_EXAMPLES: &str = "\
 Examples:
   meccha mission \"make the test suite pass on Python 3.13\"
+  meccha mission --allow-commands \"fix the failing tests\"   Tests and builds run without you
   meccha mission --mission-model big-model \"port the renderer to wgpu\"
   meccha daemon status                    See it run; open `meccha` to watch and steer it";
 
@@ -610,29 +649,34 @@ const ALWAYS_SHOWN: &[&str] = &["cwd", "no_color"];
 /// Subcommands that never look at the working directory.
 const NO_CWD: &[&str] = &["update", "version", "daemon", "inbox", "answer", "approve", "deny"];
 
-fn rgb(hex: &str) -> Color {
-    let v = u32::from_str_radix(hex, 16).unwrap_or(0xffffff);
-    let (r, g, b) = ((v >> 16) as u8, (v >> 8) as u8, v as u8);
-    if crate::theme::use_truecolor() {
-        Color::Rgb(RgbColor(r, g, b))
-    } else {
-        let q = |c: u8| ((c as f64 / 255.0) * 5.0).round() as u8;
-        Color::Ansi256(Ansi256Color(16 + 36 * q(r) + 6 * q(g) + q(b)))
+fn help_color(token: &str) -> Color {
+    use crate::theme::{color::rgb_to_256, depth, rgb, Depth, ERROR, MUTED, SUCCESS, WARNING};
+    let (r, g, b) = rgb(token);
+    match depth() {
+        Depth::TrueColor => Color::Rgb(RgbColor(r, g, b)),
+        Depth::Ansi256 => Color::Ansi256(Ansi256Color(rgb_to_256((r, g, b)))),
+        Depth::Ansi16 => Color::Ansi(match token {
+            ERROR => AnsiColor::Red,
+            SUCCESS => AnsiColor::Green,
+            WARNING => AnsiColor::Yellow,
+            MUTED => AnsiColor::BrightBlack,
+            _ => AnsiColor::Cyan,
+        }),
     }
 }
 
 /// Help colors: headers in the brand accent, flags bold, placeholders muted.
 pub fn help_styles() -> Styles {
     use crate::theme::{BRAND, ERROR, MUTED, SUCCESS, WARNING};
-    let header = Style::new().bold().fg_color(Some(rgb(BRAND)));
+    let header = Style::new().bold().fg_color(Some(help_color(BRAND)));
     Styles::styled()
         .header(header)
         .usage(header)
         .literal(Style::new().bold())
-        .placeholder(Style::new().fg_color(Some(rgb(MUTED))))
-        .error(Style::new().bold().fg_color(Some(rgb(ERROR))))
-        .valid(Style::new().fg_color(Some(rgb(SUCCESS))))
-        .invalid(Style::new().fg_color(Some(rgb(WARNING))))
+        .placeholder(Style::new().fg_color(Some(help_color(MUTED))))
+        .error(Style::new().bold().fg_color(Some(help_color(ERROR))))
+        .valid(Style::new().fg_color(Some(help_color(SUCCESS))))
+        .invalid(Style::new().fg_color(Some(help_color(WARNING))))
 }
 
 fn examples_block(header: Style) -> String {
@@ -660,6 +704,7 @@ const SCRIPTING_NOTES: &[(&str, &[(&str, &str)])] = &[
             ("0", "Success"),
             ("1", "The run failed or hit a limit (see subtype), or doctor found a problem"),
             ("2", "Invalid command-line arguments"),
+            ("141", "The reader of the output went away (… | head)"),
             ("130, 143", "Stopped by Ctrl+C (SIGINT) or SIGTERM"),
         ],
     ),
@@ -745,13 +790,6 @@ fn tidy_subcommands(
     cmd
 }
 
-/// Parse the process arguments with the styled command.
-pub fn parse() -> Cli {
-    use clap::FromArgMatches;
-    let matches = command().get_matches();
-    Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -766,6 +804,18 @@ mod tests {
     fn command_is_valid() {
         Cli::command().debug_assert();
         command();
+    }
+
+    #[test]
+    fn a_retry_time_is_a_number_with_a_unit_or_unlimited() {
+        let time = |raw: &str| raw.parse::<RetryTime>().map(|t| t.0.map(|d| d.as_secs()));
+        assert_eq!(time("90"), Ok(Some(90)));
+        assert_eq!(time("10m"), Ok(Some(600)));
+        assert_eq!(time(" 2H "), Ok(Some(7200)));
+        assert_eq!(time("unlimited"), Ok(None));
+        for bad in ["", "m", "10x", "-1", "1h30m", "soon"] {
+            assert!(time(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

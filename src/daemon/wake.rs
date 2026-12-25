@@ -8,6 +8,7 @@
 //! the agent's slot lent out.
 
 use crate::tools::{ToolContext, ToolOutcome};
+use futures_util::future::BoxFuture;
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -591,7 +592,11 @@ pub fn tool_def() -> crate::provider::ToolDef {
 }
 
 /// `Wait`: register (daemon root agent) or block until the condition holds.
-pub async fn wait_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn wait_tool<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(wait_tool_unboxed(ctx, input))
+}
+
+async fn wait_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let raw = match input.get("condition") {
         Some(Value::Object(_)) => input["condition"].clone(),
         Some(Value::String(text)) => serde_json::from_str::<Value>(text).unwrap_or_else(|_| json!({"type": text})),

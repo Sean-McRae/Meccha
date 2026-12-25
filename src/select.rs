@@ -1,20 +1,21 @@
 //! Arrow-key selection dialogs drawn inline at the bottom of the scrollback.
 //!
 //! A [`Dialog`] owns the keyboard and a block of screen lines. Each call to
-//! [`Dialog::select`] draws a list (optionally inside a rounded frame), redraws
-//! it in place on every key, and erases itself when answered, so the caller
-//! can leave a single summary line with [`Dialog::print`].
+//! [`Dialog::select`] draws a list (with a title it hangs from a colored
+//! spine), redraws it in place on every key, and erases itself when answered,
+//! so the caller can leave a single summary line with [`Dialog::print`].
 //!
 //! Keys: ↑/↓ (or k/j, Tab/Shift+Tab) move, Enter confirms, number keys jump
 //! and confirm, Space toggles in multi-select, Esc cancels, Ctrl+C
 //! interrupts, Ctrl+O expands a trimmed body into a scrollable view. Rows
-//! marked editable accept inline text while focused.
+//! marked editable accept inline text while focused. Rows with a letter of
+//! their own (`y`, `a`, `n`) are answered by it when it is pressed alone
+//! (see `Lone`).
 
 use crate::input::{Key, KeyReader, LineEditor};
 use crate::dictate::words::{self, Look, Shown};
 use crate::dictate::{self, Dictation, Fed};
 use crate::theme::{self, glyph};
-use std::io::{IsTerminal, Write};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -111,10 +112,12 @@ pub type BodyFn<'a> = Box<dyn Fn(usize) -> Vec<String> + 'a>;
 
 /// Everything a selection needs to draw itself.
 pub struct SelectSpec<'a> {
-    /// Frame title; `None` draws without a frame.
+    /// What the dialog is; `None` draws only the list, without a spine.
     pub title: Option<String>,
-    /// Muted text at the right end of the frame's top border (e.g. `1/3`).
+    /// Muted text after the title (e.g. `1 of 3`).
     pub title_right: Option<String>,
+    /// It asks for permission: the spine is amber.
+    pub asks: bool,
     /// Content above the question, laid out for the given width (each line
     /// must fit). Trimmed to `body_limit` lines and to the screen height;
     /// Ctrl+O shows all of it in a scrollable view.
@@ -127,8 +130,10 @@ pub struct SelectSpec<'a> {
     pub multi: bool,
     pub initial: usize,
     /// Single-key shortcuts (e.g. `y` → 0), only when no editable row is
-    /// focused. A shortcut to a plain row confirms it; one to an editable row
-    /// focuses it and types the key.
+    /// focused; each row shows its letter in place of a number. In a dialog
+    /// that asks for permission a letter answers only when it is pressed
+    /// alone (see `Lone`). Elsewhere a shortcut to a plain row confirms it;
+    /// one to an editable row focuses it and types the key.
     pub hotkeys: Vec<(char, usize)>,
     /// Footer key hints shown under the choices, most important last: at
     /// narrow widths hints are dropped from the front.
@@ -145,6 +150,8 @@ pub struct SelectSpec<'a> {
     /// it. Off: it opened on its own, and keys that arrive with it were typed
     /// for something else (see `is_type_ahead`).
     pub opened_by_key: bool,
+    /// Checked while no key comes: `true` closes the dialog unanswered.
+    pub give_up: Option<fn() -> bool>,
 }
 
 /// Placeholder of the note row `tab` opens (see `SelectSpec::note_on_tab`).
@@ -174,6 +181,8 @@ fn typed_text(key: &Key) -> Option<String> {
 enum Route {
     /// Typed for the composer: the running turn's draft gets it.
     Draft,
+    /// The letter of a row (`y`, `a`, `n`): see [`Lone`].
+    Letter(usize),
     /// A deliberate note: focus the note row and type it there.
     Note,
     /// The dialog's own key (navigation, answers, Esc).
@@ -184,18 +193,36 @@ enum Route {
 /// message, so anything typed in the middle of typing (letters, digits,
 /// Enter, pastes, and the line-editing keys: a Ctrl+U right after `/mi`
 /// clears that line) goes to the composer draft and never answers. At rest
-/// the keyboard is the dialog's: letters other than j/k jump to the note
-/// row and type there, as a paste does, and digits and Enter answer.
+/// the keyboard is the dialog's: the letter of a row answers when it stays
+/// alone, other letters except j/k jump to the note row and type there, as a
+/// paste does, and digits and Enter answer.
 fn route_key(key: &Key, typing: bool, hotkeys: &[(char, usize)]) -> Route {
-    let hotkey = |ch: &char| hotkeys.iter().any(|(k, _)| *k == ch.to_ascii_lowercase());
+    let letter = |ch: &char| hotkeys.iter().find(|(k, _)| *k == ch.to_ascii_lowercase()).map(|&(_, index)| index);
     match key {
-        Key::Char(ch) if hotkey(ch) => Route::Dialog,
         Key::Char(_) | Key::Enter | Key::Paste(_) if typing => Route::Draft,
         key if typing && crate::input::is_draft_edit(key) => Route::Draft,
+        Key::Char(ch) if letter(ch).is_some() => Route::Letter(letter(ch).unwrap_or_default()),
         Key::Char(ch) if !ch.is_ascii_digit() && !matches!(ch, 'j' | 'k' | ' ') => Route::Note,
         Key::Paste(_) => Route::Note,
         _ => Route::Dialog,
     }
+}
+
+/// How long the letter of a row must stay alone before it answers.
+const LONE_LETTER: Duration = Duration::from_millis(400);
+
+/// The letter of a row was pressed in a dialog that asks for permission. The
+/// row is in focus at once, so Enter confirms it, but the letter itself
+/// answers only when nothing follows it: "yes, but use npm" and "and also"
+/// begin with a letter too, and a word never answers. What follows as text
+/// goes to the note, the first letter with it.
+struct Lone {
+    key: Key,
+    /// The row that was in focus before.
+    back: usize,
+    /// When it answers. None: someone has a message half written, so the
+    /// letter may be its next one and only Enter answers.
+    at: Option<std::time::Instant>,
 }
 
 /// Hand a key typed for the composer to its draft: text is inserted, an
@@ -229,6 +256,7 @@ impl<'a> SelectSpec<'a> {
         Self {
             title: None,
             title_right: None,
+            asks: false,
             body: None,
             body_limit: usize::MAX,
             question: None,
@@ -241,6 +269,7 @@ impl<'a> SelectSpec<'a> {
             type_to_edit: true,
             note_on_tab: false,
             opened_by_key: false,
+            give_up: None,
         }
     }
 }
@@ -255,6 +284,8 @@ pub enum SelectOutcome {
     Cancelled,
     /// Ctrl+C. The running turn has been asked to stop.
     Interrupted,
+    /// `SelectSpec::give_up` said nobody will answer.
+    GaveUp,
 }
 
 static DIALOG_LOCK: Mutex<()> = Mutex::new(());
@@ -268,14 +299,20 @@ pub struct Dialog {
     _lock: MutexGuard<'static, ()>,
 }
 
+/// Keep dialogs from opening while the terminal is lent to another program:
+/// they wait for their turn, as they do for each other.
+pub(crate) fn hold_dialogs() -> std::sync::MutexGuard<'static, ()> {
+    DIALOG_LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
 impl Dialog {
     /// Open a dialog, or `None` when stdin/stdout are not interactive
     /// terminals (callers fall back to a plain numbered prompt).
     pub fn open(color: bool) -> Option<Self> {
-        if !std::io::stdout().is_terminal() {
+        if crate::bottom::plain() {
             return None;
         }
-        let lock = DIALOG_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let lock = hold_dialogs();
         // A dialog needs the user: leave the agent panel's viewer first.
         crate::panel::close_viewer_and_wait();
         // Let the renderer print the pending tool header and clear its live
@@ -289,8 +326,8 @@ impl Dialog {
             crate::input::flush_deferred_output();
             return None;
         };
-        let painter = Painter::default();
-        painter.write("\r\x1b[K\x1b[?25l");
+        let painter = Painter::new(color);
+        painter.write("\r\x1b[K");
         Some(Self {
             reader,
             painter,
@@ -303,6 +340,13 @@ impl Dialog {
     /// handover): `Ok(None)` after `timeout`, `Err(())` when input closed.
     pub(crate) fn read_key(&mut self, timeout: Duration) -> Result<Option<crate::input::Key>, ()> {
         self.reader.read(timeout)
+    }
+
+    /// Draw a frame of the dialog's own, laid out for the terminal's width
+    /// and height now.
+    pub(crate) fn draw(&mut self, frame: impl FnOnce(usize, usize) -> Vec<String>) {
+        let (width, height) = screen_size();
+        self.painter.draw(frame(width, height));
     }
 
     /// Print permanent text (e.g. the one-line outcome) after erasing the
@@ -337,16 +381,29 @@ impl Dialog {
             let frame = render(spec, &state, width, height);
             state.scroll = state.scroll.min(frame.max_scroll);
             state.page = frame.page;
-            self.painter.draw(&frame.lines, width, spec.color);
-            let tick = if state.voice.is_some() { dictate::FRAME } else { Duration::from_millis(100) };
+            self.painter.draw(frame.lines);
+            let wait = |at: std::time::Instant| at.saturating_duration_since(std::time::Instant::now()).max(Duration::from_millis(1));
+            let tick = match &state.lone {
+                _ if state.voice.is_some() => dictate::FRAME,
+                Some(Lone { at: Some(at), .. }) => wait(*at).min(Duration::from_millis(100)),
+                _ => Duration::from_millis(100),
+            };
             let read = self.reader.read(tick);
             let key = match read {
                 Ok(Some(key)) => key,
+                Ok(None) if state.lone_settled(std::time::Instant::now()) => {
+                    self.painter.erase();
+                    return state.confirm(spec, state.focus);
+                }
                 // Re-check the size; redraw only when something changed.
                 Ok(None) => match state.voice_tick(spec) {
                     Some(outcome) => {
                         self.painter.erase();
                         return outcome;
+                    }
+                    None if state.voice.is_none() && spec.give_up.is_some_and(|f| f()) => {
+                        self.painter.erase();
+                        return SelectOutcome::GaveUp;
                     }
                     None => continue,
                 },
@@ -355,6 +412,15 @@ impl Dialog {
                     return SelectOutcome::Cancelled;
                 }
             };
+            // A letter that something follows was the start of a word.
+            if let Some(first) = state.after_letter(spec, &key) {
+                if let Some(first) = first {
+                    to_draft(&first);
+                    to_draft(&key);
+                    last_typed = Some(std::time::Instant::now());
+                }
+                continue;
+            }
             // Speech only ever fills in text: while someone speaks no key
             // answers, and what they say never does.
             if state.voice.is_some() || key == Key::Ctrl(dictate::TALK) {
@@ -368,9 +434,7 @@ impl Dialog {
             // below whatever the shell printed meanwhile.
             if key == Key::Ctrl('z') {
                 self.painter.erase();
-                if crate::input::suspend() {
-                    self.painter.write("\x1b[?25l");
-                }
+                crate::input::suspend();
                 continue;
             }
             let typing = last_typed.is_some_and(|at| at.elapsed() < TYPING_PAUSE);
@@ -395,6 +459,11 @@ impl Dialog {
                         if !state.type_into_note(spec, &key) {
                             to_draft(&key);
                         }
+                        continue;
+                    }
+                    Route::Letter(index) => {
+                        let at = crate::input::draft_is_empty().then(|| std::time::Instant::now() + LONE_LETTER);
+                        state.letter(spec, index, key, at);
                         continue;
                     }
                     Route::Dialog => {}
@@ -429,103 +498,46 @@ impl Drop for Dialog {
 /// Terminal size (columns, rows) read fresh from the terminal (not cached:
 /// a resize must be seen before the next redraw or erase).
 fn screen_size() -> (usize, usize) {
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    let (cols, rows) = if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 {
-        (ws.ws_col as usize, ws.ws_row as usize)
-    } else {
-        (theme::terminal_width(), 24)
-    };
-    (cols.max(20), rows.max(8))
+    let size = crate::bottom::size();
+    (size.cols.max(20), size.rows.max(8))
 }
 
 // ── Painter ─────────────────────────────────────────────────────────────────
 
-/// Draws a block of lines in place and remembers exactly what it drew so it
-/// can be redrawn or erased. Lines never exceed the width they were drawn
-/// for; when the terminal is resized afterwards, reflowing terminals re-wrap
-/// each drawn row, so the rows to rewind are recomputed at the new width.
-#[derive(Default)]
+/// The dialog's own stage: it stands where the prompt was, and leaves
+/// nothing behind.
 struct Painter {
-    /// Visible width of each drawn line.
-    drawn: Vec<usize>,
-    last: Vec<String>,
-    last_width: usize,
-}
-
-/// Physical rows `widths` occupy on a terminal `width` columns wide.
-fn rows_for(widths: &[usize], width: usize) -> usize {
-    let width = width.max(1);
-    widths.iter().map(|w| w.div_ceil(width).max(1)).sum()
-}
-
-/// Move from the row below a block of `rows` rows to the block's first row.
-fn up(rows: usize) -> String {
-    if rows == 0 {
-        "\r".to_string()
-    } else {
-        format!("\r\x1b[{rows}A")
-    }
-}
-
-/// Blank `rows` rows starting at the cursor's row and return to it. Rows are
-/// cleared one by one instead of with "erase below": at the top-left corner
-/// tmux turns "erase below" into "push the screen into scrollback", which
-/// would leave the whole dialog in the history.
-fn clear_rows(rows: usize) -> String {
-    let mut out = String::from("\r\x1b[2K");
-    for _ in 1..rows {
-        out.push_str("\x1b[1B\x1b[2K");
-    }
-    if rows > 1 {
-        out.push_str(&format!("\x1b[{}A", rows - 1));
-    }
-    out
+    stage: meccha_stage::Stage,
+    color: bool,
 }
 
 impl Painter {
-    fn write(&self, text: &str) {
-        let mut out = std::io::stdout().lock();
-        let _ = out.write_all(text.as_bytes());
-        let _ = out.flush();
+    fn new(color: bool) -> Self {
+        Self { stage: meccha_stage::Stage::default(), color }
     }
 
-    fn draw(&mut self, lines: &[String], width: usize, color: bool) {
-        if lines == self.last.as_slice() && width == self.last_width {
+    fn write(&self, text: &str) {
+        crate::bottom::write_stdout_raw(text);
+    }
+
+    fn draw(&mut self, rows: Vec<String>) {
+        if crate::bottom::left() {
             return;
         }
-        let old_rows = rows_for(&self.drawn, width);
-        // Synchronized update: terminals that support it swap the frame
-        // atomically; the rest overwrite line by line without clearing first.
-        let mut out = String::from("\x1b[?2026h");
-        out.push_str(&up(old_rows));
-        if width != self.last_width && old_rows > 0 {
-            // The old frame re-wrapped: blank all of it before drawing, since
-            // its fragments do not line up with the new rows.
-            out.push_str(&clear_rows(old_rows));
+        if self.color {
+            self.stage.set_canvas(&theme::canvas());
         }
-        for line in lines {
-            out.push_str("\x1b[2K");
-            out.push_str(&theme::paint_canvas(line, color));
-            out.push_str("\r\n");
-        }
-        // Below the last line (never the top-left corner): safe to clear.
-        out.push_str("\x1b[J\x1b[?2026l");
-        self.write(&out);
-        self.drawn = lines.iter().map(|l| theme::visible_width(l)).collect();
-        self.last = lines.to_vec();
-        self.last_width = width;
+        self.stage.set(meccha_stage::Frame::of(rows));
+        let bytes = self.stage.draw(std::time::Instant::now(), crate::bottom::size());
+        self.stage.send(&mut std::io::stdout().lock(), &bytes);
     }
 
     fn erase(&mut self) {
-        if self.drawn.is_empty() {
+        if crate::bottom::left() {
             return;
         }
-        let (width, _) = screen_size();
-        let rows = rows_for(&self.drawn, width);
-        let out = format!("\x1b[?2026h{}{}\x1b[?2026l", up(rows), clear_rows(rows));
-        self.write(&out);
-        self.drawn.clear();
-        self.last.clear();
+        let bytes = self.stage.clear(crate::bottom::size());
+        self.stage.send(&mut std::io::stdout().lock(), &bytes);
     }
 }
 
@@ -544,6 +556,8 @@ struct State {
     notes: Vec<bool>,
     /// The dictation into the focused row's text, while one runs.
     voice: Option<Dictation>,
+    /// The letter of the focused row, pressed and not yet followed.
+    lone: Option<Lone>,
 }
 
 impl State {
@@ -558,6 +572,37 @@ impl State {
             page: 1,
             notes: vec![false; n],
             voice: None,
+            lone: None,
+        }
+    }
+
+    /// The letter of row `index` was pressed: focus it, and wait whether
+    /// the letter stays alone.
+    fn letter(&mut self, spec: &SelectSpec, index: usize, key: Key, at: Option<std::time::Instant>) {
+        if index < spec.choices.len() {
+            self.lone = Some(Lone { key, back: self.focus, at });
+            self.focus = index;
+        }
+    }
+
+    /// Did the letter stay alone long enough to be the answer?
+    fn lone_settled(&self, now: std::time::Instant) -> bool {
+        self.lone.as_ref().and_then(|lone| lone.at).is_some_and(|at| now >= at)
+    }
+
+    /// A key after a row's letter. Text makes both the start of a note:
+    /// `Some(None)`, or `Some(Some(letter))` in a dialog without a note,
+    /// where they belong to the composer. Any other key is the dialog's, with
+    /// the letter's row in focus: `None`.
+    fn after_letter(&mut self, spec: &SelectSpec, key: &Key) -> Option<Option<Key>> {
+        let lone = self.lone.take()?;
+        typed_text(key)?;
+        self.focus = lone.back;
+        if self.type_into_note(spec, &lone.key) {
+            let _ = self.editors[self.focus].apply(key);
+            Some(None)
+        } else {
+            Some(Some(lone.key))
         }
     }
 
@@ -783,17 +828,18 @@ impl State {
 
 // ── Layout ──────────────────────────────────────────────────────────────────
 
-/// Width of the frame for a terminal `width` columns wide: the composer's
-/// width (one column short of the edge), so a dialog lines up with the
-/// rules it replaces and the welcome box above it.
-pub fn frame_width(width: usize) -> usize {
-    width.saturating_sub(1).min(theme::MAX_CONTENT_WIDTH).max(20)
+/// The columns of a dialog on a terminal `width` columns wide: the prompt's,
+/// so it lines up with the lines it replaces.
+fn dialog_width(width: usize) -> usize {
+    width.saturating_sub(1).min(theme::MAX_CONTENT_WIDTH).max(18)
 }
 
-/// Width available to content inside the frame (after `│ ` + two-column
-/// indent and ` │`).
+/// Columns of the spine and the space after it.
+const SPINE: usize = 2;
+
+/// Width available to content behind the spine and its two-column indent.
 pub fn body_width(width: usize) -> usize {
-    frame_width(width).saturating_sub(6).max(10)
+    dialog_width(width).saturating_sub(SPINE + 2).max(10)
 }
 
 /// One rendered choice: its lines and which of them belong to it.
@@ -802,7 +848,8 @@ fn render_choice(spec: &SelectSpec, state: &State, index: usize, width: usize) -
     let choice = &spec.choices[index];
     let focused = index == state.focus;
     let number_w = spec.choices.len().to_string().len();
-    let number = format!("{:<w$}", format!("{}.", index + 1), w = number_w + 1);
+    let letter = spec.hotkeys.iter().find(|(_, row)| *row == index).map(|(key, _)| key.to_string());
+    let number = format!("{:<w$}", letter.unwrap_or_else(|| format!("{}.", index + 1)), w = number_w + 1);
     let checkbox = if spec.multi {
         if state.checked[index] {
             format!("{} ", glyph::CHECKBOX_ON)
@@ -982,7 +1029,7 @@ fn fit_hints(hints: &[(&str, &str)], width: usize, color: bool) -> String {
     theme::truncate_visible(&theme::key_hints(&hints[hints.len().saturating_sub(1)..], color), width)
 }
 
-/// Build the full frame: optional border, body, question, choices, hints.
+/// Build the full frame: title, body, question, choices, hints.
 /// Every returned line fits in `width` columns and the total fits in
 /// `height - 1` rows.
 fn render(spec: &SelectSpec, state: &State, width: usize, height: usize) -> Frame {
@@ -1004,12 +1051,15 @@ fn render(spec: &SelectSpec, state: &State, width: usize, height: usize) -> Fram
         .as_ref()
         .map(|f| f(inner).into_iter().map(|l| format!("  {l}")).collect())
         .unwrap_or_default();
+    // Columns for rows that bring their own indent.
+    let row_w = inner + 2;
     // Speaking, and what it left to say, take the place of the key hints.
-    let note = dictate::note(&state.editors[state.focus].text).filter(|_| state.editing(spec));
+    // (That the words are here is plain to see.)
+    let note = dictate::note(&state.editors[state.focus].text).filter(|note| state.editing(spec) && !note.landed);
     let hints: Vec<String> = if let Some(voice) = &state.voice {
-        voice.rows(width, None, color)
+        voice.rows(row_w, true, color)
     } else if let Some(note) = note {
-        dictate::status::message_rows(&note.text, note.hex, width, color)
+        dictate::status::message_rows(&note.text, note.hex, row_w, color)
     } else if spec.hints.is_empty() {
         Vec::new()
     } else {
@@ -1035,48 +1085,43 @@ fn render(spec: &SelectSpec, state: &State, width: usize, height: usize) -> Fram
         } else {
             spec.hints.clone()
         };
-        vec![format!("  {}", fit_hints(&hints, width.saturating_sub(2), color))]
+        vec![format!("  {}", fit_hints(&hints, inner, color))]
     };
 
-    // Height budget: frame (2 borders + top/bottom padding) + body + blank +
-    // question + choices + hints.
-    let chrome = if framed { 4 } else { 0 } + hints.len();
-    let gap = usize::from(!body.is_empty() && (!question.is_empty() || !choice_blocks.is_empty()));
-    let budget = height.saturating_sub(1).max(6);
-    let choice_rows: usize = choice_blocks.iter().map(Vec::len).sum();
-    let fixed = chrome + question.len() + gap;
-    let room_for_body = budget.saturating_sub(fixed + choice_rows);
-    let muted = |s: &str| format!("  {}", theme::paint_hex(theme::MUTED, s, color));
-    let mut max_scroll = 0;
-    let mut page = 1;
-    if state.expanded && !body.is_empty() {
-        // Scrollable window over the whole body, with a status line.
-        let total = body.len();
-        page = room_for_body.saturating_sub(1).max(1);
-        max_scroll = total.saturating_sub(page);
-        let start = state.scroll.min(max_scroll);
-        let end = (start + page).min(total);
-        body = body[start..end].to_vec();
-        let status = if total > page {
-            format!("{}–{} of {total} · ctrl+o to collapse", start + 1, end)
-        } else {
-            "ctrl+o to collapse".to_string()
-        };
-        body.push(muted(&status));
-    } else {
-        // Trim to the limit and the room, keeping the head and a marker.
-        let limit = spec.body_limit.min(room_for_body);
-        if body.len() > limit {
-            let keep = limit.saturating_sub(1);
-            let hidden = body.len() - keep;
-            body.truncate(keep);
-            if limit > 0 {
-                body.push(muted(&format!("{} (ctrl+o to expand)", theme::more_lines(hidden))));
-            }
+    // However long a question is, the choices stay on screen.
+    let most = height.saturating_sub(9).max(1);
+    if question.len() > most {
+        question.truncate(most);
+        if let Some(last) = question.last_mut() {
+            *last = format!("  {}", theme::paint_bold(theme::TEXT, "…", color));
         }
     }
-    // Then window the choices around the focused row.
-    let room_for_choices = budget.saturating_sub(fixed + body.len()).max(1);
+
+    // Height budget: title + blank + body + blank + question + choices +
+    // blank + hints. Where that is too much, the blank rows go first.
+    let budget = height.saturating_sub(1).max(6);
+    let choice_rows: usize = choice_blocks.iter().map(Vec::len).sum();
+    let body_rows = body.len().min(spec.body_limit);
+    let mut gap = usize::from(!body.is_empty() && (!question.is_empty() || !choice_blocks.is_empty()));
+    let blanks = if framed { 1 + usize::from(!hints.is_empty()) } else { 0 };
+    let rows = usize::from(framed) + hints.len() + question.len();
+    let tight = budget < 16 && rows + blanks + gap + body_rows + choice_rows > budget;
+    if tight {
+        gap = 0;
+    }
+    let fixed = rows + gap + if tight { 0 } else { blanks };
+    // What the choices are about is never pushed out by them: it keeps a
+    // third of the room, or opened all but the choice in focus.
+    let room = budget.saturating_sub(fixed);
+    let kept_for_body = if body.is_empty() {
+        0
+    } else if state.expanded {
+        room.saturating_sub(choice_rows.min(choice_blocks.get(state.focus).map_or(0, Vec::len) + 2))
+    } else {
+        body_rows.min(room / 3)
+    };
+    // Window the choices around the focused row.
+    let room_for_choices = room.saturating_sub(kept_for_body).max(1);
     let mut options: Vec<String> = Vec::new();
     if choice_rows <= room_for_choices {
         for block in choice_blocks.drain(..) {
@@ -1124,6 +1169,39 @@ fn render(spec: &SelectSpec, state: &State, width: usize, height: usize) -> Fram
         // A single oversized row: clip it.
         options.truncate(room_for_choices);
     }
+    let room_for_body = room.saturating_sub(options.len());
+    let muted = |s: &str| format!("  {}", theme::paint_hex(theme::MUTED, s, color));
+    let mut max_scroll = 0;
+    let mut page = 1;
+    if state.expanded && !body.is_empty() {
+        // Scrollable window over the whole body, with a status line.
+        let total = body.len();
+        page = room_for_body.saturating_sub(1).max(1);
+        max_scroll = total.saturating_sub(page);
+        let start = state.scroll.min(max_scroll);
+        let end = (start + page).min(total);
+        body = body[start..end].to_vec();
+        let status = if total > page {
+            format!("{}–{} of {total} · ctrl+o to collapse", start + 1, end)
+        } else {
+            "ctrl+o to collapse".to_string()
+        };
+        body.push(muted(&status));
+    } else {
+        // Trim to the limit and the room: the middle goes, because how a
+        // thing ends matters as much as how it starts.
+        let limit = spec.body_limit.min(room_for_body);
+        if body.len() > limit {
+            let keep = limit.saturating_sub(1);
+            let hidden = body.len() - keep;
+            let tail = body.split_off(body.len() - keep / 3);
+            body.truncate(keep - keep / 3);
+            if limit > 0 {
+                body.push(muted(&format!("{} (ctrl+o to expand)", theme::more_lines(hidden))));
+            }
+            body.extend(tail);
+        }
+    }
 
     let mut content: Vec<String> = Vec::new();
     content.extend(body.iter().cloned());
@@ -1133,63 +1211,50 @@ fn render(spec: &SelectSpec, state: &State, width: usize, height: usize) -> Fram
     content.extend(question);
     content.extend(options);
 
-    let mut lines = Vec::new();
-    if framed {
-        let fw = frame_width(width);
-        lines.push(top_border(
-            spec.title.as_deref().unwrap_or(""),
-            spec.title_right.as_deref(),
-            fw,
-            color,
-        ));
-        let pad_inner = fw.saturating_sub(4);
-        let side = |text: &str| {
-            let fitted = theme::truncate_visible(text, pad_inner);
-            format!(
-                "{}{}{}",
-                theme::paint_hex(theme::LAVENDER, "│ ", color),
-                theme::pad_visible(&fitted, pad_inner),
-                theme::paint_hex(theme::LAVENDER, " │", color)
-            )
-        };
-        lines.push(side(""));
-        for line in &content {
-            lines.push(side(line));
-        }
-        lines.push(side(""));
-        lines.push(theme::paint_hex(
-            theme::LAVENDER,
-            &format!("╰{}╯", "─".repeat(fw.saturating_sub(2))),
-            color,
-        ));
+    let mut lines = if framed {
+        let tone = if spec.asks { theme::AMBER } else { theme::BRAND };
+        hanging(tone, spec.title.as_deref().unwrap_or(""), spec.title_right.as_deref(), &content, &hints, !tight, width, color)
     } else {
-        for line in content {
-            lines.push(theme::truncate_visible(&line, width));
-        }
-    }
-    lines.extend(hints);
+        content.extend(hints);
+        content.iter().map(|line| theme::truncate_visible(line, width)).collect()
+    };
+    lines.truncate(budget);
     Frame { lines, max_scroll, page }
 }
 
-/// `╭─ Title ─────────── 1/3 ─╮`
-fn top_border(title: &str, right: Option<&str>, width: usize, color: bool) -> String {
-    let max_title = width.saturating_sub(8 + right.map(|r| theme::str_width(r) + 3).unwrap_or(0));
-    let title = theme::truncate_visible(title, max_title.max(4));
-    let title_w = theme::visible_width(&title);
-    let right_w = right.map(|r| theme::str_width(r) + 2).unwrap_or(0);
-    // ╭─ + space + title + space + fill + [space right space ─] + ╮
-    let used = 3 + title_w + 1 + right_w + usize::from(right.is_some()) + 1;
-    let fill = width.saturating_sub(used);
-    let mut out = String::new();
-    out.push_str(&theme::paint_hex(theme::LAVENDER, "╭─ ", color));
-    out.push_str(&theme::paint_bold(theme::LAVENDER, &title, color));
-    out.push_str(&theme::paint_hex(theme::LAVENDER, &format!(" {}", "─".repeat(fill)), color));
-    if let Some(right) = right {
-        out.push_str(&theme::paint_hex(theme::MUTED, &format!(" {right} "), color));
-        out.push_str(&theme::paint_hex(theme::LAVENDER, "─", color));
+/// A title, `content` and a row of keys, hanging from a spine and open on
+/// the right. For a screen reader the spine is left out.
+fn hanging(tone: &str, title: &str, right: Option<&str>, content: &[String], hints: &[String], airy: bool, width: usize, color: bool) -> Vec<String> {
+    let room = dialog_width(width) - SPINE;
+    let right = right.map(|right| theme::paint_hex(theme::MUTED, &format!(" · {right}"), color)).unwrap_or_default();
+    let title = theme::truncate_visible(title, room.saturating_sub(theme::visible_width(&right)));
+    let mut rows = vec![format!("{}{right}", theme::paint_bold(theme::TEXT, &title, color))];
+    if airy {
+        rows.push(String::new());
     }
-    out.push_str(&theme::paint_hex(theme::LAVENDER, "╮", color));
-    out
+    rows.extend(content.iter().cloned());
+    if !hints.is_empty() {
+        if airy {
+            rows.push(String::new());
+        }
+        rows.extend(hints.iter().cloned());
+    }
+    let spine = theme::paint_hex(tone, "┃", color);
+    rows.into_iter()
+        .map(|row| match theme::truncate_visible(&row, room) {
+            row if crate::motion::screen_reader() => row,
+            row if row.is_empty() => spine.clone(),
+            row => format!("{spine} {row}"),
+        })
+        .collect()
+}
+
+/// A frame for a dialog that lays out its own rows (at most [`body_width`]
+/// wide) and reads its own keys: see [`Dialog::draw`].
+pub(crate) fn framed(title: &str, rows: &[String], hints: &[(&str, &str)], width: usize, color: bool) -> Vec<String> {
+    let content: Vec<String> = rows.iter().map(|row| format!("  {row}")).collect();
+    let hints = format!("  {}", fit_hints(hints, body_width(width), color));
+    hanging(theme::BRAND, title, None, &content, &[hints], true, width, color)
 }
 
 #[cfg(test)]
@@ -1218,7 +1283,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         let shown = render(&s, &st, 80, 30).lines.join("\n");
-        assert!(shown.contains("yes approve it") && shown.contains("●") && shown.contains("ctrl+t to finish"), "{shown}");
+        assert!(shown.contains("yes approve it") && shown.contains("●") && shown.contains("enter to finish"), "{shown}");
         // Enter, a digit and an arrow while speaking answer nothing.
         for key in [Key::Enter, Key::Char('1'), Key::BackTab] {
             assert_eq!(st.voice_key(&s, &key), None, "{key:?}");
@@ -1250,10 +1315,60 @@ mod tests {
         for key in [Key::Ctrl('u'), Key::Backspace, Key::Ctrl('w'), Key::Char('x'), Key::Char('2'), Key::Enter] {
             assert_eq!(route_key(&key, true, &hotkeys), Route::Draft, "{key:?}");
         }
-        // Navigation and hotkeys are never taken from the dialog.
-        for key in [Key::Down, Key::Up, Key::Esc, Key::Char('y')] {
+        // Navigation is never taken from the dialog; a row's letter is, in
+        // the middle of typing.
+        for key in [Key::Down, Key::Up, Key::Esc] {
             assert_eq!(route_key(&key, true, &hotkeys), Route::Dialog, "{key:?}");
         }
+        assert_eq!(route_key(&Key::Char('y'), true, &hotkeys), Route::Draft);
+        assert_eq!(route_key(&Key::Char('Y'), false, &hotkeys), Route::Letter(0));
+    }
+
+    #[test]
+    fn a_letter_answers_alone_and_a_word_never_does() {
+        let mut s = spec(&["Yes", "Always"]);
+        s.choices.push(Choice::new("No").editable("note"));
+        s.type_to_edit = false;
+        s.hotkeys = vec![('y', 0), ('a', 1), ('n', 2)];
+        let start = std::time::Instant::now();
+        let press = |ch: char, index: usize, at| {
+            let mut st = State::new(&s);
+            st.letter(&s, index, Key::Char(ch), at);
+            st
+        };
+        // Alone, it answers after a moment; before that it only shows where.
+        let st = press('a', 1, Some(start + LONE_LETTER));
+        assert_eq!((st.focus, st.lone_settled(start), st.lone_settled(start + LONE_LETTER)), (1, false, true));
+        // A word goes to the note, whole.
+        let mut st = press('y', 0, Some(start + LONE_LETTER));
+        assert_eq!(st.after_letter(&s, &Key::Char('e')), Some(None));
+        assert!(!st.lone_settled(start + LONE_LETTER * 9));
+        assert_eq!((st.focus, st.text(2).as_str()), (2, "ye"));
+        // Enter confirms the row at once; an arrow moves on from it.
+        let mut st = press('a', 1, Some(start + LONE_LETTER));
+        assert_eq!(st.after_letter(&s, &Key::Enter), None);
+        assert_eq!(st.handle(&s, Key::Enter), Some(SelectOutcome::Chosen { index: 1, text: String::new() }));
+        // Over a half-written message only Enter answers.
+        assert!(!press('y', 0, None).lone_settled(start + LONE_LETTER * 9));
+        // Without a note row both keys go back to the composer.
+        let mut plain = spec(&["Yes", "No"]);
+        plain.type_to_edit = false;
+        let mut st = State::new(&plain);
+        st.letter(&plain, 1, Key::Char('n'), None);
+        assert_eq!(st.after_letter(&plain, &Key::Char('o')), Some(Some(Key::Char('n'))));
+        assert_eq!(st.focus, 0);
+    }
+
+    #[test]
+    fn rows_show_their_letters_and_a_long_body_keeps_its_end() {
+        let mut s = spec(&["Yes", "No"]);
+        s.title = Some("Run a command".into());
+        s.hotkeys = vec![('y', 0), ('n', 1)];
+        s.body = Some(Box::new(|_| (0..40).map(|i| format!("line {i}")).collect()));
+        s.body_limit = 16;
+        let lines = render(&s, &State::new(&s), 80, 40).lines.join("\n");
+        assert!(lines.contains("❯ y  Yes") && lines.contains("  n  No"), "{lines}");
+        assert!(lines.contains("line 0") && lines.contains("line 39") && lines.contains("+25 lines"), "{lines}");
     }
 
     #[test]
@@ -1400,17 +1515,20 @@ mod tests {
         s.body = Some(Box::new(|w| (0..40).map(|i| "x".repeat(w.min(5 + i))).collect()));
         s.hints = vec![("enter", "to select"), ("esc", "to cancel")];
         let st = State::new(&s);
-        for (width, height) in [(40, 12), (60, 20), (110, 40), (200, 50)] {
+        for (width, height) in [(30, 10), (40, 12), (60, 20), (110, 40), (200, 50)] {
             let lines = render(&s, &st, width, height).lines;
             assert!(lines.len() < height, "{width}x{height}: {} lines", lines.len());
             for line in &lines {
                 assert!(theme::visible_width(line) <= width, "{width}: {line:?}");
             }
-            // The frame is a rectangle as wide as the composer's rules.
-            if width <= 120 {
-                assert_eq!(theme::visible_width(&lines[0]), width - 1);
-                assert_eq!(theme::visible_width(&lines[1]), width - 1);
-            }
+            // It hangs from its spine, says what it is first and which keys
+            // answer last, and the choice in focus is on screen.
+            assert!(lines.iter().all(|line| line.starts_with('┃')), "{lines:#?}");
+            assert!(lines[0].starts_with("┃ Bash command · 1/3"), "{lines:#?}");
+            assert!(lines.last().unwrap().contains("to cancel"), "{lines:#?}");
+            assert!(lines.iter().any(|line| line.contains("❯ 1. a very long")), "{lines:#?}");
+            // So is what it asks about, however small the window.
+            assert!(lines.iter().any(|line| line.contains("xxxxx")), "{lines:#?}");
         }
     }
 
@@ -1422,24 +1540,6 @@ mod tests {
         assert!(lines.len() > 1);
         assert!(lines[0].starts_with("❯ 1. "));
         assert!(lines[1].starts_with("     "));
-    }
-
-    #[test]
-    fn rows_account_for_wrapping() {
-        assert_eq!(rows_for(&[10, 0, 25], 10), 1 + 1 + 3);
-        // An 80-column frame row after narrowing to 50 takes two rows.
-        assert_eq!(rows_for(&[80; 11], 50), 22);
-        assert_eq!(rows_for(&[50; 13], 110), 13);
-    }
-
-    #[test]
-    fn erase_never_uses_erase_below() {
-        // "\e[J" at the top-left corner makes tmux push the screen into
-        // scrollback; erasing clears row by row instead.
-        let seq = clear_rows(3);
-        assert!(!seq.contains("\x1b[J"));
-        assert_eq!(seq.matches("\x1b[2K").count(), 3);
-        assert!(seq.ends_with("\x1b[2A"));
     }
 
     #[test]
@@ -1478,8 +1578,9 @@ mod tests {
         let st = State::new(&s);
         let frame = render(&s, &st, 80, 40);
         let text = frame.lines.join("\n");
-        assert!(text.contains("line 15"));
-        assert!(!text.contains("line 16 "));
+        // The start and the end stay; the middle is what waits.
+        assert!(text.contains("line 10\n") && text.contains("line 48\n") && text.contains("line 52\n"), "{text}");
+        assert!(!text.contains("line 11\n") && !text.contains("line 47\n"), "{text}");
         assert!(text.contains("… +37 lines (ctrl+o to expand)"), "{text}");
     }
 

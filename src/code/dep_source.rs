@@ -10,6 +10,7 @@ use super::outline;
 use super::{language_of, str_arg};
 use crate::provider::ToolDef;
 use crate::tools::{ToolContext, ToolOutcome};
+use futures_util::future::BoxFuture;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -360,7 +361,11 @@ fn shown(found: &Located, path: &Path) -> String {
     path.strip_prefix(&found.dir).map(|p| p.display().to_string()).unwrap_or_else(|_| path.display().to_string())
 }
 
-pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(run_unboxed(ctx, input))
+}
+
+async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(name) = str_arg(input, "name") else { return ToolOutcome::err("DepSource requires 'name'.") };
     let found = match locate(&ctx.cwd, name, str_arg(input, "ecosystem")).await {
         Ok(f) => f,

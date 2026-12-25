@@ -7,6 +7,7 @@ use super::*;
 use crate::talk::{self, inbox as view, Data, MsgId};
 
 pub(crate) const SUBCOMMANDS: &[(&str, &str)] = &[
+    ("history", "Every message between you and the agents, settled ones too"),
     ("reply <t12> <text>", "Reply in a thread (to a question: the answer)"),
     ("approve <H1|m14>", "Approve a held action and run it"),
     ("deny <H1|m14>", "Deny a held action"),
@@ -60,7 +61,8 @@ pub(crate) async fn inbox_command(agent: &mut Agent, args: &str, verbose: bool, 
     let args = args.trim();
     let (sub, rest) = args.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((args, ""));
     match sub {
-        "" => overview(agent, &store, verbose, color).await,
+        "" => waiting(agent, &store, verbose, color).await,
+        "history" | "all" => overview(agent, &store, verbose, color).await,
         "reply" => {
             let (id, text) = rest.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((rest, ""));
             if text.is_empty() {
@@ -70,7 +72,7 @@ pub(crate) async fn inbox_command(agent: &mut Agent, args: &str, verbose: bool, 
             let thread = talk::cli::parse_id(id)?;
             reply(agent, &store, thread, text, verbose, color).await
         }
-        "approve" | "deny" => {
+        "approve" | "deny" | crate::mission::ALWAYS => {
             if rest.is_empty() {
                 out_usage(&format!("/inbox {sub} <H1|m14>"), color);
                 return Ok(());
@@ -129,7 +131,7 @@ pub(crate) async fn inbox_command(agent: &mut Agent, args: &str, verbose: bool, 
                     }
                     Err(err) => out_failure(&err, color),
                 },
-                Picked::Unavailable => out_note("Run `meccha talk adopt` in your terminal: it lists them and asks", color),
+                Picked::Unavailable => out_note(&crate::cli_out::as_typed("Run meccha talk adopt in your terminal: it lists them and asks"), color),
                 _ => out_note("Left as they are", color),
             }
             Ok(())
@@ -179,6 +181,28 @@ pub(crate) async fn inbox_command(agent: &mut Agent, args: &str, verbose: bool, 
             Ok(())
         }
     }
+}
+
+/// What waits for you, full screen; as lines where there is no screen.
+async fn waiting(agent: &mut Agent, store: &talk::Store, verbose: bool, color: bool) -> Result<()> {
+    let mut page = super::inbox_page::InboxPage::new(false, color);
+    if !crate::page::show(&mut page, color) {
+        return overview(agent, store, verbose, color).await;
+    }
+    let left = page.left;
+    for line in &left.lines {
+        write_out(&format!("  {line}\n"));
+    }
+    for command in &left.commands {
+        Box::pin(handle_slash(agent, command, color, verbose)).await?;
+    }
+    if left.history {
+        return overview(agent, store, verbose, color).await;
+    }
+    if let Some(item) = left.open {
+        Box::pin(super::supervise::attend_item(agent, item, verbose, color)).await?;
+    }
+    Ok(())
 }
 
 async fn overview(agent: &mut Agent, store: &talk::Store, verbose: bool, color: bool) -> Result<()> {
@@ -323,6 +347,7 @@ fn thread_choices(agent: &Agent, store: &talk::Store, thread: MsgId) -> Vec<Choi
         for a in &m.actions {
             let detail = match (&m.data, a.id.as_str()) {
                 (Some(Data::Held { .. }), "approve") => "runs it now, as you".to_string(),
+                (Some(Data::Held { .. }), crate::mission::ALWAYS) => "runs it now, and calls like it without asking".to_string(),
                 (Some(Data::Decision { .. }), "keep") => "it stays".to_string(),
                 (Some(Data::Decision { .. }), _) => "rolls back to its checkpoint and redoes the work".to_string(),
                 _ => String::new(),

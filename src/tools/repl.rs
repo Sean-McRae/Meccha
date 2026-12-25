@@ -12,6 +12,7 @@
 use super::registry::{self, Access};
 use super::{ToolContext, ToolOutcome};
 use crate::provider::ToolDef;
+use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -185,6 +186,14 @@ fn language_of(input: &Value) -> Result<&'static str, String> {
     }
 }
 
+/// The session a call is for.
+fn name_of(input: &Value) -> &str {
+    match str_of(input, "session").trim() {
+        "" => "default",
+        name => name,
+    }
+}
+
 /// `text` as one POSIX shell word.
 fn shell_quote(text: &str) -> String {
     if !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || "-_./=:,+@%".contains(c)) {
@@ -206,6 +215,10 @@ pub fn access(input: &Value) -> Access {
     let mut probe = json!({"command": command});
     if let Some(flag) = input.get("sandbox") {
         probe["sandbox"] = flag.clone();
+    }
+    // Code sent to a session that began outside the sandbox runs there.
+    if SESSIONS.lock().unwrap().iter().any(|s| s.sandbox.is_none() && s.name == name_of(input) && language_of(input).is_ok_and(|l| s.language == l)) {
+        probe["sandbox"] = json!(false);
     }
     Access::Like("Bash".to_string(), probe)
 }
@@ -374,7 +387,11 @@ async fn start(ctx: &ToolContext, language: &str, name: &str, input: &Value) -> 
     }
 }
 
-pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(run_unboxed(ctx, input))
+}
+
+async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let action = match str_of(input, "action") {
         "" => "exec",
         other => other,
@@ -526,11 +543,11 @@ async fn exec(session: &Arc<Session>, code: &str, timeout: Duration, fresh: bool
     let mut image = None;
     if let Some(first) = images.first() {
         let raw_len = first.len() / 4 * 3;
-        let info = decode_head(first).as_deref().and_then(super::fs_tools::image_info);
+        let info = super::picture::info(first);
         match info {
             Some((media, w, h)) if raw_len <= super::fs_tools::MAX_IMAGE_BYTES && w.max(h) <= super::fs_tools::MAX_IMAGE_SIDE => {
                 parts.push(format!("[figure {w}x{h} attached below{}]", if images.len() > 1 { format!("; {} more not shown — show one figure per call", images.len() - 1) } else { String::new() }));
-                image = Some(crate::provider::Block::Image { media_type: media.to_string(), data: first.clone(), source: format!("{} figure", session.name), width: w, height: h });
+                image = super::picture::decoded(first).map(|bytes| super::picture::block(&bytes, media, format!("{} figure", session.name), w, h));
             }
             _ => parts.push(format!("[{} figure(s) produced but too large to attach; save with savefig and Read the file]", images.len())),
         }
@@ -540,30 +557,6 @@ async fn exec(session: &Arc<Session>, code: &str, timeout: Duration, fresh: bool
     }
     let text = super::truncate_text(&parts.join("\n"), OUTPUT_CAP);
     ToolOutcome { output: text, is_error: !error.is_empty(), image }
-}
-
-/// The first bytes of a base64 PNG/JPEG, enough to read its header.
-fn decode_head(b64: &str) -> Option<Vec<u8>> {
-    let head: String = b64.chars().take(4096).collect();
-    let mut out = Vec::new();
-    let (mut acc, mut bits) = (0u32, 0);
-    for c in head.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => continue,
-        } as u32;
-        acc = (acc << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Some(out)
 }
 
 #[cfg(test)]

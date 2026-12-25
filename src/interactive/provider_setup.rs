@@ -406,9 +406,8 @@ async fn finish(agent: &mut Agent, mut config: ProviderConfig, color: bool) -> b
                     return false;
                 };
                 config.model = list.models[index].id.clone();
-                if let Some(window) = list.models[index].context_window {
-                    config.context_window = window as usize;
-                }
+                // The window is not written down: it follows the model.
+                config.context_window = 0;
             }
         }
         Err(err) => {
@@ -439,7 +438,8 @@ async fn finish(agent: &mut Agent, mut config: ProviderConfig, color: bool) -> b
             return false;
         }
     };
-    agent.runtime = Arc::new(runtime);
+    runtime.provider.start_session(&config.model, true).await;
+    agent.runtime = Arc::new(runtime.at_probed_window());
     agent.model = config.model.clone();
     if let Some(session) = &mut agent.session {
         session.meta.model = agent.model.clone();
@@ -475,48 +475,6 @@ pub(crate) fn provider_line(agent: &Agent) -> String {
         Some(problem) => problem.summary(),
         None => display_name(config),
     }
-}
-
-/// `/config`: every setting in one picker; choosing one opens its command.
-/// Without a terminal it prints the same rows.
-pub(crate) async fn config_menu(agent: &mut Agent, color: bool) -> Result<()> {
-    let model = crate::setup::shown_model(&agent.model).unwrap_or("not set").to_string();
-    let mut rows: Vec<(&str, String, &str)> = vec![
-        ("Provider", provider_line(agent), "/provider"),
-        ("Model", model, "/model"),
-        ("Permissions", mode_name(agent.permissions.current_mode()).to_string(), "/permissions"),
-        ("Theme", theme::active_theme_name(), "/theme"),
-        ("Prompt polish", polish_setting_line(agent), "/polish"),
-        ("Memory", "MECCHA.md and lessons".to_string(), "/memory"),
-        ("Questions", mission_settings_line(agent), "/mission config"),
-        ("Notifications", crate::alerts::describe().unwrap_or_else(|| "off".to_string()), "/notify"),
-    ];
-    if crate::dictate::settings().on {
-        rows.push(("Voice", voice_setting_line(), "/voice settings"));
-    }
-    let file = theme::fit_path(&theme::short_path(&config_file()), out_width().saturating_sub(24).max(20));
-    let picked: Vec<(String, String)> = rows
-        .iter()
-        .map(|(label, value, _)| (label.to_string(), value.clone()))
-        .collect();
-    match pick_with("Config", Some("Which setting?"), &picked, None, color) {
-        Picked::Chosen(index) => {
-            let command = rows[index].2;
-            Box::pin(handle_slash(agent, command, color, false)).await?;
-        }
-        Picked::Cancelled => {}
-        Picked::Unavailable => {
-            out_heading("Config", color);
-            let kv: Vec<(&str, String)> = rows
-                .iter()
-                .map(|(label, value, command)| (*label, format!("{value} · {command}")))
-                .collect();
-            out_kv(&kv, color);
-            write_out("\n");
-            out_note(&format!("Saved in {file}"), color);
-        }
-    }
-    Ok(())
 }
 
 fn model_details_line(model: &crate::provider::ModelInfo) -> String {

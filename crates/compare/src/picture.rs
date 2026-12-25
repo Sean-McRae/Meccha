@@ -1,0 +1,661 @@
+//! Pictures, pixel by pixel at their true size.
+
+use crate::set::Trait;
+use crate::{percent, plural, Options, Report, TOP};
+use image::{imageops, Rgba, RgbaImage};
+use std::collections::HashMap;
+
+type Rect = [u32; 4];
+const CLEAR: Rgba<u8> = Rgba([0, 0, 0, 0]);
+/// Symbols for the pixel grid; `.` is transparent or background.
+const SYMBOLS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-*/=<>()[]{}!?@#$%&;:,^~_";
+/// The most pixels a grid spells out.
+const GRID: u32 = 12_000;
+/// The most fixes spelled out one by one.
+const FIXES: usize = 80;
+
+struct Picture {
+    img: RgbaImage,
+    /// The file is this many times larger than the picture in it.
+    factor: u32,
+    /// A flat background that was turned transparent.
+    background: Option<[u8; 3]>,
+    frames: usize,
+}
+
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// Pixel art is often saved enlarged: the largest n for which the picture is
+/// made of n×n blocks of one color.
+fn block(img: &RgbaImage) -> u32 {
+    let (w, h) = img.dimensions();
+    let mut n = gcd(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            if n == 1 {
+                return 1;
+            }
+            let p = img.get_pixel(x, y);
+            if x > 0 && p != img.get_pixel(x - 1, y) {
+                n = gcd(n, x);
+            }
+            if y > 0 && p != img.get_pixel(x, y - 1) {
+                n = gcd(n, y);
+            }
+        }
+    }
+    // One flat color says nothing about a scale.
+    if n == gcd(w, h) && img.pixels().all(|p| p == img.get_pixel(0, 0)) { 1 } else { n }
+}
+
+fn open(bytes: &[u8]) -> Result<Picture, String> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(12_000);
+    limits.max_image_height = Some(12_000);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string())?;
+    reader.limits(limits);
+    let mut img = reader.decode().map_err(|e| format!("cannot read this picture: {e}"))?.to_rgba8();
+    if img.width() == 0 || img.height() == 0 {
+        return Err("an empty picture".into());
+    }
+    // Colors under full transparency are not visible: they are not compared.
+    img.pixels_mut().filter(|p| p[3] == 0).for_each(|p| *p = CLEAR);
+    let factor = block(&img);
+    if factor > 1 {
+        img = RgbaImage::from_fn(img.width() / factor, img.height() / factor, |x, y| *img.get_pixel(x * factor, y * factor));
+    }
+    let frames = if image::guess_format(bytes).ok() == Some(image::ImageFormat::Gif) {
+        use image::AnimationDecoder;
+        image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).map(|d| d.into_frames().take(500).filter(|f| f.is_ok()).count()).unwrap_or(1)
+    } else {
+        1
+    };
+    Ok(Picture { img, factor, background: None, frames })
+}
+
+impl Picture {
+    fn has_clear(&self) -> bool {
+        self.img.pixels().any(|p| p[3] == 0)
+    }
+
+    /// The same color in all four corners is a backdrop, not the subject.
+    fn drop_background(&mut self) {
+        let (w, h) = self.img.dimensions();
+        let corner = *self.img.get_pixel(0, 0);
+        if corner[3] == 0 || [(w - 1, 0), (0, h - 1), (w - 1, h - 1)].iter().any(|(x, y)| *self.img.get_pixel(*x, *y) != corner) {
+            return;
+        }
+        // From the edges inwards, so the same color inside the subject stays.
+        let mut todo: Vec<(u32, u32)> = (0..w).flat_map(|x| [(x, 0), (x, h - 1)]).chain((0..h).flat_map(|y| [(0, y), (w - 1, y)])).collect();
+        while let Some((x, y)) = todo.pop() {
+            if *self.img.get_pixel(x, y) != corner {
+                continue;
+            }
+            self.img.put_pixel(x, y, CLEAR);
+            for (nx, ny) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
+                if nx < w && ny < h {
+                    todo.push((nx, ny));
+                }
+            }
+        }
+        self.background = Some([corner[0], corner[1], corner[2]]);
+    }
+
+    fn content(&self) -> Rect {
+        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+        for (x, y, _) in self.img.enumerate_pixels().filter(|(_, _, p)| p[3] > 0) {
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+        }
+        if x1 == 0 { [0, 0, self.img.width(), self.img.height()] } else { [x0, y0, x1 - x0, y1 - y0] }
+    }
+
+    fn colors(&self) -> Vec<(Rgba<u8>, usize)> {
+        let mut counts: HashMap<Rgba<u8>, usize> = HashMap::new();
+        for p in self.img.pixels().filter(|p| p[3] > 0) {
+            *counts.entry(*p).or_default() += 1;
+        }
+        let mut all: Vec<_> = counts.into_iter().collect();
+        all.sort_by_key(|(c, n)| (std::cmp::Reverse(*n), c.0));
+        all
+    }
+
+    fn facts(&self, colors: usize) -> String {
+        let (w, h) = self.img.dimensions();
+        let [x, y, cw, ch] = self.content();
+        let mut out = format!("{w}×{h}");
+        if self.factor > 1 {
+            out.push_str(&format!(" (the file is enlarged {}×)", self.factor));
+        }
+        if [x, y, cw, ch] != [0, 0, w, h] {
+            out.push_str(&format!(", drawn area {cw}×{ch} at x {x}, y {y}"));
+        }
+        out.push_str(&format!(", {}", plural(colors, "color")));
+        out.push_str(&match self.background {
+            Some([r, g, b]) => format!(", flat background #{r:02x}{g:02x}{b:02x}"),
+            None if self.has_clear() => ", transparent background".to_string(),
+            None => String::new(),
+        });
+        let soft = self.img.pixels().filter(|p| p[3] > 0 && p[3] < 255).count();
+        if soft > 0 {
+            out.push_str(&format!(", {} half transparent", plural(soft, "pixel")));
+        }
+        if self.frames > 1 {
+            out.push_str(&format!(", {} frames (the first is used)", self.frames));
+        }
+        out
+    }
+}
+
+fn hex(p: Rgba<u8>) -> String {
+    match p[3] {
+        0 => "clear".to_string(),
+        255 => format!("#{:02x}{:02x}{:02x}", p[0], p[1], p[2]),
+        a => format!("#{:02x}{:02x}{:02x}{a:02x}", p[0], p[1], p[2]),
+    }
+}
+
+/// 0 (the same) to 1 (nothing alike).
+fn gap(a: Rgba<u8>, b: Rgba<u8>) -> f32 {
+    if a[3] == 0 || b[3] == 0 {
+        return if a[3] == b[3] { 0.0 } else { 1.0 };
+    }
+    let sum: f32 = (0..4).map(|i| (a[i] as f32 - b[i] as f32).powi(2)).sum();
+    (sum.sqrt() / 441.7 * 3.0).min(1.0)
+}
+
+fn at(img: &RgbaImage, x: i64, y: i64) -> Rgba<u8> {
+    if x < 0 || y < 0 || x >= img.width() as i64 || y >= img.height() as i64 { CLEAR } else { *img.get_pixel(x as u32, y as u32) }
+}
+
+fn clamp(region: Rect, (w, h): (u32, u32)) -> Result<Rect, String> {
+    let [x, y, rw, rh] = region;
+    if x >= w || y >= h || rw == 0 || rh == 0 {
+        return Err(format!("region [{x}, {y}, {rw}, {rh}] is outside the picture, which is {w}×{h} at its true size"));
+    }
+    Ok([x, y, rw.min(w - x), rh.min(h - y)])
+}
+
+/// The pixels as text: one symbol per color, one row per line. With more
+/// colors than symbols, colors are rounded, and it says so.
+fn grid(imgs: &[(&str, &RgbaImage)], [x, y, w, h]: Rect) -> String {
+    let mut shift = 0;
+    let round = |p: Rgba<u8>, shift: u32| {
+        let r = |v: u8| if shift == 0 { v } else { ((v >> shift) << shift) | (1 << (shift - 1)) };
+        if p[3] == 0 { CLEAR } else { Rgba([r(p[0]), r(p[1]), r(p[2]), p[3]]) }
+    };
+    let (legend, index) = loop {
+        let mut counts: HashMap<Rgba<u8>, usize> = HashMap::new();
+        for (_, img) in imgs {
+            for (px, py) in (y..y + h).flat_map(|py| (x..x + w).map(move |px| (px, py))) {
+                let p = round(at(img, px as i64, py as i64), shift);
+                if p[3] > 0 {
+                    *counts.entry(p).or_default() += 1;
+                }
+            }
+        }
+        if counts.len() <= SYMBOLS.len() || shift == 6 {
+            let mut all: Vec<_> = counts.into_iter().collect();
+            all.sort_by_key(|(c, n)| (std::cmp::Reverse(*n), c.0));
+            let index: HashMap<Rgba<u8>, char> = all.iter().enumerate().map(|(i, (c, _))| (*c, SYMBOLS[i.min(SYMBOLS.len() - 1)] as char)).collect();
+            break (all, index);
+        }
+        shift += 1;
+    };
+    let mut out = String::from("Colors (. is empty):");
+    for (i, (c, n)) in legend.iter().enumerate() {
+        out.push_str(&format!("{}{} {} ×{n}", if i % 8 == 0 { "\n  " } else { "  " }, index[c], hex(*c)));
+    }
+    if shift > 0 {
+        out.push_str("\n(too many colors for exact values: these are rounded; a smaller region is exact)");
+    }
+    for (name, img) in imgs {
+        out.push_str(&format!("\n{name}, one symbol per pixel, x from {x}, row number first:"));
+        for py in y..y + h {
+            let row: String = (x..x + w).map(|px| index.get(&round(at(img, px as i64, py as i64), shift)).copied().unwrap_or('.')).collect();
+            out.push_str(&format!("\n{py:>3} {row}"));
+        }
+    }
+    out
+}
+
+fn png(img: RgbaImage) -> Option<Vec<u8>> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img).to_rgb8().write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
+/// Panels in one row, the same size, enlarged without blurring.
+fn panels(imgs: &[RgbaImage]) -> Option<Vec<u8>> {
+    let (w, h) = imgs.first()?.dimensions();
+    let room = 1_500.0 / imgs.len() as f64;
+    let scale = (room / w as f64).min(900.0 / h as f64);
+    let (pw, ph) = if scale >= 1.0 { (w * scale as u32, h * scale as u32) } else { (((w as f64 * scale) as u32).max(1), ((h as f64 * scale) as u32).max(1)) };
+    let filter = if scale >= 1.0 { imageops::FilterType::Nearest } else { imageops::FilterType::Triangle };
+    let mut sheet = RgbaImage::from_pixel((pw + 12) * imgs.len() as u32 - 12, ph, Rgba([255, 255, 255, 255]));
+    for (i, img) in imgs.iter().enumerate() {
+        let x = i as u32 * (pw + 12);
+        let mut panel = RgbaImage::from_fn(pw, ph, |px, py| if (px / 12 + py / 12) % 2 == 0 { Rgba([188, 188, 188, 255]) } else { Rgba([170, 170, 170, 255]) });
+        imageops::overlay(&mut panel, &imageops::resize(img, pw, ph, filter), 0, 0);
+        imageops::replace(&mut sheet, &panel, x as i64, 0);
+    }
+    png(sheet)
+}
+
+fn crop(img: &RgbaImage, [x, y, w, h]: Rect) -> RgbaImage {
+    RgbaImage::from_fn(w, h, |px, py| at(img, (x + px) as i64, (y + py) as i64))
+}
+
+pub fn measure(bytes: &[u8], options: &Options) -> Result<Report, String> {
+    let mut pic = open(bytes)?;
+    if !pic.has_clear() {
+        pic.drop_background();
+    }
+    let colors = pic.colors();
+    let mut out = format!("Picture: {}.", pic.facts(colors.len()));
+    let area = match options.region {
+        Some(r) => clamp(r, pic.img.dimensions())?,
+        None => pic.content(),
+    };
+    if area[2] * area[3] <= GRID {
+        out.push('\n');
+        out.push_str(&grid(&[("Pixels", &pic.img)], area));
+    } else {
+        out.push_str(&format!("\nMost used: {}.", colors.iter().take(16).map(|(c, n)| format!("{} ×{n}", hex(*c))).collect::<Vec<_>>().join("  ")));
+        out.push_str(&format!("\nGive region [x, y, width, height] of up to {GRID} pixels for the exact ones."));
+    }
+    let mut report = Report::new(out, 1.0, true);
+    report.picture = panels(&[crop(&pic.img, area)]);
+    Ok(report)
+}
+
+struct Spot {
+    area: Rect,
+    weight: f32,
+}
+
+fn spots(a: &RgbaImage, b: &RgbaImage) -> Vec<Spot> {
+    let (w, h) = a.dimensions();
+    let side = (w.max(h) / 10).max(6);
+    let mut found = Vec::new();
+    for (y, x) in (0..h).step_by(side as usize).flat_map(|y| (0..w).step_by(side as usize).map(move |x| (y, x))) {
+        let area = [x, y, side.min(w - x), side.min(h - y)];
+        let weight: f32 = cells(area).map(|(px, py)| gap(*a.get_pixel(px, py), *b.get_pixel(px, py))).sum();
+        if weight > 0.0 {
+            found.push(Spot { area, weight });
+        }
+    }
+    found.sort_by(|p, q| q.weight.total_cmp(&p.weight));
+    found
+}
+
+fn cells([x, y, w, h]: Rect) -> impl Iterator<Item = (u32, u32)> {
+    (y..y + h).flat_map(move |py| (x..x + w).map(move |px| (px, py)))
+}
+
+fn mean(img: &RgbaImage, area: Rect) -> Option<Rgba<u8>> {
+    let (mut sum, mut n) = ([0u64; 3], 0u64);
+    for (x, y) in cells(area) {
+        let p = img.get_pixel(x, y);
+        if p[3] > 0 {
+            (0..3).for_each(|i| sum[i] += p[i] as u64);
+            n += 1;
+        }
+    }
+    (n > 0).then(|| Rgba([(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8, 255]))
+}
+
+/// Every wrong pixel, as runs that share the same fix.
+fn fixes(a: &RgbaImage, b: &RgbaImage, area: Rect) -> Vec<String> {
+    let mut out = Vec::new();
+    for y in area[1]..area[1] + area[3] {
+        let mut x = area[0];
+        while x < area[0] + area[2] {
+            let (want, is) = (*a.get_pixel(x, y), *b.get_pixel(x, y));
+            let start = x;
+            while x < area[0] + area[2] && *a.get_pixel(x, y) == want && *b.get_pixel(x, y) == is {
+                x += 1;
+            }
+            if want != is {
+                let span = if x - start == 1 { format!("x {start}") } else { format!("x {start}–{}", x - 1) };
+                out.push(format!("y {y} {span}: {} not {}", hex(want), hex(is)));
+            }
+        }
+    }
+    out
+}
+
+pub fn compare(a: &[u8], b: &[u8], options: &Options) -> Result<Report, String> {
+    let (mut pa, mut pb) = (open(a)?, open(b)?);
+    // On a flat backdrop in one and cut out in the other: compare the subject.
+    if pa.has_clear() != pb.has_clear() {
+        for p in [&mut pa, &mut pb] {
+            if !p.has_clear() {
+                p.drop_background();
+            }
+        }
+    }
+    let (ca, cb) = (pa.colors(), pb.colors());
+    let mut notes = Vec::new();
+    let (sa, sb) = (pa.img.dimensions(), pb.img.dimensions());
+    let (ra, rb) = (pa.content(), pb.content());
+    let (left, right, origin) = if sa == sb {
+        (pa.img.clone(), pb.img.clone(), (0, 0))
+    } else {
+        notes.push(format!("Size: the reference is {}×{} at its true size, the result {}×{}.", sa.0, sa.1, sb.0, sb.1));
+        let cut = crop(&pb.img, rb);
+        let fitted = if (rb[2], rb[3]) == (ra[2], ra[3]) {
+            cut
+        } else {
+            notes.push(format!("Drawn area: reference {}×{}, result {}×{}; the result was stretched to fit for the rest of this comparison.", ra[2], ra[3], rb[2], rb[3]));
+            let (cw, ch) = cut.dimensions();
+            RgbaImage::from_fn(ra[2], ra[3], |x, y| *cut.get_pixel((x * cw / ra[2]).min(cw - 1), (y * ch / ra[3]).min(ch - 1)))
+        };
+        (crop(&pa.img, ra), fitted, (ra[0], ra[1]))
+    };
+    let (w, h) = left.dimensions();
+    let all = [0, 0, w, h];
+    let (mut exact, mut filled, mut apart, mut missing, mut extra) = (0usize, 0usize, 0.0f64, 0usize, 0usize);
+    for (x, y) in cells(all) {
+        let (p, q) = (*left.get_pixel(x, y), *right.get_pixel(x, y));
+        if p[3] == 0 && q[3] == 0 {
+            continue;
+        }
+        filled += 1;
+        exact += usize::from(p == q);
+        missing += usize::from(q[3] == 0);
+        extra += usize::from(p[3] == 0);
+        apart += f64::from(gap(p, q));
+    }
+    let same = exact == filled && sa == sb;
+    let likeness = if filled == 0 { 1.0 } else { 1.0 - apart / filled as f64 };
+    if same {
+        let scale = if pa.factor != pb.factor { format!(" (the reference file is enlarged {}×, the result {}×)", pa.factor, pb.factor) } else { String::new() };
+        return Ok(Report::new(format!("Identical picture: all {filled} pixels are the same{scale}."), 1.0, true));
+    }
+    let mut out = format!("Picture: {} alike; {exact} of {filled} pixels exactly right.\nreference: {}\nresult:    {}", percent(likeness, false), pa.facts(ca.len()), pb.facts(cb.len()));
+    for note in notes {
+        out.push_str(&format!("\n{note}"));
+    }
+    if missing + extra > 0 {
+        out.push_str(&format!("\nOutline: {} missing, {} too many.", plural(missing, "pixel"), extra));
+    }
+    // A shift or a mirror image makes every pixel wrong for one reason.
+    let score = |f: &dyn Fn(i64, i64) -> Rgba<u8>| cells(all).filter(|(x, y)| left.get_pixel(*x, *y)[3] > 0 && *left.get_pixel(*x, *y) == f(*x as i64, *y as i64)).count();
+    if filled <= 40_000 && exact * 2 < filled {
+        let mut best = (exact, String::new());
+        for (dx, dy) in (-6i64..=6).flat_map(|dy| (-6i64..=6).map(move |dx| (dx, dy))) {
+            let n = score(&|x, y| at(&right, x + dx, y + dy));
+            if n > best.0 {
+                best = (n, format!("moved {dx} right and {dy} down from where it belongs").replace("moved -", "moved by -"));
+            }
+        }
+        let n = score(&|x, y| at(&right, w as i64 - 1 - x, y));
+        if n > best.0 {
+            best = (n, "mirrored left to right".into());
+        }
+        if best.0 > exact * 2 && best.0 * 4 > filled {
+            out.push_str(&format!("\nThe result is {}: undoing that makes {} pixels exact.", best.1, best.0));
+        }
+    }
+    let absent: Vec<String> = ca.iter().filter(|(c, _)| cb.iter().all(|(d, _)| gap(*c, *d) > 0.12)).take(10).map(|(c, n)| format!("{} ×{n}", hex(*c))).collect();
+    if !absent.is_empty() {
+        out.push_str(&format!("\nColors with nothing close in the result: {}.", absent.join("  ")));
+    }
+    let shown = match options.region {
+        Some([x, y, rw, rh]) => clamp([x.saturating_sub(origin.0), y.saturating_sub(origin.1), rw, rh], (w, h))?,
+        None => all,
+    };
+    let place = |[x, y, w, h]: Rect| format!("x {}–{}, y {}–{}", x + origin.0, x + w - 1 + origin.0, y + origin.1, y + h - 1 + origin.1);
+    let found = spots(&crop(&left, shown), &crop(&right, shown));
+    let total: f32 = found.iter().map(|s| s.weight).sum::<f32>().max(f32::MIN_POSITIVE);
+    out.push_str("\nBiggest differences:");
+    for (n, spot) in found.iter().take(TOP).enumerate() {
+        let area = [spot.area[0] + shown[0], spot.area[1] + shown[1], spot.area[2], spot.area[3]];
+        let wrong = cells(area).filter(|(x, y)| left.get_pixel(*x, *y) != right.get_pixel(*x, *y)).count();
+        let what = match (mean(&left, area), mean(&right, area)) {
+            (Some(p), Some(q)) => format!("on average {} there, {} in the result", hex(p), hex(q)),
+            (Some(p), None) => format!("{} there, empty in the result", hex(p)),
+            _ => "empty there, drawn in the result".to_string(),
+        };
+        out.push_str(&format!("\n{}. {}: {wrong} of {} pixels wrong, {:.0}% of all that differs; {what}", n + 1, place(area), area[2] * area[3], spot.weight / total * 100.0));
+    }
+    let list = fixes(&left, &right, shown);
+    if origin == (0, 0) && list.len() <= FIXES {
+        out.push_str(&format!("\nEvery fix{}:\n{}", if options.region.is_some() { " in this region" } else { "" }, list.join("\n")));
+    } else if options.region.is_some() && shown[2] * shown[3] <= GRID / 2 {
+        out.push('\n');
+        out.push_str(&grid(&[("Reference", &left), ("Result", &right)], shown));
+    } else {
+        out.push_str("\nCompare again with region [x, y, width, height] to see the exact pixels of one part.");
+    }
+    let marked = RgbaImage::from_fn(shown[2], shown[3], |x, y| {
+        let (p, q) = (*left.get_pixel(x + shown[0], y + shown[1]), *right.get_pixel(x + shown[0], y + shown[1]));
+        let light = |p: Rgba<u8>| if p[3] == 0 { 235 } else { 120 + ((p[0] as u32 + p[1] as u32 + p[2] as u32) / 8) as u8 };
+        match gap(p, q) {
+            0.0 => Rgba([light(p), light(p), light(p), 255]),
+            g => Rgba([255, (190.0 * (1.0 - g)) as u8, (170.0 * (1.0 - g)) as u8, 255]),
+        }
+    });
+    let mut report = Report::new(out, likeness, false);
+    report.picture = panels(&[crop(&left, shown), crop(&right, shown), marked]);
+    Ok(report)
+}
+
+fn light(p: Rgba<u8>) -> f64 {
+    (0.299 * p[0] as f64 + 0.587 * p[1] as f64 + 0.114 * p[2] as f64) / 2.55
+}
+
+/// What makes pictures of one kind belong together, measured on what is
+/// drawn (not its backdrop) at true size.
+pub fn traits(bytes: &[u8]) -> Result<Vec<Trait>, String> {
+    let mut pic = open(bytes)?;
+    if !pic.has_clear() {
+        pic.drop_background();
+    }
+    let img = crop(&pic.img, pic.content());
+    let (w, h) = img.dimensions();
+    let share = |n: usize, of: usize| n as f64 * 100.0 / of.max(1) as f64;
+    let (mut drawn, mut half, mut edge, mut black, mut alone, mut mirrored) = (0usize, 0usize, Vec::new(), 0usize, 0usize, 0usize);
+    let (mut lights, mut strength) = (Vec::new(), 0.0);
+    // Between touching pixels: how many pairs, the same color, a hard step, the mean step; whole, then by thirds.
+    let mut pairs = [(0usize, 0usize, 0usize, 0.0f64); 4];
+    let mut widths = [(0usize, 0usize); 5];
+    for (x, y, p) in img.enumerate_pixels() {
+        if p[3] == 0 {
+            continue;
+        }
+        drawn += 1;
+        half += usize::from(p[3] < 250);
+        widths[(y * 5 / h) as usize].0 += 1;
+        lights.push(light(*p));
+        let (top, low) = (p.0[..3].iter().max().copied().unwrap_or(0) as f64, p.0[..3].iter().min().copied().unwrap_or(0) as f64);
+        strength += if top > 0.0 { (top - low) * 100.0 / top } else { 0.0 };
+        let around = [(-1, 0), (1, 0), (0, -1), (0, 1)].map(|(dx, dy)| at(&img, x as i64 + dx, y as i64 + dy));
+        if around.iter().any(|n| n[3] == 0) {
+            edge.push(light(*p));
+            black += usize::from(light(*p) < 10.0);
+        }
+        alone += usize::from(around.iter().all(|n| n[3] == 0 || gap(*n, *p) > 0.35));
+        mirrored += usize::from(gap(*img.get_pixel(w - 1 - x, y), *p) < 0.15);
+        for n in [around[1], around[3]].into_iter().filter(|n| n[3] > 0) {
+            let step = gap(n, *p) as f64 * 100.0;
+            for i in [0, 1 + (y * 3 / h) as usize] {
+                pairs[i].0 += 1;
+                pairs[i].1 += usize::from(n == *p);
+                pairs[i].2 += usize::from(step > 35.0);
+                pairs[i].3 += step;
+            }
+        }
+    }
+    for (i, room) in widths.iter_mut().enumerate() {
+        room.1 = (0..h).filter(|y| (y * 5 / h) as usize == i).count() * w as usize;
+    }
+    if drawn == 0 {
+        return Err("a picture with nothing in it".into());
+    }
+    lights.sort_by(f64::total_cmp);
+    let place = |q: f64| lights[((lights.len() - 1) as f64 * q) as usize];
+    let mean = |v: &[f64]| if v.is_empty() { f64::NAN } else { v.iter().sum::<f64>() / v.len() as f64 };
+    let step = |i: usize| pairs[i].3 / pairs[i].0.max(1) as f64;
+    let size = ["Draw it smaller, at this true size, before any enlarging.", "Draw it larger, at this true size, before any enlarging."];
+    let detail = ["Calmer here: fewer strong changes between neighbouring pixels.", "More to see here: the real ones have more and finer changes between neighbouring pixels."];
+    let shape = ["Narrower at this height.", "Wider at this height."];
+    Ok(vec![
+        Trait::new("width drawn", w as f64, 2f64.max(w as f64 * 0.05), " px", size),
+        Trait::new("height drawn", h as f64, 2f64.max(h as f64 * 0.05), " px", size),
+        Trait::new("width to height", w as f64 / h as f64, 0.05, "", ["Slimmer.", "Broader."]),
+        Trait::new("colors", pic.colors().len() as f64, 6.0, "", ["Fewer colors: reuse the same tones.", "More tones: each material in several steps from shadow to light, with shades between them."]),
+        Trait::new("outline brightness", mean(&edge), 5.0, " of 100", ["A darker outline.", "A lighter outline, in a dark tone of what it encloses."]),
+        Trait::new("black in the outline", share(black, edge.len()), 5.0, "%", ["Color the outline: a dark tone of what it encloses instead of black.", "Darker lines at the silhouette."]),
+        Trait::new("average brightness", mean(&lights), 5.0, " of 100", ["Darker overall.", "Lighter overall."]),
+        Trait::new("darkest to lightest", place(0.95) - place(0.05), 6.0, " of 100", ["Less contrast.", "More contrast: deeper shadows, brighter lights."]),
+        Trait::new("color strength", strength / drawn as f64, 6.0, "%", ["Quieter colors.", "Stronger colors."]),
+        Trait::new("neighbours of exactly one color", share(pairs[0].1, pairs[0].0), 4.0, "%", ["Less flat: areas of one color need shading in small steps.", "Calmer: more neighbouring pixels share one color; no noise."]),
+        Trait::new("hard steps between neighbours", share(pairs[0].2, pairs[0].0), 2.5, "%", ["Softer: put tones between the ones that meet.", "Crisper: let distinct tones meet directly."]),
+        Trait::new("average step between neighbours", step(0), 2.0, "", detail),
+        Trait::new("detail in the top third", step(1), 3.0, "", detail),
+        Trait::new("detail in the middle third", step(2), 3.0, "", detail),
+        Trait::new("detail in the bottom third", step(3), 3.0, "", detail),
+        Trait::new("pixels unlike all their neighbours", share(alone, drawn), 1.0, "%", ["Remove stray pixels.", "Add single-pixel accents."]),
+        Trait::new("half-transparent pixels", share(half, drawn), 1.0, "%", ["Hard edges: every pixel fully there or not.", "Soften the edge with partly transparent pixels."]),
+        Trait::new("the same when mirrored", share(mirrored, drawn), 8.0, "%", ["Less symmetric: turn it as the real ones are turned.", "More symmetric."]),
+        Trait::new("filled, top fifth", share(widths[0].0, widths[0].1), 8.0, "% of its width", shape),
+        Trait::new("filled, second fifth", share(widths[1].0, widths[1].1), 8.0, "% of its width", shape),
+        Trait::new("filled, middle fifth", share(widths[2].0, widths[2].1), 8.0, "% of its width", shape),
+        Trait::new("filled, fourth fifth", share(widths[3].0, widths[3].1), 8.0, "% of its width", shape),
+        Trait::new("filled, bottom fifth", share(widths[4].0, widths[4].1), 8.0, "% of its width", shape),
+    ])
+}
+
+/// Several large pictures as equal tiles, three to a row, so each is big
+/// enough to judge how it was made.
+pub fn tiles(files: &[&[u8]]) -> Option<Vec<u8>> {
+    const TILE: (u32, u32) = (620, 460);
+    let drawn: Vec<RgbaImage> = files.iter().filter_map(|b| Some(open(b).ok()?.img)).collect();
+    let across = drawn.len().clamp(1, 3) as u32;
+    let mut out = RgbaImage::from_pixel(across * TILE.0, (drawn.len() as u32).div_ceil(across) * TILE.1, Rgba([120, 120, 128, 255]));
+    for (i, img) in drawn.iter().enumerate() {
+        let scale = ((TILE.0 - 12) as f64 / img.width() as f64).min((TILE.1 - 12) as f64 / img.height() as f64);
+        let (w, h) = (((img.width() as f64 * scale) as u32).max(1), ((img.height() as f64 * scale) as u32).max(1));
+        let small = imageops::resize(img, w, h, imageops::FilterType::Triangle);
+        let (x, y) = (i as u32 % across * TILE.0 + (TILE.0 - w) / 2, i as u32 / across * TILE.1 + (TILE.1 - h) / 2);
+        imageops::overlay(&mut out, &small, x as i64, y as i64);
+    }
+    png(out)
+}
+
+/// Larger than what is drawn pixel by pixel.
+pub fn is_large(bytes: &[u8]) -> bool {
+    open(bytes).is_ok_and(|p| p.img.width().max(p.img.height()) > 320)
+}
+
+/// Several pictures in a row at one scale, standing on one line.
+pub fn line_up(files: &[&[u8]]) -> Option<Vec<u8>> {
+    let drawn: Vec<RgbaImage> = files
+        .iter()
+        .filter_map(|bytes| {
+            let mut pic = open(bytes).ok()?;
+            if !pic.has_clear() {
+                pic.drop_background();
+            }
+            Some(crop(&pic.img, pic.content()))
+        })
+        .collect();
+    let (w, h) = (drawn.iter().map(|i| i.width()).max()?, drawn.iter().map(|i| i.height()).max()?);
+    let even: Vec<RgbaImage> = drawn
+        .iter()
+        .map(|img| {
+            let mut cell = RgbaImage::from_pixel(w + 4, h + 4, CLEAR);
+            imageops::replace(&mut cell, img, ((w - img.width()) / 2 + 2) as i64, (h - img.height() + 2) as i64);
+            cell
+        })
+        .collect();
+    panels(&even)
+}
+
+/// How much of `mine` follows `other` step for step, 0 to 1, whatever the
+/// colors: where brightness rises, falls or stays between neighbours.
+pub fn follows(mine: &[u8], other: &[u8]) -> Option<f64> {
+    let drawn = |bytes: &[u8]| {
+        let mut pic = open(bytes).ok()?;
+        if !pic.has_clear() {
+            pic.drop_background();
+        }
+        let img = crop(&pic.img, pic.content());
+        (img.width() * img.height() <= 40_000).then_some(img)
+    };
+    let (a, b) = (drawn(mine)?, drawn(other)?);
+    let step = |img: &RgbaImage, x: i64, y: i64, dx: i64, dy: i64| {
+        let (p, q) = (at(img, x, y), at(img, x + dx, y + dy));
+        (p[3] > 127 && q[3] > 127).then(|| light(q) - light(p))
+    };
+    let (w, h) = (a.width() as i64, a.height() as i64);
+    let mut best = 0.0f64;
+    for (ox, oy) in (-3..=3).flat_map(|x| (-3..=3).map(move |y| (x, y))) {
+        let (mut same, mut all) = (0.0, 0.0);
+        for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+            for (dx, dy) in [(1, 0), (0, 1)] {
+                // Only real steps say something; flat areas agree by chance.
+                let Some(s) = step(&a, x, y, dx, dy).filter(|s| s.abs() >= 6.0) else { continue };
+                all += 1.0;
+                same += f64::from(u8::from(step(&b, x + ox, y + oy, dx, dy).is_some_and(|t| t.abs() >= 3.0 && t * s > 0.0)));
+            }
+        }
+        if all >= 40.0 {
+            best = best.max(same / all);
+        }
+    }
+    Some(best)
+}
+
+/// Parts two pictures have in common exactly, wherever they sit and also
+/// mirrored: how their makers build one from another.
+pub fn shared_parts(files: &[(String, &[u8])]) -> Vec<String> {
+    let drawn: Vec<(&str, RgbaImage)> = files
+        .iter()
+        .filter_map(|(name, bytes)| {
+            let mut pic = open(bytes).ok()?;
+            if !pic.has_clear() {
+                pic.drop_background();
+            }
+            let img = crop(&pic.img, pic.content());
+            (img.width() * img.height() <= 40_000).then_some((name.as_str(), img))
+        })
+        .collect();
+    let mut found: Vec<(usize, String)> = Vec::new();
+    for (i, (a_name, a)) in drawn.iter().enumerate() {
+        for (b_name, b) in &drawn[i + 1..] {
+            let mut best: (usize, Rect, bool) = (0, [0; 4], false);
+            for mirrored in [false, true] {
+                let b = if mirrored { imageops::flip_horizontal(b) } else { b.clone() };
+                for (dx, dy) in (-8i64..=8).flat_map(|dx| (-8i64..=8).map(move |dy| (dx, dy))) {
+                    // The same color in a flat area is no evidence: a pixel
+                    // counts when the one beside it differs and agrees too.
+                    let same = |x: i64, y: i64| {
+                        let p = at(a, x, y);
+                        p[3] > 0 && p == at(&b, x + dx, y + dy)
+                    };
+                    let (mut n, mut x0, mut y0, mut x1, mut y1) = (0, u32::MAX, u32::MAX, 0, 0);
+                    for (x, y, p) in a.enumerate_pixels() {
+                        let (ix, iy) = (x as i64, y as i64);
+                        if p[3] > 0 && *p != at(a, ix + 1, iy) && same(ix, iy) && same(ix + 1, iy) && same(ix, iy + 1) {
+                            n += 1;
+                            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 2), y1.max(y + 2));
+                        }
+                    }
+                    if n > best.0 {
+                        best = (n, [x0, y0, x1 - x0, y1 - y0], mirrored);
+                    }
+                }
+            }
+            let (n, [x, y, w, h], mirrored) = best;
+            if n >= 40 {
+                found.push((n, format!("{a_name} and {b_name}{}: x {x} to {}, y {y} to {}", if mirrored { " (mirrored)" } else { "" }, x + w - 1, y + h - 1)));
+            }
+        }
+    }
+    found.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+    found.into_iter().take(6).map(|(_, line)| line).collect()
+}

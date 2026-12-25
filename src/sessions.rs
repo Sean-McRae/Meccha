@@ -56,6 +56,10 @@ pub struct SessionInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     pub path: String,
+    /// The start of the last reply, on one line; none when the session
+    /// ended before the model had answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_reply: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -343,6 +347,7 @@ struct SessionScan {
     meta: SessionMeta,
     title: Option<String>,
     message_count: usize,
+    last_reply: Option<String>,
 }
 
 const MESSAGE_PREFIX: &str = "{\"type\":\"message\"";
@@ -357,9 +362,13 @@ fn scan_session(path: &Path) -> Result<SessionScan> {
     let mut count = 0usize;
     let mut snapshot: Option<String> = None;
     let mut every_snapshot_counted = None;
+    // The newest message, parsed once at the end.
+    let mut newest = String::new();
     for_each_line(path, |_, line| {
         if line.starts_with(MESSAGE_PREFIX) {
             count += 1;
+            newest.clear();
+            newest.push_str(line);
             if derived.is_none() && line.contains("\"role\":\"user\"") {
                 if let Ok(SessionRecord::Message { message, .. }) = serde_json::from_str(line) {
                     let t = derive_title(std::slice::from_ref(&message));
@@ -392,7 +401,19 @@ fn scan_session(path: &Path) -> Result<SessionScan> {
     let count = every_snapshot_counted.unwrap_or(count);
     let meta = meta.ok_or_else(|| anyhow!("session {} has no metadata record", path.display()))?;
     let title = title.or_else(|| meta.title.clone()).or(derived);
-    Ok(SessionScan { meta, title, message_count: count })
+    Ok(SessionScan { meta, title, message_count: count, last_reply: closing_reply(&newest) })
+}
+
+/// The reply a session ended on: its newest message, when that is the
+/// model's and not a step that was still under way.
+fn closing_reply(line: &str) -> Option<String> {
+    let Ok(SessionRecord::Message { message, .. }) = serde_json::from_str(line) else { return None };
+    if message.role != "assistant" || message.content.iter().any(|b| matches!(b, Block::ToolUse { .. })) {
+        return None;
+    }
+    let text = message.text();
+    let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
+    (!line.is_empty()).then_some(line)
 }
 
 /// How many messages a snapshot line holds, without building them.
@@ -626,7 +647,7 @@ pub fn list_sessions(cwd_filter: Option<&Path>) -> Result<Vec<SessionInfo>> {
                 .metadata()
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            let Ok(SessionScan { meta, title, message_count }) = scan_session(&path) else {
+            let Ok(SessionScan { meta, title, message_count, last_reply }) = scan_session(&path) else {
                 continue;
             };
             if message_count == 0 {
@@ -647,6 +668,7 @@ pub fn list_sessions(cwd_filter: Option<&Path>) -> Result<Vec<SessionInfo>> {
                     model: meta.model,
                     parent_id: meta.parent_id,
                     path: path.to_string_lossy().to_string(),
+                    last_reply,
                 },
             ));
         }

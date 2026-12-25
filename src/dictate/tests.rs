@@ -266,7 +266,7 @@ fn the_dot_is_filled_only_while_the_microphone_is_open() {
         // Asked to finish, the microphone is open until the engine says so.
         for finishing in [false, true] {
             d.finishing = finishing;
-            let row = &d.rows_at(now, 100, None, false, true)[0];
+            let row = &d.rows_at(now, 100, Some(true), false)[0];
             assert!(row.contains(dot) && row.contains(label), "{row}");
             assert_eq!(row.contains('●'), d.open());
         }
@@ -282,7 +282,7 @@ fn the_status_fits_every_width_and_holds_still() {
         let mut seen: Option<usize> = None;
         for state in [State::Listening, State::Speech] {
             d.state = state;
-            let rows = d.rows_at(now, width, Some("⏸ plan mode on"), false, true);
+            let rows = d.rows_at(now, width, Some(true), false);
             assert_eq!(rows.len(), 1);
             assert!(theme::visible_width(&rows[0]) <= width, "{width}: {}", rows[0]);
             let clock = rows[0].find("0:00").map(|at| theme::str_width(&rows[0][..at]));
@@ -292,14 +292,14 @@ fn the_status_fits_every_width_and_holds_still() {
             }
             seen = clock;
             if width >= 48 {
-                assert!(rows[0].contains("ctrl+t to finish") && rows[0].contains('▁'), "{width}: {}", rows[0]);
+                assert!(rows[0].contains("enter to finish"), "{width}: {}", rows[0]);
             }
         }
     }
     // Without the waveform the state is as clear.
     d.settings.animation = false;
-    let row = &d.rows_at(now, 80, None, false, true)[0];
-    assert!(row.contains("● Hearing you") && row.contains("0:00") && !row.contains('▁'), "{row}");
+    let row = &d.rows_at(now, 80, Some(true), false)[0];
+    assert!(row.contains("● Hearing you") && row.contains("0:00") && d.bars(80, false).is_none(), "{row}");
 }
 
 #[test]
@@ -311,10 +311,10 @@ fn a_problem_is_said_whole_at_any_width() {
     let message = "Your microphone is muted · unmute it in the sound settings";
     d.notice = Some(Notice { kind: crate::voice::NoticeKind::Silent, message: message.into() });
     for width in [40, 50, 80, 120] {
-        let rows = d.rows_at(now, width, None, false, true);
+        let rows = d.rows_at(now, width, None, false);
         let text = rows.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(rows.iter().all(|row| theme::visible_width(row) <= width));
-        assert!(rows[0].contains('●') && text.contains(message), "{width}: {rows:?}");
+        assert!(rows[0].contains('●') && !rows[0].contains(message) && text.contains(message), "{width}: {rows:?}");
     }
 }
 

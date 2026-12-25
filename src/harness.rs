@@ -11,6 +11,7 @@
 //! measured beside what the agent claims.
 
 use crate::evidence::{self, Belief, BeliefStatus, Evidence, Observation, ObservationLog};
+use futures_util::future::BoxFuture;
 use anyhow::{anyhow, Context as _, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -827,6 +828,10 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
                     existing.outcome.clear();
                 }
             }
+            // The user started it and nothing is recorded yet: the agent's
+            // wording of the goal is the same mission, with what the user
+            // allowed it and when it began.
+            Some(existing) if existing.is_live() && existing.criteria.is_empty() && existing.ext.charter.is_none() => existing.goal = goal.to_string(),
             _ => {
                 working = Some(Mission::new(goal));
                 created = true;
@@ -1474,7 +1479,11 @@ pub fn check_timeout_secs() -> u64 {
 
 /// Run `command` with `bash -lc` in `cwd`, bounded by `timeout_secs`, and
 /// return what happened as an observation by the harness (tool `harness`).
-pub async fn run_check_command(cwd: &Path, command: &str, timeout_secs: u64, call_id: &str) -> Observation {
+pub fn run_check_command<'a>(cwd: &'a Path, command: &'a str, timeout_secs: u64, call_id: &'a str) -> BoxFuture<'a, Observation> {
+    Box::pin(run_check_command_unboxed(cwd, command, timeout_secs, call_id))
+}
+
+async fn run_check_command_unboxed(cwd: &Path, command: &str, timeout_secs: u64, call_id: &str) -> Observation {
     use std::process::Stdio;
     let mut observation = Observation {
         call_id: call_id.to_string(),

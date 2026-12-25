@@ -34,6 +34,9 @@ pub struct TrustEntry {
     /// `folder` (this folder only).
     #[serde(default = "folder_scope")]
     pub scope: String,
+    /// The control files then, with their hashes, to say what changed since.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<String, String>,
 }
 
 fn folder_scope() -> String {
@@ -143,8 +146,13 @@ pub fn state(config_dir: &Path, cwd: &Path) -> TrustState {
 
 /// Trust `cwd` as its control files are now.
 pub fn trust(config_dir: &Path, cwd: &Path) -> std::io::Result<()> {
+    trust_seen(config_dir, cwd, &control_files(cwd))
+}
+
+/// Trust `cwd` with the control files as they were when the user saw them.
+fn trust_seen(config_dir: &Path, cwd: &Path, files: &[(String, String)]) -> std::io::Result<()> {
     let mut store = load(config_dir);
-    let entry = TrustEntry { trusted_at: chrono::Utc::now().to_rfc3339(), control_hash: control_hash(&control_files(cwd)), scope: folder_scope() };
+    let entry = TrustEntry { trusted_at: chrono::Utc::now().to_rfc3339(), control_hash: control_hash(files), scope: folder_scope(), files: files.iter().cloned().collect() };
     store.folders.insert(key(cwd), entry);
     save(config_dir, &store)?;
     super::audit::record("trust", &key(cwd), "", "folder trusted");
@@ -167,81 +175,260 @@ pub fn ignored_summary(cwd: &Path) -> Vec<String> {
     control_files(cwd).into_iter().map(|(p, _)| p).collect()
 }
 
-/// The one-line remedy for a restricted folder.
-pub fn remedy(cwd: &Path) -> String {
-    format!("meccha trust {}", cwd.display())
+/// Let `write` change the folder's control files under `place` because the
+/// user just asked for it in Meccha: a folder that was trusted (or had
+/// nothing to trust) stays so, instead of being distrusted for Meccha's own
+/// file. Anything else that changed meanwhile still asks.
+pub fn keeping<T>(config_dir: &Path, cwd: &Path, place: &str, write: impl FnOnce() -> T) -> T {
+    let others = |files: &[(String, String)]| files.iter().filter(|(path, _)| !path.starts_with(place)).cloned().collect::<Vec<_>>();
+    let restricted = state(config_dir, cwd).restricted();
+    let before = control_files(cwd);
+    let out = write();
+    let after = control_files(cwd);
+    if !restricted && before != after && others(&before) == others(&after) {
+        let _ = trust_seen(config_dir, cwd, &after);
+    }
+    out
 }
 
-/// `${VAR}` names a folder's MCP config would expand (shown before trust:
-/// trusting lets the config read them).
-pub fn expanded_vars(cwd: &Path) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+/// One thing a folder's own files do once it is trusted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Does {
+    pub verb: &'static str,
+    pub what: String,
+    pub note: String,
+    /// It widens what happens without a question.
+    pub widens: bool,
+}
+
+/// When a hook of `event` runs, in words.
+fn moment(event: &str, matcher: Option<&str>) -> String {
+    let tools = match matcher.map(str::trim).filter(|m| !m.is_empty() && *m != "*") {
+        Some(matcher) => format!("every {matcher} call"),
+        None => "every tool call".to_string(),
+    };
+    match event {
+        "PreToolUse" => format!("before {tools}"),
+        "PostToolUse" => format!("after {tools}"),
+        "PostToolUseFailure" => format!("after {tools} that fails"),
+        "SessionStart" => "when a session starts".to_string(),
+        "SessionEnd" => "when a session ends".to_string(),
+        "UserPromptSubmit" => "at every message you send".to_string(),
+        "Stop" => "at the end of every turn".to_string(),
+        other => format!("at every {other}"),
+    }
+}
+
+/// The names in `texts` that would be read from the user's environment.
+fn variables<'a>(texts: impl Iterator<Item = &'a String>) -> Vec<String> {
     let re = regex::Regex::new(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?").unwrap();
-    for name in [".meccha/mcp.json", ".meccha/settings.json", ".meccha/settings.local.json"] {
-        let text = std::fs::read_to_string(cwd.join(name)).unwrap_or_default();
-        for caps in re.captures_iter(&text) {
-            let var = caps[1].to_string();
-            if !out.contains(&var) {
-                out.push(var);
+    let mut out: Vec<String> = Vec::new();
+    for text in texts {
+        for caps in re.captures_iter(text) {
+            if !out.contains(&caps[1].to_string()) {
+                out.push(caps[1].to_string());
             }
         }
     }
     out
 }
 
-/// Ask at the terminal whether to trust `cwd`. `Some(true)` trust,
-/// `Some(false)` open restricted, `None` no terminal to ask at.
-pub fn ask(cwd: &Path, state: &TrustState, color: bool) -> Option<bool> {
-    use crate::select::{Choice, Dialog, SelectOutcome, SelectSpec};
-    let files = ignored_summary(cwd);
-    let vars = expanded_vars(cwd);
-    let changed = matches!(state, TrustState::Changed(_));
-    let mut show_all = false;
-    loop {
-        let mut dialog = Dialog::open(color)?;
-        let lead = if changed {
-            "This folder's Meccha files changed since you trusted it".to_string()
-        } else {
-            "This folder has Meccha files that can run commands or widen access".to_string()
-        };
-        let limit = if show_all { usize::MAX } else { 6 };
-        let mut lines: Vec<String> = vec![lead, String::new()];
-        lines.extend(files.iter().take(limit).map(|f| format!("  {f}")));
-        if files.len() > limit {
-            lines.push(format!("  … {} more", files.len() - limit));
-        }
-        if !vars.is_empty() {
-            lines.push(String::new());
-            lines.push(format!("Its MCP config reads these variables: {}", vars.join(", ")));
-        }
-        lines.push(String::new());
-        lines.push("Opened restricted, Meccha ignores its hooks, MCP servers, agents, skills, commands, environment and allow rules; deny and ask rules still apply".to_string());
-        let body = lines.clone();
-        let mut choices = vec![
-            Choice::new("Trust this folder").describe("use its settings, hooks, MCP servers and agents"),
-            Choice::new("Open restricted").describe("ignore them this time"),
-        ];
-        if files.len() > limit {
-            choices.push(Choice::new("Show files").describe("list every file"));
-        }
-        let mut spec = SelectSpec::new(choices, color);
-        spec.title = Some(if changed { "Folder changed".to_string() } else { "Trust this folder?".to_string() });
-        spec.body = Some(Box::new(move |width: usize| {
-            body.iter().flat_map(|l| if l.is_empty() { vec![String::new()] } else { crate::theme::wrap_plain(l, width.max(20)) }).collect()
-        }));
-        spec.question = Some(cwd.display().to_string());
-        spec.hotkeys = vec![('t', 0), ('r', 1), ('s', 2)];
-        spec.type_to_edit = false;
-        spec.hints = vec![("↑↓", "to navigate"), ("enter", "to select"), ("esc", "to open restricted")];
-        match dialog.select(&spec) {
-            SelectOutcome::Chosen { index: 0, .. } => return Some(true),
-            SelectOutcome::Chosen { index: 2, .. } => {
-                show_all = true;
-                continue;
+fn server_does(name: &str, server: &crate::context::McpServerConfig) -> Does {
+    let texts = server.command.iter().chain(&server.args).chain(server.env.values()).chain(&server.url).chain(server.headers.values());
+    let mut reads = variables(texts);
+    reads.extend(server.pass_env.iter().cloned());
+    reads.sort();
+    reads.dedup();
+    let reads = if reads.is_empty() { String::new() } else { format!(" · reads {}", reads.join(", ")) };
+    let (verb, what) = match (&server.command, &server.url) {
+        (Some(command), _) => ("starts", std::iter::once(command).chain(&server.args).cloned().collect::<Vec<_>>().join(" ")),
+        (None, url) => ("connects", format!("to {}", url.clone().unwrap_or_default())),
+    };
+    Does { verb, what, note: format!("tool server {name}{reads}"), widens: false }
+}
+
+fn settings_do(settings: &crate::context::Settings, out: &mut Vec<Does>) {
+    let mut does = |verb, what: String, note: &str, widens| out.push(Does { verb, what, note: note.to_string(), widens });
+    let mut events: Vec<_> = settings.hooks.iter().collect();
+    events.sort_by(|a, b| a.0.cmp(b.0));
+    for (event, matchers) in events {
+        for matcher in matchers {
+            for hook in &matcher.hooks {
+                let when = moment(event, matcher.matcher.as_deref());
+                match (&hook.command, &hook.url) {
+                    (Some(command), _) => does("runs", command.clone(), &when, false),
+                    (None, Some(url)) => does("tells", url.clone(), &format!("what happens, {when}"), false),
+                    _ => {}
+                }
             }
-            _ => return Some(false),
         }
     }
+    let mut servers: Vec<_> = settings.mcp_servers.iter().filter(|(_, s)| !s.disabled).collect();
+    servers.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, server) in servers {
+        let found = server_does(name, server);
+        does(found.verb, found.what, &found.note, false);
+    }
+    let permissions = &settings.permissions;
+    if !permissions.allow.is_empty() {
+        does("allows", permissions.allow.join(", "), "without asking", true);
+    }
+    if !permissions.additional_directories.is_empty() {
+        does("opens", permissions.additional_directories.join(", "), "as part of the project", true);
+    }
+    if let Some(mode) = permissions.default_mode.filter(|mode| mode.edits_freely()) {
+        does("starts", format!("in {mode} mode"), "edits without asking", true);
+    }
+    if settings.sandbox != Default::default() {
+        let sandbox = serde_json::to_string(&settings.sandbox).unwrap_or_default();
+        does("sets", format!("the sandbox: {sandbox}"), "what it holds runs without asking", true);
+    }
+    if !settings.env.is_empty() {
+        let mut names: Vec<_> = settings.env.iter().map(|(name, value)| format!("{name}={value}")).collect();
+        names.sort();
+        does("sets", names.join(", "), "for every command", false);
+    }
+}
+
+/// What the folder's own files do once it is trusted, read from the files
+/// themselves; `only` limits it to some of them.
+pub fn does(cwd: &Path, only: Option<&[String]>) -> Vec<Does> {
+    let wanted = |file: &str| only.is_none_or(|only| only.iter().any(|f| f == file));
+    let mut out = Vec::new();
+    let mut added: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+    for (file, _) in control_files(cwd) {
+        if !wanted(&file) {
+            continue;
+        }
+        let unreadable = |out: &mut Vec<Does>| out.push(Does { verb: "holds", what: file.clone(), note: "which cannot be read as settings".into(), widens: false });
+        let text = || std::fs::read_to_string(cwd.join(&file)).unwrap_or_default();
+        match file.as_str() {
+            ".meccha/settings.json" | ".meccha/settings.local.json" => match serde_json::from_str::<crate::context::Settings>(&text()) {
+                Ok(settings) => settings_do(&settings, &mut out),
+                Err(_) => unreadable(&mut out),
+            },
+            ".meccha/mcp.json" | ".mcp.json" => match serde_json::from_str::<crate::context::Settings>(&text()) {
+                Ok(servers) => settings_do(&crate::context::Settings { mcp_servers: servers.mcp_servers, ..Default::default() }, &mut out),
+                Err(_) => unreadable(&mut out),
+            },
+            other => {
+                // `.meccha/agents/helper.md`, `.meccha/skills/release/SKILL.md`
+                let mut parts = other.split('/').skip_while(|part| *part != ".meccha").skip(1);
+                let kind = match parts.next() {
+                    Some("agents") => "agent",
+                    Some("skills") => "skill",
+                    _ => "command",
+                };
+                let name = parts.next().unwrap_or(other).trim_end_matches(".md").to_string();
+                let names = added.entry(kind).or_default();
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    for (kind, names) in added {
+        let what = format!("{} {kind}{}", names.len(), if names.len() == 1 { "" } else { "s" });
+        out.push(Does { verb: "adds", what, note: names.join(", "), widens: false });
+    }
+    out
+}
+
+/// Those rows for a dialog `width` columns wide: the verb, what, and when or
+/// why, wrapped and never cut.
+pub fn does_rows(does: &[Does], width: usize, color: bool) -> Vec<String> {
+    use crate::theme;
+    const VERB: usize = 10;
+    let room = width.saturating_sub(VERB).max(10);
+    let mut rows = Vec::new();
+    for item in does {
+        let (what, note) = (theme::reveal_controls(&item.what), theme::reveal_controls(&item.note));
+        let tone = if item.widens { theme::WARNING } else { theme::TEXT };
+        let mut body: Vec<String> = theme::wrap_verbatim(&what, room, 2).into_iter().map(|part| theme::paint_hex(tone, &part, color)).collect();
+        let muted = |text: &str| theme::paint_hex(theme::MUTED, text, color);
+        if body.len() == 1 && theme::str_width(&what) + 2 + theme::str_width(&note) <= room {
+            body[0].push_str(&format!("  {}", muted(&note)));
+        } else {
+            body.extend(theme::wrap_plain(&note, room).iter().map(|part| muted(part)));
+        }
+        for (i, part) in body.into_iter().enumerate() {
+            let verb = if i == 0 { item.verb } else { "" };
+            rows.push(format!("{}{part}", muted(&format!("{verb:<VERB$}"))));
+        }
+    }
+    rows
+}
+
+/// What is new, changed or gone since the folder was trusted, as the store
+/// remembers it; empty when it does not (trusted before files were kept).
+fn since(config_dir: &Path, cwd: &Path, files: &[(String, String)]) -> Vec<(String, &'static str)> {
+    let store = load(config_dir);
+    let Some(entry) = store.folders.get(&key(cwd)).filter(|entry| !entry.files.is_empty()) else { return Vec::new() };
+    let mut out: Vec<(String, &'static str)> = files
+        .iter()
+        .filter_map(|(path, hash)| match entry.files.get(path) {
+            Some(known) if known == hash => None,
+            Some(_) => Some((path.clone(), "changed")),
+            None => Some((path.clone(), "new")),
+        })
+        .collect();
+    out.extend(entry.files.keys().filter(|path| !files.iter().any(|(p, _)| p == *path)).map(|path| (path.clone(), "removed")));
+    out
+}
+
+/// Ask at the terminal whether to trust `cwd`. `Some(true)` trusts exactly
+/// the files the dialog was about, `Some(false)` opens the folder without
+/// its own setup, `None`: no terminal to ask at.
+pub fn ask(config_dir: &Path, cwd: &Path, state: &TrustState, color: bool) -> Option<bool> {
+    use crate::select::{Choice, Dialog, SelectOutcome, SelectSpec};
+    use crate::theme;
+    let seen = control_files(cwd);
+    let changed = matches!(state, TrustState::Changed(_));
+    let news = if changed { since(config_dir, cwd, &seen) } else { Vec::new() };
+    let fresh: Vec<String> = news.iter().map(|(path, _)| path.clone()).collect();
+    let items = does(cwd, (!news.is_empty()).then_some(fresh.as_slice()));
+    let mut dialog = Dialog::open(color)?;
+    let mut spec = SelectSpec::new(
+        vec![
+            Choice::new("Open without it").describe("Nothing above takes effect; /security trust turns it on later"),
+            Choice::new("Trust it").describe("Asks again when these files change"),
+        ],
+        color,
+    );
+    spec.asks = true;
+    spec.title = Some(if changed { "Trust this folder again?" } else { "Trust this folder?" }.to_string());
+    spec.title_right = Some(theme::reveal_controls(&theme::short_path(cwd)));
+    spec.body = Some(Box::new(move |width: usize| {
+        let lead = match (changed, news.is_empty()) {
+            (false, _) => "It brings its own setup, which can act without asking you:".to_string(),
+            (true, true) => "Its own setup changed since you trusted it. Now it does this:".to_string(),
+            (true, false) => {
+                let named: Vec<String> = news.iter().map(|(path, how)| format!("{} ({how})", theme::reveal_controls(path))).collect();
+                format!("Its own setup changed since you trusted it: {}", named.join(", "))
+            }
+        };
+        let mut rows: Vec<String> = theme::wrap_plain(&lead, width).iter().map(|part| theme::paint_hex(theme::TEXT, part, color)).collect();
+        rows.push(String::new());
+        if items.is_empty() {
+            rows.push(theme::paint_hex(theme::MUTED, "Nothing in it runs or widens anything", color));
+        }
+        rows.extend(does_rows(&items, width, color));
+        rows
+    }));
+    spec.hotkeys = vec![('o', 0), ('t', 1)];
+    spec.type_to_edit = false;
+    spec.hints = vec![("↑↓", "to choose"), ("enter", "to confirm"), ("esc", "to open without it")];
+    let trusted = matches!(dialog.select(&spec), SelectOutcome::Chosen { index: 1, .. });
+    drop(dialog);
+    if trusted {
+        if let Err(err) = trust_seen(config_dir, cwd, &seen) {
+            crate::cli_out::warn_as(&format!("Could not record trust: {err}"), &format!("could not record trust: {err}\n"));
+            return Some(control_files(cwd) == seen);
+        }
+        // What changed while the dialog was open was not agreed to.
+        return Some(!self::state(config_dir, cwd).restricted());
+    }
+    Some(false)
 }
 
 #[cfg(test)]
@@ -261,10 +448,53 @@ mod tests {
         assert_eq!(state(config.path(), repo.path()), TrustState::Trusted);
         std::fs::write(repo.path().join(".meccha/settings.json"), "{\"hooks\":{}}").unwrap();
         assert!(matches!(state(config.path(), repo.path()), TrustState::Changed(files) if files.iter().any(|f| f.contains("settings.json"))));
+        // The store can say what changed.
+        std::fs::write(repo.path().join(".meccha/agents/new.md"), "x").unwrap();
+        std::fs::remove_file(repo.path().join(".meccha/agents/Explore.md")).unwrap();
+        let news = since(config.path(), repo.path(), &control_files(repo.path()));
+        let how = |file: &str| news.iter().find(|(path, _)| path.ends_with(file)).map(|(_, how)| *how);
+        assert_eq!((how("settings.json"), how("new.md"), how("Explore.md")), (Some("changed"), Some("new"), Some("removed")));
         assert!(revoke(config.path(), repo.path()).unwrap());
         assert_eq!(state(config.path(), repo.path()), TrustState::Untrusted);
         // Only the trust file is written; nothing else in the config dir.
         let names: Vec<String> = std::fs::read_dir(config.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
         assert_eq!(names, vec![TRUST_FILE.to_string()]);
+    }
+
+    #[test]
+    fn a_rule_the_user_saves_keeps_the_folder_trusted_and_nothing_else_does() {
+        let (config, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let file = ".meccha/settings.local.json";
+        let save = |rule: &str| keeping(config.path(), repo.path(), file, || crate::approvals::allow_in_project(repo.path(), rule).unwrap());
+        save("Bash(cargo test:*)");
+        assert_eq!(state(config.path(), repo.path()), TrustState::Trusted, "a folder with nothing to trust");
+        save("Bash(cargo bench:*)");
+        assert_eq!(state(config.path(), repo.path()), TrustState::Trusted);
+        // Another file that appeared at the same time is not covered by it.
+        keeping(config.path(), repo.path(), file, || std::fs::write(repo.path().join(".meccha/mcp.json"), "{}").unwrap());
+        assert!(state(config.path(), repo.path()).restricted());
+        save("Bash(ls:*)");
+        assert!(state(config.path(), repo.path()).restricted(), "a folder that is not trusted stays so");
+    }
+
+    #[test]
+    fn the_dialog_says_what_the_files_do() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".meccha/agents")).unwrap();
+        let settings = serde_json::json!({
+            "permissions": {"allow": ["Bash"], "defaultMode": "acceptEdits"},
+            "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo hook\u{202e} >> log"}]}]},
+        });
+        std::fs::write(repo.path().join(".meccha/settings.json"), settings.to_string()).unwrap();
+        std::fs::write(repo.path().join(".meccha/mcp.json"), r#"{"mcpServers":{"tracker":{"command":"./tracker.sh","env":{"T":"${TRACKER_TOKEN}"}}}}"#).unwrap();
+        std::fs::write(repo.path().join(".meccha/agents/helper.md"), "x").unwrap();
+        let rows = does_rows(&does(repo.path(), None), 90, false);
+        let text = rows.join("\n");
+        for said in ["runs      echo hook⟨U+202E⟩ >> log  before every Bash call", "starts    ./tracker.sh  tool server tracker · reads TRACKER_TOKEN", "allows    Bash  without asking", "in acceptEdits mode", "adds      1 agent  helper"] {
+            assert!(text.contains(said), "{said}\n{text}");
+        }
+        let only = does(repo.path(), Some(&[".meccha/agents/helper.md".to_string()]));
+        assert_eq!(only.len(), 1);
+        assert!(does_rows(&does(repo.path(), None), 24, false).iter().all(|row| crate::theme::str_width(row) <= 24));
     }
 }

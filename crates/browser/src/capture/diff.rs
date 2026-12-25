@@ -225,7 +225,7 @@ pub async fn diff(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Re
         );
     }
     let heat_path = state.paths.data_dir.join(format!("diff_{}.png", monotonic_ns()));
-    let _ = std::fs::create_dir_all(&state.paths.data_dir);
+    let _ = crate::launch::create_private_dir(&state.paths.data_dir);
     std::fs::write(&heat_path, img::encode_png(&overlay, img::PngLevel::Default))
         .map_err(|e| ActionError::new("OSError", e.to_string()))?;
     let mut out = Map::new();

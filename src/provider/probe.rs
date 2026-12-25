@@ -53,6 +53,7 @@ impl ProviderClient {
             base_url: self.config.base_url.trim_end_matches('/').to_string(),
             model: model.to_string(),
             fetched_at: chrono::Utc::now().timestamp(),
+            rev: mp::PROBE_REV,
             ..Default::default()
         };
         match self.probe_get(&self.config.models_endpoint()).await {
@@ -95,6 +96,13 @@ impl ProviderClient {
                 other => report.notes.push(format!("unknown probe step `{other}`")),
             }
         }
+        // Still no window, and a server Meccha has no entry for: many state
+        // it in their health answer.
+        if report.listed && report.models.len() <= 1 && report.served_window(model).is_none() && self.models.kind_for(Some(&report)).is_none() {
+            if let Ok(body) = self.probe_get(&format!("{root}/health")).await {
+                report.server_window = mp::parse_server_window(&body);
+            }
+        }
         report.elapsed_ms = started.elapsed().as_millis() as u64;
         report
     }
@@ -122,6 +130,24 @@ impl ProviderClient {
         report.server_kind = self.models.kind_for(Some(&report));
         self.models.set_probe(report);
         self.models.probe_report()
+    }
+}
+
+impl ProviderClient {
+    /// Ask the server again what window it serves `model` with, now: it may
+    /// have been restarted with another one, or `model` may be new to this
+    /// session. Only the window is taken from the answer; the rest of the
+    /// profile stays fixed for the session. Nothing happens in a session
+    /// that does not probe.
+    pub async fn refresh_window(&self, model: &str) {
+        if self.models.probe_report().is_none() {
+            return;
+        }
+        let report = self.probe_server(model).await;
+        if report.listed {
+            mp::save_cached(&report);
+            self.models.state_window(model, report.served_window(model));
+        }
     }
 }
 
@@ -180,6 +206,25 @@ mod tests {
         assert_eq!(resolved.profile.sampling.mode, crate::models::SamplingMode::Set);
         assert_eq!(resolved.profile.sampling.temperature, Some(0.6));
         assert_eq!(resolved.source("sampling.mode"), "model:qwen3");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_states_its_window_only_in_its_health_answer_is_believed() {
+        let server = MockServer::start(vec![]).await;
+        server.route("/v1/models", json!({"object": "list", "data": [{"id": "house-model", "object": "model", "owned_by": "house"}]}));
+        server.route("/health", json!({"status": "ok", "sessions": 2, "context": 524288}));
+        let client = client(&server.url, Protocol::Anthropic);
+        let report = client.probe_server("house-model").await;
+        assert_eq!(report.server_window, Some(524_288), "{:?}", report.notes);
+        client.models.set_probe(report);
+        assert_eq!(client.models.window("house-model"), 524_288);
+        // Restarted with another window: asking again follows it both ways.
+        server.route("/health", json!({"status": "ok", "context": 131072}));
+        client.refresh_window("house-model").await;
+        assert_eq!(client.models.window("house-model"), 131_072);
+        server.route("/health", json!({"status": "ok", "context": 1048576}));
+        client.refresh_window("house-model").await;
+        assert_eq!(client.models.window("house-model"), 1_048_576);
     }
 
     #[tokio::test]

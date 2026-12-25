@@ -4,7 +4,7 @@
 //! last looked), one block sits above the composer:
 //!
 //! ```text
-//! ✻ While you were away · 2h 14m
+//! ● While you were away · 2h 14m
 //!   ⎿  Needs you   Q3 Store: SQLite or Postgres · default SQLite in 2m · ctrl+g
 //!      Met         C2 Parser 2x faster · observed: cargo bench --bench parse
 //!      Decided     D2 Cache layout → per file · by 3 advisers · /mission decisions
@@ -302,7 +302,7 @@ pub fn render_titled(title: &str, rows: &[Row], away: Duration, width: usize, co
     let away = crate::mission::short_duration(away.as_secs() as i64);
     let mut out = format!(
         "{} {}\n",
-        theme::paint_hex(theme::BRAND, "✻", color),
+        theme::paint_hex(theme::BRAND, "●", color),
         theme::paint_hex(theme::TEXT, &format!("{title} · {away}"), color)
     );
     let label_w = rows.iter().map(|r| r.label.len()).max().unwrap_or(0);
@@ -576,12 +576,12 @@ pub fn parse_span(text: &str) -> Option<Duration> {
 
 /// The block [`due`] built, taken once.
 /// The block folded to one line, for when the user came back typing (the
-/// block would cut into what they type): `✻ While you were away · 2h ·
+/// block would cut into what they type): `● While you were away · 2h ·
 /// needs you, met, changed · /catchup`.
 pub fn one_line(rows: &[Row], away: Duration) -> String {
     let labels: Vec<String> = rows.iter().filter(|r| !r.label.is_empty() && r.label != "Spent").map(|r| r.label.to_lowercase()).collect();
     let what = if labels.is_empty() { "spend".to_string() } else { labels.join(", ") };
-    format!("✻ While you were away · {} · {what} · /catchup", crate::mission::short_duration(away.as_secs() as i64))
+    format!("● While you were away · {} · {what} · /catchup", crate::mission::short_duration(away.as_secs() as i64))
 }
 
 pub fn take_ready() -> Option<(Vec<Row>, Duration)> {
@@ -762,7 +762,7 @@ mod tests {
             Row { label: "", text: "… timeline of 3 events · /catchup".into() },
         ];
         let line = one_line(&rows, Duration::from_secs(7500));
-        assert_eq!(line, "✻ While you were away · 2h 5m · needs you, changed · /catchup");
+        assert_eq!(line, "● While you were away · 2h 5m · needs you, changed · /catchup");
     }
 
     #[test]
@@ -805,7 +805,7 @@ mod tests {
         assert!(rows[1].text.starts_with("C2 Parser 2x faster · observed:"), "{:?}", rows[1]);
         assert_eq!(rows[2].text, "D2 Cache layout → per file · by 3 advisers · /mission decisions");
         let block = render(&rows, Duration::from_secs(2 * 3600 + 14 * 60), 60, false);
-        assert!(block.starts_with("✻ While you were away · 2h 14m\n"), "{block}");
+        assert!(block.starts_with("● While you were away · 2h 14m\n"), "{block}");
         assert!(block.contains("  ⎿  Needs you   Q3 Store"), "{block}");
         for line in block.lines() {
             assert!(theme::visible_width(line) <= 60, "{line:?}");

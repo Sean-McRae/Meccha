@@ -6,6 +6,7 @@
 //! notified, in the digest).
 
 use crate::tools::{ToolContext, ToolOutcome};
+use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -70,7 +71,11 @@ fn crashed_child(ctx: &ToolContext, input: &Value) -> Option<String> {
 
 /// Run a subagent under the restart policy (daemon only; elsewhere the
 /// Agent tool runs as before). A panic or failure of the child is a crash.
-pub async fn run_subagent_supervised(ctx: &ToolContext, input: &Value, window_secs: u64) -> ToolOutcome {
+pub fn run_subagent_supervised<'a>(ctx: &'a ToolContext, input: &'a Value, window_secs: u64) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(run_subagent_supervised_unboxed(ctx, input, window_secs))
+}
+
+async fn run_subagent_supervised_unboxed(ctx: &ToolContext, input: &Value, window_secs: u64) -> ToolOutcome {
     let mut input = input.clone();
     loop {
         let outcome = run_once(ctx, &input).await;

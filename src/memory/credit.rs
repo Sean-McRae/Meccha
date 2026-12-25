@@ -188,11 +188,12 @@ pub fn in_context(runtime: &Runtime, system_prompt: &str, messages: &[Message]) 
 }
 
 /// End of a root agent's turn: log what its checks settled, if any did. A
-/// turn that was interrupted or failed settles nothing.
-pub fn settle(state: &crate::tools::AppState, runtime: &Runtime, session: &str, completed: bool, system_prompt: &str, messages: &[Message]) {
+/// turn that was interrupted or failed settles nothing. Returns whether all
+/// passed, and what they were.
+pub fn settle(state: &crate::tools::AppState, runtime: &Runtime, session: &str, completed: bool, system_prompt: &str, messages: &[Message]) -> Option<(bool, Vec<String>)> {
     let outcomes = state.memory.take_outcomes();
     if !completed || outcomes.is_empty() {
-        return;
+        return None;
     }
     let turn = Turn {
         ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -203,6 +204,7 @@ pub fn settle(state: &crate::tools::AppState, runtime: &Runtime, session: &str, 
         entries: in_context(runtime, system_prompt, messages),
     };
     append(&super::project_root(&runtime.cwd), &turn);
+    Some((turn.passed, turn.checks))
 }
 
 pub(super) fn append(root: &Path, turn: &Turn) {

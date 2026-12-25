@@ -9,6 +9,7 @@
 
 use crate::browser::cdp::{Event, EventFilter, EventStream};
 use crate::browser::net::downloads::DownloadSignal;
+use crate::browser::input::dialogs;
 use crate::browser::net::{self};
 use crate::browser::pyfmt::py_str;
 use crate::browser::session::{BrowserInstance, EvalOptions, Page};
@@ -81,6 +82,72 @@ fn short_url(url: &str, page: &str) -> String {
     let own = origin(page);
     let u = if !own.is_empty() && origin(url) == own { &url[own.len()..] } else { url };
     super::page::cap(u, 120)
+}
+
+/// `confirm dialog "Pay $67?"`, on one line whatever the page wrote.
+fn dialog(d: &Value) -> String {
+    format!("{} dialog \"{}\"", s(d, "/type"), super::page::cap(&super::page::squash(s(d, "/message")), 400))
+}
+
+/// The dialogs answered by themselves that nobody was told of yet.
+pub fn answered_dialogs(state: &DaemonState, inst: &Arc<BrowserInstance>) -> Vec<String> {
+    let how = |d: &Value| if s(d, "/resolved") == "accept" { "answered OK" } else { "dismissed" };
+    dialogs::take_answered(state, inst).iter().map(|d| format!("{}, {}", dialog(d), how(d))).collect()
+}
+
+/// One of the lines [`Watch::facts`] tells the agent, taken apart again for
+/// whoever watches it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Fact {
+    /// A dialog the site opened; how it was answered, or that it is open.
+    Dialog { kind: String, text: String, answer: Answer },
+    /// A file, saved here.
+    Saved(String),
+    /// A file still on its way.
+    Saving(String),
+    ScriptError(String),
+    /// `POST /pay answered 507 …`.
+    Failed(String),
+    MoreFailed(String),
+    Waiting(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    Ok,
+    Dismissed,
+    Open,
+}
+
+/// The fact a line states, if it is one.
+pub fn fact(line: &str) -> Option<Fact> {
+    if let Some((kind, rest)) = line.split_once(" dialog \"").filter(|(k, _)| k.bytes().all(|b| b.is_ascii_lowercase())) {
+        let (text, how) = rest.rsplit_once('"')?;
+        let answer = match how {
+            ", answered OK" => Answer::Ok,
+            ", dismissed" => Answer::Dismissed,
+            _ => Answer::Open,
+        };
+        return Some(Fact::Dialog { kind: kind.into(), text: text.into(), answer });
+    }
+    if let Some(f) = line.strip_prefix("downloaded ") {
+        return Some(Fact::Saved(f.into()));
+    }
+    if let Some(f) = line.strip_prefix("download of ").and_then(|l| l.strip_suffix(" still running (see downloads)")) {
+        return Some(Fact::Saving(f.into()));
+    }
+    if let Some(e) = line.strip_prefix("script error: ") {
+        return Some(Fact::ScriptError(e.into()));
+    }
+    if let Some(r) = line.strip_prefix("still waiting for ") {
+        return Some(Fact::Waiting(r.into()));
+    }
+    if let Some(n) = line.strip_prefix("and ").and_then(|l| l.strip_suffix(" more failed requests (see apis)")) {
+        return Some(Fact::MoreFailed(n.into()));
+    }
+    let method = line.split(' ').next().unwrap_or("");
+    let request = method.len() > 2 && method.bytes().all(|b| b.is_ascii_uppercase());
+    (request && (line.contains(" answered ") || line.contains(" failed: "))).then(|| Fact::Failed(line.into()))
 }
 
 impl Watch {
@@ -201,7 +268,7 @@ impl Watch {
             }
             "Page.domContentEventFired" if main => self.leaving = false,
             "Page.javascriptDialogOpening" => {
-                self.dialogs.push(format!("{} dialog \"{}\"", s(p, "/type"), super::page::cap(s(p, "/message"), 400)));
+                self.dialogs.push(dialog(p));
             }
             _ => {}
         }
@@ -254,7 +321,7 @@ impl Watch {
     }
 
     fn blocked(&self, state: &DaemonState) -> bool {
-        crate::browser::input::dialogs::pending_dialog(state, &self.inst).is_some_and(|d| !d.is_null())
+        dialogs::pending_dialog(state, &self.inst).is_some_and(|d| !d.is_null())
     }
 
     /// For a look without an action: nothing was just set off.
@@ -407,16 +474,9 @@ impl Watch {
     /// The facts worth telling, one per line.
     pub async fn facts(&mut self, state: &DaemonState) -> Vec<String> {
         self.drain();
-        let mut out = Vec::new();
-        let answered = crate::browser::input::dialogs::last_dialog(state, &self.inst);
-        for (i, d) in self.dialogs.iter().enumerate() {
-            let last = i + 1 == self.dialogs.len();
-            out.push(match (&answered, last && self.blocked(state)) {
-                (_, true) => format!("{d} is open and blocks the page: resolve_dialog{{accept,text?}}"),
-                (Some(a), _) if s(a, "/resolved") == "accept" => format!("{d}, answered OK"),
-                (Some(_), _) => format!("{d}, dismissed"),
-                _ => d.clone(),
-            });
+        let mut out = answered_dialogs(state, &self.inst);
+        if let Some(d) = dialogs::pending_dialog(state, &self.inst).filter(|d| !d.is_null()) {
+            out.push(format!("{} is open and blocks the page: resolve_dialog{{accept,text?}}", dialog(&d)));
         }
         for f in &self.files {
             out.push(format!("downloaded {f}"));
@@ -538,4 +598,22 @@ async fn quiet(page: &Page, quiet_ms: u64, max: Duration) -> Option<bool> {
 /// Until something changes the document (at most `max`).
 pub async fn change_within(page: &Page, max: Duration) -> Option<bool> {
     observe(page, 0, max, true).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fact_told_to_the_agent_is_understood_again() {
+        let d = json!({"type": "confirm", "message": "Pay \"67\"?\n--- page ---"});
+        let line = format!("{}, answered OK", dialog(&d));
+        assert_eq!(line.lines().count(), 1, "a page cannot end the line");
+        assert_eq!(fact(&line), Some(Fact::Dialog { kind: "confirm".into(), text: "Pay \"67\"? --- page ---".into(), answer: Answer::Ok }));
+        assert_eq!(fact("downloaded /tmp/a b.pdf"), Some(Fact::Saved("/tmp/a b.pdf".into())));
+        assert_eq!(fact("POST /pay answered 507 : full"), Some(Fact::Failed("POST /pay answered 507 : full".into())));
+        assert_eq!(fact("script error: Boom"), Some(Fact::ScriptError("Boom".into())));
+        assert_eq!(fact("[12] was rendered anew: used [13] button"), None);
+        assert_eq!(fact("options now: A | B"), None);
+    }
 }

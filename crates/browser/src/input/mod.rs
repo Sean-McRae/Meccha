@@ -11,6 +11,7 @@
 //! | [`frames`] | `_OOPIF_PROBE`, `_OOPIF_SESSIONS`, `_frame_world`, `frame_interactive`, `_synthetic_entry`, `_frame_target`, `_descendant_frame_ids`, `_frame_box`, `_deepest_frame_at`, `frame_act` |
 //! | [`focus`] | `_key_session`, `_FOCUS_SUMMARY_JS`, `_focus_summary`, `_key_landing_report` |
 //! | [`dialogs`] | `DIALOG_AUTO_ACCEPT`, `install_dialog_handler`, `reassert_dialog_handler`, `dialog_mode`, `resolve_dialog` |
+//! | [`secret`] | Fields whose text is never repeated |
 //! | [`actions`] | `make_tools`' 24 registry entries (`evaluate` override, `batch`; the `screenshot` slot is the capture package's [`ScreenshotAction`](crate::capture::shot::ScreenshotAction)) |
 //! | [`stealth_timer`] | `reset_stealth_timer`, `_report_stealth_delay` |
 //! | [`state`] | `_meccha_mouse_pos`, `_meccha_held_mods` |
@@ -24,6 +25,7 @@ pub mod targeting;
 pub mod frames;
 pub mod focus;
 pub mod dialogs;
+pub mod secret;
 pub mod actions;
 pub mod stealth_timer;
 pub mod state;

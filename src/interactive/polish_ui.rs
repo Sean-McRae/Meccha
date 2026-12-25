@@ -15,26 +15,27 @@ pub(crate) enum PolishDecision {
     Restore(String),
 }
 
-/// Polish a submitted prompt. `shown` is the line as typed (paste chips
-/// still collapsed, so the translator never retypes pasted text);
+/// Polish a submitted prompt. `shown` is the line as typed (pastes still
+/// folded, so the translator never retypes pasted text);
 /// `edited_from` is set when this line is a polished text the person edited
 /// in preview, which is sent as it is, with that original.
 pub(crate) async fn polish_prompt(
     agent: &Agent,
     shown: &str,
     edited_from: Option<String>,
-    allow_preview: bool,
     color: bool,
 ) -> PolishDecision {
+    // A new prompt is what the model is for now, from its first call on.
+    agent.state.review.pause().await;
     let expanded = expand_pastes(shown);
     if let Some(original) = edited_from {
         return PolishDecision::Send { prompt: expanded, original: Some(original) };
     }
     let settings = polish::settings(&agent.runtime.app_config);
-    if settings.mode == PolishMode::Off || polish::skip_reason(shown, PolishKind::Prompt).is_some() {
+    if settings.mode == PolishMode::Off || polish::skip_reason(&crate::composer::paste::shown(shown), PolishKind::Prompt).is_some() {
         return PolishDecision::Send { prompt: expanded, original: None };
     }
-    let Some(outcome) = polish_with_spinner(agent, shown, color).await else {
+    let Some(outcome) = polish_with_spinner(agent, shown).await else {
         write_out(&result_block(&[theme::paint_hex(theme::MUTED, "Sent as typed", color)], color));
         return PolishDecision::Send { prompt: expanded, original: None };
     };
@@ -48,9 +49,9 @@ pub(crate) async fn polish_prompt(
         }
     };
     let width = theme::content_width();
-    if settings.mode == PolishMode::Preview && allow_preview && picker_available() {
+    if settings.mode == PolishMode::Preview && picker_available() {
         // The whole text, so the choice is made on what would be sent.
-        let rows = preview_rows(&polished, width, color);
+        let rows = preview_rows(&crate::composer::paste::shown(&polished), width, color);
         write_out(&rows.join("\n"));
         write_out("\n");
         let choices = vec![
@@ -82,7 +83,7 @@ pub(crate) async fn polish_prompt(
             }
         };
     }
-    write_out(&polish::polished_rows(&polished, width, color).join("\n"));
+    write_out(&polish::polished_rows(&crate::composer::paste::shown(&polished), width, color).join("\n"));
     write_out("\n");
     PolishDecision::Send { prompt: expand_pastes(&polished), original: Some(expanded) }
 }
@@ -100,50 +101,21 @@ fn preview_rows(polished: &str, width: usize, color: bool) -> Vec<String> {
         .collect()
 }
 
-/// Run the translation with a live `✻ Polishing prompt… (2s · esc to send
-/// as typed)` row. None: the person pressed Esc.
-async fn polish_with_spinner(agent: &Agent, shown: &str, color: bool) -> Option<PolishOutcome> {
-    let input = crate::input::TurnInput::start(false);
-    let session = input.as_ref().map(|input| input.session());
-    let started = std::time::Instant::now();
-    let outcome = {
-        let mut run = Box::pin(polish::polish_message(&agent.runtime, &agent.model, PolishKind::Prompt, shown, &agent.messages));
-        let mut tick = tokio::time::interval(std::time::Duration::from_millis(120));
-        let mut frame = 0usize;
-        let interrupted = async {
-            match &session {
-                Some(session) => session.wait_interrupt().await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        tokio::pin!(interrupted);
-        loop {
-            tokio::select! {
-                result = &mut run => break Some(result),
-                _ = &mut interrupted => break None,
-                _ = tick.tick() => {
-                    frame += 1;
-                    let glyph = theme::glyph::SPINNER[(frame / 2) % theme::glyph::SPINNER.len()];
-                    let line = format!(
-                        "{} {} {}",
-                        theme::paint_hex(theme::BRAND, glyph, color),
-                        theme::paint_hex(theme::BRAND, "Polishing prompt…", color),
-                        theme::paint_hex(theme::MUTED, &format!("({}s · esc to send as typed)", started.elapsed().as_secs()), color)
-                    );
-                    if crate::input::set_bottom_line(Some(line)) {
-                        crate::input::draw_bottom_line();
-                    }
-                }
-            }
-        }
-    };
-    crate::input::clear_bottom_line();
-    drop(input);
-    outcome
+/// Run the translation under a live `Polishing your prompt   2s · esc to send
+/// as typed` row. None: the person pressed Esc. Pastes go to the model as
+/// their labels and come back as what they stand for.
+async fn polish_with_spinner(agent: &Agent, shown: &str) -> Option<PolishOutcome> {
+    let text = crate::composer::paste::shown(shown);
+    let work = polish::polish_message(&agent.runtime, &agent.model, PolishKind::Prompt, &text, &agent.messages);
+    let outcome = while_working(work, Working::new("Polishing your prompt", "esc to send as typed"), |_| {}).await?;
+    Some(match outcome {
+        PolishOutcome::Polished { polished } => PolishOutcome::Polished { polished: crate::composer::paste::marks_back(&polished, shown) },
+        other => other,
+    })
 }
 
 pub(crate) const SUBCOMMANDS: &[(&str, &str)] = &[
-    ("on", "Polish prompts and steers, then send (the transcript shows what was sent)"),
+    ("on", "Polish prompts, then send (the transcript shows what was sent)"),
     ("preview", "Show the polished prompt first: send, edit, or send as typed"),
     ("off", "Send everything as typed"),
     ("plain", "Rewrite the last answer in plain words"),
@@ -155,10 +127,6 @@ fn mode_line(mode: PolishMode) -> &'static str {
         PolishMode::Preview => "preview · you confirm each polished prompt",
         PolishMode::Off => "off · prompts are sent as typed",
     }
-}
-
-pub(crate) fn polish_setting_line(agent: &Agent) -> String {
-    polish::settings(&agent.runtime.app_config).mode.name().to_string()
 }
 
 /// `/polish [on|preview|off|plain]`.
@@ -213,6 +181,7 @@ async fn plain_summary(agent: &mut Agent, color: bool) -> Result<()> {
         out_note("No answer yet to rewrite", color);
         return Ok(());
     };
+    agent.state.review.pause().await;
     let context = polish::context_from(&agent.runtime.cwd, &[]);
     let model = polish::settings(&agent.runtime.app_config)
         .model

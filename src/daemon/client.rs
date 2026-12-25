@@ -94,10 +94,19 @@ pub fn all_missions(state_dir: &Path, pause: bool) -> Result<usize> {
     Ok(answer["count"].as_u64().unwrap_or(0) as usize)
 }
 
-/// What needs the human across the daemon's missions (`meccha inbox`).
-pub fn attention(state_dir: &Path) -> Result<Vec<crate::attention::Item>> {
+/// Background missions that need the human while no daemon runs to say what
+/// for: how many, and what shows them.
+pub fn waiting_unseen(state_dir: &Path) -> Option<String> {
+    let n = super::mission::load_all(state_dir).iter().filter(|m| m.status == super::mission::Status::NeedsHuman).count();
+    (n > 0).then(|| format!("{n} background mission{} for the daemon to run · meccha daemon start", if n == 1 { " waits" } else { "s wait" }))
+}
+
+/// What needs the human across the daemon's missions (`meccha inbox`), and
+/// those missions.
+pub fn attention(state_dir: &Path) -> Result<(Vec<crate::attention::Item>, Vec<crate::trail::Face>)> {
     let answer = request(state_dir, &json!({"op": "attention"}))?;
-    Ok(serde_json::from_value(answer["items"].clone()).unwrap_or_default())
+    let read = |key: &str| answer[key].clone();
+    Ok((serde_json::from_value(read("items")).unwrap_or_default(), serde_json::from_value(read("missions")).unwrap_or_default()))
 }
 
 // ── Process management ─────────────────────────────────────────────────────
@@ -383,6 +392,7 @@ async fn attach_loop(state_dir: PathBuf, state: std::sync::Arc<crate::tools::App
                 for text in crate::agent_control::drain_steers(&id) {
                     let dir = forward_dir.clone();
                     let id = id.clone();
+                    let text = crate::input::expand_pastes(&text);
                     let _ = tokio::task::spawn_blocking(move || steer(&dir, &id, &text)).await;
                 }
                 if crate::agent_control::is_stopped(&id) {
@@ -401,6 +411,9 @@ async fn attach_loop(state_dir: PathBuf, state: std::sync::Arc<crate::tools::App
             Some("records") => {
                 if let Ok(records) = serde_json::from_value(value["records"].clone()) {
                     merge(&state, records);
+                }
+                if let Some(faces) = value.get("missions") {
+                    crate::attention::set_remote_faces(serde_json::from_value(faces.clone()).unwrap_or_default());
                 }
                 // What needs the human there joins this session's model.
                 if let Some(items) = value.get("attention") {
@@ -427,6 +440,7 @@ async fn attach_loop(state_dir: PathBuf, state: std::sync::Arc<crate::tools::App
     writer.abort();
     *OUTBOX.lock().unwrap_or_else(|p| p.into_inner()) = None;
     crate::attention::set_remote(Vec::new());
+    crate::attention::set_remote_faces(Vec::new());
     // The daemon went away: its agents leave the views.
     merge(&state, Vec::new());
 }

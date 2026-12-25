@@ -7,6 +7,7 @@
 
 use super::{ToolContext, ToolOutcome};
 use crate::provider::{Block, Message, ToolDef};
+use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -88,7 +89,11 @@ pub fn handoff_def() -> ToolDef {
     )
 }
 
-pub async fn status(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn status<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(status_unboxed(ctx, input))
+}
+
+async fn status_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let snapshot = SNAPSHOTS.lock().unwrap().as_ref().and_then(|m| m.get(&ctx.session_id).cloned()).unwrap_or_default();
     let window = if snapshot.window > 0 { snapshot.window } else { ctx.runtime.context_window };
     let window = window.max(1);
@@ -128,7 +133,11 @@ pub async fn status(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     ToolOutcome::ok(out)
 }
 
-pub async fn handoff(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn handoff<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(handoff_unboxed(ctx, input))
+}
+
+async fn handoff_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let summary = input.get("summary").and_then(|v| v.as_str()).unwrap_or("").trim();
     if summary.is_empty() {
         return ToolOutcome::err("Handoff requires a non-empty 'summary': what the next context window must know.");

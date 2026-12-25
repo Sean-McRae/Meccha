@@ -3,19 +3,27 @@
 //! left is the URL-shape rule (a URL needs a host unless it is one of the
 //! new-tab pages, `about:blank`, `data:` or `blob:`) and its two reactions:
 //! a finished navigation to such a URL is sent to `about:blank`, and an
-//! engine-created tab with one is closed. Nothing else is restricted.
+//! engine-created tab with one is closed. Local files are the exception:
+//! those that may be opened are ([`files`]). Nothing else is restricted.
 //!
 //! The URL rule itself is the actions package's [`actions::security::is_url_allowed`]
 //! (it also gates `navigate` before it starts): one implementation.
 //!
 //! [`actions::security::is_url_allowed`]: crate::actions::security::is_url_allowed
 
+use super::super::daemon_state::DaemonState;
 use super::super::session::BrowserInstance;
+use super::files;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
 pub use crate::actions::security::is_url_allowed;
+
+/// [`is_url_allowed`], and of the local files those that may be opened.
+pub fn may_visit(state: &DaemonState, url: &str) -> bool {
+    if files::is_file(url) { files::may_open(state, url) } else { is_url_allowed(url) }
+}
 
 /// browser-use `get_or_create_cdp_session(target_id)` (focus=True): the
 /// target's session, focusing it when it is a tab.
@@ -38,8 +46,8 @@ async fn session_focused(instance: &Arc<BrowserInstance>, target_id: &str) -> Op
 }
 
 /// browser-use: `SecurityWatchdog.on_NavigationCompleteEvent`.
-pub async fn on_navigation_complete(instance: &Arc<BrowserInstance>, target_id: &str, url: &str) {
-    if is_url_allowed(url) {
+pub async fn on_navigation_complete(state: &DaemonState, instance: &Arc<BrowserInstance>, target_id: &str, url: &str) {
+    if may_visit(state, url) {
         return;
     }
     log::warn!("browser: Navigation to non-allowed URL detected: {url}");
@@ -61,8 +69,8 @@ pub async fn on_navigation_complete(instance: &Arc<BrowserInstance>, target_id: 
 }
 
 /// browser-use: `SecurityWatchdog.on_TabCreatedEvent`.
-pub async fn on_tab_created(instance: &Arc<BrowserInstance>, target_id: &str, url: &str) {
-    if is_url_allowed(url) {
+pub async fn on_tab_created(state: &DaemonState, instance: &Arc<BrowserInstance>, target_id: &str, url: &str) {
+    if may_visit(state, url) {
         return;
     }
     log::warn!("browser: New tab created with disallowed URL: {url}");

@@ -449,9 +449,9 @@ async fn navigation_tabs_scroll_keys_and_search() {
     let r = env.ok("navigate", json!({"url": "file:///etc/hostname"})).await;
     assert_eq!(
         r.error.as_deref(),
-        Some("Navigation failed: Navigation to file:///etc/hostname blocked by security policy")
+        Some("Navigation failed: only files in the working folder and the scratch folder open in the browser")
     );
-    assert_eq!(env.focused().await.url().await.unwrap(), "about:blank");
+    assert!(!env.focused().await.url().await.unwrap().starts_with("file:"), "the page never went there");
     let r = env.ok("search", json!({"query": "x", "engine": "yahoo"})).await;
     assert_eq!(r.error.as_deref(), Some("Unsupported search engine: yahoo. Options: duckduckgo, google, bing"));
 

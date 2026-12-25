@@ -201,7 +201,7 @@ pub async fn start(state: Arc<DaemonState>, req: Request) -> Response {
     let idempotent = {
         let s = state.session.lock().unwrap();
         let owner = state.owner.lock().unwrap().owner.clone();
-        s.instance.is_some()
+        s.instance.as_ref().is_some_and(|i| i.is_alive())
             && !body.get("force").is_some_and(truthy)
             && !s.browser_dead
             && owner.as_deref() == Some(caller.as_str())

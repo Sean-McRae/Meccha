@@ -349,7 +349,7 @@ async fn an_approval_from_the_inbox_is_checked_again_before_it_runs() {
     let mut agent = root_agent(root, &server.url, "You are the steward under test.");
     agent.set_mission_goal("Ship it").unwrap();
     let input = json!({"command": "git push origin main --force-with-lease"});
-    agent.hold_for_user("Bash", &input, "pushing is an external action").expect("held during the mission");
+    agent.hold_for_user("Bash", &input, "pushing is an external action", Reach::Once).expect("held during the mission");
     let id = agent.state.mission.lock().unwrap().as_ref().unwrap().ext.held[0].id.clone();
     let store = talk::store_for(root);
     let m = talk::held_message(&store, &id).expect("the held action is a thread for the user");
@@ -463,7 +463,7 @@ async fn a_held_action_the_user_denies_tells_the_agent_not_to_seek_it_another_wa
     let mut agent = root_agent(root, &server.url, "You are the steward under test.");
     agent.set_mission_goal("Ship it").unwrap();
     let input = json!({"command": "git push origin main"});
-    agent.hold_for_user("Bash", &input, "pushing is an external action").expect("held during the mission");
+    agent.hold_for_user("Bash", &input, "pushing is an external action", Reach::Once).expect("held during the mission");
     let id = agent.state.mission.lock().unwrap().as_ref().unwrap().ext.held[0].id.clone();
     let store = talk::store_for(root);
     let m = talk::held_message(&store, &id).expect("the held action is a thread for the user");
@@ -479,7 +479,7 @@ async fn a_denial_from_elsewhere_is_told_once_and_a_finished_mission_asks_nothin
     let server = MockServer::start(vec![text("Understood.")]).await;
     let mut agent = root_agent(root, &server.url, "You are the steward under test.");
     agent.set_mission_goal("Ship it").unwrap();
-    agent.hold_for_user("Bash", &json!({"command": "git push origin main"}), "pushes to a remote").expect("held during the mission");
+    agent.hold_for_user("Bash", &json!({"command": "git push origin main"}), "pushes to a remote", Reach::Once).expect("held during the mission");
     let store = talk::store_for(root);
     let q: crate::mission::PendingQuestion = serde_json::from_value(json!({"id": "Q1", "question": "Which store?", "header": "Store", "options": [{"label": "A"}, {"label": "B"}], "default": "A", "impact": "critical", "reversible": false, "status": "awaiting_human", "asked_at": "2026-12-23T10:00:00Z", "deadline_at": ""})).unwrap();
     talk::post_question(&store, talk::STEWARD, &q).unwrap();

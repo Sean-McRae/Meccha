@@ -308,7 +308,7 @@ async fn slack_with_weak_verification_buys_one_strengthening_round_before_the_au
     agent.run_turn("Go.", &Some(tx)).await;
     let mut notices = Vec::new();
     while let Ok(e) = rx.try_recv() {
-        if let AgentEvent::Notice(n) = e {
+        if let AgentEvent::Notice(n) | AgentEvent::Checking(n) = e {
             notices.push(n);
         }
     }
@@ -347,7 +347,7 @@ async fn when_the_working_budget_is_spent_the_reserve_still_pays_for_one_audit()
     let result = agent.run_turn("Go.", &Some(tx)).await;
     let mut notices = Vec::new();
     while let Ok(e) = rx.try_recv() {
-        if let AgentEvent::Notice(n) = e {
+        if let AgentEvent::Notice(n) | AgentEvent::Checking(n) = e {
             notices.push(n);
         }
     }

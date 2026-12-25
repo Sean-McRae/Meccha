@@ -11,6 +11,19 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+/// A window learned from a refusal, and when.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RefusedWindow {
+    pub tokens: usize,
+    /// Unix seconds.
+    pub at: i64,
+}
+
+/// How long a refusal shapes new sessions. Servers get restarted with other
+/// windows; learning it again costs one refused request.
+const REFUSAL_TTL_SECS: i64 = 24 * 3600;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct LedgerEntry {
@@ -29,7 +42,9 @@ pub struct LedgerEntry {
     pub overflows: u64,
     pub truncations: u64,
     pub rejected_fields: BTreeSet<String>,
-    pub learned_window: Option<usize>,
+    /// The size at which the server last refused a prompt. (Older files
+    /// hold a `learned_window` that could be a miscount; it is not read.)
+    pub refused_window: Option<RefusedWindow>,
     /// Exponential moving averages.
     pub generation_tps: Option<f64>,
     pub prefill_tps: Option<f64>,
@@ -77,10 +92,7 @@ impl LedgerEntry {
         self.overflows += delta.overflows;
         self.truncations += delta.truncations;
         self.rejected_fields.extend(delta.rejected_fields.iter().cloned());
-        self.learned_window = match (self.learned_window, delta.learned_window) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        self.refused_window = delta.refused_window.or(self.refused_window);
         self.generation_tps = ema(self.generation_tps, delta.generation_tps);
         self.prefill_tps = ema(self.prefill_tps, delta.prefill_tps);
         self.rate_samples += delta.rate_samples;
@@ -121,9 +133,9 @@ impl LedgerEntry {
             }
             layer["request"] = json!({"drop_fields": fields});
         }
-        if let Some(window) = self.learned_window {
-            let served = current.limits.served_window.map_or(window, |s| s.min(window));
-            layer["limits"]["served_window"] = json!(served);
+        // Only while the server does not state its window itself.
+        if let (Some(refused), None) = (self.refused_window, current.limits.served_window) {
+            layer["limits"]["served_window"] = json!(refused.tokens);
         }
         if let Some(ratio) = self.token_ratio {
             layer["limits"]["token_ratio"] = json!((ratio * 1000.0).round() / 1000.0);
@@ -184,8 +196,8 @@ impl LedgerEntry {
         if !self.rejected_fields.is_empty() {
             lines.push(format!("fields the server rejected: {}", self.rejected_fields.iter().cloned().collect::<Vec<_>>().join(", ")));
         }
-        if let Some(window) = self.learned_window {
-            lines.push(format!("learned window: {window} tokens"));
+        if let Some(refused) = self.refused_window {
+            lines.push(format!("refused a prompt over {} tokens", refused.tokens));
         }
         if let Some(gen) = self.generation_tps {
             let prefill = self.prefill_tps.map(|p| format!(" · prefill {p:.0} tok/s")).unwrap_or_default();
@@ -237,7 +249,10 @@ pub fn path_for(base_url: &str, model: &str) -> PathBuf {
 
 pub fn load(base_url: &str, model: &str) -> Option<LedgerEntry> {
     let text = std::fs::read_to_string(path_for(base_url, model)).ok()?;
-    serde_json::from_str(&text).ok()
+    let mut entry: LedgerEntry = serde_json::from_str(&text).ok()?;
+    let now = chrono::Utc::now().timestamp();
+    entry.refused_window = entry.refused_window.filter(|r| (0..REFUSAL_TTL_SECS).contains(&(now - r.at)));
+    Some(entry)
 }
 
 /// Add `delta` to the stored entry (other processes may write too, so the
@@ -288,7 +303,7 @@ mod tests {
         entry.turns = 10;
         entry.cut_offs = 4;
         entry.rejected_fields.insert("parallel_tool_calls".into());
-        entry.learned_window = Some(4096);
+        entry.refused_window = Some(RefusedWindow { tokens: 4096, at: 0 });
         entry.record_rate(Some(12.0), Some(300.0));
         assert_eq!(entry.layer(&base())["speed"]["slow"], Value::Null, "one reply is not a measurement");
         entry.record_rate(Some(12.0), None);
@@ -298,17 +313,22 @@ mod tests {
         assert_eq!(layer["request"]["drop_fields"], json!(["parallel_tool_calls"]));
         assert_eq!(layer["limits"]["served_window"], 4096);
         assert_eq!(layer["limits"]["default_output"], 16_384, "twice the budget it kept hitting");
+        let mut told = base();
+        told.limits.served_window = Some(65_536);
+        assert_eq!(entry.layer(&told)["limits"]["served_window"], Value::Null, "the server's own word outranks a memory");
         assert_eq!(layer["speed"]["slow"], true);
         assert_eq!(layer["effort"]["default"], "low");
     }
 
     #[test]
     fn deltas_add_up_and_rates_average() {
-        let mut stored = LedgerEntry { native_calls: 3, generation_tps: Some(20.0), learned_window: Some(8000), ..Default::default() };
-        let delta = LedgerEntry { native_calls: 2, generation_tps: Some(10.0), learned_window: Some(6000), ..Default::default() };
+        let mut stored = LedgerEntry { native_calls: 3, generation_tps: Some(20.0), refused_window: Some(RefusedWindow { tokens: 6000, at: 1 }), ..Default::default() };
+        let delta = LedgerEntry { native_calls: 2, generation_tps: Some(10.0), refused_window: Some(RefusedWindow { tokens: 8000, at: 2 }), ..Default::default() };
         stored.absorb(&delta);
         assert_eq!(stored.native_calls, 5);
-        assert_eq!(stored.learned_window, Some(6000));
+        assert_eq!(stored.refused_window.unwrap().tokens, 8000, "the latest, larger or smaller");
+        let old: LedgerEntry = serde_json::from_str(r#"{"turns": 3, "learned_window": 81213}"#).unwrap();
+        assert_eq!((old.turns, old.refused_window), (3, None));
         assert!((stored.generation_tps.unwrap() - 17.0).abs() < 1e-9);
         assert!(LedgerEntry { server: "s".into(), ..Default::default() }.is_empty());
     }

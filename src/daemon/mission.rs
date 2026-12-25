@@ -60,6 +60,10 @@ pub struct MissionSpec {
     /// agent going until it is met). Default on.
     #[serde(default = "yes")]
     pub ledger: bool,
+    /// Commands that work inside the project run without asking. Pushes,
+    /// deploys and messages still wait for the user.
+    #[serde(default)]
+    pub allow_commands: bool,
 }
 
 fn yes() -> bool {
@@ -118,6 +122,9 @@ pub struct MissionRecord {
     pub ledger: bool,
     #[serde(default)]
     pub permission_mode: Option<crate::config::PermissionMode>,
+    /// What the user themselves chose when they started it.
+    #[serde(default, skip_serializing_if = "crate::mission::chosen::Chosen::is_empty")]
+    pub chosen: crate::mission::chosen::Chosen,
     /// Status changes, crashes, wake-ups, model swaps: what the digest reads.
     #[serde(default)]
     pub events: Vec<Event>,
@@ -164,6 +171,7 @@ impl MissionRecord {
             spend: Spend::default(),
             ledger: spec.ledger,
             permission_mode: spec.permission_mode,
+            chosen: Default::default(),
             events: Vec::new(),
             last_result: String::new(),
             attention: None,

@@ -198,7 +198,7 @@ impl Agent {
     /// truth, with the attempt summaries in it.
     async fn attempt_shift(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) {
         let history = estimate_tokens("", &self.messages);
-        let floor = MILESTONE_SHIFT_MIN_TOKENS.max(self.runtime.context_window / 20);
+        let floor = MILESTONE_SHIFT_MIN_TOKENS.max(self.window() / 20);
         if history < floor || self.messages.len() <= 2 {
             return;
         }

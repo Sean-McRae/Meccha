@@ -32,6 +32,10 @@ pub enum Access {
     /// Decided exactly as this other call would be (e.g. a PTY that starts
     /// a command is checked as `Bash` with that command).
     Like(String, Value),
+    /// Reads these files and nothing else: each is decided as a Read of it.
+    Reads(Vec<String>),
+    /// Makes one file from others: a Write of it, and a Read of each.
+    Makes { file: String, from: Vec<String> },
     /// Needs approval as itself (allowed in bypass mode, asked otherwise).
     Ask,
 }
@@ -82,22 +86,33 @@ pub fn label(name: &str, input: &Value) -> Option<(String, String)> {
     find(name).map(|t| (t.label)(input))
 }
 
-macro_rules! handler {
-    ($path:path) => {{
-        fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
-            Box::pin($path(ctx, input))
-        }
-        run as Handler
-    }};
-}
-
 /// Every native tool outside the core set. Add new tools here.
 pub static EXT_TOOLS: &[ExtTool] = &[
+    ExtTool {
+        name: "Compare",
+        summary: "measure a file exactly, or how a result differs from the real thing: pictures, sound, text, data, folders",
+        def: super::compare::tool_def,
+        run: super::compare::run,
+        access: |i| Access::Reads(super::compare::reads(i)),
+        parallel: true,
+        opt_in: false,
+        label: |i| ("Compare".into(), [field(i, "result"), field(i, "reference")].iter().filter(|p| !p.is_empty()).map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).collect::<Vec<_>>().join(" with ")),
+    },
+    ExtTool {
+        name: "Paint",
+        summary: "make a picture from a described scene (lit forms, real materials, exact pixels at any size), or turn a real picture into a scene to start from",
+        def: super::paint::tool_def,
+        run: super::paint::run,
+        access: super::paint::access,
+        parallel: false,
+        opt_in: false,
+        label: |i| ("Paint".into(), field(i, "to").rsplit('/').next().unwrap_or_default().to_string()),
+    },
     ExtTool {
         name: "Terminal",
         summary: "interactive PTY sessions (REPLs, TUIs, git rebase -i, prompts) with keys, screens and handover to the user",
         def: super::terminal::tool_def,
-        run: handler!(super::terminal::run),
+        run: super::terminal::run,
         access: super::terminal::access,
         parallel: false,
         opt_in: false,
@@ -115,7 +130,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         name: "Monitor",
         summary: "stream lines from a command, a log file, file changes or a socket to you as events instead of polling",
         def: super::monitor::tool_def,
-        run: handler!(super::monitor::run),
+        run: super::monitor::run,
         access: super::monitor::access,
         parallel: false,
         opt_in: false,
@@ -125,7 +140,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         name: "Script",
         summary: "run JavaScript that calls Meccha tools (read, grep, bash, edit, ...) and returns only the part you need",
         def: super::script::tool_def,
-        run: handler!(super::script::run),
+        run: super::script::run,
         access: |_| Access::ReadOnly,
         parallel: false,
         opt_in: false,
@@ -135,7 +150,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         name: "Repl",
         summary: "persistent Python and Node sessions whose variables and imports survive between calls",
         def: super::repl::tool_def,
-        run: handler!(super::repl::run),
+        run: super::repl::run,
         access: super::repl::access,
         parallel: false,
         opt_in: false,
@@ -149,7 +164,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         name: "Worktree",
         summary: "list, diff, merge or discard the git worktrees of isolated subagents (Agent isolation=worktree)",
         def: super::worktree::worktree_tool_def,
-        run: handler!(super::worktree::worktree_tool),
+        run: super::worktree::worktree_tool,
         access: super::worktree::worktree_access,
         parallel: false,
         opt_in: false,
@@ -159,7 +174,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         name: "BestOf",
         summary: "run n isolated attempts at one task in parallel, check each with a command, keep the best",
         def: super::worktree::best_of_def,
-        run: handler!(super::worktree::best_of),
+        run: super::worktree::best_of,
         access: |_| Access::Ask,
         parallel: false,
         opt_in: false,
@@ -169,7 +184,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         name: "ContextStatus",
         summary: "tokens used and left in your context window, the biggest tool results, and clearing them",
         def: super::context_tools::status_def,
-        run: handler!(super::context_tools::status),
+        run: super::context_tools::status,
         access: |_| Access::ReadOnly,
         parallel: true,
         opt_in: false,
@@ -179,7 +194,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         name: "Handoff",
         summary: "end this context window on purpose with your own summary and continue in a fresh one",
         def: super::context_tools::handoff_def,
-        run: handler!(super::context_tools::handoff),
+        run: super::context_tools::handoff,
         access: |_| Access::ReadOnly,
         parallel: false,
         opt_in: false,
@@ -189,7 +204,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         name: "Computer",
         summary: "desktop control: screenshots, mouse and keyboard (X11, Wayland, WSL, macOS)",
         def: super::computer::tool_def,
-        run: handler!(super::computer::run),
+        run: super::computer::run,
         access: super::computer::access,
         parallel: false,
         opt_in: true,
@@ -207,7 +222,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         name: "Lsp",
         summary: "go to definition, references, callers, hover, symbols, rename and diagnostics from the project's language server",
         def: crate::code::lsp::tool::tool_def,
-        run: handler!(crate::code::lsp::tool::run),
+        run: crate::code::lsp::tool::run,
         access: |i| crate::code::access("Lsp", i),
         parallel: false,
         opt_in: false,
@@ -217,7 +232,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         name: "CodeSearch",
         summary: "ranked search for code by what it does or by identifiers; returns the matching functions",
         def: crate::code::search::tool_def,
-        run: handler!(crate::code::search::run),
+        run: crate::code::search::run,
         access: |i| crate::code::access("CodeSearch", i),
         parallel: true,
         opt_in: false,
@@ -227,7 +242,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         name: "SymbolEdit",
         summary: "replace, insert before or after, or delete a whole function, class or method by name",
         def: crate::code::symbol_edit::tool_def,
-        run: handler!(crate::code::symbol_edit::run),
+        run: crate::code::symbol_edit::run,
         access: |i| crate::code::access("SymbolEdit", i),
         parallel: false,
         opt_in: false,
@@ -237,7 +252,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         name: "AstGrep",
         summary: "structural search and rewrite with code patterns like `$A.unwrap()`",
         def: crate::code::astgrep::tool_def,
-        run: handler!(crate::code::astgrep::run),
+        run: crate::code::astgrep::run,
         access: |i| crate::code::access("AstGrep", i),
         parallel: false,
         opt_in: false,
@@ -247,7 +262,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         name: "TestImpact",
         summary: "which tests a change affects and the commands that run them; run them, against a baseline too",
         def: crate::code::test_impact::tool_def,
-        run: handler!(crate::code::test_impact::run),
+        run: crate::code::test_impact::run,
         access: |i| crate::code::access("TestImpact", i),
         parallel: false,
         opt_in: false,
@@ -257,7 +272,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         name: "Debug",
         summary: "breakpoints, stepping, stack, variables and eval in a running program through a debug adapter",
         def: crate::code::dap::tool_def,
-        run: handler!(crate::code::dap::run),
+        run: crate::code::dap::run,
         access: |i| crate::code::access("Debug", i),
         parallel: false,
         opt_in: false,
@@ -267,7 +282,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         name: "ApplyPatch",
         summary: "multi-file edits in the `*** Begin Patch` format (add, update, move and delete files at once)",
         def: crate::code::patch::tool_def,
-        run: handler!(crate::code::patch::run),
+        run: crate::code::patch::run,
         access: |i| crate::code::access("ApplyPatch", i),
         parallel: false,
         opt_in: false,
@@ -280,7 +295,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         name: "Checkpoint",
         summary: "list, diff and restore your own earlier edits, or save and restore named workspace snapshots",
         def: crate::code::checkpoint::tool_def,
-        run: handler!(crate::code::checkpoint::run),
+        run: crate::code::checkpoint::run,
         access: |i| crate::code::access("Checkpoint", i),
         parallel: false,
         opt_in: false,
@@ -290,7 +305,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         name: "DepSource",
         summary: "the on-disk source of the exact locked version of a dependency, or a definition in it",
         def: crate::code::dep_source::tool_def,
-        run: handler!(crate::code::dep_source::run),
+        run: crate::code::dep_source::run,
         access: |i| crate::code::access("DepSource", i),
         parallel: true,
         opt_in: false,
@@ -325,9 +340,25 @@ pub fn permission_alias(tool: &str, input: &Value) -> Option<(String, Value)> {
     }
 }
 
+/// The files a call reads, when reading them is all it does.
+pub fn reads(tool: &str, input: &Value) -> Option<Vec<String>> {
+    match (find(tool)?.access)(input) {
+        Access::Reads(files) => Some(files),
+        _ => None,
+    }
+}
+
+/// The file a call makes and the files it makes it from.
+pub fn makes(tool: &str, input: &Value) -> Option<(String, Vec<String>)> {
+    match (find(tool)?.access)(input) {
+        Access::Makes { file, from } => Some((file, from)),
+        _ => None,
+    }
+}
+
 /// Extension calls that only read.
 pub fn is_read_only(tool: &str, input: &Value) -> bool {
-    find(tool).is_some_and(|t| matches!((t.access)(input), Access::ReadOnly))
+    find(tool).is_some_and(|t| matches!((t.access)(input), Access::ReadOnly | Access::Reads(_)))
 }
 
 pub fn parallel_safe(tool: &str) -> bool {
@@ -507,6 +538,9 @@ fn tier_name(raw: &str) -> Option<String> {
 
 /// Never deferred: without them nothing else can be found or used.
 const ALWAYS: &[&str] = &["ToolSearch", "Read", "Bash"];
+/// Extension tools every model has at hand from the start, whatever its
+/// window: they are how it sees and measures its work.
+const AT_HAND: &[&str] = &["Compare"];
 
 /// A resolved profile: answers "is this tool offered", what the user or a
 /// model table chose, and (with the session's tier) "is it deferred".
@@ -557,7 +591,7 @@ impl Profile {
         if name.starts_with("mcp__") && tier.mcp_catalog_over.is_some_and(|max| mcp_tools > max) {
             return true;
         }
-        if tier.defer_extensions && find(name).is_some() {
+        if tier.defer_extensions && find(name).is_some() && !AT_HAND.contains(&name) {
             return true;
         }
         tier.defers(def)
@@ -580,7 +614,8 @@ fn catalog_line(def: &ToolDef) -> String {
 
 /// The tool list for one model request: every tool the session's tier
 /// (under the profile) sends up front, shaped by the tier, plus the
-/// deferred ones ToolSearch loaded, with the deferred catalog appended to
+/// deferred ones in `loaded` (those that joined the list, see
+/// `agent::loaded_tools`), with the deferred catalog appended to
 /// ToolSearch's description (fixed for the session, so the cached prompt
 /// never changes because of it). Without ToolSearch (`can_search` false)
 /// nothing is deferred: there would be no way to load it.
@@ -715,6 +750,11 @@ pub fn take_notices(session: &str) -> Vec<String> {
     taken.into_iter().map(|(_, text)| text).collect()
 }
 
+/// Drop `session`'s undelivered notices that open with `start`.
+pub fn drop_notices(session: &str, start: &str) {
+    NOTICES.lock().unwrap().retain(|(s, text)| s != session || !text.starts_with(start));
+}
+
 /// True while something the agent asked to hear back from is pending (a
 /// monitor with `until`): its turn does not end yet.
 pub fn blocking(session: &str) -> bool {
@@ -772,7 +812,7 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
     if let Some(updated) = &pre.updated_input {
         input = updated.clone();
     }
-    let mut decision = ctx.permissions.check(name, &input);
+    let mut decision = ctx.permissions.check(name, &crate::tools::browser::placed(&ctx.session_id, name, &input));
     if pre.permission_decision.as_deref() == Some("allow") && matches!(decision, Decision::Ask(_)) {
         decision = Decision::Allow;
     }
@@ -787,13 +827,14 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
                 crate::dictate::wait_until_finished();
                 let _ = tx.send(crate::agent::AgentEvent::PromptActive(true));
             }
-            let choice = ctx.prompter.ask_permission(name, &input, &reason);
+            let shown = crate::tools::browser::shown(&ctx.session_id, name, &input).await;
+            let choice = ctx.prompter.ask_permission(name, &shown, &reason);
             if let Some(tx) = &ctx.event_tx {
                 let _ = tx.send(crate::agent::AgentEvent::PromptActive(false));
             }
             match choice {
                 PermissionChoice::Allow => {}
-                PermissionChoice::AllowAlways => ctx.permissions.remember_session(name, &input),
+                PermissionChoice::AllowAlways => ctx.permissions.remember_session(name, &shown),
                 PermissionChoice::DenyWithFeedback(feedback) => return ToolOutcome::err(crate::ui::denial_message(name, Some(&feedback))),
                 _ => return ToolOutcome::err(crate::ui::denial_message(name, None)),
             }

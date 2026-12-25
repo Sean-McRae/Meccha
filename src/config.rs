@@ -55,6 +55,9 @@ impl FromStr for Protocol {
 pub enum PermissionMode {
     Default,
     AcceptEdits,
+    /// Edits and commands in this folder run without asking, the commands in
+    /// the OS sandbox (see `tools::sandbox`); anything more asks.
+    Sandbox,
     Plan,
     BypassPermissions,
     DontAsk,
@@ -67,15 +70,22 @@ impl Default for PermissionMode {
 }
 
 impl PermissionMode {
-    /// The mode Shift+Tab switches to: default → accept edits → plan
-    /// (→ bypass when the session allows it) → default.
-    pub fn next(self, bypass_allowed: bool) -> PermissionMode {
+    /// The mode Shift+Tab switches to: default → accept edits → sandbox
+    /// (where this system has one) → plan (→ bypass when the session allows
+    /// it) → default.
+    pub fn next(self, bypass_allowed: bool, sandbox: impl FnOnce() -> bool) -> PermissionMode {
         match self {
             PermissionMode::Default => PermissionMode::AcceptEdits,
-            PermissionMode::AcceptEdits => PermissionMode::Plan,
+            PermissionMode::AcceptEdits if sandbox() => PermissionMode::Sandbox,
+            PermissionMode::AcceptEdits | PermissionMode::Sandbox => PermissionMode::Plan,
             PermissionMode::Plan if bypass_allowed => PermissionMode::BypassPermissions,
             _ => PermissionMode::Default,
         }
+    }
+
+    /// Files in the workspace are edited without asking.
+    pub fn edits_freely(self) -> bool {
+        matches!(self, PermissionMode::AcceptEdits | PermissionMode::Sandbox)
     }
 }
 
@@ -84,6 +94,7 @@ impl fmt::Display for PermissionMode {
         match self {
             PermissionMode::Default => f.write_str("default"),
             PermissionMode::AcceptEdits => f.write_str("acceptEdits"),
+            PermissionMode::Sandbox => f.write_str("sandbox"),
             PermissionMode::Plan => f.write_str("plan"),
             PermissionMode::BypassPermissions => f.write_str("bypassPermissions"),
             PermissionMode::DontAsk => f.write_str("dontAsk"),
@@ -103,13 +114,14 @@ impl FromStr for PermissionMode {
         match normalized.as_str() {
             "default" | "normal" => Ok(PermissionMode::Default),
             "acceptedits" | "accept" | "autoedit" => Ok(PermissionMode::AcceptEdits),
+            "sandbox" | "sandboxed" => Ok(PermissionMode::Sandbox),
             "plan" | "planning" => Ok(PermissionMode::Plan),
             "bypasspermissions" | "bypass" | "yolo" | "dangerous" => {
                 Ok(PermissionMode::BypassPermissions)
             }
             "dontask" | "noask" => Ok(PermissionMode::DontAsk),
             other => Err(anyhow!(
-                "unknown permission mode '{other}' (expected default, acceptEdits, plan, bypassPermissions, dontAsk)"
+                "unknown permission mode '{other}' (expected default, acceptEdits, sandbox, plan, bypassPermissions, dontAsk)"
             )),
         }
     }
@@ -417,8 +429,18 @@ pub struct AppConfigFile {
     pub permission_mode: Option<PermissionMode>,
     #[serde(default)]
     pub theme: Option<String>,
+    /// The canvas: "theme", a name or `#rrggbb`; none is the terminal's own.
     #[serde(default)]
     pub background: Option<String>,
+    /// "light" or "dark"; "auto" (the default) follows the terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_mode: Option<String>,
+    /// How much moves: `full`, `subtle` or `off` (see `crate::motion`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<String>,
+    /// Plain lines without boxes or a running clock, for a screen reader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_reader: Option<bool>,
     /// How many agents may work at once: "auto" (measure the model) or a number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_parallel_agents: Option<serde_json::Value>,
@@ -439,6 +461,10 @@ pub struct AppConfigFile {
     /// object, kept as raw JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub polish: Option<serde_json::Value>,
+    /// Open the real things a request rests on before work starts
+    /// (`crate::first_look`); on unless set to false.
+    #[serde(rename = "lookFirst", default, skip_serializing_if = "Option::is_none")]
+    pub look_first: Option<bool>,
     /// Voice (`crate::dictate::Settings`: on, microphone, language, send,
     /// animation), kept as raw JSON. Only ever read from this file, never
     /// from a project's settings.
@@ -531,6 +557,14 @@ pub fn update_app_config(change: impl FnOnce(&mut AppConfigFile)) -> Result<()> 
 }
 
 pub fn update_app_config_at(path: &Path, change: impl FnOnce(&mut AppConfigFile)) -> Result<()> {
+    let _lock = lock_beside(path)?;
+    let mut config = load_app_config_at(path).context("the config was left unchanged; fix or remove it first")?;
+    change(&mut config);
+    save_app_config_at(path, &config)
+}
+
+/// An exclusive lock for changing the file at `path`, held until it drops.
+fn lock_beside(path: &Path) -> Result<std::fs::File> {
     use std::os::unix::io::AsRawFd as _;
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
@@ -545,9 +579,48 @@ pub fn update_app_config_at(path: &Path, change: impl FnOnce(&mut AppConfigFile)
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(std::io::Error::last_os_error()).with_context(|| format!("locking {}", path.display()));
     }
-    let mut config = load_app_config_at(path).context("the config was left unchanged; fix or remove it first")?;
-    change(&mut config);
-    save_app_config_at(path, &config)
+    Ok(lock)
+}
+
+/// Set one key of a JSON object (`["memory", "keepMethods"]`), or with
+/// `None` take it out, and the objects it leaves empty.
+pub fn set_json_key(root: &mut serde_json::Value, path: &[&str], value: Option<serde_json::Value>) -> Result<()> {
+    let Some((key, rest)) = path.split_first() else { return Ok(()) };
+    if root.is_null() {
+        *root = serde_json::json!({});
+    }
+    let object = root.as_object_mut().ok_or_else(|| anyhow!("\"{key}\" would have to be inside an object"))?;
+    if rest.is_empty() {
+        match value {
+            Some(value) => drop(object.insert(key.to_string(), value)),
+            None => drop(object.shift_remove(*key)),
+        }
+    } else if value.is_some() || object.contains_key(*key) {
+        let child = object.entry(key.to_string()).or_insert(serde_json::Value::Null);
+        set_json_key(child, rest, value)?;
+        if child.as_object().is_some_and(|o| o.is_empty()) {
+            object.shift_remove(*key);
+        }
+    }
+    Ok(())
+}
+
+/// Change one key of the user's own `settings.json` in `config_dir`, and
+/// leave the rest as it is. A file that is not valid JSON is not touched.
+pub fn update_user_settings(config_dir: &Path, key: &[&str], value: Option<serde_json::Value>) -> Result<()> {
+    let path = config_dir.join("settings.json");
+    // A link (into a folder of dotfiles) stays one.
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    let _lock = lock_beside(&path)?;
+    let mut settings = match std::fs::read_to_string(&path) {
+        Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text).with_context(|| format!("{} is not valid JSON, so it was left unchanged", path.display()))?,
+        Ok(_) => serde_json::json!({}),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+    };
+    set_json_key(&mut settings, key, value)?;
+    let text = serde_json::to_string_pretty(&settings)?;
+    crate::durable::write_atomic(&path, format!("{text}\n").as_bytes(), None).with_context(|| format!("writing {}", path.display()))
 }
 
 /// The host of an address, lower case (`""` when there is none).
@@ -751,6 +824,22 @@ pub fn resolve_user_path(raw: &str, cwd: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_key_of_the_users_settings_changes_and_the_rest_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let read = || std::fs::read_to_string(&file).unwrap();
+        update_user_settings(dir.path(), &["memory", "keepMethods"], Some(serde_json::json!(false))).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&read()).unwrap(), serde_json::json!({"memory": {"keepMethods": false}}));
+        std::fs::write(&file, r#"{"zeta": 1, "memory": {"keepMethods": false, "viewNotes": 3}, "hooks": {}}"#).unwrap();
+        update_user_settings(dir.path(), &["memory", "keepMethods"], None).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&read()).unwrap().to_string(), r#"{"zeta":1,"memory":{"viewNotes":3},"hooks":{}}"#);
+        // What cannot be read is not overwritten.
+        std::fs::write(&file, "{ // mine\n}").unwrap();
+        assert!(update_user_settings(dir.path(), &["memory", "keepMethods"], None).is_err());
+        assert_eq!(read(), "{ // mine\n}");
+    }
 
     #[test]
     fn keys_that_do_nothing_are_named_and_kept_when_the_file_is_saved() {

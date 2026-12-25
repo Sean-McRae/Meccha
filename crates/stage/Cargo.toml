@@ -1,0 +1,15 @@
+[package]
+name = "meccha-stage"
+description = "The bottom of the terminal: a live region of cells, one clock, text widths and clean text"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+unicode-segmentation = "=1.14.0"
+unicode-width = "=0.1.14"
+
+[dev-dependencies]
+rand = "=0.10.5"
+vt100 = "=0.18.1"

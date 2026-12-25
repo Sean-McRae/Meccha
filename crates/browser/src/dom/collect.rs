@@ -347,7 +347,9 @@ pub fn is_valid_target(t: &TargetInfo, include_iframes: bool, include_chrome_err
         || (url.starts_with("chrome-error://") && include_chrome_error)
         || url == "about:blank"
         || url.starts_with("http://")
-        || url.starts_with("https://");
+        || url.starts_with("https://")
+        // One that may not be opened never gets this far (`net::files`).
+        || url.starts_with("file://");
     let mut type_allowed = false;
     if matches!(t.kind.as_str(), "page" | "tab") {
         type_allowed = true;

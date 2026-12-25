@@ -12,15 +12,19 @@
 //! (error, timeout, an answer that drops a detail or balloons) sends the
 //! original unchanged.
 //!
-//! [`polish_message`] is the one entry point for every caller: the composer,
-//! steers, mission steers, and agent-to-agent asks
-//! ([`PolishKind::AgentAsk`]). It uses whatever model the caller runs on
-//! (or `polish.model` from the config), through the ordinary provider client,
-//! so it works with any provider.
+//! [`polish_message`] is the one entry point for every caller: the composer
+//! and agent-to-agent asks ([`PolishKind::AgentAsk`]). It uses whatever model
+//! the caller runs on (or `polish.model` from the config), through the
+//! ordinary provider client, so it works with any provider. It goes out as a
+//! side call: on its own slot, without reasoning where the model's profile
+//! can turn it off.
+//!
+//! What is typed while an agent works is delivered as typed, at once.
 
 use crate::config::AppConfigFile;
 use crate::provider::{Block, ChatRequest, Message, ProviderClient};
 use crate::runtime::Runtime;
+use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Mutex;
@@ -57,7 +61,7 @@ impl PolishMode {
 }
 
 /// Settings from the config's `polish` key: a mode string, or
-/// `{"mode": "on", "model": "small", "timeoutSecs": 15, "steers": true}`.
+/// `{"mode": "on", "model": "small", "timeoutSecs": 4}`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PolishSettings {
     pub mode: PolishMode,
@@ -65,17 +69,15 @@ pub struct PolishSettings {
     /// provider's `small_model`. Anything else: that model id.
     pub model: Option<String>,
     pub timeout: Duration,
-    /// Also polish messages sent while the agent works, and mission steers.
-    pub steers: bool,
 }
 
-pub const DEFAULT_TIMEOUT_SECS: u64 = 15;
-/// Steers wait for the next step anyway; they get a shorter budget.
-pub const STEER_TIMEOUT_SECS: u64 = 10;
+/// The longest a prompt waits for its rewrite. One that takes longer is not
+/// worth the wait: the original is what counts, and it goes out as typed.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 4;
 
 impl Default for PolishSettings {
     fn default() -> Self {
-        Self { mode: PolishMode::On, model: None, timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS), steers: true }
+        Self { mode: PolishMode::On, model: None, timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS) }
     }
 }
 
@@ -101,9 +103,6 @@ impl PolishSettings {
                     .map(str::to_string);
                 if let Some(secs) = map.get("timeoutSecs").and_then(Value::as_u64) {
                     settings.timeout = Duration::from_secs(secs.clamp(1, 300));
-                }
-                if let Some(steers) = map.get("steers").and_then(Value::as_bool) {
-                    settings.steers = steers;
                 }
             }
             _ => {}
@@ -132,15 +131,15 @@ pub fn settings(app: &AppConfigFile) -> PolishSettings {
 /// Switch the mode now and save it, keeping any other `polish` keys.
 pub fn set_mode(mode: PolishMode) -> anyhow::Result<()> {
     *MODE_OVERRIDE.lock().unwrap_or_else(|p| p.into_inner()) = Some(mode);
-    let mut app = crate::config::load_app_config().unwrap_or_default();
-    app.polish = Some(match app.polish.take() {
-        Some(Value::Object(mut map)) => {
-            map.insert("mode".to_string(), Value::String(mode.name().to_string()));
-            Value::Object(map)
-        }
-        _ => Value::String(mode.name().to_string()),
-    });
-    crate::config::save_app_config(&app)
+    crate::config::update_app_config(|app| {
+        app.polish = Some(match app.polish.take() {
+            Some(Value::Object(mut map)) => {
+                map.insert("mode".to_string(), Value::String(mode.name().to_string()));
+                Value::Object(map)
+            }
+            _ => Value::String(mode.name().to_string()),
+        })
+    })
 }
 
 /// Who wrote the message and who reads it.
@@ -148,8 +147,6 @@ pub fn set_mode(mode: PolishMode) -> anyhow::Result<()> {
 pub enum PolishKind {
     /// A person's prompt to the agent.
     Prompt,
-    /// A person's message while the agent works (or to a running mission).
-    Steer,
     /// One agent asking another (the `Talk` tool).
     AgentAsk,
     /// An agent's message rewritten for a person: plain words, outcome first.
@@ -355,13 +352,14 @@ Keep:
 - The intent and the scope exactly. Never add requirements, steps, files, tests, or preferences the message does not state or clearly imply, and never drop one.
 - Every concrete detail verbatim: names, paths, @mentions, [[code N]] and [Pasted text #N] placeholders, commands, code, numbers, versions, URLs, error text, quoted text. A placeholder stands for content the agent receives in full: copy it exactly and never treat that content as missing.
 - Priority and certainty as expressed (\"maybe\", \"if possible\", \"must\", \"first\", \"urgent\"). Convey frustration as plain urgency, never as profanity.
+- How close, how exact and how much the person wants it: a loose wish stays loose, one thing stays one thing.
 - The writer's voice: first person, addressed to the agent (\"Fix…\", \"I want…\").
 - The outcome the person wants to end up with (an answer, an approach, a decision, a change, a finished thing), judged from the whole message and its context however it is worded: make the wording clearer, never turn one kind of outcome into another.
 
 Translate:
 - State lay or vague wording in the precise terms an expert in this request's field would use, whatever the field (infer it from the message, conversation, and project). Use a term only when it makes the meaning sharper, never for show.
 - Vague asks (\"make it better\", \"try harder\", \"fix it\", \"clean this up\"): name what \"it\" is and what \"better\" most plausibly means here, from what just happened in the conversation and the project, as concrete criteria. \"Better\" means better at what it already does (correctness, robustness, clarity, speed), not new features: when a vague ask could be read as licence to expand scope, say it stays within what exists.
-- Resolve references (\"it\", \"that file\", \"like before\") from the context, only when the context settles them; write the resolved name.
+- Resolve references (\"it\", \"that file\", \"like before\") from the context, only when the context settles them; write the resolved name. Never name a file, function or cause that neither the message nor the conversation names: you have not seen the project, and the agent finds the place itself.
 - When something cannot be resolved, do not guess: keep it as written and end with \"Open question: …\" (one line per question) for the agent to settle or ask.
 - Fix spelling, grammar, and run-on sentences.
 
@@ -375,15 +373,13 @@ Message: \"fix teh typo in readme its recieve\"
 Reply: Fix the misspelling \"recieve\" in the README.
 Context: the agent just made the CLI's error messages print stack traces. Message: \"make it better\"
 Reply: Improve the CLI's error messages: show a one-line, human-readable cause and the action to take, and keep the stack trace out of default output.
-Context: the project has utils/dates.py. Message: \"the date stuff is kinda bad make it better\"
-Reply: Improve utils/dates.py: fix correctness bugs and edge cases in the existing functions; do not add new functions unless asked.
+Message: \"the date stuff is kinda bad make it better\"
+Reply: Improve the date handling: fix correctness bugs and edge cases in the existing functions; do not add new functions unless asked.
 Message: \"try harder\" (no earlier context)
 Reply: Try again with a more thorough approach.
 Open question: What fell short in the last attempt?";
 
 const AGENT_ASK: &str = "This message is one agent's request to another agent that does not share its conversation. Make it self-contained: name the files, symbols, and facts it relies on (from the context), and say what answer or result is wanted. Keep it as short as the request allows.";
-
-const STEER: &str = "This message was sent while the agent was already working, to steer it. Keep it a steer: say what to change, stop, or add, relative to the work in progress.";
 
 const PLAIN: &str = "You rewrite an AI agent's message for the person it works for, in plain words. Lead with the outcome in one sentence, then only what the person needs: what changed, what is left, what they must decide. Keep every path, number, command, and name exactly; add no claims, no praise, no preamble. Never longer than the original; usually much shorter. Reply with only the rewritten message.";
 
@@ -432,9 +428,9 @@ pub fn context_from(cwd: &Path, messages: &[Message]) -> String {
     }
     turns.reverse();
     let mut out = format!("Project directory: {project}\n");
-    let files = project_files(cwd, 80);
-    if !files.is_empty() {
-        out.push_str(&format!("Project files (some): {}\n", files.join(", ")));
+    let kinds = file_kinds(cwd);
+    if !kinds.is_empty() {
+        out.push_str(&format!("It holds: {}\n", kinds.join(", ")));
     }
     if turns.is_empty() {
         out.push_str("Conversation so far: none (this is the first message).\n");
@@ -448,25 +444,36 @@ pub fn context_from(cwd: &Path, messages: &[Message]) -> String {
     out
 }
 
-/// Up to `max` project files, shallow first (ignore rules honored), so
-/// "the stats thing" can be resolved to `stats.py`.
-fn project_files(cwd: &Path, max: usize) -> Vec<String> {
+/// What kinds of files the project holds, most common first (`14 py, 3 md`;
+/// ignore rules honored): enough to tell the field. Names are left out on
+/// purpose: a translator that sees them points the agent at the one that
+/// sounds right, without having read it.
+fn file_kinds(cwd: &Path) -> Vec<String> {
     if cwd.parent().is_none() || cwd == crate::config::home_dir() {
         return Vec::new();
     }
-    let mut files: Vec<(usize, String)> = ignore::WalkBuilder::new(cwd)
+    let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
+    ignore::WalkBuilder::new(cwd)
         .max_depth(Some(3))
         .build()
         .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().map(|t| t.is_file()).unwrap_or(false))
-        .filter_map(|entry| {
-            let rel = entry.path().strip_prefix(cwd).ok()?.to_string_lossy().replace('\\', "/");
-            Some((entry.depth(), rel))
-        })
+        .filter(|entry| entry.file_type().is_some_and(|t| t.is_file()))
         .take(2_000)
-        .collect();
-    files.sort();
-    files.into_iter().take(max).map(|(_, path)| path).collect()
+        .filter_map(|entry| entry.path().extension().map(|e| e.to_string_lossy().to_ascii_lowercase()))
+        .for_each(|kind| *kinds.entry(kind).or_default() += 1);
+    let mut kinds: Vec<(usize, String)> = kinds.into_iter().map(|(kind, count)| (count, kind)).collect();
+    kinds.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    kinds.into_iter().take(6).map(|(count, kind)| format!("{count} {kind}")).collect()
+}
+
+/// A file the rewrite names that neither the message nor the context does.
+fn invented_file(rewrite: &str, message: &str, context: &str) -> Option<String> {
+    let known = format!("{message}\n{context}").to_ascii_lowercase();
+    concrete_details(rewrite).into_iter().find(|detail| {
+        let name = detail.trim_start_matches('@').rsplit(['/', '\\']).next().unwrap_or(detail).to_ascii_lowercase();
+        let stem = name.rsplit_once('.').map_or(name.as_str(), |(stem, _)| stem);
+        !detail.contains(char::is_whitespace) && !detail.contains("://") && has_extension(&name) && !known.contains(stem)
+    })
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -514,7 +521,6 @@ pub fn build_request(model: &str, kind: PolishKind, held: &str, context: &str) -
     let (system, instruction) = match kind {
         PolishKind::PlainSummary => (PLAIN.to_string(), String::new()),
         PolishKind::Prompt => (SYSTEM.to_string(), scale_rule(held)),
-        PolishKind::Steer => (SYSTEM.to_string(), format!("{STEER}\n{}", scale_rule(held))),
         PolishKind::AgentAsk => (SYSTEM.to_string(), format!("{AGENT_ASK}\n{}", scale_rule(held))),
     };
     let mut user = format!("<context>\n{}</context>\n", context.trim_end_matches('\n').to_string() + "\n");
@@ -724,11 +730,15 @@ pub async fn polish_with(
 ) -> PolishOutcome {
     let (held, blocks) = hold_code(text.trim());
     let request = build_request(model, kind, &held, context);
-    match tokio::time::timeout(timeout, provider.complete(&request)).await {
+    let options = crate::models::side::separate_options(None);
+    match tokio::time::timeout(timeout, provider.stream_with_options(&request, options, &|_| {}, &|_| {})).await {
         Err(_) => PolishOutcome::Failed(format!("no answer in {}s", timeout.as_secs())),
         Ok(Err(err)) => PolishOutcome::Failed(short_error(&err)),
         Ok(Ok(response)) => match accept_reply(&held, &blocks, &response.text(), kind) {
-            Ok(Some(polished)) => PolishOutcome::Polished { polished },
+            Ok(Some(polished)) => match invented_file(&polished, text, context) {
+                Some(file) => PolishOutcome::Failed(format!("the rewrite named {file}, which you did not")),
+                None => PolishOutcome::Polished { polished },
+            },
             Ok(None) => PolishOutcome::Unchanged,
             Err(reason) => PolishOutcome::Failed(reason),
         },
@@ -745,13 +755,23 @@ fn short_error(err: &anyhow::Error) -> String {
 
 /// The entry point: polish `text` of `kind` for an agent running `runtime`
 /// on `session_model`, with `recent` as its conversation. Honors the
-/// `polish` settings (mode, model, timeout, steers) and the skip rules, and
+/// `polish` settings (mode, model, timeout) and the skip rules, and
 /// never fails: anything but `Polished` means send the original.
 ///
 /// Agent-to-agent callers (`Talk`): `polish_message(&runtime, &model,
 /// PolishKind::AgentAsk, &ask, &messages)`, then send
 /// [`for_agent`]`(polished, ask)`.
-pub async fn polish_message(
+pub fn polish_message<'a>(
+    runtime: &'a Runtime,
+    session_model: &'a str,
+    kind: PolishKind,
+    text: &'a str,
+    recent: &'a [Message],
+) -> BoxFuture<'a, PolishOutcome> {
+    Box::pin(polish_message_unboxed(runtime, session_model, kind, text, recent))
+}
+
+async fn polish_message_unboxed(
     runtime: &Runtime,
     session_model: &str,
     kind: PolishKind,
@@ -761,7 +781,6 @@ pub async fn polish_message(
     let settings = settings(&runtime.app_config);
     let wanted = match kind {
         PolishKind::Prompt | PolishKind::AgentAsk => settings.mode != PolishMode::Off,
-        PolishKind::Steer => settings.mode != PolishMode::Off && settings.steers,
         PolishKind::PlainSummary => true,
     };
     if !wanted {
@@ -774,12 +793,8 @@ pub async fn polish_message(
         Some(choice) => runtime.model_for(Some(choice)),
         None => session_model.to_string(),
     };
-    let timeout = match kind {
-        PolishKind::Steer => settings.timeout.min(Duration::from_secs(STEER_TIMEOUT_SECS)),
-        _ => settings.timeout,
-    };
     let context = context_from(&runtime.cwd, recent);
-    polish_with(&runtime.provider, &model, kind, text, &context, timeout).await
+    polish_with(&runtime.provider, &model, kind, text, &context, settings.timeout).await
 }
 
 /// The block that carries the original next to a polished prompt. It opens
@@ -792,13 +807,10 @@ pub fn original_block(original: &str) -> String {
     )
 }
 
-/// One string carrying both: for steers, mission steers and agent asks.
+/// One string carrying both: for agent asks.
 pub fn for_agent(polished: &str, original: &str) -> String {
     format!("{}\n\n{}", polished.trim(), original_block(original))
 }
-
-/// Prefix of the agent notice that shows a polished steer under its echo.
-pub const POLISHED_NOTICE: &str = "Polished ▸ ";
 
 /// `⎿  Polished · <text>` under the echo: the first lines of what was sent,
 /// muted, with the rest behind the transcript viewer.
@@ -845,7 +857,7 @@ mod tests {
         }
         assert_eq!(skip_reason("Run `cargo test` and report the failures.", PolishKind::Prompt), Some(Skip::Clean));
         assert_eq!(
-            skip_reason("Add a --json flag to the status command in src/cli.rs.", PolishKind::Steer),
+            skip_reason("Add a --json flag to the status command in src/cli.rs.", PolishKind::Prompt),
             Some(Skip::Clean)
         );
         assert_eq!(skip_reason(&"x".repeat(MAX_POLISH_CHARS + 1), PolishKind::Prompt), Some(Skip::Large));
@@ -918,8 +930,6 @@ mod tests {
         assert!(request.system.contains("Open question"));
         assert!(request.system.contains("expert in this request's field"));
         assert!(request.tools.is_empty());
-        let steer = build_request("m", PolishKind::Steer, "stop that", &context);
-        assert!(steer.messages[0].text().contains("steer it"));
         let ask = build_request("m", PolishKind::AgentAsk, "what did u find in the parser", &context);
         assert!(ask.messages[0].text().contains("self-contained"));
         let wrapped = for_agent("Fix the parser.", "fix teh parser");
@@ -939,7 +949,7 @@ mod tests {
         assert_eq!(skip_reason(slop, PolishKind::Prompt), None);
         assert_eq!(task_scale(slop), Scale::Small);
         let context = context_from(dir.path(), &[]);
-        assert!(context.contains("stats.py"), "{context}");
+        assert!(context.contains("1 py") && !context.contains("stats"), "{context}");
         let request = build_request("m", PolishKind::Prompt, slop, &context);
         let body = request.messages[0].text();
         assert!(body.contains("one or two plain sentences") && body.contains("No list"), "{body}");
@@ -1016,6 +1026,18 @@ mod tests {
     }
 
     #[test]
+    fn a_rewrite_may_not_point_at_a_file_nobody_named() {
+        let message = "discount codes are broken, a mug shud be 17.99 but i get 17.10";
+        let context = "Project directory: shop\nConversation so far: none";
+        let guess = "Fix the discount logic in shop/discounts.py so a mug costs 17.99, not 17.10.";
+        assert_eq!(invented_file(guess, message, context).as_deref(), Some("shop/discounts.py"));
+        assert_eq!(invented_file("Fix the discount codes: a mug should cost 17.99, not 17.10 (e.g. see https://x.io/a.html).", message, context), None);
+        // Named by the message (without its extension) or by the conversation.
+        assert_eq!(invented_file("Fix the typo in README.md.", "fix teh typo in readme", context), None);
+        assert_eq!(invented_file("Speed up src/a.rs.", "make it faster", "assistant: [Read src/a.rs]"), None);
+    }
+
+    #[test]
     fn code_blocks_are_held_out_of_the_translation_and_restored() {
         let original = "why does this crash\n```rust\nfn main() { let v: Vec<u8> = vec![]; v[0]; }\n```\nidk";
         let (held, blocks) = hold_code(original);
@@ -1056,12 +1078,11 @@ mod tests {
         assert_eq!(PolishSettings::from_value(None), PolishSettings::default());
         assert_eq!(PolishSettings::default().mode, PolishMode::On);
         assert_eq!(PolishSettings::from_value(Some(&Value::String("off".into()))).mode, PolishMode::Off);
-        let object = serde_json::json!({"mode": "preview", "model": "small", "timeoutSecs": 5, "steers": false});
+        let object = serde_json::json!({"mode": "preview", "model": "small", "timeoutSecs": 5});
         let parsed = PolishSettings::from_value(Some(&object));
         assert_eq!(parsed.mode, PolishMode::Preview);
         assert_eq!(parsed.model.as_deref(), Some("small"));
         assert_eq!(parsed.timeout, Duration::from_secs(5));
-        assert!(!parsed.steers);
         let inherit = serde_json::json!({"model": "inherit"});
         assert_eq!(PolishSettings::from_value(Some(&inherit)).model, None);
     }
@@ -1077,8 +1098,12 @@ mod tests {
     }
 
     fn client(url: &str) -> ProviderClient {
+        client_speaking(crate::config::Protocol::Anthropic, url)
+    }
+
+    fn client_speaking(protocol: crate::config::Protocol, url: &str) -> ProviderClient {
         let config = crate::config::ProviderConfig {
-            protocol: crate::config::Protocol::Anthropic,
+            protocol,
             base_url: url.to_string(),
             model: "test".to_string(),
             auth: Some("none".to_string()),
@@ -1110,6 +1135,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rewrite_is_a_side_call_without_reasoning() {
+        use crate::mock_server::OpenAiReply;
+        let server = MockServer::start(vec![Reply::OpenAi(OpenAiReply::text("Fix the failing build."))]).await;
+        let client = client_speaking(crate::config::Protocol::Openai, &server.url);
+        let outcome = polish_with(&client, "qwen3-32b", PolishKind::Prompt, "fix the build pls", "", Duration::from_secs(5)).await;
+        assert_eq!(outcome.polished(), Some("Fix the failing build."));
+        let body = server.bodies.lock().unwrap()[0].clone();
+        assert_eq!(body["chat_template_kwargs"], serde_json::json!({"enable_thinking": false}), "{body}");
+        assert_eq!(client.models.call_totals().side, 1);
+    }
+
+    #[tokio::test]
     async fn errors_and_timeouts_send_the_original() {
         let server = MockServer::start(vec![Reply::Status { code: 401, headers: vec![], body: "{\"error\":{\"message\":\"bad key\"}}".into() }]).await;
         let outcome = polish_with(&client(&server.url), "test", PolishKind::Prompt, "make it better", "", Duration::from_secs(5)).await;
@@ -1136,9 +1173,5 @@ mod tests {
         let done = polish_message(&runtime, "test", PolishKind::Prompt, "make it better", &[]).await;
         assert_eq!(done.polished(), Some("Make the CLI's error messages clearer."));
         assert_eq!(server.hits.load(std::sync::atomic::Ordering::SeqCst), 1);
-        // Steers can be left alone while prompts are polished.
-        runtime.app_config.polish = Some(serde_json::json!({"mode": "on", "steers": false}));
-        let steer = polish_message(&runtime, "test", PolishKind::Steer, "stop that and do the other thing", &[]).await;
-        assert_eq!(steer, PolishOutcome::Skipped(Skip::Off));
     }
 }

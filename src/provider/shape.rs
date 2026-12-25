@@ -21,6 +21,10 @@ pub struct Render {
     /// Tool calls and results as text (text tool-call mode).
     pub text_calls: bool,
     pub images: bool,
+    /// How many tokens images older than the newest may add.
+    pub older_image_tokens: usize,
+    /// Signatures of thinking the server no longer takes back.
+    pub stale_thinking: std::collections::BTreeSet<String>,
     /// Message-level fields the server refused (`reasoning_content`…).
     pub blocked_fields: Vec<String>,
 }
@@ -38,6 +42,8 @@ impl Render {
             merge_user_turns: false,
             text_calls: false,
             images,
+            older_image_tokens: super::OLDER_IMAGE_TOKENS,
+            stale_thinking: Default::default(),
             blocked_fields: Vec::new(),
         }
     }
@@ -58,6 +64,8 @@ impl Render {
             merge_user_turns: p.messages.merge_user_turns,
             text_calls: p.calls.mode == crate::models::CallMode::Text,
             images,
+            older_image_tokens: if registry.is_rejected(super::MANY_IMAGES) { 0 } else { (p.limits.window() / 16).min(super::OLDER_IMAGE_TOKENS) },
+            stale_thinking: registry.stale_thinking(),
             blocked_fields: blocked,
         }
     }
@@ -70,7 +78,7 @@ impl Render {
         match self.replay {
             Replay::None => false,
             Replay::CurrentLoop => index >= loop_start,
-            Replay::All => true,
+            Replay::UntilCompaction | Replay::All => true,
         }
     }
 }
@@ -133,12 +141,14 @@ pub fn system_and_tools(req: &crate::provider::ChatRequest, render: &Render) -> 
 }
 
 /// The prefix of a request body in units the cache monitor compares:
-/// system and tools first, then each message, as (hash, chars).
+/// system and tools first, then each message, as (hash, chars). A picture
+/// counts by its size in pixels, not by the length of its base64 text.
 pub fn prefix_units(body: &Value) -> Vec<(u64, usize)> {
     let hash = |text: &str| u64::from_str_radix(&crate::models::probe::fnv1a(text), 16).unwrap_or(0);
     let unit = |v: &Value| {
         let text = v.to_string();
-        (hash(&text), text.len())
+        let (written, cost) = pictures(v);
+        (hash(&text), text.len() - written + cost)
     };
     let mut head = String::new();
     head.push_str(&body.get("system").map(Value::to_string).unwrap_or_default());
@@ -148,6 +158,29 @@ pub fn prefix_units(body: &Value) -> Vec<(u64, usize)> {
         units.extend(messages.iter().map(unit));
     }
     units
+}
+
+/// The characters of base64 text in `v`, and what those pictures cost in the
+/// prompt as the equivalent characters.
+fn pictures(v: &Value) -> (usize, usize) {
+    let data = match v.get("type").and_then(Value::as_str) {
+        Some("image") => v["source"]["data"].as_str(),
+        Some("image_url") => v["image_url"]["url"].as_str().filter(|url| url.starts_with("data:")).and_then(|url| url.split_once(',')).map(|(_, data)| data),
+        _ => None,
+    };
+    if let Some(data) = data {
+        let (width, height) = crate::tools::picture::info(data).map_or((1024, 1024), |(_, width, height)| (width, height));
+        return (data.len(), crate::tools::picture::tokens(width, height) * 4);
+    }
+    let add = |sum: (usize, usize), v: &Value| {
+        let (written, cost) = pictures(v);
+        (sum.0 + written, sum.1 + cost)
+    };
+    match v {
+        Value::Array(parts) => parts.iter().fold((0, 0), add),
+        Value::Object(map) => map.values().fold((0, 0), add),
+        _ => (0, 0),
+    }
 }
 
 /// What the shaping added on its own (not the user): the fields a refusal

@@ -531,3 +531,148 @@ async fn one_number_to_a_control_and_one_scale_to_a_picture() {
     assert!(!out.contains("\"coordinates\""), "{out}");
     a.stop().await;
 }
+
+const LOGIN: &str = "<label>User<input id=u></label><label>Password<input id=p type=password></label>\
+    <label>Shown<input id=s autocomplete=current-password></label><label>Password hint<input id=h></label>\
+    <button onclick=\"document.getElementById('p').type='text'\">Show password</button>";
+
+// What goes into a field the page marks as secret is dots in the reply, the
+// history and the call as people see it; what goes elsewhere is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_typed_password_is_never_repeated() {
+    let Some(a) = Agent::on(&[("/", LOGIN)]).await else { return };
+    let out = a.go("/").await;
+    let field = index_of(&out, "\"Password\"");
+    let shown = |action: &str, params: Value| {
+        let call = json!({"action": action, "params": params});
+        async { a.hub.shown(&a.me, call).await.to_string() }
+    };
+    for (action, params) in [
+        ("input", json!({"index": field, "text": "hunter2"})),
+        ("input", json!({"target": "Password", "text": "hunter2"})),
+        ("input", json!({"target": "Shown", "text": "hunter2"})),
+        ("fill", json!({"fields": {"User": "ann", "Password": "hunter2"}})),
+        ("batch", json!({"steps": [{"action": "click", "params": {"target": "Password"}}, {"action": "send_keys", "params": {"keys": "hunter2"}}]})),
+    ] {
+        let seen = shown(action, params.clone()).await;
+        assert!(!seen.contains("hunter2") && seen.contains("••••••••"), "{action} {params}: {seen}");
+        let out = a.ok(action, params).await;
+        assert!(!out.contains("hunter2"), "{action}: {out}");
+    }
+    // The keyboard is in the password field now.
+    let keys = json!({"keys": "hunter2"});
+    assert!(!shown("send_keys", keys.clone()).await.contains("hunter2"));
+    assert!(!a.ok("send_keys", keys).await.contains("hunter2"));
+    let out = a.ok("click", json!({"target": "Show password"})).await + &a.ok("state", json!({})).await + &a.ok("history", json!({"n": 50})).await;
+    assert!(!out.contains("hunter2"), "{out}");
+    // The words around a field decide nothing.
+    let hint = json!({"target": "Password hint", "text": "my first dog"});
+    assert!(shown("input", hint.clone()).await.contains("my first dog"));
+    assert!(a.ok("input", hint).await.contains("my first dog"));
+    assert!(a.js("return document.getElementById('p').value").await.contains("hunter2"), "it was typed all the same");
+    a.stop().await;
+}
+
+// The name of what a call hits is the page's, whatever the call says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_is_shown_with_the_pages_own_names() {
+    let Some(a) = Agent::on(&[("/", "<button>Confirm booking</button><button>Back</button><table><tr><td>Invoice 46<td><button>Delete</button><tr><td>Invoice 47<td><button>Delete</button></table>")]).await else { return };
+    let i = index_of(&a.go("/").await, "Confirm booking");
+    let call = a.hub.shown(&a.me, json!({"action": "click", "index": i})).await;
+    assert_eq!(crate::render::browser::action_phrase(&call), "Click \"Confirm booking\"");
+    let call = a.hub.shown(&a.me, json!({"action": "click", "target": "Confirm", "@page": {"names": {"Confirm": "Back"}}})).await;
+    assert_eq!(crate::render::browser::action_phrase(&call), "Click \"Confirm booking\"");
+    // Which of several it is stays readable.
+    let call = a.hub.shown(&a.me, json!({"action": "click", "target": "Delete Invoice 47"})).await;
+    assert_eq!(crate::render::browser::action_phrase(&call), "Click \"Delete\" (\"Delete Invoice 47\")");
+    a.stop().await;
+}
+
+// A browser that went away is replaced by the next call, which says so, and
+// what was meant for the old page is not done to the empty one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_browser_is_opened_anew() {
+    let Some(a) = Agent::on(&[("/", "<button>Buy</button>")]).await else { return };
+    a.go("/").await;
+    let close = || async {
+        let inst = a.hub.state().instance().unwrap();
+        let _ = inst.cdp().send("Browser.close", Value::Null, None).await;
+        for _ in 0..100 {
+            if !inst.is_alive() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the browser did not close");
+    };
+    close().await;
+    let out = a.no("click", json!({"target": "Buy"})).await;
+    assert!(out.contains("nothing done") && out.contains("the window was closed · opened a new one; its pages and logins are gone"), "{out}");
+    let out = a.go("/").await;
+    assert!(out.contains("button \"Buy\"") && !out.contains("opened a new one"), "told once: {out}");
+    close().await;
+    let out = a.go("/").await;
+    assert!(out.contains("opened a new one") && out.contains("button \"Buy\""), "{out}");
+    // The next session of the same conversation still has it.
+    a.hub.carry_over(&a.me.id, "meccha-next");
+    let next = Client::for_session("next");
+    let r = a.hub.call(&next, &json!({"action": "state"})).await;
+    assert!(!r.is_error && r.output.contains("button \"Buy\""), "{}", r.output);
+    let r = a.hub.call(&next, &json!({"action": "stop"})).await;
+    assert!(!r.is_error, "{}", r.output);
+}
+
+// Files of the folder open, with what belongs to them; nothing else does,
+// however the page asks for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_folders_own_files_open() {
+    let Some(a) = Agent::on(&[("/", "<h1>Web</h1>")]).await else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (work, private) = (root.join("work"), root.join("private"));
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&private).unwrap();
+    std::fs::write(private.join("key.html"), "<h1>TOPSECRET</h1>").unwrap();
+    std::fs::write(work.join("app.js"), "document.getElementById('o').textContent = 'script ran'").unwrap();
+    std::fs::write(work.join("two.html"), "<h1>Second file</h1>").unwrap();
+    std::os::unix::fs::symlink(private.join("key.html"), work.join("link.html")).unwrap();
+    let key = private.join("key.html").display().to_string();
+    let page = format!(
+        "<h1>My page</h1><p id=o></p><script src=app.js></script><a href=two.html>Two</a><a href='file://{key}'>Outside</a>\
+         <a href='file://{key}' target=_blank>Popup</a><a href=link.html>Symlink</a><iframe src='file://{key}' width=300 height=200></iframe>"
+    );
+    std::fs::write(work.join("index.html"), page).unwrap();
+    let files: crate::browser::net::files::MayOpen = {
+        let work = work.clone();
+        Arc::new(move |p| p.starts_with(&work))
+    };
+    let call = |action: &str, params: Value| {
+        let call = json!({"action": action, "params": params});
+        let files = files.clone();
+        let a = &a;
+        async move { a.hub.call_with(&a.me, &call, Some(files)).await }
+    };
+    let index = json!({"url": format!("file://{}/index.html", work.display())});
+    let r = call("navigate", index.clone()).await;
+    assert!(!r.is_error && r.output.contains("# My page") && r.output.contains("script ran") && !r.output.contains("TOPSECRET"), "{}", r.output);
+    let r = call("click", json!({"target": "Two"})).await;
+    assert!(!r.is_error && r.output.contains("# Second file"), "{}", r.output);
+    let r = call("navigate", json!({"url": format!("file://{key}")})).await;
+    assert!(r.is_error && r.output.contains("only files in the working folder") && !r.output.contains("TOPSECRET"), "{}", r.output);
+    for way in ["Outside", "Symlink", "Popup"] {
+        call("navigate", index.clone()).await;
+        let clicked = call("click", json!({"target": way})).await.output;
+        let mut seen = clicked + &call("state", json!({})).await.output;
+        for t in a.hub.state().instance().unwrap().targets().iter().filter(|t| t.is_page()) {
+            let id = &t.target_id[t.target_id.len() - 4..];
+            seen += &call("switch", json!({"tab_id": id})).await.output;
+            seen += &call("state", json!({})).await.output;
+        }
+        assert!(!seen.contains("TOPSECRET"), "{way}: {seen}");
+    }
+    call("navigate", index).await;
+    let r = call("js", json!({"code": format!("location.href = 'file://{key}'; return 1")})).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!(r.output + &call("state", json!({})).await.output).contains("TOPSECRET"));
+    a.stop().await;
+}

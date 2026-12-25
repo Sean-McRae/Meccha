@@ -12,6 +12,10 @@ use std::path::PathBuf;
 /// How long a cached probe is trusted.
 pub const PROBE_TTL_SECS: i64 = 600;
 
+/// Raised when the probe asks something new, so an older cached answer is
+/// asked again instead of trusted.
+pub const PROBE_REV: u32 = 2;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ProbedModel {
@@ -68,6 +72,11 @@ pub struct ProbeReport {
     pub props: Option<Props>,
     /// Ollama's loaded context for this model (`/api/ps`).
     pub ollama_loaded_ctx: Option<usize>,
+    /// The window the server states for itself outside the model list (its
+    /// health or status answer), when it serves one model.
+    pub server_window: Option<usize>,
+    /// Which version of the questions this answers (see [`PROBE_REV`]).
+    pub rev: u32,
     /// What did not answer, for `doctor --model`.
     pub notes: Vec<String>,
     pub elapsed_ms: u64,
@@ -104,6 +113,8 @@ const SERVED_WINDOW_FIELDS: &[&str] = &[
     "top_provider.context_length",
     "max_model_len",
 ];
+/// What a server's description of itself (not of one model) may call it.
+const SERVER_WINDOW_FIELDS: &[&str] = &["n_ctx", "ctx_size", "context_size", "num_ctx", "max_ctx", "context"];
 const TRAINED_WINDOW_FIELDS: &[&str] = &["meta.n_ctx_train", "n_ctx_train"];
 const MAX_OUTPUT_FIELDS: &[&str] = &[
     "max_output_tokens",
@@ -226,6 +237,12 @@ pub fn parse_ollama_show(body: &Value, model: &mut ProbedModel) {
     }
 }
 
+/// A health or status answer: the window the server runs with, when it says
+/// one. Smaller numbers are counts or flags, not windows.
+pub fn parse_server_window(body: &Value) -> Option<usize> {
+    first_number(body, SERVED_WINDOW_FIELDS).or_else(|| first_number(body, SERVER_WINDOW_FIELDS)).filter(|n| *n >= 1024)
+}
+
 /// Ollama's `/api/ps`: the context a loaded model actually runs with.
 pub fn parse_ollama_ps(body: &Value, model: &str) -> Option<usize> {
     let want = super::table::normalize_id(model);
@@ -261,15 +278,23 @@ impl ProbeReport {
         ids
     }
 
+    /// The window the server says it serves `model` with. What was loaded
+    /// for the model that was asked about says nothing about another one.
+    pub fn served_window(&self, model: &str) -> Option<usize> {
+        let same = self.model.is_empty() || super::table::normalize_id(&self.model) == super::table::normalize_id(model);
+        self.ollama_loaded_ctx
+            .filter(|_| same)
+            .or(self.props.as_ref().and_then(|p| p.n_ctx))
+            .or(self.model_entry(model).and_then(|e| e.served_window))
+            .or(self.server_window.filter(|_| self.models.len() <= 1))
+    }
+
     /// The probe's layer for `model`: served and trained windows, the
     /// output maximum, and template capabilities.
     pub fn layer(&self, model: &str) -> Value {
         let mut limits = serde_json::Map::new();
         let entry = self.model_entry(model);
-        let served = self
-            .ollama_loaded_ctx
-            .or(self.props.as_ref().and_then(|p| p.n_ctx))
-            .or(entry.and_then(|e| e.served_window));
+        let served = self.served_window(model);
         if let Some(served) = served {
             limits.insert("served_window".into(), json!(served));
         }
@@ -304,7 +329,7 @@ impl ProbeReport {
     }
 
     pub fn is_fresh(&self, now: i64) -> bool {
-        now - self.fetched_at < PROBE_TTL_SECS && now >= self.fetched_at
+        self.rev == PROBE_REV && now - self.fetched_at < PROBE_TTL_SECS && now >= self.fetched_at
     }
 }
 

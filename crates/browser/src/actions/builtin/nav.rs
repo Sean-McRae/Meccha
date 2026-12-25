@@ -166,6 +166,10 @@ async fn search(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult
 /// `event_result(raise_if_any=True)`: the session handler, then the
 /// SecurityWatchdog's, under the event's 30 s timeout.
 pub async fn navigate_to_url_event(ctx: &ActionCtx, url: &str, new_tab: bool) -> BuResult<()> {
+    // Said before the page goes anywhere, and in its own words.
+    if net::files::is_file(url) && !net::files::may_open(&ctx.state, url) {
+        return Err(BuError::value(security::FILE_BLOCKED));
+    }
     let session = with_event_timeout(
         "NavigateToUrlEvent",
         "BrowserSession.on_NavigateToUrlEvent",
@@ -175,7 +179,7 @@ pub async fn navigate_to_url_event(ctx: &ActionCtx, url: &str, new_tab: bool) ->
     .await;
     // browser-use: SecurityWatchdog.on_NavigateToUrlEvent (runs after the session
     // handler; the first handler error wins in event_result).
-    let security = if security::is_url_allowed(url) {
+    let security = if net::security::may_visit(&ctx.state, url) {
         Ok(())
     } else {
         Err(BuError::value(security::navigation_blocked_message(url)))
@@ -231,7 +235,7 @@ async fn navigation_complete(ctx: &ActionCtx, target_id: &str, url: &str) {
     if net::session_net(&ctx.state).is_some() {
         net::on_navigation_complete(&ctx.state, target_id, url).await;
     } else {
-        net::security::on_navigation_complete(&ctx.instance, target_id, url).await;
+        net::security::on_navigation_complete(&ctx.state, &ctx.instance, target_id, url).await;
     }
 }
 

@@ -12,6 +12,7 @@
 use super::registry::{self, Access};
 use super::{ToolContext, ToolOutcome};
 use crate::provider::ToolDef;
+use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -100,7 +101,11 @@ fn compile(input: &Value, key: &str) -> Result<Option<regex::Regex>, String> {
     }
 }
 
-pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(run_unboxed(ctx, input))
+}
+
+async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let filter = match compile(input, "filter") {
         Ok(r) => r,
         Err(e) => return ToolOutcome::err(e),

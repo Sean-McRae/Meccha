@@ -10,6 +10,7 @@
 
 pub mod doctor;
 pub mod ids;
+pub mod calls;
 pub mod ledger;
 pub mod probe;
 pub mod profile;
@@ -104,6 +105,18 @@ pub enum Lane {
     Other,
 }
 
+impl Lane {
+    pub fn label(self) -> &'static str {
+        match self {
+            Lane::Main => "main",
+            Lane::Agent => "agent",
+            Lane::Side => "side",
+            Lane::SideShared => "side_shared",
+            Lane::Other => "other",
+        }
+    }
+}
+
 /// Per-request options beyond the [`crate::provider::ChatRequest`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CallOptions {
@@ -129,18 +142,28 @@ pub struct CacheMonitor {
     pub last_expected: usize,
     pub last_reported: usize,
     pub noticed: bool,
+    /// Tokens of the previous prompt as the server counted them: it cannot
+    /// have more than that to reuse, whatever the estimate says.
+    prev_prompt: usize,
 }
 
 #[derive(Default)]
 struct Learned {
     rejected: BTreeSet<String>,
+    /// Signatures of thinking the server no longer takes back.
+    stale_thinking: BTreeSet<String>,
     windows: HashMap<String, usize>,
+    /// The window the server stated when it was asked again.
+    stated: HashMap<String, usize>,
+    /// The first reply that looked cut, by model: (reported, expected).
+    suspects: HashMap<String, (usize, usize)>,
     ratios: HashMap<String, f64>,
     cache: HashMap<String, CacheMonitor>,
     pending_expected: HashMap<String, usize>,
     notices: Vec<String>,
     said: BTreeSet<String>,
     ledger: HashMap<String, ledger::LedgerEntry>,
+    calls: calls::Log,
 }
 
 /// One per provider endpoint, shared by every copy of its client.
@@ -149,6 +172,8 @@ pub struct Registry {
     base_url: String,
     user: Vec<(String, table::Entry, bool)>,
     pub warnings: Vec<String>,
+    /// The model the config was written for: its window is that model's.
+    model: String,
     config_layer: Value,
     probe: RwLock<Option<Arc<probe::ProbeReport>>>,
     resolved: Mutex<HashMap<String, Arc<Resolved>>>,
@@ -197,6 +222,7 @@ impl Registry {
             base_url: config.base_url.trim_end_matches('/').to_string(),
             user,
             warnings,
+            model: config.model.clone(),
             config_layer: layer,
             probe: RwLock::new(None),
             resolved: Mutex::new(HashMap::new()),
@@ -351,7 +377,16 @@ impl Registry {
             matched.push(format!("{} ({file})", entry.name));
             apply(&mut merged, &entry.profile, &format!("user:{file}"));
         }
-        apply(&mut merged, &self.config_layer, "config");
+        // A window set in the config describes the configured model. For
+        // another one it only stands in when nothing else is known.
+        let mut config_layer = self.config_layer.clone();
+        let known = |key: &str| merged["limits"][key].as_u64().is_some_and(|w| w > 0);
+        if table::normalize_id(model) != table::normalize_id(&self.model) && (known("served_window") || known("context_window")) {
+            if let Some(limits) = config_layer.get_mut("limits").and_then(Value::as_object_mut) {
+                limits.remove("context_window");
+            }
+        }
+        apply(&mut merged, &config_layer, "config");
         let mut profile: ModelProfile = serde_json::from_value(merged).unwrap_or_else(|_| {
             serde_json::from_value(table.defaults.clone()).unwrap_or_default()
         });
@@ -363,10 +398,36 @@ impl Registry {
     /// The window to plan for now: the profile's, lowered by what this
     /// session learned (an overflow or a silent truncation).
     pub fn window(&self, model: &str) -> usize {
-        let base = self.resolve(model).profile.limits.window();
-        match self.learned.lock().unwrap().windows.get(model) {
-            Some(learned) => base.min(*learned).max(1024),
-            None => base,
+        let resolved = self.resolve(model);
+        let learned = self.learned.lock().unwrap();
+        let base = match learned.stated.get(model) {
+            Some(stated) => profile::Limits { served_window: Some(*stated), ..resolved.profile.limits.clone() }.window(),
+            None => resolved.profile.limits.window(),
+        };
+        learned.windows.get(model).map_or(base, |w| base.min(*w)).max(1024)
+    }
+
+    /// The window the server states for `model`, newest answer first.
+    pub fn stated_window(&self, model: &str) -> Option<usize> {
+        let again = self.learned.lock().unwrap().stated.get(model).copied();
+        again.or_else(|| self.probe_report().and_then(|p| p.served_window(model)))
+    }
+
+    /// Whether the server was asked again during this session.
+    pub fn asked_again(&self, model: &str) -> bool {
+        self.learned.lock().unwrap().stated.contains_key(model)
+    }
+
+    /// What the server answered when asked again. A window it states now
+    /// replaces one this session worked out by itself.
+    pub fn state_window(&self, model: &str, window: Option<usize>) {
+        let Some(window) = window else { return };
+        let before = self.stated_window(model);
+        let mut learned = self.learned.lock().unwrap();
+        learned.stated.insert(model.to_string(), window);
+        learned.suspects.remove(model);
+        if before != Some(window) {
+            learned.windows.remove(model);
         }
     }
 
@@ -375,8 +436,8 @@ impl Registry {
         self.learned.lock().unwrap().windows.get(model).copied()
     }
 
-    /// Lower the window for `model` (never raise it). Returns whether it
-    /// changed.
+    /// The server refused a prompt for its size: plan for `window` from now
+    /// on. Returns whether that changed anything.
     pub fn learn_window(&self, model: &str, window: usize) -> bool {
         let window = window.max(1024);
         let current = self.window(model);
@@ -384,8 +445,58 @@ impl Registry {
             return false;
         }
         self.learned.lock().unwrap().windows.insert(model.to_string(), window);
-        self.observe(model, |e| e.learned_window = Some(e.learned_window.map_or(window, |w| w.min(window))));
+        self.observe(model, |e| e.refused_window = Some(ledger::RefusedWindow { tokens: window, at: chrono::Utc::now().timestamp() }));
         true
+    }
+
+    /// A reply whose prompt count is far below what was sent. That is either
+    /// a server quietly cutting the prompt, or a wrong estimate, and one
+    /// reply cannot tell them apart: a cut count stays put when more is
+    /// sent, a wrong estimate grows with it. Returns the window to plan for
+    /// once the count has stood still; kept for this session only.
+    pub fn suspect_cut(&self, model: &str, reported: usize, expected: usize) -> CutVerdict {
+        // The server says it holds this much: the estimate is what is off.
+        if self.stated_window(model).is_some_and(|stated| stated >= expected) {
+            return CutVerdict::Miscounted;
+        }
+        let mut learned = self.learned.lock().unwrap();
+        let Some((first_reported, first_expected)) = learned.suspects.get(model).copied() else {
+            learned.suspects.insert(model.to_string(), (reported, expected));
+            return CutVerdict::Watching;
+        };
+        // Far below the first count: only the part the server had not cached.
+        if reported * 10 < first_reported * 8 {
+            return CutVerdict::Watching;
+        }
+        if expected < first_expected {
+            learned.suspects.insert(model.to_string(), (reported, expected));
+            return CutVerdict::Watching;
+        }
+        let grew = expected - first_expected;
+        if grew < 1_000 {
+            return CutVerdict::Watching;
+        }
+        learned.suspects.remove(model);
+        if reported.saturating_sub(first_reported) * 4 >= grew {
+            return CutVerdict::Miscounted;
+        }
+        let window = reported.max(first_reported).max(1024);
+        learned.windows.insert(model.to_string(), window);
+        CutVerdict::Cut(window)
+    }
+
+    /// Whether a reply that looked cut is waiting for a second one.
+    pub fn cut_suspected(&self, model: &str) -> bool {
+        self.learned.lock().unwrap().suspects.contains_key(model)
+    }
+
+    /// The server read a prompt of `tokens`: its window is at least that,
+    /// whatever was worked out before.
+    pub fn prove_window(&self, model: &str, tokens: usize) {
+        let mut learned = self.learned.lock().unwrap();
+        if learned.windows.get(model).is_some_and(|w| *w < tokens) {
+            learned.windows.remove(model);
+        }
     }
 
     /// Reported prompt tokens over the chars/4 estimate: this session's
@@ -413,6 +524,19 @@ impl Registry {
         self.observe(model, move |e| {
             e.rejected_fields.insert(field.clone());
         });
+    }
+
+    /// Leave these signed thinking blocks out from now on. False when all
+    /// of them already were.
+    pub fn drop_thinking(&self, signatures: Vec<String>) -> bool {
+        let stale = &mut self.learned.lock().unwrap().stale_thinking;
+        let before = stale.len();
+        stale.extend(signatures);
+        stale.len() > before
+    }
+
+    pub fn stale_thinking(&self) -> BTreeSet<String> {
+        self.learned.lock().unwrap().stale_thinking.clone()
     }
 
     pub fn is_rejected(&self, field: &str) -> bool {
@@ -498,14 +622,18 @@ impl Registry {
 
     /// After a main-lane response: compare the reported reuse with the
     /// expected one; repeated large shortfalls produce one quiet notice.
-    pub fn cache_after(&self, model: &str, reported: usize) {
+    pub fn cache_after(&self, model: &str, reported: usize, prompt: usize) {
         let profile = self.resolve(model).profile.cache.clone();
         if !profile.monitor {
             return;
         }
         let mut learned = self.learned.lock().unwrap();
-        let expected = learned.pending_expected.remove(model).unwrap_or(0);
+        let mut expected = learned.pending_expected.remove(model).unwrap_or(0);
         let monitor = learned.cache.entry(model.to_string()).or_default();
+        let before = std::mem::replace(&mut monitor.prev_prompt, prompt);
+        if before > 0 {
+            expected = expected.min(before);
+        }
         monitor.reports_cache |= reported > 0;
         monitor.last_expected = expected;
         monitor.last_reported = reported;
@@ -536,6 +664,19 @@ impl Registry {
         }
     }
 
+    /// Keep this session's call log at `path`.
+    pub fn log_calls(&self, path: PathBuf) {
+        self.learned.lock().unwrap().calls.follow(path);
+    }
+
+    pub fn record_call(&self, call: calls::Call) {
+        self.learned.lock().unwrap().calls.record(call);
+    }
+
+    pub fn call_totals(&self) -> calls::Totals {
+        self.learned.lock().unwrap().calls.totals()
+    }
+
     pub fn cache_status(&self, model: &str) -> Option<CacheMonitor> {
         self.learned.lock().unwrap().cache.get(model).cloned()
     }
@@ -551,6 +692,17 @@ pub enum PromptCheck {
     /// The server counted far fewer tokens than were sent: it dropped part
     /// of the prompt to fit a smaller window than planned for.
     Truncated { reported: usize, expected: usize },
+}
+
+/// What a run of too-small prompt counts means (see `Registry::suspect_cut`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CutVerdict {
+    /// Not enough to tell yet.
+    Watching,
+    /// The count follows what is sent: the estimate was off, not the window.
+    Miscounted,
+    /// The count stands still while more is sent: the server cuts at this.
+    Cut(usize),
 }
 
 /// Judge one reply's prompt count. `estimated` is chars/4 of the request;
@@ -714,24 +866,69 @@ mod tests {
     }
 
     #[test]
-    fn learned_windows_only_shrink_and_the_cache_monitor_speaks_once() {
+    fn a_refused_size_lowers_the_window_and_the_cache_monitor_speaks_once() {
         let reg = registry("http://10.0.0.5:8080", Protocol::Openai);
         assert_eq!(reg.window("m"), 32_768);
         assert!(reg.learn_window("m", 8_192));
         assert!(!reg.learn_window("m", 16_000));
         assert_eq!(reg.window("m"), 8_192);
-        assert_eq!(reg.pending("m").unwrap().learned_window, Some(8_192));
+        assert_eq!(reg.pending("m").unwrap().refused_window.unwrap().tokens, 8_192);
+        // A prompt the server did read is proof that it holds more.
+        reg.prove_window("m", 8_000);
+        assert_eq!(reg.window("m"), 8_192);
+        reg.prove_window("m", 9_000);
+        assert_eq!(reg.window("m"), 32_768);
         let units = |n: usize| (0..n).map(|i| (i as u64, 4_000)).collect::<Vec<_>>();
         assert_eq!(reg.cache_before("m", units(3)), 0, "nothing to reuse on the first request");
-        reg.cache_after("m", 100);
+        reg.cache_after("m", 100, 3_000);
         for step in 4..8 {
             assert!(reg.cache_before("m", units(step)) >= 3_000);
-            reg.cache_after("m", 0);
+            reg.cache_after("m", 0, step * 1_000);
         }
         let notices = reg.take_notices();
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].contains("Prompt cache"));
+        // The server's own count of the last prompt is the most it can reuse.
+        assert!(reg.cache_before("m", units(8)) >= 7_000);
+        reg.cache_after("m", 6_900, 7_100);
+        assert_eq!(reg.cache_status("m").unwrap().last_expected, 7_000);
+        reg.cache_before("m", units(20));
+        reg.cache_after("m", 7_000, 7_200);
+        assert_eq!(reg.cache_status("m").unwrap().last_expected, 7_100);
         assert!(reg.take_notices().is_empty());
+    }
+
+    #[test]
+    fn one_odd_count_never_shrinks_the_window() {
+        let reg = registry("http://10.0.0.5:8080", Protocol::Openai);
+        // An estimate that is off by a constant share grows with the prompt.
+        assert_eq!(reg.suspect_cut("m", 10_000, 20_000), CutVerdict::Watching);
+        assert_eq!(reg.window("m"), 32_768);
+        assert_eq!(reg.suspect_cut("m", 10_200, 20_500), CutVerdict::Watching, "too little was added to tell");
+        assert_eq!(reg.suspect_cut("m", 12_000, 24_000), CutVerdict::Miscounted);
+        assert_eq!(reg.window("m"), 32_768);
+        // A count that stands still while more is sent is a cut.
+        assert_eq!(reg.suspect_cut("m", 8_100, 20_000), CutVerdict::Watching);
+        assert_eq!(reg.suspect_cut("m", 8_190, 24_000), CutVerdict::Cut(8_190));
+        assert_eq!(reg.window("m"), 8_190);
+        assert_eq!(reg.pending("m").and_then(|e| e.refused_window), None, "worked out, not told: this session only");
+        // The server's own word settles it.
+        reg.state_window("m", Some(65_536));
+        assert_eq!(reg.window("m"), 65_536);
+        assert_eq!(reg.suspect_cut("m", 8_100, 20_000), CutVerdict::Miscounted);
+    }
+
+    #[test]
+    fn a_configured_window_belongs_to_the_configured_model() {
+        let config = ProviderConfig { base_url: "http://10.0.0.5:8080".into(), protocol: Protocol::Openai, model: "big".into(), context_window: 500_000, ..ProviderConfig::default() };
+        let reg = Registry::with_user(&config, vec![], vec![]);
+        let mut report = probe::ProbeReport::default();
+        probe::parse_model_list(&json!({"data": [{"id": "big", "context_length": 1_000_000}, {"id": "little", "context_length": 65_536}, {"id": "huge", "context_length": 2_000_000}, {"id": "quiet"}]}), &mut report);
+        reg.set_probe(report);
+        assert_eq!(reg.window("big"), 500_000, "the user's own limit holds for their model");
+        assert_eq!(reg.window("little"), 65_536);
+        assert_eq!(reg.window("huge"), 2_000_000);
+        assert_eq!(reg.window("quiet"), 500_000, "nothing else is known about this one");
     }
 
     #[test]

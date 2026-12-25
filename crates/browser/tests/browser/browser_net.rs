@@ -811,39 +811,15 @@ async fn frames_js_focus_and_tabs() {
 
     // /tabs: engine order, last-4 ids, a new-tab page untitled.
     let first = s.inst.focused_page().await.unwrap();
-    // Titles are browser-use's SessionManager cache, fed only by Chrome's
-    // Target.targetInfoChanged. Probe whether Chrome pushes a title-only
-    // change (it does not in Chromium 161: the cache keeps the commit-time
-    // placeholder, so /tabs shows that, as the contract would).
-    let mut changes = s
-        .inst
-        .cdp()
-        .subscribe(meccha_browser::cdp::EventFilter::method(
-            "Target.targetInfoChanged",
-        ));
+    // The title a page gave itself, though Chrome pushes no change of it.
     s.js("document.title = 'retitled'").await;
-    let pushed = tokio::time::timeout(Duration::from_secs(2), async {
-        while let Some(ev) = changes.recv().await {
-            if ev.params["targetInfo"]["title"] == "retitled" {
-                return true;
-            }
-        }
-        false
-    })
-    .await
-    .unwrap_or(false);
-    eprintln!("open item (tab titles): Chrome pushes title-only targetInfoChanged: {pushed}");
     let second = s.inst.new_page(None).await.unwrap();
     let (code, tabs) = s.get("/tabs", &[]).await;
     assert_eq!(code, 200);
     let tabs = tabs.as_array().unwrap().clone();
     assert_eq!(tabs.len(), 2, "{tabs:?}");
     assert_eq!(tabs[0]["tab_id"], first.tab_id());
-    let cached = s.inst.registry().get(first.target_id()).unwrap().title;
-    assert_eq!(tabs[0]["title"], cached.as_str());
-    if pushed {
-        assert_eq!(cached, "retitled");
-    }
+    assert_eq!(tabs[0]["title"], "retitled");
     assert_eq!(
         tabs[1],
         json!({"tab_id": second.tab_id(), "url": "about:blank", "title": ""})
@@ -869,9 +845,12 @@ async fn hostless_navigation_is_bounced_and_the_last_tab_is_replaced() {
     .await
     .expect("the start screen titled the about:blank tab");
 
-    // A file:// URL has no host: browser-use sends the tab to about:blank.
+    // A file nobody allowed: Chrome never reads it, and the tab is sent to
+    // about:blank.
     let file_url = format!("file://{}", fixtures().join("normal.html").display());
-    s.goto(&file_url).await;
+    let page = s.inst.focused_page().await.unwrap();
+    assert!(page.navigate(&file_url).await.is_err_and(|e| e.to_string().contains("ERR_ACCESS_DENIED")));
+    net::on_navigation_complete(&s.st, page.target_id(), &file_url).await;
     let url = poll(5, async || {
         let u = s.focused_url().await;
         (u == "about:blank").then_some(u)

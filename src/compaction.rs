@@ -204,7 +204,7 @@ pub fn summary_message(number: usize, requests: &[String], files: &[String], sum
 /// by the harness so the ids survive whatever the model writes.
 pub fn summary_message_with(number: usize, requests: &[String], files: &[String], history: &[String], summary: &str) -> Message {
     let mut text = format!(
-        "{SUMMARY_OPEN}\nThis summary replaces earlier messages (compaction {number}). Treat it as accurate context. The persisted mission, todos and tasks in the <turn_context> block are the source of truth for open work; the most recent messages follow verbatim.\n\n"
+        "{SUMMARY_OPEN}\nThis summary replaces earlier messages (compaction {number}). Treat it as accurate context. The persisted mission, todos and tasks in the <turn_context> blocks are the source of truth for open work; the most recent messages follow verbatim.\n\n"
     );
     if !requests.is_empty() {
         text.push_str(REQUESTS_HEADING);

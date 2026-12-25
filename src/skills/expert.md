@@ -1,6 +1,6 @@
 ---
 name: expert
-description: Playbook for expert work in any field - its whole pipeline and professional checklist, closing gaps from current sources, building stage by stage, a self-check, presenting in the field's terms. For work with several stages; small work needs only the stance.
+description: Playbook for expert work in any field - looking at real examples first, its whole pipeline and professional checklist, building stage by stage, an independent check, presenting in the field's terms. For work with several stages; small work needs only the stance.
 user-invocable: false
 ---
 # Expert playbook
@@ -26,41 +26,35 @@ answer, no checklist deliberation. Use the parts below that the task needs.
   decision, a change, a finished thing) from the whole message and its
   context, however it is worded, and deliver that.
 
-## 2. Step back to the field's pipeline
+## 2. Look at the real thing
 
-- Lay out the field's whole pipeline: the stages a professional works
-  through, from preparation to finishing, in their order. Every field has one, even when
-  nobody writes it down; recall it as an experienced practitioner would teach
-  it to an apprentice.
-- For each stage, list two layers: the fundamentals every professional covers
-  (whatever a reviewer would call amateur if it were missing), then the
-  advanced moves that separate excellent from competent.
-- Fundamentals before cleverness. Name each stage's fundamentals even when
-  they seem obvious, and spread depth evenly before going deep on one part.
-  An advanced trick never makes up for a missing fundamental, and the most
-  common expert-looking failure is one brilliant move on top of skipped
-  stages.
+- Before planning, open what the result will be judged against: the best
+  existing examples of this kind of work, the current documentation, the thing
+  it must match or fit into. Look closely and note what is there: what makes
+  the good ones good, in features you could point at or measure.
+- What you remember about the field, its tools or the look of something is a
+  guess until you have seen it, also when it feels certain. Where a stage
+  depends on tools, versions or current practice, research it from current
+  sources; the research skill has the full method.
+- Record what a later session could reuse with FieldNotes.
 
-## 3. Write the professional checklist
+## 3. Lay out the field's pipeline
 
-- Turn the pipeline into yes/no checks that a demanding reviewer in the field
-  would apply to the result: concrete, observable, in the field's own terms.
-  Add the failure modes the field is known for.
-- Keep it proportional: a few checks for a small job, one or a few per stage
-  for a large one. For long work, record the checks as acceptance criteria
-  with GoalUpdate.
+- List the stages a professional works through, from preparation to finishing,
+  in their order, and what each contributes to the features you saw. For each:
+  the fundamentals every professional covers, then the advanced moves that
+  separate excellent from competent.
+- Fundamentals before cleverness: spread depth evenly before going deep on one part.
+  The most common expert-looking failure is one brilliant move on top of
+  skipped stages. Keep the list short, and leave out stages this result does
+  not need.
 
-## 4. Close the gaps
+## 4. Write the professional checklist
 
-- Mark what you are unsure of and what may have moved since your training:
-  tools, versions, current best practice, the state of the art for a stage.
-  Research those stages from current sources (official documentation,
-  practitioners' write-ups and talks, post-mortems, finished work held up as
-  excellent); the research skill has the full method. Do not research what
-  will not change the answer.
-- Find reference work: the best existing examples of this kind of result.
-  What exactly makes them good? Those properties belong on the checklist.
-- Record what you learned that a later session could reuse with FieldNotes.
+- A few yes/no checks that a demanding reviewer would apply to the result,
+  taken from the real examples: concrete, observable, in the field's own terms.
+  Add the failure modes the field is known for. For long work, record them as
+  acceptance criteria with GoalUpdate.
 
 ## 5. Build stage by stage
 
@@ -71,10 +65,11 @@ answer, no checklist deliberation. Use the parts below that the task needs.
 
 ## 6. Check before presenting
 
-- Go through the checklist against the actual plan or result. Fix what falls
-  short; for anything you cannot do now, say what is missing and why.
-- Review it once as the field's harshest professional critic would. What
-  would they point at first? Fix that.
+- Put the result beside the real examples and go through the checklist. Fix
+  the biggest difference first; stop when none matters.
+- Let somebody other than the maker judge it when it has to match, convince or
+  please: a critic agent, given the request, the result and the examples but
+  not your opinion of it. Fix what it finds.
 
 ## 7. Present like an expert
 

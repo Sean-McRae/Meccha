@@ -3,141 +3,104 @@
 //! Meccha uses a teal/amber identity inspired by its banner art, with
 //! lavender for interactive questions and warm signals for status.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use meccha_stage::width::{cluster_width, clusters, escape_len};
+pub mod backdrop;
+pub mod characters;
+pub mod color;
+pub mod look;
+
+pub use look::{choice, choose, open_session};
+
+// The constants are names: `theme::look` says what each one looks like in
+// the theme, on the background and in the number of colors at hand. Their
+// values are the default theme on a dark terminal.
 
 pub const BRAND: &str = "2dd4bf";
 pub const BRAND_BRIGHT: &str = "5eead4";
 pub const AMBER: &str = "fbbf24";
 pub const LAVENDER: &str = "b1b9f9";
-pub const MAGENTA: &str = "fd5db1";
-pub const SUCCESS: &str = "4eba65";
-pub const ERROR: &str = "ff6b80";
+pub const MAGENTA: &str = "ff79c0";
+pub const SUCCESS: &str = "5cc873";
+pub const ERROR: &str = "ff7a8c";
 pub const WARNING: &str = "ffc107";
-pub const TEXT: &str = "f8fafc";
-pub const INACTIVE: &str = "9ca3af";
-pub const MUTED: &str = "8b8f98";
-pub const SUBTLE: &str = "505662";
+pub const TEXT: &str = "e8f0ef";
+pub const INACTIVE: &str = "b0b7c1";
+pub const MUTED: &str = "9ba1ab";
+pub const SUBTLE: &str = "777d88";
+/// The faint band behind the user's own words.
+pub const BAND: &str = "2a2e33";
+/// Whatever is behind everything: what a fading color fades into.
+pub const BACKDROP: &str = "backdrop";
 
-pub const DIFF_ADD_BG: &str = "225c2b";
-pub const DIFF_DEL_BG: &str = "7a2936";
+pub const DIFF_ADD_BG: &str = "1c4a27";
+pub const DIFF_DEL_BG: &str = "5f2230";
 /// Word-level emphasis inside a changed line.
-pub const DIFF_ADD_WORD: &str = "38a660";
-pub const DIFF_DEL_WORD: &str = "b3596b";
+pub const DIFF_ADD_WORD: &str = "2a6d3c";
+pub const DIFF_DEL_WORD: &str = "8c3a4c";
 /// Dimmed diff backgrounds for rejected or superseded changes.
-pub const DIFF_ADD_DIM: &str = "47584a";
-pub const DIFF_DEL_DIM: &str = "69484d";
+pub const DIFF_ADD_DIM: &str = "34453a";
+pub const DIFF_DEL_DIM: &str = "4d363b";
 
 /// Permission-mode signal colors (composer border and footer).
-pub const MODE_PLAN: &str = "48968c";
-pub const MODE_ACCEPT: &str = "af87ff";
-pub const MODE_BYPASS: &str = "ff6b80";
+pub const MODE_PLAN: &str = "58a89d";
+pub const MODE_ACCEPT: &str = "bb99ff";
+pub const MODE_BYPASS: &str = ERROR;
 /// Composer border for `!` shell mode and `#` memory mode.
-pub const MODE_SHELL: &str = "fd5db1";
-pub const MODE_MEMORY: &str = "b1b9f9";
+pub const MODE_SHELL: &str = MAGENTA;
+pub const MODE_MEMORY: &str = LAVENDER;
 /// The microphone is open.
 pub const MODE_VOICE: &str = "ff9e64";
 
-fn hex_rgb(hex: &str) -> (u8, u8, u8) {
-    let hex = hex.trim_start_matches('#');
-    if hex.len() != 6 {
-        return (255, 255, 255);
-    }
-    let parse = |s: &str| u8::from_str_radix(s, 16).unwrap_or(0);
-    (parse(&hex[0..2]), parse(&hex[2..4]), parse(&hex[4..6]))
+/// How many colors there are to paint with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Depth {
+    /// The user's own sixteen.
+    Ansi16,
+    Ansi256,
+    TrueColor,
 }
 
-fn rgb_to_256(r: u8, g: u8, b: u8) -> u8 {
-    let ri = ((r as f64 / 255.0) * 5.0).round() as u8;
-    let gi = ((g as f64 / 255.0) * 5.0).round() as u8;
-    let bi = ((b as f64 / 255.0) * 5.0).round() as u8;
-    16 + 36 * ri + 6 * gi + bi
-}
-
-pub fn use_truecolor() -> bool {
-    if std::env::var("MECCHA_TRUECOLOR").map(|v| v == "1").unwrap_or(false) {
-        return true;
-    }
-    if std::env::var("MECCHA_NO_TRUECOLOR").map(|v| v == "1").unwrap_or(false) {
-        return false;
-    }
-    let colorterm = std::env::var("COLORTERM").unwrap_or_default().to_ascii_lowercase();
-    colorterm.contains("truecolor") || colorterm.contains("24bit")
-}
-
-// ── Palette ─────────────────────────────────────────────────────────────────
-//
-// The constants above are the dark palette and double as token names: every
-// paint call routes its hex through `palette`, which swaps in the light
-// palette on light terminals. Call sites never change.
-
-/// Light-background equivalents of the dark tokens.
-const LIGHT_PALETTE: &[(&str, &str)] = &[
-    (BRAND, "0f766e"),
-    (BRAND_BRIGHT, "0d9488"),
-    (AMBER, "b45309"),
-    (LAVENDER, "5b5bd6"),
-    (MAGENTA, "bf3989"),
-    (SUCCESS, "1a7f37"),
-    (ERROR, "cf222e"),
-    (WARNING, "9a6700"),
-    (INACTIVE, "57606a"),
-    (MUTED, "6b7280"),
-    (SUBTLE, "d0d7de"),
-    (DIFF_ADD_BG, "dafbe1"),
-    (DIFF_DEL_BG, "ffebe9"),
-    (DIFF_ADD_WORD, "aceebb"),
-    (DIFF_DEL_WORD, "ffcecb"),
-    (DIFF_ADD_DIM, "eef6f0"),
-    (DIFF_DEL_DIM, "fbf0ef"),
-    (MODE_PLAN, "0f766e"),
-    (MODE_ACCEPT, "8250df"),
-    (MODE_VOICE, "bc4c00"),
-    (CODE_KEYWORD, "8250df"),
-    (CODE_STRING, "116329"),
-    (CODE_NUMBER, "953800"),
-];
-
-static LIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
-/// True when the terminal has a light background: `MECCHA_THEME=light|dark`
-/// decides when set, otherwise `COLORFGBG` (`fg;bg`, background 7 or 9–15 is
-/// light). Unknown means dark.
-pub fn light_background() -> bool {
-    *LIGHT.get_or_init(|| {
-        detect_light(
-            std::env::var("MECCHA_THEME").ok().as_deref(),
-            std::env::var("COLORFGBG").ok().as_deref(),
-        )
+fn terminal_depth() -> Depth {
+    static DEPTH: OnceLock<Depth> = OnceLock::new();
+    *DEPTH.get_or_init(|| {
+        let var = |name: &str| std::env::var(name).unwrap_or_default().to_ascii_lowercase();
+        depth_from(&var("MECCHA_TRUECOLOR"), &var("MECCHA_NO_TRUECOLOR"), &var("COLORTERM"), &var("TERM"))
     })
 }
 
-/// Force the light or dark palette (e.g. from config) before anything paints.
-pub fn set_light_background(light: bool) {
-    let _ = LIGHT.set(light);
+fn depth_from(wanted: &str, unwanted: &str, colorterm: &str, term: &str) -> Depth {
+    if wanted == "1" {
+        Depth::TrueColor
+    } else if matches!(term, "linux" | "ansi" | "cygwin" | "xterm-color") || term.ends_with("16color") || term.starts_with("vt") {
+        Depth::Ansi16
+    } else if unwanted != "1" && (colorterm.contains("truecolor") || colorterm.contains("24bit")) {
+        Depth::TrueColor
+    } else {
+        Depth::Ansi256
+    }
 }
 
-fn detect_light(theme: Option<&str>, colorfgbg: Option<&str>) -> bool {
-    match theme.map(|t| t.trim().to_ascii_lowercase()) {
-        Some(t) if t == "light" => return true,
-        Some(t) if t == "dark" => return false,
-        _ => {}
-    }
-    colorfgbg
-        .and_then(|v| v.rsplit(';').next())
-        .and_then(|bg| bg.trim().parse::<u8>().ok())
-        .map(|bg| bg == 7 || (9..=15).contains(&bg))
-        .unwrap_or(false)
+/// Colors to paint with, on this terminal and in this theme.
+pub fn depth() -> Depth {
+    if look::with(|look| look.choice.theme.own_colors) { Depth::Ansi16 } else { terminal_depth() }
 }
 
-/// The hex to paint for a token on this terminal.
-pub fn palette(hex: &str) -> &str {
-    if light_background() {
-        if let Some((_, light)) = LIGHT_PALETTE.iter().find(|(dark, _)| *dark == hex) {
-            return light;
-        }
-    }
-    hex
+pub fn use_truecolor() -> bool {
+    depth() == Depth::TrueColor
+}
+
+/// True when what Meccha prints stands on a light background: the terminal's
+/// or the theme's own. The one answer for the whole program.
+pub fn light_background() -> bool {
+    look::with(|look| look.light)
+}
+
+/// The color a token (or any `rrggbb`) has now.
+pub fn rgb(token: &str) -> color::Rgb {
+    look::with(|look| look.rgb(token))
 }
 
 /// Diff bands are unreadable below truecolor; there they become a colored
@@ -150,27 +113,41 @@ fn band_foreground(bg: &str) -> Option<&'static str> {
     }
 }
 
-fn fg_seq(hex: &str) -> String {
-    // Primary text follows the terminal's own foreground so light and dark
-    // terminals both stay readable.
-    if hex == TEXT {
-        return "39".to_string();
-    }
-    let (r, g, b) = hex_rgb(palette(hex));
-    if use_truecolor() {
-        format!("38;2;{r};{g};{b}")
-    } else {
-        format!("38;5;{}", rgb_to_256(r, g, b))
+/// A role in the user's own sixteen colors. Greys are the text color, dim:
+/// bright black is invisible in some palettes.
+fn ansi16(token: &str) -> &'static str {
+    match token {
+        BRAND | BRAND_BRIGHT | MODE_PLAN => "36",
+        SUCCESS | CODE_STRING => "32",
+        ERROR => "31",
+        AMBER | WARNING | MODE_VOICE | CODE_NUMBER => "33",
+        LAVENDER | MAGENTA | MODE_ACCEPT | CODE_KEYWORD => "35",
+        MUTED | SUBTLE => "2",
+        _ => "39",
     }
 }
 
-fn bg_seq(hex: &str) -> String {
-    let (r, g, b) = hex_rgb(palette(hex));
-    if use_truecolor() {
-        format!("48;2;{r};{g};{b}")
-    } else {
-        format!("48;5;{}", rgb_to_256(r, g, b))
+fn color_seq(lead: u8, (r, g, b): color::Rgb) -> String {
+    match depth() {
+        Depth::TrueColor => format!("{lead};2;{r};{g};{b}"),
+        _ => format!("{lead};5;{}", color::rgb_to_256((r, g, b))),
     }
+}
+
+fn fg_seq(hex: &str) -> String {
+    if depth() == Depth::Ansi16 {
+        return ansi16(hex).to_string();
+    }
+    // Text is the terminal's own foreground, unless Meccha paints the
+    // background: then the terminal's may not be readable on it.
+    if hex == TEXT && look::with(|look| look.canvas.is_none()) {
+        return "39".to_string();
+    }
+    color_seq(38, rgb(hex))
+}
+
+fn bg_seq(hex: &str) -> String {
+    color_seq(48, rgb(hex))
 }
 
 /// Set when the user asked for no color (`NO_COLOR`, `--no-color`) on a real
@@ -190,7 +167,7 @@ pub fn set_monochrome(on: bool) {
 /// always gets styling; with `NO_COLOR` or `--no-color` it is monochrome
 /// (attributes only). Pipes and files get plain text.
 pub fn styling_enabled(no_color_flag: bool, is_terminal: bool) -> bool {
-    if !is_terminal {
+    if !is_terminal || std::env::var("TERM").is_ok_and(|term| term == "dumb") {
         return false;
     }
     if no_color_flag || std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
@@ -260,14 +237,18 @@ pub fn style_hex(
             Some(fg.filter(|f| *f != TEXT).unwrap_or(band_fg)),
             None,
         ),
+        // Sixteen colors have no quiet backgrounds.
+        _ if depth() == Depth::Ansi16 => (fg, None),
         _ => (fg, bg),
     };
     let mut codes: Vec<String> = Vec::new();
     if !attrs.is_empty() {
         codes.push(attrs.to_string());
     }
-    if let Some(fg) = fg {
-        codes.push(fg_seq(fg));
+    match fg.unwrap_or(TEXT) {
+        // On a background of ours, never the terminal's own foreground.
+        TEXT if bg.is_some() => codes.push(color_seq(38, rgb(TEXT))),
+        _ => codes.extend(fg.map(fg_seq)),
     }
     if let Some(bg) = bg {
         codes.push(bg_seq(bg));
@@ -312,29 +293,8 @@ pub fn paint_code(code: &str, text: &str, color: bool) -> String {
     }
 }
 
-/// Visible character count, ignoring ANSI SGR escape sequences.
-pub fn visible_width(text: &str) -> usize {
-    let mut width = 0usize;
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                while let Some(next) = chars.next() {
-                    if next.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        if ch == '\r' || ch == '\n' {
-            continue;
-        }
-        width += char_width(ch);
-    }
-    width
-}
+/// Display columns of text that may carry escape sequences.
+pub use meccha_stage::width::visible_width;
 
 /// Display columns for one character (wide CJK/emoji take 2, combining marks 0).
 pub fn char_width(ch: char) -> usize {
@@ -351,10 +311,9 @@ pub fn breaks_anywhere(ch: char) -> bool {
         | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFF60 | 0x20000..=0x3FFFF)
 }
 
-/// Display columns of plain text (no ANSI).
-pub fn str_width(text: &str) -> usize {
-    unicode_width::UnicodeWidthStr::width(text)
-}
+/// Display columns of plain text (no ANSI), counted by grapheme cluster as
+/// this terminal draws them.
+pub use meccha_stage::width::str_width;
 
 pub fn pad_visible(text: &str, target: usize) -> String {
     let width = visible_width(text);
@@ -455,36 +414,37 @@ pub fn wrap_plain(text: &str, width: usize) -> Vec<String> {
         }
         let mut current = String::new();
         for word in raw_line.split_whitespace() {
-            let mut chars: Vec<char> = word.chars().collect();
-            while !chars.is_empty() {
+            let mut clusters: Vec<&str> = clusters(word).map(|(_, c)| c).collect();
+            while !clusters.is_empty() {
                 let space = usize::from(!current.is_empty());
                 let room = width.saturating_sub(str_width(&current) + space);
                 if room == 0 {
                     lines.push(std::mem::take(&mut current));
                     continue;
                 }
-                let word_w: usize = chars.iter().map(|c| char_width(*c)).sum();
+                let word_w: usize = clusters.iter().map(|c| cluster_width(c)).sum();
+                let fills = breaks_anywhere(clusters[0].chars().next().unwrap_or(' '));
                 if word_w <= room {
                     if space == 1 {
                         current.push(' ');
                     }
-                    current.extend(chars.drain(..));
-                } else if current.is_empty() || (breaks_anywhere(chars[0]) && char_width(chars[0]) <= room) {
+                    current.extend(clusters.drain(..));
+                } else if current.is_empty() || (fills && cluster_width(clusters[0]) <= room) {
                     if space == 1 {
                         current.push(' ');
                     }
                     let mut used = 0usize;
                     let mut take = 0usize;
-                    for c in &chars {
-                        let w = char_width(*c);
+                    for c in &clusters {
+                        let w = cluster_width(c);
                         if used + w > room && take > 0 {
                             break;
                         }
                         used += w;
                         take += 1;
                     }
-                    current.extend(chars.drain(..take));
-                    if !chars.is_empty() {
+                    current.extend(clusters.drain(..take));
+                    if !clusters.is_empty() {
                         lines.push(std::mem::take(&mut current));
                     }
                 } else {
@@ -578,6 +538,39 @@ fn wrap_words_keeping_code(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+/// Text a person is asked to agree to, with nothing hidden: characters that
+/// would move the cursor, change the order of the text or take no room are
+/// shown as marks (`␍`, `␛`, `⟨U+202E⟩`). Newlines, tabs, and what scripts and
+/// emoji need to join stay as they are.
+pub fn reveal_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' | '\t' => out.push(c),
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\0'..='\u{1f}' => out.extend(char::from_u32(0x2400 + c as u32)),
+            '\u{7f}' => out.push('␡'),
+            '\u{80}'..='\u{9f}' | '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}' => {
+                out.push_str(&format!("⟨U+{:04X}⟩", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// [`reveal_controls`] for every string in a value, keys included.
+pub fn reveal_controls_in(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => Value::String(reveal_controls(text)),
+        Value::Array(items) => Value::Array(items.iter().map(reveal_controls_in).collect()),
+        Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (reveal_controls(k), reveal_controls_in(v))).collect()),
+        other => other.clone(),
+    }
+}
+
 /// Wrap text exactly as written, for commands and code: indentation, blank
 /// lines, and runs of spaces are kept (tabs become four spaces). A long
 /// line breaks between words and continues `hang` columns deeper than its
@@ -645,15 +638,15 @@ pub fn wrap_verbatim(text: &str, width: usize, hang: usize) -> Vec<String> {
                 row.push_str(&sp);
                 row_w += sp_w;
             }
-            for c in w.chars() {
-                let cw = char_width(c);
+            for (_, c) in clusters(&w) {
+                let cw = cluster_width(c);
                 if row_w + cw > width {
                     out.push(std::mem::take(&mut row));
                     row = cont.clone();
                     row_w = cont_w;
                     cont_row = true;
                 }
-                row.push(c);
+                row.push_str(c);
                 row_w += cw;
             }
             fresh = false;
@@ -677,31 +670,22 @@ pub fn truncate_visible(text: &str, max: usize) -> String {
     let mut out = String::new();
     let mut width = 0usize;
     let mut has_escape = false;
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            has_escape = true;
-            out.push(ch);
-            if chars.peek() == Some(&'[') {
-                out.push(chars.next().unwrap());
-                while let Some(next) = chars.next() {
-                    out.push(next);
-                    if next.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
+    let mut rest = text;
+    'text: while !rest.is_empty() {
+        let end = rest.find('\x1b').unwrap_or(rest.len());
+        for (_, cluster) in clusters(&rest[..end]).filter(|(_, c)| !matches!(*c, "\r" | "\n" | "\r\n")) {
+            let w = cluster_width(cluster);
+            if width + w + 1 > max {
+                break 'text;
             }
-            continue;
+            out.push_str(cluster);
+            width += w;
         }
-        if ch == '\r' || ch == '\n' {
-            continue;
-        }
-        let w = char_width(ch);
-        if width + w + 1 > max {
-            break;
-        }
-        out.push(ch);
-        width += w;
+        rest = &rest[end..];
+        let len = if rest.is_empty() { 0 } else { escape_len(rest) };
+        has_escape |= len > 0;
+        out.push_str(&rest[..len]);
+        rest = &rest[len..];
     }
     out.push('…');
     if has_escape {
@@ -748,91 +732,17 @@ pub fn rounded_box(
     out
 }
 
-/// Built-in canvas themes. Each preset sets a full-width background color;
-/// `default` leaves the terminal's own background untouched.
-pub const THEME_PRESETS: &[(&str, &str, Option<&str>)] = &[
-    ("default", "Teal on your terminal background", None),
-    ("midnight", "Deep navy canvas", Some("0b1220")),
-    ("graphite", "Neutral charcoal canvas", Some("14161c")),
-    ("forest", "Deep green canvas", Some("0b1915")),
-    ("plum", "Deep violet canvas", Some("1b1026")),
-    ("ocean", "Deep blue canvas", Some("071b2a")),
-];
-
-struct CanvasState {
-    name: String,
-    background: Option<String>,
+/// The background Meccha paints, if it does (never from sixteen colors, of
+/// which none is the right one).
+pub fn active_canvas() -> Option<color::Rgb> {
+    look::with(|look| look.canvas).filter(|_| depth() != Depth::Ansi16)
 }
 
-static CANVAS: Mutex<Option<CanvasState>> = Mutex::new(None);
-
-/// Normalize `#rrggbb` or `rrggbb` to lowercase `rrggbb`.
-pub fn normalize_hex(raw: &str) -> Option<String> {
-    let hex = raw.trim().trim_start_matches('#').to_ascii_lowercase();
-    if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        Some(hex)
-    } else {
-        None
-    }
-}
-
-/// Resolve a preset name to its background. Returns `None` for unknown names
-/// and `Some(None)` for the default (no background) theme.
-pub fn resolve_theme(name: &str) -> Option<Option<&'static str>> {
-    let lowered = name.trim().to_ascii_lowercase();
-    if matches!(lowered.as_str(), "default" | "meccha" | "off" | "none") {
-        return Some(None);
-    }
-    THEME_PRESETS
-        .iter()
-        .find(|(preset, _, _)| *preset == lowered)
-        .map(|(_, _, bg)| *bg)
-}
-
-/// Set the active theme identity and background canvas.
-pub fn set_theme(name: &str, background: Option<&str>) {
-    let normalized = background.and_then(normalize_hex);
-    let name = name.trim().to_ascii_lowercase();
-    let state = if normalized.is_none() && matches!(name.as_str(), "default" | "off" | "none" | "") {
-        None
-    } else {
-        Some(CanvasState {
-            name: if name.is_empty() { "default".to_string() } else { name },
-            background: normalized,
-        })
-    };
-    if let Ok(mut guard) = CANVAS.lock() {
-        *guard = state;
-    }
-}
-
-pub fn active_background() -> Option<String> {
-    CANVAS
-        .lock()
-        .ok()
-        .and_then(|guard| guard.as_ref().and_then(|state| state.background.clone()))
-}
-
-pub fn active_theme_name() -> String {
-    CANVAS
-        .lock()
-        .ok()
-        .and_then(|guard| guard.as_ref().map(|state| state.name.clone()))
-        .unwrap_or_else(|| "default".to_string())
-}
-
-pub fn theme_display() -> String {
-    let guard = match CANVAS.lock() {
-        Ok(g) => g,
-        Err(_) => return "default".to_string(),
-    };
-    match guard.as_ref() {
-        None => "default".to_string(),
-        Some(state) => match &state.background {
-            Some(hex) => format!("{} · #{hex}", state.name),
-            None => state.name.clone(),
-        },
-    }
+/// The colors of plain text on the canvas, to start a line with and to go
+/// back to after every reset.
+fn canvas_seq() -> Option<String> {
+    let canvas = active_canvas()?;
+    Some(format!("\x1b[{};{}m", color_seq(38, rgb(TEXT)), color_seq(48, canvas)))
 }
 
 /// Paint a full-width background canvas behind each output line when a theme
@@ -842,10 +752,9 @@ pub fn paint_canvas(text: &str, color: bool) -> String {
     if !color || monochrome() {
         return text.to_string();
     }
-    let Some(background) = active_background() else {
+    let Some(base) = canvas_seq() else {
         return text.to_string();
     };
-    let bg_on = format!("\x1b[{}m", bg_seq(&background));
     let width = terminal_width();
     let mut out = String::with_capacity(text.len() + 32);
     for segment in text.split_inclusive('\n') {
@@ -856,15 +765,8 @@ pub fn paint_canvas(text: &str, color: bool) -> String {
         if line.is_empty() && !newline {
             continue;
         }
-        out.push_str(&bg_on);
-        let mut rest = line;
-        while let Some(pos) = rest.find("\x1b[0m") {
-            out.push_str(&rest[..pos]);
-            out.push_str("\x1b[0m");
-            out.push_str(&bg_on);
-            rest = &rest[pos + 4..];
-        }
-        out.push_str(rest);
+        out.push_str(&base);
+        out.push_str(&line.replace("\x1b[0m", &format!("\x1b[0m{base}")));
         // Pad completed lines to the terminal width so the canvas does not
         // depend on erase-to-end-of-line background support.
         if newline && width > 0 {
@@ -881,32 +783,86 @@ pub fn paint_canvas(text: &str, color: bool) -> String {
     out
 }
 
-/// Prepare the rustyline prompt so typing happens on the themed canvas.
-/// Re-applies the background after any SGR reset inside the prompt and leaves
-/// it active for the input line.
-pub fn paint_prompt_canvas(text: String, color: bool) -> String {
-    if !color {
-        return text;
-    }
-    match active_background() {
-        Some(background) => {
-            let bg_on = format!("\x1b[{}m", bg_seq(&background));
-            let mut out = String::with_capacity(text.len() + 32);
-            for (index, part) in text.split("\x1b[0m").enumerate() {
-                if index > 0 {
-                    out.push_str("\x1b[0m");
-                }
-                out.push_str(&bg_on);
-                out.push_str(part);
-            }
-            out
-        }
-        None => text,
+/// An erase sequence that leaves the canvas behind, not the terminal's own
+/// background.
+pub fn on_canvas(erase: &str) -> String {
+    match canvas_seq().filter(|_| !monochrome()) {
+        Some(base) => format!("{base}{erase}\x1b[0m"),
+        None => erase.to_string(),
     }
 }
 
-/// Clear the viewport with the active background so the whole screen matches
-/// the selected theme.
+/// The mark of what Meccha is doing now, `elapsed` into it. It is the one
+/// thing on a screen that may move; with less motion it only changes color
+/// or stands still.
+pub fn working_mark(elapsed: std::time::Duration, color: bool) -> String {
+    let ms = elapsed.as_millis();
+    match crate::motion::level() {
+        crate::motion::Motion::Full => {
+            let (frames, each) = look::with(|look| look.choice.theme.mark);
+            paint_hex(BRAND, frames[(ms / each as u128) as usize % frames.len()], color)
+        }
+        crate::motion::Motion::Subtle => paint_hex(if ms / 1000 % 2 == 0 { BRAND } else { BRAND_BRIGHT }, glyph::BULLET, color),
+        crate::motion::Motion::Off => paint_hex(BRAND, glyph::BULLET, color),
+    }
+}
+
+/// The theme's glyphs for a voice from silent to loud.
+pub fn voice_ramp() -> [char; 8] {
+    look::with(|look| look.choice.theme.voice)
+}
+
+/// `t` (0 to 1) of the way from one role to another, as a color for
+/// [`paint_hex`]. With sixteen colors the nearer of the two.
+pub fn blend(from: &str, to: &str, t: f32) -> String {
+    if depth() == Depth::Ansi16 {
+        return if t < 0.5 { from } else { to }.to_string();
+    }
+    color::to_hex(color::mix(rgb(from), rgb(to), t))
+}
+
+/// `text` running from one role to another, column by column: in 16 steps,
+/// in 4 with 256 colors, and with fewer in the first role alone.
+pub fn gradient(text: &str, from: &str, to: &str, color: bool) -> String {
+    let steps = match depth() {
+        _ if !color || monochrome() => 1,
+        Depth::Ansi16 => 1,
+        Depth::Ansi256 => 4,
+        Depth::TrueColor => 16,
+    };
+    if steps == 1 {
+        return paint_hex(from, text, color);
+    }
+    let width = visible_width(text).max(1);
+    let (mut out, mut run, mut at, mut now) = (String::new(), String::new(), 0, 0);
+    let paint = |run: &str, step: usize| paint_hex(&blend(from, to, step as f32 / (steps - 1) as f32), run, true);
+    for ch in text.chars() {
+        let step = at * steps / width;
+        if step != now && !run.is_empty() {
+            out.push_str(&paint(&run, now));
+            run.clear();
+        }
+        now = step;
+        run.push(ch);
+        at += char_width(ch);
+    }
+    out + &paint(&run, now)
+}
+
+/// The row of something that takes a while: the working mark, what is
+/// happening, and in parentheses the time so far and `notes`.
+pub fn working_row(elapsed: std::time::Duration, label: &str, notes: &[&str], color: bool) -> String {
+    let clock = (!crate::motion::screen_reader()).then(|| format!("{}s", elapsed.as_secs()));
+    let notes: Vec<&str> = clock.as_deref().into_iter().chain(notes.iter().copied()).collect();
+    let notes = if notes.is_empty() { String::new() } else { paint_hex(MUTED, &format!(" ({})", notes.join(" · ")), color) };
+    format!("{} {}{notes}", working_mark(elapsed, color), paint_hex(BRAND, label, color))
+}
+
+/// The canvas that rows drawn in place stand on; empty without one.
+pub fn canvas() -> String {
+    canvas_seq().filter(|_| !monochrome()).unwrap_or_default()
+}
+
 /// Clear the screen (Ctrl+L), painting the canvas color when one is set.
 /// The visible rows are first scrolled into scrollback, so nothing is lost.
 pub fn clear_screen(color: bool) {
@@ -914,13 +870,7 @@ pub fn clear_screen(color: bool) {
         return;
     }
     let mut out = std::io::stdout().lock();
-    let bg = if color {
-        active_background()
-            .map(|hex| format!("\x1b[{}m", bg_seq(&hex)))
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let bg = if color && !monochrome() { canvas_seq().unwrap_or_default() } else { String::new() };
     let push = "\n".repeat(crate::input::terminal_height());
     let reset = if color { "\x1b[0m" } else { "" };
     let _ = std::io::Write::write_all(&mut out, format!("{reset}{push}{bg}\x1b[H\x1b[2J").as_bytes());
@@ -937,6 +887,16 @@ pub fn reset_canvas() {
 #[cfg(test)]
 mod tests {
     use super::wrap_verbatim;
+
+    #[test]
+    fn a_gradient_keeps_its_text_and_has_few_colors() {
+        for text in ["", "x", "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━", "日本語 text"] {
+            let painted = gradient(text, BRAND, BACKDROP, true);
+            assert_eq!(crate::viewer::lines::strip_ansi(&painted), text);
+            assert!(painted.matches("\x1b[0m").count() <= 16, "{painted:?}");
+            assert_eq!(gradient(text, BRAND, BACKDROP, false), text);
+        }
+    }
 
     #[test]
     fn hints_wrap_between_segments_and_never_inside_a_command() {
@@ -1046,7 +1006,8 @@ pub fn short_path(path: &std::path::Path) -> String {
     let raw = path.display().to_string();
     if let Some(home) = dirs::home_dir() {
         let home = home.display().to_string();
-        if let Some(rest) = raw.strip_prefix(&home) {
+        // Only a folder inside it: /home/ann is not in /home/an.
+        if let Some(rest) = raw.strip_prefix(&home).filter(|rest| rest.is_empty() || rest.starts_with('/')) {
             return format!("~{rest}");
         }
     }
@@ -1099,8 +1060,6 @@ pub mod glyph {
     pub const AGENT_IDLE: &str = "◯";
     pub const CHECKBOX_ON: &str = "☒";
     pub const CHECKBOX_OFF: &str = "☐";
-    /// Spinner frames, ping-ponged.
-    pub const SPINNER: &[&str] = &["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"];
 }
 
 /// Two-column left margin used by every block under a bullet.
@@ -1324,13 +1283,21 @@ mod design_tests {
     }
 
     #[test]
-    fn light_background_detection() {
-        assert!(detect_light(None, Some("0;15")));
-        assert!(detect_light(None, Some("0;default;7")));
-        assert!(!detect_light(None, Some("15;0")));
-        assert!(!detect_light(None, None));
-        assert!(detect_light(Some("light"), Some("15;0")));
-        assert!(!detect_light(Some("dark"), Some("0;15")));
+    fn the_number_of_colors_comes_from_the_terminal() {
+        assert_eq!(depth_from("", "", "truecolor", "xterm-256color"), Depth::TrueColor);
+        assert_eq!(depth_from("", "1", "truecolor", "xterm-256color"), Depth::Ansi256);
+        assert_eq!(depth_from("", "", "", "xterm"), Depth::Ansi256);
+        assert_eq!(depth_from("", "", "", "linux"), Depth::Ansi16);
+    }
+
+    #[test]
+    fn text_on_a_band_has_its_own_color() {
+        // On the terminal's background it is the terminal's; on ours never.
+        assert_eq!(paint_hex(TEXT, "a", true), "\x1b[39ma\x1b[0m");
+        for fg in [None, Some(TEXT)] {
+            let row = style_hex(fg, Some(BAND), "", "a", true);
+            assert!(row.contains("38;") && !row.contains("39"), "{row:?}");
+        }
     }
 
     #[test]
@@ -1347,7 +1314,7 @@ mod design_tests {
 // ── transcript additions ──
 
 /// Inline `code` in assistant prose.
-pub const CODE_INLINE: &str = "b1b9f9";
+pub const CODE_INLINE: &str = LAVENDER;
 /// Light syntax tint for fenced code blocks.
 pub const CODE_KEYWORD: &str = "c792ea";
 pub const CODE_STRING: &str = "c3e88d";

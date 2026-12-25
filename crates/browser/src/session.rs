@@ -505,8 +505,7 @@ impl BrowserInstance {
     async fn launch_with_hooks(config: &LaunchConfig, hooks: Hooks) -> Result<Arc<Self>> {
         let chrome = launch::find_chrome(config.chrome_path.as_deref())?;
         let headless = launch::resolve_headless(config.headless, |k| std::env::var(k).ok());
-        std::fs::create_dir_all(&config.data_dir)?;
-        std::fs::create_dir_all(config.downloads_dir())?;
+        launch::create_private_dir(&config.downloads_dir())?;
         let user_agent = match (&config.user_agent, headless) {
             (Some(ua), _) => Some(ua.clone()),
             (None, true) => launch::chrome_major_version(&chrome)

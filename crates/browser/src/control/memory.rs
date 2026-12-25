@@ -89,7 +89,13 @@ pub fn memory_save(state: &DaemonState) {
     let path = &state.paths.memory;
     let tmp = path.with_extension("json.tmp");
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        let _ = crate::launch::create_private_dir(dir);
+        // Made by a version that left it open to others.
+        #[cfg(unix)]
+        if dir == crate::launch::shared_data_dir() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
     }
     if std::fs::write(&tmp, text).is_ok() {
         let _ = std::fs::rename(&tmp, path);

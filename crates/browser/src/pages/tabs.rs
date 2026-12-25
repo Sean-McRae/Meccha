@@ -110,7 +110,14 @@ pub async fn tabs(state: Arc<DaemonState>, _req: Request) -> ReadResult {
     };
     net::build_browser_state(&state).await?;
     let order = net::session_net(&state).map(|n| n.tabs.clone());
-    let tabs = get_tabs(&inst, order.as_ref());
+    let mut tabs = get_tabs(&inst, order.as_ref());
+    // Chrome does not always say when a page got its title.
+    let now = inst.refresh_targets().await.unwrap_or_default();
+    for t in tabs.iter_mut() {
+        if let Some(n) = now.iter().find(|n| n.target_id == t.target_id && n.url == t.url && !n.title.is_empty() && !is_new_tab_page(&n.url)) {
+            t.title = n.title.clone();
+        }
+    }
     let out: Vec<Value> = tabs
         .iter()
         .map(|t| {

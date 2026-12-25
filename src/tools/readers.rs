@@ -355,13 +355,7 @@ fn image_outcome(ctx: &ToolContext, path: &Path, bytes: &[u8], about: &str, regi
     Some(ToolOutcome {
         output: format!("{about}.{shown_note} {}", super::fs_tools::IMAGE_ATTACHED),
         is_error: false,
-        image: Some(crate::provider::Block::Image {
-            media_type: media.to_string(),
-            data: super::fs_tools::base64(&data),
-            source: rel(ctx, path),
-            width: img.width(),
-            height: img.height(),
-        }),
+        image: Some(super::picture::block(&data, media, rel(ctx, path), img.width(), img.height())),
     })
 }
 

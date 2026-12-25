@@ -42,6 +42,9 @@ pub fn is_url_allowed(url: &str) -> bool {
     UrlPolicy::default().is_url_allowed(url)
 }
 
+/// Why a local file outside of what may be opened did not open.
+pub const FILE_BLOCKED: &str = "only files in the working folder and the scratch folder open in the browser";
+
 /// browser-use: SecurityWatchdog.on_NavigateToUrlEvent's `ValueError` text.
 pub fn navigation_blocked_message(url: &str) -> String {
     format!("Navigation to {url} blocked by security policy")

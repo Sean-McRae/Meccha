@@ -386,6 +386,13 @@ fn sequence(keys: &str) -> Option<Vec<&str>> {
     (all.len() > 1 && all.iter().all(named)).then_some(all)
 }
 
+/// Whether `keys` names keys (`Enter`, `Control+a`, `Tab Tab`), not text to type.
+pub fn is_named(keys: &str) -> bool {
+    let one = strip(keys);
+    let named = alias(&one.to_lowercase()).unwrap_or(one);
+    sequence(keys).is_some() || parse_combination(keys).is_some() || SPECIAL.contains(&named)
+}
+
 /// browser-use: DefaultActionWatchdog.on_SendKeysEvent, and sequences.
 pub async fn on_send_keys(s: &CdpSession, keys: &str) -> BuResult<()> {
     let Some(all) = sequence(keys) else { return send_one(s, keys).await };

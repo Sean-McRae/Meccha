@@ -2,6 +2,7 @@
 //! return JSON decisions on stdout.
 
 use crate::context::{HookAction, HookMatcher};
+use futures_util::future::BoxFuture;
 use anyhow::Result;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -85,7 +86,18 @@ impl HookEngine {
 
     /// Run every matching command hook for an event. Never panics on a bad hook;
     /// failures become warnings instead of taking the agent down.
-    pub async fn run(
+    pub fn run<'a>(
+        &'a self,
+        event: &'a str,
+        session_id: &'a str,
+        permission_mode: &'a str,
+        payload: &'a Value,
+        match_value: Option<&'a str>,
+    ) -> BoxFuture<'a, HookOutcome> {
+        Box::pin(self.run_unboxed(event, session_id, permission_mode, payload, match_value))
+    }
+
+    async fn run_unboxed(
         &self,
         event: &str,
         session_id: &str,

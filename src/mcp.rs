@@ -5,6 +5,7 @@
 use crate::config::VERSION;
 use crate::context::McpServerConfig;
 use crate::provider::ToolDef;
+use futures_util::future::BoxFuture;
 use anyhow::{anyhow, Context as _, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -599,7 +600,15 @@ fn format_mcp_tool_result(result: &Value) -> String {
     }
 }
 
-async fn connect_server(
+fn connect_server<'a>(
+    name: &'a str,
+    config: &'a McpServerConfig,
+    cwd: &'a std::path::Path,
+) -> BoxFuture<'a, Result<(McpServer, Vec<McpToolInfo>)>> {
+    Box::pin(connect_server_unboxed(name, config, cwd))
+}
+
+async fn connect_server_unboxed(
     name: &str,
     config: &McpServerConfig,
     cwd: &std::path::Path,

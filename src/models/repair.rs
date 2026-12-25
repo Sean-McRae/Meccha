@@ -182,12 +182,15 @@ pub fn repair_json(raw: &str, allow_close: bool) -> Option<(Value, Vec<Fix>)> {
         }
         i += 1;
     }
-    if quote.is_some() || !stack.is_empty() {
+    // Text that ends inside a string was cut short there: the rest of the
+    // file, the command or the path is missing, and closing the quote would
+    // run half of it. Only missing brackets are repaired.
+    if quote.is_some() {
+        return None;
+    }
+    if !stack.is_empty() {
         if !allow_close {
             return None;
-        }
-        if quote.is_some() {
-            out.push('"');
         }
         let trimmed = out.trim_end().len();
         if out[..trimmed].ends_with(',') {
@@ -443,7 +446,12 @@ mod tests {
         assert_eq!(fixed(r#"{command: "ls"}"#), (json!({"command": "ls"}), "unquoted_key".into()));
         assert_eq!(fixed(r#""{\"command\": \"ls\"}""#), (json!({"command": "ls"}), "double_encoded".into()));
         assert_eq!(fixed("```json\n{\"a\": 1,}\n```").0, json!({"a": 1}));
-        assert_eq!(fixed(r#"{"command": "ls"#), (json!({"command": "ls"}), "closers".into()));
+        assert_eq!(fixed("{\"command\": \"ls\""), (json!({"command": "ls"}), "closers".into()));
+        // Text that stops inside a string is half a command or half a file,
+        // whatever the server gave as the reason for stopping.
+        for half in ["{\"command\": \"ls ", "{\"file_path\": \"a.toml\", \"content\": \"[data"] {
+            assert!(parse_arguments(half, false, true, KEY).get(KEY).is_some(), "{half}");
+        }
     }
 
     #[test]

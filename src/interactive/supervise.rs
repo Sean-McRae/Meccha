@@ -39,7 +39,7 @@ fn project_name(cwd: &Path) -> String {
 
 /// `notify` settings, with config.json's `daemon.notify` as an alias for
 /// `desktop` and `command`.
-fn notify_prefs(agent: &Agent) -> crate::alerts::NotifyPrefs {
+pub(super) fn notify_prefs(agent: &Agent) -> crate::alerts::NotifyPrefs {
     let mut prefs = crate::alerts::NotifyPrefs::default();
     let alias: Option<crate::daemon::notify::NotifySettings> = agent
         .runtime
@@ -56,16 +56,20 @@ fn notify_prefs(agent: &Agent) -> crate::alerts::NotifyPrefs {
     prefs
 }
 
+/// Notifications and the window title, as the settings say now.
+pub(super) fn configure_notices(agent: &Agent) {
+    crate::alerts::configure(notify_prefs(agent), &project_name(&agent.runtime.cwd));
+    if let Some(terminal) = crate::alerts::terminal() {
+        crate::term_status::configure(&agent.runtime.loaded.settings.terminal, &terminal);
+    }
+}
+
 /// Configure presence, notifications and the title for this REPL, ask the
 /// terminal for focus reports, and start the watcher.
-pub(crate) fn start(agent: &Agent, shared: Arc<complete::Shared>) -> Watcher {
+pub(crate) fn start(agent: &Agent) -> Watcher {
     let settings = &agent.runtime.loaded.settings;
     crate::presence::set_away_after(settings.missions.away_after());
-    let project = project_name(&agent.runtime.cwd);
-    crate::alerts::configure(notify_prefs(agent), &project);
-    if let Some(terminal) = crate::alerts::terminal() {
-        crate::term_status::configure(&settings.terminal, &terminal);
-    }
+    configure_notices(agent);
     attention::set_session(&agent.state, &agent.runtime.cwd);
     let mission = agent.state.mission.lock().unwrap().clone();
     crate::catchup::start(mission.as_ref(), &agent.runtime.cwd);
@@ -111,10 +115,10 @@ pub(crate) fn start(agent: &Agent, shared: Arc<complete::Shared>) -> Watcher {
                     _ if first => {}
                     [] => {}
                     [one] => {
-                        complete::paint_line_above_composer(&shared, one);
+                        crate::composer::say(one);
                     }
                     many => {
-                        complete::paint_line_above_composer(&shared, &format!("? {} things need you · ctrl+g to go", many.len()));
+                        crate::composer::say(&format!("? {} things need you · ctrl+g to go", many.len()));
                     }
                 }
                 first = false;
@@ -122,11 +126,11 @@ pub(crate) fn start(agent: &Agent, shared: Arc<complete::Shared>) -> Watcher {
                 let decided = attention::waiting_decisions();
                 told.retain(|t| decided.contains(t));
                 for line in decided {
-                    if !told.contains(&line) && complete::paint_line_above_composer(&shared, &format!("{} {line} · from another terminal · ctrl+g to continue", theme::glyph::CHECK)) {
+                    if !told.contains(&line) && crate::composer::say(&format!("{} {line} · from another terminal · ctrl+g to continue", theme::glyph::CHECK)) {
                         told.push(line);
                     }
                 }
-                complete::refresh_footer(&shared);
+                crate::composer::redraw();
                 // Daemon missions: tell the daemon whether someone is here.
                 let now = crate::presence::local();
                 if sent != Some(now) && crate::daemon::client::attached() {
@@ -145,12 +149,15 @@ pub(crate) fn turn_started(prompt: &str) {
     crate::term_status::turn_started(label);
 }
 
-/// The mission status before this turn, to print its ending once.
+/// The mission's status before this turn ("" without one), to print its
+/// ending once; `None` between turns.
 static MISSION_BEFORE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Note the mission status a turn starts with.
 pub(crate) fn note_mission_status(agent: &Agent) {
-    *MISSION_BEFORE.lock().unwrap() = agent.state.mission.lock().unwrap().as_ref().map(|m| m.status.clone());
+    attention::set_session_dir(&agent.session_dir);
+    let status = agent.state.mission.lock().unwrap().as_ref().map(|m| m.status.clone());
+    *MISSION_BEFORE.lock().unwrap() = Some(status.unwrap_or_default());
 }
 
 /// The review-first block when this turn finished the session's mission.
@@ -161,7 +168,7 @@ pub(crate) fn mission_ending(agent: &Agent, color: bool) -> Option<String> {
         return None;
     }
     let review = crate::review::mission_base(&agent.runtime.cwd, &mission).and_then(|base| crate::review::collect(&agent.runtime.cwd, &base, "the mission's base").ok());
-    let rows = crate::review::ending_block(&mission, review.as_ref(), out_width(), color);
+    let rows = crate::finish::card(&mission, review.as_ref(), out_width(), color);
     Some(rows.into_iter().map(|r| format!("{r}\n")).collect())
 }
 
@@ -183,6 +190,7 @@ pub(crate) fn turn_ended(agent: &Agent, took: Duration, failed: bool) {
 
 /// The catch-up block, when one is due (printed above the composer).
 pub(crate) fn catchup_block(agent: &Agent, color: bool) -> Option<String> {
+    crate::finish::play_missed(color);
     let (rows, away) = crate::catchup::take_ready()?;
     let text = crate::catchup::render(&rows, away, composer_width(), color);
     let mission = agent.state.mission.lock().unwrap().clone();
@@ -257,7 +265,7 @@ pub(crate) fn notify_command(args: &str, color: bool) {
         return;
     };
     out_heading("Notifications", color);
-    let mut rows: Vec<(&str, String)> = vec![("Sends", crate::alerts::describe().unwrap_or_else(|| "off".into()))];
+    let mut rows: Vec<(&str, String)> = vec![("sends", crate::alerts::describe().unwrap_or_else(|| "off".into()))];
     let mut how = vec![terminal.channel.label().to_string()];
     if terminal.tmux {
         how.push("through tmux".into());
@@ -265,11 +273,11 @@ pub(crate) fn notify_command(args: &str, color: bool) {
     if terminal.progress {
         how.push("taskbar progress".into());
     }
-    rows.push(("Terminal", how.join(" · ")));
-    rows.push(("Presence", if crate::presence::reporting() { "focus reports".to_string() } else { "keystrokes (no focus reports)".to_string() }));
+    rows.push(("terminal", how.join(" · ")));
+    rows.push(("presence", if crate::presence::reporting() { "focus reports".to_string() } else { "keystrokes (no focus reports)".to_string() }));
     out_kv(&rows, color);
     write_out("\n");
-    out_note("notify.channel, notify.when (away, always, never), notify.kinds, notify.command in settings · /notify test", color);
+    out_note("/config notify changes it · /notify test sends one · a command of your own goes under notify.command in settings.json", color);
 }
 
 // ── /digest ─────────────────────────────────────────────────────────────
@@ -282,15 +290,31 @@ pub(crate) fn digest_command(args: &str, color: bool) {
         out_usage("/digest · /digest all", color);
         return;
     }
+    let all = args.trim() == "all";
+    let Some((title, lines)) = digest_lines(all, out_width(), color) else {
+        out_note(&crate::cli_out::as_typed("No digest yet · the daemon's missions appear here (meccha daemon start)"), color);
+        return;
+    };
+    out_heading(&title, color);
+    for line in lines {
+        write_out(&format!("{line}\n"));
+    }
+    if !all {
+        write_out("\n");
+        out_note("… per-mission detail · /digest all", color);
+    }
+    digest_read();
+}
+
+/// The digest's title and rows; `None` before the first background mission.
+pub(crate) fn digest_lines(all: bool, width: usize, color: bool) -> Option<(String, Vec<String>)> {
     let state_dir = crate::daemon::state_dir();
     let missions = crate::daemon::mission::load_all(&state_dir);
     if missions.is_empty() {
-        out_note("No digest yet · the daemon's missions appear here (meccha daemon start)", color);
-        return;
+        return None;
     }
-    let read_path = crate::daemon::digest::digests_dir(&state_dir).join(".read");
     let now = chrono::Utc::now();
-    let read = std::fs::read_to_string(&read_path)
+    let read = std::fs::read_to_string(digest_read_path(&state_dir))
         .ok()
         .and_then(|t| chrono::DateTime::parse_from_rfc3339(t.trim()).ok())
         .map(|t| t.with_timezone(&chrono::Utc));
@@ -304,27 +328,28 @@ pub(crate) fn digest_command(args: &str, color: bool) {
     let view = crate::catchup::for_you(&missions, &ledgers, usd, now);
     let ago = crate::mission::short_duration((now - since).num_seconds().max(0));
     let window = if read.is_some() { format!("since you last read it ({ago})") } else { "the last 24h".to_string() };
-    out_heading_with("Meccha digest", &format!("{} · {window}", local.format("%a %-d %b")), color);
-    let width = out_width();
-    for row in view.render(width, color) {
-        write_out(&format!("{row}\n"));
-    }
-    if args.trim() == "all" {
+    let mut lines = view.render(width, color);
+    if all {
+        lines.push(String::new());
         if let Some(detail) = crate::daemon::digest::build(&state_dir, &missions, since, local) {
             let detail = detail.split_once("\n## Missions\n").map(|(_, rest)| rest.to_string()).unwrap_or(detail);
-            write_out("\n");
-            for line in crate::viewer::lines::markdown(&detail, width.saturating_sub(2), color) {
-                write_out(&format!("  {line}\n"));
-            }
+            lines.extend(crate::viewer::lines::markdown(&detail, width.saturating_sub(2), color).iter().map(|l| format!("  {l}")));
         } else {
-            out_note("No mission changed since you last read it", color);
+            lines.push(format!("  {}", theme::paint_hex(theme::MUTED, "No mission changed since you last read it", color)));
         }
-    } else {
-        write_out("\n");
-        out_note("… per-mission detail · /digest all", color);
     }
+    Some((format!("Digest · {} · {window}", local.format("%a %-d %b")), lines))
+}
+
+fn digest_read_path(state_dir: &std::path::Path) -> std::path::PathBuf {
+    crate::daemon::digest::digests_dir(state_dir).join(".read")
+}
+
+/// The digest was read: the next one starts from here.
+pub(crate) fn digest_read() {
+    let state_dir = crate::daemon::state_dir();
     let _ = std::fs::create_dir_all(crate::daemon::digest::digests_dir(&state_dir));
-    let _ = std::fs::write(&read_path, now.to_rfc3339());
+    let _ = std::fs::write(digest_read_path(&state_dir), chrono::Utc::now().to_rfc3339());
     if let Some(latest) = crate::daemon::digest::latest(&state_dir) {
         crate::daemon::digest::mark_seen(&state_dir, &latest);
     }
@@ -423,8 +448,15 @@ enum Decision {
 /// The `Held action` frame: the exact command, why, and three answers.
 fn held_dialog(item: &Item, color: bool) -> Option<Decision> {
     let mut dialog = Dialog::open(color)?;
-    let choices = vec![Choice::new("Yes, run it as me"), Choice::new("No, deny"), Choice::new("Not now")];
+    let mut answers = vec![("Yes, run it as me", Decision::Resolve(Resolution::Approve))];
+    if !item.reach.is_once() {
+        answers.push(("Yes, and calls like it for this mission", Decision::Resolve(Resolution::ApproveAlways)));
+    }
+    answers.push(("No, deny", Decision::Resolve(Resolution::Deny)));
+    answers.push(("Not now", Decision::Later));
+    let choices = answers.iter().map(|(label, _)| Choice::new(*label)).collect();
     let mut spec = SelectSpec::new(choices, color);
+    spec.asks = true;
     spec.title = Some(if item.agent.is_empty() || item.agent == attention::MAIN { "Held action".to_string() } else { format!("Held action · {}", item.agent) });
     spec.type_to_edit = false;
     spec.opened_by_key = true;
@@ -443,8 +475,7 @@ fn held_dialog(item: &Item, color: bool) -> Option<Decision> {
     spec.question = Some("Run it?".to_string());
     let outcome = dialog.select(&spec);
     Some(match outcome {
-        SelectOutcome::Chosen { index: 0, .. } => Decision::Resolve(Resolution::Approve),
-        SelectOutcome::Chosen { index: 1, .. } => Decision::Resolve(Resolution::Deny),
+        SelectOutcome::Chosen { index, .. } if index < answers.len() => answers.swap_remove(index).1,
         _ => Decision::Later,
     })
 }
@@ -503,6 +534,7 @@ fn outcome_text(item: &Item, resolution: &Resolution, routed: &Routed) -> String
         (Resolution::Answer(text), _) if item.kind == Kind::Question => format!("Answered {} · {text}{to}", item.local_id),
         (Resolution::Approve, Routed::Queued) => format!("Approved · it runs at the next step · {}", clip_title(item)),
         (Resolution::Approve, Routed::Command(_)) => format!("Approved · it runs after this turn · {}", clip_title(item)),
+        (Resolution::ApproveAlways, _) => format!("Allowed for this mission{to} · {}", clip_title(item)),
         (Resolution::Approve, _) => format!("Approved{to} · {}", clip_title(item)),
         (Resolution::Deny, _) => format!("Denied{to} · {}", clip_title(item)),
         _ => format!("Resumed {}", item.agent),
@@ -540,8 +572,13 @@ pub(crate) async fn attend(agent: &mut Agent, verbose: bool, color: bool) -> Res
         out_note("Nothing needs you", color);
         return Ok(false);
     };
+    attend_item(agent, item, verbose, color).await
+}
+
+/// Open one item: its dialog, its thread or its changes.
+pub(crate) async fn attend_item(agent: &mut Agent, item: Item, verbose: bool, color: bool) -> Result<bool> {
     attention::mark_viewed(&item.id);
-    let local = item.mission.is_empty();
+    let local = item.mission.is_empty() && !item.elsewhere;
     match item.kind {
         // The questions dialog this session already has.
         Kind::Question if local => return handle_slash(agent, "/answer", color, verbose).await,
@@ -579,12 +616,17 @@ pub(crate) async fn attend(agent: &mut Agent, verbose: bool, color: bool) -> Res
 /// the live region. Answers to this session's questions reach the agent at
 /// its next step; held approvals run after the turn.
 pub(crate) fn attend_live(color: bool) {
+    attend_live_item(None, color);
+}
+
+/// [`attend_live`] for one item, or the oldest.
+pub(crate) fn attend_live_item(item: Option<Item>, color: bool) {
     static OPEN: AtomicBool = AtomicBool::new(false);
     if OPEN.swap(true, Ordering::SeqCst) {
         return;
     }
     std::thread::spawn(move || {
-        if let Some(item) = attention::oldest() {
+        if let Some(item) = item.or_else(attention::oldest) {
             attention::mark_viewed(&item.id);
             let decision = match item.kind {
                 Kind::Question => question_dialog(&item, color),

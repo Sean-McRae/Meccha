@@ -18,6 +18,7 @@ use super::super::traits::{
 use super::bounded::{best_effort_stop_loading, bound, raised, run_bounded};
 use super::lock::lenient_json;
 use super::signals::{log_latency, record_history};
+use crate::input::secret;
 use super::{with_stealth, ActionSource, ControlState, Wiring};
 use futures_util::future::BoxFuture;
 use indexmap::IndexMap;
@@ -589,8 +590,18 @@ pub async fn dispatch_single(state: Arc<DaemonState>, name: String, params: Valu
     for h in wiring.before_dispatch() {
         h(state.clone()).await;
     }
-    let fut = dispatch_inner(state.clone(), inst, name.clone(), params.clone());
-    let outcome = run_bounded(fut, bound(timeout)).await;
+    let keyed = params.as_object().and_then(|p| secret::keyed_text(&name, p)).map(str::to_string);
+    let mut hush = keyed.is_some() && secret::focused(&state, &inst).await;
+    let fut = dispatch_inner(state.clone(), inst.clone(), name.clone(), params.clone());
+    let mut outcome = run_bounded(fut, bound(timeout)).await;
+    if let Some(text) = &keyed {
+        // A frame named in the call got the focus only on the way.
+        hush = hush || params.get("frame_id").is_some_and(truthy) && secret::focused(&state, &inst).await;
+        if hush {
+            secret::typed(&state, text);
+            outcome = outcome.map(|r| r.map(|r| secret::hushed(r, text)).map_err(|e| secret::hushed_error(e, text)));
+        }
+    }
     let res = match outcome {
         Ok(Ok(res)) => res,
         Err(None) => {

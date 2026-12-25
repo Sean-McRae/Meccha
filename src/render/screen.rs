@@ -86,7 +86,6 @@ pub struct AgentScreen {
     opts: RenderOptions,
     prompt: String,
     started: Instant,
-    verb: String,
     /// Everything the session's stream carried, with arrival times.
     events: Vec<(Instant, AgentEvent)>,
     ending: Option<(Instant, Ending)>,
@@ -240,7 +239,6 @@ impl AgentScreen {
             opts: opts.clone(),
             prompt: prompt.to_string(),
             started,
-            verb: super::pick_verb().to_string(),
             events: Vec::new(),
             ending: None,
             phase: None,
@@ -254,7 +252,6 @@ impl AgentScreen {
     /// A renderer at `width` that has seen every event so far.
     fn build_ui(&self, width: usize) -> InteractiveUi {
         let mut ui = InteractiveUi::with_sink(self.opts.clone(), Sink::Buffer { rows: Vec::new(), seq: 0, width });
-        ui.verb = self.verb.clone();
         ui.turn_started = self.started;
         ui.last_activity = self.started;
         ui.stop_hint = "ctrl+c to stop";
@@ -376,7 +373,18 @@ impl AgentScreen {
         }
         let queued = crate::agent_control::queued(&self.id);
         self.ui.prune_finished();
-        self.ui.live_rows(width, height, &queued)
+        let mut rows = self.ui.live_rows(width, height, &queued);
+        rows.push(String::new());
+        rows.push(self.ui.working().0.row(width, self.opts.color, Instant::now()).0);
+        rows
+    }
+
+    /// What the line above the prompt of its view shows.
+    pub(crate) fn line(&self) -> crate::line::State {
+        match self.ending {
+            None if !self.resting => self.ui.working().1,
+            _ => crate::line::State::Rest,
+        }
     }
 
     /// The agents this session started that are still in its panel.

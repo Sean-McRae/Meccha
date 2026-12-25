@@ -18,6 +18,7 @@ pub mod html;
 #[cfg(test)]
 mod live_bench;
 pub mod pdf;
+pub mod pictures;
 pub mod rank;
 pub mod registry;
 pub mod shell_fetch;

@@ -447,7 +447,11 @@ pub async fn safe_to_run(ctx: &ToolContext, dir: &Path, command: &str) -> Result
 /// Confirm one citation in `dir`: a file (and line and quote), a command
 /// Meccha re-runs (it must exit 0), a quote on a page fetched this session,
 /// or a recorded tool call. Returns the evidence, or why it does not hold.
-pub async fn verify(ctx: &ToolContext, dir: &Path, cited: &Cited) -> Result<Evidence, String> {
+pub fn verify<'a>(ctx: &'a ToolContext, dir: &'a Path, cited: &'a Cited) -> BoxFuture<'a, Result<Evidence, String>> {
+    Box::pin(verify_unboxed(ctx, dir, cited))
+}
+
+async fn verify_unboxed(ctx: &ToolContext, dir: &Path, cited: &Cited) -> Result<Evidence, String> {
     match cited {
         Cited::File { path, line, quote } => crate::evidence::check_file_cite(dir, path, *line, quote.as_deref()),
         Cited::Command(command) => {

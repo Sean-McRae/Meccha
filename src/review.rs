@@ -221,66 +221,13 @@ pub fn mission_took(mission: &Mission) -> Option<std::time::Duration> {
     Some(std::time::Duration::from_secs((end - start).num_seconds().max(0) as u64))
 }
 
-/// The block a finished mission opens with, review first:
-///
-/// ```text
-/// ● Mission met · Speed up the parser 2x · 3h 12m
-///   ⎿  Review      7 files · +412 −96 · 3 commits on meccha/perf · /diff mission
-///      Verified    3 of 3 criteria (observed) · 4 of 4 checks passed at the audit
-///      Decided     2 without you · /mission decisions
-///      Next        a SIMD lexer would buy about 30% more (auditor)
-/// ```
-pub fn ending_block(mission: &Mission, review: Option<&Review>, width: usize, color: bool) -> Vec<String> {
-    let (verdict, hex) = match mission.status.as_str() {
-        "done" => ("Mission met", theme::SUCCESS),
-        "impossible" => ("Mission judged impossible", theme::WARNING),
-        "stopped" => ("Mission stopped", theme::WARNING),
-        _ => ("Mission ended", theme::MUTED),
-    };
-    let goal = mission.goal.lines().next().unwrap_or("").trim();
-    let took = mission_took(mission).filter(|d| d.as_secs() >= 60).map(|d| crate::mission::short_duration(d.as_secs() as i64)).unwrap_or_default();
-    let mut head = vec![verdict.to_string(), goal.to_string()];
-    if !took.is_empty() {
-        head.push(took);
-    }
-    let head_text = theme::truncate_visible(&head.join(" · "), width.saturating_sub(2));
-    let mut rows: Vec<(String, String)> = Vec::new();
-    if let Some(review) = review.filter(|r| !r.files.is_empty()) {
-        rows.push(("Review".into(), format!("{} · /diff mission", summary(review))));
-    }
-    let (met, total) = (mission.criteria.iter().filter(|c| c.is_met()).count(), mission.criteria.len());
-    if total > 0 {
-        let mut text = format!("{met} of {total} criteria (observed)");
-        if let Some(checks) = report_line(&mission.outcome, "Checks re-run at the audit: ") {
-            let checks = checks.trim_end_matches(" passed").replace('/', " of ");
-            text.push_str(&format!(" · {checks} checks passed at the audit"));
-        }
-        rows.push(("Verified".into(), text));
-    }
-    let decided = mission.ext.decisions.iter().filter(|d| d.overruled.is_empty()).count();
-    if decided > 0 {
-        rows.push(("Decided".into(), format!("{decided} without you · /mission decisions")));
-    }
-    if let Some(next) = report_line(&mission.outcome, "Next: ").map(str::to_string).or_else(|| next_step(&mission.outcome)) {
-        rows.push(("Next".into(), format!("{next} (auditor)")));
-    }
-    let mut out = vec![format!("{} {}", theme::paint_hex(hex, "●", color), theme::paint_bold(theme::TEXT, &head_text, color))];
-    for (i, (label, text)) in rows.iter().enumerate() {
-        let lead = if i == 0 { format!("  {}  ", theme::paint_hex(theme::SUBTLE, "⎿", color)) } else { "     ".to_string() };
-        let label_cell = theme::pad_visible(&theme::paint_hex(theme::MUTED, label, color), 12);
-        let text = theme::truncate_visible(text, width.saturating_sub(5 + 12));
-        out.push(format!("{lead}{label_cell}{}", theme::paint_hex(theme::TEXT, &text, color)));
-    }
-    out
-}
-
 /// A `Label: value` line of the final report.
-fn report_line<'a>(report: &'a str, prefix: &str) -> Option<&'a str> {
+pub(crate) fn report_line<'a>(report: &'a str, prefix: &str) -> Option<&'a str> {
     report.lines().find_map(|l| l.strip_prefix(prefix)).map(str::trim)
 }
 
 /// The first thing "what more effort would buy" names.
-fn next_step(report: &str) -> Option<String> {
+pub(crate) fn next_step(report: &str) -> Option<String> {
     let mut lines = report.lines();
     while let Some(line) = lines.next() {
         if let Some(rest) = line.strip_prefix("What more effort would buy:") {
@@ -339,22 +286,5 @@ mod tests {
         assert!(is_noise("web/dist/app.js"));
         assert!(is_noise("static/app.min.js"));
         assert!(!is_noise("src/lock.rs"));
-    }
-
-    #[test]
-    fn a_met_mission_opens_with_review_first() {
-        let mut mission = Mission::new("Speed up the parser 2x\nmore detail");
-        mission.status = "done".into();
-        mission.created_at = "2026-12-23T08:00:00Z".into();
-        mission.updated_at = "2026-12-23T11:12:00Z".into();
-        mission.outcome = "Mission report · goal met\nChecks re-run at the audit: 4/4 passed\nWhat more effort would buy: \n- a SIMD lexer would buy about 30% more\n".into();
-        let review = Review { files: vec![change("src/lexer.rs", 10)], commits: 2, branch: "meccha/perf".into(), ..Default::default() };
-        let rows = ending_block(&mission, Some(&review), 120, false);
-        assert_eq!(rows[0], "● Mission met · Speed up the parser 2x · 3h 12m");
-        assert!(rows[1].contains("⎿  Review      1 file · +10 −1 · 2 commits on meccha/perf · /diff mission"), "{}", rows[1]);
-        assert!(rows.iter().any(|r| r.contains("Next        a SIMD lexer would buy about 30% more (auditor)")), "{rows:?}");
-        // Nothing changed: no Review row.
-        let rows = ending_block(&mission, None, 120, false);
-        assert!(!rows.iter().any(|r| r.contains("Review")), "{rows:?}");
     }
 }

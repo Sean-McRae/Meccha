@@ -74,7 +74,7 @@ pub(crate) fn git_branch(cwd: &Path) -> Option<String> {
 }
 
 /// Provider host without scheme or trailing slash: `api.example.com`.
-fn provider_host(agent: &Agent) -> String {
+pub(crate) fn provider_host(agent: &Agent) -> String {
     agent
         .runtime
         .provider
@@ -114,7 +114,7 @@ pub(crate) fn model_host_line(model: &str, host: &str) -> String {
     }
 }
 
-/// The one-line header after Ctrl+L and /clear, without the leading `✻ `.
+/// The one-line header after Ctrl+L and /clear.
 /// When it does not fit `width`, segments are dropped (version first, then
 /// branch, then model) rather than squeezing the path below a readable
 /// length; the path is only shortened in the middle.
@@ -132,9 +132,9 @@ pub(crate) fn compact_header_text(model: Option<&str>, path: &str, branch: Optio
         }
         parts.join(" · ")
     };
-    // `✻ ` leads the line, and the last column stays free so the line never
-    // ends in the terminal's pending-wrap state.
-    let room = width.saturating_sub(3);
+    // The last column stays free so the line never ends in the terminal's
+    // pending-wrap state.
+    let room = width.saturating_sub(1);
     let path_w = theme::str_width(path);
     let attempts = [
         (true, model, branch),
@@ -212,11 +212,10 @@ pub(crate) fn banner_lines(
     inner: usize,
     color: bool,
 ) -> Vec<(String, String)> {
-    let title_plain = format!("✻ Welcome to Meccha  v{VERSION}");
+    let title_plain = format!("Meccha  v{VERSION}");
     let title = format!(
-        "{} {}  {}",
-        theme::paint_hex(theme::BRAND, "✻", color),
-        theme::paint_bold(theme::TEXT, "Welcome to Meccha", color),
+        "{}  {}",
+        theme::paint_bold(theme::BRAND, "Meccha", color),
         theme::paint_hex(theme::MUTED, &format!("v{VERSION}"), color)
     );
     let model_line = model_host_line(model, host);
@@ -224,15 +223,15 @@ pub(crate) fn banner_lines(
     // With nothing configured, the built-in default host is not a choice the
     // user made: naming it beside "No provider configured" only confuses.
     if !model_line.is_empty() {
-        lines.push((format!("  {model_line}"), format!("  {}", theme::paint_hex(theme::MUTED, &model_line, color))));
+        lines.push((model_line.clone(), theme::paint_hex(theme::MUTED, &model_line, color)));
     }
-    lines.push((format!("  {cwd}"), format!("  {}", theme::paint_hex(theme::MUTED, cwd, color))));
+    lines.push((cwd.to_string(), theme::paint_hex(theme::MUTED, cwd, color)));
     if let Some((summary, next)) = problem {
         let warn = format!("{} {summary}", theme::glyph::WARN);
         lines.push((String::new(), String::new()));
-        lines.push((format!("  {warn}"), format!("  {}", theme::paint_hex(theme::WARNING, &warn, color))));
-        for part in theme::wrap_plain(next, inner.saturating_sub(4).max(16)) {
-            lines.push((format!("    {part}"), format!("    {}", theme::paint_hex(theme::MUTED, &part, color))));
+        lines.push((warn.clone(), theme::paint_hex(theme::WARNING, &warn, color)));
+        for part in theme::wrap_plain(next, inner.saturating_sub(2).max(16)) {
+            lines.push((format!("  {part}"), format!("  {}", theme::paint_hex(theme::MUTED, &part, color))));
         }
     }
     lines
@@ -240,6 +239,9 @@ pub(crate) fn banner_lines(
 
 /// A plain rounded box sized to its content, never wider than `max_width`.
 pub(crate) fn content_box(lines: &[(String, String)], border: &str, max_width: usize, color: bool) -> String {
+    if crate::motion::screen_reader() {
+        return lines.iter().filter(|(plain, _)| !plain.trim().is_empty()).map(|(_, styled)| format!("{}\n", styled.trim_start())).collect();
+    }
     let content_w = lines.iter().map(|(p, _)| theme::str_width(p)).max().unwrap_or(0);
     let width = (content_w + 4).max(44).min(max_width.max(20));
     let inner = width - 4;
@@ -265,7 +267,7 @@ fn needs_init(cwd: &Path) -> bool {
 
 /// Columns between the fox and the welcome text.
 const FOX_GAP: usize = 3;
-/// Narrowest text column worth showing next to the fox (the title is 27).
+/// Narrowest text column worth showing next to the fox (the title is 15).
 const FOX_MIN_TEXT: usize = 30;
 /// The fox's corner of the welcome box. The box keeps this size whatever
 /// the fox's own size; the fox sits centered in it.
@@ -331,14 +333,11 @@ pub(crate) fn fox_rows_up(content_rows: usize, fox_top: usize) -> usize {
     content_rows + 1 - fox_top
 }
 
-/// The fox in the welcome box. It starts moving once the composer is up and
-/// stops for good as soon as anything else is printed.
+/// The fox in the welcome box, still or not yet there: it starts moving
+/// with the prompt.
 #[derive(Default)]
 pub(crate) struct WelcomeFox {
     spot: Option<FoxSpot>,
-    animator: Option<crate::mascot::Animator>,
-    /// Rows from the fox's top row down to the prompt row.
-    rows_up: usize,
 }
 
 struct FoxSpot {
@@ -357,64 +356,13 @@ impl WelcomeFox {
         }
     }
 
-    /// The composer is about to be drawn two rows below the cursor (the
-    /// spacer and top-rule rows): start or resume the animation.
-    pub(crate) fn before_prompt(&mut self, shared: &Arc<Shared>) {
-        if let Some(spot) = self.spot.take() {
-            self.rows_up = spot.rows_up + 2;
-            let place = crate::mascot::Placement { rows_up: self.rows_up, col: spot.col };
-            self.animator = crate::mascot::Animator::start(place, spot.painter, spot.shown, fox_gate(shared.clone()));
-        }
-        if let Some(animator) = &self.animator {
-            animator.resume();
+    /// The prompt comes next, in the row the cursor is in: the fox moves
+    /// until anything else is printed.
+    pub(crate) fn wake(self) {
+        if let Some(spot) = self.spot {
+            crate::bottom::set_picture(crate::mascot::alive(spot.rows_up, spot.col, spot.painter, spot.shown, crate::composer::typed));
         }
     }
-
-    /// The composer returned: hold still until the next prompt.
-    pub(crate) fn after_prompt(&self) {
-        if let Some(animator) = &self.animator {
-            animator.pause();
-        }
-    }
-
-    /// Stop for good, resting the fox first. `extra` is how many rows the
-    /// cursor sits below the prompt row.
-    pub(crate) fn settle(&mut self, extra: usize) {
-        self.rest(self.rows_up + extra);
-    }
-
-    /// Stop for good before printing between prompts (the cursor is back on
-    /// the spacer row, two rows above where the prompt was).
-    pub(crate) fn before_output(&mut self) {
-        self.rest(self.rows_up.saturating_sub(2));
-    }
-
-    fn rest(&mut self, rows_up: usize) {
-        self.spot = None;
-        if let Some(animator) = self.animator.take() {
-            animator.settle(rows_up);
-        }
-    }
-}
-
-/// What the animator needs to know about the composer.
-fn fox_gate(shared: Arc<Shared>) -> Box<dyn Fn() -> crate::mascot::Gate + Send + Sync> {
-    Box::new(move || {
-        let state = shared.state.lock().unwrap();
-        let line = &state.last_line;
-        let one_row = !line.contains('\n') && layout_end_row(&format!("{RAW_PROMPT}{line}"), real_cols()) == 0;
-        crate::mascot::Gate {
-            idle: line.is_empty() && !state.searching && state.paste.is_none(),
-            on_prompt_row: one_row && !state.searching && state.paste.is_none(),
-            extent: state.drawn_below,
-            key: format!(
-                "{line}\u{0}{}{}{}",
-                state.searching,
-                state.paste.is_some(),
-                state.show_shortcuts
-            ),
-        }
-    })
 }
 
 pub(crate) fn print_banner(agent: &Agent, color: bool) -> WelcomeFox {
@@ -427,8 +375,8 @@ pub(crate) fn print_banner(agent: &Agent, color: bool) -> WelcomeFox {
     let with_fox = slot.is_some();
     let text_width = max_width.saturating_sub(4 + slot.unwrap_or(0) + FOX_GAP);
     let inner = if with_fox { text_width } else { max_width.saturating_sub(4) };
-    // Two columns of indent: a long path fills the box to the rule width.
-    let cwd = cwd_line(agent, inner.saturating_sub(2));
+    // A long path fills the box to the rule width.
+    let cwd = cwd_line(agent, inner);
     let problem = crate::setup::provider_problem(&agent.runtime.provider.config, &agent.runtime.provider_source);
     let problem_text = problem.as_ref().map(|p| (p.summary(), p.repl_step()));
     let unconfigured = problem == Some(crate::setup::ProviderProblem::NotConfigured);
@@ -466,14 +414,19 @@ pub(crate) fn print_banner(agent: &Agent, color: bool) -> WelcomeFox {
             fox.spot = Some(FoxSpot { rows_up, col: 2 + fox_left, shown: rows, painter });
         }
     }
-    write_out(&format!("\n{}", content_box(&lines, theme::BRAND, max_width, color)));
+    if crate::bottom::plain() {
+        let text: String = lines.iter().map(|(plain, _)| format!("{}\n", plain.trim_end())).collect();
+        write_out(&format!("\n{text}"));
+    } else {
+        write_out(&format!("\n{}", content_box(&lines, theme::BRAND, max_width, color)));
+    }
     if !agent.messages.is_empty() {
         // The replayed transcript pushes the welcome out of reach.
         fox.spot = None;
         print_resumed(agent, color);
         return fox;
     }
-    let files = collect_project_files(&agent.runtime.cwd);
+    let files = collect_project_files(&agent.runtime.cwd, 300);
     let segments: &[&str] = match workspace_kind(&agent.runtime.cwd, &files) {
         Workspace::Home if out_width() >= 88 => {
             &["You're in your home directory", "start Meccha in a project folder for best results"]
@@ -506,11 +459,8 @@ pub(crate) fn print_banner_compact(agent: &Agent, color: bool) {
         branch.as_deref(),
         composer_width(),
     );
-    write_out(&format!(
-        "{} {}\n",
-        theme::paint_hex(theme::BRAND, "✻", color),
-        theme::paint_hex(theme::MUTED, &text, color)
-    ));
+    let facts = text.strip_prefix("Meccha").unwrap_or(&text);
+    write_out(&format!("{}{}\n", theme::paint_bold(theme::BRAND, "Meccha", color), theme::paint_hex(theme::MUTED, facts, color)));
 }
 
 // ── Resumed conversations ───────────────────────────────────────────────────
@@ -717,92 +667,119 @@ pub(crate) fn print_resumed(agent: &Agent, color: bool) {
     out_note(&format!("Resumed \"{}{tail}", shorten(&title, room - 1)), color);
 }
 
-/// The commands `/help` shows by default, grouped. Everything else is under
-/// `/help all` (and the `/` menu).
-const ESSENTIALS: &[(&str, &[&str])] = &[
-    ("Get started", &["/init", "/model", "/permissions", "/doctor"]),
-    ("Session", &["/resume", "/clear", "/compact", "/context", "/export"]),
-    ("Code", &["/diff", "/review", "/rewind"]),
+/// What `/help` starts with, in a person's words; the rest is in the `/`
+/// menu and under `/help all`.
+const ESSENTIALS: &[(&str, &[(&str, &str)])] = &[
+    ("Start", &[("/init", "teach Meccha this project"), ("/model", "choose the model"), ("/config", "every setting")]),
+    ("Work", &[("/plan", "agree on a plan before edits"), ("/diff", "see what changed"), ("/review", "get a second opinion"), ("/undo", "take back the last change")]),
+    ("Session", &[("/resume", "open an earlier session"), ("/clear", "start a new one"), ("/status", "where things stand")]),
+    ("Long runs", &[("/mission", "keep working until it is done"), ("/inbox", "what needs you")]),
 ];
 
-
-fn help_rows(entries: &[&SlashEntry], name_w: usize, color: bool) -> Vec<(String, String, String)> {
-    entries
-        .iter()
-        .map(|e| {
-            let name = format!(
-                "{}{}",
-                theme::paint_hex(theme::TEXT, e.command(), color),
-                if e.args().is_empty() {
-                    String::new()
-                } else {
-                    format!(" {}", theme::paint_hex(theme::MUTED, e.args(), color))
-                }
-            );
-            (String::new(), theme::pad_visible(&name, name_w), e.description.clone())
-        })
-        .collect()
+/// The title of a sheet, with what it is about beside it.
+pub(crate) fn sheet_title(title: &str, about: &str, width: usize, color: bool) -> String {
+    let about = theme::truncate_visible(about, width.saturating_sub(6 + theme::str_width(title)));
+    format!("  {}  {}", theme::paint_bold(theme::TEXT, title, color), theme::paint_hex(theme::MUTED, &about, color)).trim_end().to_string()
 }
 
-/// `/help` and `?`: a short, grouped list of the essentials.
-pub(crate) fn print_command_palette(agent: &Agent, color: bool) {
-    let entries = all_slash_entries(agent);
-    let name_w = ESSENTIALS
-        .iter()
-        .flat_map(|(_, names)| names.iter())
-        .filter_map(|name| entries.iter().find(|e| e.command() == *name))
-        .map(|e| theme::str_width(&e.name))
-        .max()
-        .unwrap_or(0);
-    for (index, (group, names)) in ESSENTIALS.iter().enumerate() {
-        if index > 0 {
-            write_out("\n");
+/// Rows of `name  what it does` by group. The group's name stands before
+/// its first row, or over it where there is no room beside.
+fn grouped_rows(groups: &[(String, Vec<(String, String)>)], width: usize, color: bool) -> Vec<String> {
+    let group_w = groups.iter().map(|(name, _)| theme::str_width(name)).max().unwrap_or(0) + 2;
+    let name_w = groups.iter().flat_map(|(_, rows)| rows).map(|(name, _)| theme::str_width(name)).max().unwrap_or(0) + 2;
+    let beside = width >= 60;
+    let lead = 2 + if beside { group_w } else { 2 };
+    let room = width.saturating_sub(lead + name_w).max(16);
+    let muted = |text: &str| theme::paint_hex(theme::MUTED, text, color);
+    let mut out = Vec::new();
+    for (group, rows) in groups {
+        if !beside {
+            if !out.is_empty() {
+                out.push(String::new());
+            }
+            out.push(format!("  {}", muted(group)));
         }
-        out_heading(group, color);
-        let list: Vec<&SlashEntry> = names
-            .iter()
-            .filter_map(|name| entries.iter().find(|e| e.command() == *name))
-            .collect();
-        out_list(&help_rows(&list, name_w, color), color);
+        for (at, (name, what)) in rows.iter().enumerate() {
+            let before = if beside && at == 0 { muted(group) } else { String::new() };
+            for (i, part) in theme::wrap_plain(what, room).iter().enumerate() {
+                let head = if i == 0 { format!("  {}{}", theme::pad_visible(&before, lead - 2), theme::pad_visible(&theme::paint_hex(theme::TEXT, name, color), name_w)) } else { " ".repeat(lead + name_w) };
+                out.push(format!("{head}{}", muted(part)));
+            }
+        }
     }
-    write_out("\n");
-    out_note(
-        &fit_segments(
-            &["/help all lists every command", "? for shortcuts", "! runs shell", "# remembers"],
-            out_width().saturating_sub(3),
-        ),
-        color,
-    );
+    out
 }
 
-/// `/help all`: every command by group, then the shortcuts.
-pub(crate) fn print_all_commands(agent: &Agent, color: bool) {
-    let entries: Vec<SlashEntry> = all_slash_entries(agent);
-    let mut groups: Vec<(&str, Vec<&SlashEntry>)> = Vec::new();
-    for entry in &entries {
+/// `/help`: a dozen ways to begin.
+pub(crate) fn help_lines(width: usize, color: bool) -> Vec<String> {
+    let groups: Vec<(String, Vec<(String, String)>)> =
+        ESSENTIALS.iter().map(|(group, rows)| (group.to_string(), rows.iter().map(|(name, what)| (name.to_string(), what.to_string())).collect())).collect();
+    let mut out = vec![sheet_title("Help", "type what you want, or start with one of these", width, color), String::new()];
+    out.extend(grouped_rows(&groups, width, color));
+    out.push(String::new());
+    let next = "/ searches everything · ? shows keys · ! runs a shell command · # remembers · /help all";
+    out.extend(theme::wrap_plain(next, width.saturating_sub(4)).iter().map(|l| format!("  {}", theme::paint_hex(theme::MUTED, l, color))));
+    out
+}
+
+/// `/help all`: every command by group, then the keys.
+pub(crate) fn help_all_lines(entries: &[SlashEntry], width: usize, color: bool) -> Vec<String> {
+    let mut groups: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    for entry in entries {
+        let row = (entry.called().to_string(), theme::first_sentence(&entry.description));
         match groups.iter_mut().find(|(g, _)| *g == entry.group) {
-            Some((_, list)) => list.push(entry),
-            None => groups.push((&entry.group, vec![entry])),
+            Some((_, list)) => list.push(row),
+            None => groups.push((entry.group.clone(), vec![row])),
         }
     }
-    let name_w = entries
-        .iter()
-        .map(|e| theme::str_width(&e.name))
-        .max()
-        .unwrap_or(0)
-        .min(24);
-    for (index, (group, list)) in groups.iter().enumerate() {
-        if index > 0 {
-            write_out("\n");
+    let mut out = vec![sheet_title("Help", &format!("{} commands · /help <name> says more about one", entries.len()), width, color), String::new()];
+    out.extend(grouped_rows(&groups, width, color));
+    out.push(String::new());
+    out.push(format!("  {}", theme::paint_bold(theme::TEXT, "Keys", color)));
+    out.push(String::new());
+    out.extend(shortcuts_panel(width, color));
+    out
+}
+
+/// `/help undo`, `/help ctrl+t`: one command with what it takes, or a key.
+pub(crate) fn help_about(entries: &[SlashEntry], about: &str, width: usize, color: bool) -> Option<Vec<String>> {
+    let name = about.trim_start_matches('/');
+    let command = command_named(name, |own| entries.iter().any(|e| e.command_plain().eq_ignore_ascii_case(own)));
+    if let Some(entry) = entries.iter().find(|e| e.command_plain().eq_ignore_ascii_case(&command)) {
+        let mut out = vec![sheet_title(entry.command(), &entry.description, width.max(200), color)];
+        if theme::visible_width(&out[0]) > width {
+            out = vec![format!("  {}", theme::paint_bold(theme::TEXT, entry.command(), color))];
+            out.extend(theme::wrap_plain(&entry.description, width.saturating_sub(4)).iter().map(|l| format!("  {}", theme::paint_hex(theme::MUTED, l, color))));
         }
-        out_heading(group, color);
-        out_list(&help_rows(list, name_w, color), color);
+        let mut rows: Vec<(String, String)> = entry.subcommands.iter().map(|(usage, what)| (format!("{} {usage}", entry.command()), what.to_string())).collect();
+        if rows.is_empty() && !entry.args().is_empty() {
+            rows.push((entry.name.clone(), String::new()));
+        }
+        let others = other_names(entry.command_plain());
+        if !rows.is_empty() {
+            out.push(String::new());
+            let name_w = rows.iter().map(|(name, _)| theme::str_width(name)).max().unwrap_or(0) + 2;
+            let room = width.saturating_sub(4 + name_w).max(16);
+            for (name, what) in &rows {
+                for (i, part) in theme::wrap_plain(what, room).iter().enumerate() {
+                    let head = if i == 0 { theme::pad_visible(&theme::paint_hex(theme::TEXT, name, color), name_w) } else { " ".repeat(name_w) };
+                    out.push(format!("    {head}{}", theme::paint_hex(theme::MUTED, part, color)).trim_end().to_string());
+                }
+            }
+        }
+        if !others.is_empty() {
+            out.push(String::new());
+            out.push(format!("  {}", theme::paint_hex(theme::MUTED, &format!("Also {}", others.join(", ")), color)));
+        }
+        return Some(out);
     }
-    write_out("\n");
-    out_heading("Shortcuts", color);
-    for row in shortcuts_panel(out_width().saturating_sub(2), color) {
-        write_out(&format!("  {row}\n"));
-    }
+    let keys = shortcuts().into_iter().flatten().filter(|(key, _)| key.split(' ').any(|k| k.eq_ignore_ascii_case(about)) || key.eq_ignore_ascii_case(about));
+    let rows: Vec<String> = keys.map(|(key, what)| format!("  {}  {}", theme::paint_bold(theme::TEXT, key, color), theme::paint_hex(theme::MUTED, what, color))).collect();
+    (!rows.is_empty()).then_some(rows)
+}
+
+pub(crate) fn print_lines(lines: &[String]) {
+    write_out(&lines.iter().map(|line| format!("{line}\n")).collect::<String>());
 }
 
 // ── Pickers ─────────────────────────────────────────────────────────────────
@@ -919,7 +896,7 @@ pub(crate) fn running_background(agent: &Agent) -> Vec<crate::tools::BackgroundT
 }
 
 /// The open-work strip printed above the composer, if there is open work:
-/// `goal 1 of 3 criteria met · 3 of 5 todos done · next: <todo> · /todos`,
+/// the mission's row, then `3 of 5 todos done · next: <todo> · /todos`,
 /// with `1 background task · /tasks` while commands run in the background.
 pub(crate) fn workflow_strip(agent: &Agent, color: bool) -> Option<String> {
     let todos = agent.state.todos.lock().unwrap().clone();
@@ -955,16 +932,21 @@ pub(crate) fn workflow_strip(agent: &Agent, color: bool) -> Option<String> {
     // The room `status_note` leaves after its indent, so the line never wraps.
     let room = crate::render::block_width().min(theme::content_width().saturating_sub(1)).saturating_sub(2);
     let text = strip_text(goal.as_ref(), todo_counts.as_ref(), background, room);
-    let mut out = format!("\n{}", theme::status_note(&text, color));
+    let mut out = String::from("\n");
+    if let Some(face) = crate::attention::session_face().filter(|_| active_mission) {
+        out.push_str(&format!("{}\n", face.row(room + 2, chrono::Utc::now(), None, color)));
+    }
+    if !text.is_empty() {
+        out.push_str(&theme::status_note(&text, color));
+    }
     if let Some(attention) = super::missions::mission_review(agent) {
         out.push_str(&theme::status_note(&theme::truncate_visible(&attention, room), color));
     }
     Some(out)
 }
 
+/// The mission's state beside its row (which has the goals and the time).
 pub(crate) struct StripGoal {
-    done: usize,
-    total: usize,
     /// `blocked` (shown when not active).
     status: Option<String>,
 }
@@ -972,8 +954,8 @@ pub(crate) struct StripGoal {
 /// The open-work strip's text in `room` columns. The next todo is what the
 /// line is for, so it keeps at least a readable stretch: when the full
 /// wording leaves too little room, the `/todos` hint goes first, then the
-/// counts take their short forms (`goal 1/3 · todos 2/5 · … · 1 in
-/// background · /tasks`); only if even that is too wide does the todo go.
+/// counts take their short forms (`todos 2/5 · … · 1 in background ·
+/// /tasks`); only if even that is too wide does the todo go.
 impl StripGoal {
     fn of(mission: &crate::harness::Mission) -> Self {
         let (done, total) = (mission.done_criteria(), mission.criteria.len());
@@ -984,7 +966,7 @@ impl StripGoal {
             Some(audit) if audit.verdict != "met" && audit.gaps > 0 => Some(format!("audit found {}", pluralize(audit.gaps, "gap"))),
             _ => Some("audit next".to_string()),
         };
-        Self { done, total, status }
+        Self { status }
     }
 }
 
@@ -992,23 +974,15 @@ fn strip_text(goal: Option<&StripGoal>, todos: Option<&(usize, usize, Option<Str
     const MIN_NEXT: usize = 16;
     let parts = |short: bool, hint: bool| -> (Vec<String>, Vec<String>) {
         let mut head = Vec::new();
-        if let Some(goal) = goal {
-            let mut part = match (goal.total, short) {
-                (0, _) => "goal set".to_string(),
-                (total, false) => format!("goal {} of {total} met", goal.done),
-                (total, true) => format!("goal {}/{total}", goal.done),
-            };
-            if let Some(status) = &goal.status {
-                part.push_str(&format!(" · {status}"));
-            }
-            head.push(part);
+        if let Some(status) = goal.and_then(|g| g.status.as_ref()) {
+            head.push(status.clone());
         }
         if let Some((done, total, _)) = todos {
             head.push(if short { format!("todos {done}/{total}") } else { format!("{done} of {total} todos done") });
         }
         let mut tail = Vec::new();
         if hint && (todos.is_some() || goal.is_some()) {
-            tail.push(if todos.is_some() { "/todos" } else { "/mission" }.to_string());
+            tail.push(if todos.is_some() { "/todos" } else { "/mission opens it" }.to_string());
         }
         if background > 0 {
             let label = match (short, background) {
@@ -1103,67 +1077,13 @@ pub(crate) fn context_bar(estimate: usize, window: usize, color: bool) -> String
     let ratio = (estimate as f64 / window as f64).clamp(0.0, 1.0);
     let cells = 20usize;
     let filled = ((ratio * cells as f64).round() as usize).min(cells);
-    let hex = if ratio >= 0.7 {
-        theme::ERROR
-    } else if ratio >= 0.5 {
-        theme::WARNING
-    } else {
-        theme::BRAND
-    };
+    // Full is not a failure: it is something to look at.
+    let hex = if ratio >= 0.7 { theme::WARNING } else { theme::BRAND };
     format!(
         "{}{}",
         theme::paint_hex(hex, &"━".repeat(filled), color),
-        theme::paint_hex(theme::SUBTLE, &"━".repeat(cells - filled), color)
+        theme::paint_hex(theme::SUBTLE, &"╌".repeat(cells - filled), color)
     )
-}
-
-pub(crate) fn print_theme_palette(color: bool) {
-    out_heading("Theme", color);
-    let current = theme::active_theme_name();
-    let rows: Vec<(String, String, String)> = theme::THEME_PRESETS
-        .iter()
-        .map(|(name, description, background)| {
-            let active = *name == current;
-            let marker = if active {
-                theme::paint_hex(theme::BRAND, theme::glyph::BULLET, color)
-            } else {
-                String::new()
-            };
-            let name = if active {
-                theme::paint_bold(theme::TEXT, name, color)
-            } else {
-                theme::paint_hex(theme::TEXT, name, color)
-            };
-            (marker, name, theme_description(description, *background))
-        })
-        .collect();
-    out_list(&rows, color);
-    write_out("\n");
-    out_note("/theme <name> to switch · /theme bg #102a3a for a custom background", color);
-}
-
-/// A few cells of a theme's canvas with the prompt chevron and text on it,
-/// so the picker shows what each theme looks like. `None` without color or
-/// for the default theme (the terminal's own background).
-pub(crate) fn theme_sample(background: Option<&str>, color: bool) -> Option<String> {
-    let bg = background?;
-    if !color || theme::monochrome() {
-        return None;
-    }
-    Some(format!(
-        "{}{}",
-        theme::style_hex(Some(theme::BRAND), Some(bg), "1", " ❯ ", true),
-        theme::style_hex(Some(theme::TEXT), Some(bg), "", "Aa  ", true)
-    ))
-}
-
-/// `Deep navy canvas · #0b1220`: dark swatches are invisible on dark
-/// terminals, so the hex says what the canvas is.
-pub(crate) fn theme_description(description: &str, background: Option<&str>) -> String {
-    match background {
-        Some(hex) => format!("{description} · #{hex}"),
-        None => description.to_string(),
-    }
 }
 
 // ── /diff ───────────────────────────────────────────────────────────────────
@@ -1275,6 +1195,11 @@ fn untracked_diff(cwd: &Path, path: &str) -> FileDiff {
         _ => file.binary = true,
     }
     file
+}
+
+/// Files that differ from the last commit, new ones included.
+pub(crate) fn changed_files(cwd: &Path) -> Option<usize> {
+    git_output(cwd, &["status", "--porcelain"]).ok().map(|out| out.lines().count())
 }
 
 fn git_output(cwd: &Path, args: &[&str]) -> std::result::Result<String, String> {
@@ -1468,7 +1393,7 @@ pub(crate) async fn print_doctor(agent: &Agent, color: bool) {
         None => agent.runtime.provider.list_models().await.map_err(|err| format!("{err:#}")),
     };
     let estimate = agent.estimate_request_tokens();
-    let window = agent.runtime.window().max(1);
+    let window = agent.window().max(1);
     let pct = (estimate as f64 / window as f64 * 100.0).round() as usize;
     let shown_model = crate::setup::shown_model(&agent.model);
     let model_listed = models
@@ -1545,9 +1470,13 @@ pub(crate) async fn print_doctor(agent: &Agent, color: bool) {
         ),
         ("sandbox", {
             let status = crate::tools::sandbox::current_status();
-            let text = status.trim_start_matches("sandbox: ").to_string();
-            format!("{} {text}", check(!text.starts_with("unavailable")))
+            match status.trim_start_matches("sandbox: ") {
+                // Off is a choice, not a check that passed.
+                text if text.starts_with("off") => "off · /config sandbox turns it on".to_string(),
+                text => format!("{} {text}", check(!text.starts_with("unavailable"))),
+            }
         }),
+        ("tuned to", commands::model_adaptivity_line(agent)),
     ];
     out_kv(&rows, color);
     let hint = match (&problem, &models) {
@@ -2030,7 +1959,7 @@ mod tests {
 
     #[test]
     fn progress_strip_keeps_the_next_todo_at_every_width() {
-        let goal = StripGoal { done: 0, total: 2, status: None };
+        let goal = StripGoal { status: Some("blocked".into()) };
         let todos = (1, 3, Some("Update the changelog with every user-visible change".to_string()));
         for room in [77, 97, 137] {
             let text = strip_text(Some(&goal), Some(&todos), 1, room);
@@ -2040,14 +1969,14 @@ mod tests {
         }
         // Wide: the full wording and the /todos hint.
         let wide = strip_text(Some(&goal), Some(&todos), 1, 137);
-        assert!(wide.starts_with("goal 0 of 2 met · 1 of 3 todos done · next: "), "{wide}");
+        assert!(wide.starts_with("blocked · 1 of 3 todos done · next: "), "{wide}");
         assert!(wide.contains(" · /todos · 1 background task · /tasks"), "{wide}");
         // 80 columns: short counts make room for the todo.
         let narrow = strip_text(Some(&goal), Some(&todos), 1, 77);
-        assert!(narrow.starts_with("goal 0/2 · todos 1/3 · next: Update the"), "{narrow}");
+        assert!(narrow.starts_with("blocked · todos 1/3 · next: Update the"), "{narrow}");
         assert!(narrow.ends_with(" · 1 in background · /tasks"), "{narrow}");
         // Too narrow for a readable todo: the counts alone.
-        assert_eq!(strip_text(Some(&goal), Some(&todos), 1, 50), "goal 0/2 · todos 1/3 · 1 in background · /tasks");
+        assert_eq!(strip_text(Some(&goal), Some(&todos), 1, 50), "blocked · todos 1/3 · 1 in background · /tasks");
         // Nothing to name: the longest wording that fits.
         assert_eq!(strip_text(None, None, 2, 77), "2 background tasks · /tasks");
     }
@@ -2265,12 +2194,12 @@ mod tests {
         let path = "/tmp/agents-100/project/scratchpad/pt-ptf";
         for width in [40, 50, 60, 70, 80] {
             let text = compact_header_text(Some("my-model"), path, Some("master"), width);
-            assert!(theme::str_width(&text) + 2 < width, "{width}: {text}");
+            assert!(theme::str_width(&text) < width, "{width}: {text}");
             assert!(!text.contains('…') || text.split(" · ").any(|p| theme::str_width(p) >= 28), "{width}: {text}");
         }
         assert_eq!(
             compact_header_text(Some("my-model"), path, Some("master"), 40),
-            format!("Meccha · {}", middle_ellipsis(path, 28))
+            format!("Meccha · {}", middle_ellipsis(path, 30))
         );
     }
 

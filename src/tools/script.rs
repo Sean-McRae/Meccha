@@ -13,6 +13,7 @@
 use super::registry;
 use super::{ToolContext, ToolOutcome};
 use crate::provider::ToolDef;
+use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -93,7 +94,11 @@ struct Finished {
     calls: Vec<String>,
 }
 
-pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(run_unboxed(ctx, input))
+}
+
+async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(code) = input.get("code").and_then(|v| v.as_str()).filter(|c| !c.trim().is_empty()) else {
         return ToolOutcome::err("Script needs `code`: a JavaScript program.");
     };

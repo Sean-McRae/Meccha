@@ -22,6 +22,7 @@
 
 use crate::provider::{ChatRequest, Message, ToolDef};
 use crate::tools::{ToolContext, ToolOutcome};
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -87,7 +88,11 @@ pub fn request_messages(fork: &Fork, question: &str) -> Vec<Message> {
     messages
 }
 
-pub async fn consult_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn consult_tool<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(consult_tool_unboxed(ctx, input))
+}
+
+async fn consult_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let question = input.get("question").and_then(Value::as_str).map(str::trim).unwrap_or("");
     if question.is_empty() {
         return ToolOutcome::err("Consult needs a 'question'.");

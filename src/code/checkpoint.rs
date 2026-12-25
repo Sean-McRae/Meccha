@@ -9,6 +9,7 @@
 use super::{apply_changes, rel, str_arg, FileChange};
 use crate::provider::ToolDef;
 use crate::tools::{ToolContext, ToolOutcome};
+use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -49,7 +50,11 @@ fn snapshot_name(raw: &str) -> String {
     format!("{PREFIX}{clean}")
 }
 
-pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(run_unboxed(ctx, input))
+}
+
+async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let action = str_arg(input, "action").unwrap_or("list");
     let file = str_arg(input, "file_path").map(|p| crate::config::resolve_user_path(p, &ctx.cwd));
     match action {

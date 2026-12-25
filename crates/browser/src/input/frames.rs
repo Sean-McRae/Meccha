@@ -534,13 +534,17 @@ pub async fn frame_act(ctx: &ActionCtx, name: &str, params: &Map<String, Value>)
             hold().await;
             raw_key(&cdp, &sid, "delete", 0, None).await?;
         }
-        let text = params.get("text").map(py_str).unwrap_or_default();
+        let text = super::secret::text_param(params);
+        let secret = super::secret::selected(&ctx.page, frame_id, selector).await;
         for ch in text.chars() {
             hold().await;
             // One unmappable character must not abort the rest.
             let _ = raw_key(&cdp, &sid, &ch.to_string(), 0, None).await;
         }
-        report["typed"] = Value::String(text);
+        if secret {
+            super::secret::typed(&ctx.state, &text);
+        }
+        report["typed"] = Value::String(if secret { super::secret::DOTS.into() } else { text });
     }
     Ok(ActionResult::content(py_json(&report)))
 }

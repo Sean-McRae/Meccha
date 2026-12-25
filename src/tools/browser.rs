@@ -23,15 +23,28 @@ use crate::pilot::OWN;
 use crate::browser::session::Browser;
 use crate::provider::ToolDef;
 use crate::tools::{ToolContext, ToolOutcome};
+use futures_util::future::BoxFuture;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 pub const TOOL_NAME: &str = "Browser";
 
 /// Endpoints that answer without a browser (everything else starts one).
 const NO_SESSION_NEEDED: &[&str] = &["help", "start", "stop", "memory", "history", "observer_note", "heartbeat", "handoff"];
+
+/// How a reply says that the browser had to be opened anew, and why.
+pub const REOPENED: &str = "new browser: ";
+
+/// What Meccha itself knows of the page a call is for (`{sites, names}`),
+/// added to the input while it is judged and shown (see [`placed`]); never
+/// part of the call.
+const PAGE: &str = "@page";
+
+/// The site of the local files the browser may open.
+const LOCAL: &str = "file://";
 
 /// Largest picture sent to the model (as for Read).
 const MAX_IMAGE_BYTES: usize = 3_750_000;
@@ -173,6 +186,7 @@ pub fn wire(_w: &Wiring) {}
 pub fn hub() -> Arc<Hub> {
     HUB.get_or_init(|| {
         crate::browser::host::on_capture(crate::security::browser_capture);
+        crate::browser::host::cursor_travels(crate::motion::travels);
         let state = DaemonState::new(Browser::global());
         wire(&state.ext::<Wiring>());
         Hub::new(state)
@@ -228,17 +242,30 @@ impl Hub {
         }
     }
 
-    /// POST /start as the owner when no session exists.
-    async fn ensure_session(self: &Arc<Self>, client: &Client) -> Result<(), Response> {
-        if self.state().instance().is_some() {
-            return Ok(());
+    /// POST /start as the owner when no session exists. When there was one
+    /// and its browser is gone (its window closed, or it crashed), what to
+    /// tell about the new one.
+    async fn ensure_session(self: &Arc<Self>, client: &Client) -> Result<Option<String>, Response> {
+        let old = self.state().instance();
+        if old.as_ref().is_some_and(|i| i.is_alive()) {
+            return Ok(None);
         }
-        let resp = self.send(Request::post("/start", json!({})).with_client(&client.owner)).await;
+        // The new one is as visible as the old, and belongs to whom it did.
+        let body = old.as_ref().map_or_else(|| json!({}), |i| json!({"force": true, "headless": i.headless()}));
+        let owner = self.state().owner.lock().unwrap().owner.clone().filter(|o| old.is_some() && o.starts_with("meccha-"));
+        let owner = owner.unwrap_or_else(|| client.owner.clone());
+        let resp = self.send(Request::post("/start", body).with_client(&owner)).await;
         if resp.status != 200 {
             return Err(resp);
         }
         self.after_start();
-        Ok(())
+        Ok(old.map(|i| {
+            // Chrome ends well when its last window is closed.
+            let closed = i.exit_status().is_none_or(|s| s.ends_with("exit status: 0"));
+            let why = if closed { "the window was closed" } else { "the browser stopped by itself" };
+            let lost = if i.profile_is_temporary() { "; its pages and logins are gone" } else { "; its pages are gone" };
+            format!("{REOPENED}{why} · opened a new one{lost}")
+        }))
     }
 
     /// A fresh session: the launch tab is the owner's; start beating.
@@ -252,9 +279,9 @@ impl Hub {
         if let (Some(owner), Some(target)) = (owner.clone(), inst.focused_target()) {
             self.set_tab(&owner, target);
         }
-        let Some(owner) = owner else {
+        if owner.is_none() {
             return;
-        };
+        }
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -268,6 +295,8 @@ impl Hub {
                 if !live {
                     break;
                 }
+                // Whoever owns it by now.
+                let owner = hub.state().owner.lock().unwrap().owner.clone().unwrap_or_default();
                 let _ = hub.send(Request::post("/heartbeat", json!({})).with_client(&owner)).await;
             }
         });
@@ -307,9 +336,15 @@ impl Hub {
         }
         let owner = self.state().owner.lock().unwrap().owner.clone();
         if owner.as_deref() == Some(client.id.as_str()) {
-            if let Some(t) = inst.focused_target() {
-                self.set_tab(&client.id, t);
-            }
+            // Every tab closed but the browser still there: a new one.
+            let t = match inst.focused_target() {
+                Some(t) => t,
+                None => match inst.focused_page().await {
+                    Ok(p) => p.target_id().to_string(),
+                    Err(_) => return Ok(()),
+                },
+            };
+            self.set_tab(&client.id, t);
             return Ok(());
         }
         match inst.new_page(None).await {
@@ -327,6 +362,12 @@ impl Hub {
 
     /// One tool call from `client`.
     pub async fn call(self: &Arc<Self>, client: &Client, input: &Value) -> Reply {
+        self.call_with(client, input, None).await
+    }
+
+    /// [`Hub::call`] for an agent that may open the local files `files` lets
+    /// it.
+    pub(crate) async fn call_with(self: &Arc<Self>, client: &Client, input: &Value, files: Option<net::files::MayOpen>) -> Reply {
         let call = match parse_call(input) {
             Ok(c) => c,
             Err(e) => return Reply::error(e),
@@ -336,12 +377,17 @@ impl Hub {
             return Reply::text(help(registry(self.state()).as_ref(), about));
         }
         let _turn = self.turn.lock().await;
+        if let Some(may) = files {
+            net::files::allow(self.state(), may);
+        }
         self.provenance.lock().unwrap().clear();
         let had_session = self.state().instance().is_some();
+        let mut reopened = None;
         if !NO_SESSION_NEEDED.contains(&call.action.as_str()) {
-            if let Err(r) = self.ensure_session(client).await {
-                return Reply::from_response(&r);
-            }
+            reopened = match self.ensure_session(client).await {
+                Ok(r) => r,
+                Err(r) => return Reply::from_response(&r),
+            };
         }
         if self.state().instance().is_some() && call.action != "start" {
             if let Some(r) = self.admit(client).await {
@@ -351,17 +397,38 @@ impl Hub {
                 return Reply::from_response(&r);
             }
         }
+        let mut reply = if reopened.is_some() && !starts_afresh(&call) {
+            Reply { is_error: true, ..Reply::text(json!({"ok": false, "error": "the page this was for is gone; nothing done"}).to_string()) }
+        } else {
+            self.answer(client, &call, had_session).await
+        };
+        // What nobody asked for but everybody has to know, whatever the call.
+        let mut told: Vec<String> = reopened.into_iter().collect();
+        if let Some(inst) = self.state().instance() {
+            told.extend(crate::pilot::watch::answered_dialogs(self.state(), &inst));
+        }
+        if !told.is_empty() {
+            // After the line that answers, before what the page says.
+            let answer = if reply.output.starts_with("HTTP ") { reply.output.find('\n').map_or(0, |i| i + 1) } else { 0 };
+            let at = reply.output[answer..].find('\n').map_or(reply.output.len(), |i| answer + i);
+            reply.output.insert_str(at, &format!("\n{}", told.join("\n")));
+        }
+        reply.provenance = std::mem::take(&mut *self.provenance.lock().unwrap());
+        reply
+    }
+
+    /// Run the call in the live session.
+    async fn answer(self: &Arc<Self>, client: &Client, call: &Call, had_session: bool) -> Reply {
         // With no session the tree's owner starts it; with one, the caller
         // speaks for itself (a co-driver may not restart or end it).
         let speaker = if call.action == "start" && !had_session { client.owner.clone() } else { client.id.clone() };
-        if crate::pilot::handles(&call) {
-            let mut reply = crate::pilot::run(&self.daemon, &speaker, &call).await;
+        if crate::pilot::handles(call) {
+            let reply = crate::pilot::run(&self.daemon, &speaker, call).await;
             self.keep_tab(&client.id);
-            reply.provenance = std::mem::take(&mut *self.provenance.lock().unwrap());
             return reply;
         }
         let resp = match call.action.as_str() {
-            "stream" => self.stream_op(&speaker, &call).await,
+            "stream" => self.stream_op(&speaker, call).await,
             _ => self.send(call.request(&speaker)).await,
         };
         if call.action == "start" && resp.status == 200 {
@@ -378,9 +445,59 @@ impl Hub {
         } else {
             self.keep_tab(&client.id);
         }
-        let mut reply = Reply::from_response(&resp);
-        reply.provenance = std::mem::take(&mut *self.provenance.lock().unwrap());
-        reply
+        Reply::from_response(&resp)
+    }
+
+    /// The address this client's tab is on.
+    fn address(&self, client: &str) -> Option<String> {
+        let inst = self.state().instance().filter(|i| i.is_alive())?;
+        let tab = self.tab_of(client)?;
+        inst.registry().get(&tab).map(|t| t.url.clone())
+    }
+
+    /// See [`shown`].
+    pub(crate) async fn shown(&self, client: &Client, mut placed: Value) -> Value {
+        let Ok(call) = parse_call(&placed) else { return placed };
+        let names = self.tab_of(&client.id).map(|tab| crate::pilot::hide::names(self.state(), &tab, &call)).unwrap_or_default();
+        if let (false, Some(o)) = (names.is_empty(), placed.as_object_mut()) {
+            o.entry(PAGE).or_insert_with(|| json!({}))["names"] = json!(names);
+        }
+        if !crate::pilot::hide::types(&call) {
+            return placed;
+        }
+        crate::pilot::hide::masked(&placed, &self.secrets(client, &call).await)
+    }
+
+    /// What `call` would type into secret fields of this client's page. The
+    /// page is asked only when no other agent's call has the browser.
+    async fn secrets(&self, client: &Client, call: &Call) -> Vec<String> {
+        let (Some(inst), Some(tab)) = (self.state().instance().filter(|i| i.is_alive()), self.tab_of(&client.id)) else {
+            return Vec::new();
+        };
+        let turn = tokio::time::timeout(Duration::from_millis(500), self.turn.lock()).await.ok();
+        if turn.is_some() {
+            inst.set_focus(&tab);
+        }
+        crate::pilot::hide::secrets(&self.daemon, &client.id, &tab, call, turn.is_some()).await
+    }
+
+    /// The conversation goes on under another session id (`/clear`,
+    /// `/resume`): what the old one owned here is the new one's.
+    pub(crate) fn carry_over(self: &Arc<Self>, from: &str, to: &str) {
+        {
+            let mut tabs = self.tabs.lock().unwrap();
+            if let Some(t) = tabs.remove(from) {
+                tabs.insert(to.to_string(), t);
+            }
+        }
+        // Subagents still at work keep the ids they have.
+        let mut o = self.state().owner.lock().unwrap();
+        if o.owner.as_deref() == Some(from) {
+            o.owner = Some(to.to_string());
+            o.co_drivers.remove(to);
+        } else if o.co_drivers.remove(from) {
+            o.co_drivers.insert(to.to_string());
+        }
     }
 
     /// `switch`, `navigate{new_tab}` and popups move this client's tab.
@@ -454,6 +571,138 @@ pub fn release_client(session_id: &str) {
     }
 }
 
+/// The session that drove the browser goes on as another (`/clear`,
+/// `/resume`): its browser and tab stay its own.
+pub fn carry_over(old_session: &str, new_session: &str) {
+    if let Some(hub) = HUB.get().filter(|_| old_session != new_session) {
+        hub.carry_over(&client_id_for(old_session), &client_id_for(new_session));
+    }
+}
+
+/// Calls that act on the browser itself or on this machine, on no site.
+const NO_SITE: &[&str] =
+    &["help", "start", "stop", "memory", "history", "observer_note", "heartbeat", "handoff", "dialog_mode", "read_file", "write_file", "replace_file", "done"];
+
+/// The site of an address: its host, with a port that is not the usual one.
+pub fn site_of(url: &str) -> Option<String> {
+    if crate::browser::net::files::is_file(url) {
+        return Some(LOCAL.into());
+    }
+    let host = crate::security::egress::host_of(url)?;
+    let port = reqwest::Url::parse(url.trim()).ok().and_then(|u| u.port());
+    Some(port.map_or(host.clone(), |p| format!("{host}:{p}")))
+}
+
+/// The sites a call acts on, given the site its tab is on; "" for a step
+/// whose site cannot be told. A call that only looks has the one it looks at.
+fn sites_of(call: &Call, here: Option<String>) -> Vec<String> {
+    let steps = crate::pilot::hide::steps_of(call);
+    let quiet = steps.iter().all(looks_only);
+    let (mut here, mut out) = (here, Vec::<String>::new());
+    for c in steps.iter().filter(|c| !NO_SITE.contains(&c.action.as_str())) {
+        let url = c.params.get("url").and_then(Value::as_str);
+        let site = match c.action.as_str() {
+            "navigate" => {
+                here = url.and_then(site_of);
+                here.clone()
+            }
+            "fetch" => url.and_then(site_of),
+            "search" => {
+                let engine = c.params.get("engine").and_then(Value::as_str).unwrap_or("duckduckgo");
+                here = Some(format!("{}.com", engine.trim().to_ascii_lowercase()));
+                here.clone()
+            }
+            // Steps only the engine can read.
+            "batch" | "act" => None,
+            _ => here.clone(),
+        };
+        let site = site.unwrap_or_default();
+        if (quiet || !looks_only(c)) && !out.contains(&site) {
+            out.push(site);
+        }
+    }
+    out
+}
+
+/// `input` with the sites it is for, as the permission engine and the
+/// approval box take it. Whatever a caller wrote there itself is dropped.
+pub fn placed(session_id: &str, tool: &str, input: &Value) -> Value {
+    let mut out = input.clone();
+    let (true, Some(o)) = (tool == TOOL_NAME, out.as_object_mut()) else { return out };
+    o.shift_remove(PAGE);
+    if let Ok(call) = parse_call(input) {
+        let here = HUB.get().and_then(|h| h.address(&client_id_for(session_id)));
+        let sites = sites_of(&call, here.as_deref().and_then(site_of));
+        if !sites.is_empty() {
+            o.insert(PAGE.into(), json!({"sites": sites}));
+        }
+    }
+    out
+}
+
+/// The sites [`placed`] put on a call; "" stands for one that is not known.
+pub fn sites(input: &Value) -> Vec<String> {
+    input.get(PAGE).and_then(|p| p.get("sites")).and_then(Value::as_array).into_iter().flatten().filter_map(|s| s.as_str().map(str::to_string)).collect()
+}
+
+/// `input` without what [`placed`] added.
+pub fn unplaced(input: &Value) -> Value {
+    let mut out = input.clone();
+    if let Some(o) = out.as_object_mut() {
+        o.shift_remove(PAGE);
+    }
+    out
+}
+
+/// A site as people read it.
+pub fn site_name(site: &str) -> &str {
+    if site == LOCAL { "local pages" } else { site }
+}
+
+/// The sites of a call as people read them; none that is not known.
+pub fn site_names(input: &Value) -> Vec<String> {
+    sites(input).iter().filter(|s| !s.is_empty()).map(|s| site_name(s).to_string()).collect()
+}
+
+/// What the page calls the element `at` (an index, or the caller's own
+/// words for it) stands for, where Meccha knows.
+pub fn name_of(input: &Value, at: &str) -> Option<String> {
+    input.get(PAGE)?.get("names")?.get(at)?.as_str().map(str::to_string)
+}
+
+/// A step of a batch with what is known of the batch's page.
+pub fn on_page(batch: &Value, step: &Value) -> Value {
+    let mut step = unplaced(step);
+    if let (Some(o), Some(page)) = (step.as_object_mut(), batch.get(PAGE)) {
+        o.insert(PAGE.into(), page.clone());
+    }
+    step
+}
+
+/// [`placed`], with the page's own names for what it acts on and with what
+/// is typed into secret fields as dots: the call as people may see it.
+pub async fn shown(session_id: &str, tool: &str, input: &Value) -> Value {
+    let out = placed(session_id, tool, input);
+    match HUB.get().filter(|_| tool == TOOL_NAME) {
+        Some(hub) => hub.shown(&Client::for_session(session_id), out).await,
+        None => out,
+    }
+}
+
+/// Whether a call makes sense in a browser that has only just opened: it
+/// looks, or goes somewhere, rather than act on the page that was there.
+fn starts_afresh(call: &Call) -> bool {
+    match call.action.as_str() {
+        "navigate" | "search" | "fetch" | "start" | "stop" | "memory" | "dialog_mode" => true,
+        "act" => inner(call).is_some_and(|c| c.action != "act" && starts_afresh(&c)),
+        "batch" => {
+            let first = call.params.get("steps").and_then(Value::as_array).and_then(|s| parse_call(s.first()?).ok());
+            first.is_some_and(|c| c.action != "batch" && starts_afresh(&c))
+        }
+        _ => looks_only(call),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Calls
 
@@ -488,7 +737,7 @@ pub fn parse_call(input: &Value) -> Result<Call, String> {
         Some(other) => return Err(format!("params must be an object, got {other}")),
     };
     for (k, v) in obj {
-        if !matches!(k.as_str(), "action" | "params" | "timeout") {
+        if !matches!(k.as_str(), "action" | "params" | "timeout" | PAGE) {
             params.entry(k).or_insert(v);
         }
     }
@@ -728,7 +977,7 @@ fn paths_in_text(text: &str) -> Vec<String> {
     re.captures_iter(text).map(|c| c[1].to_string()).collect()
 }
 
-fn image_names(v: &Value) -> Vec<String> {
+pub(crate) fn image_names(v: &Value) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for key in ["path", "heatmap_path"] {
         if let Some(s) = v.get(key).and_then(Value::as_str) {
@@ -759,7 +1008,6 @@ pub fn image_path_in(v: &Value) -> Option<PathBuf> {
 
 /// The picture block for `path`, or why it was not attached.
 pub fn image_block(path: &Path) -> Result<crate::provider::Block, String> {
-    use base64::Engine as _;
     let bytes = std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
     let (media_type, width, height) = crate::tools::fs_tools::image_info(&bytes)
         .ok_or_else(|| format!("{} is not a PNG/JPEG/GIF/WebP image", path.display()))?;
@@ -770,20 +1018,18 @@ pub fn image_block(path: &Path) -> Result<crate::provider::Block, String> {
             bytes.len()
         ));
     }
-    Ok(crate::provider::Block::Image {
-        media_type: media_type.to_string(),
-        data: base64::engine::general_purpose::STANDARD.encode(&bytes),
-        source: path.display().to_string(),
-        width,
-        height,
-    })
+    Ok(super::picture::block(&bytes, media_type, path.display().to_string(), width, height))
 }
 
 // ---------------------------------------------------------------------------
 // The tool
 
 /// The `Browser` tool call.
-pub async fn browser_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn browser_tool<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(browser_tool_unboxed(ctx, input))
+}
+
+async fn browser_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let hub = hub();
     {
         let ctl = hub.state().ext::<ControlState>();
@@ -794,9 +1040,19 @@ pub async fn browser_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             crate::browser::control::link_packages(hub.state());
         }
     }
-    let reply = hub.call(&Client::for_session(&ctx.session_id), input).await;
+    let reply = hub.call_with(&Client::for_session(&ctx.session_id), input, Some(openable(ctx))).await;
     note_provenance(ctx, input, &reply);
     reply.into_outcome()
+}
+
+/// The local files the browser opens for this agent: those in its working
+/// folder and in the scratch folder that it may read without asking.
+fn openable(ctx: &ToolContext) -> net::files::MayOpen {
+    let roots: Vec<PathBuf> = [Some(ctx.cwd.as_path()), crate::permissions::scratch_dir()].into_iter().flatten().filter_map(|d| d.canonicalize().ok()).collect();
+    let permissions = ctx.permissions.clone();
+    Arc::new(move |path| {
+        roots.iter().any(|r| path.starts_with(r)) && matches!(permissions.check("Read", &json!({"file_path": path})), crate::permissions::Decision::Allow)
+    })
 }
 
 /// Tell Meccha's security layer about web content a call returned (the net package's
@@ -1052,77 +1308,39 @@ pub fn call_label(input: &Value) -> String {
     }
 }
 
-/// One short line for the transcript under a call.
-pub fn result_summary(output: &str) -> String {
-    let output = crate::security::provenance::body(output);
-    let (status, rest) = match output.strip_prefix("HTTP ") {
-        Some(r) => {
-            let (code, rest) = r.split_once('\n').unwrap_or((r, ""));
-            (Some(code.to_string()), rest)
-        }
-        None => (None, output),
-    };
-    let mut parts: Vec<String> = status.map(|c| vec![format!("HTTP {c}")]).unwrap_or_default();
-    let first = rest.lines().next().unwrap_or("");
-    match serde_json::from_str::<Value>(first) {
-        Ok(Value::Object(v)) => {
-            let pick = |k: &str| v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-            if let Some(e) = pick("error").or_else(|| pick("message")) {
-                parts.push(short(&e, 100));
-            } else if let Some(e) = pick("extracted_content") {
-                parts.push(short(&e, 100));
-            } else if let Some(t) = pick("title") {
-                parts.push(short(&t, 60));
-                if let Some(u) = pick("url") {
-                    parts.push(short(&u, 60));
-                }
-            } else if let Some(u) = pick("url") {
-                parts.push(short(&u, 80));
-            } else if let Some(p) = pick("path").or_else(|| pick("heatmap_path")) {
-                parts.push(format!("saved {}", short(&p, 80)));
-            } else if v.get("ok") == Some(&Value::Bool(true)) {
-                parts.push("ok".into());
-            }
-        }
-        _ => {
-            if let Some(line) = rest.lines().find(|l| !l.trim().is_empty()) {
-                parts.push(short(line, 100));
-            }
-        }
-    }
-    // What it did to the page: the first thing that changed.
-    if let Some((_, after)) = output.split_once("--- changes ---\n") {
-        let mut lines = after.lines().map(str::trim).filter(|l| !l.is_empty());
-        if let Some(first) = lines.next() {
-            parts.push(short(first, 60));
-        }
-        let more = lines.count();
-        if more > 0 {
-            parts.push(format!("+{more} more"));
-        }
-    }
-    if output.contains(IMAGE_ATTACHED) {
-        parts.push("image attached".into());
-    }
-    parts.join(" · ")
-}
-
 /// Calls that only look (no page interaction): never asked about.
 pub fn is_read_only(input: &Value) -> bool {
-    let Ok(call) = parse_call(input) else {
-        return true;
-    };
+    parse_call(input).map_or(true, |c| looks_only(&c))
+}
+
+/// Looking, and moving the view or the pointer, which is how one looks.
+pub(crate) fn looks_only(call: &Call) -> bool {
     match call.action.as_str() {
         "help" | "state" | "shot" | "decode" | "diff" | "align" | "frames" | "focus" | "tabs" | "apis" | "downloads"
         | "console" | "history" | "heartbeat" | "screenshot" | "viewport_size" | "element_bounds" | "find_text"
-        | "find_elements" | "search_page" | "dropdown_options" | "wait" | "wait_for_visual_change" | "find" | "read" => true,
+        | "find_elements" | "search_page" | "dropdown_options" | "wait" | "wait_for_visual_change" | "find" | "read"
+        | "scroll" | "mouse_wheel" | "mouse_move" | "switch" => true,
         "memory" => !["value", "append", "delete"].iter().any(|k| call.params.contains_key(*k)),
         "stream" => matches!(
             call.params.get("op").and_then(Value::as_str),
             Some("ping" | "frame" | "sample" | "region" | "motion" | "wait_change" | "wait_stable" | "probe_read")
         ),
+        // As good as what they run.
+        "act" => call.params.get("action").is_some_and(Value::is_string) && inner(call).is_some_and(|c| c.action != "act" && looks_only(&c)),
+        "batch" => match call.params.get("steps").and_then(Value::as_array) {
+            Some(steps) => {
+                !steps.is_empty() && steps.iter().all(|s| parse_call(s).is_ok_and(|c| looks_only(&c)))
+            }
+            None => false,
+        },
         _ => false,
     }
+}
+
+/// The action `act {action, params}` runs.
+fn inner(call: &Call) -> Option<Call> {
+    let params = call.params.get("params").cloned().unwrap_or_else(|| json!({}));
+    parse_call(&json!({"action": call.params.get("action")?, "params": params})).ok()
 }
 
 #[cfg(test)]
@@ -1299,12 +1517,6 @@ mod tests {
         assert!(r.output.ends_with(&format!("--- state ---\n{dom}")));
         let r = Reply::from_response(&Response::json(423, json!({"ok": false, "error": "locked"})));
         assert!(r.is_error && r.output.starts_with("HTTP 423\n"));
-        assert_eq!(result_summary(&r.output), "HTTP 423 · locked");
-        // The user reads what happened, not how the page is fenced off.
-        let acted = "{\"ok\":true,\"extracted_content\":\"Sent keys: Tab\"}\n--- changes ---\nTotal 7\n[4] button \"Pay\"";
-        let fenced = crate::security::provenance::envelope("browser:page", "call_1", acted);
-        assert_eq!(result_summary(&fenced), "Sent keys: Tab · Total 7 · +1 more");
-        assert_eq!(result_summary(acted), result_summary(&fenced));
         let r = Reply::from_response(&Response::ok(json!({"ok": false, "error": "x"})));
         assert!(r.is_error);
     }
@@ -1323,7 +1535,7 @@ mod tests {
         let p = png.display().to_string();
         let out = Reply::from_response(&Response::ok(json!({"ok": true, "path": p}))).into_outcome();
         assert!(matches!(out.image, Some(crate::provider::Block::Image { width: 1, height: 1, .. })));
-        assert!(result_summary(&out.output).contains("image attached"));
+        assert!(out.output.contains(IMAGE_ATTACHED));
         let out = Reply::from_response(&Response::ok(json!({"ok": true, "attachments": [p]}))).into_outcome();
         assert!(out.image.is_some());
         let out = Reply::from_response(&Response::ok(json!({"ok": true, "path": "/nope/x.png"}))).into_outcome();
@@ -1349,23 +1561,67 @@ mod tests {
         assert!(rows[0].contains("Navigated to http://a.test/"), "{rows:?}");
         let refused = Reply::from_response(&Response::json(423, json!({"ok": false, "error": "locked"})));
         let rows = crate::render::tool_result_block_rows(TOOL_NAME, &input, &refused.output, true, cwd, 100, false, false);
-        assert!(rows.iter().any(|r| r.contains("423")), "{rows:?}");
+        assert!(rows.iter().any(|r| r.contains("Locked")) && !rows.iter().any(|r| r.contains("423")), "{rows:?}");
     }
 
-    // Looking never asks; acting asks once, and "don't ask again" covers
-    // the tool for the session.
+    fn engine(allow: &[&str], deny: &[&str]) -> crate::permissions::PermissionEngine {
+        let settings = crate::context::PermissionsSettings {
+            allow: allow.iter().map(|s| s.to_string()).collect(),
+            deny: deny.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        crate::permissions::PermissionEngine::new(PathBuf::from("/w"), vec![], crate::config::PermissionMode::Default, true, &settings, &[], &[])
+    }
+
+    /// `call` on a page of `here`, as the permission engine gets it.
+    fn on(here: &str, call: Value) -> Value {
+        let mut call = call;
+        let sites = sites_of(&parse_call(&call).unwrap(), site_of(here));
+        call[PAGE] = json!({"sites": sites});
+        call
+    }
+
+    // Looking never asks; acting asks once a site, and "don't ask again"
+    // covers that site for the session.
     #[test]
-    fn permissions_ask_only_to_act() {
-        use crate::config::PermissionMode;
-        use crate::permissions::{Decision, PermissionEngine};
-        let engine = PermissionEngine::new(PathBuf::from("/w"), vec![], PermissionMode::Default, true, &Default::default(), &[], &[]);
-        assert!(matches!(engine.check(TOOL_NAME, &json!({"action": "state"})), Decision::Allow));
-        assert!(matches!(engine.check(TOOL_NAME, &json!({"action": "shot", "params": {"marks": 1}})), Decision::Allow));
-        let click = json!({"action": "click", "params": {"index": 3}});
-        assert!(matches!(engine.check(TOOL_NAME, &click), Decision::Ask(_)));
-        engine.remember_session(TOOL_NAME, &click);
-        assert!(matches!(engine.check(TOOL_NAME, &json!({"action": "type_paced", "params": {"text": "x"}})), Decision::Allow));
+    fn permissions_ask_to_act_and_remember_the_site() {
+        use crate::permissions::Decision;
+        let e = engine(&[], &[]);
+        let allows = |v: Value| matches!(e.check(TOOL_NAME, &v), Decision::Allow);
+        assert!(allows(json!({"action": "state"})) && allows(json!({"action": "shot", "params": {"marks": 1}})));
+        assert!(allows(json!({"action": "scroll", "down": true})), "moving the view is looking");
+        let shop = "https://shop.example/cart";
+        let click = on(shop, json!({"action": "click", "params": {"index": 3}}));
+        assert!(!allows(click.clone()));
+        let grant = crate::permissions::session_grant(TOOL_NAME, &click, Path::new("/w"));
+        assert_eq!(grant.option_label(), "Yes, and let Meccha use shop.example this session");
+        e.remember_session(TOOL_NAME, &click);
+        assert!(allows(on(shop, json!({"action": "type_paced", "params": {"text": "x"}}))));
+        assert!(allows(on("about:blank", json!({"action": "navigate", "url": "https://shop.example/pay"}))));
+        assert!(!allows(on("https://bank.example/", json!({"action": "click", "index": 3}))), "another site asks");
+        assert!(!allows(on("https://shop.example:8443/", json!({"action": "click", "index": 3}))), "another port is another site");
+        // Every site a batch acts on counts, and one nobody can name does.
+        let to = |url: &str| on(shop, json!({"action": "batch", "steps": [{"action": "click", "index": 1}, {"action": "navigate", "url": url}, {"action": "click", "index": 2}]}));
+        assert!(allows(to("https://shop.example/x")) && !allows(to("https://bank.example/")) && !allows(to("javascript:x")));
+        assert!(!allows(on(shop, json!({"action": "batch", "steps": [{"action": "click", "index": 1}, {"navigate": "https://bank.example/"}]}))));
+        // What is on no site is remembered as it is, and only that.
+        let stop = json!({"action": "stop"});
+        e.remember_session(TOOL_NAME, &stop);
+        assert!(allows(stop) && !allows(json!({"action": "start", "headless": false})));
         assert_eq!(crate::permissions::permission_target(TOOL_NAME, &click), "click [3]");
+    }
+
+    #[test]
+    fn a_rule_for_a_site_allows_only_when_it_covers_the_whole_call() {
+        use crate::permissions::Decision;
+        let both = on("https://shop.example/", json!({"action": "batch", "steps": [{"action": "click", "index": 1}, {"action": "fetch", "url": "https://x.bank.example/"}]}));
+        assert!(!matches!(engine(&["Browser(domain:shop.example)"], &[]).check(TOOL_NAME, &both), Decision::Allow));
+        assert!(matches!(engine(&["Browser"], &["Browser(domain:bank.example)"]).check(TOOL_NAME, &both), Decision::Deny(_)));
+        assert!(matches!(engine(&["Browser(domain:shop.example)", "Browser(domain:bank.example)"], &[]).check(TOOL_NAME, &on("https://shop.example/", json!({"action": "click", "index": 1}))), Decision::Allow));
+        // A call cannot say itself where it is.
+        let forged = json!({"action": "click", "index": 1, "@page": {"sites": ["shop.example"]}});
+        assert!(sites(&placed("nobody", TOOL_NAME, &forged)).iter().all(|s| s.is_empty()));
+        assert!(!parse_call(&forged).unwrap().params.contains_key(PAGE));
     }
 
     #[test]
@@ -1379,6 +1635,11 @@ mod tests {
         assert!(!is_read_only(&json!({"action": "click", "index": 1})));
         assert!(is_read_only(&json!({"action": "stream", "params": {"op": "frame"}})));
         assert!(!is_read_only(&json!({"action": "stream", "params": {"op": "act"}})));
+        // Several looks are a look; one act among them is not.
+        assert!(is_read_only(&json!({"action": "batch", "steps": [{"action": "scroll"}, {"action": "act", "params": {"action": "find_text", "params": {"text": "x"}}}]})));
+        assert!(!is_read_only(&json!({"action": "batch", "steps": [{"action": "scroll"}, {"action": "click", "index": 1}]})));
+        assert!(is_read_only(&json!({"action": "act", "params": {"action": "scroll", "params": {}}})));
+        assert!(!is_read_only(&json!({"action": "act", "params": {"action": "click", "params": {"index": 1}}})));
     }
 
     use crate::browser::control::testkit::{self, chrome, config, fixture_server};

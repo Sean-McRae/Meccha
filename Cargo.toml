@@ -1,11 +1,11 @@
 [workspace]
-members = ["crates/browser", "crates/voice"]
-default-members = [".", "crates/browser", "crates/voice"]
+members = ["crates/browser", "crates/compare", "crates/paint", "crates/stage", "crates/voice"]
+default-members = [".", "crates/browser", "crates/compare", "crates/paint", "crates/stage", "crates/voice"]
 # Worktrees kept inside the checkout are checkouts of their own.
 exclude = [".claude", ".meccha"]
 
 [workspace.package]
-version = "0.12.0"
+version = "0.13.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/Sean-McRae/Meccha"
@@ -36,6 +36,9 @@ embeddings = []
 
 [dependencies]
 meccha-browser = { path = "crates/browser" }
+meccha-compare = { path = "crates/compare" }
+meccha-paint = { path = "crates/paint" }
+meccha-stage = { path = "crates/stage" }
 meccha-voice = { path = "crates/voice" }
 anyhow = "=1.0.95"
 ast-grep-core = { version = "=0.36.3", optional = true }
@@ -51,6 +54,7 @@ flate2 = "=1.1.11"
 globset = "=0.4.15"
 ignore = "=0.4.23"
 # Read: crop/zoom images; Computer: screenshots as PNG.
+png = "=0.18.1"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 libc = "=0.2.192"
 log = "=0.4.35"
@@ -70,7 +74,6 @@ reqwest = { version = "=0.12.12", default-features = false, features = ["json", 
 rquickjs = { version = "=0.15.0", features = ["std"] }
 # `buffer-redux`: keys read ahead survive leaving and re-entering the prompt
 # (completions, newlines, replacing a word), so a fast typist loses none.
-rustyline = { version = "=14.0.0", default-features = false, features = ["with-file-history", "custom-bindings", "buffer-redux"] }
 serde = { version = "=1.0.217", features = ["derive"] }
 serde_json = { version = "=1.0.134", features = ["preserve_order", "unbounded_depth"] }
 url = "=2.5.9"
@@ -93,6 +96,17 @@ meccha-browser = { path = "crates/browser", features = ["testkit"] }
 # Measured on this repo: a rebuild after a one-line edit went from 11 minutes
 # to under a minute. Startup is unchanged; CPU-heavy paths run 0-9% slower,
 # one image-resampling loop up to 25%. Shipped binaries use `dist` below and are unaffected.
+# Measuring pictures and sound is arithmetic over every pixel: optimized in
+# debug builds too, or a check that takes a moment takes many seconds.
+[profile.dev.package.meccha-compare]
+opt-level = 2
+
+[profile.dev.package.meccha-paint]
+opt-level = 2
+
+[profile.dev.package.image]
+opt-level = 2
+
 [profile.release]
 codegen-units = 16
 lto = false

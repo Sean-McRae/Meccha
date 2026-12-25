@@ -119,10 +119,14 @@ fn session_in_environ(pid: i32) -> Option<String> {
     })
 }
 
-/// Whether a submit may run with the mode it asks for. Bypass needs the
+/// Whether a submit may run with what it asks for. Letting commands run
+/// without asking is the user's to say, never an agent's shell's. Bypass needs the
 /// user's own config or a one-time token from their terminal, and never
 /// comes from an agent's shell.
 pub fn check_submit(request: &Value, peer: &Peer, config_mode_is_bypass: bool, allow_socket_bypass: bool, state_dir: &Path) -> Result<(), String> {
+    if peer.agent_session.is_some() && request.get("allow_commands").and_then(Value::as_bool) == Some(true) {
+        return Err("a shell inside a Meccha session cannot allow a mission's commands for the user; they can, in their own terminal, with `meccha mission --allow-commands`".into());
+    }
     let mode = request.get("permission_mode").and_then(Value::as_str).unwrap_or("");
     if mode != "bypassPermissions" {
         return Ok(());

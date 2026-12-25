@@ -4,7 +4,10 @@ use crate::config::{resolve_user_path, PermissionMode};
 use crate::context::PermissionsSettings;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+
+mod project;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -21,6 +24,31 @@ pub struct Rule {
     /// `Bash(cargo test:*)`: commands that are `cargo test` or start with
     /// `cargo test `.
     pub prefix: Option<String>,
+}
+
+/// An action a run without a user refused: what a script reads as
+/// `permission_denials` in the result.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Denial {
+    pub tool_name: String,
+    pub tool_use_id: String,
+    pub tool_input: Value,
+    pub reason: String,
+    /// The allow rule that would have let it run, when one would.
+    #[serde(skip)]
+    pub rule: Option<String>,
+}
+
+impl Denial {
+    /// `Edit(app.py)`, on one line.
+    pub fn label(&self) -> String {
+        let target = permission_target(&self.tool_name, &self.tool_input).split_whitespace().collect::<Vec<_>>().join(" ");
+        if target.is_empty() { self.tool_name.clone() } else { format!("{}({target})", self.tool_name) }
+    }
+
+    pub fn is_edit(&self) -> bool {
+        is_edit_tool(&self.tool_name)
+    }
 }
 
 impl Rule {
@@ -64,6 +92,15 @@ impl Rule {
         match self.specifier.as_deref() {
             Some(spec) => wildcard_match(spec, text),
             None => true,
+        }
+    }
+
+    /// A rule that allows a site allows a browser call only when it covers
+    /// every site the call acts on.
+    fn covers_sites(&self, tool: &str, input: &Value) -> bool {
+        match self.specifier.as_deref().and_then(|s| s.strip_prefix("domain:")) {
+            Some(domain) if tool == "Browser" => crate::tools::browser::sites(input).iter().all(|s| site_matches(s, domain)),
+            _ => true,
         }
     }
 
@@ -123,6 +160,11 @@ impl Rule {
                     wildcard_match(spec, url)
                 }
             }
+            // One of the sites the call acts on (see `covers_sites` for all).
+            "Browser" => match spec.strip_prefix("domain:") {
+                Some(domain) => crate::tools::browser::sites(input).iter().any(|s| site_matches(s, domain)),
+                None => wildcard_match(spec, &crate::tools::browser::unplaced(input).to_string()),
+            },
             "Agent" => {
                 let agent = input
                     .get("subagent_type")
@@ -141,6 +183,13 @@ impl Rule {
             }
         }
     }
+}
+
+/// Whether `site` (a host, with its port where that is not the usual one)
+/// belongs to `domain`; a domain written without a port means any.
+fn site_matches(site: &str, domain: &str) -> bool {
+    use crate::security::egress::domain_matches;
+    domain_matches(site, domain) || site.rsplit_once(':').is_some_and(|(host, _)| domain_matches(host, domain))
 }
 
 fn expand_tilde(spec: &str) -> String {
@@ -390,28 +439,39 @@ pub fn catastrophic_reason(tool: &str, input: &Value) -> Option<&'static str> {
 /// authority: such calls are never taken in the user's absence; they are
 /// held for the user. `inside` says whether a path is in the workspace.
 pub fn external_effect(tool: &str, input: &Value, cwd: &Path, inside: &dyn Fn(&Path) -> bool) -> Option<String> {
+    external_effects(tool, input, cwd, inside).into_iter().next()
+}
+
+/// Every such effect of a call, once each: a command may chain several.
+pub fn external_effects(tool: &str, input: &Value, cwd: &Path, inside: &dyn Fn(&Path) -> bool) -> Vec<String> {
     if let Some((tool, input)) = crate::tools::registry::permission_alias(tool, input) {
-        return external_effect(&tool, &input, cwd, inside);
+        return external_effects(&tool, &input, cwd, inside);
     }
     if tool.starts_with("mcp__") {
         // MCP tools act through their server: judged from the server's own
         // annotations, else from the tool's name (V6).
-        return crate::security::mcp_pin::external_effect(tool);
+        return crate::security::mcp_pin::external_effect(tool).into_iter().collect();
     }
     if tool != "Bash" {
-        return None;
+        return Vec::new();
     }
     let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
-    let judge = |text: &str| -> Option<String> {
+    let judge = |text: &str| -> Vec<String> {
         let segments: Vec<Vec<String>> = match crate::shell::parse(text) {
             Some(segments) => segments.into_iter().map(|s| s.words).collect(),
             // Unparsed: judge the whole command as one, by its words.
             None => vec![crate::shell::loose_words(text)],
         };
-        segments.iter().find_map(|words| segment_external_effect(words, cwd, inside))
+        segments.iter().filter_map(|words| segment_external_effect(words, cwd, inside)).collect()
     };
     // What `bash -c`, `eval`, `xargs` and substitutions run counts too (V6).
-    judge(command).or_else(|| crate::shell::inner_commands(command).iter().find_map(|inner| judge(&inner.text)))
+    let mut effects: Vec<String> = Vec::new();
+    for effect in judge(command).into_iter().chain(crate::shell::inner_commands(command).iter().flat_map(|inner| judge(&inner.text))) {
+        if !effects.contains(&effect) {
+            effects.push(effect);
+        }
+    }
+    effects
 }
 
 fn segment_external_effect(words: &[String], cwd: &Path, inside: &dyn Fn(&Path) -> bool) -> Option<String> {
@@ -431,14 +491,41 @@ fn segment_external_effect(words: &[String], cwd: &Path, inside: &dyn Fn(&Path) 
     let words = unwrapped(words);
     let program = words.first()?.rsplit('/').next()?.to_string();
     let args: Vec<&str> = words[1..].iter().map(String::as_str).filter(|a| !a.chars().all(|c| matches!(c, '<' | '>'))).collect();
-    // The first word that is not an option: the subcommand.
     let positional: Vec<&str> = args.iter().copied().filter(|a| !a.starts_with('-')).collect();
+    // The subcommand is the first word that is not an option, unless that
+    // word is the value of an option before it (`git -C dir push`,
+    // `kubectl -n prod delete`): then it is one of the next ones.
+    let mut possible = 1;
+    let mut values = 0;
+    for arg in &args {
+        if arg.starts_with('-') {
+            values += usize::from(!arg.contains('='));
+        } else if values == 0 {
+            break;
+        } else {
+            values -= 1;
+            possible += 1;
+        }
+    }
+    let mut effects = (0..possible.min(positional.len().max(1))).map(|skip| program_external_effect(&program, &args, &positional[skip.min(positional.len())..], cwd, inside));
+    // These are judged by what they are known to only read, so one reading
+    // that is harmless is enough; the others by what they are known to do.
+    if matches!(program.as_str(), "gh" | "heroku" | "aws" | "gcloud" | "az" | "doctl") {
+        effects.collect::<Option<Vec<String>>>().and_then(|reasons| reasons.into_iter().next())
+    } else {
+        effects.find_map(|effect| effect)
+    }
+}
+
+/// [`segment_external_effect`] when the words that are not options are
+/// `positional`, the subcommand first.
+fn program_external_effect(program: &str, args: &[&str], positional: &[&str], cwd: &Path, inside: &dyn Fn(&Path) -> bool) -> Option<String> {
     let sub = positional.first().copied().unwrap_or("");
     let sub2 = positional.get(1).copied().unwrap_or("");
     let has = |flag: &str| args.iter().any(|a| *a == flag || a.starts_with(&format!("{flag}=")));
     let dry_run = has("--dry-run") || has("-n") && program == "git";
     let reason = |text: &str| Some(text.to_string());
-    match program.as_str() {
+    match program {
         "git" => match sub {
             "push" if !dry_run => reason("pushes to a remote repository"),
             "send-email" => reason("sends email"),
@@ -503,7 +590,7 @@ fn segment_external_effect(words: &[String], cwd: &Path, inside: &dyn Fn(&Path) 
                         || a.starts_with("--request=") && !a.eq_ignore_ascii_case("--request=GET")
                         || a.starts_with("--method=") && !a.eq_ignore_ascii_case("--method=GET")
                 })
-                || (matches!(program.as_str(), "http" | "https" | "xh") && matches!(sub.to_ascii_uppercase().as_str(), "POST" | "PUT" | "PATCH" | "DELETE"));
+                || (matches!(program, "http" | "https" | "xh") && matches!(sub.to_ascii_uppercase().as_str(), "POST" | "PUT" | "PATCH" | "DELETE"));
             (remote && sends).then(|| "sends data to another server".to_string())
         }
         "ssh" | "scp" | "sftp" | "rsync" => {
@@ -577,8 +664,12 @@ pub fn permission_target(tool: &str, input: &Value) -> String {
 }
 
 /// What a call acts on, in full (V10: a held command is shown whole before
-/// it is approved).
+/// it is approved), with control characters visible.
 pub fn permission_target_full(tool: &str, input: &Value) -> String {
+    crate::theme::reveal_controls(&target_as_written(tool, input))
+}
+
+fn target_as_written(tool: &str, input: &Value) -> String {
     match tool {
         "Bash" => input.get("command").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => input
@@ -627,6 +718,9 @@ impl RuleKind {
 
 pub struct PermissionEngine {
     pub mode: RwLock<PermissionMode>,
+    /// The user chose this mode themselves (command line, their settings, a
+    /// key or a picker): see [`PermissionEngine::users_bypass`].
+    mode_is_users: AtomicBool,
     allow: RwLock<Vec<Rule>>,
     deny: RwLock<Vec<Rule>>,
     ask: RwLock<Vec<Rule>>,
@@ -646,6 +740,13 @@ pub struct PermissionEngine {
     /// The OS sandbox commands run in (see `tools::sandbox`), shared with
     /// subagents' engines.
     sandbox: Arc<RwLock<Option<crate::tools::sandbox::Policy>>>,
+    /// The sandbox of [`PermissionMode::Sandbox`] where settings name none,
+    /// made when it is first needed.
+    mode_sandbox: std::sync::OnceLock<Option<crate::tools::sandbox::Policy>>,
+    /// Whether the session began with a sandbox (see `offers_sandbox`).
+    began_sandboxed: std::sync::OnceLock<bool>,
+    /// The mode the user had chosen when an agent began to plan.
+    before_plan: Mutex<Option<PermissionMode>>,
 }
 
 static SCRATCH_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -697,6 +798,7 @@ impl PermissionEngine {
         }
         Self {
             mode: RwLock::new(mode),
+            mode_is_users: AtomicBool::new(false),
             allow: RwLock::new(allow),
             deny: RwLock::new(deny),
             ask: RwLock::new(ask),
@@ -707,6 +809,9 @@ impl PermissionEngine {
             scratch: None,
             sealed: Arc::new(RwLock::new(Vec::new())),
             sandbox: Arc::new(RwLock::new(None)),
+            mode_sandbox: Default::default(),
+            began_sandboxed: Default::default(),
+            before_plan: Mutex::new(None),
         }
     }
 
@@ -715,9 +820,56 @@ impl PermissionEngine {
         *self.sandbox.write().unwrap() = policy;
     }
 
-    /// The sandbox commands run in, if any.
+    /// The sandbox commands run in, if any: the one from settings, and in
+    /// sandbox mode always one, without an open network.
     pub fn sandbox(&self) -> Option<crate::tools::sandbox::Policy> {
-        self.sandbox.read().unwrap().clone()
+        let configured = self.sandbox.read().unwrap().clone();
+        if self.current_mode() != PermissionMode::Sandbox {
+            return configured;
+        }
+        configured.map(crate::tools::sandbox::Policy::enforced).or_else(|| {
+            self.mode_sandbox.get_or_init(|| crate::tools::sandbox::for_mode(&self.cwd, &self.additional_dirs)).clone()
+        })
+    }
+
+    /// Can this system hold commands to the workspace?
+    pub fn sandbox_available(&self) -> bool {
+        self.sandbox.read().unwrap().is_some()
+            || self.mode_sandbox.get_or_init(|| crate::tools::sandbox::for_mode(&self.cwd, &self.additional_dirs)).is_some()
+    }
+
+    /// Whether Bash is described to the model with its sandbox parameter.
+    /// Settled once: a description that changed with the mode would have the
+    /// server read the whole prompt again, and a refused command's result
+    /// says the same when it matters.
+    pub fn offers_sandbox(&self) -> bool {
+        *self.began_sandboxed.get_or_init(|| self.sandbox().is_some())
+    }
+
+    /// An agent begins to plan. The mode the user had chosen is remembered.
+    pub fn enter_plan(&self) {
+        let mode = self.current_mode();
+        if mode != PermissionMode::Plan {
+            let users = self.mode_is_users.load(Ordering::SeqCst);
+            *self.before_plan.lock().unwrap() = users.then_some(mode);
+            self.set_mode(PermissionMode::Plan);
+        }
+    }
+
+    /// The wider mode the user had chosen before the plan, if any.
+    fn after_plan(&self) -> Option<PermissionMode> {
+        (*self.before_plan.lock().unwrap()).filter(|mode| matches!(mode, PermissionMode::Sandbox | PermissionMode::BypassPermissions))
+    }
+
+    /// The user approved the plan and wants no question about each edit:
+    /// back to the wider mode they had chosen themselves, else to accepting
+    /// edits.
+    pub fn leave_plan(&self) -> PermissionMode {
+        match self.after_plan() {
+            Some(mode) => self.set_users_mode(mode),
+            None => self.set_mode(PermissionMode::AcceptEdits),
+        }
+        self.current_mode()
     }
 
     /// Let writes into `dir` through without asking (see [`init_scratch_dir`]).
@@ -745,6 +897,7 @@ impl PermissionEngine {
         };
         Self {
             mode: RwLock::new(effective),
+            mode_is_users: AtomicBool::new(self.users_bypass()),
             allow: RwLock::new(self.allow.read().unwrap().clone()),
             deny: RwLock::new(self.deny.read().unwrap().clone()),
             ask: RwLock::new(self.ask.read().unwrap().clone()),
@@ -755,6 +908,9 @@ impl PermissionEngine {
             scratch: self.scratch.clone(),
             sealed: self.sealed.clone(),
             sandbox: self.sandbox.clone(),
+            mode_sandbox: Default::default(),
+            began_sandboxed: Default::default(),
+            before_plan: Mutex::new(None),
         }
     }
 
@@ -837,8 +993,47 @@ impl PermissionEngine {
         *self.mode.read().unwrap()
     }
 
+    /// Change the mode for a reason other than the user choosing it (a tool,
+    /// an approved plan, an agent definition).
     pub fn set_mode(&self, mode: PermissionMode) {
+        self.mode_is_users.store(false, Ordering::SeqCst);
         *self.mode.write().unwrap() = mode;
+    }
+
+    /// The user chose `mode`: on the command line, in their own settings, or
+    /// in the app.
+    pub fn set_users_mode(&self, mode: PermissionMode) {
+        let bypassed = self.current_mode() == PermissionMode::BypassPermissions;
+        if self.interactive && bypassed != (mode == PermissionMode::BypassPermissions) {
+            crate::security::audit::record(if bypassed { "bypass-off" } else { "bypass-on" }, "permission mode", &self.cwd.display().to_string(), "chosen by the user");
+        }
+        *self.before_plan.lock().unwrap() = None;
+        *self.mode.write().unwrap() = mode;
+        self.mode_is_users.store(true, Ordering::SeqCst);
+    }
+
+    /// The mode this process was started in (its command line, or the user's
+    /// settings): the user's choice, unless an agent's shell started it.
+    pub fn start_in(&self, mode: PermissionMode) {
+        let bypass = mode == PermissionMode::BypassPermissions;
+        let by_agent = bypass && crate::security::daemon_guard::own_agent_session().is_some();
+        if bypass {
+            let by = if by_agent { "a session an agent started" } else { "the session began in it" };
+            crate::security::audit::record("bypass-on", "permission mode", &self.cwd.display().to_string(), by);
+        }
+        if by_agent {
+            self.set_mode(mode);
+        } else {
+            self.set_users_mode(mode);
+        }
+    }
+
+    /// Bypass that the user chose: nothing asks and nothing is held, in a
+    /// mission too, whether or not anyone is there. Bypass from any other
+    /// source still leaves pushes, deploys and messages to the user while a
+    /// mission runs.
+    pub fn users_bypass(&self) -> bool {
+        self.current_mode() == PermissionMode::BypassPermissions && self.mode_is_users.load(Ordering::SeqCst)
     }
 
     pub fn within_workspace(&self, path: &Path) -> bool {
@@ -906,6 +1101,7 @@ impl PermissionEngine {
         let grant = session_grant_with(tool, input, &self.cwd, self.scratch());
         let each = match grant {
             SessionGrant::BashPrefixes(prefixes) => prefixes.into_iter().map(SessionGrant::BashPrefix).collect(),
+            SessionGrant::Sites(sites) => sites.into_iter().map(|s| SessionGrant::Sites(vec![s])).collect(),
             grant => vec![grant],
         };
         let mut grants = self.session_allowed.lock().unwrap();
@@ -921,8 +1117,10 @@ impl PermissionEngine {
         if grants.is_empty() {
             return false;
         }
-        let grant = session_grant_with(tool, input, &self.cwd, self.scratch());
-        grants.contains(&grant)
+        match session_grant_with(tool, input, &self.cwd, self.scratch()) {
+            SessionGrant::Sites(sites) => sites.into_iter().all(|s| grants.contains(&SessionGrant::Sites(vec![s]))),
+            grant => grants.contains(&grant),
+        }
     }
 
     /// A Bash command whose every segment is read-only, allowed by a rule,
@@ -937,7 +1135,7 @@ impl PermissionEngine {
         let grants = self.session_allowed.lock().unwrap();
         // Shell writes are edits: into the scratch directory always, and into
         // the workspace once edits there are allowed.
-        let edits = self.current_mode() == PermissionMode::AcceptEdits || grants.contains(&SessionGrant::WorkspaceEdits);
+        let edits = self.current_mode().edits_freely() || grants.contains(&SessionGrant::WorkspaceEdits);
         let ruled = |path: &Path| {
             let edit = serde_json::json!({ "file_path": path.to_string_lossy() });
             let rules = |list: &RwLock<Vec<Rule>>| list.read().unwrap().iter().any(|r| r.matches("Edit", &edit, &self.cwd) || r.matches("Write", &edit, &self.cwd));
@@ -956,10 +1154,10 @@ impl PermissionEngine {
                 return false;
             }
             if !segment.assignments.is_empty() {
-                return grants.iter().any(|grant| grant.covers(segment));
+                return grants.iter().any(|grant| grant.covers(segment, &self.cwd));
             }
             allow.iter().any(|rule| rule.matches_bash_text(&segment.raw) || rule.matches_bash_text(&segment.normalized()))
-                || grants.iter().any(|grant| grant.covers(segment))
+                || grants.iter().any(|grant| grant.covers(segment, &self.cwd))
         })
     }
 
@@ -1020,11 +1218,65 @@ impl PermissionEngine {
         None
     }
 
+    /// The allow rule that would let this refused call run, in the words
+    /// `--allowed-tools` takes; `None` when no allow rule can (a deny or ask
+    /// rule, plan mode, a sealed folder, a dangerous command).
+    pub fn rule_to_allow(&self, tool: &str, input: &Value) -> Option<String> {
+        let (name, given) = crate::tools::registry::permission_alias(tool, input).unwrap_or_else(|| (tool.to_string(), input.clone()));
+        let final_say = crate::shell::with_cwd(&self.cwd, || {
+            self.sealed_reason(&name, &given).is_some()
+                || self.matching_rule(RuleKind::Deny, &name, &given).is_some()
+                || self.matching_rule(RuleKind::Ask, &name, &given).is_some()
+        });
+        if final_say || catastrophic_reason(&name, &given).is_some() || matches!(self.current_mode(), PermissionMode::Plan | PermissionMode::BypassPermissions) {
+            return None;
+        }
+        Some(match session_grant(tool, input, &self.cwd) {
+            // An answer covers every edit tool; a rule names one.
+            SessionGrant::WorkspaceEdits => name,
+            grant => grant.rule_text().replace(", ", ","),
+        })
+    }
+
+    /// Rules that can never apply because no tool has the name they give,
+    /// as warnings. `raw` rules as written, `known` the built-in tools.
+    pub fn unknown_tool_warnings<'a>(raw: impl IntoIterator<Item = &'a str>, known: &[&str]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for raw in raw {
+            let pattern = Rule::parse(raw).tool_pattern;
+            // MCP tools exist only while their server is connected.
+            if pattern.is_empty() || pattern.starts_with("mcp__") || known.iter().any(|tool| wildcard_match(&pattern, tool)) {
+                continue;
+            }
+            let near = known.iter().map(|tool| (crate::cli_help::typing_distance(&pattern.to_ascii_lowercase(), &tool.to_ascii_lowercase()), tool)).min();
+            let hint = near.filter(|(edits, _)| *edits <= 2 && edits * 2 < pattern.len()).map(|(_, tool)| format!(" (did you mean {tool}?)")).unwrap_or_default();
+            let text = format!("ignored rule {}: no tool is named {pattern}{hint}", raw.trim());
+            if !out.contains(&text) {
+                out.push(text);
+            }
+        }
+        out
+    }
+
     pub fn check(&self, tool: &str, input: &Value) -> Decision {
         // A tool that runs a command (a PTY session, a REPL) is decided as
         // that command (see `tools::registry::Access`).
         if let Some((tool, input)) = crate::tools::registry::permission_alias(tool, input) {
             return self.check(&tool, &input);
+        }
+        if let Some(files) = crate::tools::registry::reads(tool, input) {
+            let own = crate::shell::with_cwd(&self.cwd, || self.check_in_workspace(tool, input));
+            return std::iter::once(own)
+                .chain(files.iter().map(|f| self.check("Read", &serde_json::json!({"file_path": f}))))
+                .find(|d| !matches!(d, Decision::Allow))
+                .unwrap_or(Decision::Allow);
+        }
+        if let Some((file, from)) = crate::tools::registry::makes(tool, input) {
+            return from
+                .iter()
+                .map(|f| self.check("Read", &serde_json::json!({"file_path": f})))
+                .find(|d| !matches!(d, Decision::Allow))
+                .unwrap_or_else(|| self.check("Write", &serde_json::json!({"file_path": file, "content": ""})));
         }
         // Commands are judged for this workspace (`git -C dir`, see shell).
         crate::shell::with_cwd(&self.cwd, || self.check_in_workspace(tool, input))
@@ -1085,6 +1337,17 @@ impl PermissionEngine {
         crate::security::protected::reason(path, &self.cwd).is_none() && !crate::security::protected::harness_file(path, &self.cwd)
     }
 
+    /// Does a command write a protected file by a redirect? The sandbox lets
+    /// the whole workspace be written, and these files do more than hold text.
+    fn redirects_to_protected(&self, input: &Value) -> bool {
+        let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(segments) = crate::shell::parse(command) else { return false };
+        let dirs = segment_dirs(&segments, &self.cwd);
+        segments.iter().zip(&dirs).any(|(segment, dir)| {
+            segment.redirects.iter().any(|(op, target)| op.contains('>') && !target.contains('$') && !self.shell_may_write(&resolve_user_path(target, dir)))
+        })
+    }
+
     /// The host (of a URL, or `mcp:<server>`) was granted for this session
     /// or allowed by a `WebFetch(domain:…)` rule (the egress gate's "one
     /// key grants a host").
@@ -1097,6 +1360,12 @@ impl PermissionEngine {
         self.allow.read().unwrap().iter().any(|r| {
             r.tool_pattern == "WebFetch" && r.specifier.as_deref().and_then(|s| s.strip_prefix("domain:")).is_some_and(|d| crate::security::egress::domain_matches(host, d))
         })
+    }
+
+    /// Whether the user let the browser use the site of `url` this session.
+    pub fn site_granted(&self, url: &str) -> bool {
+        let Some(site) = crate::tools::browser::site_of(url) else { return false };
+        self.session_allowed.lock().unwrap().contains(&SessionGrant::Sites(vec![site]))
     }
 
     /// Grant `host` for the rest of the session (one key in a dialog).
@@ -1155,9 +1424,12 @@ impl PermissionEngine {
                 );
             }
             if tool == "ExitPlanMode" {
-                return Decision::Ask(
-                    "approve the plan and leave plan mode".to_string(),
-                );
+                let onward = match self.after_plan() {
+                    Some(PermissionMode::BypassPermissions) => ", then bypass permissions",
+                    Some(_) => ", then the sandbox",
+                    None => "",
+                };
+                return Decision::Ask(format!("approve the plan and leave plan mode{onward}"));
             }
             if is_clearly_read_only_tool(tool, input) {
                 return Decision::Allow;
@@ -1179,6 +1451,7 @@ impl PermissionEngine {
         // segment below. Bare `Bash` and exact-text rules match whole.
         let whole_allowed = self.allow.read().unwrap().iter().any(|r| {
             r.matches(tool, input, &self.cwd)
+                && r.covers_sites(tool, input)
                 && (tool != "Bash" || r.specifier.as_deref().is_none_or(|spec| !spec.contains(['*', '?'])))
         });
         if whole_allowed {
@@ -1202,20 +1475,20 @@ impl PermissionEngine {
         // Code tools that write known files (SymbolEdit, ApplyPatch, AstGrep
         // rewrites): like Edit for accept-edits mode and the scratch dir.
         if let Some(targets) = crate::code::edit_targets(tool, input, &self.cwd).filter(|t| !t.is_empty()) {
-            if targets.iter().all(|p| self.in_scratch(p)) || (mode == PermissionMode::AcceptEdits && targets.iter().all(|p| self.within_workspace(p))) {
+            if targets.iter().all(|p| self.in_scratch(p)) || (mode.edits_freely() && targets.iter().all(|p| self.within_workspace(p))) {
                 return Decision::Allow;
             }
         }
         // The sandbox already enforces what this mode allows without asking.
         if tool == "Bash" {
-            if let Some(policy) = self.sandbox.read().unwrap().as_ref() {
-                if crate::tools::sandbox::auto_allows(policy, mode, input) {
+            if let Some(policy) = self.sandbox() {
+                if crate::tools::sandbox::auto_allows(&policy, mode, input) && !self.redirects_to_protected(input) {
                     return Decision::Allow;
                 }
             }
         }
         match mode {
-            PermissionMode::AcceptEdits if is_edit_tool(tool) => {
+            PermissionMode::AcceptEdits | PermissionMode::Sandbox if is_edit_tool(tool) => {
                 let path_raw = input
                     .get("file_path")
                     .or_else(|| input.get("notebook_path"))
@@ -1232,7 +1505,7 @@ impl PermissionEngine {
                 }
                 Decision::Ask(format!("{} requires approval", tool))
             }
-            PermissionMode::AcceptEdits | PermissionMode::Default => {
+            PermissionMode::AcceptEdits | PermissionMode::Sandbox | PermissionMode::Default => {
                 if is_clearly_read_only_tool(tool, input) {
                     Decision::Allow
                 } else {
@@ -1255,7 +1528,7 @@ impl PermissionEngine {
 }
 
 /// What a "Yes, and don't ask again" answer covers for this session.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SessionGrant {
     /// Shell commands whose words start with these (`python3 -m pytest`),
     /// alone or chained with read-only commands. Written `Bash(prefix:*)`.
@@ -1269,6 +1542,8 @@ pub enum SessionGrant {
     WorkspaceEdits,
     /// WebFetch requests to this host.
     Domain(String),
+    /// Everything the browser does on these sites, remembered one by one.
+    Sites(Vec<String>),
     /// Every call to this tool.
     Tool(String),
     /// Spawning subagents of this type.
@@ -1282,14 +1557,24 @@ impl SessionGrant {
     /// pytest` with other variables nor the same command with an extra one.
     /// A timing or priority wrapper around the command does not change
     /// what runs: `time blender …` is covered by `blender`.
-    fn covers(&self, segment: &crate::shell::Segment) -> bool {
+    fn covers(&self, segment: &crate::shell::Segment, cwd: &Path) -> bool {
         let SessionGrant::BashPrefix(prefix) = self else { return false };
         let want: Vec<&str> = prefix.split(' ').collect();
         let grant_assignments = want.iter().take_while(|w| crate::shell::is_assignment(w)).count();
         if grant_assignments != segment.assignments.len() {
             return false;
         }
+        // A step that leaves the project (a push, a deploy) is never part of
+        // a wider grant: `git push origin main` is not `git push --force`.
+        if segment_external_effect(&segment.words, Path::new("/"), &|_| true).is_some() {
+            return false;
+        }
         let words: Vec<&str> = segment.assignments.iter().map(String::as_str).chain(unwrapped(&segment.words).iter().map(String::as_str)).collect();
+        // The bare program was shown, not this subcommand of it: `make` is
+        // not `make deploy`.
+        if want.len() == grant_assignments + 1 && words.get(want.len()).is_some_and(|next| subcommand_like(next, cwd)) {
+            return false;
+        }
         words.len() >= want.len() && want.iter().zip(&words).all(|(a, b)| a == b)
     }
 
@@ -1297,7 +1582,8 @@ impl SessionGrant {
     pub fn option_label(&self) -> String {
         match self {
             SessionGrant::WorkspaceEdits => "Yes, allow all edits this session".to_string(),
-            other => format!("Yes, and don't ask again for {}", other.scope()),
+            SessionGrant::Sites(sites) => format!("Yes, and let Meccha use {} this session", crate::theme::reveal_controls(&listed(&named(sites)))),
+            other => format!("Yes, and don't ask again for {}", crate::theme::reveal_controls(&other.scope())),
         }
     }
 
@@ -1305,7 +1591,7 @@ impl SessionGrant {
     pub fn summary(&self) -> String {
         match self {
             SessionGrant::WorkspaceEdits => "edits allowed for this session".to_string(),
-            other => format!("won't ask again for {}", other.scope()),
+            other => format!("won't ask again for {}", crate::theme::reveal_controls(&other.scope())),
         }
     }
 
@@ -1320,6 +1606,7 @@ impl SessionGrant {
             SessionGrant::Exact { tool, target } => format!("{tool}({target})"),
             SessionGrant::WorkspaceEdits => "Edit(**)".to_string(),
             SessionGrant::Domain(host) => format!("WebFetch(domain:{host})"),
+            SessionGrant::Sites(sites) => sites.iter().map(|s| format!("Browser(domain:{s})")).collect::<Vec<_>>().join(", "),
             SessionGrant::Tool(tool) => tool.clone(),
             SessionGrant::Subagent(kind) => format!("Agent({kind})"),
         }
@@ -1348,10 +1635,18 @@ impl SessionGrant {
                 "Read" | "Glob" | "Grep" => format!("reads of {target}"),
                 "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => format!("edits to {target}"),
                 "Skill" => format!("the {target} skill"),
+                "Browser" => "this exact step".to_string(),
                 _ => format!("this {tool} call"),
             },
             SessionGrant::WorkspaceEdits => "edits in this directory".to_string(),
-            SessionGrant::Domain(host) => format!("fetches from {host}"),
+            // The host the egress gate gives the page the browser is on.
+            SessionGrant::Domain(host) if host == "browser" => "secrets typed and files uploaded in the browser".to_string(),
+            SessionGrant::Domain(host) => match host.strip_prefix("mcp:") {
+                Some(server) => format!("sending data to {server}"),
+                // The egress gate lets uploads to a granted host through too.
+                None => format!("requests to {host}, also ones that send data"),
+            },
+            SessionGrant::Sites(sites) => format!("the browser on {}", listed(&named(sites))),
             SessionGrant::Tool(tool) => match tool.as_str() {
                 "WebSearch" => "web searches".to_string(),
                 name => match name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
@@ -1361,6 +1656,18 @@ impl SessionGrant {
             },
             SessionGrant::Subagent(kind) => format!("{kind} subagents"),
         }
+    }
+}
+
+fn named(sites: &[String]) -> Vec<String> {
+    sites.iter().map(|s| crate::tools::browser::site_name(s).to_string()).collect()
+}
+
+/// `a, b and c`.
+fn listed(items: &[String]) -> String {
+    match items.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => items.concat(),
     }
 }
 
@@ -1452,7 +1759,7 @@ pub fn unwrapped(words: &[String]) -> &[String] {
 /// The prefix a "don't ask again" answer grants for one simple command, or
 /// `None` when only the exact command can be granted. Works for any CLI:
 /// the program, then its subcommand when the next word reads like one
-/// (`cargo test`, `make lint`, `kubectl apply`), then the script a runner
+/// (`cargo test`, `make lint`, `kubectl get`), then the script a runner
 /// subcommand names (`npm run build`). `python -m module` keeps the module.
 pub fn command_prefix(words: &[String], cwd: &Path) -> Option<String> {
     let words = unwrapped(words);
@@ -1488,7 +1795,14 @@ pub fn command_prefix(words: &[String], cwd: &Path) -> Option<String> {
             }
         }
         _ if required => return None,
+        // An option comes first, and more follows than its value: the word
+        // that says what the program does is further on (`kubectl -n staging
+        // get pods`), and the bare name would cover everything else it does.
+        Some(option) if option.starts_with('-') && words[2..].iter().filter(|w| subcommand_like(w, cwd)).count() > 1 => return None,
         _ => {}
+    }
+    if segment_external_effect(words, cwd, &|_| true).is_some() {
+        return None;
     }
     Some(prefix.join(" "))
 }
@@ -1560,6 +1874,10 @@ pub fn session_grant(tool: &str, input: &Value, cwd: &Path) -> SessionGrant {
 fn session_grant_with(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Path>) -> SessionGrant {
     if let Some((alias, aliased)) = crate::tools::registry::permission_alias(tool, input) {
         return session_grant_with(&alias, &aliased, cwd, scratch);
+    }
+    // A file made from others is judged as a write of it.
+    if let Some((file, _)) = crate::tools::registry::makes(tool, input) {
+        return session_grant_with("Write", &serde_json::json!({"file_path": file}), cwd, scratch);
     }
     // The egress gate asked about a host: the answer grants the host.
     if let Some(grant) = crate::security::egress::grant_hint(tool, input) {
@@ -1650,6 +1968,14 @@ fn session_grant_with(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Pa
                 SessionGrant::Domain(host)
             }
         }
+        "Browser" => {
+            let sites = crate::tools::browser::sites(input);
+            if sites.is_empty() || sites.iter().any(String::is_empty) {
+                SessionGrant::Exact { tool: tool.to_string(), target: crate::tools::browser::unplaced(input).to_string() }
+            } else {
+                SessionGrant::Sites(sites)
+            }
+        }
         "Agent" => {
             let kind = input
                 .get("subagent_type")
@@ -1685,6 +2011,49 @@ mod tests {
 
     /// Every pattern and text over a small alphabet, against the regular
     /// expression the pattern stands for.
+    #[test]
+    fn sandbox_mode_runs_what_it_holds_and_asks_for_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let e = PermissionEngine::new(cwd.clone(), vec![], PermissionMode::Default, true, &Default::default(), &[], &[]);
+        let bash = |command: &str| e.check("Bash", &json!({"command": command}));
+        assert!(matches!(bash("make all"), Decision::Ask(_)) && e.sandbox().is_none());
+        if !e.sandbox_available() {
+            return; // nothing to hold commands with: the mode is left out of the cycle
+        }
+        assert!(!e.offers_sandbox());
+        e.set_users_mode(PermissionMode::Sandbox);
+        let policy = e.sandbox().unwrap();
+        assert!(policy.network != crate::tools::sandbox::Net::On && policy.hosts.is_empty() && policy.writable.contains(&cwd));
+        assert_eq!(bash("make all"), Decision::Allow);
+        assert_eq!(e.check("Write", &json!({"file_path": cwd.join("a.txt"), "content": ""})), Decision::Allow);
+        assert!(matches!(e.check("Bash", &json!({"command": "make all", "sandbox": false})), Decision::Ask(_)));
+        assert!(matches!(e.check("Write", &json!({"file_path": "/etc/hosts", "content": ""})), Decision::Ask(_)));
+        assert!(matches!(bash("echo x > .git/hooks/pre-commit"), Decision::Ask(_)), "protected files still ask");
+        assert!(!e.offers_sandbox(), "the tool list does not change with the mode");
+        // Subagents are held by the same rules.
+        assert!(e.child(PermissionMode::Sandbox).sandbox().is_some());
+    }
+
+    #[test]
+    fn a_plan_gives_back_the_wider_mode_the_user_had_chosen_and_no_other() {
+        let e = engine(PermissionMode::Default);
+        e.set_users_mode(PermissionMode::BypassPermissions);
+        e.enter_plan();
+        assert_eq!(e.check("ExitPlanMode", &json!({"plan": "x"})), Decision::Ask("approve the plan and leave plan mode, then bypass permissions".into()));
+        assert_eq!(e.leave_plan(), PermissionMode::BypassPermissions);
+        assert!(e.users_bypass());
+        // A mode the user did not choose is not given back.
+        e.set_mode(PermissionMode::BypassPermissions);
+        e.enter_plan();
+        assert_eq!(e.leave_plan(), PermissionMode::AcceptEdits);
+        // Nor one they left themselves.
+        e.set_users_mode(PermissionMode::BypassPermissions);
+        e.enter_plan();
+        e.set_users_mode(PermissionMode::Plan);
+        assert_eq!(e.leave_plan(), PermissionMode::AcceptEdits);
+    }
+
     #[test]
     fn wildcards_match_what_their_regular_expression_matches() {
         fn words(alphabet: &[char], len: usize) -> Vec<String> {
@@ -1789,7 +2158,7 @@ mod tests {
         );
         assert_eq!(
             session_grant("WebFetch", &json!({"url": "https://docs.rs/x"}), cwd).summary(),
-            "won't ask again for fetches from docs.rs"
+            "won't ask again for requests to docs.rs, also ones that send data"
         );
 
         let e = engine(PermissionMode::Default);
@@ -1910,6 +2279,22 @@ mod tests {
     }
 
     #[test]
+    fn a_lasting_answer_covers_what_was_shown_and_nothing_wider() {
+        for (shown, covered, not_covered) in [
+            ("kubectl -n staging get pods", "kubectl -n staging get pods", "kubectl -n prod delete deployment api"),
+            ("git push origin main", "git push origin main", "git push --force origin main"),
+            ("make -j4", "make -j8", "make deploy"),
+            ("kubectl get pods", "kubectl get services", "kubectl delete pod x"),
+            ("npm run build", "npm run build -- --watch", "npm run release"),
+        ] {
+            let e = engine(PermissionMode::Default);
+            e.remember_session("Bash", &json!({"command": shown}));
+            assert_eq!(e.check("Bash", &json!({"command": covered})), Decision::Allow, "{shown}: {covered}");
+            assert!(matches!(e.check("Bash", &json!({"command": not_covered})), Decision::Ask(_)), "{shown}: {not_covered}");
+        }
+    }
+
+    #[test]
     fn a_timing_or_priority_wrapper_does_not_hide_the_command() {
         let cwd = Path::new("/work/project");
         let grant = |c: &str| session_grant("Bash", &json!({"command": c}), cwd);
@@ -1948,7 +2333,7 @@ mod tests {
         assert_eq!(prefix("pytest | sed -n '1,20p'"), "pytest");
         assert_eq!(prefix("pytest -q tests/"), "pytest");
         assert_eq!(prefix("make lint"), "make lint");
-        assert_eq!(prefix("kubectl apply -f x.yaml"), "kubectl apply");
+        assert_eq!(prefix("helm lint charts/web"), "helm lint");
         assert_eq!(prefix("terraform plan"), "terraform plan");
         assert_eq!(prefix("git commit -m 'x'"), "git commit");
         assert_eq!(prefix("./gradlew build"), "./gradlew build");
@@ -2103,6 +2488,10 @@ mod tests {
             "gh api -X POST repos/a/b/issues",
             "docker push me/img:1",
             "kubectl apply -f k8s/",
+            "kubectl -n prod delete deployment api",
+            "kubectl --context live -n prod delete deployment api",
+            "git -C ../other push origin main",
+            "docker --context remote push me/app",
             "terraform apply -auto-approve",
             "curl -X POST https://api.example.com/v1/charge -d amount=5",
             "curl --data @body.json https://hooks.slack.com/x",
@@ -2123,6 +2512,9 @@ mod tests {
             "curl -X POST http://localhost:8080/api -d x=1",
             "rm -rf target build /tmp/scratch",
             "kubectl get pods",
+            "kubectl -n prod get pods",
+            "git -C ../other status",
+            "gh -R owner/repo pr view 3",
             "aws s3 ls s3://bucket",
             "terraform plan",
             "npm install",

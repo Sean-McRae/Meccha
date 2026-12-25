@@ -4,6 +4,7 @@
 use super::{board, discovery, dispatch, ledger, OrgState};
 use crate::provider::ToolDef;
 use crate::tools::{ToolContext, ToolOutcome};
+use futures_util::future::BoxFuture;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -64,7 +65,11 @@ fn steward_only(ctx: &ToolContext, action: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn board_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub fn board_tool<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(board_tool_unboxed(ctx, input))
+}
+
+async fn board_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(org) = super::active(&ctx.state) else {
         return ToolOutcome::err("No organization is running: the Board exists only while a mission runs as one (its charter's mode is organized or discovery).");
     };

@@ -234,7 +234,7 @@ pub fn set_for_tests(focused: Option<bool>, idle: Duration) {
 /// Ask the terminal for focus reports (`CSI ?1004h`). Terminals without
 /// them ignore it; every input path already consumes the reports whole.
 pub fn enable_reporting() {
-    if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
+    if crate::bottom::plain() || !std::io::stdin().is_terminal() {
         return;
     }
     if std::env::var_os("MECCHA_NO_FOCUS_REPORTS").is_some() {

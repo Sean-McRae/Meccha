@@ -256,7 +256,7 @@ pub fn record_history(state: &DaemonState, via: &str, action: &Value, params: &V
         "ts": pyfmt::py_round(now(), 3),
         "via": via,
         "action": action,
-        "params": params_digest(params),
+        "params": params_digest(&crate::input::secret::masked(state, params)),
         "ok": ok,
         "url": url,
         "ms": pyfmt::py_round(total_ms, 1),

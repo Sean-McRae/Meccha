@@ -7,11 +7,21 @@
 
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::sync::Notify;
+
+pub use crate::bottom::{
+    begin_live_region, clear_bottom_line, dialog_active, draw_bottom_line, flush_deferred_output, note_scrollback_write, request_cursor_report,
+    retract_rows, screen_cols, scrollback_seq, set_bottom_line, set_dialog_active, set_live_region, set_viewer_active, terminal_height, write_stdout,
+    CLEAR_BELOW_SEQ,
+};
+pub(crate) use crate::bottom::write_stdout_raw;
+pub(crate) use crate::composer::editor::{composer_edit, LineEditor};
+pub(crate) use crate::composer::paste::{self, expand as expand_pastes};
+use crate::composer::{Asked, Composer};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LineOutcome {
@@ -27,9 +37,10 @@ struct TermiosGuard {
 
 impl TermiosGuard {
     fn enter() -> Option<Self> {
-        if !std::io::stdin().is_terminal() {
+        if !std::io::stdin().is_terminal() || std::env::var("TERM").is_ok_and(|term| term == "dumb") {
             return None;
         }
+        crate::theme::backdrop::finish();
         let fd = libc::STDIN_FILENO;
         let mut original: libc::termios = unsafe { std::mem::zeroed() };
         if unsafe { libc::tcgetattr(fd, &mut original) } != 0 {
@@ -48,22 +59,31 @@ impl TermiosGuard {
     }
 }
 
-/// While a command runs between prompts the terminal is in its normal
-/// mode, so keys typed ahead would be echoed into the transcript as raw
-/// text (`^[todo`). This keeps them unseen; they stay buffered and reach
-/// the composer when it opens. Restores the terminal on drop.
+/// Raw keys until the guard is dropped (`None` without a terminal).
+pub fn raw_keys() -> Option<impl Drop> {
+    TermiosGuard::enter()
+}
+
+/// Between readers the terminal is in its normal mode, so keys typed ahead
+/// would be echoed into the transcript as raw text (`^[todo`), and wait for
+/// a whole line. This keeps them unseen and as they were typed (Enter is
+/// Enter, not a new line) until the next reader. Ctrl+C still signals.
+/// Restores the terminal on drop.
 pub struct QuietTypeahead(Option<libc::termios>);
 
 pub fn quiet_typeahead() -> QuietTypeahead {
-    if !std::io::stdin().is_terminal() {
+    if !std::io::stdin().is_terminal() || crate::bottom::plain() {
         return QuietTypeahead(None);
     }
+    // It puts back the settings it found.
+    crate::theme::backdrop::finish();
     let mut original: libc::termios = unsafe { std::mem::zeroed() };
     if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut original) } != 0 || original.c_lflag & libc::ECHO == 0 {
         return QuietTypeahead(None);
     }
     let mut quiet = original;
-    quiet.c_lflag &= !(libc::ECHO | libc::ECHONL);
+    quiet.c_lflag &= !(libc::ECHO | libc::ECHONL | libc::ICANON);
+    quiet.c_iflag &= !libc::ICRNL;
     if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &quiet) } != 0 {
         return QuietTypeahead(None);
     }
@@ -78,7 +98,8 @@ impl QuietTypeahead {
         let saved = std::io::stdin().is_terminal() && unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut current) } == 0;
         if saved {
             let mut echo = current;
-            echo.c_lflag |= libc::ECHO;
+            echo.c_lflag |= libc::ECHO | libc::ICANON;
+            echo.c_iflag |= libc::ICRNL;
             unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &echo) };
         }
         let out = f();
@@ -119,8 +140,17 @@ static SIGNAL_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32:
 /// cursor, restore the startup termios, and end on a fresh line. Safe to
 /// call from any exit path.
 pub fn restore_terminal() {
-    if std::io::stdout().is_terminal() {
-        let mut seq = String::new();
+    // The terminal belongs to whatever runs in front of a background job:
+    // changing it would disturb that program, and stops the job instead of
+    // letting it exit (SIGTTOU).
+    if !in_foreground() {
+        return;
+    }
+    crate::oneshot::erase_status();
+    if !crate::bottom::plain() {
+        // The prompt goes, so the shell's does not stand under a dead one.
+        let mut seq = crate::bottom::leave();
+        let erased = !seq.is_empty();
         if crate::viewer::term::is_active() {
             seq.push_str("\x1b[?7h\x1b[?1049l");
         }
@@ -132,7 +162,7 @@ pub fn restore_terminal() {
         if PASTE_ON.load(Ordering::SeqCst) {
             seq.push_str("\x1b[?2004l");
         }
-        seq.push_str("\x1b[?25h\r\n");
+        seq.push_str(if erased { "\x1b[?25h" } else { "\x1b[?25h\r\n" });
         let mut out = std::io::stdout().lock();
         let _ = out.write_all(seq.as_bytes());
         let _ = out.flush();
@@ -142,6 +172,13 @@ pub fn restore_terminal() {
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, termios);
         }
     }
+}
+
+/// Whether this process may use its terminal: false for a job the shell put
+/// in the background (`mech -p … &`). True without a terminal.
+pub fn in_foreground() -> bool {
+    let front = [libc::STDIN_FILENO, libc::STDERR_FILENO, libc::STDOUT_FILENO].into_iter().map(|fd| unsafe { libc::tcgetpgrp(fd) }).find(|pgrp| *pgrp > 0);
+    front.is_none_or(|pgrp| pgrp == unsafe { libc::getpgrp() })
 }
 
 /// The line to print when Meccha exits on a signal (the resume hint).
@@ -174,11 +211,64 @@ extern "C" fn on_exit_signal(signal: libc::c_int) {
     }
 }
 
+extern "C" fn on_resize(signal: libc::c_int) {
+    let byte = signal as u8;
+    unsafe {
+        libc::write(SIGNAL_PIPE.load(Ordering::SeqCst), &byte as *const u8 as *const libc::c_void, 1);
+    }
+}
+
+/// Stop like any program whose reader went away (`… | head`): the commands
+/// it started end too, and the exit code is SIGPIPE's (141).
+pub fn exit_on_broken_pipe() {
+    if SIGNAL_PIPE.load(Ordering::SeqCst) < 0 {
+        crate::tools::shell::stop_all_commands();
+        std::process::exit(128 + libc::SIGPIPE);
+    }
+    on_exit_signal(libc::SIGPIPE);
+}
+
+/// For output that is streamed as the work happens: stop when the pipe's
+/// reader leaves, not only at the next write, which may be minutes away.
+pub fn exit_when_reader_leaves() {
+    static WATCHING: AtomicBool = AtomicBool::new(false);
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    let is_pipe = unsafe { libc::fstat(libc::STDOUT_FILENO, &mut stat) } == 0 && stat.st_mode & libc::S_IFMT == libc::S_IFIFO;
+    if !is_pipe || WATCHING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| loop {
+        // No events asked for: only an error (no reader left) wakes it.
+        let mut fd = libc::pollfd { fd: libc::STDOUT_FILENO, events: 0, revents: 0 };
+        let ready = unsafe { libc::poll(&mut fd, 1, -1) };
+        if ready > 0 {
+            if fd.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+                exit_on_broken_pipe();
+            }
+            return;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return;
+        }
+    });
+}
+
 /// Restore the terminal and exit with 128 + signal number on SIGTERM,
 /// SIGHUP, or SIGQUIT, even while a dialog or turn holds the terminal in raw
-/// mode with the cursor hidden. Call once at interactive startup.
+/// mode with the cursor hidden; and lay the prompt out again when the window
+/// changes its size. Call once at interactive startup.
 pub fn install_exit_handlers() {
     install_exit_handlers_for(&[libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT]);
+    handle_signal(libc::SIGWINCH, on_resize);
+    // A panic of the main thread ends the program: its message goes to a
+    // terminal that works. (One in a task is caught, and the prompt lives.)
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().name() == Some("main") {
+            restore_terminal();
+        }
+        previous(info);
+    }));
 }
 
 /// Headless runs also stop on Ctrl+C (SIGINT); interactive mode reads Ctrl+C
@@ -192,6 +282,9 @@ fn install_exit_handlers_for(signals: &[libc::c_int]) {
         return;
     }
     let saved = std::io::stdin().is_terminal().then(|| {
+        if let Some(original) = crate::theme::backdrop::original_termios() {
+            return Some(original);
+        }
         let mut termios: libc::termios = unsafe { std::mem::zeroed() };
         (unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut termios) } == 0).then_some(termios)
     });
@@ -206,7 +299,9 @@ fn install_exit_handlers_for(signals: &[libc::c_int]) {
         let mut byte = 0u8;
         loop {
             let n = unsafe { libc::read(read_fd, &mut byte as *mut u8 as *mut libc::c_void, 1) };
-            if n == 1 {
+            if n == 1 && byte == libc::SIGWINCH as u8 {
+                crate::bottom::resized();
+            } else if n == 1 {
                 crate::tools::shell::stop_all_commands();
                 restore_terminal();
                 if let Some(note) = EXIT_NOTE.lock().unwrap_or_else(|p| p.into_inner()).clone() {
@@ -222,13 +317,17 @@ fn install_exit_handlers_for(signals: &[libc::c_int]) {
         }
     });
     for &signal in signals {
-        unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = on_exit_signal as *const () as usize;
-            action.sa_flags = libc::SA_RESTART;
-            libc::sigemptyset(&mut action.sa_mask);
-            libc::sigaction(signal, &action, std::ptr::null_mut());
-        }
+        handle_signal(signal, on_exit_signal);
+    }
+}
+
+fn handle_signal(signal: libc::c_int, handler: extern "C" fn(libc::c_int)) {
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = handler as *const () as usize;
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaction(signal, &action, std::ptr::null_mut());
     }
 }
 
@@ -260,6 +359,9 @@ pub enum Key {
     PageDown,
     /// Ctrl + a lower-case letter, e.g. `Ctrl('c')`.
     Ctrl(char),
+    /// Alt + a character that has no key of its own here (Alt+B, Alt+F and
+    /// Alt+D do).
+    Alt(char),
     /// Text delivered by a bracketed paste, newlines normalized to `\n`.
     Paste(String),
     /// SGR mouse report (only while the agent panel has focus): button code,
@@ -318,6 +420,13 @@ fn read_raw_byte(timeout_ms: i32) -> RawRead {
     }
 }
 
+/// Wait up to `most` for a key, and leave it to be read.
+pub fn typed_within(most: Duration) -> bool {
+    let mut pfd = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
+    let ready = unsafe { libc::poll(&mut pfd, 1, most.as_millis().min(i32::MAX as u128) as i32) };
+    ready > 0
+}
+
 /// Longest wait between the bytes of one escape sequence or UTF-8 character.
 /// Windows Terminal/ConPTY (WSL) and SSH can deliver a sequence in pieces;
 /// a piece that arrives late must still belong to its sequence, never leak
@@ -330,7 +439,10 @@ const SEQ_GAP_MS: i32 = 75;
 /// [`decode_key`], noting a person's key for presence (terminal replies and
 /// focus reports are not keys).
 fn decode_input(first: u8, next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
-    let key = decode_key(first, next);
+    let key = match decode_key(first, next) {
+        Key::CursorPos { col, .. } if crate::bottom::probe_answered(col) => Key::Unknown,
+        key => key,
+    };
     if !matches!(key, Key::Unknown | Key::CursorPos { .. } | Key::Release(_)) {
         crate::presence::note_key();
         crate::dictate::note_key(&key);
@@ -353,7 +465,10 @@ fn decode_key(first: u8, next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
                 // OSC, DCS, APC, PM, SOS: a string up to BEL or ST. Never
                 // typed, but consumed whole so none of it reaches the draft.
                 b']' | b'P' | b'_' | b'^' | b'X' => {
-                    skip_string_sequence(next);
+                    let text = read_string_sequence(next);
+                    if second == b']' {
+                        crate::theme::backdrop::answer(&text);
+                    }
                     Key::Unknown
                 }
                 b'\r' | b'\n' => Key::AltEnter,
@@ -362,6 +477,7 @@ fn decode_key(first: u8, next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
                 b'd' => Key::DeleteWordRight,
                 0x1b => Key::Esc,
                 0x7f | 0x08 => Key::Ctrl('w'),
+                b if (0x21..0x7f).contains(&b) => Key::Alt(b as char),
                 // Alt + a multi-byte character: consume the whole character.
                 b if b >= 0xc0 => {
                     let _ = decode_key(b, next);
@@ -370,14 +486,18 @@ fn decode_key(first: u8, next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
                 _ => Key::Unknown,
             }
         }
-        b'\r' | b'\n' => Key::Enter,
+        b'\r' => Key::Enter,
+        // Ctrl+J, or Shift+Enter in terminals that send a newline for it.
+        b'\n' => Key::Ctrl('j'),
         b'\t' => Key::Tab,
         0x7f | 0x08 => Key::Backspace,
         0x00 => Key::Unknown,
         0x01..=0x1a => Key::Ctrl((b'a' + first - 1) as char),
         // Ctrl+]: hands a Terminal session back to the agent.
         0x1d => Key::Ctrl(']'),
-        0x1c..=0x1f => Key::Unknown,
+        // Ctrl+_ and Ctrl+/.
+        0x1f => Key::Ctrl('_'),
+        0x1c..=0x1e => Key::Unknown,
         b if b < 0x80 => Key::Char(b as char),
         b => {
             let needed = if b >> 5 == 0b110 {
@@ -399,22 +519,57 @@ fn decode_key(first: u8, next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
             std::str::from_utf8(&bytes)
                 .ok()
                 .and_then(|s| s.chars().next())
+                .filter(|c| !paste::is_mark(*c))
                 .map(Key::Char)
                 .unwrap_or(Key::Unknown)
         }
     }
 }
 
-/// Consume an OSC/DCS-style string through its terminator (BEL or `ESC \\`).
-fn skip_string_sequence(next: &mut dyn FnMut(i32) -> Option<u8>) {
+/// Consume an OSC/DCS-style string through its terminator (BEL or `ESC \\`);
+/// returns how it begins, enough for a short reply.
+fn read_string_sequence(next: &mut dyn FnMut(i32) -> Option<u8>) -> String {
+    let mut text = String::new();
     let mut prev = 0u8;
     for _ in 0..4096 {
         match next(SEQ_GAP_MS) {
-            None | Some(0x07) => return,
-            Some(b'\\') if prev == 0x1b => return,
-            Some(byte) => prev = byte,
+            None | Some(0x07) => break,
+            Some(b'\\') if prev == 0x1b => break,
+            Some(byte) => {
+                if text.len() < 64 && (0x20..0x7f).contains(&byte) {
+                    text.push(byte as char);
+                }
+                prev = byte;
+            }
         }
     }
+    text
+}
+
+/// What was typed while the terminal was asked for its colors, before the
+/// composer opened: a line sent with Enter, and the text after it.
+pub(crate) fn typed_ahead() -> (Option<String>, String) {
+    typed_ahead_in(&crate::theme::backdrop::typed())
+}
+
+fn typed_ahead_in(bytes: &[u8]) -> (Option<String>, String) {
+    // (Read before Enter was told apart from Ctrl+J.)
+    let mut rest = bytes.iter().map(|byte| if *byte == b'\n' { b'\r' } else { *byte });
+    let mut editor = LineEditor::multiline();
+    let mut sent = None;
+    while let Some(first) = rest.next() {
+        match decode_key(first, &mut |_| rest.next()) {
+            Key::Enter if sent.is_none() && !editor.text.trim().is_empty() => sent = Some(editor.take()),
+            Key::Enter if editor.text.is_empty() => {}
+            Key::Enter | Key::AltEnter => {
+                editor.apply(&Key::Paste("\n".into()));
+            }
+            key => {
+                editor.apply(&key);
+            }
+        }
+    }
+    (sent, editor.text)
 }
 
 /// `ESC O` sequences (SS3): arrows and Home/End in application mode, F1–F4,
@@ -471,6 +626,8 @@ fn coded_key(code: u32, modifier: u8) -> Key {
             Some('b') if alt => Key::WordLeft,
             Some('f') if alt => Key::WordRight,
             Some('d') if alt => Key::DeleteWordRight,
+            Some('_' | '/' | '-') if ctrl && !alt => Key::Ctrl('_'),
+            Some(ch) if alt && !ctrl && ch.is_ascii_graphic() => Key::Alt(ch),
             Some(ch) if !ch.is_control() && !ctrl && !alt => Key::Char(ch),
             _ => Key::Unknown,
         },
@@ -663,55 +820,10 @@ fn read_paste(next: &mut dyn FnMut(i32) -> Option<u8>) -> String {
         }
     }
     let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\r', "\n");
-    strip_terminal_sequences(&text)
+    paste::without_marks(&strip_terminal_sequences(&text))
 }
 
-/// Remove what a terminal would interpret rather than show: escape
-/// sequences (CSI, OSC and other string sequences, two-byte escapes), C0
-/// and C1 control characters and DEL. Newlines and tabs stay.
-pub fn strip_terminal_sequences(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\x1b' => match chars.next() {
-                Some('[') => {
-                    // Parameters and intermediates, then one final byte.
-                    while let Some(&c) = chars.peek() {
-                        chars.next();
-                        if ('\u{40}'..='\u{7e}').contains(&c) || !('\u{20}'..='\u{3f}').contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                Some(']' | 'P' | '_' | '^' | 'X') => {
-                    let mut prev = ' ';
-                    for c in chars.by_ref() {
-                        if c == '\x07' || (prev == '\x1b' && c == '\\') {
-                            break;
-                        }
-                        prev = c;
-                    }
-                }
-                Some('(' | ')' | '*' | '+' | '#' | '%') => {
-                    chars.next();
-                }
-                _ => {}
-            },
-            '\u{9b}' => {
-                while let Some(c) = chars.next() {
-                    if ('\u{40}'..='\u{7e}').contains(&c) {
-                        break;
-                    }
-                }
-            }
-            '\n' | '\t' => out.push(ch),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
+pub use meccha_stage::clean::strip as strip_terminal_sequences;
 
 /// Read the next key from the terminal, polling `stop` so the reader thread
 /// can exit promptly, and calling `idle` about 25 times a second meanwhile.
@@ -765,23 +877,39 @@ struct SessionState {
     interrupted: AtomicBool,
     interrupts: Notify,
     steer_enabled: AtomicBool,
-    /// The live composer's draft, edited with the same [`LineEditor`] as
-    /// dialog inputs.
-    steer_buffer: Mutex<LineEditor>,
-    /// The command menu under the draft (`/` lists commands).
-    menu: Mutex<crate::interactive::complete::MenuNav>,
-    /// The dictation into the draft, while one runs.
-    voice: Mutex<Option<crate::dictate::Dictation>>,
-    steers: Mutex<VecDeque<String>>,
+    /// The prompt, live while the turn runs. Its owner is the session: it
+    /// was there before and stays after.
+    composer: Arc<Mutex<Composer>>,
+    /// That prompt is the one on screen (not in tests).
+    on_screen: bool,
     steers_notify: Notify,
 }
 
 impl SessionState {
-    /// Stop the turn. The draft and queued messages are kept: they return to
-    /// the composer when the turn ends, so nothing typed is ever lost.
+    /// Stop the turn. The draft and what waits in the queue stay where they
+    /// are.
     fn request_interrupt(&self) {
         self.interrupted.store(true, Ordering::SeqCst);
         self.interrupts.notify_one();
+    }
+
+    fn composer(&self) -> MutexGuard<'_, Composer> {
+        crate::composer::lock(&self.composer)
+    }
+
+    /// Do something with the prompt, show it, and see to what it asks for.
+    fn with_composer(&self, f: impl FnOnce(&mut Composer)) {
+        let asked = {
+            let mut composer = self.composer();
+            f(&mut composer);
+            if self.on_screen {
+                crate::composer::refresh(&composer);
+            }
+            composer.take_asked()
+        };
+        for asked in asked {
+            self.answer(asked);
+        }
     }
 
     fn handle_key(&self, key: KeyInput) {
@@ -800,198 +928,99 @@ impl SessionState {
             self.cond.notify_all();
             return;
         }
-        if self.steer_enabled.load(Ordering::SeqCst) && (self.voice_key(&key) || self.panel_key(&key) || self.menu_key(&key)) {
-            return;
+        if !self.steer_enabled.load(Ordering::SeqCst) {
+            return self.key_without_prompt(&key);
         }
-        match key {
-            Key::Esc => self.request_interrupt(),
-            // Ctrl+C clears a draft first, like the idle composer; on an
-            // empty composer it stops the turn.
-            Key::Ctrl('c') => {
-                let mut buffer = self.steer_buffer.lock().unwrap();
-                if buffer.text.is_empty() || !self.steer_enabled.load(Ordering::SeqCst) {
-                    drop(buffer);
-                    self.request_interrupt();
-                } else {
-                    buffer.clear();
-                }
-            }
-            // Ctrl+O opens the transcript now, live, like the agent panel's
-            // `main` row; the turn keeps running underneath.
-            Key::Ctrl('o') => {
-                crate::panel::open(&crate::panel::Target::Main);
-            }
-            // Shift+Tab cycles the permission mode of the running agent; the
-            // next permission check reads it.
-            Key::BackTab => cycle_turn_mode(),
-            // Ctrl+Z stops Meccha until `fg`, the turn included.
-            Key::Ctrl('z') => {
-                suspend();
-            }
-            // Ctrl+L clears the screen; the live region is redrawn at the top.
-            Key::Ctrl('l') => clear_screen_live(),
-            // Ctrl+G opens the oldest thing that needs the user.
-            Key::Ctrl('g') => crate::interactive::supervise_attend_live(crate::panel::color()),
-            _ if !self.steer_enabled.load(Ordering::SeqCst) => {}
-            Key::Enter => {
-                let message = {
-                    let mut buffer = self.steer_buffer.lock().unwrap();
-                    buffer.take().trim().to_string()
-                };
-                // `/voice` is for now, not for after the turn.
-                if message == "/voice" && crate::dictate::settings().on {
-                    crate::dictate::begin(&mut self.voice.lock().unwrap(), &self.steer_buffer.lock().unwrap(), false);
-                    return;
-                }
-                // Queued text keeps its paste chips (they read better in the
-                // queue); they expand when the message reaches the model.
-                if crate::mission::quick_request(&message).is_some() {
-                    // `/quick …` (`/btw …`): a side request, delivered now.
-                    self.steers.lock().unwrap().push_back(message);
-                    self.steers_notify.notify_one();
-                } else if let Some(applied) = crate::mission::live_command(&message) {
-                    // `/mission pause|resume|stop|tighten` and `/answer`
-                    // reach the running mission at once.
-                    // Incomplete ones run after the turn, which prints how
-                    // to use them.
-                    if applied.is_err() {
-                        QUEUED_COMMANDS.lock().unwrap().push(message);
-                    }
-                } else if message.starts_with('/') {
-                    // Slash commands run after the turn; never sent to the model.
-                    QUEUED_COMMANDS.lock().unwrap().push(message);
-                } else if !message.is_empty() {
-                    self.steers.lock().unwrap().push_back(message);
-                    self.steers_notify.notify_one();
-                }
-            }
-            Key::AltEnter | Key::Ctrl('j') => {
-                self.steer_buffer.lock().unwrap().insert_text("\n");
-            }
-            // Pastes and chip-aware Backspace, as in every composer.
-            key @ (Key::Paste(_) | Key::Backspace) => {
-                let cwd = std::env::current_dir().unwrap_or_default();
-                composer_edit(&mut self.steer_buffer.lock().unwrap(), &key, &cwd);
-            }
-            // ↑ moves up a line in a multi-line draft; on an empty composer
-            // it takes the newest queued message (or queued command) back
-            // for editing.
-            Key::Up => {
-                let mut buffer = self.steer_buffer.lock().unwrap();
-                if buffer.move_line(true) {
-                } else if buffer.text.is_empty() {
-                    if let Some(last) = self.steers.lock().unwrap().pop_back() {
-                        buffer.set(last);
-                    } else if let Some(last) = QUEUED_COMMANDS.lock().unwrap().pop() {
-                        buffer.set(last);
-                    }
-                }
-            }
-            Key::Tab => self.steer_buffer.lock().unwrap().next_doubt(),
-            key => {
-                let _ = self.steer_buffer.lock().unwrap().apply(&key);
-            }
+        // While someone speaks, every key is for their dictation.
+        let speaks = |composer: &Composer| composer.voice.is_some();
+        if !speaks(&self.composer()) && self.panel_key(&key) {
+            return self.with_composer(|composer| composer.away = crate::panel::focused());
+        }
+        self.with_composer(|composer| composer.key(&key));
+        if speaks(&self.composer()) {
+            crate::panel::unfocus();
         }
     }
-}
 
-impl SessionState {
-    /// Keys while a dictation runs, and the one that starts it. Returns
-    /// true when the key was used.
-    fn voice_key(&self, key: &Key) -> bool {
-        let fed = {
-            let mut voice = self.voice.lock().unwrap();
-            crate::dictate::feed(&mut voice, key, &mut self.steer_buffer.lock().unwrap())
-        };
-        match fed {
-            crate::dictate::Fed::Pass => return false,
-            crate::dictate::Fed::Used => {
-                if self.voice.lock().unwrap().is_some() {
-                    crate::panel::unfocus();
-                }
-            }
-            crate::dictate::Fed::Ended(ended) => self.voice_ended(ended),
+    /// Something runs that shows no prompt: the keys that act still do, and
+    /// what is typed waits in the draft.
+    fn key_without_prompt(&self, key: &Key) {
+        match key {
+            Key::Esc | Key::Ctrl('c') => self.answer(Asked::Stop),
+            Key::Ctrl('o') => self.answer(Asked::Transcript),
+            Key::Ctrl('z') => self.answer(Asked::Suspend),
+            Key::Ctrl('l') => self.answer(Asked::ClearScreen),
+            Key::Ctrl('g') => self.answer(Asked::Attention),
+            Key::BackTab => cycle_turn_mode(),
+            Key::AltEnter | Key::Ctrl('j') => self.composer().editor.insert_text("\n"),
+            Key::Char(_) | Key::Paste(_) => self.edit_draft(key),
+            key if is_draft_edit(key) => self.edit_draft(key),
+            _ => {}
         }
-        true
+    }
+
+    /// What the prompt asks for, while a turn runs.
+    fn answer(&self, asked: Asked) {
+        match asked {
+            Asked::Stop => self.request_interrupt(),
+            // The transcript opens now, live, like the agent panel's `main`
+            // row; the turn keeps running underneath.
+            Asked::Transcript => {
+                crate::panel::open(&crate::panel::Target::Main);
+            }
+            Asked::Suspend => {
+                suspend();
+            }
+            Asked::ClearScreen => crate::bottom::clear_screen(),
+            Asked::Attention => crate::interactive::supervise_attend_live(crate::panel::color()),
+            Asked::Edit => {
+                crate::composer::edit_draft(&self.composer);
+                self.with_composer(|_| {});
+            }
+            Asked::Send(message) => self.send(message),
+            Asked::Exit | Asked::Agents | Asked::CatchUp => {}
+        }
+    }
+
+    /// A line sent while the turn runs. Pastes stay folded while it waits;
+    /// they expand when the message reaches the model.
+    fn send(&self, message: String) {
+        let after = |message| QUEUED_COMMANDS.lock().unwrap().push(message);
+        if crate::mission::quick_request(&message).is_some() {
+            // `/quick …` (`/btw …`): a side request, delivered now.
+            self.composer().messages.push_back(message);
+            self.steers_notify.notify_one();
+        } else if let Some(applied) = crate::mission::live_command(&expand_pastes(&message)) {
+            // `/mission pause|resume|stop|tighten` and `/answer` reach the
+            // running mission at once. Incomplete ones run after the turn,
+            // which prints how to use them.
+            if applied.is_err() {
+                after(message);
+            }
+        } else if crate::interactive::overlay::open_live(&message) {
+            // `/mission`, `/inbox` and `/digest` opened over it.
+        } else if names_command(&message) || message.starts_with(['!', '#']) {
+            // Commands, shell lines and lessons are the person's own, never
+            // sent to the model: they run after the turn.
+            after(message);
+        } else {
+            self.composer().messages.push_back(message);
+            self.steers_notify.notify_one();
+        }
+        self.with_composer(|_| {});
     }
 
     /// Move the dictation on (called by the reader thread between keys).
     fn voice_tick(&self) {
-        let ended = {
-            let mut voice = self.voice.lock().unwrap();
-            if voice.is_none() {
-                return;
-            }
-            crate::dictate::tick(&mut voice, &mut self.steer_buffer.lock().unwrap())
-        };
-        if let Some(ended) = ended {
-            self.voice_ended(ended);
+        if self.composer().voice.is_some() {
+            self.with_composer(Composer::tick);
         }
     }
 
-    /// The words are in the draft: now the keys that waited for them.
-    fn voice_ended(&self, ended: crate::dictate::Ended) {
-        let text = || self.steer_buffer.lock().unwrap().text.clone();
-        let before = text();
-        for key in ended.keys {
-            self.handle_key(KeyInput::Key(key));
-        }
-        crate::dictate::note_follows(&before, &text());
-        if ended.send {
-            self.handle_key(KeyInput::Key(Key::Enter));
-        }
-    }
-
-    /// Apply an editing key to the draft as the composer does (chip-aware
-    /// Backspace, then the line editor's keys).
+    /// Apply an editing key to the draft and nothing else.
     fn edit_draft(&self, key: &Key) {
-        if !self.steer_enabled.load(Ordering::SeqCst) {
-            return;
-        }
-        let mut buffer = self.steer_buffer.lock().unwrap();
         let cwd = std::env::current_dir().unwrap_or_default();
-        if !composer_edit(&mut buffer, key, &cwd) {
-            let _ = buffer.apply(key);
-        }
-    }
-
-    /// Keys for the command menu under the draft, as in the idle composer:
-    /// ↑/↓ select, Tab completes, Esc closes the menu (not the turn), and
-    /// Enter completes or picks the command (then sends it as usual). An
-    /// unknown `/command` stays in the composer, and Tab takes the
-    /// suggested one. Returns true when the key was used.
-    fn menu_key(&self, key: &Key) -> bool {
-        use crate::interactive::complete::{apply_completion, menu_enter, turn_menu, turn_unknown_command};
-        if !matches!(key, Key::Up | Key::Down | Key::Tab | Key::Enter | Key::Esc) {
-            return false;
-        }
-        let mut buffer = self.steer_buffer.lock().unwrap();
-        let mut nav = self.menu.lock().unwrap();
-        let Some((menu, selected)) = turn_menu(&buffer.text, &mut nav) else {
-            return match (key, turn_unknown_command(&buffer.text)) {
-                (Key::Tab, Some(Some(guess))) => {
-                    buffer.set(format!("{guess} "));
-                    true
-                }
-                (Key::Enter, Some(_)) => true,
-                _ => false,
-            };
-        };
-        let completed = apply_completion(&buffer.text, buffer.cursor, &menu, selected).0;
-        match key {
-            Key::Up | Key::Down => nav.step(&menu, *key == Key::Up),
-            Key::Esc => nav.dismiss(&menu),
-            Key::Enter => match menu_enter(&buffer.text, &menu, selected) {
-                // The usual Enter sends the line.
-                Some(text) => {
-                    buffer.set(text);
-                    return false;
-                }
-                None => buffer.set(completed),
-            },
-            _ => buffer.set(completed),
-        }
-        true
+        composer_edit(&mut self.composer().editor, key, &cwd);
     }
 
     /// Keys for the agent panel. ↓ on an empty composer moves focus into
@@ -1000,7 +1029,7 @@ impl SessionState {
     /// to the composer too. Returns true when the key was used.
     fn panel_key(&self, key: &Key) -> bool {
         if !crate::panel::focused() {
-            if *key == Key::Down && self.steer_buffer.lock().unwrap().text.is_empty() && crate::panel::has_agents() {
+            if *key == Key::Down && self.composer().editor.text.is_empty() && crate::panel::has_agents() {
                 return crate::panel::focus();
             }
             return false;
@@ -1080,6 +1109,17 @@ pub fn take_queued_commands() -> Vec<String> {
     std::mem::take(&mut *QUEUED_COMMANDS.lock().unwrap())
 }
 
+/// The oldest line that waits for the end of the turn.
+pub(crate) fn take_first_command() -> Option<String> {
+    let mut commands = QUEUED_COMMANDS.lock().unwrap();
+    (!commands.is_empty()).then(|| commands.remove(0))
+}
+
+/// Take the newest `/command` line back, for editing.
+pub(crate) fn take_last_command() -> Option<String> {
+    QUEUED_COMMANDS.lock().unwrap().pop()
+}
+
 /// How many `/command` lines are waiting for the turn to end.
 pub fn queued_command_count() -> usize {
     QUEUED_COMMANDS.lock().unwrap().len()
@@ -1088,19 +1128,6 @@ pub fn queued_command_count() -> usize {
 /// The `/command` lines waiting for the turn to end, oldest first.
 pub fn queued_commands() -> Vec<String> {
     QUEUED_COMMANDS.lock().unwrap().clone()
-}
-
-/// Byte index where Ctrl+W should cut when the cursor is at byte `cursor`:
-/// skip trailing whitespace, then the word before it.
-pub(crate) fn delete_word_before(text: &str, cursor: usize) -> usize {
-    let head = &text[..cursor];
-    let trimmed = head.trim_end();
-    trimmed
-        .char_indices()
-        .rev()
-        .find(|(_, ch)| ch.is_whitespace())
-        .map(|(idx, ch)| idx + ch.len_utf8())
-        .unwrap_or(0)
 }
 
 fn input_loop(session: Arc<InputSession>) {
@@ -1123,7 +1150,7 @@ pub struct InputSession {
 }
 
 impl InputSession {
-    fn new(steer_enabled: bool) -> Self {
+    fn new(steer_enabled: bool, composer: Arc<Mutex<Composer>>, on_screen: bool) -> Self {
         Self {
             state: SessionState {
                 queue: Mutex::new(VecDeque::new()),
@@ -1133,10 +1160,8 @@ impl InputSession {
                 interrupted: AtomicBool::new(false),
                 interrupts: Notify::new(),
                 steer_enabled: AtomicBool::new(steer_enabled),
-                steer_buffer: Mutex::new(LineEditor::multiline()),
-                menu: Mutex::new(Default::default()),
-                voice: Mutex::new(None),
-                steers: Mutex::new(VecDeque::new()),
+                composer,
+                on_screen,
                 steers_notify: Notify::new(),
             },
         }
@@ -1179,7 +1204,7 @@ impl InputSession {
     }
 
     pub fn has_pending_steer(&self) -> bool {
-        !self.state.steers.lock().unwrap().is_empty()
+        !self.state.composer().messages.is_empty()
     }
 
     /// Resolve as soon as a steering message has been submitted.
@@ -1304,16 +1329,7 @@ impl Drop for KeyReader {
     }
 }
 
-pub(crate) fn write_stdout_raw(seq: &str) {
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(seq.as_bytes());
-    let _ = out.flush();
-}
-
 // ── Suspend (Ctrl+Z) and clear (Ctrl+L) ─────────────────────────────────────
-
-/// Set while Meccha is stopped by Ctrl+Z: output is deferred, nothing draws.
-static SUSPENDED: AtomicBool = AtomicBool::new(false);
 
 /// Whether a shell with job control can bring Meccha back after it stops:
 /// Meccha's process group owns the terminal, and its parent (the shell)
@@ -1334,42 +1350,39 @@ pub(crate) fn can_suspend() -> bool {
 
 /// Ctrl+Z: hand the terminal back to the shell in the state Meccha found it
 /// (cooked mode, cursor shown, bracketed paste and mouse off), stop until
-/// `fg`, then take it back. Callers redraw what they own afterwards. Does
-/// nothing (returns false) when no shell could resume Meccha.
+/// `fg`, then take it back and draw the prompt again. Does nothing (returns
+/// false) when no shell could resume Meccha.
 pub fn suspend() -> bool {
-    if !can_suspend() || SUSPENDED.swap(true, Ordering::SeqCst) {
-        return false;
-    }
+    let farewell = crate::theme::paint_hex(crate::theme::MUTED, "Meccha is suspended · run fg to bring it back", true);
+    can_suspend() && lend_terminal(&format!("{farewell}\x1b[0m\r\n"), || unsafe { stop_group() }).is_some()
+}
+
+/// Run `f`, which takes over the terminal (the person's text editor), and
+/// draw the prompt again afterwards. No dialog opens meanwhile.
+pub(crate) fn with_screen<T>(f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    let _dialogs = crate::select::hold_dialogs();
+    lend_terminal("", f).unwrap_or_else(|| Err(std::io::Error::other("the terminal is in use")))
+}
+
+/// The terminal as the shell had it while `f` runs, with `farewell` where
+/// the prompt was. `None` when it is lent already.
+fn lend_terminal<T>(farewell: &str, f: impl FnOnce() -> T) -> Option<T> {
     crate::panel::unfocus();
-    let mut focus_was_on = false;
-    {
-        let mut out = std::io::stdout().lock();
-        let mut live = LIVE.lock().unwrap();
-        let mut buf = String::new();
-        if !live.drawn.is_empty() {
-            buf.push_str(&to_region_top(&live, screen_width()));
-            buf.push_str(CLEAR_BELOW);
-            live.drawn.clear();
-        } else if !AT_LINE_START.load(Ordering::SeqCst) {
-            buf.push_str("\r\n");
-        }
-        buf.push_str("\x1b[0m");
-        buf.push_str(crate::dictate::keys_off_sequence());
-        buf.push_str(crate::panel::mouse_off_sequence());
-        if crate::presence::reporting() {
-            focus_was_on = true;
-            buf.push_str(crate::presence::off_sequence());
-        }
-        buf.push_str(&crate::term_status::restore_sequence());
-        if PASTE_ON.load(Ordering::SeqCst) {
-            buf.push_str("\x1b[?2004l");
-        }
-        buf.push_str("\x1b[?25h");
-        buf.push_str(&crate::theme::paint_hex(crate::theme::MUTED, "Meccha is suspended · run fg to bring it back", true));
-        buf.push_str("\x1b[0m\r\n");
-        CURSOR_HIDDEN.store(false, Ordering::SeqCst);
-        let _ = out.write_all(buf.as_bytes());
-        let _ = out.flush();
+    let focus_was_on = crate::presence::reporting();
+    let mut seq = String::from("\x1b[0m");
+    seq.push_str(crate::dictate::keys_off_sequence());
+    seq.push_str(crate::panel::mouse_off_sequence());
+    if focus_was_on {
+        seq.push_str(crate::presence::off_sequence());
+    }
+    seq.push_str(&crate::term_status::restore_sequence());
+    if PASTE_ON.load(Ordering::SeqCst) {
+        seq.push_str("\x1b[?2004l");
+    }
+    seq.push_str("\x1b[?25h");
+    seq.push_str(farewell);
+    if !crate::bottom::hand_over(&seq) {
+        return None;
     }
     let mut current: libc::termios = unsafe { std::mem::zeroed() };
     let have_current = unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut current) } == 0;
@@ -1382,15 +1395,12 @@ pub fn suspend() -> bool {
             cooked
         }),
     };
-    unsafe {
-        if let Some(cooked) = cooked {
-            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &cooked);
-        }
-        stop_group();
-        // Running again (`fg`).
-        if have_current {
-            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &current);
-        }
+    if let Some(cooked) = cooked {
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &cooked) };
+    }
+    let out = f();
+    if have_current {
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &current) };
     }
     if PASTE_ON.load(Ordering::SeqCst) {
         write_stdout_raw("\x1b[?2004h");
@@ -1398,10 +1408,8 @@ pub fn suspend() -> bool {
     if focus_was_on {
         crate::presence::enable_reporting();
     }
-    AT_LINE_START.store(true, Ordering::SeqCst);
-    SUSPENDED.store(false, Ordering::SeqCst);
-    flush_deferred_output();
-    true
+    crate::bottom::take_back();
+    Some(out)
 }
 
 /// Stop the whole process group, once, and return when it runs again. The
@@ -1418,128 +1426,26 @@ unsafe fn stop_group() {
     libc::raise(libc::SIGTSTP);
 }
 
-/// Ctrl+L during a turn: clear the screen (scrollback keeps everything) and
-/// redraw the live region at the top, as the idle composer does.
-fn clear_screen_live() {
-    if dialog_active() || !std::io::stdout().is_terminal() {
-        return;
-    }
-    {
-        let mut live = LIVE.lock().unwrap();
-        if !live.drawn.is_empty() {
-            let mut buf = to_region_top(&live, screen_width());
-            buf.push_str(CLEAR_BELOW);
-            write_stdout_raw(&buf);
-            live.drawn.clear();
-        }
-    }
-    crate::theme::clear_screen(true);
-    AT_LINE_START.store(true, Ordering::SeqCst);
-    draw_bottom_line();
-}
-
 // ── Pastes ──────────────────────────────────────────────────────────────────
 
-/// Texts behind `[Pasted text #N …]` chips, for the whole session, shared by
-/// the idle composer and the one live during a turn (a chip typed in one
-/// can be sent from the other). `#1` is index 0.
-static PASTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-/// Pastes over 8 lines or 800 characters collapse to a chip.
-pub fn is_large_paste(text: &str) -> bool {
-    text.lines().count() > 8 || text.chars().count() > 800
-}
-
-/// `[Pasted text #1 +150 lines]`.
-pub fn paste_chip(id: usize, text: &str) -> String {
-    let lines = text.trim_end_matches('\n').lines().count();
-    if lines <= 1 {
-        format!("[Pasted text #{id}]")
-    } else {
-        format!("[Pasted text #{id} +{lines} lines]")
-    }
-}
-
-/// Keep `text` behind a new chip and return the chip.
-pub fn store_paste(text: String) -> String {
-    let mut pastes = PASTES.lock().unwrap_or_else(|p| p.into_inner());
-    pastes.push(text);
-    paste_chip(pastes.len(), &pastes[pastes.len() - 1])
-}
-
-/// Replace paste chips with the text they stand for.
-pub fn expand_pastes(line: &str) -> String {
-    let pastes = PASTES.lock().unwrap_or_else(|p| p.into_inner());
-    let mut out = line.to_string();
-    for (index, text) in pastes.iter().enumerate().rev() {
-        let chip = paste_chip(index + 1, text);
-        if out.contains(&chip) {
-            out = out.replace(&chip, text.trim_end_matches('\n'));
-        }
-    }
-    out
-}
-
-/// Byte length of a paste chip that ends exactly at `pos`, for deleting it
-/// with one Backspace (chips are ASCII, so bytes and chars agree).
-pub fn chip_before(line: &str, pos: usize) -> Option<usize> {
-    let before = line.get(..pos)?;
-    if !before.ends_with(']') {
-        return None;
-    }
-    let pastes = PASTES.lock().unwrap_or_else(|p| p.into_inner());
-    pastes
-        .iter()
-        .enumerate()
-        .map(|(index, text)| paste_chip(index + 1, text))
-        .find(|chip| before.ends_with(chip.as_str()))
-        .map(|chip| chip.len())
+/// Whether a message calls a slash command. A first word with another `/`
+/// in it is a path (`/tmp/build.log shows an error`): a message.
+pub fn names_command(message: &str) -> bool {
+    message.strip_prefix('/').is_some_and(|rest| !rest.split_whitespace().next().unwrap_or("").contains('/'))
 }
 
 /// What a bracketed paste puts in a composer: dragged-in files become
-/// mentions, a large paste becomes a chip, anything else is inserted as is
+/// mentions, a large paste becomes one mark, anything else is inserted as is
 /// (minus terminal sequences and the newline a copied line drags along).
 pub fn paste_insert(text: &str, cwd: &std::path::Path) -> String {
     let text = strip_terminal_sequences(&text.replace("\r\n", "\n").replace('\r', "\n"));
     if let Some(mentions) = dropped_paths(&text, cwd) {
         return mentions;
     }
-    if is_large_paste(&text) {
-        return store_paste(text);
+    if paste::is_large(&text) {
+        return paste::store(text);
     }
     text.strip_suffix('\n').unwrap_or(&text).to_string()
-}
-
-/// The editing every composer shares beyond plain keys (the mid-turn one
-/// and a subagent's session view; the idle one does the same through its
-/// line editor): a large paste becomes a `[Pasted text #N +M lines]` chip,
-/// a dragged-in file becomes an @-mention, and one Backspace removes a whole
-/// chip. Returns false for any other key.
-pub(crate) fn composer_edit(editor: &mut LineEditor, key: &Key, cwd: &std::path::Path) -> bool {
-    if editor.replace_picked(key) {
-        return true;
-    }
-    match key {
-        Key::Paste(text) => {
-            let insert = paste_insert(text, cwd);
-            editor.insert_text(&insert);
-            true
-        }
-        Key::Backspace => {
-            let cursor = editor.cursor;
-            match chip_before(&editor.text, cursor) {
-                Some(len) => {
-                    editor.text.replace_range(cursor - len..cursor, "");
-                    editor.cursor = cursor - len;
-                }
-                None => {
-                    let _ = editor.apply(&Key::Backspace);
-                }
-            }
-            true
-        }
-        _ => false,
-    }
 }
 
 /// Split a paste the way a shell would (quotes, backslash escapes), for
@@ -1710,1029 +1616,24 @@ fn read_line_from(mut next: impl FnMut() -> Option<Key>) -> (LineOutcome, String
     }
 }
 
-/// Text buffer with a cursor (byte index) that renders terminal echo for each
-/// edit, measuring in display columns so wide characters erase correctly.
-///
-/// One implementation serves every raw-mode text field: dialog inputs
-/// (single line) and the composer that stays live while a turn runs
-/// (`multiline`: pastes keep their newlines, Home/End/Ctrl+U/Ctrl+K act on
-/// the cursor's line, ↑/↓ move between lines).
-///
-/// The keys are the readline ones the idle composer has: Ctrl+A/E, Ctrl+B/F,
-/// Alt+B/F, Ctrl+D (delete forward), Ctrl+W/U/K cut and Ctrl+Y pastes the
-/// last cut back.
-#[derive(Default)]
-pub(crate) struct LineEditor {
-    pub(crate) text: String,
-    pub(crate) cursor: usize,
-    pub(crate) multiline: bool,
-    /// The last text cut with Ctrl+W/U/K, for Ctrl+Y.
-    killed: String,
-    /// Spoken words the engine was unsure of.
-    pub(crate) doubts: crate::dictate::words::Doubts,
-}
-
-/// Byte index of the start of the word before `cursor` (Alt+Left).
-pub(crate) fn word_start_before(text: &str, cursor: usize) -> usize {
-    delete_word_before(text, cursor)
-}
-
-/// Byte index just past the word after `cursor` (Alt+Right): skip
-/// whitespace, then the word.
-pub(crate) fn word_end_after(text: &str, cursor: usize) -> usize {
-    let tail = &text[cursor..];
-    let start = tail.len() - tail.trim_start().len();
-    tail[start..]
-        .char_indices()
-        .find(|(_, ch)| ch.is_whitespace())
-        .map(|(idx, _)| cursor + start + idx)
-        .unwrap_or(text.len())
-}
-
-fn cursor_left(cols: usize) -> String {
-    if cols == 0 {
-        String::new()
-    } else {
-        format!("\x1b[{cols}D")
-    }
-}
-
-impl LineEditor {
-    pub(crate) fn multiline() -> Self {
-        Self { multiline: true, ..Self::default() }
-    }
-
-    /// Text for Ctrl+Y that was never in the draft (a cancelled dictation).
-    pub(crate) fn keep_cut(&mut self, text: String) {
-        self.killed = text;
-    }
-
-    /// Tab: go to the next word marked as doubtful, which typing replaces.
-    pub(crate) fn next_doubt(&mut self) {
-        if let Some(cursor) = self.doubts.pick_next(&self.text, self.cursor) {
-            self.cursor = cursor;
-        }
-    }
-
-    /// A key while a doubtful word is picked: text replaces the word,
-    /// Backspace removes it (true: the key is used up), anything else
-    /// leaves it as it is.
-    pub(crate) fn replace_picked(&mut self, key: &Key) -> bool {
-        self.doubts.follow(&self.text);
-        let Some(range) = self.doubts.picked() else { return false };
-        self.doubts.unpick();
-        let removes = matches!(key, Key::Backspace | Key::Delete);
-        if self.cursor != range.end || !(removes || matches!(key, Key::Char(_) | Key::Paste(_))) {
-            return false;
-        }
-        self.cursor = range.start;
-        self.cut(range);
-        removes
-    }
-
-    /// Replace the whole text, cursor at the end.
-    pub(crate) fn set(&mut self, text: String) {
-        self.cursor = text.len();
-        self.text = text;
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.text.clear();
-        self.cursor = 0;
-    }
-
-    pub(crate) fn take(&mut self) -> String {
-        self.cursor = 0;
-        std::mem::take(&mut self.text)
-    }
-
-    /// Insert at the cursor without producing echo (text from outside the
-    /// keyboard, e.g. keys typed while a dialog was open).
-    pub(crate) fn insert_text(&mut self, s: &str) {
-        self.text.insert_str(self.cursor, s);
-        self.cursor += s.len();
-    }
-
-    /// Move the cursor to the previous (`up`) or next line of a multi-line
-    /// draft, keeping its column where the line is long enough. False on
-    /// the first (last) line, so the caller can give ↑/↓ their other use.
-    pub(crate) fn move_line(&mut self, up: bool) -> bool {
-        if !self.multiline {
-            return false;
-        }
-        let start = self.line_start();
-        let column = crate::theme::str_width(&self.text[start..self.cursor]);
-        let (from, to) = if up {
-            if start == 0 {
-                return false;
-            }
-            let end = start - 1;
-            (self.text[..end].rfind('\n').map(|i| i + 1).unwrap_or(0), end)
-        } else {
-            let end = self.line_end();
-            if end == self.text.len() {
-                return false;
-            }
-            let from = end + 1;
-            (from, self.text[from..].find('\n').map(|i| from + i).unwrap_or(self.text.len()))
-        };
-        let mut at = from;
-        let mut width = 0;
-        for (index, ch) in self.text[from..to].char_indices() {
-            let w = crate::theme::str_width(ch.encode_utf8(&mut [0; 4]));
-            if width + w > column {
-                break;
-            }
-            width += w;
-            at = from + index + ch.len_utf8();
-        }
-        self.cursor = at;
-        true
-    }
-
-    /// Cut `range` (Ctrl+W/U/K), remembering it for Ctrl+Y.
-    fn cut(&mut self, range: std::ops::Range<usize>) {
-        if !range.is_empty() {
-            self.killed = self.text[range.clone()].to_string();
-        }
-        self.text.replace_range(range, "");
-    }
-
-    /// Start of the cursor's line (0 unless multiline).
-    fn line_start(&self) -> usize {
-        self.text[..self.cursor].rfind('\n').map(|i| i + 1).unwrap_or(0)
-    }
-
-    /// End of the cursor's line.
-    fn line_end(&self) -> usize {
-        self.text[self.cursor..].find('\n').map(|i| self.cursor + i).unwrap_or(self.text.len())
-    }
-
-    fn prev_boundary(&self) -> Option<usize> {
-        self.text[..self.cursor].char_indices().next_back().map(|(i, _)| i)
-    }
-
-    fn next_boundary(&self) -> Option<usize> {
-        self.text[self.cursor..].chars().next().map(|ch| self.cursor + ch.len_utf8())
-    }
-
-    /// Echo that redraws from `from` (byte index, at or before the old cursor)
-    /// to the end, erasing `erased_cols` trailing columns, then parks the
-    /// terminal cursor at `self.cursor`. `old_cursor_cols` is the width between
-    /// `from` and the old cursor position.
-    fn redraw_tail(&self, from: usize, old_cursor_cols: usize, erased_cols: usize) -> String {
-        let tail = &self.text[from..];
-        let mut out = cursor_left(old_cursor_cols);
-        out.push_str(tail);
-        out.push_str(&" ".repeat(erased_cols));
-        let after = crate::theme::str_width(&self.text[self.cursor..]) + erased_cols;
-        out.push_str(&cursor_left(after));
-        out
-    }
-
-    /// Apply an editing key and return the echo to write.
-    pub(crate) fn apply(&mut self, key: &Key) -> String {
-        // (Its echo is only right without a picked word; fields that can
-        // pick one draw their own rows.)
-        if self.replace_picked(key) {
-            return String::new();
-        }
-        match key {
-            Key::Char(ch) => self.insert(&ch.to_string()),
-            Key::Paste(text) if self.multiline => self.insert(&strip_terminal_sequences(text)),
-            Key::Paste(text) => {
-                let flat: String = strip_terminal_sequences(text)
-                    .chars()
-                    .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
-                    .collect();
-                self.insert(&flat)
-            }
-            Key::Ctrl('y') => {
-                let killed = if self.killed.is_empty() { crate::dictate::cut_words(&self.text[..self.cursor], &self.text[self.cursor..]).unwrap_or_default() } else { self.killed.clone() };
-                self.insert(&killed)
-            }
-            Key::Up if self.move_line(true) => String::new(),
-            Key::Down if self.move_line(false) => String::new(),
-            Key::Backspace | Key::Ctrl('h') => {
-                let Some(prev) = self.prev_boundary() else {
-                    return String::new();
-                };
-                let removed = crate::theme::str_width(&self.text[prev..self.cursor]);
-                self.text.replace_range(prev..self.cursor, "");
-                self.cursor = prev;
-                self.redraw_tail(prev, removed, removed)
-            }
-            Key::Delete | Key::Ctrl('d') => {
-                let Some(next) = self.next_boundary() else {
-                    return String::new();
-                };
-                let removed = crate::theme::str_width(&self.text[self.cursor..next]);
-                self.text.replace_range(self.cursor..next, "");
-                self.redraw_tail(self.cursor, 0, removed)
-            }
-            Key::Left | Key::Ctrl('b') => match self.prev_boundary() {
-                Some(prev) => {
-                    let cols = crate::theme::str_width(&self.text[prev..self.cursor]);
-                    self.cursor = prev;
-                    cursor_left(cols)
-                }
-                None => String::new(),
-            },
-            Key::Right | Key::Ctrl('f') => match self.next_boundary() {
-                Some(next) => {
-                    let echo = self.text[self.cursor..next].to_string();
-                    self.cursor = next;
-                    echo
-                }
-                None => String::new(),
-            },
-            Key::WordLeft => {
-                let to = word_start_before(&self.text, self.cursor);
-                let cols = crate::theme::str_width(&self.text[to..self.cursor]);
-                self.cursor = to;
-                cursor_left(cols)
-            }
-            Key::WordRight => {
-                let to = word_end_after(&self.text, self.cursor);
-                let echo = self.text[self.cursor..to].to_string();
-                self.cursor = to;
-                echo
-            }
-            Key::Home | Key::Ctrl('a') => {
-                let start = self.line_start();
-                let cols = crate::theme::str_width(&self.text[start..self.cursor]);
-                self.cursor = start;
-                cursor_left(cols)
-            }
-            Key::End | Key::Ctrl('e') => {
-                let end = self.line_end();
-                let echo = self.text[self.cursor..end].to_string();
-                self.cursor = end;
-                echo
-            }
-            Key::Ctrl('u') => {
-                let start = self.line_start();
-                let removed = crate::theme::str_width(&self.text[start..self.cursor]);
-                self.cut(start..self.cursor);
-                self.cursor = start;
-                self.redraw_tail(start, removed, removed)
-            }
-            Key::Ctrl('k') => {
-                let end = self.line_end();
-                let removed = crate::theme::str_width(&self.text[self.cursor..end]);
-                self.cut(self.cursor..end);
-                self.redraw_tail(self.cursor, 0, removed)
-            }
-            Key::DeleteWordRight => {
-                let end = word_end_after(&self.text, self.cursor);
-                let removed = crate::theme::str_width(&self.text[self.cursor..end]);
-                self.cut(self.cursor..end);
-                self.redraw_tail(self.cursor, 0, removed)
-            }
-            Key::Ctrl('w') => {
-                let cut = delete_word_before(&self.text, self.cursor);
-                let removed = crate::theme::str_width(&self.text[cut..self.cursor]);
-                self.cut(cut..self.cursor);
-                self.cursor = cut;
-                self.redraw_tail(cut, removed, removed)
-            }
-            _ => String::new(),
-        }
-    }
-
-    fn insert(&mut self, s: &str) -> String {
-        if s.is_empty() {
-            return String::new();
-        }
-        let at = self.cursor;
-        self.text.insert_str(at, s);
-        self.cursor = at + s.len();
-        if self.cursor == self.text.len() {
-            return s.to_string();
-        }
-        // Mid-line insert: print the inserted text and the rest, then step back.
-        let mut out = self.text[at..].to_string();
-        out.push_str(&cursor_left(crate::theme::str_width(&self.text[self.cursor..])));
-        out
-    }
-}
-
 fn write_prompt_echo(text: &str) {
     write_stdout(text);
-}
-
-// ---------------------------------------------------------------------------
-// Live region
-//
-// While a turn runs, the bottom of the screen holds a small "live region":
-// the spinner, a rolling thinking preview, running tools and subagents, and
-// the steering composer. It is redrawn in place: the cursor always rests at
-// the end of the region's last row, so redrawing means moving up to its first
-// row and overwriting. Text written to scrollback through `write_stdout`
-// erases the region first and redraws it below the new text, all in a single
-// write, so the screen never flickers or keeps stale rows.
-// ---------------------------------------------------------------------------
-
-struct LiveRegion {
-    /// Rows to show, already styled. Each is clipped to the terminal width.
-    lines: Vec<String>,
-    /// Which of them the terminal wraps instead, as it wraps the text of
-    /// the idle prompt (see [`set_wrapped_region`]).
-    wrapped: std::ops::Range<usize>,
-    /// Show the terminal cursor at the end of the last row (steering composer).
-    show_cursor: bool,
-    /// Visible widths of the rows currently on screen; empty when not drawn.
-    drawn: Vec<usize>,
-    /// The rows `drawn` measures, as written (canvas colors applied), and
-    /// the terminal width then: a redraw rewrites only the rows that changed.
-    painted: Vec<String>,
-    painted_width: usize,
-}
-
-static LIVE: Mutex<LiveRegion> = Mutex::new(LiveRegion {
-    lines: Vec::new(),
-    wrapped: 0..0,
-    show_cursor: false,
-    drawn: Vec::new(),
-    painted: Vec::new(),
-    painted_width: 0,
-});
-/// True when the last scrollback write ended with a newline, so the region can
-/// be drawn on a fresh row without clobbering a half-written line.
-static AT_LINE_START: AtomicBool = AtomicBool::new(true);
-static DIALOG_ACTIVE: AtomicBool = AtomicBool::new(false);
-static DEFERRED: Mutex<String> = Mutex::new(String::new());
-/// Set while the cursor is hidden by the live region, so it is always restored.
-static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
-
-/// Bumped by every write to scrollback, including text a dialog prints
-/// directly. The renderer compares it to tell whether a line it printed is
-/// still the last one in scrollback (and so can be repainted or retracted).
-static SCROLLBACK_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Erase from the cursor's row (at column 0) to the end of the screen. Plain
-/// `\x1b[J` at the top-left corner makes tmux push the whole screen into
-/// scrollback, so clear the row, then everything below it.
-const CLEAR_BELOW: &str = "\x1b[2K\x1b7\x1b[1B\x1b[J\x1b8";
-const SYNC_BEGIN: &str = "\x1b[?2026h";
-const SYNC_END: &str = "\x1b[?2026l";
-
-/// Start a turn's live region on a fresh line. Call when the renderer starts;
-/// the composer leaves the cursor at the start of a line.
-pub fn begin_live_region() {
-    AT_LINE_START.store(true, Ordering::SeqCst);
-}
-
-/// True while a permission or question dialog, or the agent panel's
-/// full-screen viewer, owns the screen.
-pub fn dialog_active() -> bool {
-    DIALOG_ACTIVE.load(Ordering::SeqCst) || VIEWER_ACTIVE.load(Ordering::SeqCst) || SUSPENDED.load(Ordering::SeqCst)
-}
-
-/// The agent panel opened the full-screen viewer mid-turn: like a dialog,
-/// output is deferred and the live region is not drawn until it closes.
-static VIEWER_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-pub fn set_viewer_active(active: bool) {
-    VIEWER_ACTIVE.store(active, Ordering::SeqCst);
-}
-
-/// Ask the terminal where the cursor is (it answers on stdin with a
-/// `CursorPos` key). Written in step with the live region, so the cursor
-/// rests at the end of the region's last row. Returns the region's geometry
-/// at that moment: (line index of its first visible row, visible rows).
-pub fn request_cursor_report() -> Option<(usize, usize)> {
-    if !can_draw() {
-        return None;
-    }
-    let mut out = std::io::stdout().lock();
-    let live = LIVE.lock().unwrap();
-    if live.drawn.is_empty() {
-        return None;
-    }
-    let visible = live.drawn.len();
-    let first = live.lines.len().saturating_sub(visible);
-    let _ = out.write_all(b"\x1b[6n");
-    let _ = out.flush();
-    Some((first, visible))
-}
-
-/// Mark a dialog as on screen. While set, `write_stdout` queues its text and
-/// the live region is not drawn; call `flush_deferred_output` after clearing.
-pub fn set_dialog_active(active: bool) {
-    DIALOG_ACTIVE.store(active, Ordering::SeqCst);
-}
-
-
-/// See [`CLEAR_BELOW`].
-pub const CLEAR_BELOW_SEQ: &str = CLEAR_BELOW;
-
-/// Current scrollback sequence number (see [`note_scrollback_write`]).
-pub fn scrollback_seq() -> u64 {
-    SCROLLBACK_SEQ.load(Ordering::SeqCst)
-}
-
-/// Record that text was written to scrollback outside [`write_stdout`]
-/// (dialogs printing their one-line outcome).
-pub fn note_scrollback_write() {
-    SCROLLBACK_SEQ.fetch_add(1, Ordering::SeqCst);
-}
-
-/// Erase the last `rows` rows of scrollback (directly above the live region)
-/// and redraw the region in their place. Used to take back a tool header
-/// that was shown above a dialog once the dialog left nothing under it.
-pub fn retract_rows(rows: usize) -> bool {
-    if rows == 0 || !can_draw() {
-        return false;
-    }
-    let mut out = std::io::stdout().lock();
-    let mut live = LIVE.lock().unwrap();
-    if !can_draw() {
-        return false;
-    }
-    let width = screen_width();
-    let mut buf = String::from(SYNC_BEGIN);
-    if !live.drawn.is_empty() {
-        buf.push_str(&to_region_top(&live, width));
-        live.drawn.clear();
-    } else {
-        buf.push('\r');
-    }
-    buf.push_str(&format!("\x1b[{rows}A"));
-    buf.push_str(CLEAR_BELOW);
-    SCROLLBACK_SEQ.fetch_add(1, Ordering::SeqCst);
-    if !live.lines.is_empty() {
-        paint_region(&mut live, width, &mut buf);
-    }
-    buf.push_str(SYNC_END);
-    let _ = out.write_all(buf.as_bytes());
-    let _ = out.flush();
-    true
-}
-
-/// Write output that was queued while a dialog was open, then redraw the live
-/// region below it.
-pub fn flush_deferred_output() {
-    let pending = std::mem::take(&mut *DEFERRED.lock().unwrap());
-    if pending.is_empty() {
-        draw_bottom_line();
-    } else {
-        write_stdout(&pending);
-    }
-}
-
-/// Terminal height in rows (24 when unknown).
-pub fn terminal_height() -> usize {
-    for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO, libc::STDIN_FILENO] {
-        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-        if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_row > 0 {
-            return ws.ws_row as usize;
-        }
-    }
-    24
-}
-
-/// Terminal width in columns, asked of the kernel on every call. The live
-/// region must never use a cached width: right after a resize, a stale width
-/// moves the cursor up by the wrong number of rows and strands old frames in
-/// scrollback.
-fn screen_width() -> usize {
-    for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO, libc::STDIN_FILENO] {
-        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-        if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 {
-            return ws.ws_col as usize;
-        }
-    }
-    crate::theme::terminal_width()
-}
-
-/// Rows the region currently occupies at terminal width `width`, accounting
-/// for rows that re-wrapped after the terminal narrowed.
-fn drawn_rows(drawn: &[usize], width: usize) -> usize {
-    let width = width.max(1);
-    drawn.iter().map(|w| (*w).div_ceil(width).max(1)).sum()
-}
-
-/// Escape sequence that moves from the end of the drawn region to the start of
-/// its first row.
-fn to_region_top(live: &LiveRegion, width: usize) -> String {
-    let rows = drawn_rows(&live.drawn, width);
-    if rows > 1 {
-        format!("\r\x1b[{}A", rows - 1)
-    } else {
-        "\r".to_string()
-    }
-}
-
-/// Terminal width in columns, asked of the kernel.
-pub fn screen_cols() -> usize {
-    screen_width()
-}
-
-/// One line of the region, laid out: what to write, its visible width and
-/// how many screen rows it takes.
-struct RegionRow {
-    text: String,
-    width: usize,
-    height: usize,
-}
-
-impl RegionRow {
-    /// The bytes that draw it from the start of its first row, leaving the
-    /// cursor in its last one.
-    ///
-    /// Whole rows are erased before drawing. Some terminals (tmux among
-    /// them) remember the widest text a row ever held when `\x1b[K` runs
-    /// mid-row, and reflow the row by that width after a resize; a row
-    /// erased from column 0 reflows by its visible text only.
-    fn draw(&self) -> String {
-        if self.height == 1 {
-            return format!("\x1b[2K{}", self.painted());
-        }
-        let mut out = crate::theme::paint_prompt_canvas("\x1b[2K".to_string(), true);
-        for _ in 1..self.height {
-            out.push_str("\r\n\x1b[2K");
-        }
-        out.push_str(&format!("\r\x1b[{}A", self.height - 1));
-        out.push_str(&self.painted());
-        out
-    }
-
-    fn painted(&self) -> String {
-        if self.height == 1 {
-            crate::theme::paint_canvas(&self.text, true)
-        } else {
-            // Nothing may follow the text here: it can end at the edge,
-            // where erasing to the end of the line takes its last cell.
-            crate::theme::paint_prompt_canvas(self.text.clone(), true)
-        }
-    }
-}
-
-/// Clip and lay out the region's rows for the current terminal size. Rows
-/// stop one column short of the edge, so they are never clipped with `…`,
-/// never left in the pending-wrap state, and never joined with the next row
-/// when the terminal reflows after a resize.
-fn region_rows(live: &LiveRegion, width: usize) -> Vec<RegionRow> {
-    let max_rows = terminal_height().saturating_sub(2).max(1);
-    let skip = live.lines.len().saturating_sub(max_rows);
-    live.lines
-        .iter()
-        .enumerate()
-        .skip(skip)
-        .map(|(index, line)| {
-            if live.wrapped.contains(&index) && crate::theme::visible_width(line) >= width {
-                let height = crate::interactive::complete::layout_rows(line, width);
-                // A wide character that does not fit leaves its cell empty:
-                // count those too, so the width says how many rows it takes.
-                let text_width = crate::theme::visible_width(line).max((height - 1) * width + 1);
-                return RegionRow { text: line.clone(), width: text_width, height };
-            }
-            let text = crate::theme::truncate_visible(line, width.saturating_sub(1).max(1));
-            RegionRow { width: crate::theme::visible_width(&text), text, height: 1 }
-        })
-        .collect()
-}
-
-/// Append the drawing of the region (starting at the cursor's row) to `buf`.
-fn paint_region(live: &mut LiveRegion, width: usize, buf: &mut String) {
-    let rows = region_rows(live, width);
-    live.drawn.clear();
-    if rows.is_empty() {
-        buf.push_str(CLEAR_BELOW);
-        if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
-            buf.push_str("\x1b[?25h");
-        }
-        return;
-    }
-    if !CURSOR_HIDDEN.swap(true, Ordering::SeqCst) {
-        buf.push_str("\x1b[?25l");
-    }
-    live.painted.clear();
-    for (index, row) in rows.iter().enumerate() {
-        buf.push_str(&row.draw());
-        if index + 1 < rows.len() {
-            buf.push_str("\r\n");
-        }
-        live.drawn.push(row.width);
-        live.painted.push(row.painted());
-    }
-    buf.push_str("\x1b[J");
-    if live.show_cursor && CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
-        buf.push_str("\x1b[?25h");
-    }
-    live.painted_width = width;
-}
-
-/// Redraw the region where it stands, rewriting only the rows that differ
-/// from the ones on screen (while a reply streams, the text being written
-/// and the status line change on every frame; the composer and the agent
-/// panel rarely do). The last row is always rewritten, so the cursor rests
-/// at its end as after a full paint. False, with nothing written, when the
-/// region must be painted in full: nothing is on screen, the width changed
-/// since, or a wrapped line takes more or fewer rows than it did.
-fn repaint_changed(live: &mut LiveRegion, width: usize, buf: &mut String) -> bool {
-    let height_of = |drawn: usize| drawn.div_ceil(width.max(1)).max(1);
-    if live.drawn.is_empty() || live.painted.len() != live.drawn.len() || live.painted_width != width {
-        return false;
-    }
-    let rows = region_rows(live, width);
-    if rows.is_empty() {
-        return false;
-    }
-    let on_screen = drawn_rows(&live.drawn, width);
-    let plain = on_screen == live.drawn.len() && rows.iter().all(|row| row.height == 1);
-    if !plain && (rows.len() != live.drawn.len() || rows.iter().zip(&live.drawn).any(|(row, drawn)| row.height != height_of(*drawn))) {
-        return false;
-    }
-    let painted: Vec<String> = rows.iter().map(RegionRow::painted).collect();
-    if !CURSOR_HIDDEN.swap(true, Ordering::SeqCst) {
-        buf.push_str("\x1b[?25l");
-    }
-    // The cursor is at the end of the last row on screen.
-    let mut at = on_screen - 1;
-    let mut top = 0;
-    for (index, row) in rows.iter().enumerate() {
-        let first = top;
-        top += row.height;
-        if index + 1 < rows.len() && live.painted.get(index) == Some(&painted[index]) {
-            continue;
-        }
-        if first < at {
-            buf.push_str(&format!("\r\x1b[{}A", at - first));
-        } else if first > at {
-            // Down over rows already on screen, then onto new ones.
-            let over = if at < on_screen - 1 { (on_screen - 1).min(first) - at } else { 0 };
-            if over > 0 {
-                buf.push_str(&format!("\x1b[{over}B"));
-            }
-            for _ in at + over..first {
-                buf.push_str("\r\n");
-            }
-        }
-        buf.push('\r');
-        buf.push_str(&row.draw());
-        at = top - 1;
-    }
-    buf.push_str("\x1b[J");
-    if live.show_cursor && CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
-        buf.push_str("\x1b[?25h");
-    }
-    live.drawn = rows.iter().map(|row| row.width).collect();
-    live.painted = painted;
-    live.painted_width = width;
-    true
-}
-
-fn can_draw() -> bool {
-    !dialog_active() && AT_LINE_START.load(Ordering::SeqCst)
-}
-
-/// Write text to stdout above the live region, keeping the region intact.
-/// While a dialog is open the text is queued instead.
-pub fn write_stdout(text: &str) {
-    if text.is_empty() {
-        return;
-    }
-    if dialog_active() {
-        DEFERRED.lock().unwrap().push_str(text);
-        return;
-    }
-    let rendered = crate::theme::paint_canvas(text, true);
-    let mut out = std::io::stdout().lock();
-    let mut live = LIVE.lock().unwrap();
-    // Checked again under the locks: a dialog or Ctrl+Z may have taken the
-    // screen while this thread waited for them.
-    if dialog_active() {
-        DEFERRED.lock().unwrap().push_str(text);
-        return;
-    }
-    SCROLLBACK_SEQ.fetch_add(1, Ordering::SeqCst);
-    let width = screen_width();
-    let mut buf = String::with_capacity(rendered.len() + 256);
-    let redraw = !live.drawn.is_empty() || !live.lines.is_empty();
-    if redraw {
-        buf.push_str(SYNC_BEGIN);
-    }
-    if !live.drawn.is_empty() {
-        buf.push_str(&to_region_top(&live, width));
-        buf.push_str(CLEAR_BELOW);
-        live.drawn.clear();
-    }
-    // Start every scrollback line on a fully erased row (see `paint_region`).
-    if AT_LINE_START.load(Ordering::SeqCst) {
-        buf.push_str("\x1b[2K");
-    }
-    let body = rendered.strip_suffix('\n').unwrap_or(&rendered);
-    buf.push_str(&body.replace('\n', "\n\x1b[2K"));
-    buf.push_str(&rendered[body.len()..]);
-    let at_start = text.ends_with('\n');
-    AT_LINE_START.store(at_start, Ordering::SeqCst);
-    if at_start && !live.lines.is_empty() {
-        paint_region(&mut live, width, &mut buf);
-    } else if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
-        buf.push_str("\x1b[?25h");
-    }
-    if redraw {
-        buf.push_str(SYNC_END);
-    }
-    let _ = out.write_all(buf.as_bytes());
-    let _ = out.flush();
-}
-
-/// Replace the live region's rows. Returns true when they changed. Call
-/// `draw_bottom_line` to put the change on screen.
-pub fn set_live_region(lines: Vec<String>, show_cursor: bool) -> bool {
-    let mut live = LIVE.lock().unwrap();
-    if live.lines == lines && live.show_cursor == show_cursor && live.wrapped.is_empty() {
-        return false;
-    }
-    live.lines = lines;
-    live.wrapped = 0..0;
-    live.show_cursor = show_cursor;
-    true
-}
-
-/// A live region whose lines in `wrapped` may be wider than the terminal,
-/// which wraps them at its edge. The idle prompt's line editor lays text out
-/// that way, so the same text in the live region and in the prompt stands in
-/// the same cells. The region must fit the screen.
-pub(crate) fn set_wrapped_region(lines: Vec<String>, wrapped: std::ops::Range<usize>) {
-    {
-        let mut live = LIVE.lock().unwrap();
-        // Nothing changed (someone pauses to think): nothing to send.
-        if live.lines == lines && live.wrapped == wrapped && !live.drawn.is_empty() && live.painted_width == screen_width() {
-            return;
-        }
-        live.lines = lines;
-        live.wrapped = wrapped;
-        live.show_cursor = false;
-    }
-    draw_bottom_line();
-}
-
-/// Leave the region's last frame on screen until the next output takes its
-/// place, so nothing goes blank in between.
-pub(crate) fn release_live_region() {
-    let mut live = LIVE.lock().unwrap();
-    live.lines.clear();
-    live.wrapped = 0..0;
-}
-
-/// Store a single-row live region (or none). Returns true when it changed.
-pub fn set_bottom_line(line: Option<String>) -> bool {
-    set_live_region(line.into_iter().collect(), false)
-}
-
-/// Redraw the live region in place.
-pub fn draw_bottom_line() {
-    if !can_draw() {
-        return;
-    }
-    let mut out = std::io::stdout().lock();
-    let mut live = LIVE.lock().unwrap();
-    if (live.lines.is_empty() && live.drawn.is_empty()) || !can_draw() {
-        return;
-    }
-    let width = screen_width();
-    let mut buf = String::from(SYNC_BEGIN);
-    if !repaint_changed(&mut live, width, &mut buf) {
-        if !live.drawn.is_empty() {
-            buf.push_str(&to_region_top(&live, width));
-        } else {
-            buf.push('\r');
-        }
-        paint_region(&mut live, width, &mut buf);
-    }
-    buf.push_str(SYNC_END);
-    let _ = out.write_all(buf.as_bytes());
-    let _ = out.flush();
-}
-
-#[cfg(test)]
-mod repaint_tests {
-    use super::*;
-
-    /// Just enough of a terminal for the live region's output: printable
-    /// text wrapped at [`WIDTH`], CR/LF (scrolling at the bottom), cursor
-    /// up/down, erase row and erase below; other sequences are ignored.
-    struct Term {
-        rows: Vec<Vec<char>>,
-        at: (usize, usize),
-    }
-
-    const WIDTH: usize = 40;
-
-    impl Term {
-        fn new(height: usize) -> Self {
-            Self { rows: vec![Vec::new(); height], at: (0, 0) }
-        }
-
-        fn feed(&mut self, text: &str) {
-            let mut chars = text.chars().peekable();
-            while let Some(ch) = chars.next() {
-                match ch {
-                    '\r' => self.at.1 = 0,
-                    '\n' => {
-                        if self.at.0 + 1 == self.rows.len() {
-                            self.rows.remove(0);
-                            self.rows.push(Vec::new());
-                        } else {
-                            self.at.0 += 1;
-                        }
-                    }
-                    '\x1b' => {
-                        if chars.next() != Some('[') {
-                            continue;
-                        }
-                        let mut params = String::new();
-                        let mut last = ' ';
-                        for next in chars.by_ref() {
-                            if next.is_ascii_alphabetic() {
-                                last = next;
-                                break;
-                            }
-                            params.push(next);
-                        }
-                        let n = params.parse::<usize>().unwrap_or(1).max(1);
-                        match (last, params.as_str()) {
-                            ('A', _) => self.at.0 = self.at.0.saturating_sub(n),
-                            ('B', _) => self.at.0 = (self.at.0 + n).min(self.rows.len() - 1),
-                            ('K', "2") => self.rows[self.at.0].clear(),
-                            ('J', "") => {
-                                self.rows[self.at.0].truncate(self.at.1);
-                                for row in &mut self.rows[self.at.0 + 1..] {
-                                    row.clear();
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    ch => {
-                        if self.at.1 == WIDTH {
-                            self.at.1 = 0;
-                            if self.at.0 + 1 == self.rows.len() {
-                                self.rows.remove(0);
-                                self.rows.push(Vec::new());
-                            } else {
-                                self.at.0 += 1;
-                            }
-                        }
-                        let row = &mut self.rows[self.at.0];
-                        if row.len() <= self.at.1 {
-                            row.resize(self.at.1 + 1, ' ');
-                        }
-                        row[self.at.1] = ch;
-                        self.at.1 += 1;
-                    }
-                }
-            }
-        }
-
-        fn text(&self) -> Vec<String> {
-            self.rows.iter().map(|r| r.iter().collect::<String>().trim_end().to_string()).collect()
-        }
-    }
-
-    fn region(lines: &[&str]) -> LiveRegion {
-        LiveRegion {
-            lines: lines.iter().map(|l| l.to_string()).collect(),
-            wrapped: 0..0,
-            show_cursor: false,
-            drawn: Vec::new(),
-            painted: Vec::new(),
-            painted_width: 0,
-        }
-    }
-
-    fn rows(lines: &[&str]) -> Vec<String> {
-        lines.iter().map(|l| l.to_string()).collect()
-    }
-
-    /// Paint `before` in full, then `after` by changed rows only: the screen
-    /// must read exactly as a full paint of `after` does, cursor included.
-    fn check(before: &[&str], after: &[&str]) -> String {
-        check_wrapped(before, after, 0..0)
-    }
-
-    fn check_wrapped(before: &[&str], after: &[&str], wrapped: std::ops::Range<usize>) -> String {
-        let width = WIDTH;
-        let mut term = Term::new(12);
-        term.feed("scrollback\r\n");
-        let mut full = Term::new(12);
-        full.feed("scrollback\r\n");
-        let mut live = region(before);
-        live.wrapped = wrapped.clone();
-        let mut buf = String::new();
-        paint_region(&mut live, width, &mut buf);
-        term.feed(&buf);
-        live.lines = rows(after);
-        let mut diff = String::new();
-        assert!(repaint_changed(&mut live, width, &mut diff));
-        term.feed(&diff);
-        let mut fresh = region(after);
-        fresh.wrapped = wrapped;
-        let mut buf = String::new();
-        paint_region(&mut fresh, width, &mut buf);
-        full.feed(&buf);
-        assert_eq!(term.text(), full.text(), "after {diff:?}");
-        assert_eq!(term.at, full.at, "the cursor rests at the end of the last row");
-        assert_eq!(live.drawn, fresh.drawn);
-        diff
-    }
-
-    #[test]
-    fn only_changed_rows_are_rewritten() {
-        let diff = check(
-            &["streamed text", "", "✻ Working… (1s)", "────", "❯ draft", "────", "  footer"],
-            &["streamed text and more", "", "✻ Working… (2s)", "────", "❯ draft", "────", "  footer"],
-        );
-        assert!(diff.contains("and more") && diff.contains("(2s)"));
-        assert!(!diff.contains("❯ draft"), "an unchanged row is not written again: {diff:?}");
-    }
-
-    #[test]
-    fn rows_added_and_removed_land_where_a_full_paint_puts_them() {
-        check(&["a", "b"], &["a", "b changed", "c", "d"]);
-        check(&["a", "b", "c", "d", "e"], &["a", "x"]);
-        check(&["a", "b", "c"], &["a", "b", "c"]);
-        check(&["one"], &["two", "three"]);
-    }
-
-    #[test]
-    fn a_line_the_terminal_wraps_keeps_every_row_in_place() {
-        let long = |n: usize| "abcdefghij".repeat(12)[..n].to_string();
-        for n in [39, 40, 41, 79, 80, 81] {
-            // As a full paint, on a clean screen and over an older frame.
-            let mut live = region(&["", "rule", &long(n), "rule", "status"]);
-            live.wrapped = 2..3;
-            let mut term = Term::new(12);
-            for _ in 0..2 {
-                let mut buf = to_region_top(&live, WIDTH);
-                paint_region(&mut live, WIDTH, &mut buf);
-                term.feed(&buf);
-            }
-            let text = term.text();
-            let rows = n.div_ceil(WIDTH);
-            assert_eq!(text[2..2 + rows].concat(), long(n));
-            assert_eq!(&text[2 + rows..4 + rows], ["rule", "status"], "{n}");
-            assert_eq!(term.at, (3 + rows, 6));
-        }
-        // Rows below a wrapped line change alone; the line itself is left.
-        let diff = check_wrapped(&["", &long(90), "rule", "one"], &["", &long(90), "rule", "two"], 1..2);
-        assert!(!diff.contains("abc"), "{diff:?}");
-        check_wrapped(&["", &long(85), "rule", "one"], &["", &long(90), "rule", "one"], 1..2);
-        check_wrapped(&["", &long(120), "x", "one"], &["a", &long(81), "rule", "two"], 1..2);
-        // More rows than before: a full paint.
-        let mut live = region(&["", &long(40), "one"]);
-        live.wrapped = 1..2;
-        paint_region(&mut live, WIDTH, &mut String::new());
-        live.lines[1] = long(41);
-        assert!(!repaint_changed(&mut live, WIDTH, &mut String::new()));
-    }
-
-    #[test]
-    fn a_new_width_or_nothing_on_screen_paints_in_full() {
-        let mut live = region(&["a", "b"]);
-        let mut buf = String::new();
-        assert!(!repaint_changed(&mut live, 40, &mut buf), "nothing on screen yet");
-        paint_region(&mut live, 40, &mut buf);
-        assert!(!repaint_changed(&mut live, 30, &mut String::new()), "the width changed");
-        live.drawn.clear();
-        assert!(!repaint_changed(&mut live, 40, &mut String::new()), "the region was erased");
-    }
-}
-
-/// Erase the live region and forget its rows. Dialogs call this before they
-/// draw; the renderer refills the region when the turn continues.
-pub fn clear_bottom_line() {
-    let mut out = std::io::stdout().lock();
-    let mut live = LIVE.lock().unwrap();
-    live.lines.clear();
-    live.show_cursor = false;
-    let mut buf = String::new();
-    if !live.drawn.is_empty() {
-        let width = screen_width();
-        buf.push_str(&to_region_top(&live, width));
-        buf.push_str(CLEAR_BELOW);
-        live.drawn.clear();
-    }
-    if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
-        buf.push_str("\x1b[?25h");
-    }
-    if !buf.is_empty() {
-        let _ = out.write_all(buf.as_bytes());
-        let _ = out.flush();
-    }
 }
 
 #[cfg(test)]
 mod live_tests {
     use super::*;
 
+    /// A turn with a prompt of its own, on no screen.
+    pub(super) fn session() -> InputSession {
+        let mut composer = Composer::new();
+        composer.busy = true;
+        InputSession::new(true, Arc::new(Mutex::new(composer)), false)
+    }
+
     #[test]
     fn slash_lines_typed_mid_turn_are_queued_as_commands() {
-        let session = InputSession::new(true);
+        let session = session();
         for ch in "/checkpoints".chars() {
             session.state.handle_key(KeyInput::Key(Key::Char(ch)));
         }
@@ -2744,19 +1645,40 @@ mod live_tests {
     }
 
     #[test]
+    fn a_turn_keeps_the_draft_and_what_waits_apart() {
+        let session = session();
+        let line = |text: &str| type_keys(&session, &text.chars().map(Key::Char).chain([Key::Enter]).collect::<Vec<_>>());
+        line("first");
+        line("second");
+        type_keys(&session, &[Key::Char('x')]);
+        session.state.request_interrupt();
+        let mut composer = session.state.composer();
+        composer.busy = false;
+        assert_eq!(composer.editor.text, "x");
+        assert_eq!(composer.messages, ["first", "second"]);
+        // The newest comes back for editing; Enter on nothing sends the oldest.
+        composer.key(&Key::Ctrl('c'));
+        composer.key(&Key::Enter);
+        assert_eq!(composer.take_asked(), [Asked::Send("first".into())]);
+        composer.key(&Key::Up);
+        assert_eq!(composer.editor.text, "second");
+        assert!(composer.messages.is_empty());
+    }
+
+    #[test]
     fn speech_goes_into_the_draft_and_the_turn_goes_on() {
         use crate::voice::script::Script;
-        let session = InputSession::new(true);
+        let session = session();
         let state = &session.state;
         let settle = || {
-            while state.voice.lock().unwrap().is_some() {
+            while state.composer().voice.is_some() {
                 state.voice_tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
         };
         let speak = || {
-            *state.voice.lock().unwrap() = Some(crate::dictate::Dictation::scripted(Script::saying("check the header").at_speed(30.0)));
-            while state.voice.lock().unwrap().as_ref().is_some_and(|v| v.words_so_far() != "check the header") {
+            state.composer().voice = Some(crate::dictate::Dictation::scripted(Script::saying("check the header").at_speed(30.0)));
+            while state.composer().voice.as_ref().is_some_and(|v| v.words_so_far() != "check the header") {
                 state.voice_tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -2766,7 +1688,7 @@ mod live_tests {
         state.handle_key(KeyInput::Key(Key::Enter));
         settle();
         assert!(!session.has_pending_steer());
-        assert_eq!(state.steer_buffer.lock().unwrap().text, "check the header");
+        assert_eq!(state.composer().editor.text, "check the header");
         state.handle_key(KeyInput::Key(Key::Enter));
         assert!(session.has_pending_steer());
         // Typing takes over: the words first, then the keys as pressed.
@@ -2775,13 +1697,13 @@ mod live_tests {
             state.handle_key(KeyInput::Key(key));
         }
         settle();
-        assert_eq!(state.steer_buffer.lock().unwrap().text, "check the header x");
+        assert_eq!(state.composer().editor.text, "check the header x");
         // Esc ends the dictation, not the turn.
         speak();
         state.handle_key(KeyInput::Key(Key::Esc));
-        assert!(state.voice.lock().unwrap().is_none());
+        assert!(state.composer().voice.is_none());
         assert!(!state.interrupted.load(Ordering::SeqCst));
-        assert_eq!(state.steer_buffer.lock().unwrap().text, "check the header x");
+        assert_eq!(state.composer().editor.text, "check the header x");
     }
 
     #[test]
@@ -2797,12 +1719,12 @@ mod live_tests {
             })
             .collect();
         composer::publish_commands(&entries);
-        let session = InputSession::new(true);
+        let session = session();
         let chars = |text: &str| text.chars().map(Key::Char).collect::<Vec<_>>();
         type_keys(&session, &chars("/re"));
         // ↓ moves the selection (not history), Tab completes it.
         type_keys(&session, &[Key::Down, Key::Tab]);
-        assert_eq!(draft(&session).0, "/resume ");
+        assert_eq!(draft(&session).0, "/rewind ");
         // Esc closes the menu, not the turn; the next Esc stops the turn.
         type_keys(&session, &[Key::Ctrl('u')]);
         type_keys(&session, &chars("/mission pa"));
@@ -2835,13 +1757,13 @@ mod live_tests {
     }
 
     pub(super) fn draft(session: &InputSession) -> (String, usize) {
-        let editor = session.state.steer_buffer.lock().unwrap();
+        let editor = &session.state.composer().editor;
         (editor.text.clone(), editor.cursor)
     }
 
     #[test]
     fn mid_turn_composer_edits_at_the_cursor() {
-        let session = InputSession::new(true);
+        let session = session();
         for ch in "fix teh typo".chars() {
             type_keys(&session, &[Key::Char(ch)]);
         }
@@ -2874,27 +1796,13 @@ mod live_tests {
             &[],
         ));
         set_turn_mode(engine.clone(), false, |mode| Some((mode.to_string(), "")));
-        let session = InputSession::new(true);
+        let session = session();
         type_keys(&session, &[Key::BackTab]);
         assert_eq!(engine.current_mode(), PermissionMode::AcceptEdits);
         assert_eq!(turn_mode().unwrap().0, PermissionMode::AcceptEdits.to_string());
         // A change made elsewhere (a plan dialog) shows on the next frame.
         engine.set_mode(PermissionMode::Plan);
         assert_eq!(turn_mode().unwrap().0, PermissionMode::Plan.to_string());
-    }
-
-    #[test]
-    fn clear_below_never_erases_from_the_corner() {
-        // Row cleared on its own; erase-below runs one row down.
-        assert!(CLEAR_BELOW.starts_with("\x1b[2K"));
-        assert!(!CLEAR_BELOW.starts_with("\x1b[J"));
-    }
-
-    #[test]
-    fn drawn_rows_account_for_rewrap() {
-        assert_eq!(drawn_rows(&[10, 0, 5], 80), 3);
-        assert_eq!(drawn_rows(&[100], 40), 3);
-        assert_eq!(drawn_rows(&[], 40), 0);
     }
 }
 
@@ -2903,6 +1811,8 @@ pub struct TurnInput {
     session: Arc<InputSession>,
     guard: Option<TermiosGuard>,
     handle: Option<JoinHandle<()>>,
+    /// The prompt was on screen before.
+    shown_before: bool,
 }
 
 impl TurnInput {
@@ -2916,11 +1826,19 @@ impl TurnInput {
             let _ = out.flush();
             PASTE_ON.store(true, Ordering::SeqCst);
         }
-        let session = Arc::new(InputSession::new(steer_enabled));
-        // Someone is still speaking: their dictation goes on in this turn.
-        if let Some((voice, draft)) = steer_enabled.then(take_dictation).flatten() {
-            *session.state.voice.lock().unwrap() = Some(voice);
-            *session.state.steer_buffer.lock().unwrap() = draft;
+        let composer = crate::composer::session();
+        let session = Arc::new(InputSession::new(steer_enabled, composer.clone(), steer_enabled));
+        let shown_before = crate::composer::on_screen();
+        if steer_enabled {
+            {
+                let mut composer = crate::composer::lock(&composer);
+                composer.busy = true;
+                composer.away = false;
+                composer.hint = None;
+            }
+            crate::bottom::begin_live_region();
+            crate::bottom::hold(true);
+            crate::composer::show(true);
         }
         // The turn is the answer to what was sent.
         crate::dictate::reviewed();
@@ -2933,6 +1851,7 @@ impl TurnInput {
             session,
             guard: Some(guard),
             handle: Some(handle),
+            shown_before,
         })
     }
 
@@ -2970,23 +1889,18 @@ impl Drop for TurnInput {
                 *slot = None;
             }
         }
-        // Someone is still speaking: the dictation goes on, with its draft,
-        // in the prompt or the next turn.
-        if let Some(voice) = self.session.state.voice.lock().unwrap().take() {
-            let draft = std::mem::replace(&mut *self.session.state.steer_buffer.lock().unwrap(), LineEditor::multiline());
-            *SPEAKING.lock().unwrap_or_else(|p| p.into_inner()) = Some((voice, draft));
+        // The prompt goes on as it is: its draft, its queue, and whoever is
+        // still speaking into it.
+        crate::composer::rest();
+        // The height the turn has taken is given back.
+        crate::bottom::hold(false);
+        crate::bottom::set_live_region(Vec::new());
+        crate::bottom::set_below(Vec::new());
+        if self.shown_before {
+            crate::composer::redraw();
+        } else {
+            crate::composer::show(false);
         }
-        // Hand unsent text back to the composer (see `take_leftover`).
-        let draft = {
-            let mut buffer = self.session.state.steer_buffer.lock().unwrap();
-            *LEFTOVER_DOUBTS.lock().unwrap() = std::mem::take(&mut buffer.doubts);
-            buffer.take()
-        };
-        let queued: Vec<String> = self.session.state.steers.lock().unwrap().drain(..).collect();
-        if !draft.trim().is_empty() || !queued.is_empty() {
-            *LEFTOVER.lock().unwrap() = (queued, draft);
-        }
-        clear_bottom_line();
     }
 }
 
@@ -2995,9 +1909,14 @@ impl Drop for TurnInput {
 pub fn append_to_draft(text: &str) {
     if let Some(session) = active_session() {
         if session.state.steer_enabled.load(Ordering::SeqCst) {
-            session.state.steer_buffer.lock().unwrap().insert_text(text);
+            session.state.composer().editor.insert_text(text);
         }
     }
+}
+
+/// Is there no half-written message under the running turn?
+pub fn draft_is_empty() -> bool {
+    active_session().is_none_or(|session| session.state.composer().editor.text.trim().is_empty())
 }
 
 /// Keys that edit a draft (delete, cut, put back, move within the line)
@@ -3020,41 +1939,17 @@ pub fn is_draft_edit(key: &Key) -> bool {
 /// the composer would (keys typed while a dialog opened, mid-word: a
 /// Ctrl+U right after `/mi` clears the line instead of being lost).
 pub fn edit_draft(key: &Key) {
-    if let Some(session) = active_session() {
+    if let Some(session) = active_session().filter(|s| s.state.steer_enabled.load(Ordering::SeqCst)) {
         session.state.edit_draft(key);
     }
 }
 
-/// A dictation that outlived its turn, and the draft it goes into.
-static SPEAKING: Mutex<Option<(crate::dictate::Dictation, LineEditor)>> = Mutex::new(None);
-
-/// Take over a dictation that outlived its turn.
-pub(crate) fn take_dictation() -> Option<(crate::dictate::Dictation, LineEditor)> {
-    SPEAKING.lock().unwrap_or_else(|p| p.into_inner()).take()
-}
-
-/// Messages queued and text typed during the last turn that never reached the
-/// model: (queued messages, unsent draft).
-static LEFTOVER: Mutex<(Vec<String>, String)> = Mutex::new((Vec::new(), String::new()));
-
-/// Take what the last turn left unsent. Queued messages run as the next turn
-/// (or return to the composer after an interrupt); the draft is restored.
-pub fn take_leftover() -> (Vec<String>, String) {
-    std::mem::take(&mut *LEFTOVER.lock().unwrap())
-}
-
-/// The spoken words to check in that draft.
-static LEFTOVER_DOUBTS: Mutex<crate::dictate::words::Doubts> = Mutex::new(crate::dictate::words::Doubts::new());
-
-pub(crate) fn take_leftover_doubts() -> crate::dictate::words::Doubts {
-    std::mem::take(&mut *LEFTOVER_DOUBTS.lock().unwrap())
-}
-
-/// Footer label for a permission mode: (text, color), or None for default.
+/// What the line above the prompt calls a permission mode: (text, color), or
+/// None for the default.
 pub type ModeLabel = fn(crate::config::PermissionMode) -> Option<(String, &'static str)>;
 
-/// The running agent's permission engine, whether Shift+Tab may reach
-/// bypass, and how the footer labels a mode. Read every frame, so a mode
+/// The agent's permission engine, whether Shift+Tab may reach
+/// bypass, and how a mode is labelled. Read every frame, so a mode
 /// changed by a dialog or by Shift+Tab shows at once.
 struct TurnMode {
     permissions: Arc<crate::permissions::PermissionEngine>,
@@ -3068,109 +1963,47 @@ pub fn set_turn_mode(permissions: Arc<crate::permissions::PermissionEngine>, byp
     *TURN_MODE.lock().unwrap() = Some(TurnMode { permissions, bypass_allowed, label });
 }
 
-/// The footer label for the running agent's current permission mode.
+/// The label for the agent's current permission mode.
 pub fn turn_mode() -> Option<(String, &'static str)> {
     let guard = TURN_MODE.lock().unwrap();
     let mode = guard.as_ref()?;
     (mode.label)(mode.permissions.current_mode())
 }
 
-/// Shift+Tab during a turn: switch the running agent to the next mode.
-fn cycle_turn_mode() {
+/// Shift+Tab: switch the agent to the next mode.
+pub(crate) fn cycle_turn_mode() {
     let guard = TURN_MODE.lock().unwrap();
     if let Some(mode) = guard.as_ref() {
-        let next = mode.permissions.current_mode().next(mode.bypass_allowed);
-        mode.permissions.set_mode(next);
+        let next = mode.permissions.current_mode().next(mode.bypass_allowed, || mode.permissions.sandbox_available());
+        mode.permissions.set_users_mode(next);
     }
 }
 
-/// Queue a follow-up message typed while a turn is running.
+/// Send `text` to the running turn, as if typed under it. False when no
+/// turn runs.
+pub fn steer(text: &str) -> bool {
+    let Some(session) = active_session() else { return false };
+    session.state.composer().messages.push_back(text.to_string());
+    session.state.steers_notify.notify_one();
+    session.state.with_composer(|_| {});
+    true
+}
+
+/// The messages typed while the turn runs, for the model's next step.
 pub fn drain_steers() -> Vec<String> {
     let Some(session) = active_session() else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    let mut steers = session.state.steers.lock().unwrap();
-    while let Some(message) = steers.pop_front() {
-        out.push(expand_pastes(&message));
+    let messages: Vec<String> = session.state.composer().messages.drain(..).collect();
+    if !messages.is_empty() && session.state.on_screen {
+        crate::composer::delivered();
     }
-    out
-}
-
-/// The live composer as the renderer draws it.
-pub(crate) struct SteerView {
-    pub shown: crate::dictate::words::Shown,
-    pub queued: usize,
-    /// A dictation runs.
-    pub speaking: bool,
-    /// Rows in place of the footer: a running dictation's, or what the last
-    /// one left to say.
-    pub voice: Option<Vec<String>>,
-    /// The microphone is open.
-    pub open: bool,
-    /// Rows the draft takes at least.
-    pub least_rows: usize,
-}
-
-/// Snapshot of the live composer for the renderer, `width` columns wide.
-pub(crate) fn steer_snapshot(width: usize, color: bool) -> Option<SteerView> {
-    let session = active_session()?;
-    if !session.state.steer_enabled.load(Ordering::SeqCst) {
-        return None;
-    }
-    if session.state.prompt_active.load(Ordering::SeqCst) {
-        return None;
-    }
-    let queued = session.state.steers.lock().unwrap().len();
-    let voice = session.state.voice.lock().unwrap();
-    let editor = session.state.steer_buffer.lock().unwrap();
-    let mode = turn_mode().map(|(text, hex)| crate::theme::paint_hex(hex, &text, color));
-    Some(match voice.as_ref() {
-        Some(voice) => {
-            let shown = voice.shown(&editor);
-            let rows = crate::render::draft_rows(&shown.text, shown.cursor, width);
-            SteerView {
-                least_rows: voice.steady_rows(rows, width),
-                voice: Some(voice.rows(width, mode.as_deref(), color)),
-                open: voice.open(),
-                speaking: true,
-                shown,
-                queued,
-            }
-        }
-        None => SteerView {
-            voice: crate::dictate::status::after_rows(&editor.text, &editor.doubts, mode.as_deref(), width, color),
-            shown: crate::dictate::words::Shown::of(&editor),
-            open: false,
-            speaking: false,
-            least_rows: 0,
-            queued,
-        },
-    })
-}
-
-/// What replaces the live composer's footer while a `/command` is being
-/// typed: the command menu, or the line saying nothing matches.
-pub fn steer_menu_rows(width: usize, color: bool) -> Option<Vec<String>> {
-    let session = active_session()?;
-    let state = &session.state;
-    if !state.steer_enabled.load(Ordering::SeqCst) || state.prompt_active.load(Ordering::SeqCst) {
-        return None;
-    }
-    use crate::interactive::complete as composer;
-    let text = state.steer_buffer.lock().unwrap().text.clone();
-    if let Some((menu, selected)) = composer::turn_menu(&text, &mut state.menu.lock().unwrap()) {
-        return Some(composer::render_menu(&menu, selected, width, color));
-    }
-    let guess = composer::turn_unknown_command(&text)?;
-    Some(vec![composer::no_command_row(guess.as_deref(), width, color)])
+    messages.iter().map(|m| expand_pastes(m)).collect()
 }
 
 /// Steering messages queued but not yet applied, oldest first.
 pub fn queued_steers() -> Vec<String> {
-    active_session()
-        .map(|session| session.state.steers.lock().unwrap().iter().cloned().collect())
-        .unwrap_or_default()
+    active_session().map(|session| session.state.composer().messages.iter().cloned().collect()).unwrap_or_default()
 }
 
 /// True when the turn has a live raw-input session with the composer enabled.
@@ -3182,7 +2015,7 @@ pub fn steer_enabled() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::live_tests::{draft, type_keys};
+    use super::live_tests::{draft, session, type_keys};
     use super::*;
 
     fn decode(bytes: &[u8]) -> Key {
@@ -3192,6 +2025,15 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn keys_typed_before_the_composer_reach_it() {
+        let typed = |text: &str| typed_ahead_in(text.as_bytes());
+        assert_eq!(typed("fix the bug"), (None, "fix the bug".into()));
+        assert_eq!(typed("fixx\x7f it\nand\ntest"), (Some("fix it".into()), "and\ntest".into()));
+        assert_eq!(typed("é日\x1b[D!"), (None, "é!日".into()));
+        assert_eq!(typed("\n\n"), (None, String::new()));
+    }
+
     #[test]
     fn a_suspended_meccha_runs_again_after_one_fg() {
         for _ in 0..20 {
@@ -3456,11 +2298,12 @@ mod tests {
 
     #[test]
     fn large_pastes_mid_turn_become_chips() {
-        let session = InputSession::new(true);
+        let session = session();
         let big: String = (1..=20).map(|i| format!("line {i}\n")).collect();
         type_keys(&session, &[Key::Char('x'), Key::Char(' '), Key::Paste(big.clone())]);
         let (text, cursor) = draft(&session);
-        assert!(text.starts_with("x [Pasted text #") && text.ends_with(" +20 lines]"), "{text}");
+        let shown = paste::shown(&text);
+        assert!(shown.starts_with("x [Pasted text #") && shown.ends_with(" +20 lines]"), "{shown}");
         assert_eq!(cursor, text.len());
         assert_eq!(expand_pastes(&text), format!("x {}", big.trim_end()));
         // One Backspace removes the whole chip.
@@ -3475,10 +2318,10 @@ mod tests {
     fn line_editing_keys_work_in_the_live_composer_as_in_the_idle_one() {
         // Typed one by one or arriving in one burst, every readline key
         // edits the draft: `/mi` then Ctrl+U leaves nothing (and no menu).
-        let session = InputSession::new(true);
+        let session = session();
         type_keys(&session, &[Key::Char('/'), Key::Char('m'), Key::Char('i'), Key::Ctrl('u')]);
         assert_eq!(draft(&session), (String::new(), 0));
-        assert!(crate::interactive::complete::turn_menu("", &mut session.state.menu.lock().unwrap()).is_none());
+        assert!(session.state.composer().open_menu().is_none());
         type_keys(&session, &[Key::Char('a'), Key::Char(' '), Key::Char('b'), Key::Ctrl('w')]);
         assert_eq!(draft(&session).0, "a ");
         type_keys(&session, &[Key::Ctrl('a'), Key::Char('X'), Key::Ctrl('e'), Key::Char('Y'), Key::Ctrl('a'), Key::Ctrl('k')]);
@@ -3495,11 +2338,11 @@ mod tests {
     fn editing_keys_typed_while_a_dialog_opens_edit_the_draft() {
         // The dialog hands keys typed for the composer to its draft: text
         // goes in, and Ctrl+U / Backspace edit it the same way.
-        let session = InputSession::new(true);
-        session.state.steer_buffer.lock().unwrap().insert_text("/mi");
+        let session = session();
+        session.state.composer().editor.insert_text("/mi");
         session.state.edit_draft(&Key::Ctrl('u'));
         assert_eq!(draft(&session).0, "");
-        session.state.steer_buffer.lock().unwrap().insert_text("abc");
+        session.state.composer().editor.insert_text("abc");
         session.state.edit_draft(&Key::Backspace);
         assert_eq!(draft(&session).0, "ab");
         // Keys a choice list uses are not draft edits.
@@ -3513,14 +2356,24 @@ mod tests {
 
     #[test]
     fn mid_turn_arrows_move_inside_a_multiline_draft() {
-        let session = InputSession::new(true);
+        let session = session();
         type_keys(&session, &[Key::Paste("ab\ncd".into()), Key::Up, Key::Char('X')]);
         assert_eq!(draft(&session).0, "abX\ncd");
     }
 
     #[test]
+    fn a_path_at_the_start_is_a_message() {
+        for command in ["/", "/help", "/model a/b", "/project:deploy now", "/mission pause"] {
+            assert!(names_command(command), "{command}");
+        }
+        for message in ["/etc/hosts", "/tmp/build.log shows an error, why?", "/usr/ is full", "hello", "", "a /help"] {
+            assert!(!names_command(message), "{message}");
+        }
+    }
+
+    #[test]
     fn word_delete_respects_utf8() {
-        assert_eq!(delete_word_before("héllo wörld", "héllo wörld".len()), "héllo ".len());
-        assert_eq!(delete_word_before("one  ", 5), 0);
+        assert_eq!(crate::composer::editor::delete_word_before("héllo wörld", "héllo wörld".len()), "héllo ".len());
+        assert_eq!(crate::composer::editor::delete_word_before("one  ", 5), 0);
     }
 }
