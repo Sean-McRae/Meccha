@@ -85,6 +85,7 @@ pub mod term_status;
 pub mod tools;
 pub mod trail;
 pub mod ui;
+pub mod last_word;
 pub mod unseen;
 pub mod update;
 pub mod viewer;

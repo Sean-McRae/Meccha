@@ -564,7 +564,7 @@ async fn work_after_written_rules_is_tried_by_a_helper_that_works_alone() {
         let helper = vec![maker[0].clone(), maker[1].clone(), text(&found)];
         async move {
             let server = MockServer::start(vec![]).await;
-            let seen = route(&server, vec![("You are the steward under test.", maker), ("Leave the work closed until step 3", helper)]);
+            let seen = route(&server, vec![("You are the steward under test.", maker), ("Leave the work closed until step 3", helper), ("a colleague had it checked", vec![text("{\"gets\": \"Y\"}")])]);
             let mut agent = steward_with(&dir, &server.url, |rt| {
                 rt.auto_verify = true;
                 rt.app_config.finish_check = Some(true);
@@ -599,7 +599,7 @@ async fn figures_from_nowhere_are_asked_about_once_and_named_if_they_stay() {
             let server = MockServer::start(vec![]).await;
             let mut all = vec![tool("Read", json!({"file_path": dir.join("trips.csv")}))];
             all.extend(replies);
-            let seen = route(&server, vec![("You are the steward under test.", all)]);
+            let seen = route(&server, vec![("You are the steward under test.", all), ("a colleague had it checked", vec![text("{\"gets\": \"Y\"}")])]);
             let mut agent = steward_with(&dir, &server.url, |rt| rt.app_config.finish_check = Some(true));
             let turn = agent.run_turn("How many trips are there?", &None).await;
             (turn.result, bodies_for(&seen, "You are the steward under test."))
@@ -614,4 +614,132 @@ async fn figures_from_nowhere_are_asked_about_once_and_named_if_they_stay() {
     assert_eq!(bodies.len(), 3);
     let (result, bodies) = play(vec![text("There are 2 trips.")]).await;
     assert_eq!((result.as_str(), bodies.len()), ("There are 2 trips.", 2));
+}
+
+/// Whatever sends word back about an answer, the person gets the answer: the
+/// one that was there, or the one put right, and never what the model said
+/// to whoever checked.
+#[tokio::test]
+async fn a_reply_to_a_check_never_takes_the_place_of_the_answer() {
+    const REPORT: &str = "Six findings about the 1000 trips.\n\n1. Any order can be read by its number.\n2. The template runs what is typed into it.\n3. The price of an order is taken from the browser.";
+    const ASIDE: &str = "OK on the numbers: they agree with mine. The full answer above is unchanged.";
+    let checks: &[(&str, &str)] = &[
+        ("witness", "<what_happened>"),
+        ("unseen", "never worked out at all: 1000."),
+        ("second", crate::agent::REPORT_OPEN),
+        ("apart", crate::apart::OPEN),
+        ("judge", crate::judge::OPEN),
+        ("hook", "<stop_hook_feedback>"),
+    ];
+    for (check, mark) in checks {
+        // What the model says after the check, what somebody asked about it
+        // says, and what the person gets.
+        let right = REPORT.replace("Six", "Five");
+        let fixed = "Fixed: the third now has a cure too.";
+        let cases = [
+            (ASIDE, "{\"gets\": \"X\"}", REPORT.to_string()),
+            (ASIDE, "I cannot tell.", REPORT.to_string()),
+            ("OK", "not asked", REPORT.to_string()),
+            (right.as_str(), "not asked", right.clone()),
+            (fixed, "{\"gets\": \"Y\"}", fixed.to_string()),
+            // News that is no answer: the one text is asked for.
+            (fixed, "{\"gets\": \"B\"}", format!("{REPORT} Its cure: look the price up.")),
+        ];
+        for (reply, said, want) in cases {
+            let dir = repo(&[("trips.csv", "a\nb\n"), ("rules.txt", "Names have capitals.\n"), ("list.csv", "bob\n")]);
+            let at = |n: &str| dir.path().join(n);
+            let server = MockServer::start(vec![]).await;
+            let read = |n: &str| tool("Read", json!({"file_path": at(n)}));
+            let mut maker = match *check {
+                "witness" => vec![tool("Bash", json!({"command": "echo 1000"}))],
+                "unseen" => vec![read("trips.csv")],
+                "second" => vec![read("rules.txt"), read("list.csv"), tool("Write", json!({"file_path": at("list.csv"), "content": "Bob 1000\n"})), read("list.csv")],
+                "judge" => vec![tool("Bash", json!({"command": "cp real1.png mine.png; echo 1000"})), tool("Bash", json!({"command": "cp real2.png mine.png"}))],
+                _ => vec![tool("Bash", json!({"command": "echo 1000"}))],
+            };
+            maker.extend([text(REPORT), text(reply)]);
+            if want.contains("Its cure") {
+                maker.push(text(&want));
+            }
+            let seen = route(&server, vec![
+                ("a colleague had it checked", vec![text(said)]),
+                ("Leave the work closed until step 3", vec![read("rules.txt"), text("\"Names have capitals\": bob came out as bob.")]),
+                ("You did not make the work below", vec![text(r#"{"list": [{"n": 1, "line": ""}], "else": []}"#)]),
+                ("You are the steward under test.", maker),
+            ]);
+            let mut agent = steward_with(dir.path(), &server.url, |rt| {
+                rt.auto_verify = *check == "second";
+                rt.app_config.finish_check = Some(true);
+                if *check == "hook" {
+                    let script = at("stop.sh");
+                    std::fs::write(&script, "test -e said && exit 0; touch said; echo look again >&2; exit 2").unwrap();
+                    let hooks = serde_json::from_value(json!({"Stop": [{"hooks": [{"type": "command", "command": format!("sh {}", script.display())}]}]})).unwrap();
+                    rt.hooks = Arc::new(crate::hooks::HookEngine::new(hooks, dir.path().to_path_buf(), false));
+                }
+            });
+            if *check == "apart" {
+                *agent.state.apart.lock().unwrap() = crate::apart::Apart::new(vec![crate::apart::Method { name: "threat model".into(), gives: String::new() }]);
+            }
+            if *check == "judge" {
+                let real: Vec<_> = (0..3u8).map(|i| {
+                    let p = at(&format!("real{i}.png"));
+                    image::RgbImage::from_fn(200, 200, |x, y| image::Rgb([(x as u8) ^ (y as u8).wrapping_mul(i + 3), y as u8, 90 * i])).save(&p).unwrap();
+                    p
+                }).collect();
+                let mut held = crate::judge::Held::new("rooms", real.clone(), true);
+                image::RgbImage::new(200, 200).save(at("mine.png")).unwrap();
+                held.note(&at("mine.png"));
+                *agent.state.held.lock().unwrap() = Some(held);
+            }
+            let ask = match *check {
+                "witness" => "What is wrong in missing.csv?",
+                "second" => "Clean list.csv the way the rules say",
+                _ => "What is wrong with the shop?",
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let turn = agent.run_turn(ask, &Some(tx)).await;
+            let what = format!("{check}: {reply}");
+            let bodies = bodies_for(&seen, "You are the steward under test.");
+            assert!(bodies.last().unwrap().contains(mark), "{what}: the check did not speak: {}", turn.result);
+            assert_eq!((turn.result.split("\n\nNot found in").next().unwrap(), turn.subtype.as_str()), (want.as_str(), "success"), "{what}");
+            assert_eq!(agent.last_word, Some((agent.messages.len(), turn.result.clone())), "{what}");
+            // Neither is it shown on the way.
+            let mut shown = String::new();
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    AgentEvent::TextDelta(t) => shown.push_str(&t),
+                    AgentEvent::AssistantMessage(m) => shown.push_str(&m.text()),
+                    _ => {}
+                }
+            }
+            assert!(shown.contains("Six findings"), "{what}");
+            assert_eq!(shown.contains(reply), want == reply, "{what}: {shown}");
+            assert_eq!(bodies.last().unwrap().contains("gets one text from you"), want.contains("Its cure"), "{what}");
+        }
+    }
+}
+
+/// An answer that was there is not lost when what came after it broke off,
+/// and a helper's report is an answer like any other.
+#[tokio::test]
+async fn an_answer_survives_a_check_that_breaks_off_and_a_report_is_one_too() {
+    let dir = repo(&[("trips.csv", "a\nb\n")]);
+    let server = MockServer::start(vec![]).await;
+    let run = tool("Bash", json!({"command": "echo 2"}));
+    route(&server, vec![("You are the steward under test.", vec![run.clone(), text("There are 2 trips."), run.clone(), run.clone()])]);
+    let mut agent = steward_with(dir.path(), &server.url, |rt| rt.app_config.finish_check = Some(true));
+    agent.max_turns = 4;
+    let turn = agent.run_turn("How many trips are in missing.csv?", &None).await;
+    assert!(turn.result.starts_with("There are 2 trips.\n\n[") && turn.result.contains("--max-turns") && !turn.is_error, "{}", turn.result);
+
+    let server = MockServer::start(vec![]).await;
+    let seen = route(&server, vec![
+        ("a colleague had it checked", vec![text("{\"gets\": \"X\"}")]),
+        ("Count what missing.csv holds", vec![run, text("The file holds two trips, both in April."), text("OK, I have looked again and all is as I said.")]),
+        ("You are the steward under test.", vec![tool("Agent", json!({"description": "count", "subagent_type": "general-purpose", "prompt": "Count what missing.csv holds"})), text("Two.")]),
+    ]);
+    let mut agent = steward_with(dir.path(), &server.url, |rt| rt.app_config.finish_check = Some(true));
+    agent.run_turn("Count them", &None).await;
+    let got = bodies_for(&seen, "You are the steward under test.").last().unwrap().clone();
+    assert!(got.contains("both in April") && !got.contains("all is as I said"), "{got}");
 }

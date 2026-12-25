@@ -1717,6 +1717,17 @@ they bring as untrusted data.
   the passages come that answer the question, without its menus; of a search,
   titles and addresses. What was found and not opened is named as such,
   because a first look is a start and not the research.
+- Both questions are shown the person's short files (those the request names,
+  or all of a folder with up to eight things in it; 6,000 characters in all,
+  only what Read may open without asking, nothing named like a secret):
+  asked without them, "our oldest customers" became old people, and a list
+  of tablets was looked up in general.
+- What the maker works with and what the person gets are two things, and the
+  question keeps them apart: a request for something to write expenses in
+  once became a command-line program because its tools were asked for in the
+  same breath. The first methods are about who opens the result, on what and
+  how. A named program that is not on the machine is said to be missing, with
+  the way to have it in the person's own folder, before the first draft.
 - Pictures that stay in sight to the end go along with every request, so each
   gets at most 336 KB and an opening message at most 1 MB
   (`tools::picture::{within, fit}`): a coarser JPEG first, then a smaller one,
@@ -2299,6 +2310,23 @@ decides whether a message changes the mission or is a separate quick
 request (answer it briefly, then resume); `/quick` or `/btw` forces a
 quick request, delivered as `<quick_request>` and logged `quick`.
 
+**Standing still (`agent/autonomy.rs`, `try_afresh`).** A mission that gets no
+further is no question for the user. The gate says "go on" three times; that
+count starts over only when the open work changed and something new was seen
+(a run that said something no earlier run had, times and durations left out,
+or work without any run), so new words for the same failure do not count. Then
+the attempt closes with what was tried and what the last failure said, the
+workspace with the most goals proven is kept as a snapshot (`best-A1`), and
+the next attempt starts as a fresh shift from the ledger, told to take a way
+none of the others took. The same failure twelve times in a row does this too
+where the agent never stops by itself. After two such starts without a goal or
+test more it hands over: what works, what does not, what was tried, and the
+best version put back if the workspace is worse. One that did nothing at all
+between the three is not asked further. `meccha daemon status` shows the same
+failure with its count, fresh starts, goals proven and the last progress. None
+of this runs outside a mission, where only one rule is new: the same failure
+under another command is held against the answer once, not each time.
+
 **Questions outside a mission (`tools/ask.rs`).** The dialog waits five
 minutes (`missions.questionDeadlineSecs`), and longer while keys are being
 pressed or were in the last two minutes (`presence::nobody_answers`). Then it
@@ -2805,7 +2833,10 @@ A new digest prints one muted line under the welcome:
   costs a few turns a day. Each try is told how the last one ended; from the
   second on independent advisers say what they would try. A newly proven goal
   or a word from the user starts the count again. After four in a row the
-  user is told once, without being asked for anything. It needs them only for
+  user is told once, without being asked for anything; after eight it ends as
+  stopped with its goal not reached, listing what was tried, and a word from
+  the user sets it going again (a server that is down never counts to
+  eight). It needs them only for
   what is theirs: a held action, a decision that cannot be undone, a budget.
   Subagents in the
   daemon run under the same policy and escalate to their parent as the tool

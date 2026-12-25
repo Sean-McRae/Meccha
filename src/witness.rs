@@ -301,7 +301,7 @@ fn never_used(cwd: &Path, steps: &[Step], last_run: usize, ran: bool, stale: &BT
 /// The facts as the model gets them.
 pub fn message(facts: &[String]) -> String {
     format!(
-        "{OPEN}\nBefore this goes to the person, what Meccha saw happen:\n{}\nIf this means that something in the answer or the files is not right yet, put that right now (work out what was assumed, run what was changed) and then give the full answer. If it means nothing here, reply with only OK, and the answer above goes out as it is.\n</what_happened>",
+        "{OPEN}\nBefore this goes to the person, what Meccha saw happen:\n{}\nIf this means that something in the answer or the files is not right yet, put that right now (work out what was assumed, run what was changed) and then give the person the full answer: they know nothing of this message. If it means nothing here, reply with only OK, and the answer above goes out as it is.\n</what_happened>",
         facts.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n")
     )
 }

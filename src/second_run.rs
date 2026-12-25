@@ -97,6 +97,19 @@ pub struct Job {
     tried: bool,
 }
 
+/// Whether the work went out to something that answers for itself: a page, a
+/// server, another machine. What that said is seen, not worked out; asking it
+/// again proves nothing, and may do something twice.
+fn reaches_out(calls: &[(&str, &str, &Value)]) -> bool {
+    static ADDRESS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"[a-zA-Z][a-zA-Z0-9+.-]*://|\blocalhost\b|\b\d{1,3}(\.\d{1,3}){3}\b|\b[\w.-]+@[\w-]+(\.[\w-]+)+").unwrap());
+    calls.iter().any(|(_, name, input)| match *name {
+        "WebFetch" | "WebSearch" | "Browser" | "Computer" => true,
+        n if n.starts_with("mcp__") => true,
+        n if is_run(n) || n == "Write" => input.as_object().is_some_and(|o| o.values().filter_map(|v| v.as_str()).any(|t| ADDRESS.is_match(t))),
+        _ => false,
+    })
+}
+
 /// The job for the second pair of hands, when the work deserves one.
 /// `since` is when the turn began.
 pub fn job(cwd: &Path, request: &str, turn: &[Message], answer: &str, spent: Duration, since: SystemTime) -> Option<Job> {
@@ -144,7 +157,7 @@ pub fn job(cwd: &Path, request: &str, turn: &[Message], answer: &str, spent: Dur
         return Some(Job { task: trying(request, &work, &rules), tried: true });
     }
     // Work on the person's own files is a change, not an answer.
-    if !changed.is_empty() || !figures {
+    if !changed.is_empty() || !figures || reaches_out(&calls) {
         return None;
     }
     let leave = if made.is_empty() {
@@ -195,11 +208,11 @@ impl Job {
                 return None;
             }
             return Some(format!(
-                "{open}\nThe person has your answer. Somebody who knew only the request and the rules wrote down what must come out by the words, then tried your work. This came out otherwise:\n\n{report}\n\nFor each: run the case, then read the quoted words again as they stand, and what stands around them. Where your work does not do what they say, put it right and make sure that what was right still is. Where the case is wrong, leave the work as it is. If you changed something, give the full answer again; if not, reply with only OK.\n</report_after_answer>"
+                "{open}\nThe person has your answer. Somebody who knew only the request and the rules wrote down what must come out by the words, then tried your work. This came out otherwise:\n\n{report}\n\nFor each: run the case, then read the quoted words again as they stand, and what stands around them. Where your work does not do what they say, put it right and make sure that what was right still is. Where the case is wrong, leave the work as it is. If you changed something, give the person the full answer again, as if it were the first: they know nothing of this. If not, reply with only OK.\n</report_after_answer>"
             ));
         }
         (!report.is_empty()).then(|| format!(
-            "{open}\nThe person has your answer. Somebody who did not see it worked the same request out from the sources alone and got:\n\n{report}\n\nCompare number by number. Where all agree, reply with only OK. Where one differs, either of you may be wrong: open the source at the rule in question, read its words again as they stand, and decide by them, not by who said it. If your answer changes, give the full answer again; if it does not, reply with only OK.\n</report_after_answer>"
+            "{open}\nThe person has your answer. Somebody who did not see it worked the same request out from the sources alone and got:\n\n{report}\n\nCompare number by number. Where all agree, reply with only OK. Where one differs, either of you may be wrong: open the source at the rule in question, read its words again as they stand, and decide by them, not by who said it. If your answer changes, give the person the full answer again, as if it were the first: they know nothing of this. If it does not, reply with only OK.\n</report_after_answer>"
         ))
     }
 }
@@ -242,6 +255,11 @@ mod tests {
         assert!(twice.message("1. 22707.37").unwrap().contains("number by number") && twice.message(" ").is_none());
         assert!(due(ask, &sums, "We took £22,707.37.", Duration::from_secs(20)).is_none(), "quick work stays quick");
         assert!(due("How much?", &sums, "It works now.", LONG).is_none(), "no number was computed");
+        // What a running system said is seen, not worked out.
+        for command in ["curl -s http://127.0.0.1:8080/orders/104", "nc 10.0.0.5 25 < mail", "ssh me@db.example.org 'wc -l log'"] {
+            let probe = turn(&[("Bash", json!({"command": command}), "HTTP 500, price 22707.37")]);
+            assert!(due("Is my shop safe?", &probe, "Order 104 costs 22707.37 for anybody.", LONG).is_none(), "{command}");
+        }
         // A changed file is written anew, so it looks new on the disk.
         std::fs::write(dir.path().join("trips.csv"), "y").unwrap();
         let fixed = turn(&[("Edit", json!({"file_path": "trips.csv"}), "Updated trips.csv."), ("Bash", json!({"command": "x"}), "total 22707.37")]);

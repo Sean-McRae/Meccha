@@ -113,6 +113,11 @@ fn first_depth(text: &str, unit: &str) -> Option<usize> {
 /// it lines up with in a diff of old against new.
 pub fn reindent(actual: &str, old: &str, new: &str, file_unit: Option<&str>) -> String {
     let Some(file_unit) = file_unit else { return new.to_string() };
+    // Indented alike already (only a line end or a space inside differs): the
+    // guessed units may still disagree, and must not move anything.
+    if old.lines().zip(actual.lines()).all(|(o, a)| o.trim().is_empty() || lead_of(o) == lead_of(a)) {
+        return new.to_string();
+    }
     let source_unit = indent_unit(&old.lines().collect::<Vec<_>>())
         .or_else(|| indent_unit(&new.lines().collect::<Vec<_>>()))
         .unwrap_or_else(|| file_unit.to_string());
@@ -188,6 +193,14 @@ pub fn reindent(actual: &str, old: &str, new: &str, file_unit: Option<&str>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_that_only_lacks_the_last_line_end_keeps_its_indentation() {
+        // The file's smallest indentation is no unit of it: one line of a comment.
+        let content = "\"\"\"\n  usage\n\"\"\"\ndef f():\n    for a in b:\n        g(a)\n    return b";
+        let edit = rewrite(content, "        g(a)\n    return b\n", "        g(a)\n    return b\n\n# sizes\nW = 142\ndef h():\n    pass\n").unwrap();
+        assert_eq!(content.replacen(&edit.old, &edit.new, 1), format!("{content}\n\n# sizes\nW = 142\ndef h():\n    pass\n"));
+    }
 
     #[test]
     fn a_unique_indentation_mismatch_is_applied_and_reindented() {
