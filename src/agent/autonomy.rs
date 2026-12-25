@@ -41,6 +41,12 @@ pub(super) fn verdict_label(verdict: &harness::AuditVerdict) -> &'static str {
     }
 }
 
+/// Other approaches tried in one turn when the work stands still.
+pub(super) const FRESH_STARTS: usize = 2;
+/// The same failure this often in a row, with nothing new between, is
+/// standing still even where the agent never stops by itself.
+pub(super) const STANDING: u64 = 12;
+
 impl Agent {
     pub(super) fn knobs(&self) -> Knobs {
         Knobs::for_runtime(&self.runtime, &self.model)
@@ -195,6 +201,66 @@ impl Agent {
         self.emit_tx(tx, AgentEvent::Notice(format!("Oracles validated by running them · {}", summary.join(", "))));
     }
 
+    /// The work stands still: close the attempt, keep the best version, and
+    /// give the message that begins another one, or after [`FRESH_STARTS`]
+    /// of them the one that hands over. `None` once that was sent as well.
+    pub(super) async fn try_afresh(&self, tx: &Option<UnboundedSender<AgentEvent>>, final_text: &str) -> Option<String> {
+        let k = self.knobs().attempt_summaries;
+        let (proven, tests, best, begun, next) = {
+            let guard = self.state.mission.lock().unwrap();
+            let a = &guard.as_ref()?.autonomy;
+            (guard.as_ref()?.done_criteria(), guard.as_ref()?.measured.best_passed.values().sum::<u64>(), a.best.clone(), a.fresh_starts, format!("best-A{}", a.attempts.len() + 1))
+        };
+        let further = best.as_ref().is_some_and(|b| proven > b.proven || tests > b.tests);
+        let kept = if best.is_none() || further {
+            let (session, cwd, name) = (self.session_dir.clone(), self.runtime.cwd.clone(), next);
+            let taken = tokio::task::spawn_blocking(move || crate::code::checkpoint::save(&session, &cwd, &name).map(|_| name)).await;
+            Some(attempts::Best { name: taken.ok().and_then(Result::ok).unwrap_or_default(), proven, tests })
+        } else {
+            best
+        };
+        let begun = if further { 0 } else { begun };
+        let prompt = {
+            let mut guard = self.state.mission.lock().unwrap();
+            let m = guard.as_mut()?;
+            m.autonomy.best = kept;
+            m.autonomy.fresh_starts = begun + 1;
+            m.measured.standing = 0;
+            if begun > FRESH_STARTS {
+                return None;
+            }
+            let tokens = m.ext.tokens_used;
+            let closed = attempts::close_stalled(m, final_text, tokens);
+            if begun == FRESH_STARTS {
+                attempts::hand_over_prompt(m, k)
+            } else {
+                m.status = "active".into();
+                m.autonomy.stalled = true;
+                m.autonomy.retry_pending = true;
+                attempts::afresh_prompt(m, &closed, k)
+            }
+        };
+        self.emit_tx(tx, AgentEvent::Notice(if begun == FRESH_STARTS { "Several attempts got no further · handing over the best version".to_string() } else { "No further this way · beginning again with another approach".to_string() }));
+        let _ = self.persist_harness_state();
+        Some(prompt)
+    }
+
+    /// What is still open, what was tried, and where the best version is.
+    pub(super) fn stalled_note(&self, open: &[String]) -> String {
+        let mut out = harness::finish_with_open_note(open);
+        if let Some(m) = self.state.mission.lock().unwrap().as_ref() {
+            let tried = attempts::ground_lines(m, self.knobs().attempt_summaries);
+            if !tried.is_empty() {
+                out.push_str(&format!("What was tried:\n- {}\n", tried.join("\n- ")));
+            }
+            if let Some(best) = m.autonomy.best.as_ref().filter(|b| b.proven > m.done_criteria()) {
+                out.push_str(&best.line(m));
+                out.push('\n');
+            }
+        }
+        out
+    }
+
     /// A fresh shift for the next attempt (when the history is big enough
     /// for a fresh start to matter): the whole history becomes ground
     /// truth, with the attempt summaries in it.
@@ -204,7 +270,7 @@ impl Agent {
         if history < floor || self.messages.len() <= 2 {
             return;
         }
-        self.emit_tx(tx, AgentEvent::Notice("Attempt closed by a failing check · the next attempt starts as a fresh shift from ground truth".to_string()));
+        self.emit_tx(tx, AgentEvent::Notice("Attempt closed · the next one starts as a fresh shift from ground truth".to_string()));
         self.emit_tx(tx, AgentEvent::Compacting);
         let outcome = self.compact_internal("attempt", tx, true).await;
         let summarized = outcome.as_deref().ok().and_then(compacted_count).unwrap_or(0);
@@ -222,7 +288,10 @@ impl Agent {
             return feedback;
         }
         let knobs = self.knobs();
-        let k = attempts::team_size(&knobs, &swarm::snapshot());
+        // Side by side only after a check failed: that is what tells the
+        // members apart.
+        let stalled = self.state.mission.lock().unwrap().as_mut().is_some_and(|m| std::mem::take(&mut m.autonomy.stalled));
+        let k = if stalled { 1 } else { attempts::team_size(&knobs, &swarm::snapshot()) };
         let team = if k > 1 { self.run_attempt_team(tx, k, &knobs).await } else { None };
         self.attempt_shift(tx).await;
         match team {

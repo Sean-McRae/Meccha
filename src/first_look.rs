@@ -61,7 +61,8 @@ const SYSTEM: &str = "Somebody is about to do the request below. Before the work
 Look up the real thing the result will be held against:
 - what it must resemble, imitate, belong with, replace or work with: the thing itself, not a guide about making things like it;
 - how the best current work of this kind looks, reads or is built, when the person wants something made and names no example;
-- facts that decide the result and can be wrong or out of date: versions, interfaces, prices, rules, dates, people, events.
+- facts that decide the result and can be wrong or out of date: versions, interfaces, prices, rules, dates, people, events;
+- for a question of what is known, disputed, recommended or true out in the world: the newest findings and what was corrected since, however well it seems to be known.
 
 Nothing has to be looked up when everything it needs is in the request, the conversation or the person's own files: most questions about their files, fixes, renames, small edits, small programs with ordinary tools, and talk.
 
@@ -69,6 +70,7 @@ Reply with only JSON:
 {\"hard\": false, \"look\": [{\"for\": \"what to see or learn, in a few words\", \"alone\": \"\", \"search\": \"the search\", \"originals\": [\"a search\", \"another\", \"a third\"], \"pictures\": true}], \"made\": \"\"}
 - \"hard\": true when an ordinary attempt would come out only passable: something made whose quality shows, or something to solve, decide or find out that takes a method. false for plain questions, fixes, renames, small edits and talk.
 - \"made\": only when something is to be made whose quality counts and that is not ordinary code or text: one search for how the people who get the best results make this kind of thing today, whatever they make it with: the whole way of working, its programs, models and materials. Else \"\".
+- Where files are shown, search for what they are about, by the exact things named in them, not for the subject in general.
 - Only what the request itself asks for: nothing for extras, variants or later steps nobody mentioned.
 - Usually one, at most 4. When something is made, the first is the part of it that people will look at or test hardest: that part itself, not the setting it stands in. Then one more for each other thing they will look at just as closely, if there are any: who is in it, what it is about, the place it happens in. \"alone\", for that one: how it is seen or tested by itself while it is being made, in a few words; else \"\". {\"hard\": false, \"look\": [], \"made\": \"\"} when there is nothing.
 - \"pictures\": true whenever the thing, or what will be made, is something people look at: drawn, designed, rendered, built or laid out. Then add \"originals\": three short searches for places that keep many originals of exactly that part, each a different kind of place and in different words: a complete list or database of them, an archive or collection of the files themselves, a wiki or gallery page. For something built in space, one of the three asks for the same one from all its sides: front, side, back, drawings with measures. Not reviews; screenshots only when what will be made is itself a scene, a page or a screen: then the best finished ones of its kind are the originals.
@@ -79,9 +81,9 @@ Reply with only JSON:
 const CRAFT: &str = "Somebody is about to do the request below. You are the expert in its field. Before the work starts, you say what the best at it do that an ordinary attempt does not. You know this: answer right away, the work itself comes later.
 
 Reply with only JSON:
-{\"supplies\": [{\"what\": \"what it is\", \"search\": \"where it is\"}], \"methods\": [{\"gives\": \"what the person will notice\", \"method\": \"its name in the field\", \"search\": \"how it is done\"}]}
-- \"supplies\": what whoever does this best has open in front of them before starting. For something made: the program or instrument it is really made with (one that people of the trade use, that can be driven from a terminal and costs nothing), never a finished piece to put in: the work is made from nothing, by the maker. And what they keep looking at while making it: drawings with measures, photographs of the real thing from every side, recordings to listen to. For something found out, decided, solved or repaired: the records, standards, measurements and test cases nobody serious works without. Each with a search for the place that has it, for whatever will be looked at closest first. At most 4; else [].
-- \"methods\": when something is to be made, solved or found out that an ordinary attempt would do only passably: what sets the best results of this kind apart, the most telling first: as many as make a difference that shows, a few for something small, a dozen for something large. The person says what they want to get or feel, and mostly does not know what brings it about; you do. \"gives\": the difference it makes, in plain words. \"method\": the exact name that people who do this for a living use for what produces it: something that can be carried out, never a quality (professional, clean, stunning, thorough name nothing anybody can do). \"search\": how it is done with the means this work will use. Cover each part of it: what an ordinary attempt would leave out, fake or get wrong there, and what cures that. Do not forget the hardest part, and how the result is proved right. Else [].
+{\"supplies\": [{\"what\": \"what it is\", \"search\": \"where it is\", \"run\": \"\", \"get\": \"\"}], \"methods\": [{\"gives\": \"what the person will notice\", \"method\": \"its name in the field\", \"search\": \"how it is done\"}]}
+- \"supplies\": what whoever does this best has open in front of them before starting. For something made: the program or instrument it is really made with (one that people of the trade use, that costs nothing and that the maker can drive without a screen), never a finished piece to put in: the work is made from nothing, by the maker. It is the maker's tool and says nothing about what the person receives. \"run\": the command that starts it, if it is a program, else \"\"; \"get\": how to have it for nothing in a folder of one's own, without rights over the machine. And what they keep looking at while making it: drawings with measures, photographs of the real thing from every side, recordings to listen to. For something found out, decided, solved or repaired: the records, standards, measurements and test cases nobody serious works without. Each with a search for the place that has it, for whatever will be looked at closest first. Only what this very request needs; [] where a pen would do. At most 4.
+- \"methods\": when something is to be made, solved or found out that an ordinary attempt would do only passably: what sets the best results of this kind apart, the most telling first: as many as make a difference that shows, a few for something small, a dozen for something large. The person says what they want to get or feel, and mostly does not know what brings it about; you do. \"gives\": the difference it makes, in plain words. \"method\": the exact name that people who do this for a living use for what produces it: something that can be carried out, never a quality (professional, clean, stunning, thorough name nothing anybody can do). \"search\": how it is done with the means this work will use. Begin with whoever will use the result: who they are, on what device, when and how they open it, what they do with it first. Unless they said otherwise, what they get opens with a click where they are, with nothing to install, type or know. Then cover each part of it: what an ordinary attempt would leave out, fake or get wrong there, and what cures that. Do not forget the hardest part, and how the result is proved right. Else [].
 - Keep each entry to one line. {\"methods\": [], \"supplies\": []} for questions with a plain answer, fixes, renames, small edits and talk. Never private details in a search: no paths, keys, personal names of private people, or the person's own data.";
 
 /// Asked with the first list in sight: a model that has just named what came
@@ -114,6 +116,37 @@ fn files(cwd: &std::path::Path) -> String {
         (_, 0) => format!("In the person's folder, for whoever does the work to read: {}\n", names.join(", ")),
         (_, n) => format!("In the person's folder, for whoever does the work to read: {} and {n} more\n", names.join(", ")),
     }
+}
+
+/// Characters of given files shown to the side questions, and up to how many
+/// things in a folder all of them count as given.
+const GIVEN: usize = 6_000;
+const FEW: usize = 8;
+
+/// What the person put there for this request, where it is short: files the
+/// request names, or all of a folder with little in it. A question about a
+/// letter or a list is asked in general by who does not know what it says.
+fn given(ctx: &ToolContext, prompt: &str) -> String {
+    let mut all: Vec<PathBuf> = std::fs::read_dir(&ctx.cwd).into_iter().flatten().flatten().map(|e| e.path()).take(400).collect();
+    all.retain(|p| p.file_name().is_some_and(|n| !n.to_string_lossy().starts_with('.')));
+    all.sort();
+    let few = all.len() <= FEW;
+    let mut out = String::new();
+    for path in all {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let small = std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0 && m.len() as usize <= GIVEN);
+        if !small || !(few || prompt.contains(&name)) || crate::security::secrets::secret_name(&name) {
+            continue;
+        }
+        if !matches!(ctx.permissions.check("Read", &json!({"file_path": path.display().to_string()})), crate::permissions::Decision::Allow) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        if out.len() + text.len() <= GIVEN {
+            out.push_str(&format!("<file name=\"{name}\">\n{}\n</file>\n", text.trim()));
+        }
+    }
+    out
 }
 
 /// How many pages are offered for opening.
@@ -287,9 +320,30 @@ fn methods(reply: &str) -> Vec<Method> {
     named(reply, "methods", "method", 24)
 }
 
-/// What the best take ready instead of making it from nothing.
-fn supplies(reply: &str) -> Vec<Method> {
-    named(reply, "supplies", "what", 6)
+/// What the best take ready instead of making it from nothing, and what is
+/// known about having it here.
+fn supplies(reply: &str) -> Vec<(Method, String)> {
+    let all = object(reply).unwrap_or_default();
+    let text = |item: &Value, k: &str| item[k].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>();
+    named(reply, "supplies", "what", 6).into_iter().map(|m| {
+        let item = all["supplies"].as_array().into_iter().flatten().find(|i| text(i, "what").eq_ignore_ascii_case(&m.name)).cloned().unwrap_or_default();
+        let here = at_hand(&text(&item, "run"), &text(&item, "get"));
+        (m, here)
+    }).collect()
+}
+
+/// Whether a program named as a means is on this machine, and how to have it
+/// if not: found out later, a maker settles for something lesser.
+fn at_hand(run: &str, get: &str) -> String {
+    let program = run.split_whitespace().next().unwrap_or("");
+    if program.is_empty() || !program.chars().all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c)) {
+        return String::new();
+    }
+    match crate::tools::sandbox::which(program) {
+        Some(path) => format!("\n  Here: {}", path.display()),
+        None if get.is_empty() => format!("\n  The command {program} was not found here. If it can be had for nothing in a folder of the person's, get it before the first draft."),
+        None => format!("\n  The command {program} was not found here. Before the first draft, not after it: {get}"),
+    }
 }
 
 fn named(reply: &str, list: &str, called: &str, most: usize) -> Vec<Method> {
@@ -313,7 +367,7 @@ const METHOD_TEXT: usize = 900;
 const IN_HAND: usize = 2;
 
 const APART: &str = "What sets the best of this kind apart, by the names the field uses. Worked out for this request, which need not have named any of it. Take what serves it, leave what does not, add what is missing; read up on one before you build on it, and see that the result really has it. This list was made before there was a result. Once there is one, go on the same way: look at it as the expert who sees it for the first time, say what is wrong with it first, name the method that cures that, do it, look again.\n";
-const TAKEN: &str = "What the best at this work with and look at, with where a search says it is. Use the real instrument for the parts people look at closest: a shape, a surface or a sound made in the program the trade makes it with has a finish that code written by hand, out of plain shapes, does not reach. See what is on this machine first; Plugins finds what drives a program well. Look at the real thing from every side and measure it while making yours. Unless the person asked for ready-made parts, what is delivered is made here, from nothing.\n";
+const TAKEN: &str = "What the best at this work with and look at, with where a search says it is. Use the real instrument for the parts people look at closest: a shape, a surface or a sound made in the program the trade makes it with has a finish that code written by hand, out of plain shapes, does not reach. See what is on this machine first; Plugins finds what drives a program well. What is missing and free belongs into a folder of the person's before the first draft: with a lesser means the whole work stays lesser. These are your tools; what the person gets is something else, and opens for them with a click. Look at the real thing from every side and measure it while making yours. Unless the person asked for ready-made parts, what is delivered is made here, from nothing.\n";
 
 fn by_name(list: &[Method], found: impl Fn(usize) -> String) -> String {
     let line = |(i, m): (usize, &Method)| format!("- {}{}{}", m.name, if m.gives.is_empty() { String::new() } else { format!(": {}", m.gives) }, found(i));
@@ -352,16 +406,17 @@ async fn craft(ctx: &ToolContext, methods: Vec<Method>, board: &Board, best: Bes
 }
 
 /// What the best take ready, and the first places a search names for it.
-async fn supplied(ctx: &ToolContext, supplies: Vec<Method>, best: Best<'_>) {
+async fn supplied(ctx: &ToolContext, supplies: Vec<(Method, String)>, best: Best<'_>) {
     if supplies.is_empty() {
         return;
     }
-    best.set(by_name(&supplies, |_| String::new()), "", None);
+    let (supplies, here): (Vec<Method>, Vec<String>) = supplies.into_iter().unzip();
+    best.set(by_name(&supplies, |i| here[i].clone()), "", None);
     let places = Mutex::new(vec![String::new(); supplies.len()]);
     searched(ctx, &supplies, |i, output| places.lock().unwrap()[i] = results(&output, 2, 0).lines().map(|l| format!("\n  {l}")).collect()).await;
     let places = places.into_inner().unwrap();
     if places.iter().any(|p| !p.is_empty()) {
-        best.set(by_name(&supplies, |i| places[i].clone()), "", None);
+        best.set(by_name(&supplies, |i| format!("{}{}", here[i], places[i])), "", None);
     }
 }
 
@@ -431,20 +486,26 @@ fn sights(output: &str) -> String {
 /// The request as both questions are asked about it.
 fn question(ctx: &ToolContext, model: &str, system: &str, prompt: &str, recent: &[Message]) -> ChatRequest {
     let clipped: String = prompt.chars().take(6_000).collect();
-    let user = format!("<context>\nToday is {}.\n{}{}</context>\n<request>\n{clipped}\n</request>", chrono::Local::now().format("%Y-%m-%d"), files(&ctx.cwd), crate::polish::context_from(&ctx.cwd, recent));
+    let user = format!("<context>\nToday is {}.\n{}{}</context>\n<request>\n{clipped}\n</request>", chrono::Local::now().format("%Y-%m-%d"), files(&ctx.cwd) + &given(ctx, prompt), crate::polish::context_from(&ctx.cwd, recent));
     // Room to think and still finish: an answer cut off costs a second one.
     ChatRequest::new(model, system, vec![Message::user_text(user)], Vec::new(), 16_000)
 }
 
 /// What sets the best apart, and what they take ready.
-async fn expert(ctx: &ToolContext, request: ChatRequest, board: &Board, [apart, taken]: [Best<'_>; 2]) {
-    let Some(reply) = answered(ctx, request.clone(), None).await else { return };
+async fn expert(ctx: &ToolContext, prompt: &str, request: ChatRequest, board: &Board, [apart, taken]: [Best<'_>; 2]) {
+    // The same answer says whether this is work without a finish.
+    let mut first = request.clone();
+    first.system.push_str(crate::practice::ASK);
+    if let Some(Block::Text { text }) = first.messages.last_mut().and_then(|m| m.content.last_mut()) {
+        text.push_str(&crate::practice::listed(&ctx.config_dir));
+    }
+    let Some(reply) = answered(ctx, first, None).await else { return };
     let (methods, supplies) = (methods(&reply), supplies(&reply));
+    crate::practice::heard(ctx, &object(&reply).unwrap_or_default(), prompt, &request.model);
+    crate::practice::named(ctx, methods.iter().map(|m| m.name.clone()));
     *ctx.state.apart.lock().unwrap() = crate::apart::Apart::new(to_hold(&methods));
     let more = lacking(ctx, request, methods.clone(), board);
-    let hands = if supplies.is_empty() { None } else { board.to_make() };
-    let make = async { if let Some(best) = hands { makers(ctx, best).await } };
-    tokio::join!(craft(ctx, methods, board, apart), supplied(ctx, supplies, taken), make, more);
+    tokio::join!(craft(ctx, methods, board, apart), supplied(ctx, supplies, taken), more);
 }
 
 /// The methods as the finish is held against them.
@@ -1106,7 +1167,7 @@ fn begin<'a>(ctx: &'a ToolContext, board: &'a Board, prompt: &'a str, value: &Va
     }
     if wanted {
         if let Some(request) = begun.method.take() {
-            work.push(Box::pin(expert(ctx, request, board, board.names())));
+            work.push(Box::pin(expert(ctx, prompt, request, board, board.names())));
         }
     }
 }
@@ -1262,9 +1323,9 @@ impl Looking {
     /// worth a question now, where it was not asked with the rest.
     pub fn under_way(&mut self) {
         if let Some((ctx, request)) = self.waiting.take() {
-            let board = self.board.clone();
+            let (board, prompt) = (self.board.clone(), self.prompt.clone());
             self.task = Some(tokio::spawn(async move {
-                expert(&ctx, request, &board, board.names()).await;
+                expert(&ctx, &prompt, request, &board, board.names()).await;
                 board.change(|s| s.over = true);
             }));
         }
@@ -1383,7 +1444,7 @@ pub(crate) mod tests {
     #[test]
     fn an_answer_cut_off_keeps_its_whole_entries() {
         let cut = r#"{"supplies": [{"what": "a \"real\" {thing}", "search": "where"}], "methods": [{"gives": "x", "method": "one", "search": "how"}, {"gives": "y", "method": "tw"#;
-        assert_eq!(supplies(cut)[0].name, "a \"real\" {thing}");
+        assert_eq!(supplies(cut)[0].0.name, "a \"real\" {thing}");
         assert_eq!(methods(cut).iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["one"]);
         assert!(object("{\"supplies\": [{\"what\"").is_none());
     }
@@ -1394,7 +1455,7 @@ pub(crate) mod tests {
         assert_eq!(got.len(), 2, "{got:?}");
         assert_eq!((got[0].gives.as_str(), got[0].search.as_str(), got[1].name.as_str()), ("counts without listing", "transfer matrix tilings", "Burnside's lemma"));
         let taken = supplies(r#"{"supplies": [{"what": "scanned stone", "search": "stone scans free"}, {"what": "what it is", "search": "where it is"}]}"#);
-        assert!(taken.len() == 1 && taken[0].name == "scanned stone" && taken[0].search == "stone scans free");
+        assert!(taken.len() == 1 && taken[0].0.name == "scanned stone" && taken[0].0.search == "stone scans free");
         assert!(methods("{\"look\": []}").is_empty() && methods("no").is_empty() && methods("{\"methods\": \"x\"}").is_empty());
     }
 
@@ -1630,6 +1691,36 @@ pub(crate) mod tests {
         assert_eq!(more, of(&["Bent-rib frame with a collapsing hoop", "Diffuse edge light"]));
     }
 
+    #[tokio::test]
+    async fn a_short_given_file_is_read_before_anybody_asks_about_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let put = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        put("letter.txt", "to our oldest customers");
+        put("long.txt", &"x".repeat(GIVEN + 1));
+        put(".hidden", "nobody's business");
+        put("api_key.txt", "nor this");
+        let ctx = ctx_at(dir.path(), "http://127.0.0.1:9");
+        let asked = |prompt: &str| question(&ctx, "m", SYSTEM, prompt, &[]).messages[0].content.iter().map(|b| format!("{b:?}")).collect::<String>();
+        let text = asked("put it into German");
+        assert!(text.contains("to our oldest customers") && !text.contains("xxxx") && !text.contains("business") && !text.contains("nor this"), "{text}");
+        // In a folder with much in it only what the request names.
+        for n in 0..FEW {
+            put(&format!("m{n}.rs"), "fn main() {}");
+        }
+        assert!(!asked("put it into German").contains("<file"));
+        let text = asked("put letter.txt into German");
+        assert!(text.contains("to our oldest customers") && !text.contains("fn main"), "{text}");
+    }
+
+    #[test]
+    fn a_means_that_is_missing_is_said_with_the_way_to_get_it() {
+        let all = supplies(r#"{"supplies": [{"what": "a shell", "search": "s", "run": "sh -c x", "get": "y"}, {"what": "none"}, {"what": "a kiln", "run": "no-such-kiln-7", "get": "unpack it in ~/kiln"}, {"what": "photographs", "search": "p", "run": ""}, {"what": "odd", "run": "../x;y"}]}"#);
+        let of = |name: &str| all.iter().find(|(m, _)| m.name == name).unwrap().1.clone();
+        assert!(of("a shell").contains("Here: /"), "{all:?}");
+        assert!(of("a kiln").contains("no-such-kiln-7 was not found here") && of("a kiln").ends_with("unpack it in ~/kiln"), "{all:?}");
+        assert_eq!((of("photographs"), of("odd"), all.len()), (String::new(), String::new(), 4));
+    }
+
     const SEVEN: [&str; 7] = ["lamination", "ribbing", "varnish", "tassel", "footring", "papercut", "hinge"];
 
     /// A look whose first list has `count` names; `more` is the second answer.
@@ -1733,13 +1824,8 @@ pub(crate) mod tests {
             } else {
                 assert!(!look.board.state.lock().unwrap().over && text.contains("More is being looked up"), "{text}");
             }
-            // The first answer does not wait for the second question to leave.
-            let asked = async {
-                while asked_more(&server).is_empty() {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            };
-            assert!(tokio::time::timeout(Duration::from_secs(20), asked).await.is_ok());
+            let asked = async { while asked_more(&server).is_empty() { tokio::time::sleep(Duration::from_millis(10)).await } };
+            tokio::time::timeout(Duration::from_secs(20), asked).await.expect("the second question was asked");
         }
     }
 

@@ -150,6 +150,8 @@ pub struct CacheMonitor {
 #[derive(Default)]
 struct Learned {
     rejected: BTreeSet<String>,
+    /// The same by model.
+    refused: BTreeSet<(String, String)>,
     /// Signatures of thinking the server no longer takes back.
     stale_thinking: BTreeSet<String>,
     windows: HashMap<String, usize>,
@@ -521,10 +523,23 @@ impl Registry {
 
     /// A body field Meccha added on its own that the server refused.
     pub fn reject(&self, field: &str, model: &str) {
-        self.learned.lock().unwrap().rejected.insert(field.to_string());
+        {
+            let mut learned = self.learned.lock().unwrap();
+            learned.rejected.insert(field.to_string());
+            learned.refused.insert((model.to_string(), field.to_string()));
+        }
         let field = field.to_string();
         self.observe(model, move |e| {
             e.rejected_fields.insert(field.clone());
+        });
+    }
+
+    /// Send again what was refused for a reason that may have been another.
+    pub fn allow(&self, field: &str, model: &str) {
+        self.learned.lock().unwrap().rejected.remove(field);
+        let field = field.to_string();
+        self.observe(model, move |e| {
+            e.rejected_fields.remove(&field);
         });
     }
 
@@ -539,6 +554,13 @@ impl Registry {
 
     pub fn stale_thinking(&self) -> BTreeSet<String> {
         self.learned.lock().unwrap().stale_thinking.clone()
+    }
+
+    /// What was refused for this model, now or in an earlier session.
+    pub fn refused(&self, model: &str, resolved: &Resolved) -> BTreeSet<String> {
+        let learned = self.learned.lock().unwrap();
+        let now = learned.refused.iter().filter(|(m, _)| m == model).map(|(_, f)| f.clone());
+        now.chain(resolved.profile.request.drop_fields.iter().cloned()).collect()
     }
 
     pub fn is_rejected(&self, field: &str) -> bool {

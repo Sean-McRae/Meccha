@@ -18,6 +18,8 @@ enum What {
     Note(PathBuf, String),
     /// How something was done that a check proved.
     Method(PathBuf),
+    /// A field that was studied and practised.
+    Practice(PathBuf),
     /// A skill that waits to be taken up.
     Skill(String, PathBuf),
     /// A file of instructions.
@@ -27,7 +29,7 @@ enum What {
 impl What {
     fn path(&self) -> PathBuf {
         match self {
-            What::Lesson(path, _) | What::Method(path) | What::Skill(_, path) | What::File(path) => path.clone(),
+            What::Lesson(path, _) | What::Method(path) | What::Practice(path) | What::Skill(_, path) | What::File(path) => path.clone(),
             What::Note(root, rel) => root.join(rel),
         }
     }
@@ -136,6 +138,11 @@ fn collect(agent: &Agent) -> Vec<Item> {
         items.push(Item { section: WORKED, text: clean(&method.request), detail, look, what: What::Method(memory::methods::path(&root, &method.id)) });
     }
 
+    let root = crate::practice::root(config_dir);
+    for record in crate::practice::all(&root) {
+        items.push(Item { section: WORKED, text: clean(&record.title()), detail: joined(&["practised", &day(&record.updated)]), look: false, what: What::Practice(crate::practice::path(&root, &record.id)) });
+    }
+
     // What loaded at the start, and what was written since.
     let mut files: Vec<PathBuf> = agent.runtime.loaded.memory_files.iter().map(PathBuf::from).collect();
     for name in ["MECCHA.md", "AGENTS.md", ".meccha/MECCHA.md", ".meccha/memory/INDEX.md", "MECCHA.local.md"] {
@@ -184,7 +191,12 @@ fn reading(item: &Item, cwd: &Path, width: usize, color: bool) -> (String, Vec<S
         lines.push(format!("  {}", muted(&joined(&[&clean(&method.model), &took, &day(&method.ts)]))));
         return ("What worked".into(), lines);
     }
-    if let What::Lesson(_, lesson) = &item.what {
+    if let What::Practice(path) = &item.what {
+        let Some(record) = crate::practice::load(path) else { return ("Gone".into(), lines) };
+        for line in record.page().lines() {
+            lines.extend(if line.trim().is_empty() { vec![String::new()] } else { wrapped(line, theme::TEXT) });
+        }
+    } else if let What::Lesson(_, lesson) = &item.what {
         lines.extend(wrapped(&lesson.lesson, theme::TEXT));
         lines.push(String::new());
         lines.extend(wrapped(&item.detail, theme::MUTED));
@@ -311,6 +323,12 @@ impl<'a> MemoryPage<'a> {
                     }
                     Ok(())
                 })
+            }
+            What::Practice(path) => {
+                // The files of its best versions go with it, and come back with it.
+                let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+                let files = crate::practice::files(&dir);
+                self.change(said, files, move |_| Ok(std::fs::remove_dir_all(&dir)?))
             }
             What::Method(path) | What::Skill(_, path) => self.change(said, vec![path.clone()], move |_| Ok(std::fs::remove_file(&path)?)),
             What::File(_) => self.notice = "This is a file of its own: e opens it".to_string(),
@@ -461,7 +479,7 @@ impl Page for MemoryPage<'_> {
             match item.map(|i| &i.what) {
                 Some(What::Lesson(..)) => keys.extend([("enter", "read"), ("e", "edit"), ("d", "forget")]),
                 Some(What::Note(..)) => keys.extend([("enter", "read"), ("e", "edit"), ("d", "forget")]),
-                Some(What::Method(..)) => keys.extend([("enter", "read"), ("d", "forget")]),
+                Some(What::Method(..) | What::Practice(..)) => keys.extend([("enter", "read"), ("d", "forget")]),
                 Some(What::Skill(..)) => keys.extend([("a", "take it up"), ("enter", "read"), ("d", "drop")]),
                 Some(What::File(..)) => keys.extend([("enter", "read"), ("e", "edit")]),
                 None => {}
@@ -544,7 +562,7 @@ impl Page for MemoryPage<'_> {
                     editor.set(lesson.lesson.clone());
                     self.editor = Some(editor);
                 }
-                Some(What::Method(_)) => self.notice = "This is what happened, so it is not edited: d forgets it".to_string(),
+                Some(What::Method(_) | What::Practice(_)) => self.notice = "This is what happened, so it is not edited: d forgets it".to_string(),
                 Some(what) if crate::composer::editor_program().is_some() => {
                     self.edit = Some(what.path());
                     return false;

@@ -1582,10 +1582,10 @@ tool result tells the model exactly how to get more.
   hooks, the transcript and the screen see the tool itself. It joins the list
   when the history is rewritten.
 - **Cache breakpoints.** Anthropic-protocol requests carry `cache_control`
-  on the last tool, the system prompt and the newest message's last block
-  when `provider.prompt_cache` is on (default: on
-  for api.anthropic.com only; other servers reuse common prefixes on their
-  own and some reject unknown fields).
+  on the last tool, the system prompt, the newest message and the message
+  the request before ended with (default: on for every server that speaks
+  the protocol, gateways included; a server that refuses the field gets
+  none from then on; `provider.prompt_cache: false` leaves them out).
 - **Cache metrics.** Usage is stored Anthropic-style (`input_tokens`
   excludes cache reads): OpenAI `prompt_tokens_details.cached_tokens` and
   llama.cpp `timings.cache_n` are both read. `--verbose` prints a muted
@@ -1717,6 +1717,17 @@ they bring as untrusted data.
   the passages come that answer the question, without its menus; of a search,
   titles and addresses. What was found and not opened is named as such,
   because a first look is a start and not the research.
+- Both questions are shown the person's short files (those the request names,
+  or all of a folder with up to eight things in it; 6,000 characters in all,
+  only what Read may open without asking, nothing named like a secret):
+  asked without them, "our oldest customers" became old people, and a list
+  of tablets was looked up in general.
+- What the maker works with and what the person gets are two things, and the
+  question keeps them apart: a request for something to write expenses in
+  once became a command-line program because its tools were asked for in the
+  same breath. The first methods are about who opens the result, on what and
+  how. A named program that is not on the machine is said to be missing, with
+  the way to have it in the person's own folder, before the first draft.
 - Pictures that stay in sight to the end go along with every request, so each
   gets at most 336 KB and an opening message at most 1 MB
   (`tools::picture::{within, fit}`): a coarser JPEG first, then a smaller one,
@@ -1791,6 +1802,48 @@ pass, the harness writes down what it saw: the request, the steps in order,
 the ones that failed and what proved the result. No model is asked. The
 closest one is given once with similar work later, for any model, and is
 settled by the checks of that turn. Local files, secrets replaced.
+
+**Practice (`src/practice.rs`, `src/agent/practice.rs`).** Some requests have
+no finished, only better: a record, a score, an error, a price, how much was
+found. Measured on such tasks, a strong model worked from memory though the
+method that holds the record had been named to it, looked nothing up,
+stopped at half the time given and wrote down itself what it would do next.
+So for these, and only these:
+
+- The first look's question about the best also says whether the request is
+  of this kind, its field, its measure, the minutes the person gave, and
+  which earlier work was the same field (the list of fields goes with the
+  question, so the match does not depend on the wording). Everything else
+  gets `null` and none of what follows.
+- **Study.** A helper finds the best published result and reads the source
+  of it to the end, downloads code or data, tries the core on a case with a
+  known answer and reports BEST KNOWN, WAY, TEST CASE, TRIED, TRAPS, FILES,
+  each with its address. The maker sets up the measurement meanwhile. Where
+  the server runs one agent at a time, the study goes first.
+- **Score** (tool, loaded for this work, ToolSearch otherwise) runs one
+  measurement per try, through the same check as Bash, and writes down what
+  was tried, where the idea is from and what it brought. `check` runs the
+  measurement on a known case first; a wrong one scores nothing. The files of
+  the best version are copied beside the record (secrets redacted, 12 MB at
+  most).
+- **Going on.** A "done" is held against the tries. When a published way was
+  found and no try carries it out, it goes back once for that alone:
+  reproduce it, then go past it. Else it goes back with the table, beside
+  the best known, for as long as the last round brought something better; after a round
+  that did not, a helper who sees the tries but not the reasons for them
+  looks for another way and tries it small. Two such rounds end it (four
+  while more than 40% of the time the person gave is left), as does the
+  time, or a `limit` that is reached. The answer the person has stands until
+  a better one is given.
+- **The record** is `<config dir>/memory/practice/<field>/record.json`: the
+  way as studied, and for each piece of work its tries. What raised the score
+  and what did not is worked out from the numbers, not asked for. The next
+  session in the field starts from it, its study looks only for what is
+  better, and every helper of the session gets it with its brief. `/memory`
+  shows and forgets it; `memory.keepMethods: false` keeps nothing.
+
+It takes the place of the check against the list of methods and of the kept
+method (`memory::methods`) where it applies.
 
 Beyond that no gate enforces any of this: the harness adds no research triggers,
 detectors or nudges. Every subagent's prompt gets one line of the same
@@ -2299,6 +2352,34 @@ decides whether a message changes the mission or is a separate quick
 request (answer it briefly, then resume); `/quick` or `/btw` forces a
 quick request, delivered as `<quick_request>` and logged `quick`.
 
+**Standing still (`agent/autonomy.rs`, `try_afresh`).** A mission that gets no
+further is no question for the user. The gate says "go on" three times; that
+count starts over only when the open work changed and something new was seen
+(a run that said something no earlier run had, times and durations left out,
+or work without any run), so new words for the same failure do not count. Then
+the attempt closes with what was tried and what the last failure said, the
+workspace with the most goals proven is kept as a snapshot (`best-A1`), and
+the next attempt starts as a fresh shift from the ledger, told to take a way
+none of the others took. The same failure twelve times in a row does this too
+where the agent never stops by itself. After two such starts without a goal or
+test more it hands over: what works, what does not, what was tried, and the
+best version put back if the workspace is worse. One that did nothing at all
+between the three is not asked further. `meccha daemon status` shows the same
+failure with its count, fresh starts, goals proven and the last progress. None
+of this runs outside a mission, where only one rule is new: the same failure
+under another command is held against the answer once, not each time.
+
+**What a mission needs from an absent user.** An approval is for what a call
+does: the same command under another description or time limit is the same
+call (`held::same_act`), anything else is held anew. A mission that says it is
+blocked and on what, without asking a question, has that listed in the inbox
+as a question (Q0) and takes the answer; if another try leaves it blocked it
+needs them, with those words. A question decided without them is listed below
+the inbox and `meccha answer Q1 …` still replaces the decision. A held action
+that leaves the project says what its mission has not settled (what it is
+blocked on, open questions, defaults nobody confirmed), and the inbox suggests
+the answer before the approval.
+
 **Questions outside a mission (`tools/ask.rs`).** The dialog waits five
 minutes (`missions.questionDeadlineSecs`), and longer while keys are being
 pressed or were in the last two minutes (`presence::nobody_answers`). Then it
@@ -2805,7 +2886,10 @@ A new digest prints one muted line under the welcome:
   costs a few turns a day. Each try is told how the last one ended; from the
   second on independent advisers say what they would try. A newly proven goal
   or a word from the user starts the count again. After four in a row the
-  user is told once, without being asked for anything. It needs them only for
+  user is told once, without being asked for anything; after eight it ends as
+  stopped with its goal not reached, listing what was tried, and a word from
+  the user sets it going again (a server that is down never counts to
+  eight). It needs them only for
   what is theirs: a held action, a decision that cannot be undone, a budget.
   Subagents in the
   daemon run under the same policy and escalate to their parent as the tool
@@ -2885,9 +2969,12 @@ prompt bytes and no extra calls (`agent::org_tests::ordinary_turns_and_missions_
 
 ### When it starts
 
-- The charter's `mode` is `organized` or `discovery` (GoalUpdate `charter.mode`,
-  `/mission edit mode …`, or `/org start [mode]`), or the charter's estimate is
-  at least `org.autoOrganizeMinutes` (default 480, one working day). The
+- Only the person starts one: `/org start [organized|discovery]`,
+  `/mission edit mode …`, or `org.autoOrganizeMinutes` (off by default), from
+  which length on a mission becomes one by itself. A model may start one
+  in GoalUpdate (`charter.mode`) only with the words the person asked for it
+  with (`askedFor`), which Meccha looks up in what they wrote; else it is told
+  so and works on, with subagents as it likes. The
   notice reads `Running this mission as an organization (organized) · /org to
   see the board`, once.
 - The charter also gains `oracles` (check commands that gate merges and a

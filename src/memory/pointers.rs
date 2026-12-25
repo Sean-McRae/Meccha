@@ -45,6 +45,7 @@ pub fn for_brief(ctx: &ToolContext, code_cwd: &std::path::Path, brief: &str) -> 
     if !lines.is_empty() {
         sections.push(format!("Memory that matches the brief (MemorySearch for more; cite the ids):\n{}", lines.join("\n")));
     }
+    sections.extend(crate::practice::brief(&ctx.state));
     let files = codemap::scan(code_cwd);
     let focus = codemap::Focus::from_text(brief, &files);
     if !focus.is_empty() {

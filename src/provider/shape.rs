@@ -146,18 +146,25 @@ pub fn system_and_tools(req: &crate::provider::ChatRequest, render: &Render) -> 
 pub fn prefix_units(body: &Value) -> Vec<(u64, usize)> {
     let hash = |text: &str| u64::from_str_radix(&crate::models::probe::fnv1a(text), 16).unwrap_or(0);
     let unit = |v: &Value| {
-        let text = v.to_string();
+        let text = unmarked(v);
         let (written, cost) = pictures(v);
         (hash(&text), text.len() - written + cost)
     };
     let mut head = String::new();
-    head.push_str(&body.get("system").map(Value::to_string).unwrap_or_default());
-    head.push_str(&body.get("tools").map(Value::to_string).unwrap_or_default());
+    head.push_str(&body.get("system").map(unmarked).unwrap_or_default());
+    head.push_str(&body.get("tools").map(unmarked).unwrap_or_default());
     let mut units = vec![(hash(&head), head.len())];
     if let Some(messages) = body.get("messages").and_then(Value::as_array) {
         units.extend(messages.iter().map(unit));
     }
     units
+}
+
+/// `v` as text without its cache marks: they move on with every request and
+/// change nothing of what the server has read.
+fn unmarked(v: &Value) -> String {
+    const MARK: &str = r#""cache_control":{"type":"ephemeral"}"#;
+    v.to_string().replace(&format!("{MARK},"), "").replace(&format!(",{MARK}"), "")
 }
 
 /// The characters of base64 text in `v`, and what those pictures cost in the
@@ -255,7 +262,11 @@ pub fn shape_body(
         Lane::Side => opts.effort.or(p.effort.side_calls).or(session_effort),
         _ => opts.effort.or(session_effort),
     };
-    if let Some(patch) = effort.and_then(|e| p.effort.patch(e)) {
+    let patch = effort.and_then(|e| {
+        let patch = p.effort.patch(e)?;
+        Some(if protocol == Protocol::Anthropic { thinking_words(patch, e, &registry.refused(model, resolved)) } else { patch.clone() })
+    });
+    if let Some(patch) = &patch {
         merge_patch(body, patch);
         // Thinking may not have more room than the whole reply.
         let room = body["max_tokens"].as_u64().unwrap_or(u64::MAX);
@@ -316,6 +327,11 @@ pub fn shape_body(
     let protected = ["model", "messages", "stream", "system", "tools", "max_tokens", "max_completion_tokens"];
     let mut drop: Vec<String> = p.request.drop_fields.clone();
     drop.extend(registry.rejected().into_iter().filter(|f| !f.contains('.') && f != "images"));
+    // How much to think has its own memory, by model: refused in one way, it
+    // is said in the other.
+    if protocol == Protocol::Anthropic && patch.is_some() && !resolved.user_set("request.drop_fields") {
+        drop.retain(|f| !THINKING_FIELDS.contains(&f.as_str()));
+    }
     if let Some(map) = body.as_object_mut() {
         for field in drop {
             if !protected.contains(&field.as_str()) {
@@ -340,6 +356,51 @@ pub fn one_type(schema: &Value) -> Value {
         Value::Array(a) => Value::Array(a.iter().map(one_type).collect()),
         v => v.clone(),
     }
+}
+
+/// The fields that say how much to think, on the Anthropic protocol.
+pub const THINKING_FIELDS: [&str; 2] = ["thinking", "output_config"];
+/// Remembered of a model whose server refused the second way to say it too.
+pub const NO_WORDS: &str = "how much to think";
+
+/// How much to think can be said in two ways, a number of tokens or an
+/// effort, and a server takes one, the other, both or none, which changes
+/// from model to model. `patch` is the profile's way; once that was refused
+/// the same wish is said in the other.
+fn thinking_words(patch: &Value, effort: crate::models::Effort, refused: &std::collections::BTreeSet<String>) -> Value {
+    use crate::models::Effort;
+    let says = THINKING_FIELDS.iter().any(|f| patch.get(f).is_some());
+    if !says || !THINKING_FIELDS.iter().any(|f| refused.contains(*f)) {
+        return patch.clone();
+    }
+    let mut other = patch.clone();
+    if let Some(map) = other.as_object_mut() {
+        map.retain(|k, _| !THINKING_FIELDS.contains(&k.as_str()));
+    }
+    if refused.contains(NO_WORDS) {
+        return other;
+    }
+    if patch["thinking"]["type"] == "enabled" {
+        let word = if effort == Effort::Off { Effort::Low } else { effort };
+        other["output_config"] = json!({"effort": word.as_str()});
+    } else {
+        let tokens = match effort {
+            Effort::Off | Effort::Low => 1_024,
+            Effort::Medium => 4_096,
+            Effort::High => 16_384,
+            Effort::Max => 32_768,
+        };
+        other["thinking"] = json!({"type": "enabled", "budget_tokens": tokens});
+    }
+    other
+}
+
+/// The refusal of what says how much to think: servers name the field, or
+/// only the effort in it.
+pub fn refused_thinking(error_body: &str, added: &[String]) -> bool {
+    let ours = |f: &str| added.iter().any(|a| a == f);
+    let named: Vec<String> = THINKING_FIELDS.iter().filter(|f| ours(f)).map(|f| f.to_string()).collect();
+    refused_field(error_body, &named).is_some() || (ours("output_config") && refused_field(error_body, &["effort".to_string()]).is_some())
 }
 
 /// The field a refusal names, among those Meccha added on its own: the
@@ -442,6 +503,29 @@ mod tests {
         let mut body = json!({});
         shape_body(&mut body, Protocol::Anthropic, &resolved, &reg, "claude-sonnet-4-5", CallOptions::default(), None, true, None);
         assert_eq!(body, json!({"temperature": 0.2}));
+    }
+
+    #[test]
+    fn a_refused_way_to_say_how_much_to_think_leaves_the_other() {
+        use crate::models::{ledger::LedgerEntry, Effort};
+        let body = |url: &str, refused: &[&str], effort| {
+            let reg = Registry::with_user(&ProviderConfig { base_url: url.into(), protocol: Protocol::Anthropic, ..ProviderConfig::default() }, vec![], vec![]);
+            // As an earlier session wrote it down.
+            let ledger = LedgerEntry { rejected_fields: refused.iter().map(|f| f.to_string()).collect(), ..Default::default() };
+            let resolved = reg.build("m", None, Some(&ledger));
+            let mut body = json!({"max_tokens": 32_000});
+            shape_body(&mut body, Protocol::Anthropic, &resolved, &reg, "m", CallOptions { lane: Lane::Main, effort: Some(effort) }, None, false, None);
+            body.as_object_mut().unwrap().retain(|k, _| THINKING_FIELDS.contains(&k.as_str()));
+            body
+        };
+        let (house, first) = ("http://10.0.0.9:8731", "https://api.anthropic.com");
+        assert_eq!(body(house, &["thinking"], Effort::Medium), json!({"output_config": {"effort": "medium"}}));
+        assert_eq!(body(house, &["thinking"], Effort::Off), json!({"output_config": {"effort": "low"}}));
+        assert_eq!(body(first, &["thinking"], Effort::Low), json!({"thinking": {"type": "enabled", "budget_tokens": 1024}}));
+        assert_eq!(body(first, &["output_config"], Effort::High), json!({"thinking": {"type": "enabled", "budget_tokens": 16384}}));
+        assert_eq!(body(house, &["thinking", NO_WORDS], Effort::Low), json!({}));
+        assert!(refused_thinking("This model does not support the effort parameter.", &["output_config".into()]));
+        assert!(!refused_thinking("max_tokens is too large", &["output_config".into(), "thinking".into()]));
     }
 
     #[test]

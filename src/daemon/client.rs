@@ -102,11 +102,12 @@ pub fn waiting_unseen(state_dir: &Path) -> Option<String> {
 }
 
 /// What needs the human across the daemon's missions (`meccha inbox`), and
-/// those missions.
-pub fn attention(state_dir: &Path) -> Result<(Vec<crate::attention::Item>, Vec<crate::trail::Face>)> {
+/// those missions, and what was decided in them without the user.
+#[allow(clippy::type_complexity)]
+pub fn attention(state_dir: &Path) -> Result<(Vec<crate::attention::Item>, Vec<crate::trail::Face>, Vec<String>)> {
     let answer = request(state_dir, &json!({"op": "attention"}))?;
     let read = |key: &str| answer[key].clone();
-    Ok((serde_json::from_value(read("items")).unwrap_or_default(), serde_json::from_value(read("missions")).unwrap_or_default()))
+    Ok((serde_json::from_value(read("items")).unwrap_or_default(), serde_json::from_value(read("missions")).unwrap_or_default(), serde_json::from_value(read("decided")).unwrap_or_default()))
 }
 
 // ── Process management ─────────────────────────────────────────────────────
