@@ -432,7 +432,7 @@ pub const KEY_UP_PARAMS: &[ParamSpec] = &[
     p("selector", ParamKind::Str, true, Some("null")),
 ];
 
-pub const DIALOG_MODE_DESCRIPTION: &str = "Switch this session's JS-dialog (alert/confirm/prompt/beforeunload) handling: \"auto\" (the default, and the ONLY behavior before this action existed) resolves a dialog the instant it opens -- alert/confirm accepted, prompt dismissed (there is nothing to supply it); \"manual\" instead leaves it open until resolve_dialog runs, surfaced meanwhile as GET /state's pending_dialog {type,message}. Switching modes does not retroactively affect a dialog already resolved.";
+pub const DIALOG_MODE_DESCRIPTION: &str = "Switch this session's JS-dialog (alert/confirm/prompt/beforeunload) handling: \"auto\" (the default, and the ONLY behavior before this action existed) resolves a dialog the instant it opens -- alert/confirm accepted, prompt dismissed (there is nothing to supply it); \"manual\" instead leaves it open until resolve_dialog runs, surfaced meanwhile as GET /state's pending_dialog {type,message}; whatever needs the page says at once that it is open, and nothing is done to the page. Switching modes does not retroactively affect a dialog already resolved.";
 pub const DIALOG_MODE_PARAMS: &[ParamSpec] = &[
     p("mode", ParamKind::Str, false, None),
 ];

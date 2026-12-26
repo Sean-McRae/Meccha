@@ -46,7 +46,7 @@ const ASK: Duration = Duration::from_millis(800);
 /// not say.
 pub async fn focused(state: &DaemonState, inst: &Arc<BrowserInstance>) -> bool {
     // A page behind an open dialog answers nothing.
-    if super::dialogs::pending_dialog(state, inst).is_some_and(|d| !d.is_null()) {
+    if super::dialogs::open_here(state, inst).is_some() {
         return false;
     }
     let Ok(page) = inst.focused_page().await else { return false };
@@ -68,7 +68,7 @@ pub async fn focused(state: &DaemonState, inst: &Arc<BrowserInstance>) -> bool {
 /// Whether the one element `selector` names in a frame is a secret field.
 /// False when the page does not say.
 pub async fn named(state: &DaemonState, inst: &Arc<BrowserInstance>, frame_id: &Value, selector: &Value) -> bool {
-    if super::dialogs::pending_dialog(state, inst).is_some_and(|d| !d.is_null()) {
+    if super::dialogs::open_here(state, inst).is_some() {
         return false;
     }
     match inst.focused_page().await {

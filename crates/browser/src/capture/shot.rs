@@ -202,9 +202,8 @@ fn track_opened(state: &DaemonState, o: &img::Opened) -> Value {
     })
 }
 
-/// `location.href` of the focused tab, `''` on any
-/// error. The evaluate is bounded (`STATE_SUBSTEP_TIMEOUT`): a renderer
-/// blocked by a manual-mode dialog otherwise hangs it forever.
+/// `location.href` of the focused tab; of a page that does not answer (it is
+/// busy, or stands behind a dialog) the address the browser has for it.
 pub async fn active_url(page: Option<&Page>) -> String {
     let Some(page) = page else {
         return String::new();
@@ -222,7 +221,7 @@ pub async fn active_url(page: Option<&Page>) -> String {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
-        Err(_) => String::new(),
+        Err(_) => page.info().map(|t| t.url).unwrap_or_default(),
     }
 }
 
@@ -253,8 +252,30 @@ pub async fn shot(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Re
     if state.instance().is_none() {
         return Ok(Response::json(400, json!({"error": "no session"})));
     }
+    if let Some(resp) = behind_dialog(&state) {
+        return Ok(resp);
+    }
     let page = focused_page(&state).await;
-    super::super::pages::start::without(page.as_ref().ok(), shot_of(state, req)).await
+    let r = super::super::pages::start::without(page.as_ref().ok(), shot_of(state.clone(), req)).await;
+    match r.is_err().then(|| behind_dialog(&state)).flatten() {
+        Some(resp) => Ok(resp),
+        None => r,
+    }
+}
+
+/// Behind an open dialog Chrome draws no picture: what the dialog says, and
+/// the last picture taken before it, called what it is.
+fn behind_dialog(state: &DaemonState) -> Option<Response> {
+    let inst = state.instance()?;
+    let d = crate::input::open_here(state, &inst)?;
+    let mut out = json!({"ok": true, "dialog": crate::input::dialogs::words(&d)});
+    let front = inst.focused_target().and_then(|t| inst.registry().get(&t));
+    let last = state.ext::<CaptureState>().last.lock().unwrap().clone();
+    if let Some((_, _, at, path)) = last.filter(|(tab, url, ..)| front.is_some_and(|t| t.target_id == *tab && t.url == *url)) {
+        out["path"] = json!(path.to_string_lossy());
+        out["older"] = json!(format!("this picture was taken {:.0} s ago, before the dialog opened; it does not show what was done since", at.elapsed().as_secs_f64()));
+    }
+    Some(Response::ok(out))
 }
 
 /// Pictures of one session that are kept; older ones go.
@@ -293,13 +314,11 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
     let moves: Option<Option<f64>>;
     let (mut repeated, mut not, mut coarse, mut sized) = (0, None, None, None);
     let p = page.as_ref().map_err(Clone::clone)?;
-    // Behind a dialog the page answers nothing.
-    let open = crate::input::pending_dialog(&state, p.instance()).is_some_and(|d| !d.is_null());
     let since = std::time::Instant::now();
     // At rest it need not draw for a picture that is taken of a copy.
     super::rest::asleep(&state).await;
-    let rests = !open && super::hold::rests(p).await;
-    let mut held = if open || rests { Drawing::None } else { super::hold::hold(p).await };
+    let rests = super::hold::rests(p).await;
+    let mut held = if rests { Drawing::None } else { super::hold::hold(p).await };
     let draws = rests || !matches!(held, Drawing::None);
     // A picture drawn anew all the time is large as a PNG, and slow
     // to pack; `fresh` still asks for one without loss, and a part
@@ -309,7 +328,7 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
     if draws && !part && !query_flag(&req, "fresh") && req.query_get("quality").is_none() {
         req.query.push(("quality".into(), "90".into()));
     }
-    let look = if open { Look::Rests } else { still::look(&state, p, &links, &req, draws, since).await };
+    let look = still::look(&state, p, &links, &req, draws, since).await;
     let taken = if let Look::Held(region, at, ran, rough) = look {
         coarse = rough.filter(|_| !part);
         moves = Some(Some(at));
@@ -377,6 +396,10 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
         Some(Some(at)) => format!("-at{at:.0}"),
     };
     let path = keep_picture(&state, &data, &kind).map_err(|e| ActionError::new("OSError", e.to_string()))?;
+    if clip.is_none() && marks_out.is_none() {
+        let url = p.info().map(|t| t.url).unwrap_or_default();
+        *state.ext::<CaptureState>().last.lock().unwrap() = Some((p.target_id().into(), url, std::time::Instant::now(), path.clone()));
+    }
     let mut out = Map::new();
     out.insert("ok".into(), Value::Bool(true));
     out.insert("path".into(), Value::String(path.to_string_lossy().into_owned()));

@@ -28,7 +28,6 @@
 //! | [`Wiring::add_on_stop`] | browser-use `BrowserStopEvent` inside `session.kill()` (HAR write) | the net package |
 //! | [`Wiring::add_on_start`] | console capture, `install_dialog_handler`, HAR | the net package, the input package |
 //! | [`Wiring::set_state_build`] | `get_browser_state_summary` (what `/tabs` runs first) | the dom package, the net package |
-//! | [`Wiring::set_dialog`] | `_meccha_pending_dialog` | the input package |
 //! | [`Wiring::set_keys`] | `valid_keys` | the input package |
 //! | [`Wiring::set_box_resolver`] | `_resolve_target(index=N)` for `/shot?clip_index=` | the input package |
 
@@ -80,15 +79,6 @@ pub type SessionHook = Arc<dyn Fn(Arc<DaemonState>) -> BoxFuture<'static, ()> + 
 pub type StartHook = Arc<dyn Fn(Arc<DaemonState>, Arc<BrowserInstance>, Option<String>) -> BoxFuture<'static, ()> + Send + Sync>;
 pub type KeysFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
-/// The input package's pending-dialog state, as /act's staleness rule needs it.
-#[derive(Clone)]
-pub struct DialogHooks {
-    /// `session._meccha_pending_dialog is not None`.
-    pub pending: Arc<dyn Fn(&DaemonState) -> bool + Send + Sync>,
-    /// `session._meccha_pending_dialog = None`.
-    pub clear: Arc<dyn Fn(&DaemonState) + Send + Sync>,
-}
-
 /// The hooks other packages set on the control plane (see the module docs).
 #[derive(Default)]
 pub struct Wiring {
@@ -101,7 +91,6 @@ pub struct Wiring {
     on_stop: Mutex<Vec<SessionHook>>,
     state_build: Mutex<Option<crate::net::StateHook>>,
     on_start: Mutex<Vec<StartHook>>,
-    dialog: Mutex<Option<DialogHooks>>,
     keys: Mutex<Option<KeysFn>>,
     box_resolver: Mutex<Option<Arc<dyn BoxResolver>>>,
 }
@@ -137,7 +126,6 @@ impl Wiring {
     getter!(frame_act, set_frame_act, frame_act, FrameAct);
     getter!(index_provider, set_index, index, IndexProvider);
     getter!(stealth_scope, set_stealth_scope, stealth_scope, StealthScope);
-    getter!(dialog, set_dialog, dialog, DialogHooks);
     getter!(keys, set_keys, keys, KeysFn);
     getter!(box_resolver, set_box_resolver, box_resolver, Arc<dyn BoxResolver>);
     getter!(state_build, set_state_build, state_build, crate::net::StateHook);
@@ -355,7 +343,7 @@ fn wire_input(w: &Wiring) {
     }));
     w.add_before_dispatch(Arc::new(|st: Arc<DaemonState>| {
         Box::pin(async move {
-            if let Some(inst) = st.instance() {
+            if let Some(inst) = st.instance().filter(|i| input::open_here(&st, i).is_none()) {
                 if let Ok(page) = inst.focused_page().await {
                     input::ensure_foreground(&page).await;
                 }
@@ -369,16 +357,6 @@ fn wire_input(w: &Wiring) {
             st.ext::<DomState>().set_dialog_source(Arc::new(InputDialogs(Arc::downgrade(&st))));
         })
     }));
-    w.set_dialog(DialogHooks {
-        pending: Arc::new(|st: &DaemonState| {
-            st.instance().is_some_and(|inst| input::pending_dialog(st, &inst).is_some())
-        }),
-        clear: Arc::new(|st: &DaemonState| {
-            if let Some(inst) = st.instance() {
-                input::clear_pending_dialog(st, &inst);
-            }
-        }),
-    });
     w.set_keys(Arc::new(|| input::valid_keys().into_iter().map(str::to_string).collect()));
 }
 
@@ -394,7 +372,7 @@ impl super::dom::selector_map::DialogSource for InputDialogs {
         })
     }
     fn pending(&self) -> Value {
-        self.read(input::pending_dialog)
+        self.read(input::open_here)
     }
     fn last(&self) -> Value {
         self.read(input::last_dialog)

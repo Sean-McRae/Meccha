@@ -692,6 +692,7 @@ mod tests {
             eprintln!("SKIP: no Chrome");
             return;
         }
+        let _alone = crate::tools::tests::A_BROWSER_AT_A_TIME.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let deck = presentation();
         let (said, seen) = read(dir.path(), "a.pptx", &deck, json!({"look": true, "pages": "2"})).await;

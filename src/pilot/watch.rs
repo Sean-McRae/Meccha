@@ -322,7 +322,12 @@ impl Watch {
     }
 
     fn blocked(&self, state: &DaemonState) -> bool {
-        dialogs::pending_dialog(state, &self.inst).is_some_and(|d| !d.is_null())
+        self.dialog(state).is_some()
+    }
+
+    /// The dialog that holds the page watched.
+    fn dialog(&self, state: &DaemonState) -> Option<Value> {
+        dialogs::open_in(state, &self.inst, Some(self.page.target_id()))
     }
 
     /// For a look without an action: nothing was just set off.
@@ -476,8 +481,10 @@ impl Watch {
     pub async fn facts(&mut self, state: &DaemonState) -> Vec<String> {
         self.drain();
         let mut out = answered_dialogs(state, &self.inst);
-        if let Some(d) = dialogs::pending_dialog(state, &self.inst).filter(|d| !d.is_null()) {
-            out.push(format!("{} is open and blocks the page: resolve_dialog{{accept,text?}}", dialog(&d)));
+        if let Some(d) = dialogs::open_here(state, &self.inst) {
+            out.push(dialogs::words(&d));
+        } else if let Some(d) = self.dialog(state) {
+            out.push(format!("{}, in the tab before", dialogs::words(&d)));
         }
         for f in &self.files {
             out.push(format!("downloaded {f}"));

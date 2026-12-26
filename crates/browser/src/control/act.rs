@@ -588,6 +588,11 @@ pub async fn dispatch_single(state: Arc<DaemonState>, name: String, params: Valu
             json!({"ok": false, "error": "AttributeError: 'NoneType' object has no attribute 'get_or_create_cdp_session'"}),
         );
     };
+    let behind = |why: String| (409, json!({"ok": false, "error": why}));
+    if let Some(why) = crate::input::holds_up(&state, &inst, &name) {
+        return behind(why);
+    }
+    let opened = crate::input::dialogs::opened(&state, &inst);
     let wiring = state.ext::<Wiring>();
     // ensure_foreground: best effort, not time-bounded.
     for h in wiring.before_dispatch() {
@@ -606,6 +611,14 @@ pub async fn dispatch_single(state: Arc<DaemonState>, name: String, params: Valu
         if hush {
             secret::typed(&state, text);
             outcome = outcome.map(|r| r.map(|r| secret::hushed(r, text)).map_err(|e| secret::hushed_error(e, text)));
+        }
+    }
+    if match &outcome {
+        Ok(Ok(r)) => r.error.is_some(),
+        o => !matches!(o, Err(Some(_))),
+    } {
+        if let Some(why) = crate::input::cut_short(&state, &inst, &name, opened) {
+            return behind(why);
         }
     }
     let res = match outcome {
@@ -689,6 +702,10 @@ pub fn dispatcher(state: &Arc<DaemonState>) -> Arc<dyn ActDispatch> {
 
 async fn act_locked(state: Arc<DaemonState>, name: String, params: Value, timeout: f64) -> (u16, Value) {
     let _act = state.locks.act.lock().await;
+    let opened = |st: &DaemonState| st.instance().map(|i| crate::input::dialogs::opened(st, &i));
+    let before = opened(&state);
+    let front = |st: &DaemonState| st.instance().and_then(|i| i.focused_target());
+    let tab = front(&state);
     let (status, out) = dispatch_single(state.clone(), name.clone(), params, timeout).await;
     if status != 200 {
         return (status, out);
@@ -705,13 +722,13 @@ async fn act_locked(state: Arc<DaemonState>, name: String, params: Value, timeou
         s.last_action_signal = current;
     }
     let active = active_url(&state).await;
-    let wiring = state.ext::<Wiring>();
     let last_url = state.session.lock().unwrap().last_url.clone();
-    if let Some(d) = wiring.dialog() {
-        let moved = active.starts_with("http") && last_url.as_deref() != Some(active.as_str());
-        if (d.pending)(&state) && (name == "navigate" || moved) {
-            (d.clear)(&state);
-        }
+    let moved = active.starts_with("http") && last_url.as_deref() != Some(active.as_str());
+    // One left from the page this tab was on; the new page can have a dialog
+    // of its own, and another tab keeps its.
+    let gone = (name == "navigate" || moved) && opened(&state) == before && front(&state) == tab;
+    if let Some(inst) = state.instance().filter(|i| gone && crate::input::open_here(&state, i).is_some()) {
+        crate::input::clear_pending_dialog(&state, &inst);
     }
     if active.starts_with("http") || name == "navigate" {
         state.session.lock().unwrap().last_url = Some(active);

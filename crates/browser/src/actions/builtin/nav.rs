@@ -317,7 +317,8 @@ async fn navigate(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResu
     let new_tab = p["new_tab"].as_bool().unwrap_or(false);
     let body = async {
         navigate_to_url_event(ctx, &url, new_tab).await?;
-        if !new_tab {
+        // A page behind a dialog of its own cannot be asked how it looks.
+        if !new_tab && crate::input::open_here(&ctx.state, &ctx.instance).is_none() {
             let empty = |s: &StateSummary| s.root_is_none || s.llm_representation_empty;
             // A page with anything on it needs no capture to say so.
             let state = match has_content(ctx).await {

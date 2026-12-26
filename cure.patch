@@ -1,0 +1,982 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 190c378..d39d12f 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -2,6 +2,16 @@
+ 
+ All notable changes to Meccha, newest first.
+ 
++## Unreleased
++
++### Dialogs of a page
++- When a page's own dialog (alert, confirm, prompt, or the question before leaving) is left open for Meccha to answer, a look or an action on that page says at once that it is open, its kind, its words and how it is answered. Before, a look waited 30 seconds, an action up to 85, the answer to the dialog was held up as well, and it could end with "the browser may have restarted".
++- Nothing new is sent to a page behind an open dialog.
++- A picture asked for meanwhile is the last one taken before the dialog, and is called that.
++- A dialog that somebody answers by hand in the browser's window, or that goes with its page, is no longer taken for open.
++- Several tabs can each have a dialog open. The answer goes to the one in front, and a dialog in another tab holds nothing up here.
++- Known limit: when an action itself opens the dialog, the rest of that action may already be with the browser, which carries it out once the dialog is answered. Meccha says so, so that it is not done twice.
++
+ ## v0.18.1 (2026-12-26)
+ 
+ ### Playing a page
+diff --git a/crates/browser/src/actions/builtin/nav.rs b/crates/browser/src/actions/builtin/nav.rs
+index d15583d..6596d4f 100644
+--- a/crates/browser/src/actions/builtin/nav.rs
++++ b/crates/browser/src/actions/builtin/nav.rs
+@@ -317,7 +317,8 @@ async fn navigate(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResu
+     let new_tab = p["new_tab"].as_bool().unwrap_or(false);
+     let body = async {
+         navigate_to_url_event(ctx, &url, new_tab).await?;
+-        if !new_tab {
++        // A page behind a dialog of its own cannot be asked how it looks.
++        if !new_tab && crate::input::open_here(&ctx.state, &ctx.instance).is_none() {
+             let empty = |s: &StateSummary| s.root_is_none || s.llm_representation_empty;
+             // A page with anything on it needs no capture to say so.
+             let state = match has_content(ctx).await {
+diff --git a/crates/browser/src/capture/mod.rs b/crates/browser/src/capture/mod.rs
+index 383e2c9..4180f79 100644
+--- a/crates/browser/src/capture/mod.rs
++++ b/crates/browser/src/capture/mod.rs
+@@ -61,7 +61,6 @@ use std::future::Future;
+ use std::path::PathBuf;
+ use std::sync::atomic::AtomicU64;
+ use std::sync::{Arc, Mutex, RwLock};
+-use std::time::Duration;
+ 
+ /// `_resolve_target(session, index=N)` as `/shot?clip_index=` and the
+ /// Set-of-Mark calibration use it: the element's true (unclamped) viewport
+@@ -109,6 +108,8 @@ pub struct CaptureState {
+     pub shot_seq: AtomicU64,
+     /// `/shot`'s own count, and the files it still keeps.
+     pub(crate) pictures: Mutex<(u64, VecDeque<PathBuf>)>,
++    /// The last picture of a whole tab: which tab, at which address, when.
++    pub(crate) last: Mutex<Option<(String, String, std::time::Instant, PathBuf)>>,
+ }
+ 
+ /// Set the links (the control package calls this when it composes the packages, and again
+@@ -145,7 +146,7 @@ where
+ /// `stop_loading`, then 500 with the contract's text (and the dead-browser note
+ /// when the browser is gone).
+ pub async fn exception_response(state: &DaemonState, req: &Request, e: &ActionError) -> Response {
+-    best_effort_stop_loading(state).await;
++    crate::control::bounded::best_effort_stop_loading(state).await;
+     let error = e.to_string();
+     let mut body = json!({
+         "ok": false,
+@@ -166,18 +167,6 @@ pub async fn exception_response(state: &DaemonState, req: &Request, e: &ActionEr
+ /// `_dead_browser_note` text.
+ pub const DEAD_BROWSER_NOTE: &str = "the browser behind this session is gone (Chrome exited or its CDP socket closed and reconnection failed): no action or read can succeed until the session is recreated -- POST /stop, then POST /start, then navigate again (page state is lost).";
+ 
+-/// `Page.stopLoading` then
+-/// `Runtime.terminateExecution` on the focused tab, 5 s each, errors ignored.
+-pub async fn best_effort_stop_loading(state: &DaemonState) {
+-    let Some(inst) = state.instance() else { return };
+-    let Ok(Ok(page)) = tokio::time::timeout(Duration::from_secs(5), inst.focused_page()).await else {
+-        return;
+-    };
+-    let five = Duration::from_secs(5);
+-    let _ = page.send_timeout("Page.stopLoading", Value::Null, five).await;
+-    let _ = page.send_timeout("Runtime.terminateExecution", Value::Null, five).await;
+-}
+-
+ /// A [`BrowserError`] as the exception name the contract reports.
+ pub fn browser_exc(e: BrowserError) -> ActionError {
+     if e.is_browser_dead() {
+diff --git a/crates/browser/src/capture/rest.rs b/crates/browser/src/capture/rest.rs
+index 8dc15ee..a14d809 100644
+--- a/crates/browser/src/capture/rest.rs
++++ b/crates/browser/src/capture/rest.rs
+@@ -45,7 +45,7 @@ async fn say(page: &Page, on: u8) -> Option<Value> {
+ 
+ /// The focused page, for as long as nothing is done with it.
+ pub async fn rest(state: &Arc<DaemonState>) {
+-    let Some(inst) = state.instance().filter(|i| i.is_alive() && i.headless()) else { return };
++    let Some(inst) = state.instance().filter(|i| i.is_alive() && i.headless() && crate::input::open_here(state, i).is_none()) else { return };
+     // Someone follows the live picture.
+     if !super::super::stream::stream_state(state).cast.no_consumers() {
+         return;
+diff --git a/crates/browser/src/capture/shot.rs b/crates/browser/src/capture/shot.rs
+index acebb30..12adbba 100644
+--- a/crates/browser/src/capture/shot.rs
++++ b/crates/browser/src/capture/shot.rs
+@@ -202,9 +202,8 @@ fn track_opened(state: &DaemonState, o: &img::Opened) -> Value {
+     })
+ }
+ 
+-/// `location.href` of the focused tab, `''` on any
+-/// error. The evaluate is bounded (`STATE_SUBSTEP_TIMEOUT`): a renderer
+-/// blocked by a manual-mode dialog otherwise hangs it forever.
++/// `location.href` of the focused tab; of a page that does not answer (it is
++/// busy, or stands behind a dialog) the address the browser has for it.
+ pub async fn active_url(page: Option<&Page>) -> String {
+     let Some(page) = page else {
+         return String::new();
+@@ -222,7 +221,7 @@ pub async fn active_url(page: Option<&Page>) -> String {
+             .and_then(Value::as_str)
+             .unwrap_or_default()
+             .to_string(),
+-        Err(_) => String::new(),
++        Err(_) => page.info().map(|t| t.url).unwrap_or_default(),
+     }
+ }
+ 
+@@ -253,8 +252,30 @@ pub async fn shot(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Re
+     if state.instance().is_none() {
+         return Ok(Response::json(400, json!({"error": "no session"})));
+     }
++    if let Some(resp) = behind_dialog(&state) {
++        return Ok(resp);
++    }
+     let page = focused_page(&state).await;
+-    super::super::pages::start::without(page.as_ref().ok(), shot_of(state, req)).await
++    let r = super::super::pages::start::without(page.as_ref().ok(), shot_of(state.clone(), req)).await;
++    match r.is_err().then(|| behind_dialog(&state)).flatten() {
++        Some(resp) => Ok(resp),
++        None => r,
++    }
++}
++
++/// Behind an open dialog Chrome draws no picture: what the dialog says, and
++/// the last picture taken before it, called what it is.
++fn behind_dialog(state: &DaemonState) -> Option<Response> {
++    let inst = state.instance()?;
++    let d = crate::input::open_here(state, &inst)?;
++    let mut out = json!({"ok": true, "dialog": crate::input::dialogs::words(&d)});
++    let front = inst.focused_target().and_then(|t| inst.registry().get(&t));
++    let last = state.ext::<CaptureState>().last.lock().unwrap().clone();
++    if let Some((_, _, at, path)) = last.filter(|(tab, url, ..)| front.is_some_and(|t| t.target_id == *tab && t.url == *url)) {
++        out["path"] = json!(path.to_string_lossy());
++        out["older"] = json!(format!("this picture was taken {:.0} s ago, before the dialog opened; it does not show what was done since", at.elapsed().as_secs_f64()));
++    }
++    Some(Response::ok(out))
+ }
+ 
+ /// Pictures of one session that are kept; older ones go.
+@@ -293,13 +314,11 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
+     let moves: Option<Option<f64>>;
+     let (mut repeated, mut not, mut coarse, mut sized) = (0, None, None, None);
+     let p = page.as_ref().map_err(Clone::clone)?;
+-    // Behind a dialog the page answers nothing.
+-    let open = crate::input::pending_dialog(&state, p.instance()).is_some_and(|d| !d.is_null());
+     let since = std::time::Instant::now();
+     // At rest it need not draw for a picture that is taken of a copy.
+     super::rest::asleep(&state).await;
+-    let rests = !open && super::hold::rests(p).await;
+-    let mut held = if open || rests { Drawing::None } else { super::hold::hold(p).await };
++    let rests = super::hold::rests(p).await;
++    let mut held = if rests { Drawing::None } else { super::hold::hold(p).await };
+     let draws = rests || !matches!(held, Drawing::None);
+     // A picture drawn anew all the time is large as a PNG, and slow
+     // to pack; `fresh` still asks for one without loss, and a part
+@@ -309,7 +328,7 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
+     if draws && !part && !query_flag(&req, "fresh") && req.query_get("quality").is_none() {
+         req.query.push(("quality".into(), "90".into()));
+     }
+-    let look = if open { Look::Rests } else { still::look(&state, p, &links, &req, draws, since).await };
++    let look = still::look(&state, p, &links, &req, draws, since).await;
+     let taken = if let Look::Held(region, at, ran, rough) = look {
+         coarse = rough.filter(|_| !part);
+         moves = Some(Some(at));
+@@ -377,6 +396,10 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
+         Some(Some(at)) => format!("-at{at:.0}"),
+     };
+     let path = keep_picture(&state, &data, &kind).map_err(|e| ActionError::new("OSError", e.to_string()))?;
++    if clip.is_none() && marks_out.is_none() {
++        let url = p.info().map(|t| t.url).unwrap_or_default();
++        *state.ext::<CaptureState>().last.lock().unwrap() = Some((p.target_id().into(), url, std::time::Instant::now(), path.clone()));
++    }
+     let mut out = Map::new();
+     out.insert("ok".into(), Value::Bool(true));
+     out.insert("path".into(), Value::String(path.to_string_lossy().into_owned()));
+diff --git a/crates/browser/src/cdp.rs b/crates/browser/src/cdp.rs
+index d7205ec..c15279a 100644
+--- a/crates/browser/src/cdp.rs
++++ b/crates/browser/src/cdp.rs
+@@ -38,7 +38,7 @@
+ use super::cursor::Cursor;
+ use futures_util::Stream;
+ use serde_json::{json, Value};
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use std::pin::Pin;
+ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex, OnceLock, Weak};
+@@ -200,6 +200,8 @@ struct Inner {
+     state: Mutex<State>,
+     outgoing: mpsc::UnboundedSender<Vec<u8>>,
+     closed_tx: watch::Sender<bool>,
++    /// Sessions whose page stands behind an open dialog.
++    behind: watch::Sender<HashSet<SessionId>>,
+     default_timeout: Duration,
+     tasks: Mutex<Vec<JoinHandle<()>>>,
+     /// Extra words about why the connection ended (e.g. the exit status),
+@@ -318,21 +320,46 @@ impl Drop for PendingGuard {
+ pub(crate) struct Sent {
+     guard: PendingGuard,
+     rx: oneshot::Receiver<Result<Value, CdpError>>,
++    session: Option<SessionId>,
+ }
+ 
++/// How long an answer is waited for behind an open dialog: some commands are
++/// answered all the same, the others only once it is closed.
++const BEHIND_A_DIALOG: Duration = Duration::from_millis(300);
++
+ impl Sent {
+     pub(crate) async fn answer(self, method: &str, timeout: Duration) -> Result<Value, CdpError> {
+-        match tokio::time::timeout(timeout, self.rx).await {
+-            Ok(Ok(result)) => result,
+-            Ok(Err(_)) => Err(CdpError::Closed(CdpClient { inner: self.guard.inner.clone() }.closed_text())),
+-            Err(_) => Err(CdpError::Timeout {
++        let began = tokio::time::Instant::now();
++        let answered = tokio::select! {
++            biased;
++            r = tokio::time::timeout(timeout, self.rx) => r.ok(),
++            _ = in_the_way(&self.guard.inner.behind, self.session.filter(|_| method != "Page.handleJavaScriptDialog")) => None,
++        };
++        match answered {
++            Some(Ok(result)) => result,
++            Some(Err(_)) => Err(CdpError::Closed(CdpClient { inner: self.guard.inner.clone() }.closed_text())),
++            None => Err(CdpError::Timeout {
+                 method: method.to_string(),
+-                timeout,
++                timeout: began.elapsed().min(timeout),
+             }),
+         }
+     }
+ }
+ 
++/// Until a dialog has held `session`'s page for a moment.
++async fn in_the_way(behind: &watch::Sender<HashSet<SessionId>>, session: Option<SessionId>) {
++    let Some(session) = session else { return std::future::pending().await };
++    let mut behind = behind.subscribe();
++    loop {
++        if behind.wait_for(|b| b.contains(&session)).await.is_err() {
++            return std::future::pending().await;
++        }
++        if tokio::time::timeout(BEHIND_A_DIALOG, behind.wait_for(|b| !b.contains(&session))).await.is_err() {
++            return;
++        }
++    }
++}
++
+ impl CdpClient {
+     /// Start a client over a reader (Chrome's fd 4) and a writer (Chrome's
+     /// fd 3) with [`DEFAULT_COMMAND_TIMEOUT`]. Spawns the reader and writer
+@@ -359,6 +386,7 @@ impl CdpClient {
+             state: Mutex::new(State::default()),
+             outgoing: out_tx,
+             closed_tx,
++            behind: watch::Sender::default(),
+             default_timeout,
+             tasks: Mutex::new(Vec::new()),
+             exit_note: Mutex::new(None),
+@@ -440,7 +468,17 @@ impl CdpClient {
+         if self.inner.outgoing.send(bytes).is_err() {
+             return Err(CdpError::Closed(self.closed_text()));
+         }
+-        Ok(Sent { guard, rx })
++        Ok(Sent { guard, rx, session: session_id.map(str::to_string) })
++    }
++
++    /// Until a dialog has held `session`'s page for a moment.
++    pub(crate) async fn until_behind_dialog(&self, session: &str) {
++        in_the_way(&self.inner.behind, Some(session.to_string())).await;
++    }
++
++    /// A dialog holds the page of `session`, or no longer does.
++    pub(crate) fn set_behind_dialog(&self, session: &str, is: bool) {
++        self.inner.behind.send_if_modified(|b| if is { b.insert(session.to_string()) } else { b.remove(session) });
+     }
+ 
+     /// The cursor drawn in this browser's window, if there is one.
+@@ -876,6 +914,32 @@ mod tests {
+         server.await.unwrap();
+     }
+ 
++    #[tokio::test]
++    async fn behind_a_dialog_an_answer_is_not_waited_for_long() {
++        let (client, mut fake) = pair();
++        let server = tokio::spawn(async move {
++            // Only the dialog's own page is held; the last is answered at once.
++            for answered in [false, true, false, true] {
++                let c = fake.next_command().await.unwrap();
++                if answered {
++                    tokio::time::sleep(Duration::from_millis(if c["sessionId"] == "S2" { 700 } else { 0 })).await;
++                    fake.write(json!({"id": c["id"], "result": {}})).await;
++                }
++            }
++            fake
++        });
++        // It opens while the first is waited for.
++        let (first, _) = tokio::join!(client.send("Runtime.evaluate", json!({}), Some("S1")), async {
++            tokio::time::sleep(Duration::from_millis(50)).await;
++            client.set_behind_dialog("S1", true);
++        });
++        assert!(matches!(first, Err(CdpError::Timeout { timeout, .. }) if timeout < Duration::from_secs(3)), "{first:?}");
++        client.send("Runtime.evaluate", json!({}), Some("S2")).await.unwrap();
++        assert!(client.send("Runtime.evaluate", json!({}), Some("S1")).await.unwrap_err().is_timeout());
++        client.send("Page.handleJavaScriptDialog", json!({}), Some("S1")).await.unwrap();
++        server.await.unwrap();
++    }
++
+     #[tokio::test]
+     async fn handler_sending_commands_cannot_deadlock_and_idle_subscriber_does_not_block() {
+         let (client, mut fake) = pair();
+diff --git a/crates/browser/src/control/act.rs b/crates/browser/src/control/act.rs
+index 6cf02e3..4ea2f63 100644
+--- a/crates/browser/src/control/act.rs
++++ b/crates/browser/src/control/act.rs
+@@ -588,6 +588,11 @@ pub async fn dispatch_single(state: Arc<DaemonState>, name: String, params: Valu
+             json!({"ok": false, "error": "AttributeError: 'NoneType' object has no attribute 'get_or_create_cdp_session'"}),
+         );
+     };
++    let behind = |why: String| (409, json!({"ok": false, "error": why}));
++    if let Some(why) = crate::input::holds_up(&state, &inst, &name) {
++        return behind(why);
++    }
++    let opened = crate::input::dialogs::opened(&state, &inst);
+     let wiring = state.ext::<Wiring>();
+     // ensure_foreground: best effort, not time-bounded.
+     for h in wiring.before_dispatch() {
+@@ -608,6 +613,14 @@ pub async fn dispatch_single(state: Arc<DaemonState>, name: String, params: Valu
+             outcome = outcome.map(|r| r.map(|r| secret::hushed(r, text)).map_err(|e| secret::hushed_error(e, text)));
+         }
+     }
++    if match &outcome {
++        Ok(Ok(r)) => r.error.is_some(),
++        o => !matches!(o, Err(Some(_))),
++    } {
++        if let Some(why) = crate::input::cut_short(&state, &inst, &name, opened) {
++            return behind(why);
++        }
++    }
+     let res = match outcome {
+         Ok(Ok(res)) => res,
+         Err(None) => {
+@@ -689,6 +702,10 @@ pub fn dispatcher(state: &Arc<DaemonState>) -> Arc<dyn ActDispatch> {
+ 
+ async fn act_locked(state: Arc<DaemonState>, name: String, params: Value, timeout: f64) -> (u16, Value) {
+     let _act = state.locks.act.lock().await;
++    let opened = |st: &DaemonState| st.instance().map(|i| crate::input::dialogs::opened(st, &i));
++    let before = opened(&state);
++    let front = |st: &DaemonState| st.instance().and_then(|i| i.focused_target());
++    let tab = front(&state);
+     let (status, out) = dispatch_single(state.clone(), name.clone(), params, timeout).await;
+     if status != 200 {
+         return (status, out);
+@@ -705,13 +722,13 @@ async fn act_locked(state: Arc<DaemonState>, name: String, params: Value, timeou
+         s.last_action_signal = current;
+     }
+     let active = active_url(&state).await;
+-    let wiring = state.ext::<Wiring>();
+     let last_url = state.session.lock().unwrap().last_url.clone();
+-    if let Some(d) = wiring.dialog() {
+-        let moved = active.starts_with("http") && last_url.as_deref() != Some(active.as_str());
+-        if (d.pending)(&state) && (name == "navigate" || moved) {
+-            (d.clear)(&state);
+-        }
++    let moved = active.starts_with("http") && last_url.as_deref() != Some(active.as_str());
++    // One left from the page this tab was on; the new page can have a dialog
++    // of its own, and another tab keeps its.
++    let gone = (name == "navigate" || moved) && opened(&state) == before && front(&state) == tab;
++    if let Some(inst) = state.instance().filter(|i| gone && crate::input::open_here(&state, i).is_some()) {
++        crate::input::clear_pending_dialog(&state, &inst);
+     }
+     if active.starts_with("http") || name == "navigate" {
+         state.session.lock().unwrap().last_url = Some(active);
+diff --git a/crates/browser/src/control/bounded.rs b/crates/browser/src/control/bounded.rs
+index 30b2df5..0c933c4 100644
+--- a/crates/browser/src/control/bounded.rs
++++ b/crates/browser/src/control/bounded.rs
+@@ -152,7 +152,8 @@ pub(crate) async fn run_bounded<T: Send + 'static>(
+ /// `Runtime.terminateExecution` on the focused tab, each bounded at 5 s,
+ /// never failing.
+ pub async fn best_effort_stop_loading(state: &DaemonState) {
+-    let Some(inst) = state.instance() else {
++    // Behind an open dialog the page waits for its answer; nothing hangs.
++    let Some(inst) = state.instance().filter(|i| crate::input::open_here(state, i).is_none()) else {
+         return;
+     };
+     let five = Duration::from_secs(5);
+@@ -208,8 +209,18 @@ where
+     let wiring = state.ext::<Wiring>();
+     let t0 = Instant::now();
+     let st = state.clone();
++    // Reads of the page itself; `/shot` and `/state` have words of their own.
++    let asks = matches!(path.as_str(), "/js" | "/frames" | "/focus").then(|| path[1..].to_string());
++    let behind = |why: String| Response::json(409, json!({"ok": false, "error": why}));
++    if let Some(why) = asks.as_ref().and_then(|a| crate::input::holds_up(&state, &state.instance()?, a)) {
++        return behind(why);
++    }
++    let opened = state.instance().map_or(0, |i| crate::input::dialogs::opened(&state, &i));
+     let (outcome, stealth_s) = with_stealth(&wiring, run_bounded(inner(st, req), bound(t))).await;
++    let failed = outcome.as_ref().map_or(true, |r| raised_parts(r).is_some());
++    let cut = asks.filter(|_| failed).and_then(|a| crate::input::cut_short(&state, &state.instance()?, &a, opened));
+     let resp = match outcome {
++        _ if cut.is_some() => behind(cut.unwrap_or_default()),
+         Ok(resp) => match raised_parts(&resp) {
+             None => resp,
+             // `except asyncio.TimeoutError` (the builtin TimeoutError since
+diff --git a/crates/browser/src/control/browse.md b/crates/browser/src/control/browse.md
+index ae3ac8d..42add87 100644
+--- a/crates/browser/src/control/browse.md
++++ b/crates/browser/src/control/browse.md
+@@ -266,7 +266,8 @@ result content.) The full action space:
+   OPEN, surfaced on every `state` as `pending_dialog: {type,message}` (and `last_dialog` for the
+   most recently resolved one, in either mode, for free on every poll) — `state` answers
+   immediately from cache while one is pending rather than blocking on a DOM build the paused
+-  renderer can't finish. resolve_dialog{accept,text} then clicks OK/Allow (accept, default True)
++  renderer can't finish. Every other call that needs the page says at once what the dialog asks
++  and does nothing; `shot` brings the last picture taken before it. resolve_dialog{accept,text} then clicks OK/Allow (accept, default True)
+   or Cancel (False), with `text` as the typed value for a "prompt" dialog's input. Switch back
+   with dialog_mode{mode:"auto"}.
+ 
+diff --git a/crates/browser/src/control/mod.rs b/crates/browser/src/control/mod.rs
+index ccafa96..e2c0446 100644
+--- a/crates/browser/src/control/mod.rs
++++ b/crates/browser/src/control/mod.rs
+@@ -28,7 +28,6 @@
+ //! | [`Wiring::add_on_stop`] | browser-use `BrowserStopEvent` inside `session.kill()` (HAR write) | the net package |
+ //! | [`Wiring::add_on_start`] | console capture, `install_dialog_handler`, HAR | the net package, the input package |
+ //! | [`Wiring::set_state_build`] | `get_browser_state_summary` (what `/tabs` runs first) | the dom package, the net package |
+-//! | [`Wiring::set_dialog`] | `_meccha_pending_dialog` | the input package |
+ //! | [`Wiring::set_keys`] | `valid_keys` | the input package |
+ //! | [`Wiring::set_box_resolver`] | `_resolve_target(index=N)` for `/shot?clip_index=` | the input package |
+ 
+@@ -80,15 +79,6 @@ pub type SessionHook = Arc<dyn Fn(Arc<DaemonState>) -> BoxFuture<'static, ()> +
+ pub type StartHook = Arc<dyn Fn(Arc<DaemonState>, Arc<BrowserInstance>, Option<String>) -> BoxFuture<'static, ()> + Send + Sync>;
+ pub type KeysFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+ 
+-/// The input package's pending-dialog state, as /act's staleness rule needs it.
+-#[derive(Clone)]
+-pub struct DialogHooks {
+-    /// `session._meccha_pending_dialog is not None`.
+-    pub pending: Arc<dyn Fn(&DaemonState) -> bool + Send + Sync>,
+-    /// `session._meccha_pending_dialog = None`.
+-    pub clear: Arc<dyn Fn(&DaemonState) + Send + Sync>,
+-}
+-
+ /// The hooks other packages set on the control plane (see the module docs).
+ #[derive(Default)]
+ pub struct Wiring {
+@@ -101,7 +91,6 @@ pub struct Wiring {
+     on_stop: Mutex<Vec<SessionHook>>,
+     state_build: Mutex<Option<crate::net::StateHook>>,
+     on_start: Mutex<Vec<StartHook>>,
+-    dialog: Mutex<Option<DialogHooks>>,
+     keys: Mutex<Option<KeysFn>>,
+     box_resolver: Mutex<Option<Arc<dyn BoxResolver>>>,
+ }
+@@ -137,7 +126,6 @@ impl Wiring {
+     getter!(frame_act, set_frame_act, frame_act, FrameAct);
+     getter!(index_provider, set_index, index, IndexProvider);
+     getter!(stealth_scope, set_stealth_scope, stealth_scope, StealthScope);
+-    getter!(dialog, set_dialog, dialog, DialogHooks);
+     getter!(keys, set_keys, keys, KeysFn);
+     getter!(box_resolver, set_box_resolver, box_resolver, Arc<dyn BoxResolver>);
+     getter!(state_build, set_state_build, state_build, crate::net::StateHook);
+@@ -355,7 +343,7 @@ fn wire_input(w: &Wiring) {
+     }));
+     w.add_before_dispatch(Arc::new(|st: Arc<DaemonState>| {
+         Box::pin(async move {
+-            if let Some(inst) = st.instance() {
++            if let Some(inst) = st.instance().filter(|i| input::open_here(&st, i).is_none()) {
+                 if let Ok(page) = inst.focused_page().await {
+                     input::ensure_foreground(&page).await;
+                 }
+@@ -369,16 +357,6 @@ fn wire_input(w: &Wiring) {
+             st.ext::<DomState>().set_dialog_source(Arc::new(InputDialogs(Arc::downgrade(&st))));
+         })
+     }));
+-    w.set_dialog(DialogHooks {
+-        pending: Arc::new(|st: &DaemonState| {
+-            st.instance().is_some_and(|inst| input::pending_dialog(st, &inst).is_some())
+-        }),
+-        clear: Arc::new(|st: &DaemonState| {
+-            if let Some(inst) = st.instance() {
+-                input::clear_pending_dialog(st, &inst);
+-            }
+-        }),
+-    });
+     w.set_keys(Arc::new(|| input::valid_keys().into_iter().map(str::to_string).collect()));
+ }
+ 
+@@ -394,7 +372,7 @@ impl super::dom::selector_map::DialogSource for InputDialogs {
+         })
+     }
+     fn pending(&self) -> Value {
+-        self.read(input::pending_dialog)
++        self.read(input::open_here)
+     }
+     fn last(&self) -> Value {
+         self.read(input::last_dialog)
+diff --git a/crates/browser/src/dom/page_index.rs b/crates/browser/src/dom/page_index.rs
+index 8c8b29a..57fbb30 100644
+--- a/crates/browser/src/dom/page_index.rs
++++ b/crates/browser/src/dom/page_index.rs
+@@ -935,7 +935,7 @@ pub async fn state(st: Arc<DaemonState>, req: Request) -> Result<Response, Handl
+             "memory_keys": memory_keys(&st),
+             "pending_dialog": pending_dialog,
+             "last_dialog": last_dialog,
+-            "note": "a JS dialog is pending (see pending_dialog); the page is blocked until resolve_dialog runs, so the full DOM build is skipped here.",
++            "note": crate::input::dialogs::words(&pending_dialog),
+         })));
+     }
+     if req
+diff --git a/crates/browser/src/input/actions.rs b/crates/browser/src/input/actions.rs
+index 8a205c9..4353865 100644
+--- a/crates/browser/src/input/actions.rs
++++ b/crates/browser/src/input/actions.rs
+@@ -432,7 +432,7 @@ pub const KEY_UP_PARAMS: &[ParamSpec] = &[
+     p("selector", ParamKind::Str, true, Some("null")),
+ ];
+ 
+-pub const DIALOG_MODE_DESCRIPTION: &str = "Switch this session's JS-dialog (alert/confirm/prompt/beforeunload) handling: \"auto\" (the default, and the ONLY behavior before this action existed) resolves a dialog the instant it opens -- alert/confirm accepted, prompt dismissed (there is nothing to supply it); \"manual\" instead leaves it open until resolve_dialog runs, surfaced meanwhile as GET /state's pending_dialog {type,message}. Switching modes does not retroactively affect a dialog already resolved.";
++pub const DIALOG_MODE_DESCRIPTION: &str = "Switch this session's JS-dialog (alert/confirm/prompt/beforeunload) handling: \"auto\" (the default, and the ONLY behavior before this action existed) resolves a dialog the instant it opens -- alert/confirm accepted, prompt dismissed (there is nothing to supply it); \"manual\" instead leaves it open until resolve_dialog runs, surfaced meanwhile as GET /state's pending_dialog {type,message}; whatever needs the page says at once that it is open, and nothing is done to the page. Switching modes does not retroactively affect a dialog already resolved.";
+ pub const DIALOG_MODE_PARAMS: &[ParamSpec] = &[
+     p("mode", ParamKind::Str, false, None),
+ ];
+diff --git a/crates/browser/src/input/dialogs.rs b/crates/browser/src/input/dialogs.rs
+index 2e10b9a..70edb75 100644
+--- a/crates/browser/src/input/dialogs.rs
++++ b/crates/browser/src/input/dialogs.rs
+@@ -40,8 +40,11 @@ pub const DIALOG_ACK_TIMEOUT: Duration = Duration::from_millis(500);
+ struct Inner {
+     owner: Weak<BrowserInstance>,
+     mode: String,
+-    /// `{type, message, session_id}`.
+-    pending: Option<Value>,
++    /// The open ones, one a page, the newest last: `{type, message,
++    /// session_id}`, and what a prompt suggests as `default`.
++    pending: Vec<Value>,
++    /// How many were left open so far.
++    opened: u64,
+     last: Option<Value>,
+     /// Dialogs answered without anyone asked, until [`take_answered`].
+     answered: Vec<Value>,
+@@ -55,7 +58,8 @@ impl Default for Inner {
+         Inner {
+             owner: Weak::new(),
+             mode: "auto".into(),
+-            pending: None,
++            pending: Vec::new(),
++            opened: 0,
+             last: None,
+             answered: Vec::new(),
+             closed_popup_messages: Vec::new(),
+@@ -106,7 +110,80 @@ pub fn dialog_mode_of(state: &DaemonState, inst: &Arc<BrowserInstance>) -> Strin
+ 
+ /// `session._meccha_pending_dialog` (GET /state's `pending_dialog`).
+ pub fn pending_dialog(state: &DaemonState, inst: &Arc<BrowserInstance>) -> Option<Value> {
+-    dialogs(state).with(inst, |d| d.pending.clone())
++    dialogs(state).with(inst, |d| d.pending.last().cloned())
++}
++
++/// How many dialogs were left open so far.
++pub fn opened(state: &DaemonState, inst: &Arc<BrowserInstance>) -> u64 {
++    dialogs(state).with(inst, |d| d.opened)
++}
++
++/// The open dialog that holds the tab in front.
++pub fn open_here(state: &DaemonState, inst: &Arc<BrowserInstance>) -> Option<Value> {
++    open_in(state, inst, inst.focused_target().as_deref())
++}
++
++/// The open dialog that holds `tab`: its own, or that of a frame in it. One in
++/// another tab holds nothing here.
++pub fn open_in(state: &DaemonState, inst: &Arc<BrowserInstance>, tab: Option<&str>) -> Option<Value> {
++    let open = dialogs(state).with(inst, |d| d.pending.clone());
++    if open.is_empty() {
++        return None;
++    }
++    let tabs = inst.registry().snapshot();
++    let holds = |d: &Value| {
++        let mut at = d["session_id"].as_str();
++        while let Some(t) = at.and_then(|at| tabs.iter().find(|t| t.session_id.as_deref() == Some(at))) {
++            if t.is_page() {
++                return tab == Some(t.target_id.as_str());
++            }
++            at = t.parent_session_id.as_deref();
++        }
++        false
++    };
++    open.into_iter().rev().find(holds)
++}
++
++/// `confirm dialog "Pay $67?" is open …` and how it is answered, on one line
++/// whatever the page wrote.
++pub fn words(d: &Value) -> String {
++    let line = |k: &str| {
++        let all = d[k].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
++        match all.char_indices().nth(400) {
++            Some((i, _)) => format!("{}…", &all[..i]),
++            None => all,
++        }
++    };
++    let kind = line("type");
++    let how = match kind.as_str() {
++        "alert" => "accept: true closes it",
++        "beforeunload" => "accept: true leaves the page, false stays",
++        "prompt" => "accept: true with text: … answers it, accept: false cancels",
++        _ => "accept: true is OK, false is Cancel",
++    };
++    let filled = Some(line("default")).filter(|s| !s.is_empty()).map(|s| format!(" (filled in: {})", s.replace('"', "'")));
++    format!("{kind} dialog \"{}\"{} is open and holds the page until resolve_dialog answers it: {how}", line("message"), filled.unwrap_or_default())
++}
++
++/// Actions an open dialog does not hold up: they answer it, or leave its
++/// page alone.
++const GO_ON: &[&str] = &[
++    "resolve_dialog", "dialog_mode", "stop_loading", "navigate", "search", "switch", "close", "wait", "done", "batch",
++    "read_file", "write_file", "replace_file",
++];
++
++/// Why `action` is not begun: an open dialog holds the tab in front. What is
++/// sent to a page behind one is not lost but runs once the dialog closes.
++pub fn holds_up(state: &DaemonState, inst: &Arc<BrowserInstance>, action: &str) -> Option<String> {
++    let d = open_here(state, inst).filter(|_| !GO_ON.contains(&action))?;
++    Some(format!("{}; nothing was done", words(&d)))
++}
++
++/// What to say of `action`, which failed because a dialog opened on its way:
++/// `before` were [`opened`] when it began.
++pub fn cut_short(state: &DaemonState, inst: &Arc<BrowserInstance>, action: &str, before: u64) -> Option<String> {
++    let d = open_here(state, inst).filter(|_| opened(state, inst) > before)?;
++    Some(format!("{}. It opened during this {action}: what came before it is done and what the page was running goes on once it is answered; the rest is not done", words(&d)))
+ }
+ 
+ /// `session._meccha_last_dialog` (GET /state's `last_dialog`).
+@@ -114,16 +191,19 @@ pub fn last_dialog(state: &DaemonState, inst: &Arc<BrowserInstance>) -> Option<V
+     dialogs(state).with(inst, |d| d.last.clone())
+ }
+ 
+-/// `session._meccha_pending_dialog = None` (the control package `act()`'s stale-dialog clear
+-/// after a navigation).
++/// Forget the dialog of the tab in front: it went with the page before.
+ pub fn clear_pending_dialog(state: &DaemonState, inst: &Arc<BrowserInstance>) {
+-    dialogs(state).with(inst, |d| d.pending = None);
++    let Some(open) = open_here(state, inst) else { return };
++    dialogs(state).with(inst, |d| d.pending.retain(|p| p["session_id"] != open["session_id"]));
++    if let Some(s) = open["session_id"].as_str() {
++        inst.cdp().set_behind_dialog(s, false);
++    }
+ }
+ 
+ /// `stop_loading`'s bookkeeping after it dismissed a dialog.
+ pub fn note_dismissed_by_stop_loading(state: &DaemonState, inst: &Arc<BrowserInstance>) {
++    clear_pending_dialog(state, inst);
+     dialogs(state).with(inst, |d| {
+-        d.pending = None;
+         d.last = Some(json!({"type": "unknown", "resolved": "dismiss (via stop_loading)"}));
+     });
+ }
+@@ -153,12 +233,19 @@ async fn on_dialog(state: &Arc<DialogState>, inst: &Arc<BrowserInstance>, params
+         Some(other) => super::super::pyfmt::py_str(other),
+         None => String::new(),
+     };
++    let filled = params.get("defaultPrompt").and_then(Value::as_str).unwrap_or("");
+     let manual = state.with_owner(inst, |d| {
+         if !message.is_empty() {
+             d.closed_popup_messages.push(format!("[{dialog_type}] {message}"));
+         }
+         if d.mode == "manual" {
+-            d.pending = Some(json!({"type": dialog_type, "message": message, "session_id": session_id}));
++            let mut open = json!({"type": dialog_type, "message": message, "session_id": session_id});
++            if !filled.is_empty() {
++                open["default"] = json!(filled);
++            }
++            d.pending.retain(|p| p["session_id"] != open["session_id"]);
++            d.pending.push(open);
++            d.opened += 1;
+             true
+         } else {
+             false
+@@ -166,6 +253,9 @@ async fn on_dialog(state: &Arc<DialogState>, inst: &Arc<BrowserInstance>, params
+     });
+     let Some(manual) = manual else { return };
+     if manual {
++        if let Some(s) = &session_id {
++            inst.cdp().set_behind_dialog(s, true);
++        }
+         return;
+     }
+     let should_accept = DIALOG_AUTO_ACCEPT.contains(&dialog_type.as_str());
+@@ -192,6 +282,20 @@ async fn on_dialog(state: &Arc<DialogState>, inst: &Arc<BrowserInstance>, params
+     state.with_owner(inst, |d| d.last = Some(answered));
+ }
+ 
++/// A dialog is gone: answered here, by a hand at the window, or with its page.
++fn on_closed(state: &DialogState, inst: &Arc<BrowserInstance>, params: &Value, session_id: Option<&str>) {
++    if let Some(s) = session_id {
++        inst.cdp().set_behind_dialog(s, false);
++    }
++    state.with_owner(inst, |d| {
++        if let Some(i) = d.pending.iter().position(|p| p["session_id"].as_str() == session_id) {
++            let p = d.pending.remove(i);
++            let how = if params["result"] == json!(true) { "accept" } else { "dismiss" };
++            d.last = Some(json!({"type": p["type"], "message": p["message"], "resolved": how}));
++        }
++    });
++}
++
+ /// (re)install the
+ /// handler for `inst`. Mode, pending and last dialog keep their values for
+ /// the same instance (the contract sets them only when absent); a new instance
+@@ -199,13 +303,17 @@ async fn on_dialog(state: &Arc<DialogState>, inst: &Arc<BrowserInstance>, params
+ pub fn install_dialog_handler(state: &DaemonState, inst: &Arc<BrowserInstance>) {
+     let ds = dialogs(state);
+     // Subscribe before returning so no dialog opened after this call is missed.
+-    let mut events = inst.cdp().subscribe(EventFilter::method("Page.javascriptDialogOpening"));
++    let mut events = inst.cdp().subscribe(EventFilter::methods(["Page.javascriptDialogOpening", "Page.javascriptDialogClosed"]));
+     let task_state = ds.clone();
+     let weak = Arc::downgrade(inst);
+     let task = tokio::spawn(async move {
+         while let Some(ev) = events.recv().await {
+             let Some(inst) = weak.upgrade() else { break };
+-            on_dialog(&task_state, &inst, &ev.params, ev.session_id.clone()).await;
++            if ev.method.ends_with("Closed") {
++                on_closed(&task_state, &inst, &ev.params, ev.session_id.as_deref());
++            } else {
++                on_dialog(&task_state, &inst, &ev.params, ev.session_id.clone()).await;
++            }
+         }
+     });
+     ds.with(inst, |d| {
+@@ -244,7 +352,9 @@ pub fn dialog_mode(ctx: &ActionCtx, mode: &str) -> Result<ActionResult, ActionEr
+ /// session it opened on (`promptText` only when `text` is given).
+ pub async fn resolve_dialog(ctx: &ActionCtx, accept: bool, text: Option<&str>) -> Result<ActionResult, ActionError> {
+     let ds = dialogs(&ctx.state);
+-    let pending = ds.with(&ctx.instance, |d| d.pending.clone());
++    // That of the tab in front, else the newest.
++    let here = open_here(&ctx.state, &ctx.instance);
++    let (pending, which) = ds.with(&ctx.instance, |d| (here.or_else(|| d.pending.last().cloned()), d.opened));
+     let Some(pending) = pending.filter(truthy) else {
+         return Err(ActionError::value(
+             "no dialog is currently pending (dialog_mode must be \"manual\" and a dialog actually open -- check GET /state.pending_dialog)",
+@@ -276,7 +386,10 @@ pub async fn resolve_dialog(ctx: &ActionCtx, accept: bool, text: Option<&str>) -
+     }
+     ds.with(&ctx.instance, |d| {
+         d.last = Some(resolved.clone());
+-        d.pending = None;
++        // The page may have opened the next one already.
++        if d.opened == which {
++            d.pending.retain(|p| p["session_id"] != pending["session_id"]);
++        }
+     });
+     Ok(ActionResult::content(py_json(&resolved)))
+ }
+diff --git a/crates/browser/src/input/mod.rs b/crates/browser/src/input/mod.rs
+index d3ced80..5ac6734 100644
+--- a/crates/browser/src/input/mod.rs
++++ b/crates/browser/src/input/mod.rs
+@@ -34,7 +34,7 @@ pub mod num;
+ 
+ pub use actions::{input_actions, BrowserAction, BROWSER_ACTION_NAMES, WINDMOUSE_ACTIONS};
+ pub use dialogs::{
+-    clear_pending_dialog, closed_popup_messages, install_dialog_handler, last_dialog, pending_dialog,
++    clear_pending_dialog, closed_popup_messages, cut_short, holds_up, install_dialog_handler, last_dialog, open_here, pending_dialog,
+     reassert_dialog_handler,
+ };
+ pub use frames::{frame_act, frame_interactive, frame_world};
+diff --git a/crates/browser/src/input/secret.rs b/crates/browser/src/input/secret.rs
+index c23a987..d455845 100644
+--- a/crates/browser/src/input/secret.rs
++++ b/crates/browser/src/input/secret.rs
+@@ -46,7 +46,7 @@ const ASK: Duration = Duration::from_millis(800);
+ /// not say.
+ pub async fn focused(state: &DaemonState, inst: &Arc<BrowserInstance>) -> bool {
+     // A page behind an open dialog answers nothing.
+-    if super::dialogs::pending_dialog(state, inst).is_some_and(|d| !d.is_null()) {
++    if super::dialogs::open_here(state, inst).is_some() {
+         return false;
+     }
+     let Ok(page) = inst.focused_page().await else { return false };
+@@ -68,7 +68,7 @@ pub async fn focused(state: &DaemonState, inst: &Arc<BrowserInstance>) -> bool {
+ /// Whether the one element `selector` names in a frame is a secret field.
+ /// False when the page does not say.
+ pub async fn named(state: &DaemonState, inst: &Arc<BrowserInstance>, frame_id: &Value, selector: &Value) -> bool {
+-    if super::dialogs::pending_dialog(state, inst).is_some_and(|d| !d.is_null()) {
++    if super::dialogs::open_here(state, inst).is_some() {
+         return false;
+     }
+     match inst.focused_page().await {
+diff --git a/crates/browser/src/net/errors.rs b/crates/browser/src/net/errors.rs
+index 546c952..640fd26 100644
+--- a/crates/browser/src/net/errors.rs
++++ b/crates/browser/src/net/errors.rs
+@@ -106,7 +106,8 @@ pub(super) fn note(state: &DaemonState, event: &Event) {
+ /// The errors the focused page reported since they were last asked for.
+ /// Those of a page of this computer in its words, of any other their number.
+ pub async fn since(state: &Arc<DaemonState>) -> Option<String> {
+-    let inst = state.instance().filter(|i| i.is_alive())?;
++    // Behind an open dialog the page is not asked; what it said is told after it.
++    let inst = state.instance().filter(|i| i.is_alive() && crate::input::open_here(state, i).is_none())?;
+     let page = inst.focused_page().await.ok()?;
+     let url = super::focused_url(&inst);
+     let ours = super::super::capture::still::local(&url).is_some();
+diff --git a/crates/browser/src/session.rs b/crates/browser/src/session.rs
+index b0f5b17..01d8df7 100644
+--- a/crates/browser/src/session.rs
++++ b/crates/browser/src/session.rs
+@@ -1332,7 +1332,7 @@ impl Page {
+             WaitUntil::NetworkIdle => &["networkIdle"],
+         };
+         let mut seen: Vec<String> = Vec::new();
+-        let got = lifecycle
++        let arrives = lifecycle
+             .wait_for(timeout, |ev| {
+                 let p = &ev.params;
+                 let name = p.get("name").and_then(Value::as_str).unwrap_or("");
+@@ -1345,9 +1345,12 @@ impl Page {
+                     return accept.contains(&name);
+                 }
+                 false
+-            })
+-            .await
+-            .map_err(|e| self.classify(e))?;
++            });
++        // A page that asks something while it loads gets no further.
++        let got = tokio::select! {
++            got = arrives => got.map_err(|e| self.classify(e))?,
++            _ = self.instance.cdp.until_behind_dialog(&self.session_id) => None,
++        };
+         let nav = match got {
+             Some(_) => done(true, None),
+             None => done(
+diff --git a/src/pilot/mod.rs b/src/pilot/mod.rs
+index 929bfb9..28fe0e5 100644
+--- a/src/pilot/mod.rs
++++ b/src/pilot/mod.rs
+@@ -199,6 +199,15 @@ pub async fn run(daemon: &Daemon, who: &str, call: &Call) -> Reply {
+             return d.reply(o, String::new());
+         }
+     }
++    // A `batch` is asked step by step; one that is filmed has to begin with the answer.
++    let first = call.params.get("steps").and_then(|s| s.get(0)).and_then(|s| crate::tools::browser::parse_call(s).ok());
++    let begins = match call.action.as_str() {
++        "batch" | "play" => first.map_or("play".into(), |f| f.action),
++        a => a.to_string(),
++    };
++    if let Some(why) = d.held_up(&Call { action: begins, ..call.clone() }) {
++        return d.reply(Outcome::failed(why), String::new());
++    }
+     match call.action.as_str() {
+         "state" => d.state_reply().await,
+         "find" => d.find_reply(&call).await,
+@@ -208,6 +217,17 @@ pub async fn run(daemon: &Daemon, who: &str, call: &Call) -> Reply {
+ }
+ 
+ impl Drive<'_> {
++    /// Why this is not begun, if an open dialog holds the page. `state` and
++    /// `shot` say it themselves, and time passes all the same.
++    fn held_up(&self, call: &Call) -> Option<String> {
++        let action = match call.action.as_str() {
++            "state" | "shot" => return None,
++            "wait" if ["for", "gone", "still"].iter().any(|k| call.params.contains_key(*k)) => "wait for the page",
++            a => a,
++        };
++        crate::browser::input::holds_up(self.state, &self.inst, action)
++    }
++
+     async fn focused(&self) -> Result<Page, String> {
+         self.inst.focused_page().await.map_err(|e| e.to_string())
+     }
+@@ -243,6 +263,9 @@ impl Drive<'_> {
+     /// Capture the page (`GET /state`) and render it.
+     async fn look(&self) -> Result<(Arc<View>, Map<String, Value>), String> {
+         let page = self.focused().await?;
++        if let Some(d) = crate::browser::input::open_here(self.state, &self.inst) {
++            return Err(crate::browser::input::dialogs::words(&d));
++        }
+         self.dom().set_settled();
+         // A capture that ran out of time (a large page, a loaded machine) is
+         // taken again here rather than by the agent.
+@@ -355,7 +378,7 @@ impl Drive<'_> {
+     /// `state`: the page, whole.
+     async fn state_reply(&self) -> Reply {
+         let mut held = None;
+-        if let Ok(page) = self.focused().await {
++        if let (Ok(page), None) = (self.focused().await, crate::browser::input::open_here(self.state, &self.inst)) {
+             held = hold::calm(self.state, &page).await;
+             // A page still loading is waited for as after an action.
+             Watch::open(self.state, &self.inst, &page).brief().settle(self.state).await;
+@@ -366,7 +389,13 @@ impl Drive<'_> {
+         }
+         let (v, body) = match looked {
+             Ok(x) => x,
+-            // A dialog in the way, or a page too busy to answer.
++            // A dialog in the way: that is how the page stands.
++            Err(e) if crate::browser::input::open_here(self.state, &self.inst).is_some() => {
++                let t = self.inst.focused_target().and_then(|t| self.inst.registry().get(&t)).map(|t| (t.url, t.title)).unwrap_or_default();
++                let body = Map::from_iter([("url".to_string(), json!(t.0)), ("title".into(), json!(t.1)), ("dialog".into(), json!(e))]);
++                return self.reply(Outcome { ok: true, status: 200, body }, String::new());
++            }
++            // A page too busy to answer.
+             Err(e) => return self.reply(Outcome::failed(e), String::new()),
+         };
+         self.shown(&v);
+@@ -469,7 +498,10 @@ impl Drive<'_> {
+ 
+     /// Wait for the page to come to rest and say what is different.
+     async fn after(&self, page: &Page, before: Option<Arc<View>>, watch: &mut Watch, outcome: &Outcome, notes: Vec<String>) -> String {
+-        let held = hold::calm(self.state, page).await;
++        let held = match crate::browser::input::open_here(self.state, &self.inst) {
++            Some(_) => None,
++            None => hold::calm(self.state, page).await,
++        };
+         let out = self.settled(page, before, watch, outcome, notes).await;
+         if let Some(h) = held {
+             h.ease().await;
+@@ -506,7 +538,8 @@ impl Drive<'_> {
+         let (v, body) = match looked {
+             Ok(x) => x,
+             Err(e) => {
+-                if watch.dialogs.is_empty() {
++                // An open dialog is among the facts.
++                if !out.contains(&e) {
+                     out.push(format!("({e})"));
+                 }
+                 out.extend(notes);
+diff --git a/src/pilot/steps.rs b/src/pilot/steps.rs
+index e64c0ad..0c8162c 100644
+--- a/src/pilot/steps.rs
++++ b/src/pilot/steps.rs
+@@ -388,6 +388,7 @@ impl Drive<'_> {
+         for (i, s) in parsed.iter().enumerate() {
+             let name = s.action.clone();
+             let (o, extra) = match name.as_str() {
++                n if self.held_up(s).is_some_and(|_| n != "batch") => (Outcome::failed(self.held_up(s).unwrap_or_default()), None),
+                 "batch" => (Outcome::failed("a batch inside a batch: put its steps in this one"), None),
+                 "state" | "find" | "read" => {
+                     let r = match name.as_str() {
+diff --git a/src/pilot/watch.rs b/src/pilot/watch.rs
+index e86c757..64dd9f1 100644
+--- a/src/pilot/watch.rs
++++ b/src/pilot/watch.rs
+@@ -322,7 +322,12 @@ impl Watch {
+     }
+ 
+     fn blocked(&self, state: &DaemonState) -> bool {
+-        dialogs::pending_dialog(state, &self.inst).is_some_and(|d| !d.is_null())
++        self.dialog(state).is_some()
++    }
++
++    /// The dialog that holds the page watched.
++    fn dialog(&self, state: &DaemonState) -> Option<Value> {
++        dialogs::open_in(state, &self.inst, Some(self.page.target_id()))
+     }
+ 
+     /// For a look without an action: nothing was just set off.
+@@ -476,8 +481,10 @@ impl Watch {
+     pub async fn facts(&mut self, state: &DaemonState) -> Vec<String> {
+         self.drain();
+         let mut out = answered_dialogs(state, &self.inst);
+-        if let Some(d) = dialogs::pending_dialog(state, &self.inst).filter(|d| !d.is_null()) {
+-            out.push(format!("{} is open and blocks the page: resolve_dialog{{accept,text?}}", dialog(&d)));
++        if let Some(d) = dialogs::open_here(state, &self.inst) {
++            out.push(dialogs::words(&d));
++        } else if let Some(d) = self.dialog(state) {
++            out.push(format!("{}, in the tab before", dialogs::words(&d)));
+         }
+         for f in &self.files {
+             out.push(format!("downloaded {f}"));

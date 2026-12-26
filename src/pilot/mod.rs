@@ -87,6 +87,9 @@ pub struct Pilot {
     tabs: Mutex<HashMap<String, Tab>>,
 }
 
+/// Of a step that failed and told nothing.
+const NO_REASON: &str = "it failed and gave no reason";
+
 /// Whether the tool answers this call through this layer.
 pub fn handles(call: &Call) -> bool {
     let a = call.action.as_str();
@@ -96,6 +99,11 @@ pub fn handles(call: &Call) -> bool {
         || a == "batch"
         || (a == "act" && call.params.get("action").is_some_and(Value::is_string))
         || call.params.contains_key("target")
+}
+
+/// A call this layer does not answer: what it holds down is remembered.
+pub fn passes(state: &DaemonState, call: &Call) {
+    film::plays(state, call);
 }
 
 fn on(v: &Value) -> bool {
@@ -167,9 +175,10 @@ impl Outcome {
         Outcome { ok: !failed, status, body }
     }
 
+    /// What it says; one that failed always says that it did.
     pub fn text(&self) -> String {
         let get = |k: &str| self.body.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-        get("error").or_else(|| get("extracted_content")).unwrap_or_else(|| if self.ok { "done".into() } else { "failed".into() })
+        get("error").or_else(|| get("extracted_content")).unwrap_or_else(|| if self.ok { "done".into() } else { NO_REASON.into() })
     }
 }
 
@@ -190,6 +199,15 @@ pub async fn run(daemon: &Daemon, who: &str, call: &Call) -> Reply {
             return d.reply(o, String::new());
         }
     }
+    // A `batch` is asked step by step; one that is filmed has to begin with the answer.
+    let first = call.params.get("steps").and_then(|s| s.get(0)).and_then(|s| crate::tools::browser::parse_call(s).ok());
+    let begins = match call.action.as_str() {
+        "batch" | "play" => first.map_or("play".into(), |f| f.action),
+        a => a.to_string(),
+    };
+    if let Some(why) = d.held_up(&Call { action: begins, ..call.clone() }) {
+        return d.reply(Outcome::failed(why), String::new());
+    }
     match call.action.as_str() {
         "state" => d.state_reply().await,
         "find" => d.find_reply(&call).await,
@@ -199,6 +217,17 @@ pub async fn run(daemon: &Daemon, who: &str, call: &Call) -> Reply {
 }
 
 impl Drive<'_> {
+    /// Why this is not begun, if an open dialog holds the page. `state` and
+    /// `shot` say it themselves, and time passes all the same.
+    fn held_up(&self, call: &Call) -> Option<String> {
+        let action = match call.action.as_str() {
+            "state" | "shot" => return None,
+            "wait" if ["for", "gone", "still"].iter().any(|k| call.params.contains_key(*k)) => "wait for the page",
+            a => a,
+        };
+        crate::browser::input::holds_up(self.state, &self.inst, action)
+    }
+
     async fn focused(&self) -> Result<Page, String> {
         self.inst.focused_page().await.map_err(|e| e.to_string())
     }
@@ -234,6 +263,9 @@ impl Drive<'_> {
     /// Capture the page (`GET /state`) and render it.
     async fn look(&self) -> Result<(Arc<View>, Map<String, Value>), String> {
         let page = self.focused().await?;
+        if let Some(d) = crate::browser::input::open_here(self.state, &self.inst) {
+            return Err(crate::browser::input::dialogs::words(&d));
+        }
         self.dom().set_settled();
         // A capture that ran out of time (a large page, a loaded machine) is
         // taken again here rather than by the agent.
@@ -346,7 +378,7 @@ impl Drive<'_> {
     /// `state`: the page, whole.
     async fn state_reply(&self) -> Reply {
         let mut held = None;
-        if let Ok(page) = self.focused().await {
+        if let (Ok(page), None) = (self.focused().await, crate::browser::input::open_here(self.state, &self.inst)) {
             held = hold::calm(self.state, &page).await;
             // A page still loading is waited for as after an action.
             Watch::open(self.state, &self.inst, &page).brief().settle(self.state).await;
@@ -357,7 +389,13 @@ impl Drive<'_> {
         }
         let (v, body) = match looked {
             Ok(x) => x,
-            // A dialog in the way, or a page too busy to answer.
+            // A dialog in the way: that is how the page stands.
+            Err(e) if crate::browser::input::open_here(self.state, &self.inst).is_some() => {
+                let t = self.inst.focused_target().and_then(|t| self.inst.registry().get(&t)).map(|t| (t.url, t.title)).unwrap_or_default();
+                let body = Map::from_iter([("url".to_string(), json!(t.0)), ("title".into(), json!(t.1)), ("dialog".into(), json!(e))]);
+                return self.reply(Outcome { ok: true, status: 200, body }, String::new());
+            }
+            // A page too busy to answer.
             Err(e) => return self.reply(Outcome::failed(e), String::new()),
         };
         self.shown(&v);
@@ -404,6 +442,7 @@ impl Drive<'_> {
         self.state.ext::<Watched>().0.store(true, Ordering::Relaxed);
         let mut notes = Vec::new();
         let _brisk = matches!(call.action.as_str(), "fill" | "batch").then(|| self.inst.cursor().map(|c| c.brisk()));
+        let plays = film::plays(self.state, &call);
         let mut outcome = match call.action.as_str() {
             "fill" => self.fill(&call, &mut watch, &mut notes).await,
             "batch" if call.params.get("film").is_some_and(on) => self.filmed(&call, &mut watch, &mut notes).await,
@@ -415,6 +454,7 @@ impl Drive<'_> {
                 play.params = [("steps".to_string(), json!([{"action": "key_hold", "params": call.params}]))].into_iter().collect();
                 self.filmed(&play, &mut watch, &mut notes).await
             }
+            "batch" | "wait" if plays && !fast => self.held(&call, &mut watch, &mut notes).await,
             "batch" => self.batch(&call, &mut watch, &mut notes).await,
             _ => self.step(call.clone(), &mut notes).await,
         };
@@ -458,7 +498,10 @@ impl Drive<'_> {
 
     /// Wait for the page to come to rest and say what is different.
     async fn after(&self, page: &Page, before: Option<Arc<View>>, watch: &mut Watch, outcome: &Outcome, notes: Vec<String>) -> String {
-        let held = hold::calm(self.state, page).await;
+        let held = match crate::browser::input::open_here(self.state, &self.inst) {
+            Some(_) => None,
+            None => hold::calm(self.state, page).await,
+        };
         let out = self.settled(page, before, watch, outcome, notes).await;
         if let Some(h) = held {
             h.ease().await;
@@ -495,7 +538,8 @@ impl Drive<'_> {
         let (v, body) = match looked {
             Ok(x) => x,
             Err(e) => {
-                if watch.dialogs.is_empty() {
+                // An open dialog is among the facts.
+                if !out.contains(&e) {
                     out.push(format!("({e})"));
                 }
                 out.extend(notes);

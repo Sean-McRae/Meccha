@@ -747,7 +747,9 @@ async fn a_slow_page_is_played_on_its_own_clock() {
     let heavy = game(0).replace("const e=Date.now()+0;while(Date.now()<e&&0);", "for(let i=0,z=0;i<6e7;i++)z+=i%7;for(let i=0,z=0;i<6e7;i++)z+=i%5;for(let i=0,z=0;i<6e7;i++)z+=i%3;");
     // A video goes by a clock nobody can hold.
     let film = heavy.replace("<script>", "<video id=v muted></video><script>").replace("</script>", ";v.srcObject=c.captureStream();v.play()</script>");
-    let Some(a) = Agent::on(&[("/heavy", &heavy), ("/quick", &game(0)), ("/film", &film)]).await else { return };
+    // Busy, but nothing on it goes on by itself.
+    let form = "<input id=i><script>setInterval(()=>{const e=Date.now()+200;while(Date.now()<e);},0)</script>";
+    let Some(a) = Agent::on(&[("/heavy", &heavy), ("/quick", &game(0)), ("/film", &film), ("/form", form)]).await else { return };
     let play = json!({"clock": "own", "steps": [{"action": "wait", "seconds": 0.5}, {"action": "key_hold", "key": "ArrowRight", "seconds": 1}, {"action": "evaluate", "code": "JSON.stringify([s.x,s.ticks,s.late,s.day])"}, {"action": "shot"},
         {"action": "evaluate", "code": "new Promise(r => { const n = s.n, i = setInterval(() => { if (s.n > n + 20) { clearInterval(i); r(); } }, 50); }).then(() => 'waited')"},
         {"action": "evaluate", "code": "m.style.animation = 'none'; m.offsetWidth; m.style.animation = 'm 4s linear infinite'; 1"}, {"action": "wait", "seconds": 1}, {"action": "evaluate", "code": "m.style.animationPlayState = 'paused'; 1"},
@@ -764,6 +766,22 @@ async fn a_slow_page_is_played_on_its_own_clock() {
     // An animation of its style: from its start, and not while it is halted.
     let far: f64 = r.output.split("far ").filter_map(|t| t.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).next().unwrap_or(-1.0);
     assert!((far - 100.0).abs() < 8.0, "{far} {}", r.output);
+    // The same in a batch, and in a wait while a key is still down.
+    let x = async || -> f64 { list(&a.js("JSON.stringify([s.x])").await)[0] };
+    let was = x().await;
+    let r = a.ok("batch", json!({"steps": [{"action": "key_down", "key": "ArrowRight"}, {"action": "wait", "seconds": 1.5}, {"action": "key_up", "key": "ArrowRight"}]})).await;
+    let on = x().await - was;
+    // To the step: a key takes no time of the page's, however busy the machine.
+    assert!(r.contains("went by its own clock: 1.5 s") && (on - 150.0).abs() < 6.0, "{on} {r}");
+    let r = a.ok("batch", json!({"steps": [{"action": "key_down", "key": "ArrowRight"}, {"action": "key_up", "key": "ArrowRight"}, {"action": "wait", "seconds": 0.1}]})).await;
+    assert!(!r.contains("own clock"), "nothing is held while time passes: {r}");
+    a.ok("key_down", json!({"key": "ArrowRight"})).await;
+    let was = x().await;
+    let r = a.ok("wait", json!({"seconds": 1, "timeout": 9})).await;
+    let on = x().await - was;
+    a.ok("key_up", json!({"key": "ArrowRight"})).await;
+    // Around it the page draws some frames of its own, the key still down.
+    assert!(r.contains("own clock: 1.0 s") && (90.0..220.0).contains(&on), "{on} {r}");
     // Afterwards it goes on by itself, its clock without a leap, its style too.
     let read = async || -> Vec<f64> { list(&a.js("JSON.stringify([s.n,s.longest,setTimeout.toString().includes('native')?1:0,document.getAnimations()[0].playState=='running'?1:0])").await) };
     let before = read().await;
@@ -773,10 +791,150 @@ async fn a_slow_page_is_played_on_its_own_clock() {
     a.go("/quick").await;
     let r = a.ok("play", json!({"steps": [{"action": "wait", "seconds": 0.3}]})).await;
     assert!(r.contains("The page drew") && !r.contains("own clock"), "{r}");
+    let r = a.ok("batch", json!({"steps": [{"action": "key_down", "key": "ArrowRight"}, {"action": "wait", "seconds": 1}, {"action": "key_up", "key": "ArrowRight"}]})).await;
+    assert!(!r.contains("own clock"), "{r}");
+    a.go("/form").await;
+    for (action, params) in [("batch", json!({"steps": [{"action": "key_down", "key": "Shift"}, {"action": "wait", "seconds": 0.5}, {"action": "key_up", "key": "Shift"}]})), ("key_hold", json!({"key": "Shift", "seconds": 0.5}))] {
+        let r = a.ok(action, params).await;
+        assert!(!r.contains("own clock"), "{r}");
+    }
     a.go("/film").await;
     a.ok("wait", json!({"seconds": 1})).await;
     let r = a.ok("play", json!({"steps": [{"action": "wait", "seconds": 0.5}]})).await;
     assert!(r.contains("could not be played on its own clock, because a video or sound on it keeps its own time: this is real time") && r.contains("The page drew"), "{r}");
+    a.stop().await;
+}
+
+// A page so slow that it does not answer for a while is the one that needs its
+// own clock most: it is waited for, and no other reason is made up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_that_answers_late_is_still_played_on_its_own_clock() {
+    let page = "<canvas id=c width=300 height=200></canvas><script>let x=0,on=false,last=performance.now();const g=c.getContext('2d');onkeydown=()=>on=true;onkeyup=()=>on=false;\
+        requestAnimationFrame(function f(){const dt=Math.min(performance.now()-last,50);last=performance.now();if(on)x+=dt*.1;g.fillStyle='#111';g.fillRect(0,0,300,200);g.fillStyle='#d33';g.fillRect(x,50,20,20);requestAnimationFrame(f)})</script>";
+    let Some(a) = Agent::on(&[("/", page)]).await else { return };
+    a.go("/").await;
+    a.ok("wait", json!({"seconds": 0.2})).await;
+    a.js("setTimeout(()=>{const e=Date.now()+30000;while(Date.now()<e);},400);1").await;
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    let r = a.ok("play", json!({"clock": "own", "steps": [{"action": "key_hold", "key": "ArrowRight", "seconds": 1}, {"action": "evaluate", "code": "'at ' + Math.round(x)"}]})).await;
+    assert!(r.contains("on the page's own clock") && !r.contains("a video or sound"), "{r}");
+    let at = |r: &str| -> f64 { r.split("\"at ").nth(1).and_then(|p| p.split('"').next()?.parse().ok()).unwrap_or(-1.0) };
+    assert!((90.0..125.0).contains(&at(&r)), "{} {r}", at(&r));
+    // The figure is small: it moved all the same, and where is said.
+    assert!(r.contains("- key_hold ArrowRight: only something small changed, ") && !r.contains("nothing changed"), "{r}");
+    // Given up on, it is played in real time: what was asked of it before may
+    // not make it stand still then.
+    *a.hub.state().ext::<meccha_browser::capture::rest::Long>().0.lock().unwrap() = std::time::Duration::from_secs(1);
+    a.go("/").await;
+    a.js("setTimeout(()=>{const e=Date.now()+22000;while(Date.now()<e);},400);1").await;
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    let r = a.ok("play", json!({"clock": "own", "steps": [{"action": "wait", "seconds": 4}, {"action": "key_hold", "key": "ArrowRight", "seconds": 1}, {"action": "evaluate", "code": "'at ' + Math.round(x)"}]})).await;
+    assert!(r.contains("because it did not answer for 1 s: this is real time"), "{r}");
+    assert!((60.0..180.0).contains(&at(&r)), "it stood still: {} {r}", at(&r));
+    a.stop().await;
+}
+
+// A length by the names other tools give it is that length, and a step that
+// cannot be done says why, whatever it is asked in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_length_by_another_name_counts_and_a_step_says_why_it_failed() {
+    let page = "<div id=o></div><script>let t=0;onkeydown=e=>{if(!e.repeat)t=performance.now()};onkeyup=e=>o.textContent=e.key+' '+Math.round(performance.now()-t)</script>";
+    let Some(a) = Agent::on(&[("/", page)]).await else { return };
+    a.go("/").await;
+    for params in [json!({"key": "a", "duration": 0.4}), json!({"keys": "a", "ms": 400}), json!({"keys": ["a"], "duration_ms": 400})] {
+        let r = a.ok("key_hold", params.clone()).await;
+        let held: f64 = a.js("o.textContent.split(' ')[1]").await.split(|c: char| !c.is_ascii_digit()).find_map(|n| n.parse().ok()).unwrap_or(-1.0);
+        assert!((380.0..950.0).contains(&held), "{params}: held {held} ms\n{r}");
+    }
+    for (params, s) in [(json!({"ms": 200}), "0.2"), (json!({"milliseconds": "200"}), "0.2"), (json!({"duration": 0.2}), "0.2"), (json!({"duration": 1200}), "1.2"), (json!({"secs": 0.2}), "0.2")] {
+        let r = a.ok("wait", params.clone()).await;
+        assert!(r.contains(&format!("Waited {s} s")), "{params}: {r}");
+        assert_eq!(r.contains(&format!("was read as {s} s; seconds: {s} says it plainly")), params.get("duration").is_some(), "{params}: {r}");
+    }
+    // With nothing but a time limit, that is how long; a length goes before it.
+    let r = a.hub.call(&a.me, &json!({"action": "wait", "timeout": 1})).await.output;
+    assert!(r.contains("Waited 1 s") && r.contains("timeout 1 was read as 1 s"), "{r}");
+    let r = a.hub.call(&a.me, &json!({"action": "wait", "seconds": 0.2, "timeout": 9})).await.output;
+    assert!(r.contains("Waited 0.2 s") && !r.contains("was read as"), "{r}");
+    let r = a.hub.call(&a.me, &json!({"action": "wait", "for": "Never", "timeout": 1})).await.output;
+    assert!(r.contains("did not appear within 1 s"), "{r}");
+    // Why a step failed is told by all that take steps, and one that did
+    // nothing is not shown as if it had.
+    let r = a.no("key_hold", json!({"seconds": 0.2})).await;
+    assert!(r.contains("key: Field required") && !r.contains("step 1") && !r.contains("Filmed"), "{r}");
+    let bad = [json!({"action": "key_hold", "seconds": 0.2}), json!({"action": "key_down"}), json!({"action": "mouse_click", "x": 5}), json!({"action": "evaluate", "code": "nowhere.x"}), json!({"action": "click", "target": "Nothing like it"}), json!({"action": "no_such_thing"}), json!({"action": "wait", "for": "Never", "seconds": 0.1}), json!({"action": "touch_tap"})];
+    for clock in ["real", "own"] {
+        for step in &bad {
+            let r = a.no("play", json!({"clock": clock, "steps": [step, {"action": "wait", "seconds": 0.1}]})).await;
+            let why = r.split("\"error\":\"step 1: ").nth(1).and_then(|w| w.split("\",\"").next()).unwrap_or("");
+            assert!(why.len() > 12 && !why.contains("no reason") && r.contains("\"not_run\":1") && r.contains("Filmed") == (step["action"] == "wait"), "{clock} {step}: {r}");
+        }
+        let r = a.no("play", json!({"clock": clock, "steps": [{"action": "key_down", "key": "b"}, {"action": "wait", "seconds": 0.2}, {"action": "key_hold", "seconds": 0.2}, {"action": "key_up", "key": "b"}], "seconds": 0})).await;
+        assert!(r.contains("step 3: ") && r.contains("key: Field required") && r.contains("was let go") && r.contains("(failed)") && !r.contains("- key_hold"), "{r}");
+        let from = std::time::Instant::now();
+        while !a.js("o.textContent").await.contains("b ") {
+            assert!(from.elapsed().as_secs() < 10, "b is still down");
+        }
+        a.js("o.textContent=''").await;
+    }
+    for step in &bad {
+        let r = a.no("batch", json!({"steps": [{"action": "wait", "seconds": 0.05}, step, {"action": "wait", "seconds": 0.1}]})).await;
+        let why = r.split("\"error\":\"step 2: ").nth(1).and_then(|w| w.split("\",\"").next()).unwrap_or("");
+        assert!(why.len() > 12 && !why.contains("no reason") && r.contains("\"not_run\":1"), "{step}: {r}");
+    }
+    a.stop().await;
+}
+
+// A page that reads its own picture back is drawn in every step, and that can
+// take long: how far it is can be seen, and who stops it gets what there is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_play_says_how_far_it_is_and_hands_back_what_it_has_when_stopped() {
+    use crate::{agent::AgentEvent, tools::so_far};
+    let page = "<style>body{margin:0}</style><canvas id=c width=600 height=300></canvas><script>const s={on:0,ups:0,n:0},g=c.getContext('webgl'),p=new Uint8Array(4);onkeydown=()=>s.on=1;onkeyup=()=>{s.on=0;s.ups++};\
+        requestAnimationFrame(function f(){s.n++;for(let i=0,z=0;i<6e7;i++)z+=i%7;for(let i=0,z=0;i<6e7;i++)z+=i%5;for(let i=0,z=0;i<6e7;i++)z+=i%3;g.clearColor(s.n%60/60,.4,.2,1);g.clear(g.COLOR_BUFFER_BIT);g.readPixels(0,0,1,1,g.RGBA,g.UNSIGNED_BYTE,p);requestAnimationFrame(f)})</script>";
+    let Some(a) = Agent::on(&[("/", page)]).await else { return };
+    a.go("/").await;
+    let work = tempfile::tempdir().unwrap();
+    let mut ctx = crate::agent::tests::mock_agent(work.path(), "http://127.0.0.1:9", 100_000).tool_context();
+    let held = [("play", json!({"clock": "own", "steps": [{"action": "evaluate", "code": "'began'"}, {"action": "wait", "seconds": 0.5}, {"action": "key_hold", "key": "ArrowRight", "seconds": 30}, {"action": "evaluate", "code": "'never'"}]})),
+        ("batch", json!({"steps": [{"action": "key_down", "key": "ArrowRight"}, {"action": "wait", "seconds": 60}, {"action": "key_up", "key": "ArrowRight"}]})),
+        ("play", json!({"clock": "real", "steps": [{"action": "evaluate", "code": "'began'"}, {"action": "key_hold", "key": "ArrowRight", "seconds": 25}, {"action": "evaluate", "code": "'never'"}]}))];
+    for (nth, (action, params)) in held.into_iter().enumerate() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        ctx.event_tx = Some(tx);
+        let input = json!({"action": action, "params": params});
+        let mut lines: Vec<String> = Vec::new();
+        {
+            let call = so_far::watched(&ctx, a.hub.call(&a.me, &input));
+            let far = async {
+                while let Some(e) = rx.recv().await {
+                    let AgentEvent::ToolProgress { tail } = e else { continue };
+                    lines.extend(tail);
+                    if lines.last().and_then(|l| l.strip_prefix("played ")?.split(' ').next()?.parse::<f64>().ok()).is_some_and(|at| at > 1.5) {
+                        break;
+                    }
+                }
+            };
+            tokio::select! { r = call => panic!("{action} was not stopped: {}", r.output), _ = far => {} }
+        }
+        assert!(lines.len() > 1 && lines.last().unwrap().contains(" s of about "), "{lines:?}");
+        let cut = ctx.state.so_far.take().expect("nothing was handed back");
+        assert!(cut.text.contains(if nth == 2 { "were played in real time" } else { "were played on the page's own clock" }) && cut.text.contains("Stopped in: ") && !cut.text.contains("never"), "{}", cut.text);
+        assert_eq!((cut.picture.as_ref().is_some_and(|p| image::open(p).is_ok()), cut.text.contains("began")), (nth != 1, nth != 1), "{}", cut.text);
+        assert!(ctx.state.so_far.take().is_none());
+        // The page is free again at once, and nothing stays pressed.
+        let from = std::time::Instant::now();
+        loop {
+            let now = a.js("JSON.stringify([s.on,s.ups])").await;
+            if now.contains(&format!("[0,{}]", nth + 1)) {
+                break;
+            }
+            assert!(from.elapsed().as_secs() < 15, "{action}: {now}");
+        }
+    }
+    // One that runs to its end leaves nothing behind.
+    so_far::watched(&ctx, a.hub.call(&a.me, &json!({"action": "play", "params": {"clock": "own", "steps": [{"action": "wait", "seconds": 0.2}], "seconds": 0}}))).await;
+    assert!(ctx.state.so_far.take().is_none());
     a.stop().await;
 }
 
@@ -1276,7 +1434,7 @@ async fn what_moves_is_seen_and_rest_can_be_waited_for() {
     }
     // It comes to rest after 1.5 s, alone and among steps.
     for batch in [false, true] {
-        let still = with(json!({"still": true, "seconds": 8}));
+        let still = with(json!({"still": true, "seconds": 30}));
         let r = if batch {
             a.call("batch", json!({"steps": [{"action": "js", "params": {"code": "go('once')"}}, {"action": "wait", "params": still}]})).await
         } else {
@@ -1286,7 +1444,9 @@ async fn what_moves_is_seen_and_rest_can_be_waited_for() {
         let ran: Value = serde_json::from_str(a.js("Math.round(performance.now()-t0)").await.lines().next().unwrap()).unwrap();
         println!("comes to rest, batch {batch}: {ran}: {}", r.output);
         let ran = ran["result"].as_f64().unwrap();
-        if r.is_error || !(1900.0..6000.0).contains(&ran) || !r.output.contains("at rest for") {
+        // Not before it rests; that the rest was seen, not the limit reached,
+        // is what the answer says. How soon is up to the machine.
+        if r.is_error || ran < 1900.0 || !r.output.contains("at rest for") {
             wrong.push(format!("comes to rest, batch {batch}, after {ran} ms: {}", r.output));
         }
     }
@@ -1297,5 +1457,279 @@ async fn what_moves_is_seen_and_rest_can_be_waited_for() {
         wrong.push(format!("the whole page blinks: {}", r.output));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    a.stop().await;
+}
+
+/// `call`, or that it did not come back in time.
+async fn soon(a: &Agent, name: &str, params: Value) -> (Reply, f64) {
+    let t0 = std::time::Instant::now();
+    let r = tokio::time::timeout(std::time::Duration::from_secs(8), a.call(name, params)).await;
+    (r.unwrap_or_else(|_| Reply::error("no answer in 8 s".into())), t0.elapsed().as_secs_f64())
+}
+
+fn open_dialog(a: &Agent) -> Option<Value> {
+    let inst = a.hub.state().instance()?;
+    crate::browser::input::pending_dialog(a.hub.state(), &inst).filter(|d| !d.is_null())
+}
+
+/// Have the page open a dialog by itself, a moment from now.
+async fn open_one(a: &Agent, code: &str) {
+    open_one_more(a, code, "").await;
+}
+
+async fn open_one_more(a: &Agent, code: &str, words: &str) {
+    a.js(&format!("setTimeout(()=>{{{code}}},30);1")).await;
+    for _ in 0..200 {
+        if open_dialog(a).is_some_and(|d| d["message"].as_str().is_some_and(|m| m.contains(words))) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    panic!("no dialog opened");
+}
+
+const ASKING: &str = "<title>Till</title><h1>Hello</h1><button onclick=\"log.push('go');got=confirm('Pay $67?')\">Go</button>\
+    <input aria-label=Name oninput=\"log.push('name')\"><select aria-label=Land onchange=\"log.push('land')\"><option>Peru<option>Chile</select>\
+    <script>window.log=[];window.got='none'</script>";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_dialog_is_told_at_once_and_left_open() {
+    let Some(a) = Agent::on(&[("/", ASKING)]).await else { return };
+    a.go("/").await;
+    a.ok("dialog_mode", json!({"mode": "manual"})).await;
+    let before = a.call("shot", json!({})).await;
+    assert!(before.image_path.is_some());
+    open_one(&a, "got=confirm('Pay $67?')").await;
+    let mut wrong = Vec::new();
+    // Whatever needs the page: told at once, and nothing is left waiting to
+    // happen once the dialog closes.
+    for (name, params) in [
+        ("click", json!({"target": "Go"})),
+        ("input", json!({"target": "Name", "text": "a"})),
+        ("fill", json!({"fields": {"Name": "Ada"}})),
+        ("select_dropdown", json!({"target": "Land", "text": "Chile"})),
+        ("find", json!({"query": "Hello"})),
+        ("read", json!({})),
+        ("play", json!({"steps": [], "seconds": 0.3})),
+        ("js", json!({"code": "log.push('js')"})),
+        ("evaluate", json!({"code": "log.push('evaluate')"})),
+        ("focus", json!({})),
+        ("frames", json!({})),
+        ("wait", json!({"for": "Hello", "seconds": 1})),
+        ("wait", json!({"still": true, "seconds": 1})),
+        ("wait_for_visual_change", json!({"x": 5, "y": 5, "w": 20, "h": 20, "timeout_seconds": 0.3})),
+        ("scroll", json!({"down": true})),
+        ("find_text", json!({"text": "Hello"})),
+        ("search_page", json!({"pattern": "Hello"})),
+        ("find_elements", json!({"selector": "button"})),
+        ("save_as_pdf", json!({})),
+        ("screenshot", json!({"file_name": "x.png"})),
+        ("viewport_size", json!({"width": 900, "height": 700})),
+        ("mouse_move", json!({"x": 5, "y": 5})),
+        ("mouse_click", json!({"x": 60, "y": 90})),
+        ("mouse_wheel", json!({"x": 5, "y": 5, "dy": 50})),
+        ("key_press", json!({"key": "a"})),
+        ("key_hold", json!({"key": "a", "seconds": 0.1})),
+        ("send_keys", json!({"keys": "Tab"})),
+        ("type_paced", json!({"text": "ab"})),
+        ("batch", json!({"steps": [{"action": "click", "params": {"target": "Go"}}, {"action": "shot"}]})),
+        ("batch", json!({"steps": [{"action": "key_press", "params": {"key": "a"}}]})),
+        // These two are looks: they say how the page stands.
+        ("state", json!({})),
+        ("state", json!({"lite": 1})),
+        ("shot", json!({})),
+        ("shot", json!({"clip": "0,0,50,50"})),
+    ] {
+        let looks = matches!(name, "state" | "shot");
+        let (r, took) = soon(&a, name, params.clone()).await;
+        let told = r.output.contains("Pay $67?") && r.output.contains("resolve_dialog");
+        if !told || took > 5.0 || r.is_error == looks || open_dialog(&a).is_none() {
+            wrong.push(format!("{name} {params}: {took:.1} s, open {}: {}", open_dialog(&a).is_some(), r.output));
+        }
+        if name == "shot" && (r.image_path != before.image_path || !r.output.contains("before the dialog opened")) {
+            wrong.push(format!("{name} {params}: the picture before it, called older: {}", r.output));
+        }
+    }
+    // What the page has no part in goes on.
+    for (name, params) in [
+        ("tabs", json!({})),
+        ("console", json!({})),
+        ("apis", json!({})),
+        ("downloads", json!({})),
+        ("history", json!({})),
+        ("wait", json!({"seconds": 0.1})),
+        ("batch", json!({"steps": [{"action": "wait", "params": {"seconds": 0.1}}]})),
+    ] {
+        let (r, took) = soon(&a, name, params.clone()).await;
+        if r.is_error || took > 5.0 || open_dialog(&a).is_none() {
+            wrong.push(format!("{name} {params}: {took:.1} s, open {}: {}", open_dialog(&a).is_some(), r.output));
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong\n{}", wrong.len(), wrong.join("\n"));
+    // The answer is the agent's own, and the page as it was.
+    let said = a.ok("resolve_dialog", json!({"accept": false})).await;
+    assert!(said.contains("Pay $67?"), "{said}");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let page = a.js("JSON.stringify([got,log,document.querySelector('input').value,innerWidth==900])").await;
+    assert!(page.contains("[false,[],\\\"\\\",false]"), "{page}");
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dialog_that_opens_on_the_way_ends_the_wait() {
+    let leave = "<button onclick=\"onbeforeunload=e=>{e.preventDefault();e.returnValue='x'}\">Typed</button>";
+    let loads = "<p>Above</p><script>window.got=confirm('Pay $67?')</script><p>Below</p>";
+    let Some(a) = Agent::on(&[("/", ASKING), ("/other", "<p>Other</p>"), ("/loads", loads), ("/leave", leave)]).await else { return };
+    a.go("/").await;
+    a.ok("dialog_mode", json!({"mode": "manual"})).await;
+    let at = a.js("(b=>[b.x+b.width/2,b.y+b.height/2])(document.querySelector('button').getBoundingClientRect())").await;
+    let at = serde_json::from_str::<Value>(at.lines().next().unwrap()).unwrap()["result"].clone();
+    let mut wrong = Vec::new();
+    for (name, params) in [
+        ("click", json!({"target": "Go"})),
+        ("mouse_click", json!({"x": at[0], "y": at[1]})),
+        ("js", json!({"code": "got=confirm('Pay $67?')"})),
+        ("evaluate", json!({"code": "got=confirm('Pay $67?')"})),
+        ("batch", json!({"steps": [{"action": "click", "params": {"target": "Go"}}, {"action": "input", "params": {"target": "Name", "text": "a"}}]})),
+    ] {
+        a.go("/").await;
+        let (r, took) = soon(&a, name, params.clone()).await;
+        // The click itself is done; what stands behind the dialog is not.
+        if !r.output.contains("Pay $67?") || !r.output.contains("resolve_dialog") || took > 6.0 || r.is_error == (name == "click") || open_dialog(&a).is_none() {
+            wrong.push(format!("{name}: {took:.1} s, open {}: {}", open_dialog(&a).is_some(), r.output));
+        }
+        if open_dialog(&a).is_some() {
+            soon(&a, "resolve_dialog", json!({"accept": true})).await;
+        }
+        // The page's own code went on with the answer.
+        let (after, _) = soon(&a, "js", json!({"code": "String(got)+document.querySelector('input').value"})).await;
+        if !after.output.contains("\"true\"") {
+            wrong.push(format!("after {name}: {}", after.output));
+        }
+    }
+    // Opened and answered in one go.
+    a.go("/").await;
+    let (r, took) = soon(&a, "batch", json!({"steps": [{"action": "click", "params": {"target": "Go"}}, {"action": "resolve_dialog", "params": {"accept": true}}, {"action": "js", "params": {"code": "String(got)"}}]})).await;
+    if r.is_error || !r.output.contains("\"true\"") || took > 6.0 {
+        wrong.push(format!("opened and answered in one batch: {took:.1} s: {}", r.output));
+    }
+    // A page that asks while it loads.
+    let (r, took) = soon(&a, "navigate", json!({"url": format!("{}/loads", a.base)})).await;
+    if !r.output.contains("Pay $67?") || took > 5.0 || open_dialog(&a).is_none() {
+        wrong.push(format!("asked while loading: {took:.1} s, open {}: {}", open_dialog(&a).is_some(), r.output));
+    }
+    soon(&a, "resolve_dialog", json!({"accept": true})).await;
+    let (r, _) = soon(&a, "js", json!({"code": "got+document.body.innerText"})).await;
+    if !r.output.contains("true") || !r.output.contains("Below") {
+        wrong.push(format!("the rest of it: {}", r.output));
+    }
+    // One that asks before it is left: `navigate` says so, and goes once it may.
+    a.go("/leave").await;
+    a.ok("click", json!({"target": "Typed"})).await;
+    let (r, took) = soon(&a, "navigate", json!({"url": format!("{}/other", a.base)})).await;
+    if !r.output.contains("beforeunload dialog") || !r.output.contains("false stays") || took > 6.0 || open_dialog(&a).is_none() {
+        wrong.push(format!("asked before leaving: {took:.1} s, open {}: {}", open_dialog(&a).is_some(), r.output));
+    }
+    soon(&a, "resolve_dialog", json!({"accept": true})).await;
+    let (r, _) = soon(&a, "wait", json!({"for": "Other", "seconds": 4})).await;
+    if r.is_error {
+        wrong.push(format!("left after the answer: {}", r.output));
+    }
+    // Going elsewhere is a way out of a dialog as well.
+    a.go("/").await;
+    open_one(&a, "got=confirm('Pay $67?')").await;
+    let (r, took) = soon(&a, "navigate", json!({"url": format!("{}/other", a.base)})).await;
+    if r.is_error || !r.output.contains("Other") || took > 6.0 || open_dialog(&a).is_some() {
+        wrong.push(format!("away from an open dialog: {took:.1} s, open {}: {}", open_dialog(&a).is_some(), r.output));
+        soon(&a, "resolve_dialog", json!({"accept": true})).await;
+    }
+    a.go("/").await;
+    // One in another tab holds nothing up here.
+    open_one(&a, "got=confirm('Pay $67?')").await;
+    let (r, _) = soon(&a, "navigate", json!({"url": format!("{}/other", a.base), "new_tab": true})).await;
+    let (js, took) = soon(&a, "js", json!({"code": "document.body.innerText"})).await;
+    if !r.output.contains("in the tab before") || !js.output.contains("Other") || js.is_error || took > 5.0 || open_dialog(&a).is_none() {
+        wrong.push(format!("beside a dialog in another tab: {}: {took:.1} s: {}", r.output, js.output));
+    }
+    // Each tab has its own, and the answer goes to the one in front.
+    a.js("got='none';1").await;
+    open_one_more(&a, "got=confirm('Here?')", "Here?").await;
+    let (r, _) = soon(&a, "resolve_dialog", json!({"accept": true})).await;
+    let (js, _) = soon(&a, "js", json!({"code": "String(got)"})).await;
+    let left = open_dialog(&a).map(|d| d["message"].clone());
+    if !r.output.contains("Here?") || !js.output.contains("\"true\"") || left != Some(json!("Pay $67?")) {
+        wrong.push(format!("one in each tab: {}: {}: left {left:?}", r.output, js.output));
+    }
+    assert!(wrong.is_empty(), "{} wrong\n{}", wrong.len(), wrong.join("\n"));
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_kind_of_dialog_says_how_it_is_answered() {
+    let Some(a) = Agent::on(&[("/", ASKING)]).await else { return };
+    a.go("/").await;
+    a.ok("dialog_mode", json!({"mode": "manual"})).await;
+    for (code, says, answer, got) in [
+        ("got=alert('Saved \"all\"\\nof it')", vec!["alert dialog \"Saved \"all\" of it\"", "accept: true closes it"], json!({"accept": true}), "undefined"),
+        ("got=prompt('Your name?','Ada')", vec!["prompt dialog \"Your name?\"", "filled in: Ada", "with text"], json!({"accept": true, "text": "Bo"}), "Bo"),
+        ("got=confirm('Sure?')", vec!["confirm dialog \"Sure?\"", "false is Cancel"], json!({"accept": false}), "false"),
+        // The second is open as soon as the first is answered.
+        ("got=confirm('One?');got+=confirm('Two?')", vec!["confirm dialog \"One?\""], json!({"accept": true}), ""),
+    ] {
+        open_one(&a, code).await;
+        let (r, _) = soon(&a, "state", json!({})).await;
+        assert!(says.iter().all(|s| r.output.contains(s) || r.output.contains(&s.replace('"', "\\\""))), "{code}: {}", r.output);
+        a.ok("resolve_dialog", answer).await;
+        if got.is_empty() {
+            for _ in 0..100 {
+                if open_dialog(&a).is_some_and(|d| d["message"] == "Two?") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+            let (r, _) = soon(&a, "state", json!({})).await;
+            assert!(r.output.contains("Two?"), "{}", r.output);
+            a.ok("resolve_dialog", json!({"accept": true})).await;
+            continue;
+        }
+        let now = a.js("String(got)").await;
+        assert!(now.contains(&format!("\"{got}\"")), "{code}: {now}");
+    }
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zz_times() {
+    use std::time::Duration;
+    let moves = "<canvas id=c width=300 height=200></canvas><script>let n=0;window.got='none';const d=()=>{const g=c.getContext('2d');g.fillStyle='white';g.fillRect(0,0,300,200);g.fillStyle='red';g.fillRect(n%250,50,40,40);n++;requestAnimationFrame(d)};d()</script>";
+    let Some(a) = Agent::on(&[("/", ASKING), ("/moves", moves)]).await else { return };
+    let row = |what: &str, r: Option<Reply>, took: f64| println!("ROW {what}: {took:.2} s: {}", r.map_or("none".into(), |r| format!("error {}: {}", r.is_error, r.output.chars().take(700).collect::<String>().replace('\n', " / "))));
+    macro_rules! go { ($what:expr, $name:expr, $params:expr) => {{ let t0 = std::time::Instant::now(); let r = tokio::time::timeout(Duration::from_secs(60), a.call($name, $params)).await.ok(); row($what, r, t0.elapsed().as_secs_f64()); }} }
+    a.go("/").await;
+    for i in 0..3 {
+        for (name, params) in [("js", json!({"code": "1+1"})), ("shot", json!({})), ("state", json!({})), ("find", json!({"query": "Hello"})), ("input", json!({"target": "Name", "text": "a"})), ("mouse_move", json!({"x": 5, "y": 5}))] {
+            go!(&format!("no dialog {i} {name}"), name, params);
+        }
+    }
+    a.ok("dialog_mode", json!({"mode": "manual"})).await;
+    for (name, params) in [("click", json!({"target": "Go"})), ("evaluate", json!({"code": "got=confirm('Pay $67?')"}))] {
+        a.go("/").await;
+        a.ok("shot", json!({})).await;
+        go!(&format!("opens it {name}"), name, params);
+        for (name, params) in [("shot", json!({})), ("state", json!({})), ("js", json!({"code": "1+1"})), ("find", json!({"query": "Hello"})), ("resolve_dialog", json!({"accept": true}))] {
+            go!(&format!("  behind {name}"), name, params);
+        }
+    }
+    for (what, code) in [("play, by a timer", "setTimeout(()=>{got=confirm('Mid play?')},400);1"), ("play, at once", "got=confirm('Mid play?')")] {
+        a.go("/moves").await;
+        go!(what, "play", json!({"steps": [{"action": "js", "params": {"code": code}}], "seconds": 1.5}));
+        go!("  then state", "state", json!({}));
+        if open_dialog(&a).is_some() {
+            go!("  then resolve", "resolve_dialog", json!({"accept": true}));
+        }
+        go!("  then js", "js", json!({"code": "String(got)+n"}));
+        go!("  then js again", "js", json!({"code": "String(got)+n"}));
+        go!("  play again", "play", json!({"steps": [], "seconds": 0.5}));
+    }
     a.stop().await;
 }

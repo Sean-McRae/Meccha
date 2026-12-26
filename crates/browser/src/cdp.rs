@@ -38,7 +38,7 @@
 use super::cursor::Cursor;
 use futures_util::Stream;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -200,6 +200,8 @@ struct Inner {
     state: Mutex<State>,
     outgoing: mpsc::UnboundedSender<Vec<u8>>,
     closed_tx: watch::Sender<bool>,
+    /// Sessions whose page stands behind an open dialog.
+    behind: watch::Sender<HashSet<SessionId>>,
     default_timeout: Duration,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// Extra words about why the connection ended (e.g. the exit status),
@@ -318,17 +320,42 @@ impl Drop for PendingGuard {
 pub(crate) struct Sent {
     guard: PendingGuard,
     rx: oneshot::Receiver<Result<Value, CdpError>>,
+    session: Option<SessionId>,
 }
+
+/// How long an answer is waited for behind an open dialog: some commands are
+/// answered all the same, the others only once it is closed.
+const BEHIND_A_DIALOG: Duration = Duration::from_millis(300);
 
 impl Sent {
     pub(crate) async fn answer(self, method: &str, timeout: Duration) -> Result<Value, CdpError> {
-        match tokio::time::timeout(timeout, self.rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(CdpError::Closed(CdpClient { inner: self.guard.inner.clone() }.closed_text())),
-            Err(_) => Err(CdpError::Timeout {
+        let began = tokio::time::Instant::now();
+        let answered = tokio::select! {
+            biased;
+            r = tokio::time::timeout(timeout, self.rx) => r.ok(),
+            _ = in_the_way(&self.guard.inner.behind, self.session.filter(|_| method != "Page.handleJavaScriptDialog")) => None,
+        };
+        match answered {
+            Some(Ok(result)) => result,
+            Some(Err(_)) => Err(CdpError::Closed(CdpClient { inner: self.guard.inner.clone() }.closed_text())),
+            None => Err(CdpError::Timeout {
                 method: method.to_string(),
-                timeout,
+                timeout: began.elapsed().min(timeout),
             }),
+        }
+    }
+}
+
+/// Until a dialog has held `session`'s page for a moment.
+async fn in_the_way(behind: &watch::Sender<HashSet<SessionId>>, session: Option<SessionId>) {
+    let Some(session) = session else { return std::future::pending().await };
+    let mut behind = behind.subscribe();
+    loop {
+        if behind.wait_for(|b| b.contains(&session)).await.is_err() {
+            return std::future::pending().await;
+        }
+        if tokio::time::timeout(BEHIND_A_DIALOG, behind.wait_for(|b| !b.contains(&session))).await.is_err() {
+            return;
         }
     }
 }
@@ -359,6 +386,7 @@ impl CdpClient {
             state: Mutex::new(State::default()),
             outgoing: out_tx,
             closed_tx,
+            behind: watch::Sender::default(),
             default_timeout,
             tasks: Mutex::new(Vec::new()),
             exit_note: Mutex::new(None),
@@ -440,7 +468,17 @@ impl CdpClient {
         if self.inner.outgoing.send(bytes).is_err() {
             return Err(CdpError::Closed(self.closed_text()));
         }
-        Ok(Sent { guard, rx })
+        Ok(Sent { guard, rx, session: session_id.map(str::to_string) })
+    }
+
+    /// Until a dialog has held `session`'s page for a moment.
+    pub(crate) async fn until_behind_dialog(&self, session: &str) {
+        in_the_way(&self.inner.behind, Some(session.to_string())).await;
+    }
+
+    /// A dialog holds the page of `session`, or no longer does.
+    pub(crate) fn set_behind_dialog(&self, session: &str, is: bool) {
+        self.inner.behind.send_if_modified(|b| if is { b.insert(session.to_string()) } else { b.remove(session) });
     }
 
     /// The cursor drawn in this browser's window, if there is one.
@@ -873,6 +911,32 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(client.pending_count(), 0);
         assert_eq!(client.send("Third.x", json!({}), None).await.unwrap()["ok"], 3);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn behind_a_dialog_an_answer_is_not_waited_for_long() {
+        let (client, mut fake) = pair();
+        let server = tokio::spawn(async move {
+            // Only the dialog's own page is held; the last is answered at once.
+            for answered in [false, true, false, true] {
+                let c = fake.next_command().await.unwrap();
+                if answered {
+                    tokio::time::sleep(Duration::from_millis(if c["sessionId"] == "S2" { 700 } else { 0 })).await;
+                    fake.write(json!({"id": c["id"], "result": {}})).await;
+                }
+            }
+            fake
+        });
+        // It opens while the first is waited for.
+        let (first, _) = tokio::join!(client.send("Runtime.evaluate", json!({}), Some("S1")), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            client.set_behind_dialog("S1", true);
+        });
+        assert!(matches!(first, Err(CdpError::Timeout { timeout, .. }) if timeout < Duration::from_secs(3)), "{first:?}");
+        client.send("Runtime.evaluate", json!({}), Some("S2")).await.unwrap();
+        assert!(client.send("Runtime.evaluate", json!({}), Some("S1")).await.unwrap_err().is_timeout());
+        client.send("Page.handleJavaScriptDialog", json!({}), Some("S1")).await.unwrap();
         server.await.unwrap();
     }
 

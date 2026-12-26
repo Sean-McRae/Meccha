@@ -1332,7 +1332,7 @@ impl Page {
             WaitUntil::NetworkIdle => &["networkIdle"],
         };
         let mut seen: Vec<String> = Vec::new();
-        let got = lifecycle
+        let arrives = lifecycle
             .wait_for(timeout, |ev| {
                 let p = &ev.params;
                 let name = p.get("name").and_then(Value::as_str).unwrap_or("");
@@ -1345,9 +1345,12 @@ impl Page {
                     return accept.contains(&name);
                 }
                 false
-            })
-            .await
-            .map_err(|e| self.classify(e))?;
+            });
+        // A page that asks something while it loads gets no further.
+        let got = tokio::select! {
+            got = arrives => got.map_err(|e| self.classify(e))?,
+            _ = self.instance.cdp.until_behind_dialog(&self.session_id) => None,
+        };
         let nav = match got {
             Some(_) => done(true, None),
             None => done(

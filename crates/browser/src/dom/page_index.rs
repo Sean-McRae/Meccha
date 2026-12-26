@@ -935,7 +935,7 @@ pub async fn state(st: Arc<DaemonState>, req: Request) -> Result<Response, Handl
             "memory_keys": memory_keys(&st),
             "pending_dialog": pending_dialog,
             "last_dialog": last_dialog,
-            "note": "a JS dialog is pending (see pending_dialog); the page is blocked until resolve_dialog runs, so the full DOM build is skipped here.",
+            "note": crate::input::dialogs::words(&pending_dialog),
         })));
     }
     if req

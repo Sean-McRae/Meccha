@@ -61,7 +61,6 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
 
 /// `_resolve_target(session, index=N)` as `/shot?clip_index=` and the
 /// Set-of-Mark calibration use it: the element's true (unclamped) viewport
@@ -109,6 +108,8 @@ pub struct CaptureState {
     pub shot_seq: AtomicU64,
     /// `/shot`'s own count, and the files it still keeps.
     pub(crate) pictures: Mutex<(u64, VecDeque<PathBuf>)>,
+    /// The last picture of a whole tab: which tab, at which address, when.
+    pub(crate) last: Mutex<Option<(String, String, std::time::Instant, PathBuf)>>,
 }
 
 /// Set the links (the control package calls this when it composes the packages, and again
@@ -145,7 +146,7 @@ where
 /// `stop_loading`, then 500 with the contract's text (and the dead-browser note
 /// when the browser is gone).
 pub async fn exception_response(state: &DaemonState, req: &Request, e: &ActionError) -> Response {
-    best_effort_stop_loading(state).await;
+    crate::control::bounded::best_effort_stop_loading(state).await;
     let error = e.to_string();
     let mut body = json!({
         "ok": false,
@@ -165,18 +166,6 @@ pub async fn exception_response(state: &DaemonState, req: &Request, e: &ActionEr
 
 /// `_dead_browser_note` text.
 pub const DEAD_BROWSER_NOTE: &str = "the browser behind this session is gone (Chrome exited or its CDP socket closed and reconnection failed): no action or read can succeed until the session is recreated -- POST /stop, then POST /start, then navigate again (page state is lost).";
-
-/// `Page.stopLoading` then
-/// `Runtime.terminateExecution` on the focused tab, 5 s each, errors ignored.
-pub async fn best_effort_stop_loading(state: &DaemonState) {
-    let Some(inst) = state.instance() else { return };
-    let Ok(Ok(page)) = tokio::time::timeout(Duration::from_secs(5), inst.focused_page()).await else {
-        return;
-    };
-    let five = Duration::from_secs(5);
-    let _ = page.send_timeout("Page.stopLoading", Value::Null, five).await;
-    let _ = page.send_timeout("Runtime.terminateExecution", Value::Null, five).await;
-}
 
 /// A [`BrowserError`] as the exception name the contract reports.
 pub fn browser_exc(e: BrowserError) -> ActionError {

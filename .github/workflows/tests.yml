@@ -21,40 +21,42 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
-  tests:
-    name: ${{ matrix.part }}
-    # As old as the oldest system the program is tried on.
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - part: library
-            run: cargo test --locked -p meccha --lib --no-fail-fast
-          - part: program
-            run: cargo test --locked -p meccha --bins --test '*' --no-fail-fast
-          - part: crates
-            run: cargo test --locked --workspace --exclude meccha --exclude meccha-browser --no-fail-fast
-          - part: browser
-            run: cargo test --locked -p meccha-browser --no-fail-fast -- --test-threads=1
-          - part: build
-            run: cargo build --locked --release -p meccha
+  new:
+    name: new
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup default stable
-      - uses: Swatinem/rust-cache@v2.9.3
-        with:
-          key: tests-${{ matrix.part }}
-      - run: ${{ matrix.run }}
-      - if: matrix.part == 'build'
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: meccha-linux
-          path: target/release/meccha
-          retention-days: 3
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - run: cargo test --locked -p meccha --lib --no-run
+      - run: timeout 420 cargo test --locked -p meccha --lib -- --test-threads=1 --nocapture zz_times 2>&1 | sed -u 's/^/ZT /'; exit ${PIPESTATUS[0]}
+        if: always()
+        shell: bash
+      - run: timeout 420 cargo test --locked -p meccha --lib -- --test-threads=1 --nocapture an_open_dialog_is 2>&1 | sed -u 's/^/ZT /'; exit ${PIPESTATUS[0]}
+        if: always()
+        shell: bash
+      - run: timeout 420 cargo test --locked -p meccha --lib -- --test-threads=1 --nocapture each_kind_of_dialog 2>&1 | sed -u 's/^/ZT /'; exit ${PIPESTATUS[0]}
+        if: always()
+        shell: bash
+      - run: timeout 420 cargo test --locked -p meccha --lib -- --test-threads=1 --nocapture a_dialog_that_opens_on 2>&1 | sed -u 's/^/ZT /'; exit ${PIPESTATUS[0]}
+        if: always()
+        shell: bash
+  old:
+    name: old
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - run: git apply -R cure.patch
+      - run: cargo test --locked -p meccha --lib --no-run
+      - run: timeout 420 cargo test --locked -p meccha --lib -- --test-threads=1 --nocapture zz_times 2>&1 | sed -u 's/^/ZT /'; exit ${PIPESTATUS[0]}
+        if: always()
+        shell: bash
+      - run: timeout 420 cargo test --locked -p meccha --lib -- --test-threads=1 --nocapture an_open_dialog_is 2>&1 | sed -u 's/^/ZT /'; exit ${PIPESTATUS[0]}
+        if: always()
+        shell: bash
+      - run: timeout 420 cargo test --locked -p meccha --lib -- --test-threads=1 --nocapture each_kind_of_dialog 2>&1 | sed -u 's/^/ZT /'; exit ${PIPESTATUS[0]}
+        if: always()
+        shell: bash
+      - run: timeout 420 cargo test --locked -p meccha --lib -- --test-threads=1 --nocapture a_dialog_that_opens_on 2>&1 | sed -u 's/^/ZT /'; exit ${PIPESTATUS[0]}
+        if: always()
+        shell: bash

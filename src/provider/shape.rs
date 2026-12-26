@@ -21,8 +21,8 @@ pub struct Render {
     /// Tool calls and results as text (text tool-call mode).
     pub text_calls: bool,
     pub images: bool,
-    /// How many tokens images older than the newest may add.
-    pub older_image_tokens: usize,
+    /// How many tokens of the window images may take; none: only the newest few.
+    pub image_tokens: usize,
     /// Signatures of thinking the server no longer takes back.
     pub stale_thinking: std::collections::BTreeSet<String>,
     /// Pictures the server refused.
@@ -44,7 +44,7 @@ impl Render {
             merge_user_turns: false,
             text_calls: false,
             images,
-            older_image_tokens: usize::MAX,
+            image_tokens: usize::MAX,
             stale_thinking: Default::default(),
             refused_images: Default::default(),
             blocked_fields: Vec::new(),
@@ -67,7 +67,7 @@ impl Render {
             merge_user_turns: p.messages.merge_user_turns,
             text_calls: p.calls.mode == crate::models::CallMode::Text,
             images,
-            older_image_tokens: if registry.is_rejected(super::MANY_IMAGES) { 0 } else { p.limits.window() / 16 },
+            image_tokens: if registry.is_rejected(super::MANY_IMAGES) { 0 } else { p.limits.window() / 4 },
             stale_thinking: registry.stale_thinking(),
             refused_images: registry.refused_pictures(),
             blocked_fields: blocked,

@@ -106,7 +106,8 @@ pub(super) fn note(state: &DaemonState, event: &Event) {
 /// The errors the focused page reported since they were last asked for.
 /// Those of a page of this computer in its words, of any other their number.
 pub async fn since(state: &Arc<DaemonState>) -> Option<String> {
-    let inst = state.instance().filter(|i| i.is_alive())?;
+    // Behind an open dialog the page is not asked; what it said is told after it.
+    let inst = state.instance().filter(|i| i.is_alive() && crate::input::open_here(state, i).is_none())?;
     let page = inst.focused_page().await.ok()?;
     let url = super::focused_url(&inst);
     let ours = super::super::capture::still::local(&url).is_some();

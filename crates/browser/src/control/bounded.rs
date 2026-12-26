@@ -152,7 +152,8 @@ pub(crate) async fn run_bounded<T: Send + 'static>(
 /// `Runtime.terminateExecution` on the focused tab, each bounded at 5 s,
 /// never failing.
 pub async fn best_effort_stop_loading(state: &DaemonState) {
-    let Some(inst) = state.instance() else {
+    // Behind an open dialog the page waits for its answer; nothing hangs.
+    let Some(inst) = state.instance().filter(|i| crate::input::open_here(state, i).is_none()) else {
         return;
     };
     let five = Duration::from_secs(5);
@@ -208,8 +209,18 @@ where
     let wiring = state.ext::<Wiring>();
     let t0 = Instant::now();
     let st = state.clone();
+    // Reads of the page itself; `/shot` and `/state` have words of their own.
+    let asks = matches!(path.as_str(), "/js" | "/frames" | "/focus").then(|| path[1..].to_string());
+    let behind = |why: String| Response::json(409, json!({"ok": false, "error": why}));
+    if let Some(why) = asks.as_ref().and_then(|a| crate::input::holds_up(&state, &state.instance()?, a)) {
+        return behind(why);
+    }
+    let opened = state.instance().map_or(0, |i| crate::input::dialogs::opened(&state, &i));
     let (outcome, stealth_s) = with_stealth(&wiring, run_bounded(inner(st, req), bound(t))).await;
+    let failed = outcome.as_ref().map_or(true, |r| raised_parts(r).is_some());
+    let cut = asks.filter(|_| failed).and_then(|a| crate::input::cut_short(&state, &state.instance()?, &a, opened));
     let resp = match outcome {
+        _ if cut.is_some() => behind(cut.unwrap_or_default()),
         Ok(resp) => match raised_parts(&resp) {
             None => resp,
             // `except asyncio.TimeoutError` (the builtin TimeoutError since

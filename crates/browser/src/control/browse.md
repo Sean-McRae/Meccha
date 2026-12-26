@@ -266,7 +266,8 @@ result content.) The full action space:
   OPEN, surfaced on every `state` as `pending_dialog: {type,message}` (and `last_dialog` for the
   most recently resolved one, in either mode, for free on every poll) — `state` answers
   immediately from cache while one is pending rather than blocking on a DOM build the paused
-  renderer can't finish. resolve_dialog{accept,text} then clicks OK/Allow (accept, default True)
+  renderer can't finish. Every other call that needs the page says at once what the dialog asks
+  and does nothing; `shot` brings the last picture taken before it. resolve_dialog{accept,text} then clicks OK/Allow (accept, default True)
   or Cancel (False), with `text` as the typed value for a "prompt" dialog's input. Switch back
   with dialog_mode{mode:"auto"}.
 
