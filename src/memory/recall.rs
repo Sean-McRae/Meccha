@@ -163,7 +163,7 @@ pub fn recall_line(root: &Path, sig: &Signature, threshold: f64) -> Option<Strin
         let date = failure.ts.get(..10).unwrap_or("");
         if let Some((_, passed, command)) = index.fixed.get(&failure.id) {
             return Some(format!(
-                "[Meccha: seen before: ep:{} failed the same way ({date}); it passed after ep:{passed}: $ {}]",
+                "Seen before: ep:{} failed the same way ({date}); it passed after ep:{passed}: $ {}",
                 failure.id,
                 crate::tools::truncate_text(command, 200)
             ));
@@ -171,7 +171,7 @@ pub fn recall_line(root: &Path, sig: &Signature, threshold: f64) -> Option<Strin
         let cite = format!("ep:{}", failure.id);
         if let Some(dead) = dead_ends.iter().rev().find(|d| d.evidence.iter().any(|e| e == &cite)) {
             return Some(format!(
-                "[Meccha: seen before: ep:{} failed the same way ({date}); dead end {} cites it: tried {}; failed because {}]",
+                "Seen before: ep:{} failed the same way ({date}); dead end {} cites it: tried {}; failed because {}",
                 failure.id,
                 dead.id,
                 crate::tools::truncate_text(&dead.tried, 160),
@@ -241,14 +241,14 @@ mod tests {
         let mut later = crate::tools::tests::test_context(dir.path());
         later.session_id = "second-session".into();
         let out = execute_tool(&later, "Bash", &json!({"command": "printf 'error: linker `cc` not found at /opt/tools/cc-wrap\\n'; exit 1"})).await;
-        let line = out.output.lines().find(|l| l.starts_with("[Meccha: seen before:")).unwrap_or_else(|| panic!("{}", out.output)).to_string();
-        assert!(line.contains("failed the same way") && line.contains("it passed after ep:") && line.ends_with("$ cargo build --release]"), "{line}");
+        let line = out.output.lines().find(|l| l.starts_with("Seen before:")).unwrap_or_else(|| panic!("{}", out.output)).to_string();
+        assert!(line.contains("failed the same way") && line.contains("it passed after ep:") && line.ends_with("$ cargo build --release"), "{line}");
         assert!(!line.to_lowercase().contains("try") && !line.to_lowercase().contains("should"), "{line}");
         let again = execute_tool(&later, "Bash", &json!({"command": "printf 'error: linker `cc` not found at /srv/cc-wrap\\n'; exit 1"})).await;
-        assert!(!again.output.contains("[Meccha: seen before:"), "once per session: {}", again.output);
+        assert!(!again.output.contains("Seen before:"), "once per session: {}", again.output);
         // An unrelated failure recalls nothing.
         let other = execute_tool(&later, "Bash", &json!({"command": "printf 'error: disk quota exceeded\\n'; exit 1"})).await;
-        assert!(!other.output.contains("[Meccha: seen before:"));
+        assert!(!other.output.contains("Seen before:"));
     }
 
     #[test]

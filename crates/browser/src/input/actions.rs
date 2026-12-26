@@ -8,10 +8,10 @@
 //! (defaults filled from the declaration, pydantic-style lax coercion) and
 //! calls the named function.
 
-use super::super::pyfmt::{py_float, py_float_str, py_json, py_round_int, py_str, truthy};
+use super::super::pyfmt::{py_float, py_float_str, py_json, py_repr, py_round_int, py_str, truthy};
 use super::frames::py_type as py_type_name;
 use super::super::traits::{
-    wrong_params, ActDispatch, Action, ActionCtx, ActionError, ActionResult, ParamKind, ParamSpec,
+    ActDispatch, Action, ActionCtx, ActionError, ActionResult, ParamKind, ParamSpec,
 };
 use super::super::capture::{img, shot::ScreenshotAction};
 use super::dialogs::{note_dismissed_by_stop_loading, dialog_mode, resolve_dialog};
@@ -76,9 +76,11 @@ pub struct Args {
     provided: HashSet<String>,
 }
 
-fn invalid(action: &str, spec: &[ParamSpec], field: &str, why: &str) -> ActionError {
-    let takes: Vec<(&str, bool)> = spec.iter().map(|s| (s.name, s.default.is_none() && !s.optional)).collect();
-    ActionError::value(wrong_params(action, &[format!("{field}: {why}")], &takes))
+fn invalid(action: &str, params: &Map<String, Value>, field: &str, why: &str) -> ActionError {
+    ActionError::value(format!(
+        "Invalid parameters {} for action {action}: {field}: {why}",
+        py_repr(&Value::Object(params.clone()))
+    ))
 }
 
 fn coerce(kind: ParamKind, name: &str, v: &Value) -> Result<Value, &'static str> {
@@ -155,9 +157,9 @@ impl Args {
                     map.insert(p.name.into(), Value::Null);
                     provided.insert(p.name.to_string());
                 }
-                Some(Value::Null) => return Err(invalid(action, spec, p.name, "Input should not be None")),
+                Some(Value::Null) => return Err(invalid(action, &params, p.name, "Input should not be None")),
                 Some(v) => {
-                    let c = coerce(p.kind, p.name, v).map_err(|why| invalid(action, spec, p.name, why))?;
+                    let c = coerce(p.kind, p.name, v).map_err(|why| invalid(action, &params, p.name, why))?;
                     map.insert(p.name.into(), c);
                     provided.insert(p.name.to_string());
                 }
@@ -165,7 +167,7 @@ impl Args {
                     Some(d) => {
                         map.insert(p.name.into(), d);
                     }
-                    None => return Err(invalid(action, spec, p.name, "Field required")),
+                    None => return Err(invalid(action, &params, p.name, "Field required")),
                 },
             }
         }
@@ -234,10 +236,8 @@ const fn p(name: &'static str, kind: ParamKind, optional: bool, default: Option<
 // ---------------------------------------------------------------------------
 // Descriptions and params (generated from the input package, verbatim)
 
-pub const VIEWPORT_SIZE_DESCRIPTION: &str = "The size of this tab's page area in pixels (the coordinate space for all mouse actions). With width and height it sets it, for this tab and until set again: a phone (390x844), a tablet (820x1180), a wide screen (1920x1080), or a small one, which draws faster.";
+pub const VIEWPORT_SIZE_DESCRIPTION: &str = "Report viewport size in pixels (the coordinate space for all mouse actions).";
 pub const VIEWPORT_SIZE_PARAMS: &[ParamSpec] = &[
-    p("width", ParamKind::Int, true, Some("null")),
-    p("height", ParamKind::Int, true, Some("null")),
 ];
 
 pub const STOP_LOADING_DESCRIPTION: &str = "Recover a wedged session WITHOUT restarting it: abort any in-flight navigation (CDP Page.stopLoading), interrupt a currently-running script that is hogging the page's JS thread (CDP Runtime.terminateExecution), and dismiss a blocking JS dialog (alert/confirm/beforeunload). Use when /state or other reads time out because an unresponsive page is jamming the browser event bus -- either an ad-redirect loop that never settles (a stuck navigation) OR a heavy/hostile page whose own script (ad auctions, trackers, consent scripts) is pegging its JS thread so hard that nothing needing that thread (DOM reads, screenshots) can get a turn, even though nothing is still loading. This issues DIRECT CDP calls, which bypass the event bus, so it works even while the bus is stuck.";
@@ -451,24 +451,10 @@ pub const BATCH_PARAMS: &[ParamSpec] = &[
 // ---------------------------------------------------------------------------
 // viewport_size, stop_loading
 
-/// `viewport {w}x{h}` (the layout viewport). With a size, this tab gets it
-/// first; one side alone keeps the other.
-pub async fn viewport_size(ctx: &ActionCtx, width: Option<i64>, height: Option<i64>) -> Result<ActionResult, ActionError> {
+/// `viewport {w}x{h}` (the layout viewport).
+pub async fn viewport_size(ctx: &ActionCtx) -> Result<ActionResult, ActionError> {
     let (vw, vh) = main_viewport(&ctx.page).await?;
-    if width.is_none() && height.is_none() {
-        return Ok(ActionResult::content(format!("viewport {vw}x{vh}")));
-    }
-    let (w, h) = (width.unwrap_or(vw), height.unwrap_or(vh));
-    let (Some(pw), Some(ph)) = (u32::try_from(w).ok().filter(|v| *v > 0), u32::try_from(h).ok().filter(|v| *v > 0)) else {
-        return Err(ActionError::value(format!("a page cannot be {w}x{h}: width and height are pixels, 1 or more")));
-    };
-    let size = json!({"width": w, "height": h, "deviceScaleFactor": 1.0, "mobile": false});
-    crate::stream::screencast::tab_sized(&ctx.state, &ctx.page, pw, ph);
-    if let Err(e) = send(ctx.page.cdp(), "Emulation.setDeviceMetricsOverride", size, Some(ctx.page.session_id())).await {
-        crate::stream::screencast::tab_sized(&ctx.state, &ctx.page, vw as u32, vh as u32);
-        return Err(e);
-    }
-    Ok(ActionResult::content(format!("viewport {w}x{h}, set for this tab (it was {vw}x{vh})")))
+    Ok(ActionResult::content(format!("viewport {vw}x{vh}")))
 }
 
 /// How long `stop_loading` waits for `Runtime.terminateExecution`.
@@ -898,7 +884,7 @@ macro_rules! run_fn {
     };
 }
 
-run_fn!(run_viewport_size, |ctx, a| viewport_size(ctx, a.int("width"), a.int("height")).await);
+run_fn!(run_viewport_size, |ctx, _a| viewport_size(ctx).await);
 run_fn!(run_stop_loading, |ctx, _a| stop_loading(ctx).await);
 run_fn!(run_evaluate, |ctx, a| evaluate(ctx, a.required_str("code")).await);
 run_fn!(run_element_bounds, |ctx, a| element_bounds(ctx, a.int("index").unwrap_or(0)).await);
@@ -1145,7 +1131,7 @@ mod tests {
         assert_eq!(a.len(), 24);
         let term: Vec<&str> = a.iter().filter(|x| x.terminates_sequence()).map(|x| x.name()).collect();
         assert_eq!(term, vec!["evaluate"]);
-        assert!(VIEWPORT_SIZE_DESCRIPTION.contains("With width and height it sets it"));
+        assert!(VIEWPORT_SIZE_DESCRIPTION.starts_with("Report viewport size in pixels"));
         assert!(EVALUATE_DESCRIPTION.contains("not just \"Uncaught\""));
         let shot = a.iter().find(|x| x.name() == "screenshot").unwrap();
         assert_eq!(shot.description(), SCREENSHOT_DESCRIPTION);
@@ -1169,7 +1155,7 @@ mod tests {
         let a = Args::new("mouse_click", MOUSE_CLICK_PARAMS, m(json!({"x": 5.0, "y": "7", "straight": "yes"}))).unwrap();
         assert_eq!((a.int("x"), a.int("y"), a.bool("straight")), (Some(5), Some(7), true));
         let e = Args::new("mouse_click", MOUSE_CLICK_PARAMS, m(json!({"x": 5.5}))).err().unwrap();
-        assert!(e.message.starts_with("Invalid parameters for mouse_click: x: Input should be a valid integer") && e.message.contains("mouse_click takes: "), "{e}");
+        assert!(e.message.starts_with("Invalid parameters {'x': 5.5} for action mouse_click:"), "{e}");
         assert!(Args::new("key_press", KEY_PRESS_PARAMS, Map::new()).is_err());
     }
 

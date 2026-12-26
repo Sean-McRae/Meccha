@@ -101,7 +101,7 @@ fn moment_of(file: &Path) -> Moment {
 /// measures the processor.
 const NO_CARD: &str = "Pages are drawn by the processor here, without a graphics card: frame rates measured here do not tell how fast this runs on a machine with one.";
 
-const UNCERTAIN: &str = "This scene moves by itself, so how much of it changed since the last look is not certain.";
+const UNCERTAIN: &str = "This scene moves by itself, so how much of it changed since the last look is not certain. The same moment, before and after, is what `shot` shows with `at` (seconds after opening).";
 
 /// Where a look went.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -283,6 +283,9 @@ pub async fn after(ctx: &ToolContext, name: &str, input: &Value, outcome: &mut T
     let file = crate::config::resolve_user_path(file, &ctx.cwd);
     let solid = name == "Read" && crate::tools::solid::reads(&file);
     let (ctx, data, sheet, size, web) = (ctx.clone(), data.clone(), PathBuf::from(source), (*width, *height), name == "Browser");
+    // One taken between timed steps, or under a name of its own, says it in words.
+    let moving = web && outcome.output.contains(meccha_browser::capture::shot::MOVING);
+    let web = web.then(|| if moving { Moment::Unknown } else { moment_of(&file) });
     let seen = tokio::task::spawn_blocking(move || look(&ctx, spot, &file, bytes_of(&data, if solid { &sheet } else { &file })?, size, web, solid)).await.ok().flatten()?;
     if !seen.said.is_empty() {
         outcome.output.push_str(&format!("\n\n{}", seen.said.join("\n")));
@@ -316,7 +319,8 @@ pub fn heard(ctx: &ToolContext, file: &Path, part: String, trace: meccha_watch::
 }
 
 /// One look at the agent's own work: what to say, and what to show with it.
-fn look(ctx: &ToolContext, mut at: Spot, file: &Path, now: Vec<u8>, size: (u32, u32), web: bool, solid: bool) -> Option<Seen> {
+fn look(ctx: &ToolContext, mut at: Spot, file: &Path, now: Vec<u8>, size: (u32, u32), web: Option<Moment>, solid: bool) -> Option<Seen> {
+    let (web, moment) = (web.is_some(), web.unwrap_or(Moment::Any));
     let written = std::fs::metadata(file).and_then(|m| m.modified()).ok();
     let looks = &ctx.state.looks;
     if !web {
@@ -338,7 +342,6 @@ fn look(ctx: &ToolContext, mut at: Spot, file: &Path, now: Vec<u8>, size: (u32, 
             examples = if at.part.is_empty() { held.examples.clone() } else { Vec::new() };
         }
     }
-    let moment = if web { moment_of(file) } else { Moment::Any };
     let mut kept = looks.kept.lock().unwrap();
     let Kept { views, eyes, told_of_card, .. } = &mut *kept;
     if moment != Moment::Any && !*told_of_card && !meccha_browser::launch::drawn_by_card() {
