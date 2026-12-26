@@ -1255,6 +1255,9 @@ fn handle_tool_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         if let Some(tool) = input.get("tool").and_then(Value::as_str) {
             return ToolOutcome::err(format!("'{tool}' is not a tool you can use. Search with 'query' to see what there is."));
         }
+        if ctx.runtime.plan.tier.spec.core_tools {
+            return ToolOutcome::ok(format!("What else there is. Load by name with query \"select:Name\":\n{}", registry::waiting(ctx)));
+        }
         return ToolOutcome::err("ToolSearch requires a non-empty 'query' (or 'tool' and 'input' to call a loaded tool).");
     }
     let found = registry::search(registry::catalog(ctx), &query, max_results);

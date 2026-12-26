@@ -557,6 +557,10 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
             "Command started in the background.\nTask ID: {id}\nOutput: {}\nCheck it with BashOutput(task_id=\"{id}\", wait=60) (only new output each time), or stop it with TaskStop(task_id=\"{id}\").",
             output_path.display()
         );
+        if ctx.runtime.plan.tier.spec.core_tools {
+            ctx.state.loaded_tools.lock().unwrap().extend(["BashOutput", "TaskStop"].map(String::from));
+            text.push_str("\nBoth are loaded; call one that is not in your tool list as ToolSearch {\"tool\": NAME, \"input\": {…}}.");
+        }
         if managed {
             text.push_str(&format!("\nThis is a managed job: it keeps running across daemon restarts. To sleep until it ends without spending tokens, call Wait with condition {{\"type\": \"job\", \"job\": \"{id}\"}}."));
         }

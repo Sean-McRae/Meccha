@@ -3322,7 +3322,7 @@ impl Agent {
         let mut subtype = "success".to_string();
         let mut stop_reason: Option<String> = None;
         let mut reviewed_this_turn = false;
-        let mut rounds = Some(crate::judge::Rounds::after(shown_before));
+        let mut rounds = Some(crate::judge::Rounds::after(shown_before)).filter(|_| crate::witness::enabled(&self.runtime.app_config));
         let mut judging: Option<crate::judge::Judging> = None;
         let mut watching: Option<crate::apart::Beside> = None;
         // What was seen and said at a finish, and the answer it was about.

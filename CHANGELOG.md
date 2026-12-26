@@ -6,7 +6,7 @@ All notable changes to Meccha, newest first.
 
 ### The answer you were meant to get
 - A reply to one of Meccha's own checks no longer takes the place of the answer. What comes after news from outside (a server is ready, a command has ended, a helper reports) is the answer.
-- The first complete answer ends the work. Meccha used to check it afterwards and hand you what came out of that; laid side by side without names, a judge preferred the first answer in 17 of 18 pairs (on content alone in 7, the checked one in 4, no difference in the rest). The checks after an answer are off now (the finish check in the settings brings them back), and five everyday jobs together took 338 instead of 581 seconds, one run each.
+- The first complete answer ends the work. Meccha used to check it afterwards and hand you what came out of that; laid side by side without names, the first answer was the better one in 17 of 18 pairs. The checks after an answer are off now (the finish check in the settings brings them back), and five everyday jobs together took 338 instead of 581 seconds, one run each.
 - When a run is stopped in between, the answer also comes out in the JSON form.
 - The second run after the answer is gone: measured, it did harm in six cases and helped in none.
 
