@@ -107,7 +107,7 @@ pub const BROWSER_ACTIONS: &[(&str, &str)] = &[
 /// Each endpoint in tool wording: (tool action, its params, what it does).
 pub const ENDPOINTS: &[(&str, &str, &str)] = &[
     ("state", "lite?", "url/title/indexed DOM ([index] targets for click/input, cross-origin frames included), memory_keys, loop + visual signals; lite:1 = fast visible-element boxes of the main frame"),
-    ("shot", "clip?,clip_index?,scale?,marks?,fresh?,quality?", "screenshot (shown to you) -> {path, visual, frame}; marks:1 draws [index] labels"),
+    ("shot", "clip?,clip_index?,scale?,marks?,fresh?,quality?,at?", "screenshot (shown to you) -> {path, visual, frame}; marks:1 draws [index] labels; at: the moment of a moving page, seconds after opening, or now"),
     ("decode", "clip?,clip_index?", "QR/barcode/datamatrix decode of the viewport or a region"),
     ("diff", "shot_a,shot_b,threshold?,min_area?", "changed regions between two screenshots + a heatmap image"),
     ("align", "img_a,img_b,y0?,x_min?,x_max?", "x offset where image B best matches inside image A (slider/jigsaw)"),
@@ -173,6 +173,8 @@ pub struct Hub {
     beat: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// What the net package's provenance hook reported during the current call.
     provenance: Arc<Mutex<Vec<Provenance>>>,
+    /// Clients that know their page rests between two calls.
+    told_of_rest: Mutex<std::collections::HashSet<String>>,
 }
 
 static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
@@ -246,6 +248,7 @@ impl Hub {
             turn: tokio::sync::Mutex::new(()),
             beat: Mutex::new(None),
             provenance,
+            told_of_rest: Mutex::default(),
         })
     }
 
@@ -425,6 +428,7 @@ impl Hub {
                 return Reply::from_response(&r);
             }
         }
+        let stood = if leaves_asleep(&call) { None } else { meccha_browser::capture::rest::wake(self.state()).await };
         let mut reply = if reopened.is_some() && !starts_afresh(&call) {
             Reply { is_error: true, ..Reply::text(json!({"ok": false, "error": "the page this was for is gone; nothing done"}).to_string()) }
         } else {
@@ -435,6 +439,15 @@ impl Hub {
         if let Some(inst) = self.state().instance() {
             told.extend(crate::pilot::watch::answered_dialogs(self.state(), &inst));
         }
+        if let Some(seconds) = stood.filter(|s| *s >= 1.0) {
+            if self.told_of_rest.lock().unwrap().insert(client.id.clone()) {
+                told.push(format!("(this page draws by itself; between two calls it rests, and stood still for {seconds:.0} s until now: `wait` lets it run)"));
+            }
+        }
+        if call.action != "stop" {
+            // Who asked for the console has them.
+            told.extend(net::errors::since(self.state()).await.filter(|_| call.action != "console"));
+        }
         if !told.is_empty() {
             // After the line that answers, before what the page says.
             let answer = if reply.output.starts_with("HTTP ") { reply.output.find('\n').map_or(0, |i| i + 1) } else { 0 };
@@ -442,6 +455,7 @@ impl Hub {
             reply.output.insert_str(at, &format!("\n{}", told.join("\n")));
         }
         reply.provenance = std::mem::take(&mut *self.provenance.lock().unwrap());
+        meccha_browser::capture::rest::rest(self.state()).await;
         reply
     }
 
@@ -714,6 +728,17 @@ pub async fn shown(session_id: &str, tool: &str, input: &Value) -> Value {
     match HUB.get().filter(|_| tool == TOOL_NAME) {
         Some(hub) => hub.shown(&Client::for_session(session_id), out).await,
         None => out,
+    }
+}
+
+/// Whether a page at rest may stay so: it is left, only looked at, or not
+/// asked at all.
+fn leaves_asleep(call: &Call) -> bool {
+    match call.action.as_str() {
+        "shot" | "navigate" | "tabs" | "apis" | "downloads" | "console" | "history" | "memory" | "fetch" | "stop" => true,
+        "batch" => !call.params.get("film").is_some_and(|f| f != false)
+            && call.params.get("steps").and_then(Value::as_array).is_some_and(|s| s.iter().all(|s| parse_call(s).is_ok_and(|c| c.action != "batch" && leaves_asleep(&c)))),
+        _ => false,
     }
 }
 

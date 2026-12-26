@@ -15,7 +15,7 @@
       "tool_budget_pct": 12
     },
     "reasoning": {
-      "replay": "current_loop",
+      "replay": "until_compaction",
       "inline_tags": [
         [
           "<think>",
@@ -243,8 +243,7 @@
         "Autonomy and computer use",
         "Durable memory",
         "Collaboration and delegation",
-        "Available subagents (Agent tool)",
-        "Automatic review"
+        "Available subagents (Agent tool)"
       ],
       "condense_sections": [
         "You are the capability", "Look first, then make"
@@ -280,7 +279,6 @@
         "Durable memory",
         "Collaboration and delegation",
         "Available subagents (Agent tool)",
-        "Automatic review",
         "Available skills",
         "Project commands"
       ],
