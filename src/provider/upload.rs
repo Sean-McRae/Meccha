@@ -38,7 +38,7 @@ struct Upload {
 }
 
 /// `body`, with its length known to the server as usual, and its pace.
-pub fn measured(body: Vec<u8>) -> (reqwest::Body, Pace) {
+pub fn measured(body: impl Into<Bytes>) -> (reqwest::Body, Pace) {
     let pace = Pace::default();
     (reqwest::Body::wrap(Upload { left: body.into(), gone: 0, from: None, pace: pace.clone() }), pace)
 }

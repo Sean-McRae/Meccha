@@ -536,7 +536,7 @@ impl ReplyGrammar for AnthropicReply {
             }
         }
         let stop_reason = if self.stop_reason.is_empty() { "end_turn".to_string() } else { self.stop_reason };
-        LlmResponse { content, stop_reason, usage: self.usage, model: self.model, timings: None }
+        LlmResponse { content, stop_reason, usage: self.usage, model: self.model, timings: None, late: 1.0 }
     }
 }
 
@@ -725,6 +725,6 @@ impl ReplyGrammar for OpenAiReply {
             let input = if trimmed.is_empty() { json!({}) } else { tool_arguments(trimmed, cut_off, self.repair) };
             content.push(Block::ToolUse { id, name: call.name, input });
         }
-        LlmResponse { content, stop_reason, usage: self.usage, model: self.model, timings: self.timings }
+        LlmResponse { content, stop_reason, usage: self.usage, model: self.model, timings: self.timings, late: 1.0 }
     }
 }
