@@ -825,7 +825,7 @@ pub struct Rehydrate<'a> {
     pub cwd: &'a Path,
     /// Total characters the block may use.
     pub budget_chars: usize,
-    /// A skill's body by name.
+    /// A skill's text by name, with where its files are.
     pub skill_body: &'a dyn Fn(&str) -> Option<String>,
     /// Instructions loaded on demand earlier (label, text).
     pub instructions: Vec<(String, String)>,
@@ -836,6 +836,8 @@ pub struct Rehydrate<'a> {
 const REHYDRATE_FILES: usize = 5;
 const REHYDRATE_FILE_CHARS: usize = 20_000;
 const REHYDRATE_SKILL_CHARS: usize = 20_000;
+const SKILL_BACK: &str = "### Skill ";
+const SKILL_BEFORE: &str = " (invoked before the cut)";
 
 fn tool_path(name: &str, input: &serde_json::Value) -> Option<String> {
     let key = match name {
@@ -863,27 +865,29 @@ pub fn recent_files(messages: &[Message]) -> Vec<String> {
     out
 }
 
-fn skills_used(messages: &[Message]) -> Vec<String> {
+/// Skills opened in `messages`, the last one first: by the model, by the
+/// person, and those an earlier compaction put back.
+pub(crate) fn skills_used(messages: &[Message]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let mut add = |skill: &str| if !out.iter().any(|s| s == skill) { out.push(skill.to_string()) };
     for message in messages.iter().rev() {
-        for block in &message.content {
-            if let Block::ToolUse { name, input, .. } = block {
-                if name == "Skill" {
-                    if let Some(skill) = input.get("skill").and_then(|v| v.as_str()) {
-                        if !out.iter().any(|s| s == skill) {
-                            out.push(skill.to_string());
-                        }
-                    }
+        for block in message.content.iter().rev() {
+            match block {
+                Block::ToolUse { name, input, .. } if name == "Skill" => add(input["skill"].as_str().unwrap_or("").trim()),
+                Block::Text { text } if text.starts_with(REHYDRATED_OPEN) => {
+                    text.lines().filter_map(|l| l.strip_prefix(SKILL_BACK)?.strip_suffix(SKILL_BEFORE)).for_each(&mut add)
                 }
+                Block::Text { text } if message.role == "user" => crate::skill_text::opened_in(text).for_each(&mut add),
+                _ => {}
             }
         }
     }
     out
 }
 
-/// The block re-attached once after a compaction: the current text of up
-/// to five files the summarized part read or edited (not already in the
-/// tail), the skills it invoked, instructions it loaded on demand, and a
+/// The block re-attached once after a compaction: the skills the summarized
+/// part used, the current text of up to five files it read or edited (not
+/// already in the tail), instructions it loaded on demand, and a
 /// small code map. `None` when there is nothing to put back.
 pub fn rehydration(prefix: &[Message], tail: &[Message], r: &Rehydrate<'_>) -> Option<String> {
     let in_tail = recent_files(tail);
@@ -891,6 +895,17 @@ pub fn rehydration(prefix: &[Message], tail: &[Message], r: &Rehydrate<'_>) -> O
     let tail_text: String = tail.iter().map(|m| serde_json::to_string(m).unwrap_or_default()).collect();
     let mut left = r.budget_chars;
     let mut parts: Vec<String> = Vec::new();
+    // How the work is to be done comes before what it was done on.
+    for skill in skills_used(prefix).into_iter().filter(|s| !tail_skills.contains(s)) {
+        if left < 400 {
+            break;
+        }
+        let Some(body) = (r.skill_body)(&skill) else { continue };
+        let body = clip(body.trim(), REHYDRATE_SKILL_CHARS.min(left.saturating_sub(200)));
+        let part = format!("{SKILL_BACK}{skill}{SKILL_BEFORE}\n{body}\n");
+        left = left.saturating_sub(part.len());
+        parts.push(part);
+    }
     for raw in recent_files(prefix).into_iter().filter(|p| !in_tail.contains(p)).take(REHYDRATE_FILES) {
         if left < 400 {
             break;
@@ -933,16 +948,6 @@ pub fn rehydration(prefix: &[Message], tail: &[Message], r: &Rehydrate<'_>) -> O
         left = left.saturating_sub(part.len());
         parts.push(part);
     }
-    for skill in skills_used(prefix).into_iter().filter(|s| !tail_skills.contains(s)) {
-        if left < 400 {
-            break;
-        }
-        let Some(body) = (r.skill_body)(&skill) else { continue };
-        let body = clip(body.trim(), REHYDRATE_SKILL_CHARS.min(left.saturating_sub(200)));
-        let part = format!("### Skill {skill} (invoked before the cut)\n{body}\n");
-        left = left.saturating_sub(part.len());
-        parts.push(part);
-    }
     for (label, text) in &r.instructions {
         if left < 200 || tail_text.contains(label.as_str()) {
             continue;
@@ -959,7 +964,7 @@ pub fn rehydration(prefix: &[Message], tail: &[Message], r: &Rehydrate<'_>) -> O
         return None;
     }
     Some(format!(
-        "{REHYDRATED_OPEN}\nRe-attached by the harness after compaction (read just now, not recalled): the files, skills and instructions the summarized part was using.\n\n{}{REHYDRATED_CLOSE}",
+        "{REHYDRATED_OPEN}\nRe-attached by the harness after compaction (read just now, not recalled): the skills, files and instructions the summarized part was using.\n\n{}{REHYDRATED_CLOSE}",
         parts.join("\n")
     ))
 }
@@ -968,6 +973,27 @@ pub fn rehydration(prefix: &[Message], tail: &[Message], r: &Rehydrate<'_>) -> O
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Before the files, with its folder, and again after a second time.
+    #[test]
+    fn an_opened_skill_comes_back_first_each_time() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "the file").unwrap();
+        let used = |name: &str, input: serde_json::Value| Message::assistant_blocks(vec![Block::ToolUse { id: "t".into(), name: name.into(), input }]);
+        let back = |prefix: &[Message], tail: &[Message]| rehydration(prefix, tail, &Rehydrate {
+            cwd: dir.path(),
+            budget_chars: 30_000,
+            skill_body: &|name| (name != "gone").then(|| format!("Base directory: /packs/{name}\n\nDo {name}.")),
+            instructions: vec![],
+            code_map: None,
+        });
+        let first = back(&[used("Skill", json!({"skill": "mesh"})), used("Skill", json!({"skill": "gone"})), used("Read", json!({"file_path": "a.txt"})), Message::user_text("<skill_content name=\"cut\">\nBase directory: /packs/cut\n\nDo cut.\n</skill_content>")], &[]).unwrap();
+        let at = |text: &str, what: &str| text.find(what).unwrap_or_else(|| panic!("{what}: {text}"));
+        assert!(at(&first, "/packs/cut\n\nDo cut.") < at(&first, "/packs/mesh\n\nDo mesh.") && at(&first, "Do mesh.") < at(&first, "### File a.txt"), "{first}");
+        let second = back(&[Message::user_text(first.clone())], &[]).unwrap();
+        assert!(second.contains("Do mesh.") && second.contains("Do cut."), "{second}");
+        assert_eq!(back(&[Message::user_text(first.clone())], &[Message::user_text(first)]), None, "still there");
+    }
 
     fn tool_round(i: usize, size: usize) -> Vec<Message> {
         vec![

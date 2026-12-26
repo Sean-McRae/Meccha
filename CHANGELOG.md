@@ -2,6 +2,15 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+### Skills
+- The model sees the name of every installed skill, each with a few words, however many packs there are. Before, a large set-up showed three packs as one line each: in one real case 74 of 86 names were missing. How much is said about each follows from how much the model can hold.
+- Skills are offered for a part of the work, not only for the task as a whole, together with how many tokens opening one takes, measured from the files. Where Meccha says where to look first, the installed skills now stand before the web.
+- Subagents that may open skills see the same list. A skill that was asked for and is not there is named without the advice to go on without it.
+- After a long talk was summed up, the skills in use come back first, with the folder their files are in, also after the second time.
+- When a session is taken up again, one line says which skills came and went since. Sessions from earlier versions say so from their next time on.
+
 ## v0.18.1 (2026-12-26)
 
 ### Playing a page

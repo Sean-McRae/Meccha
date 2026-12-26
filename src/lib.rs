@@ -56,6 +56,7 @@ pub mod textcalls;
 pub mod finish;
 pub mod page;
 pub mod panel;
+pub mod parts;
 pub mod presence;
 #[cfg(test)]
 mod perf_tests;
@@ -77,6 +78,9 @@ pub mod security;
 pub mod select;
 pub mod shell;
 pub mod shift;
+pub mod skill_due;
+pub mod skill_list;
+pub mod skill_names;
 pub mod skill_text;
 pub mod snapshot;
 pub mod sessions;
