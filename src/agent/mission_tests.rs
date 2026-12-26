@@ -261,7 +261,7 @@ async fn the_collective_decides_independently_and_an_overrule_rolls_back() {
     assert!(d.votes[1].claims[0].verified && d.votes[1].claims[0].verdict == "upheld", "{:?}", d.votes[1].claims);
     assert_eq!(d.audit.len(), 1);
     // Logged in the decision register with its checkpoint and audit.
-    let register = std::fs::read_to_string(dir.path().join(".meccha/memory").join(&d.register)).unwrap();
+    let register = std::fs::read_to_string(crate::memory::project_root(dir.path()).join(&d.register)).unwrap();
     assert!(register.contains("SQLite") && register.contains("reason-beta") && register.contains("checkpoint") && register.contains("Audit: C1"), "{register}");
     assert!(!d.checkpoint.is_empty(), "{}", d.checkpoint_note);
     assert_eq!(std::fs::read_to_string(dir.path().join("notes.txt")).unwrap().trim(), "two");

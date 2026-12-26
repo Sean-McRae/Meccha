@@ -14,7 +14,7 @@ pub const PROBE_TTL_SECS: i64 = 600;
 
 /// Raised when the probe asks something new, so an older cached answer is
 /// asked again instead of trusted.
-pub const PROBE_REV: u32 = 3;
+pub const PROBE_REV: u32 = 4;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -31,6 +31,9 @@ pub struct ProbedModel {
     pub supported_parameters: Vec<String>,
     /// Ollama-style `capabilities` (tools, thinking, vision…).
     pub capabilities: Vec<String>,
+    /// Ways to say how much to think that the server says this model does
+    /// not take (`provider::shape`): never sent, so never refused.
+    pub refuses: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -179,6 +182,7 @@ pub fn parse_model_list(body: &Value, report: &mut ProbeReport) {
             max_output: first_number(item, MAX_OUTPUT_FIELDS).map(|n| n.min(u32::MAX as usize) as u32),
             supported_parameters: strings("supported_parameters"),
             capabilities: strings("capabilities"),
+            refuses: crate::provider::shape::stated_refusals(&item["capabilities"]),
         });
     }
     report.item_fields.sort();

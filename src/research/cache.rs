@@ -1,5 +1,5 @@
 //! The research cache: one JSON file per fetched page, search or package
-//! lookup, under `<project>/.meccha/research/` (or `<session>/research/`
+//! lookup, under Meccha's own place for the project (or `<session>/research/`
 //! when the working directory is not a project). Schema:
 //!
 //! `pages/<stem>.json`
@@ -73,12 +73,13 @@ pub struct SearchEntry {
     pub registry: Option<String>,
 }
 
-/// Where the cache lives: the project's `.meccha/research/` when the
-/// working directory is a project (has `.git` or `.meccha`), else the
+/// Where the cache lives: Meccha's own place for the folder when it is a
+/// project (has `.git`) or Meccha keeps notes on it, else the
 /// session's own `research/` directory.
 pub fn cache_root(cwd: &Path, session_dir: &Path) -> PathBuf {
-    if cwd.join(".meccha").is_dir() || cwd.join(".git").exists() {
-        cwd.join(".meccha").join("research")
+    let own = crate::memory::own::dir(cwd);
+    if own.is_dir() || cwd.join(".git").exists() {
+        own.join("research")
     } else {
         session_dir.join("research")
     }
@@ -184,6 +185,20 @@ pub fn search_usable(entry: &SearchEntry, now: chrono::DateTime<chrono::Utc>, de
     fresh && entry.dep_versions == dep_versions
 }
 
+/// Pages opened here before, whatever their age, that have most of the
+/// query's words: known without asking anybody.
+pub fn known_pages(root: &Path, terms: &[String]) -> Vec<PageEntry> {
+    let files = std::fs::read_dir(root.join("pages")).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "json"));
+    let mut found: Vec<(f64, PageEntry)> = files
+        .take(400)
+        .filter_map(|p| read_json::<PageEntry>(&p))
+        .map(|e| (super::rank::coverage(&format!("{}\n{}\n{}", e.title.as_deref().unwrap_or(""), e.url, e.text).to_lowercase(), terms), e))
+        .filter(|(covered, _)| *covered > 0.6)
+        .collect();
+    found.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.fetched_at.cmp(&a.1.fetched_at)));
+    found.into_iter().take(4).map(|(_, e)| e).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,6 +293,6 @@ mod tests {
         let session = dir.path().join("session");
         assert_eq!(cache_root(dir.path(), &session), session.join("research"));
         std::fs::create_dir_all(dir.path().join(".git")).unwrap();
-        assert_eq!(cache_root(dir.path(), &session), dir.path().join(".meccha/research"));
+        assert_eq!(cache_root(dir.path(), &session), crate::memory::own::dir(dir.path()).join("research"));
     }
 }

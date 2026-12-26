@@ -54,7 +54,7 @@ pub use super::cft::download_chrome_for_testing;
 /// Whether pages are drawn by the graphics card. Under WSL the card is
 /// reached through the host's driver, where a fault can take the whole
 /// machine down, so there and where Linux has no driver it is the processor.
-fn drawn_by_card() -> bool {
+pub fn drawn_by_card() -> bool {
     match std::env::var("MECCHA_BROWSER_GRAPHICS").as_deref() {
         Ok("card") => return true,
         Ok("software") => return false,
