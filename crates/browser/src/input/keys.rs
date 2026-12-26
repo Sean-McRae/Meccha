@@ -343,17 +343,6 @@ async fn apart_from_last_release(ks: &KeySession, code: &str, min_gap_s: f64) {
     tokio::join!(space_from_last_release(code, min_gap_s), frame);
 }
 
-/// One of the page's own frames
-/// plus 6 ms, within [20 ms, 40 ms]; 40 ms when the frame rate is unknown
-/// (`None` or 0).
-pub fn adaptive_hold_s(frame_interval_s: Option<f64>) -> f64 {
-    match frame_interval_s {
-        // f64::max/min skip a NaN operand, as Python's first-wins max/min do here.
-        Some(fi) if fi != 0.0 => KEY_HOLD_DEFAULT_S.min(KEY_HOLD_MIN_S.max(fi + 0.006)),
-        _ => KEY_HOLD_DEFAULT_S,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Key actions
 
@@ -382,8 +371,8 @@ async fn key_event_send(cdp: &CdpClient, sid: &str, p: &Map<String, Value>) -> R
 /// One key or chord. The landing report is read before
 /// the keyDown (focus at dispatch decides where the key lands); the same key
 /// stays released for `release_ms` since its last release and until a frame
-/// was drawn; the key is held for one page frame plus margin
-/// (`adaptive_hold_s`), and until the page really drew one, or for `hold_ms`,
+/// was drawn; the key is held for 40 ms and until the page drew a frame, or
+/// for `hold_ms`,
 /// counted as stealth delay; the frame is refocused before the keyUp. With
 /// `MECCHA_BROWSER_KEY_TIMING=1` the report carries per-phase timings.
 #[allow(clippy::too_many_arguments)]
@@ -418,7 +407,7 @@ pub async fn key_press(
     key_event_send(&ks.cdp, &ks.session_id, &params).await?;
     marks.push(("down", Instant::now()));
     let hold = match hold_ms {
-        None => adaptive_hold_s(ctx.frames.as_ref().and_then(|f| f.frame_interval_s())),
+        None => KEY_HOLD_DEFAULT_S,
         Some(h) => ms_param(h),
     };
     if hold != 0.0 {
@@ -655,14 +644,5 @@ mod tests {
         assert_eq!(&v[..3], &["alt", "arrowdown", "arrowleft"]);
         assert_eq!(&v[20..24], &["f1", "f10", "f11", "f12"]);
         assert_eq!(*v.last().unwrap(), "tab");
-    }
-
-    #[test]
-    fn adaptive_hold() {
-        assert_eq!(adaptive_hold_s(None), 0.040);
-        assert_eq!(adaptive_hold_s(Some(0.0)), 0.040);
-        assert!((adaptive_hold_s(Some(1.0 / 60.0)) - (1.0 / 60.0 + 0.006)).abs() < 1e-12);
-        assert_eq!(adaptive_hold_s(Some(0.001)), 0.020);
-        assert_eq!(adaptive_hold_s(Some(0.1)), 0.040);
     }
 }

@@ -1111,6 +1111,10 @@ pub(crate) async fn handle_slash(
                 }
             } else {
                 let mode: PermissionMode = args.parse()?;
+                if mode == PermissionMode::Sandbox && !agent.permissions.sandbox_available() {
+                    out_err("There is no sandbox on this system; the mode is unchanged", color);
+                    return Ok(false);
+                }
                 agent.permissions.set_users_mode(mode);
                 out_ok(&format!("Permission mode set to {}", mode_name(mode)), color);
             }
@@ -2050,15 +2054,21 @@ fn permissions_menu(agent: &Agent, color: bool) {
     }
 }
 
+/// The modes this system can hold to.
+fn permission_modes(agent: &Agent) -> Vec<(PermissionMode, &'static str)> {
+    PERMISSION_MODES.into_iter().filter(|(mode, _)| *mode != PermissionMode::Sandbox || agent.permissions.sandbox_available()).collect()
+}
+
 fn pick_permission_mode(agent: &Agent, color: bool) {
     let current = agent.permissions.current_mode();
-    let picker_rows: Vec<(String, String)> = PERMISSION_MODES
+    let modes = permission_modes(agent);
+    let picker_rows: Vec<(String, String)> = modes
         .iter()
         .map(|(mode, desc)| (mode_name(*mode).to_string(), desc.to_string()))
         .collect();
-    let current_index = PERMISSION_MODES.iter().position(|(m, _)| *m == current);
+    let current_index = modes.iter().position(|(m, _)| *m == current);
     if let Picked::Chosen(index) = pick("Permission mode", &picker_rows, current_index, color) {
-        let mode = PERMISSION_MODES[index].0;
+        let mode = modes[index].0;
         agent.permissions.set_users_mode(mode);
         out_ok(&format!("Permission mode set to {}", mode_name(mode)), color);
     }
@@ -2068,7 +2078,7 @@ fn pick_permission_mode(agent: &Agent, color: bool) {
 fn print_permissions(agent: &Agent, entries: &[PermissionEntry], color: bool) {
     let current = agent.permissions.current_mode();
     out_heading("Permission mode", color);
-    let rows: Vec<(String, String, String)> = PERMISSION_MODES
+    let rows: Vec<(String, String, String)> = permission_modes(agent)
         .iter()
         .map(|(mode, desc)| {
             let active = *mode == current;

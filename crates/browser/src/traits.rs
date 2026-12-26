@@ -4,13 +4,12 @@
 //! | Trait | Implemented by | Consumed by |
 //! |---|---|---|
 //! | [`IndexSource`] | the dom package `dom::selector_map` | the actions package, the input package, the capture package |
-//! | [`FrameSource`] | the stream package `stream::frames` | the input package (`wait_for_visual_change`, key hold), the capture package (`/shot`) |
-//! | [`ActDispatch`] | the control package `control::act` | the stream package (`/stream` `act` op), the input package (`batch`) |
+//! | [`ActDispatch`] | the control package `control::act` | the input package (`batch`) |
 //! | [`Action`] | the actions package builtins, the input package The contract actions | the control package (registry, `/act`) |
 //!
 //! Every method returns a boxed future so the traits are object safe
-//! (`Arc<dyn FrameSource>` etc.). The fakes at the bottom ([`FakeIndex`],
-//! [`FakeFrames`], [`FakeDispatch`], [`EchoAction`]) are for tests.
+//! (`Arc<dyn IndexSource>` etc.). The fakes at the bottom ([`FakeIndex`],
+//! [`FakeDispatch`], [`EchoAction`]) are for tests.
 //!
 //! Shapes that the contract returns as Python dicts stay `serde_json::Value`
 //! (with `preserve_order`, so key order survives); the parts of the spec
@@ -142,7 +141,7 @@ pub trait IndexSource: Send + Sync {
 }
 
 // ---------------------------------------------------------------------------
-// FrameSource
+// Frame
 
 /// One pushed screencast frame (`_LATEST_FRAME`).
 #[derive(Debug, Clone, Default)]
@@ -155,28 +154,6 @@ pub struct Frame {
     pub data: Arc<String>,
     /// `Page.screencastFrame.metadata`.
     pub meta: Value,
-}
-
-/// The latest screencast frames, kept fresh on demand.
-pub trait FrameSource: Send + Sync {
-    fn ensure_fresh_frame(&self, max_age_ms: Option<f64>) -> BoxFuture<'_, ()>;
-    /// The latest frame, if any.
-    fn latest(&self) -> Option<Frame>;
-    /// `_prev_frame_image(window_ms)`'s frame choice.
-    fn prev(&self, window_ms: f64) -> Option<Frame>;
-    /// `_frame_capture()` -> `(jpeg_bytes, {'id','age_ms','source'})`.
-    fn frame_capture(&self) -> BoxFuture<'_, Option<(Vec<u8>, Value)>>;
-    fn frame_interval_s(&self) -> Option<f64>;
-    /// -> `{changed, elapsed_ms, before, after, via}` or None.
-    fn frame_wait_change(
-        &self,
-        cx: f64,
-        cy: f64,
-        w: f64,
-        h: f64,
-        timeout_s: f64,
-        threshold: f64,
-    ) -> BoxFuture<'_, Option<Value>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -342,7 +319,6 @@ pub struct ActionCtx {
     pub page: Page,
     pub state: Arc<DaemonState>,
     pub index: Arc<dyn IndexSource>,
-    pub frames: Option<Arc<dyn FrameSource>>,
     /// For `batch` steps.
     pub dispatch: Option<Arc<dyn ActDispatch>>,
     /// The contract's upload allowlist for this dispatch.
@@ -391,45 +367,6 @@ impl IndexSource for FakeIndex {
     }
     fn engine_items(&self) -> Vec<(u64, EnhancedNode)> {
         self.engine.iter().map(|(k, v)| (*k, v.clone())).collect()
-    }
-}
-
-/// A [`FrameSource`] that serves scripted frames and answers.
-#[derive(Default)]
-pub struct FakeFrames {
-    pub frames: Mutex<Vec<Frame>>,
-    pub interval_s: Option<f64>,
-    pub wait_answer: Option<Value>,
-    pub capture: Option<(Vec<u8>, Value)>,
-}
-
-impl FrameSource for FakeFrames {
-    fn ensure_fresh_frame(&self, _max_age_ms: Option<f64>) -> BoxFuture<'_, ()> {
-        Box::pin(async {})
-    }
-    fn latest(&self) -> Option<Frame> {
-        self.frames.lock().unwrap().last().cloned()
-    }
-    fn prev(&self, _window_ms: f64) -> Option<Frame> {
-        let f = self.frames.lock().unwrap();
-        f.len().checked_sub(2).and_then(|i| f.get(i).cloned())
-    }
-    fn frame_capture(&self) -> BoxFuture<'_, Option<(Vec<u8>, Value)>> {
-        Box::pin(async { self.capture.clone() })
-    }
-    fn frame_interval_s(&self) -> Option<f64> {
-        self.interval_s
-    }
-    fn frame_wait_change(
-        &self,
-        _cx: f64,
-        _cy: f64,
-        _w: f64,
-        _h: f64,
-        _timeout_s: f64,
-        _threshold: f64,
-    ) -> BoxFuture<'_, Option<Value>> {
-        Box::pin(async { self.wait_answer.clone() })
     }
 }
 
@@ -533,13 +470,6 @@ mod tests {
             idx.engine_node(8).unwrap_err().to_string(),
             "Element index 8 not available - page may have changed. Try refreshing browser state."
         );
-        let frames: Arc<dyn FrameSource> = Arc::new(FakeFrames {
-            interval_s: Some(0.016),
-            ..Default::default()
-        });
-        frames.ensure_fresh_frame(None).await;
-        assert_eq!(frames.frame_interval_s(), Some(0.016));
-        assert!(frames.frame_wait_change(1.0, 1.0, 2.0, 2.0, 1.0, 8.0).await.is_none());
         let d = Arc::new(FakeDispatch::default());
         let dd: Arc<dyn ActDispatch> = d.clone();
         assert_eq!(dd.dispatch_single("click", json!({"index": 1}), None).await.0, 200);

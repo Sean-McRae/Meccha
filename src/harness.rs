@@ -10,6 +10,7 @@
 //! criterion checks and the user's sealed checks itself, and shows what it
 //! measured beside what the agent claims.
 
+use meccha_sys::proc::SpawnGroup as _;
 use crate::evidence::{self, Belief, BeliefStatus, Evidence, Observation, ObservationLog};
 use futures_util::future::BoxFuture;
 use anyhow::{anyhow, Context as _, Result};
@@ -1551,7 +1552,7 @@ pub fn check_timeout_secs() -> u64 {
         .unwrap_or(600)
 }
 
-/// Run `command` with `bash -lc` in `cwd`, bounded by `timeout_secs`, and
+/// Run `command` with the shell in `cwd`, bounded by `timeout_secs`, and
 /// return what happened as an observation by the harness (tool `harness`).
 pub fn run_check_command<'a>(cwd: &'a Path, command: &'a str, timeout_secs: u64, call_id: &'a str) -> BoxFuture<'a, Observation> {
     Box::pin(run_check_command_unboxed(cwd, command, timeout_secs, call_id))
@@ -1566,18 +1567,14 @@ async fn run_check_command_unboxed(cwd: &Path, command: &str, timeout_secs: u64,
         command: Some(command.trim().to_string()),
         ..Default::default()
     };
-    let mut cmd = tokio::process::Command::new("bash");
-    cmd.arg("-lc")
-        .arg(command)
-        .current_dir(cwd)
+    let mut cmd = tokio::process::Command::from(meccha_sys::shell::command(&meccha_sys::shell::run(command)));
+    cmd.current_dir(cwd)
         .env("MECCHA", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    let child = match cmd.spawn() {
+    let child = match cmd.spawn_group() {
         Ok(child) => child,
         Err(err) => {
             observation.is_error = true;
@@ -1588,8 +1585,8 @@ async fn run_check_command_unboxed(cwd: &Path, command: &str, timeout_secs: u64,
     let pid = child.id();
     match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), child.wait_with_output()).await {
         Ok(Ok(output)) => {
-            let mut text = String::from_utf8_lossy(&output.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let mut text = meccha_sys::term::decode(&output.stdout);
+            let stderr = meccha_sys::term::decode(&output.stderr);
             if !stderr.trim().is_empty() {
                 text.push_str("\n");
                 text.push_str(&stderr);
@@ -1604,12 +1601,8 @@ async fn run_check_command_unboxed(cwd: &Path, command: &str, timeout_secs: u64,
             observation.excerpt = format!("failed while running: {err}");
         }
         Err(_) => {
-            #[cfg(unix)]
             if let Some(pid) = pid {
-                // SAFETY: signals the process group this call created.
-                unsafe {
-                    libc::killpg(pid as i32, libc::SIGKILL);
-                }
+                meccha_sys::proc::kill_group(pid as i32);
             }
             observation.is_error = true;
             observation.excerpt = format!("timed out after {timeout_secs}s and was stopped");
@@ -1693,11 +1686,7 @@ pub fn load_sealed(session_dir: &Path) -> Vec<SealedCheck> {
 fn save_sealed(session_dir: &Path, checks: &[SealedCheck]) -> Result<()> {
     let dir = sealed_dir(session_dir);
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-    }
+    meccha_sys::fs::make_private(&dir);
     let stored: Vec<StoredSealed> =
         checks.iter().map(|c| StoredSealed { name: c.name.clone(), command_hex: hex_encode(&c.command) }).collect();
     let path = dir.join(SEALED_FILE);

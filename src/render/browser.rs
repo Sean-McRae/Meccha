@@ -126,6 +126,7 @@ pub fn action_phrase(input: &Value) -> String {
         "wait" => match (quoted("for"), quoted("gone")) {
             (Some(t), _) => format!("Wait for {t}"),
             (_, Some(t)) => format!("Wait until {t} is gone"),
+            _ if p.get("still").is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false))) => "Wait until nothing moves".into(),
             _ => with("Wait", n("seconds").map(|s| format!("{s} s"))),
         },
         "js" | "evaluate" => with("Run", s("code").map(|c| short(c, 60))),

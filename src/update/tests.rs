@@ -352,6 +352,7 @@ fn script(version: &str) -> Vec<u8> {
     format!("#!/bin/sh\necho \"meccha {version} (test build)\"\n").into_bytes()
 }
 
+#[cfg(unix)]
 fn broken_script() -> Vec<u8> {
     b"#!/bin/sh\necho 'version GLIBC_2.39 not found' >&2\nexit 1\n".to_vec()
 }
@@ -387,6 +388,7 @@ async fn run(req: &UpdateRequest) -> (Result<Outcome, UpdateError>, Vec<String>)
     (result, events)
 }
 
+#[cfg(unix)]
 fn dir_entries(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> =
         std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();

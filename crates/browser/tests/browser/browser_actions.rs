@@ -191,7 +191,6 @@ impl Env {
             file_system_dir: state.paths.fs_dir.join("browseruse_agent_data"),
             state,
             index: index.clone(),
-            frames: None,
             dispatch: None,
             available_file_paths: Vec::new(),
         };
@@ -558,7 +557,7 @@ async fn click_input_dropdown_upload_download() {
     assert_eq!(meta["pdf_generated"], json!(true), "{meta}");
     let pdf = PathBuf::from(meta["path"].as_str().unwrap());
     let stem = stale_title_stem(&env.base, "wp2_actions.html");
-    assert_eq!(pdf, env.data_dir.join("downloads").join(format!("{stem}.pdf")));
+    assert_eq!(pdf, meccha_sys::path::canonicalize(env.data_dir.join("downloads")).unwrap().join(format!("{stem}.pdf")));
     assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
     assert!(env.downloaded_files().contains(&pdf.display().to_string()));
 
@@ -580,7 +579,7 @@ async fn click_input_dropdown_upload_download() {
     let outside = tempfile::tempdir().unwrap();
     let payload = outside.path().join("xxe.svg");
     std::fs::write(&payload, "<svg/>").unwrap();
-    let payload_s = payload.display().to_string();
+    let payload_s = meccha_sys::path::canonicalize(&payload).unwrap().display().to_string();
     let r = env.ok("upload_file", json!({"index": 1, "path": payload_s})).await;
     assert!(r.error.as_deref().unwrap().starts_with(&format!("File path {payload_s} is not available.")), "{r:?}");
     env.ctx.available_file_paths = vec![payload_s.clone()];
@@ -589,7 +588,7 @@ async fn click_input_dropdown_upload_download() {
     assert_eq!(content(&r), format!("Successfully uploaded file to index {label}"));
     assert_eq!(r.long_term_memory.as_deref(), Some(format!("Uploaded file {payload_s} to element {label}").as_str()));
     assert_eq!(env.js("document.getElementById('file-in-label').files.length").await, json!(1));
-    let empty = outside.path().join("empty.txt");
+    let empty = meccha_sys::path::canonicalize(outside.path()).unwrap().join("empty.txt");
     std::fs::write(&empty, "").unwrap();
     env.ctx.available_file_paths.push(empty.display().to_string());
     let r = env.ok("upload_file", json!({"index": label, "path": empty.display().to_string()})).await;
@@ -719,7 +718,7 @@ async fn files_pdf_screenshot_done() {
     assert_eq!(r.success, Some(true));
     assert_eq!(content(&r), "all done\n\nAttachments:\n\nnotes.md:\n# Title\nworld\nmore\n");
     assert_eq!(r.long_term_memory.as_deref(), Some("Task completed: True - all done"));
-    assert_eq!(r.attachments, vec![files.join("browseruse_agent_data/notes.md").display().to_string()]);
+    assert_eq!(r.attachments, vec![files.join("browseruse_agent_data").join("notes.md").display().to_string()]);
 
     env.shutdown().await;
 }
