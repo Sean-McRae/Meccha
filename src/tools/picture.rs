@@ -32,7 +32,7 @@ const APART: f64 = 256.0 * 1024.0;
 
 /// Characters of base64 text a picture has room for on the slowest and on
 /// the fastest line.
-const LEAST: usize = 96 * 1024;
+const LEAST: usize = 512 * 1024;
 const MOST: usize = 1536 * 1024;
 
 /// A large request to `server` went out at this pace.

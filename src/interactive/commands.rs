@@ -1352,7 +1352,13 @@ pub(crate) async fn handle_slash(
                 out_note("Working…", color);
             }
             match crate::plugins::act(&crate::config::config_dir(), &agent.runtime.cwd.clone(), act, &ask).await {
-                Ok(done) => {
+                Ok(mut done) => {
+                    crate::plugins::as_opened(&agent.runtime, &mut done);
+                    if !done.added.is_empty() {
+                        let message = crate::provider::Message::from_meccha(crate::plugins::came(&agent.runtime, &done.added));
+                        agent.messages.push(message.clone());
+                        agent.persist_message(&message);
+                    }
                     if done.rows.is_empty() {
                         out_ok(&done.title, color);
                     } else {

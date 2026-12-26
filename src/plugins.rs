@@ -3,8 +3,8 @@
 //! `crates/plugins`; what a plugin brings is loaded with the person's own
 //! settings (`context::load_context`).
 
-use crate::context::Skill;
 use crate::provider::ToolDef;
+use crate::runtime::Runtime;
 use crate::tools::{ToolContext, ToolOutcome};
 use futures_util::future::BoxFuture;
 use meccha_plugins::{Installed, Place, Plugin, Source, Store, Wanted, OWN};
@@ -61,6 +61,8 @@ pub struct Said {
     /// Name, a fact about it, and what it is.
     pub rows: Vec<(String, String, String)>,
     pub notes: Vec<String>,
+    /// The plugins that came with this, by name.
+    pub added: Vec<String>,
 }
 
 fn said(title: impl Into<String>) -> Said {
@@ -103,9 +105,104 @@ pub fn card_folders(config_dir: &Path) -> Vec<PathBuf> {
     store(config_dir).plugins().unwrap_or_default().into_iter().flat_map(|p| p.instruments).collect()
 }
 
-/// A skill of a plugin installed after this session began.
-pub fn skill(config_dir: &Path, name: &str) -> Option<Skill> {
-    crate::context::plugin_skills(&store(config_dir).plugins().ok()?, |_| false).into_iter().find(|s| s.name == name)
+/// The lowest version that would do, of what is written in the way of npm:
+/// `>=22`, `^18 || >=20.1`, `5.2`.
+fn least(wanted: &str) -> Option<Vec<u32>> {
+    wanted.split("||").filter_map(|one| numbers(one.split_whitespace().find(|w| !w.starts_with('<') && w.contains(|c: char| c.is_ascii_digit()))?)).min()
+}
+
+fn numbers(version: &str) -> Option<Vec<u32>> {
+    let from = version.find(|c: char| c.is_ascii_digit())?;
+    Some(version[from..].split('.').map_while(|n| n.parse().ok()).collect::<Vec<u32>>()).filter(|n| !n.is_empty())
+}
+
+/// What a plugin was made for and this computer lacks, and what holds all
+/// the same. The programs and versions are the ones it names itself, or
+/// the list it came from.
+pub fn lacking(config_dir: &Path, pack: &Plugin) -> Vec<String> {
+    let (mut wanted, mut needs) = (pack.engines.clone(), pack.compatibility.clone());
+    if wanted.is_empty() || needs.is_empty() {
+        // Installed before its list said so.
+        let store = store(config_dir);
+        let from = store.installed().unwrap_or_default().into_iter().find(|i| i.root == pack.root);
+        if let Some(entry) = from.and_then(|i| store.market(&i.market).ok()?.entries.into_iter().find(|e| e.name == i.name)) {
+            wanted = if wanted.is_empty() { meccha_plugins::engines(&entry.raw) } else { wanted };
+            needs = if needs.is_empty() { entry.raw["compatibility"].as_str().unwrap_or("").to_string() } else { needs };
+        }
+    }
+    let texts = !(pack.skills.is_empty() && pack.commands.is_empty() && pack.agents.is_empty());
+    let mut out = short_of(&pack.name, &wanted, texts);
+    // The program its tools start with is a need it cannot forget to name.
+    let starts = pack.servers.iter().chain(&pack.languages).filter_map(|(name, server)| Some((name, server["command"].as_str().filter(|c| !c.contains("${"))?)));
+    for (name, command) in starts.filter(|(_, c)| crate::here::place(c).is_none()) {
+        out.push(format!("Its tool server {name} starts with {command}, which was not found on this computer: there are no tools of it until {command} is here."));
+    }
+    if !needs.is_empty() {
+        out.insert(0, format!("{} needs {}", pack.name, needs));
+    }
+    out
+}
+
+/// Of these programs, the ones that are not here or older than wanted.
+/// `texts`: the plugin also teaches something, which needs no program.
+fn short_of(name: &str, wanted: &[(String, String)], texts: bool) -> Vec<String> {
+    wanted.iter().filter_map(|(program, version)| {
+        let least = least(version);
+        let shown = least.as_ref().map(|v| format!(" {} or newer", v.iter().map(u32::to_string).collect::<Vec<_>>().join("."))).unwrap_or_default();
+        let made = format!("{name} was made for {program}{shown}");
+        match crate::here::version(program) {
+            None if texts => Some(format!("{made}, which was not found on this computer. What it teaches holds all the same; the steps that start {program} work once it is here.")),
+            None => Some(format!("{made}, which was not found on this computer: it does nothing until {program} is here.")),
+            Some(here) => (numbers(&here)? < least?).then(|| if texts {
+                format!("{made}; here is {here}. What it teaches holds all the same; where a script of it fails on a name or setting {program} does not know, this is why.")
+            } else {
+                format!("{made}; here is {here}, with which it may not work.")
+            }),
+        }
+    }).collect()
+}
+
+/// The programs a list says a plugin needs and that are not here at all.
+/// Nothing is started to find out.
+fn not_here(entry: &Value) -> Vec<String> {
+    meccha_plugins::engines(entry).into_iter().map(|(program, _)| program).filter(|p| crate::here::place(p).is_none()).collect()
+}
+
+pub async fn lacks(config_dir: &Path, pack: &Plugin) -> Vec<String> {
+    let (dir, pack) = (config_dir.to_path_buf(), pack.clone());
+    off(move || Ok(lacking(&dir, &pack))).await.unwrap_or_default()
+}
+
+/// The skills of what was just installed, by the names that open them in
+/// this session.
+pub fn as_opened(runtime: &Runtime, done: &mut Said) {
+    if !done.added.is_empty() {
+        done.rows = done.added.iter().flat_map(|name| crate::skill_names::of(runtime, name)).map(|s| (s.name, String::new(), s.description)).collect();
+    }
+}
+
+/// What the model hears once when the person installed something while it
+/// works.
+pub fn came(runtime: &Runtime, added: &[String]) -> String {
+    let packs = crate::skill_names::packs(runtime);
+    let rows: String = added.iter().filter_map(|name| packs.iter().rev().find(|p| p.name == *name)).map(|p| {
+        let skills: Vec<String> = crate::skill_names::of(runtime, &p.name).into_iter().map(|s| s.name).collect();
+        let about = if p.description.is_empty() { format!("{}.", p.brings()) } else { p.description.clone() };
+        let open = if skills.is_empty() { String::new() } else { format!(" Its skills, each opened by its name with the Skill tool: {}. The name {} shows what each is for.", skills.join(", "), p.name) };
+        format!("- {}: {about}{open}{}\n", p.name, when(p).map(|w| format!(" {w}")).unwrap_or_default())
+    }).collect();
+    format!("<system-reminder>\nThe person has just installed, for this session too:\n{rows}</system-reminder>")
+}
+
+/// Of a list of plugins, what the model does with those that are here.
+fn how_to_open(runtime: &Runtime, rows: &mut [(String, String, String)]) {
+    for (name, _, about) in rows {
+        let skills: Vec<String> = crate::skill_names::of(runtime, name.split('@').next().unwrap_or(name)).into_iter().map(|s| s.name).collect();
+        if !skills.is_empty() {
+            let end = if about.ends_with('.') { "" } else { "." };
+            about.push_str(&format!("{end} Installed: open one of its skills with the Skill tool, by its name: {}", skills.join(", ")));
+        }
+    }
 }
 
 /// Fetching and reading files, away from the threads that draw.
@@ -128,7 +225,7 @@ fn told(one: &Installed, plugin: &Plugin) -> Vec<String> {
     out
 }
 
-fn when(plugin: &Plugin) -> Option<String> {
+pub fn when(plugin: &Plugin) -> Option<String> {
     let parts: Vec<&str> = [(!plugin.servers.is_empty(), "tool servers"), (!plugin.languages.is_empty(), "language servers"), (!plugin.hooks.is_empty(), "hooks"), (!plugin.commands.is_empty(), "commands"), (!plugin.agents.is_empty(), "agents"), (plugin.bin.is_some(), "shell commands")].into_iter().filter(|(any, _)| *any).map(|(_, what)| what).collect();
     (!parts.is_empty()).then(|| format!("Its {} are there from the next start; `{} -c` goes on with this session.", parts.join(", "), crate::cli_out::program_name()))
 }
@@ -145,6 +242,9 @@ pub async fn act(config_dir: &Path, cwd: &Path, act: Act, ask: Ask<'_>) -> Resul
                 let about = if one.root.is_dir() { plugin.brings() } else { "its folder is gone; add it again".into() };
                 out.rows.push((one.name.clone(), fact(&one, &plugin), about));
                 out.notes.extend(told(&one, &plugin).into_iter().map(|n| format!("{}: {n}", one.name)));
+                if one.enabled && one.root.is_dir() {
+                    out.notes.extend(lacks(&config, &plugin).await);
+                }
             }
             for found in on(&dir).search("")? {
                 if let Source::Instrument(card) = &found.entry.source {
@@ -180,8 +280,10 @@ pub async fn act(config_dir: &Path, cwd: &Path, act: Act, ask: Ask<'_>) -> Resul
                     Source::Instrument(card) => crate::tools::generate::is_here(&config, card).await,
                     _ => f.installed,
                 };
+                let missing = if here { Vec::new() } else { not_here(&f.entry.raw) };
+                let fact = if here { "installed".into() } else if missing.is_empty() { String::new() } else { format!("needs {}, not on this computer", missing.join(" and ")) };
                 let name = if f.market == OWN { f.entry.name } else { format!("{}@{}", f.entry.name, f.market) };
-                out.rows.push((name, if here { "installed".into() } else { String::new() }, f.entry.description));
+                out.rows.push((name, fact, f.entry.description));
             }
             out.notes.push("Any repository with skills or a plugin works too: give its owner/name.".into());
             Ok(out)
@@ -213,9 +315,13 @@ pub async fn act(config_dir: &Path, cwd: &Path, act: Act, ask: Ask<'_>) -> Resul
             }
             on(&dir).keep(one.clone())?;
             let mut out = said(format!("Installed {} · {}", one.name, plugin.brings()));
-            out.rows = crate::context::plugin_skills(std::slice::from_ref(&plugin), |_| false).into_iter().map(|s| (s.name, String::new(), s.description)).collect();
+            let skills = crate::context::plugin_skills(std::slice::from_ref(&plugin), |_| false);
+            out.notes.extend(skills.iter().filter(|s| s.torn).map(crate::context::torn));
+            out.rows = skills.into_iter().map(|s| (s.name, String::new(), s.description)).collect();
+            out.added.push(one.name.clone());
             out.notes.push(format!("From {}{}", one.place.shown(), if plugin.license.is_empty() { String::new() } else { format!(", licence: {}", plugin.license) }));
             out.notes.extend(told(&one, &plugin));
+            out.notes.extend(lacks(&config, &plugin).await);
             out.notes.extend(when(&plugin));
             // What it works with comes too, each shown and asked for like it.
             for need in &plugin.needs {
@@ -228,6 +334,7 @@ pub async fn act(config_dir: &Path, cwd: &Path, act: Act, ask: Ask<'_>) -> Resul
                     Ok(more) => {
                         out.notes.push(format!("It works with {name}: {}", more.title));
                         out.rows.extend(more.rows);
+                        out.added.extend(more.added);
                         out.notes.extend(more.notes);
                     }
                     Err(why) => out.notes.push(format!("It works with {name}, which could not be added: {why}")),
@@ -363,6 +470,51 @@ pub fn tool_def() -> ToolDef {
     )
 }
 
+/// What can be had as a plugin and is not installed, a line each, for a
+/// model that is asked what of it fits the work before it. A word search
+/// cannot tell: the best instrument for a request has other words.
+pub fn on_offer(config_dir: &Path) -> String {
+    let all = store(config_dir).search("").unwrap_or_default();
+    all.iter().filter(|f| !f.installed && !matches!(f.entry.source, Source::Instrument(_))).map(|f| {
+        let missing = not_here(&f.entry.raw);
+        let missing = if missing.is_empty() { String::new() } else { format!(" (needs {}, not on this computer)", missing.join(" and ")) };
+        format!("{}: {}{missing}\n", f.entry.name, f.entry.description)
+    }).collect()
+}
+
+/// What the work hears of the plugins named for it.
+pub async fn for_this(config_dir: &Path, names: Vec<String>) -> String {
+    let dir = config_dir.to_path_buf();
+    off(move || Ok(fitting(&dir, &names))).await.unwrap_or_default()
+}
+
+fn fitting(config_dir: &Path, names: &[String]) -> String {
+    let all = store(config_dir).search("").unwrap_or_default();
+    let list = |here: bool| all.iter().filter(|f| f.installed == here && names.iter().any(|n| n.trim().eq_ignore_ascii_case(&f.entry.name))).map(|f| {
+        let (entry, said) = (&f.entry, |k: &str| f.entry.raw[k].as_str().unwrap_or("").to_string());
+        let mut line = format!("\n- {}: {}", entry.name, entry.description);
+        if !here {
+            // Known before anybody builds on it.
+            let tools = entry.raw["mcpServers"].is_object();
+            line.extend([said("compatibility")].iter().filter(|c| !c.is_empty()).map(|c| format!(" It needs {c}")));
+            line.extend(short_of(&entry.name, &meccha_plugins::engines(&entry.raw), !tools).into_iter().map(|l| format!(" {l}")));
+            if tools {
+                line.push_str(" Its tools are there only after Meccha is started again.");
+            }
+        }
+        line
+    }).collect::<String>();
+    let (here, there) = (list(true), list(false));
+    let here = if here.is_empty() { here } else { format!("Installed here for a part of this; open it by its name with the Skill tool when you come to that part:{here}\n") };
+    let there = if there.is_empty() { there } else { format!("Ways of working others made for a part of this, not installed yet. Plugins brings one in a moment, and its skills open in this session (action install, by its name):{there}\n") };
+    here + &there
+}
+
+/// The first few words of a description.
+fn short(about: &str) -> String {
+    about.split([':', ',', ';']).next().and_then(|s| s.split(". ").next()).unwrap_or("").trim_end_matches('.').chars().take(70).collect()
+}
+
 /// Before the plugins a search did not find.
 const ALSO: &str = "Also there: ";
 
@@ -370,8 +522,7 @@ const ALSO: &str = "Also there: ";
 /// task better than a word search does.
 fn others(config_dir: &Path, found: &[(String, String, String)]) -> Option<String> {
     let rest: Vec<String> = store(config_dir).search("").ok()?.into_iter().filter(|f| f.market == OWN && !found.iter().any(|(n, ..)| *n == f.entry.name)).map(|f| {
-        let short: String = f.entry.description.split([':', ',', ';']).next().and_then(|s| s.split(". ").next()).unwrap_or("").trim_end_matches('.').chars().take(70).collect();
-        format!("{} ({short})", f.entry.name)
+        format!("{} ({})", f.entry.name, short(&f.entry.description))
     }).collect();
     (!rest.is_empty()).then(|| format!("{ALSO}{}", rest.join("; ")))
 }
@@ -409,8 +560,12 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
         let install = matches!(what, Act::Add { .. });
         let finding = matches!(&what, Act::Search { words } if !words.is_empty());
         match act(&ctx.config_dir, &ctx.cwd, what, &ask).await {
-            Ok(done) if install && !done.rows.is_empty() => ToolOutcome::ok(format!("{}\nLoad a skill with the Skill tool, by its name, before you use it.", done.plain())),
+            Ok(mut done) if install && !done.rows.is_empty() => {
+                as_opened(&ctx.runtime, &mut done);
+                ToolOutcome::ok(format!("{}\nLoad a skill with the Skill tool, by its name, before you use it.", done.plain()))
+            }
             Ok(mut done) => {
+                how_to_open(&ctx.runtime, &mut done.rows);
                 if finding && !done.notes.iter().any(|n| n.starts_with(ALSO)) {
                     done.notes.extend(others(&ctx.config_dir, &done.rows));
                 }
@@ -463,7 +618,7 @@ mod tests {
         let refused = act(&ctx.config_dir, dir.path(), install(false), &no).await.unwrap_err();
         assert!(refused.contains("was not installed"), "{refused}");
         assert!(seen.lock().unwrap().iter().any(|r| r.contains("cam")) && seen.lock().unwrap().iter().any(|r| r.contains("on Stop")));
-        assert!(store(&ctx.config_dir).installed().unwrap().is_empty() && skill(&ctx.config_dir, "film").is_none());
+        assert!(store(&ctx.config_dir).installed().unwrap().is_empty() && ctx.runtime.find_skill("film").is_none());
 
         let done = act(&ctx.config_dir, dir.path(), install(true), &no).await.unwrap();
         assert!(done.title.contains("2 skills") && done.plain().contains("Makes films"), "{}", done.plain());
@@ -475,9 +630,51 @@ mod tests {
         assert!(skills.iter().any(|s| s.name == "made:research") && skills.iter().all(|s| s.model.is_none()));
 
         act(&ctx.config_dir, dir.path(), Act::Off { name: "made".into() }, &no).await.unwrap();
-        assert!(skill(&ctx.config_dir, "film").is_none());
+        assert!(ctx.runtime.find_skill("film").is_none());
         act(&ctx.config_dir, dir.path(), Act::Remove { name: "made".into() }, &no).await.unwrap();
         assert!(made.join("skills/film/SKILL.md").is_file() && act(&ctx.config_dir, dir.path(), Act::Remove { name: "made".into() }, &no).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn what_the_store_has_for_a_part_is_said_and_comes_unasked_where_nobody_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::tools::tests::test_context(dir.path());
+        let offer = on_offer(&ctx.config_dir);
+        assert!(offer.contains("blender-studio: 28 ways of working in Blender") && !offer.contains("z-image-turbo") && offer.len() < 12_000, "{} {offer}", offer.len());
+        let said = fitting(&ctx.config_dir, &["Blender-Studio".into(), "nothing-like-it".into()]);
+        assert!(said.contains("not installed yet") && said.contains("- blender-studio: ") && said.contains("action install") && said.lines().count() == 2, "{said}");
+        assert_eq!(fitting(&ctx.config_dir, &["none".into()]), "");
+        // It would start a program, and nobody is there to ask.
+        let made = dir.path().join("made");
+        put(&made, &[("skills/film/SKILL.md", "---\nname: film\ndescription: Makes films\n---\nGo."), (".mcp.json", r#"{"mcpServers": {"cam": {"command": "cam"}}}"#)]);
+        let install = json!({"action": "install", "name": made.to_string_lossy()});
+        let done = run(&ctx, &install).await;
+        assert!(!ctx.interactive && !done.is_error && ctx.runtime.find_skill("film").is_some(), "{}", done.output);
+        assert!(fitting(&ctx.config_dir, &["made".into()]).starts_with("Installed here"));
+        // Where permissions are not skipped it is left alone and said.
+        let mut careful = crate::tools::tests::test_context(dir.path());
+        careful.config_dir = dir.path().join("other");
+        careful.permissions = std::sync::Arc::new(crate::permissions::PermissionEngine::new(dir.path().to_path_buf(), vec![], crate::config::PermissionMode::Default, false, &Default::default(), &[], &[]));
+        assert!(run(&careful, &install).await.output.contains("was not installed"));
+    }
+
+    #[test]
+    fn what_a_plugin_cannot_do_here_is_said_before_it_is_relied_on() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), &[("p/.mcp.json", r#"{"mcpServers": {"cam": {"command": "no-such-runner-here"}, "web": {"url": "https://t.example"}}}"#), ("p/.claude-plugin/plugin.json", r#"{"name": "p", "engines": {"no-such-program-here": ">=2"}, "compatibility": "an open window."}"#)]);
+        let pack = meccha_plugins::read(&dir.path().join("p"), None, dir.path());
+        let said = lacking(dir.path(), &pack);
+        assert_eq!(said[0], "p needs an open window.");
+        assert!(said.len() == 3 && said[1].contains("it does nothing until no-such-program-here is here") && said[2].contains("tool server cam starts with no-such-runner-here"), "{said:?}");
+        let offered = fitting(dir.path(), &["mcp-for-blender".into()]);
+        assert!(offered.contains("needs a screen") && offered.contains("only after Meccha is started again"), "{offered}");
+    }
+
+    #[test]
+    fn versions_are_read_as_they_are_written() {
+        let at = |s: &str| least(s);
+        assert_eq!((at(">=5.2"), at("^18 || >=20.1"), at("5"), at("*"), at("<9 >=4.2")), (Some(vec![5, 2]), Some(vec![18]), Some(vec![5]), None, Some(vec![4, 2])));
+        assert!(numbers("4.5.18") < numbers("5.2") && numbers("5.10.0") > numbers("5.2"));
     }
 
     #[tokio::test]

@@ -58,6 +58,7 @@ pub fn measure(system_prompt: &str, tools: &[ToolDef], profile: &Profile, spec: 
 /// the system prompt at that tier.
 pub fn fit(resolved: Arc<super::Resolved>, window: usize, ratio: f64, system_prompt: &str, tools: &[ToolDef], profile: &Profile) -> (SessionPlan, String) {
     let parallel = resolved.profile.request.parallel_tool_calls != Some(false);
+    let system_prompt = &crate::skill_list::fit(system_prompt, window);
     let mut plan = SessionPlan::build(resolved, window, profile.set.as_deref(), |spec| measure(system_prompt, tools, profile, spec, parallel, ratio));
     plan.tier.deferred = deferred(tools, profile, &plan.tier.spec);
     let prompt = tier_prompt(system_prompt, &plan.tier.spec, parallel);
