@@ -305,7 +305,7 @@ pub fn wake_delta(fired: &[String], parked: Option<&ParkSnapshot>, cwd: &Path, s
                 let state = super::jobs::state(&job).label();
                 let was = p.jobs.iter().find(|(id, _)| *id == job.id).map(|(_, s)| s.as_str());
                 if was == Some("running") && state != "running" {
-                    out.push_str(&format!("Job {} {} · log {}\n", job.id, state, job.log.display()));
+                    out.push_str(&format!("Job {} {} · log {}\n", job.id, state, meccha_sys::path::shown(&job.log)));
                 }
             }
         }

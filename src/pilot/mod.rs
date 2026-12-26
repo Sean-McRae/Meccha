@@ -26,7 +26,7 @@ pub mod steps;
 pub mod watch;
 
 use crate::browser::capture::hold;
-use crate::browser::control::Daemon;
+use crate::browser::control::{ControlState, Daemon};
 use crate::browser::daemon_state::DaemonState;
 use crate::browser::dispatch::{Body, Request};
 use crate::browser::dom::selector_map::DomState;
@@ -401,6 +401,7 @@ impl Drive<'_> {
         let before = self.tab(page.target_id()).shown;
         let fast = call.action == "batch" && call.params.get("fast").is_some_and(on);
         let mut watch = Watch::open(self.state, &self.inst, &page);
+        let served = net::from_disk::Served::watch(&self.inst);
         self.state.ext::<Watched>().0.store(true, Ordering::Relaxed);
         let mut notes = Vec::new();
         let _brisk = matches!(call.action.as_str(), "fill" | "batch").then(|| self.inst.cursor().map(|c| c.brisk()));
@@ -423,7 +424,7 @@ impl Drive<'_> {
         if !look || !acts || fast {
             return self.reply(outcome, notes.join("\n"));
         }
-        let below = self.after(&page, before, &mut watch, &outcome, notes).await;
+        let below = self.after(&page, before, &mut watch, served, &outcome, notes).await;
         outcome.body.shift_remove("found");
         self.reply(outcome, below)
     }
@@ -457,16 +458,16 @@ impl Drive<'_> {
     }
 
     /// Wait for the page to come to rest and say what is different.
-    async fn after(&self, page: &Page, before: Option<Arc<View>>, watch: &mut Watch, outcome: &Outcome, notes: Vec<String>) -> String {
+    async fn after(&self, page: &Page, before: Option<Arc<View>>, watch: &mut Watch, served: net::from_disk::Served, outcome: &Outcome, notes: Vec<String>) -> String {
         let held = hold::calm(self.state, page).await;
-        let out = self.settled(page, before, watch, outcome, notes).await;
+        let out = self.settled(page, before, watch, served, outcome, notes).await;
         if let Some(h) = held {
             h.ease().await;
         }
         out
     }
 
-    async fn settled(&self, page: &Page, before: Option<Arc<View>>, watch: &mut Watch, outcome: &Outcome, notes: Vec<String>) -> String {
+    async fn settled(&self, page: &Page, before: Option<Arc<View>>, watch: &mut Watch, served: net::from_disk::Served, outcome: &Outcome, notes: Vec<String>) -> String {
         watch.settle(self.state).await;
         let mut same_tab = true;
         if let Ok(now) = self.focused().await {
@@ -504,6 +505,10 @@ impl Drive<'_> {
         };
         if let Some(n) = body.get("observer_note").and_then(|n| n.get("text")).and_then(Value::as_str) {
             out.push(format!("observer note: {n}"));
+        }
+        let folder = self.state.ext::<ControlState>().project_dir.lock().unwrap().clone();
+        if let (Some(folder), Ok(now)) = (folder, self.focused().await) {
+            out.extend(served.from_disk(self.state, &now, &folder).await);
         }
         out.extend(notes);
         let before = if same_tab { before } else { self.inst.focused_target().and_then(|t| self.tab(&t).shown) };

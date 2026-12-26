@@ -71,11 +71,11 @@ const STAND_IN_FILES: usize = 50_000;
 /// A repository with the files of a folder that has none, so attempts can be
 /// kept apart there too. The folder itself is not touched.
 fn stand_in(ctx: &ToolContext) -> Result<PathBuf, String> {
-    let from = std::fs::canonicalize(&ctx.cwd).unwrap_or(ctx.cwd.clone());
+    let from = meccha_sys::path::canonicalize(&ctx.cwd).unwrap_or(ctx.cwd.clone());
     let to = ctx.session_dir.join("attempts").join(&uuid::Uuid::new_v4().simple().to_string()[..8]);
     let text = |e: std::io::Error| format!("cannot copy the folder for the attempts: {e}");
     std::fs::create_dir_all(&to).map_err(text)?;
-    let to = std::fs::canonicalize(&to).map_err(text)?;
+    let to = meccha_sys::path::canonicalize(&to).map_err(text)?;
     let (mut bytes, mut files) = (0u64, 0usize);
     for entry in ignore::WalkBuilder::new(&from).hidden(false).filter_entry(|e| e.file_name() != ".meccha").build().flatten() {
         let Ok(rel) = entry.path().strip_prefix(&from) else { continue };
@@ -95,11 +95,15 @@ fn stand_in(ctx: &ToolContext) -> Result<PathBuf, String> {
         std::fs::copy(entry.path(), &target).map_err(text)?;
     }
     git(&to, &["init", "-q"])?;
+    if cfg!(windows) {
+        // Git for Windows would hand the attempts other line endings.
+        git(&to, &["config", "core.autocrlf", "false"])?;
+    }
     Ok(to)
 }
 
 fn toplevel(cwd: &Path) -> Option<PathBuf> {
-    git(cwd, &["rev-parse", "--show-toplevel"]).ok().map(PathBuf::from).map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+    git(cwd, &["rev-parse", "--show-toplevel"]).ok().map(PathBuf::from).map(|p| meccha_sys::path::canonicalize(&p).unwrap_or(p))
 }
 
 fn store_dir(repo: &Path) -> PathBuf {
@@ -190,8 +194,8 @@ fn snapshot(repo: &Path, label: &str) -> Result<String, String> {
 
 fn create(ctx: &ToolContext, base: Option<&str>, description: &str) -> Result<Isolated, String> {
     let repo = toplevel(&ctx.cwd).ok_or("isolation=worktree needs a git repository; this workspace is not one. Run the agent without isolation.")?;
-    let cwd = std::fs::canonicalize(&ctx.cwd).unwrap_or(ctx.cwd.clone());
-    let subdir = cwd.strip_prefix(&repo).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+    let cwd = meccha_sys::path::canonicalize(&ctx.cwd).unwrap_or(ctx.cwd.clone());
+    let subdir = cwd.strip_prefix(&repo).map(meccha_sys::path::shown).unwrap_or_default();
     let id = format!("wt-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
     exclude(&repo);
     let base = match base {
@@ -286,7 +290,7 @@ fn worker_ctx(ctx: &ToolContext, entry: &Isolated) -> ToolContext {
 fn isolation_note(entry: &Isolated) -> String {
     format!(
         "\n\n[You are working in an isolated git worktree at {} (branch {}), a copy of the workspace as it was when you started. Edit files here freely; nothing reaches the main workspace until the caller merges your work. Do not commit, switch branches or remove the worktree.]",
-        entry.path.display(),
+        meccha_sys::path::shown(&entry.path),
         entry.branch
     )
 }
@@ -326,7 +330,7 @@ async fn run_isolated_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
     };
     if background {
-        return ToolOutcome::ok(format!("{text}\n[isolated worktree {} at {}; when the report arrives, review with Worktree(action=\"diff\", id=\"{}\") and merge or discard it]", entry.id, entry.path.display(), entry.id));
+        return ToolOutcome::ok(format!("{text}\n[isolated worktree {} at {}; when the report arrives, review with Worktree(action=\"diff\", id=\"{}\") and merge or discard it]", entry.id, meccha_sys::path::shown(&entry.path), entry.id));
     }
     ToolOutcome::ok(format!("{text}\n\n{}", summarize(&entry)))
 }
@@ -404,7 +408,7 @@ async fn worktree_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome 
             .map(|e| {
                 let _ = settle(e);
                 let (files, lines, _) = stat(e);
-                format!("- {} · {} · {files} file(s), {lines} line(s) changed · {}", e.id, e.description, e.path.display())
+                format!("- {} · {} · {files} file(s), {lines} line(s) changed · {}", e.id, e.description, meccha_sys::path::shown(&e.path))
             })
             .collect();
         return ToolOutcome::ok(format!("Isolated worktrees:\n{}", lines.join("\n")));
@@ -448,7 +452,7 @@ async fn worktree_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome 
                     }
                     ToolOutcome::ok(format!("Merged {} into the workspace ({how}; {files} file(s), uncommitted):\n{stat_text}{}", entry.id, if keep { "\nThe worktree is kept." } else { "\nThe worktree was removed." }))
                 }
-                Err(err) => ToolOutcome::err(format!("Could not merge {}: {err}. The worktree is kept at {}.", entry.id, entry.path.display())),
+                Err(err) => ToolOutcome::err(format!("Could not merge {}: {err}. The worktree is kept at {}.", entry.id, meccha_sys::path::shown(&entry.path))),
             }
         }
         "discard" => {
@@ -531,7 +535,7 @@ async fn best_of_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let (repo, home) = match toplevel(&ctx.cwd) {
         Some(repo) => (repo, None),
         None => match stand_in(ctx) {
-            Ok(repo) => (repo, Some(std::fs::canonicalize(&ctx.cwd).unwrap_or(ctx.cwd.clone()))),
+            Ok(repo) => (repo, Some(meccha_sys::path::canonicalize(&ctx.cwd).unwrap_or(ctx.cwd.clone()))),
             Err(err) => return ToolOutcome::err(err),
         },
     };
@@ -679,6 +683,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let run = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(dir.path()).envs(IDENTITY.iter().copied()).output().unwrap().status.success(), "git {args:?}");
         run(&["init", "-q", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
         std::fs::write(dir.path().join("lib.txt"), "one\ntwo\n").unwrap();
         run(&["add", "-A"]);
         run(&["commit", "-q", "-m", "init"]);
@@ -688,7 +693,7 @@ mod tests {
     #[test]
     fn snapshots_carry_uncommitted_work_without_touching_the_index() {
         let dir = repo();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = meccha_sys::path::canonicalize(dir.path()).unwrap();
         std::fs::write(root.join("lib.txt"), "one\ntwo\nthree\n").unwrap();
         std::fs::write(root.join("new.txt"), "fresh\n").unwrap();
         let snap = snapshot(&root, "snap").unwrap();
@@ -700,7 +705,7 @@ mod tests {
     #[tokio::test]
     async fn an_isolated_agent_edits_its_worktree_and_merge_lands_it() {
         let dir = repo();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = meccha_sys::path::canonicalize(dir.path()).unwrap();
         // The subagent writes a file; the mock serves the parent and the child.
         let server = MockServer::start(vec![
             Reply::Tool { name: "Agent".into(), input: json!({"description": "add notes", "subagent_type": "general-purpose", "prompt": "write notes.txt", "isolation": "worktree"}) },
@@ -738,7 +743,7 @@ mod tests {
     #[tokio::test]
     async fn best_of_keeps_the_passing_attempt() {
         let dir = repo();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = meccha_sys::path::canonicalize(dir.path()).unwrap();
         // Two attempts run concurrently: each gets its own script by its
         // prompt. Attempt 1 writes ok.txt (passes), attempt 2 bad.txt.
         let server = MockServer::start(vec![Reply::Text("done".into())]).await;

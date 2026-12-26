@@ -225,7 +225,7 @@ fn refresh(root: &Path, scope: &Path, unread: &crate::permissions::Unread) -> Ve
             }
         }
         let Ok(text) = crate::code::read_to_string(path) else { continue };
-        let rel_path = path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned();
+        let rel_path = meccha_sys::path::shown(path.strip_prefix(root).unwrap_or(path));
         let chunks = Arc::new(chunk_file(&rel_path, path, &text));
         index.files.insert(path.clone(), FileEntry { stamp, chunks: chunks.clone() });
         out.push((path.clone(), chunks));

@@ -1120,7 +1120,7 @@ fn same_dir(dir: &str, cwd: &Path) -> bool {
     }
     let path = Path::new(trimmed);
     let full = if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) };
-    match (std::fs::canonicalize(&full), std::fs::canonicalize(cwd)) {
+    match (meccha_sys::path::canonicalize(&full), meccha_sys::path::canonicalize(cwd)) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }

@@ -832,6 +832,117 @@ async fn frames_js_focus_and_tabs() {
 // ---------------------------------------------------------------------------
 // Security and about:blank watchdogs
 
+/// A server of the files of `root`; `/api` is its own answer, and with
+/// `writes` it puts something into every page.
+async fn serve_folder(root: PathBuf, writes: bool) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let root = root.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap().trim_start_matches('/').to_string();
+                let kind = if path.ends_with(".js") { "text/javascript" } else if path.ends_with(".html") { "text/html" } else { "application/json" };
+                let mut body = if path == "api" { Some(b"{}".to_vec()) } else { std::fs::read(root.join(&path)).ok() };
+                if let (true, "text/html", Some(b)) = (writes, kind, body.as_mut()) {
+                    b.extend(b"<script>1</script>");
+                }
+                let status = if body.is_some() { "200 OK" } else { "404 Not Found" };
+                let body = body.unwrap_or_default();
+                let head = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", body.len());
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_that_opens_only_over_its_server_is_told_once() {
+    let Some(chrome) = chrome() else { return };
+    let s = Session::start(&chrome, None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let work = meccha_sys::path::canonicalize(dir.path()).unwrap();
+    let write = |name: &str, text: &str| {
+        let to = work.join(name);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::write(to, text).unwrap();
+    };
+    let page = |body: &str| format!("<!doctype html><meta charset=utf-8><title>\u{e9}</title>{body}");
+    write("game/lib/three.js", "export const x = 1;");
+    write("game/main.js", "import {x} from './lib/three.js'; document.title = 'runs';");
+    write("game/index.html", &page("<script type=module src=main.js></script>"));
+    write("game/inline.html", &page("<script src=plain.js></script><img src=none.png>"));
+    write("game/plain.js", "1");
+    write("game/fetch.html", &page("<script>fetch('data.json')</script>"));
+    write("game/data.json", "{}");
+    write("game/worker.html", &page("<script>new Worker('plain.js')</script>"));
+    write("game/api.html", &page("<script type=module src=main.js></script><script>fetch('api')</script>"));
+    let may = work.clone();
+    net::files::allow(&s.st, Arc::new(move |p| p.starts_with(&may)));
+    let base = serve_folder(work.join("game"), false).await;
+    let above = serve_folder(work.clone(), false).await;
+    let writes = serve_folder(work.join("game"), true).await;
+    let look = async |url: String| {
+        let served = net::from_disk::Served::watch(&s.inst);
+        s.goto(&url).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let page = s.inst.focused_page().await.unwrap();
+        served.from_disk(&s.st, &page, &work).await
+    };
+    // One with a server of its own is not judged.
+    assert_eq!(look(format!("{base}/api.html")).await, None);
+    assert_eq!(look(format!("{writes}/index.html")).await, None);
+    assert_eq!(look(format!("{base}/inline.html")).await, None);
+
+    s.js("localStorage.setItem('kept', '1')").await;
+    let told = look(format!("{base}/index.html")).await.expect("modules do not come from disk");
+    assert!(told.contains("index.html does not get main.js: Access to script from origin 'null' has been blocked by CORS policy: "), "{told}");
+    // Nothing of it stays, and nothing of it is told as the page's.
+    assert_eq!(s.js("document.title + localStorage.getItem('kept') + history.length").await.1["result"].as_str().map(|r| r.starts_with("runs1")), Some(true));
+    assert_eq!(poll(5, async || s.inst.targets().iter().all(|t| !t.url.starts_with("file:")).then_some(())).await, Some(()), "the hidden page is gone: {:?}", s.inst.targets());
+    let (_, console) = s.get("/console", &[]).await;
+    assert!(!console.to_string().contains("file://"), "{console}");
+    assert!(s.focused_url().await.starts_with("http://"));
+
+    assert_eq!(look(format!("{base}/index.html")).await, None, "once");
+    assert_eq!(look(format!("{above}/game/index.html")).await, None, "the same file at another address");
+    write("game/index.html", &page("<script src=plain.js></script>"));
+    assert_eq!(look(format!("{base}/index.html")).await, None);
+    write("game/index.html", &page("<script type=module src=main.js></script>"));
+    assert!(look(format!("{base}/index.html")).await.is_some(), "broken again");
+
+    assert!(look(format!("{base}/fetch.html")).await.is_some_and(|t| t.contains("does not get data.json: Access to fetch from origin 'null'")));
+    assert!(look(format!("{base}/worker.html")).await.is_some_and(|t| t.contains("does not get plain.js: ") && t.contains("cannot be accessed from origin 'null'")));
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn the_page_log_says_why_the_browser_refused_a_file() {
+    let Some(chrome) = chrome() else { return };
+    let s = Session::start(&chrome, None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let work = meccha_sys::path::canonicalize(dir.path()).unwrap();
+    std::fs::write(work.join("mod.js"), "").unwrap();
+    std::fs::write(work.join("index.html"), "<script type=module src=mod.js></script>").unwrap();
+    let may = work.clone();
+    net::files::allow(&s.st, Arc::new(move |p| p.starts_with(&may)));
+    let at = |name: &str| format!("file://{}{}/{name}", if cfg!(windows) { "/" } else { "" }, meccha_sys::path::shown(&work));
+    s.goto(&at("index.html")).await;
+    let page = s.inst.focused_page().await.unwrap();
+    for _ in 0..2 {
+        // Asked again it says the same.
+        let why = net::refused::why(&net::refused::log(&page).await, &at("mod.js")).expect("a reason");
+        assert!(why.starts_with("Access to script from origin 'null' has been blocked by CORS policy: "), "{why}");
+    }
+    s.stop().await;
+}
+
 #[tokio::test]
 async fn hostless_navigation_is_bounced_and_the_last_tab_is_replaced() {
     let Some(chrome) = chrome() else { return };
@@ -907,9 +1018,7 @@ async fn dead_browser_is_reported_with_recovery() {
 
     // Kill the Chrome we spawned (only it, by pid).
     let pid = s.inst.pid();
-    unsafe {
-        libc::kill(pid as i32, libc::SIGKILL);
-    }
+    meccha_sys::proc::kill(pid as i32);
     tokio::time::timeout(Duration::from_secs(10), s.inst.wait_exit())
         .await
         .expect("exit noticed");

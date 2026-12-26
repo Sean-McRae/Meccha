@@ -38,7 +38,7 @@
 use super::cursor::Cursor;
 use futures_util::Stream;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -189,6 +189,8 @@ struct Pending {
 struct State {
     pending: HashMap<u64, Pending>,
     subscribers: Vec<Subscriber>,
+    /// Sessions only those hear who ask for them by name.
+    asides: HashSet<SessionId>,
     /// Set once, when the connection ends; later sends fail with it.
     closed: Option<String>,
 }
@@ -271,13 +273,15 @@ impl Inner {
                 .map(str::to_string),
         };
         let mut st = self.state.lock().unwrap();
+        // Who judges what may be loaded judges everywhere.
+        let aside = event.session_id.as_ref().is_some_and(|id| st.asides.contains(id)) && !event.method.starts_with("Fetch.");
         // Unbounded sends never wait; a failed send means the stream was
         // dropped, so forget that subscriber.
         st.subscribers.retain(|s| {
             if s.tx.is_closed() {
                 return false;
             }
-            if s.filter.matches(&event) {
+            if s.filter.matches(&event) && (!aside || matches!(s.filter.scope, SessionScope::Session(_))) {
                 return s.tx.send(event.clone()).is_ok();
             }
             true
@@ -483,6 +487,12 @@ impl CdpClient {
             id,
             inner: Arc::downgrade(&self.inner),
         }
+    }
+
+    /// A session that is nobody's page: its events reach only those who
+    /// follow that very session, no log, record or watcher of all.
+    pub(crate) fn set_aside(&self, session_id: &str) {
+        self.inner.state.lock().unwrap().asides.insert(session_id.into());
     }
 
     pub fn is_closed(&self) -> bool {

@@ -29,11 +29,11 @@ pub fn is_file(url: &str) -> bool {
 /// The file an address names, with the links on its way followed.
 fn path_of(url: &str) -> Option<PathBuf> {
     let path = url::Url::parse(url.trim()).ok()?.to_file_path().ok()?;
-    if let Ok(real) = std::fs::canonicalize(&path) {
+    if let Ok(real) = meccha_sys::path::canonicalize(&path) {
         return Some(real);
     }
     // Not there. Its folder still says where it would be.
-    let real = std::fs::canonicalize(path.parent()?).ok()?;
+    let real = meccha_sys::path::canonicalize(path.parent()?).ok()?;
     Some(real.join(path.file_name()?))
 }
 
@@ -43,7 +43,7 @@ pub fn may_open(state: &DaemonState, url: &str) -> bool {
 }
 
 /// Hold this session's requests for files until they are judged.
-async fn watch(cdp: &CdpClient, sid: &str) {
+pub(super) async fn guard(cdp: &CdpClient, sid: &str) {
     let only = json!({"patterns": [{"urlPattern": "file://*"}]});
     if let Err(e) = cdp.send("Fetch.enable", only, Some(sid)).await {
         log::warn!("browser: local files of a page could not be guarded: {e}");
@@ -59,7 +59,7 @@ pub(crate) fn hook() -> AttachHook {
     Arc::new(|t| {
         Box::pin(async move {
             if matches!(t.target.kind.as_str(), "page" | "iframe") {
-                watch(&t.cdp, &t.session_id).await;
+                guard(&t.cdp, &t.session_id).await;
             }
         })
     })
@@ -90,7 +90,7 @@ mod tests {
     #[test]
     fn a_file_is_judged_by_where_it_really_is() {
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = meccha_sys::path::canonicalize(dir.path()).unwrap();
         let (inside, outside) = (root.join("work"), root.join("private"));
         std::fs::create_dir_all(&inside).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
@@ -98,8 +98,11 @@ mod tests {
         std::fs::write(outside.join("key"), "x").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, inside.join("link")).unwrap();
+        // Links to folders that everybody may make.
+        #[cfg(windows)]
+        std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).args([inside.join("link"), outside.clone()]).output().unwrap();
         let state = DaemonState::new(Browser::global());
-        let at = |p: &str| format!("file://{}/{p}", inside.display());
+        let at = |p: &str| format!("file://{}{}/{p}", if cfg!(windows) { "/" } else { "" }, meccha_sys::path::shown(&inside));
         assert!(!may_open(&state, &at("index.html")), "nobody allowed any file yet");
         let work = inside.clone();
         allow(&state, Arc::new(move |p| p.starts_with(&work)));

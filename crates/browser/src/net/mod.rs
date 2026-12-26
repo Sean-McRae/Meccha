@@ -52,8 +52,10 @@ pub mod downloads;
 pub mod errors;
 pub mod fetch;
 pub mod files;
+pub mod from_disk;
 pub mod har;
 pub mod permissions;
+pub mod refused;
 pub mod security;
 
 use super::cdp::CdpError;
