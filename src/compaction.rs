@@ -42,7 +42,7 @@ const MAX_FILES: usize = 80;
 const MAX_CARRIED_SUMMARY_CHARS: usize = 12_000;
 
 /// The system prompt for the summarizer.
-pub const SUMMARIZER_SYSTEM: &str = "You compress long coding-agent conversations into high-signal handoff notes so the work can continue for hours or days. Preserve: the user's goals and constraints, decisions made and why, verified facts and evidence (exact numbers, error messages, test names), key findings, files created/edited with exact paths, commands and results (pass/fail), artifacts, unresolved bugs, blockers, open questions, and the next concrete steps. Do not invent anything. If the transcript starts with an earlier summary, fold it in: carry forward every still-relevant fact, path, decision and open item from it with its specifics intact; drop only what is resolved or superseded. Never restate specifics in vaguer words. Output concise Markdown with sections: Goal, Current state, Key findings and evidence, Decisions, Files/artifacts, Verification, Open issues/blockers, Next steps. A persisted mission/task ledger is the source of truth and survives compaction; never mark work complete just because history was summarized.";
+pub const SUMMARIZER_SYSTEM: &str = "You compress long working conversations into high-signal handoff notes so the work can continue for hours or days. Preserve: the user's goals and constraints, decisions made and why, verified facts and evidence (exact numbers, error messages, test names), key findings, files created/edited with exact paths, commands and results (pass/fail), artifacts, unresolved bugs, blockers, open questions, and the next concrete steps. Whoever goes on has only these notes and the disk. For every file, picture and page that still matters say where it is and what it holds or showed, with the numbers read from it, so that nobody has to open it again to know. For what was tried and dropped say what it was, what came out and why it was dropped. For the open step say exactly what was about to be done, with the values already decided for it. Do not invent anything. If the transcript starts with an earlier summary, fold it in: carry forward every still-relevant fact, path, decision and open item from it with its specifics intact; drop only what is resolved or superseded. Never restate specifics in vaguer words. Output concise Markdown with sections: Goal, Current state, Key findings and evidence, Decisions, Files/artifacts, Verification, Open issues/blockers, Next steps. A persisted mission/task ledger is the source of truth and survives compaction; never mark work complete just because history was summarized.";
 
 pub fn approx_tokens(message: &Message) -> usize {
     crate::agent::estimate_tokens("", std::slice::from_ref(message))
@@ -1005,6 +1005,15 @@ mod tests {
             Message::assistant_blocks(vec![Block::ToolUse { id: format!("t{i}"), name: "Bash".into(), input: json!({"command": "ls"}) }]),
             Message::user_blocks(vec![Block::ToolResult { tool_use_id: format!("t{i}"), content: "x".repeat(size), is_error: false }]),
         ]
+    }
+
+    /// Both ways of asking for a handover say what whoever goes on needs.
+    #[test]
+    fn a_handover_is_asked_what_things_showed_and_where_they_are() {
+        let shared = compaction_instruction("", Tier::Detailed, 6_000, None);
+        for said in ["where it is and what it holds or showed, with the numbers", "why it was dropped", "with the values already decided"] {
+            assert!(shared.contains(said) && SUMMARIZER_SYSTEM.contains(said), "{said}");
+        }
     }
 
     #[test]

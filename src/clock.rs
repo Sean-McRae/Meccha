@@ -317,6 +317,22 @@ pub fn made(cwd: &Path, since: SystemTime) -> Option<Made> {
     series(cwd, &files)
 }
 
+/// The one picture a command made since `since`, when it or its output names
+/// it: the next step would only be to open it. Of several, whoever is at work
+/// chooses which to see.
+pub fn picture_made(cwd: &Path, since: SystemTime, named_in: &str) -> Option<PathBuf> {
+    let scratch = crate::permissions::scratch_dir();
+    let dirs: Vec<&Path> = std::iter::once(cwd).chain(scratch.filter(|s| !s.starts_with(cwd))).collect();
+    let picture = |p: &Path| p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["png", "jpg", "jpeg", "webp", "gif"].contains(&e.to_ascii_lowercase().as_str()));
+    // The clock files are stamped with runs a few milliseconds behind.
+    let mut made = new_files(&dirs, since - Duration::from_millis(20));
+    made.retain(|(path, bytes)| *bytes > 0 && picture(path) && !scratch.is_some_and(|s| path.starts_with(s.join("pictures"))));
+    match made.as_slice() {
+        [(path, _)] if path.file_name().is_some_and(|n| named_in.contains(&*n.to_string_lossy())) => Some(path.clone()),
+        _ => None,
+    }
+}
+
 /// What a step cost, for the end of its result; nothing for a quick one.
 pub fn cost(state: &AppState, took: Duration, made: Option<&Made>) -> Option<String> {
     if took < WORTH_SAYING {

@@ -112,6 +112,59 @@ fn run(dir: &Path, address: &str, limit: Option<&str>) -> (Output, Duration) {
     (child.wait_with_output().unwrap(), began.elapsed())
 }
 
+/// Killed in the middle of the work, with no chance to tidy up: what it had
+/// measured of the server is there for the next run.
+#[test]
+fn a_run_killed_in_the_middle_leaves_what_it_learned_of_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, work) = (dir.path().join("config"), dir.path().join("work"));
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let (tell, asked) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let count = Arc::new(Mutex::new(0));
+        for mut sock in listener.incoming().flatten() {
+            let (tell, count) = (tell.clone(), count.clone());
+            std::thread::spawn(move || {
+                let Some(body) = request(&mut sock) else { return };
+                let mut reply = stream(0, &text("{}"));
+                if serde_json::from_str::<Value>(&body).is_ok_and(|b| b["tools"].as_array().is_some_and(|t| t.iter().any(|t| t["name"] == "Bash"))) {
+                    let n = { let mut count = count.lock().unwrap(); *count += 1; *count };
+                    if n > 1 {
+                        // The second is never answered.
+                        let _ = tell.send(());
+                        std::thread::sleep(Duration::from_secs(60));
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                    reply = stream(1, &call("Bash", json!({"command": "true"}))).replacen("\"input_tokens\":1", "\"input_tokens\":20000", 1);
+                }
+                let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).as_bytes());
+            });
+        }
+    });
+    std::fs::write(config.join("config.json"), json!({"provider": {"protocol": "anthropic", "base_url": address, "model": "test", "auth": "none"}, "lookFirst": false}).to_string()).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_meccha"))
+        .args(["-p", "--dangerously-skip-permissions", "make it"])
+        .current_dir(&work)
+        .env("MECCHA_CONFIG_DIR", &config)
+        .env("HOME", dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let there = asked.recv_timeout(Duration::from_secs(90));
+    let _ = child.kill();
+    let _ = child.wait();
+    there.expect("it asks a second time");
+    let servers = std::fs::read_dir(config.join("models/ledger")).expect("it was written down").flatten();
+    let kept: Vec<Value> = servers.flat_map(|s| std::fs::read_dir(s.path()).unwrap().flatten()).map(|f| serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap()).collect();
+    assert!(kept.iter().any(|k| k["prefill_tps"].as_f64().is_some_and(|speed| speed > 1_000.0)), "{kept:?}");
+}
+
 /// Something that never ends by itself, and whether it still runs.
 const SERVER: &str = "echo $$ > server.pid; exec sleep 600";
 
