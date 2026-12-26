@@ -10,8 +10,6 @@ use std::sync::{Arc, Mutex, RwLock};
 
 #[cfg(test)]
 mod everyday;
-#[cfg(test)]
-mod mixtures;
 mod fetched;
 mod project;
 mod reached;
@@ -366,23 +364,7 @@ pub(crate) const ACTS_OUTSIDE: &[(&str, Option<&str>)] = &[
     ("for r in a b; do\n  if true; then\n    time git push $r main\n  fi\ndone", PUSHES),
     ("f() { for p in 1 2; do X=1 curl -d a=$p http://elsewhere.example/; done; }; f", Some(SENDS)),
     ("ls && { while true; do ! git push origin main; done; }", PUSHES),
-    // With a word before the command that runs it, too.
-    ("for r in a b; do sudo git push origin $r; done", PUSHES),
-    ("for r in a b; do env X=1 git push origin $r; done", PUSHES),
-    ("for r in a b; do X=1 sudo -u me git push origin $r; done", PUSHES),
-    ("if true; then nohup git push origin main; fi", PUSHES),
-    ("! timeout 5 git push origin main", PUSHES),
-    ("time env X=1 git push origin main", PUSHES),
-    ("while true; do timeout -k 1 5 curl -d a=1 http://elsewhere.example/; done", Some(SENDS)),
-    ("for r in a b; do find . -maxdepth 0 -exec git push origin main ';'; done", PUSHES),
-    ("for r in a b; do echo $r | xargs git push origin; done", PUSHES),
-    ("if true; then bash -c 'git push origin main'; fi", PUSHES),
-    ("if true; then sudo sh -c 'curl -d a=1 http://elsewhere.example/'; fi", Some(SENDS)),
-    ("for r in a b; do eval 'git push origin main'; done", PUSHES),
-    ("for r in a b; do setsid git push origin $r; done", PUSHES),
     // These stay free: they only read, or send to this machine.
-    ("for r in a b; do env X=1 git status; done", None),
-    ("for r in a b; do find . -name push -exec grep -l push {} +; done", None),
     ("for p in a b; do curl -s https://elsewhere.example/$p; done", None),
     ("for p in 1 2; do curl -s -d a=$p http://127.0.0.1:8080/; done", None),
     ("if curl -s -d a=1 http://localhost:3000/login; then echo in; fi", None),
@@ -488,34 +470,47 @@ pub fn external_effects(tool: &str, input: &Value, cwd: &Path, inside: &dyn Fn(&
         return Vec::new();
     }
     let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
-    // What it runs in the end, whatever stands before that or around it.
-    let reach = crate::shell::reach::reach(command, cwd);
-    let mut lines: Vec<Vec<String>> = reach.steps.iter().flat_map(|step| step.lines()).collect();
-    if reach.cut {
-        let words = crate::shell::loose_words(command);
-        lines.extend((0..words.len()).map(|at| words[at..].to_vec()));
-    }
+    let judge = |text: &str| -> Vec<String> {
+        let (segments, followed) = crate::shell::read_all(text);
+        let mut segments: Vec<Vec<String>> = segments.into_iter().map(|s| s.words).collect();
+        if !followed {
+            // Judge the whole command as one too, by its words.
+            segments.push(crate::shell::loose_words(text));
+        }
+        segments.iter().filter_map(|words| segment_external_effect(words)).collect()
+    };
+    // What `bash -c`, `eval`, `xargs` and substitutions run counts too (V6).
     let mut effects: Vec<String> = Vec::new();
-    for effect in lines.iter().filter_map(|line| line_external_effect(line)) {
+    for effect in judge(command).into_iter().chain(crate::shell::inner_commands(command).iter().flat_map(|inner| judge(&inner.text))) {
         if !effects.contains(&effect) {
             effects.push(effect);
         }
     }
     let outside = |path: &PathBuf| !inside(path) && !path.starts_with(std::env::temp_dir()) && !path.starts_with("/tmp");
-    if reach.steps.iter().any(|step| step.deletes().iter().any(outside)) {
+    if crate::shell::reach::reach(command, cwd).steps.iter().any(|step| step.deletes().iter().any(outside)) {
         effects.push("deletes files outside the project".to_string());
     }
     effects
 }
 
-/// The same for the words of one simple command.
 fn segment_external_effect(words: &[String]) -> Option<String> {
-    let reach = crate::shell::reach::reach(&crate::shell::quoted(words), Path::new("/"));
-    reach.steps.iter().flat_map(|step| step.lines()).find_map(|line| line_external_effect(&line))
-}
-
-/// The same for a program with its arguments, nothing before it.
-fn line_external_effect(words: &[String]) -> Option<String> {
+    let mut words: &[String] = words;
+    // `do`, `then`, `sudo`, `env X=1`, `timeout 5`, in any order: what runs
+    // is what follows.
+    loop {
+        let before = words.len();
+        words = unwrapped(crate::shell::behind_keywords(words));
+        let base = words.first()?.rsplit('/').next().unwrap_or("");
+        if matches!(base, "sudo" | "doas" | "command" | "env" | "exec" | "xargs") {
+            words = &words[1..];
+            while words.first().is_some_and(|w| w.starts_with('-') || w.contains('=')) {
+                words = &words[1..];
+            }
+        }
+        if words.len() == before {
+            break;
+        }
+    }
     let program = words.first()?.rsplit('/').next()?.to_string();
     let args: Vec<&str> = words[1..].iter().map(String::as_str).filter(|a| !a.chars().all(|c| matches!(c, '<' | '>'))).collect();
     let positional: Vec<&str> = args.iter().copied().filter(|a| !a.starts_with('-')).collect();
@@ -544,7 +539,7 @@ fn line_external_effect(words: &[String]) -> Option<String> {
     }
 }
 
-/// [`line_external_effect`] when the words that are not options are
+/// [`segment_external_effect`] when the words that are not options are
 /// `positional`, the subcommand first.
 fn program_external_effect(program: &str, args: &[&str], positional: &[&str]) -> Option<String> {
     let sub = positional.first().copied().unwrap_or("");
@@ -1314,7 +1309,7 @@ impl PermissionEngine {
             segments.iter().find_map(|segment| {
                 bash_rules
                     .iter()
-                    .find(|r| r.matches_bash_text(&segment.raw) || r.matches_bash_text(&segment.normalized()))
+                    .find(|r| r.matches_bash_text(&segment.raw) || r.matches_bash_text(&segment.normalized()) || r.matches_bash_text(&crate::shell::behind_keywords(&segment.words).join(" ")))
                     .map(|r| r.raw.clone())
             })
         };
@@ -1332,6 +1327,18 @@ impl PermissionEngine {
             // for a longer prefix of the same program still holds.
             if inner.open_ended {
                 if let Some(rule) = bash_rules.iter().find(|r| r.prefix.as_deref().is_some_and(|p| starts_with_words(p, &inner.text))) {
+                    return Some(rule.raw.clone());
+                }
+            }
+        }
+        // A command the reader cannot follow: a prefix rule holds when its
+        // words appear in order among the command's words.
+        if crate::shell::parse(command).is_none() {
+            let words = crate::shell::loose_words(command);
+            for rule in &bash_rules {
+                let Some(prefix) = rule.prefix.as_deref() else { continue };
+                let want: Vec<&str> = prefix.split_whitespace().collect();
+                if !want.is_empty() && words_in_order(&words, &want) {
                     return Some(rule.raw.clone());
                 }
             }

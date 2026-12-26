@@ -1162,11 +1162,24 @@ const ONE_BROWSER: u64 = 700 << 20;
 
 fn no_room(open: usize, left: Option<u64>) -> Option<String> {
     let left = left.filter(|left| open > 0 && *left < ONE_BROWSER)?;
-    Some(format!("this machine has {} MB of memory left and {open} browser{} open, so a further one is not opened now. It can be tried again later; WebFetch reads pages without a browser", left >> 20, if open == 1 { " is" } else { "s are" }))
+    Some(format!("this machine has {} MB of memory left and {open} browser{} open, too little for a further one", left >> 20, if open == 1 { " is" } else { "s are" }))
+}
+
+#[cfg(any(test, feature = "testkit"))]
+static PRETENDED: Mutex<Option<u64>> = Mutex::new(None);
+
+/// For tests: so many bytes are free; `None` asks the system again.
+#[cfg(any(test, feature = "testkit"))]
+pub fn pretend_memory(left: Option<u64>) {
+    *PRETENDED.lock().unwrap() = left;
 }
 
 /// Bytes of memory free on this machine, where the system says it.
 fn memory_left() -> Option<u64> {
+    #[cfg(any(test, feature = "testkit"))]
+    if let Some(left) = *PRETENDED.lock().unwrap() {
+        return Some(left);
+    }
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let kb: u64 = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse().ok()?;
     Some(kb * 1024)

@@ -277,6 +277,7 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
     };
     // Of a page that moves by itself, the moment shown, in ms, where it is known.
     let mut moves: Option<Option<f64>> = None;
+    let mut short = false;
     let (mut data, stamp, clip_desc, blank, clip) = match live {
         Some((data, stamp)) => {
             let mut blank = blank::is_blank(&data);
@@ -310,6 +311,7 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
                 Ok(region)
             } else {
                 moves = matches!(look, Look::Moves).then_some(None);
+                short = matches!(look, Look::Short);
                 if rests {
                     held = super::hold::hold(p).await;
                 }
@@ -371,6 +373,9 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
     out.insert("path".into(), Value::String(path.to_string_lossy().into_owned()));
     out.insert("bytes".into(), json!(data.len()));
     out.insert("blank_suspected".into(), Value::Bool(blank));
+    if short {
+        out.insert("at".into(), json!("as it stood just now: this machine has too little memory left for the copy a chosen moment is taken in"));
+    }
     if let Some(at) = moves {
         match at {
             None => out.insert("moves".into(), json!("by itself: two pictures of it differ without any change")),

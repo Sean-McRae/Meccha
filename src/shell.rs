@@ -739,8 +739,6 @@ impl<'a> Parser<'a> {
                 (Some(q), _) if c == q => quote = None,
                 (None, '\'' | '"') => quote = Some(c),
                 (None, _) if c == open => depth += 1,
-                // `case x in a) …`: this one ends a pattern.
-                (None, ')') if depth == 1 && in_case(&self.chars[start..self.pos - 1]) && self.src[self.offset()..].contains("esac") => {}
                 (None, _) if c == close => {
                     depth -= 1;
                     if depth == 0 {
@@ -1581,17 +1579,24 @@ pub struct Inner {
     pub open_ended: bool,
 }
 
-/// `text` ends inside a `case … in` that is still open.
-fn in_case(text: &[(usize, char)]) -> bool {
-    let text: String = text.iter().map(|(_, c)| *c).collect();
-    let words: Vec<&str> = text.split(|c: char| c.is_whitespace() || matches!(c, ';' | '(' | ')')).filter(|w| !w.is_empty()).collect();
-    let opened = words.windows(3).filter(|w| w[0] == "case" && w[2] == "in").count();
-    opened > words.iter().filter(|w| **w == "esac").count()
-}
-
-/// `words` as a command line that is read as just these words.
-pub(crate) fn quoted(words: &[String]) -> String {
-    words.iter().map(|w| format!("'{}'", w.replace('\'', "'\\''"))).collect::<Vec<_>>().join(" ")
+/// What runs of a segment's words: without what the shell's grammar puts
+/// before a command (`do`, `then`, `!`, `time -p`, `{`, the name of a
+/// function) and variables set for it.
+pub fn behind_keywords(words: &[String]) -> &[String] {
+    let mut words = words;
+    let mut behind = false;
+    while let Some(first) = words.first() {
+        let skip = match first.as_str() {
+            "then" | "do" | "else" | "elif" | "if" | "while" | "until" | "!" | "{" | "coproc" => 1,
+            "time" => 1 + words[1..].iter().take_while(|w| w.starts_with('-')).count(),
+            "function" => words.len().min(2),
+            set if behind && is_assignment(set) => 1,
+            _ => break,
+        };
+        behind = true;
+        words = &words[skip..];
+    }
+    words
 }
 
 /// Every command `command` runs that its own segments do not show,

@@ -2827,8 +2827,6 @@ mod tests {
     async fn a_provider_never_reached_gives_up_after_the_grace_period() {
         let port = crate::mock_server::DeadPort::reserve();
         let addr = port.addr;
-        // Another test's server may have answered on this port before.
-        REACHED.lock().unwrap().retain(|url| !url.contains(&addr.to_string()));
         let mut client = mock_client(&format!("http://{addr}"));
         client.retry.unreached_grace = Duration::from_millis(150);
         let (result, retries, _) = run(&client).await;

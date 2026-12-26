@@ -86,6 +86,8 @@ pub fn extension_args(dirs: &[PathBuf]) -> Vec<String> {
     if !dirs.is_empty() {
         let joined: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
         args.push(format!("--load-extension={}", joined.join(",")));
+        // Lets Meccha, and nobody else, have them run in places of their own.
+        args.push("--enable-unsafe-extension-debugging".into());
     }
     args
 }
