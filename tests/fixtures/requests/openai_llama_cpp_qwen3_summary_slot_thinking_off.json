@@ -1,7 +1,47 @@
 {
   "model": "/models/Qwen3-30B-A3B-Q4_K_M.gguf",
-  "max_tokens": 4096,
   "stream": true,
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "Read",
+        "description": "Read a file. Returns its lines.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "file_path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "file_path"
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "Bash",
+        "description": "Run a shell command.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "string"
+            },
+            "timeout": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "command"
+          ]
+        }
+      }
+    }
+  ],
   "messages": [
     {
       "role": "system",
@@ -60,47 +100,7 @@
       "content": "ok"
     }
   ],
-  "tools": [
-    {
-      "type": "function",
-      "function": {
-        "name": "Read",
-        "description": "Read a file. Returns its lines.",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "file_path": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "file_path"
-          ]
-        }
-      }
-    },
-    {
-      "type": "function",
-      "function": {
-        "name": "Bash",
-        "description": "Run a shell command.",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "command": {
-              "type": "string"
-            },
-            "timeout": {
-              "type": "integer"
-            }
-          },
-          "required": [
-            "command"
-          ]
-        }
-      }
-    }
-  ],
+  "max_tokens": 4096,
   "temperature": 0.6,
   "top_p": 0.95,
   "top_k": 20,

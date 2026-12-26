@@ -148,7 +148,12 @@ pub fn system_and_tools(req: &crate::provider::ChatRequest, render: &Render) -> 
 /// system and tools first, then each message, as (hash, chars). A picture
 /// counts by its size in pixels, not by the length of its base64 text.
 pub fn prefix_units(body: &Value) -> Vec<(u64, usize)> {
-    let hash = |text: &str| u64::from_str_radix(&crate::models::probe::fnv1a(text), 16).unwrap_or(0);
+    let hash = |text: &str| {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        hasher.finish()
+    };
     let unit = |v: &Value| {
         let text = unmarked(v);
         let (written, cost) = pictures(v);
@@ -168,7 +173,11 @@ pub fn prefix_units(body: &Value) -> Vec<(u64, usize)> {
 /// change nothing of what the server has read.
 fn unmarked(v: &Value) -> String {
     const MARK: &str = r#""cache_control":{"type":"ephemeral"}"#;
-    v.to_string().replace(&format!("{MARK},"), "").replace(&format!(",{MARK}"), "")
+    let text = serde_json::to_string(v).unwrap_or_default();
+    if !text.contains(MARK) {
+        return text;
+    }
+    text.replace(&format!("{MARK},"), "").replace(&format!(",{MARK}"), "")
 }
 
 /// The characters of base64 text in `v`, and what those pictures cost in the
@@ -569,6 +578,32 @@ mod tests {
         let both = [EFFORT.to_string(), ADAPTIVE.to_string()];
         assert_eq!([refused_form("This model does not support the effort parameter.", &both), refused_form("adaptive thinking is not supported", &both), refused_form("output_config: no", &both[..1])], [Some(EFFORT), Some(ADAPTIVE), Some(EFFORT)]);
         assert!(!refused_thinking("max_tokens is too large", &["output_config".into(), "thinking".into()]));
+    }
+
+    /// On a slow machine at home the model has the same room to think, for
+    /// the first answer and for a step after a result.
+    #[test]
+    fn a_slow_server_has_the_same_room_to_think() {
+        use crate::models::ledger::LedgerEntry;
+        for (url, protocol) in [("http://10.0.0.9:8731", Protocol::Anthropic), ("http://10.0.0.9:8731", Protocol::Openai), ("https://api.anthropic.com", Protocol::Anthropic)] {
+            let bodies = |pace: f64| {
+                let config = ProviderConfig { base_url: url.into(), protocol, ..ProviderConfig::default() };
+                let reg = Registry::with_user(&config, vec![], vec![]);
+                let ledger = LedgerEntry { generation_tps: Some(pace), rate_samples: 40, ..Default::default() };
+                let resolved = reg.build("m", None, Some(&ledger));
+                let effort = &resolved.profile.effort;
+                let bodies = [false, true].map(|after_a_result| {
+                    let mut body = json!({"max_tokens": 32_000});
+                    let opts = CallOptions { lane: Lane::Main, effort: effort.step(after_a_result), ..CallOptions::default() };
+                    shape_body(&mut body, protocol, &resolved, &reg, "m", opts, None, true, effort.default);
+                    body
+                });
+                (resolved.profile.speed.is_slow(), bodies)
+            };
+            let ((slow, at_11), (fast, at_100)) = (bodies(11.0), bodies(100.0));
+            assert!(slow && !fast);
+            assert_eq!(at_11, at_100, "{url} {protocol:?}");
+        }
     }
 
     #[test]

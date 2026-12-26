@@ -6,6 +6,7 @@
 //! each property's range, and the piece is told where it falls outside.
 
 use crate::{picture, plural, sound, text, Kind, Report};
+use meccha_pixels::at_once;
 use std::path::PathBuf;
 
 /// From this share of one real piece's shading on, a picture is that piece
@@ -77,7 +78,7 @@ fn traits_of(bytes: &[u8], kind: Kind) -> Result<Vec<Trait>, String> {
 /// What several real examples have in common: the range of each property,
 /// and the parts their makers used again.
 pub fn measure_set(examples: &[(PathBuf, Vec<u8>)], kind: Kind) -> Result<Report, String> {
-    let measured: Vec<Vec<Trait>> = examples.iter().filter_map(|(_, bytes)| traits_of(bytes, kind).ok()).collect();
+    let measured: Vec<Vec<Trait>> = at_once(examples.len(), |i| traits_of(&examples[i].1, kind).ok()).into_iter().flatten().collect();
     let Some(first) = measured.first() else { return Err("none of the examples could be read".into()) };
     let mut out = format!("What {} share (lowest, middle, highest):\n", plural(measured.len(), "real example"));
     for (i, t) in first.iter().enumerate() {
@@ -108,7 +109,7 @@ pub fn measure_set(examples: &[(PathBuf, Vec<u8>)], kind: Kind) -> Result<Report
 pub fn compare_set(examples: &[(PathBuf, Vec<u8>)], result: (&PathBuf, &[u8]), kind: Kind) -> Result<Report, String> {
     let of = |bytes: &[u8]| traits_of(bytes, kind);
     let mine = of(result.1)?;
-    let measured: Vec<Vec<Trait>> = examples.iter().filter_map(|(_, bytes)| of(bytes).ok()).collect();
+    let measured: Vec<Vec<Trait>> = at_once(examples.len(), |i| of(&examples[i].1).ok()).into_iter().flatten().collect();
     if measured.is_empty() {
         return Err("none of the examples could be read".into());
     }
@@ -136,7 +137,7 @@ pub fn compare_set(examples: &[(PathBuf, Vec<u8>)], result: (&PathBuf, &[u8]), k
     if let Some((path, _)) = examples.iter().find(|(_, bytes)| bytes == result.1) {
         out.push_str(&format!("\nIt is a copy of {}.\n", path.file_name().unwrap_or_default().to_string_lossy()));
     } else if kind == Kind::Picture {
-        let near = examples.iter().filter_map(|(p, b)| Some((p, picture::follows(result.1, b)?))).max_by(|a, b| a.1.total_cmp(&b.1));
+        let near = picture::small(result.1).and_then(|mine| examples.iter().filter_map(|(p, b)| Some((p, picture::follows(&mine, b)?))).max_by(|a, b| a.1.total_cmp(&b.1)));
         if let Some((path, share)) = near.filter(|(_, s)| *s >= TAKEN) {
             out.push_str(&format!("\n{:.0}% of its shading is that of {}, step for step: largely that one again, in other colors. An original has its own parts.\n", share * 100.0, path.file_name().unwrap_or_default().to_string_lossy()));
         }
