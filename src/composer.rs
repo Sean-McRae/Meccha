@@ -496,7 +496,7 @@ impl Composer {
         const MOST: usize = 4;
         let next = if self.busy { "at the next step" } else { "with your next message" };
         let messages = self.messages.iter().map(|text| (text, next));
-        let all: Vec<(&String, &str)> = messages.chain(commands.iter().map(|text| (text, "after the turn"))).collect();
+        let all: Vec<(&String, &str)> = messages.chain(commands.iter().map(|text| (text, if crate::interactive::sets_up(text) { next } else { "after the turn" }))).collect();
         let shown = if all.len() > MOST { MOST - 1 } else { all.len() };
         let mut rows: Vec<String> = all[..shown]
             .iter()

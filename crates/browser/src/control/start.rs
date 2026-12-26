@@ -251,7 +251,7 @@ pub async fn start(state: Arc<DaemonState>, req: Request) -> Response {
     let mut owned: Option<PathBuf> = None;
     let user_data_dir = match &base.profile {
         ProfileMode::Persistent(p) => Some(p.clone()),
-        ProfileMode::Temporary => match naming {
+        ProfileMode::Temporary | ProfileMode::Fresh => match naming {
             ProfileNaming::Port(port) => match mkdtemp(&owned_profile_marker(port)) {
                 Ok(d) => {
                     owned = Some(d.clone());
