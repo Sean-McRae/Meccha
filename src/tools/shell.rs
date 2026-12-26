@@ -1031,7 +1031,7 @@ mod tests {
         let ctx = test_context(dir.path());
         // Starting watches the command for a moment: print after that.
         let cmd = "sleep 1.7; echo fir''st; sleep 1.5; echo sec''ond";
-        let new_output = |out: &str| out.split("New output:").nth(1).unwrap_or("").to_string();
+        let new_output = |out: &str| out.split("New output:").nth(1).and_then(|o| o.split("Still running").next()).unwrap_or("").to_string();
         let started = execute_tool(&ctx, "Bash", &json!({"command": cmd, "run_in_background": true})).await;
         assert!(!started.is_error, "{}", started.output);
         tokio::time::sleep(Duration::from_millis(600)).await;
@@ -1045,6 +1045,24 @@ mod tests {
         let three = execute_tool(&ctx, "BashOutput", &json!({"task_id": "bg_1"})).await;
         assert!(three.output.contains("[exited 0"), "{}", three.output);
         assert!(three.output.contains("(no new output"), "{}", three.output);
+    }
+
+    /// `"wait": true` names no length, but says plainly that there is to be a
+    /// wait. As recorded, it was read as none at all and asked for again.
+    #[tokio::test]
+    async fn wait_true_waits_for_the_next_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        execute_tool(&ctx, "Bash", &json!({"command": "sleep 4; echo rea''dy; sleep 30", "run_in_background": true})).await;
+        let seen = execute_tool(&ctx, "BashOutput", &json!({"task_id": "bg_1", "wait": true})).await;
+        assert!(seen.output.contains("ready") && seen.output.contains("[running"), "{}", seen.output);
+        // Not waited for: `false`, and what has ended.
+        let began = std::time::Instant::now();
+        let still = execute_tool(&ctx, "BashOutput", &json!({"task_id": "bg_1", "wait": false})).await;
+        assert!(still.output.contains("Still running") && still.output.contains("wait: 600"), "{}", still.output);
+        execute_tool(&ctx, "TaskStop", &json!({"task_id": "bg_1"})).await;
+        execute_tool(&ctx, "BashOutput", &json!({"task_id": "bg_1", "wait": true})).await;
+        assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
     }
 
     #[tokio::test]
