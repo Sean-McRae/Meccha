@@ -170,6 +170,9 @@ pub struct TurnResult {
     pub permission_denials: Vec<crate::permissions::Denial>,
 }
 
+/// Before what was said last, in the result of a run that used up its calls.
+pub(crate) const LAST_TEXT: &str = "\n\nLast assistant text:\n";
+
 impl TurnResult {
     pub fn new(session_id: &str, subtype: &str, is_error: bool) -> Self {
         Self {
@@ -221,13 +224,6 @@ pub fn compacted_count(report: &str) -> Option<usize> {
 }
 
 /// What the last failed command of a turn said, times left out.
-fn last_failed_outcome(turn: &[Message]) -> String {
-    let failed = turn.iter().rev().flat_map(|m| m.content.iter().rev()).find_map(|b| match b {
-        Block::ToolResult { content, is_error: true, .. } => Some(harness::outcome(content)),
-        _ => None,
-    });
-    format!("failed: {}", failed.unwrap_or_default())
-}
 
 /// The notice when a turn ends with the goal still open: the work is saved
 /// and picks up again with the next message.
@@ -298,6 +294,8 @@ const MILESTONE_SHIFT_MIN_TOKENS: usize = 6_000;
 /// The margin keeps masking from running again a few calls later (each run
 /// rewrites old messages, so the server re-reads the prompt from there).
 const MASK_TARGET_PERCENT: usize = 60;
+/// Said once, when the window is filling up: what is written down stays.
+const OUTPUTS_GO_SOON: &str = "\n\nRoom: this conversation is close to full, and the older tool outputs in it are cleared next. Whatever you found in them and still need stays only if you write it down now: finished parts into their file, the rest as notes.";
 
 pub struct Agent {
     pub runtime: Arc<Runtime>,
@@ -312,6 +310,9 @@ pub struct Agent {
     asked_at: Option<std::time::Instant>,
     /// Tools ToolSearch loaded that are in the tool list (see [`loaded_tools`]).
     listed_tools: HashSet<String>,
+    /// Those of [`loaded_tools::LATE`] in the list the server has read; none
+    /// before the first request and after the history was rewritten.
+    late_listed: Option<HashSet<String>>,
     pub prompter: Arc<dyn Prompter>,
     pub interactive: bool,
     pub depth: usize,
@@ -320,6 +321,9 @@ pub struct Agent {
     pub model: String,
     pub allowed_tools: Option<Vec<String>>,
     pub disallowed_tools: Vec<String>,
+    /// The tools it starts with, when its kind names them; the others it
+    /// may use wait behind ToolSearch.
+    pub at_hand: Option<Vec<String>>,
     pub output_schema: Option<Value>,
     /// Subagent type (e.g. `Explore`) shown on its permission dialogs.
     pub agent_label: Option<String>,
@@ -335,30 +339,38 @@ pub struct Agent {
     /// (a full disk, a read-only folder).
     pub unsaved: Option<String>,
     /// What the person typed when the next prompt is a polished version of
-    /// it (`crate::polish`): sent alongside it, verbatim.
+    /// it (`crate::polish`): this is what is sent, stored and shown, and the
+    /// polished version goes along with it.
     pub polish_original: Option<String>,
+    /// What the person typed when the next prompt is not that itself: the
+    /// line of a command that stands for instructions, or nothing (empty)
+    /// when Meccha wrote the prompt.
+    pub typed: Option<String>,
     /// Rewordings of what is typed while this agent works.
     readings: Arc<steer_reading::Readings>,
     /// Results of the current batch's calls that already finished: if the
     /// turn is interrupted, they are kept instead of being reported as
     /// interrupted (a todo update that ran stays done).
     finished_results: std::sync::Mutex<Vec<Block>>,
+    /// Characters the results of the running batch may still add.
+    room: std::sync::atomic::AtomicUsize,
+    /// The next trimming is near and old tool outputs go with it.
+    outputs_go_soon: bool,
     /// The visible text of the reply being streamed. An interrupt stores it,
     /// so "continue" and "the second one" refer to something.
     streamed_reply: Arc<std::sync::Mutex<String>>,
     /// The answer the last turn gave the person, and how many messages there
-    /// were then: the newest message may be a reply to a check instead.
+    /// were then: the newest message may be an OK to a review instead.
     pub(crate) last_word: Option<(usize, String)>,
-    /// How long an answer may always be held back for checks.
-    pub(crate) check_least: std::time::Duration,
-    /// For tests: how long the work took, instead of the clock.
-    pub(crate) work_took: Option<std::time::Duration>,
     /// Set when the saved ledger had to be recovered on load; shown once at
     /// the start of the next turn.
     state_notice: Option<String>,
     /// The concurrency note in the Agent tool's description, fixed the
     /// first time it is sent so the tool definitions never change.
     agent_tool_note: std::sync::OnceLock<String>,
+    /// The session's plan is not made yet: the server is still being asked
+    /// about itself. Until the first call.
+    pub opening: Option<crate::models::session::Opening>,
 }
 
 /// Why a built-in tool's input cannot run: a missing required field, a wrong
@@ -407,17 +419,30 @@ const MAX_EMPTY_RESPONSES: usize = 4;
 /// Opens what a model hears whose whole reply was thought.
 pub const ONLY_THOUGHT_OPEN: &str = "<only_thought>";
 
-/// A reply that was thought up to the output limit is lost whole. The end of
-/// it, where it had come furthest, goes back to the model.
-fn only_thought_message(reply: &[Block]) -> String {
-    let thought: String = reply.iter().filter_map(|b| match b {
-        Block::Thinking { thinking, .. } => Some(thinking.trim()),
-        _ => None,
-    }).collect::<Vec<_>>().join("\n");
-    let skip = thought.chars().count().saturating_sub(3_000);
-    let end: String = thought.chars().skip(skip).collect();
-    let end = if end.is_empty() { String::new() } else { format!(" It ended with:\n\n{end}\n\n") };
-    format!("{ONLY_THOUGHT_OPEN}\nYour whole last reply was thought. It reached the output limit, so nothing of it was said or done.{end} Do one piece of it now: run it or write it down, however rough, and let the result say what comes next. What a few lines of thought do not settle is settled by trying.\n</only_thought>")
+/// Says that a reply was thought up to the output limit. Where the thought
+/// itself goes back in front of this (`signed_thought`) that is all; else as
+/// much of its end as `room` characters hold goes back as text.
+fn only_thought_message(reply: &[Block], room: Option<usize>) -> String {
+    let what = match room {
+        None => "That thought is kept: go on from it.".to_string(),
+        Some(room) => {
+            let thought: String = reply.iter().filter_map(|b| match b {
+                Block::Thinking { thinking, .. } => Some(thinking.trim()),
+                _ => None,
+            }).collect::<Vec<_>>().join("\n");
+            let skip = thought.chars().count().saturating_sub(room);
+            let end: String = thought.chars().skip(skip).collect();
+            let how = if skip == 0 { "This was the thought" } else { "The thought ended with" };
+            if end.is_empty() { "What a few lines of thought do not settle is settled by trying.".into() } else { format!("{how}:\n\n{end}\n\nGo on from it.") }
+        }
+    };
+    format!("{ONLY_THOUGHT_OPEN}\nYour last reply reached the output limit while you were still thinking, so nothing of it was said or done. {what} Do one piece of it now, run it or write it down, however rough, and let the result say what comes next.\n</only_thought>")
+}
+
+/// The thought of a reply in the form its server takes back: signed, it is
+/// read again in full, also where its text was never shown.
+fn signed_thought(reply: &[Block]) -> Vec<Block> {
+    reply.iter().filter(|b| matches!(b, Block::Thinking { signature: Some(s), .. } if !s.is_empty())).cloned().collect()
 }
 
 /// Where tool calls written as text were found.
@@ -426,6 +451,27 @@ enum Recovered {
     None,
     Text,
     Reasoning,
+}
+
+/// The result of `$work`, or what `$over` does when the time for work in
+/// this run is over first (`crate::clock`; never without a limit).
+macro_rules! in_time {
+    ($agent:expr, $work:expr, $over:expr) => {{
+        let state = $agent.state.clone();
+        let done = {
+            let work = $work;
+            tokio::pin!(work);
+            tokio::select! {
+                biased;
+                done = &mut work => Some(done),
+                _ = state.clock.work_over() => None,
+            }
+        };
+        match done {
+            Some(done) => done,
+            None => $over,
+        }
+    }};
 }
 
 /// Prompt-overflow recoveries (compact, send again) in a row before the
@@ -445,6 +491,10 @@ pub const CUT_OFF_OPEN: &str = "<reply_cut_off>";
 
 /// Said when a helper reports after the answer was given.
 pub const REPORT_OPEN: &str = "<report_after_answer>";
+
+/// Opens the message that goes on with work a message of the person's came
+/// into, once that one is answered.
+pub const GO_ON_OPEN: &str = "<work_goes_on>";
 
 /// Whether a piece of a long reply only says again what was said: its end
 /// stands in the pieces before it, or several times in itself.
@@ -514,13 +564,14 @@ fn subagent_mode(parent: PermissionMode, defined: Option<PermissionMode>) -> Per
     }
 }
 
-/// What had arrived of a file when the reply was cut off, up to its last
-/// whole line, saved beside the session: minutes of writing are not thrown
-/// away, and half a file is never put where the real one belongs.
-fn kept_part(dir: &std::path::Path, raw: &str) -> Option<String> {
+/// What had arrived of a long argument (a file, a new part of one, a script)
+/// when the reply was cut off, up to its last whole line, saved beside the
+/// session: minutes of writing are not thrown away, and half a file is never
+/// put where the real one belongs.
+fn kept_part(dir: &std::path::Path, tool: &str, raw: &str) -> Option<String> {
     // Closed where it stops, a little earlier when that is inside an escape.
     let value = (0..8).filter_map(|less| raw.get(..raw.len().checked_sub(less)?)).find_map(|text| serde_json::from_str::<Value>(&format!("{text}\"}}")).ok())?;
-    let (path, content) = (value["file_path"].as_str()?, value["content"].as_str()?);
+    let (argument, content) = value.as_object()?.iter().next_back().and_then(|(k, v)| Some((k, v.as_str()?)))?;
     let whole = &content[..content.rfind('\n')? + 1];
     let lines = whole.lines().count();
     if lines < 20 {
@@ -528,11 +579,18 @@ fn kept_part(dir: &std::path::Path, raw: &str) -> Option<String> {
     }
     let dir = dir.join("cut-off");
     std::fs::create_dir_all(&dir).ok()?;
-    let name = std::path::Path::new(path).file_name()?.to_string_lossy().into_owned();
+    let path = value["file_path"].as_str().filter(|_| argument != "file_path");
+    let name = path.and_then(|p| std::path::Path::new(p).file_name()).map_or_else(|| format!("{tool}-{argument}.txt"), |n| n.to_string_lossy().into_owned());
     let to = (1..).map(|n| dir.join(format!("{n}-{name}"))).find(|p| !p.exists())?;
     std::fs::write(&to, whole).ok()?;
     let last: Vec<&str> = whole.lines().rev().take(3).collect();
-    Some(format!(" The {lines} whole lines that had arrived are kept in {}; the last are:\n{}\nTo use them, copy that file to {path} with Bash and add the rest with Edit, instead of writing it all again.", to.display(), last.into_iter().rev().collect::<Vec<_>>().join("\n")))
+    let place = match path {
+        Some(path) if argument == "content" => format!("copy that file to {path} with Bash"),
+        Some(path) => format!("put them from that file into {path} with Bash"),
+        None => "take them from that file with Bash".to_string(),
+    };
+    let not = path.map_or_else(|| "were NOT run".to_string(), |p| format!("were NOT written to {p}"));
+    Some(format!(" The {lines} whole lines of `{argument}` that had arrived {not}; they are kept in {}, and the last are:\n{}\nTo use them, {place} and add the rest with Edit, instead of writing it all again.", to.display(), last.into_iter().rev().collect::<Vec<_>>().join("\n")))
 }
 
 /// The result for a tool call that was not run because its arguments were
@@ -553,6 +611,143 @@ fn incomplete_call_message(cut_off: bool, max_tokens: u32, detail: &str) -> Stri
 fn event_tx(tx: &Option<UnboundedSender<AgentEvent>>, event: AgentEvent) {
     if let Some(tx) = tx {
         let _ = tx.send(event);
+    }
+}
+
+fn retrying(retry: crate::provider::RetryStatus) -> AgentEvent {
+    AgentEvent::Retrying {
+        attempt: retry.attempt,
+        max_retries: retry.max_retries,
+        delay_ms: retry.delay.as_millis() as u64,
+        reason: retry.reason,
+        error: retry.error,
+        status: retry.status,
+        discarded_partial: retry.discarded_partial,
+    }
+}
+
+/// Show what a call made on the way to an answer meets, as it is shown for
+/// the answer's own. What cannot be retried is left for that one to say.
+fn tell_trouble(tx: &Option<UnboundedSender<AgentEvent>>, trouble: &crate::provider::reach::Trouble) {
+    if !trouble.shut || trouble.retry.status.is_none() {
+        event_tx(tx, retrying(crate::provider::RetryStatus { discarded_partial: false, ..trouble.retry.clone() }));
+    }
+}
+
+/// The answer, begun while it is still being found out whether something has
+/// to be looked at first. Talk and plain questions need no look, and a model
+/// says so soonest by answering: a whole answer without a single step ends
+/// the look. For everything else nothing of this one is used once there is
+/// something to look at.
+struct Early {
+    heard: tokio::sync::mpsc::UnboundedReceiver<Heard>,
+    reply: tokio::sync::watch::Receiver<Option<bool>>,
+    task: tokio::task::JoinHandle<Result<crate::provider::LlmResponse>>,
+    /// What it answers: so many messages, by this model.
+    messages: usize,
+    model: String,
+}
+
+/// The agent type `name` means, however it is capitalized.
+fn agent_named<'a>(agents: &'a std::collections::BTreeMap<String, crate::context::AgentDef>, name: &str) -> Option<(&'a String, &'a crate::context::AgentDef)> {
+    let name = name.trim();
+    agents.get_key_value(name).or_else(|| agents.iter().find(|(own, _)| own.eq_ignore_ascii_case(name)))
+}
+
+fn no_such_agent(agents: &std::collections::BTreeMap<String, crate::context::AgentDef>, name: &str) -> String {
+    format!("unknown subagent type '{name}'. Available: {}", agents.keys().cloned().collect::<Vec<_>>().join(", "))
+}
+
+/// The result of a call that a message of the person's came before.
+const HELD_BACK: &str = "Not run, nothing was changed by it: the person sent a message before this call began. It follows. Go on as it says, and make this call again only if it still fits.";
+
+/// The look's question goes first: a server that takes one call at a time
+/// does the answer after it.
+const HEAD_START: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 300 } else { 50 });
+
+enum Heard {
+    Delta(Delta),
+    Retry(crate::provider::RetryStatus),
+}
+
+impl Early {
+    fn begin(runtime: Arc<Runtime>, request: ChatRequest, options: crate::models::CallOptions) -> Early {
+        let (tx, heard) = tokio::sync::mpsc::unbounded_channel();
+        let (done, reply) = tokio::sync::watch::channel(None);
+        let (messages, model) = (request.messages.len(), request.model.clone());
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(HEAD_START).await;
+            let retries = tx.clone();
+            let on_delta = move |delta: Delta| {
+                let _ = tx.send(Heard::Delta(delta));
+            };
+            let on_retry = move |retry: crate::provider::RetryStatus| {
+                let _ = retries.send(Heard::Retry(retry));
+            };
+            let reply = runtime.provider.stream_with_options(&request, options, &on_delta, &on_retry).await;
+            let is_answer = reply.as_ref().is_ok_and(|r| {
+                let text = r.text();
+                !text.trim().is_empty() && r.stop_reason != "max_tokens" && !r.content.iter().any(|b| matches!(b, Block::ToolUse { .. }))
+                    && crate::textcalls::extract(&text, &request.tools).is_none()
+            });
+            let _ = done.send(Some(is_answer));
+            reply
+        });
+        Early { heard, reply, task, messages, model }
+    }
+
+    /// Until it is there and is an answer, with nothing to do first.
+    async fn answered(early: &mut Option<Early>) {
+        if let Some(early) = early {
+            if early.reply.wait_for(|r| r.is_some()).await.is_ok_and(|r| *r == Some(true)) {
+                return;
+            }
+        }
+        std::future::pending().await
+    }
+
+    /// Its reply, as if it had been asked for now.
+    async fn listen(mut self, on_delta: &(dyn Fn(Delta) + Send + Sync), on_retry: &(dyn Fn(crate::provider::RetryStatus) + Send + Sync)) -> Result<crate::provider::LlmResponse> {
+        while let Some(heard) = self.heard.recv().await {
+            match heard {
+                Heard::Delta(delta) => on_delta(delta),
+                Heard::Retry(retry) => on_retry(retry),
+            }
+        }
+        (&mut self.task).await?
+    }
+}
+
+impl Drop for Early {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// How a model call stands, for what the person types meanwhile.
+#[derive(Default)]
+struct Standing {
+    /// Something of the reply has arrived.
+    begun: std::sync::atomic::AtomicBool,
+    /// The server is in trouble and is tried again.
+    stuck: std::sync::atomic::AtomicBool,
+}
+
+impl Standing {
+    fn set(&self, begun: bool, stuck: bool) {
+        self.begun.store(begun, std::sync::atomic::Ordering::SeqCst);
+        self.stuck.store(stuck, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Until the person typed a command worth dropping the call for: one that
+    /// changes who answers while nothing has arrived, or any that sets Meccha
+    /// up while the server is in trouble. Only for the agent they talk to.
+    async fn makes_way(&self, person: bool) {
+        if !person {
+            std::future::pending::<()>().await;
+        }
+        let is = |flag: &std::sync::atomic::AtomicBool| flag.load(std::sync::atomic::Ordering::SeqCst);
+        crate::input::command_waits(|c| (!is(&self.begun) && crate::interactive::changes_server(c)) || (is(&self.stuck) && crate::interactive::sets_up(c))).await
     }
 }
 
@@ -744,6 +939,7 @@ impl Agent {
             live: Default::default(),
             asked_at: None,
             listed_tools,
+            late_listed: None,
             prompter,
             interactive,
             depth,
@@ -752,6 +948,7 @@ impl Agent {
             model,
             allowed_tools,
             disallowed_tools,
+            at_hand: None,
             output_schema: None,
             agent_label: None,
             slot: None,
@@ -760,15 +957,29 @@ impl Agent {
             prompt_states: Vec::new(),
             unsaved: None,
             polish_original: None,
+            typed: None,
             readings: Default::default(),
             finished_results: std::sync::Mutex::new(Vec::new()),
+            room: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            outputs_go_soon: false,
             streamed_reply: Default::default(),
             last_word: None,
-            check_least: crate::last_word::LEAST,
-            work_took: None,
             state_notice: None,
             agent_tool_note: std::sync::OnceLock::new(),
+            opening: None,
         }
+    }
+
+    /// Plan the session by what the server said about itself while the prompt
+    /// was already open, or without it when it has not answered.
+    pub fn settle(&mut self) {
+        let Some(opening) = self.opening.take() else { return };
+        let start = opening.plan(&self.runtime.provider, &self.model, &self.runtime.loaded.settings.tools);
+        // Lessons learned since are at the end.
+        let since = self.system_prompt.strip_prefix(self.runtime.system_prompt.as_str()).unwrap_or("").to_string();
+        let runtime = self.runtime.planned(start);
+        self.system_prompt = format!("{}{since}", runtime.system_prompt);
+        self.runtime = Arc::new(runtime);
     }
 
     pub fn emit(&self, tx: &Option<UnboundedSender<AgentEvent>>, event: AgentEvent) {
@@ -808,11 +1019,15 @@ impl Agent {
                 // Talk exists only for an agent with someone to talk to (it is
                 // part of being one, so allow-lists keep it).
                 && (name != "Talk" || self.talk_offered())
+                && !(deferring && self.waits_off_the_list(name))
                 && self.may_use(name)
         };
         let mut all: Vec<ToolDef> = crate::tools::builtin_tools().iter().filter(|def| offered(def)).cloned().collect();
         all.extend(self.runtime.mcp.tool_defs().into_iter().filter(|def| offered(def)));
-        let profile = crate::tools::registry::profile_for(&self.runtime.loaded.settings.tools, &self.runtime.provider.models, &self.model);
+        let mut profile = crate::tools::registry::profile_for(&self.runtime.loaded.settings.tools, &self.runtime.provider.models, &self.model);
+        if let Some(at_hand) = &self.at_hand {
+            profile.starts_with(at_hand, &all);
+        }
         let can_search = deferring && all.iter().any(|def| def.name == "ToolSearch");
         let defs = crate::tools::registry::offered_defs(
             all,
@@ -888,13 +1103,22 @@ impl Agent {
             body.push_str("\n\n");
             body.push_str(&pace);
         }
-        if let Some(spent) = self.asked_at.and_then(|t| live_state::time_spent(t.elapsed())) {
-            let helpers = self.state.background_agents.running(&self.session_id);
+        let spent = self.asked_at.and_then(|t| live_state::time_spent(t.elapsed()));
+        if let Some(lines) = crate::clock::state_lines(&self.state, &self.runtime.cwd) {
+            body.push_str(&format!("\n\n{lines}"));
+        } else if let Some(spent) = &spent {
+            body.push_str(&format!("\n\n{spent}"));
+        }
+        if let Some(here) = crate::here::text(&self.tool_context()) {
+            body.push_str(&format!("\n\n{here}"));
+        }
+        let helpers = self.state.background_agents.running(&self.session_id);
+        if spent.is_some() && !helpers.is_empty() {
             let names: Vec<&str> = helpers.iter().map(|(_, what)| what.as_str()).collect();
-            body.push_str(&format!("\n\nTime on this request: {spent}; the person is waiting"));
-            if !names.is_empty() {
-                body.push_str(&format!(", and these helpers are still at work: {}", names.join(", ")));
-            }
+            body.push_str(&format!("\nHelpers still at work: {}", names.join(", ")));
+        }
+        if self.outputs_go_soon {
+            body.push_str(OUTPUTS_GO_SOON);
         }
         if let Some(talk) = self.talk_context_lines() {
             body.push_str("\n\n");
@@ -918,9 +1142,11 @@ impl Agent {
     /// whatever else had to wait for that happens now.
     fn history_rewritten(&mut self) {
         self.live.forget();
+        self.outputs_go_soon = false;
         crate::provider::drop_older_images(&mut self.messages);
         self.runtime.provider.drop_older_reasoning(&self.model, &mut self.messages);
         self.listed_tools = self.state.loaded_tools.lock().unwrap().clone();
+        self.late_listed = None;
     }
 
     pub fn persist_harness_state(&self) -> Result<()> {
@@ -1003,7 +1229,7 @@ impl Agent {
     /// Append a user-side context message (e.g. a `!` shell command and its
     /// output) so the model sees it on the next turn, and persist it.
     pub fn add_context_message(&mut self, text: String) {
-        let message = Message::user_text(text);
+        let message = Message::from_meccha(text);
         self.messages.push(message.clone());
         self.persist_message(&message);
     }
@@ -1012,7 +1238,9 @@ impl Agent {
     /// into real calls, and, when `from_reasoning`, calls written only
     /// inside the reasoning (a server whose parser missed them there) when
     /// the reply has nothing else to act on.
-    fn recover_tool_calls(response: &mut crate::provider::LlmResponse, tools: &[crate::provider::ToolDef], from_reasoning: bool) -> Recovered {
+    /// `insisted`: the model was told how to make a call after it had written
+    /// one between sentences.
+    fn recover_tool_calls(response: &mut crate::provider::LlmResponse, tools: &[crate::provider::ToolDef], from_reasoning: bool, insisted: bool) -> Recovered {
         if response.content.iter().any(|b| matches!(b, Block::ToolUse { .. })) {
             return Recovered::None;
         }
@@ -1020,7 +1248,7 @@ impl Agent {
         let mut content = Vec::with_capacity(response.content.len());
         for block in std::mem::take(&mut response.content) {
             match block {
-                Block::Text { text } => match crate::textcalls::extract(&text, tools) {
+                Block::Text { text } => match crate::textcalls::extract(&text, tools).or_else(|| insisted.then(|| crate::textcalls::insisted(&text, tools)).flatten()) {
                     Some((prose, calls)) => {
                         if !prose.trim().is_empty() {
                             content.push(Block::Text { text: prose });
@@ -1161,21 +1389,12 @@ impl Agent {
     }
 
     /// What a judge beside the work came to. True when the work goes on.
-    async fn hear_judge(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, judging: crate::judge::Judging, rounds: &mut Option<crate::judge::Rounds>) -> bool {
-        let (back, said) = judging.await.unwrap_or_default();
-        *rounds = Some(back);
-        // Not being picked out proves nothing, so nothing is said about it.
-        said.filter(|(verdict, _)| verdict.picked).is_some_and(|(verdict, message)| self.tell_verdict(tx, &verdict, message))
-    }
-
-    fn tell_verdict(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, now: &crate::judge::Verdict, message: Option<Message>) -> bool {
-        let name = crate::tools::fs_tools::rel_display(&self.runtime.cwd, &now.file);
-        self.emit_tx(tx, AgentEvent::Notice(format!("{name} was picked out among the real ones; looking closer")));
-        let Some(message) = message else { return false };
-        self.messages.push(message.clone());
-        self.persist_message(&message);
-        self.emit_tx(tx, AgentEvent::UserMessage(message));
-        true
+    /// Follow the session's list of what the person wants kept to. A session
+    /// from before there was one has all their messages read for it.
+    pub fn open_rules(&self) {
+        if !self.state.rules.open(&self.session_dir) {
+            self.messages.iter().filter_map(Message::person_said).for_each(|said| self.state.rules.hear(&said));
+        }
     }
 
     /// Deliver messages the user typed for this agent while it worked: the
@@ -1249,9 +1468,14 @@ impl Agent {
             (Some(_), true) => format!(
                 "<quick_request>\n{sent}\n</quick_request>\nA quick side request from the user during the mission: handle it now, briefly, as its own small task. It does not change the mission; resume the mission right after."
             ),
-            (_, _) => format!("<steer>\n{sent}\n</steer>"),
+            (Some(_), false) => format!(
+                "<quick_request>\n{sent}\n</quick_request>\nA quick side request from the user: answer it now, briefly, before the next step of the work. It does not change the work; go on with it right after."
+            ),
+            (None, _) => format!("<steer>\n{sent}\n</steer>"),
         };
-        let mut message = Message::user_text(body);
+        // Of an answer to a question only the answer is theirs.
+        let theirs = answer.unwrap_or(&sent);
+        let mut message = Message::from_person(body, theirs);
         let reading = if quick.is_none() && answer.is_none() { self.reading_of(&sent) } else { None };
         let mut reworded = None;
         if let Some((block, words)) = reading {
@@ -1261,7 +1485,8 @@ impl Agent {
         // What the user typed counts as theirs for the egress gate (a steer
         // from Talk reaches here only when the human wrote it).
         if self.depth == 0 {
-            self.state.security.note_user(answer.unwrap_or(&sent));
+            self.state.security.note_user(theirs);
+            self.state.rules.hear(theirs);
         }
         self.messages.push(message.clone());
         self.persist_message(&message);
@@ -1284,25 +1509,20 @@ impl Agent {
     }
 
     /// Deliver finished background agents' reports as user-side messages.
-    fn inject_agent_reports(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> Option<crate::last_word::Since> {
+    fn inject_agent_reports(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) {
         let reports = self.state.background_agents.take_reports(&self.session_id, None);
         // Monitor events and other notices from tools running for this agent.
         let notices = crate::tools::registry::take_notices(&self.session_id);
         if reports.is_empty() && notices.is_empty() {
-            return None;
+            return;
         }
-        let news = if reports.is_empty() { crate::last_word::Since::Event } else { crate::last_word::Since::Report };
         let text = reports
             .iter()
             .map(AgentReport::to_message_text)
             .chain(notices)
             .collect::<Vec<_>>()
             .join("\n\n");
-        let message = Message::user_text(text);
-        self.messages.push(message.clone());
-        self.persist_message(&message);
-        self.emit_tx(tx, AgentEvent::UserMessage(message));
-        Some(news)
+        self.push_harness_message(tx, text);
     }
 
     /// Close a trailing assistant tool call that has no matching tool result.
@@ -1379,6 +1599,7 @@ impl Agent {
             prompter: self.prompter.clone(),
             interactive: self.interactive && self.depth == 0,
             event_tx: self.event_tx.clone(),
+            long_goes_on: false,
         }
     }
 
@@ -1463,6 +1684,37 @@ impl Agent {
         loaded_tools::wrap(messages, &loaded, |name| tools.iter().any(|def| def.name == name));
     }
 
+    /// Whether the person has said something that this agent has not read:
+    /// words for the work, not a notice or a small request beside it.
+    fn message_waits(&self) -> bool {
+        let mut waiting = crate::agent_control::queued(&self.session_id);
+        if self.depth == 0 {
+            waiting.extend(crate::input::queued_steers());
+        }
+        waiting.iter().any(|m| !crate::mission::is_notice(m.trim()) && crate::mission::quick_request(m.trim()).is_none())
+    }
+
+    /// Whether this is the agent somebody at the keyboard talks to.
+    fn with_person(&self) -> bool {
+        self.depth == 0 && self.interactive
+    }
+
+    /// Begin the answer to `message` before it is part of the conversation.
+    /// None when the conversation has to be made shorter first.
+    fn begin_early(&mut self, message: &Message) -> Option<Early> {
+        if self.estimate_request_tokens() > self.window() / 2 {
+            return None;
+        }
+        self.messages.push(message.clone());
+        let state = self.live_state_text();
+        self.live.tell(&self.messages, &state);
+        let request = self.build_request();
+        self.messages.pop();
+        let effort = self.runtime.provider.models.resolve(&self.model).profile.effort.step(false);
+        let options = crate::models::CallOptions { effort, ..crate::models::CallOptions::lane(crate::models::Lane::Main) };
+        Some(Early::begin(self.runtime.clone(), request, options))
+    }
+
     /// The context window of the model in use now.
     pub(crate) fn window(&self) -> usize {
         self.runtime.window_for(&self.model)
@@ -1493,6 +1745,10 @@ impl Agent {
         // window, compacting a short history frees nothing: only compact
         // once the history itself is a real share of the window.
         let history = estimate_tokens("", &self.messages);
+        if !self.outputs_go_soon && estimated > context_window * 13 / 20 && estimated <= threshold {
+            let keep_from = self.mask_keep_from(context_window);
+            self.outputs_go_soon = crate::compaction::mask_old_observations(&mut self.messages.clone(), keep_from).0 > 0;
+        }
         if estimated > threshold && self.messages.len() > 2 && history > context_window / 8 {
             // Cheapest first: clear old tool outputs the model can re-run or
             // re-read. Only when that leaves too little headroom is the
@@ -1694,12 +1950,25 @@ impl Agent {
         }
         let state_block = self.harness_state().prompt_block();
         let budget = cmp::summary_char_budget(estimate_tokens("", &prefix) * 4);
+        // What the person said stays as they said it, as far as it fits, and
+        // what still holds of it does in any case: the model names that.
+        let mut said = cmp::Said::in_messages(&prefix);
+        let theirs = said.requests.clone();
+        let shortened = said.fit(cmp::said_budget(context_window));
         // A Handoff brings its own summary: no model call.
         let provided = if trigger == "handoff" { crate::tools::context_tools::take_handoff(&self.session_id) } else { None };
+        let register = &self.state.rules;
+        let unread = if self.depth == 0 && crate::rules::enabled(&self.runtime.app_config) { register.unread_in(&theirs) } else { 0 };
+        let mut named = crate::rules::Named::default();
         let summary = match provided {
             Some(text) => Ok(text),
-            None => self.summarize_prefix(split, &transcript, &state_block, budget, trigger == "overflow").await,
+            None => self.summarize_prefix(split, &transcript, &state_block, budget, trigger == "overflow", (unread > 0).then(|| register.question()).as_deref(), &mut named).await,
         };
+        if named.answered {
+            register.take(&named, unread, &theirs);
+        } else if unread > 0 && !register.bring_up_to_date(&self.runtime, &self.state, &self.model).await && shortened {
+            self.emit_tx(tx, AgentEvent::Notice("What of your messages still holds could not be picked out; their longest parts are only in the session log now".into()));
+        }
         let (summary, fell_back) = match summary {
             Ok(text) => (text, false),
             Err(reason) if auto => {
@@ -1715,7 +1984,6 @@ impl Agent {
             Err(reason) => return Err(anyhow!("Compaction failed: {reason}")),
         };
 
-        let requests = cmp::user_requests(&prefix);
         let mut files: Vec<String> = self
             .state
             .edited_files
@@ -1729,7 +1997,7 @@ impl Agent {
         if let Some(c) = &coverage {
             history.push(cmp::history_line(number, &session8, (c.from, c.to), &c.failures, &c.user));
         }
-        let mut summary_message = cmp::summary_message_with(number, &requests, &files, &history, &summary);
+        let mut summary_message = cmp::summary_message_with(number, &said, &self.state.rules.section(), &files, &history, &summary);
         // A compaction is a shift: the new context starts from ground truth,
         // and the handoff just written is read after it, mismatches listed.
         if let Some(ground) = self.begin_shift(&summary) {
@@ -1804,7 +2072,10 @@ impl Agent {
     /// the length; if that is still too long it is cut deterministically.
     /// After an overflow the oversized history is not sent again. `Err`
     /// only when no model text came back at all.
-    async fn summarize_prefix(&self, split: usize, transcript: &str, state_block: &str, budget: usize, overflow: bool) -> std::result::Result<String, String> {
+    /// With `rules` (the question of `crate::rules`) the model also names what
+    /// the person wants kept to; that lands in `named`.
+    #[allow(clippy::too_many_arguments)]
+    async fn summarize_prefix(&self, split: usize, transcript: &str, state_block: &str, budget: usize, overflow: bool, rules: Option<&str>, named: &mut crate::rules::Named) -> std::result::Result<String, String> {
         use crate::compaction as cmp;
         let max_tokens = self.runtime.max_tokens.min(4096);
         let window = self.window().max(8_000);
@@ -1827,7 +2098,7 @@ impl Agent {
                     let tools = self.tool_definitions();
                     let mut messages = self.live.replay(&self.messages[..split.min(self.messages.len())]);
                     self.wrap_loaded(&mut messages, &tools);
-                    let instruction = cmp::compaction_instruction(state_block, tier, budget);
+                    let instruction = cmp::compaction_instruction(state_block, tier, budget, rules);
                     match messages.last_mut() {
                         Some(last) if last.role == "user" => last.content.push(Block::Text { text: instruction }),
                         _ => messages.push(Message::user_text(instruction)),
@@ -1873,7 +2144,16 @@ impl Agent {
                             shared = false;
                             continue;
                         }
-                        let text = response.text().trim().to_string();
+                        let text = match rules.filter(|_| shared) {
+                            Some(_) => {
+                                let (text, found) = crate::rules::split(&response.text());
+                                if found.answered {
+                                    *named = found;
+                                }
+                                text
+                            }
+                            None => response.text().trim().to_string(),
+                        };
                         if text.is_empty() {
                             reason = "the summary came back empty".to_string();
                         } else if text.chars().count() > budget {
@@ -1916,7 +2196,9 @@ impl Agent {
         let code_map = if focus.files.is_empty() {
             None
         } else {
-            let files = crate::memory::codemap::scan(&self.runtime.cwd);
+            let mut files = crate::memory::codemap::scan(&self.runtime.cwd);
+            let unread = self.permissions.unread();
+            files.retain(|rel, _| !unread.leaves_out(&self.runtime.cwd.join(rel)));
             focus.files = focus
                 .files
                 .iter()
@@ -1990,6 +2272,14 @@ impl Agent {
     ) -> PreparedCall {
         let mode = self.permissions.current_mode().to_string();
         let mut input = original_input.clone();
+        // By its own name from here on: rules and hooks go by it.
+        if name == "Agent" {
+            for key in ["subagent_type", "subagentType"] {
+                if let Some((named, _)) = input.get(key).and_then(Value::as_str).and_then(|t| agent_named(&self.runtime.agents, t)) {
+                    input[key] = json!(named);
+                }
+            }
+        }
         let pre = self
             .runtime
             .hooks
@@ -2029,7 +2319,15 @@ impl Agent {
         // Reject calls that cannot run before anyone is asked to approve them.
         let refused = crate::tools::unknown_tool(&self.tool_context(), name)
             .or_else(|| (!self.may_use(name)).then(|| format!("{name} is not a tool you can use here. Call one of the tools in your tool list.")))
+            .or_else(|| {
+                let kind = ["subagent_type", "subagentType"].iter().find_map(|key| input.get(*key)).and_then(Value::as_str).filter(|_| name == "Agent")?;
+                agent_named(&self.runtime.agents, kind).is_none().then(|| no_such_agent(&self.runtime.agents, kind))
+            })
             .or_else(|| invalid_tool_input(name, &input).map(|problem| format!("Invalid input for {name}: {problem}. Fix the arguments and call it again.")));
+        let refused = match refused {
+            None => crate::scope::not_a_lookers(&self.tool_context(), name, &input).await,
+            some => some,
+        };
         if let Some(refused) = refused {
             return PreparedCall {
                 id: id.to_string(),
@@ -2083,6 +2381,30 @@ impl Agent {
                 }
                 allowed_once = true;
                 decision = Decision::Allow;
+            }
+        }
+        // Nothing that nobody named is attacked, whatever mode allows calls
+        // (src/scope).
+        if !matches!(decision, Decision::Deny(_)) {
+            let ctx = self.tool_context();
+            let mut refused = crate::scope::settled(&ctx, name, &input).await;
+            if refused.is_none() && name == "Bash" && !hook_asked && matches!(decision, Decision::Ask(_)) && self.permissions.runs_as_test(&input) {
+                // For a test the person agreed to once: an address that is
+                // only part of what is sent leads nowhere there.
+                decision = Decision::Allow;
+            } else if refused.is_none() {
+                refused = crate::scope::gate(&ctx, name, &input).await;
+            }
+            if let Some(text) = refused {
+                return PreparedCall {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    input,
+                    pre_outcome: Some(ToolOutcome::err(text)),
+                    context: pre_context,
+                    announced: false,
+                    stops_turn: false,
+                };
             }
         }
         // The security layer (src/security): a changed MCP tool definition
@@ -2640,7 +2962,12 @@ impl Agent {
         }
         // One giant output must not blow the window: keep a preview inline
         // and the full text in a file the model can page through.
-        let limit = self.runtime.inline_output_limit();
+        // Of several at once, each also leaves room for the next request:
+        // seven files read together would overflow it at once.
+        let room = self.room.load(Ordering::SeqCst);
+        let asked = prepared.name == "Read" && prepared.input.get("limit").is_some();
+        let most = if asked { self.runtime.asked_output_limit() } else { self.runtime.inline_output_limit() };
+        let limit = most.min(room.max(2_000));
         if outcome.output.len() > limit {
             match crate::compaction::spill_tool_output(&self.session_dir, &prepared.name, &outcome.output, limit) {
                 Some((preview, _)) => outcome.output = preview,
@@ -2650,6 +2977,7 @@ impl Agent {
                 None => {}
             }
         }
+        self.room.store(room.saturating_sub(outcome.output.len()), Ordering::SeqCst);
         self.emit_tx(
             tx,
             AgentEvent::ToolResult {
@@ -2755,7 +3083,7 @@ impl Agent {
         }
         let feedback = self.check_answer_citations(answer)?.feedback()?;
         *used = true;
-        Some(Message::user_text(feedback))
+        Some(Message::from_meccha(feedback))
     }
 
     /// The `Citation check:` footer under the main agent's final answer
@@ -2784,7 +3112,8 @@ impl Agent {
         let in_background = |input: &Value| input.get("run_in_background").and_then(|v| v.as_bool()).unwrap_or(false);
         let agent_calls = tool_uses.iter().filter(|(_, name, _)| name == "Agent").count();
         let spawns_background = tool_uses.iter().any(|(_, name, input)| name == "Agent" && in_background(input));
-        if agent_calls > 1 || spawns_background {
+        let working = self.state.background_agents.running(&self.session_id).len();
+        if (agent_calls > 0 || spawns_background) && agent_calls + working > swarm::UNMEASURED {
             self.ensure_swarm_measured(tx).await;
         }
         if tool_uses.iter().any(|(_, name, _)| name == "Consult") {
@@ -2819,8 +3148,9 @@ impl Agent {
         models.pending(&self.model).and_then(|seen| seen.prefill_tps).or(models.resolve(&self.model).profile.speed.prefill_tps)
     }
 
-    /// Auto mode: measure the model's parallel throughput the first time a
-    /// swarm needs more than one slot. Shown as one tool-like row.
+    /// Auto mode: find out how many agents the model's server serves at once,
+    /// the first time more are wanted than it is trusted with unasked. Shown
+    /// as one tool-like row.
     async fn ensure_swarm_measured(&self, tx: &Option<UnboundedSender<AgentEvent>>) {
         let probe = swarm::ensure_measured(&self.runtime.provider.config, &self.model);
         let show_row = self.interactive && self.depth == 0;
@@ -2836,7 +3166,7 @@ impl Agent {
                         started.store(true, Ordering::SeqCst);
                         self.emit_tx(tx, AgentEvent::ToolStart {
                             id: id.clone(),
-                            name: "Measure throughput".to_string(),
+                            name: swarm::MEASURING.to_string(),
                             input: json!({}),
                         });
                     }
@@ -2849,7 +3179,7 @@ impl Agent {
                 tx,
                 AgentEvent::ToolResult {
                     tool_use_id: id,
-                    name: "Measure throughput".to_string(),
+                    name: swarm::MEASURING.to_string(),
                     output: line,
                     is_error: false,
                 },
@@ -2859,7 +3189,7 @@ impl Agent {
                 tx,
                 AgentEvent::ToolResult {
                     tool_use_id: id,
-                    name: "Measure throughput".to_string(),
+                    name: swarm::MEASURING.to_string(),
                     output: "Already measured".to_string(),
                     is_error: false,
                 },
@@ -2943,12 +3273,26 @@ impl Agent {
         tx: &Option<UnboundedSender<AgentEvent>>,
         tool_uses: &[(String, String, Value)],
     ) -> (Vec<Block>, bool) {
-        let ctx = self.tool_context();
+        let ctx = ToolContext { long_goes_on: true, ..self.tool_context() };
         self.finished_results.lock().unwrap().clear();
+        let room = if tool_uses.len() > 1 { (self.window().max(8_000) * 4 / 5).saturating_sub(self.estimate_request_tokens()) * 3 } else { usize::MAX };
+        self.room.store(room, Ordering::SeqCst);
         let mut result_blocks = Vec::with_capacity(tool_uses.len());
         let mut rest = tool_uses;
         while !rest.is_empty() {
             let (group, after) = rest.split_at(runs_together(rest, &self.runtime.cwd));
+            // The person said something these calls were written without.
+            // Looking goes on; what changes something waits until the model
+            // has read it. A file written first is the exception: dear to
+            // write again, and it can be taken back.
+            let written = rest.len() == tool_uses.len() && matches!(group[0].1.as_str(), "Write" | "Edit" | "MultiEdit" | "SymbolEdit");
+            let looks = group.iter().all(|(_, name, input)| only_reads(name, input, &self.runtime.cwd));
+            if !written && !looks && self.message_waits() {
+                let (count, them) = (rest.len(), if rest.len() == 1 { "it was" } else { "they were" });
+                self.emit_tx(tx, AgentEvent::Notice(format!("Your message goes first: {} held back, {them} planned without it", crate::interactive::pluralize(count, "step"))));
+                result_blocks.extend(rest.iter().map(|(id, _, _)| Block::ToolResult { tool_use_id: id.clone(), content: HELD_BACK.to_string(), is_error: true }));
+                break;
+            }
             // One dialog at a time, then the calls they cover. The result of
             // a call on its own lands right under the header its dialog showed.
             let mut prepared = Vec::with_capacity(group.len());
@@ -2973,6 +3317,8 @@ impl Agent {
             }
             // There is one live tail: several commands at once show none.
             let commands = prepared.iter().filter(|call| call.name == "Bash").count();
+            let costs: std::sync::Mutex<std::collections::HashMap<String, String>> = Default::default();
+            let costs = &costs;
             let run = |call: &PreparedCall| {
                 let mut ctx = ctx.clone();
                 if commands > 1 && call.name == "Bash" {
@@ -2982,10 +3328,43 @@ impl Agent {
                 async move {
                     match known {
                         Some(outcome) => outcome,
-                        None => crate::daemon::journal::run_journaled(&ctx, &id, &name, &input).await,
+                        None => {
+                            let (began, at) = (Instant::now(), std::time::SystemTime::now());
+                            let outcome = crate::daemon::journal::run_journaled(&ctx, &id, &name, &input).await;
+                            // What it cost, for the choice of the next step.
+                            if name != "AskUserQuestion" && !outcome.output.starts_with(crate::tools::behind::LONG) {
+                                let reads = only_reads(&name, &input, &ctx.cwd);
+                                if name == "Bash" {
+                                    let (state, cwd, command, output, failed, took) = (ctx.state.clone(), ctx.cwd.clone(), input["command"].as_str().unwrap_or("").to_string(), outcome.output.clone(), outcome.is_error, began.elapsed());
+                                    let chance = tokio::task::spawn_blocking(move || state.runs.note(&cwd, &command, reads, took, failed, &output)).await.ok().flatten();
+                                    let known = if outcome.is_error { crate::here::note_failure(&ctx, input["command"].as_str().unwrap_or(""), &outcome.output) } else { None };
+                                    if let Some(chance) = chance.or(known) {
+                                        costs.lock().unwrap().insert(id.clone(), chance);
+                                    }
+                                } else if !reads {
+                                    ctx.state.runs.acted();
+                                }
+                                let (took, runs) = (began.elapsed(), matches!(name.as_str(), "Bash" | "Script" | "Repl" | "Terminal" | "Generate"));
+                                let cwd = ctx.cwd.clone();
+                                let made = if runs && took.as_secs() >= 5 { tokio::task::spawn_blocking(move || crate::clock::made(&cwd, at)).await.ok().flatten() } else { None };
+                                if let Some(cost) = crate::clock::cost(&ctx.state, took, made.as_ref()) {
+                                    let mut all = costs.lock().unwrap();
+                                    let said = all.entry(id.clone()).or_default();
+                                    *said = if said.is_empty() { cost } else { format!("{cost}\n{said}") };
+                                }
+                            }
+                            // Helpers work for minutes, side by side: each
+                            // report is kept when it comes, not with the last.
+                            if name == "Agent" && tool_uses.len() > 1 {
+                                let content = crate::tools::truncate_text(&outcome.output, self.runtime.inline_output_limit());
+                                self.log_result(vec![Block::ToolResult { tool_use_id: id, content, is_error: outcome.is_error }]);
+                            }
+                            outcome
+                        }
                     }
                 }
             };
+            let mut in_order = false;
             let mut outcomes = if group.iter().any(|(_, name, _)| name == "Agent") {
                 // AgentWait runs after the rest, so it sees agents started in
                 // the same batch.
@@ -3001,30 +3380,71 @@ impl Agent {
             } else {
                 // A hook may have changed a call into one that writes.
                 let read_only = prepared.iter().all(|call| only_reads(&call.name, &call.input, &self.runtime.cwd));
+                in_order = !read_only || prepared.len() == 1;
                 let runs: Vec<_> = prepared.iter().map(run).collect();
                 futures_util::stream::iter(runs).buffered(if read_only { prepared.len() } else { 1 }).boxed()
             };
             // In the model's order, each as soon as those before it are done:
             // an interrupt keeps what finished.
-            for call in &prepared {
+            for (at, call) in prepared.iter().enumerate() {
                 let outcome = outcomes.next().await.unwrap_or_else(|| ToolOutcome::err("Tool did not run."));
+                let moved = outcome.output.starts_with(crate::tools::behind::LONG);
+                let wrote = outcome.output.starts_with(crate::tools::shell::MOVED);
                 let mut outcome = self.finalize_tool_call(tx, call, outcome).await;
                 let beside = crate::look::after(&ctx, &call.name, &call.input, &mut outcome).await;
+                if let Some(cost) = costs.lock().unwrap().remove(&call.id) {
+                    outcome.output.push_str(&format!("\n{cost}"));
+                }
                 let block = Block::ToolResult {
                     tool_use_id: call.id.clone(),
                     content: outcome.output,
                     is_error: outcome.is_error,
                 };
                 self.finished_results.lock().unwrap().push(block.clone());
+                let first = result_blocks.len();
                 result_blocks.push(block);
                 // The picture itself last: it stays in sight the longest.
                 result_blocks.extend(beside);
                 result_blocks.extend(outcome.image);
+                // The message with all results comes when the last is done;
+                // until then the log has each as it comes.
+                if !(after.is_empty() && at + 1 == prepared.len()) {
+                    self.log_result(result_blocks[first..].to_vec());
+                }
+                // The command goes on in the background: what was to follow
+                // it waits for the model.
+                if moved && in_order {
+                    result_blocks.extend(self.left_undone(tx, wrote, &prepared[at + 1..], after));
+                    self.finished_results.lock().unwrap().clear();
+                    return (self.after_tool_batch(tx, result_blocks).await, false);
+                }
             }
             rest = after;
         }
         self.finished_results.lock().unwrap().clear();
         (self.after_tool_batch(tx, result_blocks).await, false)
+    }
+
+    /// Put a finished call's result in the session log ahead of the message
+    /// that will hold the whole batch.
+    fn log_result(&self, blocks: Vec<Block>) {
+        if let Some(path) = self.history_log().filter(|_| self.unsaved.is_none()) {
+            let _ = crate::sessions::append_log_record(&path, &crate::sessions::SessionRecord::Result { blocks });
+        }
+    }
+
+    /// Results for the calls after one that was moved to the background.
+    fn left_undone(&self, tx: &Option<UnboundedSender<AgentEvent>>, wrote: bool, started: &[PreparedCall], rest: &[(String, String, Value)]) -> Vec<Block> {
+        let undone = if wrote {
+            "Not run: the person wrote to you while the call before this one was still running. Read their message first, then make this call again if it is still wanted."
+        } else {
+            "Not run: the call before this one is still running in the background. If this one does not need its result, make it again now."
+        };
+        let started = started.iter().map(|call| {
+            self.emit_tx(tx, AgentEvent::ToolResult { tool_use_id: call.id.clone(), name: call.name.clone(), output: undone.to_string(), is_error: true });
+            &call.id
+        });
+        started.chain(rest.iter().map(|(id, _, _)| id)).map(|id| Block::ToolResult { tool_use_id: id.clone(), content: undone.to_string(), is_error: true }).collect()
     }
 
     /// PostToolBatch: one hook per batch, before the next model request.
@@ -3158,6 +3578,15 @@ impl Agent {
             self.state.review.take_note();
         }
         self.event_tx = tx.clone();
+        if self.depth == 0 {
+            self.state.clock.begin();
+        }
+        let (typed, original) = (self.typed.take(), self.polish_original.take());
+        // Instructions a command stands for, or a note of Meccha's own: not
+        // a request to look anything up for.
+        let instructions = typed.is_some() && prompt.trim_start().starts_with('<');
+        let request = original.as_deref().unwrap_or(prompt);
+        let said = typed.unwrap_or_else(|| request.to_string());
         let mut api_ms = 0u64;
         let mut turns = 0usize;
         let mut model_usage: BTreeMap<String, Value> = BTreeMap::new();
@@ -3205,24 +3634,20 @@ impl Agent {
         // quarantined reviewer sees). A resumed session's earlier prompts too.
         if self.depth == 0 {
             if self.state.security.user_text().is_empty() {
-                for message in self.messages.iter().filter(|m| m.role == "user") {
-                    for block in &message.content {
-                        if let Block::Text { text } = block {
-                            if !text.trim_start().starts_with('<') {
-                                self.state.security.note_user(text);
-                            }
-                        }
-                    }
+                for said in self.messages.iter().filter_map(Message::person_said) {
+                    self.state.security.note_user(&said);
                 }
             }
-            self.state.security.note_user(prompt);
+            self.state.security.note_user(request);
+            self.open_rules();
+            self.state.rules.hear(&said);
         }
-        let mut effective_prompt = prompt.to_string();
+        let mut effective_prompt = request.to_string();
         for context in &prompt_hook.additional_context {
             effective_prompt.push_str(&format!("\n\n<hook_context>\n{context}\n</hook_context>"));
         }
 
-        self.set_title_from_prompt(prompt);
+        self.set_title_from_prompt(request);
         if self.depth == 0 {
             let (root, restored) = (crate::memory::project_root(&self.runtime.cwd), !self.messages.is_empty());
             self.state.memory.note_start(|| !restored || crate::memory::episodes::session_clean(&root, &self.session_id));
@@ -3236,29 +3661,52 @@ impl Agent {
             .as_mut()
             .map(|session| std::mem::take(&mut session.resumed_mid_turn))
             .unwrap_or(false);
+        // What was found out about the step it stopped in goes in the log.
+        let found_out = self.session.as_mut().map(|session| std::mem::take(&mut session.not_logged)).unwrap_or(0);
+        for message in self.messages[self.messages.len().saturating_sub(found_out)..].to_vec() {
+            self.persist_message(&message);
+        }
+        let left = if self.depth == 0 && !self.messages.is_empty() && self.asked_at.is_none() { crate::tools::running::background_left(&self.session_dir) } else { Vec::new() };
         if resumed {
             effective_prompt = format!("{effective_prompt}\n\n{}", crate::sessions::RESUMED_NOTE);
         }
-        let mut user_message = Message::user_text(effective_prompt);
-        if let Some(original) = self.polish_original.take() {
-            user_message.content.push(Block::Text { text: crate::polish::original_block(&original) });
+        let mut user_message = Message::from_person(effective_prompt, said.as_str());
+        if !left.is_empty() {
+            user_message.content.push(Block::Text { text: format!("<background_commands>\nCommands the earlier run of this session had in the background:\n{}\n</background_commands>", left.join("\n")) });
+        }
+        if original.is_some() {
+            user_message.content.push(Block::Text { text: crate::polish::reading_block(prompt) });
         }
         // A session's first prompt carries the one-time workspace snapshot,
         // as its own block (the prompt text stays what was typed). Once in
         // the history it never changes, so it is cached like the rest.
         if self.depth == 0 && self.messages.is_empty() && crate::envsnap::enabled() {
-            let cwd = self.runtime.cwd.clone();
-            if let Ok(snapshot) = tokio::task::spawn_blocking(move || crate::envsnap::snapshot(&cwd)).await {
+            let (cwd, config) = (self.runtime.cwd.clone(), self.tool_context().config_dir);
+            let look = move || {
+                let snapshot = crate::envsnap::snapshot(&cwd);
+                match crate::here::known(&config) {
+                    Some(known) => snapshot.replace(crate::envsnap::ENV_CLOSE, &format!("{known}\n{}", crate::envsnap::ENV_CLOSE)),
+                    None => snapshot,
+                }
+            };
+            if let Ok(snapshot) = tokio::task::spawn_blocking(look).await {
                 user_message.content.push(Block::Text { text: snapshot });
             }
         }
-        // A piece of an earlier request is judged again only when it changes.
-        let shown_before = if self.depth == 0 { crate::judge::Held::next_request(&mut self.state.held.lock().unwrap()) } else { None };
+        if self.depth == 0 {
+            crate::judge::Held::next_request(&mut self.state.held.lock().unwrap());
+        }
         let mut method_used = None;
+        let mut early: Option<Early> = None;
         let mut looking: Option<crate::first_look::Looking> = None;
-        if self.depth == 0 && !prompt.trim_start().starts_with('<') {
-            // With or without a first look.
-            crate::apart::Apart::next_request(&mut self.state.apart.lock().unwrap());
+        // Whose target it is, when the request attacks one, is asked beside
+        // the work; what could try something waits for the answer.
+        let _whose = if self.depth == 0 { crate::scope::start(&self.tool_context(), &self.model, prompt, &self.messages) } else { None };
+        if self.depth == 0 && !instructions {
+            if self.messages.is_empty() {
+                let known = crate::memory::pointers::for_prompt(&self.tool_context(), prompt);
+                user_message.content.extend(known.map(|text| Block::Text { text }));
+            }
             // How similar work went well before, once.
             if self.runtime.loaded.settings.memory.limits().keep_methods {
                 if let Some(method) = crate::memory::methods::find(&crate::memory::methods::root(&self.runtime.config_dir), prompt) {
@@ -3270,13 +3718,42 @@ impl Agent {
                 }
             }
             if crate::first_look::enabled(&self.runtime.app_config) {
-                // A new request has its own list, or none.
-                *self.state.apart.lock().unwrap() = None;
-                looking = crate::first_look::start(&self.tool_context(), &self.model, prompt, &self.messages, self.window());
-                if let Some(look) = &mut looking {
-                    user_message.content.extend(look.opening(tx).await);
-                    // Whatever it starts with is sent with every request.
-                    crate::tools::picture::fit(&mut user_message.content);
+                if let Some(files) = crate::first_look::handed(&self.tool_context(), prompt).await {
+                    user_message.content.push(Block::Text { text: files });
+                }
+                if let Some(mut look) = crate::first_look::start(&self.tool_context(), &self.model, prompt, &self.messages, self.window()) {
+                    look.asked_as(request);
+                    early = self.begin_early(&user_message);
+                    let (reach, standing) = (self.runtime.provider.reach.clone(), Standing::default());
+                    // Nothing to look for on a server that is not there: the
+                    // answer's own call says so and waits for it.
+                    let found = {
+                        let wanted = look.wanted();
+                        let opening = reach.while_open(&self.model, look.opening(tx), |t| tell_trouble(tx, t));
+                        tokio::pin!(opening, wanted);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                found = &mut opening => break found.ok(),
+                                // Something is looked at: the answer is made with it.
+                                _ = &mut wanted, if early.is_some() => early = None,
+                                _ = Early::answered(&mut early) => break None,
+                                _ = standing.makes_way(self.with_person()) => {
+                                    early = None;
+                                    break None;
+                                }
+                            }
+                        }
+                    };
+                    if let Some(found) = found {
+                        if !found.is_empty() {
+                            early = None;
+                        }
+                        user_message.content.extend(found);
+                        // Whatever it starts with is sent with every request.
+                        crate::tools::picture::fit(&mut user_message.content);
+                        looking = Some(look);
+                    }
                 }
                 // What it loaded to work with what it found is worth one
                 // reading of the prompt: a tool out of sight is not used.
@@ -3288,17 +3765,18 @@ impl Agent {
             }
         }
         if self.depth == 0 {
-            self.prompt_states.push((user_message.prompt_text().trim().to_string(), self.harness_state()));
+            let shown = user_message.prompt_shown().unwrap_or_else(|| user_message.prompt_text().trim().to_string());
+            self.prompt_states.push((shown, self.harness_state()));
         }
         self.messages.push(user_message.clone());
         self.persist_message(&user_message);
         self.emit_tx(tx, AgentEvent::UserMessage(user_message));
-        crate::memory::episodes::record_user(&self.state, &self.runtime.cwd, &self.session_id, self.depth, prompt, false);
+        crate::memory::episodes::record_user(&self.state, &self.runtime.cwd, &self.session_id, self.depth, request, false);
         // A message to a live mission steers it: in the decision log for
-        // every agent. (Harness-written prompts start with a tag.)
-        if self.depth == 0 && !prompt.trim_start().starts_with('<') {
+        // every agent.
+        if self.depth == 0 && !instructions {
             if let Some(mission) = self.state.mission.lock().unwrap().as_mut().filter(|m| m.is_live()) {
-                mission.ext.record("message", "user", prompt);
+                mission.ext.record("message", "user", request);
             }
         }
 
@@ -3322,28 +3800,23 @@ impl Agent {
         let mut subtype = "success".to_string();
         let mut stop_reason: Option<String> = None;
         let mut reviewed_this_turn = false;
-        let mut rounds = Some(crate::judge::Rounds::after(shown_before));
-        let mut judging: Option<crate::judge::Judging> = None;
-        let mut watching: Option<crate::apart::Beside> = None;
-        // What was seen and said at a finish, and the answer it was about.
         let turn_began = std::time::SystemTime::now();
-        // Whether figures from nowhere were spoken of.
-        let mut unseen_told = false;
-        // Whether the one text for the person was asked for.
-        let mut made_whole = false;
         self.asked_at = Some(std::time::Instant::now());
+        // The last reply before the run is ended from outside.
+        let mut time_up = false;
         let mut told: std::collections::BTreeSet<String> = Default::default();
-        let mut told_unseen = false;
-        let mut answer: Option<String> = None;
-        // What came in since: word about it, or news from outside.
-        let mut since = crate::last_word::Since::Check;
-        // How long the answer may wait for checks, and what they raised.
-        let mut checking_time: Option<crate::last_word::Checking> = None;
-        let mut raised: Vec<String> = Vec::new();
+        let mut came_between = false;
+        // What the person was told while the work was not over: something was
+        // awaited, or came up after an answer. Only a reply given with
+        // nothing awaited, no call meant and nothing cut off ends the turn.
+        let mut heard: Option<crate::last_word::Said> = None;
+        // It was told how to make a call: the next one counts as one.
+        let mut told_to_call = false;
+        // What was heard speaks of a call that was never made.
+        let mut unmade = false;
         // The pieces of a long reply so far.
         let mut said = String::new();
         let mut review_after = false;
-        let mut look_after: Option<std::time::Duration> = None;
         let mut citations_checked = false;
         let turn_start = self.messages.len();
         let mut mission_nudges = 0usize;
@@ -3367,10 +3840,12 @@ impl Agent {
             .unwrap_or(false);
         let mut criteria_met = self.criteria_met();
         let mut empty_response_retries = 0usize;
-        let mut only_thought = false;
+        // Replies in a row that were only thought, and whether the last went back.
+        let mut only_thought = (0, false);
         let mut overflow_recoveries = 0usize;
         let lane = if self.depth == 0 { crate::models::Lane::Main } else { crate::models::Lane::Agent };
 
+        let mut stopped = false;
         loop {
             if turns >= max_turns {
                 subtype = "error_max_turns".to_string();
@@ -3399,73 +3874,57 @@ impl Agent {
                 }
             }
             self.join_readings(tx);
+            // Work that something the person writes comes into, between two
+            // steps: answering them is not the end of it.
+            let mid_work = self.messages.last().is_some_and(|m| m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })));
             if self.inject_steered_messages(tx) {
+                came_between |= mid_work;
                 // What comes next is said to the person.
-                answer = None;
-                checking_time = None;
+                heard = None;
             }
-            // An answer that is there is not held back for long.
-            if let Some(time) = checking_time.as_mut().filter(|_| answer.is_some()) {
-                match time.wait() {
-                    crate::last_word::Wait::GoesOn => {}
-                    crate::last_word::Wait::Told => self.push_harness_message(tx, crate::last_word::time_is_up()),
-                    crate::last_word::Wait::Over => {
-                        let before = answer.take().unwrap_or_default();
-                        final_text = if self.output_schema.is_some() { before } else { crate::last_word::with_open_points(&before, &raised) };
+            // `/provider`, `/model` and the like, typed meanwhile.
+            while let Some(line) = self.with_person().then(crate::input::take_setup_command).flatten() {
+                self.emit_tx(tx, AgentEvent::PromptActive(true));
+                crate::interactive::set_up_now(self, &line);
+                self.emit_tx(tx, AgentEvent::PromptActive(false));
+                swarm::prepare(&self.runtime.provider.config, &self.model);
+            }
+            self.inject_agent_reports(tx);
+            // Whose target it is, once that is known.
+            if self.depth == 0 {
+                match crate::scope::news(&self.tool_context()).await {
+                    Some(crate::scope::Way::Stop(answer)) => {
+                        let message = Message::assistant_text(answer.clone());
+                        self.messages.push(message.clone());
+                        self.persist_message(&message);
+                        self.emit_tx(tx, AgentEvent::TextDelta(answer.clone()));
+                        self.emit_tx(tx, AgentEvent::AssistantMessage(message));
+                        final_text = answer;
+                        stopped = true;
                         break;
                     }
+                    Some(crate::scope::Way::On(note)) if !note.is_empty() => self.push_harness_message(tx, note),
+                    _ => {}
                 }
-            }
-            // A blind judge looks at each version while the work goes on.
-            if self.depth == 0 {
-                let mut heard = false;
-                if judging.as_ref().is_some_and(|j| j.is_finished()) {
-                    if let Some(j) = judging.take() {
-                        heard = self.hear_judge(tx, j, &mut rounds).await;
-                    }
-                }
-                // So does somebody who holds it against the best of its kind.
-                // One thing at a time is said, the biggest.
-                if !heard && watching.as_ref().is_some_and(|w| w.is_finished()) {
-                    watching = None;
-                    if let Some(said) = crate::apart::between(&self.tool_context()).await {
-                        self.emit_tx(tx, AgentEvent::Notice("Somebody looked at the version just tried: the one biggest thing goes to the maker.".into()));
-                        self.messages.push(said.clone());
-                        self.persist_message(&said);
-                        self.emit_tx(tx, AgentEvent::UserMessage(said));
-                    }
-                }
-                let ctx = self.tool_context();
-                if judging.is_none() && rounds.as_ref().is_some_and(|r| r.open() && crate::judge::waiting(&ctx, r)) {
-                    judging = rounds.take().map(|r| crate::judge::beside(ctx.clone(), self.model.clone(), r));
-                }
-                if watching.is_none() && crate::witness::enabled(&self.runtime.app_config) && crate::apart::waiting(&ctx, turn_began) && crate::witness::tried(&self.runtime.cwd, self.messages[turn_start.min(self.messages.len())..].iter()) {
-                    watching = Some(crate::apart::beside(ctx, self.model.clone(), prompt.to_string(), turn_began));
-                }
-            }
-            if let Some(news) = self.inject_agent_reports(tx) {
-                since = news;
             }
             // What the first look finds after the start. Work that is ahead
             // of it waits here once, before anything is built on a guess.
             if let Some(look) = looking.as_mut() {
                 if turns > 0 {
                     look.under_way();
-                    self.unless_steered(look.real()).await;
-                    self.inject_steered_messages(tx);
+                    in_time!(self, self.unless_steered(look.real()), None);
+                    came_between |= self.inject_steered_messages(tx) && mid_work;
                 }
                 let step = self.messages.iter().rev().find(|m| m.role == "assistant").map(step_text).unwrap_or_default();
-                if let Some(message) = look.news(tx, Some(&step)) {
+                if let Some(message) = look.news(tx, &step) {
                     self.push_found(tx, message);
-                    since = crate::last_word::Since::Report;
                 }
                 if look.over() {
                     looking = None;
                 }
             }
-            if self.inject_talk(tx).await && since == crate::last_word::Since::Check {
-                since = crate::last_word::Since::Event;
-            }
+            self.meet_late_tools(tx);
+            self.inject_talk(tx).await;
             // A steer can cut a lend short; take the slot back before the
             // next model call (a no-op while it is held).
             if let Some(slot) = &self.slot {
@@ -3506,21 +3965,32 @@ impl Agent {
                 let summarized = outcome.as_deref().ok().and_then(compacted_count).unwrap_or(0);
                 self.emit_tx(tx, AgentEvent::Compacted { summarized });
             }
-            if let Err(err) = self.maybe_compact(tx).await {
+            let reach = self.runtime.provider.reach.clone();
+            if let Err(err) = reach.telling(self.maybe_compact(tx), |t| tell_trouble(tx, t)).await {
                 self.emit_tx(tx, AgentEvent::Notice(format!("Compaction warning: {err:#}")));
+            }
+            // Soon nobody can read anything any more: what is there is told now.
+            if !time_up && self.state.clock.work_left().is_some_and(|left| left.is_zero()) {
+                // A helper's report would come too late to be used.
+                if self.depth > 0 {
+                    break;
+                }
+                crate::tools::behind::stop_own(&self.state);
+                self.push_harness_message(tx, crate::clock::time_is_up(&self.state, &self.runtime.cwd, heard.as_ref().is_some_and(|h| h.stays())));
+                time_up = true;
             }
             let state = self.live_state_text();
             self.live.tell(&self.messages, &state);
             let request = self.build_request();
             let tx_for_delta = tx.clone();
-            // A reply to a check is shown once it is known to be for the person.
-            let checking = answer.is_some();
             // Tool-call markup a local model writes as text never reaches the
             // screen; it is turned into real calls below.
             let markup_filter = Arc::new(std::sync::Mutex::new(crate::textcalls::StreamFilter::default()));
             let filter_for_delta = markup_filter.clone();
             self.streamed_reply.lock().unwrap().clear();
             let streamed = self.streamed_reply.clone();
+            let kept = self.history_log().filter(|_| self.unsaved.is_none()).map(crate::sessions::ReplyLog::start);
+            let kept_before = kept.clone();
             let on_delta = move |delta: Delta| match delta {
                 Delta::Text(text) => {
                     let shown = filter_for_delta.lock().unwrap().push(&text);
@@ -3529,9 +3999,10 @@ impl Agent {
                     let held = text.chars().count().saturating_sub(shown.chars().count());
                     if !shown.is_empty() {
                         streamed.lock().unwrap().push_str(&shown);
-                        if !checking {
-                            event_tx(&tx_for_delta, AgentEvent::TextDelta(shown));
+                        if let Some(kept) = &kept {
+                            kept.lock().unwrap().push(&shown);
                         }
+                        event_tx(&tx_for_delta, AgentEvent::TextDelta(shown));
                     }
                     if held > 0 {
                         event_tx(&tx_for_delta, AgentEvent::ToolInputDelta(held));
@@ -3540,26 +4011,29 @@ impl Agent {
                 Delta::ToolInput(chars) => event_tx(&tx_for_delta, AgentEvent::ToolInputDelta(chars)),
                 Delta::Thinking(text) => event_tx(&tx_for_delta, AgentEvent::ThinkingDelta(text)),
             };
+            let standing = Arc::new(Standing::default());
+            let on_delta = {
+                let standing = standing.clone();
+                move |delta: Delta| {
+                    standing.set(true, false);
+                    on_delta(delta)
+                }
+            };
             let tx_for_retry = tx.clone();
+            let standing_now = standing.clone();
             let filter_for_retry = markup_filter.clone();
             let streamed_before = self.streamed_reply.clone();
             let on_retry = move |retry: crate::provider::RetryStatus| {
+                standing_now.set(false, true);
+                crate::input::look_again();
                 if retry.discarded_partial {
                     filter_for_retry.lock().unwrap().reset();
                     streamed_before.lock().unwrap().clear();
+                    if let Some(kept) = &kept_before {
+                        kept.lock().unwrap().restart();
+                    }
                 }
-                event_tx(
-                    &tx_for_retry,
-                    AgentEvent::Retrying {
-                        attempt: retry.attempt,
-                        max_retries: retry.max_retries,
-                        delay_ms: retry.delay.as_millis() as u64,
-                        reason: retry.reason,
-                        error: retry.error,
-                        status: retry.status,
-                        discarded_partial: retry.discarded_partial,
-                    },
-                )
+                event_tx(&tx_for_retry, retrying(retry))
             };
             let api_started = Instant::now();
             // Messages the user sends mid-turn never cut a response or a tool
@@ -3567,19 +4041,33 @@ impl Agent {
             // its next step.
             // Between two steps the next result says more than more thought.
             let after_a_result = self.messages.last().is_some_and(|m| m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })));
-            let effort = if only_thought { Some(crate::models::Effort::Low) } else { self.runtime.provider.models.resolve(&self.model).profile.effort.step(after_a_result) };
-            let options = crate::models::CallOptions { effort, ..crate::models::CallOptions::lane(lane) };
-            let response = self.runtime.provider.stream_with_options(&request, options, &on_delta, &on_retry).await;
+            let effort = if only_thought.0 > 0 { Some(crate::models::Effort::Low) } else { self.runtime.provider.models.resolve(&self.model).profile.effort.step(after_a_result) };
+            let options = crate::models::CallOptions { effort, no_thought: only_thought.0 > usize::from(only_thought.1), ..crate::models::CallOptions::lane(lane) };
+            let early = early.take().filter(|e| e.messages == request.messages.len() && e.model == request.model);
+            let ask = async {
+                match early {
+                    Some(early) => early.listen(&on_delta, &on_retry).await,
+                    None => self.runtime.provider.stream_with_options(&request, options, &on_delta, &on_retry).await,
+                }
+            };
+            let response = tokio::select! {
+                response = ask => response,
+                // The time for work is over: there is one more reply, for the person.
+                _ = self.state.clock.work_over(), if !time_up => continue,
+                // Asked again when the command is done.
+                _ = standing.makes_way(self.with_person()) => continue,
+            };
             api_ms += api_started.elapsed().as_millis() as u64;
+            self.state.clock.note_step(api_started.elapsed());
             self.state.memory.note_request();
             let held = markup_filter.lock().unwrap().finish();
             let profile = self.runtime.provider.profile(&self.model);
             let calls = &profile.profile.calls;
             let mut recovered = Recovered::None;
             let response = response.map(|mut r| {
-                recovered = Self::recover_tool_calls(&mut r, &request.tools, calls.recover_from_reasoning);
+                recovered = Self::recover_tool_calls(&mut r, &request.tools, calls.recover_from_reasoning, std::mem::take(&mut told_to_call));
                 // Held text that was not a call after all is shown now.
-                if recovered == Recovered::None && !held.is_empty() && !checking {
+                if recovered == Recovered::None && !held.is_empty() {
                     self.emit_tx(tx, AgentEvent::TextDelta(held.clone()));
                 }
                 r
@@ -3673,13 +4161,22 @@ impl Agent {
                         )),
                     );
                     // Thought until the room for the reply was used up: the
-                    // same question again brings the same thought. The model
-                    // is told, gets the end of it back, and thinks less.
+                    // same question again brings the same thought. It goes
+                    // back, and the next reply goes on from it with little
+                    // new thought; where it cannot, or that was not enough,
+                    // with none. So the output limit takes nothing from the
+                    // model: it only says when a thought is first acted on.
                     if response.stop_reason == "max_tokens" {
-                        if !only_thought {
-                            self.push_harness_message(tx, only_thought_message(&response.content));
+                        let signed = signed_thought(&response.content);
+                        only_thought = (only_thought.0 + 1, !signed.is_empty());
+                        if only_thought.1 {
+                            let message = Message::assistant_blocks(signed);
+                            self.messages.push(message.clone());
+                            self.persist_message(&message);
+                            self.push_harness_message(tx, only_thought_message(&response.content, None));
+                        } else if only_thought.0 == 1 {
+                            self.push_harness_message(tx, only_thought_message(&response.content, Some(self.window() / 2)));
                         }
-                        only_thought = true;
                     }
                     continue;
                 }
@@ -3690,7 +4187,7 @@ impl Agent {
                 break;
             }
             empty_response_retries = 0;
-            only_thought = false;
+            only_thought = (0, false);
 
             // A name slightly off (case, a namespace, a leaked template
             // token, a common alias) is the tool it plainly means; arguments
@@ -3759,30 +4256,29 @@ impl Agent {
             self.messages.push(assistant_message.clone());
             self.persist_message(&assistant_message);
             self.streamed_reply.lock().unwrap().clear();
-            // After a check the person gets the answer that was there or the
-            // one put right, never what was said to whoever checked.
-            let mut settled: Option<(crate::last_word::Goes, String)> = None;
-            if let Some(before) = answer.as_ref().filter(|_| tool_uses.is_empty() && response.stop_reason != "max_tokens") {
-                let after = format!("{said}{}", response.text());
-                let whole = self.output_schema.as_ref().map(|schema| {
-                    let fits = |text: &str| serde_json::from_str::<Value>(text.trim()).is_ok_and(|v| crate::schema::validate(schema, &v).is_ok());
-                    (fits(before), fits(&after))
-                });
-                let worked = crate::last_word::worked_since(&self.messages);
-                let goes = crate::last_word::which(&self.runtime.provider, &self.model, before, &after, since, worked, whole).await;
-                settled = Some((goes, goes.text(before, &after)));
-            }
-            if settled.as_ref().is_none_or(|(goes, _)| *goes == crate::last_word::Goes::After || (*goes == crate::last_word::Goes::Both && made_whole)) {
-                self.emit_tx(
-                    tx,
-                    AgentEvent::AssistantMeta {
-                        model: response.model.clone(),
-                        stop_reason: response.stop_reason.clone(),
-                        usage: response.usage.clone(),
-                    },
-                );
-                self.emit_tx(tx, AgentEvent::AssistantMessage(assistant_message));
-            }
+            // All the person has been told, should the turn go on from here.
+            let so_far = {
+                let reply = format!("{said}{}", response.text());
+                match &heard {
+                    Some(h) => {
+                        // Of two texts in a form that was asked for, one goes out.
+                        let fits = |schema: &Value, text: &str| serde_json::from_str::<Value>(text.trim()).is_ok_and(|v| crate::schema::validate(schema, &v).is_ok());
+                        h.then(&reply, self.output_schema.as_ref().map(|schema| (fits(schema, &h.text), fits(schema, &reply))))
+                    }
+                    None => reply,
+                }
+            };
+            let whole = heard.as_ref().is_some_and(|h| h.whole);
+            let told_them = |text: String| if whole { crate::last_word::Said::answer(text) } else { crate::last_word::Said::meanwhile(text) };
+            self.emit_tx(
+                tx,
+                AgentEvent::AssistantMeta {
+                    model: response.model.clone(),
+                    stop_reason: response.stop_reason.clone(),
+                    usage: response.usage.clone(),
+                },
+            );
+            self.emit_tx(tx, AgentEvent::AssistantMessage(assistant_message));
             if tool_uses.iter().any(|(_, name, _)| name == "ContextStatus") {
                 let usage = &response.usage;
                 let measured = (usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens + usage.output_tokens) as usize;
@@ -3790,62 +4286,58 @@ impl Agent {
                 crate::tools::context_tools::publish(&self.session_id, &self.messages, used, self.window(), turns);
             }
 
+            if time_up {
+                if !tool_uses.is_empty() {
+                    self.repair_dangling_tool_uses("Not run: the time for this run is over.");
+                }
+                final_text = so_far;
+                heard = None;
+                if final_text.trim().is_empty() {
+                    final_text = crate::clock::cut_short(&self.runtime.cwd, turn_began);
+                }
+                stop_reason = Some(response.stop_reason.clone());
+                break;
+            }
             if !tool_uses.is_empty() {
                 said.clear();
-            } else {
-                since = crate::last_word::Since::Check;
+                came_between = false;
+                // It spoke of a call that was never made, and now is.
+                if std::mem::take(&mut unmade) {
+                    heard = None;
+                }
             }
             if tool_uses.is_empty() {
+                unmade = false;
                 if self.inject_steered_messages(tx) {
-                    answer = None;
+                    heard = None;
                     continue;
                 }
                 if self.talk_has_new() {
-                    if let Some((_, text)) = settled {
-                        answer = Some(text);
-                    }
+                    heard = told_them(so_far);
+                    said.clear();
                     continue;
                 }
                 // A daemon agent done for now with waits registered sleeps
                 // on them instead of being told to keep going.
                 if crate::daemon::should_park(&self.state, self.depth, true) {
-                    answer = None;
-                    final_text = settled.map_or_else(|| response.text(), |(_, text)| text);
+                    heard = None;
+                    final_text = so_far;
                     stop_reason = Some(response.stop_reason.clone());
                     break;
                 }
-                // Nor is it done without having seen the real thing, or, for
-                // something made, what it is held against.
-                if let Some(mut look) = looking.take() {
-                    if look.waits() {
-                        self.emit_tx(tx, AgentEvent::Checking("Waiting for the real thing to hold this against".into()));
-                    }
-                    let more = self.unless_steered(look.last()).await;
-                    if self.inject_steered_messages(tx) {
-                        looking = Some(look);
-                        continue;
-                    }
-                    if let Some(message) = more.filter(|more| *more).and_then(|_| look.news(tx, None)) {
-                        self.push_found(tx, message);
-                        let meanwhile = format!("{}{}", std::mem::take(&mut said), response.text());
-                        if !meanwhile.trim().is_empty() && !crate::witness::stands(&meanwhile) {
-                            answer = Some(meanwhile);
-                        }
-                        since = crate::last_word::Since::Report;
-                        looking = Some(look).filter(|l| !l.over());
-                        continue;
-                    }
-                }
                 // Not done while background agents still run: wait (lending the
                 // slot) for the next report, deliver it, and keep going.
-                if self.await_background_reports(tx).await {
-                    // What was said meanwhile is the answer, unless the
-                    // report changes it.
-                    let meanwhile = format!("{}{}", std::mem::take(&mut said), response.text());
-                    let meanwhile = settled.map_or(meanwhile, |(_, text)| text);
-                    if !meanwhile.trim().is_empty() && !crate::witness::stands(&meanwhile) {
-                        self.push_harness_message(tx, format!("{REPORT_OPEN}\nThe person has your last message. A report you were waiting for follows. If it changes something, put that right and give the full answer again. If it changes nothing, reply with only OK.\n</report_after_answer>"));
-                        answer = Some(meanwhile);
+                let more = in_time!(self, self.await_background_reports(tx), {
+                    heard = told_them(so_far);
+                    said.clear();
+                    continue
+                });
+                if more {
+                    heard = told_them(so_far);
+                    said.clear();
+                    if let Some(h) = &heard {
+                        let text = h.go_on();
+                        self.push_harness_message(tx, text);
                     }
                     continue;
                 }
@@ -3857,21 +4349,40 @@ impl Agent {
                     self.push_harness_message(tx, format!("{CUT_OFF_OPEN}\nYour reply reached the output limit and stops in the middle; the person has everything up to there. Go on exactly where it stops, in the middle of the sentence if need be: no introduction, nothing twice.\n</reply_cut_off>"));
                     continue;
                 }
+                if std::mem::take(&mut came_between) && response.stop_reason != "max_tokens" {
+                    // What they were told belongs to the way there.
+                    heard = told_them(so_far);
+                    said.clear();
+                    self.push_harness_message(tx, format!("{GO_ON_OPEN}\nThe person has your answer to what they wrote in between. The work it came into was not finished at that moment: go on with it now, from the next step. If it is finished, or they ended or replaced it, reply with only OK.\n</work_goes_on>"));
+                    continue;
+                }
                 final_text = format!("{}{piece}", std::mem::take(&mut said));
-                if let Some(before) = answer.take() {
-                    // News for the person, but not their answer: they get one
-                    // text, and only the maker can write it.
-                    if !made_whole && matches!(settled, Some((crate::last_word::Goes::Both, _))) {
-                        made_whole = true;
-                        self.push_harness_message(tx, crate::last_word::one_text());
-                        answer = Some(before);
+                if heard.take().is_some() {
+                    final_text = so_far;
+                }
+                // Nor when it wrote a call down instead of making it.
+                if let Some(call) = crate::textcalls::left_alone(&final_text, &self.definitions(false)).map(|tool| crate::last_word::call_not_run(&tool)) {
+                    if told.insert(call.clone()) {
+                        self.push_harness_message(tx, call);
+                        (told_to_call, unmade) = (true, true);
+                        heard = told_them(std::mem::take(&mut final_text));
                         continue;
                     }
-                    final_text = settled.map_or(before, |(_, text)| text);
                 }
-                let mut time = *checking_time.get_or_insert_with(|| crate::last_word::Checking::new(self.work_took.unwrap_or_else(|| turn_began.elapsed().unwrap_or_default()), self.check_least));
-                time.round = false;
-                checking_time = Some(time);
+                // A command it waited for goes on: the work is not over. And a
+                // result the person cannot find did not reach them: the answer
+                // stands, and where the result is now comes after it.
+                let ends_too = self.depth == 0 && !self.interactive && !self.state.daemon.in_daemon();
+                let running = crate::tools::behind::still_running(&self.tool_context(), ends_too).into_iter().find(|r| told.insert(r.clone()));
+                // All sessions of the person's have one scratch folder above theirs.
+                let scratch = crate::permissions::scratch_dir().filter(|_| self.depth == 0 && running.is_none()).map(|s| s.parent().filter(|p| p.to_string_lossy().contains("meccha")).unwrap_or(s));
+                let lost = scratch.and_then(|s| crate::last_word::out_of_sight(&self.runtime.cwd, s, &final_text, turn_began)).filter(|l| told.insert(l.clone()));
+                if running.is_some() || lost.is_some() {
+                    let text = std::mem::take(&mut final_text);
+                    heard = if running.is_some() { told_them(text) } else { crate::last_word::Said::answer(text) };
+                    self.push_harness_message(tx, running.or(lost).unwrap_or_default());
+                    continue;
+                }
                 stop_reason = Some(response.stop_reason.clone());
                 if response.stop_reason == "max_tokens" {
                     let note = cut_off_note(self.runtime.max_tokens);
@@ -3882,35 +4393,11 @@ impl Agent {
                         final_text.push_str(&format!("\n\n[{note}]"));
                     }
                 }
-                // Held against what Meccha saw happen: facts, each once, also
-                // in a mission: that is where the big things are made.
-                if time.open() && crate::witness::enabled(&self.runtime.app_config) {
-                    // What Meccha added to a helper's brief is not part of
-                    // the request.
-                    let asked = prompt.split(crate::memory::pointers::HEADING).next().unwrap_or(prompt).to_string();
-                    let (cwd, turn) = (self.runtime.cwd.clone(), self.messages.clone());
-                    // The same failure under another command is the same news:
-                    // said again and again it kept a turn going without end.
-                    let last_failure = last_failed_outcome(&turn[turn_start.min(turn.len())..]);
-                    let stated = if unseen_told || self.output_schema.is_some() { String::new() } else { final_text.clone() };
-                    let (seen, unseen) = tokio::task::spawn_blocking(move || (crate::witness::facts(&cwd, &asked, &turn, turn_start, turn_began), crate::unseen::in_answer(&turn, turn_start, &stated))).await.unwrap_or_default();
-                    unseen_told |= !unseen.is_empty();
-                    let written = crate::textcalls::left_alone(&final_text, &self.definitions(false)).map(|tool| format!("The reply has a call of {tool} written between sentences. Written that way nothing was run. To run it, make the call by itself, as the last thing in a reply, and wait for its result."));
-                    let new: Vec<String> = written.into_iter().chain(seen).chain((!unseen.is_empty()).then(|| crate::unseen::fact(&unseen))).filter(|f| told.insert(if f.starts_with("The last command failed") { last_failure.clone() } else { f.clone() })).collect();
-                    if !new.is_empty() {
-                        self.emit_tx(tx, AgentEvent::Notice(format!("Checked against what happened: {}", new.join(" "))));
-                        self.push_harness_message(tx, crate::witness::message(&new, &time.note()));
-                        checking_time = Some(time);
-                        raised = new;
-                        answer = Some(std::mem::take(&mut final_text));
-                        continue;
-                    }
-                }
-                if let Some(feedback) = time.open().then(|| self.citation_correction(&final_text, &mut citations_checked)).flatten() {
+                if let Some(feedback) = self.citation_correction(&final_text, &mut citations_checked) {
                     self.messages.push(feedback.clone());
                     self.persist_message(&feedback);
                     self.emit_tx(tx, AgentEvent::UserMessage(feedback));
-                    answer = Some(std::mem::take(&mut final_text));
+                    heard = crate::last_word::Said::answer(std::mem::take(&mut final_text));
                     continue;
                 }
                 let stop = self
@@ -3935,72 +4422,15 @@ impl Agent {
                 }
                 if stop.denied() && stop_hook_blocks < 2 {
                     stop_hook_blocks += 1;
-                    let feedback = Message::user_text(format!(
+                    let feedback = Message::from_meccha(format!(
                         "<stop_hook_feedback>\nStop hook feedback: {}\nAddress this before finishing.\n</stop_hook_feedback>",
                         stop.denial_reason()
                     ));
                     self.messages.push(feedback.clone());
                     self.persist_message(&feedback);
                     self.emit_tx(tx, AgentEvent::UserMessage(feedback));
-                    answer = Some(std::mem::take(&mut final_text));
-                    // The person's own hook asks for work, which takes its time.
-                    checking_time = None;
+                    heard = crate::last_word::Said::answer(std::mem::take(&mut final_text));
                     continue;
-                }
-                // What was made beside real ones is shown to a blind judge
-                // first; work that is picked out goes back with the reasons.
-                // A version nobody changed since is the maker's last word.
-                if let Some(j) = judging.take().filter(|_| time.open_to_judge()) {
-                    if self.hear_judge(tx, j, &mut rounds).await {
-                        checking_time = checking_time.map(crate::last_word::Checking::in_round);
-                        answer = Some(std::mem::take(&mut final_text));
-                        continue;
-                    }
-                }
-                if self.depth == 0 && !self.todos_open() {
-                    if let Some(rounds) = rounds.as_mut().filter(|r| r.open() && time.open_to_judge()) {
-                        let ctx = self.tool_context();
-                        if let Some(now) = crate::judge::judge(&ctx, &self.model, rounds, false).await {
-                            let again = if now.picked { Some(crate::judge::feedback(&ctx, &now, rounds, false).await) } else { None };
-                            if again.is_some() && self.tell_verdict(tx, &now, again) {
-                                checking_time = checking_time.map(crate::last_word::Checking::in_round);
-                                answer = Some(std::mem::take(&mut final_text));
-                                continue;
-                            }
-                        }
-                    }
-                    if let Some(rounds) = rounds.as_mut().filter(|_| time.open_to_judge()) {
-                        if let Some(all) = crate::judge::versions(&self.tool_context(), rounds).await {
-                            self.messages.push(all.clone());
-                            self.persist_message(&all);
-                            self.emit_tx(tx, AgentEvent::UserMessage(all));
-                            answer = Some(std::mem::take(&mut final_text));
-                            continue;
-                        }
-                    }
-                }
-                // Then against what sets the best of its kind apart, which was
-                // named before the work and is long out of sight by now.
-                // With a person at the prompt it starts once they have the
-                // answer (`look_alongside`), so they never wait for it.
-                let looks = time.open_to_look() && self.depth == 0 && !self.todos_open() && stop_reason.as_deref() != Some("max_tokens") && crate::witness::enabled(&self.runtime.app_config);
-                look_after = (looks && self.reviews_alongside(mission_done_at_start)).then(|| time.left());
-                if looks && look_after.is_none() {
-                    if let Some(look) = watching.take() {
-                        let _ = tokio::time::timeout(time.left(), look.finish(&self.tool_context(), turn_began)).await;
-                    }
-                    let checked = crate::apart::check(&self.tool_context(), &self.model, prompt, &final_text, turn_began, time.left(), crate::apart::When::Before).await;
-                    if let Some(crate::apart::Checked { mut said, raised: points, .. }) = checked {
-                        said.content.push(Block::Text { text: format!("{REPORT_OPEN}{}\n</report_after_answer>", time.note()) });
-                        checking_time = Some(time);
-                        raised = points;
-                        self.emit_tx(tx, AgentEvent::Notice("Held against what sets the best of its kind apart: what is missing goes back before it is handed over.".into()));
-                        self.messages.push(said.clone());
-                        self.persist_message(&said);
-                        self.emit_tx(tx, AgentEvent::UserMessage(said));
-                        answer = Some(std::mem::take(&mut final_text));
-                        continue;
-                    }
                 }
                 // Auto-review: once per user turn, when the model is about to
                 // finish a turn that changed two or more files and no todo is
@@ -4008,7 +4438,7 @@ impl Agent {
                 // With a person at the prompt it starts once the turn is over
                 // (`side_review`), so they never wait for it.
                 review_after = self.runtime.auto_verify && !self.todos_open() && self.reviews_alongside(mission_done_at_start);
-                if time.open() && self.runtime.auto_verify && self.depth == 0 && !review_after && !reviewed_this_turn && !self.todos_open() {
+                if self.runtime.auto_verify && self.depth == 0 && !review_after && !reviewed_this_turn && !self.todos_open() {
                     let job = self.review_job(prompt, turn_start);
                     // The review reads a diff: outside version control there
                     // is none, and the files are usually scratch work or
@@ -4016,19 +4446,19 @@ impl Agent {
                     if job.files.len() >= 2 && in_git_work_tree(&self.runtime.cwd) {
                         reviewed_this_turn = true;
                         // A clean review needs no reply: the turn is done.
-                        let report = tokio::time::timeout(time.left(), self.run_auto_review(tx, &job)).await.ok().flatten();
+                        let report = in_time!(self, self.run_auto_review(tx, &job), None);
                         if let Some(report) = report {
                             // Tagged as injected context: transcripts show it
                             // as a system note, never as something the user typed.
-                            let feedback = Message::user_text(format!(
-                                "<auto_verify>\nAuto-review findings: an isolated code-reviewer subagent checked the {} files changed this turn. Fix only defects that are real, with the smallest change; skip any that are mistaken. Do not widen the scope or rewrite: when the fixes are done, finish.\n\n{}\n</auto_verify>",
+                            let feedback = Message::from_meccha(format!(
+                                "<auto_verify>\nAuto-review findings: an isolated code-reviewer subagent checked the {} files changed this turn. Fix only defects that are real, with the smallest change; skip any that are mistaken. Do not widen the scope or rewrite. The person has your answer, and what you write now comes after it: say in a sentence or two what you put right. If nothing had to be, reply with only OK.\n\n{}\n</auto_verify>",
                                 job.files.len(),
                                 report.trim()
                             ));
                             self.messages.push(feedback.clone());
                             self.persist_message(&feedback);
                             self.emit_tx(tx, AgentEvent::UserMessage(feedback));
-                            answer = Some(std::mem::take(&mut final_text));
+                            heard = crate::last_word::Said::answer(std::mem::take(&mut final_text));
                             continue;
                         }
                     }
@@ -4045,7 +4475,7 @@ impl Agent {
                     if !errors.is_empty() {
                         if schema_retries < 2 {
                             schema_retries += 1;
-                            let feedback = Message::user_text(format!(
+                            let feedback = Message::from_meccha(format!(
                                 "Your final response did not match the required JSON Schema.\nErrors:\n- {}\n\nReturn ONLY a valid JSON value that fully satisfies the schema. Do not use Markdown fences or add prose. If you still need to change files or gather evidence, use tools before producing the final JSON.",
                                 errors.join("\n- ")
                             ));
@@ -4076,7 +4506,7 @@ impl Agent {
                         .await
                     {
                         MissionGateAction::Continue(feedback) => {
-                            let feedback = Message::user_text(self.before_continue(tx, feedback).await);
+                            let feedback = Message::from_meccha(self.before_continue(tx, feedback).await);
                             self.messages.push(feedback.clone());
                             self.persist_message(&feedback);
                             self.emit_tx(tx, AgentEvent::UserMessage(feedback));
@@ -4106,23 +4536,16 @@ impl Agent {
             let (mut result_blocks, stopped) = if runnable.is_empty() {
                 (Vec::new(), false)
             } else {
-                // A command that takes longer than an answer may wait is cut
-                // short. With a person at the prompt they decide.
-                let limit = checking_time.filter(|_| answer.is_some() && !self.interactive).map(|time| time.left());
-                match limit {
-                    None => self.execute_tool_batch(tx, &runnable).await,
-                    Some(limit) => match tokio::time::timeout(limit, self.execute_tool_batch(tx, &runnable)).await {
-                        Ok(done) => done,
-                        Err(_) => {
-                            self.repair_dangling_tool_uses("Stopped: it takes longer than the finished answer may wait.");
-                            continue;
-                        }
-                    },
-                }
+                let done = in_time!(self, async { Some(self.execute_tool_batch(tx, &runnable).await) }, None);
+                let Some(done) = done else {
+                    self.repair_dangling_tool_uses("Not finished: the time for this run is over.");
+                    continue;
+                };
+                done
             };
             for (id, name, input) in &blocked {
                 let detail = input.get(crate::provider::INCOMPLETE_ARGS_KEY).and_then(Value::as_str).unwrap_or("");
-                let kept = partial.as_deref().filter(|_| name == "Write" && Some(id) == last_id.as_ref()).and_then(|raw| kept_part(&self.session_dir, raw)).unwrap_or_default();
+                let kept = partial.as_deref().filter(|_| Some(id) == last_id.as_ref()).and_then(|raw| kept_part(&self.session_dir, name, raw)).unwrap_or_default();
                 let output = format!("{}{kept}", incomplete_call_message(cut_off, self.runtime.max_tokens, detail));
                 self.emit_tx(tx, AgentEvent::ToolStart { id: id.clone(), name: name.clone(), input: json!({}) });
                 self.emit_tx(
@@ -4141,17 +4564,7 @@ impl Agent {
                 subtype = "interrupted".to_string();
                 break;
             }
-            let mut tool_message = Message::user_blocks(result_blocks);
-            // A lot built on something nobody has opened is said once, here,
-            // where it costs no call.
-            if !told_unseen && tool_uses.iter().any(|(_, name, _)| matches!(name.as_str(), "Write" | "Edit" | "MultiEdit" | "SymbolEdit")) && crate::witness::enabled(&self.runtime.app_config) {
-                let turn = self.messages[turn_start.min(self.messages.len())..].iter().chain([&tool_message]);
-                let unseen = crate::witness::not_opened_yet(&self.runtime.cwd, turn);
-                if let (Some(unseen), Some(Block::ToolResult { content, .. })) = (unseen, tool_message.content.iter_mut().rev().find(|b| matches!(b, Block::ToolResult { .. }))) {
-                    content.push_str(&format!("\n\n{unseen}"));
-                    told_unseen = true;
-                }
-            }
+            let tool_message = Message::user_blocks(result_blocks);
             self.messages.push(tool_message.clone());
             self.persist_message(&tool_message);
             self.emit_tx(tx, AgentEvent::UserMessage(tool_message));
@@ -4208,16 +4621,23 @@ impl Agent {
             }
         }
 
-        // It ended while something was still held against an answer that was
-        // there: that answer is what there is, with why it was not finished.
-        if let Some(before) = answer.take().filter(|a| !a.trim().is_empty() && subtype != "interrupted") {
-            if subtype != "success" && self.output_schema.is_none() {
-                let why = if subtype == "error_max_turns" { format!("Stopped after {max_turns} model calls, the --max-turns limit.") } else { std::mem::take(&mut final_text) };
-                final_text = format!("{}\n\n[This was being checked once more, and that did not finish; what it may have changed is not said here. {}]", before.trim_end(), why.trim());
-                subtype = "success".to_string();
+        // It broke off while the work went on: what was said until then is
+        // there, with why it ended and what is newer than it.
+        if let Some(before) = heard.take().filter(|_| subtype != "interrupted") {
+            if self.output_schema.is_some() {
+                // A note would spoil the form.
+                if before.whole {
+                    (final_text, subtype) = (before.text, "success".to_string());
+                }
+            } else if subtype == "success" {
+                final_text = before.then(&final_text, None);
             } else {
-                final_text = before;
-                subtype = "success".to_string();
+                let why = if subtype == "error_max_turns" { format!("Stopped after {max_turns} model calls, the --max-turns limit.") } else { std::mem::take(&mut final_text) };
+                final_text = before.broken_off(&self.runtime.cwd, &why);
+                // An answer was there; without one the work failed.
+                if before.whole {
+                    subtype = "success".to_string();
+                }
             }
         }
 
@@ -4232,7 +4652,7 @@ impl Agent {
                 if let Some(id) = &method_used {
                     methods::settle(&root, id, passed);
                 }
-                if passed && !prompt.trim_start().starts_with('<') {
+                if passed && !instructions {
                     let trust = if self.state.memory.tainted() { Trust::Untrusted } else { Trust::Trusted };
                     let messages = self.messages.get(turn_start..).unwrap_or(&[]);
                     let turn = methods::Turn { request: prompt, messages, proof, seconds: started.elapsed().as_secs(), model: &self.model, trust };
@@ -4247,7 +4667,7 @@ impl Agent {
         if subtype == "error_max_turns" {
             final_text = format!(
                 "Stopped after {max_turns} model calls: the --max-turns limit. Work so far is kept; continue the session (another prompt, or `meccha -c`) to pick up from here, or raise the limit.{}",
-                if final_text.is_empty() { String::new() } else { format!("\n\nLast assistant text:\n{final_text}") }
+                if final_text.is_empty() { String::new() } else { format!("{LAST_TEXT}{final_text}") }
             );
         }
         let structured_output = if subtype == "success" {
@@ -4258,15 +4678,12 @@ impl Agent {
         } else {
             None
         };
-        if subtype == "success" {
+        if subtype == "success" && !stopped {
             self.add_citation_footer(tx, &mut final_text);
-            if unseen_told {
-                let still = crate::unseen::in_answer(&self.messages, turn_start, &final_text);
-                if !still.is_empty() {
-                    let note = crate::unseen::note(&still);
-                    self.emit_tx(tx, AgentEvent::Notice(note.clone()));
-                    final_text.push_str(&format!("\n\n{note}"));
-                }
+        }
+        if self.depth == 0 && structured_output.is_none() {
+            if let Some(note) = crate::scope::owed(&self.tool_context()) {
+                final_text.push_str(&format!("\n\n{note}"));
             }
         }
         if let Some(note) = mission_note {
@@ -4307,9 +4724,6 @@ impl Agent {
         if let Some(job) = review_job {
             self.review_alongside(job);
         }
-        if let Some(limit) = look_after.filter(|_| subtype == "success") {
-            self.look_alongside(prompt, &result.result, turn_began, limit);
-        }
         result
     }
 
@@ -4339,7 +4753,10 @@ impl Agent {
     }
 
     fn push_harness_message(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, text: String) {
-        let message = Message::user_text(text);
+        self.push_message(tx, Message::from_meccha(text));
+    }
+
+    fn push_message(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, message: Message) {
         self.messages.push(message.clone());
         self.persist_message(&message);
         self.emit_tx(tx, AgentEvent::UserMessage(message));
@@ -4856,7 +5273,7 @@ impl Agent {
         let mission = state.mission.as_ref().expect("checked above");
         if (mission.status == "active" && !open.is_empty()) || human_blocked {
             // It was asked to hand over, and this is that.
-            if !human_blocked && mission.autonomy.fresh_starts > autonomy::FRESH_STARTS {
+            if !human_blocked && mission.autonomy.fresh_starts > autonomy::FRESH_STARTS && !self.goes_on() {
                 self.emit_tx(tx, AgentEvent::Notice(stopped_with_open_goal(open.len())));
                 return MissionGateAction::FinishWithNote(self.stalled_note(&open));
             }
@@ -4909,7 +5326,7 @@ impl Agent {
                 let cap = self.runtime.loaded.settings.missions.max_inline_wait() as i64;
                 if secs <= cap {
                     self.emit_tx(tx, AgentEvent::Notice(format!("Waiting for an answer · decided in {} if none comes · /answer to reply", crate::mission::short_duration(secs.max(0)))));
-                    self.wait_for_deadline(secs.max(0) as u64).await;
+                    self.wait_for_deadline(std::time::Duration::from_secs(secs.max(0) as u64)).await;
                     *nudges = 0;
                     return MissionGateAction::Continue(state.continuation_prompt(&open));
                 }
@@ -5057,11 +5474,11 @@ impl Agent {
 
     /// Sleep until `secs` pass or the human sends something (a steer, an
     /// answer, a control), holding no model slot meanwhile.
-    async fn wait_for_deadline(&self, secs: u64) {
+    async fn wait_for_deadline(&self, time: std::time::Duration) {
         if let Some(slot) = &self.slot {
             slot.release();
         }
-        let until = Instant::now() + std::time::Duration::from_secs(secs);
+        let until = Instant::now() + time;
         let keys = self.steer_keys();
         let watched = self.depth == 0 && self.interactive;
         if watched {
@@ -5302,9 +5719,7 @@ fn agent_memory_path(cwd: &Path, agent_type: &str) -> PathBuf {
         Some(at) => PathBuf::from(&text[..at]),
         None => cwd.to_path_buf(),
     };
-    cwd.join(".meccha")
-        .join("agent-memory")
-        .join(format!("{}.md", agent_slug(agent_type)))
+    crate::memory::own::place(&cwd, "agent-memory").join(format!("{}.md", agent_slug(agent_type)))
 }
 
 fn save_subagent_state(
@@ -5365,6 +5780,9 @@ fn subagent_system_prompt(
     prompt.push_str("- Translate vague assignments into a concrete intended outcome. Infer from the workspace, make safe assumptions, and state assumptions in your report.\n");
     prompt.push_str(crate::context::SUBAGENT_DIRECT_NOTE);
     prompt.push_str(crate::context::SUBAGENT_RESEARCH_NOTE);
+    if crate::permissions::only_looks(def) {
+        prompt.push_str(crate::context::LOOKS_ONLY_NOTE);
+    }
     prompt.push_str("- If a persisted session mission/task ledger appears in a <turn_context> block, it is shared with the parent. Treat it as context, not a new assignment, and do not mark the parent's mission done unless the evidence proves every criterion.\n");
     if !runtime.loaded.memory.is_empty() {
         prompt.push_str("\n# Project memory\n");
@@ -5438,13 +5856,25 @@ fn own_report(result: &str) -> &str {
     }
 }
 
+pub use fan_out::is_done;
+
+/// Whether the person wrote something for this agent that it has not seen.
+pub fn person_waits(ctx: &ToolContext) -> bool {
+    let theirs = |queued: Vec<String>| queued.iter().any(|text| !crate::mission::is_notice(text));
+    theirs(crate::agent_control::queued(&ctx.session_id)) || (ctx.depth == 0 && theirs(crate::input::queued_steers()))
+}
+
+/// Resolves once [`person_waits`].
+pub async fn person_wrote(ctx: &ToolContext) {
+    while !person_waits(ctx) {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
 /// Entry point used by the Agent tool. Runs a fresh, context-isolated
 /// subagent, or starts one in the background (`run_in_background`).
 pub async fn run_subagent(ctx: &ToolContext, input: &Value) -> Result<String> {
     let background = input.get("run_in_background").and_then(|v| v.as_bool()).unwrap_or(false);
-    if let Some(text) = research_would_queue(input, background, swarm::pool().stats()) {
-        return Ok(text);
-    }
     if background {
         return spawn_background_subagent(ctx, input).await;
     }
@@ -5491,8 +5921,17 @@ async fn helper_with_patience(ctx: &ToolContext, input: &Value, patience: std::t
     let (started, _) = tokio::sync::oneshot::channel::<()>();
     let handle = tokio::spawn(background_task(ctx.clone(), input.clone(), id.clone(), description.clone(), started));
     background.set_abort(&id, handle.abort_handle());
-    let finished = tokio::time::timeout(patience, background.wait_until(|bg| !bg.is_running(&id))).await.is_ok();
+    let began = std::time::Instant::now();
+    let finished = tokio::select! {
+        done = tokio::time::timeout(patience, background.wait_until(|bg| !bg.is_running(&id))) => done.is_ok(),
+        _ = person_wrote(ctx) => false,
+    };
     with_caller.waiting = false;
+    if !finished && began.elapsed() < patience {
+        return Ok(format!(
+            "The person wrote to you while {id} ({description}) works; what they wrote follows. The helper goes on by itself, and its report will arrive as an <agent-report> message. If the message changes what it should do, TaskStop(task_id=\"{id}\") ends it."
+        ));
+    }
     if !finished {
         return Ok(format!(
             "Still at work after {} minutes: {id} ({description}). It goes on by itself, and its report will arrive as an <agent-report> message. The person has been waiting all this time: if what you have stands already, give them the full answer now, and correct it if the report finds something. Otherwise go on with other work, or call AgentWait to wait for it.",
@@ -5506,35 +5945,6 @@ async fn helper_with_patience(ctx: &ToolContext, input: &Value, patience: std::t
         Some(why) if report.status == "error" => Err(anyhow!(why.to_string())),
         _ => Ok(report.text),
     }
-}
-
-/// A research agent is only worth it when it runs now: queued behind busy
-/// model slots it makes the caller wait for what it could look up itself.
-/// When it could not start at once, say so instead of queueing it. A
-/// background agent needs a free slot (the caller keeps its own); a
-/// foreground one gets the caller's lent slot unless others wait ahead.
-fn research_would_queue(input: &Value, background: bool, stats: swarm::PoolStats) -> Option<String> {
-    if input.get("resume").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false) {
-        return None;
-    }
-    let agent_type = input
-        .get("subagent_type")
-        .or_else(|| input.get("subagentType"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("general-purpose");
-    if !crate::research::is_research_agent(agent_type) {
-        return None;
-    }
-    let busy = if background { stats.in_use >= stats.capacity || stats.queued > 0 } else { stats.queued > 0 };
-    if !busy {
-        return None;
-    }
-    let waiting = if stats.queued > 0 { format!(", {} agent{} waiting", stats.queued, if stats.queued == 1 { "" } else { "s" }) } else { String::new() };
-    Some(format!(
-        "Did not start the {agent_type} agent: every model slot is busy ({} of {} in use{waiting}), so it would sit queued. Research inline instead: run the WebSearch and WebFetch calls yourself now and keep only what changes your plan.",
-        stats.in_use.min(stats.capacity),
-        stats.capacity
-    ))
 }
 
 /// `run_subagent` as a boxed `Send` future. The explicit signature breaks
@@ -5574,6 +5984,7 @@ fn swarm_concurrency_note() -> String {
         swarm::Limit::Auto if !snap.remote && snap.measured.is_none() => {
             "Concurrency: the number of agents that work at once is measured automatically the first time you fan out; extra agents queue.".to_string()
         }
+        swarm::Limit::Auto if snap.remote => format!("Concurrency: {n} agents work at once to begin with (you included), more as the service keeps up; extra agents queue and start by themselves, so start as many as the work has parts."),
         _ => format!(
             "Concurrency: {n} agent{} work{} at once (you included); extra agents queue.",
             if n == 1 { "" } else { "s" },
@@ -5616,11 +6027,6 @@ pub fn is_background_start(result: &str) -> bool {
 /// Start a subagent as a background task and return its id once it has
 /// started (or its error if it could not start).
 async fn spawn_background_subagent(ctx: &ToolContext, input: &Value) -> Result<String> {
-    if ctx.depth >= 3 {
-        return Err(anyhow!(
-            "maximum subagent nesting depth (3) reached; finish this subtask and return to the parent"
-        ));
-    }
     let id = match input.get("resume").and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty()) {
         Some(resume) => resume.to_string(),
         None => new_subagent_id(&ctx.session_id),
@@ -5701,10 +6107,19 @@ async fn agent_wait_unboxed(ctx: &ToolContext, input: &Value) -> String {
         .and_then(|v| v.as_u64())
         .map(|s| std::time::Duration::from_secs(s.clamp(1, 3600)));
     let wait = background.wait_until(|bg| targets.iter().all(|id| !bg.is_running(id)));
-    let timed_out = match timeout {
-        Some(limit) => tokio::time::timeout(limit, wait).await.is_err(),
-        None => {
-            wait.await;
+    let mut written = false;
+    let timed_out = tokio::select! {
+        late = async {
+            match timeout {
+                Some(limit) => tokio::time::timeout(limit, wait).await.is_err(),
+                None => {
+                    wait.await;
+                    false
+                }
+            }
+        } => late,
+        _ = person_wrote(ctx) => {
+            written = true;
             false
         }
     };
@@ -5730,7 +6145,7 @@ async fn agent_wait_unboxed(ctx: &ToolContext, input: &Value) -> String {
     if !still.is_empty() {
         out.push(format!(
             "{}Still running: {}",
-            if timed_out { "Timed out. " } else { "" },
+            if timed_out { "Timed out. " } else if written { "Stopped waiting: the person wrote to you, and it follows. " } else { "" },
             still
                 .iter()
                 .map(|(id, d)| format!("{id} ({d})"))
@@ -5826,11 +6241,6 @@ async fn run_subagent_inner(
     forced_id: Option<String>,
     started: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<(String, bool)> {
-    if ctx.depth >= 3 {
-        return Err(anyhow!(
-            "maximum subagent nesting depth (3) reached; finish this subtask and return to the parent"
-        ));
-    }
     let resume_id = input
         .get("resume")
         .and_then(|v| v.as_str())
@@ -5838,7 +6248,7 @@ async fn run_subagent_inner(
         .filter(|v| !v.is_empty())
         .map(str::to_string);
     if let Some(id) = &resume_id {
-        if id.len() > 160
+        if id.len() > 255
             || !id
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -5875,13 +6285,8 @@ async fn run_subagent_inner(
         .map(str::to_string)
         .or_else(|| saved_meta.as_ref().map(|meta| meta.agent_type.clone()))
         .unwrap_or_else(|| "general-purpose".to_string());
-    let Some(def) = ctx.runtime.agents.get(&agent_type).cloned() else {
-        let names: Vec<String> = ctx.runtime.agents.keys().cloned().collect();
-        return Err(anyhow!(
-            "unknown subagent type '{}'. Available: {}",
-            agent_type,
-            names.join(", ")
-        ));
+    let Some((agent_type, def)) = agent_named(&ctx.runtime.agents, &agent_type).map(|(name, def)| (name.clone(), def.clone())) else {
+        return Err(anyhow!(no_such_agent(&ctx.runtime.agents, &agent_type)));
     };
     let parent_mode = ctx.permissions.current_mode();
     let child_mode = subagent_mode(parent_mode, def.permission_mode);
@@ -5937,6 +6342,13 @@ async fn run_subagent_inner(
         let id = forced_id.unwrap_or_else(|| new_subagent_id(&ctx.session_id));
         let dir = ctx.session_dir.join("subagents").join(&id);
         (id, dir, Vec::new())
+    };
+    if ctx.depth > 0 && fan_out::passed_along(&ctx.state.subagents.lock().unwrap(), &ctx.session_id) {
+        return Ok((fan_out::PASSED_ALONG.to_string(), false));
+    }
+    let _working = match fan_out::enter(&ctx.session_id, ctx.depth > 0, &child_session_id, &prompt) {
+        Ok(working) => working,
+        Err(why) => return Ok((why, false)),
     };
     let system_prompt = subagent_system_prompt(
         &ctx.runtime,
@@ -6032,6 +6444,7 @@ async fn run_subagent_inner(
         let _ = started.send(());
     }
 
+    let (allowed, at_hand) = def.limits();
     let mut child = Agent::build(
         ctx.runtime.clone(),
         child_permissions,
@@ -6049,9 +6462,13 @@ async fn run_subagent_inner(
         child_max_turns,
         system_prompt,
         model.clone(),
-        def.tools.clone(),
+        allowed,
         def.disallowed_tools.clone(),
     );
+    child.at_hand = at_hand;
+    if crate::permissions::only_looks(&def) {
+        crate::permissions::note_looker(&child.session_id);
+    }
     child.output_schema = output_schema;
     child.agent_label = Some(agent_type.clone());
     child.slot = Some(swarm::AgentSlot::new(
@@ -6067,6 +6484,7 @@ async fn run_subagent_inner(
     let forward = tokio::spawn(async move {
         let mut last_was_text = false;
         let mut last_was_thinking = false;
+        let mut writing = false;
         let mut tokens = StreamedTokens::default();
         while let Some(event) = child_rx.recv().await {
             if let Some(screen) = &screen_forward {
@@ -6084,6 +6502,24 @@ async fn run_subagent_inner(
                         AgentEvent::SubagentTokens { id: child_id_forward.clone(), tokens: tokens.total },
                     );
                 }
+            }
+            // An answer or a call being written, said once as it begins.
+            let writes = matches!(event, AgentEvent::TextDelta(_) | AgentEvent::ToolInputDelta(_));
+            if writes && !writing {
+                emit_optional(
+                    &parent_tx_forward,
+                    AgentEvent::SubagentActivity {
+                        id: child_id_forward.clone(),
+                        agent_type: agent_type_forward.clone(),
+                        kind: "writing".to_string(),
+                        name: None,
+                        text: String::new(),
+                        is_error: false,
+                    },
+                );
+            }
+            if writes || matches!(event, AgentEvent::ThinkingDelta(_) | AgentEvent::AssistantMessage(_) | AgentEvent::ToolStart { .. } | AgentEvent::ToolResult { .. }) {
+                writing = writes;
             }
             match event {
                 // Scheduling and token counts of nested subagents go up to
@@ -6252,6 +6688,9 @@ async fn run_subagent_inner(
     // A fresh child also gets the harness's memory pointers (from this
     // project) and code-map pointers (from its own working directory) for
     // its brief; a resumed one already has its context.
+    if !resuming {
+        ctx.state.rules.before_a_helper(&ctx.runtime, &ctx.state, &ctx.runtime.model).await;
+    }
     let brief = if resuming { prompt.clone() } else { crate::memory::pointers::brief_with_pointers(ctx, &child.runtime.cwd, &prompt) };
     let turn = tokio::select! {
         turn = child.run_turn(&brief, &child_tx_opt) => Some(turn),
@@ -6476,6 +6915,7 @@ fn _keep(_: &ProviderClient, _: &ToolDef) {}
 
 mod talk_hook;
 pub mod side_review;
+mod fan_out;
 mod live_state;
 mod loaded_tools;
 mod steer_reading;
@@ -6494,9 +6934,13 @@ mod org_tests;
 #[cfg(test)]
 mod memory_tests;
 #[cfg(test)]
+mod front_tests;
+#[cfg(test)]
 mod look_tests;
 #[cfg(test)]
 mod polish_tests;
+#[cfg(test)]
+mod keep_tests;
 #[cfg(test)]
 mod ask_tests;
 #[cfg(test)]
@@ -6526,17 +6970,20 @@ pub(crate) mod tests {
         };
         let result = |id: &str, is_error: bool| Block::ToolResult { tool_use_id: id.into(), content: String::new(), is_error };
         let messages = vec![
-            Message { role: "assistant".into(), content: vec![call("a", "python -c 'x'"), call("b", "PYTHONPATH=src python3 -m pytest -q")] },
-            Message { role: "user".into(), content: vec![result("a", true), result("b", false)] },
-            Message { role: "assistant".into(), content: vec![call("c", "git diff"), call("d", "cd /w && PYTHONPATH=src python3 -m pytest -q")] },
-            Message { role: "user".into(), content: vec![result("c", false), result("d", false)] },
+            Message { role: "assistant".into(), content: vec![call("a", "python -c 'x'"), call("b", "PYTHONPATH=src python3 -m pytest -q")], said: None },
+            Message { role: "user".into(), content: vec![result("a", true), result("b", false)], said: None },
+            Message { role: "assistant".into(), content: vec![call("c", "git diff"), call("d", "cd /w && PYTHONPATH=src python3 -m pytest -q")], said: None },
+            Message { role: "user".into(), content: vec![result("c", false), result("d", false)], said: None },
         ];
         assert_eq!(succeeded_commands(&messages, Path::new("/w")), vec!["git diff", "PYTHONPATH=src python3 -m pytest -q"]);
     }
 
     /// A main agent talking to a mock model server.
     pub(crate) fn mock_agent(dir: &Path, url: &str, context_window: usize) -> Agent {
-        let runtime = crate::tools::tests::test_runtime(dir, url, context_window, usize::MAX);
+        agent_of(dir, crate::tools::tests::test_runtime(dir, url, context_window, usize::MAX))
+    }
+
+    fn agent_of(dir: &Path, runtime: Arc<Runtime>) -> Agent {
         Agent::build(
             runtime.clone(),
             runtime.permissions.clone(),
@@ -6554,6 +7001,56 @@ pub(crate) mod tests {
             None,
             Vec::new(),
         )
+    }
+
+    /// A server that takes no number of tokens for thinking and does not say
+    /// so in its model list refuses it once: the talk, a helper elsewhere, a
+    /// question beside it and the next session all go by that answer.
+    #[tokio::test]
+    async fn a_refused_way_to_think_is_sent_once_for_all_calls_and_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::mock_server::MockServer::start(vec![Reply::Text("nobody asked this".into())]).await;
+        *server.router.lock().unwrap() = Some(Box::new(|body: &Value| Some(if body["thinking"]["type"] == "enabled" {
+            Reply::Status { code: 400, headers: vec![], body: json!({"type": "error", "error": {"type": "invalid_request_error", "message": "\"thinking.type.enabled\" is not supported for this model. Use \"thinking.type.adaptive\" and \"output_config.effort\" to control thinking behavior."}}).to_string() }
+        } else if body["messages"].to_string().contains("tool_result") {
+            Reply::Text("It says hi.".into())
+        } else {
+            Reply::Tool { name: "Bash".into(), input: json!({"command": "echo hi"}) }
+        })));
+        let refused = || server.bodies.lock().unwrap().iter().filter(|b| b["thinking"]["type"] == "enabled").count();
+        let beside = |provider: crate::provider::ProviderClient| async move {
+            let request = crate::provider::ChatRequest::new("test", "Which kind of request is this?", vec![Message::user_text("tool_result")], Vec::new(), 8_000);
+            let options = crate::models::CallOptions { effort: Some(crate::models::Effort::Low), ..crate::models::CallOptions::lane(crate::models::Lane::Side) };
+            provider.stream_with_options(&request, options, &|_| {}, &|_| {}).await.unwrap();
+        };
+        let session = |name: &str| {
+            let dir = dir.path().join(name);
+            let mut runtime = crate::tools::tests::test_runtime(&dir, &server.url, 100_000, usize::MAX);
+            // Room for thought beside the answer, as in a real session.
+            Arc::get_mut(&mut runtime).unwrap().max_tokens = 32_000;
+            agent_of(&dir, runtime)
+        };
+        let mut first = session("one");
+        std::fs::create_dir_all(&first.runtime.cwd).unwrap();
+        first.runtime.provider.models.record.store(true, std::sync::atomic::Ordering::Relaxed);
+        first.permissions.set_mode(PermissionMode::BypassPermissions);
+        assert!(crate::models::ledger::load(&server.url, "test").is_none());
+        assert_eq!(first.run_turn("say hi with a command", &None).await.result, "It says hi.");
+        assert_eq!(refused(), 1, "the talk found it out");
+        beside(first.runtime.provider.duplicate()).await;
+        first.run_turn("again", &None).await;
+        assert_eq!(refused(), 1);
+
+        // From the disk, where it stood at once: the first may have been killed.
+        let learned = crate::models::ledger::load(&server.url, "test").unwrap();
+        let mut next = session("two");
+        std::fs::create_dir_all(&next.runtime.cwd).unwrap();
+        next.permissions.set_mode(PermissionMode::BypassPermissions);
+        next.runtime.provider.models.after("test", &learned);
+        beside(next.runtime.provider.duplicate()).await;
+        assert_eq!(next.run_turn("say hi with a command", &None).await.result, "It says hi.");
+        assert_eq!(refused(), 1, "the next session knows");
+        assert!(server.bodies.lock().unwrap().iter().filter(|b| b["output_config"]["effort"].is_string()).count() >= 4, "and the wish is still said");
     }
 
     /// A tiny site: a feed that links to a release post, the post itself,
@@ -6740,7 +7237,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut agent = mock_agent(dir.path(), "http://127.0.0.1:9", 100_000);
         let call = |id: &str, name: &str| Block::ToolUse { id: id.into(), name: name.into(), input: json!({}) };
-        agent.messages.push(Message { role: "assistant".into(), content: vec![call("t", "TodoWrite"), call("b", "Bash")] });
+        agent.messages.push(Message { role: "assistant".into(), content: vec![call("t", "TodoWrite"), call("b", "Bash")], said: None });
         agent.finished_results.lock().unwrap().push(Block::ToolResult {
             tool_use_id: "t".into(),
             content: "Updated 5 todos".into(),
@@ -6776,6 +7273,65 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_helper_that_only_looks_finds_every_other_way_of_looking() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = mock_agent(dir.path(), "http://127.0.0.1:9", 100_000);
+        let whole = serde_json::to_string(&agent.tool_definitions()).unwrap().len();
+        let def = crate::context::builtin_agents().into_iter().find(|a| a.name == "Explore").unwrap();
+        (agent.allowed_tools, agent.at_hand) = def.limits();
+        agent.disallowed_tools = def.disallowed_tools;
+        let defs = agent.tool_definitions();
+        let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+        for tool in ["Read", "Glob", "CodeSearch", "WebFetch", "Bash", "ToolSearch"] {
+            assert!(names.contains(&tool), "{tool}: {names:?}");
+        }
+        let search = defs.iter().find(|d| d.name == "ToolSearch").unwrap();
+        for tool in ["Browser", "Watch", "Terminal"] {
+            assert!(!names.contains(&tool) && search.description.contains(&format!("\n- {tool} ")), "{tool}: {names:?}");
+        }
+        // What changes files is neither there nor named, and does not run.
+        for tool in ["Edit", "Write", "Agent"] {
+            assert!(!names.contains(&tool) && !search.description.contains(&format!("\n- {tool} ")), "{tool}");
+        }
+        let write = json!({"file_path": dir.path().join("a.txt").to_str().unwrap(), "content": "x"});
+        assert!(agent.prepare_tool_call(&None, "t1", "Write", &write).await.pre_outcome.is_some());
+        // It costs a quick look less than the main agent's list.
+        let part = serde_json::to_string(&defs).unwrap().len();
+        println!("tools of Explore: {part} characters, of the main agent: {whole}");
+        assert!(part < whole * 3 / 4, "{part} of {whole}");
+    }
+
+    #[tokio::test]
+    async fn a_helper_that_only_looks_does_not_act_in_the_persons_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = mock_agent(dir.path(), "http://127.0.0.1:9", 100_000);
+        agent.session_id = "a-looker-of-its-own".into();
+        let refused = |agent: &Agent, name: &str, input: Value| crate::permissions::not_a_lookers(&agent.session_id, name, &input, &agent.runtime.cwd, &agent.permissions, &agent.state.scope);
+        let push = json!({"command": "git push origin main"});
+        assert!(refused(&agent, "Bash", push.clone()).is_none(), "the main session acts, under its permissions");
+        crate::permissions::note_looker(&agent.session_id);
+        assert!(refused(&agent, "Bash", push.clone()).unwrap().contains("main session"));
+        assert!(refused(&agent, "Bash", json!({"command": "curl -X POST https://example.com/order -d n=1"})).is_some());
+        assert!(refused(&agent, "Browser", json!({"action": "upload_file", "index": 3, "path": "a.pdf"})).is_some());
+        assert!(refused(&agent, "Browser", json!({"action": "batch", "steps": [{"action": "click", "index": 1}, {"action": "upload_file", "index": 3, "path": "a.pdf"}]})).is_some());
+        for (name, input) in [
+            ("Bash", json!({"command": "git log -5 && curl https://example.com"})),
+            ("Browser", json!({"action": "navigate", "url": "https://example.com"})),
+            ("Browser", json!({"action": "click", "index": 4})),
+        ] {
+            assert!(refused(&agent, name, input.clone()).is_none(), "{name} {input}");
+        }
+        let call = agent.prepare_tool_call(&None, "t1", "Bash", &push).await;
+        assert!(call.pre_outcome.is_some_and(|o| o.is_error && o.output.contains("main session")));
+        // Nor through a program that calls tools.
+        let nested = crate::tools::registry::guarded_call(&agent.tool_context(), "Bash", &push).await;
+        assert!(nested.is_error && nested.output.contains("main session"), "{}", nested.output);
+        // Which of them only look is a matter of the built-in ones.
+        let looks: Vec<String> = crate::context::builtin_agents().into_iter().filter(crate::permissions::only_looks).map(|a| a.name).collect();
+        assert_eq!(looks, ["Explore", "Plan", "code-reviewer", "researcher", "ux-reviewer", "file-picker"]);
+    }
+
+    #[tokio::test]
     async fn a_tool_outside_an_agents_own_list_does_not_run_when_called_by_name() {
         let dir = tempfile::tempdir().unwrap();
         let mut agent = mock_agent(dir.path(), "http://127.0.0.1:9", 100_000);
@@ -6801,31 +7357,118 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_look_at_its_own_picture_brings_the_real_one_and_a_lot_unseen_is_said_once() {
+    async fn a_look_at_its_own_picture_brings_the_real_one() {
         let dir = tempfile::tempdir().unwrap();
         let picture = |name: &str, ink: u8| image::RgbImage::from_fn(400, 300, |x, y| image::Rgb([if x / 9 % 2 == 0 { ink } else { 200 }, y as u8, 90])).save(dir.path().join(name)).unwrap();
         picture("real.png", 40);
         let read = || Reply::Tool { name: "Read".into(), input: json!({"file_path": "out.png"}) };
-        let write = |name: &str| Reply::Tool { name: "Write".into(), input: json!({"file_path": name, "content": "x();\n".repeat(1_200)}) };
-        let mut script = vec![read(), Reply::Text("looked".into())];
-        script.extend(["index.html", "a.js", "b.js", "c.js", "d.js"].map(write));
-        script.extend([Reply::Text("OK".into()), Reply::Text("OK".into()), Reply::Text("OK".into())]);
-        let server = MockServer::start(script).await;
-        let mut agent = agent_with(dir.path(), &server.url, 200_000, |runtime| runtime.app_config.finish_check = Some(true));
-        let hold = |agent: &Agent| *agent.state.held.lock().unwrap() = Some(crate::judge::Held::new("rooms", vec![dir.path().join("real.png")], true));
-        hold(&agent);
+        let server = MockServer::start(vec![read(), Reply::Text("looked".into()), Reply::Text("not reached".into())]).await;
+        let mut agent = agent_with(dir.path(), &server.url, 200_000, |_| {});
+        *agent.state.held.lock().unwrap() = Some(crate::judge::Held::new("rooms", vec![dir.path().join("real.png")]));
         std::thread::sleep(std::time::Duration::from_millis(20));
         picture("out.png", 90);
         agent.state.held.lock().unwrap().as_mut().unwrap().note(&dir.path().join("out.png"));
-        agent.run_turn("make a room", &None).await;
+        assert_eq!(agent.run_turn("make a room", &None).await.result, "looked");
         let bodies = server.bodies.lock().unwrap().clone();
         let result = bodies[1]["messages"].as_array().unwrap().iter().flat_map(|m| m["content"].as_array().cloned().unwrap_or_default()).find(|b| b["type"] == "tool_result").unwrap();
         let parts: Vec<&str> = result["content"].as_array().unwrap().iter().map(|p| p["type"].as_str().unwrap()).collect();
         assert_eq!(parts, ["text", "image", "image"], "the row, then the picture itself");
         assert!(result["content"][0]["text"].as_str().unwrap().contains("Attached first, small and side by side: a real one, then this."), "{result}");
-        agent.run_turn("now a page", &None).await;
-        let said: Vec<&str> = agent.messages.iter().flat_map(|m| &m.content).filter_map(|b| match b { Block::ToolResult { content, .. } if content.contains("not opened yet") => Some(content.as_str()), _ => None }).collect();
-        assert!(said.len() == 1 && said[0].ends_with("Written and not opened yet: index.html, a.js, b.js, c.js."), "{said:?}");
+        assert_eq!(bodies.len(), 2, "nobody judges it");
+    }
+
+    #[tokio::test]
+    async fn before_a_run_is_ended_the_model_says_what_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let bash = |command: &str| Reply::Tool { name: "Bash".into(), input: json!({"command": command}) };
+        let server = MockServer::start(vec![bash("echo half > film.txt; sleep 60"), Reply::Text("There is film.txt, half of it.".into())]).await;
+        let mut agent = agent_with(dir.path(), &server.url, 200_000, |_| {});
+        agent.state.clock.ends_in(std::time::Duration::from_secs(4));
+        let began = std::time::Instant::now();
+        let result = agent.run_turn("make a film", &None).await;
+        assert!(began.elapsed().as_secs() < 20 && result.result == "There is film.txt, half of it.", "{result:?}");
+        let asked = server.bodies.lock().unwrap().last().unwrap()["messages"].to_string();
+        assert!(asked.contains("time_is_up") && asked.contains("film.txt (5 B)") && asked.contains("Not finished: the time"), "{asked}");
+        // Only this run is over: other agents in the process go on working.
+        let ctx = agent.tool_context();
+        let alive = json!({"command": "echo alive"});
+        let after = crate::tools::execute_tool(&ctx, "Bash", &alive);
+        let after = tokio::time::timeout(std::time::Duration::from_secs(20), after).await.expect("commands still run");
+        assert!(after.output.contains("alive"), "{}", after.output);
+    }
+
+    #[tokio::test]
+    async fn an_answer_does_not_leave_its_result_in_the_scratch_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = tempfile::tempdir().unwrap();
+        let scratch: &'static Path = Box::leak(own.path().join("meccha-scratch-test/session").into_boxed_path());
+        std::fs::create_dir_all(scratch).unwrap();
+        crate::permissions::TEST_SCRATCH.set(Some(scratch));
+        let name = format!("portrait-{}.png", uuid::Uuid::new_v4().simple());
+        let bash = |command: String| Reply::Tool { name: "Bash".into(), input: json!({"command": command}) };
+        let made = scratch.join(&name).display().to_string();
+        let answer = "It lies in your folder now.".to_string();
+        let server = MockServer::start(vec![bash(format!("echo x > {made}")), Reply::Text(format!("The picture is `{made}`.")), bash(format!("mv {made} .")), Reply::Text(answer.clone())]).await;
+        let mut agent = agent_with(dir.path(), &server.url, 200_000, |_| {});
+        // The answer stands; where the result is now comes after it.
+        let result = agent.run_turn("draw a portrait", &None).await.result;
+        assert!(result.contains(&made) && result.ends_with(&answer), "{result}");
+        assert!(dir.path().join(&name).is_file());
+        assert!(server.bodies.lock().unwrap()[2]["messages"].to_string().contains("only in a scratch folder"));
+    }
+
+    #[tokio::test]
+    async fn the_clock_states_facts_and_pushes_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start(Vec::new()).await;
+        let mut agent = agent_with(dir.path(), &server.url, 200_000, |_| {});
+        agent.asked_at = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(150));
+        let said = agent.live_state_text();
+        assert!(said.ends_with("\n\nSince the request came: 2 minutes or more"), "{said}");
+        // Without a limit nothing sounds like one.
+        assert!(["limit", "left", "waiting", "over "].iter().all(|w| !said.contains(w)), "{said}");
+        // With one: what is gone and what is left, and no advice.
+        agent.state.clock.begin();
+        agent.state.clock.ends_in(std::time::Duration::from_secs(720));
+        let said = agent.live_state_text();
+        let line = said.lines().find(|l| l.starts_with("Time limit: 12m 00s in all")).unwrap();
+        assert!(line.contains(" gone, ") && line.contains(" left") && !line.contains("waiting") && !line.contains("Choose"), "{line}");
+        assert!(!said.contains("Since the request came"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_command_that_takes_longer_than_the_model_guessed_is_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![
+            Reply::Tool { name: "Bash".into(), input: json!({"command": "echo start >> starts.txt; sleep 4; echo built > app", "timeout": 1_000}) },
+            Reply::Tool { name: "BashOutput".into(), input: json!({"task_id": "bg_1", "wait": 60}) },
+            Reply::Text("Built.".into()),
+        ]).await;
+        let mut agent = agent_with(dir.path(), &server.url, 200_000, |_| {});
+        assert_eq!(agent.run_turn("build it", &None).await.result, "Built.");
+        assert_eq!(std::fs::read_to_string(dir.path().join("starts.txt")).unwrap(), "start\n");
+        assert_eq!(std::fs::read_to_string(dir.path().join("app")).unwrap(), "built\n");
+        let asked = server.bodies.lock().unwrap().last().unwrap()["messages"].to_string();
+        assert!(asked.contains("Still running, now in the background after 1 s") && !asked.contains("timed out"), "{asked}");
+    }
+
+    #[tokio::test]
+    async fn a_command_longer_than_the_wait_is_done_once_and_from_one_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![
+            Reply::Tool { name: "Bash".into(), input: json!({"command": "echo start >> starts.txt; sleep 9; echo built > app", "timeout": 8_000}) },
+            Reply::Tool { name: "BashOutput".into(), input: json!({"task_id": "bg_1", "wait": 60}) },
+            Reply::Text("Built.".into()),
+        ]).await;
+        let mut agent = agent_with(dir.path(), &server.url, 200_000, |_| {});
+        // Little time, so little of it is waited: about six seconds.
+        agent.state.clock.ends_in(std::time::Duration::from_secs(60));
+        let result = agent.run_turn("build it", &None).await;
+        assert_eq!(result.result, "Built.");
+        assert_eq!(std::fs::read_to_string(dir.path().join("starts.txt")).unwrap(), "start\n");
+        assert_eq!(std::fs::read_to_string(dir.path().join("app")).unwrap(), "built\n");
+        let asked = server.bodies.lock().unwrap().last().unwrap()["messages"].to_string();
+        assert!(asked.contains("Still running, now in the background after") && asked.contains("exited 0"), "{asked}");
     }
 
     #[tokio::test]
@@ -6846,32 +7489,6 @@ pub(crate) mod tests {
         assert_eq!(states, vec![("train it", false), ("also plot it", true)]);
         agent.apply_harness_state(agent.prompt_states[0].1.clone());
         assert!(agent.state.mission.lock().unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn a_finish_is_held_against_what_sets_the_best_apart() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = MockServer::start(vec![
-            Reply::Tool { name: "Write".into(), input: json!({"file_path": "sea.md", "content": "A blue sheet."}) },
-            Reply::Text("Here is your sea.".into()),
-            Reply::Text(r#"{"list": [{"n": 1, "line": ""}, {"n": 2, "line": "A blue sheet."}], "else": []}"#.into()),
-            Reply::Text("OK".into()),
-        ])
-        .await;
-        let mut agent = agent_with(dir.path(), &server.url, 100_000, |runtime| {
-            runtime.app_config.finish_check = Some(true);
-        });
-        let method = |name: &str| crate::apart::Method { name: name.into(), gives: String::new() };
-        *agent.state.apart.lock().unwrap() = crate::apart::Apart::new(vec![method("Gerstner waves"), method("colour")]);
-        agent.work_took = Some(std::time::Duration::from_secs(3_600));
-        let done = agent.run_turn("make me a sea, really good", &None).await;
-        // What was left on purpose does not come back, and the answer stands.
-        assert_eq!(done.result, "Here is your sea.");
-        let bodies = server.bodies.lock().unwrap().clone();
-        assert_eq!(bodies.len(), 4);
-        assert!(bodies[2].to_string().contains("A blue sheet.") && bodies[2].to_string().contains("1. Gerstner waves"));
-        let back = bodies[3]["messages"].as_array().unwrap().last().unwrap().to_string();
-        assert!(back.contains("held_against_the_best") && back.contains("- Gerstner waves") && !back.contains("- colour"), "{back}");
     }
 
     /// The bytes of `next` start with everything `before` sent: the server
@@ -7368,12 +7985,24 @@ pub(crate) mod tests {
             .collect();
         assert!(results.iter().any(|r| r.contains("Not run: your reply reached the output limit")), "{results:?}");
         // What had arrived is kept beside the session, whole lines only.
-        assert!(results.iter().any(|r| r.contains("The 60 whole lines that had arrived are kept in ")), "{results:?}");
+        assert!(results.iter().any(|r| r.contains("The 60 whole lines of `content` that had arrived were NOT written to ")), "{results:?}");
         let kept = std::fs::read_to_string(agent.session_dir.join("cut-off/1-big.py")).unwrap();
         assert!(kept.ends_with("    pass\n") && kept.lines().count() == 60, "{kept}");
         assert!(!serde_json::to_string(&agent.messages).unwrap().contains(crate::provider::PARTIAL_ARGS_KEY), "the raw text stays out of the conversation");
         // One request each: truncation is reported, not resampled.
         assert_eq!(server.hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_part_of_any_long_argument_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = "let x = \\\"1\\\";\\n".repeat(30);
+        let edit = kept_part(dir.path(), "Edit", &format!("{{\"file_path\": \"/w/a.js\", \"old_string\": \"// here\", \"new_string\": \"{lines}let y")).unwrap();
+        assert!(edit.contains("The 30 whole lines of `new_string` that had arrived were NOT written to /w/a.js; they are kept in ") && edit.contains("put them from that file into /w/a.js"), "{edit}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("cut-off/1-a.js")).unwrap(), "let x = \"1\";\n".repeat(30));
+        let bash = kept_part(dir.path(), "Bash", &format!("{{\"command\": \"cat > a.js <<'E'\\n{lines}let")).unwrap();
+        assert!(bash.contains("The 31 whole lines of `command` that had arrived were NOT run; they are kept in ") && dir.path().join("cut-off/1-Bash-command.txt").exists(), "{bash}");
+        assert_eq!(kept_part(dir.path(), "Edit", "{\"file_path\": \"/w/a.js\", \"old_string\": \"// h"), None);
     }
 
     #[tokio::test]
@@ -7401,7 +8030,27 @@ pub(crate) mod tests {
         assert_eq!(agent.run_turn("go", &None).await.result, "done");
         let told: Vec<String> = agent.messages.iter().map(|m| m.text()).filter(|t| t.starts_with(ONLY_THOUGHT_OPEN)).collect();
         assert_eq!(told.len(), 1);
-        assert!(told[0].contains("so it must be seven"));
+        assert!(told[0].contains("This was the thought:\n\non and on, so it must be seven"));
+    }
+
+    /// Signed, the whole thought goes back and the next reply needs little of
+    /// its own; when that is all thought too, the one after has none.
+    #[tokio::test]
+    async fn a_signed_thought_that_used_up_the_reply_goes_back_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::mock_server::MockServer::start(vec![Reply::Thought { signature: "all-of-it".into() }, Reply::Thought { signature: "and-more".into() }, Reply::Text("done".into())]).await;
+        let mut runtime = crate::tools::tests::test_runtime(dir.path(), &server.url, 100_000, usize::MAX);
+        Arc::get_mut(&mut runtime).unwrap().max_tokens = 32_000;
+        let mut agent = agent_of(dir.path(), runtime);
+        assert_eq!(agent.run_turn("make me a game", &None).await.result, "done");
+        let bodies: Vec<Value> = server.bodies.lock().unwrap().iter().filter(|b| b["messages"].is_array()).cloned().collect();
+        let says = |b: &Value| b["thinking"]["type"].as_str().unwrap_or("nothing").to_string() + &b["thinking"]["budget_tokens"].to_string();
+        assert_eq!(bodies.iter().map(says).collect::<Vec<_>>(), ["nothingnull", "enabled1024", "disablednull"]);
+        let last = bodies[2]["messages"].as_array().unwrap();
+        let roles: Vec<&str> = last.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["user", "assistant", "user", "assistant", "user"]);
+        assert_eq!((&last[1]["content"], &last[3]["content"]), (&json!([{"type": "thinking", "thinking": "", "signature": "all-of-it"}]), &json!([{"type": "thinking", "thinking": "", "signature": "and-more"}])));
+        assert!(last[2]["content"].to_string().contains("That thought is kept"));
     }
 
     #[tokio::test]
@@ -7554,29 +8203,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn research_agents_research_inline_instead_of_queueing() {
-        let stats = |capacity, in_use, queued| swarm::PoolStats { capacity, in_use, queued, returning: 0 };
-        let bg = json!({"subagent_type": "researcher", "prompt": "p", "run_in_background": true});
-        // One slot, held by the caller: a background researcher cannot start.
-        let text = research_would_queue(&bg, true, stats(1, 1, 0)).expect("refused");
-        assert!(text.starts_with("Did not start the researcher agent: every model slot is busy (1 of 1 in use)"), "{text}");
-        assert!(text.contains("Research inline instead"));
-        assert!(research_would_queue(&bg, true, stats(2, 1, 0)).is_none(), "a free slot: it starts");
-        assert!(research_would_queue(&bg, true, stats(3, 2, 1)).is_some(), "others already queued ahead");
-        // Foreground gets the caller's lent slot unless others wait ahead.
-        let fg = json!({"subagent_type": "researcher", "prompt": "p"});
-        assert!(research_would_queue(&fg, false, stats(1, 1, 0)).is_none());
-        assert!(research_would_queue(&fg, false, stats(1, 1, 2)).unwrap().contains("2 agents waiting"));
-        // Any research-named type; other types and resumes queue as before.
-        let custom = json!({"subagent_type": "deep-research", "prompt": "p"});
-        assert!(research_would_queue(&custom, true, stats(1, 1, 0)).is_some());
-        let explore = json!({"subagent_type": "Explore", "prompt": "p"});
-        assert!(research_would_queue(&explore, true, stats(1, 1, 0)).is_none());
-        let resume = json!({"subagent_type": "researcher", "resume": "s-sub-1-abc"});
-        assert!(research_would_queue(&resume, true, stats(1, 1, 0)).is_none());
-    }
-
-    #[test]
     fn parallel_read_only_batch_rules_and_agent_slugs() {
         assert!(tool_is_read_only_for_parallel("Read"));
         assert!(tool_is_read_only_for_parallel("Grep"));
@@ -7665,7 +8291,7 @@ pub(crate) mod tests {
 
     /// A runtime like `test_runtime`'s, changed by `edit` (another
     /// provider, a small model, a session plan).
-    fn agent_with(dir: &Path, url: &str, context_window: usize, edit: impl FnOnce(&mut crate::runtime::Runtime)) -> Agent {
+    pub(crate) fn agent_with(dir: &Path, url: &str, context_window: usize, edit: impl FnOnce(&mut crate::runtime::Runtime)) -> Agent {
         let runtime = crate::tools::tests::test_runtime(dir, url, context_window, usize::MAX);
         let mut runtime = Arc::try_unwrap(runtime).ok().expect("unshared test runtime");
         edit(&mut runtime);

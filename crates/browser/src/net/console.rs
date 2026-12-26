@@ -92,6 +92,9 @@ pub async fn install(
     Some(tokio::spawn(async move {
         while let Some(ev) = events.recv().await {
             let Some(state) = weak.upgrade() else { return };
+            if crate::extensions::from_ours(&ev.params) {
+                continue;
+            }
             let entry = if ev.method == "Runtime.consoleAPICalled" {
                 console_entry(&ev.params)
             } else {

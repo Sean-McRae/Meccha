@@ -1,0 +1,223 @@
+//! Whether the server can be reached, as the calls to it find out.
+//!
+//! Every call of a session goes through one client, and whichever meets a
+//! server that is not there says so here. Work that only prepares the next
+//! step is dropped then ([`Reach::while_open`]) instead of trying on in
+//! silence: the call that matters is the one that waits for the server and
+//! shows it.
+
+use super::RetryStatus;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+
+/// How long the first connection of a request may take before it counts as
+/// not coming about, and the most one is given: every one that failed gives
+/// the next more time, so the person hears of a machine that does not answer
+/// within seconds and a slow line still gets through.
+const FIRST: Duration = Duration::from_secs(3);
+const MOST: Duration = Duration::from_secs(20);
+/// A server found shut this short a time ago still is.
+const FRESH: Duration = Duration::from_secs(2);
+
+/// What went wrong with a call.
+#[derive(Clone, Debug)]
+pub struct Trouble {
+    pub retry: RetryStatus,
+    pub model: String,
+    /// Nothing sent now is answered: no connection, or the key or the model
+    /// is refused.
+    pub shut: bool,
+    at: Instant,
+}
+
+pub struct Reach {
+    now: watch::Sender<Option<Trouble>>,
+    slow: AtomicU32,
+}
+
+impl Default for Reach {
+    fn default() -> Self {
+        Self { now: watch::channel(None).0, slow: AtomicU32::new(0) }
+    }
+}
+
+impl Reach {
+    pub fn note(&self, model: &str, retry: RetryStatus, shut: bool) {
+        self.now.send_replace(Some(Trouble { retry, model: model.to_string(), shut, at: Instant::now() }));
+    }
+
+    /// The server was asked something outside of a request and is not there.
+    pub fn unreachable(&self, model: &str, error: &super::ProviderError) {
+        let retry = RetryStatus { attempt: 1, max_retries: None, delay: Duration::ZERO, reason: error.short_reason(), error: error.to_string(), status: None, discarded_partial: false };
+        self.note(model, retry, true);
+    }
+
+    /// A new request goes out: its first connection is not given long.
+    pub fn begin(&self) {
+        self.slow.store(0, Ordering::SeqCst);
+    }
+
+    /// A call was answered.
+    pub fn clear(&self) {
+        self.now.send_if_modified(|now| now.take().is_some());
+    }
+
+    /// What keeps calls of `model` from being answered, if that was found
+    /// out just now.
+    pub fn shut(&self, model: &str) -> Option<Trouble> {
+        self.now.borrow().clone().filter(|t| t.keeps_out(model) && t.at.elapsed() < FRESH)
+    }
+
+    /// `work` is worth nothing without the server: the trouble, as soon as any
+    /// call finds it shut. `tell` hears of every trouble meanwhile.
+    pub async fn while_open<T>(&self, model: &str, work: impl Future<Output = T>, tell: impl Fn(&Trouble)) -> Result<T, Trouble> {
+        if let Some(trouble) = self.shut(model) {
+            tell(&trouble);
+            return Err(trouble);
+        }
+        self.heard(work, |trouble| {
+            tell(trouble);
+            trouble.keeps_out(model)
+        })
+        .await
+    }
+
+    /// `work` tries for as long as it does: `tell` hears what it meets.
+    pub async fn telling<T>(&self, work: impl Future<Output = T>, tell: impl Fn(&Trouble)) -> T {
+        let done = self.heard(work, |trouble| {
+            tell(trouble);
+            false
+        });
+        match done.await {
+            Ok(done) => done,
+            Err(_) => unreachable!("nothing stops it"),
+        }
+    }
+
+    async fn heard<T>(&self, work: impl Future<Output = T>, over: impl Fn(&Trouble) -> bool) -> Result<T, Trouble> {
+        let mut news = self.now.subscribe();
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                biased;
+                Ok(()) = news.changed() => {
+                    let trouble = news.borrow_and_update().clone();
+                    if let Some(trouble) = trouble.filter(|t| over(t)) {
+                        return Err(trouble);
+                    }
+                }
+                done = &mut work => return Ok(done),
+            }
+        }
+    }
+
+    fn patience(&self) -> Duration {
+        FIRST.saturating_mul(1 << self.slow.load(Ordering::SeqCst).min(8)).min(MOST)
+    }
+}
+
+impl Trouble {
+    /// A model that is not there says nothing about the others.
+    fn keeps_out(&self, model: &str) -> bool {
+        self.shut && (self.retry.status.is_none() || self.model == model)
+    }
+}
+
+/// Put around the client's connector: see [`FIRST`].
+#[derive(Clone)]
+pub struct Patience(pub Arc<Reach>);
+
+#[derive(Clone)]
+pub struct Patient<S> {
+    inner: S,
+    reach: Arc<Reach>,
+}
+
+impl<S> tower::Layer<S> for Patience {
+    type Service = Patient<S>;
+    fn layer(&self, inner: S) -> Patient<S> {
+        Patient { inner, reach: self.0.clone() }
+    }
+}
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+impl<S, R> tower::Service<R> for Patient<S>
+where
+    S: tower::Service<R, Error = BoxError>,
+    S::Future: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<S::Response, BoxError>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, to: R) -> Self::Future {
+        let (reach, connecting) = (self.reach.clone(), self.inner.call(to));
+        Box::pin(async move {
+            let patience = reach.patience();
+            match tokio::time::timeout(patience, connecting).await {
+                Ok(done) => {
+                    if done.is_ok() {
+                        reach.slow.store(0, Ordering::SeqCst);
+                    }
+                    done
+                }
+                Err(_) => {
+                    reach.slow.fetch_add(1, Ordering::SeqCst);
+                    Err(format!("no connection within {}s", patience.as_secs()).into())
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trouble(status: Option<u16>) -> RetryStatus {
+        RetryStatus { attempt: 1, max_retries: None, delay: Duration::ZERO, reason: "Can't reach h".into(), error: String::new(), status, discarded_partial: false }
+    }
+
+    #[tokio::test]
+    async fn preparation_stops_as_soon_as_any_call_finds_the_server_shut() {
+        let reach = Arc::new(Reach::default());
+        let forever = || std::future::pending::<()>();
+        let other = reach.clone();
+        tokio::spawn(async move {
+            // Busy is not shut, and another model that is refused says
+            // nothing about this one.
+            other.note("small", trouble(Some(529)), false);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            other.note("small", trouble(Some(404)), true);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            other.note("small", trouble(None), true);
+        });
+        let told = std::sync::Mutex::new(Vec::new());
+        let ended = tokio::time::timeout(Duration::from_secs(5), reach.while_open("big", forever(), |t| told.lock().unwrap().push(t.retry.status))).await.unwrap();
+        assert_eq!(ended.unwrap_err().retry.status, None);
+        assert_eq!(*told.lock().unwrap(), [Some(529), Some(404), None], "each is heard of");
+        // Known already: not even begun. Answered since: goes on.
+        assert!(reach.while_open("big", async { 1 }, |_| {}).await.is_err());
+        reach.clear();
+        assert_eq!(reach.while_open("big", async { 1 }, |_| {}).await.unwrap(), 1);
+    }
+
+    #[test]
+    fn a_line_that_is_slow_gets_more_time_each_time() {
+        let reach = Reach::default();
+        let waits: Vec<u64> = (0..5).map(|n| { reach.slow.store(n, Ordering::SeqCst); reach.patience().as_secs() }).collect();
+        assert_eq!(waits, [3, 6, 12, 20, 20]);
+        reach.begin();
+        assert_eq!(reach.patience(), FIRST);
+    }
+}

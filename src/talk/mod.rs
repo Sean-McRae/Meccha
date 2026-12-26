@@ -74,14 +74,14 @@ impl TalkSettings {
 
 static ROOTS: Mutex<Option<HashMap<PathBuf, PathBuf>>> = Mutex::new(None);
 
-/// The store of the project `cwd` belongs to: `.meccha/talk` of the main
+/// The store of the project `cwd` belongs to: kept for the main
 /// worktree (from a linked worktree too), or of `cwd` outside git.
 pub fn store_for(cwd: &Path) -> Store {
     let mut guard = ROOTS.lock().unwrap_or_else(|p| p.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
     let dir = map
         .entry(cwd.to_path_buf())
-        .or_insert_with(|| crate::org::worktree::main_root(cwd).unwrap_or_else(|| cwd.to_path_buf()).join(".meccha").join("talk"))
+        .or_insert_with(|| crate::memory::own::place(&crate::org::worktree::main_root(cwd).unwrap_or_else(|| cwd.to_path_buf()), "talk"))
         .clone();
     Store::open(dir)
 }

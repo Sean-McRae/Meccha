@@ -95,7 +95,6 @@ pub fn read_document(ctx: &ToolContext, path: &Path, bytes: &[u8], input: &Value
         return Some(match out {
             Ok(text) => {
                 ctx.state.read_files.lock().unwrap().insert(path.to_path_buf());
-                let text = super::truncate_text(&text, budget(ctx));
                 ToolOutcome::ok(format!("{} ({kind}, as text):\n{text}", rel(ctx, path)))
             }
             Err(err) => ToolOutcome::err(format!("Cannot read {}: {err}", rel(ctx, path))),
@@ -124,6 +123,15 @@ fn render_page(path: &Path, page: usize) -> Option<Vec<u8>> {
     (out.status.success() && out.stdout.starts_with(b"\x89PNG")).then_some(out.stdout)
 }
 
+/// What a cell printed: all of it when the cell is read alone, else the
+/// start and the end, and how to see the rest.
+fn cell_output(text: &str, cell: usize, alone: bool) -> String {
+    if alone || text.chars().count() <= 4_000 {
+        return text.to_string();
+    }
+    format!("{}\n[cells=\"{cell}\" alone shows all of it]", super::truncate_text(text, 4_000))
+}
+
 fn read_pdf(ctx: &ToolContext, path: &Path, bytes: &[u8], input: &Value) -> ToolOutcome {
     let shown = rel(ctx, path);
     let poppler = super::sandbox::which("pdftotext").is_some();
@@ -131,7 +139,7 @@ fn read_pdf(ctx: &ToolContext, path: &Path, bytes: &[u8], input: &Value) -> Tool
     let count = pdf_page_count(path).or_else(|| own.as_ref().map(|p| p.len()));
     let Some(count) = count else {
         return match crate::research::pdf::extract_text(bytes) {
-            Some(text) => ToolOutcome::ok(format!("PDF {shown} (page boundaries not found; whole text):\n{}", super::truncate_text(&text, budget(ctx)))),
+            Some(text) => ToolOutcome::ok(format!("PDF {shown} (page boundaries not found; whole text):\n{}", text)),
             None => ToolOutcome::err(format!("No text could be read from PDF {shown}. It may be scanned or use custom font encodings; installing poppler-utils (pdftotext, pdftoppm) lets Read handle it.")),
         };
     };
@@ -217,7 +225,7 @@ fn read_notebook(ctx: &ToolContext, path: &Path, bytes: &[u8], input: &Value) ->
             match otype {
                 "stream" => {
                     let name = output.get("name").and_then(|v| v.as_str()).unwrap_or("stdout");
-                    chunk.push_str(&format!("[{name}]\n{}\n", super::truncate_text(joined(output.get("text").unwrap_or(&Value::Null)).trim_end(), 4_000)));
+                    chunk.push_str(&format!("[{name}]\n{}\n", cell_output(joined(output.get("text").unwrap_or(&Value::Null)).trim_end(), n, single)));
                 }
                 "error" => {
                     let name = output.get("ename").and_then(|v| v.as_str()).unwrap_or("Error");
@@ -237,7 +245,7 @@ fn read_notebook(ctx: &ToolContext, path: &Path, bytes: &[u8], input: &Value) ->
                         }
                     }
                     if let Some(text) = data.get("text/plain") {
-                        chunk.push_str(&format!("[result]\n{}\n", super::truncate_text(joined(text).trim_end(), 4_000)));
+                        chunk.push_str(&format!("[result]\n{}\n", cell_output(joined(text).trim_end(), n, single)));
                     } else if let Some(html) = data.get("text/html") {
                         chunk.push_str(&format!("[html output, {} chars]\n", joined(html).len()));
                     }
@@ -307,7 +315,7 @@ pub fn view_image(ctx: &ToolContext, path: &Path, bytes: &[u8], (media_type, wid
 /// Decode, crop to `region`, scale by `zoom`, fit within the size limits,
 /// and attach as PNG (JPEG when PNG is too large).
 fn image_outcome(ctx: &ToolContext, path: &Path, bytes: &[u8], about: &str, region: Option<&Value>, zoom: Option<f64>) -> Option<ToolOutcome> {
-    let mut img = image::load_from_memory(bytes).ok()?;
+    let mut img = super::picture::upright(bytes)?;
     let (w0, h0) = (img.width(), img.height());
     let mut notes: Vec<String> = Vec::new();
     if let Some(r) = region {
@@ -331,6 +339,8 @@ fn image_outcome(ctx: &ToolContext, path: &Path, bytes: &[u8], about: &str, regi
     if longest * scale > max {
         scale = max / longest;
     }
+    // Nothing asked for but the picture: as large as the line carries.
+    let whole = region.is_none() && zoom.is_none();
     if (scale - 1.0).abs() > 1e-3 {
         let nw = ((img.width() as f64 * scale).round() as u32).max(1);
         let nh = ((img.height() as f64 * scale).round() as u32).max(1);
@@ -353,11 +363,18 @@ fn image_outcome(ctx: &ToolContext, path: &Path, bytes: &[u8], about: &str, regi
         return None;
     }
     ctx.state.read_files.lock().unwrap().insert(path.to_path_buf());
+    let show = if whole { super::picture::whole } else { super::picture::block };
+    let picture = show(&data, media, rel(ctx, path), img.width(), img.height());
+    if let crate::provider::Block::Image { width, height, .. } = &picture {
+        if *width != img.width() {
+            notes = vec![format!("scaled ×{:.3} to {width}x{height}", *width as f64 / w0 as f64)];
+        }
+    }
     let shown_note = if notes.is_empty() { String::new() } else { format!(" Shown: {} (coordinates above refer to the original; divide shown pixels by the scale to map back).", notes.join(", ")) };
     Some(ToolOutcome {
         output: format!("{about}.{shown_note} {}", super::fs_tools::IMAGE_ATTACHED),
         is_error: false,
-        image: Some(super::picture::block(&data, media, rel(ctx, path), img.width(), img.height())),
+        image: Some(picture),
     })
 }
 

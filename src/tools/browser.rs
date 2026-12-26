@@ -2,7 +2,8 @@
 //! endpoint or action name with its params, answered through the same
 //! [`Daemon`] router the optional loopback listener serves.
 //!
-//! - One browser per Meccha process ([`Browser::global`]), launched on the
+//! - One browser per Meccha process ([`Browser::global`]), and a second one, signed
+//!   in nowhere, for the helpers that only look (see [`aside`]); launched on the
 //!   first call that needs it and killed at process exit by the core.
 //! - Client identity: every agent is a contract client id (`meccha-<session
 //!   id>`). The root agent of a session tree owns the browser; a subagent is
@@ -82,7 +83,7 @@ pub const BROWSER_ACTIONS: &[(&str, &str)] = &[
     ("write_file", "file_name,content"),
     ("replace_file", "file_name,old_str,new_str"),
     ("element_bounds", "index"),
-    ("viewport_size", ""),
+    ("viewport_size", "width?,height?"),
     ("mouse_move", "x,y"),
     ("mouse_click", "x,y,button,clicks"),
     ("mouse_down", "x,y,button"),
@@ -107,7 +108,7 @@ pub const BROWSER_ACTIONS: &[(&str, &str)] = &[
 /// Each endpoint in tool wording: (tool action, its params, what it does).
 pub const ENDPOINTS: &[(&str, &str, &str)] = &[
     ("state", "lite?", "url/title/indexed DOM ([index] targets for click/input, cross-origin frames included), memory_keys, loop + visual signals; lite:1 = fast visible-element boxes of the main frame"),
-    ("shot", "clip?,clip_index?,scale?,marks?,fresh?,quality?", "screenshot (shown to you) -> {path, visual, frame}; marks:1 draws [index] labels"),
+    ("shot", "clip?,clip_index?,scale?,marks?,fresh?,quality?,at?", "screenshot (shown to you) -> {path, visual, frame}; marks:1 draws [index] labels; at: the moment of a moving page, seconds after opening, or now"),
     ("decode", "clip?,clip_index?", "QR/barcode/datamatrix decode of the viewport or a region"),
     ("diff", "shot_a,shot_b,threshold?,min_area?", "changed regions between two screenshots + a heatmap image"),
     ("align", "img_a,img_b,y0?,x_min?,x_max?", "x offset where image B best matches inside image A (slider/jigsaw)"),
@@ -173,6 +174,8 @@ pub struct Hub {
     beat: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// What the net package's provenance hook reported during the current call.
     provenance: Arc<Mutex<Vec<Provenance>>>,
+    /// Clients that know their page rests between two calls.
+    told_of_rest: Mutex<std::collections::HashSet<String>>,
 }
 
 static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
@@ -192,6 +195,45 @@ pub fn hub() -> Arc<Hub> {
         Hub::new(state)
     })
     .clone()
+}
+
+/// The browser of the helpers that only look: apart from the main one, with
+/// a profile of its own that is signed in nowhere. Whatever they click or
+/// type there is not in the person's name. Opened when the first of them
+/// needs it, closed when the last is done.
+static ASIDE: OnceLock<Arc<Hub>> = OnceLock::new();
+
+fn aside() -> Arc<Hub> {
+    ASIDE
+        .get_or_init(|| {
+            crate::browser::host::on_capture(crate::security::browser_capture);
+            let state = DaemonState::new(Browser::new(signed_out(crate::browser::LaunchConfig::from_env())));
+            wire(&state.ext::<Wiring>());
+            Hub::new(state)
+        })
+        .clone()
+}
+
+/// `config` for a browser that shares nothing with the person's.
+fn signed_out(config: crate::browser::LaunchConfig) -> crate::browser::LaunchConfig {
+    let mut own = crate::browser::LaunchConfig {
+        profile: crate::browser::ProfileMode::Fresh,
+        headless: config.headless.or(Some(true)),
+        data_dir: config.data_dir.join("helpers"),
+        ..config
+    };
+    own.extra_args.retain(|a| !a.starts_with("--user-data-dir") && !a.starts_with("--profile-directory"));
+    own
+}
+
+/// The hub this session's calls go to.
+fn hub_of(session_id: &str) -> Arc<Hub> {
+    if crate::permissions::is_looker(session_id) { aside() } else { hub() }
+}
+
+/// [`hub_of`], where it is there already.
+fn open_hub(session_id: &str) -> Option<&'static Arc<Hub>> {
+    if crate::permissions::is_looker(session_id) { ASIDE.get() } else { HUB.get() }
 }
 
 /// The folder the browser's logins are kept in.
@@ -220,6 +262,9 @@ pub async fn close() {
     if HUB.get().is_some() {
         let _ = Browser::global().shutdown().await;
     }
+    if let Some(hub) = ASIDE.get() {
+        let _ = hub.state().browser.shutdown().await;
+    }
 }
 
 /// Use `hub` as the process-wide hub (before the first Browser call);
@@ -246,6 +291,7 @@ impl Hub {
             turn: tokio::sync::Mutex::new(()),
             beat: Mutex::new(None),
             provenance,
+            told_of_rest: Mutex::default(),
         })
     }
 
@@ -425,6 +471,7 @@ impl Hub {
                 return Reply::from_response(&r);
             }
         }
+        let stood = if leaves_asleep(&call) { None } else { meccha_browser::capture::rest::wake(self.state()).await };
         let mut reply = if reopened.is_some() && !starts_afresh(&call) {
             Reply { is_error: true, ..Reply::text(json!({"ok": false, "error": "the page this was for is gone; nothing done"}).to_string()) }
         } else {
@@ -435,6 +482,11 @@ impl Hub {
         if let Some(inst) = self.state().instance() {
             told.extend(crate::pilot::watch::answered_dialogs(self.state(), &inst));
         }
+        if let Some(seconds) = stood.filter(|s| *s >= 1.0) {
+            if self.told_of_rest.lock().unwrap().insert(client.id.clone()) {
+                told.push(format!("(this page draws by itself; between two calls it rests, and stood still for {seconds:.0} s until now: `wait` lets it run)"));
+            }
+        }
         if !told.is_empty() {
             // After the line that answers, before what the page says.
             let answer = if reply.output.starts_with("HTTP ") { reply.output.find('\n').map_or(0, |i| i + 1) } else { 0 };
@@ -442,6 +494,7 @@ impl Hub {
             reply.output.insert_str(at, &format!("\n{}", told.join("\n")));
         }
         reply.provenance = std::mem::take(&mut *self.provenance.lock().unwrap());
+        meccha_browser::capture::rest::rest(self.state()).await;
         reply
     }
 
@@ -578,16 +631,30 @@ impl Hub {
         }
     }
 
+    /// Close the browser when no helper has a seat in it any more.
+    async fn close_if_unused(self: &Arc<Self>) {
+        let owner = {
+            let o = self.state().owner.lock().unwrap();
+            o.owner.clone().filter(|_| o.co_drivers.is_empty())
+        };
+        if let (Some(owner), Some(_)) = (owner, self.state().instance()) {
+            let _ = self.call(&Client { id: owner.clone(), owner }, &json!({"action": "stop"})).await;
+        }
+    }
+
     /// Whether this client has a tab or a co-driver seat here.
     pub fn knows(&self, client_id: &str) -> bool {
         self.tabs.lock().unwrap().contains_key(client_id) || self.state().owner.lock().unwrap().co_drivers.contains(client_id)
     }
 }
 
+/// How long the helpers' browser waits for the next of them.
+const STAYS_OPEN: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// An agent session ended (finished, stopped or interrupted): release its
 /// tab. A no-op for agents that never used the browser.
 pub fn release_client(session_id: &str) {
-    let Some(hub) = HUB.get().cloned() else {
+    let Some(hub) = open_hub(session_id).cloned() else {
         return;
     };
     let id = client_id_for(session_id);
@@ -595,7 +662,14 @@ pub fn release_client(session_id: &str) {
         return;
     }
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
-        rt.spawn(async move { hub.release(&id).await });
+        let looker = crate::permissions::is_looker(session_id);
+        rt.spawn(async move {
+            hub.release(&id).await;
+            if looker {
+                tokio::time::sleep(STAYS_OPEN).await;
+                hub.close_if_unused().await;
+            }
+        });
     }
 }
 
@@ -659,7 +733,7 @@ pub fn placed(session_id: &str, tool: &str, input: &Value) -> Value {
     let (true, Some(o)) = (tool == TOOL_NAME, out.as_object_mut()) else { return out };
     o.shift_remove(PAGE);
     if let Ok(call) = parse_call(input) {
-        let here = HUB.get().and_then(|h| h.address(&client_id_for(session_id)));
+        let here = open_hub(session_id).and_then(|h| h.address(&client_id_for(session_id)));
         let sites = sites_of(&call, here.as_deref().and_then(site_of));
         if !sites.is_empty() {
             o.insert(PAGE.into(), json!({"sites": sites}));
@@ -711,9 +785,20 @@ pub fn on_page(batch: &Value, step: &Value) -> Value {
 /// is typed into secret fields as dots: the call as people may see it.
 pub async fn shown(session_id: &str, tool: &str, input: &Value) -> Value {
     let out = placed(session_id, tool, input);
-    match HUB.get().filter(|_| tool == TOOL_NAME) {
+    match open_hub(session_id).filter(|_| tool == TOOL_NAME) {
         Some(hub) => hub.shown(&Client::for_session(session_id), out).await,
         None => out,
+    }
+}
+
+/// Whether a page at rest may stay so: it is left, only looked at, or not
+/// asked at all.
+fn leaves_asleep(call: &Call) -> bool {
+    match call.action.as_str() {
+        "shot" | "navigate" | "tabs" | "apis" | "downloads" | "console" | "history" | "memory" | "fetch" | "stop" => true,
+        "batch" => !call.params.get("film").is_some_and(|f| f != false)
+            && call.params.get("steps").and_then(Value::as_array).is_some_and(|s| s.iter().all(|s| parse_call(s).is_ok_and(|c| c.action != "batch" && leaves_asleep(&c)))),
+        _ => false,
     }
 }
 
@@ -1063,7 +1148,7 @@ pub fn browser_tool<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a,
 }
 
 async fn browser_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
-    let hub = hub();
+    let hub = hub_of(&ctx.session_id);
     {
         let ctl = hub.state().ext::<ControlState>();
         let mut dir = ctl.project_dir.lock().unwrap();
@@ -1368,6 +1453,18 @@ pub(crate) fn looks_only(call: &Call) -> bool {
         },
         _ => false,
     }
+}
+
+/// Whether the call, or a step of it, gives a file of the person's to a page.
+pub fn hands_over_a_file(input: &Value) -> bool {
+    fn gives(call: &Call) -> bool {
+        match call.action.as_str() {
+            "act" => inner(call).is_some_and(|c| c.action != "act" && gives(&c)),
+            "batch" | "play" => call.params.get("steps").and_then(Value::as_array).is_some_and(|steps| steps.iter().any(|s| parse_call(s).is_ok_and(|c| c.action != "batch" && gives(&c)))),
+            action => action == "upload_file",
+        }
+    }
+    parse_call(input).is_ok_and(|c| gives(&c))
 }
 
 /// The action `act {action, params}` runs.
@@ -1764,6 +1861,64 @@ mod tests {
         // The net package wrote the default HAR inside the kill.
         let har = out_json(&r)["har"].as_str().unwrap_or_default().to_string();
         assert!(!har.is_empty() && Path::new(&har).exists(), "HAR {har:?}: {}", r.output);
+    }
+
+    // A helper that only looks has a browser of its own: what the main
+    // session is signed in to, it is not, and it may click where it likes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_helper_that_only_looks_is_signed_in_nowhere() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Some(chrome) = chrome() else { return };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let site = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16_384];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let asked = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let known = asked.to_lowercase().contains("cookie: who=ann");
+                    let cookie = if asked.starts_with("GET /login") { "Set-Cookie: who=ann; Max-Age=9999; Path=/\r\n" } else { "" };
+                    let body = format!(
+                        "<h1>{}</h1><button onclick=\"this.textContent='Shown'\">Show more</button>",
+                        if known { "Signed in as Ann" } else { "Please sign in" }
+                    );
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = sock.write_all(format!("{head}{body}").as_bytes()).await;
+                });
+            }
+        });
+        let data = tempfile::tempdir().unwrap();
+        // The person's browser keeps its logins.
+        let mut theirs = config(&chrome, data.path());
+        theirs.profile = crate::browser::ProfileMode::Persistent(data.path().join("logins"));
+        let own = signed_out(theirs.clone());
+        assert!(own.data_dir != theirs.data_dir && own.profile == crate::browser::ProfileMode::Fresh);
+        let main_hub = Hub::with_daemon(testkit::daemon(theirs, ProfileNaming::Process));
+        assert!(ASIDE.set(Hub::with_daemon(testkit::daemon(own, ProfileNaming::Process))).is_ok());
+        let main = Client::for_session("signedin");
+        let go = |path: &str| json!({"action": "navigate", "params": {"url": format!("{site}{path}")}});
+        main_hub.call(&main, &go("/login")).await;
+        let r = main_hub.call(&main, &go("/")).await;
+        assert!(r.output.contains("Signed in as Ann"), "{}", r.output);
+
+        let mut ctx = crate::tools::tests::test_context(data.path());
+        ctx.session_id = "signedin-sub-1-look".into();
+        crate::permissions::note_looker(&ctx.session_id);
+        let r = browser_tool(&ctx, &go("/")).await;
+        assert!(!r.is_error && r.output.contains("Please sign in") && !r.output.contains("Ann"), "{}", r.output);
+        let r = browser_tool(&ctx, &json!({"action": "click", "params": {"target": "Show more"}})).await;
+        assert!(!r.is_error && r.output.contains("Shown"), "{}", r.output);
+        // The person's stays as it was, and the helpers' closes with the last.
+        let r = main_hub.call(&main, &go("/")).await;
+        assert!(r.output.contains("Signed in as Ann"), "{}", r.output);
+        let aside = ASIDE.get().unwrap();
+        aside.close_if_unused().await;
+        assert!(aside.state().instance().is_some(), "one still looks");
+        aside.release(&client_id_for(&ctx.session_id)).await;
+        aside.close_if_unused().await;
+        assert!(aside.state().instance().is_none());
+        main_hub.call(&main, &json!({"action": "stop"})).await;
     }
 
     // The mock-provider integration: a model calls Browser navigate, state

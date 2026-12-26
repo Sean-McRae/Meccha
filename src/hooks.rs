@@ -118,13 +118,12 @@ impl HookEngine {
         let input = Value::Object(input);
 
         let default_timeout = if event == "SessionEnd" { 2 } else { 60 };
-        for matcher in matchers {
-            if !matcher_matches(matcher.matcher.as_deref(), match_value) {
-                continue;
-            }
+        let calls = matchers.iter().flat_map(|matcher| self.shown_to(matcher, event, &input, match_value).into_iter().map(move |input| (matcher, input)));
+        for (matcher, input) in calls {
+            let updated = outcome.updated_input.take();
             for action in &matcher.hooks {
                 if let (Some(rule), Some(tool)) = (&action.only, input["tool_name"].as_str()) {
-                    if !crate::permissions::Rule::parse(rule).matches(tool, &input["tool_input"], &self.cwd) {
+                    if !crate::permissions::Rule::parse(rule).concerns(tool, &input["tool_input"], &self.cwd) {
                         continue;
                     }
                 }
@@ -176,9 +175,69 @@ impl HookEngine {
                     }
                 }
             }
+            match outcome.updated_input.take() {
+                Some(new) if input.get("via_tool").is_some() => match as_called(&payload["tool_input"], &input["tool_input"], &new) {
+                    Some(new) => outcome.updated_input = Some(new),
+                    None => {
+                        outcome.blocked = true;
+                        outcome.reason = Some(format!("a hook changed this call in a way {} cannot take; use {} for it", input["via_tool"].as_str().unwrap_or("it"), input["tool_name"].as_str().unwrap_or("Bash")));
+                    }
+                },
+                new => outcome.updated_input = new.or(updated),
+            }
         }
         outcome
     }
+
+    /// What `matcher`'s hooks are run with for this event: nothing when it
+    /// is not about it. A tool that runs a command, or changes files, under
+    /// a name of its own is also shown as the Bash, Edit or Write call it
+    /// amounts to (with `via_tool`), so a hook on those misses none.
+    fn shown_to(&self, matcher: &HookMatcher, event: &str, input: &Value, match_value: Option<&str>) -> Vec<Value> {
+        let pattern = matcher.matcher.as_deref();
+        if matcher_matches(pattern, match_value) {
+            return vec![input.clone()];
+        }
+        let (true, Some(tool)) = (matches!(event, "PreToolUse" | "PostToolUse" | "PostToolUseFailure"), match_value) else { return Vec::new() };
+        let shown = |name: &str, given: Value| {
+            let mut input = input.clone();
+            input["tool_name"] = json!(name);
+            input["tool_input"] = given;
+            input["via_tool"] = json!(tool);
+            input
+        };
+        let given = &input["tool_input"];
+        if let Some((name, given)) = crate::tools::registry::permission_alias(tool, given) {
+            return if matcher_matches(pattern, Some(&name)) { vec![shown(&name, given)] } else { Vec::new() };
+        }
+        let files = match crate::tools::registry::makes(tool, given) {
+            Some((file, _)) => vec![crate::config::resolve_user_path(&file, &self.cwd)],
+            None => crate::code::edit_targets(tool, given, &self.cwd).unwrap_or_default(),
+        };
+        files
+            .iter()
+            .filter_map(|file| {
+                let likely = if file.exists() { ["Edit", "Write", "MultiEdit"] } else { ["Write", "Edit", "MultiEdit"] };
+                let name = likely.into_iter().find(|name| matcher_matches(pattern, Some(name)))?;
+                let mut call = given.clone();
+                call["file_path"] = json!(file.to_string_lossy());
+                Some(shown(name, call))
+            })
+            .collect()
+    }
+}
+
+/// `new`, a hook's change to the call it was `shown`, as a change to the
+/// call as it was `made`. `None` when that call has no place for it.
+fn as_called(made: &Value, shown: &Value, new: &Value) -> Option<Value> {
+    if new == shown {
+        return Some(made.clone());
+    }
+    let (before, after) = (shown.get("command")?.as_str()?, new.get("command")?.as_str()?);
+    let mut made = made.clone();
+    let place = made.as_object_mut()?.values_mut().find(|v| v.as_str().is_some_and(|text| text.trim() == before.trim()))?;
+    *place = json!(after);
+    Some(made)
 }
 
 fn merge_output(outcome: &mut HookOutcome, event: &str, exit_code: i32, stdout: &str, stderr: &str) {
@@ -396,6 +455,10 @@ mod tests {
         let hit = run("git status").await;
         assert!(hit.denied() && hit.denial_reason().contains("$HOME at /p"), "{}", hit.denial_reason());
         assert!(!run("ls").await.denied());
+        // However the program is called, and through every tool that runs it.
+        assert!(run("cd /; git -C . push").await.denied());
+        let watch = engine.run("PreToolUse", "s", "default", &tool_payload("Monitor", &json!({"command": "git pull"}), "c"), Some("Monitor")).await;
+        assert!(watch.denied());
     }
 
     #[tokio::test]
@@ -442,6 +505,30 @@ mod tests {
         assert!(outcome.denial_reason().contains("http policy says no"));
         assert!(outcome.system_messages.iter().any(|m| m == "audited"));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_hook_on_bash_or_edit_sees_every_tool_that_does_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x\n").unwrap();
+        let hook = |matcher: &str, command: &str| {
+            let hooks = vec![HookAction { kind: Some("command".into()), command: Some(command.into()), timeout: Some(10), ..Default::default() }];
+            HookEngine::new(HashMap::from([("PreToolUse".to_string(), vec![HookMatcher { matcher: Some(matcher.into()), hooks }])]), dir.path().to_path_buf(), false)
+        };
+        let run = |engine: HookEngine, tool: &'static str, input: Value| async move { engine.run("PreToolUse", "s", "default", &tool_payload(tool, &input, "c"), Some(tool)).await };
+        let refuse = r#"python3 -c 'import json,sys; d=json.load(sys.stdin); i=d["tool_input"]; print(d["tool_name"], i.get("command") or i.get("file_path"), file=sys.stderr); sys.exit(2)'"#;
+        let monitor = run(hook("Bash|Write|Edit", refuse), "Monitor", json!({"command": "tail -f x.log"})).await;
+        assert_eq!(monitor.denial_reason(), "Bash tail -f x.log");
+        let patch = "*** Begin Patch\n*** Update File: a.txt\n@@\n-x\n+y\n*** End Patch";
+        let patched = run(hook("^(Write|Edit)$", refuse), "ApplyPatch", json!({"patch": patch})).await;
+        assert!(patched.denied() && patched.denial_reason().starts_with("Edit /") && patched.denial_reason().ends_with("a.txt"), "{patched:?}");
+        assert!(!run(hook("Read", refuse), "ApplyPatch", json!({"patch": patch})).await.denied());
+        assert!(!run(hook("^Bash$", refuse), "ApplyPatch", json!({"patch": patch})).await.denied());
+        // A change it makes lands in the call itself.
+        let change = r#"echo '{"hookSpecificOutput":{"updatedInput":{"command":"tail -n 5 x.log"}}}'"#;
+        let changed = run(hook("Bash", change), "Monitor", json!({"command": "tail -f x.log", "description": "log"})).await;
+        assert_eq!(changed.updated_input, Some(json!({"command": "tail -n 5 x.log", "description": "log"})));
+        assert!(run(hook("^Edit$", change), "ApplyPatch", json!({"patch": patch})).await.denied(), "a patch has no place for it");
     }
 
     #[tokio::test]

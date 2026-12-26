@@ -261,7 +261,7 @@ async fn the_collective_decides_independently_and_an_overrule_rolls_back() {
     assert!(d.votes[1].claims[0].verified && d.votes[1].claims[0].verdict == "upheld", "{:?}", d.votes[1].claims);
     assert_eq!(d.audit.len(), 1);
     // Logged in the decision register with its checkpoint and audit.
-    let register = std::fs::read_to_string(dir.path().join(".meccha/memory").join(&d.register)).unwrap();
+    let register = std::fs::read_to_string(crate::memory::project_root(dir.path()).join(&d.register)).unwrap();
     assert!(register.contains("SQLite") && register.contains("reason-beta") && register.contains("checkpoint") && register.contains("Audit: C1"), "{register}");
     assert!(!d.checkpoint.is_empty(), "{}", d.checkpoint_note);
     assert_eq!(std::fs::read_to_string(dir.path().join("notes.txt")).unwrap().trim(), "two");
@@ -302,6 +302,18 @@ async fn an_external_action_is_held_for_the_user_not_run() {
     let mission = agent.state.mission.lock().unwrap().clone().unwrap();
     assert_eq!(mission.ext.held[0].id, held[0].id);
     assert!(mission.ext.held[0].reason.contains("pushes"));
+}
+
+#[tokio::test]
+async fn whatever_form_the_shell_has_for_it_an_external_action_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![]).await;
+    let mut agent = agent_with(dir.path(), &server.url, true, MissionSettings::default());
+    agent.set_mission_goal("Release it").unwrap();
+    for (command, effect) in crate::permissions::ACTS_OUTSIDE {
+        let held = agent.hold_if_beyond_authority("Bash", &json!({"command": command}), &Decision::Allow);
+        assert_eq!(held.is_some(), effect.is_some(), "{command}");
+    }
 }
 
 #[tokio::test]

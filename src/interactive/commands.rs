@@ -6,6 +6,9 @@
 
 use super::*;
 
+/// Most files named that a restore could not bring back.
+const LOST_SHOWN: usize = 30;
+
 /// Say which files a restore left alone and how to undo them anyway, and
 /// where a copy of anything it replaced is.
 fn print_kept(agent: &Agent, undone: &crate::tools::Undone, how: &str, color: bool) {
@@ -17,6 +20,15 @@ fn print_kept(agent: &Agent, undone: &crate::tools::Undone, how: &str, color: bo
         out_note(&format!("Left {}{more} alone · changed since Meccha's edit, and undoing would lose that", names.join(", ")), color);
         out_note(how, color);
     }
+    // By name: what is not said here is taken to be back.
+    let lost = undone.lost();
+    for (path, why) in lost.iter().take(LOST_SHOWN) {
+        let what = if path == cwd { why.clone() } else { format!("{} · {why}", nice_path(path, cwd)) };
+        out_note(&format!("Not brought back: {what}"), color);
+    }
+    if lost.len() > LOST_SHOWN {
+        out_note(&format!("Not brought back either: {} more", lost.len() - LOST_SHOWN), color);
+    }
     match undone.copies.as_slice() {
         [] => {}
         [(path, copy)] => out_note(&format!("What {} held is kept in {}", nice_path(path, cwd), nice_path(copy, cwd)), color),
@@ -26,7 +38,8 @@ fn print_kept(agent: &Agent, undone: &crate::tools::Undone, how: &str, color: bo
 
 /// Print what a restore did and tell the model, so it does not trust stale
 /// tool results about these files.
-fn report_revert(agent: &mut Agent, command: &str, headline: &str, files: &[(PathBuf, bool)], list: bool, tell_model: bool, color: bool) {
+fn report_revert(agent: &mut Agent, command: &str, headline: &str, undone: &crate::tools::Undone, list: bool, tell_model: bool, color: bool) {
+    let files = &undone.files();
     let cwd = agent.runtime.cwd.clone();
     out_ok(headline, color);
     let width = out_width().saturating_sub(14);
@@ -38,7 +51,7 @@ fn report_revert(agent: &mut Agent, command: &str, headline: &str, files: &[(Pat
             theme::paint_hex(theme::TEXT, &theme::fit_path(&nice_path(path, &cwd), width), color)
         ));
     }
-    if !tell_model {
+    if !tell_model || files.is_empty() {
         return;
     }
     let list: Vec<String> = files
@@ -52,11 +65,18 @@ fn report_revert(agent: &mut Agent, command: &str, headline: &str, files: &[(Pat
             }
         })
         .collect();
+    let lost = undone.lost();
+    let more = lost.len().saturating_sub(LOST_SHOWN);
+    let mut lost: Vec<String> = lost.iter().take(LOST_SHOWN).map(|(path, why)| format!("{} ({why})", nice_path(path, &cwd))).collect();
+    if more > 0 {
+        lost.push(format!("{more} more"));
+    }
     let note = format!(
-        "<system-reminder>\nThe user ran {command} and reverted these files on disk: {}. Earlier tool results and edits for them are out of date; re-read a file before changing it, and do not recreate a deleted file unless asked.\n</system-reminder>",
-        list.join("; ")
+        "<system-reminder>\nThe user ran {command} and reverted these files on disk: {}. Earlier tool results and edits for them are out of date; re-read a file before changing it, and do not recreate a deleted file unless asked.{}\n</system-reminder>",
+        list.join("; "),
+        if lost.is_empty() { String::new() } else { format!(" Not brought back: {}.", lost.join("; ")) }
     );
-    let message = crate::provider::Message::user_text(note);
+    let message = crate::provider::Message::from_meccha(note);
     agent.messages.push(message.clone());
     agent.persist_message(&message);
 }
@@ -64,7 +84,7 @@ fn report_revert(agent: &mut Agent, command: &str, headline: &str, files: &[(Pat
 /// Short description of a memory file by where it lives.
 pub(super) fn memory_kind(path: &Path, cwd: &Path) -> &'static str {
     let text = path.to_string_lossy();
-    if text.contains(".meccha/memory/") {
+    if text.contains(".meccha/memory/") || crate::memory::classify(path, &crate::config::config_dir()).is_some_and(|m| m.scope != crate::memory::Scope::Global) {
         "notes index · topic notes load on demand"
     } else if text.contains("/rules/") {
         "rule"
@@ -271,7 +291,7 @@ async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
             let now = chrono::Utc::now();
             let views = memory::view::layered(&config_dir, &cwd, &limits, now);
             if views.is_empty() {
-                out_note("No memory index yet · notes under .meccha/memory/ and its INDEX.md show here", color);
+                out_note("No memory index yet · what Meccha notes about this folder shows here", color);
             } else {
                 out_memory_text(&short_memory_paths(&views.join("\n\n"), &cwd, &config_dir), color);
                 write_out("\n");
@@ -405,17 +425,6 @@ pub(crate) struct RewindPoint {
     pub files: Vec<(PathBuf, bool)>,
 }
 
-/// True for a prompt the user typed (not a tool result, steering, or text
-/// Meccha injected, which starts with a tag).
-fn is_user_prompt(message: &crate::provider::Message) -> bool {
-    if message.role != "user" || message.content.iter().any(|b| matches!(b, crate::provider::Block::ToolResult { .. })) {
-        return false;
-    }
-    let text = message.text();
-    let trimmed = text.trim();
-    !trimmed.is_empty() && !trimmed.starts_with('<')
-}
-
 /// Every prompt in the live conversation, oldest first, with the file
 /// changes made since each one.
 pub(crate) fn rewind_points(agent: &Agent) -> Vec<RewindPoint> {
@@ -428,10 +437,10 @@ pub(crate) fn rewind_points(agent: &Agent) -> Vec<RewindPoint> {
         .messages
         .iter()
         .enumerate()
-        .filter(|(_, m)| is_user_prompt(m))
-        .map(|(index, m)| RewindPoint {
+        .filter_map(|(index, m)| Some((index, m.prompt_shown()?)))
+        .map(|(index, prompt)| RewindPoint {
             index,
-            prompt: m.prompt_text().trim().to_string(),
+            prompt,
             time: None,
             changes: 0,
             files: Vec::new(),
@@ -446,7 +455,7 @@ pub(crate) fn rewind_points(agent: &Agent) -> Vec<RewindPoint> {
             cursor = found;
         }
     }
-    let checkpoints: Vec<(Option<chrono::DateTime<chrono::Utc>>, PathBuf, bool)> = agent
+    let checkpoints: Vec<(Option<chrono::DateTime<chrono::Utc>>, Option<PathBuf>, bool)> = agent
         .state
         .checkpoints
         .lock()
@@ -454,7 +463,8 @@ pub(crate) fn rewind_points(agent: &Agent) -> Vec<RewindPoint> {
         .iter()
         .map(|c| {
             let time = chrono::DateTime::parse_from_rfc3339(&c.created_at).ok().map(|t| t.with_timezone(&chrono::Utc));
-            (time, c.path.clone(), !c.existed)
+            // A folder a tool works in is no changed file.
+            (time, Some(c.path.clone()).filter(|p| !c.aside || p.is_file()), !c.existed)
         })
         .collect();
     for point in points.iter_mut() {
@@ -466,6 +476,7 @@ pub(crate) fn rewind_points(agent: &Agent) -> Vec<RewindPoint> {
         };
         point.changes = checkpoints.len() - first;
         for (_, path, created) in &checkpoints[first..] {
+            let Some(path) = path else { continue };
             match point.files.iter_mut().find(|(p, _)| p == path) {
                 Some(_) => {}
                 None => point.files.push((path.clone(), *created)),
@@ -567,12 +578,8 @@ fn resume_rows(cwd: &Path, sessions: &[crate::sessions::SessionInfo]) -> Vec<(St
 /// First line of the newest typed prompt in a conversation.
 fn last_prompt(messages: &[crate::provider::Message]) -> Option<String> {
     messages.iter().rev().filter(|m| m.role == "user").find_map(|m| {
-        let text = m.text();
-        // Messages sent mid-turn are stored wrapped in `<steer>` tags.
-        let text = text.trim();
-        let text = text.strip_prefix("<steer>").and_then(|t| t.strip_suffix("</steer>")).unwrap_or(text);
-        let line = text.trim().lines().next()?.trim().to_string();
-        (!line.is_empty() && !line.starts_with('<')).then_some(line)
+        let shown = if m.is_steer() { m.person_said() } else { m.prompt_shown() }?;
+        shown.lines().next().map(|line| line.trim().to_string())
     })
 }
 
@@ -784,7 +791,7 @@ async fn swarm_command(agent: &mut Agent, args: &str, color: bool) -> Result<()>
             }
             let limit = match (snap.limit, &snap.measured) {
                 (Limit::Fixed(n), _) => format!("{n} (fixed)"),
-                (Limit::Auto, _) if snap.remote => format!("auto · {} for hosted APIs", swarm::REMOTE_DEFAULT),
+                (Limit::Auto, _) if snap.remote => format!("auto · {} now, more or fewer as the service answers", stats.capacity),
                 (Limit::Auto, Some(m)) => {
                     let when = chrono::DateTime::parse_from_rfc3339(&m.measured_at)
                         .map(|t| t.with_timezone(&chrono::Local).format("%b %-d %H:%M").to_string())
@@ -862,6 +869,29 @@ async fn swarm_command(agent: &mut Agent, args: &str, color: bool) -> Result<()>
         }
     }
     Ok(())
+}
+
+/// `/rules`: what the person wants kept to, and striking from it.
+async fn rules_command(agent: &mut Agent, args: &str, color: bool) {
+    agent.open_rules();
+    let register = &agent.state.rules;
+    if let Some(number) = args.trim().strip_prefix("remove") {
+        match number.trim().parse().ok().and_then(|n| register.strike(n)) {
+            Some(gone) => out_note(&format!("No longer held to: {}", gone.text), color),
+            None => out_usage("/rules remove <number> · the numbers are in /rules", color),
+        }
+        return;
+    }
+    let read = register.bring_up_to_date(&agent.runtime, &agent.state, &agent.model).await;
+    let rules = register.all();
+    for (i, rule) in rules.iter().enumerate() {
+        out_note(&format!("{}. {}", i + 1, rule.text), color);
+    }
+    out_note(match (rules.is_empty(), read) {
+        (_, false) => "Your last messages could not be read for new ones just now",
+        (true, _) => "Nothing you wrote so far goes on holding for later work",
+        _ => "In your words, for every helper and after every shortening · /rules remove <number> strikes one",
+    }, color);
 }
 
 pub(crate) async fn handle_slash(
@@ -1016,13 +1046,25 @@ pub(crate) async fn handle_slash(
                 }
             } else {
                 let id = args.trim();
-                switch_model(agent, id, color).await;
-                // Allowed (servers do not always list every name they
-                // serve), but a typo should not wait for the next turn.
-                if let Ok(list) = agent.runtime.provider.list_models().await {
-                    if !list.models.is_empty() && !list.models.iter().any(|m| m.id == id) {
-                        out_note(&format!("The provider does not list {} · /model shows what it does", id), color);
+                // Servers do not always list every name they serve, so one
+                // that is not listed may be used, but not by a typo.
+                let listed: Vec<String> = agent.runtime.provider.list_models().await.map(|l| l.models.into_iter().map(|m| m.id).collect()).unwrap_or_default();
+                if listed.is_empty() || listed.iter().any(|m| m == id) {
+                    switch_model(agent, id, color).await;
+                } else if picker_available() {
+                    let mut rows: Vec<(String, String)> = near_names(id, &listed).into_iter().map(|m| (m, String::new())).collect();
+                    let names = rows.len();
+                    rows.push((format!("Use {id} all the same"), "it may be served without being listed".to_string()));
+                    rows.push((format!("Stay with {}", agent.model), String::new()));
+                    match pick_with("Select model", Some(&format!("The server does not list {id}. Which one is meant?")), &rows, None, color) {
+                        Picked::Chosen(at) if at < names => switch_model(agent, &rows[at].0.clone(), color).await,
+                        Picked::Chosen(at) if at == names => switch_model(agent, id, color).await,
+                        _ => out_note(&format!("Still using {}", agent.model), color),
                     }
+                } else {
+                    switch_model(agent, id, color).await;
+                    let near = near_names(id, &listed).join(", ");
+                    out_note(&format!("The provider does not list {id} · {}", if near.is_empty() { "/model shows what it does".to_string() } else { format!("near it: {near}") }), color);
                 }
             }
         }
@@ -1081,7 +1123,7 @@ pub(crate) async fn handle_slash(
                 let prompt = format!(
                     "Enter plan mode with EnterPlanMode, investigate the codebase, and produce a concrete implementation plan for this request. Do not edit files.\n\nRequest: {args}"
                 );
-                run_one_interactive_turn(agent, &prompt, verbose, color).await;
+                run_command_turn(agent, line, &prompt, verbose, color).await;
             }
         }
         "review" => {
@@ -1093,18 +1135,21 @@ pub(crate) async fn handle_slash(
             let prompt = format!(
                 "Review the current uncommitted changes in this repository. Run `git status` and `git diff` first (or inspect recent files if this is not a git repository). You may use the code-reviewer Agent for an isolated review. Report severity-ranked, actionable findings with file and line or symbol, failure scenario, and fix. Do not modify files.{focus}"
             );
-            run_one_interactive_turn(agent, &prompt, verbose, color).await;
+            run_command_turn(agent, line, &prompt, verbose, color).await;
         }
         "init" => {
-            let prompt = "Analyze this repository and create or update MECCHA.md at the project root. Include: project purpose, architecture and key directories, build/test/lint commands, important conventions, and gotchas. Read existing MECCHA.md/AGENTS.md first if present and preserve accurate content. Keep it concise and factual. Do not include secrets.";
-            run_one_interactive_turn(agent, prompt, verbose, color).await;
+            let prompt = "Analyze this repository and create or update MECCHA.md at the project root. Include: project purpose, architecture and key directories, build/test/lint commands, important conventions, and gotchas. Read existing MECCHA.md/AGENTS.md first if present and preserve accurate content. Keep it concise and factual. Do not include secrets. What the files say is enough: nothing is run or installed for this.";
+            // It reads and writes one file. With a shell it would try the
+            // tests out and install what they need, asking each time.
+            let tools = ["Read", "Glob", "Grep", "Write", "Edit"].map(String::from).to_vec();
+            run_one_interactive_turn_with(agent, line, prompt, Some(tools), None, verbose, color).await;
         }
         "research" => {
             if args.trim().is_empty() {
                 out_usage("/research <question>", color);
             } else {
                 let prompt = research_command_prompt(agent.runtime.loaded.skills.get("research"), args.trim());
-                run_one_interactive_turn(agent, &prompt, verbose, color).await;
+                run_command_turn(agent, line, &prompt, verbose, color).await;
             }
         }
         "workflow" => print_workflow_overview(color),
@@ -1116,7 +1161,7 @@ pub(crate) async fn handle_slash(
                     "Create a concise, implementation-ready specification for the request below.\n\nRequest: {}\n\nInspect the relevant repository files first so the spec is grounded in the actual codebase. Save it to `.meccha/specs/<short-slug>.md` (create the directory if needed), then summarize it briefly in your reply. Only ask the user a question if a missing decision truly blocks the spec; otherwise choose the smallest reasonable assumption and state it explicitly.\n\nInclude only what the task needs from:\n- Goal and user-visible outcome\n- Constraints and non-goals\n- Acceptance criteria (observable checks)\n- Affected components or files\n- Test and verification plan\n- Risks, edge cases, and open questions\n\nDo not implement code in this turn. Keep it minimal for small tasks and expand only when the work needs it.",
                     args.trim()
                 );
-                run_one_interactive_turn(agent, &prompt, verbose, color).await;
+                run_command_turn(agent, line, &prompt, verbose, color).await;
             }
         }
         "verify" => {
@@ -1128,7 +1173,7 @@ pub(crate) async fn handle_slash(
             let prompt = format!(
                 "Verify {focus} in this repository.\n\n1. Inspect the working tree and recent changes to choose the smallest checks that prove behavior.\n2. Run the relevant build, tests, lint, and runtime checks; for UI/UX changes, exercise the actual interface and capture evidence.\n3. If a check fails because of the current changes, fix the cause and rerun that same check. Do not weaken tests, skip assertions, or hide errors to make a check pass.\n4. Use the test-runner or ux-reviewer Agent when isolation helps.\n5. Report exact commands run, what passed or failed, evidence paths or observed behavior, and what remains unverified or risky. Never claim a check passed unless you saw it pass."
             );
-            run_one_interactive_turn(agent, &prompt, verbose, color).await;
+            run_command_turn(agent, line, &prompt, verbose, color).await;
         }
         "ship" => {
             let wants_push = args
@@ -1147,7 +1192,7 @@ pub(crate) async fn handle_slash(
                     "Do not push; leave the commit local until the user asks."
                 }
             );
-            run_one_interactive_turn(agent, &prompt, verbose, color).await;
+            run_command_turn(agent, line, &prompt, verbose, color).await;
         }
         "goal" | "mission" => mission_command(agent, args, verbose, color).await?,
         "org" => org::org_command(agent, args, color)?,
@@ -1155,13 +1200,14 @@ pub(crate) async fn handle_slash(
         "inbox" | "talk" => super::inbox::inbox_command(agent, args, verbose, color).await?,
         "quick" => {
             if args.trim().is_empty() {
-                out_usage("/quick <request> · a side request; a running mission resumes after it", color);
+                out_usage("/quick <request> · a side request: answered at once, and the work goes on after it", color);
             } else {
                 run_one_interactive_turn(agent, args.trim(), verbose, color).await;
             }
         }
         "compact" => compact_with_spinner(agent, color).await,
         "polish" => polish_command(agent, args, color).await?,
+        "rules" => rules_command(agent, args, color).await,
         "voice" => voice_command(args, color).await?,
         "browser" => super::browser_ui::browser_command(args, color).await?,
         "swarm" => swarm_command(agent, args, color).await?,
@@ -1169,7 +1215,7 @@ pub(crate) async fn handle_slash(
         "diff" if args.trim() == "mission" || args.trim() == "since" || args.trim().starts_with("since ") => {
             supervise::diff_review(agent, args.trim(), color)
         }
-        "diff" => print_git_diff(&agent.runtime.cwd, args.trim(), color),
+        "diff" => print_diff(agent, args.trim(), color),
         "catchup" => supervise::catchup_command(agent, args, color),
         "notify" => supervise::notify_command(args, color),
         "pause" if args.trim() == "all" => supervise::all_missions(agent, true, verbose, color).await?,
@@ -1185,7 +1231,7 @@ pub(crate) async fn handle_slash(
             let prompt = format!(
                 "Audit the current interface and terminal UX of this project. Use the ux-reviewer Agent for an isolated review (or inspect directly if the project is small). Evaluate visual hierarchy, spacing, alignment, color and contrast, theme/background behavior, copy, empty/loading/error states, keyboard flow, and interaction polish. Report prioritized, concrete findings with exact files or lines and specific fixes. Do not modify files.{focus}"
             );
-            run_one_interactive_turn(agent, &prompt, verbose, color).await;
+            run_command_turn(agent, line, &prompt, verbose, color).await;
         }
         "context" => status::print_context(agent, color),
         "cost" => status::print_usage(agent, color),
@@ -1410,7 +1456,7 @@ pub(crate) async fn handle_slash(
                 Ok(undone) => {
                     let files = undone.files();
                     match files.as_slice() {
-                        [] if !undone.kept().is_empty() => {}
+                        [] if !undone.kept().is_empty() || !undone.lost().is_empty() => {}
                         [] => match undone.steps.first() {
                             Some(crate::tools::Reverted::Gone(path)) => {
                                 out_note(&format!("{} is already gone · /undo again for the change before it", nice_path(path, &agent.runtime.cwd)), color)
@@ -1424,9 +1470,9 @@ pub(crate) async fn handle_slash(
                             } else {
                                 format!("Restored {shown}")
                             };
-                            report_revert(agent, "/undo", &headline, &files, false, true, color);
+                            report_revert(agent, "/undo", &headline, &undone, false, true, color);
                         }
-                        _ => report_revert(agent, "/undo", "Undid the last change", &files, true, true, color),
+                        _ => report_revert(agent, "/undo", "Undid the last change", &undone, true, true, color),
                     }
                     print_kept(agent, &undone, "/undo force undoes it anyway and keeps a copy of the file as it is now", color);
                 }
@@ -1436,10 +1482,11 @@ pub(crate) async fn handle_slash(
         "rewind" => {
             if let Ok(value) = args.trim().parse::<usize>() {
                 // `/rewind <n>`: the newest n file changes, conversation kept.
-                let total = agent.state.checkpoints.lock().unwrap().len();
+                let total = agent.state.checkpoints.lock().unwrap().iter().filter(|c| !c.aside).count();
                 if value == 0 || total == 0 {
                     if total == 0 {
                         out_note("No file changes to rewind", color);
+                        print_kept(agent, &crate::tools::rewind_entries(&agent.tool_context(), usize::MAX)?, "", color);
                     } else {
                         out_usage("/rewind [n]  (n ≥ 1)", color);
                     }
@@ -1452,7 +1499,7 @@ pub(crate) async fn handle_slash(
                         let files = undone.files();
                         if undone.count() > 0 {
                             let headline = format!("Rewound {} · {}", pluralize(undone.count(), "change"), pluralize(files.len(), "file"));
-                            report_revert(agent, "/rewind", &headline, &files, true, true, color);
+                            report_revert(agent, "/rewind", &headline, &undone, true, true, color);
                         }
                         print_kept(agent, &undone, "/undo force undoes the newest one anyway and keeps a copy", color);
                     }
@@ -1492,7 +1539,7 @@ pub(crate) async fn handle_slash(
                     let lead = if time.is_empty() { String::new() } else { format!("{time} · ") };
                     let room = width.saturating_sub(theme::str_width(&lead) + 1);
                     let files = if point.files.is_empty() {
-                        "no file changes since".to_string()
+                        if point.changes > 0 { "changes since that cannot be undone" } else { "no file changes since" }.to_string()
                     } else {
                         files_summary(&point.files, &cwd, width)
                     };
@@ -1530,9 +1577,10 @@ pub(crate) async fn handle_slash(
                 return Ok(false);
             }
             let mut undone = crate::tools::Undone::default();
-            if code {
+            // With no file to choose about, what cannot be undone is still said.
+            if code || point.files.is_empty() {
                 let ctx = agent.tool_context();
-                match rewind_checkpoints(&ctx, point.changes) {
+                match crate::tools::rewind_entries(&ctx, point.changes) {
                     Ok(result) => undone = result,
                     Err(err) => {
                         out_err(&format!("Rewind failed: {err:#}"), color);
@@ -1579,10 +1627,11 @@ pub(crate) async fn handle_slash(
             if code {
                 // After a conversation rewind the model never saw the edits,
                 // so there is nothing stale to warn it about.
-                report_revert(agent, "/rewind", &headline, &files, true, !conversation, color);
+                report_revert(agent, "/rewind", &headline, &undone, true, !conversation, color);
                 print_kept(agent, &undone, "/undo force undoes the newest one anyway and keeps a copy", color);
             } else {
                 out_ok(&headline, color);
+                print_kept(agent, &undone, "", color);
             }
         }
         "checkpoints" => {
@@ -1600,7 +1649,7 @@ pub(crate) async fn handle_slash(
                     color,
                 );
             } else {
-                let changes = agent.state.checkpoints.lock().unwrap().len();
+                let changes = agent.state.checkpoints.lock().unwrap().iter().filter(|c| !c.aside).count();
                 out_heading_with(
                     "Checkpoints",
                     &format!("{} · {}", pluralize(groups.len(), "prompt"), pluralize(changes, "file change")),
@@ -1728,7 +1777,7 @@ pub(crate) async fn handle_slash(
                 agent
                     .system_prompt
                     .push_str(&format!("\n- Learned lesson: {}\n", args.trim()));
-                out_ok("Remembered · saved to .meccha/memory/notes/feedback.md", color);
+                out_ok("Remembered · kept for this folder · /memory shows it", color);
             }
         }
         "evolve" => {
@@ -1769,6 +1818,7 @@ pub(crate) async fn handle_slash(
                 let prompt = crate::skill_text::command(&agent.tool_context(), &command, args).await;
                 run_one_interactive_turn_with(
                     agent,
+                    line,
                     &prompt,
                     command.allowed_tools.clone(),
                     command.model.clone(),
@@ -1786,6 +1836,7 @@ pub(crate) async fn handle_slash(
                     let prompt = crate::skill_text::skill(&agent.tool_context(), &skill, args).await;
                     run_one_interactive_turn_with(
                         agent,
+                        line,
                         &prompt,
                         skill.allowed_tools.clone(),
                         skill.model.clone(),

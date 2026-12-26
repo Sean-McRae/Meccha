@@ -15,6 +15,8 @@
 
 use std::path::Path;
 
+pub(crate) mod reach;
+
 /// One simple command of a list or pipeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Segment {
@@ -34,6 +36,8 @@ pub struct Segment {
     /// The operator that ends this segment (`&&`, `|`, `;`, `\n`, …), empty
     /// for the last one.
     pub op: String,
+    /// The same words with what the shell makes of them (see [`Reading`]).
+    pub(crate) read: Reading,
 }
 
 impl Segment {
@@ -41,17 +45,7 @@ impl Segment {
     /// duplicating descriptors (`2>&1`, `>&2`), and closing them do not
     /// count.
     pub fn writes_file(&self) -> bool {
-        self.redirects.iter().any(|(op, target)| {
-            let op_core = op.trim_start_matches(|c: char| c.is_ascii_digit());
-            let output = matches!(op_core, ">" | ">>" | ">|" | "&>" | "&>>" | "<>" | ">&");
-            if !output {
-                return false;
-            }
-            if op_core == ">&" && (target == "-" || target.chars().all(|c| c.is_ascii_digit())) {
-                return false;
-            }
-            target != "/dev/null"
-        })
+        self.redirects.iter().any(|(op, target)| writes_to(op, target))
     }
 
     /// The words joined by single spaces: `git  log -n 5` → `git log -n 5`.
@@ -60,10 +54,21 @@ impl Segment {
     }
 }
 
+/// Does a redirection write or truncate a file ([`Segment::writes_file`])?
+fn writes_to(op: &str, target: &str) -> bool {
+    let op = op.trim_start_matches(|c: char| c.is_ascii_digit());
+    if !matches!(op, ">" | ">>" | ">|" | "&>" | "&>>" | "<>" | ">&") {
+        return false;
+    }
+    let descriptor = op == ">&" && (target == "-" || target.chars().all(|c| c.is_ascii_digit()));
+    !descriptor && target != "/dev/null"
+}
+
 /// Split `command` into segments, or `None` when it uses constructs this
 /// reader does not follow.
 pub fn parse(command: &str) -> Option<Vec<Segment>> {
-    Parser { src: command, chars: command.char_indices().collect(), pos: 0, first_only: false, heredocs: Vec::new() }.run()
+    let (segments, followed) = read_all(command);
+    followed.then_some(segments)
 }
 
 /// `segments` with the shell variables they set themselves filled in: a
@@ -134,13 +139,84 @@ pub fn bind_variables(segments: &[Segment]) -> Vec<Segment> {
 /// starts, read even when later parts use constructs [`parse`] refuses
 /// (a here-doc after `cd x &&`). `None` when the command is one segment.
 fn leading_segment(command: &str) -> Option<(Segment, usize)> {
-    let mut parser = Parser { src: command, chars: command.char_indices().collect(), pos: 0, first_only: true, heredocs: Vec::new() };
-    let mut segments = parser.clone_run()?;
-    if segments.len() != 1 || segments[0].op.is_empty() {
+    let mut parser = Parser::new(command);
+    parser.first_only = true;
+    let mut segments = parser.run();
+    if !parser.followed || segments.len() != 1 || segments[0].op.is_empty() {
         return None;
     }
     let rest = parser.offset();
     Some((segments.remove(0), rest))
+}
+
+/// Every segment of `command`, also where it uses constructs [`parse`]
+/// refuses, and whether all of it was followed. What was not followed is
+/// still read as well as it can be: a guard that looks for harm must see
+/// `{ rm -rf x; }`, one that lets a command run must not trust it.
+pub(crate) fn read_all(command: &str) -> (Vec<Segment>, bool) {
+    let mut parser = Parser::new(command);
+    let segments = parser.run();
+    (segments, parser.followed)
+}
+
+/// A piece of a word, as the shell reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Part {
+    /// Outside quotes: `~`, `*`, `?`, `[…]` and `{a,b}` still mean something.
+    Bare(String),
+    /// In quotes or after a backslash: only itself.
+    Quoted(String),
+    /// `$name` or `${name…}`, with what follows the name inside the braces.
+    Var { name: String, rest: String, quoted: bool },
+    /// `$(…)`, backquotes, `<(…)`: the command whose output stands here.
+    Run(String),
+    /// `(a b c)` after `name=`: the elements of an array.
+    List(String),
+}
+
+/// What [`Segment`]'s plain texts leave out: quoting, substitutions,
+/// here-doc bodies and which `( … )` groups the command is in.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Reading {
+    pub words: Vec<Vec<Part>>,
+    pub assignments: Vec<Vec<Part>>,
+    pub targets: Vec<Vec<Part>>,
+    /// Redirections after the `)` that ends this segment's group.
+    pub group: Vec<(String, Vec<Part>)>,
+    /// The subshells around it, outermost first.
+    pub scope: Vec<usize>,
+    /// Its here-doc bodies, and whether the shell leaves each as it is.
+    pub bodies: Vec<(String, bool)>,
+}
+
+struct Word {
+    text: String,
+    quoted: bool,
+    parts: Vec<Part>,
+}
+
+impl Word {
+    /// The next character, outside quotes.
+    fn bare(&mut self, c: char) {
+        self.text.push(c);
+        match self.parts.last_mut() {
+            Some(Part::Bare(run)) => run.push(c),
+            _ => self.parts.push(Part::Bare(c.to_string())),
+        }
+    }
+
+    /// The next character, quoted or escaped.
+    fn literal(&mut self, c: char) {
+        self.text.push(c);
+        self.also_literal(c);
+    }
+
+    fn also_literal(&mut self, c: char) {
+        match self.parts.last_mut() {
+            Some(Part::Quoted(run)) => run.push(c),
+            _ => self.parts.push(Part::Quoted(c.to_string())),
+        }
+    }
 }
 
 struct Parser<'a> {
@@ -149,12 +225,23 @@ struct Parser<'a> {
     pos: usize,
     /// Stop after the first segment's operator.
     first_only: bool,
+    /// Nothing so far was beyond this reader (see [`parse`]).
+    followed: bool,
     /// Here-docs opened on the current line, whose bodies start after it:
     /// (delimiter, delimiter quoted, `<<-` strips leading tabs).
     heredocs: Vec<(String, bool, bool)>,
+    /// The bodies read so far, in the order their here-docs were opened.
+    bodies: Vec<(String, bool)>,
+    /// The open `( … )` groups, each with a number of its own.
+    scope: Vec<usize>,
+    groups: usize,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    fn new(src: &'a str) -> Self {
+        Parser { src, chars: src.char_indices().collect(), pos: 0, first_only: false, followed: true, heredocs: Vec::new(), bodies: Vec::new(), scope: Vec::new(), groups: 0 }
+    }
+
     fn peek(&self, ahead: usize) -> Option<char> {
         self.chars.get(self.pos + ahead).map(|(_, c)| *c)
     }
@@ -163,16 +250,11 @@ impl Parser<'_> {
         self.chars.get(self.pos).map(|(i, _)| *i).unwrap_or(self.src.len())
     }
 
-    fn run(mut self) -> Option<Vec<Segment>> {
-        self.clone_run()
-    }
-
-    fn clone_run(&mut self) -> Option<Vec<Segment>> {
+    /// Read to the end. Whatever this reader does not follow clears
+    /// `followed`, and reading goes on after it.
+    fn run(&mut self) -> Vec<Segment> {
         let mut segments = Vec::new();
         let mut seg = SegBuilder::new(0);
-        // Open `( … )` subshell groups. Their commands are read like any
-        // others; a redirection on the group must not write a file.
-        let mut depth = 0usize;
         loop {
             self.skip_blanks();
             let Some(c) = self.peek(0) else { break };
@@ -181,7 +263,12 @@ impl Parser<'_> {
                 ('&', Some('&')) => Some("&&"),
                 ('|', Some('|')) => Some("||"),
                 ('|', Some('&')) => Some("|&"),
-                (';', Some(';')) => return None, // `case` arms
+                (';', Some(';')) => {
+                    // `case` arms
+                    self.followed = false;
+                    self.pos += 1;
+                    Some(";")
+                }
                 ('&', Some('>')) => None,
                 ('&', _) => Some("&"),
                 ('|', _) => Some("|"),
@@ -193,12 +280,12 @@ impl Parser<'_> {
                 let end = self.offset();
                 self.pos += op.chars().count();
                 if op == "\n" {
-                    self.heredoc_bodies()?;
+                    self.heredoc_bodies();
                 }
-                seg.finish(self.src, end, op, &mut segments);
+                seg.finish(self.src, end, op, &self.scope, &mut segments);
                 if self.first_only && !segments.is_empty() {
                     self.skip_blanks();
-                    return Some(segments);
+                    return segments;
                 }
                 seg = SegBuilder::new(self.offset());
                 continue;
@@ -210,69 +297,90 @@ impl Parser<'_> {
                         self.pos += 1;
                     }
                 }
+                // A `( … )` subshell. Its commands are read like any others;
+                // a redirection on the group must not write a file.
                 '(' if seg.is_empty() => {
-                    depth += 1;
+                    self.groups += 1;
+                    self.scope.push(self.groups);
                     self.pos += 1;
                     seg = SegBuilder::new(self.offset());
                 }
-                ')' if depth > 0 && !seg.is_empty() || depth > 0 && seg.redirects.is_empty() && !segments.is_empty() => {
-                    depth -= 1;
+                ')' if !self.scope.is_empty() && !(seg.is_empty() && segments.is_empty()) => {
                     let end = self.offset();
                     self.pos += 1;
-                    seg.finish(self.src, end, "", &mut segments);
+                    seg.finish(self.src, end, "", &self.scope, &mut segments);
+                    self.scope.pop();
                     seg = SegBuilder::new(self.offset());
                     // Redirections after `)` apply to the whole group.
                     loop {
                         self.skip_blanks();
-                        match self.redirect()? {
-                            Some(redirect) => {
-                                let probe = Segment {
-                                    raw: String::new(),
-                                    start: 0,
-                                    end: 0,
-                                    words: Vec::new(),
-                                    assignments: Vec::new(),
-                                    redirects: vec![redirect],
-                                    op: String::new(),
-                                };
-                                if probe.writes_file() {
-                                    return None;
-                                }
-                            }
-                            None => break,
+                        let Some((op, target)) = self.redirect() else { break };
+                        self.followed &= !writes_to(&op, &target.text);
+                        if let Some(last) = segments.last_mut() {
+                            last.read.group.push((op, target.parts));
                         }
                     }
                     // Only an operator (or the end) may follow a group.
-                    if !matches!(self.peek(0), None | Some('&' | '|' | ';' | '\n' | ')')) {
-                        return None;
+                    self.followed &= matches!(self.peek(0), None | Some('&' | '|' | ';' | '\n' | ')'));
+                }
+                '(' => {
+                    self.followed = false;
+                    self.pos += 1;
+                    let test = seg.words.first().is_some_and(|w| w == "[[");
+                    if self.peek(0) == Some(')') && seg.words.len() == 1 {
+                        // `name() …`: the body's commands may run when it is called.
+                        self.pos += 1;
+                        seg = SegBuilder::new(self.offset());
+                    } else if !test {
+                        seg.finish(self.src, self.offset(), ";", &self.scope, &mut segments);
+                        seg = SegBuilder::new(self.offset());
                     }
                 }
-                '(' | ')' => return None,
+                ')' => {
+                    // The end of a `case` pattern, or one too many.
+                    self.followed = false;
+                    let end = self.offset();
+                    self.pos += 1;
+                    self.scope.pop();
+                    if !seg.words.first().is_some_and(|w| w == "[[") {
+                        seg.finish(self.src, end, ";", &self.scope, &mut segments);
+                        seg = SegBuilder::new(self.offset());
+                    }
+                }
                 _ => {
-                    if let Some(redirect) = self.redirect()? {
-                        seg.redirects.push(redirect);
+                    if let Some((op, target)) = self.redirect() {
+                        seg.redirects.push((op, target.text));
+                        seg.read.targets.push(target.parts);
                         continue;
                     }
-                    let word = self.word()?;
-                    if seg.words.is_empty() && is_assignment(&word.0) && !word.1 {
-                        seg.assignments.push(word.0);
+                    let before = self.pos;
+                    let word = self.word();
+                    if self.pos == before {
+                        self.followed = false;
+                        self.pos += 1;
+                    } else if seg.words.is_empty() && is_assignment(&word.text) && !word.quoted {
+                        seg.assignments.push(word.text);
+                        seg.read.assignments.push(word.parts);
+                    } else if !word.quoted && seg.words.is_empty() && matches!(word.text.as_str(), "{" | "}") {
+                        // `{ …; }` groups are not followed.
+                        self.followed = false;
                     } else {
-                        // `{ …; }` groups and keywords are not followed.
-                        if !word.1 && seg.words.is_empty() && matches!(word.0.as_str(), "{" | "}") {
-                            return None;
-                        }
-                        seg.words.push(word.0);
+                        seg.words.push(word.text);
+                        seg.read.words.push(word.parts);
                     }
                 }
             }
         }
-        // A here-doc needs its body and closing line.
-        if depth > 0 || !self.heredocs.is_empty() {
-            return None;
-        }
+        // A here-doc needs its body and closing line, a group its `)`.
+        self.followed &= self.scope.is_empty() && self.heredocs.is_empty();
         let end = self.src.len();
-        seg.finish(self.src, end, "", &mut segments);
-        Some(segments)
+        seg.finish(self.src, end, "", &self.scope, &mut segments);
+        let mut bodies = std::mem::take(&mut self.bodies).into_iter();
+        for segment in &mut segments {
+            let opened = segment.redirects.iter().filter(|(op, _)| op.contains("<<") && !op.contains("<<<")).count();
+            segment.read.bodies = bodies.by_ref().take(opened).collect();
+        }
+        segments
     }
 
     fn skip_blanks(&mut self) {
@@ -288,9 +396,8 @@ impl Parser<'_> {
     }
 
     /// A redirection at the cursor: `>`, `2>>`, `&>`, `<`, `2>&1`, …
-    /// `Some(None)` when there is none; `None` for here-docs and process
-    /// substitution.
-    fn redirect(&mut self) -> Option<Option<(String, String)>> {
+    /// `None` when there is none (`<(…)` is a word).
+    fn redirect(&mut self) -> Option<(String, Word)> {
         let start = self.pos;
         let mut op = String::new();
         while let Some(c) = self.peek(0).filter(|c| c.is_ascii_digit()) {
@@ -298,11 +405,12 @@ impl Parser<'_> {
             self.pos += 1;
         }
         let c = self.peek(0);
-        if !matches!(c, Some('<' | '>')) && !(c == Some('&') && self.peek(1) == Some('>') && op.is_empty()) {
+        let both = c == Some('&') && self.peek(1) == Some('>') && op.is_empty();
+        if !matches!(c, Some('<' | '>')) && !both || self.peek(1) == Some('(') {
             self.pos = start;
-            return Some(None);
+            return None;
         }
-        if c == Some('&') {
+        if both {
             op.push('&');
             self.pos += 1;
         }
@@ -310,10 +418,9 @@ impl Parser<'_> {
         op.push(first);
         self.pos += 1;
         match (first, self.peek(0)) {
-            ('<', Some('<')) => return self.heredoc(op),
-            ('<' | '>', Some('(')) => return None, // process substitution
-            ('>', Some('>' | '|')) | ('<', Some('>')) => {
-                op.push(self.peek(0)?);
+            ('<', Some('<')) => return Some(self.heredoc(op)),
+            ('>', Some(c @ ('>' | '|'))) | ('<', Some(c @ '>')) => {
+                op.push(c);
                 self.pos += 1;
             }
             (_, Some('&')) => {
@@ -323,142 +430,327 @@ impl Parser<'_> {
             _ => {}
         }
         self.skip_blanks();
-        if matches!(self.peek(0), None | Some('\n' | ';' | '&' | '|')) {
-            return None;
-        }
-        let (target, _) = self.word()?;
-        Some(Some((op, target)))
+        self.followed &= !matches!(self.peek(0), None | Some('\n' | ';' | '&' | '|'));
+        Some((op, self.word()))
     }
 
     /// A here-doc operator (`<<EOF`, `<<'EOF'`, `<<-EOF`) after its first
     /// `<`: the redirection, with the body read after the line ends. Here-
     /// strings (`<<<`) are not followed.
-    fn heredoc(&mut self, mut op: String) -> Option<Option<(String, String)>> {
+    fn heredoc(&mut self, mut op: String) -> (String, Word) {
         op.push('<');
         self.pos += 1;
+        if self.peek(0) == Some('<') {
+            self.followed = false;
+            op.push('<');
+            self.pos += 1;
+            self.skip_blanks();
+            return (op, self.word());
+        }
         let strip_tabs = self.peek(0) == Some('-');
         if strip_tabs {
             op.push('-');
             self.pos += 1;
         }
-        if self.peek(0) == Some('<') {
-            return None;
-        }
         self.skip_blanks();
-        let (delimiter, quoted) = self.word()?;
-        if delimiter.is_empty() {
-            return None;
-        }
-        self.heredocs.push((delimiter.clone(), quoted, strip_tabs));
-        Some(Some((op, delimiter)))
+        let word = self.word();
+        self.followed &= !word.text.is_empty();
+        self.heredocs.push((word.text.clone(), word.quoted, strip_tabs));
+        (op, word)
     }
 
     /// After a newline: skip the bodies of the line's here-docs, each up to
     /// its delimiter line. A body the shell expands (unquoted delimiter)
     /// may run commands through `$( … )` or backquotes, so one with `$` or
     /// `` ` `` is not followed.
-    fn heredoc_bodies(&mut self) -> Option<()> {
+    fn heredoc_bodies(&mut self) {
         for (delimiter, quoted, strip_tabs) in std::mem::take(&mut self.heredocs) {
+            let from = self.offset();
+            let mut to = self.src.len();
             loop {
                 let start = self.offset();
                 if start >= self.src.len() {
-                    return None;
+                    self.followed = false;
+                    break;
                 }
                 let line_end = self.src[start..].find('\n').map_or(self.src.len(), |i| start + i);
                 let line = &self.src[start..line_end];
                 self.pos += line.chars().count() + usize::from(line_end < self.src.len());
                 let line = if strip_tabs { line.trim_start_matches('\t') } else { line };
                 if line == delimiter {
+                    to = start;
                     break;
                 }
-                if !quoted && line.contains(['$', '`']) {
-                    return None;
-                }
+                self.followed &= quoted || !line.contains(['$', '`']);
             }
+            self.bodies.push((self.src[from.min(to)..to].to_string(), quoted));
         }
-        Some(())
     }
 
-    /// One word with quotes and escapes resolved, and whether any part of
-    /// it was quoted. `None` on substitutions or an unterminated quote.
-    fn word(&mut self) -> Option<(String, bool)> {
-        let mut out = String::new();
-        let mut quoted = false;
+    /// One word with quotes and escapes resolved. Substitutions, `{a,b}`
+    /// and an unterminated quote are read but not followed.
+    fn word(&mut self) -> Word {
+        let mut out = Word { text: String::new(), quoted: false, parts: Vec::new() };
         while let Some(c) = self.peek(0) {
             match c {
+                // `<(…)` and `>(…)` name a command's output or input.
+                '<' | '>' if self.peek(1) == Some('(') => {
+                    self.pos += 1;
+                    self.substitution(&mut out);
+                }
                 ' ' | '\t' | '\r' | '\n' | ';' | '|' | '<' | '>' => break,
                 '&' => break,
                 // Ends a `( … )` group; the parser refuses it elsewhere.
                 ')' => break,
                 '(' => {
-                    // `name()` function definitions and `@(…)` globs.
-                    return None;
-                }
-                '`' => return None,
-                '$' => {
-                    if self.peek(1) == Some('(') {
-                        return None;
+                    // `name()` function definitions, `name=(…)` and `@(…)` globs.
+                    self.followed = false;
+                    if out.text.ends_with('=') && is_assignment(&out.text) {
+                        let list = self.balanced('(', ')');
+                        out.parts.push(Part::List(list));
+                    } else if out.text.ends_with(['?', '*', '+', '@', '!']) {
+                        self.balanced('(', ')');
+                        out.bare('*');
+                    } else {
+                        break;
                     }
-                    out.push(c);
-                    self.pos += 1;
                 }
+                '`' => self.backquotes(&mut out),
+                '$' => self.dollar(&mut out, false),
                 '\\' => {
                     match self.peek(1) {
-                        Some('\n') => {}
-                        Some(next) => out.push(next),
-                        None => {}
+                        Some('\n') | None => {}
+                        Some(next) => out.literal(next),
                     }
                     self.pos += 2;
                 }
                 '\'' => {
-                    quoted = true;
+                    out.quoted = true;
                     self.pos += 1;
+                    out.parts.push(Part::Quoted(String::new()));
                     loop {
-                        let c = self.peek(0)?;
+                        let Some(c) = self.peek(0) else {
+                            self.followed = false;
+                            break;
+                        };
                         self.pos += 1;
                         if c == '\'' {
                             break;
                         }
-                        out.push(c);
+                        out.literal(c);
                     }
                 }
                 '"' => {
-                    quoted = true;
+                    out.quoted = true;
                     self.pos += 1;
+                    out.parts.push(Part::Quoted(String::new()));
                     loop {
-                        let c = self.peek(0)?;
-                        self.pos += 1;
+                        let Some(c) = self.peek(0) else {
+                            self.followed = false;
+                            break;
+                        };
                         match c {
-                            '"' => break,
-                            '`' => return None,
-                            '$' if self.peek(0) == Some('(') => return None,
-                            '\\' => {
-                                let next = self.peek(0)?;
+                            '"' => {
                                 self.pos += 1;
-                                match next {
-                                    '"' | '\\' | '$' | '`' => out.push(next),
-                                    '\n' => {}
-                                    other => {
-                                        out.push('\\');
-                                        out.push(other);
-                                    }
-                                }
+                                break;
                             }
-                            other => out.push(other),
+                            '`' => self.backquotes(&mut out),
+                            '$' => self.dollar(&mut out, true),
+                            '\\' => {
+                                match self.peek(1) {
+                                    Some(next @ ('"' | '\\' | '$' | '`')) => out.literal(next),
+                                    Some('\n') => {}
+                                    Some(other) => {
+                                        out.literal('\\');
+                                        out.literal(other);
+                                    }
+                                    None => self.followed = false,
+                                }
+                                self.pos += 2;
+                            }
+                            other => {
+                                out.literal(other);
+                                self.pos += 1;
+                            }
                         }
                     }
                 }
                 // Brace expansion (`{-exec,touch,x,\;}`, `{1..3}`) turns one
                 // word into several the reader would not see (V3); `${VAR}`
                 // and `@{u}` are not expansions of that kind.
-                '{' if !out.ends_with('$') && self.brace_expansion_ahead() => return None,
                 other => {
-                    out.push(other);
+                    self.followed &= other != '{' || !self.brace_expansion_ahead();
+                    out.bare(other);
                     self.pos += 1;
                 }
             }
         }
-        Some((out, quoted))
+        self.pos = self.pos.min(self.chars.len());
+        out
+    }
+
+    /// `$…` at the cursor: a variable, a substitution, `$'…'` or a plain `$`.
+    fn dollar(&mut self, out: &mut Word, quoted: bool) {
+        match self.peek(1) {
+            Some('(') => {
+                self.pos += 1;
+                self.substitution(out);
+            }
+            Some('{') => {
+                self.pos += 1;
+                let inner = self.balanced('{', '}');
+                // What can hold a command, a quote or a second word is not
+                // followed.
+                self.followed &= !inner.contains(|c: char| c.is_whitespace() || "$`\"'\\;|&<>(){}".contains(c));
+                out.text.push_str(&format!("${{{inner}}}"));
+                let sign = inner.len() - inner.trim_start_matches(['!', '#']).len();
+                let name: String = inner[sign..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                let rest = inner[sign + name.len()..].to_string();
+                // `${#x}` is a length and `${!x}` another variable's value.
+                out.parts.push(if sign > 0 { Part::Run(String::new()) } else { Part::Var { name, rest, quoted } });
+            }
+            Some('\'') if !quoted => {
+                // `$'…'`: backslashes are escapes, `\'` included.
+                out.quoted = true;
+                out.text.push('$');
+                self.pos += 2;
+                loop {
+                    let Some(c) = self.peek(0) else {
+                        self.followed = false;
+                        break;
+                    };
+                    if c == '\'' {
+                        self.pos += 1;
+                        break;
+                    }
+                    let from = self.pos;
+                    let read = self.ansi_c(c);
+                    out.text.extend(self.chars[from..self.pos.min(self.chars.len())].iter().map(|(_, c)| *c));
+                    if let Some(read) = read {
+                        out.also_literal(read);
+                    }
+                }
+            }
+            // `$"…"` is `"…"` in the user's language.
+            Some('"') if !quoted => {
+                out.text.push('$');
+                self.pos += 1;
+            }
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+                self.pos += 1;
+                let mut name = String::new();
+                while let Some(c) = self.peek(0).filter(|c| c.is_ascii_alphanumeric() || *c == '_') {
+                    name.push(c);
+                    self.pos += 1;
+                }
+                out.text.push('$');
+                out.text.push_str(&name);
+                out.parts.push(Part::Var { name, rest: String::new(), quoted });
+            }
+            Some(c) if c.is_ascii_digit() || matches!(c, '@' | '*' | '#' | '?' | '-' | '$' | '!') => {
+                self.pos += 2;
+                out.text.push('$');
+                out.text.push(c);
+                out.parts.push(Part::Var { name: c.to_string(), rest: String::new(), quoted });
+            }
+            _ => {
+                self.pos += 1;
+                if quoted { out.literal('$') } else { out.bare('$') }
+            }
+        }
+    }
+
+    /// One character of `$'…'`, escapes resolved.
+    fn ansi_c(&mut self, c: char) -> Option<char> {
+        self.pos += 1;
+        if c != '\\' {
+            return Some(c);
+        }
+        let next = self.peek(0)?;
+        self.pos += 1;
+        let mut number = |digits: &mut String, most: usize, radix: u32| {
+            while digits.len() < most {
+                let Some(d) = self.peek(0).filter(|d| d.is_digit(radix)) else { break };
+                digits.push(d);
+                self.pos += 1;
+            }
+            u32::from_str_radix(digits, radix).ok().and_then(char::from_u32)
+        };
+        Some(match next {
+            'n' => '\n',
+            't' => '\t',
+            'r' => '\r',
+            'a' => '\u{7}',
+            'b' => '\u{8}',
+            'e' | 'E' => '\u{1b}',
+            'f' => '\u{c}',
+            'v' => '\u{b}',
+            'x' => number(&mut String::new(), 2, 16)?,
+            'u' => number(&mut String::new(), 4, 16)?,
+            'U' => number(&mut String::new(), 8, 16)?,
+            '0'..='7' => number(&mut next.to_string(), 3, 8)?,
+            other => other,
+        })
+    }
+
+    /// `(…)` at the cursor, after its `$`, `<` or `>`.
+    fn substitution(&mut self, out: &mut Word) {
+        self.followed = false;
+        let inner = self.balanced('(', ')');
+        out.text.push_str("$()");
+        out.parts.push(Part::Run(inner));
+    }
+
+    fn backquotes(&mut self, out: &mut Word) {
+        self.followed = false;
+        self.pos += 1;
+        let mut inner = String::new();
+        while let Some(c) = self.peek(0) {
+            self.pos += 1;
+            match c {
+                '`' => break,
+                '\\' => {
+                    if let Some(next) = self.peek(0) {
+                        if !matches!(next, '`' | '\\' | '$') {
+                            inner.push('\\');
+                        }
+                        inner.push(next);
+                        self.pos += 1;
+                    }
+                }
+                other => inner.push(other),
+            }
+        }
+        out.text.push_str("$()");
+        out.parts.push(Part::Run(inner));
+    }
+
+    /// What stands between the `open` at the cursor and the `close` that
+    /// matches it, quotes and escapes in between skipped. To the end when
+    /// there is none.
+    fn balanced(&mut self, open: char, close: char) -> String {
+        let start = self.pos + 1;
+        let (mut depth, mut quote) = (0usize, None);
+        while let Some(c) = self.peek(0) {
+            self.pos += 1;
+            match (quote, c) {
+                (Some('\''), _) if c != '\'' => {}
+                (_, '\\') => self.pos += 1,
+                (Some(q), _) if c == q => quote = None,
+                (None, '\'' | '"') => quote = Some(c),
+                (None, _) if c == open => depth += 1,
+                (None, _) if c == close => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return self.chars[start..self.pos - 1].iter().map(|(_, c)| *c).collect();
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.followed = false;
+        self.pos = self.pos.min(self.chars.len());
+        self.chars[start.min(self.pos)..self.pos].iter().map(|(_, c)| *c).collect()
     }
 
     /// An unquoted `{…}` starting here that the shell would expand: a `,`
@@ -493,22 +785,23 @@ struct SegBuilder {
     words: Vec<String>,
     assignments: Vec<String>,
     redirects: Vec<(String, String)>,
+    read: Reading,
 }
 
 impl SegBuilder {
     fn new(start: usize) -> Self {
-        Self { start, words: Vec::new(), assignments: Vec::new(), redirects: Vec::new() }
+        Self { start, words: Vec::new(), assignments: Vec::new(), redirects: Vec::new(), read: Reading::default() }
     }
 
     fn is_empty(&self) -> bool {
         self.words.is_empty() && self.assignments.is_empty() && self.redirects.is_empty()
     }
 
-    fn finish(self, src: &str, end: usize, op: &str, out: &mut Vec<Segment>) {
+    fn finish(mut self, src: &str, end: usize, op: &str, scope: &[usize], out: &mut Vec<Segment>) {
         let slice = &src[self.start..end];
         let lead = slice.len() - slice.trim_start().len();
         let raw = slice.trim().to_string();
-        if self.words.is_empty() && self.assignments.is_empty() && self.redirects.is_empty() {
+        if self.is_empty() {
             // `a && \n b` or a trailing `;`: keep the operator on the previous segment.
             if let Some(last) = out.last_mut() {
                 if last.op.is_empty() || last.op == "\n" || last.op == ";" {
@@ -518,6 +811,7 @@ impl SegBuilder {
             return;
         }
         let start = self.start + lead;
+        self.read.scope = scope.to_vec();
         out.push(Segment {
             end: start + raw.len(),
             start,
@@ -525,6 +819,7 @@ impl SegBuilder {
             words: self.words,
             assignments: self.assignments,
             redirects: self.redirects,
+            read: self.read,
             op: op.to_string(),
         });
     }
@@ -541,26 +836,26 @@ pub fn is_assignment(word: &str) -> bool {
 
 /// How a program's arguments decide whether a call is read-only.
 enum Check {
-    /// Any arguments.
+    /// Any arguments: no option of any version we know writes a file, runs
+    /// a program or takes its settings from elsewhere.
     Any,
-    /// Any arguments except these options. `--long` entries also match
-    /// `--long=value`; one-letter `-x` entries also match inside clusters
-    /// (`-ux`) and with attached values (`-xfile`); longer single-dash
-    /// entries (`-exec`) match exactly.
-    DenyFlags(&'static [&'static str]),
+    /// Only these options, and at most that many other arguments. The rest
+    /// of a program's options write, run or load something, so one that is
+    /// not listed, or is shortened (`--outp`), asks. Letters as `getopt`
+    /// takes them (`n:` has a value, attached or the next word); long names
+    /// separated by spaces (`name=` has a value, `no-*` is any such name).
+    Options(&'static str, &'static str, usize),
     /// The first non-option argument must be one of these subcommands
     /// (`npm ls`); a `sub verb` entry also checks the next word
-    /// (`config get`).
-    Subcommands(&'static [&'static str]),
-    /// At most this many non-option arguments (`uniq in out` writes `out`).
-    MaxOperands(usize),
-    /// No arguments at all (`hostname name` renames the host).
-    Bare,
+    /// (`config get`). Options as in [`Check::Options`].
+    Subcommands(&'static [&'static str], &'static str, &'static str),
     Custom(fn(&[String]) -> bool),
 }
 
+const ANY_NUMBER: usize = usize::MAX;
+
 /// Programs that only read. Commands not listed here, or listed but called
-/// with a writing option, ask for approval.
+/// with an option that may do more, ask for approval.
 const READ_ONLY: &[(&str, Check)] = &[
     // Navigation and listing.
     ("cd", Check::Any),
@@ -568,11 +863,27 @@ const READ_ONLY: &[(&str, Check)] = &[
     ("ls", Check::Any),
     ("exa", Check::Any),
     ("eza", Check::Any),
-    ("tree", Check::DenyFlags(&["-o"])),
+    // `-o` writes, and `-R` leaves a page in every folder.
+    (
+        "tree",
+        Check::Options(
+            "adfilxpsughDFqNSnACcUtrvQJXL:P:I:H:T:",
+            "filelimit= filesfirst dirsfirst sort= gitignore gitfile= matchdirs metafirst prune noreport charset= si du timefmt= fromfile inodes device nolinks hintro= houtro= ignore-case info infofile= opt-toggle hyperlink version help",
+            ANY_NUMBER,
+        ),
+    ),
     ("du", Check::Any),
     ("df", Check::Any),
     ("stat", Check::Any),
-    ("file", Check::DenyFlags(&["-C", "--compile"])),
+    // `-C` compiles a magic file.
+    (
+        "file",
+        Check::Options(
+            "bcdEhiIklLnNprsvzZ0e:F:f:m:P:",
+            "brief checking-printout exclude= exclude-quiet= separator= files-from= mime mime-type mime-encoding keep-going list no-dereference dereference magic-file= no-buffer no-pad preserve-date parameter= raw special-files uncompress uncompress-noreport print0 extension apple version help",
+            ANY_NUMBER,
+        ),
+    ),
     ("realpath", Check::Any),
     ("readlink", Check::Any),
     ("basename", Check::Any),
@@ -583,7 +894,15 @@ const READ_ONLY: &[(&str, Check)] = &[
     ("command", Check::Custom(command_lookup)),
     // Reading and filtering text.
     ("cat", Check::Any),
-    ("bat", Check::Any),
+    // `--pager` runs what it names, `cache` and `--generate-config-file` write.
+    (
+        "bat",
+        Check::Options(
+            "ApnPSufdsLhVl:r:H:m:",
+            "show-all plain language= line-range= highlight-line= number paging= style= theme= theme-dark= theme-light= color= decorations= wrap= chop-long-lines terminal-width= tabs= file-name= list-languages list-themes map-syntax= unbuffered diff diff-context= squeeze-blank squeeze-limit= nonprintable-notation= italic-text= binary= strip-ansi= no-* version help",
+            ANY_NUMBER,
+        ),
+    ),
     ("head", Check::Any),
     ("tail", Check::Any),
     ("wc", Check::Any),
@@ -611,11 +930,31 @@ const READ_ONLY: &[(&str, Check)] = &[
     ("sha512sum", Check::Any),
     ("b2sum", Check::Any),
     ("cksum", Check::Any),
-    ("sort", Check::DenyFlags(&["-o", "--output", "--compress-program"])),
-    ("uniq", Check::MaxOperands(1)),
+    // `-o` and `-T` write, `--compress-program` runs what it names.
+    (
+        "sort",
+        Check::Options(
+            "bdfghiMnRrVcCmsuzk:S:t:",
+            "ignore-leading-blanks dictionary-order ignore-case general-numeric-sort ignore-nonprinting month-sort human-numeric-sort numeric-sort random-sort random-source= reverse sort= version-sort batch-size= check debug files0-from= key= merge stable buffer-size= field-separator= parallel= unique zero-terminated version help",
+            ANY_NUMBER,
+        ),
+    ),
+    // A second name is written.
+    (
+        "uniq",
+        Check::Options("cdDuizf:s:w:", "count repeated all-repeated skip-fields= group ignore-case skip-chars= unique zero-terminated check-chars= version help", 1),
+    ),
     ("sed", Check::Custom(sed_read_only)),
     ("jq", Check::Any),
-    ("yq", Check::DenyFlags(&["-i", "--inplace", "--in-place", "--split-exp"])),
+    // `-i` changes the file, `-s` writes one per document.
+    (
+        "yq",
+        Check::Options(
+            "aCcejMnNPrRSvVyYh0o:p:I:",
+            "colors no-colors exit-status expression= from-file= front-matter= header-preprocess indent= input-format= output-format= no-doc null-input nul-output prettyPrint string-interpolation unwrapScalar verbose raw-output compact-output yaml-output sort-keys tojson arg= argjson= version help",
+            ANY_NUMBER,
+        ),
+    ),
     ("echo", Check::Any),
     ("printf", Check::Custom(printf_read_only)),
     ("seq", Check::Any),
@@ -629,55 +968,167 @@ const READ_ONLY: &[(&str, Check)] = &[
     ("egrep", Check::Any),
     ("fgrep", Check::Any),
     // `--pre` and `--hostname-bin` run a program the arguments name.
-    ("rg", Check::DenyFlags(&["--pre", "--hostname-bin"])),
-    // `--pager` runs the program it names; an ack rc file can set one.
-    ("ag", Check::DenyFlags(&["--pager"])),
-    ("ack", Check::DenyFlags(&["--pager", "--ackrc", "--output"])),
     (
-        "find",
-        Check::DenyFlags(&["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"]),
+        "rg",
+        Check::Options(
+            "abcFHhIiLlNnopPqSsUuvVwxz0.A:B:C:d:E:e:f:g:j:M:m:r:T:t:",
+            "after-context= auto-hybrid-regex before-context= binary block-buffered byte-offset case-sensitive color= colors= column context= context-separator= count count-matches crlf debug dfa-size-limit= encoding= engine= field-context-separator= field-match-separator= file= files files-with-matches files-without-match fixed-strings follow generate= glob= glob-case-insensitive heading hidden hyperlink-format= iglob= ignore ignore-case ignore-file= ignore-file-case-insensitive include-zero invert-match json line-buffered line-number line-regexp max-columns= max-columns-preview max-count= max-depth= maxdepth= max-filesize= messages mmap multiline multiline-dotall no-* null null-data one-file-system only-matching passthru passthrough path-separator= pcre2 pcre2-version pretty quiet regex-size-limit= regexp= replace= search-zip smart-case sort= sortr= sort-files stats stop-on-nonmatch text threads= trace trim type= type-not= type-add= type-clear= type-list unicode unrestricted vimgrep with-filename word-regexp version help",
+            ANY_NUMBER,
+        ),
     ),
-    ("fd", Check::DenyFlags(&["-x", "--exec", "-X", "--exec-batch"])),
-    ("fdfind", Check::DenyFlags(&["-x", "--exec", "-X", "--exec-batch"])),
+    // `--pager` runs the program it names; an ack rc file can set one.
+    (
+        "ag",
+        Check::Options(
+            "acDfFhHiklLnoQrRsStuUvVwWz0A:B:C:g:G:m:p:",
+            "ackmate after= before= break nobreak count color nocolor column context= filename nofilename group nogroup heading noheading files-with-matches files-without-matches print-all-files print-long-lines passthrough passthru silent stats stats-only vimgrep null all-types depth= debug follow nofollow fixed-strings ignore-case ignore= ignore-dir= literal max-count= one-device path-to-ignore= case-sensitive smart-case search-binary all-text unrestricted skip-vcs-ignores invert-match word-regexp width= search-zip hidden numbers nonumbers file-search-regex= list-file-types python js ts rust go java cc cpp html css json ruby markdown yaml no-* version help",
+            ANY_NUMBER,
+        ),
+    ),
+    (
+        "ack",
+        Check::Options(
+            "1cfhHiIkKlLnoPQrRsSvwxA:B:C:g:m:t:T:",
+            "after-context= before-context= context= count color colour nocolor nocolour column nocolumn follow nofollow files-from= filename nofilename group nogroup heading noheading break nobreak ignore-case ignore-dir= ignore-directory= ignore-file= known-types literal match= max-count= recurse noenv passthru print0 range-start= range-end= smart-case sort-files type= show-types files-with-matches files-without-matches invert-match word-regexp help-types python js ts rust go java cc cpp html css json ruby markdown yaml no-* version help",
+            ANY_NUMBER,
+        ),
+    ),
+    ("find", Check::Custom(find_read_only)),
+    ("fd", Check::Options(FD.0, FD.1, ANY_NUMBER)),
+    ("fdfind", Check::Options(FD.0, FD.1, ANY_NUMBER)),
     ("locate", Check::Any),
     // System state.
-    ("date", Check::DenyFlags(&["-s", "--set"])),
+    ("date", Check::Custom(date_read_only)),
     ("uname", Check::Any),
     ("whoami", Check::Any),
     ("id", Check::Any),
     ("groups", Check::Any),
-    ("hostname", Check::Bare),
+    // A name sets it.
+    ("hostname", Check::Options("fsidIAy", "fqdn long short ip-address all-ip-addresses all-fqdns domain alias version help", 0)),
     ("uptime", Check::Any),
     ("nproc", Check::Any),
     ("free", Check::Any),
     ("ps", Check::Any),
-    // Tools with read-only subcommands.
+    // Tools with read-only subcommands. Left out: options that name another
+    // machine, a settings file, a log or a program.
     ("git", Check::Custom(git_read_only)),
-    ("cargo", Check::Subcommands(&["metadata", "tree", "pkgid", "locate-project", "version", "verify-project"])),
-    ("npm", Check::Subcommands(&["ls", "list", "ll", "la", "view", "info", "show", "outdated", "why", "explain", "root", "prefix", "config get", "config list", "help"])),
-    ("pnpm", Check::Subcommands(&["ls", "list", "outdated", "why", "root", "config get", "config list"])),
-    ("yarn", Check::Subcommands(&["list", "info", "why", "outdated", "config get", "config list"])),
-    ("pip", Check::Subcommands(&["list", "show", "freeze", "check"])),
-    ("pip3", Check::Subcommands(&["list", "show", "freeze", "check"])),
-    ("go", Check::Subcommands(&["version", "list", "doc", "env"])),
-    ("rustc", Check::Subcommands(&[])),
-    ("docker", Check::Subcommands(&["ps", "images", "inspect", "logs", "version", "info"])),
-    ("kubectl", Check::Subcommands(&["get", "describe", "logs", "version", "explain", "top", "config view", "config get-contexts", "config current-context"])),
-    ("gh", Check::Subcommands(&["pr view", "pr list", "pr status", "pr diff", "pr checks", "issue view", "issue list", "issue status", "repo view", "run list", "run view", "release list", "release view"])),
+    (
+        "cargo",
+        Check::Subcommands(
+            &["metadata", "tree", "pkgid", "locate-project", "version", "verify-project"],
+            "vqdhp:i:e:f:F:",
+            "verbose quiet package= invert edges= duplicates format= depth= prefix= prune= no-dedupe charset= target= workspace all exclude= features= all-features no-default-features manifest-path= locked offline frozen format-version= no-deps filter-platform= message-format= color= help version",
+        ),
+    ),
+    (
+        "npm",
+        Check::Subcommands(
+            &["ls", "list", "ll", "la", "view", "info", "show", "outdated", "why", "explain", "root", "prefix", "config get", "config list", "help"],
+            "aghlsdw:C:",
+            "all depth= json long parseable global location= omit= include= link package-lock-only production prod dev only= workspace= workspaces include-workspace-root prefix= silent loglevel= color no-color unicode no-unicode help version",
+        ),
+    ),
+    (
+        "pnpm",
+        Check::Subcommands(
+            &["ls", "list", "outdated", "why", "root", "config get", "config list"],
+            "rghlPDwC:F:",
+            "depth= json long parseable global recursive prod dev no-optional only-projects filter= dir= workspace-root compatible format= color no-color silent help version",
+        ),
+    ),
+    (
+        "yarn",
+        Check::Subcommands(
+            &["list", "info", "why", "outdated", "config get", "config list"],
+            "vhsAR",
+            "depth= pattern= json level= recursive all silent verbose no-progress non-interactive help version",
+        ),
+    ),
+    ("pip", Check::Subcommands(&["list", "show", "freeze", "check"], PIP.0, PIP.1)),
+    ("pip3", Check::Subcommands(&["list", "show", "freeze", "check"], PIP.0, PIP.1)),
+    ("go", Check::Custom(go_read_only)),
+    (
+        "docker",
+        Check::Subcommands(
+            &["ps", "images", "inspect", "logs", "version", "info"],
+            "Dafhlqstn:",
+            "context= debug log-level= all quiet last= latest no-trunc filter= format= size digests tree follow tail= since= until= timestamps details type= platform= help version",
+        ),
+    ),
+    (
+        "kubectl",
+        Check::Subcommands(
+            &["get", "describe", "logs", "version", "explain", "top", "config view", "config get-contexts", "config current-context"],
+            "AfhpRwn:l:o:c:L:v:",
+            "namespace= selector= output= all-namespaces watch watch-only field-selector= show-labels label-columns= sort-by= no-headers template= show-kind show-managed-fields ignore-not-found chunk-size= subresource= output-watch-events filename= recursive container= all-containers all-pods follow previous since= since-time= tail= timestamps prefix limit-bytes= max-log-requests= ignore-errors pod-running-timeout= show-events client short api-version= context= cluster= user= request-timeout= containers minify raw flatten merge sum help v=",
+        ),
+    ),
+    // `--web` starts a browser.
+    (
+        "gh",
+        Check::Subcommands(
+            &["pr view", "pr list", "pr status", "pr diff", "pr checks", "issue view", "issue list", "issue status", "repo view", "run list", "run view", "release list", "release view"],
+            "cdhva:A:b:B:e:H:j:L:l:O:q:R:s:S:t:u:",
+            "repo= json= jq= template= limit= state= label= assignee= author= search= head= base= draft comments app= mention= milestone= workflow= branch= event= user= created= commit= status= log log-failed job= verbose exit-status attempt= patch name-only color= required watch fail-fast interval= exclude-drafts exclude-pre-releases exclude= order= all conflict-status help version",
+        ),
+    ),
 ];
 
-/// Options that change what a listed subcommand does into a write.
-const SUBCOMMAND_DENY: &[(&str, &str, &[&str])] = &[
-    ("go", "env", &["-w", "-u"]),
-    // These build, with programs and settings the arguments name.
-    ("go", "list", &["-toolexec", "-export", "-compiled", "-mod", "-modfile", "-overlay"]),
-    // `--config build.rustc=…` names the compiler to run.
-    ("cargo", "metadata", &["--config"]),
-    ("cargo", "tree", &["--config"]),
-    ("cargo", "pkgid", &["--config"]),
-    ("cargo", "locate-project", &["--config"]),
-    ("cargo", "verify-project", &["--config"]),
-];
+/// `-x` and `-X` run a program.
+const FD: (&str, &str) = (
+    "HIusigFalLp01qhVd:t:e:S:E:c:j:",
+    "hidden no-* unrestricted case-sensitive ignore-case glob regex fixed-strings and= absolute-path relative-path list-details follow full-path max-depth= min-depth= exact-depth= exclude= prune type= extension= size= changed-within= changed-before= newer= older= owner= format= ignore-file= color= hyperlink threads= max-results= quiet show-errors base-directory= path-separator= search-path= strip-cwd-prefix one-file-system print0 version help",
+);
+
+/// `--log` writes, `--python` runs what it names, `--index-url` asks elsewhere.
+const PIP: (&str, &str) = (
+    "eflhoquvVr:",
+    "outdated uptodate editable local user path= pre format= not-required exclude-editable include-editable exclude= files verbose quiet disable-pip-version-check no-color no-input no-cache-dir all requirement= require-virtualenv isolated version help",
+);
+
+/// The arguments that are not options, when every option is a listed one.
+fn operands<'a>(args: &'a [String], short: &str, long: &str) -> Option<Vec<&'a str>> {
+    let mut out = Vec::new();
+    let mut iter = args.iter().map(String::as_str);
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            out.extend(iter);
+            break;
+        }
+        if may_become_option(arg) {
+            return None;
+        }
+        if let Some(option) = arg.strip_prefix("--") {
+            let (name, value) = option.split_once('=').map_or((option, None), |(n, v)| (n, Some(v)));
+            let takes_next = long.split(' ').find_map(|known| match known.strip_suffix('=') {
+                Some(known) => (known == name).then_some(value.is_none()),
+                None => (known == name || known.strip_suffix('*').is_some_and(|start| name.starts_with(start))).then_some(false),
+            })?;
+            if takes_next {
+                iter.next();
+            }
+        } else if arg.len() > 1 && arg.starts_with('-') {
+            let mut letters = arg[1..].chars();
+            while let Some(letter) = letters.next() {
+                let at = short.find(letter).filter(|_| letter != ':')?;
+                if short[at + letter.len_utf8()..].starts_with(':') {
+                    if letters.next().is_none() {
+                        iter.next();
+                    }
+                    break;
+                }
+            }
+        } else {
+            out.push(arg);
+        }
+    }
+    Some(out)
+}
+
+/// The shell may turn `arg` as a whole into an option.
+fn may_become_option(arg: &str) -> bool {
+    arg.starts_with(['$', '{']) && may_expand_to_option(arg)
+}
 
 /// True when every part of `command` only reads. Unknown programs,
 /// file redirections, substitutions, subshells, and variable assignments
@@ -693,41 +1144,44 @@ pub fn is_read_only(command: &str) -> bool {
             !segments.is_empty()
                 && segments.iter().all(segment_read_only)
                 && bind_variables(&segments).iter().all(segment_read_only)
-                && git_after_cd_is_ours(&segments)
+                && its_folders_are_ours(command, &segments)
         }
         None => false,
     }
 }
 
 /// `cd elsewhere && git log` runs git in whatever repository is there:
-/// judged like `git -C elsewhere log`.
-fn git_after_cd_is_ours(segments: &[Segment]) -> bool {
-    let mut moved: Option<String> = None;
-    for segment in segments {
-        match segment.words.first().map(String::as_str) {
-            Some("cd") => {
-                let target = segment.words.get(1).cloned().unwrap_or_else(|| "~".into());
-                moved = Some(match &moved {
-                    Some(prev) if !target.starts_with('/') && !target.starts_with('~') => format!("{prev}/{target}"),
-                    _ => target,
-                });
-            }
-            Some("git") => {
-                if let Some(dir) = &moved {
-                    if !git_dir_is_ours(dir, GitDirKind::Cwd) {
-                        return false;
-                    }
-                }
-            }
-            _ => {}
-        }
+/// judged like `git -C elsewhere log`. The same for tools that load a
+/// project's own code.
+fn its_folders_are_ours(command: &str, segments: &[Segment]) -> bool {
+    let program = |s: &Segment, names: &[&str]| s.words.first().is_some_and(|w| names.contains(&w.as_str()));
+    if !segments.iter().any(|s| program(s, &["git", "yarn", "pnpm"])) {
+        return true;
     }
-    true
+    let cwd = judge_cwd();
+    reach::reach(command, &cwd).steps.iter().all(|step| match step.program.as_str() {
+        "git" => step.dirs.known && step.dirs.paths.iter().all(|dir| *dir == cwd || git_dir_is_ours(&dir.to_string_lossy(), GitDirKind::Cwd)),
+        tool @ ("yarn" | "pnpm") => step.dirs.known && !step.dirs.paths.iter().any(|dir| project_runs_code(tool, dir)),
+        _ => true,
+    })
+}
+
+/// The project around `dir` has `tool` load code of its own before it does
+/// anything: a yarn release or plugin its settings name, a pnpm hook file.
+fn project_runs_code(tool: &str, dir: &Path) -> bool {
+    dir.ancestors().any(|at| match tool {
+        "yarn" => [".yarnrc", ".yarnrc.yml"].iter().any(|name| {
+            std::fs::read_to_string(at.join(name)).is_ok_and(|text| ["yarnPath", "yarn-path", "plugins"].iter().any(|key| text.contains(key)))
+        }),
+        _ => [".pnpmfile.cjs", ".pnpmfile.mjs", "pnpmfile.js"].iter().any(|name| at.join(name).is_file()),
+    })
 }
 
 /// One segment of a parsed command only reads.
 pub fn segment_read_only(segment: &Segment) -> bool {
-    segment.assignments.is_empty() && !segment.writes_file() && words_read_only(&segment.words)
+    // bash opens a connection for a file of that name.
+    let connects = segment.redirects.iter().any(|(_, target)| target.starts_with("/dev/tcp/") || target.starts_with("/dev/udp/"));
+    segment.assignments.is_empty() && !segment.writes_file() && !connects && words_read_only(&segment.words)
 }
 
 fn words_read_only(words: &[String]) -> bool {
@@ -749,27 +1203,58 @@ fn words_read_only(words: &[String]) -> bool {
     };
     match check {
         Check::Any => true,
-        Check::Bare => args.is_empty(),
-        Check::DenyFlags(denied) => !args.iter().any(|a| flag_denied(a, denied)),
-        Check::MaxOperands(n) => args.iter().filter(|a| !a.starts_with('-')).count() <= *n,
-        Check::Subcommands(subs) => {
-            let operands: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
+        Check::Options(short, long, most) => operands(args, short, long).is_some_and(|named| named.len() <= *most),
+        Check::Subcommands(subs, short, long) => {
+            let Some(operands) = operands(args, short, long) else { return false };
             let Some(first) = operands.first() else { return false };
-            let allowed = subs.iter().any(|sub| {
-                let mut parts = sub.split(' ');
-                let head = parts.next().unwrap_or("");
-                match parts.next() {
-                    Some(verb) => head == *first && operands.get(1) == Some(&verb),
-                    None => head == *first,
-                }
-            });
-            allowed
-                && !SUBCOMMAND_DENY.iter().any(|(prog, sub, flags)| {
-                    prog == program && sub == first && args.iter().any(|a| flag_denied(a, flags))
-                })
+            subs.iter().any(|sub| match sub.split_once(' ') {
+                Some((head, verb)) => head == *first && operands.get(1) == Some(&verb),
+                None => sub == first,
+            })
         }
         Check::Custom(check) => check(args),
     }
+}
+
+/// `find` with tests and printing only: no `-exec`, `-delete` or `-fprint`.
+fn find_read_only(args: &[String]) -> bool {
+    const ALONE: &str = "-a -and -o -or -not -true -false -print -print0 -ls -prune -quit -daystart -depth -d -follow -mount -xdev -noleaf -empty -executable -readable -writable -nouser -nogroup -L -H -P -E -X -s -x -warn -nowarn -ignore_readdir_race -noignore_readdir_race -version -help --version --help";
+    const VALUE: &str = "-amin -anewer -atime -cmin -cnewer -ctime -fstype -gid -group -ilname -iname -inum -ipath -iregex -iwholename -links -lname -maxdepth -mindepth -mmin -mtime -name -path -perm -printf -regex -regextype -samefile -size -type -xtype -uid -user -used -wholename -context -flags";
+    let mut iter = args.iter().map(String::as_str);
+    while let Some(arg) = iter.next() {
+        if VALUE.split(' ').any(|known| known == arg) || arg.starts_with("-newer") {
+            iter.next();
+        } else if may_become_option(arg) || arg.len() > 1 && arg.starts_with('-') && !ALONE.split(' ').any(|known| known == arg) && !(arg.starts_with("-O") && arg.len() == 3) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `date` that prints: a bare `MMDDhhmm` sets the clock.
+fn date_read_only(args: &[String]) -> bool {
+    let printing = args.iter().any(|a| a == "-j");
+    operands(args, "juRd:f:r:v:Iz:", "date= debug file= iso-8601 reference= resolution rfc-email rfc-2822 rfc-3339= utc universal version help")
+        .or_else(|| args.iter().any(|a| a.starts_with("-I") && a[2..].chars().all(|c| c.is_ascii_lowercase())).then(|| args.iter().map(String::as_str).filter(|a| !a.starts_with("-I")).collect()))
+        .is_some_and(|named| printing || named.iter().all(|a| a.starts_with('+')))
+}
+
+/// `go` lists, documents and prints. `-toolexec`, `-export`, `-compiled` and
+/// `-overlay` build, `-mod` and `-w` write, `-modfile` loads another file.
+fn go_read_only(args: &[String]) -> bool {
+    let at = if args.first().is_some_and(|a| a == "-C") { 2 } else { 0 };
+    let Some(sub) = args.get(at).map(String::as_str) else { return false };
+    let known: &[&str] = match sub {
+        "list" => &["m", "json", "f", "deps", "test", "e", "find", "u", "versions", "retracted", "tags", "race", "v"],
+        "doc" => &["all", "c", "cmd", "short", "src", "u"],
+        "env" => &["json", "changed"],
+        "version" => &["m", "v", "json"],
+        _ => return false,
+    };
+    args[at + 1..].iter().all(|a| {
+        let name = a.split('=').next().unwrap_or(a);
+        !may_become_option(a) && (!name.starts_with('-') || known.contains(&name.trim_start_matches('-')))
+    })
 }
 
 /// `test` and `[` only look, except that `-v` and `-R` evaluate the name
@@ -828,31 +1313,24 @@ fn command_lookup(args: &[String]) -> bool {
 /// script command one of `p`, `d`, `q`, `=`, `n`, `l`, or `s///` with
 /// printing flags (no `w` file or `e` execute anywhere).
 fn sed_read_only(args: &[String]) -> bool {
+    let long = "quiet silent expression= line-length= posix regexp-extended separate unbuffered null-data sandbox debug version help";
+    let Some(named) = operands(args, "nErsuze:l:", long) else { return false };
     let mut scripts: Vec<&str> = Vec::new();
-    let mut saw_script_flag = false;
-    let mut iter = args.iter().peekable();
+    let mut iter = args.iter().map(String::as_str);
     while let Some(arg) = iter.next() {
-        let a = arg.as_str();
-        if a == "-i" || a.starts_with("--in-place") || a.starts_with("-f") || a == "--file" || a.starts_with("--file=") {
-            return false;
-        }
-        if a.starts_with('-') && !a.starts_with("--") && a[1..].contains('i') {
-            return false;
-        }
-        if a == "-e" || a == "--expression" {
-            saw_script_flag = true;
-            match iter.next() {
-                Some(script) => scripts.push(script),
-                None => return false,
-            }
-        } else if let Some(script) = a.strip_prefix("--expression=") {
-            saw_script_flag = true;
+        if let Some(script) = arg.strip_prefix("--expression=") {
             scripts.push(script);
-        } else if a.starts_with('-') {
-            continue;
-        } else if !saw_script_flag && scripts.is_empty() {
-            scripts.push(a);
+        } else if arg == "--expression" {
+            scripts.extend(iter.next());
+        } else if arg == "--" {
+            break;
+        } else if let Some(at) = arg.find('e').filter(|_| arg.starts_with('-') && !arg.starts_with("--") && !arg.contains('l')) {
+            // `-e p`, `-ne p`, `-ep`
+            scripts.extend(Some(&arg[at + 1..]).filter(|rest| !rest.is_empty()).or_else(|| iter.next()));
         }
+    }
+    if scripts.is_empty() {
+        scripts.extend(named.first());
     }
     !scripts.is_empty() && scripts.iter().all(|s| sed_script_prints_only(s))
 }
@@ -952,7 +1430,7 @@ pub(crate) fn judging_in() -> Option<std::path::PathBuf> {
     JUDGE_CWD.with(|c| c.borrow().clone())
 }
 
-fn judge_cwd() -> std::path::PathBuf {
+pub(crate) fn judge_cwd() -> std::path::PathBuf {
     JUDGE_CWD.with(|c| c.borrow().clone()).or_else(|| std::env::current_dir().ok()).unwrap_or_default()
 }
 
@@ -1036,8 +1514,16 @@ fn git_read_only(args: &[String]) -> bool {
     let rest: Vec<&str> = args[i + 1..].iter().map(String::as_str).collect();
     let has = |flags: &[&str]| rest.iter().any(|a| flag_denied(a, flags));
     let operands: Vec<&str> = rest.iter().copied().filter(|a| !a.starts_with('-')).collect();
+    // Whatever shows a diff takes these, `stash show` and `reflog` too. Git
+    // has hundreds of options that only shape what is printed, so here the
+    // few that write or run are named, shortened forms included.
+    if sub != "grep" && has(&["--output", "--ext-diff"]) || rest.iter().any(|a| may_become_option(a)) {
+        return false;
+    }
     match sub.as_str() {
-        "status" | "log" | "show" | "blame" | "annotate" | "grep" | "cat-file" | "whatchanged" if config_runs_programs() => false,
+        "status" | "log" | "show" | "blame" | "annotate" | "grep" | "cat-file" | "whatchanged" | "stash" | "range-diff" | "reflog" if config_runs_programs() => false,
+        // `--web` starts a browser.
+        "help" if has(&["-w", "--web"]) => false,
         "status" | "log" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "cat-file" | "blame" | "annotate"
         | "describe" | "shortlog" | "grep" | "merge-base" | "count-objects" | "for-each-ref" | "name-rev"
         | "rev-list" | "whatchanged" | "show-ref" | "check-ignore" | "check-attr" | "version"
@@ -1058,7 +1544,7 @@ fn git_read_only(args: &[String]) -> bool {
                 && (operands.is_empty() || has(&["-l", "--list", "--contains", "--points-at", "--merged", "--no-merged"]))
         }
         "config" => {
-            let reading = has(&["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l", "--show-origin", "--show-scope"]);
+            let reading = has(&["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l"]);
             let writing = has(&[
                 "--unset", "--unset-all", "--add", "--replace-all", "--rename-section", "--remove-section", "--edit", "-e",
             ]);
@@ -1091,6 +1577,26 @@ pub struct Inner {
     /// More words arrive at run time (`xargs git` reads `push origin` from
     /// its input): a rule for a longer prefix may still match.
     pub open_ended: bool,
+}
+
+/// What runs of a segment's words: without what the shell's grammar puts
+/// before a command (`do`, `then`, `!`, `time -p`, `{`, the name of a
+/// function) and variables set for it.
+pub fn behind_keywords(words: &[String]) -> &[String] {
+    let mut words = words;
+    let mut behind = false;
+    while let Some(first) = words.first() {
+        let skip = match first.as_str() {
+            "then" | "do" | "else" | "elif" | "if" | "while" | "until" | "!" | "{" | "coproc" => 1,
+            "time" => 1 + words[1..].iter().take_while(|w| w.starts_with('-')).count(),
+            "function" => words.len().min(2),
+            set if behind && is_assignment(set) => 1,
+            _ => break,
+        };
+        behind = true;
+        words = &words[skip..];
+    }
+    words
 }
 
 /// Every command `command` runs that its own segments do not show,
@@ -1379,9 +1885,10 @@ pub fn relativize_paths(text: &str, cwd: &Path) -> String {
 }
 
 /// What a permission dialog shows for a Bash command: verbatim, minus a
-/// leading `cd <cwd> &&`, with paths under `cwd` relative.
+/// leading `cd <cwd> &&`, with paths under `cwd` relative and the scratch
+/// directory named.
 pub fn display_command(command: &str, cwd: &Path) -> String {
-    relativize_paths(strip_cd_cwd(command.trim_end(), cwd), cwd)
+    crate::permissions::name_scratch(&relativize_paths(strip_cd_cwd(command.trim_end(), cwd), cwd))
 }
 
 #[cfg(test)]

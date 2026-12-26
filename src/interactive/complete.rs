@@ -45,7 +45,8 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Long runs", "/tasks [stop <id>]", "Commands running in the background"),
     ("Long runs", "/subagents [id]", "Watch the agents at work and read what each one did"),
     ("Long runs", "/todos", "The steps Meccha is working through"),
-    ("Long runs", "/quick <request>", "A side request; the running mission goes on after it"),
+    ("Long runs", "/rules [remove <number>]", "What you want kept to, in your words; strike what no longer holds"),
+    ("Long runs", "/quick <request>", "A side request, answered at once; the work goes on after it"),
     ("Long runs", "/answer [Q1 answer]", "Answer the questions a mission is waiting on"),
     ("Long runs", "/digest [all]", "What background missions did since you last read it"),
     ("Long runs", "/org [start|journal]", "The team behind a big mission: board, agents, cycle"),
@@ -72,7 +73,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
 /// Commands left out of the list a bare `/` opens: another one covers them
 /// or leads to them. Typing or searching finds them, and `/help all`.
 const QUIET: &[&str] = &[
-    "/verify", "/spec", "/ux", "/checkpoints", "/workflow", "/transcript", "/sessions", "/context", "/cost", "/quick", "/answer", "/digest", "/org",
+    "/verify", "/spec", "/ux", "/checkpoints", "/workflow", "/transcript", "/sessions", "/context", "/cost", "/rules", "/quick", "/answer", "/digest", "/org",
     "/pause all", "/resume all", "/security", "/notify", "/swarm", "/browser", "/hooks", "/learn", "/evolve",
 ];
 
@@ -362,8 +363,9 @@ fn entry_named<'a>(entries: &'a [SlashEntry], name: &str) -> Option<&'a SlashEnt
 /// Indices of commands matching `query` (without the slash), best first:
 /// the one it names (`/usage` names `/cost`), then the start of a name,
 /// then the start of another name for it, then the looser matches of
-/// [`match_rank`]. Within a rank the everyday commands come first, in
-/// registry order.
+/// [`match_rank`]. The last two only while no name begins with what is
+/// typed: another letter then never makes the list longer. Within a rank the
+/// everyday commands come first, in registry order.
 pub(crate) fn filter_commands(entries: &[SlashEntry], query: &str) -> Vec<usize> {
     let query = query.to_ascii_lowercase();
     let named = entry_named(entries, &query).map(|e| e.command_plain().to_string());
@@ -384,6 +386,9 @@ pub(crate) fn filter_commands(entries: &[SlashEntry], query: &str) -> Vec<usize>
         })
         .collect();
     hits.sort();
+    if hits.first().is_some_and(|(rank, ..)| *rank <= 1) {
+        hits.retain(|(rank, ..)| *rank <= 1);
+    }
     hits.into_iter().map(|(_, _, index)| index).collect()
 }
 
@@ -393,6 +398,9 @@ pub(crate) fn filter_subcommands(subcommands: Subcommands, query: &str) -> Vec<u
     let word = |name: &'static str| name.split_whitespace().next().unwrap_or("");
     let mut hits: Vec<(u8, usize)> = subcommands.iter().enumerate().filter_map(|(at, (name, what))| Some((match_rank(&query, word(name), what)?, at))).collect();
     hits.sort();
+    if hits.first().is_some_and(|(rank, _)| *rank == 0) {
+        hits.retain(|(rank, _)| *rank == 0);
+    }
     hits.into_iter().map(|(_, index)| index).collect()
 }
 
@@ -1088,15 +1096,6 @@ pub(crate) fn review_line(note: &crate::agent::side_review::ReviewNote, width: u
             let fits = full.chars().count() + 4 <= width;
             (theme::WARNING, theme::glyph::WARN, if fits { full } else { format!("Review: problems {next}") })
         }
-        ReviewNote::Noticed { what, unsolved } => {
-            let what = crate::render::sanitize(what.lines().next().unwrap_or(""));
-            let head = if *unsolved { "Not solved yet: " } else { "Could be better: " };
-            let next = format!(" {} your next message hands it over", theme::glyph::ARROW);
-            // Narrow: what is wrong matters more than what happens next.
-            let room = width.saturating_sub(4 + head.chars().count());
-            let next = if what.chars().count() + next.chars().count() <= room { next } else { String::new() };
-            (theme::WARNING, theme::glyph::WARN, format!("{head}{what}{next}"))
-        }
         ReviewNote::Failed(why) => (theme::MUTED, theme::glyph::DOT, format!("Review not finished: {}", why.lines().next().unwrap_or(""))),
     };
     let text = theme::truncate_visible(&text, width.saturating_sub(4).max(10));
@@ -1230,6 +1229,14 @@ mod tests {
         let save = names("save");
         assert_eq!(save, ["/export"]);
         assert_eq!(names("commit")[0], "/ship");
+        // A letter more never makes the list longer, for any name.
+        for entry in &e {
+            let name = entry.command_plain();
+            for end in 1..name.len() {
+                let (short, long) = (names(&name[..end]), names(&name[..end + 1]));
+                assert!(long.iter().all(|n| short.contains(n)), "{name} {end}: {short:?} then {long:?}");
+            }
+        }
         // Nothing anywhere.
         assert!(names("xyz").is_empty());
         assert!(names("qqqqqq").is_empty());

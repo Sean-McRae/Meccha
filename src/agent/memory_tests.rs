@@ -26,7 +26,7 @@ fn session_agent_with(dir: &Path, url: &str, context_window: usize, memory: crat
         parent_id: None,
         summary: None,
     };
-    let store = SessionStore { meta, path: path.clone(), resumed_mid_turn: false };
+    let store = SessionStore { meta, path: path.clone(), resumed_mid_turn: false, not_logged: 0 };
     Agent::build(
         runtime.clone(),
         runtime.permissions.clone(),
@@ -311,3 +311,39 @@ async fn fresh_subagents_get_memory_and_code_pointers_with_their_brief() {
     }
 }
 
+#[tokio::test]
+async fn a_new_session_starts_with_what_earlier_ones_left_about_the_matter() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = crate::memory::project_root(dir.path());
+    let event = |kind: &str, text: &str| crate::memory::episodes::append_at(&root, "earlier", &Default::default(), crate::memory::episodes::Event::new(kind, text));
+    event("user", "The shop is called Tante Ilse, in Lindau.");
+    event("command", "ls shop -> exit 0");
+    let server = MockServer::start(vec![Reply::Text("ok".into()), Reply::Text("ok".into()), Reply::Text("ok".into())]).await;
+    let mut agent = mock_agent(dir.path(), &server.url, 200_000);
+    agent.run_turn("Write a sign for the shop window.", &None).await;
+    agent.run_turn("Now one for the shop door.", &None).await;
+    let mut other = mock_agent(dir.path(), &server.url, 200_000);
+    other.run_turn("Zwei plus drei?", &None).await;
+    let bodies = server.bodies.lock().unwrap();
+    let count = |i: usize| bodies[i].to_string().matches("<earlier_sessions>").count();
+    let first = bodies[0]["messages"][0].to_string();
+    assert!(first.contains("Tante Ilse") && first.contains("what it says wins") && !first.contains("ls shop"), "{first}");
+    // Once, and not at all where nothing bears on the request.
+    assert_eq!((count(0), count(1), count(2)), (1, 1, 0));
+}
+
+#[tokio::test]
+async fn before_old_outputs_are_cleared_the_model_hears_of_it_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut script: Vec<Reply> = (0..40).map(|i| bash(i, 5_000)).collect();
+    script.push(Reply::Text("done".into()));
+    let server = MockServer::start(script).await;
+    let mut agent = session_agent(dir.path(), &server.url, 12_000);
+    agent.run_turn("Run the 40 steps.", &None).await;
+    let bodies = server.bodies.lock().unwrap();
+    let count = |body: &serde_json::Value, text: &str| body["messages"].to_string().matches(text).count();
+    let cleared = bodies.iter().position(|b| count(b, "[Output cleared to save context:") > 0).expect("outputs were cleared");
+    let told: Vec<usize> = bodies[..cleared].iter().map(|b| count(b, "older tool outputs in it are cleared next")).collect();
+    assert_eq!(told.iter().max(), Some(&1), "{told:?}");
+    assert_eq!((told[0], told[cleared - 1]), (0, 1), "{told:?}");
+}
