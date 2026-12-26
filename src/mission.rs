@@ -697,7 +697,12 @@ pub fn apply_goal_fields(mission: &mut Mission, input: &Value, created: bool) ->
         }
         if let Some(items) = object.get("oracles") {
             let items = items.as_array().ok_or_else(|| anyhow!("charter.oracles must be an array of check commands"))?;
-            next.oracles = items.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+            let (commands, left_out) = check_commands(items);
+            // Nothing in it could be read: the checks there are stay.
+            if !commands.is_empty() || left_out.is_empty() {
+                next.oracles = commands;
+            }
+            notes.extend(left_out);
         }
         if let Some(metric) = text("metric") {
             next.metric = metric;
@@ -765,6 +770,25 @@ pub fn apply_goal_fields(mission: &mut Mission, input: &Value, created: bool) ->
         mission.ext.best = best.to_string();
     }
     Ok(notes)
+}
+
+/// The check commands in `charter.oracles`, and a line for each entry that
+/// holds none. Models also write an entry like one of GoalUpdate's own
+/// `oracles`; its command is meant, unless its result is to be compared.
+fn check_commands(items: &[Value]) -> (Vec<String>, Vec<String>) {
+    use crate::autonomy::oracles::OracleKind;
+    let (mut commands, mut left_out) = (Vec::new(), Vec::new());
+    for (i, item) in items.iter().enumerate() {
+        let field = |k: &str| item.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let compared = matches!(field("kind").and_then(OracleKind::parse), Some(OracleKind::Golden | OracleKind::Differential)) || field("golden").is_some();
+        match item.as_str().map(str::trim).or_else(|| field("command")).or_else(|| field("check")) {
+            Some("") => {}
+            Some(command) if !compared => commands.push(command.to_string()),
+            _ if compared => left_out.push(format!("charter.oracles[{i}] was left out: it holds commands that pass or fail by themselves. A result to compare goes in `oracles` beside `charter`, with the command that makes it.")),
+            _ => left_out.push(format!("charter.oracles[{i}] was left out: there is no command in it.")),
+        }
+    }
+    (commands, left_out)
 }
 
 fn charter_change(before: &Charter, after: &Charter) -> String {

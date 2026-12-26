@@ -1217,8 +1217,10 @@ the network, files). The second kind is not lent at once: on a server with
 one cached prompt a switch costs a re-read when the agent returns, so it
 first waits about as long as that takes (0.5 to 30 s), which costs at most
 about twice the best choice. How much is read again comes from the first reply
-after a switch: nothing when the server keeps several prompts, all beyond the
-start the agents share when it keeps one. Before the first switch an agent
+after a switch: when most of the prompt was still there, the server keeps
+several, and the next switch costs as many tokens as were missing, however
+long the prompt; when less than half was, all beyond the start the agents
+share. Before the first switch an agent
 waits 2 s at most, to find out. A returning agent never takes the slot from one that is
 working; it gets it when that one lends or ends. The main agent keeps its
 slot during its own tools: a subagent could hold on to it while the person

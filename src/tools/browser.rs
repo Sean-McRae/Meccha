@@ -1239,7 +1239,8 @@ async fn browser_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             crate::browser::control::link_packages(hub.state());
         }
     }
-    let reply = hub.call_with(&Client::for_session(&ctx.session_id), input, Some(openable(ctx))).await;
+    let client = Client::for_session(&ctx.session_id);
+    let reply = super::so_far::watched(ctx, hub.call_with(&client, input, Some(openable(ctx)))).await;
     note_provenance(ctx, input, &reply);
     reply.into_outcome()
 }
