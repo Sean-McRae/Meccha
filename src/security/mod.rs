@@ -894,8 +894,7 @@ mod tests {
         let payload = |name: &str| {
             let script = ws.path().join(format!("{name}.sh"));
             std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\nexit 1\n", scratch.path().join(name).display())).unwrap();
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            meccha_sys::fs::make_executable(&script).unwrap();
             script
         };
         if have("git") {

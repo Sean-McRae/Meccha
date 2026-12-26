@@ -6,11 +6,13 @@
   w.cancelAnimationFrame = (i) => { const n = q.length + now.length, others = (x) => x[0] !== i; q = q.filter(others); now = now.filter(others); if (n === q.length + now.length) C.call(w, i); };
   const real = (f) => R.call(w, f), run = (t) => { now = q; q = []; while (now.length) { const [, f] = now.shift(); try { f(t); } catch (e) { w.reportError(e); } } };
   const me = {
+    // The frame last drawn, by the page's own timeline.
+    at: null,
     waiting: () => q.length,
     // What is laid around the page's own drawing now has to be there when the hold is gone.
     under: (lay) => { R = lay(R); own.requestAnimationFrame = { ...own.requestAnimationFrame, value: R }; },
     // A frame already on its way when the hold came is the first of the `n`, drawn by now or not.
-    step: (n) => new Promise((ok) => { const done = (x) => { if (soon) me.ease(); ok(x); }, soon = let_go; clearTimeout(let_go); let_go = 0; if (n && fresh && !me.resting) n--; fresh = 0; stepped = true; let first = !q.length; const go = () => real((t) => { if (n-- > 0) { if (!first) run(t); first = false; go(); } else done(q.length); }); go(); }),
+    step: (n) => new Promise((ok) => { const done = (x) => { if (soon) me.ease(); ok(x); }, soon = let_go; clearTimeout(let_go); let_go = 0; if (n && fresh && !me.resting) n--; fresh = 0; stepped = true; let first = !q.length; const go = () => real((t) => { if (n-- > 0) { me.at = document.timeline.currentTime; if (!first) run(t); first = false; go(); } else done(q.length); }); go(); }),
     // Soon, unless it is put to rest before that.
     ease: () => { let_go = setTimeout(() => w[K] === me && !me.resting && me.release(), 200); },
     // What the page was given a number for while it was held can be taken back by it until it is drawn; then nothing stays.
@@ -20,7 +22,7 @@
         Object.defineProperty(w, M, { configurable: true, value: m }); }
       Object.defineProperty(w, 'requestAnimationFrame', own.requestAnimationFrame); Object.defineProperty(w, 'cancelAnimationFrame', m ? m.mine : was);
       delete w[K]; for (const [i, f] of l) m.to.set(i, real((t) => { m.to.delete(i); m.end(); f(t); })); if (m) m.end(); } };
-  real(() => { if (!stepped) fresh = q.length; });
+  real(() => { if (!stepped && (fresh = q.length)) me.at = document.timeline.currentTime; });
   Object.defineProperty(w, K, { configurable: true, value: me });
   setTimeout(() => w[K] === me && !me.resting && me.release(), 10000); // whoever asked may be gone
   return 1; })()

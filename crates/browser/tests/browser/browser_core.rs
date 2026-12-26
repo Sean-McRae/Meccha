@@ -88,6 +88,10 @@ async fn fixture_server() -> String {
 
 /// Processes whose command line contains `needle` (Linux /proc scan).
 fn processes_with(needle: &str) -> Vec<u32> {
+    #[cfg(windows)]
+    return meccha_sys::proc::started_as(needle).into_iter().map(|pid| pid as u32).collect();
+    #[cfg(not(windows))]
+    {
     let mut out = Vec::new();
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return out;
@@ -108,6 +112,7 @@ fn processes_with(needle: &str) -> Vec<u32> {
         }
     }
     out
+    }
 }
 
 async fn wait_no_processes(needle: &str) -> Vec<u32> {
@@ -347,9 +352,7 @@ async fn killed_browser_surfaces_errors_and_restarts() {
     let profile = inst.user_data_dir().to_path_buf();
 
     // Kill the Chrome we spawned (and only it), the way a crash would.
-    unsafe {
-        libc::kill(pid as i32, libc::SIGKILL);
-    }
+    meccha_sys::proc::kill(pid as i32);
     tokio::time::timeout(Duration::from_secs(10), inst.wait_exit())
         .await
         .expect("exit noticed");

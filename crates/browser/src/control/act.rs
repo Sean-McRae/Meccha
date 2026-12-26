@@ -415,7 +415,7 @@ fn abspath(p: &Path) -> PathBuf {
 /// names skipped (and not descended), capped so a huge tree stays cheap.
 fn glob_tree(root: &Path, out: &mut Vec<String>) {
     const CAP: usize = 200_000;
-    let walker = walkdir::WalkDir::new(root)
+    let walker = walkdir::WalkDir::new(meccha_sys::path::spelled(&root.to_string_lossy()))
         .min_depth(1)
         .follow_links(false)
         .into_iter()
@@ -443,7 +443,7 @@ pub fn available_file_paths(state: &DaemonState, name: &str, params: &Map<String
     }
     if name == "upload_file" {
         if let Some(path) = params.get("path").filter(|p| truthy(p)) {
-            allowed.push(abspath(&expand_user(&py_str(path))).to_string_lossy().to_string());
+            allowed.push(meccha_sys::path::spelled(&abspath(&expand_user(&meccha_sys::path::spelled(&py_str(path)))).to_string_lossy()));
         }
     }
     allowed
@@ -946,7 +946,7 @@ mod tests {
 
     #[test]
     fn allowlist_and_paths() {
-        assert_eq!(abspath(Path::new("/a/b/../c/./d")), PathBuf::from("/a/c/d"));
+        assert_eq!(abspath(Path::new("/a/b/../c/./d")), if cfg!(windows) { std::env::current_dir().unwrap().join("/a/c/d") } else { PathBuf::from("/a/c/d") });
         assert_eq!(action_name(&Value::Null), "None");
         assert_eq!(action_name(&json!(5)), "5");
         assert_eq!(params_type_error(&Value::Null).to_string(), "TypeError: 'NoneType' object is not iterable");

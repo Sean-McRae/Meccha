@@ -2,6 +2,7 @@
 
 use super::{human_bytes, line_preview, thousands, BackgroundTask, ToolContext, ToolOutcome};
 use futures_util::future::BoxFuture;
+use meccha_sys::proc::{self, signal_of, SpawnGroup as _};
 use serde_json::Value;
 use std::fs;
 use std::process::Stdio;
@@ -32,17 +33,23 @@ pub(crate) fn stays(input: &Value) -> bool {
     set("run_in_background") && set("keep")
 }
 
+/// The line that stops a command and all it started.
+pub(super) fn how_to_stop(pgid: i32) -> String {
+    if cfg!(windows) { format!("taskkill /T /F /PID {pgid}") } else { format!("kill -- -{pgid}") }
+}
+
 /// What was left running on purpose and how to stop it, for the last lines
 /// before the exit; `None` when nothing was.
 pub fn kept_note() -> Option<String> {
     let kept = KEPT.lock().unwrap_or_else(|p| p.into_inner());
     let lines: Vec<String> = kept
         .iter()
-        .filter(|(pgid, _)| unsafe { libc::kill(-pgid, 0) } == 0)
+        .filter(|(pgid, _)| proc::group_alive(*pgid))
         .map(|(pgid, command)| {
             let command = command.split_whitespace().collect::<Vec<_>>().join(" ");
             let command = crate::security::secrets::redact(&command);
-            format!("Still running: {} · process {pgid} · to stop it: kill -- -{pgid}", crate::theme::truncate_visible(&command, 80))
+            let stop = how_to_stop(*pgid);
+            format!("Still running: {} · process {pgid} · to stop it: {stop}", crate::theme::truncate_visible(&command, 80))
         })
         .collect();
     (!lines.is_empty()).then(|| lines.join("\n"))
@@ -64,82 +71,21 @@ pub(crate) fn register_group(pid: Option<u32>) -> Option<i32> {
 
 /// A group nothing is left of: its number may be another program's soon.
 fn forget_group(pgid: i32) {
-    let empty = unsafe { libc::killpg(pgid, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-    if empty {
+    if !proc::group_alive(pgid) {
         COMMAND_GROUPS.lock().unwrap_or_else(|p| p.into_inner()).retain(|g| *g != pgid);
         super::running::watch(false, pgid, &[]);
     }
 }
 
-/// `(pid, parent pid, process group)` of every process, from `/proc` or,
-/// where there is none, `ps`.
-fn process_table() -> Vec<(i32, i32, i32)> {
-    if let Ok(entries) = fs::read_dir("/proc") {
-        let table: Vec<(i32, i32, i32)> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
-                let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
-                // `pid (comm) state ppid pgrp …`; comm may hold spaces and parens.
-                let mut fields = stat.get(stat.rfind(')')? + 1..)?.split_whitespace().skip(1);
-                Some((pid, fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
-            })
-            .collect();
-        if !table.is_empty() {
-            return table;
-        }
-    }
-    let Ok(out) = std::process::Command::new("ps").args(["-A", "-o", "pid=,ppid=,pgid="]).output() else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut nums = line.split_whitespace().map(|w| w.parse::<i32>().ok());
-            Some((nums.next()??, nums.next()??, nums.next()??))
-        })
-        .collect()
-}
-
-/// Processes a command's group started that left it: descendants that
-/// moved to a group of their own (`timeout`, `setsid`, job control) and are
-/// not reached by signalling the group. Read before signalling anything,
-/// while the parent links still lead back to the command.
-fn escaped_descendants(pgid: i32, table: &[(i32, i32, i32)]) -> Vec<i32> {
-    let mut tree: Vec<i32> = table.iter().filter(|(_, _, g)| *g == pgid).map(|(pid, _, _)| *pid).collect();
-    let mut at = 0;
-    while at < tree.len() {
-        let parent = tree[at];
-        for (pid, ppid, _) in table {
-            if *ppid == parent && !tree.contains(pid) {
-                tree.push(*pid);
-            }
-        }
-        at += 1;
-    }
-    tree.into_iter().filter(|pid| table.iter().any(|(p, _, g)| p == pid && *g != pgid)).collect()
-}
-
-/// Send `signal` to a command's group and to what escaped it.
-fn signal_tree(pgid: i32, escaped: &[i32], signal: i32) {
-    #[cfg(unix)]
-    unsafe {
-        libc::killpg(pgid, signal);
-        for pid in escaped {
-            libc::kill(*pid, signal);
-        }
-    }
-}
-
 /// Stop a command and everything it started, including processes that
-/// moved to their own group: SIGTERM now, SIGKILL shortly after for
-/// anything that ignores it.
+/// moved to their own group: asked now, ended shortly after when anything
+/// ignores that.
 pub fn stop_group(pgid: i32) {
-    let escaped = escaped_descendants(pgid, &process_table());
-    signal_tree(pgid, &escaped, libc::SIGTERM);
+    let trees = proc::trees(&[pgid]);
+    trees.iter().for_each(proc::Tree::ask);
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(1500));
-        signal_tree(pgid, &escaped, libc::SIGKILL);
+        trees.iter().for_each(proc::Tree::kill);
         COMMAND_GROUPS.lock().unwrap_or_else(|p| p.into_inner()).retain(|g| *g != pgid);
         super::running::watch(false, pgid, &[]);
     });
@@ -162,15 +108,10 @@ pub fn leave_for_good() {
     if groups.is_empty() {
         return;
     }
-    let table = process_table();
-    let trees: Vec<(i32, Vec<i32>)> = groups.iter().map(|g| (*g, escaped_descendants(*g, &table))).collect();
-    for (g, escaped) in &trees {
-        signal_tree(*g, escaped, libc::SIGTERM);
-    }
+    let trees = proc::trees(&groups);
+    trees.iter().for_each(proc::Tree::ask);
     std::thread::sleep(Duration::from_millis(300));
-    for (g, escaped) in &trees {
-        signal_tree(*g, escaped, libc::SIGKILL);
-    }
+    trees.iter().for_each(proc::Tree::kill);
 }
 
 /// Stops a foreground command's whole group if the call is abandoned
@@ -224,7 +165,7 @@ pub(super) fn file_tail(path: &std::path::Path, max: usize) -> Vec<u8> {
 /// The last `max` non-empty lines of raw terminal output, as a terminal
 /// would show them (a progress bar in its last state).
 pub(crate) fn output_tail(bytes: &[u8], max: usize) -> Vec<String> {
-    let text = meccha_stage::clean::clean(&String::from_utf8_lossy(bytes));
+    let text = meccha_stage::clean::clean(&meccha_sys::term::decode(bytes));
     let mut lines: Vec<String> = text.split('\n').map(|line| line.trim_end().to_string()).filter(|line| !line.is_empty()).collect();
     let skip = lines.len().saturating_sub(max);
     lines.drain(..skip);
@@ -258,20 +199,6 @@ fn inline_budget(ctx: &ToolContext) -> usize {
     ctx.runtime.inline_output_limit().min(30_000).saturating_sub(600).max(2_000)
 }
 
-/// The signal that ended a process, if one did.
-fn signal_of(status: &std::process::ExitStatus) -> Option<i32> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        status.signal()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = status;
-        None
-    }
-}
-
 /// `SIGTERM (15)`.
 fn signal_name(signal: i32) -> String {
     let name = match signal {
@@ -290,10 +217,11 @@ fn signal_name(signal: i32) -> String {
 /// Why a command ended without an exit code: the signal that killed it, in
 /// words, so the model never has to guess at a bare failure.
 fn termination_note(status: &std::process::ExitStatus, command: &str) -> Option<String> {
-    #[cfg(unix)]
     {
-        use std::os::unix::process::ExitStatusExt;
-        let signal = status.signal()?;
+        if let Some(why) = proc::crash_of(status) {
+            return Some(format!("The program crashed: {why}."));
+        }
+        let signal = signal_of(status)?;
         let mut note = format!("The command was killed by {} before it finished.", signal_name(signal));
         let self_kill = ["pkill", "killall", "pgrep", "kill "].iter().any(|k| command.contains(k)) && command.contains("-f");
         if self_kill || (signal == 15 || signal == 9) && command.contains("kill") {
@@ -304,11 +232,6 @@ fn termination_note(status: &std::process::ExitStatus, command: &str) -> Option<
             note.push_str(" SIGKILL often means the system ran out of memory (OOM killer).");
         }
         Some(note)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (status, command);
-        None
     }
 }
 
@@ -358,7 +281,7 @@ fn format_process_output(
                     stream.name,
                     human_bytes(stream.bytes),
                     stream.name,
-                    stream.path.display()
+                    meccha_sys::path::shown(&stream.path)
                 ));
             }
         } else if let Some(path) = save_full_output(ctx, &joined) {
@@ -369,8 +292,8 @@ fn format_process_output(
                 thousands(preview.total_lines),
                 thousands(preview.total_lines),
                 thousands(joined.chars().count()),
-                path.display(),
-                path.display(),
+                meccha_sys::path::shown(&path),
+                meccha_sys::path::shown(&path),
                 preview.head_lines + 1
             ));
         } else {
@@ -417,14 +340,14 @@ fn run_dir(ctx: &ToolContext) -> Result<(std::path::PathBuf, Option<String>), To
     if fs::create_dir_all(&stand_in).is_err() || !stand_in.is_dir() {
         return Err(ToolOutcome::err(format!(
             "The working directory {} no longer exists (removed or renamed), so no command can start. Recreate it, for example by writing a file inside it with Write.",
-            ctx.cwd.display()
+            meccha_sys::path::shown(&ctx.cwd)
         )));
     }
     let note = format!(
         "[The working directory {} no longer exists; this command ran in a stand-in directory ({}), so relative paths did not reach your files. Recreate it (mkdir -p {}) or use absolute paths.]",
-        ctx.cwd.display(),
-        stand_in.display(),
-        ctx.cwd.display()
+        meccha_sys::path::shown(&ctx.cwd),
+        meccha_sys::path::shown(&stand_in),
+        meccha_sys::path::shown(&ctx.cwd)
     );
     Ok((stand_in, Some(note)))
 }
@@ -606,24 +529,22 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
             crate::daemon::jobs::spawn_managed(&ctx.session_dir, dir, &ctx.session_id, &id, command, run.as_deref(), &description, &output_path)
                 .map(|(child, _)| child)
         } else {
-            prepared
-                .command()
-                .0
-                .current_dir(dir)
+            let mut run = prepared.command().0;
+            run.current_dir(dir)
                 .env("MECCHA", "1")
                 .env("MECCHA_SESSION_ID", &ctx.session_id)
                 .envs(crate::security::shell_env(command, &ctx.cwd))
                 .envs(super::stops::env(ctx, command))
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(log_file))
-                .stderr(Stdio::from(stderr_file))
-                .process_group(0)
-                .spawn()
+                .stderr(Stdio::from(stderr_file));
+            // Windows ends a group with the program that started it.
+            if cfg!(windows) && stays(input) { run.spawn_detached() } else { run.spawn_group() }
         };
         let number = child.as_ref().ok().and_then(|c| c.id()).map(|pid| format!("\nProcess: {pid}")).unwrap_or_default();
         let child = match child {
             Ok(c) => c,
-            Err(err) => return ToolOutcome::err(format!("Failed to start background command: {err}. Bash must be installed and on PATH.")),
+            Err(err) => return ToolOutcome::err(format!("Failed to start background command: {err}. {}", meccha_sys::shell::MISSING)),
         };
         let kept = child.id().filter(|_| stays(input) && !managed).map(|pid| pid as i32);
         let running = if managed {
@@ -657,7 +578,7 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
         let early = file_tail(&output_path, BACKGROUND_EARLY_BYTES);
         let seen = fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
         read_offset.store(seen, std::sync::atomic::Ordering::SeqCst);
-        let early = String::from_utf8_lossy(&early).trim_end().to_string();
+        let early = meccha_sys::term::decode(&early).trim_end().to_string();
         if state != "running" {
             let shown = if early.is_empty() { "(no output)".to_string() } else { early };
             let text = format!(
@@ -668,7 +589,7 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
         }
         let mut text = format!(
             "Command started in the background.\nTask ID: {id}{number}\nOutput: {}\nCheck it with BashOutput(task_id=\"{id}\", wait=60) (only new output each time), or stop it with TaskStop(task_id=\"{id}\").",
-            output_path.display()
+            meccha_sys::path::shown(&output_path)
         );
         if managed {
             text.push_str(&format!("\nThis is a managed job: it keeps running across daemon restarts. To sleep until it ends without spending tokens, call Wait with condition {{\"type\": \"job\", \"job\": \"{id}\"}}."));
@@ -712,14 +633,13 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file))
-        .process_group(0)
         .kill_on_drop(true);
-    let mut child = match command_builder.spawn() {
+    let mut child = match command_builder.spawn_group() {
         Ok(c) => c,
         Err(err) => {
             let _ = fs::remove_file(&stdout_path);
             let _ = fs::remove_file(&stderr_path);
-            return ToolOutcome::err(format!("Failed to start bash: {err}. Bash must be installed and on PATH."));
+            return ToolOutcome::err(format!("Failed to start {}: {err}. {}", meccha_sys::shell::name(), meccha_sys::shell::MISSING));
         }
     };
     let mut group = GroupGuard { pgid: register_group(child.id()), finished: false };
@@ -915,7 +835,7 @@ async fn report_early_failure(
     }
     let tail = file_tail(&output, BACKGROUND_EARLY_BYTES);
     read_offset.store(fs::metadata(&output).map(|m| m.len()).unwrap_or(seen), offset);
-    let tail = String::from_utf8_lossy(&tail).trim_end().to_string();
+    let tail = meccha_sys::term::decode(&tail).trim_end().to_string();
     super::registry::post_notice(&session, format!("<background-task id=\"{id}\" status=\"{state}\">\nThe background command {id} failed right after it started.\nOutput:\n{tail}\n</background-task>"));
 }
 
@@ -934,24 +854,24 @@ fn read_bounded(path: &std::path::Path) -> (String, bool) {
     let mut buf = Vec::new();
     if len <= MAX_CAPTURE_BYTES {
         let _ = file.read_to_end(&mut buf);
-        return (String::from_utf8_lossy(&buf).into_owned(), false);
+        return (meccha_sys::term::decode(&buf), false);
     }
     let half = MAX_CAPTURE_BYTES / 2;
     let _ = (&mut file).take(half).read_to_end(&mut buf);
-    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    let mut text = meccha_sys::term::decode(&buf);
     text.push_str(&format!("\n[… {} bytes omitted …]\n", len - 2 * half));
     buf.clear();
     if file.seek(SeekFrom::Start(len - half)).is_ok() {
         let _ = file.read_to_end(&mut buf);
     }
-    text.push_str(&String::from_utf8_lossy(&buf));
+    text.push_str(&meccha_sys::term::decode(&buf));
     (text, true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::robustness::process::{abandon_once_running, gone_within};
+    use crate::robustness::process::{abandon_once_running, gone_within, says_pid};
     use crate::tools::execute_tool;
     use crate::tools::tests::test_context;
     use serde_json::json;
@@ -962,7 +882,7 @@ mod tests {
         let ctx = test_context(dir.path());
         let marker = format!("meccha-group-test-{}", std::process::id());
         let pidfile = dir.path().join("child.pid");
-        let command = format!("bash -c 'exec -a {marker} sleep 300' & echo $! > {} ; wait", pidfile.display());
+        let command = format!("bash -c 'exec -a {marker} sleep 300' & {} ; wait", says_pid("$!", &pidfile));
         let input = json!({ "command": command });
         // Abandon the call (as an interrupt does) once the child is running.
         let pid = abandon_once_running(execute_tool(&ctx, "Bash", &input), &pidfile).await;
@@ -976,7 +896,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
         let pidfile = dir.path().join("child.pid");
-        let command = format!("timeout 300 bash -c 'echo $$ > {}; exec sleep 300' | cat", pidfile.display());
+        let command = format!("timeout 300 bash -c '{}; exec sleep 300' | cat", says_pid("$$", &pidfile));
         let input = json!({ "command": command });
         let pid = abandon_once_running(execute_tool(&ctx, "Bash", &input), &pidfile).await;
         gone_within(pid, 10);
@@ -988,6 +908,7 @@ mod tests {
         assert_eq!([1_000, 120_000].map(timeout_in_ms), [1_000, 120_000]);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_command_that_kills_itself_says_so() {
         let dir = tempfile::tempdir().unwrap();
@@ -1153,7 +1074,7 @@ mod tests {
         // stdout was too large to read back whole: the raw file is kept and named.
         let footer = out.output.lines().find(|l| l.starts_with("[Meccha: stdout was ")).expect("footer");
         assert!(footer.contains("too large to read back whole") && footer.contains("Grep it, Read it with offset/limit"), "{footer}");
-        let kept = footer.split("saved to ").nth(1).unwrap().split(':').next().unwrap();
+        let kept = footer.split("saved to ").nth(1).unwrap().split(": ").next().unwrap().trim_end_matches(':');
         assert_eq!(std::fs::metadata(kept).unwrap().len(), 6_888_896);
         assert!(out.output.trim_end().ends_with("Exit code: 0"));
         // Large but readable output: a line-exact footer with the next offset.
@@ -1161,7 +1082,7 @@ mod tests {
         let footer = mid.output.lines().find(|l| l.starts_with("[Meccha: output cut: showing lines 1–")).expect("footer");
         let head: usize = footer["[Meccha: output cut: showing lines 1–".len()..].split(' ').next().unwrap().replace(',', "").parse().unwrap();
         assert!(footer.contains(&format!("offset={})", head + 1)) && footer.contains("of 20,001"), "{footer}");
-        let saved = footer.split("saved to ").nth(1).unwrap().split(':').next().unwrap();
+        let saved = footer.split("saved to ").nth(1).unwrap().split(": ").next().unwrap().trim_end_matches(':');
         let text = std::fs::read_to_string(saved).unwrap();
         // Line `head + 1` of the saved copy is the first one not shown.
         let first_hidden = text.lines().nth(head).unwrap();

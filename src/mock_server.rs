@@ -36,6 +36,9 @@ pub enum Reply {
     /// client goes away (a stream that never finishes: keep-alives only, or
     /// bytes trickling in).
     Trickle { content_type: String, head: Vec<u8>, piece: Vec<u8>, every: std::time::Duration },
+    /// Takes the request, answers after `open` (`None`: never), sends each
+    /// piece after its pause, and then nothing: the connection stays open.
+    Paced { open: Option<std::time::Duration>, pieces: Vec<(std::time::Duration, String)> },
     /// An OpenAI-style streamed reply (`chat.completion.chunk` events).
     OpenAi(OpenAiReply),
 }
@@ -376,6 +379,19 @@ impl MockServer {
                                 }
                             }
                             let _ = stream.shutdown().await;
+                            return;
+                        }
+                        Reply::Paced { open, pieces } => {
+                            if let Some(open) = open {
+                                tokio::time::sleep(open).await;
+                                let _ = stream.write_all(sse_head.as_bytes()).await;
+                                for (pause, piece) in pieces {
+                                    tokio::time::sleep(pause).await;
+                                    let _ = stream.write_all(piece.as_bytes()).await;
+                                }
+                            }
+                            // Until the client goes away.
+                            let _ = stream.read(&mut [0u8; 1]).await;
                             return;
                         }
                         Reply::Trickle { content_type, head, piece, every } => {

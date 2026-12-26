@@ -38,6 +38,7 @@
 
 pub mod align;
 pub mod blank;
+pub mod canvas;
 pub mod decode;
 pub mod diff;
 pub mod hold;

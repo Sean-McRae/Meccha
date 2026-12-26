@@ -14,6 +14,9 @@ const MACHINE: &[&str] = &[
     "umount", "useradd", "usermod", "userdel", "groupadd", "passwd", "visudo", "chsh", "iptables", "nft", "ufw", "sysctl", "modprobe", "insmod", "mkfs", "fdisk",
     "parted", "pkill", "killall", "apt", "apt-get", "aptitude", "dpkg", "dnf", "yum", "rpm", "zypper", "pacman", "apk", "snap", "flatpak", "brew", "port",
     "winget", "choco", "scoop", "defaults", "security", "keyctl", "gpg", "ssh-keygen", "ssh-add",
+    // Windows; the shells and `start` because what they run is not looked into.
+    "cmd", "powershell", "pwsh", "wsl", "start", "reg", "regedit", "schtasks", "sc", "net", "netsh", "taskkill", "setx", "msiexec", "bcdedit", "diskpart", "format",
+    "icacls", "takeown", "wmic", "dism", "vssadmin", "cmdkey", "rundll32", "regsvr32", "mshta", "wscript", "cscript", "certutil", "bitsadmin", "explorer",
 ];
 
 /// Programs that write the files they name.
@@ -29,6 +32,10 @@ impl PermissionEngine {
             return false;
         }
         let command = input.get("command").and_then(Value::as_str).unwrap_or("");
+        // PowerShell that the checks below cannot read is asked about.
+        if meccha_sys::shell::readable(command).is_none() {
+            return false;
+        }
         if command.trim().is_empty() || external_effect(tool, input, &self.cwd, &|p: &Path| self.within_workspace(p)).is_some() {
             return false;
         }
@@ -56,7 +63,7 @@ impl PermissionEngine {
 
     fn may_write_here(&self, path: &Path) -> bool {
         let path = crate::config::normalize_path(path);
-        path == Path::new("/dev/null") || in_temp(&path) || self.in_scratch(&path) || (self.within_workspace(&path) && self.shell_may_write(&path))
+        path == crate::config::normalize_path(&meccha_sys::path::native("/dev/null")) || in_temp(&path) || self.in_scratch(&path) || (self.within_workspace(&path) && self.shell_may_write(&path))
     }
 
     fn stays_inside(&self, command: &str, depth: usize) -> bool {
@@ -88,11 +95,11 @@ impl PermissionEngine {
     /// system file that commands only read.
     fn leads_outside(&self, word: &str, dir: &Path) -> bool {
         let word = word.trim_start_matches(|c: char| matches!(c, '>' | '<' | '&' | '"' | '\'') || c.is_ascii_digit());
-        if !(word.starts_with(['/', '~']) || word.starts_with("$HOME") || word.starts_with("${HOME}") || word.split('/').any(|part| part == "..")) {
+        if !(meccha_sys::path::is_rooted(word) || word.starts_with('~') || word.starts_with("$HOME") || word.starts_with("${HOME}") || word.split('/').any(|part| part == "..")) {
             return false;
         }
         let path = crate::config::normalize_path(&resolve_user_path(&word.replace("${HOME}", "~").replace("$HOME", "~"), dir));
-        let system = ["/usr", "/bin", "/opt", "/lib", "/dev", "/proc"].iter().any(|d| path.starts_with(d));
+        let system = meccha_sys::path::program_dirs().iter().any(|d| path.starts_with(d));
         !(system || in_temp(&path) || self.in_scratch(&path) || self.within_workspace(&path))
     }
 
@@ -120,8 +127,8 @@ fn global_flag(word: &str) -> bool {
     matches!(word, "--global" | "--system")
 }
 
-fn in_temp(path: &Path) -> bool {
-    path.starts_with("/tmp") || path.starts_with(std::env::temp_dir())
+pub(super) fn in_temp(path: &Path) -> bool {
+    meccha_sys::path::temp_dirs().iter().any(|dir| path.starts_with(dir))
 }
 
 #[cfg(test)]

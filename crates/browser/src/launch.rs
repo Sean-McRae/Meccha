@@ -80,8 +80,14 @@ pub fn stealth_args() -> Vec<String> {
         "--disable-dev-shm-usage",
         "--disable-blink-features=AutomationControlled",
         "--ignore-certificate-errors",
-        "--ignore-gpu-blocklist",
     ];
+    // Not on Windows, where Chrome falls back to software by itself. Told to use
+    // the graphics path without a real card it took up to 1000 ms for a picture
+    // of a page at rest instead of 42, and drew 2D seven times slower; 3D was the
+    // same (Chrome 159, December 2026). A card Chrome trusts is used either way.
+    if !cfg!(windows) || std::env::var("MECCHA_BROWSER_GRAPHICS").is_ok() {
+        args.push("--ignore-gpu-blocklist");
+    }
     args.extend_from_slice(match drawn_by_card() {
         false => &["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
         true if cfg!(target_os = "macos") => &["--use-gl=angle", "--use-angle=metal", "--enable-gpu-rasterization", "--enable-zero-copy"],
@@ -371,11 +377,16 @@ const DATA_KEPT: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Create `dir` and what is missing above it for this user alone: pages,
 /// pictures and downloads are nobody else's business.
 pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    let mut b = std::fs::DirBuilder::new();
-    b.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-    b.create(dir)
+    if dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(above) = dir.parent().filter(|d| !d.as_os_str().is_empty()) {
+        create_private_dir(above)?;
+    }
+    match meccha_sys::fs::mkdir_private(dir) {
+        Err(e) if !(e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir()) => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Remove what sessions long over left in `tmp`, but for files the user had
@@ -582,6 +593,14 @@ pub fn chrome_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
     }
     out.extend(playwright_chromes());
     out.extend(cft::installed_chromes());
+    if cfg!(windows) {
+        // The same engine, and part of Windows.
+        for var in ["PROGRAMFILES(X86)", "PROGRAMFILES"] {
+            if let Some(base) = std::env::var_os(var) {
+                out.push(PathBuf::from(base).join(r"Microsoft\Edge\Application\msedge.exe"));
+            }
+        }
+    }
     out
 }
 
@@ -624,23 +643,7 @@ pub fn playwright_chromes() -> Vec<PathBuf> {
         .collect()
 }
 
-fn is_executable(p: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(p) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
+use meccha_sys::fs::is_executable;
 
 /// The Chrome binary to launch. An explicit path must exist; otherwise the
 /// first executable candidate wins; otherwise an error naming every way to
@@ -670,6 +673,12 @@ download Chrome for Testing into its config directory.";
 
 /// The binary's major version, from `<chrome> --version`.
 pub async fn chrome_major_version(chrome: &Path) -> Option<u32> {
+    // On Windows Chrome answers `--version` by opening a window; the file
+    // itself says it.
+    #[cfg(windows)]
+    if let Some([major, ..]) = meccha_sys::fs::program_version(chrome) {
+        return Some(major.into());
+    }
     let out = tokio::time::timeout(
         Duration::from_secs(15),
         tokio::process::Command::new(chrome)
@@ -880,11 +889,7 @@ pub fn prepare_profile(mode: &ProfileMode, plain: bool) -> Result<ProfileDir> {
                     Err(e) => return Err(e.into()),
                 }
             };
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
-            }
+            meccha_sys::fs::make_private(&path);
             Ok(ProfileDir { path, owned: true })
         }
     }
@@ -913,40 +918,32 @@ pub fn sweep_orphan_profiles(tmp: &Path) {
     }
 }
 
-#[cfg(unix)]
 pub(crate) fn pid_alive(pid: u32) -> bool {
-    // SAFETY: signal 0 only checks for existence.
-    let r = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    i32::try_from(pid).is_ok_and(meccha_sys::proc::alive)
 }
 
-#[cfg(not(unix))]
-pub(crate) fn pid_alive(_pid: u32) -> bool {
-    true
-}
-
-/// The live Chrome on this host that has the profile open. Our launch would
-/// hand off to it and exit.
+/// The live Chrome on this host that has the profile open, by its process
+/// where that is known. Our launch would hand off to it and exit.
 #[cfg(unix)]
-pub(crate) fn profile_in_use(path: &Path) -> Option<u32> {
+pub(crate) fn profile_in_use(path: &Path) -> Option<String> {
     let target = std::fs::read_link(path.join("SingletonLock")).ok()?;
     let target = target.to_string_lossy().to_string();
     let (host, pid) = target.rsplit_once('-')?;
     let pid = pid.parse::<u32>().ok()?;
-    (host == hostname() && pid_alive(pid)).then_some(pid)
+    (host == hostname() && pid_alive(pid)).then(|| format!(" (pid {pid})"))
 }
 
-#[cfg(not(unix))]
-pub(crate) fn profile_in_use(_path: &Path) -> Option<u32> {
-    None
+#[cfg(windows)]
+pub(crate) fn profile_in_use(path: &Path) -> Option<String> {
+    meccha_sys::fs::held_by_another(&path.join("lockfile")).then(String::new)
 }
 
 /// Say so when a persistent profile is open already.
 fn check_profile_free(path: &Path) -> Result<()> {
     match profile_in_use(path) {
         None => Ok(()),
-        Some(pid) => Err(BrowserError::Launch(format!(
-            "the profile {} is in use by another Chrome (pid {pid}); close it or use a \
+        Some(which) => Err(BrowserError::Launch(format!(
+            "the profile {} is in use by another Chrome{which}; close it or use a \
              different MECCHA_BROWSER_PROFILE_DIR",
             path.display()
         ))),
@@ -974,87 +971,36 @@ pub type StderrTail = Arc<Mutex<VecDeque<String>>>;
 const STDERR_LINES: usize = 40;
 
 /// A started Chrome and the two ends of its debugging pipe.
-#[cfg(unix)]
 pub(crate) struct Spawned {
     pub child: tokio::process::Child,
     pub pid: u32,
-    /// Our end of Chrome's fd 3 (commands).
-    pub to_chrome: tokio::net::unix::pipe::Sender,
-    /// Our end of Chrome's fd 4 (answers and events).
-    pub from_chrome: tokio::net::unix::pipe::Receiver,
+    /// Our end of the pipe Chrome reads (commands).
+    pub to_chrome: meccha_sys::proc::ToChild,
+    /// Our end of the pipe Chrome writes (answers and events).
+    pub from_chrome: meccha_sys::proc::FromChild,
     pub stderr: StderrTail,
 }
 
-#[cfg(unix)]
-fn cloexec_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
-    use std::os::fd::FromRawFd;
-    let mut fds = [0 as libc::c_int; 2];
-    // SAFETY: fds is a valid two-int buffer.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: pipe() just returned these, and nothing else owns them.
-    let (r, w) = unsafe {
-        (
-            std::os::fd::OwnedFd::from_raw_fd(fds[0]),
-            std::os::fd::OwnedFd::from_raw_fd(fds[1]),
-        )
-    };
-    // Re-home both ends at fd >= 10 with close-on-exec, so neither can be
-    // 3 or 4 (the targets of the child's dup2) and no other child inherits
-    // them.
-    Ok((dup_high(&r)?, dup_high(&w)?))
-}
-
-#[cfg(unix)]
-fn dup_high(fd: &std::os::fd::OwnedFd) -> std::io::Result<std::os::fd::OwnedFd> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    // SAFETY: fcntl on an fd we own.
-    let n = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
-    if n < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: n is a fresh fd we now own.
-    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(n) })
-}
-
 /// Start Chrome with `args` plus `--remote-debugging-pipe`, in its own
-/// process group, with fds 3/4 wired to the returned pipe ends.
-#[cfg(unix)]
+/// process group, wired to the returned pipe ends: on Unix its fds 3 and 4,
+/// where it looks by itself; on Windows two handles it has to be told.
 pub(crate) fn spawn_chrome(chrome: &Path, args: &[String]) -> Result<Spawned> {
-    use std::os::fd::AsRawFd;
     use tokio::io::AsyncBufReadExt;
-
-    let (cmd_read, cmd_write) = cloexec_pipe()?; // Chrome reads fd 3
-    let (resp_read, resp_write) = cloexec_pipe()?; // Chrome writes fd 4
-    let child_in = cmd_read.as_raw_fd();
-    let child_out = resp_write.as_raw_fd();
 
     let mut cmd = tokio::process::Command::new(chrome);
     cmd.args(args)
         .arg("--remote-debugging-pipe")
-        .arg("about:blank")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
-        .process_group(0)
         .kill_on_drop(true);
-    // SAFETY: only async-signal-safe calls (dup2) between fork and exec.
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::dup2(child_in, 3) < 0 || libc::dup2(child_out, 4) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = cmd.spawn().map_err(|e| {
-        BrowserError::Launch(format!("could not start {}: {e}", chrome.display()))
-    })?;
-    // The child holds its copies now; ours must close so EOF means "Chrome
-    // is gone".
-    drop(cmd_read);
-    drop(resp_write);
+    let (mut child, to_chrome, from_chrome) = meccha_sys::proc::spawn_wired(&mut cmd, |cmd, reads, writes| {
+        if cfg!(windows) {
+            cmd.arg(format!("--remote-debugging-io-pipes={reads},{writes}"));
+        }
+        cmd.arg("about:blank");
+    })
+    .map_err(|e| BrowserError::Launch(format!("could not start {}: {e}", chrome.display())))?;
     let pid = child
         .id()
         .ok_or_else(|| BrowserError::Launch("Chrome exited immediately".into()))?;
@@ -1073,8 +1019,6 @@ pub(crate) fn spawn_chrome(chrome: &Path, args: &[String]) -> Result<Spawned> {
             }
         });
     }
-    let to_chrome = tokio::net::unix::pipe::Sender::from_owned_fd(cmd_write)?;
-    let from_chrome = tokio::net::unix::pipe::Receiver::from_owned_fd(resp_read)?;
     Ok(Spawned {
         child,
         pid,
@@ -1084,7 +1028,7 @@ pub(crate) fn spawn_chrome(chrome: &Path, args: &[String]) -> Result<Spawned> {
     })
 }
 
-/// SIGKILL Chrome's process group (Chrome and every helper it started).
+/// Stop Chrome's process group (Chrome and every helper it started) at once.
 /// The group id is the pid of the Chrome we spawned.
 #[cfg(unix)]
 pub(crate) fn kill_group(pid: u32) {
@@ -1094,8 +1038,10 @@ pub(crate) fn kill_group(pid: u32) {
     }
 }
 
-#[cfg(not(unix))]
-pub(crate) fn kill_group(_pid: u32) {}
+#[cfg(windows)]
+pub(crate) fn kill_group(pid: u32) {
+    meccha_sys::proc::kill_group(pid as i32);
+}
 
 /// The contract's `_kill_chrome_using`: SIGKILL every process whose command line
 /// has an argument containing `--user-data-dir=<dir>` (as given or
@@ -1104,7 +1050,7 @@ pub(crate) fn kill_group(_pid: u32) {}
 #[cfg(target_os = "linux")]
 pub fn kill_chrome_using(user_data_dir: &Path) -> usize {
     let mut needles = vec![format!("--user-data-dir={}", user_data_dir.display())];
-    if let Ok(real) = std::fs::canonicalize(user_data_dir) {
+    if let Ok(real) = meccha_sys::path::canonicalize(user_data_dir) {
         needles.push(format!("--user-data-dir={}", real.display()));
     }
     let Ok(dir) = std::fs::read_dir("/proc") else {
@@ -1130,6 +1076,7 @@ pub fn kill_chrome_using(user_data_dir: &Path) -> usize {
     n
 }
 
+/// Windows ends a Chrome together with the Meccha that started it.
 #[cfg(not(target_os = "linux"))]
 pub fn kill_chrome_using(_user_data_dir: &Path) -> usize {
     0
@@ -1160,7 +1107,7 @@ pub(crate) fn register_spawned(pid: u32, owned_profile: Option<PathBuf>) {
 /// Whether this machine has memory for one more browser beside those open.
 pub fn room_for_another() -> Result<()> {
     let open = SPAWNED.lock().map(|v| v.len()).unwrap_or(0);
-    match no_room(open, memory_left()) {
+    match no_room(open, meccha_sys::machine::memory().map(|m| m.free)) {
         Some(why) => Err(BrowserError::NoRoom(why)),
         None => Ok(()),
     }
@@ -1172,23 +1119,6 @@ const ONE_BROWSER: u64 = 700 << 20;
 fn no_room(open: usize, left: Option<u64>) -> Option<String> {
     let left = left.filter(|left| open > 0 && *left < ONE_BROWSER)?;
     Some(format!("this machine has {} MB of memory left and {open} browser{} open, so a further one is not opened now. It can be tried again later; WebFetch reads pages without a browser", left >> 20, if open == 1 { " is" } else { "s are" }))
-}
-
-/// Bytes of memory free on this machine, where the system says it.
-fn memory_left() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kb: u64 = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse().ok()?;
-    Some(kb * 1024)
-}
-
-/// The processor time a process has used, in the system's ticks; `None`
-/// where the system does not say.
-#[cfg(unix)]
-pub(crate) fn work_of(pid: u32) -> Option<u64> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The name before the bracket may hold blanks.
-    let mut after = text.rsplit_once(')')?.1.split_whitespace().skip(11);
-    Some(after.next()?.parse::<u64>().ok()? + after.next()?.parse::<u64>().ok()?)
 }
 
 pub(crate) fn unregister_spawned(pid: u32) {
@@ -1213,8 +1143,16 @@ fn close_gently(pids: &[u32], patience: Duration) {
     }
 }
 
-#[cfg(not(unix))]
-fn close_gently(_pids: &[u32], _patience: Duration) {}
+/// Windows has no signal for this: their windows are closed, as a person
+/// would. One that has none is not waited for.
+#[cfg(windows)]
+fn close_gently(pids: &[u32], patience: Duration) {
+    let asked: Vec<u32> = pids.iter().copied().filter(|&pid| meccha_sys::proc::close_windows(pid as i32)).collect();
+    let until = std::time::Instant::now() + patience;
+    while asked.iter().any(|&pid| pid_alive(pid)) && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
 
 /// Kill every browser this process started and still owns, and delete
 /// their temporary profiles. Runs automatically at process exit; call it
@@ -1231,7 +1169,7 @@ pub fn kill_spawned_browsers() {
     for (pid, profile) in list {
         kill_group(pid);
         if let Some(p) = profile {
-            let _ = std::fs::remove_dir_all(p);
+            let _ = meccha_sys::fs::remove_dir_all(&p);
         }
     }
 }
@@ -1250,16 +1188,16 @@ mod tests {
         assert!(why.contains("300 MB") && why.contains("1 browser is open"), "{why}");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn a_process_that_works_is_told_from_one_that_does_not() {
-        let before = work_of(std::process::id()).unwrap();
+        let before = meccha_sys::clock::cpu_of(std::process::id() as i32).unwrap();
         let until = std::time::Instant::now() + Duration::from_millis(200);
         while std::time::Instant::now() < until {
             std::hint::black_box((0..1000u64).sum::<u64>());
         }
-        assert!(work_of(std::process::id()).unwrap() > before);
-        assert_eq!(work_of(u32::MAX), None);
+        assert!(meccha_sys::clock::cpu_of(std::process::id() as i32).unwrap() > before);
+        assert_eq!(meccha_sys::clock::cpu_of(-1), None);
     }
 
     #[test]
@@ -1360,6 +1298,16 @@ mod tests {
         assert!(!resolve_headless(None, |k| (k == "DISPLAY").then(|| ":0".into())));
         assert!(!resolve_headless(None, |k| (k == "WAYLAND_DISPLAY").then(|| "w".into())));
         assert!(resolve_headless(Some(true), |_| Some(":0".into())));
+    }
+
+    #[test]
+    fn chrome_on_windows_chooses_itself_whether_the_card_draws() {
+        let forced = |extra: &[&str]| {
+            let cfg = LaunchConfig { extra_args: extra.iter().map(|s| s.to_string()).collect(), ..LaunchConfig::default() };
+            build_args(&cfg, true, Path::new("/u"), None, false, None).iter().any(|a| a == "--ignore-gpu-blocklist")
+        };
+        assert_eq!(forced(&[]), !cfg!(windows));
+        assert!(forced(&["--ignore-gpu-blocklist"]));
     }
 
     #[test]

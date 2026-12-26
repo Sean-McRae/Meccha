@@ -266,6 +266,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let g = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(dir.path()).output().unwrap().status.success(), "{args:?}");
         g(&["init", "-q"]);
+        g(&["config", "core.autocrlf", "false"]);
         for (path, body) in files {
             let p = dir.path().join(path);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();

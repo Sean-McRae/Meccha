@@ -79,7 +79,7 @@ pub async fn wake(state: &Arc<DaemonState>) -> Option<f64> {
     // Woken at once it may not have asked for its next frame yet: that it
     // draws no more is only found out by asking it for one.
     if waiting > 0.0 {
-        super::hold::draws(state, &target, true);
+        super::hold::draws(state, &target);
     }
     let mut been = rests.been.lock().unwrap();
     been.push((target, still::epoch_ms(), gone));

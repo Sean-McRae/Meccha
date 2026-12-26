@@ -117,7 +117,14 @@ pub async fn fetch(client: &reqwest::Client, home: &Path, files: &[&File], progr
 fn unpack(path: &Path) -> Result<(), Problem> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let zip = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-    let mut command = if zip {
+    let mut command = if cfg!(windows) {
+        // Windows' own reads both; another `tar` on the path takes `C:` for
+        // the name of a machine.
+        let system = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let mut c = std::process::Command::new(Path::new(&system).join("System32").join("tar.exe"));
+        c.arg("-xf").arg(path).arg("-C").arg(dir);
+        c
+    } else if zip {
         let mut c = std::process::Command::new("unzip");
         c.arg("-qo").arg(path).arg("-d").arg(dir);
         c
