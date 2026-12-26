@@ -336,15 +336,16 @@ async fn navigation_tabs_scroll_keys_and_search() {
     assert_eq!(e.to_string(), "RuntimeError: Action extract requires page_extraction_llm but none provided.");
 
     // test_param_coercion / test_act_no_change_signal: invalid params are an
-    // error carrying pydantic's text.
+    // error that says in one line what is wrong and what the action takes.
     let e = env.act("click", json!({"index": "not-an-int"})).await.unwrap_err().to_string();
-    assert!(e.starts_with("RuntimeError: Error executing action click: Invalid parameters {'index': 'not-an-int'} for action click: <class 'pydantic_core._pydantic_core.ValidationError'>: 1 validation error for ClickElementAction\nindex\n  Input should be a valid integer, unable to parse string as an integer [type=int_parsing, input_value='not-an-int', input_type=str]"), "{e}");
+    assert!(e.starts_with("RuntimeError: Invalid parameters for click: index: Input should be a valid integer, unable to parse string as an integer, got 'not-an-int'. click takes: "), "{e}");
+    assert!(!e.contains('\n') && !e.contains("pydantic"), "{e}");
     let e = env.act("click", json!({"index": 0})).await.unwrap_err().to_string();
-    assert!(e.contains("Input should be greater than or equal to 1 [type=greater_than_equal"), "{e}");
+    assert!(e.contains("index: Input should be greater than or equal to 1, got 0. "), "{e}");
     let e = env.act("switch", json!({"tab_id": "abc"})).await.unwrap_err().to_string();
-    assert!(e.contains("String should have at least 4 characters [type=string_too_short"), "{e}");
+    assert!(e.contains("tab_id: String should have at least 4 characters, got 'abc'. "), "{e}");
     let e = env.act("wait", json!({"seconds": 1, "x": 2})).await.unwrap_err().to_string();
-    assert!(e.contains("1 validation error for wait_Params\nx\n  Extra inputs are not permitted [type=extra_forbidden"), "{e}");
+    assert_eq!(e, "RuntimeError: Invalid parameters for wait: x: not one of its parameters. wait takes: seconds, optional");
 
     // test_act_no_change_signal (engine side): identical results repeat;
     // a throw has no extracted_content.
@@ -677,7 +678,7 @@ async fn files_pdf_screenshot_done() {
     let r = env.ok("save_as_pdf", json!({"file_name": "issue66-probe"})).await;
     assert!(content(&r).starts_with("Saved page as PDF: issue66-probe (1).pdf ("), "{r:?}");
     let e = env.act("save_as_pdf", json!({"scale": 3})).await.unwrap_err().to_string();
-    assert!(e.contains("Input should be less than or equal to 2 [type=less_than_equal, input_value=3, input_type=int]"), "{e}");
+    assert!(e.contains("scale: Input should be less than or equal to 2, got 3. "), "{e}");
 
     // read_file of Chrome's PDF (external path): ToUnicode text.
     env.ctx.available_file_paths = vec![p2.display().to_string()];

@@ -15,7 +15,7 @@
       "tool_budget_pct": 12
     },
     "reasoning": {
-      "replay": "current_loop",
+      "replay": "until_compaction",
       "inline_tags": [
         [
           "<think>",
@@ -300,7 +300,7 @@
       },
       "profile": {
         "effort": {
-          "steps": "medium",
+          "steps": "max",
           "levels": {
             "off": {
               "thinking": {
@@ -318,6 +318,12 @@
               "thinking": {
                 "type": "enabled",
                 "budget_tokens": 4096
+              }
+            },
+            "max": {
+              "thinking": {
+                "type": "enabled",
+                "budget_tokens": 1000000
               }
             }
           }

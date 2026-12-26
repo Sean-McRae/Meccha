@@ -13,6 +13,8 @@
 //!    just before it execs the command: filesystem write rules, and with
 //!    ABI 4+ TCP connect rules; plus a seccomp filter that refuses mount,
 //!    kexec, module loading and (network off) internet sockets.
+//!    Single files in a writable folder are held with read-only mounts in a
+//!    mount namespace of the command's own (see [`held`]).
 //! 3. macOS: `sandbox-exec` with a generated profile.
 //!
 //! Without any of them the sandbox reports itself unavailable and commands
@@ -24,8 +26,11 @@
 //! prompt, provided its network is not fully open. `sandbox: false` on a
 //! call runs it outside the sandbox, under the normal prompt.
 
+pub(crate) mod held;
+
 use crate::config::PermissionMode;
 use crate::provider::ToolDef;
+use crate::scope::fence::Rules;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -86,6 +91,9 @@ pub enum Net {
     On,
     Off,
     Allowlist,
+    /// The target of a test the person agreed to and nothing else: the
+    /// scope's fence around the sandbox sees to it.
+    Target,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,7 +115,22 @@ pub struct Policy {
     /// The allowlist proxy's port, once started (allowlist only).
     #[serde(default)]
     pub proxy_port: Option<u16>,
+    /// Read-only although what holds them is writable (see [`held`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned: Vec<PathBuf>,
+    /// The helper gives the command shared memory of its own.
+    #[serde(default)]
+    pub own_shm: bool,
+    /// Put in the place of `/etc/hosts`: a name that is tested leads where
+    /// it did when that was agreed, and no other can be looked up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names: Option<PathBuf>,
 }
+
+/// How [`Net::Target`] reads in a label.
+const TARGET_ONLY: &str = "net target only";
 
 impl Policy {
     /// As sandbox mode needs it: it always contains the network, and what it
@@ -129,6 +152,7 @@ impl Policy {
         let net = match self.network {
             Net::On => "net on".to_string(),
             Net::Off => "net off".to_string(),
+            Net::Target => TARGET_ONLY.to_string(),
             Net::Allowlist => {
                 let enforced = match self.backend {
                     Backend::Landlock { abi } => abi >= 4,
@@ -228,6 +252,7 @@ pub fn resolve(settings: &SandboxSettings, cwd: &Path, extra_dirs: &[PathBuf]) -
     }
     if level == Level::WorkspaceWrite {
         add(cwd.to_path_buf());
+        crate::memory::own::written(cwd).into_iter().for_each(&mut add);
         for dir in extra_dirs {
             add(dir.clone());
         }
@@ -282,7 +307,7 @@ pub fn resolve(settings: &SandboxSettings, cwd: &Path, extra_dirs: &[PathBuf]) -
         };
         return Resolved::Unavailable(why);
     };
-    Resolved::Active(Policy { level, network, writable, hosts, backend, auto_allow: settings.auto_allow.unwrap_or(true), proxy_port: None })
+    Resolved::Active(Policy { level, network, writable, hosts, backend, auto_allow: settings.auto_allow.unwrap_or(true), proxy_port: None, held: Vec::new(), pinned: Vec::new(), own_shm: false, names: None })
 }
 
 /// The sandbox of the permission mode of that name: writes in the workspace,
@@ -300,6 +325,37 @@ pub fn for_mode(cwd: &Path, extra_dirs: &[PathBuf]) -> Option<Policy> {
         }
         _ => None,
     }
+}
+
+/// The sandbox commands of an agreed test run in without a question. Of the
+/// network it has only the target. In the workspace they write only where
+/// the mode accepts `edits` (what `configured` allows, if there is that):
+/// who agrees to a test has said nothing about their files. `Err` says why
+/// there is none here. Tried, not assumed.
+pub fn for_test(configured: Option<Policy>, edits: bool, cwd: &Path, extra_dirs: &[PathBuf]) -> Result<Policy, String> {
+    if !crate::scope::fence::works() {
+        return Err("this system cannot watch where a command connects".into());
+    }
+    if configured.as_ref().is_some_and(|p| !p.auto_allow) {
+        return Err("your settings have sandboxed commands ask (sandbox.autoAllow)".into());
+    }
+    let mode = if edits { "workspace-write" } else { "read-only" };
+    let made = |backend: &str| resolve(&SandboxSettings { mode: Some(mode.into()), backend: Some(backend.into()), ..Default::default() }, cwd, extra_dirs);
+    let mut why = String::new();
+    for resolved in configured.filter(|_| edits).map(Resolved::Active).into_iter().chain(["auto", "landlock"].map(made)) {
+        match resolved {
+            Resolved::Active(policy) => {
+                let policy = Policy { network: Net::Target, hosts: Vec::new(), ..policy };
+                if crate::scope::fence::proved(&policy) {
+                    return Ok(policy);
+                }
+                why = "the sandbox does not hold together with the watch over connections on this system".into();
+            }
+            Resolved::Unavailable(reason) if why.is_empty() => why = reason,
+            _ => {}
+        }
+    }
+    Err(why)
 }
 
 static IN_USE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -383,24 +439,51 @@ pub struct Wrapped {
     pub label: Option<String>,
 }
 
-/// `bash -lc <command>` for the Bash tool, in the sandbox when one applies
-/// and the call did not opt out. The label names the sandbox.
-pub fn bash(ctx: &crate::tools::ToolContext, command: &str, input: &Value) -> (tokio::process::Command, Option<String>) {
-    let policy = ctx.permissions.sandbox().filter(|_| wants_sandbox(input));
-    // After the shell's own start files, which set PATH anew.
-    let own: String = ctx.runtime.loaded.plugins.iter().filter_map(|p| p.bin.as_ref()).map(|b| format!("PATH=\"$PATH\":'{}'\n", b.to_string_lossy().replace('\'', r"'\''"))).collect();
-    let w = wrap(policy.as_ref(), &["bash".to_string(), "-lc".to_string(), format!("{own}{command}")], Tty::No);
-    let mut cmd = tokio::process::Command::new(&w.program);
-    cmd.args(&w.args).envs(w.env);
-    (cmd, w.label)
+/// A command about to run: in the agent's sandbox when one applies and the
+/// call did not opt out, and behind the scope's fence.
+pub struct Prepared {
+    wrapped: Wrapped,
+    /// How the workspace stood; [`held::Before::after`] is due at the end.
+    pub before: Option<held::Before>,
 }
 
-/// `command` as a shell line that runs it in the agent's sandbox, for a job
-/// another program starts; `None` when no sandbox applies.
-pub fn as_shell_line(ctx: &crate::tools::ToolContext, command: &str, input: &Value) -> Option<String> {
-    let w = wrap_for(ctx, &["bash".to_string(), "-lc".to_string(), command.to_string()], input, Tty::No);
-    w.label.as_ref()?;
-    Some(w.shell_line())
+pub fn prepare(ctx: &crate::tools::ToolContext, command: &str, input: &Value) -> Prepared {
+    ctx.permissions.note_run(command);
+    // After the shell's own start files, which set PATH anew.
+    let own: String = ctx.runtime.loaded.plugins.iter().filter_map(|p| p.bin.as_ref()).map(|b| format!("PATH=\"$PATH\":'{}'\n", b.to_string_lossy().replace('\'', r"'\''"))).collect();
+    let argv = vec!["bash".to_string(), "-lc".to_string(), format!("{own}{command}")];
+    let (policy, held) = policy_for(ctx, command, input);
+    let mounts = policy.as_ref().is_some_and(|p| p.held.len() == held.kept.len());
+    let mut wrapped = wrap(policy.as_ref(), &argv, Tty::No, crate::scope::fence::rules(ctx).as_ref());
+    // As walled in as ever, it only does not end with Meccha.
+    if crate::tools::shell::stays(input) {
+        if let Some(at) = wrapped.args.iter().take_while(|a| *a != "--").position(|a| a == "--die-with-parent") {
+            wrapped.args.remove(at);
+        }
+    }
+    if policy.as_ref().is_some_and(|p| p.network == Net::Target) {
+        crate::scope::fence::close(ctx, &mut wrapped);
+    } else {
+        crate::scope::fence::around(ctx, Some(command), &mut wrapped);
+    }
+    Prepared { wrapped, before: held::Before::look(&ctx.permissions.cwd, &held, mounts) }
+}
+
+impl Prepared {
+    /// The command and the sandbox's label.
+    pub fn command(&self) -> (tokio::process::Command, Option<String>) {
+        let w = &self.wrapped;
+        let mut cmd = tokio::process::Command::new(&w.program);
+        cmd.args(&w.args).envs(w.env.iter().cloned());
+        (cmd, w.label.clone())
+    }
+
+    /// The command as a shell line that runs it in the sandbox and behind the
+    /// scope's fence, for a job another program starts; `None` when neither
+    /// applies.
+    pub fn shell_line(&self) -> Option<String> {
+        (self.wrapped.program != "bash").then(|| self.wrapped.shell_line())
+    }
 }
 
 impl Wrapped {
@@ -412,10 +495,46 @@ impl Wrapped {
     }
 }
 
-/// Wrap `argv` for the agent's sandbox (Terminal, Repl).
-pub fn wrap_for(ctx: &crate::tools::ToolContext, argv: &[String], input: &Value, tty: Tty) -> Wrapped {
-    let policy = ctx.permissions.sandbox().filter(|_| wants_sandbox(input));
-    wrap(policy.as_ref(), argv, tty)
+/// Wrap `argv` for the agent's sandbox (Terminal, Repl). Where a program
+/// runs beside git's change of the checkout, [`held::Before::after`] is due
+/// at the end.
+pub fn wrap_for(ctx: &crate::tools::ToolContext, argv: &[String], input: &Value, tty: Tty) -> (Wrapped, Option<held::Before>) {
+    let line = argv.iter().map(|arg| format!("'{}'", arg.replace('\'', "'\\''"))).collect::<Vec<_>>().join(" ");
+    ctx.permissions.note_run(&line);
+    let (policy, held) = policy_for(ctx, &line, input);
+    let mounts = policy.as_ref().is_some_and(|p| p.held.len() == held.kept.len());
+    let before = held.is_shared().then(|| held::Before::look(&ctx.permissions.cwd, &held, mounts)).flatten();
+    let mut w = wrap(policy.as_ref(), argv, tty, crate::scope::fence::rules(ctx).as_ref());
+    crate::scope::fence::around(ctx, None, &mut w);
+    (w, before)
+}
+
+/// The sandbox `command` runs in, with what it may not write there.
+fn policy_for(ctx: &crate::tools::ToolContext, command: &str, input: &Value) -> (Option<Policy>, held::Held) {
+    let Some(mut policy) = ctx.permissions.test_sandbox(command).or_else(|| ctx.permissions.sandbox()).filter(|_| wants_sandbox(input)) else { return Default::default() };
+    let landlock = matches!(policy.backend, Backend::Landlock { .. });
+    policy.own_shm = landlock && can_hold();
+    if policy.network == Net::Target && (!landlock || can_hold()) {
+        policy.names = crate::scope::names_file(ctx);
+    }
+    if policy.level != Level::WorkspaceWrite {
+        return (Some(policy), held::Held::default());
+    }
+    let held = held::of(&ctx.permissions, command);
+    if held != held::Held::default() && (!matches!(policy.backend, Backend::Landlock { .. }) || can_hold()) {
+        (policy.held, policy.pinned) = (held.kept.clone(), held.pinned.clone());
+    }
+    (Some(policy), held)
+}
+
+/// Whether the helper can hold single files here (it needs a user namespace
+/// of its own, which some systems do not give to programs).
+fn can_hold() -> bool {
+    static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CAN.get_or_init(|| {
+        let probe = std::process::Command::new(helper_exe()).args([HELPER_ARG, "can-hold"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+        probe.is_ok_and(|status| status.success())
+    })
 }
 
 /// Whether the command's TTY is shared (PTYs): bwrap then keeps the session
@@ -426,15 +545,16 @@ pub enum Tty {
     Yes,
 }
 
-/// Wrap `argv` in `policy` (or not, when `policy` is None).
-pub fn wrap(policy: Option<&Policy>, argv: &[String], tty: Tty) -> Wrapped {
+/// Wrap `argv` in `policy` (or not, when `policy` is None). `scope` is what
+/// may be reached while something is being tried.
+pub fn wrap(policy: Option<&Policy>, argv: &[String], tty: Tty, scope: Option<&Rules>) -> Wrapped {
     let Some(policy) = policy else {
         return Wrapped { program: argv[0].clone(), args: argv[1..].to_vec(), env: Vec::new(), label: None };
     };
     let mut policy = policy.clone();
     let mut env = Vec::new();
     if policy.network == Net::Allowlist {
-        if let Some(port) = proxy::ensure(&policy.hosts) {
+        if let Some(port) = proxy::ensure(&policy.hosts, scope) {
             policy.proxy_port = Some(port);
             let url = format!("http://127.0.0.1:{port}");
             for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"] {
@@ -442,6 +562,12 @@ pub fn wrap(policy: Option<&Policy>, argv: &[String], tty: Tty) -> Wrapped {
             }
             env.push(("NO_PROXY".to_string(), String::new()));
             env.push(("no_proxy".to_string(), String::new()));
+        }
+    }
+    if policy.network == Net::Target {
+        // No way out through a proxy either, and nothing goes to one in vain.
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"] {
+            env.push((key.to_string(), String::new()));
         }
     }
     env.push(("MECCHA_SANDBOX".to_string(), policy.label()));
@@ -452,6 +578,15 @@ pub fn wrap(policy: Option<&Policy>, argv: &[String], tty: Tty) -> Wrapped {
             for dir in &policy.writable {
                 let d = dir.to_string_lossy().to_string();
                 args.extend(["--bind".to_string(), d.clone(), d]);
+            }
+            for (how, paths) in [("--bind", &policy.pinned), ("--ro-bind", &policy.held)] {
+                for path in paths {
+                    let p = path.to_string_lossy().to_string();
+                    args.extend([how.to_string(), p.clone(), p]);
+                }
+            }
+            if let Some(names) = &policy.names {
+                args.extend(["--ro-bind".to_string(), names.to_string_lossy().to_string(), "/etc/hosts".to_string()]);
             }
             if policy.network == Net::Off {
                 args.push("--unshare-net".into());
@@ -484,9 +619,15 @@ fn seatbelt_profile(policy: &Policy) -> String {
         p.push_str(&format!(" (subpath \"{}\")", dir.to_string_lossy().replace('"', "\\\"")));
     }
     p.push_str(")\n");
+    for path in &policy.held {
+        p.push_str(&format!("(deny file-write* (subpath \"{}\"))\n", path.to_string_lossy().replace('"', "\\\"")));
+    }
+    for path in &policy.pinned {
+        p.push_str(&format!("(deny file-write-unlink (literal \"{}\"))\n", path.to_string_lossy().replace('"', "\\\"")));
+    }
     match policy.network {
         Net::On => {}
-        Net::Off => p.push_str("(deny network-outbound (remote ip))\n"),
+        Net::Off | Net::Target => p.push_str("(deny network-outbound (remote ip))\n"),
         Net::Allowlist => {
             p.push_str("(deny network-outbound (remote ip))\n");
             if let Some(port) = policy.proxy_port {
@@ -502,7 +643,7 @@ pub const HELPER_ARG: &str = "__sandbox";
 static HELPER_OVERRIDE: Mutex<Option<String>> = Mutex::new(None);
 
 /// The program that applies Landlock and execs: this Meccha binary.
-fn helper_exe() -> String {
+pub(crate) fn helper_exe() -> String {
     if let Some(path) = HELPER_OVERRIDE.lock().unwrap().clone() {
         return path;
     }
@@ -520,6 +661,9 @@ pub fn set_helper_exe(path: Option<String>) {
 /// only when the arguments are not a helper call.
 pub fn maybe_run_helper() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(crate::scope::fence::HELPER_ARG) {
+        std::process::exit(crate::scope::fence::run_helper(&args[2..]));
+    }
     if args.get(1).map(String::as_str) != Some(HELPER_ARG) {
         return;
     }
@@ -528,6 +672,10 @@ pub fn maybe_run_helper() {
 }
 
 fn run_helper(args: &[String]) -> i32 {
+    #[cfg(target_os = "linux")]
+    if args == ["can-hold"] {
+        return i32::from(!linux::can_hold());
+    }
     let (Some(policy), Some(sep)) = (args.first(), args.get(1)) else {
         eprintln!("meccha sandbox: usage: meccha {HELPER_ARG} <policy-json> -- program [args…]");
         return 125;
@@ -567,6 +715,11 @@ fn run_helper(args: &[String]) -> i32 {
 /// caused, naming what to change. None when nothing points at the sandbox.
 pub fn denial_hint(policy_label: &str, output: &str, since: usize) -> Option<String> {
     let lower = output.to_ascii_lowercase();
+    if policy_label.contains(TARGET_ONLY) {
+        return ["read-only file system", "permission denied", "not permitted", "could not resolve", "unreachable", "failed to connect", "couldn't connect", "name resolution", "name or service not known"].iter().any(|sign| lower.contains(sign)).then(|| {
+            "[this command ran without a question, in the sandbox for the agreed test: it reaches only what may be tried and what you started yourself, not the web, and writes only in temp dirs, and in the workspace only where edits are accepted. If that is what failed and the command needs more, run it again with sandbox: false (asks for approval)]".to_string()
+        });
+    }
     let hosts = proxy::denied_since(since);
     if !hosts.is_empty() {
         return Some(format!(
@@ -580,7 +733,7 @@ pub fn denial_hint(policy_label: &str, output: &str, since: usize) -> Option<Str
         return None;
     }
     Some(format!(
-        "[this command ran in the sandbox ({policy_label}): writes outside the workspace, temp dirs and caches, and network beyond what the policy allows, are refused. If that is what failed, add the path to sandbox.allowWrite or the host to sandbox.allowHosts in settings.json, or rerun with sandbox: false (asks for approval)]"
+        "[this command ran in the sandbox ({policy_label}): writes outside the workspace, temp dirs and caches, and network beyond what the policy allows, are refused, and so are changes to files that run by themselves (git hooks and config, editor and CI settings, MECCHA.md). If that is what failed, add the path to sandbox.allowWrite or the host to sandbox.allowHosts in settings.json, or rerun with sandbox: false (asks for approval)]"
     ))
 }
 
@@ -591,8 +744,11 @@ pub fn note_words(line: &str) -> Option<Option<String>> {
     if line.starts_with("[sandbox: ") && line.ends_with(']') {
         return Some(None);
     }
-    if line.starts_with("[this command ran in the sandbox (") {
+    if line.starts_with("[this command ran in the sandbox (") || line.starts_with("[this command ran without a question, in the sandbox") {
         return Some(Some("It ran in the sandbox, which may be what stopped it".to_string()));
+    }
+    if line.starts_with("[the sandbox keeps files that run by themselves closed: ") {
+        return Some(Some("The sandbox put aside files that would run by themselves".to_string()));
     }
     let (_, rest) = line.strip_prefix("[sandbox (")?.split_once(") refused connections to ")?;
     let hosts = rest.split_once(": add the host").map(|(hosts, _)| hosts).unwrap_or(rest);
@@ -651,6 +807,10 @@ mod linux {
         port: u64,
     }
 
+    /// Locks and memory that processes share live here: without it no pool
+    /// of worker processes starts, in any language.
+    const SHM: &std::ffi::CStr = c"/dev/shm";
+
     pub fn abi() -> i32 {
         let v = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u8>(), 0usize, CREATE_RULESET_VERSION) };
         if v < 0 { 0 } else { v as i32 }
@@ -660,7 +820,92 @@ mod linux {
         std::io::Error::last_os_error()
     }
 
+    /// `struct mount_attr`
+    #[repr(C)]
+    struct MountAttr {
+        attr_set: u64,
+        attr_clr: u64,
+        propagation: u64,
+        userns_fd: u64,
+    }
+
+    /// Give this process a mount table of its own.
+    fn own_mounts() -> std::io::Result<()> {
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
+            return Err(errno());
+        }
+        std::fs::write("/proc/self/setgroups", "deny")?;
+        std::fs::write("/proc/self/uid_map", format!("{uid} {uid} 1"))?;
+        std::fs::write("/proc/self/gid_map", format!("{gid} {gid} 1"))?;
+        // What is mounted outside later still shows up here, never the other
+        // way round.
+        mount(std::path::Path::new("/"), libc::MS_REC | libc::MS_SLAVE)
+    }
+
+    fn mount(path: &std::path::Path, flags: libc::c_ulong) -> std::io::Result<()> {
+        let path = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+        let r = unsafe { libc::mount(path.as_ptr(), path.as_ptr(), std::ptr::null(), flags, std::ptr::null()) };
+        if r != 0 { Err(errno()) } else { Ok(()) }
+    }
+
+    /// Mount `path` over itself, read-only.
+    fn close(path: &std::path::Path) -> std::io::Result<()> {
+        mount(path, libc::MS_BIND)?;
+        let name = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+        const RDONLY: u64 = 1;
+        let attr = MountAttr { attr_set: RDONLY, attr_clr: 0, propagation: 0, userns_fd: 0 };
+        let r = unsafe { libc::syscall(libc::SYS_mount_setattr, libc::AT_FDCWD, name.as_ptr(), 0u32, &attr as *const MountAttr, std::mem::size_of::<MountAttr>()) };
+        if r != 0 { Err(errno()) } else { Ok(()) }
+    }
+
+    /// Whether [`hold`] works here, tried in a process that ends after it:
+    /// a namespace that gives no rights would only get in the command's way.
+    pub fn can_hold() -> bool {
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            let works = own_mounts().and_then(|()| close(std::path::Path::new("/tmp"))).is_ok();
+            unsafe { libc::_exit(i32::from(!works)) };
+        }
+        let mut status = 0;
+        child > 0 && unsafe { libc::waitpid(child, &mut status, 0) } == child && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+    }
+
+    /// Keep the policy's held files closed to this process and all it
+    /// starts. Where [`can_hold`] says that cannot be done the policy names
+    /// none, and what the command changed in them is put back when it ended
+    /// (see `held::Before`).
+    fn hold(policy: &Policy) -> Result<(), String> {
+        if policy.held.is_empty() && policy.pinned.is_empty() && !policy.own_shm && policy.names.is_none() {
+            return Ok(());
+        }
+        let here = std::env::current_dir();
+        own_mounts().map_err(|e| format!("mounts: {e}"))?;
+        if policy.own_shm {
+            // Where it cannot be had the shared one stays, open like /tmp.
+            let (name, options) = (c"tmpfs".as_ptr(), c"mode=1777".as_ptr());
+            unsafe { libc::mount(name, SHM.as_ptr(), name, libc::MS_NOSUID | libc::MS_NODEV, options.cast()) };
+        }
+        if let Some(names) = &policy.names {
+            let from = CString::new(names.as_os_str().as_bytes()).map_err(|e| format!("names: {e}"))?;
+            // Without it a name leads nowhere, which is no way out.
+            unsafe { libc::mount(from.as_ptr(), c"/etc/hosts".as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) };
+        }
+        for path in policy.pinned.iter().filter(|p| p.exists()) {
+            mount(path, libc::MS_BIND | libc::MS_REC).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        for path in policy.held.iter().filter(|p| p.exists()) {
+            close(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        // The working folder may lie below one of the new mounts.
+        if let Ok(here) = here {
+            let _ = std::env::set_current_dir(here);
+        }
+        Ok(())
+    }
+
     pub fn apply(policy: &Policy) -> Result<(), String> {
+        hold(policy)?;
         unsafe {
             if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                 return Err(format!("no_new_privs: {}", errno()));
@@ -685,7 +930,8 @@ mod linux {
         let file_rights = (FS_WRITE_FILE | FS_READ_FILE | FS_EXECUTE | if abi >= 3 { FS_TRUNCATE } else { 0 }) & write;
         let net = if abi >= 4 {
             match policy.network {
-                Net::On => 0,
+                // The fence knows the addresses, not only the ports.
+                Net::On | Net::Target => 0,
                 Net::Off => NET_BIND_TCP | NET_CONNECT_TCP,
                 Net::Allowlist => NET_CONNECT_TCP,
             }
@@ -717,6 +963,7 @@ mod linux {
         for dir in &policy.writable {
             add_path(dir, write)?;
         }
+        add_path(std::path::Path::new("/dev/shm"), write)?;
         // Terminals and /dev/null stay writable; nothing can be created there.
         add_path(std::path::Path::new("/dev"), FS_WRITE_FILE | if abi >= 3 { FS_TRUNCATE } else { 0 })?;
         if policy.level == Level::ReadOnly {
@@ -795,6 +1042,9 @@ mod linux {
             libc::SYS_mount,
             libc::SYS_umount2,
             libc::SYS_pivot_root,
+            libc::SYS_move_mount,
+            libc::SYS_open_tree,
+            libc::SYS_mount_setattr,
             libc::SYS_kexec_load,
             libc::SYS_kexec_file_load,
             libc::SYS_reboot,
@@ -809,12 +1059,25 @@ mod linux {
             ops.push(Op::JumpIfEq(*nr as u32, "deny"));
         }
         if policy.network != Net::On {
+            // Ways to connect that neither Landlock nor the fence sees.
+            ops.push(Op::JumpIfEq(libc::SYS_io_uring_setup as u32, "deny"));
+            ops.push(Op::JumpIfEq(libc::SYS_sendto as u32, "fourth"));
+            ops.push(Op::JumpIfEq(libc::SYS_sendmmsg as u32, "fourth"));
+            ops.push(Op::JumpIfEq(libc::SYS_sendmsg as u32, "third"));
             ops.push(Op::JumpIfNe(libc::SYS_socket as u32, "allow"));
             ops.push(Op::Load(16)); // args[0]: the domain
             let inet = if policy.network == Net::Off { "deny" } else { "check_type" };
             ops.push(Op::JumpIfEq(libc::AF_INET as u32, inet));
             ops.push(Op::JumpIfEq(libc::AF_INET6 as u32, inet));
+            ops.push(Op::JumpIfEq(libc::AF_VSOCK as u32, "deny"));
             ops.push(Op::Ret(RET_ALLOW));
+            for (label, flags) in [("third", 16 + 2 * 8), ("fourth", 16 + 3 * 8)] {
+                ops.push(Op::Label(label));
+                ops.push(Op::Load(flags));
+                ops.push(Op::And(libc::MSG_FASTOPEN as u32));
+                ops.push(Op::JumpIfEq(libc::MSG_FASTOPEN as u32, "deny"));
+                ops.push(Op::Ret(RET_ALLOW));
+            }
             ops.push(Op::Label("check_type"));
             // Allowlist: TCP goes through the proxy (Landlock checks the
             // port); UDP (and so direct DNS) is refused.
@@ -845,15 +1108,21 @@ mod linux {
 // ───────────────────────────── Host allowlist proxy ─────────────────────────────
 
 mod proxy {
-    use std::sync::Mutex;
+    use crate::scope::fence::{near, Refusal, Rules};
+    use std::net::{IpAddr, SocketAddr};
+    use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    struct Proxy {
-        port: u16,
-        hosts: std::sync::Arc<Mutex<Vec<String>>>,
+    /// What a command may reach through its proxy.
+    #[derive(Clone, PartialEq)]
+    struct Reach {
+        hosts: Vec<String>,
+        /// While something is being tried.
+        scope: Option<Rules>,
     }
 
-    static PROXY: Mutex<Option<Proxy>> = Mutex::new(None);
+    /// One for each reach: a command that goes on keeps what it had.
+    static PROXIES: Mutex<Vec<(Reach, u16)>> = Mutex::new(Vec::new());
     static DENIED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     pub fn mark() -> usize {
@@ -880,34 +1149,72 @@ mod proxy {
         })
     }
 
-    /// Start the proxy (once per process) and return its port.
-    pub fn ensure(hosts: &[String]) -> Option<u16> {
-        let mut guard = PROXY.lock().unwrap();
-        if let Some(proxy) = guard.as_ref() {
-            *proxy.hosts.lock().unwrap() = hosts.to_vec();
-            return Some(proxy.port);
+    /// The port of the proxy with this reach, started when it is not there.
+    pub fn ensure(hosts: &[String], scope: Option<&Rules>) -> Option<u16> {
+        let reach = Reach { hosts: hosts.to_vec(), scope: scope.cloned() };
+        let mut proxies = PROXIES.lock().unwrap();
+        if let Some((_, port)) = proxies.iter().find(|(r, _)| *r == reach) {
+            return Some(*port);
         }
         let handle = tokio::runtime::Handle::try_current().ok()?;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
         listener.set_nonblocking(true).ok()?;
         let port = listener.local_addr().ok()?.port();
-        let shared = std::sync::Arc::new(Mutex::new(hosts.to_vec()));
-        let allow = shared.clone();
+        let shared = Arc::new(reach.clone());
         handle.spawn(async move {
             let Ok(listener) = tokio::net::TcpListener::from_std(listener) else { return };
             loop {
                 let Ok((stream, _)) = listener.accept().await else { break };
-                let allow = allow.clone();
+                let reach = shared.clone();
                 tokio::spawn(async move {
-                    let _ = serve(stream, allow).await;
+                    let _ = serve(stream, reach).await;
                 });
             }
         });
-        *guard = Some(Proxy { port, hosts: shared });
+        proxies.push((reach, port));
         Some(port)
     }
 
-    async fn serve(mut client: tokio::net::TcpStream, allow: std::sync::Arc<Mutex<Vec<String>>>) -> std::io::Result<()> {
+    /// Where `host` at `port` leads, as far as it may be reached; else the
+    /// answer the program gets.
+    async fn places(reach: &Reach, host: &str, port: u16) -> Result<Vec<SocketAddr>, (&'static str, String)> {
+        let name = host.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
+        let listed = host_allowed(&reach.hosts, &name);
+        // A look-up tells others the name: only for one that may be known.
+        let known = reach.scope.as_ref().is_some_and(|s| name.parse::<IpAddr>().is_ok() || crate::scope::loopback(&name) || s.calls(&name, port));
+        let unlisted = || {
+            DENIED.lock().unwrap().push(name.clone());
+            ("403 Forbidden", format!("Meccha sandbox: {name} is not in sandbox.allowHosts\n"))
+        };
+        if !listed && !known {
+            return Err(unlisted());
+        }
+        let found = tokio::net::lookup_host((name.as_str(), port)).await.map_err(|err| ("502 Bad Gateway", format!("Meccha sandbox proxy: cannot reach {name}:{port}: {err}\n")))?;
+        let Some(scope) = &reach.scope else { return Ok(found.collect()) };
+        // By where it leads, not by what it is called.
+        let mut held = None;
+        let open: Vec<SocketAddr> = found
+            .filter(|at| {
+                if !near(at.ip()) {
+                    return listed || scope.calls(&name, port) || scope.allows(at.ip(), port);
+                }
+                let why = scope.judge(at.ip(), port, false);
+                held = held.or(why.map(|why| (*at, why)));
+                why.is_none()
+            })
+            .collect();
+        match held {
+            _ if !open.is_empty() => Ok(open),
+            Some((at, Refusal::Theirs)) => {
+                scope.tell(at);
+                Err(("403 Forbidden", format!("Meccha: {at} is not what may be tried here\n")))
+            }
+            Some((at, Refusal::Closed)) => Err(("502 Bad Gateway", format!("Meccha sandbox proxy: cannot reach {at}: connection refused\n"))),
+            None => Err(unlisted()),
+        }
+    }
+
+    async fn serve(mut client: tokio::net::TcpStream, reach: Arc<Reach>) -> std::io::Result<()> {
         let mut head = Vec::new();
         let mut buf = [0u8; 4096];
         let end = loop {
@@ -946,21 +1253,15 @@ mod proxy {
             new_head.push_str(text[first.len()..].trim_start_matches("\r\n"));
             (h, p, Some(new_head))
         };
-        let allowed = host_allowed(&allow.lock().unwrap(), &host);
-        if !allowed {
-            DENIED.lock().unwrap().push(host.clone());
-            let body = format!("Meccha sandbox: {host} is not in sandbox.allowHosts\n");
-            client
-                .write_all(format!("HTTP/1.1 403 Forbidden\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes())
-                .await?;
-            return Ok(());
-        }
-        let mut upstream = match tokio::net::TcpStream::connect((host.trim_matches(|c| c == '[' || c == ']'), port)).await {
-            Ok(s) => s,
-            Err(err) => {
-                let body = format!("Meccha sandbox proxy: cannot reach {host}:{port}: {err}\n");
-                client.write_all(format!("HTTP/1.1 502 Bad Gateway\r\ncontent-length: {}\r\n\r\n{body}", body.len()).as_bytes()).await?;
-                return Ok(());
+        let made = match places(&reach, &host, port).await {
+            Ok(at) => tokio::net::TcpStream::connect(&at[..]).await.map_err(|err| ("502 Bad Gateway", format!("Meccha sandbox proxy: cannot reach {host}:{port}: {err}\n"))),
+            Err(answer) => Err(answer),
+        };
+        let mut upstream = match made {
+            Ok(stream) => stream,
+            Err((status, body)) => {
+                let head = format!("HTTP/1.1 {status}\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                return client.write_all((head + &body).as_bytes()).await;
             }
         };
         match rewritten {
@@ -1016,7 +1317,7 @@ mod proxy {
                     let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await;
                 }
             });
-            let port = ensure(&["127.0.0.1".to_string()]).unwrap();
+            let port = ensure(&["127.0.0.1".to_string()], None).unwrap();
             let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
             c.write_all(format!("GET http://127.0.0.1:{up_port}/x HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n").as_bytes()).await.unwrap();
             let mut out = Vec::new();
@@ -1029,6 +1330,59 @@ mod proxy {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), d.read_to_end(&mut out)).await;
             assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 403"), "{}", String::from_utf8_lossy(&out));
             assert_eq!(denied_since(before), vec!["blocked.example".to_string()]);
+        }
+
+        /// A listed host is not yet a target: while something is tried, what
+        /// is near is judged by address and port, whatever name leads there.
+        #[tokio::test]
+        async fn while_something_is_tried_the_proxy_reaches_what_the_fence_lets_through() {
+            async fn service(says: &'static str) -> u16 {
+                let open = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = open.local_addr().unwrap().port();
+                tokio::spawn(async move {
+                    while let Ok((mut s, _)) = open.accept().await {
+                        let _ = s.read(&mut [0u8; 1024]).await;
+                        let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{says}", says.len()).as_bytes()).await;
+                    }
+                });
+                port
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let (target, other) = (service("target").await, service("other").await);
+            let rules = Rules {
+                allow: vec![(IpAddr::from([127, 0, 0, 1]), Some(target))],
+                names: vec![("shop.invalid".into(), None)],
+                before: crate::scope::fence::Listening { tcp: vec![target, other], ..Default::default() },
+                list: dir.path().join("refused.txt"),
+                follow: false,
+                closed: false,
+            };
+            let hosts: Vec<String> = ["localhost", "127.0.0.1", "::1"].map(String::from).to_vec();
+            let port = ensure(&hosts, Some(&rules)).unwrap();
+            assert_eq!(ensure(&hosts, Some(&rules)), Some(port));
+            assert_ne!(ensure(&hosts, None), Some(port), "a command keeps the reach it began with");
+            let ask = |first: String| async move {
+                let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                c.write_all(format!("{first} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+                let mut out = Vec::new();
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), c.read_to_end(&mut out)).await;
+                String::from_utf8_lossy(&out).to_string()
+            };
+            assert!(ask(format!("GET http://127.0.0.1:{target}/")).await.ends_with("target"));
+            assert!(ask(format!("GET http://localhost:{target}/")).await.ends_with("target"));
+            for first in [format!("GET http://127.0.0.1:{other}/"), format!("GET http://localhost:{other}/"), format!("CONNECT 127.0.0.1:{other}"), "GET http://10.255.255.1/".into()] {
+                let out = ask(first.clone()).await;
+                assert!(out.starts_with("HTTP/1.1 403") && out.contains("not what may be tried"), "{first}: {out}");
+            }
+            let told = std::fs::read_to_string(&rules.list).unwrap();
+            assert!(told.contains(&format!("127.0.0.1:{other}\n")) && told.contains("10.255.255.1:80\n") && !told.contains(&format!(":{target}\n")), "{told}");
+            assert!(ask("GET http://web.example/".into()).await.contains("allowHosts"));
+            // What was not there before is the work's own.
+            #[cfg(target_os = "linux")]
+            {
+                let own = service("own").await;
+                assert!(ask(format!("GET http://127.0.0.1:{own}/")).await.ends_with("own"));
+            }
         }
     }
 }
@@ -1049,7 +1403,7 @@ mod tests {
     }
 
     fn policy(level: Level, network: Net, backend: Backend) -> Policy {
-        Policy { level, network, writable: vec![PathBuf::from("/work"), PathBuf::from("/tmp")], hosts: vec![], backend, auto_allow: true, proxy_port: None }
+        Policy { level, network, writable: vec![PathBuf::from("/work"), PathBuf::from("/tmp")], hosts: vec![], backend, auto_allow: true, proxy_port: None, held: vec![], pinned: vec![], own_shm: false, names: None }
     }
 
     #[test]
@@ -1070,20 +1424,20 @@ mod tests {
     #[test]
     fn bwrap_wrapping_binds_writable_dirs_over_a_read_only_root() {
         let p = policy(Level::WorkspaceWrite, Net::Off, Backend::Bwrap(PathBuf::from("/usr/bin/bwrap")));
-        let w = wrap(Some(&p), &["bash".into(), "-lc".into(), "ls".into()], Tty::No);
+        let w = wrap(Some(&p), &["bash".into(), "-lc".into(), "ls".into()], Tty::No, None);
         assert_eq!(w.program, "/usr/bin/bwrap");
         let args = w.args.join(" ");
         assert!(args.starts_with("--ro-bind / / --dev /dev --proc /proc --bind /work /work --bind /tmp /tmp --unshare-net --die-with-parent --new-session -- bash -lc ls"), "{args}");
-        let tty = wrap(Some(&p), &["bash".into()], Tty::Yes);
+        let tty = wrap(Some(&p), &["bash".into()], Tty::Yes, None);
         assert!(!tty.args.contains(&"--new-session".to_string()));
-        let plain = wrap(None, &["bash".into(), "-lc".into(), "ls".into()], Tty::No);
+        let plain = wrap(None, &["bash".into(), "-lc".into(), "ls".into()], Tty::No, None);
         assert_eq!((plain.program.as_str(), plain.args.len(), plain.label), ("bash", 2, None));
     }
 
     #[test]
     fn landlock_wrapping_runs_the_helper_with_the_policy() {
         let p = policy(Level::ReadOnly, Net::Off, Backend::Landlock { abi: 4 });
-        let w = wrap(Some(&p), &["python3".into(), "-c".into(), "1".into()], Tty::No);
+        let w = wrap(Some(&p), &["python3".into(), "-c".into(), "1".into()], Tty::No, None);
         assert_eq!(w.args[0], HELPER_ARG);
         let back: Policy = serde_json::from_str(&w.args[1]).unwrap();
         assert_eq!(back.level, Level::ReadOnly);

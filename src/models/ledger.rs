@@ -51,6 +51,9 @@ pub struct LedgerEntry {
     /// Replies the generation rate was measured on.
     pub rate_samples: u64,
     pub token_ratio: Option<f64>,
+    /// Bytes a second to the server, as large requests went out, and when.
+    pub line: Option<f64>,
+    pub line_at: i64,
     pub cache_expected: u64,
     pub cache_reported: u64,
     /// Active `doctor --probe` findings.
@@ -96,6 +99,11 @@ impl LedgerEntry {
         self.generation_tps = ema(self.generation_tps, delta.generation_tps);
         self.prefill_tps = ema(self.prefill_tps, delta.prefill_tps);
         self.rate_samples += delta.rate_samples;
+        if delta.line.is_some() {
+            // Another day it may be another network.
+            let old = self.line.filter(|_| delta.line_at - self.line_at < REFUSAL_TTL_SECS);
+            (self.line, self.line_at) = (ema(old, delta.line), delta.line_at);
+        }
         self.token_ratio = ema(self.token_ratio, delta.token_ratio);
         self.cache_expected += delta.cache_expected;
         self.cache_reported += delta.cache_reported;
@@ -112,6 +120,16 @@ impl LedgerEntry {
         self.rate_samples += generation_tps.is_some() as u64;
         self.generation_tps = ema(self.generation_tps, generation_tps);
         self.prefill_tps = ema(self.prefill_tps, prefill_tps.filter(|v| v.is_finite() && *v > 0.0));
+    }
+
+    pub fn record_line(&mut self, rate: f64) {
+        self.line = ema(self.line, Some(rate));
+        self.line_at = chrono::Utc::now().timestamp();
+    }
+
+    /// The line as measured within the last day.
+    pub fn line_now(&self) -> Option<f64> {
+        self.line.filter(|_| chrono::Utc::now().timestamp() - self.line_at < REFUSAL_TTL_SECS)
     }
 
     pub fn record_ratio(&mut self, ratio: f64) {

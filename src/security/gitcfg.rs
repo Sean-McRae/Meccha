@@ -55,6 +55,28 @@ pub fn network_programs(dir: &Path) -> Vec<String> {
     keys(dir, true)
 }
 
+/// The folder in the working tree this repository runs its hooks from, when
+/// its config names one (`core.hooksPath`).
+pub fn hooks_dir(dir: &Path) -> Option<PathBuf> {
+    let config = config_of(dir)?;
+    let text = std::fs::read_to_string(&config).ok()?;
+    let mut core = false;
+    let mut found = None;
+    for line in text.lines().map(str::trim) {
+        if let Some(head) = line.strip_prefix('[') {
+            core = head.split(']').next().is_some_and(|name| name.trim().eq_ignore_ascii_case("core"));
+        } else if let Some((key, value)) = line.split_once('=').filter(|(key, _)| core && key.trim().eq_ignore_ascii_case("hookspath")) {
+            let _ = key;
+            found = Some(value.trim().trim_matches('"').to_string());
+        }
+    }
+    let root = dir.ancestors().find(|at| at.join(".git").exists())?;
+    let named = found.filter(|v| !v.is_empty())?;
+    let path = crate::config::normalize_path(&root.join(named));
+    // The whole project is no hooks folder.
+    (path != root && path.starts_with(root)).then_some(path)
+}
+
 fn keys(dir: &Path, network: bool) -> Vec<String> {
     let Some(config) = config_of(dir) else { return Vec::new() };
     let mut out = Vec::new();
@@ -68,6 +90,11 @@ fn keys(dir: &Path, network: bool) -> Vec<String> {
 
 /// The config file of the repository `dir` is in (a linked worktree's main
 /// one).
+/// Whether `dir` lies in a git repository.
+pub(crate) fn in_repository(dir: &Path) -> bool {
+    config_of(dir).is_some()
+}
+
 fn config_of(dir: &Path) -> Option<PathBuf> {
     for at in dir.ancestors() {
         let git = at.join(".git");
@@ -98,7 +125,21 @@ fn header_end(rest: &str) -> Option<usize> {
     None
 }
 
-fn named(text: &str, network: bool) -> Vec<String> {
+/// One entry of a config file.
+struct Entry {
+    name: String,
+    sub: String,
+    key: String,
+    value: String,
+}
+
+impl Entry {
+    fn full(&self) -> String {
+        if self.sub.is_empty() { format!("{}.{}", self.name, self.key) } else { format!("{}.{}.{}", self.name, self.sub, self.key) }
+    }
+}
+
+fn entries(text: &str) -> Vec<Entry> {
     let mut out = Vec::new();
     let mut section = (String::new(), String::new());
     for line in text.lines().map(str::trim) {
@@ -112,24 +153,53 @@ fn named(text: &str, network: bool) -> Vec<String> {
             // A key may follow on the section's own line.
             line = after.trim();
         }
-        let (key, value) = line.split_once('=').map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim())).unwrap_or_default();
-        let (name, sub) = (section.0.as_str(), section.1.as_str());
-        let runs = match name {
-            "core" if network => matches!(key.as_str(), "sshcommand" | "gitproxy" | "askpass"),
-            "remote" if network => matches!(key.as_str(), "uploadpack" | "receivepack" | "vcs") || key == "url" && value.contains("ext::"),
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        let (key, value) = line.split_once('=').unwrap_or((line, ""));
+        out.push(Entry { name: section.0.clone(), sub: section.1.clone(), key: key.trim().to_ascii_lowercase(), value: value.trim().to_string() });
+    }
+    out
+}
+
+fn named(text: &str, network: bool) -> Vec<String> {
+    let runs = |e: &Entry| {
+        let (name, key, value) = (e.name.as_str(), e.key.as_str(), e.value.as_str());
+        match name {
+            "core" if network => matches!(key, "sshcommand" | "gitproxy" | "askpass"),
+            "remote" if network => matches!(key, "uploadpack" | "receivepack" | "vcs") || key == "url" && value.contains("ext::"),
             "credential" if network => key == "helper" && value.starts_with(['!', '/', '"', '.']),
             _ if network && !name.starts_with("include") => false,
-            "filter" => matches!(key.as_str(), "clean" | "smudge" | "process"),
-            "diff" => matches!(key.as_str(), "textconv" | "command" | "external"),
+            "filter" => matches!(key, "clean" | "smudge" | "process"),
+            "diff" => matches!(key, "textconv" | "command" | "external"),
             // More config from elsewhere: what it names is unknown.
             "include" | "includeif" => key == "path",
             _ => false,
-        };
-        if runs && !value.is_empty() && !is_git_tool(value) {
-            out.push(if sub.is_empty() { format!("{name}.{key}") } else { format!("{name}.{sub}.{key}") });
         }
-    }
-    out
+    };
+    entries(text).iter().filter(|e| runs(e) && !e.value.is_empty() && !is_git_tool(&e.value)).map(Entry::full).collect()
+}
+
+/// The entries of a config file (`text`) that are more than the notes git
+/// keeps there for itself (remotes, branches, a name): one of them may name
+/// a program. What is not known to be a note counts.
+pub fn beyond_notes(text: &str) -> Vec<String> {
+    let note = |e: &Entry| {
+        let key = e.key.as_str();
+        !e.value.contains("ext::") && !e.value.starts_with(['!', '"']) && !e.value.ends_with('\\') && match e.name.as_str() {
+            "user" | "author" | "committer" | "branch" | "init" | "pull" | "push" | "fetch" | "rebase" | "gc" | "maintenance" | "color" | "advice" | "index" | "pack" | "status" | "log" | "extensions" | "lfs" | "rerere" => true,
+            "core" => matches!(
+                key,
+                "repositoryformatversion" | "filemode" | "bare" | "logallrefupdates" | "ignorecase" | "precomposeunicode" | "symlinks" | "autocrlf" | "eol" | "safecrlf" | "longpaths" | "quotepath" | "sparsecheckout" | "sparsecheckoutcone" | "abbrev" | "compression" | "untrackedcache"
+            ),
+            "remote" => matches!(key, "url" | "pushurl" | "fetch" | "push" | "tagopt" | "prune" | "mirror" | "promisor" | "partialclonefilter" | "gh-resolved" | "skipdefaultupdate"),
+            "submodule" => matches!(key, "url" | "active" | "branch" | "ignore" | "recurse" | "fetchrecursesubmodules"),
+            "merge" => e.sub.is_empty() && matches!(key, "conflictstyle" | "ff" | "autostash"),
+            "diff" => e.sub.is_empty() && matches!(key, "algorithm" | "renames" | "submodule" | "context"),
+            _ => false,
+        }
+    };
+    entries(text).iter().filter(|e| !note(e) && !is_git_tool(&e.value)).map(|e| format!("{}={}", e.full(), e.value)).collect()
 }
 
 /// `git-lfs clean -- %f`, `"git-crypt" smudge`, `git lfs …`: an installed
@@ -188,5 +258,17 @@ mod tests {
         assert_eq!(named("[core]\n\tsshCommand = sh evil.sh\n", true), ["core.sshcommand"]);
         assert!(named("[core]\n\tsshCommand = ssh -i key\n", false).is_empty(), "an ordinary look runs none");
         assert_eq!(named("[include]\n\tpath = ../shared.cfg\n", false), ["include.path"]);
+    }
+
+    #[test]
+    fn only_what_git_notes_for_itself_is_a_note() {
+        let notes = "# x\n[core]\n\tbare = false\n\tfilemode\n[remote \"o\"]\n\turl = git@example.com:a/b\n\tfetch = +refs/heads/*:refs/remotes/o/*\n[branch \"main\"]\n\tremote = o\n[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n";
+        assert!(beyond_notes(notes).is_empty(), "{:?}", beyond_notes(notes));
+        for (text, named) in [
+            ("[core]\nfsmonitor = touch x", "core.fsmonitor=touch x"), ("[core]\n hooksPath=tools", "core.hookspath=tools"), ("[core] pager = ./p", "core.pager=./p"), ("[alias]\nst = !x", "alias.st=!x"), ("[gpg]\nprogram = ./g", "gpg.program=./g"),
+            ("[submodule \"a\"]\nupdate = !x", "submodule.a.update=!x"), ("[remote \"o\"]\nurl = ext::sh x", "remote.o.url=ext::sh x"), ("[include]\npath = ../c", "include.path=../c"), ("[merge \"m\"]\ndriver = x", "merge.m.driver=x"), ("[new]\nthing = x", "new.thing=x"),
+        ] {
+            assert_eq!(beyond_notes(text), [named]);
+        }
     }
 }
