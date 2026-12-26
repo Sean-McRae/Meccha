@@ -19,8 +19,6 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
-const MAX_SESSIONS: usize = 6;
-const OUTPUT_CAP: usize = 30_000;
 
 const PYTHON_DRIVER: &str = r#"
 import ast, asyncio, base64, builtins, inspect, io, json, linecache, os, sys, traceback
@@ -167,7 +165,7 @@ pub fn tool_def() -> ToolDef {
                 "language": {"type": "string", "enum": ["python", "node"], "description": "Default python."},
                 "code": {"type": "string", "description": "exec: the code to run."},
                 "session": {"type": "string", "description": "Session name, to keep several apart (default \"default\")."},
-                "timeout_ms": {"type": "integer", "minimum": 1000, "maximum": 1800000, "description": "Interrupt the code after this long (default 120000). The session survives an interrupt when the code stops cleanly."},
+                "timeout_ms": {"type": "integer", "minimum": 1000, "description": "Interrupt the code after this long (default 120000). The session survives an interrupt when the code stops cleanly."},
                 "description": {"type": "string", "description": "What the code does, in a few words."}
             }
         }),
@@ -264,18 +262,17 @@ fn interpreter(ctx: &ToolContext, language: &str) -> Option<String> {
 
 async fn start(ctx: &ToolContext, language: &str, name: &str, input: &Value) -> Result<Arc<Session>, String> {
     let open = SESSIONS.lock().unwrap().iter().filter(|s| s.owner == ctx.session_id).count();
-    if open >= MAX_SESSIONS {
-        return Err(format!("Already {MAX_SESSIONS} Repl sessions open; stop one first (action=list shows them)."));
-    }
+    super::room_for_one_more(open).map_err(|why| format!("{why}; stop a Repl session first (action=list shows them)."))?;
     let exe = interpreter(ctx, language).ok_or_else(|| format!("No {language} interpreter found on PATH. Install it, or use Bash."))?;
     let argv: Vec<String> = if language == "node" { vec![exe.clone(), "-e".into(), NODE_DRIVER.into()] } else { vec![exe.clone(), "-u".into(), "-c".into(), PYTHON_DRIVER.into()] };
-    let wrapped = super::sandbox::wrap_for(ctx, &argv, input, super::sandbox::Tty::No);
+    let (wrapped, _) = super::sandbox::wrap_for(ctx, &argv, input, super::sandbox::Tty::No);
     let token = format!("\u{1e}MECCHA-REPL-{}\u{1f}", uuid::Uuid::new_v4().simple());
     let mut cmd = tokio::process::Command::new(&wrapped.program);
     cmd.args(&wrapped.args)
         .current_dir(&ctx.cwd)
         .env("MECCHA_REPL_TOKEN", &token)
         .env("MECCHA", "1")
+        .envs(super::stops::env(ctx, ""))
         .env("PYTHONUNBUFFERED", "1")
         .env("PYTHONIOENCODING", "utf-8")
         .env("MPLBACKEND", "Agg")
@@ -441,7 +438,7 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                     Err(e) => return ToolOutcome::err(e),
                 },
             };
-            let timeout = Duration::from_millis(input.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(120_000).clamp(1_000, 1_800_000));
+            let timeout = Duration::from_millis(input.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(120_000).clamp(1_000, super::LONGEST_WAIT * 1_000));
             exec(&session, code, timeout, fresh).await
         }
         other => ToolOutcome::err(format!("Unknown Repl action '{other}'. Use exec, restart, list or stop.")),
@@ -555,8 +552,7 @@ async fn exec(session: &Arc<Session>, code: &str, timeout: Duration, fresh: bool
     if parts.is_empty() {
         parts.push("(no output)".into());
     }
-    let text = super::truncate_text(&parts.join("\n"), OUTPUT_CAP);
-    ToolOutcome { output: text, is_error: !error.is_empty(), image }
+    ToolOutcome { output: parts.join("\n"), is_error: !error.is_empty(), image }
 }
 
 #[cfg(test)]
@@ -567,6 +563,19 @@ mod tests {
         let mut ctx = crate::tools::tests::test_context(dir);
         ctx.session_id = session.to_string();
         ctx
+    }
+
+    /// The agent puts a long result into a file and names it; a tool that
+    /// cut it first would lose the rest for good.
+    #[tokio::test]
+    async fn a_long_result_leaves_the_tool_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(dir.path(), "repl-long");
+        if interpreter(&ctx, "python").is_none() {
+            return;
+        }
+        let out = run(&ctx, &json!({"language": "python", "code": "for i in range(9000): print('row', i)"})).await;
+        assert!(out.output.contains("row 0\n") && out.output.contains("row 4500\n") && out.output.contains("row 8999"), "{}", out.output.len());
     }
 
     #[tokio::test]

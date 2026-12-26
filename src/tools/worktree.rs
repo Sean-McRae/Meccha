@@ -17,7 +17,6 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const DIFF_CAP: usize = 40_000;
 
 fn git_in(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String, String> {
     let mut cmd = Command::new("git");
@@ -428,7 +427,7 @@ async fn worktree_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome 
                 return ToolOutcome::ok(format!("{} ({files} file(s), {lines} line(s)):\n{stat_text}", entry.id));
             }
             let diff = git(&entry.repo, &["diff", &entry.base, &entry.branch]).unwrap_or_default();
-            ToolOutcome::ok(format!("{} ({files} file(s), {lines} line(s)):\n{}", entry.id, super::truncate_text(&diff, DIFF_CAP)))
+            ToolOutcome::ok(format!("{} ({files} file(s), {lines} line(s)):\n{}", entry.id, diff.trim_end()))
         }
         "merge" => {
             if let Err(err) = settle(&entry) {
@@ -471,7 +470,7 @@ pub fn best_of_def() -> ToolDef {
                 "check": {"type": "string", "description": "Command run in each attempt's copy; exit 0 means the attempt passes. Leave out where no command can tell."},
                 "starts": {"type": "array", "items": {"type": "string"}, "description": "One line for each attempt on how it begins (another example, another construction, another idea), so they differ."},
                 "result": {"type": "string", "description": "The file each attempt makes, relative to the folder; judged when there is no check."},
-                "n": {"type": "integer", "minimum": 2, "maximum": 8, "description": "Number of attempts (default 2, or one for each start)."},
+                "n": {"type": "integer", "minimum": 2, "description": "Number of attempts (default 2, or one for each start)."},
                 "select": {"type": "string", "enum": ["smallest_diff", "first_pass", "highest", "lowest"], "description": "Among passing attempts: the smallest change (default), the first to finish, or the highest or lowest number the check prints last."},
                 "subagent_type": {"type": "string", "description": "Agent type for the attempts (default general-purpose)."},
                 "apply": {"type": "boolean", "description": "Merge the winner into the workspace (default true); false keeps it as a worktree."},
@@ -526,7 +525,7 @@ async fn best_of_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     };
     let check = input.get("check").and_then(|v| v.as_str()).filter(|c| !c.trim().is_empty());
     let starts: Vec<&str> = input.get("starts").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()).filter(|s| !s.trim().is_empty()).collect();
-    let n = input.get("n").and_then(|v| v.as_u64()).unwrap_or(starts.len().max(2) as u64).clamp(2, 8) as usize;
+    let n = input.get("n").and_then(|v| v.as_u64()).unwrap_or(starts.len().max(2) as u64).max(2) as usize;
     let description = input.get("description").and_then(|v| v.as_str()).unwrap_or("best-of attempt");
     let agent_type = input.get("subagent_type").and_then(|v| v.as_str()).unwrap_or("general-purpose");
     let (repo, home) = match toplevel(&ctx.cwd) {
@@ -668,7 +667,7 @@ async fn best_of_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     } else {
         format!("The winner is kept as worktree {}: Worktree(action=\"merge\", id=\"{}\") applies it.", win.entry.id, win.entry.id)
     };
-    ToolOutcome::ok(format!("{landed}\n{out}{judged}\n\nWinner's report:\n{}", super::truncate_text(&win.report, 8_000)))
+    ToolOutcome::ok(format!("{landed}\n{out}{judged}\n\nWinner's report:\n{}", win.report))
 }
 
 #[cfg(test)]

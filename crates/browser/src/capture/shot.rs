@@ -2,7 +2,9 @@
 //! override.
 
 use super::img::{self, Filter, PngLevel};
+use super::hold::Drawing;
 use super::region::{self, Region};
+use super::still::{self, Look};
 use super::{blank, focused_page, links, marks, py_float_parse, CaptureState};
 use crate::daemon_state::DaemonState;
 use crate::dispatch::{Request, Response};
@@ -222,7 +224,8 @@ pub fn tab_lost_note(state: &DaemonState, active: &str) -> Option<String> {
 ///
 /// Query: `fresh` (1/true/yes), `clip=x,y,w,h` (viewport CSS px),
 /// `clip_index=N`, `scale=F` (1-8, nearest-neighbour), `quality=N` (1-100,
-/// JPEG for direct captures), `marks` (1/true/yes), `timeout` (bounded_read).
+/// JPEG for direct captures), `marks` (1/true/yes), `timeout` (bounded_read),
+/// `at` (seconds after opening, or `now`: the page itself; see [`still`]).
 pub async fn shot(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Response, ActionError> {
     if state.instance().is_none() {
         return Ok(Response::json(400, json!({"error": "no session"})));
@@ -235,8 +238,9 @@ pub async fn shot(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Re
 const PICTURES_KEPT: usize = 200;
 
 /// Write a picture as a file of its own, `screenshot-<n>.png`: one taken
-/// later never changes what an earlier path shows.
-fn keep_picture(state: &DaemonState, data: &[u8]) -> std::io::Result<std::path::PathBuf> {
+/// later never changes what an earlier path shows. `kind`: which moment of a
+/// page that moves it shows, `-at<ms>`, or `-moving` where that is not known.
+fn keep_picture(state: &DaemonState, data: &[u8], kind: &str) -> std::io::Result<std::path::PathBuf> {
     let dir = &state.paths.data_dir;
     crate::launch::create_private_dir(dir)?;
     let cap = state.ext::<CaptureState>();
@@ -245,10 +249,10 @@ fn keep_picture(state: &DaemonState, data: &[u8]) -> std::io::Result<std::path::
     loop {
         kept.0 += 1;
         // A data dir of the user's own holds those of earlier sessions.
-        if ["png", "jpg"].iter().any(|e| dir.join(format!("screenshot-{}.{e}", kept.0)).exists()) {
+        if ["png", "jpg"].iter().any(|e| dir.join(format!("screenshot-{}{kind}.{e}", kept.0)).exists()) {
             continue;
         }
-        let path = dir.join(format!("screenshot-{}.{ext}", kept.0));
+        let path = dir.join(format!("screenshot-{}{kind}.{ext}", kept.0));
         std::fs::write(&path, data)?;
         kept.1.push_back(path.clone());
         if kept.1.len() > PICTURES_KEPT {
@@ -271,6 +275,8 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
     } else {
         None
     };
+    // Of a page that moves by itself, the moment shown, in ms, where it is known.
+    let mut moves: Option<Option<f64>> = None;
     let (mut data, stamp, clip_desc, blank, clip) = match live {
         Some((data, stamp)) => {
             let mut blank = blank::is_blank(&data);
@@ -284,17 +290,32 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
             let p = page.as_ref().map_err(Clone::clone)?;
             // Behind a dialog the page answers nothing.
             let open = crate::input::pending_dialog(&state, p.instance()).is_some_and(|d| !d.is_null());
-            let held = if open { None } else { super::hold::hold(p).await };
+            let since = std::time::Instant::now();
+            // At rest it need not draw for a picture that is taken of a copy.
+            super::rest::asleep(&state).await;
+            let rests = !open && super::hold::rests(p).await;
+            let mut held = if open || rests { Drawing::None } else { super::hold::hold(p).await };
+            let draws = rests || !matches!(held, Drawing::None);
             // A picture drawn anew all the time is large as a PNG, and slow
             // to pack; `fresh` still asks for one without loss, and a part
             // of the page is small and wanted for its detail.
             let mut req = req.clone();
             let part = ["clip", "clip_index"].iter().any(|k| req.query_get(k).is_some());
-            if held.is_some() && !part && !query_flag(&req, "fresh") && req.query_get("quality").is_none() {
+            if draws && !part && !query_flag(&req, "fresh") && req.query_get("quality").is_none() {
                 req.query.push(("quality".into(), "90".into()));
             }
-            let taken = region::capture_region(p, &links, &req).await;
-            if let Some(h) = held {
+            let look = if open { Look::Rests } else { still::look(&state, p, &links, &req, draws, since).await };
+            let taken = if let Look::Held(region, at) = look {
+                moves = Some(Some(at));
+                Ok(region)
+            } else {
+                moves = matches!(look, Look::Moves).then_some(None);
+                if rests {
+                    held = super::hold::hold(p).await;
+                }
+                region::capture_region(p, &links, &req).await
+            };
+            if let Drawing::Held(h) = held {
                 h.release().await;
             }
             match taken? {
@@ -313,6 +334,7 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
     // Full-viewport shots feed the stagnation tracker, before upscale/marks
     // so fingerprints compare like with like; clips are too partial.
     let visual = match (&clip, &opened) {
+        _ if matches!(moves, Some(Some(_))) => None,
         (Some(_), _) => None,
         (None, Some(o)) => Some(track_opened(&state, o)),
         (None, None) => visual_track(&state, &data),
@@ -338,12 +360,23 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
         data = d;
         marks_out = Some(m);
     }
-    let path = keep_picture(&state, &data).map_err(|e| ActionError::new("OSError", e.to_string()))?;
+    let kind = match moves {
+        None => String::new(),
+        Some(None) => "-moving".into(),
+        Some(Some(at)) => format!("-at{at:.0}"),
+    };
+    let path = keep_picture(&state, &data, &kind).map_err(|e| ActionError::new("OSError", e.to_string()))?;
     let mut out = Map::new();
     out.insert("ok".into(), Value::Bool(true));
     out.insert("path".into(), Value::String(path.to_string_lossy().into_owned()));
     out.insert("bytes".into(), json!(data.len()));
     out.insert("blank_suspected".into(), Value::Bool(blank));
+    if let Some(at) = moves {
+        match at {
+            None => out.insert("moves".into(), json!("by itself: two pictures of it differ without any change")),
+            Some(at) => out.insert("at".into(), json!(format!("{} s after opening, in a new copy of the page with its clock held", (at / 100.0).round() / 10.0))),
+        };
+    }
     if let Some(s) = stamp {
         out.insert("frame".into(), s);
     }

@@ -56,11 +56,15 @@ pub fn normalize_line(line: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
+/// The lines that say what went wrong.
+pub fn error_lines(output: &str) -> Vec<String> {
+    output.lines().filter(|l| !l.trim_start().starts_with("Exit code:") && error_line().is_match(l)).map(str::to_string).collect()
+}
+
 /// The signature of a failed command's output, if it has error lines.
 pub fn signature(output: &str) -> Option<Signature> {
-    let lines: Vec<String> = output
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("Exit code:") && error_line().is_match(l))
+    let lines: Vec<String> = error_lines(output)
+        .iter()
         .map(|l| normalize_line(&crate::tools::truncate_text(l, 400)))
         .filter(|l| l.len() >= 6)
         .collect();
@@ -100,8 +104,9 @@ struct Index {
 static INDEX: Mutex<Option<HashMap<PathBuf, Index>>> = Mutex::new(None);
 
 fn fingerprint(root: &Path) -> Vec<(PathBuf, u64)> {
-    let mut out: Vec<(PathBuf, u64)> = walkdir::WalkDir::new(episodes::episodes_dir(root))
+    let mut out: Vec<(PathBuf, u64)> = episodes::episodes_dirs(root)
         .into_iter()
+        .flat_map(walkdir::WalkDir::new)
         .flatten()
         .filter(|e| e.file_type().is_file())
         .map(|e| (e.path().to_path_buf(), e.metadata().map(|m| m.len()).unwrap_or(0)))

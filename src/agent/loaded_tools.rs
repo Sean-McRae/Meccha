@@ -13,6 +13,42 @@ use std::collections::HashSet;
 
 const CARRIER: &str = "ToolSearch";
 
+/// Tools that come with something begun in mid-session (a mission, an
+/// organization), not with the session.
+pub const LATE: [&str; 2] = ["Talk", "Board"];
+
+impl super::Agent {
+    /// It came after the server had read the list, and so is not in it yet.
+    pub(super) fn waits_off_the_list(&self, name: &str) -> bool {
+        LATE.contains(&name)
+            && self.late_listed.as_ref().is_some_and(|listed| !listed.contains(name))
+            && self.state.loaded_tools.lock().unwrap().contains(name)
+            && self.may_use(CARRIER)
+    }
+
+    /// Before each request: a tool that has just come is told of where the
+    /// history ends, instead of at the top of the prompt.
+    pub(super) fn meet_late_tools(&mut self, tx: &Option<super::UnboundedSender<super::AgentEvent>>) {
+        let offered: Vec<_> = self.definitions(false).into_iter().filter(|def| LATE.contains(&def.name.as_str())).collect();
+        let Some(listed) = &self.late_listed else {
+            self.late_listed = Some(offered.into_iter().map(|def| def.name).collect());
+            return;
+        };
+        if !self.may_use(CARRIER) {
+            return;
+        }
+        let new: Vec<_> = offered.into_iter().filter(|def| !listed.contains(&def.name) && self.state.loaded_tools.lock().unwrap().insert(def.name.clone())).collect();
+        if !new.is_empty() {
+            let names: Vec<&str> = new.iter().map(|def| def.name.as_str()).collect();
+            let mut text = format!("You now have {}. Call it as {CARRIER} {{\"tool\": NAME, \"input\": {{…}}}}.", names.join(" and "));
+            for def in &new {
+                text.push_str(&format!("\n\n## {}\n{}\nInput schema:\n{}", def.name, def.description, def.input_schema));
+            }
+            self.push_harness_message(tx, text);
+        }
+    }
+}
+
 /// Turn a call that came through ToolSearch into a call of the tool it
 /// names, and return that name. `usable` gives the exact name of a tool this
 /// agent may use; a call of any other stays as it is and is refused.
