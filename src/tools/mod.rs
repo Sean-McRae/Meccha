@@ -21,6 +21,7 @@ pub mod running;
 pub mod sandbox;
 pub mod script;
 pub mod shell;
+pub mod so_far;
 pub mod solid;
 pub mod stops;
 pub mod terminal;
@@ -341,6 +342,8 @@ pub struct AppState {
     pub own: Mutex<Option<crate::discreet::Own>>,
     /// How the work looked the last time each part of it was looked at.
     pub looks: crate::look::Looks,
+    /// What the call that runs now would hand back if it were stopped.
+    pub so_far: so_far::SoFar,
     /// How long the work has gone on, and when it has to be over.
     pub clock: crate::clock::Clock,
     /// How earlier runs of a command went.
@@ -390,6 +393,7 @@ impl Default for AppState {
             held: Mutex::new(None),
             own: Mutex::new(None),
             looks: Default::default(),
+            so_far: Default::default(),
             clock: Default::default(),
             runs: Default::default(),
             making: Default::default(),

@@ -98,6 +98,11 @@ pub fn handles(call: &Call) -> bool {
         || call.params.contains_key("target")
 }
 
+/// A call this layer does not answer: what it holds down is remembered.
+pub fn passes(state: &DaemonState, call: &Call) {
+    film::plays(state, call);
+}
+
 fn on(v: &Value) -> bool {
     match v {
         Value::String(s) => !matches!(s.to_lowercase().as_str(), "" | "0" | "false" | "no" | "off"),
@@ -404,6 +409,7 @@ impl Drive<'_> {
         self.state.ext::<Watched>().0.store(true, Ordering::Relaxed);
         let mut notes = Vec::new();
         let _brisk = matches!(call.action.as_str(), "fill" | "batch").then(|| self.inst.cursor().map(|c| c.brisk()));
+        let plays = film::plays(self.state, &call);
         let mut outcome = match call.action.as_str() {
             "fill" => self.fill(&call, &mut watch, &mut notes).await,
             "batch" if call.params.get("film").is_some_and(on) => self.filmed(&call, &mut watch, &mut notes).await,
@@ -415,6 +421,7 @@ impl Drive<'_> {
                 play.params = [("steps".to_string(), json!([{"action": "key_hold", "params": call.params}]))].into_iter().collect();
                 self.filmed(&play, &mut watch, &mut notes).await
             }
+            "batch" | "wait" if plays && !fast => self.held(&call, &mut watch, &mut notes).await,
             "batch" => self.batch(&call, &mut watch, &mut notes).await,
             _ => self.step(call.clone(), &mut notes).await,
         };

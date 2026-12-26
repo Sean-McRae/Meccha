@@ -747,7 +747,9 @@ async fn a_slow_page_is_played_on_its_own_clock() {
     let heavy = game(0).replace("const e=Date.now()+0;while(Date.now()<e&&0);", "for(let i=0,z=0;i<6e7;i++)z+=i%7;for(let i=0,z=0;i<6e7;i++)z+=i%5;for(let i=0,z=0;i<6e7;i++)z+=i%3;");
     // A video goes by a clock nobody can hold.
     let film = heavy.replace("<script>", "<video id=v muted></video><script>").replace("</script>", ";v.srcObject=c.captureStream();v.play()</script>");
-    let Some(a) = Agent::on(&[("/heavy", &heavy), ("/quick", &game(0)), ("/film", &film)]).await else { return };
+    // Busy, but nothing on it goes on by itself.
+    let form = "<input id=i><script>setInterval(()=>{const e=Date.now()+200;while(Date.now()<e);},0)</script>";
+    let Some(a) = Agent::on(&[("/heavy", &heavy), ("/quick", &game(0)), ("/film", &film), ("/form", form)]).await else { return };
     let play = json!({"clock": "own", "steps": [{"action": "wait", "seconds": 0.5}, {"action": "key_hold", "key": "ArrowRight", "seconds": 1}, {"action": "evaluate", "code": "JSON.stringify([s.x,s.ticks,s.late,s.day])"}, {"action": "shot"},
         {"action": "evaluate", "code": "new Promise(r => { const n = s.n, i = setInterval(() => { if (s.n > n + 20) { clearInterval(i); r(); } }, 50); }).then(() => 'waited')"},
         {"action": "evaluate", "code": "m.style.animation = 'none'; m.offsetWidth; m.style.animation = 'm 4s linear infinite'; 1"}, {"action": "wait", "seconds": 1}, {"action": "evaluate", "code": "m.style.animationPlayState = 'paused'; 1"},
@@ -764,6 +766,22 @@ async fn a_slow_page_is_played_on_its_own_clock() {
     // An animation of its style: from its start, and not while it is halted.
     let far: f64 = r.output.split("far ").filter_map(|t| t.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).next().unwrap_or(-1.0);
     assert!((far - 100.0).abs() < 8.0, "{far} {}", r.output);
+    // The same in a batch, and in a wait while a key is still down.
+    let x = async || -> f64 { list(&a.js("JSON.stringify([s.x])").await)[0] };
+    let was = x().await;
+    let r = a.ok("batch", json!({"steps": [{"action": "key_down", "key": "ArrowRight"}, {"action": "wait", "seconds": 1.5}, {"action": "key_up", "key": "ArrowRight"}]})).await;
+    let on = x().await - was;
+    // To the step: a key takes no time of the page's, however busy the machine.
+    assert!(r.contains("went by its own clock: 1.5 s") && (on - 150.0).abs() < 6.0, "{on} {r}");
+    let r = a.ok("batch", json!({"steps": [{"action": "key_down", "key": "ArrowRight"}, {"action": "key_up", "key": "ArrowRight"}, {"action": "wait", "seconds": 0.1}]})).await;
+    assert!(!r.contains("own clock"), "nothing is held while time passes: {r}");
+    a.ok("key_down", json!({"key": "ArrowRight"})).await;
+    let was = x().await;
+    let r = a.ok("wait", json!({"seconds": 1})).await;
+    let on = x().await - was;
+    a.ok("key_up", json!({"key": "ArrowRight"})).await;
+    // Around it the page draws some frames of its own, the key still down.
+    assert!(r.contains("own clock: 1.0 s") && (90.0..220.0).contains(&on), "{on} {r}");
     // Afterwards it goes on by itself, its clock without a leap, its style too.
     let read = async || -> Vec<f64> { list(&a.js("JSON.stringify([s.n,s.longest,setTimeout.toString().includes('native')?1:0,document.getAnimations()[0].playState=='running'?1:0])").await) };
     let before = read().await;
@@ -773,10 +791,93 @@ async fn a_slow_page_is_played_on_its_own_clock() {
     a.go("/quick").await;
     let r = a.ok("play", json!({"steps": [{"action": "wait", "seconds": 0.3}]})).await;
     assert!(r.contains("The page drew") && !r.contains("own clock"), "{r}");
+    let r = a.ok("batch", json!({"steps": [{"action": "key_down", "key": "ArrowRight"}, {"action": "wait", "seconds": 1}, {"action": "key_up", "key": "ArrowRight"}]})).await;
+    assert!(!r.contains("own clock"), "{r}");
+    a.go("/form").await;
+    for (action, params) in [("batch", json!({"steps": [{"action": "key_down", "key": "Shift"}, {"action": "wait", "seconds": 0.5}, {"action": "key_up", "key": "Shift"}]})), ("key_hold", json!({"key": "Shift", "seconds": 0.5}))] {
+        let r = a.ok(action, params).await;
+        assert!(!r.contains("own clock"), "{r}");
+    }
     a.go("/film").await;
     a.ok("wait", json!({"seconds": 1})).await;
     let r = a.ok("play", json!({"steps": [{"action": "wait", "seconds": 0.5}]})).await;
     assert!(r.contains("could not be played on its own clock, because a video or sound on it keeps its own time: this is real time") && r.contains("The page drew"), "{r}");
+    a.stop().await;
+}
+
+// A length by the names other tools give it is that length, and a step that
+// cannot be done says why, whatever it is asked in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_length_by_another_name_counts_and_a_step_says_why_it_failed() {
+    let page = "<div id=o></div><script>let t=0;onkeydown=e=>{if(!e.repeat)t=performance.now()};onkeyup=e=>o.textContent=e.key+' '+Math.round(performance.now()-t)</script>";
+    let Some(a) = Agent::on(&[("/", page)]).await else { return };
+    a.go("/").await;
+    for params in [json!({"key": "a", "duration": 0.4}), json!({"keys": "a", "ms": 400}), json!({"keys": ["a"], "duration_ms": 400})] {
+        let r = a.ok("key_hold", params.clone()).await;
+        let held: f64 = a.js("o.textContent.split(' ')[1]").await.split(|c: char| !c.is_ascii_digit()).find_map(|n| n.parse().ok()).unwrap_or(-1.0);
+        assert!((380.0..950.0).contains(&held), "{params}: held {held} ms\n{r}");
+    }
+    for params in [json!({"ms": 200}), json!({"duration": 0.2}), json!({"milliseconds": 200})] {
+        let r = a.ok("wait", params.clone()).await;
+        assert!(r.contains("Waited 0.2 s"), "{params}: {r}");
+    }
+    for (action, params) in [("key_hold", json!({"seconds": 0.2})), ("play", json!({"steps": [{"action": "key_hold", "seconds": 0.2}]}))] {
+        let r = a.no(action, params).await;
+        assert!(r.contains("step 1: ") && r.contains("key: Field required"), "{r}");
+    }
+    a.stop().await;
+}
+
+// A page that reads its own picture back is drawn in every step, and that can
+// take long: how far it is can be seen, and who stops it gets what there is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_play_says_how_far_it_is_and_hands_back_what_it_has_when_stopped() {
+    use crate::{agent::AgentEvent, tools::so_far};
+    let page = "<style>body{margin:0}</style><canvas id=c width=600 height=300></canvas><script>const s={on:0,ups:0,n:0},g=c.getContext('webgl'),p=new Uint8Array(4);onkeydown=()=>s.on=1;onkeyup=()=>{s.on=0;s.ups++};\
+        requestAnimationFrame(function f(){s.n++;for(let i=0,z=0;i<6e7;i++)z+=i%7;for(let i=0,z=0;i<6e7;i++)z+=i%5;for(let i=0,z=0;i<6e7;i++)z+=i%3;g.clearColor(s.n%60/60,.4,.2,1);g.clear(g.COLOR_BUFFER_BIT);g.readPixels(0,0,1,1,g.RGBA,g.UNSIGNED_BYTE,p);requestAnimationFrame(f)})</script>";
+    let Some(a) = Agent::on(&[("/", page)]).await else { return };
+    a.go("/").await;
+    let work = tempfile::tempdir().unwrap();
+    let mut ctx = crate::agent::tests::mock_agent(work.path(), "http://127.0.0.1:9", 100_000).tool_context();
+    let held = [("play", json!({"clock": "own", "steps": [{"action": "evaluate", "code": "'began'"}, {"action": "wait", "seconds": 0.5}, {"action": "key_hold", "key": "ArrowRight", "seconds": 30}, {"action": "evaluate", "code": "'never'"}]})),
+        ("batch", json!({"steps": [{"action": "key_down", "key": "ArrowRight"}, {"action": "wait", "seconds": 60}, {"action": "key_up", "key": "ArrowRight"}]})),
+        ("play", json!({"clock": "real", "steps": [{"action": "evaluate", "code": "'began'"}, {"action": "key_hold", "key": "ArrowRight", "seconds": 25}, {"action": "evaluate", "code": "'never'"}]}))];
+    for (nth, (action, params)) in held.into_iter().enumerate() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        ctx.event_tx = Some(tx);
+        let input = json!({"action": action, "params": params});
+        let mut lines: Vec<String> = Vec::new();
+        {
+            let call = so_far::watched(&ctx, a.hub.call(&a.me, &input));
+            let far = async {
+                while let Some(e) = rx.recv().await {
+                    let AgentEvent::ToolProgress { tail } = e else { continue };
+                    lines.extend(tail);
+                    if lines.last().and_then(|l| l.strip_prefix("played ")?.split(' ').next()?.parse::<f64>().ok()).is_some_and(|at| at > 1.5) {
+                        break;
+                    }
+                }
+            };
+            tokio::select! { r = call => panic!("{action} was not stopped: {}", r.output), _ = far => {} }
+        }
+        assert!(lines.len() > 1 && lines.last().unwrap().contains(" s of about "), "{lines:?}");
+        let cut = ctx.state.so_far.take().expect("nothing was handed back");
+        assert!(cut.text.contains(if nth == 2 { "were played in real time" } else { "were played on the page's own clock" }) && cut.text.contains("Stopped in: ") && !cut.text.contains("never"), "{}", cut.text);
+        assert_eq!((cut.picture.as_ref().is_some_and(|p| image::open(p).is_ok()), cut.text.contains("began")), (nth != 1, nth != 1), "{}", cut.text);
+        assert!(ctx.state.so_far.take().is_none());
+        // The page is free again at once, and nothing stays pressed.
+        let from = std::time::Instant::now();
+        loop {
+            let now = a.js("JSON.stringify([s.on,s.ups])").await;
+            if now.contains(&format!("[0,{}]", nth + 1)) {
+                break;
+            }
+            assert!(from.elapsed().as_secs() < 15, "{action}: {now}");
+        }
+    }
+    // One that runs to its end leaves nothing behind.
+    so_far::watched(&ctx, a.hub.call(&a.me, &json!({"action": "play", "params": {"clock": "own", "steps": [{"action": "wait", "seconds": 0.2}], "seconds": 0}}))).await;
+    assert!(ctx.state.so_far.take().is_none());
     a.stop().await;
 }
 
