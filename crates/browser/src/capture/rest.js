@@ -2,8 +2,8 @@
 ((on) => { const w = window, T = Symbol.for('meccha.time'), K = Symbol.for('meccha.hold');
   let t = w[T];
   if (on) {
-    if (document.hidden || (t && t.at !== null)) return 0;
-    if ([...document.querySelectorAll('video,audio')].some((m) => !m.paused && !m.ended)) return 0;
+    if (document.hidden) return 'hidden'; if (t && t.at !== null) return 1;
+    if ([...document.querySelectorAll('video,audio')].some((m) => !m.paused && !m.ended)) return 'media';
     if (!t) {
       const now = performance.now.bind(performance);
       t = { at: null, last: 0, gone: 0, now }; Object.defineProperty(w, T, { value: t });
