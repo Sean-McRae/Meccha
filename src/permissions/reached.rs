@@ -193,21 +193,6 @@ impl Rule {
         })
     }
 
-    /// This rule holds for something `step` may run that shows only as its
-    /// arguments (see [`Step::commands_behind`]): who does not know the
-    /// program in front takes the careful side.
-    fn covers_behind(&self, step: &Step, cwd: &Path, depth: usize) -> bool {
-        let Some(first) = self.prefix.as_deref().or(self.specifier.as_deref()).and_then(|s| s.split_whitespace().next()) else { return false };
-        let first = first.rsplit('/').next().unwrap_or(first);
-        if depth > 3 || first.is_empty() || first.starts_with(['*', '?']) {
-            return false;
-        }
-        step.commands_behind(&|word| wildcard_match(first, word)).iter().any(|text| {
-            let reach = crate::shell::reach::reach(text, cwd);
-            reach.steps.iter().any(|step| step.lines().iter().any(|line| self.covers_line(line, step.open_ended)) || self.covers_behind(step, cwd, depth + 1))
-        })
-    }
-
     /// The path patterns of this rule: as written, and where links lead.
     fn path_patterns(&self, cwd: &Path) -> Vec<String> {
         let Some(spec) = self.specifier.as_deref() else { return Vec::new() };
@@ -280,19 +265,8 @@ impl PermissionEngine {
                     return Some(Hit::Rule(rule.raw.clone()));
                 }
             }
-            if let Some(rule) = on_programs.iter().find(|r| r.covers_behind(step, &self.cwd, 0)) {
-                return Some(Hit::Rule(rule.raw.clone()));
-            }
             if let Some(hit) = self.files_reached(step, &on_reads, &on_writes) {
                 return Some(hit);
-            }
-        }
-        // More is nested in it than is followed: a rule holds when its words
-        // are there at all.
-        if reach.cut {
-            let words = crate::shell::loose_words(command);
-            if let Some(rule) = on_programs.iter().find(|r| r.program_words().is_some_and(|want| words_in_order(&words, &want))) {
-                return Some(Hit::Rule(rule.raw.clone()));
             }
         }
         // Only a program that is known can be told from a denied one.

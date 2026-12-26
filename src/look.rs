@@ -101,7 +101,7 @@ fn moment_of(file: &Path) -> Moment {
 /// measures the processor.
 const NO_CARD: &str = "Pages are drawn by the processor here, without a graphics card: frame rates measured here do not tell how fast this runs on a machine with one.";
 
-const UNCERTAIN: &str = "This scene moves by itself, so how much of it changed since the last look is not certain.";
+const UNCERTAIN: &str = "This scene moves by itself, so how much of it changed since the last look is not certain. The same moment, before and after, is what `shot` shows with `at` (seconds after opening).";
 
 /// Where a look went.
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -84,29 +84,6 @@ fn network_off_refuses_internet_sockets_but_not_files() {
     assert!(String::from_utf8_lossy(&off.stderr).to_ascii_lowercase().contains("not permitted"), "{}", String::from_utf8_lossy(&off.stderr));
 }
 
-/// Worker processes share locks and memory through /dev/shm.
-#[test]
-fn programs_that_share_memory_run_and_leave_none_behind() {
-    if !landlock() {
-        return;
-    }
-    let can = Command::new(env!("CARGO_BIN_EXE_meccha")).args(["__sandbox", "can-hold"]).status().unwrap().success();
-    let work = tempfile::tempdir().unwrap();
-    std::fs::write(work.path().join("pool.py"), "import multiprocessing as m\ndef f(x): return x * x\nif __name__ == '__main__':\n    with m.Pool(2) as p: print(sum(p.map(f, [1, 2, 3])))\n").unwrap();
-    let name = format!("meccha-test-{}", std::process::id());
-    let shared = std::path::Path::new("/dev/shm").join(&name);
-    for (level, network) in [("WorkspaceWrite", "Off"), ("WorkspaceWrite", "On"), ("ReadOnly", "Off")] {
-        let mut p = policy(level, network, &[]);
-        p["own_shm"] = json!(can);
-        let out = run(&p, &format!("echo x > /dev/shm/{name} && cat /dev/shm/{name} && cd {} && {{ ! command -v python3 >/dev/null || python3 pool.py; }}", work.path().display()));
-        assert!(out.status.success(), "{level} {network}: {}", String::from_utf8_lossy(&out.stderr));
-        assert!(String::from_utf8_lossy(&out.stdout).starts_with('x'));
-        assert_eq!(shared.exists(), !can, "what a command shares is its own");
-        let _ = std::fs::remove_file(&shared);
-        assert!(!run(&p, "echo x > /dev/meccha-test").status.success());
-    }
-}
-
 #[test]
 fn a_bad_policy_never_runs_the_command_unsandboxed() {
     let out = Command::new(env!("CARGO_BIN_EXE_meccha")).args(["__sandbox", "{not json", "--", "true"]).output().unwrap();

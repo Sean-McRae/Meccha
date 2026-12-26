@@ -28,8 +28,6 @@ const UNKNOWN: char = '\u{E0FF}';
 /// Nested commands followed, readings kept of one word, folders kept, and
 /// commands looked at in all: beyond them the rest counts as not followed.
 const MAX_DEPTH: usize = 5;
-/// Programs that run one another (`sudo env nohup …`) followed in a row.
-const MAX_NESTED: usize = 16;
 const MAX_READINGS: usize = 32;
 const MAX_STEPS: usize = 20_000;
 
@@ -150,8 +148,6 @@ pub struct Reach {
     /// Folders and redirection targets of each segment, as [`super::parse`]
     /// numbers them.
     pub segments: Vec<(Dirs, Vec<Place>)>,
-    /// More is nested in it than is followed: there may be further steps.
-    pub cut: bool,
 }
 
 #[derive(Clone)]
@@ -167,50 +163,20 @@ struct Shell {
 
 /// Everything `command` reaches when it starts in `cwd`.
 pub fn reach(command: &str, cwd: &Path) -> Reach {
-    let mut walk = Walk { steps: Vec::new(), segments: Vec::new(), followed: true, nested: 0, cut: false };
+    let mut walk = Walk { steps: Vec::new(), segments: Vec::new(), followed: true };
     let mut shell = Shell { dirs: Dirs::one(cwd), seen: Dirs::one(cwd), moved: false, vars: BTreeMap::new(), others: false };
     walk.run(command, &mut shell, 0);
-    Reach { steps: walk.steps, segments: walk.segments, cut: walk.cut }
+    Reach { steps: walk.steps, segments: walk.segments }
 }
 
 struct Walk {
     steps: Vec<Step>,
     segments: Vec<(Dirs, Vec<Place>)>,
     followed: bool,
-    /// Calls that are being followed, one inside the other.
-    nested: usize,
-    cut: bool,
 }
 
 /// Words before a command that belong to the shell's grammar.
-const KEYWORDS: &[&str] = &["then", "do", "else", "elif", "if", "while", "until", "!", "coproc", "{", "}", "fi", "done", "esac"];
-
-/// Takes the shell's own words off the front of `words` (`do`, `then !`,
-/// `function f {`), and the variables set after them (`do X=1 make`), which
-/// it returns. `inside`: such a word stood before `words` already.
-fn without_grammar(words: &mut Vec<Vec<Val>>, inside: bool) -> Vec<(String, Vec<Val>)> {
-    let text = |at: usize| words.get(at).filter(|w| w.len() == 1).map_or("", |w| w[0].text.as_str());
-    let mut at = 0;
-    loop {
-        at += match text(at) {
-            "function" => 2,
-            "coproc" if text(at + 2) == "{" => 2,
-            word if KEYWORDS.contains(&word) => 1,
-            _ => break,
-        };
-    }
-    at = at.min(words.len());
-    let mut set = Vec::new();
-    while let Some(word) = words.get(at).filter(|w| (inside || at > 0) && super::is_assignment(&w[0].text)) {
-        let vals: Vec<Val> = word.iter().filter_map(|v| Some(Val { text: v.text.split_once('=')?.1.to_string(), sure: v.sure })).collect();
-        if let Some((name, _)) = word[0].text.split_once('=') {
-            set.push((name.to_string(), vals));
-        }
-        at += 1;
-    }
-    words.drain(..at);
-    set
-}
+const KEYWORDS: &[&str] = &["then", "do", "else", "elif", "if", "while", "until", "!", "coproc", "fi", "done", "esac"];
 
 /// Programs that take text and pass it on.
 const FILTERS: &[&str] = &["cat", "tee", "grep", "sed", "awk", "tr", "head", "tail", "gunzip", "zcat", "gzip", "base64", "xz", "bzip2", "openssl", "sort", "uniq", "pv", "tac", "dos2unix"];
@@ -285,7 +251,7 @@ fn downloads(text: &str) -> bool {
 impl Walk {
     fn run(&mut self, text: &str, shell: &mut Shell, depth: usize) {
         if depth > MAX_DEPTH || self.steps.len() > MAX_STEPS {
-            (self.followed, self.cut) = (false, true);
+            self.followed = false;
             return;
         }
         let (segments, followed) = read_all(text);
@@ -351,9 +317,12 @@ impl Walk {
         }
         let mut redirects: Vec<(String, Vec<Val>)> = segment.redirects.iter().map(|(op, _)| op.clone()).zip(targets).collect();
         redirects.extend(read.group.iter().map(|(op, word)| (op.clone(), look.word(word))));
-        let mut set: Vec<(String, Vec<Val>)> = read.assignments.iter().filter_map(|word| look.assignment(word)).collect();
+        let set: Vec<(String, Vec<Val>)> = read.assignments.iter().filter_map(|word| look.assignment(word)).collect();
         let mut words: Vec<Vec<Val>> = read.words.iter().flat_map(|word| look.words(word)).collect();
-        set.extend(without_grammar(&mut words, false));
+        // The shell's own words before the command.
+        while words.first().is_some_and(|w| w.len() == 1 && KEYWORDS.contains(&w[0].text.as_str())) {
+            words.remove(0);
+        }
         if words.is_empty() {
             for (name, vals) in set {
                 shell.set(&name, vals, spot.certain && !spot.looped);
@@ -370,7 +339,7 @@ impl Walk {
             shell.vars.insert(name, vals);
             return Fed::Unknown;
         }
-        if head == "case" {
+        if matches!(head.as_str(), "case" | "function") {
             return Fed::Unknown;
         }
         let input = read.bodies.last().map(|(body, _)| body.clone()).or_else(|| redirects.iter().find(|(op, _)| op.ends_with("<<<")).map(|(_, v)| v[0].plain()));
@@ -380,18 +349,11 @@ impl Walk {
 
     /// A program with its arguments: wrappers taken off, what it runs
     /// itself followed.
-    fn call(&mut self, call: Call, shell: &mut Shell, chain: &mut Dirs, depth: usize) -> Fed {
-        if self.steps.len() > MAX_STEPS || depth > MAX_DEPTH || self.nested >= MAX_NESTED {
-            (self.followed, self.cut) = (false, true);
+    fn call(&mut self, mut call: Call, shell: &mut Shell, chain: &mut Dirs, depth: usize) -> Fed {
+        if self.steps.len() > MAX_STEPS || depth > MAX_DEPTH {
+            self.followed = false;
             return Fed::Unknown;
         }
-        self.nested += 1;
-        let fed = self.follow(call, shell, chain, depth);
-        self.nested -= 1;
-        fed
-    }
-
-    fn follow(&mut self, mut call: Call, shell: &mut Shell, chain: &mut Dirs, depth: usize) -> Fed {
         // Several programs it may be (`for p in a b; do $p x; done`).
         let heads = call.words.first().cloned().unwrap_or_default();
         for other in heads.iter().skip(1).take(MAX_READINGS) {
@@ -505,7 +467,7 @@ impl Walk {
                     }
                     None => rest.extend(fed),
                 }
-                self.call(nested(rest, true), &mut inside(&call.dirs, shell), &mut call.dirs.clone(), depth);
+                self.call(nested(rest, true), &mut inside(&call.dirs, shell), &mut call.dirs.clone(), depth + 1);
             }
             "find" | "fd" | "fdfind" => {
                 let roots = find_roots(&program, &call.words);
@@ -529,7 +491,7 @@ impl Walk {
                             words.push(found);
                         }
                         words.retain(|w| !w.is_empty());
-                        self.call(Call { fed: Fed::Files(roots.clone(), picks.clone()), ..nested(words, true) }, &mut inside(&call.dirs, shell), &mut call.dirs.clone(), depth);
+                        self.call(Call { fed: Fed::Files(roots.clone(), picks.clone()), ..nested(words, true) }, &mut inside(&call.dirs, shell), &mut call.dirs.clone(), depth + 1);
                         at = end;
                     }
                     at += 1;
@@ -585,9 +547,6 @@ impl Walk {
             p => {
                 if let Some(at) = wrapped_at(p, &args) {
                     let mut rest: Vec<Vec<Val>> = call.words[at + 1..].to_vec();
-                    if p == "time" {
-                        without_grammar(&mut rest, true);
-                    }
                     let mut dirs = call.dirs.clone();
                     if let Some(to) = args[..at].iter().position(|a| matches!(*a, "-C" | "--chdir" | "-D")).and_then(|i| call.words.get(i + 2)) {
                         dirs = moved_to(to, &call.dirs);
@@ -604,11 +563,11 @@ impl Walk {
                         let mut inner = nested(rest, false);
                         inner.dirs = dirs;
                         return if matches!(p, "command" | "builtin") {
-                            self.call(inner, shell, chain, depth)
+                            self.call(inner, shell, chain, depth + 1)
                         } else {
                             let mut own = inside(&inner.dirs, shell);
                             let mut chain = inner.dirs.clone();
-                            self.call(inner, &mut own, &mut chain, depth)
+                            self.call(inner, &mut own, &mut chain, depth + 1)
                         };
                     }
                 }
@@ -1240,57 +1199,7 @@ const NAMES_ONLY: &[&str] = &[
 /// Programs that search a folder, and whether they do so unasked.
 const SEARCHES: &[(&str, bool)] = &[("grep", false), ("egrep", false), ("fgrep", false), ("rg", true), ("ag", true), ("ack", true), ("cp", false), ("tar", true), ("zip", false), ("rsync", true), ("scp", false), ("7z", true)];
 
-/// Programs whose arguments are their own subcommands, files or text, and
-/// the subcommands that run what follows them.
-const TOOLS: &[&str] = &[
-    "git", "hg", "svn", "jj", "gh", "glab", "cargo", "rustup", "npm", "pnpm", "yarn", "bun", "pip", "pip3", "pipx", "uv", "poetry", "conda", "mamba", "gem", "bundle", "composer", "go", "dotnet", "swift", "deno", "brew", "apt", "apt-get", "dnf",
-    "yum", "pacman", "apk", "snap", "flatpak", "port", "nix", "docker", "podman", "kubectl", "helm", "terraform", "aws", "gcloud", "az", "make", "cmake", "ninja", "meson", "gradle", "mvn", "gcc", "g++", "cc", "clang", "clang++", "rustc", "javac", "java", "tsc",
-    "pytest", "jest", "vitest", "eslint", "prettier", "ruff", "black", "mypy", "systemctl", "service", "journalctl", "psql", "mysql", "sqlite3", "redis-cli", "ffmpeg", "ffprobe", "convert", "magick", "blender", "jq", "yq", "vim", "vi", "nvim", "nano", "code", "open",
-    "xdg-open", "less", "more", "man", "diff", "patch", "cmp", "file", "whereis", "ps", "pkill", "pgrep", "killall", "mv", "ln", "install", "dd", "unzip", "wc", "cut", "paste", "join", "comm", "expr", "seq", "date", "jobs", "fg", "bg", "shift", "return", "break", "continue",
-    "for", "case", "select", "in", "source", ".", ":", "let", "getopts", "mapfile", "readarray", "shopt", "ulimit", "umask", "printenv", "host", "dig", "nslookup", "ping",
-];
-const RUNNING: &[&str] = &["exec", "run", "dlx", "foreach", "--exec", "-x"];
-
 impl Step {
-    /// Where another command may begin among the arguments: behind a
-    /// program nobody here knows (`runner -v git push`), and behind a
-    /// subcommand that runs what follows it (`uv run git push`). `begins`
-    /// says which programs matter.
-    pub fn commands_behind(&self, begins: &dyn Fn(&str) -> bool) -> Vec<String> {
-        let program = self.program.as_str();
-        let runs = |word: &str| SHELLS.contains(&word) || matches!(word, "eval" | "xargs" | "parallel" | "find" | "fd") || wrapped_at(word, &["x", "x"]).is_some();
-        let known = |list: &[&str]| list.contains(&program);
-        if program.is_empty() || self.program_unknown() || known(NAMES_ONLY) || known(FILTERS) || known(DOWNLOADS) || runs(program) || code_option(program).is_some() || SEARCHES.iter().any(|(name, _)| *name == program) {
-            return Vec::new();
-        }
-        let mut out: Vec<String> = Vec::new();
-        for line in self.lines().iter().take(8) {
-            let from = if known(TOOLS) {
-                match line.iter().position(|word| RUNNING.contains(&word.as_str())) {
-                    Some(at) => at + 1,
-                    None => continue,
-                }
-            } else if super::is_read_only(&super::quoted(line)) {
-                continue;
-            } else {
-                1
-            };
-            for (at, word) in line.iter().enumerate().skip(from).take(64) {
-                let text = if word.contains(char::is_whitespace) {
-                    word.clone()
-                } else if begins(base(word)) || runs(base(word)) {
-                    super::quoted(&line[at..])
-                } else {
-                    continue;
-                };
-                if !out.contains(&text) {
-                    out.push(text);
-                }
-            }
-        }
-        out
-    }
-
     /// The program (without its folder) and its arguments as text.
     pub fn line(&self) -> Vec<String> {
         [self.program.clone()].into_iter().chain(self.args()).collect()
