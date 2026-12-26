@@ -5,7 +5,7 @@ default-members = [".", "crates/browser", "crates/compare", "crates/instrument",
 exclude = [".claude", ".meccha"]
 
 [workspace.package]
-version = "0.19.2"
+version = "0.20.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/Sean-McRae/Meccha"
@@ -146,12 +146,14 @@ opt-level = 2
 codegen-units = 16
 lto = false
 incremental = true
-strip = true
+strip = false
+debug = "line-tables-only"
 
 [profile.release.package.meccha]
 codegen-units = 256
 # Package overrides reset `strip` to its default, so restate it.
-strip = true
+strip = false
+debug = "line-tables-only"
 
 # Distributed binaries: `cargo build --profile dist` (output in target/dist/).
 # Release packaging (CI) uses this whole-program optimized profile, the

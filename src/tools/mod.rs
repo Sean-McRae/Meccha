@@ -10,6 +10,7 @@ pub mod computer;
 pub mod context_tools;
 pub mod fs_tools;
 pub mod generate;
+pub(crate) mod known;
 pub mod monitor;
 mod office;
 pub mod pages;
@@ -25,6 +26,7 @@ pub mod so_far;
 pub mod solid;
 pub mod stops;
 pub mod terminal;
+pub(crate) mod then;
 pub mod watch;
 pub mod web;
 pub mod worktree;
@@ -324,6 +326,8 @@ pub struct AppState {
     /// Where the list above is kept, so a resumed session can still undo
     /// (the root session's; its subagents' changes are in it too).
     pub checkpoint_index: Mutex<Option<PathBuf>>,
+    /// That file lacks something of the list, so the next change writes all of it.
+    pub checkpoints_behind: std::sync::atomic::AtomicBool,
     /// Shell commands the user answered a permission prompt about this
     /// session, and whether they allowed them: what Meccha may run itself
     /// as a check (`security::check_gate`).
@@ -331,7 +335,7 @@ pub struct AppState {
     /// Calls refused this turn because nobody could be asked (see
     /// `TurnResult::permission_denials`).
     pub denials: Mutex<Vec<crate::permissions::Denial>>,
-    pub read_files: Mutex<HashSet<PathBuf>>,
+    pub read_files: Mutex<known::Known>,
     pub edited_files: Mutex<HashSet<PathBuf>>,
     pub edited_this_turn: Mutex<HashSet<PathBuf>>,
     pub subagents: Mutex<Vec<SubagentRecord>>,
@@ -387,7 +391,8 @@ impl Default for AppState {
             background: Mutex::new(HashMap::new()),
             checkpoints: Mutex::new(Vec::new()),
             checkpoint_index: Mutex::new(None),
-            read_files: Mutex::new(HashSet::new()),
+            checkpoints_behind: Default::default(),
+            read_files: Mutex::default(),
             edited_files: Mutex::new(HashSet::new()),
             edited_this_turn: Mutex::new(HashSet::new()),
             subagents: Mutex::new(Vec::new()),
@@ -424,11 +429,12 @@ impl AppState {
 
     /// Record what `path` is now as the outcome of its newest change.
     pub fn seal_checkpoint(&self, path: &std::path::Path) {
+        self.read_files.lock().unwrap().changed(path);
         let mut list = self.checkpoints.lock().unwrap();
-        let Some(checkpoint) = list.iter_mut().rev().find(|c| c.path == path) else { return };
-        checkpoint.after = Some(fingerprint(path));
+        let Some(at) = list.iter().rposition(|c| c.path == path) else { return };
+        list[at].after = Some(fingerprint(path));
         drop(list);
-        save_checkpoints(self);
+        note_checkpoints(self, at..at + 1);
     }
 
     /// This turn's edited files still as Meccha left them. Taken before the
@@ -938,6 +944,7 @@ pub fn truncate_text(text: &str, max_chars: usize) -> String {
 }
 
 pub fn checkpoint_file(ctx: &ToolContext, path: &std::path::Path) -> anyhow::Result<()> {
+    ctx.state.read_files.lock().unwrap().changes(path);
     let made_dir = path.ancestors().skip(1).take_while(|d| !d.as_os_str().is_empty() && !d.exists()).last().map(PathBuf::from);
     let existed = path.is_file();
     let backup = if existed {
@@ -951,7 +958,8 @@ pub fn checkpoint_file(ctx: &ToolContext, path: &std::path::Path) -> anyhow::Res
     } else {
         None
     };
-    ctx.state.checkpoints.lock().unwrap().push(Checkpoint {
+    let mut list = ctx.state.checkpoints.lock().unwrap();
+    list.push(Checkpoint {
         path: path.to_path_buf(),
         backup,
         existed,
@@ -959,7 +967,9 @@ pub fn checkpoint_file(ctx: &ToolContext, path: &std::path::Path) -> anyhow::Res
         made_dir,
         ..Default::default()
     });
-    save_checkpoints(&ctx.state);
+    let at = list.len() - 1;
+    drop(list);
+    note_checkpoints(&ctx.state, at..at + 1);
     Ok(())
 }
 
@@ -980,27 +990,65 @@ pub fn fingerprint(path: &std::path::Path) -> String {
     format!("{}:{modified}", meta.len())
 }
 
-/// Write the session's list of file changes beside their backups.
+/// Write the session's list of file changes beside their backups, all of it:
+/// in one piece on the first line. What [`note_checkpoints`] adds follows.
 pub fn save_checkpoints(state: &AppState) {
     let Some(index) = state.checkpoint_index.lock().unwrap().clone() else { return };
     let list = state.checkpoints.lock().unwrap();
-    if list.is_empty() && !index.exists() {
-        return;
+    if !list.is_empty() || index.exists() {
+        write_checkpoints(state, &index, &list);
     }
-    if let Some(dir) = index.parent() {
-        let _ = fs::create_dir_all(dir);
+}
+
+fn write_checkpoints(state: &AppState, index: &std::path::Path, list: &[Checkpoint]) {
+    let done = serde_json::to_vec(list).is_ok_and(|text| crate::durable::write_atomic(index, &text, Some(0o600)).is_ok());
+    state.checkpoints_behind.store(!done, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// One entry of the list as it is now, new or changed.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Noted<T> {
+    at: usize,
+    is: T,
+}
+
+/// Write down the entries at `places`, the rest of the list being as the file
+/// has it. A session of days has thousands, and an edit touches one.
+pub fn note_checkpoints(state: &AppState, places: std::ops::Range<usize>) {
+    let Some(index) = state.checkpoint_index.lock().unwrap().clone() else { return };
+    let list = state.checkpoints.lock().unwrap();
+    let lines: Option<Vec<String>> = places.map(|at| serde_json::to_string(&Noted { at, is: list.get(at)? }).ok()).collect();
+    let follows = !state.checkpoints_behind.load(std::sync::atomic::Ordering::SeqCst) && index.exists();
+    let added = follows && lines.is_some_and(|lines| crate::durable::append_line(&index, &lines.join("\n"), true).is_ok());
+    if !added {
+        write_checkpoints(state, &index, &list);
     }
-    if let Ok(text) = serde_json::to_vec(&*list) {
-        let _ = crate::durable::write_atomic(&index, &text, Some(0o600));
+}
+
+/// The list as its file tells it, and whether the file is sound. A line that
+/// broke off when the power or the disk's room ended costs that line only.
+fn read_checkpoints(index: &std::path::Path) -> (Vec<Checkpoint>, bool) {
+    let (mut list, mut sound) = (std::collections::BTreeMap::new(), true);
+    for (n, line) in crate::durable::read_lines(index).iter().enumerate() {
+        if let Some(all) = (n == 0).then(|| serde_json::from_slice::<Vec<Checkpoint>>(line).ok()).flatten() {
+            list = all.into_iter().enumerate().collect();
+        } else if let Ok(noted) = serde_json::from_slice::<Noted<Checkpoint>>(line) {
+            list.insert(noted.at, noted.is);
+        } else {
+            sound = false;
+        }
     }
+    sound &= list.keys().copied().eq(0..list.len());
+    (list.into_values().collect(), sound)
 }
 
 /// Make `session_dir` the session whose file changes this state tracks,
 /// with those an earlier run of it made.
 pub fn open_checkpoints(state: &AppState, session_dir: &std::path::Path) {
     let index = session_dir.join("checkpoints").join("index.json");
-    let list: Vec<Checkpoint> = fs::read(&index).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let (list, sound) = read_checkpoints(&index);
     *state.checkpoints.lock().unwrap() = list;
+    state.checkpoints_behind.store(!sound, std::sync::atomic::Ordering::SeqCst);
     *state.checkpoint_index.lock().unwrap() = Some(index);
 }
 
@@ -1948,7 +1996,8 @@ fn core_tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string", "description": "File path to write."},
-                    "content": {"type": "string", "description": "Full file content."}
+                    "content": {"type": "string", "description": "Full file content."},
+                    "then": {"type": "string", "description": then::ABOUT}
                 },
                 "required": ["file_path", "content"]
             }),
@@ -1962,7 +2011,8 @@ fn core_tool_defs() -> Vec<ToolDef> {
                     "file_path": {"type": "string"},
                     "old_string": {"type": "string", "description": "Exact text to replace."},
                     "new_string": {"type": "string", "description": "Replacement text."},
-                    "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false)."}
+                    "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false)."},
+                    "then": {"type": "string", "description": then::ABOUT}
                 },
                 "required": ["file_path", "old_string", "new_string"]
             }),
@@ -1986,7 +2036,8 @@ fn core_tool_defs() -> Vec<ToolDef> {
                             },
                             "required": ["old_string", "new_string"]
                         }
-                    }
+                    },
+                    "then": {"type": "string", "description": then::ABOUT}
                 },
                 "required": ["file_path", "edits"]
             }),
@@ -2421,6 +2472,63 @@ pub(crate) mod tests {
         assert_eq!((fs::read_to_string(&a).unwrap(), fs::read_to_string(&b).unwrap()), ("a1".into(), "b1".into()));
         open_checkpoints(&again.state, &again.session_dir);
         assert!(again.state.checkpoints.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_edit_adds_to_the_list_of_changes_and_nothing_of_it_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let index = ctx.session_dir.join("checkpoints").join("index.json");
+        let file = |n: usize| dir.path().join(format!("{n}.txt"));
+        let edit = |ctx: &ToolContext, n: usize| {
+            checkpoint_file(ctx, &file(n)).unwrap();
+            fs::write(file(n), n.to_string()).unwrap();
+            ctx.state.mark_edited(&file(n));
+        };
+        let told = |ctx: &ToolContext| serde_json::to_value(&*ctx.state.checkpoints.lock().unwrap()).unwrap();
+        let count = |ctx: &ToolContext| ctx.state.checkpoints.lock().unwrap().len();
+        // As a process that takes the session up now finds it.
+        let found = || {
+            let again = ToolContext { state: Arc::new(AppState::default()), ..ctx.clone() };
+            open_checkpoints(&again.state, &again.session_dir);
+            again
+        };
+        open_checkpoints(&ctx.state, &ctx.session_dir);
+        edit(&ctx, 0);
+        let first = fs::read(&index).unwrap();
+        for n in 1..40 {
+            edit(&ctx, n);
+            assert_eq!(told(&found()), told(&ctx));
+        }
+        assert!(fs::read(&index).unwrap().starts_with(&first), "what was written stays as it is");
+        assert_eq!(count(&ctx), 40);
+        // Killed in the middle of a line: that one is not there, and the next
+        // run writes on after it.
+        let whole = fs::read(&index).unwrap();
+        fs::write(&index, &whole[..whole.len() - 30]).unwrap();
+        let next = found();
+        let list = next.state.checkpoints.lock().unwrap().clone();
+        assert_eq!((list.len(), list[38].after.is_some(), list[39].after.is_none()), (40, true, true));
+        edit(&next, 40);
+        assert_eq!(told(&found()), told(&next));
+        // No room on the disk for a while: afterwards all of it is there.
+        {
+            let _full = crate::durable::inject::fail_writes_under(&ctx.session_dir);
+            fs::write(file(41), "x").unwrap();
+            let before = told(&found());
+            next.state.checkpoints.lock().unwrap().push(Checkpoint { path: file(41), created_at: "now".into(), ..Default::default() });
+            note_checkpoints(&next.state, 41..42);
+            assert_eq!(told(&found()), before);
+        }
+        edit(&next, 42);
+        assert_eq!((told(&found()), count(&next)), (told(&next), 43));
+        // What is undone is gone from it, and a list of an earlier version is read.
+        rewind_checkpoints(&next, 1).unwrap();
+        assert_eq!(told(&found()), told(&next));
+        fs::write(&index, serde_json::to_vec(&told(&next)).unwrap()).unwrap();
+        let next = found();
+        edit(&next, 43);
+        assert_eq!((told(&found()), count(&next)), (told(&next), 43));
     }
 
     #[test]
