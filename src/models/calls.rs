@@ -41,6 +41,15 @@ impl Call {
     }
 }
 
+/// When the last call of `lane` in the log at `path` was answered.
+pub fn last(path: &std::path::Path, lane: Lane) -> Option<chrono::DateTime<chrono::Utc>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines().rev().find_map(|line| {
+        let call: serde_json::Value = serde_json::from_str(line).ok()?;
+        (call["lane"] == lane.label()).then(|| call["at"].as_str()?.parse().ok()).flatten()
+    })
+}
+
 /// This session's calls so far.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Totals {
