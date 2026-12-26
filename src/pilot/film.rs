@@ -236,6 +236,9 @@ impl Drive<'_> {
         if let Some(rate) = rate {
             said.push_str(&format!(". The page drew {rate:.0} times a second"));
         }
+        if let Some(words) = crate::browser::capture::shot::blurred(&page).await {
+            said.push_str(&format!(". In these pictures {words}"));
+        }
         // What each control did, for a program that is steered.
         let spans: Vec<(String, Vec<Arc<String>>)> = acts.iter().take(12).map(|(a, b, name)| {
             let first = kept.iter().rposition(|(t, _)| *t <= *a).unwrap_or(0);
