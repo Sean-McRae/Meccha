@@ -155,10 +155,31 @@ struct PoolInner {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum AfterSwitch {
     Unknown,
-    /// All of it: it keeps several prompts.
-    Kept,
+    /// All but so many tokens at its end, often none: it keeps several prompts.
+    Lost(u64),
     /// Only the start the agents share, so many tokens.
     KeptUpTo(u64),
+}
+
+impl AfterSwitch {
+    /// What it reads again of a prompt of so many tokens.
+    fn reread(self, prompt: u64) -> u64 {
+        match self {
+            AfterSwitch::Unknown => 0,
+            AfterSwitch::Lost(tokens) => tokens.min(prompt),
+            AfterSwitch::KeptUpTo(tokens) => prompt.saturating_sub(tokens),
+        }
+    }
+
+    /// Known now, after `cached` tokens of a prompt of `before` were there.
+    fn seen(self, cached: u64, before: u64) -> Self {
+        match self {
+            _ if cached < before / 2 => AfterSwitch::KeptUpTo(cached),
+            // A small prompt that is mostly the shared start shows no more.
+            AfterSwitch::KeptUpTo(tokens) if cached <= tokens => self,
+            _ => AfterSwitch::Lost(before.saturating_sub(cached)),
+        }
+    }
 }
 
 impl PoolInner {
@@ -342,8 +363,7 @@ impl Pool {
     pub fn patience(&self, prompt: u64, tokens_per_second: Option<f64>) -> Duration {
         let (reread, most) = match self.inner.lock().unwrap().after_switch {
             AfterSwitch::Unknown => (prompt, LEND_FIRST),
-            AfterSwitch::Kept => (0, LEND_AFTER),
-            AfterSwitch::KeptUpTo(tokens) => (prompt.saturating_sub(tokens), LEND_AFTER_MOST),
+            known => (known.reread(prompt), LEND_AFTER_MOST),
         };
         reading(reread, tokens_per_second).unwrap_or(most).clamp(LEND_AFTER, most)
     }
@@ -352,11 +372,7 @@ impl Pool {
     /// `keeps`: only if nobody else has one to hand on.
     fn others_turn(&self, held: Duration, keeps: bool, prompt: u64, tokens_per_second: Option<f64>) -> bool {
         let inner = self.inner.lock().unwrap();
-        let reread = match inner.after_switch {
-            AfterSwitch::Unknown | AfterSwitch::Kept => 0,
-            AfterSwitch::KeptUpTo(tokens) => prompt.saturating_sub(tokens),
-        };
-        let worth = reading(reread, tokens_per_second).map_or(Duration::MAX, |once| once.saturating_mul(WORTH_A_SWITCH));
+        let worth = reading(inner.after_switch.reread(prompt), tokens_per_second).map_or(Duration::MAX, |once| once.saturating_mul(WORTH_A_SWITCH));
         inner.queued() > 0 && !(keeps && inner.in_use > 1) && held >= worth
     }
 
@@ -503,8 +519,8 @@ impl AgentSlot {
         let before = self.prompt.swap(prompt, Ordering::SeqCst);
         let rewritten = self.rewritten.swap(false, Ordering::SeqCst) || prompt < before;
         if self.displaced.swap(false, Ordering::SeqCst) && !rewritten {
-            let kept = cached >= before - before / 20;
-            self.pool.inner.lock().unwrap().after_switch = if kept { AfterSwitch::Kept } else { AfterSwitch::KeptUpTo(cached) };
+            let mut inner = self.pool.inner.lock().unwrap();
+            inner.after_switch = inner.after_switch.seen(cached, before);
         }
     }
 }
@@ -1383,6 +1399,33 @@ mod tests {
         assert!(!turn(ms(23_000), false) && turn(ms(24_000), false), "six seconds of reading, four times");
         pool.inner.lock().unwrap().in_use = 1;
         assert!(turn(ms(24_000), true), "nobody else has one");
+    }
+
+    /// Many servers keep a prompt in pieces and lose the last one: of a small
+    /// prompt that is a good part, and yet nothing to a large one. Taken for
+    /// a server that forgets, it once made another agent wait two minutes.
+    #[test]
+    fn a_small_loss_does_not_make_a_server_one_that_forgets() {
+        let pool = Pool::new(1);
+        pool.inner.lock().unwrap().priority.push_back(Waiter { ticket: 1, tx: oneshot::channel().0, notifier: quiet(), shown_position: 1 });
+        let back = |before: u64, cached: u64| {
+            let slot = AgentSlot::new(pool.clone(), quiet());
+            slot.note_reuse(0, before);
+            slot.displaced.store(true, Ordering::SeqCst);
+            slot.note_reuse(cached, before + 8_000);
+        };
+        let turn = |seconds| pool.others_turn(Duration::from_secs(seconds), false, 163_704, Some(2_000.0));
+        back(15_214, 12_288);
+        assert!(!turn(3) && turn(180), "2,926 tokens are read again in a second and a half");
+        // One that does forget is known by a large prompt, and a small one
+        // that is mostly the shared start says nothing against it.
+        back(150_000, 12_288);
+        assert!(!turn(180));
+        back(12_000, 12_000);
+        back(15_214, 12_288);
+        assert!(!turn(180));
+        back(150_000, 149_000);
+        assert!(turn(180));
     }
 
     /// What a reply after a switch reuses says what the next one costs.

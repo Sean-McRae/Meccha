@@ -1217,8 +1217,10 @@ the network, files). The second kind is not lent at once: on a server with
 one cached prompt a switch costs a re-read when the agent returns, so it
 first waits about as long as that takes (0.5 to 30 s), which costs at most
 about twice the best choice. How much is read again comes from the first reply
-after a switch: nothing when the server keeps several prompts, all beyond the
-start the agents share when it keeps one. Before the first switch an agent
+after a switch: when most of the prompt was still there, the server keeps
+several, and the next switch costs as many tokens as were missing, however
+long the prompt; when less than half was, all beyond the start the agents
+share. Before the first switch an agent
 waits 2 s at most, to find out. A returning agent never takes the slot from one that is
 working; it gets it when that one lends or ends. The main agent keeps its
 slot during its own tools: a subagent could hold on to it while the person
@@ -1607,11 +1609,27 @@ tool result tells the model exactly how to get more.
   text; after tool results it is inside the last one (chat templates would
   otherwise read trailing text as a new user query and drop the loop's
   reasoning). Requests with cache breakpoints keep it a separate block.
-- **Pictures.** The newest three are always attached; older ones stay until
-  together they pass 512 KB, 6,000 tokens (a sixteenth of a small window) or
-  12 pictures, then all but the newest three go at once. A server that
-  refuses that many gets the newest three from then on. A picture goes out as
-  the smallest PNG with the same pixels (`tools/picture.rs`).
+- **Pictures.** They stay while they fit into a quarter of the model's
+  window (and 16 MB, 96 pictures, 16 beside the opening ones where one is
+  over 2,000 pixels: servers take no more then). When they no longer do, the
+  older ones get smaller (about 600 pixels each way, 500 tokens), all in one
+  step, because what changes makes the server read the prompt anew from
+  there; the oldest go where that is not enough, down to three quarters.
+  What came last stays whole, and what came in one message stays together.
+  The text beside a picture says that it was larger when it came; in place of
+  one that went stands that the model saw it, that not all fit at once and how
+  to look again; or that it did not fit and was never seen.
+  Smaller before fewer: left with three (or four) of twelve pictures, a model
+  opened the others again and again and gave no answer in sixty requests.
+  A slow line (62 to 170 KB/s were measured; 2 MB of pictures take 12 to 30
+  seconds there before the first word) is treated alike: once sending the
+  older ones whole has cost as much time as a new reading, all but the last
+  get smaller, and one goes that has cost as much by then as a new look at
+  it (`weigh_older_pictures`); where the model does look again they stay twice
+  as long from then on. Twelve small ones wait no longer than three whole
+  ones (5.7 and 6.9 seconds; all twelve whole 13.4). A server that refuses
+  many gets the newest three from then on. A picture goes out as the smallest
+  PNG with the same pixels (`tools/picture.rs`).
 - **Loaded tools.** A tool ToolSearch loads stays off the tool list, which
   opens the prompt: the model calls it as `ToolSearch {tool, input}`
   (`agent/loaded_tools.rs`). It is unwrapped as it arrives, so permissions,
@@ -4551,8 +4569,21 @@ command to run; never ask for secrets in chat.
   / `"2,7-9"`, cut at the output budget with the range to continue from.
   `pdftotext` is used when installed; otherwise the page tree is followed in
   process (`research::pdf::page_texts`, object streams included). A single
-  selected page without a text layer comes back as an image when `pdftoppm`
-  is installed.
+  selected page without a text layer comes back as an image.
+- `look: true` shows the pages of a PDF, a document, slides or a sheet as
+  they look (`src/tools/pages.rs`): one large, several on one sheet with
+  their numbers; `region` draws a part of a page larger. Word, PowerPoint,
+  Excel or LibreOffice draw their files where they are installed
+  (`src/tools/office.rs`; from WSL those of Windows). Without them
+  `crates/office` turns the file into a page (`docs`, `slides`, `sheets`),
+  which a browser of Meccha's own lays out (`layout.js`: line breaks, page
+  breaks, columns, what stands beside text) and draws; the result says that
+  it is close, which fonts are missing and what is not shown (SmartArt).
+- A PDF page is drawn by `pdftoppm` where it is installed, otherwise by the
+  browser's own viewer, asked through `viewer.js`. The viewer paints only in
+  the tab in front, so one file at a time is drawn in one tab that turns the
+  pages. A picture counts once two in a row are the same, differ from the
+  page before and are not one plain color.
 - Notebooks come back as cells with their outputs: `[cell 2 · code · In
   [3]]`, the source, `[stdout]`, `[result]`, `[error] Name: value` with a
   trimmed traceback; image outputs are named, and attached when one cell is
@@ -4757,6 +4788,15 @@ Looking and moving the view are read-only. The lasting answer is for the
 sites of the call; a call on no site is remembered as exactly that call. The
 box and the transcript name an element as the page names it, not as the model
 does.
+
+**Helpers** (`tools::browser::aside`). Subagents that only look share one
+browser apart from the person's, signed in nowhere, opened for the first of
+them and closed two minutes after the last. Each has its own place in it (a
+browser context, with the usual extensions; a Chrome too old for that gives
+its own place to the first helper): none sees the cookies or tabs of another.
+A further browser opens only with 700 MB of memory left (`room_for_another`).
+Without, the call waits half a minute for one to close, then says so and that
+WebFetch works meanwhile; called again, it waits on.
 
 **Local files** (`crates/browser/src/net/files.rs`). `file://` opens what the
 agent may read without asking, in the working folder and the scratch folder.
