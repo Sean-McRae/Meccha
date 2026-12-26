@@ -606,7 +606,7 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     if let Some(outcome) = fs::metadata(&path).ok().and_then(|meta| not_regular(ctx, &path, &meta)) {
         return outcome;
     }
-    if path.exists() && !ctx.state.read_files.lock().unwrap().contains(&path) {
+    if path.exists() && !super::known::is(ctx, &path) {
         return ToolOutcome::err(format!(
             "File '{}' already exists and you have not read it since Meccha was started. Read it first, then Write.",
             rel_display(&ctx.cwd, &path)
@@ -655,7 +655,7 @@ pub(super) fn save_made(ctx: &ToolContext, path: &Path, bytes: &[u8]) -> Result<
     if let Some(outcome) = fs::metadata(path).ok().and_then(|meta| not_regular(ctx, path, &meta)) {
         return Err(outcome.output);
     }
-    if path.exists() && !ctx.state.read_files.lock().unwrap().contains(path) {
+    if path.exists() && !super::known::is(ctx, path) {
         return Err(format!("'{}' already exists and was not opened in this session. Read it first, or give another name.", rel_display(&ctx.cwd, path)));
     }
     if let Some(parent) = path.parent() {

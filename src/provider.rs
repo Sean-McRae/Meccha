@@ -1,6 +1,7 @@
 //! LLM provider client. Supports Anthropic-style and OpenAI-style chat APIs,
 //! streaming SSE, tool calls, and model discovery. Provider-agnostic by design.
 
+pub mod ahead;
 #[cfg(test)]
 mod golden;
 pub mod ollama;
@@ -21,7 +22,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 pub(crate) mod stream;
@@ -490,6 +491,7 @@ fn staying(messages: &[Message], tokens: usize, keep: &Keep, small: usize) -> St
 fn drop_older_images(messages: &mut [Message], tokens: usize, keep: &Keep, small: usize) {
     let Staying { first, sights, cost } = staying(messages, tokens, keep, small);
     let last = last_with_pictures(messages);
+    let words: Vec<Option<String>> = (0..messages.len()).map(|i| messages.get(i + 1).and_then(words_on_it)).collect();
     let (mut at, newest) = (0, messages.len().saturating_sub(1));
     // After hours they are dozens: made side by side, then put in place.
     let mut ready = crate::tools::picture::smaller_all(older_ones(messages, first, last), small, cost).into_iter();
@@ -522,6 +524,10 @@ fn drop_older_images(messages: &mut [Message], tokens: usize, keep: &Keep, small
             if at <= first {
                 let unseen = index == newest || sights[at - 1] == Sight::Never;
                 *content = format!("{}\n{}", without_larger(content, source).0, put_away(source, if unseen { Sight::Never } else { Sight::Seen }));
+                // Once for all that came together: it was said of them all.
+                if let (false, Some(words), false) = (unseen, &words[index], matches!(blocks.peek(), Some(Block::Image { .. }))) {
+                    content.push_str(&format!("\n[What you said on seeing it: {words}]"));
+                }
             } else if block_size(&block).0 < before.0 {
                 let (text, came) = without_larger(content, source);
                 *content = format!("{text}\n{}", larger(source, came.unwrap_or(before), block_size(&block)));
@@ -557,6 +563,24 @@ fn older_ones(messages: &[Message], first: usize, last: Option<usize>) -> Vec<Bl
         }
     }
     older
+}
+
+/// What the model said first after a picture came, in one line: what it
+/// showed, in the words of the one who saw it.
+fn words_on_it(answer: &Message) -> Option<String> {
+    if answer.role != "assistant" {
+        return None;
+    }
+    let said = |block: &Block| match block {
+        Block::Text { text } if !text.trim().is_empty() => Some(text.clone()),
+        _ => None,
+    };
+    let thought = |block: &Block| match block {
+        Block::Thinking { thinking, .. } if !thinking.trim().is_empty() => Some(thinking.clone()),
+        _ => None,
+    };
+    let words = answer.content.iter().find_map(said).or_else(|| answer.content.iter().find_map(thought))?;
+    Some(crate::autonomy::clip(&words, 240))
 }
 
 const LOOK_AGAIN: &str = "For its details, look again.]";
@@ -685,6 +709,9 @@ pub struct LlmResponse {
     /// Measured speed of this reply (the server's own timings when it
     /// sends them, else the clock).
     pub timings: Option<Timings>,
+    /// How much of the request went out only when it was due (see
+    /// [`ahead`]): 1 is all of it.
+    pub late: f64,
 }
 
 /// The stop reason of a reply whose line broke, when what had arrived is kept.
@@ -694,6 +721,10 @@ impl LlmResponse {
     /// It stops in the middle: at the output limit, or where its line broke.
     pub fn cut_off(&self) -> bool {
         matches!(self.stop_reason.as_str(), "max_tokens" | LINE_BROKE)
+    }
+
+    fn has_calls(&self) -> bool {
+        self.content.iter().any(|b| matches!(b, Block::ToolUse { .. }))
     }
 }
 
@@ -1092,6 +1123,26 @@ struct Attempt {
     waited: std::sync::atomic::AtomicU64,
     /// What had arrived of the reply when the line broke.
     left: std::sync::Mutex<Option<LlmResponse>>,
+    /// Bytes of the request, and how many of them had gone before it was due.
+    sent: AtomicUsize,
+    early: AtomicUsize,
+    /// The start of the next request, on its way since this one is answered.
+    next: std::sync::Mutex<Option<ahead::Hold>>,
+    /// The conversation this is a step of.
+    talk: Option<u64>,
+}
+
+/// A number for the conversation `req` is a step of: the one the person has,
+/// or a helper's, told apart by what it was asked. `None` for a question
+/// beside it, which no other request follows.
+fn talk_of(req: &ChatRequest, opts: CallOptions) -> Option<u64> {
+    let first = req.messages.first().and_then(|m| m.content.iter().find_map(|b| if let Block::Text { text } = b { Some(text.as_str()) } else { None }));
+    (opts.goes_on && !req.tools.is_empty()).then_some(())?;
+    match opts.lane {
+        Lane::Main => Some(0),
+        Lane::Agent => Some(picture_key(first?)),
+        _ => None,
+    }
 }
 
 /// What is kept of a reply whose line broke, ready to go on from: its calls
@@ -1120,7 +1171,9 @@ fn worth_keeping(mut left: LlmResponse, inline_tags: &[(String, String)]) -> Opt
 pub struct ProviderClient {
     pub config: ProviderConfig,
     pub retry: RetryPolicy,
-    client: Client,
+    /// The connections to it. All of them are left for new ones when the line
+    /// they went over is taken to be dead.
+    client: std::sync::Arc<std::sync::Mutex<Client>>,
     /// Model profiles for this endpoint and what this session learned
     /// about it (fields it refuses, including images: once refused they
     /// are sent as text naming them, so a text-only model keeps working
@@ -1128,24 +1181,42 @@ pub struct ProviderClient {
     pub models: std::sync::Arc<crate::models::Registry>,
     /// Whether the server answers, shared the same way.
     pub reach: std::sync::Arc<reach::Reach>,
+    /// Next requests on their way already, shared the same way.
+    ahead: std::sync::Arc<ahead::Aheads>,
+}
+
+fn connections(reach: &std::sync::Arc<reach::Reach>) -> Result<Client> {
+    reach::lasting(Client::builder())
+        .connector_layer(reach::Patience(reach.clone()))
+        // No total timeout: a slow local model may stream one long reply
+        // for many minutes. A server that goes silent mid-request (no
+        // bytes at all, not even SSE pings or the first token) for this
+        // long is treated as a dropped connection and retried.
+        .read_timeout(stall_timeout())
+        .user_agent(format!("meccha/{}", crate::config::VERSION))
+        .build()
+        .context("building HTTP client")
 }
 
 impl ProviderClient {
     pub fn new(config: ProviderConfig) -> Result<Self> {
         let reach = std::sync::Arc::new(reach::Reach::default());
-        let client = reach::lasting(Client::builder())
-            .connector_layer(reach::Patience(reach.clone()))
-            // No total timeout: a slow local model may stream one long reply
-            // for many minutes. A server that goes silent mid-request (no
-            // bytes at all, not even SSE pings or the first token) for this
-            // long is treated as a dropped connection and retried.
-            .read_timeout(stall_timeout())
-            .user_agent(format!("meccha/{}", crate::config::VERSION))
-            .build()
-            .context("building HTTP client")?;
+        let client = std::sync::Arc::new(std::sync::Mutex::new(connections(&reach)?));
         let retry = RetryPolicy::from_config(&config);
         let models = std::sync::Arc::new(crate::models::Registry::new(&config));
-        Ok(Self { config, retry, client, models, reach })
+        Ok(Self { config, retry, client, models, reach, ahead: Default::default() })
+    }
+
+    fn client(&self) -> Client {
+        self.client.lock().unwrap().clone()
+    }
+
+    /// Nothing comes over the line any more: what is idle went over it too,
+    /// so from now on every request opens a new one.
+    fn leave_connections(&self) {
+        if let Ok(new) = connections(&self.reach) {
+            *self.client.lock().unwrap() = new;
+        }
     }
 
     pub fn endpoint(&self) -> String {
@@ -1161,6 +1232,7 @@ impl ProviderClient {
             client: self.client.clone(),
             models: self.models.clone(),
             reach: self.reach.clone(),
+            ahead: self.ahead.clone(),
         }
     }
 
@@ -1279,6 +1351,9 @@ impl ProviderClient {
         let mut failing_since: Option<std::time::Instant> = None;
         // How often its server was silent for too long.
         let mut gone = 0;
+        // How long the last try went on before the server hung up on a large
+        // request without a word.
+        let mut hung_up: Option<Duration> = None;
         let resolved = self.profile(&req.model);
         self.reach.begin();
         loop {
@@ -1298,7 +1373,7 @@ impl ProviderClient {
                     other => on_delta(other),
                 }
             };
-            let attempt = Attempt { gone, ..Attempt::default() };
+            let attempt = Attempt { gone, talk: talk_of(req, opts), ..Attempt::default() };
             let started = std::time::Instant::now();
             let result = match self.config.protocol {
                 Protocol::Anthropic => self.stream_anthropic(req, opts, &attempt, &wrapped).await,
@@ -1318,7 +1393,10 @@ impl ProviderClient {
                     crate::swarm::answered(&self.config.base_url, false);
                     self.reach.clear();
                     let first = *first_token.lock().unwrap();
-                    return Ok(self.finish_response(req, opts, &resolved, response, started, first));
+                    if let Some(next) = attempt.next.lock().unwrap().as_mut() {
+                        next.keep = response.has_calls();
+                    }
+                    return Ok(self.finish_response(req, opts, &resolved, response, started, first, &attempt));
                 }
                 Err(err) => err,
             };
@@ -1327,6 +1405,21 @@ impl ProviderClient {
             };
             crate::daemon::breaker::record(&self.config.base_url, Err(perr));
             gone += u32::from(attempt.silent.load(Ordering::SeqCst));
+            // Servers give a request only so long to arrive. Hung up on twice
+            // after the same time, it is too much for this line, and would be
+            // for ever.
+            let took = started.elapsed();
+            let alike = |before: Duration| took.abs_diff(before) < before / 6;
+            let large = attempt.sent.load(Ordering::SeqCst) >= upload::LARGE && took >= Duration::from_secs(if cfg!(test) { 1 } else { 20 });
+            if matches!(perr, ProviderError::Network(_)) && large && !attempt.silent.load(Ordering::SeqCst) {
+                if hung_up.replace(took).is_some_and(alike) && !self.models.is_rejected(MANY_IMAGES) && self.sent_pictures(req, &resolved).len() > FEW_IMAGES {
+                    self.models.notice_once("hung_up", format!("The server hung up twice after {} s, before the whole request had reached it: from now on only the newest pictures go along.", took.as_secs()));
+                    self.models.reject(MANY_IMAGES, &req.model);
+                    continue;
+                }
+            } else {
+                hung_up = None;
+            }
             // What had arrived is not asked for a second time.
             if opts.goes_on && perr.retry_class() == RetryClass::Transient {
                 if let Some(kept) = attempt.left.lock().unwrap().take().and_then(|left| worth_keeping(left, &resolved.profile.reasoning.inline_tags)) {
@@ -1508,6 +1601,7 @@ impl ProviderClient {
         mut response: LlmResponse,
         started: std::time::Instant,
         first_token: Option<std::time::Instant>,
+        attempt: &Attempt,
     ) -> LlmResponse {
         let tags = &resolved.profile.reasoning.inline_tags;
         if !tags.is_empty() {
@@ -1515,7 +1609,17 @@ impl ProviderClient {
         }
         let total = started.elapsed();
         let wait = first_token.map_or(total, |first| first.duration_since(started));
-        self.models.record_call(crate::models::calls::Call::new(opts.lane, &req.model, wait, total, &response.usage));
+        let server = &self.config.base_url;
+        let (sent, early) = (attempt.sent.load(Ordering::SeqCst), attempt.early.load(Ordering::SeqCst));
+        // What went early was not all there yet when it was due; behind a
+        // relay on this machine none of it was. The time until the server
+        // began to answer tells.
+        let begun = attempt.waited.load(Ordering::SeqCst) as f64 / 1_000.0;
+        response.late = match self.pace() {
+            Some(pace) if early > 0 && sent > 0 => (begun * pace / sent as f64).clamp((sent - early.min(sent)) as f64 / sent as f64, 1.0),
+            _ => 1.0,
+        };
+        self.models.record_call(crate::models::calls::Call { sent: sent as u64, early: early as u64, ..crate::models::calls::Call::new(opts.lane, &req.model, wait, total, &response.usage) });
         if opts.lane == Lane::Main {
             let usage = &response.usage;
             let prompt = usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens;
@@ -1525,17 +1629,16 @@ impl ProviderClient {
         let read = response.usage.input_tokens + response.usage.cache_creation_input_tokens;
         // The wait for a short new part is mostly the way there: it says how
         // fast the server reads at least, not how fast.
-        let known = self.models.pending(&req.model).and_then(|seen| seen.prefill_tps);
+        let known = self.models.pending(&req.model).and_then(|seen| seen.reading()).or(resolved.profile.speed.prefill_tps);
         let short = read < 4096;
         // An answer that came in one piece hides how long it took to write;
         // only a short one still says something of the way.
         let told = total - wait >= Duration::from_millis(300) || response.usage.output_tokens <= 512;
-        if short && told && matches!(opts.lane, Lane::Main | Lane::Agent) {
+        if short && told && early == 0 && matches!(opts.lane, Lane::Main | Lane::Agent) {
             let reading = known.map_or(0.0, |known| read as f64 / known);
-            let server = &self.config.base_url;
-            crate::tools::picture::waited(server, self.sent_bytes(req, resolved), (wait.as_secs_f64() - reading).max(0.0));
+            crate::tools::picture::waited(server, sent, (wait.as_secs_f64() - reading).max(0.0));
             if let Some(rate) = crate::tools::picture::pace(server) {
-                self.models.observe(&req.model, |e| e.record_line(rate));
+                self.models.keep_line(&req.model, rate);
             }
         }
         if response.timings.is_none() {
@@ -1554,18 +1657,14 @@ impl ProviderClient {
         }
         if let Some(t) = &response.timings {
             if matches!(opts.lane, Lane::Main | Lane::Agent) {
-                let (g, p) = (t.generation_tps, t.prefill_tps.filter(|p| t.from_server || !short || known.is_none_or(|known| *p > known)));
+                // Taken for the speed itself, a few new tokens after a long
+                // way would make reading anew look dear for good.
+                let (g, p) = (t.generation_tps, t.prefill_tps.filter(|p| t.from_server || !short || known.is_some_and(|known| *p > known)));
                 self.models.observe(&req.model, |e| e.record_rate(g, p));
             }
         }
+        self.models.keep_ledger();
         response
-    }
-
-    /// About how many bytes this request took.
-    fn sent_bytes(&self, req: &ChatRequest, resolved: &crate::models::Resolved) -> usize {
-        let render = shape::Render::from_profile(resolved, &self.models, self.images_allowed());
-        let sent = attached_images(&req.messages, &render).into_iter().zip(pictures(&req.messages)).filter(|(sent, _)| *sent == Sight::Sent);
-        sent_tokens(&req.system, &req.messages, &render, self.config.protocol) * 4 + sent.map(|(_, data)| data.len()).sum::<usize>()
     }
 
     /// Characters of pictures every request carries that it would not after
@@ -1735,11 +1834,13 @@ impl ProviderClient {
         &self,
         url: &str,
         body: &Value,
-        model: &str,
+        req: &ChatRequest,
         attempt: &Attempt,
     ) -> Result<reqwest::Response> {
         let headers = self.headers()?;
-        let bytes = serde_json::to_vec(body)?;
+        let bytes = bytes::Bytes::from(ahead::laid_out(body)?);
+        attempt.sent.store(bytes.len(), Ordering::SeqCst);
+        attempt.early.store(0, Ordering::SeqCst);
         let failed = |e: reqwest::Error| {
             if e.is_connect() {
                 ProviderError::Connect(network_error_text(&e))
@@ -1747,22 +1848,45 @@ impl ProviderClient {
                 ProviderError::Network(network_error_text(&e))
             }
         };
-        let post = |headers| self.client.post(url).headers(headers);
-        let mut response = if bytes.len() >= upload::LARGE {
+        let post = |headers| self.client().post(url).headers(headers);
+        let mut early = None;
+        if let Some(taken) = self.ahead.take(attempt.talk, url, &bytes) {
+            let gone = taken.early;
+            // Its last part has gone in a moment; the wait is the server's.
+            let limit = self.early_limit(url, req, bytes.len());
+            match tokio::time::timeout(limit.unwrap_or(Duration::MAX), self.answered(taken.answer(), attempt, None, || None)).await {
+                Ok(answer) => early = answer?,
+                // The line may have died while it lay waiting, and nothing
+                // says so: a relay on this machine keeps its side open.
+                Err(_) => {
+                    let limit = limit.unwrap_or_default();
+                    log::warn!("No answer for {} to a request that set out early; it goes out whole on a new connection.", whole_duration(limit));
+                    self.ahead.gave_up(url, limit);
+                    self.leave_connections();
+                }
+            }
+            if early.is_some() {
+                attempt.early.store(gone, Ordering::SeqCst);
+            }
+        }
+        let mut response = if let Some(response) = early {
+            response.map_err(failed)?
+        } else if bytes.len() >= upload::LARGE {
             let (measured, pace) = upload::measured(bytes);
-            let response = self.answered(post(headers.clone()).body(measured), attempt, || pace.last()).await?.map_err(failed)?;
+            let response = self.answered(post(headers.clone()).body(measured).send(), attempt, Some(url), || pace.last()).await?.map_err(failed)?;
             if let Some(rate) = pace.get() {
                 crate::tools::picture::line(&self.config.base_url, rate);
                 let rate = crate::tools::picture::pace(&self.config.base_url).unwrap_or(rate);
-                self.models.observe(model, |e| e.record_line(rate));
+                self.models.keep_line(&req.model, rate);
             }
             response
         } else {
-            self.answered(post(headers.clone()).body(bytes), attempt, || None).await?.map_err(failed)?
+            self.answered(post(headers.clone()).body(bytes).send(), attempt, Some(url), || None).await?.map_err(failed)?
         };
+        self.ahead.heard(url, Duration::from_millis(attempt.waited.load(Ordering::SeqCst)));
         // A measured body cannot be sent on to another address by itself.
         if matches!(response.status().as_u16(), 307 | 308) {
-            response = self.answered(post(headers).json(body), attempt, || None).await?.map_err(failed)?;
+            response = self.answered(post(headers).json(body).send(), attempt, Some(url), || None).await?.map_err(failed)?;
         }
         mark_reached(&self.config.base_url);
         let status = response.status();
@@ -1782,24 +1906,81 @@ impl ProviderClient {
         Ok(response)
     }
 
+    /// How long the answer to a request that set out early may take before
+    /// its line counts as dead: far longer than sending and reading all of it
+    /// anew would. `None` while nothing is known of either.
+    fn early_limit(&self, url: &str, req: &ChatRequest, bytes: usize) -> Option<Duration> {
+        let line = bytes as f64 / self.pace()?.max(1.0);
+        let speed = self.models.pending(&req.model).and_then(|seen| seen.reading()).or(self.profile(&req.model).profile.speed.prefill_tps);
+        let reading = speed.filter(|speed| *speed > 0.0).map(|speed| crate::agent::estimate_tokens(&req.system, &req.messages) as f64 / speed);
+        let long = |seconds: f64| Duration::from_secs_f64(seconds.clamp(0.0, 1e6));
+        self.ahead.patience(url, long(line), reading.map(long), self.retry.quiet)
+    }
+
+    /// Bytes a second to the server, once large requests have shown it.
+    fn pace(&self) -> Option<f64> {
+        self.ahead.pace_in_tests().or_else(|| crate::tools::picture::pace(&self.config.base_url))
+    }
+
+    /// `req` is being answered: what the request after it begins with goes
+    /// out now, where the line is slow (see [`ahead`]). It is built like any
+    /// other, from a history with one more step whose content is left open.
+    fn begin_next(&self, url: &str, req: &ChatRequest, opts: CallOptions, resolved: &crate::models::Resolved, attempt: &Attempt) {
+        let Some(talk) = attempt.talk else { return };
+        let server = &self.config.base_url;
+        let Some(pace) = self.pace().filter(|pace| attempt.sent.load(Ordering::SeqCst) as f64 >= pace * ahead::WORTH) else { return };
+        let Ok(headers) = self.headers() else { return };
+        let mut next = req.clone();
+        let open = "open".to_string();
+        next.messages.push(Message::assistant_blocks(vec![Block::ToolUse { id: open.clone(), name: open.clone(), input: json!({}) }]));
+        next.messages.push(Message::user_blocks(vec![Block::ToolResult { tool_use_id: open.clone(), content: open, is_error: false }]));
+        let opts = CallOptions { effort: resolved.profile.effort.step(true), no_thought: false, ..opts };
+        let body = match self.config.protocol {
+            Protocol::Anthropic => {
+                let mut body = self.anthropic_body(&next, opts, resolved).0;
+                self.leave_out_moved_thinking(&mut body, &next.messages);
+                body
+            }
+            Protocol::Openai => self.openai_body(&next, opts, resolved).0,
+        };
+        let Some(start) = ahead::beginning(&body, 2) else { return };
+        let (to, models, model) = (server.clone(), self.models.clone(), req.model.clone());
+        let measured = move |rate: f64| {
+            crate::tools::picture::line(&to, rate);
+            let rate = crate::tools::picture::pace(&to).unwrap_or(rate);
+            models.keep_line(&model, rate);
+        };
+        *attempt.next.lock().unwrap() = self.ahead.begin(&self.client(), talk, url, headers, start, pace, std::sync::Arc::new(measured));
+    }
+
     /// Send, and wait for the server to begin its answer: as long as it
     /// takes, unless this server is known to begin soon. `moved` is when the
-    /// last of the request went out.
-    async fn answered(&self, request: reqwest::RequestBuilder, attempt: &Attempt, moved: impl Fn() -> Option<std::time::Instant>) -> Result<reqwest::Result<reqwest::Response>> {
+    /// last of the request went out. What is unfinished at `url` makes way
+    /// for a request that waits long: the server may take one at a time.
+    async fn answered<T>(&self, sending: impl std::future::Future<Output = T>, attempt: &Attempt, url: Option<&str>, moved: impl Fn() -> Option<std::time::Instant>) -> Result<T> {
         let began = std::time::Instant::now();
         let since = || moved().unwrap_or(began);
         let patience = self.models.signs().patience(silence::At::Before, self.retry.quiet, attempt.gone).unwrap_or(self.retry.stall);
-        let sending = request.send();
         tokio::pin!(sending);
+        let (mut look, mut made_way) = (began + ahead::IN_THE_WAY, None);
         loop {
             tokio::select! {
                 biased;
                 answer = &mut sending => {
+                    if let (Some(url), Some(at)) = (url, made_way) {
+                        self.ahead.answered_after(url, std::time::Instant::now() - at);
+                    }
                     attempt.waited.store(since().elapsed().as_millis() as u64, Ordering::SeqCst);
                     return Ok(answer);
                 }
+                _ = tokio::time::sleep_until(look.into()), if url.is_some() && made_way.is_none() => {
+                    let now = std::time::Instant::now();
+                    made_way = url.filter(|url| self.ahead.make_way(url)).map(|_| now);
+                    look = now + Duration::from_secs(1);
+                }
                 _ = tokio::time::sleep_until((since() + patience).into()) => if since().elapsed() >= patience {
                     attempt.silent.store(true, Ordering::SeqCst);
+                    self.leave_connections();
                     return Err(silence::gone(patience).into());
                 }
             }
@@ -1819,7 +2000,8 @@ impl ProviderClient {
         *attempt.added.lock().unwrap() = fields;
         self.before_send(&req.model, opts, &body);
         let url = self.endpoint();
-        let response = self.send_stream_request(&url, &body, &req.model, attempt).await?;
+        let response = self.send_stream_request(&url, &body, req, attempt).await?;
+        self.begin_next(&url, req, opts, &resolved, attempt);
         let mut reply = self.read_reply(response, AnthropicReply::new(&req.model, resolved.profile.calls.repair), None, &req.model, attempt, on_delta).await;
         if let Some(reply) = attempt.left.lock().unwrap().as_mut().or(reply.as_mut().ok()) {
             note_what_it_followed(&mut reply.content, before);
@@ -1843,7 +2025,7 @@ impl ProviderClient {
             let room = ollama::room(&format!("{root} {}", req.model), ollama::need(&body), resolved.profile.limits.window());
             let body = ollama::body(&body, room);
             self.before_send(&req.model, opts, &body);
-            match self.send_stream_request(&format!("{root}/api/chat"), &body, &req.model, attempt).await {
+            match self.send_stream_request(&format!("{root}/api/chat"), &body, req, attempt).await {
                 Ok(response) => return self.read_reply(response, grammar, Some(ollama::Lines::default()), &req.model, attempt, on_delta).await,
                 // Also its answer for a model it does not have: the other
                 // address says that then.
@@ -1856,7 +2038,8 @@ impl ProviderClient {
         }
         self.before_send(&req.model, opts, &body);
         let url = self.endpoint();
-        let response = self.send_stream_request(&url, &body, &req.model, attempt).await?;
+        let response = self.send_stream_request(&url, &body, req, attempt).await?;
+        self.begin_next(&url, req, opts, &resolved, attempt);
         self.read_reply(response, grammar, None, &req.model, attempt, on_delta).await
     }
 
@@ -1951,7 +2134,7 @@ impl ProviderClient {
         let url = self.config.models_endpoint();
         let headers = self.headers()?;
         let response = self
-            .client
+            .client()
             .get(&url)
             .headers(headers)
             .send()
@@ -2177,6 +2360,7 @@ fn parse_anthropic_message(value: &Value) -> Result<LlmResponse> {
         usage,
         model: String::new(),
         timings: None,
+        late: 1.0,
     })
 }
 
@@ -2248,6 +2432,7 @@ fn parse_openai_completion_with(value: &Value, repair: bool) -> Result<LlmRespon
         usage,
         model: String::new(),
         timings: None,
+        late: 1.0,
     })
 }
 
@@ -3527,6 +3712,18 @@ mod tests {
         drop_older_images(&mut rewritten, 50_000, &Keep::Most, usize::MAX);
         assert_eq!(pictures(&rewritten).count(), 72);
         assert!(matches!(&rewritten[1].content[..], [Block::ToolResult { content, .. }] if content.contains("You saw this picture (r0.png)") && !content.contains("below")));
+
+        // What was said on seeing it stays with it, a thought where nothing
+        // was said, and nothing is made up where there is neither.
+        let mut told = looks(80, 1_012);
+        for (i, block) in [Block::Text { text: "The roof is\n too flat.".into() }, Block::Thinking { thinking: "Door is fine.".into(), signature: None, field: None, raw: None }].into_iter().enumerate() {
+            told[2 * i + 2].content.insert(0, block);
+        }
+        drop_older_images(&mut told, 50_000, &Keep::Most, usize::MAX);
+        let note = |i: usize| if let Block::ToolResult { content, .. } = &told[i].content[0] { content.clone() } else { String::new() };
+        assert!(note(1).ends_with("[What you said on seeing it: The roof is too flat.]"), "{}", note(1));
+        assert!(note(3).ends_with("[What you said on seeing it: Door is fine.]"), "{}", note(3));
+        assert!(note(5).contains("You saw this picture") && !note(5).contains("What you said"), "{}", note(5));
 
         let messages = looks(6, 1_012);
         let render = shape::Render { image_tokens: 8_000, ..shape::Render::plain(false, true) };
