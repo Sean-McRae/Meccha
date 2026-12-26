@@ -8,8 +8,8 @@
   const me = {
     waiting: () => q.length,
     // A frame already on its way when the hold came is the first of the `n`.
-    step: (n) => new Promise((done) => { clearTimeout(let_go); let first = !q.length; const go = () => real((t) => { if (n-- > 0) { if (!first) run(t); first = false; go(); } else done(q.length); }); go(); }),
-    // Soon, unless it is put to rest or drawn from before that.
+    step: (n) => new Promise((ok) => { const done = (x) => { if (soon) me.ease(); ok(x); }, soon = let_go; clearTimeout(let_go); let_go = 0; let first = !q.length; const go = () => real((t) => { if (n-- > 0) { if (!first) run(t); first = false; go(); } else done(q.length); }); go(); }),
+    // Soon, unless it is put to rest before that.
     ease: () => { let_go = setTimeout(() => w[K] === me && !me.resting && me.release(), 200); },
     release: () => { Object.defineProperty(w, 'requestAnimationFrame', own.requestAnimationFrame); Object.defineProperty(w, 'cancelAnimationFrame', own.cancelAnimationFrame);
       delete w[K]; const l = q; q = []; for (const [, f] of l) real(f); } };
