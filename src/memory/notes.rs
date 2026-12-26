@@ -399,7 +399,7 @@ pub fn guard_write(writer: &Writer<'_>, path: &Path, old: Option<&str>, new: &st
         _ => new.to_string(),
     };
     if mp.scope == Scope::Global {
-        notes.push("Global memory is for user preferences and machine facts only; project facts belong in the project's .meccha/memory/.".to_string());
+        notes.push("Global memory is for user preferences and machine facts only; project facts belong in the project's memory directory.".to_string());
     }
     allow(content, notes)
 }

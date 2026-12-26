@@ -7,10 +7,10 @@
 //! cannot resolve as an explicit open question. It never adds scope: a small
 //! ask stays one sentence, only a big or many-part ask gets a list.
 //!
-//! The agent always receives the original verbatim next to the polished text
-//! (see [`original_block`]), so nothing the person wrote is lost. Any failure
-//! (error, timeout, an answer that drops a detail or balloons) sends the
-//! original unchanged.
+//! What the person typed is what is sent, stored, shown and rewound to; the
+//! rewording only goes along with it for the agent (see [`reading_block`]).
+//! Any failure (error, timeout, an answer that is no rewording: one that
+//! drops a detail, balloons, argues or asks back) leaves it out.
 //!
 //! [`polish_message`] is the one entry point for every caller: the composer,
 //! and what is typed while an agent works ([`PolishKind::Steer`]). It uses
@@ -176,8 +176,11 @@ pub enum PolishOutcome {
     /// The model judged the message already clear.
     Unchanged,
     Skipped(Skip),
-    /// Error, timeout or a rejected answer: the original is sent.
+    /// Timeout or a rejected answer: the original is sent.
     Failed(String),
+    /// The server refused the call. The original is sent, and that call says
+    /// what is wrong.
+    Refused(String),
 }
 
 impl PolishOutcome {
@@ -265,6 +268,16 @@ pub fn looks_clean(text: &str) -> bool {
         .all(|sentence| sentence.split_whitespace().count() <= 35)
 }
 
+/// A few plain words: nothing in them to put in order. Whether they need the
+/// model cannot be asked of the model, that call is the wait being saved. The
+/// numbers are a judgement, not a measurement: three words name a thing and
+/// what to do with it, and 24 characters is about as much in writing without
+/// spaces. Being wrong is cheap: the words reach the agent as typed, as they
+/// do beside every polished prompt.
+fn is_brief(text: &str) -> bool {
+    text.chars().count() <= 24 && text.split_whitespace().count() <= 3 && !words(text).iter().any(|w| SLANG.contains(&w.as_str()) || VAGUE.contains(&w.as_str()))
+}
+
 /// Whether to send `text` as typed without asking the model, and why.
 pub fn skip_reason(text: &str, kind: PolishKind) -> Option<Skip> {
     let trimmed = text.trim();
@@ -282,7 +295,7 @@ pub fn skip_reason(text: &str, kind: PolishKind) -> Option<Skip> {
     if lowered.is_empty() || REPLIES.contains(&lowered.as_str()) || lowered.chars().all(|c| c.is_ascii_digit() || c.is_whitespace()) {
         return Some(Skip::Reply);
     }
-    if kind != PolishKind::PlainSummary && looks_clean(trimmed) {
+    if kind != PolishKind::PlainSummary && (looks_clean(trimmed) || is_brief(trimmed)) {
         return Some(Skip::Clean);
     }
     None
@@ -327,7 +340,8 @@ pub fn task_scale(text: &str) -> Scale {
 pub fn word_budget(text: &str) -> usize {
     let count = words(&prose(text)).len();
     match task_scale(text) {
-        Scale::Small => 40,
+        // A word or two does not become a paragraph.
+        Scale::Small => (12 + count * 3).min(40),
         Scale::Medium => (count * 3 / 2).clamp(80, 200),
         Scale::Large => (count * 6 / 5).clamp(150, 450),
     }
@@ -466,6 +480,34 @@ fn file_kinds(cwd: &Path) -> Vec<String> {
     let mut kinds: Vec<(usize, String)> = kinds.into_iter().map(|(kind, count)| (count, kind)).collect();
     kinds.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     kinds.into_iter().take(6).map(|(count, kind)| format!("{count} {kind}")).collect()
+}
+
+/// Whether a reply argues about the message, or asks back: it puts more
+/// questions than the message has sentences to be questions, or goes on
+/// after a question the message did not ask. The lines for open questions
+/// at its end are apart from this.
+fn talks_back(message: &str, reply: &str) -> bool {
+    // Where a sentence ends, not in an address or a pattern.
+    let ends = |text: &str| -> Vec<usize> {
+        let marks = text.char_indices().filter(|(_, c)| ['?', '？', '؟'].contains(c)).map(|(at, c)| (c, at + c.len_utf8()));
+        marks.filter(|(c, after)| *c == '？' || text[*after..].chars().next().is_none_or(char::is_whitespace)).map(|(_, after)| after).collect()
+    };
+    let body: Vec<&str> = reply.lines().map(str::trim).filter(|l| !l.is_empty() && !l.to_ascii_lowercase().starts_with("open question")).collect();
+    let body = body.join(" ");
+    let (asked, asks) = (ends(message).len(), ends(&body));
+    asks.len() > asked.max(1) || asked == 0 && asks.first().is_some_and(|at| !body[*at..].trim().is_empty())
+}
+
+/// A number the rewrite brings that neither the message nor the context has:
+/// an answer worked out, not a rewording. A message without digits may have
+/// spelled its numbers.
+fn invented_number(rewrite: &str, message: &str, context: &str) -> Option<String> {
+    let numbers = |text: &str| -> Vec<String> { text.split(|c: char| !c.is_ascii_digit()).filter(|n| n.len() > 1).map(str::to_string).collect() };
+    if !message.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let known = numbers(&format!("{message}\n{context}"));
+    numbers(rewrite).into_iter().find(|n| !known.contains(n))
 }
 
 /// A file the rewrite names that neither the message nor the context does.
@@ -646,15 +688,23 @@ pub fn accept_reply(held: &str, blocks: &[String], reply: &str, kind: PolishKind
     if bare.eq_ignore_ascii_case("unchanged") {
         return Ok(None);
     }
+    // `{}` or another bare value where a sentence was asked for.
+    let is_data = |text: &str| serde_json::from_str::<serde_json::Value>(text).is_ok();
+    if !text.chars().any(char::is_alphabetic) && held.chars().any(char::is_alphabetic) || is_data(&text) && !is_data(held) {
+        return Err("the model returned no rewrite".to_string());
+    }
     if kind != PolishKind::PlainSummary {
         let budget = word_budget(held);
         let count = words(&prose(&text)).len();
         if count > budget * 2 && count > words(held).len() * 2 {
             return Err(format!("the rewrite grew to {count} words for a {}-word message", words(held).len()));
         }
+        let reply_prose = prose(&text);
+        if talks_back(held, &reply_prose) {
+            return Err("the reply discusses the message instead of rewording it".to_string());
+        }
         // Structure the message did not have: headings, or a list for a
         // small ask.
-        let reply_prose = prose(&text);
         let prose_lines: Vec<&str> = reply_prose.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
         let had_headings = held.lines().any(|l| l.trim_start().starts_with("# ") || l.trim_start().starts_with("## "));
         if !had_headings && prose_lines.iter().any(|l| l.starts_with("# ") || l.starts_with("## ") || l.starts_with("### ")) {
@@ -735,11 +785,14 @@ pub async fn polish_with(
     let options = crate::models::side::separate_options(None);
     match tokio::time::timeout(timeout, provider.stream_with_options(&request, options, &|_| {}, &|_| {})).await {
         Err(_) => PolishOutcome::Failed(format!("no answer in {}s", timeout.as_secs())),
-        Ok(Err(err)) => PolishOutcome::Failed(short_error(&err)),
+        Ok(Err(err)) => PolishOutcome::Refused(short_error(&err)),
         Ok(Ok(response)) => match accept_reply(&held, &blocks, &response.text(), kind) {
             Ok(Some(polished)) => match invented_file(&polished, text, context) {
                 Some(file) => PolishOutcome::Failed(format!("the rewrite named {file}, which you did not")),
-                None => PolishOutcome::Polished { polished },
+                None => match invented_number(&polished, text, context) {
+                    Some(number) => PolishOutcome::Failed(format!("the rewrite brought in {number}, which you did not write")),
+                    None => PolishOutcome::Polished { polished },
+                },
             },
             Ok(None) => PolishOutcome::Unchanged,
             Err(reason) => PolishOutcome::Failed(reason),
@@ -791,7 +844,7 @@ async fn polish_message_unboxed(
         Some(choice) => runtime.model_for(Some(choice)),
         None => session_model.to_string(),
     };
-    let context = context_from(&runtime.cwd, recent);
+    let context = format!("{}{}", crate::memory::pointers::for_side(&runtime.cwd, &runtime.config_dir, text, !recent.is_empty()), context_from(&runtime.cwd, recent));
     // Nothing waits for a steer's rewording, so it may take its time.
     let timeout = if kind == PolishKind::Steer { settings.timeout.max(STEER_TIMEOUT) } else { settings.timeout };
     polish_with(&runtime.provider, &model, kind, text, &context, timeout).await
@@ -815,21 +868,11 @@ pub fn beside_the_work(runtime: &Runtime, session_model: &str) -> bool {
 pub fn recent_of(messages: &[Message]) -> Vec<Message> {
     let kept = |b: &Block| matches!(b, Block::Text { .. } | Block::ToolUse { .. } | Block::ToolResult { is_error: true, .. });
     let from = messages.len().saturating_sub(24);
-    messages[from..].iter().map(|m| Message { role: m.role.clone(), content: m.content.iter().filter(|b| kept(b)).cloned().collect() }).collect()
+    messages[from..].iter().map(|m| Message { role: m.role.clone(), content: m.content.iter().filter(|b| kept(b)).cloned().collect(), said: m.said.clone() }).collect()
 }
 
-/// The block that carries the original next to a polished prompt. It opens
-/// with a tag, so `Message::prompt_text` (titles, rewind) shows the
-/// polished text.
-pub fn original_block(original: &str) -> String {
-    format!(
-        "<original_message>\n{}\n</original_message>\nThe message above was rewritten for clarity by Meccha's prompt polish; this is what the person actually typed. Where the two differ, the original is what they meant.",
-        original.trim()
-    )
-}
-
-/// The block that carries the rewording of a message typed while the agent
-/// works. That message is delivered in the person's own words.
+/// The block that carries the rewording of a message. The message itself is
+/// delivered in the person's own words.
 pub fn reading_block(polished: &str) -> String {
     format!(
         "<reworded_message>\n{}\n</reworded_message>\nThe message the user just sent, reworded for clarity by Meccha's prompt polish. Where the two differ, the user's own words are what they meant.",
@@ -889,6 +932,9 @@ mod tests {
             Some(Skip::Clean)
         );
         assert_eq!(skip_reason(&"x".repeat(MAX_POLISH_CHARS + 1), PolishKind::Prompt), Some(Skip::Large));
+        for brief in ["hello", "hi there", "guten morgen", "what is rust"] {
+            assert_eq!(skip_reason(brief, PolishKind::Prompt), Some(Skip::Clean), "{brief}");
+        }
     }
 
     #[test]
@@ -930,6 +976,9 @@ mod tests {
         let tiny = "fix teh typo in readme its recieve";
         let spec = "## Goal\nFix the typo.\n## Requirements\n".to_string() + &"- Make sure every word in the README is checked and spelled correctly according to a style guide.\n".repeat(8);
         assert!(accept_reply(tiny, &[], &spec, PolishKind::Prompt).unwrap_err().contains("grew"));
+        for empty in ["{}", "[]", "null", "...", "```json\n{}\n```", "{\"rewrite\": \"\"}"] {
+            assert!(accept_reply(tiny, &[], empty, PolishKind::Prompt).is_err(), "{empty}");
+        }
         let good = accept_reply(tiny, &[], "Fix the misspelling \"recieve\" in the README.", PolishKind::Prompt).unwrap();
         assert_eq!(good.as_deref(), Some("Fix the misspelling \"recieve\" in the README."));
         // A long many-part ask may take a structured, longer translation.
@@ -960,7 +1009,6 @@ mod tests {
         assert!(request.tools.is_empty());
         let steer = build_request("m", PolishKind::Steer, "no not like that do the other one", &context);
         assert!(steer.messages[0].text().contains("Keep it a steer"));
-        assert!(original_block("fix teh parser").contains("<original_message>\nfix teh parser\n</original_message>"));
     }
 
     /// A live trial: "make the stats thing better its kinda bad" in a repo
@@ -995,6 +1043,13 @@ mod tests {
         assert!(accept_reply(slop, &[], &creep, PolishKind::Prompt).unwrap_err().contains("grew"));
         let headed = "## Task\nImprove stats.py.";
         assert!(accept_reply(slop, &[], headed, PolishKind::Prompt).unwrap_err().contains("headings"));
+        // Thinking about the message, or a question back, is no rewording.
+        let argues = "Continue counting from 58 through 40? No: the person wants the count to stop at 40, which is already passed.";
+        assert!(accept_reply("go on, but only until 40", &[], argues, PolishKind::Prompt).unwrap_err().contains("discusses"));
+        assert_eq!(invented_number(argues, "go on, but only until 40", "assistant: 1 to 57").as_deref(), Some("58"));
+        assert!(accept_reply("why", &[], "Why did you shorten the list? Is the person asking for the reasons?", PolishKind::Prompt).is_err());
+        assert!(accept_reply("why", &[], "Why did you shorten the list to three animals?", PolishKind::Prompt).unwrap().is_some());
+        assert!(accept_reply("why", &[], &"because the list was long and ".repeat(6), PolishKind::Prompt).unwrap_err().contains("grew"));
         // An open question does not count against a small ask.
         let asked = "Improve stats.py within its existing functions.\nOpen question: Is \"bad\" about wrong results or about readability?";
         assert!(accept_reply(slop, &[], asked, PolishKind::Prompt).unwrap().is_some());
@@ -1176,8 +1231,8 @@ mod tests {
     async fn errors_and_timeouts_send_the_original() {
         let server = MockServer::start(vec![Reply::Status { code: 401, headers: vec![], body: "{\"error\":{\"message\":\"bad key\"}}".into() }]).await;
         let outcome = polish_with(&client(&server.url), "test", PolishKind::Prompt, "make it better", "", Duration::from_secs(5)).await;
-        assert!(matches!(outcome, PolishOutcome::Failed(_)), "{outcome:?}");
-        assert!(sent_as_typed_note(&outcome).unwrap().starts_with("Sent as typed · polish failed"));
+        assert!(matches!(outcome, PolishOutcome::Refused(_)), "{outcome:?}");
+        assert_eq!(sent_as_typed_note(&outcome), None, "the request's own call says it");
         // A server that never answers: the timeout wins.
         let silent = MockServer::start(vec![Reply::Hangup]).await;
         let outcome = polish_with(&client(&silent.url), "test", PolishKind::Prompt, "make it better", "", Duration::from_millis(300)).await;

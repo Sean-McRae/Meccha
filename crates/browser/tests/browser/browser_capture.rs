@@ -990,3 +990,89 @@ async fn align_finds_known_offsets() {
         (json!(0), json!(183), json!(65.29))
     );
 }
+
+// ---------------------------------------------------------------------------
+// The same moment of a page that moves by itself
+
+/// A page that never stands still: chance, a clock, a style that moves.
+fn restless(ink: &str, more: &str) -> String {
+    format!(
+        "<!doctype html><style>body{{margin:0;background:#123}}#m{{position:absolute;top:500px;width:60px;height:60px;background:#0af;animation:go 2s linear infinite}}\
+         @keyframes go{{to{{transform:translateX(900px)}}}}#lamp{{position:absolute;left:1000px;top:600px;width:40px;height:40px;background:{ink}}}</style>\
+         <canvas id=c width=1200 height=480></canvas><div id=m></div><div id=lamp></div><script>\
+         const x=c.getContext('2d'),p=[...Array(80)].map(()=>[Math.random()*1200,Math.random()*480,30+Math.random()*200]);let last=performance.now();\
+         function f(t){{const d=(t-last)/1000;last=t;x.fillStyle='#123';x.fillRect(0,0,1200,480);x.fillStyle='#fff';for(const q of p){{q[0]=(q[0]+q[2]*d)%1200;x.fillRect(q[0],q[1],9,9)}}\
+         x.font='30px sans-serif';x.fillText(new Date().toISOString(),20,40);requestAnimationFrame(f)}}requestAnimationFrame(f);{more}</script>"
+    )
+}
+
+/// The box of what differs between two pictures.
+fn apart(a: &str, b: &str) -> Option<[u32; 4]> {
+    let (a, b) = (open(a).rgb(), open(b).rgb());
+    assert_eq!((a.width, a.height), (b.width, b.height));
+    let mut found: Option<[u32; 4]> = None;
+    for y in 0..a.height {
+        for x in 0..a.width {
+            if rgb_at(&a, x, y).iter().zip(rgb_at(&b, x, y)).any(|(p, q)| p.abs_diff(q) > 12) {
+                let [x0, y0, x1, y1] = found.unwrap_or([x, y, x, y]);
+                found = Some([x0.min(x), y0.min(y), x1.max(x), y1.max(y)]);
+            }
+        }
+    }
+    found
+}
+
+fn path_in(body: &Value) -> &str {
+    body["path"].as_str().unwrap_or_else(|| panic!("{body}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moving_page_looked_at_again_shows_the_same_moment() {
+    let Some(chrome) = chrome() else { return };
+    let d = Daemon::start(&chrome, BTreeMap::new()).await;
+    let work = tempfile::tempdir().unwrap();
+    let file = work.path().join("index.html");
+    let url = format!("file://{}", file.display());
+    let root = std::fs::canonicalize(work.path()).unwrap();
+    meccha_browser::net::files::allow(&d.state, Arc::new(move |p| p.starts_with(&root)));
+    let look = async |page: String, wait: u64, q: &[(&str, &str)]| {
+        std::fs::write(&file, page).unwrap();
+        d.page.navigate(&url).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+        d.shot(q).await
+    };
+    let first = look(restless("#c33", ""), 300, &[]).await;
+    assert!(first["at"].as_str().is_some_and(|s| s.contains("clock held")) && path_in(&first).contains("-at"), "{first}");
+    // Nothing was changed: nothing differs, however long the page ran.
+    let again = look(restless("#c33", ""), 900, &[]).await;
+    assert_eq!((apart(path_in(&first), path_in(&again)), &again["at"]), (None, &first["at"]));
+    // One thing was changed: that and nothing else differs.
+    let lamp = look(restless("#3c3", ""), 0, &[]).await;
+    let [x0, y0, x1, y1] = apart(path_in(&first), path_in(&lamp)).expect("a lamp of another colour");
+    assert!(x0 >= 998 && y0 >= 598 && x1 <= 1041 && y1 <= 641, "{x0} {y0} {x1} {y1}");
+    // Another moment for who asks for one, and the page itself.
+    let later = look(restless("#3c3", ""), 0, &[("at", "3")]).await;
+    assert!(later["at"].as_str().is_some_and(|s| s.starts_with("3 s")) && apart(path_in(&lamp), path_in(&later)).is_some(), "{later}");
+    let real = look(restless("#3c3", ""), 0, &[("at", "now")]).await;
+    assert!(real.get("at").is_none() && path_in(&real).contains("-moving"), "{real}");
+    // What keeps a time of its own cannot be held, and that is said.
+    let own = "const k=new Worker(URL.createObjectURL(new Blob(['setInterval(()=>postMessage(1),20)'])));k.onmessage=()=>{};";
+    let own = look(restless("#3c3", own), 300, &[]).await;
+    assert!(own.get("at").is_none() && own["moves"].as_str().is_some_and(|s| s.contains("by itself")) && path_in(&own).contains("-moving"), "{own}");
+    // Neither is one that is too slow to say what it does: no moment, no number.
+    let slow = "(function g(){const e=performance.now()+5000;while(performance.now()<e);requestAnimationFrame(g)})()";
+    let slow = look(restless("#3c3", slow), 0, &[]).await;
+    assert!(slow.get("at").is_some() || slow.get("moves").is_some(), "{slow}");
+    // One that works until so much time has gone by does not wait for ever.
+    let slices = "(function g(){const e=performance.now()+8,d=Date.now()+8;while(performance.now()<e||Date.now()<d);requestAnimationFrame(g)})()";
+    let one = look(restless("#3c3", slices), 0, &[("at", "2")]).await;
+    let two = look(restless("#3c3", slices), 300, &[("at", "2")]).await;
+    assert!(one["at"].as_str().is_some_and(|s| s.starts_with("2 s")), "{one}");
+    assert_eq!(apart(path_in(&one), path_in(&two)), None);
+    // A page that stands still is taken as it always was.
+    std::fs::write(work.path().join("quiet.html"), "<!doctype html><h1>Quiet</h1>").unwrap();
+    d.page.navigate(&url.replace("index", "quiet")).await.unwrap();
+    let still = d.shot(&[]).await;
+    assert!(still.get("at").is_none() && still.get("moves").is_none(), "{still}");
+    d.stop().await;
+}

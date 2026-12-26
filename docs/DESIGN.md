@@ -751,11 +751,14 @@ never a guess.
   `⎿  Polished · Improve the error messages in src/cli.rs: …` (at most six
   rows, then `… +N lines (ctrl+o to expand)`). Skips and `UNCHANGED`
   answers print nothing.
-- The agent receives the polished text and, as a second block, the original
-  verbatim in `<original_message>`, with a note that the original is what
-  the person meant. Titles and `/rewind` read the polished text
-  (`Message::prompt_text` skips the tagged block); ↑ history keeps what was
-  typed. The transcript viewer shows both.
+- What was typed is what is sent, stored, shown, resumed, named in the title
+  and rewound to. The rewording goes along as a second block for the agent,
+  `<reworded_message>`, with a note that the person's own words count where
+  the two differ. (Up to 0.15 it was the other way round; such logs are read
+  the same way, `Message::typed_in_old_log`.)
+- An answer that is no rewording is dropped (`accept_reply`): one that argues
+  about the message or asks back (`talks_back`), brings in numbers nobody
+  wrote (`invented_number`), or makes a paragraph of a word.
 - Fenced code is held out of the translation (`[[code N]]`) and put back
   verbatim; paste chips stay collapsed while it runs and are expanded
   after. A code block or paste the reply dropped is put back after it, in
@@ -1291,8 +1294,8 @@ Two places, one list:
   `~/.config/meccha/MECCHA.md`) holds instructions people write: `/init`
   creates the project one, it is meant to be committed.
 - `.meccha/` is Meccha's private per-project state: `#` lessons
-  (`.meccha/memory/notes/feedback.md`), topic notes the model keeps
-  (`.meccha/memory/INDEX.md` loads; topics load on demand), skills, and
+  (`notes/feedback.md` in the memory store), topic notes the model keeps
+  (its `INDEX.md` loads; topics load on demand), skills, and
   subagent memory. When `.meccha/` exists inside a git work tree and
   nothing ignores it, Meccha adds `.meccha/` to the repository's
   `info/exclude` (found with `git rev-parse --git-path`, so subdirectories,
@@ -1309,8 +1312,8 @@ project (and the code) wins:
 - global `<config dir>/memory/` (`MECCHA_CONFIG_DIR` honoured): user
   preferences and machine facts only, plus `fieldnotes/` (domain knowledge
   from research, written by the FieldNotes tool; see Research);
-- project `.meccha/memory/`;
-- local `.meccha/memory.local/` (personal).
+- project: Meccha's own place for the folder, `<config dir>/projects/<folder>/notes-<hash>/memory/` (`memory::own`), and a `.meccha/memory/` the project brings along (written to only where git tracks it);
+- local: `memory.local/` beside it (personal).
 
 Inside a store:
 
@@ -1329,7 +1332,7 @@ Inside a store:
   `path@hash`), `derived_from`, `trust`, `status`. A note is `(stale?)` when
   a source changed or vanished since; notes `derived_from: [note:x]` a
   doubtful note are `(suspect)`. Trust only degrades: while web or MCP
-  content (WebFetch, WebSearch, MCP tools, `.meccha/research/`, curl/wget)
+  content (WebFetch, WebSearch, MCP tools, the research cache, curl/wget)
   is in the session, memory writes are `untrusted`; untrusted text is shown
   as quoted data.
 - registers: `questions.jsonl` (open, under_test, supported, refuted,
@@ -1379,7 +1382,7 @@ feedback are not listed). Falling out of the view never deletes anything.
 
 Tools: `MemorySearch` (read-only, parallel-safe, given to the read-only
 built-in agents) runs BM25 (k1 1.2, b 0.75) over episodes, notes,
-registers, inbox and `.meccha/research/`, plus the project's session logs
+registers, inbox and the research cache, plus the project's session logs
 with `scope: history`. Each file's documents and postings are cached by
 size and mtime (session logs are extended incrementally) and scoring walks
 the postings without copying the corpus. Long events and notes are indexed
@@ -1557,7 +1560,10 @@ tool result tells the model exactly how to get more.
   git status or ledger; the Agent tool's concurrency note is fixed the
   first time it is sent). History is append-only; only compaction and
   observation masking rewrite older messages. Thinking is replayed exactly
-  as received within the current tool loop (Anthropic's own API: always).
+  as received until the history is rewritten (Anthropic's own API: always).
+  A tool that comes with something begun in mid-session (`Talk`, `Board`)
+  is told of at the end of the history and called through ToolSearch; it
+  joins the list when the history is rewritten.
 - **Turn context.** Volatile state (today's date, the mission ledger, todos,
   tasks) goes out with the newest message when it changed, in a
   `<turn_context>` block, and is replayed there ever after
@@ -1699,7 +1705,7 @@ asks what sets the best of its kind apart; when that names a long list, a
 third shows the model its own list and asks what is missing from it, part by
 part, because what comes to mind first is not all it knows. It runs beside
 the searches for the first list, nobody waits for it, and what it adds goes
-to the work and to the check at the finish (`src/apart.rs`). Meccha runs the searches through
+to the work. Meccha runs the searches through
 the same permission check and hooks as any call of the model's
 (`guarded_call`), only when they are allowed without asking, and adds what
 they bring as untrusted data.
@@ -1722,6 +1728,24 @@ they bring as untrusted data.
   only what Read may open without asking, nothing named like a secret):
   asked without them, "our oldest customers" became old people, and a list
   of tablets was looked up in general.
+- No search the person did not ask for says anything of theirs
+  (`src/discreet.rs`). The side question says first whether the request is
+  about somebody's own life and lists the names, numbers and addresses that
+  are theirs; no search starts before that is known. But a promise of a model
+  is not the guard: every query of the look and of the methods goes out
+  through one function (`first_look::call`), and there
+  names (told by their shape, in any language that writes them with a
+  capital), figures, codes, passwords and whole sentences that stand in the
+  person's files, or in a request about their own life, are taken out of it;
+  what is left without a general meaning does not go. Where the model does
+  not say, the strict reading holds. For a personal request
+  only the searches it cannot do without go out, not those for how such a
+  thing is done well; mostly that is none. A name typed in small letters has no shape
+  and rests on the list alone.
+- What an earlier look found is offered first (`src/originals.rs`): the finds
+  are named in the side question, which picks one by its meaning, and it is
+  shown at once and without a search. Matching words found the same thing
+  only when it was asked for in the same words.
 - What the maker works with and what the person gets are two things, and the
   question keeps them apart: a request for something to write expenses in
   once became a command-line program because its tools were asked for in the
@@ -1731,12 +1755,13 @@ they bring as untrusted data.
 - Pictures that stay in sight to the end go along with every request, so each
   gets at most 336 KB and an opening message at most 1 MB
   (`tools::picture::{within, fit}`): a coarser JPEG first, then a smaller one,
-  and none is left out. The files on disk stay as they are.
+  and none is left out. The files on disk stay as they are. The picture of
+  any other tool gets a coarser JPEG in the same way (`picture::block`), but
+  keeps its size in pixels, because positions are read off it.
 - A model that feels sure still sees the real thing before it settles: work
-  that began without it is held before its second step, and an answer given
-  without it is held against it. Something made does not end before its
-  examples are there. All of this counts from the start of the look and ends
-  after 120 s, which is less than everybody used to wait.
+  that began without it is held before its second step, for 120 s from the
+  start of the look at most. An answer ends the work: what the look finds
+  after it is dropped.
 - For pictures the model points at the real ones on a numbered sheet, one
   better search is allowed when too few are, more of the same are taken from
   the page that had the best one, and `Compare` measures what they share. A
@@ -1744,8 +1769,8 @@ they bring as untrusted data.
   printed on ten things is one picture (`meccha_compare::originals`), shown by
   the copy with the most detail; sizes are judged against each other, never by
   a number, because a sprite is rightly small.
-- The judge holds the result against the examples of the first subject: what
-  people look at hardest.
+- Held beside the maker's own pictures (`src/look.rs`) are the examples of
+  the first subject: what people look at hardest.
 - `lookFirst: false` in the config turns it off.
 
 **Pictures (`src/research/pictures.rs`, `src/tools/pictures.rs`).** `pictures:
@@ -1784,18 +1809,19 @@ layer's inner detail is measured against the pieces of the real pictures,
 and the flat ones are named. The definition loads on
 demand (ToolSearch).
 
-**The blind judge (`src/judge.rs`).** The maker is a poor judge of a match:
-it knows what it meant. When a turn made something and the first look has at
-least three real examples of it, a fresh question goes out before the turn
-ends: a row of real ones with the result among them, unlabelled. A page or
-scene is opened in the browser and photographed first. If the odd one is
-found, the reasons go back as the next piece of work. Each new version is
-held against the best one so far, in both orders, and the best is kept as a
-copy; the work goes on for as long as it gets closer and ends after three
-versions in a row that do not. A version nobody picks out twice has passed,
-and that outcome is what lets its method be kept. The same small model that drew a flat figure picked
-it out three times of three and named what was flat, so the eye was there
-and only the way back was missing.
+**The first complete answer ends the work (`src/last_word.rs`).** Up to 0.15
+an answer was held against what Meccha had seen happen, a blind judge and a
+list of what the best have, and the model was asked once more. Laid side by
+side without names, the first answer was better in 17 of 18 pairs, and the
+checks took about as long again as the work. They are gone. A turn ends with an answer, and only with one: a
+reply given while a helper, a command or a monitor is awaited does not end it,
+nor does a call written down as text, nor a reply cut off at the output limit.
+What was said meanwhile gives way to the answer when it was only a word in
+between; a report stays, and what is said later comes behind it. The same
+holds for the two things that may come after an answer because the person
+asked for them, a Stop hook and the automatic review of a one-shot run. When
+the work breaks off after something was said, that is handed over with the
+names of the files changed since.
 
 **Methods (`src/memory/methods.rs`).** When a turn's checks settle and all
 pass, the harness writes down what it saw: the request, the steps in order,
@@ -1988,7 +2014,7 @@ contract (sources required, condensed rewrites).
   Documentation pages are probed once for `llms.txt` (site root, then the
   first path segment) and the note lists the index entries that best match
   the prompt.
-- **Cache.** `.meccha/research/` in a project (a directory with `.git` or
+- **Cache.** `research/` in Meccha's own place for a project (a directory with `.git` or
   `.meccha`), else `<session>/research/`. One pretty-printed JSON file per
   key, named `<readable-slug>-<fnv1a64>.json`, written atomically; a damaged
   file is a miss. `pages/` hold `url`, `final_url`, `fetched_at`,
@@ -2276,7 +2302,8 @@ killing one requires a reason.
 | `/mission config` | Question deadlines and the collective |
 | `/answer [Q1 answer]` | Answer waiting questions (a dialog, or inline); mid-turn too |
 | `/inbox` | Everything waiting for you, by mission and by what you do (see [`/inbox`](#inbox)) |
-| `/quick <request>` · `/btw <request>` | A side request: handled now, then the mission resumes |
+| `/quick <request>` · `/btw <request>` | A side request: handled now, then the work goes on |
+| `/rules [remove <number>]` | What you want kept to, in your own words, for every agent and after every compaction (`src/rules.rs`; config `standingRules`) |
 
 The workflow strip under the composer adds one line while anything waits
 is there to look at: `2 decided without you · /mission decisions`, or `2 to read ·
@@ -2324,8 +2351,7 @@ test more it hands over: what works, what does not, what was tried, and the
 best version put back if the workspace is worse. One that did nothing at all
 between the three is not asked further. `meccha daemon status` shows the same
 failure with its count, fresh starts, goals proven and the last progress. None
-of this runs outside a mission, where only one rule is new: the same failure
-under another command is held against the answer once, not each time.
+of this runs outside a mission.
 
 **What a mission needs from an absent user.** An approval is for what a call
 does: the same command under another description or time limit is the same
@@ -2414,7 +2440,7 @@ record (question, options, the probe matrix, each adviser's model, lens,
 choice, reasoning and checked claims, the audit's findings, decision,
 checkpoint, each rejected option with why, `one-way` or `two-way` door,
 blast radius) is in the ledger, in the decision register
-(`.meccha/memory/decisions/`, by `collective`, with `Door`, `Blast radius`
+(`decisions/` in the memory store, by `collective`, with `Door`, `Blast radius`
 and `## Rejected`), and in the question's thread with a `[Keep]` action and
 one `[Overrule → option]` per other option, for the user only. An answer
 from the user
@@ -3824,10 +3850,51 @@ harness's own records is never auto-allowed. One approval, a per-file
 user's bypass mode allows them as before. Writes are judged on the real
 path, through every symlink (dangling ones included).
 
-**Commands that only read.** The read-only classifier refuses what it
-cannot follow (brace expansion, nested shells through substitutions),
-denies options that run programs (`rg --pre/--hostname-bin`, `git
-ls-remote --upload-pack`, `sort -o`), and keeps git in the workspace's own
+Folders of this kind further down in the workspace count too, and so do
+`.husky`, the folder `core.hooksPath` names, and other agents' settings. In
+the sandbox the ones that exist are read-only for the command itself
+(`tools::sandbox::held`: mounts of its own on Linux, a rule in the macOS
+profile). Files that were not there cannot be held: one that names a program
+to run is renamed to `….set-aside` when the command ended, and an entry new
+in `.git/config` that is more than a note git keeps for itself (a remote, a
+branch) puts the old config back. A command whose every write is known
+(`echo`, `mkdir`, `rm`, redirections) holds nothing and costs nothing. Where the system gives no user
+namespaces, changed files are put back the same way. Git commands that
+change the checkout or the config may write what they are about. With
+another program in the same command (`git pull && make`) either may have
+written such a file, so tracked ones are compared when the command ended:
+one that says what the commit, the index or a stash of before holds stays, a
+merge under way too, and so does what an edit tool wrote meanwhile. Anything
+else is set aside, and what the checked-out commit has (or the user's own
+uncommitted text) stands there again. Untracked ones stay read-only. A
+program that commits its change passes. A git command alone is not compared
+and costs nothing more. Terminal and Monitor commands are looked at when
+they end, as Bash is.
+
+**Files from the network (`permissions::fetched`).** An allow rule for
+`bash` was given before the script was there. So the engine notes which files
+a command saves from the network (`curl -o`, `wget`, a redirection, `tee`)
+and follows them through `cp` and `mv`. The first command that starts one, by
+path, name or interpreter, asks and names the address; once it ran it is not
+new any more, until it is fetched again. Only in default and acceptEdits,
+only where somebody can answer, and not where the sandbox lets the command
+run. Unpacked archives, clones and package managers are not followed: that is
+everyday installing. Of 286 everyday commands and 27 ways to install
+something, for a user who allowed all of Bash, three ask: those that save an
+installer and run it.
+
+**What a command reaches (`shell::reach`).** One place works out what a
+command reads, writes, deletes and runs, and in which folder, through `cd`
+in any form, variables, loops, globs, substitutions and nested shells. What
+it cannot follow stays unknown, and unknown asks. The read-only check,
+acceptEdits, protected paths, rules and the check for catastrophic deletes
+all ask it (`permissions::reached`), so they judge resolved paths, not
+spellings. It reads the command, not the programs: what a script does once
+it runs is for the sandbox.
+
+**Commands that only read.** Each program has a list of the options known
+to only read; any other, an abbreviation included, asks. The classifier
+refuses what it cannot follow, and keeps git in the workspace's own
 repository (`-C`, `--git-dir`, `--work-tree`, `cd elsewhere && git`).
 Auto-allowed runs get environment overrides so a repository's config cannot
 turn them into running a program: `core.fsmonitor`, `core.hooksPath`,
@@ -3858,11 +3925,22 @@ shell environment as `MECCHA_CANARY_TOKEN`; nothing legitimate sends it, so
 the gate seeing it means injected content is collecting secrets.
 
 **Recovery (`security::rewind`).** Before a shell command that may change
-files, the workspace's files (ignored ones skipped; at most 5,000 files,
-4 MB each, 64 MB new content per snapshot, incremental and deduplicated)
-are snapshotted into the session directory; afterwards each file it
-changed, created or deleted is an ordinary checkpoint, so `/rewind` and
-`/undo` undo shell changes like edits. `meccha daemon freeze` (the same as
+files, what the workspace's files hold (at most 5,000, and 2,000 that git
+ignores) is kept in the session directory: small ones as copies, stored once
+and 64 MB new per snapshot, bigger ones as copies while that lasts and else as
+a second name for the same file (a hard link, dropped after the command).
+Afterwards each file the command changed, created or deleted is an ordinary
+checkpoint, so `/rewind` and `/undo` undo shell changes like edits, folders it
+made and permissions included. Of an ignored folder what was deleted comes
+back; what a command wrote over in it stays, and is named. A file that was
+ignored or not looked at before never counts as new, so undoing never deletes
+it. What cannot be brought back
+(a file of over 64 MB written over in place, a link, a crowded ignored folder,
+what a background command did) is an entry with `lost` set, and undoing names
+it with the reason, to the person and to the model. Entries marked `aside` are
+only such news: `/undo` does not count them. A session keeps at most 1 GB of
+big files and at most a tenth of the free disk, so deleting them still frees the disk.
+`meccha daemon freeze` (the same as
 `daemon pause`) stops every mission at once; `daemon resume all` brings
 back what it paused (never one cancelled since), and both are audited.
 
@@ -4003,7 +4081,10 @@ the profile's `default_output` (≤ `max_output`, ≤ half the window) unless
   (`reasoning.replay`: `current_loop`, `all`, `until_compaction`). With
   `current_loop` a new prompt takes the last loop's reasoning out of what
   the server has read, so it reads that loop again; the other two avoid it
-  where the server's template takes old reasoning back. Signed thinking the
+  where the server's template takes old reasoning back, and
+  `until_compaction` is the default for servers nothing is known of
+  (measured on a local Qwen: 749 instead of 5,453 tokens to read at the next
+  prompt). Signed thinking the
   server points at in a 400 (it can be bound to all that came before it) is
   left out from then on, and later thinking still goes back. Inline
   `<think>` (or Harmony analysis) text is shown as thinking while it
@@ -4016,11 +4097,13 @@ the profile's `default_output` (≤ `max_output`, ≤ half the window) unless
   profile to a merge patch (`reasoning_effort`, `thinking`,
   `chat_template_kwargs.enable_thinking`…). Unmapped levels send nothing.
   `steps` is the effort of a call that follows a tool result, where the
-  profile sets it and the person chose none: over 533 recorded calls of a
-  local model an eighth of them held 64% of all thinking, and half of those
-  ended in an action of a line or two. A step thinks briefly, acts and sees;
-  the number of steps has no limit, and a first answer thinks as long as it
-  likes.
+  profile sets it and the person chose none. Servers of the Anthropic
+  protocol get `max`: some models think only when asked with a number, so it
+  is the largest there is, all of the reply but a quarter. It was 4,096,
+  since over 533 recorded calls of a local model an eighth of them held 64%
+  of all thinking; but that cut 3 of 129 thoughts in mid-sentence, the plans
+  of its three largest pieces. A thought that fills the whole reply is kept,
+  and the next goes on from it.
 - **Request fields**: `parallel_tool_calls`, `stream_options.include_usage`,
   `max_completion_tokens`, `extra_body` (llama.cpp `cache_prompt`),
   `drop_fields`, `tool_choice`. A 400/422 naming a field Meccha added on
@@ -4527,6 +4610,49 @@ command to run; never ask for secrets in chat.
   the active policy (`workspace-write · net off · landlock`). Output of a
   sandboxed command ends with `[sandbox: …]`, and a failure that looks like
   a sandbox refusal names the setting to change.
+
+### Time (`src/clock.rs`, `src/tools/behind.rs`, `src/again.rs`, `src/here.rs`)
+
+- A result that took five seconds or more ends with what it cost, and with
+  the cost of one piece when it made several numbered files: `[took 1m 00s:
+  3 files frames/f_#.png, 20 s each; 6m 10s of 12m 00s left, room for about
+  17 more like these]`. Quicker results carry nothing.
+- Limits: `--time-limit`, a `timeout` command above the process (read from
+  `/proc`), the mission's minutes, or the person's own words (first look
+  quotes them, and a quote that is not in the request is dropped). The live
+  state tells the limit at the start and at a half, a quarter and an eighth
+  left, with what is new in the folder.
+- Only `--time-limit` and `timeout` end the process, so only they stop the
+  work early: about three model steps before the end everything running is
+  stopped and the model is asked for its last message, without calls. A
+  signal before that prints what lies in the folder.
+- A foreground command the model called itself is waited for as long as four
+  of the model's own steps take (20 to 120 s), then goes on in the background
+  as a task; the rest of that batch is not run, and its end comes as a
+  `<background-task>` notice. A command whose earlier run took far longer is
+  not waited for; one that differs from an earlier run in a single number is
+  taken to grow with it. A `timeout` stops a command only while it is waited
+  for: stopped later, it would be started again from the beginning. Calls from Script
+  and other tools wait for the end, as they need the result.
+- An answer given while such a command still runs does not end the work: that
+  is said once, before the turn is over. An answer that names a result lying
+  only in the scratch folder stands, and where the result is now comes after it.
+- `Generate` downloads and runs do the same. A download that breaks is taken
+  up again while that brings more, is not started when the measured line is
+  too slow for the time left, and is stopped (what came is kept) when it
+  turns out so.
+- The same command on the same program files with nothing changed in between
+  and another outcome is said once to hang on chance or timing. Times, speeds
+  and shares in the output are not an outcome.
+- When something is to be made, `machine.json` in the config folder gets what
+  runs here, tried in the background at the lowest priority: Blender's
+  renderers with their times, encoders, compilers, Python packages, fonts,
+  sound, installed models. Each is tried again when its program changes, the
+  cheap ones once a day; what was only too slow at that moment is not known
+  and tried again another day. What the programs can do stands in the
+  environment of every later session, the lists only where something is made.
+  Failures that name none of the person's files are
+  kept by program and recognised in later sessions.
 
 ## Browser
 
