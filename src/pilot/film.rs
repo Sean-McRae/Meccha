@@ -8,7 +8,9 @@
 use super::*;
 use crate::browser::capture::drive::{self, Own, See};
 use crate::browser::input::secret;
+use crate::tools::so_far;
 use crate::browser::stream::{screencast::ConsumerGuard, stream_state};
+use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
@@ -106,6 +108,30 @@ fn went(frames: &[image::GrayImage]) -> String {
     }
 }
 
+/// Where a little changed that the coarse look does not see, a small figure
+/// say: in how much of the picture, from the left and from the top.
+#[derive(Default)]
+struct Spot(Option<[u32; 4]>);
+
+impl Spot {
+    fn add(&mut self, a: &image::RgbImage, b: &image::RgbImage) {
+        if same(a, b) {
+            return;
+        }
+        for (x, y, p) in a.enumerate_pixels() {
+            if (0..3).any(|c| p[c].abs_diff(b[(x, y)][c]) > 40) {
+                let s = self.0.get_or_insert([x, x, y, y]);
+                *s = [s[0].min(x), s[1].max(x), s[2].min(y), s[3].max(y)];
+            }
+        }
+    }
+
+    fn told(&self, (w, h): (u32, u32)) -> Option<String> {
+        let part = |n: u32, of: u32| f64::from(n) * 100.0 / f64::from(of.max(1));
+        self.0.map(|[l, r, t, b]| format!("only something small changed, {:.0} to {:.0}% from the left and {:.0} to {:.0}% from the top", part(l, w), part(r + 1, w), part(t, h), part(b + 1, h)))
+    }
+}
+
 fn clock() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
@@ -153,42 +179,245 @@ fn during(done: &[(f64, f64, String)], t: f64) -> String {
     }
 }
 
+/// Said when what is on screen was made from something that was left out.
+fn lacks(p: &drive::Played) -> String {
+    p.doubt.map_or_else(String::new, |at| format!(". From {at:.1} s on the pictures may lack something: it was drawn once, from what was left out on the way. play {{clock: \"whole\"}} draws every step"))
+}
+
+/// Keys and buttons that are down.
+#[derive(Default)]
+struct Down(Mutex<HashSet<String>>);
+
+/// Whether time passes in this call while something is held down, by it or
+/// since before: then it is played, whatever it is called.
+pub(super) fn plays(state: &DaemonState, call: &Call) -> bool {
+    let held = state.ext::<Down>();
+    let mut down = held.0.lock().unwrap();
+    let mut plays = false;
+    for s in steps_of(call) {
+        let what = s.params.get("key").and_then(Value::as_str).unwrap_or("mouse").to_string();
+        match s.action.as_str() {
+            "key_down" | "mouse_down" => drop(down.insert(what)),
+            "key_up" | "mouse_up" => drop(down.remove(&what)),
+            "navigate" | "reload" | "go_back" | "go_forward" | "stop" => down.clear(),
+            "key_hold" | "mouse_hold" => plays = true,
+            "wait" => plays |= !down.is_empty() && s.params.keys().all(|k| k == "seconds"),
+            _ => {}
+        }
+    }
+    plays
+}
+
+fn steps_of(call: &Call) -> Vec<Call> {
+    if call.action != "batch" {
+        return vec![call.clone()];
+    }
+    let given = call.params.get("steps").and_then(Value::as_array);
+    given.into_iter().flatten().filter_map(|s| crate::tools::browser::parse_call(s).ok()).collect()
+}
+
 /// Whether a step runs code of the caller's, which may wait for something.
 fn waits(action: &str) -> bool {
     matches!(action, "evaluate" | "js")
 }
 
+/// What was played so far.
+#[derive(Default)]
+struct Story {
+    /// Seconds asked for.
+    all: f64,
+    from: Option<Instant>,
+    /// When it began, where it is played in real time.
+    real: Mutex<Option<f64>>,
+    played: Mutex<drive::Played>,
+    kept: Mutex<Kept>,
+    /// The steps that are done, and the one that goes on.
+    done: Mutex<Vec<(f64, f64, String)>>,
+    now: Mutex<String>,
+    said: Mutex<Vec<String>>,
+}
+
+impl Story {
+    fn new(steps: &[Call], after: f64) -> Arc<Story> {
+        let all = steps.iter().map(|s| s.params.get("seconds").and_then(Value::as_f64).unwrap_or(0.1)).sum::<f64>() + after;
+        Arc::new(Story { all, from: Some(Instant::now()), ..Story::default() })
+    }
+
+    /// The person sees how far `own` is, and who stops it gets what there is.
+    fn told_by(self: &Arc<Self>, own: &mut Own) {
+        let it = self.clone();
+        own.tell(move |p| {
+            let at = p.at;
+            *it.played.lock().unwrap() = p;
+            it.says(at);
+        });
+        let it = self.clone();
+        so_far::hands_back(move || it.cut());
+    }
+
+    /// The same of one played in real time, from now on.
+    fn told_live(self: &Arc<Self>, from: f64) {
+        *self.real.lock().unwrap() = Some(from);
+        let it = self.clone();
+        so_far::hands_back(move || it.cut());
+    }
+
+    fn says(&self, at: f64) {
+        so_far::says(|| if at < self.all { format!("played {at:.1} s of about {:.0} s", self.all) } else { format!("played {at:.1} s") });
+    }
+
+    /// What there is of it when it is stopped on the way.
+    fn cut(&self) -> so_far::Cut {
+        let real = *self.real.lock().unwrap();
+        let mut p = self.played.lock().unwrap().clone();
+        if let Some(from) = real {
+            p.at = clock() - from;
+        }
+        let mut done = self.done.lock().unwrap().clone();
+        let what = done.iter().map(|(a, _, s)| format!("{a:.1} s {s}")).collect::<Vec<_>>().join(", ");
+        let now = self.now.lock().unwrap().clone();
+        let way = match real {
+            Some(_) => "in real time".to_string(),
+            None => format!("on the page's own clock: {} steps of a thirtieth of a second, {} of them drawn whole, in {:.0} s", p.steps, p.drawn, self.from.map_or(0.0, |f| f.elapsed().as_secs_f64())),
+        };
+        let mut text = format!("{:.1} s of about {:.0} s were played {way}. Done: {}. Stopped in: {}. Keys and buttons these steps held down were let go. shot shows how the page stands now.",
+            p.at, self.all.max(p.at), if what.is_empty() { "no step yet" } else { &what }, if now.is_empty() { "the watching at the end" } else { &now });
+        for said in self.said.lock().unwrap().iter() {
+            text.push_str(&format!("\n{said}"));
+        }
+        done.push((done.last().map_or(0.0, |d| d.1), f64::MAX, now));
+        let mut kept = self.kept.lock().unwrap().clone();
+        kept.iter_mut().for_each(|k| k.0 -= real.unwrap_or(0.0));
+        let moments: Vec<(f64, Arc<String>)> = pick(&kept, 0.0, p.at).into_iter().map(|i| kept[i].clone()).collect();
+        let list = listed(&moments, &done);
+        let picture = sheet(moments).and_then(|(_, png)| stored(&png));
+        if let Some(path) = &picture {
+            text.push_str(&format!("\npictures: {list}\npath: {}", path.display()));
+        }
+        so_far::Cut { text, picture }
+    }
+}
+
+/// The moments shown, each with what was going on.
+fn listed(moments: &[(f64, Arc<String>)], done: &[(f64, f64, String)]) -> String {
+    moments.iter().enumerate().map(|(i, (t, _))| format!("{} at {t:.1} s, {}", i + 1, during(done, *t))).collect::<Vec<_>>().join("; ")
+}
+
+/// Their pictures on one sheet, and whether all of them are the same.
+fn sheet(moments: Vec<(f64, Arc<String>)>) -> Option<(bool, Vec<u8>)> {
+    let frames: Vec<(f64, image::RgbImage)> = moments.iter().filter_map(|(t, data)| Some((*t, crate::browser::stream::frames::decode_frame(data).ok()?))).collect();
+    let still = frames.windows(2).all(|w| same(&w[0].1, &w[1].1));
+    Some((still, meccha_watch::film(frames).ok()?))
+}
+
+fn stored(png: &[u8]) -> Option<std::path::PathBuf> {
+    let dir = crate::permissions::scratch_dir().map(|d| d.to_path_buf()).unwrap_or_else(std::env::temp_dir).join("films");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("film-{}.png", (clock() * 1000.0) as u64));
+    std::fs::write(&path, png).ok()?;
+    Some(path)
+}
+
+const LET_GO: &str = ". What the steps before it held down was let go";
+
+/// What these steps hold down is let go if they are stopped on the way, or
+/// one of them fails: the one that lets go may never come.
+struct Hands<'a> {
+    daemon: &'a Daemon,
+    who: &'a str,
+    down: Mutex<Vec<(String, Call)>>,
+}
+
+impl Hands<'_> {
+    fn before(&self, s: &Call) {
+        let (up, what) = match s.action.as_str() {
+            "key_down" | "key_hold" | "key_press" => ("key_up", s.params.get("key").and_then(Value::as_str).unwrap_or("").to_string()),
+            "mouse_down" | "mouse_hold" => ("mouse_up", "mouse".to_string()),
+            _ => return,
+        };
+        let mut call = s.clone();
+        call.action = up.into();
+        ["seconds", "hold_ms", "text"].iter().for_each(|k| drop(call.params.shift_remove(*k)));
+        self.down.lock().unwrap().push((what, call));
+    }
+
+    fn after(&self, s: &Call) {
+        let what = match s.action.as_str() {
+            "key_up" | "key_hold" | "key_press" => s.params.get("key").and_then(Value::as_str).unwrap_or(""),
+            "mouse_up" | "mouse_hold" => "mouse",
+            _ => return,
+        };
+        self.down.lock().unwrap().retain(|(w, _)| w != what);
+    }
+
+    /// One of them failed: what is still down goes up. Whether there was any.
+    async fn up(self) -> bool {
+        let down = std::mem::take(&mut *self.down.lock().unwrap());
+        for (what, up) in &down {
+            self.daemon.state.ext::<Down>().0.lock().unwrap().remove(what);
+            self.daemon.call(up.request(self.who)).await;
+        }
+        !down.is_empty()
+    }
+
+    /// They ran to their end: what is down stays down.
+    fn done(self) {
+        self.down.lock().unwrap().clear();
+    }
+}
+
+impl Drop for Hands<'_> {
+    fn drop(&mut self) {
+        let down = std::mem::take(&mut *self.down.lock().unwrap());
+        let (Ok(rt), false) = (tokio::runtime::Handle::try_current(), down.is_empty()) else { return };
+        let (daemon, who) = (self.daemon.clone(), self.who.to_string());
+        rt.spawn(async move {
+            for (what, up) in down {
+                daemon.state.ext::<Down>().0.lock().unwrap().remove(&what);
+                daemon.call(up.request(&who)).await;
+            }
+        });
+    }
+}
+
 /// The pictures of a page on its own clock.
 struct Reel<'a> {
     own: &'a Own,
-    kept: Mutex<Kept>,
+    story: Arc<Story>,
+    /// Nobody asked for any.
+    blind: bool,
     /// How far apart, in seconds.
     gap: f64,
+    /// When a key last went down.
+    pressed: Mutex<f64>,
 }
 
 impl Reel<'_> {
-    fn new<'a>(own: &'a Own, steps: &[Call], after: f64) -> Reel<'a> {
-        let all = steps.iter().map(|s| s.params.get("seconds").and_then(Value::as_f64).unwrap_or(0.1)).sum::<f64>() + after;
-        Reel { own, kept: Mutex::default(), gap: (all / (SHOWN - 1) as f64).max(0.2) }
+    fn new(own: &Own, story: Arc<Story>) -> Reel<'_> {
+        let gap = (story.all / (SHOWN - 1) as f64).max(0.2);
+        Reel { own, story, blind: false, gap, pressed: Mutex::new(-1.0) }
     }
 
     /// One of now, unless the last is less than `apart` seconds old.
     async fn picture(&self, apart: f64) {
         let at = self.own.played().at;
-        if self.kept.lock().unwrap().last().is_some_and(|(t, _)| at - t <= apart) {
+        if self.story.kept.lock().unwrap().last().is_some_and(|(t, _)| at - t <= apart) {
             return;
         }
         if let Some(data) = self.own.picture().await {
-            self.kept.lock().unwrap().push((self.own.played().at, Arc::new(data)));
+            self.story.kept.lock().unwrap().push((self.own.played().at, Arc::new(data)));
         }
     }
 
     /// On by `seconds`, with the pictures that are due on the way.
     async fn go(&self, seconds: f64) {
         let until = self.own.played().at + seconds;
+        if self.blind {
+            return self.own.go(seconds, See::Nothing).await;
+        }
         loop {
             let at = self.own.played().at;
-            let next = self.kept.lock().unwrap().last().map_or(at, |(t, _)| t + self.gap);
+            let next = self.story.kept.lock().unwrap().last().map_or(at, |(t, _)| t + self.gap);
             if next > until - drive::STEP {
                 // What comes after is looked at, or pressed: seen from here.
                 return self.own.go(until - at, See::Last).await;
@@ -209,13 +438,79 @@ impl Drive<'_> {
         if pace >= drive::SLOW && asked.is_empty() {
             return None;
         }
-        match Own::begin(self.state, page, asked == "whole").await {
+        // Nobody asked for pictures: what is held down matters to a page that
+        // goes on by itself; for any other, time is what the person has.
+        let loops = !call.params.contains_key("film");
+        match Own::begin(self.state, page, asked == "whole", loops).await {
             Ok(own) => Some(own),
+            Err(why) if why == drive::STILL => None,
             Err(why) => {
                 notes.push(format!("(it draws {pace:.1} times a second here and could not be played on its own clock, because {why}: this is real time, on this machine)"));
                 None
             }
         }
+    }
+
+    /// Steps in which something is held down, on a page that draws too slowly
+    /// for real time: they go by its own clock too.
+    pub(super) async fn held(&self, call: &Call, watch: &mut Watch, notes: &mut Vec<String>) -> Outcome {
+        let steps = steps_of(call);
+        let whole = call.action != "batch" || call.params.get("steps").and_then(Value::as_array).is_some_and(|given| given.len() == steps.len());
+        let own = match self.focused().await {
+            Ok(page) if whole => self.own_clock(&page, call, notes).await,
+            _ => None,
+        };
+        let Some(mut own) = own else {
+            return if call.action == "batch" { self.batch(call, watch, notes).await } else { self.step(call.clone(), notes).await };
+        };
+        let from = Instant::now();
+        let mut done: Vec<Value> = Vec::new();
+        let mut error = None;
+        let story = Story::new(&steps, 0.0);
+        story.told_by(&mut own);
+        let hands = Hands { daemon: self.daemon, who: self.who, down: Mutex::default() };
+        {
+            let reel = Reel { blind: true, ..Reel::new(&own, story.clone()) };
+            for (i, step) in steps.iter().enumerate() {
+                let started = own.played().at;
+                *story.now.lock().unwrap() = step.action.clone();
+                hands.before(step);
+                let mut one = call.clone();
+                one.action = "batch".into();
+                one.params = [("steps".to_string(), json!([{"action": step.action, "params": step.params}]))].into_iter().collect();
+                let o = self.on_own_clock(&reel, step, &one, watch, notes).await;
+                let entry = o.body.get("steps").and_then(|s| s.get(0)).cloned().unwrap_or_else(|| json!({"action": step.action, "ok": o.ok}));
+                if !o.ok {
+                    let why = o.text();
+                    let why = why.strip_prefix("step 1: ").unwrap_or(&why);
+                    error = Some(format!("step {}: {why}", i + 1));
+                }
+                hands.after(step);
+                story.done.lock().unwrap().push((started, own.played().at, step.action.clone()));
+                if let Some(said) = answer_of(&o).filter(|_| !ACTS.contains(&step.action.as_str()) && !steps::RAW_STEPS.contains(&step.action.as_str())) {
+                    story.said.lock().unwrap().push(format!("{started:.1} s {}: {said}", step.action));
+                }
+                done.push(entry);
+                if error.is_some() {
+                    break;
+                }
+            }
+        }
+        let p = own.end().await;
+        let let_go = if error.is_some() { hands.up().await } else { hands.done(); false };
+        let mut body = Map::new();
+        body.insert("ok".into(), json!(error.is_none()));
+        if done.len() < steps.len() {
+            body.insert("not_run".into(), json!(steps.len() - done.len()));
+        }
+        let ok = error.is_none();
+        if let Some(error) = error {
+            body.insert("error".into(), json!(format!("{error}{}", if let_go { LET_GO } else { "" })));
+        }
+        let said = format!("this page draws too slowly here for real time, so these steps went by its own clock: {:.1} s of it, which took {:.0} s{}", p.at, from.elapsed().as_secs_f64(), lacks(&p));
+        body.insert("clock".into(), json!(said));
+        body.insert("steps".into(), json!(done));
+        Outcome { ok, status: 200, body }
     }
 
     /// One step while the page's clock is ours: what lasts goes by it.
@@ -245,6 +540,17 @@ impl Drive<'_> {
                 let o = Box::pin(self.batch(&key("key_up"), watch, notes)).await;
                 reel.own.go(drive::STEP, See::Last).await;
                 o
+            }
+            // A key goes down and up between two steps, however long that
+            // takes here; no game sees one that does both in the same.
+            ("key_down" | "key_up", _) => {
+                let at = reel.own.played().at;
+                if step.action == "key_down" {
+                    *reel.pressed.lock().unwrap() = at;
+                } else if *reel.pressed.lock().unwrap() >= at {
+                    reel.own.go(drive::STEP, See::Last).await;
+                }
+                Box::pin(self.batch(one, watch, notes)).await
             }
             // Asked of the page as it stands, with what is on screen drawn.
             (action, _) if !ACTS.contains(&action) && !steps::RAW_STEPS.contains(&action) && !waits(action) => {
@@ -297,7 +603,12 @@ impl Drive<'_> {
             Err(e) => return Outcome::failed(e),
         };
         plain.params.shift_remove("clock");
-        let own = self.own_clock(&page, call, notes).await;
+        let mut own = self.own_clock(&page, call, notes).await;
+        let story = Story::new(&steps, after);
+        if let Some(own) = &mut own {
+            story.told_by(own);
+        }
+        let hands = Hands { daemon: self.daemon, who: self.who, down: Mutex::default() };
         let before = stream_state(self.state).frames.frame().map_or(0, |f| f.id);
         let guard = ConsumerGuard::new(self.state).await;
         if own.is_none() && guard.acquire().await.is_err() {
@@ -322,21 +633,23 @@ impl Drive<'_> {
         let over = AtomicBool::new(false);
         let from = clock();
         let now = || own.as_ref().map_or_else(|| clock() - from, |o| o.played().at);
-        let reel = own.as_ref().map(|own| Reel::new(own, &steps, after));
+        let reel = own.as_ref().map(|own| Reel::new(own, story.clone()));
+        if own.is_none() {
+            story.told_live(from);
+        }
         let film = async {
-            let mut kept: Kept = Vec::new();
             let (mut seen, mut gap) = (0, 0.0);
             if own.is_some() {
-                return kept;
+                return;
             }
             while !over.load(Ordering::Relaxed) {
                 if let Some(f) = store.frame().filter(|f| f.id > seen) {
                     seen = f.id;
-                    keep(&mut kept, &mut gap, (f.ts, f.data));
+                    keep(&mut story.kept.lock().unwrap(), &mut gap, (f.ts, f.data));
                 }
+                story.says(clock() - from);
                 store.wait_frame_after(seen, Duration::from_millis(60)).await;
             }
-            kept
         };
         let work = async {
             let mut done: Vec<(f64, f64, String)> = Vec::new();
@@ -360,6 +673,8 @@ impl Drive<'_> {
                     reel.picture(0.3).await;
                 }
                 let started = now();
+                *story.now.lock().unwrap() = name.clone();
+                hands.before(step);
                 let o = match &reel {
                     Some(reel) => self.on_own_clock(reel, step, &one, watch, notes).await,
                     None => Box::pin(self.batch(&one, watch, notes)).await,
@@ -368,22 +683,33 @@ impl Drive<'_> {
                     reel.picture(0.0).await;
                 }
                 let ended = now();
-                if presses {
+                hands.after(step);
+                // One that failed did nothing that could be measured.
+                let name = if o.ok { name } else { format!("{name} (failed)") };
+                story.done.lock().unwrap().push((started, ended, name.clone()));
+                if presses && o.ok {
                     acts.push((started, ended, name.clone()));
                 }
                 // What it asked of the page, by its time.
                 if !ACTS.contains(&step.action.as_str()) && !steps::RAW_STEPS.contains(&step.action.as_str()) {
                     if let Some(said) = answer_of(&o) {
                         notes.push(format!("{started:.1} s {name}: {said}"));
+                        story.said.lock().unwrap().extend(notes.last().cloned());
                     }
                 }
                 done.push((started, ended, name));
                 if !o.ok {
                     let why = o.text();
-                    outcome = Outcome::failed(format!("step {}: {}", i + 1, why.strip_prefix("step 1: ").unwrap_or(&why)));
+                    let why = why.strip_prefix("step 1: ").unwrap_or(&why);
+                    // A single action is no step of anything.
+                    outcome = Outcome::failed(if call.params.contains_key("film") { format!("step {}: {why}", i + 1) } else { why.to_string() });
+                    if i + 1 < steps.len() {
+                        outcome.body.insert("not_run".into(), json!(steps.len() - i - 1));
+                    }
                     break;
                 }
             }
+            story.now.lock().unwrap().clear();
             match &reel {
                 Some(reel) => {
                     reel.go(after).await;
@@ -394,12 +720,11 @@ impl Drive<'_> {
             over.store(true, Ordering::Relaxed);
             (outcome, done, acts)
         };
-        let (mut kept, (mut outcome, done, acts)) = tokio::join!(film, work);
+        let ((), (mut outcome, done, acts)) = tokio::join!(film, work);
         let to = now();
         let mut rate = None;
-        if let Some(reel) = reel {
-            kept = reel.kept.into_inner().unwrap();
-        } else {
+        let mut kept = std::mem::take(&mut *story.kept.lock().unwrap());
+        if own.is_none() {
             guard.release().await;
             rate = page.evaluate(COUNTED_JS).await.ok().and_then(|v| v.as_f64());
             kept.iter_mut().for_each(|k| k.0 -= from);
@@ -408,6 +733,18 @@ impl Drive<'_> {
             Some(own) => Some(own.end().await),
             None => None,
         };
+        if outcome.ok {
+            hands.done();
+        } else if hands.up().await {
+            if let Some(Value::String(why)) = outcome.body.get_mut("error") {
+                why.push_str(LET_GO);
+            }
+        }
+        // Nothing was done, so there is nothing to see; but what the page did
+        // while something was waited for in vain is.
+        if !outcome.ok && done.len() == 1 && steps[0].action != "wait" {
+            return outcome;
+        }
         let shown = pick(&kept, 0.0, to);
         let what = done.iter().map(|(a, _, s)| format!("{a:.1} s {s}")).collect::<Vec<_>>().join(", ");
         let mut said = format!("Filmed {to:.1} s: {}", if what.is_empty() { "watched only" } else { &what });
@@ -419,9 +756,7 @@ impl Drive<'_> {
                 (why, false) => format!(", the ones shown here; {why}, so what it builds on was drawn in every step"),
                 (why, true) => format!(", all that were needed, because {why}"),
             });
-            if let Some(at) = p.doubt {
-                said.push_str(&format!(". From {at:.1} s on the pictures may lack something: it was drawn once, from what was left out on the way. {{clock: \"whole\"}} draws every step"));
-            }
+            said.push_str(&lacks(p));
             if let Some((at, why)) = &p.lost {
                 said.push_str(&format!(". From {at:.1} s on it is real time, because {why}"));
             }
@@ -441,14 +776,26 @@ impl Drive<'_> {
             (name.clone(), (first..=last).filter(|i| (i - first) % every == 0 || *i == last).filter_map(|i| kept.get(i).map(|k| k.1.clone())).collect())
         }).collect();
         let effects = tokio::task::spawn_blocking(move || spans.into_iter().filter_map(|(name, frames)| {
-            let small: Vec<image::GrayImage> = frames.iter().filter_map(|d| crate::browser::stream::frames::decode_frame(d).ok()).map(|f| image::imageops::grayscale(&image::imageops::thumbnail(&f, SMALL.0, SMALL.1))).collect();
-            (small.len() > 1).then(|| format!("- {name}: {}", went(&small)))
+            let (mut first, mut spot) = (None, Spot::default());
+            let small: Vec<image::GrayImage> = frames.iter().filter_map(|d| crate::browser::stream::frames::decode_frame(d).ok()).map(|f| {
+                let small = image::imageops::grayscale(&image::imageops::thumbnail(&f, SMALL.0, SMALL.1));
+                let first = first.get_or_insert_with(|| f.clone());
+                if first.dimensions() == f.dimensions() {
+                    spot.add(first, &f);
+                }
+                small
+            }).collect();
+            let mut said = went(&small);
+            if let ("nothing changed", Some(little)) = (said.as_str(), first.and_then(|f| spot.told(f.dimensions()))) {
+                said = little;
+            }
+            (small.len() > 1).then(|| format!("- {name}: {said}"))
         }).collect::<Vec<_>>()).await.unwrap_or_default();
         if !effects.is_empty() {
             said.push_str(&format!(".\nWhat each did, measured in the picture:\n{}\nHold each against what somebody pressing it expects: the right way round, enough, soon", effects.join("\n")));
         }
         if !acts.is_empty() {
-            let pressed: std::collections::BTreeSet<String> = steps.iter().flat_map(|s| ["key", "keys"].into_iter().filter_map(|k| s.params.get(k))).flat_map(|v| match v {
+            let pressed: std::collections::BTreeSet<String> = steps.iter().take(if outcome.ok { done.len() } else { done.len() - 1 }).flat_map(|s| ["key", "keys"].into_iter().filter_map(|k| s.params.get(k))).flat_map(|v| match v {
                 Value::String(s) => vec![s.clone()],
                 Value::Array(a) => a.iter().filter_map(|k| k.as_str().map(str::to_string)).collect(),
                 _ => Vec::new(),
@@ -460,25 +807,12 @@ impl Drive<'_> {
             }
         }
         let moments: Vec<(f64, Arc<String>)> = shown.iter().map(|i| (kept[*i].0.max(0.0), kept[*i].1.clone())).collect();
-        let list = moments.iter().enumerate().map(|(i, (t, _))| format!("{} at {t:.1} s, {}", i + 1, during(&done, *t))).collect::<Vec<_>>().join("; ");
-        let sheet = tokio::task::spawn_blocking(move || {
-            let frames: Vec<(f64, image::RgbImage)> = moments.iter().filter_map(|(t, data)| Some((*t, crate::browser::stream::frames::decode_frame(data).ok()?))).collect();
-            let still = frames.windows(2).all(|w| same(&w[0].1, &w[1].1));
-            Some((still, meccha_watch::film(frames).ok()?))
-        })
-        .await
-        .ok()
-        .flatten();
+        let list = listed(&moments, &done);
+        let sheet = tokio::task::spawn_blocking(move || sheet(moments)).await.ok().flatten();
         if kept.is_empty() || sheet.as_ref().is_some_and(|(still, _)| *still) {
             said.push_str(". Nothing on the page moved in this time");
         }
-        let path = sheet.and_then(|(_, png)| {
-            let dir = crate::permissions::scratch_dir().map(|d| d.to_path_buf()).unwrap_or_else(std::env::temp_dir).join("films");
-            std::fs::create_dir_all(&dir).ok()?;
-            let path = dir.join(format!("film-{}.png", (clock() * 1000.0) as u64));
-            std::fs::write(&path, png).ok()?;
-            Some(path)
-        });
+        let path = sheet.and_then(|(_, png)| stored(&png));
         if outcome.ok {
             outcome = Outcome::done(said);
         } else {
