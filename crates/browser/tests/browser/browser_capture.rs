@@ -1063,12 +1063,6 @@ async fn a_moving_page_looked_at_again_shows_the_same_moment() {
     let slow = "(function g(){const e=performance.now()+5000;while(performance.now()<e);requestAnimationFrame(g)})()";
     let slow = look(restless("#3c3", slow), 0, &[]).await;
     assert!(slow.get("at").is_some() || slow.get("moves").is_some(), "{slow}");
-    // One that works until so much time has gone by does not wait for ever.
-    let slices = "(function g(){const e=performance.now()+8,d=Date.now()+8;while(performance.now()<e||Date.now()<d);requestAnimationFrame(g)})()";
-    let one = look(restless("#3c3", slices), 0, &[("at", "2")]).await;
-    let two = look(restless("#3c3", slices), 300, &[("at", "2")]).await;
-    assert!(one["at"].as_str().is_some_and(|s| s.starts_with("2 s")), "{one}");
-    assert_eq!(apart(path_in(&one), path_in(&two)), None);
     // A page that stands still is taken as it always was.
     std::fs::write(work.path().join("quiet.html"), "<!doctype html><h1>Quiet</h1>").unwrap();
     d.page.navigate(&url.replace("index", "quiet")).await.unwrap();

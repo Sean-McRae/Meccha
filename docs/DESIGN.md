@@ -4100,11 +4100,13 @@ the profile's `default_output` (≤ `max_output`, ≤ half the window) unless
   profile to a merge patch (`reasoning_effort`, `thinking`,
   `chat_template_kwargs.enable_thinking`…). Unmapped levels send nothing.
   `steps` is the effort of a call that follows a tool result, where the
-  profile sets it and the person chose none: over 533 recorded calls of a
-  local model an eighth of them held 64% of all thinking, and half of those
-  ended in an action of a line or two. A step thinks briefly, acts and sees;
-  the number of steps has no limit, and a first answer thinks as long as it
-  likes.
+  profile sets it and the person chose none. Servers of the Anthropic
+  protocol get `max`: some models think only when asked with a number, so it
+  is the largest there is, all of the reply but a quarter. It was 4,096,
+  since over 533 recorded calls of a local model an eighth of them held 64%
+  of all thinking; but that cut 3 of 129 thoughts in mid-sentence, the plans
+  of its three largest pieces. A thought that fills the whole reply is kept,
+  and the next goes on from it.
 - **Request fields**: `parallel_tool_calls`, `stream_options.include_usage`,
   `max_completion_tokens`, `extra_body` (llama.cpp `cache_prompt`),
   `drop_fields`, `tool_choice`. A 400/422 naming a field Meccha added on

@@ -2012,7 +2012,7 @@ fn sent_tokens(system: &str, messages: &[Message], render: &shape::Render, proto
                 }
                 Block::Thinking { .. } if !keep => 0,
                 Block::Thinking { thinking, signature, field, raw } => match protocol {
-                    Protocol::Anthropic if signature.as_ref().map_or(render.replay_unsigned, |sig| !stays_out(sig, render, &shared)) => thinking.len(),
+                    Protocol::Anthropic if !stays_out(signature.as_deref(), render, &shared) => thinking.len(),
                     Protocol::Anthropic => 0,
                     Protocol::Openai => match field.as_deref().or(render.default_field.as_deref()).unwrap_or("reasoning_content") {
                         f if render.blocked_fields.iter().any(|b| b == f) => 0,
@@ -2055,8 +2055,12 @@ fn shared_signatures(messages: &[Message]) -> std::collections::HashSet<&str> {
 /// now. One the server refused is remembered as it is.
 const MOVED: &str = "moved ";
 
+/// Remembered of a server that refused a thought without a signature.
+const UNSIGNED: &str = "";
+
 /// Whether the thought with this signature stays out of the request.
-fn stays_out(signature: &str, render: &shape::Render, shared: &std::collections::HashSet<&str>) -> bool {
+fn stays_out(signature: Option<&str>, render: &shape::Render, shared: &std::collections::HashSet<&str>) -> bool {
+    let Some(signature) = signature else { return !render.replay_unsigned || render.stale_thinking.contains(UNSIGNED) };
     render.stale_thinking.contains(signature) || !shared.contains(signature) && render.stale_thinking.contains(&format!("{MOVED}{signature}"))
 }
 
@@ -2107,7 +2111,7 @@ impl ProviderClient {
                 _ => false,
             }
         });
-        points_at_thinking && self.models.drop_thinking(req.messages.iter().flat_map(|m| signatures(&m.content)).map(str::to_string).collect())
+        points_at_thinking && self.models.drop_thinking(req.messages.iter().flat_map(|m| signatures(&m.content)).chain([UNSIGNED]).map(str::to_string).collect())
     }
 
     /// A signature holds for exactly what came before it: the system
@@ -2246,11 +2250,11 @@ fn anthropic_messages_with(messages: &[Message], render: &shape::Render, _fields
                 Block::Thinking { field: Some(field), raw: Some(Value::String(raw)), .. } if field == think::INLINE_FIELD => {
                     inline.push_str(raw);
                 }
-                Block::Thinking { signature: Some(sig), thinking, .. } if keep_thinking && !stays_out(sig, render, &shared) => {
+                Block::Thinking { signature: Some(sig), thinking, .. } if keep_thinking && !stays_out(Some(sig.as_str()), render, &shared) => {
                     flush(&mut inline, &mut content);
                     content.push(json!({"type": "thinking", "thinking": thinking, "signature": sig}));
                 }
-                Block::Thinking { signature: None, thinking, .. } if keep_thinking && render.replay_unsigned => {
+                Block::Thinking { signature: None, thinking, .. } if keep_thinking && !stays_out(None, render, &shared) => {
                     flush(&mut inline, &mut content);
                     content.push(json!({"type": "thinking", "thinking": thinking}));
                 }
@@ -2827,8 +2831,6 @@ mod tests {
     async fn a_provider_never_reached_gives_up_after_the_grace_period() {
         let port = crate::mock_server::DeadPort::reserve();
         let addr = port.addr;
-        // Another test's server may have answered on this port before.
-        REACHED.lock().unwrap().retain(|url| !url.contains(&addr.to_string()));
         let mut client = mock_client(&format!("http://{addr}"));
         client.retry.unreached_grace = Duration::from_millis(150);
         let (result, retries, _) = run(&client).await;
@@ -3243,9 +3245,10 @@ mod tests {
 
     #[tokio::test]
     async fn every_thought_goes_back_whatever_the_server_signs_it_with() {
-        for how in ["the same on every thought", "its own"] {
+        for how in ["the same on every thought", "none", "its own"] {
             let own: Vec<String> = (0..12).map(|i| format!("signature-{i}")).collect();
             let signature = |i: usize| match how {
+                "none" => None,
                 "its own" => Some(own[i].as_str()),
                 _ => Some("house"),
             };
@@ -3266,6 +3269,17 @@ mod tests {
     #[tokio::test]
     async fn a_signature_shared_by_thoughts_says_nothing_of_where_they_stood_but_a_refusal_counts() {
         let refused = Reply::Status { code: 400, headers: vec![], body: json!({"type": "error", "error": {"type": "invalid_request_error", "message": "messages.1.content.0: Invalid `signature` in `thinking` block"}}).to_string() };
+        // What was sent so far goes, also what bears no signature.
+        let plain = MockServer::start(vec![thinks("thought-0;", None), refused.clone(), thinks("thought-1;", None)]).await;
+        let client = mock_client(&plain.url);
+        let mut request = req();
+        request.messages = vec![Message::user_text("hi")];
+        for _ in 0..2 {
+            let reply = client.complete(&request).await.unwrap();
+            request.messages.extend([Message::assistant_blocks(reply.content), Message::user_text("next")]);
+        }
+        assert_eq!(plain.bodies.lock().unwrap().iter().map(|b| b.to_string().contains("thought-0;")).collect::<Vec<_>>(), [false, true, false]);
+
         let mut replies: Vec<Reply> = (0..3).map(|i| thinks(&format!("thought-{i};"), Some("house"))).collect();
         replies.extend([refused, thinks("thought-3;", Some("house"))]);
         let server = MockServer::start(replies).await;

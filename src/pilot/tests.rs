@@ -824,21 +824,3 @@ async fn what_went_wrong_on_a_page_stands_in_the_result() {
     assert!(out.contains("fault 0"), "another tab: {out}");
     a.stop().await;
 }
-
-// What runs while a page rests may wait for its clock: it goes on for it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn code_that_waits_for_the_clock_does_not_hang_a_page_at_rest() {
-    let page = "<p>Slices</p><script>window.n=0;window.back=0;let last=0;const spin=(ms)=>{const e=performance.now()+ms;while(performance.now()<e);const t=performance.now();if(t<last)back++;last=t};\
-        setInterval(()=>{spin(8);n++},100);requestAnimationFrame(function f(){spin(30);requestAnimationFrame(f)})</script>";
-    let Some(a) = Agent::on(&[("/", page)]).await else { return };
-    a.go("/").await;
-    for _ in 0..3 {
-        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-        let t = std::time::Instant::now();
-        assert!(a.ok("state", json!({})).await.contains("Slices"));
-        assert!(t.elapsed().as_secs() < 8, "{:?}", t.elapsed());
-    }
-    let out = a.js("[n > 20, back]").await;
-    assert!(out.contains("[true,0]") || out.contains("[true, 0]"), "timers went on and the clock never went back: {out}");
-    a.stop().await;
-}

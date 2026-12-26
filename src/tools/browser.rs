@@ -219,7 +219,6 @@ fn signed_out(config: crate::browser::LaunchConfig) -> crate::browser::LaunchCon
     let mut own = crate::browser::LaunchConfig {
         profile: crate::browser::ProfileMode::Fresh,
         headless: config.headless.or(Some(true)),
-        further: true,
         data_dir: config.data_dir.join("helpers"),
         ..config
     };

@@ -2323,11 +2323,8 @@ impl Agent {
                 let kind = ["subagent_type", "subagentType"].iter().find_map(|key| input.get(*key)).and_then(Value::as_str).filter(|_| name == "Agent")?;
                 agent_named(&self.runtime.agents, kind).is_none().then(|| no_such_agent(&self.runtime.agents, kind))
             })
+            .or_else(|| crate::permissions::not_a_lookers(&self.session_id, name, &input, &self.runtime.cwd, &self.permissions))
             .or_else(|| invalid_tool_input(name, &input).map(|problem| format!("Invalid input for {name}: {problem}. Fix the arguments and call it again.")));
-        let refused = match refused {
-            None => crate::scope::not_a_lookers(&self.tool_context(), name, &input).await,
-            some => some,
-        };
         if let Some(refused) = refused {
             return PreparedCall {
                 id: id.to_string(),
@@ -4039,9 +4036,10 @@ impl Agent {
             // Messages the user sends mid-turn never cut a response or a tool
             // short: they wait (shown as queued) and reach the model before
             // its next step.
-            // Between two steps the next result says more than more thought.
+            // A profile may say how much a step after a result thinks; so does
+            // one that goes on from a thought.
             let after_a_result = self.messages.last().is_some_and(|m| m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })));
-            let effort = if only_thought.0 > 0 { Some(crate::models::Effort::Low) } else { self.runtime.provider.models.resolve(&self.model).profile.effort.step(after_a_result) };
+            let effort = self.runtime.provider.models.resolve(&self.model).profile.effort.step(after_a_result || only_thought.0 > 0);
             let options = crate::models::CallOptions { effort, no_thought: only_thought.0 > usize::from(only_thought.1), ..crate::models::CallOptions::lane(lane) };
             let early = early.take().filter(|e| e.messages == request.messages.len() && e.model == request.model);
             let ask = async {
@@ -4162,9 +4160,8 @@ impl Agent {
                     );
                     // Thought until the room for the reply was used up: the
                     // same question again brings the same thought. It goes
-                    // back, and the next reply goes on from it with little
-                    // new thought; where it cannot, or that was not enough,
-                    // with none. So the output limit takes nothing from the
+                    // back, and the next reply goes on from it; where it cannot,
+                    // or that was thought to the end as well, with none. So the output limit takes nothing from the
                     // model: it only says when a thought is first acted on.
                     if response.stop_reason == "max_tokens" {
                         let signed = signed_thought(&response.content);
@@ -7306,7 +7303,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut agent = mock_agent(dir.path(), "http://127.0.0.1:9", 100_000);
         agent.session_id = "a-looker-of-its-own".into();
-        let refused = |agent: &Agent, name: &str, input: Value| crate::permissions::not_a_lookers(&agent.session_id, name, &input, &agent.runtime.cwd, &agent.permissions, &agent.state.scope);
+        let refused = |agent: &Agent, name: &str, input: Value| crate::permissions::not_a_lookers(&agent.session_id, name, &input, &agent.runtime.cwd, &agent.permissions);
         let push = json!({"command": "git push origin main"});
         assert!(refused(&agent, "Bash", push.clone()).is_none(), "the main session acts, under its permissions");
         crate::permissions::note_looker(&agent.session_id);
@@ -8045,12 +8042,33 @@ pub(crate) mod tests {
         assert_eq!(agent.run_turn("make me a game", &None).await.result, "done");
         let bodies: Vec<Value> = server.bodies.lock().unwrap().iter().filter(|b| b["messages"].is_array()).cloned().collect();
         let says = |b: &Value| b["thinking"]["type"].as_str().unwrap_or("nothing").to_string() + &b["thinking"]["budget_tokens"].to_string();
-        assert_eq!(bodies.iter().map(says).collect::<Vec<_>>(), ["nothingnull", "enabled1024", "disablednull"]);
+        assert_eq!(bodies.iter().map(says).collect::<Vec<_>>(), ["nothingnull", "enabled24000", "disablednull"]);
         let last = bodies[2]["messages"].as_array().unwrap();
         let roles: Vec<&str> = last.iter().map(|m| m["role"].as_str().unwrap()).collect();
         assert_eq!(roles, ["user", "assistant", "user", "assistant", "user"]);
         assert_eq!((&last[1]["content"], &last[3]["content"]), (&json!([{"type": "thinking", "thinking": "", "signature": "all-of-it"}]), &json!([{"type": "thinking", "thinking": "", "signature": "and-more"}])));
         assert!(last[2]["content"].to_string().contains("That thought is kept"));
+    }
+
+    #[tokio::test]
+    async fn a_step_has_all_the_room_to_think_and_goes_on_from_a_thought_that_filled_the_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        // The server signs every thought alike.
+        let thought = || Reply::Thought { signature: "house".into() };
+        let look = Reply::Tool { name: "Bash".into(), input: json!({"command": "echo hi"}) };
+        let server = crate::mock_server::MockServer::start(vec![thought(), look, thought(), Reply::Text("done".into())]).await;
+        let mut runtime = crate::tools::tests::test_runtime(dir.path(), &server.url, 100_000, usize::MAX);
+        Arc::get_mut(&mut runtime).unwrap().max_tokens = 32_000;
+        let mut agent = agent_of(dir.path(), runtime);
+        assert_eq!(agent.run_turn("make me a game", &None).await.result, "done");
+        let bodies: Vec<Value> = server.bodies.lock().unwrap().iter().filter(|b| b["messages"].is_array()).cloned().collect();
+        assert_eq!(bodies.len(), 4);
+        assert!(bodies[2]["messages"].to_string().contains("tool_result"));
+        let room: Vec<Option<u64>> = bodies.iter().map(|b| b["thinking"]["budget_tokens"].as_u64()).collect();
+        assert_eq!(room, [None, Some(24_000), Some(24_000), Some(24_000)], "all the room there is");
+        let thoughts: Vec<usize> = bodies.iter().map(|b| b["messages"].to_string().matches("\"signature\":\"house\"").count()).collect();
+        assert_eq!(thoughts, [0, 1, 1, 2], "and none is lost");
+        assert!(bodies[3]["messages"].as_array().unwrap().last().unwrap()["content"].to_string().contains("That thought is kept"));
     }
 
     #[tokio::test]
@@ -8400,7 +8418,11 @@ pub(crate) mod tests {
     async fn reasoning_that_is_not_sent_neither_fills_nor_shrinks_the_window() {
         let dir = tempfile::tempdir().unwrap();
         let server = MockServer::start(vec![Reply::Text("fine".into())]).await;
-        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        let mut agent = agent_with(dir.path(), &server.url, 100_000, |rt| {
+            let mut config = rt.provider.config.clone();
+            config.profile = Some(json!({"reasoning": {"replay_unsigned": false}}));
+            rt.provider = ProviderClient::new(config).unwrap();
+        });
         agent.messages = (0..12)
             .flat_map(|i| {
                 let thinking = Block::Thinking { thinking: "weighing it up ".repeat(4_000), signature: None, field: None, raw: None };

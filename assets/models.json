@@ -299,8 +299,11 @@
         "protocol": "anthropic"
       },
       "profile": {
+        "reasoning": {
+          "replay_unsigned": true
+        },
         "effort": {
-          "steps": "medium",
+          "steps": "max",
           "levels": {
             "off": {
               "thinking": {
@@ -319,6 +322,12 @@
                 "type": "enabled",
                 "budget_tokens": 4096
               }
+            },
+            "max": {
+              "thinking": {
+                "type": "enabled",
+                "budget_tokens": 1000000
+              }
             }
           }
         }
@@ -336,6 +345,7 @@
           "context_window": 200000
         },
         "reasoning": {
+          "replay_unsigned": false,
           "replay": "all"
         },
         "sampling": {

@@ -336,7 +336,6 @@ async fn open(state: &Arc<DaemonState>) -> Result<Stage, String> {
         data_dir: dir.0.join("data"),
         init_scripts: vec![STILL_JS.to_string()],
         extensions: false,
-        further: true,
         ..state.browser.config().clone()
     };
     // The same local files are open to it as to the page itself.

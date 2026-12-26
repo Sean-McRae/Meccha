@@ -3,12 +3,9 @@
   const w = window, K = Symbol.for('meccha.still'), wait = w.setTimeout.bind(w), D = w.Date, real = () => D.now(), own = new Set();
   let start = real(), now = 0, id = 1, frames = [], timers = [], busy = 0, skip = false, driven = false, drew = new Set();
   const born = new Map(), run = (f, ...a) => { try { typeof f === 'function' ? f(...a) : (0, w.eval)(f); } catch (e) { w.reportError(e); } };
-  // Code that asks again and again waits for the clock: for it, by the count of its questions, it goes on.
-  let asked = 0, ahead = 0, counts = false;
-  const clock = () => { if (!counts) { counts = true; wait(() => { asked = 0; counts = false; }, 0); } if (++asked > 100) ahead += 0.1; return now + ahead; };
-  class Held extends D { constructor(...a) { a.length ? super(...a) : super(Held.now()); } static now() { return Math.floor(start + clock()); } }
+  class Held extends D { constructor(...a) { a.length ? super(...a) : super(start + now); } static now() { return start + now; } }
   w.Date = new Proxy(Held, { apply: () => new Held().toString() });
-  performance.now = clock;
+  performance.now = () => now;
   w.requestAnimationFrame = (f) => { frames.push([++id, f]); return id; };
   w.cancelAnimationFrame = (i) => { frames = frames.filter((x) => x[0] !== i); };
   const timer = (every) => (f, ms, ...a) => { ms = Math.max(+ms || 0, every ? 1 : 0); timers.push({ id: ++id, at: now + ms, every: every && ms, f, a }); return id; };
@@ -57,7 +54,7 @@
     const t = now - born.get(a), end = a.effect ? a.effect.getComputedTiming().endTime : 0; if (t >= end) a.finish(); else a.currentTime = t; } };
   const inner = () => { const all = []; for (let i = 0; i < w.frames.length; i++) { try { if (w.frames[i][K]) all.push(w.frames[i][K]); } catch (e) { own.add('frame'); } } return all; };
   // One picture further, to `t`.
-  const tick = (t, unseen) => { ahead = Math.max(0, now + ahead - t); asked = 0; now = t; skip = unseen; films(); due(); const l = frames; frames = []; for (const [, f] of l) run(f, now); skip = false; for (const f of inner()) f.tick(t, unseen); };
+  const tick = (t, unseen) => { now = t; skip = unseen; films(); due(); const l = frames; frames = []; for (const [, f] of l) run(f, now); skip = false; for (const f of inner()) f.tick(t, unseen); };
   // Lets what is due in the page happen, without the pause a timer makes.
   const turn = new MessageChannel(), turns = []; turn.port1.onmessage = () => turns.shift()();
   const step = async (t, unseen) => { tick(t, unseen); await new Promise((r) => { turns.push(r); turn.port2.postMessage(0); }); if (busy) await calm(2000); };

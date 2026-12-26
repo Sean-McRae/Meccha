@@ -854,7 +854,7 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
     if let Some(updated) = &pre.updated_input {
         input = updated.clone();
     }
-    if let Some(why) = crate::scope::not_a_lookers(ctx, name, &input).await {
+    if let Some(why) = crate::permissions::not_a_lookers(&ctx.session_id, name, &input, &ctx.cwd, &ctx.permissions) {
         return ToolOutcome::err(why);
     }
     let mut decision = ctx.permissions.check(name, &crate::tools::browser::placed(&ctx.session_id, name, &input));

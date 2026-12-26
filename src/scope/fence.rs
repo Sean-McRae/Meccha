@@ -39,13 +39,6 @@ pub fn listening() -> Listening {
     Listening { sockets: sockets(), ..ports() }
 }
 
-/// Whether something listens on `port` of this machine, seen without
-/// knocking at it; where that cannot be seen, it does.
-pub fn taken(port: u16) -> bool {
-    let tcp = ports().tcp;
-    tcp.is_empty() || tcp.contains(&port)
-}
-
 /// Names of the sockets that take connections or messages; one without a
 /// file begins with `@`.
 fn sockets() -> Vec<String> {

@@ -5,8 +5,7 @@
 //! is most of a small machine. In a window nobody sees, a page of this
 //! computer therefore stops drawing when a call is over, as in a tab in the
 //! background, and its clock (`performance.now`, the time a frame is given)
-//! stands (it moves on only for code that still runs and asks for it), so it
-//! goes on from where it was. Timers, loads and connections go
+//! stands, so it goes on from where it was. Timers, loads and connections go
 //! on. It is awake for everything that is done with it; only a picture is
 //! taken of it at rest.
 
