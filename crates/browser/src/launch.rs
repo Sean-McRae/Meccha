@@ -51,7 +51,7 @@ use std::time::Duration;
 
 pub use super::cft::download_chrome_for_testing;
 pub use super::graphics::drawn_by_card;
-use super::graphics::Way;
+use super::graphics::{self, Way};
 
 /// The contract's own flags (`STEALTH_ARGS`), in order, and how pages are drawn.
 pub fn stealth_args(way: Way) -> Vec<String> {
@@ -1299,7 +1299,7 @@ mod tests {
     fn chrome_on_windows_chooses_itself_whether_the_card_draws() {
         let forced = |extra: &[&str]| {
             let cfg = LaunchConfig { extra_args: extra.iter().map(|s| s.to_string()).collect(), ..LaunchConfig::default() };
-            build_args(&cfg, true, Path::new("/u"), None, false, None, crate::graphics::way()).iter().any(|a| a == "--ignore-gpu-blocklist")
+            build_args(&cfg, true, Path::new("/u"), None, false, None, graphics::way()).iter().any(|a| a == "--ignore-gpu-blocklist")
         };
         assert_eq!(forced(&[]), !cfg!(windows));
         assert!(forced(&["--ignore-gpu-blocklist"]));

@@ -143,8 +143,6 @@ fn a_plugin_added_from_its_address_is_found_and_one_whose_folder_went_is_named()
     assert!(store.gone().unwrap().is_empty(), "one that is off is not missed");
 }
 
-// Making a link takes special rights on Windows.
-#[cfg(unix)]
 #[test]
 fn a_link_does_not_lead_out_of_a_plugin() {
     let dir = tempfile::tempdir().unwrap();

@@ -27,14 +27,12 @@ pub enum Way {
 }
 
 const WSL_LIBS: &str = "/usr/lib/wsl/lib";
-/// Until a try is given up, which says nothing: it takes one to three
-/// seconds, on a busy machine many more. The next browser tries again.
+/// Until a try counts as failed. It takes one to three seconds.
 const TRY: Duration = Duration::from_secs(20);
 /// How long a browser that wants to start waits for one; then it draws on
 /// the processor, and the try goes on beside it for the next.
-const PATIENCE: Duration = Duration::from_secs(3);
-/// What failed is tried again after this many seconds; where the machine went
-/// down, after twice as many each time.
+const PATIENCE: Duration = Duration::from_secs(6);
+/// What failed is tried again after this many seconds: it may have been the load.
 const AGAIN: u64 = 24 * 3600;
 
 impl Way {
@@ -121,16 +119,6 @@ struct Kept {
     at: u64,
     /// The start of the machine it was in.
     boot: String,
-    /// How often in a row the machine went down.
-    #[serde(default)]
-    downs: u32,
-}
-
-impl Kept {
-    /// Begun, and the machine was started anew before it ended.
-    fn cut_off(&self, boot: &str) -> bool {
-        matches!(self.state, State::Trying | State::Starting) && self.boot != boot
-    }
 }
 
 fn place() -> Option<PathBuf> {
@@ -144,27 +132,12 @@ fn read(file: &Path) -> BTreeMap<String, Kept> {
 
 fn keep(file: &Path, key: &str, way: Way, state: State) {
     let mut all = read(file);
-    let boot = boot();
-    let downs = all.get(key).map_or(0, |k| k.downs + k.cut_off(&boot) as u32);
     // Of one way only the newest: another browser or driver took its place.
     all.retain(|_, k| k.way != format!("{way:?}"));
-    all.insert(key.to_string(), Kept { way: format!("{way:?}"), state, at: now(), boot, downs });
-    write(file, &all);
-}
-
-/// As if it had never been tried.
-fn forget(file: &Path, key: &str) {
-    let mut all = read(file);
-    all.remove(key);
-    write(file, &all);
-}
-
-fn write(file: &Path, all: &BTreeMap<String, Kept>) {
+    all.insert(key.to_string(), Kept { way: format!("{way:?}"), state, at: now(), boot: boot() });
     let new = file.with_extension(format!("{}.new", std::process::id()));
-    let written = std::fs::File::create(&new).and_then(|mut f| {
-        std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(all).unwrap_or_default())?;
-        f.sync_all()?;
-        drop(f);
+    let written = std::fs::write(&new, serde_json::to_vec_pretty(&all).unwrap_or_default()).and_then(|_| {
+        std::fs::File::open(&new)?.sync_all()?;
         std::fs::rename(&new, file)
     });
     if written.is_err() {
@@ -187,23 +160,18 @@ fn key(way: Way, chrome: &Path) -> String {
         Way::Wsl => stamp(&Path::new(WSL_LIBS).join("libd3d12.so")),
         _ => format!("{} {}", stamp(Path::new("/usr/share/vulkan/icd.d")), std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim()),
     };
-    // The person's own choice of driver, for this session or for good.
-    let own = std::env::var("GALLIUM_DRIVER").unwrap_or_default();
-    format!("{way:?} {} {} {driver} {own}", chrome.display(), stamp(chrome))
+    format!("{way:?} {} {} {driver}", chrome.display(), stamp(chrome))
 }
 
 /// What is known of a way; `None`: try it.
 fn known(kept: Option<&Kept>, now: u64, boot: &str) -> Option<bool> {
     let kept = kept?;
-    // It may have been the card, or somebody just switched it off.
-    if kept.cut_off(boot) {
-        return (now.saturating_sub(kept.at) < AGAIN << kept.downs.min(9)).then_some(false);
-    }
     match kept.state {
-        State::Works | State::Starting => Some(true),
+        State::Works => Some(true),
         State::Fails => (now.saturating_sub(kept.at) < AGAIN).then_some(false),
-        // Whoever tried was stopped.
-        State::Trying => None,
+        // Whoever tried was stopped; or the machine was, and not once more.
+        State::Trying => (kept.boot != boot).then_some(false),
+        State::Starting => Some(kept.boot == boot),
     }
 }
 
@@ -226,8 +194,7 @@ pub(crate) async fn settle(chrome: &Path) -> Way {
     way
 }
 
-/// `None`: it did not come to an end.
-type Try<'a> = &'a (dyn Fn(Way) -> futures_util::future::BoxFuture<'a, Option<bool>> + Sync);
+type Try<'a> = &'a (dyn Fn(Way) -> futures_util::future::BoxFuture<'a, bool> + Sync);
 
 async fn first_working(ways: &[Way], chrome: &Path, file: &Path, tries: Try<'_>) -> Way {
     for way in ways.iter().copied() {
@@ -243,13 +210,9 @@ async fn first_working(ways: &[Way], chrome: &Path, file: &Path, tries: Try<'_>)
         let Some(_one) = lock.filter(|f| meccha_sys::fs::try_lock(f).is_ok()) else { return Way::Processor };
         keep(file, &key, way, State::Trying);
         let works = tries(way).await;
-        match works {
-            Some(true) => {
-                keep(file, &key, way, State::Works);
-                return way;
-            }
-            Some(false) => keep(file, &key, way, State::Fails),
-            None => forget(file, &key),
+        keep(file, &key, way, if works { State::Works } else { State::Fails });
+        if works {
+            return way;
         }
     }
     Way::Processor
@@ -260,11 +223,7 @@ pub(crate) fn starting(way: Way, chrome: &Path) {
     note(way, chrome, State::Starting);
 }
 
-/// It started, and the machine lives.
 pub(crate) fn works(way: Way, chrome: &Path) {
-    if let Some(file) = place().filter(|f| read(f).get(&key(way, chrome)).is_some_and(|k| k.downs > 0)) {
-        forget(&file, &key(way, chrome));
-    }
     note(way, chrome, State::Works);
 }
 
@@ -306,15 +265,15 @@ fn is_card(name: &str) -> bool {
 /// One dot of a known color, read back, and who drew it.
 const DOT: &str = "(()=>{const g=document.createElement('canvas').getContext('webgl');if(!g)return null;const e=g.getExtension('WEBGL_debug_renderer_info'),p=new Uint8Array(4);g.clearColor(1,0,1,1);g.clear(g.COLOR_BUFFER_BIT);g.readPixels(0,0,1,1,g.RGBA,g.UNSIGNED_BYTE,p);return {by:String(g.getParameter(e?e.UNMASKED_RENDERER_WEBGL:g.RENDERER)),dot:[...p]}})()";
 
-async fn draws(chrome: &Path, way: Way) -> Option<bool> {
-    let Ok(profile) = launch::prepare_profile(&launch::ProfileMode::Fresh, true) else { return None };
+async fn draws(chrome: &Path, way: Way) -> bool {
+    let Ok(profile) = launch::prepare_profile(&launch::ProfileMode::Fresh, true) else { return false };
     let mut args: Vec<String> = ["--headless=new", "--no-sandbox", "--disable-dev-shm-usage", "--no-first-run", "--ignore-gpu-blocklist"].iter().chain(way.args()).map(|a| a.to_string()).collect();
     args.push(format!("--user-data-dir={}", profile.path.display()));
-    let mut good = None;
+    let mut good = false;
     if let Ok(mut spawned) = launch::spawn_chrome(chrome, &args, way) {
         launch::register_spawned(spawned.pid, Some(profile.path.clone()));
         let cdp = CdpClient::connect_with_timeout(spawned.from_chrome, spawned.to_chrome, TRY);
-        good = tokio::time::timeout(TRY, dot(&cdp)).await.ok().map(|v| v.is_some_and(|v| v["dot"] == json!([255, 0, 255, 255]) && is_card(v["by"].as_str().unwrap_or(""))));
+        good = tokio::time::timeout(TRY, dot(&cdp)).await.ok().flatten().is_some_and(|v| v["dot"] == json!([255, 0, 255, 255]) && is_card(v["by"].as_str().unwrap_or("")));
         launch::kill_group(spawned.pid);
         let _ = spawned.child.wait().await;
         launch::unregister_spawned(spawned.pid);
@@ -364,28 +323,20 @@ mod tests {
         assert!(is_card("ANGLE (NVIDIA GeForce RTX 2080)") && !is_card("") && !is_card("ANGLE (Mesa, llvmpipe (LLVM 15.0.7, 256 bits))") && !is_card("SwiftShader Device (Subzero)"));
     }
 
-    async fn run_of(tried: &Mutex<Vec<Way>>, file: &Path, chrome: &Path, works: Option<&'static [Way]>) -> (Way, Vec<Way>) {
-        let tries = |way: Way| -> futures_util::future::BoxFuture<'_, Option<bool>> {
-            Box::pin(async move {
-                tried.lock().unwrap().push(way);
-                works.map(|w| w.contains(&way))
-            })
-        };
-        let way = first_working(&[Way::Vulkan, Way::Egl], chrome, file, &tries).await;
-        (way, std::mem::take(&mut *tried.lock().unwrap()))
-    }
-
     #[tokio::test]
-    async fn a_way_is_tried_once_and_seldom_again_where_the_machine_went_down() {
+    async fn a_way_is_tried_once_and_one_that_took_the_machine_down_never_again() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("machine/graphics.json");
         let tried = Mutex::new(Vec::new());
         let chrome = Path::new("/no/chrome");
-        let run = |works: &'static [Way]| run_of(&tried, &file, chrome, Some(works));
-        // No answer in time is no answer: nothing is kept, the next one tries again.
-        assert_eq!(run_of(&tried, &file, chrome, None).await, (Way::Processor, vec![Way::Vulkan, Way::Egl]));
-        assert!(read(&file).is_empty());
-
+        let run = |works: &'static [Way]| {
+            let (tried, file) = (&tried, &file);
+            async move {
+                let tries = |way: Way| -> futures_util::future::BoxFuture<'_, bool> { Box::pin(async move { tried.lock().unwrap().push(way); works.contains(&way) }) };
+                let way = first_working(&[Way::Vulkan, Way::Egl], chrome, file, &tries).await;
+                (way, std::mem::take(&mut *tried.lock().unwrap()))
+            }
+        };
         assert_eq!(run(&[Way::Egl]).await, (Way::Egl, vec![Way::Vulkan, Way::Egl]));
         assert_eq!(run(&[]).await, (Way::Egl, vec![]), "known by now");
         std::fs::remove_file(&file).unwrap();
@@ -397,22 +348,12 @@ mod tests {
         meccha_sys::fs::try_lock(&other).unwrap();
         assert_eq!(run(&[Way::Vulkan]).await, (Way::Processor, vec![]));
 
-        let kept = |state, at, boot: &str| Kept { way: "Egl".into(), state, at, boot: boot.into(), downs: 0 };
+        let kept = |state, at, boot: &str| Kept { way: "Egl".into(), state, at, boot: boot.into() };
         let says = |k: Kept| known(Some(&k), 1_000_000, "today");
         assert_eq!(says(kept(State::Works, 0, "before")), Some(true));
         assert_eq!(says(kept(State::Fails, 1_000_000 - AGAIN, "today")), None);
         assert_eq!(says(kept(State::Trying, 999_999, "today")), None, "only the program was stopped");
-        for state in [State::Trying, State::Starting] {
-            assert_eq!(says(kept(state, 999_999, "before")), Some(false), "the machine went down with it");
-            assert_eq!(says(kept(state, 1_000_000 - AGAIN, "before")), None, "no lasting no");
-            assert_eq!(says(Kept { downs: 1, ..kept(state, 1_000_000 - AGAIN, "before") }), Some(false), "longer the second time");
-        }
-        assert_eq!(says(kept(State::Starting, 0, "today")), Some(true));
-        std::fs::remove_file(&file).ok();
-        write(&file, &BTreeMap::from([("k".to_string(), kept(State::Trying, 0, "before"))]));
-        keep(&file, "k", Way::Egl, State::Trying);
-        assert_eq!(read(&file)["k"].downs, 1);
-        keep(&file, "k", Way::Egl, State::Works);
-        assert_eq!(read(&file)["k"].downs, 1, "a try that went well does not wipe it out, a browser does");
+        assert_eq!(says(kept(State::Trying, 0, "before")), Some(false), "the machine went down with it");
+        assert_eq!((says(kept(State::Starting, 0, "today")), says(kept(State::Starting, 0, "before"))), (Some(true), Some(false)));
     }
 }

@@ -8,8 +8,14 @@ use crate::models::probe::{self as mp, ProbeReport, ProbedModel};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
-/// Per request: a slow or absent endpoint must not hold up the first prompt.
-const PROBE_TIMEOUT: Duration = Duration::from_millis(4000);
+/// Per request. Nobody waits that long: see [`FIRST`] and [`AGAIN`].
+const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the first prompt waits for a server nothing is known of; what it
+/// answers later still counts.
+const FIRST: Duration = Duration::from_millis(if cfg!(test) { 600 } else { 6_000 });
+/// The same where its last answer is known: enough for one nearby, which may
+/// have been started anew with another window.
+const AGAIN: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 500 });
 
 /// The server's root (`http://host:port`) without `/v1` or an endpoint.
 pub fn server_root(base_url: &str) -> String {
@@ -141,7 +147,8 @@ impl ProviderClient {
 
     /// What the server said about itself a short while ago.
     pub fn remembered(&self, model: &str) -> Option<ProbeReport> {
-        mp::load_cached(&self.config.base_url, model, chrono::Utc::now().timestamp())
+        let now = chrono::Utc::now().timestamp();
+        mp::load_cached(&self.config.base_url, model, now).filter(|report| report.is_fresh(now))
     }
 
     /// The session's probe: a fresh cached one, else a new one (saved).
@@ -152,20 +159,44 @@ impl ProviderClient {
             return None;
         }
         let refresh = refresh || mode.eq_ignore_ascii_case("refresh");
-        let report = match (!refresh).then(|| self.remembered(model)).flatten() {
-            Some(cached) => cached,
-            None => {
-                let fresh = self.probe_server(model).await;
-                if fresh.listed {
-                    mp::save_cached(&fresh);
-                }
-                fresh
-            }
+        let now = chrono::Utc::now().timestamp();
+        let known = if refresh { None } else { mp::load_cached(&self.config.base_url, model, now) };
+        let mut report = match known {
+            Some(known) if known.is_fresh(now) => known,
+            known => self.ask_beside(model, if known.is_some() { AGAIN } else { FIRST }).await.or(known).unwrap_or_else(|| ProbeReport {
+                base_url: self.config.base_url.trim_end_matches('/').to_string(),
+                model: model.to_string(),
+                fetched_at: now,
+                rev: mp::PROBE_REV,
+                notes: vec!["model list: no answer yet".to_string()],
+                ..Default::default()
+            }),
         };
-        let mut report = report;
         report.server_kind = self.models.kind_for(Some(&report));
         self.models.set_probe(report);
         self.models.probe_report()
+    }
+
+    /// Ask the server and wait `patience` for it. An answer that comes later
+    /// is kept for the next session; this one takes the window from it, as in
+    /// [`Self::refresh_window`]. `None` when there is none so far, or none
+    /// better than what is known.
+    async fn ask_beside(&self, model: &str, patience: Duration) -> Option<ProbeReport> {
+        let (client, asked) = (self.duplicate(), model.to_string());
+        let (answer, mut come) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let report = client.probe_server(&asked).await;
+            if report.listed {
+                mp::save_cached(&report);
+            }
+            if let Err(late) = answer.send(report) {
+                if late.listed {
+                    client.models.state_window(&asked, late.served_window(&asked));
+                }
+            }
+        });
+        let report = tokio::time::timeout(patience, &mut come).await.ok()?.ok()?;
+        Some(report).filter(|report| report.listed || patience == FIRST)
     }
 }
 
@@ -264,6 +295,50 @@ mod tests {
         server.route("/health", json!({"status": "ok", "context": 1048576}));
         client.refresh_window("house-model").await;
         assert_eq!(client.models.window("house-model"), 1_048_576);
+    }
+
+    /// A line on which the model list takes longer than anybody waits: the
+    /// first session learns the window when it comes, the next one begins
+    /// with it.
+    #[tokio::test]
+    async fn an_answer_that_comes_late_is_not_lost() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = crate::mock_server::listener();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut head = [0u8; 4096];
+                    let n = stream.read(&mut head).await.unwrap_or(0);
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                    let (code, body) = if head[..n].starts_with(b"GET /v1/models") { (200, r#"{"data": [{"id": "far", "context_length": 524288}]}"#) } else { (404, "{}") };
+                    let _ = stream.write_all(format!("HTTP/1.1 {code} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                });
+            }
+        });
+        let first = client(&url, Protocol::Openai);
+        let began = Instant::now();
+        assert!(!first.start_session("far", false).await.unwrap().listed);
+        assert!(began.elapsed() < Duration::from_millis(850), "{:?}", began.elapsed());
+        let until = Instant::now() + Duration::from_secs(6);
+        while first.models.window("far") != 524_288 {
+            assert!(Instant::now() < until, "the late answer was lost");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Long ago by now: used at once, and asked again beside it.
+        let mut old = first.remembered("far").unwrap();
+        old.fetched_at -= 86_400;
+        mp::save_cached(&old);
+        let next = client(&url, Protocol::Openai);
+        assert!(next.remembered("far").is_none());
+        let began = Instant::now();
+        assert!(next.start_session("far", false).await.unwrap().listed);
+        assert!(began.elapsed() < Duration::from_millis(550), "{:?}", began.elapsed());
+        assert_eq!(next.models.window("far"), 524_288);
+        while next.remembered("far").is_none() {
+            assert!(Instant::now() < until + Duration::from_secs(6), "not asked again");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@
 
 All notable changes to Meccha, newest first.
 
-## v0.19.0 (2026-12-26)
+## Unreleased
 
 ### Skills
 - The model sees the name of every installed skill, each with a few words, however many packs there are. Before, a large set-up showed three packs as one line each: in one real case 74 of 86 names were missing. How much is said about each follows from how much the model can hold.
@@ -10,7 +10,7 @@ All notable changes to Meccha, newest first.
 - Subagents that may open skills see the same list. A skill that was asked for and is not there is named without the advice to go on without it.
 - After a long talk was summed up, the skills in use come back first, with the folder their files are in, also after the second time.
 - When a session is taken up again, one line says which skills came and went since. Sessions from earlier versions say so from their next time on.
-- Which installed skills fit which part of a request is now chosen before the work begins, and all of them are open when it starts; a line says which one is for what. A model that has begun to work hardly ever stops to fetch one, and often does several parts at once. Tried with Claude Haiku: on ten kinds of task a fitting one was chosen in 14 of 20 runs, in 0.18.1 in none, and in nine runs where none fits none was. On a game with three parts all three were open before the first step, in both runs. Whether the finished work gets better is not measured yet. After a long talk was summed up they are there again. Where the model can hold little, a long one is named with its size instead.
+- Which installed skills fit which part of a request is now chosen before the work begins, and all of them are open when it starts; a line says which one is for what. A model that has begun to work hardly ever stops to fetch one, and often does several parts at once. After a long talk was summed up they are there again. Where the model can hold little, a long one is named with its size instead.
 - Skills of plugins open by their own name, by `plugin:skill`, or by a part of the name that fits only one. A wrong name is answered with the nearest. A plugin whose folder is gone is named instead of being silently absent.
 - What a plugin cannot do on this computer, because a program or a screen is missing, is said when it is offered, found, installed and opened, not only when it fails.
 
@@ -18,7 +18,7 @@ All notable changes to Meccha, newest first.
 - A long request that resembled an earlier one in the same project could keep Meccha busy for minutes before the model was asked at all; in one case more than five. The search through earlier sessions no longer does that.
 
 ### Graphics card
-- On Linux the browser now draws on the graphics card by itself where there is one that works, also in Linux on Windows; no setting is needed. The first time a short try shows whether it works; the first page waits for it 3 seconds at most, and the result is kept for this machine. Where it does not work, the processor draws as before. On a laptop with an RTX 2080, in Linux on Windows, a 3D page went from about 6 to more than 50 pictures a second and a 2D page from about 12 to between 35 and 60; pictures of a page at rest took no longer. Other cards are not tried. `MECCHA_BROWSER_GRAPHICS=software` keeps it off the card.
+- On Linux the browser now draws on the graphics card by itself where there is one that works, also in Linux on Windows; no setting is needed. The first time a short try shows whether it works, and the result is kept for this machine. Where it does not, the processor draws as before. On a laptop with an RTX 2080, in Linux on Windows, a 3D page went from about 6 to more than 50 pictures a second and a 2D page from about 12 to between 35 and 60; pictures of a page at rest took no longer. Other cards are not tried. `MECCHA_BROWSER_GRAPHICS=software` keeps it off the card.
 - The model is told of a graphics card at the start, that it is there to be used and that nobody needs to be asked. Before, it could be told there was none when the card's name came too late, or when it was not from NVIDIA.
 
 ### Trying out programs
