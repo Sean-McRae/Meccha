@@ -123,6 +123,29 @@ fn mecchas_own_plugins_come_with_the_program() {
 
 #[cfg(unix)]
 #[test]
+fn a_plugin_added_from_its_address_is_found_and_one_whose_folder_went_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = dir.path().join("made");
+    put(&made, &[("skills/glassblowing/SKILL.md", SKILL), ("skills/glassblowing/inner/SKILL.md", SKILL), (".hidden/SKILL.md", SKILL), (".claude-plugin/plugin.json", r#"{"name": "made", "engines": {"kiln": ">=2", "-x": "1", "n": 3}}"#)]);
+    let store = Store::new(dir.path().join("plugins"));
+    let place = Place::parse(&made.to_string_lossy(), None, dir.path()).unwrap();
+    let (one, plugin) = store.fetch("made", "direct", &place, &json!({"engines": {"kiln": ">=1", "torch": "*"}})).unwrap();
+    assert_eq!(plugin.engines, [("kiln".to_string(), ">=2".to_string()), ("torch".into(), "*".into())]);
+    assert_eq!((plugin.skills.len(), plugin.more()), (1, vec![made.join("skills/glassblowing/inner/SKILL.md")]));
+    store.keep(one).unwrap();
+    for words in ["", "glassblowing"] {
+        assert!(store.search(words).unwrap().iter().any(|f| f.entry.name == "made" && f.installed), "{words}");
+    }
+    assert!(store.gone().unwrap().is_empty());
+    std::fs::rename(&made, dir.path().join("elsewhere")).unwrap();
+    assert!(store.plugins().unwrap().is_empty() && store.gone().unwrap()[0].name == "made");
+    store.enable("made@direct", false).unwrap();
+    assert!(store.gone().unwrap().is_empty(), "one that is off is not missed");
+}
+
+// Making a link takes special rights on Windows.
+#[cfg(unix)]
+#[test]
 fn a_link_does_not_lead_out_of_a_plugin() {
     let dir = tempfile::tempdir().unwrap();
     put(dir.path(), &[("secret/SKILL.md", SKILL), ("p/readme", "")]);

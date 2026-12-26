@@ -186,6 +186,8 @@ struct Learned {
     said: BTreeSet<String>,
     ledger: HashMap<String, ledger::LedgerEntry>,
     calls: calls::Log,
+    /// Bytes a second as last written down.
+    line: Option<f64>,
     /// How the server is silent, known from earlier or seen by now.
     signs: Option<crate::provider::silence::Signs>,
 }
@@ -688,6 +690,26 @@ impl Registry {
         }
     }
 
+    /// The line to the server takes `rate` bytes a second. Known at once to
+    /// the next session: one that is stopped or killed writes nothing at its
+    /// end, and the one after it would send its first calls in the slow way.
+    pub fn keep_line(&self, model: &str, rate: f64) {
+        self.observe(model, |e| e.record_line(rate));
+        let news = {
+            let mut learned = self.learned.lock().unwrap();
+            let news = learned.line.is_none_or(|kept| (kept / rate).max(rate / kept) > 1.3);
+            if news {
+                learned.line = Some(rate);
+            }
+            news
+        };
+        if news && self.record.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut delta = ledger::LedgerEntry { server: self.base_url.clone(), model: model.to_string(), ..Default::default() };
+            delta.record_line(rate);
+            ledger::flush(&self.base_url, model, &delta);
+        }
+    }
+
     /// Write this session's observations (called at the end of each turn).
     pub fn flush_ledger(&self) {
         // Not recording (tests, benchmarks): the observations stay pending.
@@ -913,6 +935,19 @@ mod tests {
 
     fn entry(json: Value) -> table::Entry {
         serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn the_pace_of_the_line_is_known_to_the_next_session_before_this_one_ends() {
+        let registry = Registry::new(&crate::config::ProviderConfig { base_url: "http://line.test:1".into(), model: "m".into(), ..Default::default() });
+        registry.record.store(true, std::sync::atomic::Ordering::Relaxed);
+        let kept = || ledger::load("http://line.test:1", "m").and_then(|l| l.line_now());
+        registry.keep_line("m", 200_000.0);
+        assert_eq!(kept(), Some(200_000.0));
+        registry.keep_line("m", 210_000.0);
+        assert_eq!(kept(), Some(200_000.0), "no news");
+        registry.keep_line("m", 900_000.0);
+        assert!(kept().unwrap() > 300_000.0);
     }
 
     #[test]

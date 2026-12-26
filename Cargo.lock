@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "meccha"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "ast-grep-core",
@@ -1269,7 +1269,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-browser"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "ab_glyph",
  "base64 0.22.1",
@@ -1306,7 +1306,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-compare"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "image",
  "serde_json",
@@ -1315,7 +1315,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-instrument"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -1330,14 +1330,14 @@ dependencies = [
 
 [[package]]
 name = "meccha-office"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "miniz_oxide 0.9.1",
 ]
 
 [[package]]
 name = "meccha-paint"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "image",
  "serde_json",
@@ -1345,7 +1345,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-plugins"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "meccha-sys",
  "serde",
@@ -1355,7 +1355,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-stage"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "rand",
  "unicode-segmentation",
@@ -1365,7 +1365,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-sys"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "libc",
  "tempfile",
@@ -1375,7 +1375,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-things"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "image",
  "meccha-sys",
@@ -1384,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-voice"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "libc",
  "meccha-sys",
@@ -1402,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-watch"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "image",
  "libc",

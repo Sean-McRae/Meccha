@@ -20,6 +20,7 @@
 
 use super::cdp::{CdpClient, CdpError, EventFilter, EventStream, SessionId};
 use super::error::{BrowserError, Result};
+use super::graphics::{self, Way};
 use super::launch::{self, LaunchConfig, ProfileDir, StderrTail};
 use futures_util::future::BoxFuture;
 use super::cursor::Cursor;
@@ -535,6 +536,26 @@ impl BrowserInstance {
 
     async fn launch_with_hooks(config: &LaunchConfig, hooks: Hooks) -> Result<Arc<Self>> {
         let chrome = launch::find_chrome(config.chrome_path.as_deref())?;
+        let way = {
+            let _turn = STARTS.lock().await;
+            graphics::settle(&chrome).await
+        };
+        let mut ran = false;
+        match Self::start(config, hooks.clone(), way, &mut ran).await {
+            // The card is never the reason for no browser, unless it was
+            // asked for.
+            Err(_) if ran && way != Way::Processor && graphics::given().is_none() => {
+                let other = Self::start(config, hooks, Way::Processor, &mut ran).await;
+                // Where neither starts, the card is not to blame.
+                if other.is_ok() { graphics::failed(way, &chrome) } else { graphics::works(way, &chrome) }
+                other
+            }
+            done => done,
+        }
+    }
+
+    async fn start(config: &LaunchConfig, hooks: Hooks, way: Way, ran: &mut bool) -> Result<Arc<Self>> {
+        let chrome = launch::find_chrome(config.chrome_path.as_deref())?;
         let headless = launch::resolve_headless(config.headless, |k| std::env::var(k).ok());
         launch::create_private_dir(&config.downloads_dir())?;
         let user_agent = match (&config.user_agent, headless) {
@@ -565,8 +586,11 @@ impl BrowserInstance {
             user_agent.as_deref(),
             launch::in_container(),
             config.extensions.then_some(extension_dirs.as_slice()),
+            way,
         );
-        let spawned = match launch::spawn_chrome(&chrome, &args) {
+        graphics::starting(way, &chrome);
+        *ran = true;
+        let spawned = match launch::spawn_chrome(&chrome, &args, way) {
             Ok(s) => s,
             Err(e) => {
                 if profile.owned {
@@ -661,6 +685,7 @@ impl BrowserInstance {
                 return Err(BrowserError::Launch(msg));
             }
         };
+        graphics::watch(way, &chrome, &cdp);
         let setup = async {
             cdp.send(
                 "Target.setDiscoverTargets",
