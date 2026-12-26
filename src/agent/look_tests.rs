@@ -78,16 +78,13 @@ async fn work_starts_before_a_slow_look_and_sees_it_before_its_second_step() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_answer_given_without_the_look_is_checked_against_it() {
+async fn an_answer_ends_the_work_though_the_look_is_not_back() {
     let dir = tempfile::tempdir().unwrap();
     let server = MockServer::start(vec![Reply::Text("Done.".into())]).await;
     lamps(dir.path(), Duration::from_millis(1_500));
-    route(&server, LAMP, vec![Reply::Text("It is round.".into()), Reply::Text("OK".into())]);
+    route(&server, LAMP, vec![Reply::Text("It is round.".into()), Reply::Text("not reached".into())]);
     let result = agent_on(dir.path(), &server.url).run_turn("what shape is that lamp", &None).await;
-    // Nothing had to be changed: the person keeps the answer they have.
-    assert_eq!(result.result, "It is round.");
-    let sent = work(&server);
-    assert!(sent[1].contains("Looked for: the lamp") && sent[1].contains("reply with only OK"), "{}", sent[1]);
+    assert_eq!((result.result.as_str(), work(&server).len()), ("It is round.", 1));
 }
 
 #[tokio::test(flavor = "multi_thread")]

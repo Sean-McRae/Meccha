@@ -100,7 +100,7 @@ fn frontmatter_list(text: &str, key: &str) -> Vec<String> {
 fn observed(event: &Event) -> bool {
     event.trust == Trust::Trusted
         && match event.kind.as_str() {
-            "command" | "fail_to_pass" => event.clean && !event.text.contains(super::PROJECT_DIR),
+            "command" | "fail_to_pass" => event.clean && !super::own::named_in(&event.text),
             "user" | "steer" => !event.text.trim_start().starts_with('<'),
             _ => false,
         }
@@ -150,7 +150,7 @@ pub fn pending(cwd: &Path) -> Vec<Check> {
     if doubtful.is_empty() {
         return Vec::new();
     }
-    let marker: Marker = super::read(&root.join(MARKER)).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let marker: Marker = super::read(&super::own::books(&root).join(MARKER)).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let events = episodes::read_all(&root);
     let base = super::store_base(&root, Scope::Project);
     let mut out = Vec::new();
@@ -182,7 +182,7 @@ fn gather(events: &[Event], rel: &str, text: &str, updated: Option<DateTime<Utc>
     let mut cited: BTreeSet<String> = frontmatter_list(text, "derived_from").into_iter().collect();
     cited.extend(body.split(|c: char| c.is_whitespace() || "()[],;".contains(c)).filter(|w| w.starts_with("ep:")).map(|w| w.trim_end_matches('.').to_string()));
     // The session that last wrote the note: what it saw, the note rests on.
-    let author = events.iter().rev().find(|e| e.kind == "edit" && e.data.get("path").and_then(|p| p.as_str()).is_some_and(|p| p.ends_with(&format!("{}/{rel}", super::PROJECT_DIR)))).map(|e| e.session.as_str());
+    let author = events.iter().rev().find(|e| e.kind == "edit" && e.data.get("path").and_then(|p| p.as_str()).is_some_and(|p| p.ends_with(&format!("/memory/{rel}")))).map(|e| e.session.as_str());
     // One entry per distinct text, the newest: a command run thirty times
     // with the same result is one observation.
     let mut distinct: BTreeMap<&str, &Event> = BTreeMap::new();
@@ -229,7 +229,7 @@ fn attach_sources(check: &mut Check, cwd: &Path, may_read: &(dyn Fn(&Path) -> bo
             continue;
         };
         // `.meccha/` holds fetched pages and memory itself.
-        if !real.starts_with(&project) || real.starts_with(project.join(".meccha")) || !may_read(&real) {
+        if !real.starts_with(&project) || real.starts_with(project.join(".meccha")) || real.starts_with(crate::config::config_dir()) || !may_read(&real) {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(&real) else { continue };
@@ -608,10 +608,10 @@ where
         if let Some(event) = event {
             episodes::append_at(&root, SESSION, &mem, event);
         }
-        let mut marker: Marker = super::read(&root.join(MARKER)).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let mut marker: Marker = super::read(&super::own::books(&root).join(MARKER)).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         marker.checked.insert(check.rel.clone(), check.key.clone());
         if let Ok(text) = serde_json::to_string_pretty(&marker) {
-            let _ = super::write_atomic(&root.join(MARKER), &text);
+            let _ = super::write_atomic(&super::own::books(&root).join(MARKER), &text);
         }
         report.notes.push((check.rel, outcome));
     }

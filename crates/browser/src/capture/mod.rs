@@ -44,7 +44,9 @@ pub mod hold;
 pub mod img;
 pub mod marks;
 pub mod region;
+pub mod rest;
 pub mod shot;
+pub mod still;
 
 use super::daemon_state::DaemonState;
 use super::dispatch::{handler, Request, Response, Router};

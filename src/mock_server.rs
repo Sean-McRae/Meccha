@@ -18,6 +18,8 @@ pub enum Reply {
     Tool { name: String, input: Value },
     /// A tool call whose arguments stop partway: the output limit was hit.
     CutOffTool { name: String, partial_json: String },
+    /// Nothing but signed thought, its text not shown, up to the output limit.
+    Thought { signature: String },
     /// An HTTP error status with extra headers and a body.
     Status { code: u16, headers: Vec<(String, String)>, body: String },
     /// Start streaming this text, then close the connection mid-response.
@@ -186,6 +188,18 @@ fn text_events(text: &str, complete: bool) -> String {
     out
 }
 
+fn thought_events(signature: &str) -> String {
+    [
+        json!({"type": "message_start", "message": {"model": "mock", "usage": {"input_tokens": 10}}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": signature}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 5}}),
+        json!({"type": "message_stop"}),
+    ].iter().map(sse).collect()
+}
+
 fn tool_events(name: &str, input: &Value, n: usize) -> String {
     partial_tool_events(name, &input.to_string(), "tool_use", n)
 }
@@ -327,6 +341,7 @@ impl MockServer {
                     let out = match reply {
                         Reply::Text(text) => format!("{sse_head}{}", text_events(&text, true)),
                         Reply::Tool { name, input } => format!("{sse_head}{}", tool_events(&name, &input, n)),
+                        Reply::Thought { signature } => format!("{sse_head}{}", thought_events(&signature)),
                         Reply::CutOffTool { name, partial_json } => {
                             format!("{sse_head}{}", partial_tool_events(&name, &partial_json, "max_tokens", n))
                         }
