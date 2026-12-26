@@ -370,11 +370,18 @@ fn add(ctx: &ToolContext, checkpoints: Vec<Checkpoint>) {
         return;
     }
     let mut list = ctx.state.checkpoints.lock().unwrap();
+    let before = list.len();
     // Said once: the newest is in every span an older one is in.
     list.retain(|c| !c.aside || !checkpoints.iter().any(|n| n.aside && n.path == c.path && n.lost == c.lost));
+    let kept = list.len();
     list.extend(checkpoints);
+    let now = list.len();
     drop(list);
-    crate::tools::save_checkpoints(&ctx.state);
+    if kept == before {
+        crate::tools::note_checkpoints(&ctx.state, kept..now);
+    } else {
+        crate::tools::save_checkpoints(&ctx.state);
+    }
 }
 
 /// What was kept of a file that is no longer what it was, or why nothing.

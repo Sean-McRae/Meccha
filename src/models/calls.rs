@@ -24,6 +24,10 @@ pub struct Call {
     pub prompt: u64,
     pub cached: u64,
     pub output: u64,
+    /// Bytes of the request, and how many of them were on their way before it
+    /// was due (see `provider::ahead`).
+    pub sent: u64,
+    pub early: u64,
 }
 
 impl Call {
@@ -37,8 +41,19 @@ impl Call {
             prompt: usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens,
             cached: usage.cache_read_input_tokens,
             output: usage.output_tokens,
+            sent: 0,
+            early: 0,
         }
     }
+}
+
+/// When the last call of `lane` in the log at `path` was answered.
+pub fn last(path: &std::path::Path, lane: Lane) -> Option<chrono::DateTime<chrono::Utc>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines().rev().find_map(|line| {
+        let call: serde_json::Value = serde_json::from_str(line).ok()?;
+        (call["lane"] == lane.label()).then(|| call["at"].as_str()?.parse().ok()).flatten()
+    })
 }
 
 /// This session's calls so far.
