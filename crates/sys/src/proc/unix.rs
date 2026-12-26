@@ -207,7 +207,8 @@ pub fn program(pid: i32) -> Option<std::path::PathBuf> {
 /// a moment before it has a memory of its own: until then it shares that of its
 /// parent, and shows its variables. Then it has one in which nothing is laid
 /// out yet: the place where its environment ends (field 51 of its stat) is 0.
-/// An ended process has no memory at all (field 23).
+/// An ended process has no memory at all (field 23). Of a process that may not
+/// be looked into, like one of another user, the system always shows that 0.
 #[cfg(target_os = "linux")]
 fn starting(pid: i32) -> bool {
     const KCMP_VM: libc::c_int = 1;
@@ -228,13 +229,15 @@ fn starting(_: i32) -> bool {
 /// A variable in the environment a process was started with, where the
 /// system tells.
 pub fn variable(pid: i32, name: &str) -> Option<String> {
+    let environ = format!("/proc/{pid}/environ");
     // Its start can take a while on a busy machine; one that is stuck in it is
-    // not waited for longer.
+    // not waited for longer, and one whose variables are refused not at all.
     let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while starting(pid) && std::time::Instant::now() < until {
+        std::fs::File::open(&environ).ok()?;
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let environ = std::fs::read(environ).ok()?;
     environ.split(|b| *b == 0).find_map(|var| String::from_utf8_lossy(var).strip_prefix(name)?.strip_prefix('=').map(str::to_string))
 }
 
