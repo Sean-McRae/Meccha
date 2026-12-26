@@ -1308,11 +1308,11 @@ impl Daemon {
         }
     }
 
-    async fn serve_connection(self: Arc<Self>, stream: tokio::net::UnixStream) {
+    async fn serve_connection(self: Arc<Self>, stream: meccha_sys::ipc::Stream) {
         // Only this user's processes may talk to the daemon (V9, U13).
         let peer = crate::security::daemon_guard::Peer::of(&stream);
         if !peer.same_user() {
-            crate::security::audit::record("daemon-refused", "connect", &format!("uid {:?}", peer.uid), "another user's process");
+            crate::security::audit::record("daemon-refused", "connect", &peer.uid.map_or_else(|| peer.describe(), |uid| format!("uid {uid}")), "another user's process");
             return;
         }
         let limit = crate::security::daemon_guard::RateLimit::new(120, Duration::from_secs(10));
@@ -1407,11 +1407,7 @@ impl Daemon {
         // serving (one whose watchdog was killed, or a second `serve`).
         let _serving = serve_lock(socket).await?;
         let _ = std::fs::remove_file(socket);
-        let listener = tokio::net::UnixListener::bind(socket)?;
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600));
-        }
+        let mut listener = meccha_sys::ipc::Listener::bind(socket)?;
         let me = self.clone();
         super::notify::set_listener(Box::new(move |n| {
             me.broadcast(json!({"type": "notify", "kind": n.kind, "title": n.title, "body": n.body, "bell": n.bell}).to_string());
@@ -1430,7 +1426,7 @@ impl Daemon {
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
-                    if let Ok((stream, _)) = accepted {
+                    if let Ok(stream) = accepted {
                         tokio::spawn(self.clone().serve_connection(stream));
                     }
                 }
@@ -1457,22 +1453,16 @@ impl Daemon {
 /// agents working each mission, both writing its records. The second one
 /// waits (its watchdog sees it running) and takes over when the first exits.
 async fn serve_lock(socket: &Path) -> Result<std::fs::File> {
-    use std::os::unix::io::AsRawFd as _;
     let name = socket.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let path = socket.with_file_name(format!("{name}.lock"));
     let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
-    // SAFETY: flock on a file we own.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+    if meccha_sys::fs::try_lock(&file).is_ok() {
         return Ok(file);
     }
     eprintln!("[{}] another daemon is serving {}; waiting for it to exit", super::now_iso(), socket.display());
-    tokio::task::spawn_blocking(move || {
-        // SAFETY: as above; blocks until the lock is free.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            Ok(file)
-        } else {
-            Err(anyhow::anyhow!("locking {}: {}", path.display(), std::io::Error::last_os_error()))
-        }
+    tokio::task::spawn_blocking(move || match meccha_sys::fs::lock(&file) {
+        Ok(()) => Ok(file),
+        Err(err) => Err(anyhow::anyhow!("locking {}: {err}", path.display())),
     })
     .await?
 }
@@ -1930,7 +1920,7 @@ mod tests {
         assert!(held.title.contains("git push origin main"), "{held:?}");
         assert!(held.reply_command().unwrap().starts_with(&format!("meccha approve {}", &record.id[..8])));
         // The agent's own shell cannot approve what is held for the human.
-        let me = crate::security::daemon_guard::Peer { uid: None, pid: None, agent_session: None };
+        let me = crate::security::daemon_guard::Peer { same_user: true, ..Default::default() };
         let agent = crate::security::daemon_guard::Peer { agent_session: Some("s1".into()), ..me.clone() };
         let approve = json!({"op": "held", "id": record.id, "h": held.local_id, "decision": "approve"});
         let refused = daemon.handle(approve.clone(), &agent).await;
@@ -2006,7 +1996,7 @@ mod tests {
         let (work, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let server = MockServer::start(vec![Reply::Text("done".into())]).await;
         let daemon = Daemon::new(state.path().into(), test_config(), factory(server.url.clone()), crate::swarm::Pool::new(1));
-        let me = crate::security::daemon_guard::Peer { uid: None, pid: None, agent_session: None };
+        let me = crate::security::daemon_guard::Peer { same_user: true, ..Default::default() };
         for op in ["stop", "steer", "resume", "pause"] {
             let answer = daemon.handle(json!({"op": op, "id": "zzzz", "text": "hello"}), &me).await;
             assert!(answer["ok"] == json!(false) && answer["error"].as_str().unwrap().contains("zzzz"), "{op}: {answer}");

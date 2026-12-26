@@ -324,24 +324,11 @@ pub fn pad_visible(text: &str, target: usize) -> String {
     }
 }
 
-fn ioctl_width(fd: libc::c_int) -> Option<usize> {
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    let ok = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0;
-    (ok && ws.ws_col > 0).then_some(ws.ws_col as usize)
-}
-
 fn query_terminal_width() -> usize {
-    // Ask the kernel directly: no subprocesses, correct after resizes.
-    for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO, libc::STDIN_FILENO] {
-        if let Some(width) = ioctl_width(fd) {
-            return width.max(MIN_WIDTH);
-        }
-    }
-    if let Ok(tty) = std::fs::File::open("/dev/tty") {
-        use std::os::unix::io::AsRawFd;
-        if let Some(width) = ioctl_width(tty.as_raw_fd()) {
-            return width.max(MIN_WIDTH);
-        }
+    use meccha_sys::term::{size, size_of_console, Stream};
+    // Ask the system directly: no subprocesses, correct after resizes.
+    if let Some((width, _)) = [Stream::Out, Stream::Err, Stream::In].into_iter().find_map(size).or_else(size_of_console) {
+        return width.max(MIN_WIDTH);
     }
     std::env::var("COLUMNS")
         .ok()
@@ -1003,9 +990,9 @@ mod tests {
 }
 
 pub fn short_path(path: &std::path::Path) -> String {
-    let raw = path.display().to_string();
+    let raw = meccha_sys::path::shown(path);
     if let Some(home) = dirs::home_dir() {
-        let home = home.display().to_string();
+        let home = meccha_sys::path::shown(home);
         // Only a folder inside it: /home/ann is not in /home/an.
         if let Some(rest) = raw.strip_prefix(&home).filter(|rest| rest.is_empty() || rest.starts_with('/')) {
             return format!("~{rest}");
@@ -1192,9 +1179,9 @@ pub fn key_hints(pairs: &[(&str, &str)], color: bool) -> String {
 /// the home directory, and absolute otherwise.
 pub fn display_path(path: &str, cwd: &std::path::Path) -> String {
     let p = std::path::Path::new(path);
-    if p.is_absolute() {
+    if p.has_root() {
         if let Ok(rel) = p.strip_prefix(cwd) {
-            let shown = rel.display().to_string();
+            let shown = meccha_sys::path::shown(rel);
             return if shown.is_empty() { ".".to_string() } else { shown };
         }
         return short_path(p);

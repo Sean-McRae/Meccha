@@ -79,7 +79,8 @@ fn step_harm(step: &Step, cwd: &Path) -> Option<&'static str> {
             continue;
         }
         for path in place.paths.iter().chain(&place.contents) {
-            if path == Path::new("/") {
+            // On Windows every drive has a root.
+            if path.has_root() && path.parent().is_none() {
                 return Some(if kept { "changing permissions on the filesystem root" } else { "recursive removal of the filesystem root" });
             }
             if home.starts_with(path) {
@@ -87,7 +88,8 @@ fn step_harm(step: &Step, cwd: &Path) -> Option<&'static str> {
             }
             // A drive of the machine around (`/mnt/c`), another user's home.
             let mounted = path.parent().is_some_and(|p| ["/mnt", "/media", "/Volumes", "/home", "/Users"].iter().any(|d| p == Path::new(d)));
-            if SYSTEM.iter().any(|dir| path == Path::new(dir)) || mounted && !work.starts_with(path) && path.exists() {
+            let of_windows = cfg!(windows) && path.parent().is_some_and(|p| p.parent().is_none()) && path.file_name().is_some_and(|n| ["windows", "program files", "program files (x86)", "programdata", "users"].iter().any(|d| n.eq_ignore_ascii_case(d)));
+            if of_windows || SYSTEM.iter().any(|dir| path == Path::new(dir)) || mounted && !work.starts_with(path) && path.exists() {
                 return Some(if kept { "changing permissions on a system folder" } else { "recursive removal of a system folder" });
             }
             if !kept && step.program != "git" && path != &work && work.starts_with(path) {
@@ -385,8 +387,12 @@ impl PermissionEngine {
         }
         #[cfg(not(unix))]
         {
-            let _ = (rule, path);
-            false
+            let Some((file, 2..)) = meccha_sys::fs::identity(path).filter(|_| path.is_file()) else { return false };
+            let same = |other: &Path| meccha_sys::fs::identity(other).is_some_and(|(id, _)| id == file);
+            rule.path_patterns(&self.cwd).iter().any(|pattern| {
+                let base = Path::new(fixed_part(pattern).0);
+                same(base) || walkdir::WalkDir::new(base).into_iter().flatten().take(MAX_LOOKED).any(|e| e.file_type().is_file() && rule.covers_path(e.path(), &self.cwd) && same(e.path()))
+            })
         }
     }
 
@@ -463,7 +469,7 @@ impl Unread {
             return true;
         }
         let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
-        meta.file_type().is_symlink() && self.named(&crate::security::paths::resolve_real(path)) || self.another_name(&meta)
+        meta.file_type().is_symlink() && self.named(&crate::security::paths::resolve_real(path)) || self.another_name(path, &meta)
     }
 
     fn named(&self, path: &Path) -> bool {
@@ -471,7 +477,7 @@ impl Unread {
     }
 
     #[cfg(unix)]
-    fn another_name(&self, meta: &std::fs::Metadata) -> bool {
+    fn another_name(&self, _: &Path, meta: &std::fs::Metadata) -> bool {
         use std::os::unix::fs::MetadataExt;
         if !meta.is_file() || meta.nlink() < 2 {
             return false;
@@ -484,8 +490,13 @@ impl Unread {
     }
 
     #[cfg(not(unix))]
-    fn another_name(&self, _: &std::fs::Metadata) -> bool {
-        false
+    fn another_name(&self, path: &Path, meta: &std::fs::Metadata) -> bool {
+        let Some((id, 2..)) = meccha_sys::fs::identity(path).filter(|_| meta.is_file()) else { return false };
+        let ids = self.linked.get_or_init(|| {
+            let files = self.patterns.iter().flat_map(|p| walkdir::WalkDir::new(fixed_part(p).0).into_iter().flatten().take(MAX_LOOKED));
+            files.filter(|e| e.file_type().is_file() && self.named(e.path())).filter_map(|e| meccha_sys::fs::identity(e.path())).filter(|(_, names)| *names > 1).map(|(id, _)| (id.device, id.file)).collect()
+        });
+        ids.contains(&(id.device, id.file))
     }
 }
 

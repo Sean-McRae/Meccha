@@ -166,7 +166,7 @@ fn instructions(ctx: &ToolContext, paths: &[PathBuf]) -> Vec<String> {
         if !mem.deliver_once(&ctx.session_id, &format!("rule:{}", rule.file.display())) {
             continue;
         }
-        let shown = if rule.file.starts_with(&cwd) { rel(&cwd, &rule.file) } else { rule.file.display().to_string() };
+        let shown = if rule.file.starts_with(&cwd) { rel(&cwd, &rule.file) } else { meccha_sys::path::shown(&rule.file) };
         let label = format!("Rule {shown} (paths: {})", rule.patterns.join(", "));
         mem.remember_instructions(&ctx.session_id, &label, &rule.body);
         out.push(format!("[Meccha: {label}, loaded because you touched {}]\n{}", rel(&cwd, hit), clip(&rule.body)));

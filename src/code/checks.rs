@@ -550,7 +550,7 @@ async fn syntax_problems_unboxed(lang: &str, path: &Path, text: &str) -> Option<
             }
         }
         "shellscript" if path.extension().is_some_and(|e| e != "zsh") => {
-            if let Some(bash) = super::find_executable("bash") {
+            if let Some(bash) = meccha_sys::shell::bash() {
                 if let Some((code, _, stderr)) = super::run_program(&bash, &["-n".into()], &dir, Some(text), timeout).await {
                     static LINE: OnceLock<Regex> = OnceLock::new();
                     let re = LINE.get_or_init(|| Regex::new(r"line (\d+): (.*)").unwrap());

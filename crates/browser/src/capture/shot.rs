@@ -114,6 +114,29 @@ fn mapping(data: &[u8], clip: Option<[f64; 4]>, css: Option<(f64, f64)>) -> Opti
 
 /// The viewport's size in CSS pixels, scroll bars included: the picture's
 /// own frame, and the mouse's.
+/// The largest canvas, if it fills much of the window and is drawn with
+/// fewer pixels than it is shown with.
+const COARSE_JS: &str = "(() => { let b = null, most = innerWidth * innerHeight / 4;
+  for (const c of document.querySelectorAll('canvas')) { const r = c.getBoundingClientRect(); if (r.width * r.height > most) { most = r.width * r.height; b = [c, r]; } }
+  if (!b) return null; const [c, r] = b, w = Math.round(r.width * devicePixelRatio), h = Math.round(r.height * devicePixelRatio);
+  return c.width < w * 0.9 && !/pixelated|crisp/.test(getComputedStyle(c).imageRendering) ? `${c.width}×${c.height} pixels, enlarged to ${w}×${h}` : null; })()";
+
+pub(super) async fn coarse(page: &Page) -> Option<String> {
+    page.evaluate(COARSE_JS).await.ok()?.as_str().map(str::to_string)
+}
+
+/// Said with every picture of a page whose largest canvas is coarse.
+pub async fn blurred(page: &Page) -> Option<String> {
+    coarse(page).await.map(|sizes| coarse_words(&sizes))
+}
+
+fn coarse_words(sizes: &str) -> String {
+    format!("the page drew this coarser than the screen: {sizes}. Pages do so by themselves where drawing is slow, as on this machine, so blur here need not be a fault of the work. For a sharp picture let the page draw at full size while you look")
+}
+
+/// Stands with a picture of a moving page that `/shot` did not take.
+pub const MOVING: &str = "the page moves by itself: this is one moment of it";
+
 async fn css_viewport(page: &Page) -> Option<(f64, f64)> {
     let v = page.evaluate("[innerWidth, innerHeight]").await.ok()?;
     let f = |i: usize| v.get(i).and_then(Value::as_f64).filter(|v| *v > 0.0);
@@ -277,6 +300,7 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
     };
     // Of a page that moves by itself, the moment shown, in ms, where it is known.
     let mut moves: Option<Option<f64>> = None;
+    let (mut repeated, mut not, mut coarse, mut sized) = (0, None, None, None);
     let (mut data, stamp, clip_desc, blank, clip) = match live {
         Some((data, stamp)) => {
             let mut blank = blank::is_blank(&data);
@@ -305,16 +329,24 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
                 req.query.push(("quality".into(), "90".into()));
             }
             let look = if open { Look::Rests } else { still::look(&state, p, &links, &req, draws, since).await };
-            let taken = if let Look::Held(region, at) = look {
+            let taken = if let Look::Held(region, at, ran, rough) = look {
+                coarse = rough.filter(|_| !part);
                 moves = Some(Some(at));
+                repeated = ran;
                 Ok(region)
             } else {
-                moves = matches!(look, Look::Moves).then_some(None);
+                moves = matches!(look, Look::Moves | Look::Not(_, true)).then_some(None);
+                if let Look::Not(why, _) = look {
+                    not = Some(why);
+                }
                 if rests {
                     held = super::hold::hold(p).await;
                 }
                 region::capture_region(p, &links, &req).await
             };
+            if matches!(moves, Some(None)) && !part {
+                (coarse, sized) = tokio::join!(self::coarse(p), super::canvas::sizes(p));
+            }
             if let Drawing::Held(h) = held {
                 h.release().await;
             }
@@ -373,9 +405,24 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
     out.insert("blank_suspected".into(), Value::Bool(blank));
     if let Some(at) = moves {
         match at {
-            None => out.insert("moves".into(), json!("by itself: two pictures of it differ without any change")),
-            Some(at) => out.insert("at".into(), json!(format!("{} s after opening, in a new copy of the page with its clock held", (at / 100.0).round() / 10.0))),
+            None => out.insert("moves".into(), json!("by itself; this is the page as it stands now, after everything done on it")),
+            Some(at) => {
+                let ran = if repeated > 0 { "; what you ran on the page was run on the copy too" } else { "" };
+                out.insert("at".into(), json!(format!("{} s after opening, in a copy of the page with its clock held{ran}", (at / 100.0).round() / 10.0)))
+            }
         };
+    }
+    if let Some(sizes) = coarse {
+        out.insert("canvas".into(), json!(coarse_words(&sizes)));
+    }
+    let (emptied, often) = sized.unwrap_or_default();
+    for (key, which) in [("canvas_empty", emptied), ("canvas_sized", often)] {
+        if let Some(which) = which {
+            out.insert(key.into(), Value::String(which));
+        }
+    }
+    if let Some(why) = not {
+        out.insert("not_at".into(), json!(format!("this is the page as it stands now, not the moment asked for: {why}")));
     }
     if let Some(s) = stamp {
         out.insert("frame".into(), s);
@@ -415,13 +462,8 @@ pub const SCREENSHOT_DESCRIPTION: &str = "Take a screenshot of the current viewp
 
 /// `time.monotonic_ns()` (CLOCK_MONOTONIC on Linux, as CPython).
 pub fn monotonic_ns() -> u128 {
-    #[cfg(unix)]
-    {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        // SAFETY: clock_gettime writes into the timespec we own.
-        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
-            return ts.tv_sec as u128 * 1_000_000_000 + ts.tv_nsec as u128;
-        }
+    if let Some(now) = meccha_sys::clock::monotonic() {
+        return now.as_nanos();
     }
     use std::sync::OnceLock;
     static START: OnceLock<std::time::Instant> = OnceLock::new();
@@ -490,6 +532,12 @@ async fn screenshot_of(ctx: &ActionCtx, file_name: Option<String>) -> Result<Act
         }
         None => region::take_screenshot(&ctx.page).await?,
     };
+    if super::hold::moves(&ctx.state, &ctx.page).await {
+        note.push_str(&format!("; {MOVING}"));
+        if let Some(words) = blurred(&ctx.page).await {
+            note.push_str(&format!("; {words}"));
+        }
+    }
     let ext = if img::is_jpeg(&bytes) { "jpg" } else { "png" };
     let mut name = match file_name.filter(|n| !n.is_empty()) {
         Some(n) => n,

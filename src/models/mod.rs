@@ -126,6 +126,9 @@ pub struct CallOptions {
     /// This one reply without any thought, where the server allows it; else
     /// at `effort`.
     pub no_thought: bool,
+    /// The caller goes on from a reply that broke off (see
+    /// [`crate::provider::LlmResponse::cut_off`]) instead of asking anew.
+    pub goes_on: bool,
 }
 
 impl CallOptions {
@@ -183,6 +186,8 @@ struct Learned {
     said: BTreeSet<String>,
     ledger: HashMap<String, ledger::LedgerEntry>,
     calls: calls::Log,
+    /// How the server is silent, known from earlier or seen by now.
+    signs: Option<crate::provider::silence::Signs>,
 }
 
 /// One per provider endpoint, shared by every copy of its client.
@@ -319,6 +324,9 @@ impl Registry {
         let ledger = if cfg!(test) { None } else { ledger::load(&self.base_url, model) };
         if let Some(rate) = ledger.as_ref().and_then(|l| l.line_now()) {
             crate::tools::picture::line_was(&self.base_url, rate);
+        }
+        if let Some(signs) = ledger.as_ref().and_then(|l| l.signs_now()) {
+            self.learned.lock().unwrap().signs.get_or_insert(signs);
         }
         let resolved = Arc::new(self.build(model, probe.as_deref(), ledger.as_ref()));
         self.resolved.lock().unwrap().entry(model.to_string()).or_insert(resolved).clone()
@@ -661,6 +669,23 @@ impl Registry {
             ..Default::default()
         });
         f(entry);
+    }
+
+    pub fn signs(&self) -> crate::provider::silence::Signs {
+        self.learned.lock().unwrap().signs.unwrap_or_default()
+    }
+
+    /// What one more reply showed of the server's silences. Several run
+    /// side by side: none takes back what another saw.
+    pub fn note_signs(&self, model: &str, seen: crate::provider::silence::Signs) {
+        let known = self.signs();
+        let signs = known.with(seen);
+        if signs != known {
+            self.learned.lock().unwrap().signs = Some(signs);
+            if signs.any() {
+                self.observe(model, |e| (e.signs, e.signs_at) = (Some(signs), chrono::Utc::now().timestamp()));
+            }
+        }
     }
 
     /// Write this session's observations (called at the end of each turn).
