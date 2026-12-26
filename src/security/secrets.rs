@@ -70,21 +70,10 @@ fn standin_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"‹secret:([A-Za-z0-9_.\-]+)·([0-9a-f]{4})(?:·\d+ch)?›").unwrap())
 }
 
-/// Names that read like a credential.
-pub fn secret_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    const BENIGN: &[&str] = &[
-        "SSH_AUTH_SOCK", "SESSION_MANAGER", "DBUS_SESSION_BUS_ADDRESS", "GPG_AGENT_INFO", "PASSWD_FILE", "GIT_ASKPASS", "SSH_ASKPASS",
-        "SUDO_ASKPASS", "AUTHOR", "AUTHORS",
-    ];
-    let suffix = |s: &str| upper.ends_with(s);
-    if BENIGN.contains(&upper.as_str()) || ["_PATH", "_FILE", "_DIR", "_ID", "_IDS", "_NAME", "_MODE", "_TYPE", "_SOCK", "_COUNT"].iter().any(|s| suffix(s)) && !upper.contains("KEY_ID") {
-        return false;
-    }
-    if upper.ends_with("_URL") && !upper.contains("TOKEN") {
-        return false;
-    }
-    // Whole words of the name: `api_key`, `apiKey`, `X-Api-Key`.
+const SECRET_WORDS: &[&str] = &["TOKEN", "TOKENS", "SECRET", "SECRETS", "PASSWORD", "PASSWD", "PASS", "PWD", "PASSPHRASE", "CREDENTIAL", "CREDENTIALS", "CRED", "CREDS", "COOKIE", "AUTHORIZATION", "APIKEY", "PAT"];
+
+/// Whole words of a name: `api_key`, `apiKey`, `X-Api-Key`.
+fn words_of(name: &str) -> Vec<String> {
     let mut words: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut prev_lower = false;
@@ -105,7 +94,24 @@ pub fn secret_name(name: &str) -> bool {
     if !current.is_empty() {
         words.push(current);
     }
-    const SECRET_WORDS: &[&str] = &["TOKEN", "TOKENS", "SECRET", "SECRETS", "PASSWORD", "PASSWD", "PASS", "PWD", "PASSPHRASE", "CREDENTIAL", "CREDENTIALS", "CRED", "CREDS", "COOKIE", "AUTHORIZATION", "APIKEY", "PAT"];
+    words
+}
+
+/// Names that read like a credential.
+pub fn secret_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    const BENIGN: &[&str] = &[
+        "SSH_AUTH_SOCK", "SESSION_MANAGER", "DBUS_SESSION_BUS_ADDRESS", "GPG_AGENT_INFO", "PASSWD_FILE", "GIT_ASKPASS", "SSH_ASKPASS",
+        "SUDO_ASKPASS", "AUTHOR", "AUTHORS",
+    ];
+    let suffix = |s: &str| upper.ends_with(s);
+    if BENIGN.contains(&upper.as_str()) || ["_PATH", "_FILE", "_DIR", "_ID", "_IDS", "_NAME", "_MODE", "_TYPE", "_SOCK", "_COUNT"].iter().any(|s| suffix(s)) && !upper.contains("KEY_ID") {
+        return false;
+    }
+    if upper.ends_with("_URL") && !upper.contains("TOKEN") {
+        return false;
+    }
+    let words = words_of(name);
     const KEY_QUALIFIERS: &[&str] = &["API", "ACCESS", "SECRET", "PRIVATE", "SIGNING", "ENCRYPTION", "MASTER", "CLIENT", "AUTH", "LICENSE", "DEPLOY", "SSH", "GPG", "SERVICE", "ACCOUNT", "APP", "WEBHOOK", "SESSION"];
     // A bare `key` (a map key, an idempotency or sort key) and paging or
     // parser tokens are not credentials.
@@ -137,6 +143,24 @@ pub fn secret_value(value: &str) -> bool {
         return false;
     }
     matches!(lower.as_str(), "true" | "false") == false
+}
+
+/// `value` is a host name, which everybody may know, and `name` only speaks of
+/// something about a credential (`COOKIE_DOMAIN`, `TOKEN_ISSUER`). What is
+/// called a password or a secret stays one: people think up `correct.horse`.
+fn public_host(name: &str, value: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    if words_of(name).last().is_some_and(|w| w == "KEY" || SECRET_WORDS.contains(&w.as_str())) || ["PASS", "PWD", "SECRET", "CRED"].iter().any(|w| upper.contains(w)) {
+        return false;
+    }
+    let host = value.trim().trim_matches(['"', '\'']);
+    let host = host.rsplit_once(':').filter(|(_, port)| port.parse::<u16>().is_ok()).map_or(host, |(host, _)| host);
+    let labels: Vec<&str> = host.strip_prefix('.').unwrap_or(host).split('.').collect();
+    let label = |l: &&str| {
+        let generated = l.len() >= 16 && l.chars().filter(char::is_ascii_digit).count() >= 4;
+        !l.is_empty() && !generated && !l.starts_with('-') && !l.ends_with('-') && l.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    };
+    labels.len() >= 2 && labels.iter().all(label) && labels.last().is_some_and(|l| l.len() >= 2 && l.chars().all(|c| c.is_ascii_lowercase()))
 }
 
 fn short_hash(value: &str) -> String {
@@ -240,7 +264,7 @@ pub fn register_canary(value: &str) {
 /// Called once at startup (never from tests, so they see an empty registry).
 pub fn init_from_env() {
     for (name, value) in std::env::vars() {
-        if secret_name(&name) {
+        if secret_name(&name) && !public_host(&name, &value) {
             register(&name, &value, "environment");
         }
     }
@@ -421,7 +445,7 @@ pub fn scan(text: &str) {
     }
     for caps in assignment_re().captures_iter(text) {
         let (Some(name), Some(value)) = (caps.get(1), caps.get(2)) else { continue };
-        if secret_name(name.as_str()) && token_like(value.as_str()) {
+        if secret_name(name.as_str()) && token_like(value.as_str()) && !public_host(name.as_str(), value.as_str()) {
             register(&name.as_str().to_ascii_uppercase().replace(['.', '-'], "_"), value.as_str(), "detected in output");
         }
     }
@@ -435,7 +459,10 @@ pub fn scan(text: &str) {
             // Each cookie's value on its own.
             for pair in value.split(';') {
                 if let Some((cookie, v)) = pair.split_once('=').filter(|(_, v)| token_like(v.trim())) {
-                    register(&format!("COOKIE_{}", cookie.trim().to_ascii_uppercase()), v.trim(), "header");
+                    let name = format!("COOKIE_{}", cookie.trim().to_ascii_uppercase());
+                    if !public_host(&name, v) {
+                        register(&name, v.trim(), "header");
+                    }
                 }
             }
         } else {
@@ -739,6 +766,29 @@ mod tests {
             assert!(!secret_name(name), "{name}");
         }
         assert!(redact(r#"{"kind":"idea","key":"I1a2b3c4d5e6f","text":"cache it"}"#).contains("I1a2b3c4d5e6f"));
+    }
+
+    #[test]
+    fn a_public_address_is_no_secret_whatever_it_is_called() {
+        for text in [
+            "COOKIE_DOMAIN=www.tall-buildings-of-the-world.org",
+            r#"{"cookieDomain": ".a-museum-of-towers.org", "TOKEN_ISSUER": "login2.a-museum-of-towers.org"}"#,
+            "Set-Cookie: theme=dark; Domain=www.a-museum-of-towers.org; Path=/",
+        ] {
+            assert_eq!(redact(text), text);
+        }
+        // What is called a password or a token is one, and so is what no host is named.
+        for (name, value) in [
+            ("DB_PASSWORD", "correct.horse.battery.staple"),
+            ("PASSWORD_PROD", "correct.horse.battery.stable"),
+            ("COOKIE_SECRET", "keyboard.cat.upon.the.mat"),
+            ("API_TOKEN", "quite.a.short.token.here"),
+            ("COOKIE_VALUE", "a81f0c2be7d94f6035ab.session"),
+            ("TOKEN_PROD", "MTk4NjIy.Cl2FMQ.ZnCjm1XVW7vRze"),
+        ] {
+            let shown = redact(&format!("{name}={value}")).into_owned();
+            assert!(!shown.contains(value) && shown.contains("‹secret:"), "{shown}");
+        }
     }
 
     #[test]

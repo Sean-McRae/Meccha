@@ -344,17 +344,12 @@ impl Hub {
     /// Until this machine has room for the helpers' browser, where none is
     /// open; after a while, why there is still none.
     async fn room(&self) -> Result<(), String> {
-        let began = std::time::Instant::now();
-        loop {
+        crate::browser::launch::once_there_is_room(ROOM_WAIT, || async {
             let open = self.apart.is_none() || self.state().instance().is_some_and(|i| i.is_alive());
-            let Err(why) = (if open { Ok(()) } else { crate::browser::launch::room_for_another() }) else { return Ok(()) };
-            if began.elapsed() >= ROOM_WAIT {
-                return Err(format!(
-                    "Waiting for room for a browser: {why}. There is room once another one closes: call Browser again to go on waiting. Meanwhile WebFetch reads pages without a browser."
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
+            if open { Ok(()) } else { crate::browser::launch::room_for_another() }
+        })
+        .await
+        .map_err(|why| format!("Waiting for room for a browser: {why}. There is room once another one closes: call Browser again to go on waiting. Meanwhile WebFetch reads pages without a browser."))
     }
 
     pub fn state(&self) -> &Arc<DaemonState> {
@@ -731,7 +726,7 @@ impl Hub {
 }
 
 /// How long one call waits for memory before it says so.
-const ROOM_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+pub(super) const ROOM_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 
 /// How long the helpers' browser waits for the next of them.
 const STAYS_OPEN: std::time::Duration = std::time::Duration::from_secs(120);
@@ -2002,7 +1997,8 @@ mod tests {
 
     // A helper that only looks has a browser of its own: what the main
     // session is signed in to, it is not, and it may click where it likes.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    // On one thread, so that the memory it pretends is no other test's.
+    #[tokio::test]
     async fn a_helper_that_only_looks_is_signed_in_nowhere() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let Some(chrome) = chrome() else { return };
@@ -2050,7 +2046,7 @@ mod tests {
         assert!(!r.is_error && r.output.contains("Shown"), "{}", r.output);
         // With no memory left a second one gets a page all the same, and
         // neither knows what the other is signed in to.
-        crate::browser::launch::pretend_memory(Some(100 << 20));
+        let little = crate::browser::launch::pretend_memory(100 << 20);
         let mut other = crate::tools::tests::test_context(data.path());
         other.session_id = "signedin-sub-2-look".into();
         crate::permissions::note_looker(&other.session_id);
@@ -2088,7 +2084,7 @@ mod tests {
         // With none open it waits for room, and says so.
         let r = browser_tool(&other, &go("/")).await;
         assert!(r.is_error && r.output.contains("Waiting for room") && r.output.contains("WebFetch"), "{}", r.output);
-        crate::browser::launch::pretend_memory(None);
+        drop(little);
         let r = browser_tool(&other, &go("/")).await;
         assert!(!r.is_error && r.output.contains("Please sign in"), "{}", r.output);
         aside.release(&client_id_for(&other.session_id)).await;

@@ -313,13 +313,20 @@ async fn drawer() -> Result<(Arc<BrowserInstance>, Option<String>), String> {
         *used = Instant::now();
         return Ok((inst.clone(), None));
     }
-    if crate::browser::launch::room_for_another().is_err() {
-        if let Some(inst) = super::browser::one_open() {
-            let place = inst.new_place().await.map_err(|e| e.to_string())?;
-            return Ok((inst, Some(place)));
+    let (inst, place) = crate::browser::launch::once_there_is_room(super::browser::ROOM_WAIT, || async {
+        if crate::browser::launch::room_for_another().is_err() {
+            if let Some(inst) = super::browser::one_open() {
+                let place = inst.new_place().await?;
+                return Ok((inst, Some(place)));
+            }
         }
+        Ok((BrowserInstance::launch(&super::browser::for_drawing(), Vec::new()).await?, None))
+    })
+    .await
+    .map_err(|e| format!("the browser it is drawn in did not open: {e}"))?;
+    if place.is_some() {
+        return Ok((inst, place));
     }
-    let inst = BrowserInstance::launch(&super::browser::for_drawing(), Vec::new()).await.map_err(|e| format!("the browser it is drawn in did not open: {e}"))?;
     *open = Some((inst.clone(), Instant::now()));
     tokio::spawn(async {
         loop {
