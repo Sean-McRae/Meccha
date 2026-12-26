@@ -308,6 +308,9 @@ pub fn apply_changes(ctx: &ToolContext, changes: &[FileChange]) -> Result<(), St
         if let Some(refused) = crate::org::check_write(&ctx.state, &ctx.session_id, &change.path) {
             return Err(refused);
         }
+        if let Some(refused) = crate::practice::rounds::elsewhere(ctx, &change.path) {
+            return Err(refused);
+        }
         if change.path.is_dir() {
             return Err(format!("{} is a directory.", crate::tools::fs_tools::rel_display(&ctx.cwd, &change.path)));
         }

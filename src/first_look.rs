@@ -81,10 +81,10 @@ Reply with only JSON:
 const CRAFT: &str = "Somebody is about to do the request below. You are the expert in its field. Before the work starts, you say what the best at it do that an ordinary attempt does not. You know this: answer right away, the work itself comes later.
 
 Reply with only JSON:
-{\"supplies\": [{\"what\": \"what it is\", \"search\": \"where it is\", \"run\": \"\", \"get\": \"\"}], \"methods\": [{\"gives\": \"what the person will notice\", \"method\": \"its name in the field\", \"search\": \"how it is done\"}]}
+{\"open\": null, \"supplies\": [{\"what\": \"what it is\", \"search\": \"where it is\", \"run\": \"\", \"get\": \"\"}], \"methods\": [{\"gives\": \"what the person will notice\", \"method\": \"its name in the field\", \"search\": \"how it is done\"}]}
 - \"supplies\": what whoever does this best has open in front of them before starting. For something made: the program or instrument it is really made with (one that people of the trade use, that costs nothing and that the maker can drive without a screen), never a finished piece to put in: the work is made from nothing, by the maker. It is the maker's tool and says nothing about what the person receives. \"run\": the command that starts it, if it is a program, else \"\"; \"get\": how to have it for nothing in a folder of one's own, without rights over the machine. And what they keep looking at while making it: drawings with measures, photographs of the real thing from every side, recordings to listen to. For something found out, decided, solved or repaired: the records, standards, measurements and test cases nobody serious works without. Each with a search for the place that has it, for whatever will be looked at closest first. Only what this very request needs; [] where a pen would do. At most 4.
 - \"methods\": when something is to be made, solved or found out that an ordinary attempt would do only passably: what sets the best results of this kind apart, the most telling first: as many as make a difference that shows, a few for something small, a dozen for something large. The person says what they want to get or feel, and mostly does not know what brings it about; you do. \"gives\": the difference it makes, in plain words. \"method\": the exact name that people who do this for a living use for what produces it: something that can be carried out, never a quality (professional, clean, stunning, thorough name nothing anybody can do). \"search\": how it is done with the means this work will use. Begin with whoever will use the result: who they are, on what device, when and how they open it, what they do with it first. Unless they said otherwise, what they get opens with a click where they are, with nothing to install, type or know. Then cover each part of it: what an ordinary attempt would leave out, fake or get wrong there, and what cures that. Do not forget the hardest part, and how the result is proved right. Else [].
-- Keep each entry to one line. {\"methods\": [], \"supplies\": []} for questions with a plain answer, fixes, renames, small edits and talk. Never private details in a search: no paths, keys, personal names of private people, or the person's own data.";
+- Keep each entry to one line. {\"open\": null, \"methods\": [], \"supplies\": []} for questions with a plain answer, fixes, renames, small edits and talk. Never private details in a search: no paths, keys, personal names of private people, or the person's own data.";
 
 /// Asked with the first list in sight: a model that has just named what came
 /// to mind first sees what is missing from it, part by part.
@@ -492,9 +492,17 @@ fn question(ctx: &ToolContext, model: &str, system: &str, prompt: &str, recent: 
 }
 
 /// What sets the best apart, and what they take ready.
-async fn expert(ctx: &ToolContext, request: ChatRequest, board: &Board, [apart, taken]: [Best<'_>; 2]) {
-    let Some(reply) = answered(ctx, request.clone(), None).await else { return };
+async fn expert(ctx: &ToolContext, prompt: &str, request: ChatRequest, board: &Board, [apart, taken]: [Best<'_>; 2]) {
+    // The same answer says whether this is work without a finish.
+    let mut first = request.clone();
+    first.system.push_str(crate::practice::ASK);
+    if let Some(Block::Text { text }) = first.messages.last_mut().and_then(|m| m.content.last_mut()) {
+        text.push_str(&crate::practice::listed(&ctx.config_dir));
+    }
+    let Some(reply) = answered(ctx, first, None).await else { return };
     let (methods, supplies) = (methods(&reply), supplies(&reply));
+    crate::practice::heard(ctx, &object(&reply).unwrap_or_default(), prompt, &request.model);
+    crate::practice::named(ctx, methods.iter().map(|m| m.name.clone()));
     *ctx.state.apart.lock().unwrap() = crate::apart::Apart::new(to_hold(&methods));
     let more = lacking(ctx, request, methods.clone(), board);
     tokio::join!(craft(ctx, methods, board, apart), supplied(ctx, supplies, taken), more);
@@ -1159,7 +1167,7 @@ fn begin<'a>(ctx: &'a ToolContext, board: &'a Board, prompt: &'a str, value: &Va
     }
     if wanted {
         if let Some(request) = begun.method.take() {
-            work.push(Box::pin(expert(ctx, request, board, board.names())));
+            work.push(Box::pin(expert(ctx, prompt, request, board, board.names())));
         }
     }
 }
@@ -1315,9 +1323,9 @@ impl Looking {
     /// worth a question now, where it was not asked with the rest.
     pub fn under_way(&mut self) {
         if let Some((ctx, request)) = self.waiting.take() {
-            let board = self.board.clone();
+            let (board, prompt) = (self.board.clone(), self.prompt.clone());
             self.task = Some(tokio::spawn(async move {
-                expert(&ctx, request, &board, board.names()).await;
+                expert(&ctx, &prompt, request, &board, board.names()).await;
                 board.change(|s| s.over = true);
             }));
         }
@@ -1369,7 +1377,7 @@ impl Looking {
             return told.map(|(text, makers, sheets)| self.message(&format!("{text}\n{hand}"), &makers, sheets, ""));
         }
         let (text, makers, sheets) = told?;
-        let after = if step.is_none() { " The person has your last message. If this changes something, put that right and give the full answer again; if it changes nothing, reply with only OK." } else { "" };
+        let after = if step.is_none() { " The person has your last message, and what you write now comes after it. If this changes something, say what; if it changes nothing, reply with only OK." } else { "" };
         Some(self.message(&text, &makers, sheets, after))
     }
 
