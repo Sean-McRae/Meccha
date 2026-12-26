@@ -834,33 +834,8 @@ pub fn list_sessions(cwd_filter: Option<&Path>) -> Result<Vec<SessionInfo>> {
     Ok(infos.into_iter().map(|(_, info)| info).collect())
 }
 
-/// Start and end of a long text. It says that only this copy is short:
-/// whoever sums up would take the cut for all there was to see, and call
-/// unchecked what came from the rest. `used` are lines that were worked with.
-fn in_short(text: &str, max: usize, used: &[String]) -> String {
-    let count = text.chars().count();
-    if count <= max {
-        return text.to_string();
-    }
-    let (head, tail) = (max * 2 / 3, max / 3);
-    let start: String = text.chars().take(head).collect();
-    let end: String = text.chars().skip(count - tail).collect();
-    let used: String = used.iter().filter(|l| !start.contains(l.as_str()) && !end.contains(l.as_str())).map(|l| format!("{l}\n")).collect();
-    let but = if used.is_empty() { "" } else { ", but for these lines" };
-    format!("{start}\n[… {} characters are left out of this copy only{but}; the assistant had the whole of it …]\n{used}{end}", count - head - tail)
-}
-
 pub fn transcript_for_summary(messages: &[Message]) -> String {
-    transcript_with(messages, 1_200, &crate::compaction::matching_lines(messages, messages.len()))
-}
-
-/// The transcript with at most `each` characters of a tool result, and of a
-/// longer one the lines in `used` (by its call).
-pub fn transcript_with(messages: &[Message], each: usize, used: &std::collections::HashMap<String, Vec<String>>) -> String {
     let mut out = String::new();
-    // Each result names its call: by the id alone whoever sums up can only
-    // match them by their order, and then calls what was found a guess.
-    let mut calls = std::collections::HashMap::new();
     for message in messages {
         let role = if message.role == "assistant" { "Assistant" } else { "User" };
         for block in &message.content {
@@ -868,17 +843,22 @@ pub fn transcript_with(messages: &[Message], each: usize, used: &std::collection
                 Block::Text { text } => {
                     out.push_str(&format!("{role}: {}\n\n", text.trim()));
                 }
-                Block::ToolUse { id, name, input } => {
-                    calls.insert(id.as_str(), crate::compaction::call_brief(name, input));
+                Block::ToolUse { name, input, .. } => {
                     let compact = serde_json::to_string(input).unwrap_or_default();
-                    out.push_str(&format!("{role} tool call {name}: {}\n\n", in_short(&compact, 600, &[])));
+                    out.push_str(&format!(
+                        "{role} tool call {name}: {}\n\n",
+                        compact.chars().take(600).collect::<String>()
+                    ));
                 }
                 Block::ToolResult {
                     tool_use_id,
                     content,
                     is_error,
                 } => {
-                    out.push_str(&format!("Tool result ({tool_use_id}{}, error={is_error}): {}\n\n", calls.get(tool_use_id.as_str()).map(|c| format!(" of {c}")).unwrap_or_default(), in_short(content, each, used.get(tool_use_id.as_str()).map(Vec::as_slice).unwrap_or_default())));
+                    out.push_str(&format!(
+                        "Tool result ({tool_use_id}, error={is_error}): {}\n\n",
+                        content.chars().take(1200).collect::<String>()
+                    ));
                 }
                 Block::Image { source, .. } => {
                     out.push_str(&format!("Image shown to the model: {source}\n\n"));
@@ -1362,14 +1342,5 @@ mod tests {
         assert!(!md.contains("/work/proj/src"));
         assert!(!md.contains("## User") && !md.contains("\"file_path\""));
         assert!(default_export_path(&meta).ends_with("exports/0e923b4b-fix-the-parser.md"));
-    }
-
-    #[test]
-    fn a_shortened_result_says_that_only_the_copy_is_short() {
-        let long = format!("first line\n{}\nlast line", "x".repeat(5_000));
-        let result = |content: &str| Message::user_blocks(vec![Block::ToolResult { tool_use_id: "t1".into(), content: content.into(), is_error: false }]);
-        let text = transcript_for_summary(&[result(&long), result("short")]);
-        assert!(text.contains("first line") && text.contains("last line") && text.contains("left out of this copy only"), "{text}");
-        assert!(text.chars().count() < 1_500 && text.contains("error=false): short\n"), "{text}");
     }
 }

@@ -1414,15 +1414,15 @@ Just in time: rules with a `paths:` frontmatter no longer load at
 startup; they, and `MECCHA.md`/`AGENTS.md` in subdirectories below the
 working directory, are appended to the first tool result that touches a
 matching file (Read/Write/Edit paths, Grep/Glob paths, existing paths in a
-Bash command) as `[Meccha: Instructions for src/db/ (src/db/MECCHA.md), loaded
+Bash command) as `[Instructions for src/db/ (src/db/MECCHA.md) — loaded
 because you touched src/db/pool.rs]`, once per agent session, and are
 re-attached after compaction. Opening a file a note lists in `sources:`
-adds `[Meccha: notes/auth.md covers this file; Read it if it matters
-here]` with its flags, once. A failed command whose error signature (last
+adds `memory: notes/auth.md covers this file (Read it if it matters
+here)` with its flags, once. A failed command whose error signature (last
 error lines, paths cut to file names, numbers and hex masked) matches an
 earlier failure that was resolved adds one factual line, once per error
-per session: `[Meccha: seen before: ep:a1b2c3d4-7 failed the same way (2026-11-02);
-it passed after ep:a1b2c3d4-9: $ cargo build --release]`, or the dead end
+per session: `Seen before: ep:a1b2c3d4-7 failed the same way (2026-11-02);
+it passed after ep:a1b2c3d4-9: $ cargo build --release`, or the dead end
 that cites it. Near matches use shingle similarity at
 `memory.recallSimilarity` (0.8). It states what the log shows and never
 advises.
@@ -1610,19 +1610,12 @@ tool result tells the model exactly how to get more.
   web and MCP calls; never subagent reports, answers, skills or a running
   task's report) older than both the verbatim tail (a fifth of the window)
   and the newest `memory.maskKeepToolUses` (3) calls, and at least 600
-  characters long, become `[Meccha: output cleared to save context:
-  Bash(command="cargo test") returned 12,345 chars over 310 lines. …
+  characters long, become `[Output cleared to save context:
+  Bash(command="cargo test") returned 12,345 chars over 310 lines.
   History(action="show", id="call:toolu_…") shows exactly what it
-  returned; run it again only for the current state]`. Every note Meccha puts
-  into a result opens with `[Meccha:`. Nothing in the prompt vouches for
-  that opening: a page, a file or a command can print it too, and it stays
-  part of that result. The note says that what was
-  written from the output stands, and
-  keeps up to three lines as proof: those that share their rarest words
-  with what the model said or wrote afterwards. Without them a small window
-  read every file two or three times and called its own work unchecked. The
-  text for whoever writes a summary is cut the same way, only as far as the
-  room asks for, and says so where it is cut. A pass must free at least `memory.maskMinFreeTokens` (default
+  returned; run it again only for the current state]` (file tools: Read
+  the file again for its current text, or History for what it showed
+  then). A pass must free at least `memory.maskMinFreeTokens` (default
   max(5% of the window, min(4,000, 10%))) or it is not made, so the cache
   is not broken for a little room. If it brings the request under 60% of
   the window, nothing is summarized (`Context trimmed · cleared N old tool
@@ -1639,8 +1632,7 @@ tool result tells the model exactly how to get more.
   it is used when it fits the window with room for the reply, otherwise
   the transcript is flattened as before. Tiers terminate: a reply that
   calls tools or a rejected request falls back to the flattened request,
-  an empty, over-budget or cut-off summary (thinking counts as output, so
-  the reply gets the room the window has left) is retried once as terse bullets
+  an empty or over-budget summary is retried once as terse bullets
   (budget half the summarized characters, 1,500–24,000), and a still-long
   one is cut with `[summary cut to fit; the full history is in the session
   log]`. The summary starts with a harness-written `## History` section
@@ -1651,11 +1643,11 @@ tool result tells the model exactly how to get more.
   invoked, instructions loaded on demand and a small code map are attached
   once in `<rehydrated_context>`, within 40% of the window.
 - **Truncation footers.** Cut-off output always ends with what was shown
-  and the exact next call: `[Meccha: showing lines 1–400 of 2,310; use offset=401
-  to continue]` (Read), `[Meccha: showing matching lines 1–200 of 3,140; use
+  and the exact next call: `[showing lines 1–400 of 2,310; use offset=401
+  to continue]` (Read), `[showing matching lines 1–200 of 3,140; use
   offset=200 for the next page, or narrow it with path, glob or type]`
-  (Grep), `[Meccha: showing paths 1–500 of 620 (sorted); use offset=500 …]`
-  (Glob, which now takes `offset`), `[Meccha: output cut: showing lines 1–290 and
+  (Grep), `[showing paths 1–500 of 620 (sorted); use offset=500 …]`
+  (Glob, which now takes `offset`), `[output cut: showing lines 1–290 and
   19,901–20,001 of 20,001 … Read(file_path="…", offset=291) shows the
   omitted lines, or Grep it]` (Bash and spilled outputs). Read, Grep and
   Glob stop at whole lines within the window's inline limit, so their
@@ -1827,10 +1819,7 @@ nor does a call written down as text, nor a reply cut off at the output limit.
 What was said meanwhile gives way to the answer when it was only a word in
 between; a report stays, and what is said later comes behind it. The same
 holds for the two things that may come after an answer because the person
-asked for them, a Stop hook and the automatic review of a one-shot run. Work
-after an answer has no time limit of its own: each kind of news that can follow
-an answer comes once, so a turn ends without one, and an answer that is there
-is handed over also when the run is stopped. When
+asked for them, a Stop hook and the automatic review of a one-shot run. When
 the work breaks off after something was said, that is handed over with the
 names of the files changed since.
 
@@ -4108,11 +4097,13 @@ the profile's `default_output` (≤ `max_output`, ≤ half the window) unless
   profile to a merge patch (`reasoning_effort`, `thinking`,
   `chat_template_kwargs.enable_thinking`…). Unmapped levels send nothing.
   `steps` is the effort of a call that follows a tool result, where the
-  profile sets it and the person chose none: over 533 recorded calls of a
-  local model an eighth of them held 64% of all thinking, and half of those
-  ended in an action of a line or two. A step thinks briefly, acts and sees;
-  the number of steps has no limit, and a first answer thinks as long as it
-  likes.
+  profile sets it and the person chose none. Servers of the Anthropic
+  protocol get `max`: some models think only when asked with a number, so it
+  is the largest there is, all of the reply but a quarter. It was 4,096,
+  since over 533 recorded calls of a local model an eighth of them held 64%
+  of all thinking; but that cut 3 of 129 thoughts in mid-sentence, the plans
+  of its three largest pieces. A thought that fills the whole reply is kept,
+  and the next goes on from it.
 - **Request fields**: `parallel_tool_calls`, `stream_options.include_usage`,
   `max_completion_tokens`, `extra_body` (llama.cpp `cache_prompt`),
   `drop_fields`, `tool_choice`. A 400/422 naming a field Meccha added on
@@ -4430,7 +4421,7 @@ prompt bytes or requests until it is used.
   their last state), `handover`, `take`, `kill`, `list`.
 - Every call waits for output to settle (`settle_ms`, default 300) or for
   `wait_for` (a regex over the screen and new output), up to `wait_seconds`
-  (default 10), and returns `[term_1 · running · 40x120 · cursor
+  (default 10, max 300), and returns `[term_1 · running · 40x120 · cursor
   3:5 · wait_for matched />>> ?$/]` then the screen. After the first look
   only the changed rows are shown (`  7│text`) when that is shorter.
 - The reader thread answers cursor-position and device-attribute queries,
@@ -4440,8 +4431,7 @@ prompt bytes or requests until it is used.
   submits (what was typed since the last Enter) is checked as a Bash
   command. Text or Enter sent to any other program needs the terminal's
   approval as itself; navigation and control keys alone are free.
-- Any number of sessions. One stays open as long as its agent is there;
-  those of a helper that is done end after 30 minutes without use.
+- At most four sessions per agent; idle ones end after 30 minutes.
   TaskStop takes a terminal id.
 
 #### Handover
@@ -4626,9 +4616,7 @@ command to run; never ask for secrets in chat.
 - A result that took five seconds or more ends with what it cost, and with
   the cost of one piece when it made several numbered files: `[took 1m 00s:
   3 files frames/f_#.png, 20 s each; 6m 10s of 12m 00s left, room for about
-  17 more like these]`. Quicker results carry nothing, and without pieces to
-  reckon with the time left is not repeated: behind every step it read as a
-  countdown, and models handed in at half time.
+  17 more like these]`. Quicker results carry nothing.
 - Limits: `--time-limit`, a `timeout` command above the process (read from
   `/proc`), the mission's minutes, or the person's own words (first look
   quotes them, and a quote that is not in the request is dropped). The live
@@ -4643,13 +4631,11 @@ command to run; never ask for secrets in chat.
   as a task; the rest of that batch is not run, and its end comes as a
   `<background-task>` notice. A command whose earlier run took far longer is
   not waited for; one that differs from an earlier run in a single number is
-  taken to grow with it. A `timeout` says how long to wait for a
-  command and stops none: stopped, it would be started again from the
-  beginning. Calls from Script
+  taken to grow with it. A `timeout` stops a command only while it is waited
+  for: stopped later, it would be started again from the beginning. Calls from Script
   and other tools wait for the end, as they need the result.
 - An answer given while such a command still runs does not end the work: that
-  is said once, before the turn is over. A one-shot run says it of every
-  command in the background that would end with it. An answer that names a result lying
+  is said once, before the turn is over. An answer that names a result lying
   only in the scratch folder stands, and where the result is now comes after it.
 - `Generate` downloads and runs do the same. A download that breaks is taken
   up again while that brings more, is not started when the measured line is

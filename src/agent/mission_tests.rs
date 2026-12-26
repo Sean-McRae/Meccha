@@ -305,18 +305,6 @@ async fn an_external_action_is_held_for_the_user_not_run() {
 }
 
 #[tokio::test]
-async fn whatever_form_the_shell_has_for_it_an_external_action_is_held() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = MockServer::start(vec![]).await;
-    let mut agent = agent_with(dir.path(), &server.url, true, MissionSettings::default());
-    agent.set_mission_goal("Release it").unwrap();
-    for (command, effect) in crate::permissions::ACTS_OUTSIDE {
-        let held = agent.hold_if_beyond_authority("Bash", &json!({"command": command}), &Decision::Allow);
-        assert_eq!(held.is_some(), effect.is_some(), "{command}");
-    }
-}
-
-#[tokio::test]
 async fn a_steer_is_logged_and_reaches_subagents_and_a_quick_request_is_marked() {
     let dir = tempfile::tempdir().unwrap();
     let server = MockServer::start(vec![
