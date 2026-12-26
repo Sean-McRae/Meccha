@@ -357,7 +357,37 @@ reason is cut, never the countdown.
 A reply is over at its last event (`message_stop`, `[DONE]`), not when the
 server closes the connection: a server that keeps it open delays nothing.
 What is left of the body is read in the background for at most 5 s, so the
-connection can be used again.
+connection can be used again. A line that breaks after the stop reason costs
+nothing either: the reply is whole.
+
+**A silent server** (`provider/silence.rs`). A server of one's own may think
+for many minutes without a word, and its silence looks like a dead line. So
+silence alone is dead only after 30 minutes (`MECCHA_STALL_TIMEOUT` seconds).
+What a server shows makes that shorter, never its name:
+
+- Signs of life (pings, empty comments) count when one interrupted a silence
+  and the silence went on after it. A ping that comes together with other
+  events, as the first one of a reply does, proves nothing. From then on, no
+  byte for four times the longest silence the server ever came back from, at
+  least 2 minutes, is a dead line.
+- Where they were seen matters. Signs only before the reply begins say nothing
+  about its middle. Signs after it has begun and before its first word mean
+  that this server begins at once, so they hold for the wait before it too.
+- A wrong guess doubles the time for the same request, and a silence it came
+  back from is known from then on. The ledger keeps the signs for a day.
+- The connection is asked too (TCP keep-alive: first after 60 s, then every
+  30 s, gone after four without an answer). The other machine's system answers
+  while its server is silent, so that finds a vanished line behind any server,
+  unless a proxy stands between. MCP servers over HTTP and services that make
+  pictures or sound get the same connection (`reach::lasting`). A request that never got through is given up
+  on by the system itself, after about 15 minutes on Linux.
+
+**What had arrived of a broken reply** is not asked for again in the agent's
+own turns. Whole calls run. A text or call of more than 400 bytes is
+kept as at the output limit (stop reason `connection_lost`): the text goes on
+where it stops, the call is not run and its whole lines are in `cut-off/`.
+Anything shorter is thrown away and asked for again, as is every broken reply
+of a side call.
 
 The composer never disappears, and it is the same one: idle, during a turn and
 while a command or the prompt polish runs, with the same keys, history, menus
@@ -1187,8 +1217,10 @@ the network, files). The second kind is not lent at once: on a server with
 one cached prompt a switch costs a re-read when the agent returns, so it
 first waits about as long as that takes (0.5 to 30 s), which costs at most
 about twice the best choice. How much is read again comes from the first reply
-after a switch: nothing when the server keeps several prompts, all beyond the
-start the agents share when it keeps one. Before the first switch an agent
+after a switch: when most of the prompt was still there, the server keeps
+several, and the next switch costs as many tokens as were missing, however
+long the prompt; when less than half was, all beyond the start the agents
+share. Before the first switch an agent
 waits 2 s at most, to find out. A returning agent never takes the slot from one that is
 working; it gets it when that one lends or ends. The main agent keeps its
 slot during its own tools: a subagent could hold on to it while the person
@@ -1633,11 +1665,14 @@ tool result tells the model exactly how to get more.
   trimmed · the prompt cache had expired, so N old tool outputs were
   cleared for free`.
 - **Compaction shares the cache.** The summary request is the normal
-  request (same system prompt, same tools, same messages up to the cut)
-  with the instruction appended to the last user message inside
-  `<compaction_request>`, so the server reads the prefix from its cache;
-  it is used when it fits the window with room for the reply, otherwise
-  the transcript is flattened as before. Tiers terminate: a reply that
+  request (same system prompt, same tools, all messages) with the
+  instruction appended to the last user message inside
+  `<compaction_request>`; it names from where on the end stays word for
+  word and asks for the summary as of that point. So the server goes on from the last request: some keep nothing of
+  one that was cut short, and which older pictures are left out depends on
+  the later ones. Where the window has no room for all of it and the reply,
+  the messages up to the cut are sent, and where those do not fit either,
+  the transcript is flattened. Tiers terminate: a reply that
   calls tools or a rejected request falls back to the flattened request,
   an empty, over-budget or cut-off summary (thinking counts as output, so
   the reply gets the room the window has left) is retried once as terse bullets
@@ -2865,7 +2900,10 @@ A new digest prints one muted line under the welcome:
   `<wakeup>` delta (why, how long, git HEAD/commits, working-tree changes,
   jobs that ended, model change, messages from the human) followed by
   `shift::rebuild` ground truth (every wake-up is a shift). Subagents and
-  headless runs block in place on a Wait with their slot lent.
+  headless runs block in place on a Wait with their slot lent. A `job` is
+  any task id a tool handed out: a managed job by its record, another command
+  by what this process knows of it, a background helper by its report. One
+  nothing is known of after a restart wakes the mission, which is told so.
 - Long jobs: in the daemon `Bash(run_in_background)` is a managed job: own
   process group, not stopped when Meccha exits, a wrapper records the exit
   code, `<session>/jobs/<id>.json` records PID, PGID, start time, command,

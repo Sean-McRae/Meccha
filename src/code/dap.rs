@@ -586,7 +586,7 @@ fn parse_breakpoint(ctx: &ToolContext, spec: &str) -> Result<(PathBuf, usize, Op
     if !path.exists() {
         return Err(format!("Breakpoint file {} does not exist.", rel(ctx, &path)));
     }
-    Ok((path.canonicalize().unwrap_or(path), line, condition))
+    Ok((meccha_sys::path::canonicalize(&path).unwrap_or(path), line, condition))
 }
 
 fn add_breakpoint(session: &Session, path: PathBuf, line: usize, condition: Option<String>) {
@@ -804,7 +804,7 @@ async fn breakpoints(ctx: &ToolContext, session: &Session, input: &Value, clear:
         match str_arg(input, "file") {
             Some(file) => {
                 let path = crate::config::resolve_user_path(file, &ctx.cwd);
-                let path = path.canonicalize().unwrap_or(path);
+                let path = meccha_sys::path::canonicalize(&path).unwrap_or(path);
                 let line = input.get("line").and_then(Value::as_u64).map(|l| l as usize);
                 let mut all = session.breakpoints.lock().unwrap();
                 if let Some(list) = all.get_mut(&path) {
@@ -1052,7 +1052,7 @@ mod tests {
     #[tokio::test]
     async fn launches_stops_steps_inspects_and_ends() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = meccha_sys::path::canonicalize(&dir.path()).unwrap();
         let ctx = fake_context(&root);
         std::fs::write(root.join("prog.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
         let out = run(&ctx, &json!({"action": "launch", "program": "prog.txt", "breakpoints": ["prog.txt:2", "prog.txt:9"]})).await;

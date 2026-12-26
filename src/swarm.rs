@@ -13,6 +13,9 @@
 //! A subagent whose tools take a while lends it the same way, after a moment
 //! ([`Pool::patience`]): on a server that keeps one cached prompt, handing the
 //! model to another agent costs a full re-read of its prompt on return.
+//! An agent that works on without a pause hands its slot on between two
+//! requests when others wait for one ([`AgentSlot::take_turn`]): else a
+//! finished command would stay unread until somebody else had to wait.
 //! Since every slot holder either makes progress or lends its slot, nested
 //! trees never deadlock, even with N = 1.
 //!
@@ -54,6 +57,10 @@ const LEND_AFTER: Duration = Duration::from_millis(500);
 const LEND_AFTER_MOST: Duration = Duration::from_secs(30);
 /// The longest it does before the first switch on a server was seen.
 const LEND_FIRST: Duration = Duration::from_secs(2);
+/// While others wait, an agent keeps its slot so many times as long as the
+/// server takes to read its prompt again: a fifth of the time at most goes
+/// into reading.
+const WORTH_A_SWITCH: u32 = 4;
 
 // ─────────────────────────────── Setting ───────────────────────────────
 
@@ -148,10 +155,31 @@ struct PoolInner {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum AfterSwitch {
     Unknown,
-    /// All of it: it keeps several prompts.
-    Kept,
+    /// All but so many tokens at its end, often none: it keeps several prompts.
+    Lost(u64),
     /// Only the start the agents share, so many tokens.
     KeptUpTo(u64),
+}
+
+impl AfterSwitch {
+    /// What it reads again of a prompt of so many tokens.
+    fn reread(self, prompt: u64) -> u64 {
+        match self {
+            AfterSwitch::Unknown => 0,
+            AfterSwitch::Lost(tokens) => tokens.min(prompt),
+            AfterSwitch::KeptUpTo(tokens) => prompt.saturating_sub(tokens),
+        }
+    }
+
+    /// Known now, after `cached` tokens of a prompt of `before` were there.
+    fn seen(self, cached: u64, before: u64) -> Self {
+        match self {
+            _ if cached < before / 2 => AfterSwitch::KeptUpTo(cached),
+            // A small prompt that is mostly the shared start shows no more.
+            AfterSwitch::KeptUpTo(tokens) if cached <= tokens => self,
+            _ => AfterSwitch::Lost(before.saturating_sub(cached)),
+        }
+    }
 }
 
 impl PoolInner {
@@ -217,6 +245,7 @@ pub struct Pool {
 /// One held slot. Dropping it frees the slot for the next waiter.
 pub struct Permit {
     pool: Arc<Pool>,
+    since: Instant,
 }
 
 impl Drop for Permit {
@@ -283,7 +312,7 @@ impl Pool {
                 inner.grants += 1;
                 drop(inner);
                 notifier.state(SubagentState::Running);
-                return Permit { pool: self.clone() };
+                return Permit { pool: self.clone(), since: Instant::now() };
             }
             let (tx, rx) = oneshot::channel();
             let ticket = inner.next_ticket;
@@ -316,7 +345,7 @@ impl Pool {
         let _ = rx.await;
         guard.armed = false;
         notifier.state(SubagentState::Running);
-        Permit { pool: self.clone() }
+        Permit { pool: self.clone(), since: Instant::now() }
     }
 
     fn release_one(&self) {
@@ -334,11 +363,17 @@ impl Pool {
     pub fn patience(&self, prompt: u64, tokens_per_second: Option<f64>) -> Duration {
         let (reread, most) = match self.inner.lock().unwrap().after_switch {
             AfterSwitch::Unknown => (prompt, LEND_FIRST),
-            AfterSwitch::Kept => (0, LEND_AFTER),
-            AfterSwitch::KeptUpTo(tokens) => (prompt.saturating_sub(tokens), LEND_AFTER_MOST),
+            known => (known.reread(prompt), LEND_AFTER_MOST),
         };
-        let seconds = tokens_per_second.filter(|speed| *speed > 0.0).map_or(0.0, |speed| reread as f64 / speed);
-        Duration::try_from_secs_f64(seconds).unwrap_or(most).clamp(LEND_AFTER, most)
+        reading(reread, tokens_per_second).unwrap_or(most).clamp(LEND_AFTER, most)
+    }
+
+    /// Whether an agent that has held its slot for `held` hands it on now.
+    /// `keeps`: only if nobody else has one to hand on.
+    fn others_turn(&self, held: Duration, keeps: bool, prompt: u64, tokens_per_second: Option<f64>) -> bool {
+        let inner = self.inner.lock().unwrap();
+        let worth = reading(inner.after_switch.reread(prompt), tokens_per_second).map_or(Duration::MAX, |once| once.saturating_mul(WORTH_A_SWITCH));
+        inner.queued() > 0 && !(keeps && inner.in_use > 1) && held >= worth
     }
 
     pub fn set_capacity(&self, capacity: usize) {
@@ -358,6 +393,12 @@ impl Pool {
     }
 }
 
+/// How long a server that reads so many tokens a second takes for these.
+fn reading(tokens: u64, tokens_per_second: Option<f64>) -> Option<Duration> {
+    let seconds = tokens_per_second.filter(|speed| *speed > 0.0).map_or(0.0, |speed| tokens as f64 / speed);
+    Duration::try_from_secs_f64(seconds).ok()
+}
+
 /// The process-wide pool every agent shares.
 pub fn pool() -> &'static Arc<Pool> {
     static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
@@ -372,6 +413,10 @@ pub struct AgentSlot {
     pool: Arc<Pool>,
     notifier: Notifier,
     permit: Mutex<Option<Permit>>,
+    /// It has asked the model since it got the slot.
+    asked: AtomicBool,
+    /// Its prompt was rewritten since the last reply: nothing can reuse it.
+    pub rewritten: AtomicBool,
     /// Another agent used the model since this one's last reply.
     displaced: AtomicBool,
     /// Tokens of the prompt that reply answered.
@@ -384,6 +429,8 @@ impl AgentSlot {
             pool,
             notifier,
             permit: Mutex::new(None),
+            asked: AtomicBool::new(false),
+            rewritten: AtomicBool::new(false),
             displaced: AtomicBool::new(false),
             prompt: AtomicU64::new(0),
         })
@@ -399,7 +446,22 @@ impl AgentSlot {
             return;
         }
         let permit = self.pool.acquire(priority, &self.notifier).await;
+        self.asked.store(false, Ordering::SeqCst);
         *self.permit.lock().unwrap() = Some(permit);
+    }
+
+    /// Before each request to the model: have a slot, and if others wait for
+    /// one while this agent went on, let them go first. An agent `keeps` its
+    /// slot when a person waits for it and another has one to hand on.
+    pub async fn take_turn(&self, keeps: bool, tokens_per_second: Option<f64>) {
+        let held = self.permit.lock().unwrap().as_ref().map(|p| p.since.elapsed());
+        let prompt = self.prompt.load(Ordering::SeqCst);
+        if held.is_some_and(|held| self.asked.load(Ordering::SeqCst) && self.pool.others_turn(held, keeps, prompt, tokens_per_second)) {
+            self.release();
+            self.displaced.store(true, Ordering::SeqCst);
+        }
+        self.acquire(true).await;
+        self.asked.store(true, Ordering::SeqCst);
     }
 
     pub fn release(&self) {
@@ -450,12 +512,15 @@ impl AgentSlot {
     }
 
     /// After a reply: how much of the agent's prompt was still cached, which
-    /// says what handing over the slot costs on this server.
+    /// says what handing over the slot costs on this server. After the agent
+    /// rewrote its prompt itself, it says nothing about that; a prompt that
+    /// got shorter was rewritten, whatever did it.
     pub fn note_reuse(&self, cached: u64, prompt: u64) {
         let before = self.prompt.swap(prompt, Ordering::SeqCst);
-        if self.displaced.swap(false, Ordering::SeqCst) {
-            let kept = cached >= before - before / 20;
-            self.pool.inner.lock().unwrap().after_switch = if kept { AfterSwitch::Kept } else { AfterSwitch::KeptUpTo(cached) };
+        let rewritten = self.rewritten.swap(false, Ordering::SeqCst) || prompt < before;
+        if self.displaced.swap(false, Ordering::SeqCst) && !rewritten {
+            let mut inner = self.pool.inner.lock().unwrap();
+            inner.after_switch = inner.after_switch.seen(cached, before);
         }
     }
 }
@@ -1296,6 +1361,73 @@ mod tests {
         assert!(slot.held());
     }
 
+    /// An agent that never waits hands its slot on between two requests.
+    #[tokio::test]
+    async fn a_waiting_agent_gets_the_slot_of_one_that_works_on() {
+        let pool = Pool::new(1);
+        let slot = AgentSlot::new(pool.clone(), quiet());
+        slot.take_turn(false, None).await;
+        slot.take_turn(false, None).await;
+        assert!(slot.held(), "nobody waits: it goes on");
+        let waits = AgentSlot::new(pool.clone(), quiet());
+        let (mut second, mut first) = (Box::pin(waits.take_turn(false, None)), Box::pin(slot.take_turn(false, None)));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert!(futures_util::poll!(&mut first).is_pending(), "it stands behind the one that waited");
+        second.await;
+        assert!(waits.held() && !slot.held());
+        // Nobody gives away a slot it has not used yet, or no one would work.
+        let mut second = Box::pin(waits.take_turn(false, None));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        first.await;
+        assert!(slot.held() && !waits.held());
+    }
+
+    /// Handing it on is put off while reading the prompt again costs more
+    /// than it is worth, and where a person waits, another hands on first.
+    #[test]
+    fn a_slot_is_handed_on_when_that_is_worth_it() {
+        let (pool, ms) = (Pool::new(2), Duration::from_millis);
+        let turn = |held, keeps| pool.others_turn(held, keeps, 10_000, Some(1_000.0));
+        assert!(!turn(ms(60_000), false), "nobody waits");
+        {
+            let mut inner = pool.inner.lock().unwrap();
+            inner.in_use = 2;
+            inner.priority.push_back(Waiter { ticket: 1, tx: oneshot::channel().0, notifier: quiet(), shown_position: 1 });
+        }
+        assert!(turn(ms(0), false) && !turn(ms(60_000), true));
+        pool.inner.lock().unwrap().after_switch = AfterSwitch::KeptUpTo(4_000);
+        assert!(!turn(ms(23_000), false) && turn(ms(24_000), false), "six seconds of reading, four times");
+        pool.inner.lock().unwrap().in_use = 1;
+        assert!(turn(ms(24_000), true), "nobody else has one");
+    }
+
+    /// Many servers keep a prompt in pieces and lose the last one: of a small
+    /// prompt that is a good part, and yet nothing to a large one. Taken for
+    /// a server that forgets, it once made another agent wait two minutes.
+    #[test]
+    fn a_small_loss_does_not_make_a_server_one_that_forgets() {
+        let pool = Pool::new(1);
+        pool.inner.lock().unwrap().priority.push_back(Waiter { ticket: 1, tx: oneshot::channel().0, notifier: quiet(), shown_position: 1 });
+        let back = |before: u64, cached: u64| {
+            let slot = AgentSlot::new(pool.clone(), quiet());
+            slot.note_reuse(0, before);
+            slot.displaced.store(true, Ordering::SeqCst);
+            slot.note_reuse(cached, before + 8_000);
+        };
+        let turn = |seconds| pool.others_turn(Duration::from_secs(seconds), false, 163_704, Some(2_000.0));
+        back(15_214, 12_288);
+        assert!(!turn(3) && turn(180), "2,926 tokens are read again in a second and a half");
+        // One that does forget is known by a large prompt, and a small one
+        // that is mostly the shared start says nothing against it.
+        back(150_000, 12_288);
+        assert!(!turn(180));
+        back(12_000, 12_000);
+        back(15_214, 12_288);
+        assert!(!turn(180));
+        back(150_000, 149_000);
+        assert!(turn(180));
+    }
+
     /// What a reply after a switch reuses says what the next one costs.
     #[test]
     fn patience_follows_what_the_server_forgets() {
@@ -1311,6 +1443,9 @@ mod tests {
         assert_eq!(reply(true, 9_900, 11_000), LEND_AFTER, "it was all there");
         assert_eq!(reply(true, 5_000, 12_000), Duration::from_secs(7), "only the shared start was");
         assert_eq!(reply(false, 11_900, 15_000), Duration::from_secs(10), "no switch: nothing new about that");
+        slot.rewritten.store(true, Ordering::SeqCst);
+        assert_eq!(reply(true, 0, 15_000), Duration::from_secs(10), "it was rewritten: nothing new either");
+        assert_eq!(reply(true, 0, 14_500), Duration::from_millis(9_500), "older pictures were left out: the same");
         assert_eq!(reply(true, 0, 900_000), LEND_AFTER_MOST);
     }
 

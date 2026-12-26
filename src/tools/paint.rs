@@ -151,7 +151,7 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
             let done = tokio::task::spawn_blocking(move || -> Result<_, String> {
                 // A small one opens as layers to reshape; its file stays named
                 // in full, so the scene works from any folder.
-                let whole = std::fs::canonicalize(&from).unwrap_or(from.clone());
+                let whole = meccha_sys::path::canonicalize(&from).unwrap_or(from.clone());
                 let layered = if region.is_none() { meccha_paint::layers(&whole, "a")? } else { None };
                 let scene = match layered {
                     Some(scene) => scene,

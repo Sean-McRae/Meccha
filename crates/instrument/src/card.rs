@@ -211,7 +211,7 @@ impl Card {
     /// The program for this machine.
     pub fn part(&self, machine: &Machine) -> Option<&Part> {
         let full = format!("{}-{}", machine.system, machine.processor);
-        self.parts.iter().find(|p| p.systems.is_empty() || p.systems.iter().any(|s| *s == full || *s == machine.system))
+        self.parts.iter().find(|p| p.systems.is_empty() || p.systems.iter().any(|s| *s == full || *s == machine.system || machine.system == "windows" && s == "wsl"))
     }
 
     /// Everything to fetch for this machine.

@@ -110,7 +110,7 @@ fn identity(probe: &Probe) -> Option<String> {
     let mut of = if probe.daily { today() } else { String::new() };
     if !probe.program.is_empty() {
         let path = find(probe.program)?;
-        let path = path.canonicalize().unwrap_or(path);
+        let path = meccha_sys::path::canonicalize(&path).unwrap_or(path);
         let meta = std::fs::metadata(&path).ok()?;
         let changed = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
         of.push_str(&format!(" {} {} {changed}", path.display(), meta.len()));
@@ -121,12 +121,16 @@ fn identity(probe: &Probe) -> Option<String> {
 /// Run one program in `dir` to its end or `most`; whether it went well, how
 /// long it took, and what it said.
 fn run(dir: &Path, program: &str, args: &[&str], most: Duration) -> (bool, Duration, String) {
-    use std::os::unix::process::CommandExt as _;
+    use meccha_sys::proc::SpawnGroup as _;
     let began = Instant::now();
     let out = dir.join("said");
     let Ok(said) = std::fs::File::create(&out) else { return (false, began.elapsed(), String::new()) };
     let Ok(errors) = said.try_clone() else { return (false, began.elapsed(), String::new()) };
-    let child = Command::new("nice").args(["-n", "19", program]).args(args).current_dir(dir).stdin(Stdio::null()).stdout(said).stderr(errors).process_group(0).spawn();
+    let mut command = Command::new(if cfg!(windows) { program } else { "nice" });
+    if !cfg!(windows) {
+        command.args(["-n", "19", program]);
+    }
+    let child = command.args(args).current_dir(dir).stdin(Stdio::null()).stdout(said).stderr(errors).spawn_group();
     let Ok(mut child) = child else { return (false, began.elapsed(), String::new()) };
     let well = loop {
         match child.try_wait() {

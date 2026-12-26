@@ -460,10 +460,13 @@ fn saved_output_path(content: &str) -> Option<String> {
     for marker in ["/tool-output/", "/background/"] {
         let Some(at) = content.find(marker) else { continue };
         let start = content[..at].rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
+        // A Windows path starts at its drive; the user's name in it often
+        // has a space.
+        let start = if cfg!(windows) { content[..at].rfind(":/").map_or(start, |i| i.saturating_sub(1)) } else { start };
         let rest = &content[at..];
         let end = rest.find(|c: char| c.is_whitespace() || matches!(c, ']' | ')' | ',' | '"')).unwrap_or(rest.len());
         let path = content[start..at + end].trim_end_matches(['.', ':', ';']);
-        if path.starts_with('/') || path.contains(":\\") {
+        if meccha_sys::path::is_rooted(path) || path.contains(":\\") {
             return Some(path.to_string());
         }
     }
@@ -675,8 +678,8 @@ pub fn spill_tool_output(session_dir: &Path, tool: &str, output: &str, limit: us
         n(shown.total_lines),
         n(shown.total_lines),
         n(total),
-        path.display(),
-        path.display(),
+        meccha_sys::path::shown(&path),
+        meccha_sys::path::shown(&path),
         shown.head_lines + 1
     );
     Some((preview, path))
@@ -726,10 +729,23 @@ pub fn cut_summary(text: &str) -> String {
     format!("{}\n{SUMMARY_CUT}", whole.trim_end())
 }
 
+/// Where the part begins that stays as it is, for a model that sees it all:
+/// told only to be short about that part it retells it, and the words are
+/// missing for what goes.
+pub fn what_stays(first: &Message, messages: usize) -> String {
+    let start = first.content.iter().find_map(|b| match b {
+        Block::Text { text } => Some(format!("your words \"{}\"", text.trim().chars().take(120).collect::<String>())),
+        Block::ToolUse { name, input, .. } => Some(format!("your call {name} {}", input.to_string().chars().take(120).collect::<String>())),
+        _ => None,
+    });
+    let start = start.unwrap_or_else(|| format!("the last {messages} messages"));
+    format!("The summary ends before {start}: that and all after it, {messages} messages, stay in the conversation word for word, right behind the summary. So write it as of that point, as if nothing had come after: none of what was found, made or decided later, and as next steps those that were due then.")
+}
+
 /// The instruction appended (as the final user text) to the unchanged
 /// history for a summary request that shares the prompt cache with normal
 /// turns: same system prompt, same tools, same messages, plus this.
-pub fn compaction_instruction(state_block: &str, tier: Tier, budget_chars: usize, rules: Option<&str>) -> String {
+pub fn compaction_instruction(state_block: &str, tier: Tier, budget_chars: usize, rules: Option<&str>, stays: Option<&str>) -> String {
     let words = (budget_chars / 6).max(150);
     let mut out = format!("{COMPACTION_OPEN}\nThe conversation above is about to be compacted. Do not continue the task and do not call any tools: write the handoff summary now.\n\n{SUMMARIZER_SYSTEM}\n\n{}", crate::shift::HANDOFF_RULES);
     if !state_block.trim().is_empty() {
@@ -745,6 +761,9 @@ pub fn compaction_instruction(state_block: &str, tier: Tier, budget_chars: usize
     }
     if let Some(rules) = rules {
         out.push_str(&format!("\n\n{rules}\n"));
+    }
+    if let Some(stays) = stays {
+        out.push_str(&format!("\n{stays}\n"));
     }
     out.push_str("\nReply with the summary only, as plain Markdown.\n");
     out.push_str(COMPACTION_CLOSE);
@@ -1084,7 +1103,7 @@ mod tests {
         let head = preview.lines().take_while(|l| l.starts_with("line ")).count();
         assert!(preview.contains(&format!("[… lines {}–", crate::tools::thousands(head + 1))), "{preview}");
         assert!(preview.contains(&format!("offset={})", head + 1)), "{preview}");
-        assert!(preview.contains(&path.display().to_string()));
+        assert!(preview.contains(&meccha_sys::path::shown(&path)));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), output);
         assert!(spill_tool_output(dir.path(), "Bash", "small", 8_000).is_none());
         assert_eq!(inline_output_limit(8_000), 4_000);

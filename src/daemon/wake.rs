@@ -1,18 +1,19 @@
 //! Wake-up conditions and the `Wait` tool. A wait must name a condition the
 //! harness can check by itself (a time or schedule, a file, a process, a
-//! managed job, a polled command such as a CI status query, an inbox file,
+//! background task, a polled command such as a CI status query, an inbox file,
 //! the provider coming back, a budget window resetting). A root agent in the
 //! daemon that waits is parked: its slot is released, it is dropped from
 //! memory, and it is rebuilt from its session and ledger when the condition
 //! holds. Elsewhere (subagents, headless runs) the wait blocks in place with
 //! the agent's slot lent out.
 
-use crate::tools::{ToolContext, ToolOutcome};
+use crate::tools::{BackgroundTask, ToolContext, ToolOutcome};
 use futures_util::future::BoxFuture;
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -92,39 +93,8 @@ pub struct BootDeadline {
 /// the machine sleeps, when the system can tell. Without one, timed waits use
 /// the wall clock alone.
 pub fn boot_clock() -> Option<(String, u64)> {
-    let id = boot_id().filter(|id| !id.is_empty())?;
-    // Linux's CLOCK_MONOTONIC stops during suspend, macOS's does not.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: clock_gettime writes into the timespec we own.
-    if unsafe { libc::clock_gettime(CLOCK, &mut ts) } != 0 {
-        return None;
-    }
-    Some((id, ts.tv_sec.max(0) as u64))
-}
-
-#[cfg(target_os = "macos")]
-fn boot_id() -> Option<String> {
-    let mut buf = [0u8; 64];
-    let mut len = buf.len();
-    // SAFETY: the name is NUL-terminated, and sysctlbyname writes at most
-    // `len` bytes into the buffer we own.
-    let rc = unsafe {
-        libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0)
-    };
-    if rc != 0 {
-        return None;
-    }
-    let text = buf[..len.min(buf.len())].split(|b| *b == 0).next()?;
-    Some(String::from_utf8_lossy(text).trim().to_string())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn boot_id() -> Option<String> {
-    Some(std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?.trim().to_string())
+    let id = meccha_sys::clock::boot_id().filter(|id| !id.is_empty())?;
+    Some((id, meccha_sys::clock::since_boot()?.as_secs()))
 }
 
 impl BootDeadline {
@@ -271,8 +241,8 @@ pub fn parse_condition(raw: &Value, cwd: &Path, session_dir: &Path, base_url: &s
         }
         "job" => {
             let job = text("job").or_else(|| text("task_id")).ok_or("A job wait needs `job`, the Task ID that Bash(run_in_background=true) returned.")?;
-            if super::jobs::load(session_dir, &job).is_none() {
-                return Err(format!("No managed job '{job}' in this session. Start it with Bash(run_in_background=true) first and use the Task ID it returns."));
+            if super::jobs::load(session_dir, &job).is_none() && awaited(session_dir, &job).is_none() {
+                return Err(format!("No background task '{job}' in this session: use the Task ID a tool gave you."));
             }
             Ok(Condition::Job { job })
         }
@@ -453,16 +423,16 @@ pub fn check(wait: &mut Wait, env: &CheckEnv) -> Option<String> {
             (!super::same_process(*pid, *start_time)).then(|| format!("Process {pid} exited"))
         }
         Condition::Job { job } => {
-            let record = super::jobs::load(env.session_dir, job)?;
-            match super::jobs::state(&record) {
-                super::jobs::JobState::Running => None,
-                state => Some(format!(
-                    "Job {job} {} · log {}\nLast lines:\n{}",
-                    state.label(),
-                    record.log.display(),
-                    log_tail(&record.log, 20)
-                )),
+            let (state, log) = match (super::jobs::load(env.session_dir, job), awaited(env.session_dir, job)) {
+                (Some(record), _) => (super::jobs::state(&record).label(), record.log),
+                (None, Some(task)) => (task.status.lock().unwrap().clone(), task.output_path),
+                (None, None) => return Some(format!("Job {job} is not known any more: Meccha was started again since. See whether it still runs and what it left")),
+            };
+            if state == "running" {
+                return None;
             }
+            AWAITED.lock().unwrap_or_else(|p| p.into_inner()).retain(|(dir, task)| dir != env.session_dir || task.id != *job);
+            Some(format!("Job {job} {state} · log {}\nLast lines:\n{}", meccha_sys::path::shown(&log), log_tail(&log, 20)))
         }
         Condition::Command { command, until, baseline, .. } => {
             let (code, output) = run_check_command(command, env.cwd);
@@ -536,16 +506,16 @@ fn tail_bytes(path: &Path, max: u64) -> Vec<u8> {
 /// Run a check command with a time limit; its own process group, stopped
 /// when it overruns.
 pub fn run_check_command(command: &str, cwd: &Path) -> (Option<i32>, String) {
-    use std::os::unix::process::CommandExt as _;
+    use meccha_sys::proc::SpawnGroup as _;
     let out_path = std::env::temp_dir().join(format!("meccha-check-{}.out", uuid::Uuid::new_v4().simple()));
     let Ok(out) = std::fs::File::create(&out_path) else { return (None, String::new()) };
     let err = out.try_clone().ok();
-    let mut cmd = std::process::Command::new("bash");
-    cmd.arg("-lc").arg(command).current_dir(cwd).stdin(std::process::Stdio::null()).stdout(out).process_group(0);
+    let mut cmd = meccha_sys::shell::command(&meccha_sys::shell::run(command));
+    cmd.current_dir(cwd).stdin(std::process::Stdio::null()).stdout(out);
     if let Some(err) = err {
         cmd.stderr(err);
     }
-    let Ok(mut child) = cmd.spawn() else {
+    let Ok(mut child) = cmd.spawn_group() else {
         let _ = std::fs::remove_file(&out_path);
         return (None, String::new());
     };
@@ -571,7 +541,7 @@ pub fn run_check_command(command: &str, cwd: &Path) -> (Option<i32>, String) {
 pub fn tool_def() -> crate::provider::ToolDef {
     crate::provider::ToolDef {
         name: "Wait".to_string(),
-        description: "Sleep until a condition the harness can check holds, spending no tokens and releasing your model slot meanwhile. A wait must name a checkable condition: a managed background job ending (`job`, the Task ID from Bash run_in_background), a process exiting (`process`), a file changing (`file`), a time (`time` with after_secs or at) or cron schedule (`cron`), a polled command such as a CI status query that exits 0 when ready (`command`), someone addressing you on Talk (`mention`), or the model provider coming back (`provider`). With then=\"park\" (default) your turn ends after this step and you are resumed with a summary of what changed while you slept. With then=\"continue\" keep working on something else; you sleep on it only if you run out of other work first. Never wait without a condition: if nothing can wake you, keep working instead.".to_string(),
+        description: "Sleep until a condition the harness can check holds, spending no tokens and releasing your model slot meanwhile. A wait must name a checkable condition: a background task ending (`job`, its Task ID), a process exiting (`process`), a file changing (`file`), a time (`time` with after_secs or at) or cron schedule (`cron`), a polled command such as a CI status query that exits 0 when ready (`command`), someone addressing you on Talk (`mention`), or the model provider coming back (`provider`). With then=\"park\" (default) your turn ends after this step and you are resumed with a summary of what changed while you slept. With then=\"continue\" keep working on something else; you sleep on it only if you run out of other work first. Never wait without a condition: if nothing can wake you, keep working instead.".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -591,6 +561,15 @@ pub fn tool_def() -> crate::provider::ToolDef {
     }
 }
 
+/// What a wait looks at that has no job record: commands that went on by
+/// themselves, and all of them outside the daemon. Kept here, because an
+/// agent asleep is not in memory.
+static AWAITED: Mutex<Vec<(PathBuf, BackgroundTask)>> = Mutex::new(Vec::new());
+
+fn awaited(session_dir: &Path, id: &str) -> Option<BackgroundTask> {
+    AWAITED.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(dir, task)| dir == session_dir && task.id == id).map(|(_, task)| task.clone())
+}
+
 /// `Wait`: register (daemon root agent) or block until the condition holds.
 pub fn wait_tool<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
     Box::pin(wait_tool_unboxed(ctx, input))
@@ -603,9 +582,22 @@ async fn wait_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         _ if input.get("type").is_some() => input.clone(),
         _ => return ToolOutcome::err(NO_CONDITION),
     };
+    let job = (raw["type"] == "job").then(|| raw["job"].as_str().or(raw["task_id"].as_str()).unwrap_or("").trim());
+    let mut task = None;
+    if let Some(id) = job {
+        // A helper in the background has an id too, and its report is its end.
+        if ctx.state.subagents.lock().unwrap().iter().any(|helper| helper.id == id) {
+            return ToolOutcome::ok(crate::agent::agent_wait(ctx, &json!({"ids": [id]})).await);
+        }
+        task = ctx.state.background.lock().unwrap().get(id).cloned();
+        if let Some(task) = task.clone().filter(|_| super::jobs::load(&ctx.session_dir, id).is_none() && awaited(&ctx.session_dir, id).is_none()) {
+            AWAITED.lock().unwrap_or_else(|p| p.into_inner()).push((ctx.session_dir.clone(), task));
+        }
+    }
     let base_url = ctx.runtime.provider.config.base_url.clone();
     let condition = match parse_condition(&raw, &ctx.cwd, &ctx.session_dir, &base_url, Utc::now()) {
         Ok(c) => c,
+        Err(problem) if job.is_some() => return ToolOutcome::err(format!("{problem} {}", crate::tools::known_background_ids(&ctx.state))),
         Err(problem) => return ToolOutcome::err(problem),
     };
     if let Condition::Command { command, .. } = &condition {
@@ -649,6 +641,9 @@ async fn wait_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     // Not a parked daemon agent: block here (the caller lends the slot).
     let started = std::time::Instant::now();
     let mut wait = wait;
+    // Its end is seen here, and not told once more.
+    let mut watched = task.as_ref().map(|task| crate::tools::behind::Watched::begin(&task.going));
+    let mut seen = || watched.take().zip(task.as_ref()).map(|(watched, task)| watched.end(task));
     loop {
         let now = Utc::now();
         if due(&wait, now.timestamp()) {
@@ -663,6 +658,7 @@ async fn wait_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             .await;
             match fired {
                 Ok((Some(what), _)) => {
+                    seen();
                     return ToolOutcome::ok(format!(
                         "Condition met after {}: {what}",
                         crate::theme::format_duration(started.elapsed().as_millis() as u64)
@@ -673,7 +669,8 @@ async fn wait_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             }
         }
         if crate::agent::person_waits(ctx) {
-            return ToolOutcome::ok(format!("Stopped waiting ({what}): the person wrote to you, and it follows. Call Wait again if it still matters."));
+            let over = seen().filter(|status| status != "running").map(|status| format!(" It has just ended ({status}).")).unwrap_or_default();
+            return ToolOutcome::ok(format!("Stopped waiting ({what}): the person wrote to you, and it follows.{over} Call Wait again if it still matters."));
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
@@ -780,7 +777,7 @@ mod tests {
     fn command_conditions_poll_with_success_or_change() {
         let dir = tempfile::tempdir().unwrap();
         let flag = dir.path().join("ci");
-        let cmd = format!("test -f {}", flag.display());
+        let cmd = format!("test -f {}", meccha_sys::path::shown(&flag));
         let mut wait = wait_on(Condition::Command { command: cmd, until: Until::Success, every_secs: 10, baseline: None });
         assert!(check(&mut wait, &env(dir.path(), Utc::now())).is_none());
         assert!(!due(&wait, Utc::now().timestamp()));
@@ -789,7 +786,7 @@ mod tests {
         let status = dir.path().join("status");
         std::fs::write(&status, "queued").unwrap();
         let mut change = wait_on(Condition::Command {
-            command: format!("cat {}", status.display()),
+            command: format!("cat {}", meccha_sys::path::shown(&status)),
             until: Until::Change,
             every_secs: 10,
             baseline: None,
@@ -798,6 +795,59 @@ mod tests {
         assert!(check(&mut change, &env(dir.path(), Utc::now())).is_none());
         std::fs::write(&status, "completed").unwrap();
         assert!(check(&mut change, &env(dir.path(), Utc::now())).unwrap().contains("completed"));
+    }
+
+    /// Every id a tool hands out can be waited for, not only those of jobs
+    /// that have a record.
+    #[tokio::test]
+    async fn a_command_that_went_on_by_itself_is_waited_for_and_its_end_told_once() {
+        use crate::tools::execute_tool;
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = crate::tools::tests::test_context(dir.path());
+        (ctx.session_id, ctx.long_goes_on) = ("wait-moved".into(), true);
+        let moved = execute_tool(&ctx, "Bash", &json!({"command": "echo a; sleep 4; echo whole; exit 3", "timeout": 1_500})).await;
+        assert!(moved.output.contains("Task ID: bg_1"), "{}", moved.output);
+        let on = |id: &str| json!({"condition": {"type": "job", "job": id}, "reason": "the result"});
+        let ended = execute_tool(&ctx, "Wait", &on("bg_1")).await;
+        assert!(!ended.is_error && ended.output.contains("Job bg_1 exited 3") && ended.output.contains("whole"), "{}", ended.output);
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert_eq!(crate::tools::registry::take_notices("wait-moved"), Vec::<String>::new());
+        // One the model put there itself, outside the daemon; and one that is over.
+        execute_tool(&ctx, "Bash", &json!({"command": "sleep 3; echo own", "run_in_background": true})).await;
+        for _ in 0..2 {
+            let own = execute_tool(&ctx, "Wait", &on("bg_2")).await;
+            assert!(!own.is_error && own.output.contains("Job bg_2 exited 0") && own.output.contains("own"), "{}", own.output);
+        }
+        let unknown = execute_tool(&ctx, "Wait", &on("bg_9")).await;
+        assert!(unknown.is_error && unknown.output.contains("bg_1 (exited 3), bg_2 (exited 0)"), "{}", unknown.output);
+    }
+
+    #[tokio::test]
+    async fn a_mission_asleep_on_a_command_without_a_record_wakes_when_it_ends_or_is_lost() {
+        use crate::tools::execute_tool;
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = crate::tools::tests::test_context(dir.path());
+        (ctx.session_id, ctx.long_goes_on) = ("wait-asleep".into(), true);
+        *ctx.state.daemon.mission_id.lock().unwrap() = Some("m1".into());
+        execute_tool(&ctx, "Bash", &json!({"command": "echo a; sleep 3; echo whole", "timeout": 1_500})).await;
+        let slept = execute_tool(&ctx, "Wait", &json!({"condition": {"type": "job", "job": "bg_1"}, "reason": "r"})).await;
+        assert!(slept.output.starts_with("Wait registered"), "{}", slept.output);
+        let mut wait = ctx.state.daemon.take_waits().remove(0);
+        // Asleep, the agent is not in memory; the daemon looks from outside.
+        let session = ctx.session_dir.clone();
+        drop(ctx);
+        assert_eq!(check(&mut wait, &env(&session, Utc::now())), None);
+        let mut woke = None;
+        for _ in 0..80 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            woke = check(&mut wait, &env(&session, Utc::now()));
+            if woke.is_some() { break; }
+        }
+        let woke = woke.unwrap();
+        assert!(woke.contains("Job bg_1 exited 0") && woke.contains("whole"), "{woke}");
+        // After a restart nothing is known of it: that is said, not slept on.
+        let lost = check(&mut wait_on(Condition::Job { job: "bg_7".into() }), &env(&session, Utc::now())).unwrap();
+        assert!(lost.contains("bg_7") && lost.contains("started again"), "{lost}");
     }
 
     #[test]
