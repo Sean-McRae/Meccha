@@ -255,9 +255,9 @@ impl Best {
             return String::new();
         }
         if self.proven == 0 && self.tests == 0 {
-            return format!("The version from before the later tries is kept as snapshot `{}`; Checkpoint (ToolSearch loads it) with action restore puts it back.", self.name);
+            return format!("The version from before the later tries is kept as snapshot `{}`; Checkpoint with action restore puts it back.", self.name);
         }
-        format!("The best version so far ({} of {} goals proven) is kept as snapshot `{}`; Checkpoint (ToolSearch loads it) with action restore puts it back.", self.proven, mission.criteria.len(), self.name)
+        format!("The best version so far ({} of {} goals proven) is kept as snapshot `{}`; Checkpoint with action restore puts it back.", self.proven, mission.criteria.len(), self.name)
     }
 }
 

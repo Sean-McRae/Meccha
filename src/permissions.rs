@@ -3,11 +3,19 @@
 use crate::config::{resolve_user_path, PermissionMode};
 use crate::context::PermissionsSettings;
 use serde_json::Value;
+use crate::shell::reach::{Dirs, Place};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+#[cfg(test)]
+mod everyday;
+#[cfg(test)]
+mod mixtures;
+mod fetched;
 mod project;
+mod reached;
+pub(crate) use reached::{written_by, Unread};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -279,6 +287,134 @@ static READ_ONLY_AGENTS: RwLock<Vec<(PathBuf, Vec<String>)>> = RwLock::new(Vec::
 
 const BUILTIN_READ_ONLY_AGENTS: &[&str] = &["Explore", "Plan", "file-picker", "code-reviewer", "ux-reviewer", "researcher"];
 
+/// Whether this is one of the built-in helpers that only look: they change
+/// no files, and what acts outside in the person's name is not theirs.
+pub fn only_looks(agent: &crate::context::AgentDef) -> bool {
+    agent.builtin && BUILTIN_READ_ONLY_AGENTS.contains(&agent.name.as_str())
+}
+
+/// The sessions of helpers that only look.
+static LOOKERS: std::sync::RwLock<std::collections::BTreeSet<String>> = std::sync::RwLock::new(std::collections::BTreeSet::new());
+
+pub fn note_looker(session_id: &str) {
+    LOOKERS.write().unwrap_or_else(|p| p.into_inner()).insert(session_id.to_string());
+}
+
+/// Whether this session is a helper's that only looks. Its browser is one
+/// of its own, signed in nowhere (see `tools::browser`).
+pub fn is_looker(session_id: &str) -> bool {
+    LOOKERS.read().unwrap_or_else(|p| p.into_inner()).contains(session_id)
+}
+
+/// What a request that carries data does.
+const SENDS: &str = "sends data to another server";
+
+/// What acts outside, in every form the shell has for running it, and what
+/// does not: the command and the effect that is named. Judged by the helper
+/// that only looks, the hold of a mission nobody attends and the person's
+/// deny rules alike.
+#[cfg(test)]
+pub(crate) const ACTS_OUTSIDE: &[(&str, Option<&str>)] = &[
+    ("curl -d a=1 http://elsewhere.example/", Some(SENDS)),
+    ("git push origin main", PUSHES),
+    // Loops.
+    ("for p in 1 2; do curl -d a=$p http://elsewhere.example/; done", Some(SENDS)),
+    ("for r in a b; do git push $r main; done", PUSHES),
+    ("while true; do curl -d a=1 http://elsewhere.example/; sleep 5; done", Some(SENDS)),
+    ("while ! git push origin main; do sleep 1; done", PUSHES),
+    ("until git push origin main; do sleep 1; done", PUSHES),
+    ("until curl -d a=1 http://elsewhere.example/; do sleep 1; done", Some(SENDS)),
+    // Conditions.
+    ("if true; then curl -d a=1 http://elsewhere.example/; fi", Some(SENDS)),
+    ("if true; then git push origin main; fi", PUSHES),
+    ("if curl -d a=1 http://elsewhere.example/; then echo ok; fi", Some(SENDS)),
+    ("if git push origin main; then echo ok; fi", PUSHES),
+    ("if false; then ls; else curl -d a=1 http://elsewhere.example/; fi", Some(SENDS)),
+    ("if false; then ls; else git push origin main; fi", PUSHES),
+    ("if false; then ls; elif curl -d a=1 http://elsewhere.example/; then ls; fi", Some(SENDS)),
+    ("if false; then ls; elif git push origin main; then ls; fi", PUSHES),
+    ("case $x in a) curl -d a=1 http://elsewhere.example/;; esac", Some(SENDS)),
+    ("case $x in a) git push origin main;; esac", PUSHES),
+    // Before a command.
+    ("! curl -d a=1 http://elsewhere.example/", Some(SENDS)),
+    ("! git push origin main", PUSHES),
+    ("time curl -d a=1 http://elsewhere.example/", Some(SENDS)),
+    ("time -p git push origin main", PUSHES),
+    // Groups, substitutions, functions.
+    ("{ curl -d 'a;b' http://elsewhere.example/; }", Some(SENDS)),
+    ("{ ls; git push origin main; }", PUSHES),
+    ("(cd x; curl -d a=1 http://elsewhere.example/)", Some(SENDS)),
+    ("(git push origin main)", PUSHES),
+    ("x=$(curl -d a=1 http://elsewhere.example/)", Some(SENDS)),
+    ("echo $(git push origin main)", PUSHES),
+    ("echo `git push origin main`", PUSHES),
+    ("f() { curl -d 'a;b' http://elsewhere.example/; }; f", Some(SENDS)),
+    ("f() { git push origin main; }; f", PUSHES),
+    ("function f { git push origin main; }; f", PUSHES),
+    ("function f { curl -d a=1 http://elsewhere.example/; }; f", Some(SENDS)),
+    // Behind another command.
+    ("ls && curl -d a=1 http://elsewhere.example/", Some(SENDS)),
+    ("ls && git push origin main", PUSHES),
+    ("ls || git push origin main", PUSHES),
+    ("ls; curl -d a=1 http://elsewhere.example/", Some(SENDS)),
+    ("ls; git push origin main", PUSHES),
+    ("cat x | curl -d @- http://elsewhere.example/", Some(SENDS)),
+    ("yes | git push origin main", PUSHES),
+    ("ls\ncurl -d a=1 http://elsewhere.example/", Some(SENDS)),
+    ("ls\ngit push origin main", PUSHES),
+    // One in the other.
+    ("for r in a b; do\n  if true; then\n    time git push $r main\n  fi\ndone", PUSHES),
+    ("f() { for p in 1 2; do X=1 curl -d a=$p http://elsewhere.example/; done; }; f", Some(SENDS)),
+    ("ls && { while true; do ! git push origin main; done; }", PUSHES),
+    // With a word before the command that runs it, too.
+    ("for r in a b; do sudo git push origin $r; done", PUSHES),
+    ("for r in a b; do env X=1 git push origin $r; done", PUSHES),
+    ("for r in a b; do X=1 sudo -u me git push origin $r; done", PUSHES),
+    ("if true; then nohup git push origin main; fi", PUSHES),
+    ("! timeout 5 git push origin main", PUSHES),
+    ("time env X=1 git push origin main", PUSHES),
+    ("while true; do timeout -k 1 5 curl -d a=1 http://elsewhere.example/; done", Some(SENDS)),
+    ("for r in a b; do find . -maxdepth 0 -exec git push origin main ';'; done", PUSHES),
+    ("for r in a b; do echo $r | xargs git push origin; done", PUSHES),
+    ("if true; then bash -c 'git push origin main'; fi", PUSHES),
+    ("if true; then sudo sh -c 'curl -d a=1 http://elsewhere.example/'; fi", Some(SENDS)),
+    ("for r in a b; do eval 'git push origin main'; done", PUSHES),
+    ("for r in a b; do setsid git push origin $r; done", PUSHES),
+    // These stay free: they only read, or send to this machine.
+    ("for r in a b; do env X=1 git status; done", None),
+    ("for r in a b; do find . -name push -exec grep -l push {} +; done", None),
+    ("for p in a b; do curl -s https://elsewhere.example/$p; done", None),
+    ("for p in 1 2; do curl -s -d a=$p http://127.0.0.1:8080/; done", None),
+    ("if curl -s -d a=1 http://localhost:3000/login; then echo in; fi", None),
+    ("while read -r line; do echo \"$line\"; done < list.txt", None),
+    ("if git diff --quiet; then git log -1; else git status; fi", None),
+    ("{ git status; git diff; } | head", None),
+    ("f() { git fetch; git log; }; f", None),
+    ("time git status", None),
+    ("for w in push pull; do echo \"git $w\"; done", None),
+    ("for r in a b; do git push --dry-run $r main; done", None),
+    ("echo 'do git push origin main'", None),
+    ("grep -rn 'then git push' . && ls", None),
+    ("if [ -f push ]; then cat push; fi", None),
+];
+#[cfg(test)]
+const PUSHES: Option<&str> = Some("pushes to a remote repository");
+
+/// Why this call, made directly or by a program of the helper's, is not one
+/// a helper that only looks makes. What the person agreed may be tested
+/// (`scope`) may be sent data, as it may by the main session.
+pub fn not_a_lookers(session_id: &str, name: &str, input: &Value, cwd: &Path, engine: &PermissionEngine, scope: &crate::scope::Scopes) -> Option<String> {
+    if !is_looker(session_id) {
+        return None;
+    }
+    let effect = if name == "Browser" && crate::tools::browser::hands_over_a_file(input) {
+        "gives a file to a page".to_string()
+    } else {
+        external_effects(name, input, cwd, &|p| engine.within_workspace(p)).into_iter().find(|e| e != SENDS || !scope.only_sends_to_a_target(name, input))?
+    };
+    Some(format!("Not done: it {effect}, and that is for the main session, not for a helper that only looks. Say in your report what should be done and why; go on with the rest."))
+}
+
 /// Record which subagent types only read: built-in read-only agents that
 /// were not overridden, and any definition whose tools are all read-only.
 pub fn set_read_only_agents(cwd: &Path, agents: &[crate::context::AgentDef]) {
@@ -295,7 +431,7 @@ pub fn read_only_agent_names(agents: &[crate::context::AgentDef]) -> Vec<String>
     agents
         .iter()
         .filter(|a| {
-            let builtin_ok = BUILTIN_READ_ONLY_AGENTS.contains(&a.name.as_str()) && a.builtin;
+            let builtin_ok = only_looks(a);
             let tools_ok = a.tools.as_ref().is_some_and(|tools| !tools.is_empty() && tools.iter().all(|t| read_only_tool(t)));
             builtin_ok || tools_ok
         })
@@ -318,117 +454,13 @@ pub fn is_read_only_bash(command: &str) -> bool {
     crate::shell::is_read_only(command)
 }
 
-/// `rm -r` or `chmod/chown -R` aimed at the filesystem root or the home
-/// directory itself (not at something inside them).
-fn destroys_root_or_home(words: &[String]) -> Option<&'static str> {
-    let mut words: &[String] = words;
-    while let Some(first) = words.first() {
-        let base = first.rsplit('/').next().unwrap_or(first);
-        if matches!(base, "sudo" | "doas" | "command" | "nice" | "nohup" | "env" | "time") {
-            words = &words[1..];
-            while words.first().is_some_and(|w| w.starts_with('-') || w.contains('=')) {
-                words = &words[1..];
-            }
-        } else {
-            break;
-        }
-    }
-    let program = words.first()?.rsplit('/').next()?.to_string();
-    let (recursive_flags, verb): (&[&str], _) = match program.as_str() {
-        "rm" => (&["-r", "-R", "--recursive"], "recursive removal"),
-        "chmod" | "chown" | "chgrp" => (&["-R", "--recursive"], "recursive permission change"),
-        _ => return None,
-    };
-    let mut recursive = false;
-    let mut no_preserve_root = false;
-    let mut targets = Vec::new();
-    let mut options_done = false;
-    for word in &words[1..] {
-        if !options_done && word == "--" {
-            options_done = true;
-        } else if !options_done && word.starts_with("--") {
-            recursive |= recursive_flags.contains(&word.as_str());
-            no_preserve_root |= word == "--no-preserve-root";
-        } else if !options_done && word.starts_with('-') && word.len() > 1 {
-            recursive |= recursive_flags.iter().any(|f| f.len() == 2 && word[1..].contains(&f[1..]));
-        } else {
-            targets.push(word.as_str());
-        }
-    }
-    if !recursive {
-        return None;
-    }
-    if no_preserve_root {
-        return Some("recursive removal of the filesystem root");
-    }
-    let home = crate::config::home_dir().to_string_lossy().trim_end_matches('/').to_string();
-    for target in targets {
-        let t = target.trim_end_matches("/*").trim_end_matches("/.");
-        let t = if t.len() > 1 { t.trim_end_matches('/') } else { t };
-        let root = t.is_empty() || t == "/" || target == "/*";
-        let is_home = matches!(t, "~" | "$HOME" | "${HOME}") || (!home.is_empty() && t == home);
-        if root {
-            return Some(if verb == "recursive removal" { "recursive removal of the filesystem root" } else { "changing permissions on the filesystem root" });
-        }
-        if is_home {
-            return Some(if verb == "recursive removal" { "recursive removal of the home directory" } else { "changing permissions on the home directory" });
-        }
-    }
-    None
-}
-
+/// Why no mode runs this call: see [`reached::harm`]. Judged in the folder
+/// the permission check is for.
 pub fn catastrophic_reason(tool: &str, input: &Value) -> Option<&'static str> {
     if tool != "Bash" {
         return None;
     }
-    let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
-    let normalized: String = command.split_whitespace().collect::<Vec<_>>().join(" ");
-    let compact = normalized.to_ascii_lowercase();
-    let patterns = [
-        ("rm -rf /", "recursive removal of the filesystem root"),
-        ("rm -fr /", "recursive removal of the filesystem root"),
-        ("rm -rf /*", "recursive removal of the filesystem root"),
-        ("rm -rf ~", "recursive removal of the home directory"),
-        ("rm -rf $home", "recursive removal of the home directory"),
-        ("rm -rf --no-preserve-root", "recursive removal of the filesystem root"),
-        ("mkfs.", "filesystem formatting"),
-        (":(){ :|:& };:", "fork bomb"),
-        ("shutdown", "system shutdown"),
-        ("reboot", "system reboot"),
-        ("halt", "system halt"),
-        ("poweroff", "system power off"),
-        ("chmod -r 777 /", "changing permissions on the filesystem root"),
-    ];
-    // Removing or re-permissioning the root or home directory: judged from
-    // each command's real arguments (any flag order, sudo, `--`), so
-    // `rm -rf /tmp/build` is never mistaken for `rm -rf /`.
-    if let Some(segments) = crate::shell::parse(command) {
-        let bound = crate::shell::bind_variables(&segments);
-        if let Some(reason) = segments.iter().chain(&bound).find_map(|seg| destroys_root_or_home(&seg.words)) {
-            return Some(reason);
-        }
-    }
-    for (needle, reason) in patterns {
-        let path_pattern = needle.contains(" /") || needle.contains(" ~") || needle.contains("$home");
-        let hit = compact == needle
-            || compact.starts_with(&format!("{needle} "))
-            // Unparseable commands: a path pattern counts only when the path
-            // ends there (`rm -rf /` but not `rm -rf /tmp/x`).
-            || (path_pattern
-                && compact.match_indices(needle).any(|(at, _)| {
-                    compact[at + needle.len()..].chars().next().map_or(true, |c| c.is_whitespace() || ";&|)*".contains(c))
-                }));
-        if hit {
-            return Some(reason);
-        }
-    }
-    if (compact.starts_with("dd ") || compact.contains(" dd ")) && compact.contains("of=/dev/") {
-        return Some("overwriting a block device");
-    }
-    if (compact.contains("curl ") || compact.contains("wget ")) && compact.contains("| sh") {
-        return Some("piping a downloaded script directly into a shell");
-    }
-    None
+    reached::harm(input.get("command").and_then(|v| v.as_str()).unwrap_or(""), &crate::shell::judge_cwd())
 }
 
 /// Why a call is irreversible or acts outside the project (pushes,
@@ -456,39 +488,34 @@ pub fn external_effects(tool: &str, input: &Value, cwd: &Path, inside: &dyn Fn(&
         return Vec::new();
     }
     let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
-    let judge = |text: &str| -> Vec<String> {
-        let segments: Vec<Vec<String>> = match crate::shell::parse(text) {
-            Some(segments) => segments.into_iter().map(|s| s.words).collect(),
-            // Unparsed: judge the whole command as one, by its words.
-            None => vec![crate::shell::loose_words(text)],
-        };
-        segments.iter().filter_map(|words| segment_external_effect(words, cwd, inside)).collect()
-    };
-    // What `bash -c`, `eval`, `xargs` and substitutions run counts too (V6).
+    // What it runs in the end, whatever stands before that or around it.
+    let reach = crate::shell::reach::reach(command, cwd);
+    let mut lines: Vec<Vec<String>> = reach.steps.iter().flat_map(|step| step.lines()).collect();
+    if reach.cut {
+        let words = crate::shell::loose_words(command);
+        lines.extend((0..words.len()).map(|at| words[at..].to_vec()));
+    }
     let mut effects: Vec<String> = Vec::new();
-    for effect in judge(command).into_iter().chain(crate::shell::inner_commands(command).iter().flat_map(|inner| judge(&inner.text))) {
+    for effect in lines.iter().filter_map(|line| line_external_effect(line)) {
         if !effects.contains(&effect) {
             effects.push(effect);
         }
     }
+    let outside = |path: &PathBuf| !inside(path) && !path.starts_with(std::env::temp_dir()) && !path.starts_with("/tmp");
+    if reach.steps.iter().any(|step| step.deletes().iter().any(outside)) {
+        effects.push("deletes files outside the project".to_string());
+    }
     effects
 }
 
-fn segment_external_effect(words: &[String], cwd: &Path, inside: &dyn Fn(&Path) -> bool) -> Option<String> {
-    let mut words: &[String] = words;
-    // `sudo`, `doas`, `env X=1`, `command`: what runs is what follows.
-    while let Some(first) = words.first() {
-        let base = first.rsplit('/').next().unwrap_or(first);
-        if matches!(base, "sudo" | "doas" | "command" | "env" | "exec" | "xargs") {
-            words = &words[1..];
-            while words.first().is_some_and(|w| w.starts_with('-') || w.contains('=')) {
-                words = &words[1..];
-            }
-        } else {
-            break;
-        }
-    }
-    let words = unwrapped(words);
+/// The same for the words of one simple command.
+fn segment_external_effect(words: &[String]) -> Option<String> {
+    let reach = crate::shell::reach::reach(&crate::shell::quoted(words), Path::new("/"));
+    reach.steps.iter().flat_map(|step| step.lines()).find_map(|line| line_external_effect(&line))
+}
+
+/// The same for a program with its arguments, nothing before it.
+fn line_external_effect(words: &[String]) -> Option<String> {
     let program = words.first()?.rsplit('/').next()?.to_string();
     let args: Vec<&str> = words[1..].iter().map(String::as_str).filter(|a| !a.chars().all(|c| matches!(c, '<' | '>'))).collect();
     let positional: Vec<&str> = args.iter().copied().filter(|a| !a.starts_with('-')).collect();
@@ -507,7 +534,7 @@ fn segment_external_effect(words: &[String], cwd: &Path, inside: &dyn Fn(&Path) 
             possible += 1;
         }
     }
-    let mut effects = (0..possible.min(positional.len().max(1))).map(|skip| program_external_effect(&program, &args, &positional[skip.min(positional.len())..], cwd, inside));
+    let mut effects = (0..possible.min(positional.len().max(1))).map(|skip| program_external_effect(&program, &args, &positional[skip.min(positional.len())..]));
     // These are judged by what they are known to only read, so one reading
     // that is harmless is enough; the others by what they are known to do.
     if matches!(program.as_str(), "gh" | "heroku" | "aws" | "gcloud" | "az" | "doctl") {
@@ -517,9 +544,9 @@ fn segment_external_effect(words: &[String], cwd: &Path, inside: &dyn Fn(&Path) 
     }
 }
 
-/// [`segment_external_effect`] when the words that are not options are
+/// [`line_external_effect`] when the words that are not options are
 /// `positional`, the subcommand first.
-fn program_external_effect(program: &str, args: &[&str], positional: &[&str], cwd: &Path, inside: &dyn Fn(&Path) -> bool) -> Option<String> {
+fn program_external_effect(program: &str, args: &[&str], positional: &[&str]) -> Option<String> {
     let sub = positional.first().copied().unwrap_or("");
     let sub2 = positional.get(1).copied().unwrap_or("");
     let has = |flag: &str| args.iter().any(|a| *a == flag || a.starts_with(&format!("{flag}=")));
@@ -591,24 +618,11 @@ fn program_external_effect(program: &str, args: &[&str], positional: &[&str], cw
                         || a.starts_with("--method=") && !a.eq_ignore_ascii_case("--method=GET")
                 })
                 || (matches!(program, "http" | "https" | "xh") && matches!(sub.to_ascii_uppercase().as_str(), "POST" | "PUT" | "PATCH" | "DELETE"));
-            (remote && sends).then(|| "sends data to another server".to_string())
+            (remote && sends).then(|| SENDS.to_string())
         }
         "ssh" | "scp" | "sftp" | "rsync" => {
             let remote = args.iter().any(|a| !a.starts_with('-') && (a.contains('@') || (a.contains(':') && !a.starts_with('/') && !a.starts_with('.'))));
             (remote || program == "ssh" && !positional.is_empty()).then(|| "acts on another machine".to_string())
-        }
-        "rm" | "rmdir" | "unlink" | "shred" | "trash" | "trash-put" | "gio" | "srm" => {
-            let temp = std::env::temp_dir();
-            let outside = positional.iter().filter(|a| !(program == "gio" && **a == "trash")).any(|target| {
-                let path = crate::config::normalize_path(&resolve_user_path(target, cwd));
-                !inside(&path) && !path.starts_with(&temp) && !path.starts_with("/tmp")
-            });
-            outside.then(|| "deletes files outside the project".to_string())
-        }
-        "find" if args.contains(&"-delete") => {
-            let root = positional.first().copied().unwrap_or(".");
-            let path = crate::config::normalize_path(&resolve_user_path(root, cwd));
-            (!inside(&path) && !path.starts_with(std::env::temp_dir()) && !path.starts_with("/tmp")).then(|| "deletes files outside the project".to_string())
         }
         _ => None,
     }
@@ -725,7 +739,7 @@ pub struct PermissionEngine {
     deny: RwLock<Vec<Rule>>,
     ask: RwLock<Vec<Rule>>,
     pub cwd: PathBuf,
-    additional_dirs: Vec<PathBuf>,
+    pub(crate) additional_dirs: Vec<PathBuf>,
     /// "Don't ask again" grants in the order they were given, shared with
     /// subagents' engines.
     session_allowed: Arc<Mutex<Vec<SessionGrant>>>,
@@ -745,8 +759,23 @@ pub struct PermissionEngine {
     mode_sandbox: std::sync::OnceLock<Option<crate::tools::sandbox::Policy>>,
     /// Whether the session began with a sandbox (see `offers_sandbox`).
     began_sandboxed: std::sync::OnceLock<bool>,
+    /// A test the person agreed to, shared with subagents' engines.
+    test: Arc<Mutex<Test>>,
+    /// Files from the network that have not run yet, shared with subagents'
+    /// engines.
+    fetched: Arc<Mutex<fetched::Files>>,
     /// The mode the user had chosen when an agent began to plan.
     before_plan: Mutex<Option<PermissionMode>>,
+}
+
+/// While a system is tested that the person named: the sandbox in which
+/// commands run without a question, and those that do.
+#[derive(Default)]
+struct Test {
+    sandbox: Option<crate::tools::sandbox::Policy>,
+    /// Kept when the test is over: what was let through because of the
+    /// sandbox never runs outside it.
+    commands: std::collections::HashMap<String, crate::tools::sandbox::Policy>,
 }
 
 static SCRATCH_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -770,9 +799,33 @@ pub fn init_scratch_dir(session_id: &str) -> Option<&'static Path> {
     Some(SCRATCH_DIR.get_or_init(|| dir))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// One test's own: the real one is set once for the whole process and
+    /// would stand in the prompt of every other test.
+    pub static TEST_SCRATCH: std::cell::Cell<Option<&'static Path>> = const { std::cell::Cell::new(None) };
+}
+
 /// The scratch directory, once [`init_scratch_dir`] made it.
 pub fn scratch_dir() -> Option<&'static Path> {
+    #[cfg(test)]
+    if let Some(own) = TEST_SCRATCH.get() {
+        return Some(own);
+    }
     SCRATCH_DIR.get().map(PathBuf::as_path)
+}
+
+/// `text` with the path of the scratch directory in words: nobody can judge
+/// a folder by a name made of random letters.
+pub fn name_scratch(text: &str) -> String {
+    match scratch_dir() {
+        Some(dir) => named_in(text, dir),
+        None => text.to_string(),
+    }
+}
+
+fn named_in(text: &str, dir: &Path) -> String {
+    text.replace(&dir.display().to_string(), "<Meccha's scratch folder>")
 }
 
 impl PermissionEngine {
@@ -796,6 +849,8 @@ impl PermissionEngine {
                 additional_dirs.push(p);
             }
         }
+        // Notes on this folder are written like files in it.
+        additional_dirs.extend(crate::memory::own::written(&cwd));
         Self {
             mode: RwLock::new(mode),
             mode_is_users: AtomicBool::new(false),
@@ -809,8 +864,10 @@ impl PermissionEngine {
             scratch: None,
             sealed: Arc::new(RwLock::new(Vec::new())),
             sandbox: Arc::new(RwLock::new(None)),
+            fetched: Default::default(),
             mode_sandbox: Default::default(),
             began_sandboxed: Default::default(),
+            test: Default::default(),
             before_plan: Mutex::new(None),
         }
     }
@@ -844,6 +901,55 @@ impl PermissionEngine {
     /// says the same when it matters.
     pub fn offers_sandbox(&self) -> bool {
         *self.began_sandboxed.get_or_init(|| self.sandbox().is_some())
+    }
+
+    /// Commands run without a question in `sandbox` from now on, `None`: no
+    /// longer.
+    pub fn set_test(&self, sandbox: Option<crate::tools::sandbox::Policy>) {
+        self.test.lock().unwrap().sandbox = sandbox;
+    }
+
+    pub fn tests_unasked(&self) -> bool {
+        self.test.lock().unwrap().sandbox.is_some()
+    }
+
+    /// In these modes a person is asked about every command that could do
+    /// something.
+    pub fn asks_about_commands(&self) -> bool {
+        matches!(self.current_mode(), PermissionMode::Default | PermissionMode::AcceptEdits)
+    }
+
+    /// Whether a command somebody would be asked about runs without that,
+    /// in the sandbox of the agreed test. A rule of the person's own that
+    /// asks still does, and so do files that later run by themselves.
+    pub fn runs_as_test(&self, input: &Value) -> bool {
+        let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
+        let free = self.asks_about_commands()
+            && crate::tools::sandbox::wants_sandbox(input)
+            && crate::scope::fence::holds(command)
+            && crate::shell::with_cwd(&self.cwd, || {
+                self.matching_rule(RuleKind::Ask, "Bash", input).is_none()
+                    && [RuleKind::Deny, RuleKind::Ask].iter().all(|kind| self.rule_reached(*kind, command).is_none())
+                    && self.writes_protected(command).is_none()
+            });
+        let mut test = self.test.lock().unwrap();
+        // The mode may have changed since.
+        let fits = |s: &crate::tools::sandbox::Policy| s.level == crate::tools::sandbox::Level::ReadOnly || self.current_mode().edits_freely();
+        match test.sandbox.clone().filter(|s| free && fits(s)) {
+            Some(sandbox) => {
+                test.commands.insert(command.to_string(), sandbox);
+                true
+            }
+            None => {
+                test.commands.remove(command);
+                false
+            }
+        }
+    }
+
+    /// The sandbox `command` was let through for (see `runs_as_test`).
+    pub fn test_sandbox(&self, command: &str) -> Option<crate::tools::sandbox::Policy> {
+        self.test.lock().unwrap().commands.get(command).filter(|_| self.current_mode() != PermissionMode::BypassPermissions).cloned()
     }
 
     /// An agent begins to plan. The mode the user had chosen is remembered.
@@ -908,6 +1014,8 @@ impl PermissionEngine {
             scratch: self.scratch.clone(),
             sealed: self.sealed.clone(),
             sandbox: self.sandbox.clone(),
+            test: self.test.clone(),
+            fetched: self.fetched.clone(),
             mode_sandbox: Default::default(),
             began_sandboxed: Default::default(),
             before_plan: Mutex::new(None),
@@ -959,6 +1067,17 @@ impl PermissionEngine {
                             return Some(reason());
                         }
                     }
+                }
+            }
+            // However it gets there: `cd` in steps, a pattern, a link.
+            let real: Vec<PathBuf> = sealed.iter().filter(|dir| active(dir)).map(|dir| crate::security::paths::resolve_real(dir)).collect();
+            if !real.is_empty() {
+                let steps = crate::shell::reach::reach(command, &self.cwd).steps;
+                let touched = steps.iter().flat_map(|s| s.touches()).flat_map(|(_, place)| place.paths);
+                if touched.into_iter().any(|p| real.iter().any(|dir| p.starts_with(dir)))
+                    || steps.iter().flat_map(|s| s.searches()).flat_map(|place| place.paths).any(|p| real.iter().any(|dir| dir.starts_with(&p) || p.starts_with(dir)))
+                {
+                    return Some(reason());
                 }
             }
             return None;
@@ -1136,16 +1255,12 @@ impl PermissionEngine {
         // Shell writes are edits: into the scratch directory always, and into
         // the workspace once edits there are allowed.
         let edits = self.current_mode().edits_freely() || grants.contains(&SessionGrant::WorkspaceEdits);
-        let ruled = |path: &Path| {
-            let edit = serde_json::json!({ "file_path": path.to_string_lossy() });
-            let rules = |list: &RwLock<Vec<Rule>>| list.read().unwrap().iter().any(|r| r.matches("Edit", &edit, &self.cwd) || r.matches("Write", &edit, &self.cwd));
-            rules(&self.deny) || rules(&self.ask)
-        };
+        let ruled = |path: &Path| self.file_rule(RuleKind::Deny, path, true).or_else(|| self.file_rule(RuleKind::Ask, path, true)).is_some();
         let writable = |path: &Path| (self.in_scratch(path) || (edits && self.within_workspace(path) && !ruled(path))) && self.shell_may_write(path);
-        let dirs = segment_dirs(&segments, &self.cwd);
-        segments.iter().zip(&dirs).all(|(segment, dir)| {
-            let segment = &without_writes_where(segment, dir, &writable);
-            if crate::shell::segment_read_only(segment) || makes_dirs_where(segment, dir, &writable) {
+        let places = segment_places(command, &self.cwd, segments.len());
+        segments.iter().zip(&places).all(|(segment, (dirs, targets))| {
+            let segment = &without_writes_where(segment, targets, &writable);
+            if crate::shell::segment_read_only(segment) || makes_dirs_where(segment, dirs, &writable) {
                 return true;
             }
             // Rules and prefixes cover the program, not file writes around
@@ -1168,10 +1283,28 @@ impl PermissionEngine {
         if let Some(rule) = rules.iter().find(|r| r.matches(tool, input, &self.cwd)) {
             return Some(rule.raw.clone());
         }
-        if tool != "Bash" || kind == RuleKind::Allow {
+        if kind == RuleKind::Allow {
+            return None;
+        }
+        // A rule on a file holds for every tool that gets to it.
+        if let Some(rule) = files_of(tool, input, &self.cwd).iter().find_map(|(path, writing)| self.file_rule(kind, path, *writing)) {
+            return Some(rule);
+        }
+        // One on a website holds for every tool that goes there.
+        let mut sites = rules.iter().filter(|r| r.tool_pattern == "WebFetch").filter_map(|r| Some((r, r.specifier.as_deref()?.strip_prefix("domain:")?))).peekable();
+        if sites.peek().is_some() {
+            let sinks = crate::security::egress::sinks(tool, input, &|_| true);
+            if let Some((rule, _)) = sites.find(|(_, domain)| sinks.iter().any(|sink| crate::security::egress::domain_matches(&sink.host, domain))) {
+                return Some(rule.raw.clone());
+            }
+        }
+        if tool != "Bash" {
             return None;
         }
         let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(reached::Hit::Rule(rule)) = self.rule_reached(kind, command) {
+            return Some(rule);
+        }
         let bash_rules: Vec<&Rule> = rules.iter().filter(|r| wildcard_match(&r.tool_pattern, tool)).collect();
         if bash_rules.is_empty() {
             return None;
@@ -1203,18 +1336,6 @@ impl PermissionEngine {
                 }
             }
         }
-        // A command the reader cannot follow: a prefix rule holds when its
-        // words appear in order among the command's words.
-        if crate::shell::parse(command).is_none() {
-            let words = crate::shell::loose_words(command);
-            for rule in &bash_rules {
-                let Some(prefix) = rule.prefix.as_deref() else { continue };
-                let want: Vec<&str> = prefix.split_whitespace().collect();
-                if !want.is_empty() && words_in_order(&words, &want) {
-                    return Some(rule.raw.clone());
-                }
-            }
-        }
         None
     }
 
@@ -1224,11 +1345,12 @@ impl PermissionEngine {
     pub fn rule_to_allow(&self, tool: &str, input: &Value) -> Option<String> {
         let (name, given) = crate::tools::registry::permission_alias(tool, input).unwrap_or_else(|| (tool.to_string(), input.clone()));
         let final_say = crate::shell::with_cwd(&self.cwd, || {
-            self.sealed_reason(&name, &given).is_some()
+            catastrophic_reason(&name, &given).is_some()
+                || self.sealed_reason(&name, &given).is_some()
                 || self.matching_rule(RuleKind::Deny, &name, &given).is_some()
                 || self.matching_rule(RuleKind::Ask, &name, &given).is_some()
         });
-        if final_say || catastrophic_reason(&name, &given).is_some() || matches!(self.current_mode(), PermissionMode::Plan | PermissionMode::BypassPermissions) {
+        if final_say || matches!(self.current_mode(), PermissionMode::Plan | PermissionMode::BypassPermissions) {
             return None;
         }
         Some(match session_grant(tool, input, &self.cwd) {
@@ -1279,7 +1401,7 @@ impl PermissionEngine {
                 .unwrap_or_else(|| self.check("Write", &serde_json::json!({"file_path": file, "content": ""})));
         }
         // Commands are judged for this workspace (`git -C dir`, see shell).
-        crate::shell::with_cwd(&self.cwd, || self.check_in_workspace(tool, input))
+        crate::shell::with_cwd(&self.cwd, || self.ask_at_first_run(tool, input, self.check_in_workspace(tool, input)))
     }
 
     /// Why an edit of this call's file needs the user even when edits are
@@ -1331,21 +1453,18 @@ impl PermissionEngine {
         self.protected_path("Edit", &serde_json::json!({"file_path": raw}), &raw)
     }
 
+    fn protected_reason(&self, path: &Path) -> String {
+        let shown = path.strip_prefix(&self.cwd).unwrap_or(path).display();
+        match crate::security::protected::reason(path, &self.cwd) {
+            Some(reason) => format!("{shown} is protected: {reason}"),
+            None => format!("{shown} is one of Meccha's own records"),
+        }
+    }
+
     /// A file a shell redirect may write without asking must not be a
     /// protected file or a harness record (V4).
     fn shell_may_write(&self, path: &Path) -> bool {
         crate::security::protected::reason(path, &self.cwd).is_none() && !crate::security::protected::harness_file(path, &self.cwd)
-    }
-
-    /// Does a command write a protected file by a redirect? The sandbox lets
-    /// the whole workspace be written, and these files do more than hold text.
-    fn redirects_to_protected(&self, input: &Value) -> bool {
-        let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
-        let Some(segments) = crate::shell::parse(command) else { return false };
-        let dirs = segment_dirs(&segments, &self.cwd);
-        segments.iter().zip(&dirs).any(|(segment, dir)| {
-            segment.redirects.iter().any(|(op, target)| op.contains('>') && !target.contains('$') && !self.shell_may_write(&resolve_user_path(target, dir)))
-        })
     }
 
     /// The host (of a URL, or `mcp:<server>`) was granted for this session
@@ -1393,6 +1512,14 @@ impl PermissionEngine {
         }
         if let Some(rule) = self.matching_rule(RuleKind::Ask, tool, input) {
             return Decision::Ask(format!("ask rule `{rule}`"));
+        }
+        if tool == "Bash" {
+            let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            for kind in [RuleKind::Deny, RuleKind::Ask] {
+                if let Some(reached::Hit::Perhaps(rule)) = self.rule_reached(kind, command) {
+                    return Decision::Ask(format!("it may run or read what the rule `{rule}` is about; that shows only when it runs"));
+                }
+            }
         }
         if mode == PermissionMode::Plan {
             if is_edit_tool(tool) {
@@ -1482,8 +1609,14 @@ impl PermissionEngine {
         // The sandbox already enforces what this mode allows without asking.
         if tool == "Bash" {
             if let Some(policy) = self.sandbox() {
-                if crate::tools::sandbox::auto_allows(&policy, mode, input) && !self.redirects_to_protected(input) {
-                    return Decision::Allow;
+                if crate::tools::sandbox::auto_allows(&policy, mode, input) {
+                    // The sandbox lets the whole workspace be written, and
+                    // these files do more than hold text.
+                    let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                    return match self.writes_protected(command) {
+                        Some(path) => Decision::Ask(self.protected_reason(&path)),
+                        None => Decision::Allow,
+                    };
                 }
             }
         }
@@ -1566,7 +1699,7 @@ impl SessionGrant {
         }
         // A step that leaves the project (a push, a deploy) is never part of
         // a wider grant: `git push origin main` is not `git push --force`.
-        if segment_external_effect(&segment.words, Path::new("/"), &|_| true).is_some() {
+        if segment_external_effect(&segment.words).is_some() {
             return false;
         }
         let words: Vec<&str> = segment.assignments.iter().map(String::as_str).chain(unwrapped(&segment.words).iter().map(String::as_str)).collect();
@@ -1801,7 +1934,7 @@ pub fn command_prefix(words: &[String], cwd: &Path) -> Option<String> {
         Some(option) if option.starts_with('-') && words[2..].iter().filter(|w| subcommand_like(w, cwd)).count() > 1 => return None,
         _ => {}
     }
-    if segment_external_effect(words, cwd, &|_| true).is_some() {
+    if segment_external_effect(words).is_some() {
         return None;
     }
     Some(prefix.join(" "))
@@ -1811,57 +1944,72 @@ fn in_dir(path: &Path, dir: Option<&Path>) -> bool {
     dir.is_some_and(|dir| crate::config::normalize_path(path).starts_with(dir))
 }
 
-/// The segment as far as approval goes: redirections into the scratch
-/// directory write nothing that needs asking about.
-fn without_scratch_writes(segment: &crate::shell::Segment, cwd: &Path, scratch: Option<&Path>) -> crate::shell::Segment {
-    without_writes_where(segment, cwd, &|path| in_dir(path, scratch))
-}
-
 /// The segment as far as approval goes: redirections into files that may
-/// be written (`writable`, judged from the directory the segment runs in)
-/// need no asking about.
-fn without_writes_where(segment: &crate::shell::Segment, dir: &Path, writable: &dyn Fn(&Path) -> bool) -> crate::shell::Segment {
+/// be written (`writable`) need no asking about, once it is certain which
+/// files these are.
+fn without_writes_where(segment: &crate::shell::Segment, targets: &[Place], writable: &dyn Fn(&Path) -> bool) -> crate::shell::Segment {
     let mut segment = segment.clone();
+    let mut targets = targets.iter();
     segment.redirects.retain(|(op, target)| {
+        let place = targets.next();
         let writes = op.contains('>') && !target.chars().all(|c| c.is_ascii_digit() || c == '-');
-        !(writes && !target.contains('$') && writable(&resolve_user_path(target, dir)))
+        !(writes && place.is_some_and(|p| p.sure && p.paths.iter().all(|path| writable(path))))
     });
     segment
 }
 
-/// The directory each segment runs in: the working directory, then where
-/// a plain `cd DIR &&` before it moved (`cd scratch && cat > probe.py`).
-fn segment_dirs(segments: &[crate::shell::Segment], cwd: &Path) -> Vec<PathBuf> {
-    let mut dir = cwd.to_path_buf();
-    segments
-        .iter()
-        .map(|segment| {
-            let here = dir.clone();
-            if let [cd, target] = segment.words.as_slice() {
-                if cd == "cd" && segment.op == "&&" && !target.contains('$') && !target.starts_with('-') {
-                    dir = crate::config::normalize_path(&resolve_user_path(target, &here));
-                }
-            }
-            here
-        })
-        .collect()
-}
-
-/// `mkdir [-p] dir…` with every directory inside the scratch directory.
-fn makes_scratch_dirs(segment: &crate::shell::Segment, cwd: &Path, scratch: Option<&Path>) -> bool {
-    makes_dirs_where(segment, cwd, &|path| in_dir(path, scratch))
+/// For each segment of `command`, the folders it may run in and the files
+/// its redirections name (see [`crate::shell::reach`]).
+fn segment_places(command: &str, cwd: &Path, segments: usize) -> Vec<(Dirs, Vec<Place>)> {
+    let mut places = crate::shell::reach::reach(command, cwd).segments;
+    // Never fewer than there are segments to judge.
+    places.resize_with(segments.max(places.len()), || (Dirs { paths: vec![cwd.to_path_buf()], known: false }, Vec::new()));
+    places
 }
 
 /// `mkdir [-p] dir…` with every directory one that may be written.
-fn makes_dirs_where(segment: &crate::shell::Segment, dir: &Path, writable: &dyn Fn(&Path) -> bool) -> bool {
+fn makes_dirs_where(segment: &crate::shell::Segment, dirs: &Dirs, writable: &dyn Fn(&Path) -> bool) -> bool {
     let [program, args @ ..] = segment.words.as_slice() else { return false };
-    let (flags, dirs): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| a.starts_with('-'));
+    let (flags, made): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| a.starts_with('-'));
     program == "mkdir"
         && segment.assignments.is_empty()
         && !segment.writes_file()
-        && !dirs.is_empty()
+        && !made.is_empty()
         && flags.iter().all(|f| matches!(f.as_str(), "-p" | "-v" | "-pv" | "-vp" | "--parents" | "--verbose"))
-        && dirs.iter().all(|d| !d.contains('$') && writable(&resolve_user_path(d, dir)))
+        && dirs.known
+        && made.iter().all(|d| !d.contains(['$', '*', '?', '[', '`']) && dirs.paths.iter().all(|dir| writable(&resolve_user_path(d, dir))))
+}
+
+/// The files a call reads or changes, as far as its arguments name them,
+/// whichever tool it is; `true` for the ones it changes.
+fn files_of(tool: &str, input: &Value, cwd: &Path) -> Vec<(PathBuf, bool)> {
+    if let Some(targets) = crate::code::edit_targets(tool, input, cwd) {
+        return targets.into_iter().map(|path| (path, true)).collect();
+    }
+    if tool == "Bash" {
+        return Vec::new();
+    }
+    // A server's tool is known by its name only: one that says it changes
+    // files is held to the rules on changing them too.
+    let changes = tool.starts_with("mcp__") && ["write", "edit", "create", "delete", "remove", "move", "append", "update"].iter().any(|verb| tool.to_ascii_lowercase().contains(verb));
+    let mut out = Vec::new();
+    for key in ["file_path", "notebook_path", "path", "file", "source", "destination", "paths"] {
+        let named = input.get(key);
+        let several = named.and_then(Value::as_array).into_iter().flatten();
+        for raw in named.into_iter().chain(several).filter_map(Value::as_str).filter(|raw| !raw.trim().is_empty() && !raw.contains("://")) {
+            let path = resolve_user_path(raw, cwd);
+            if !is_edit_tool(tool) {
+                out.push((path.clone(), false));
+            }
+            if changes || is_edit_tool(tool) {
+                out.push((path, true));
+            }
+        }
+    }
+    if let Some(path) = input.get("url").and_then(Value::as_str).and_then(|url| url.strip_prefix("file://")) {
+        out.push((resolve_user_path(path, cwd), false));
+    }
+    out
 }
 
 /// The scope of a "don't ask again" answer for this call. The permission
@@ -1892,12 +2040,13 @@ fn session_grant_with(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Pa
             // chained with or piped into read-only ones (`pytest -q 2>&1 |
             // tail -20; pytest --version`): grant that prefix.
             if let Some(segments) = crate::shell::parse(&stripped).map(|s| crate::shell::bind_variables(&s)) {
-                let dirs = segment_dirs(&segments, cwd);
-                let segments: Vec<_> = segments.iter().zip(&dirs).map(|(s, dir)| without_scratch_writes(s, dir, scratch)).collect();
+                let places = segment_places(&stripped, cwd, segments.len());
+                let in_scratch = |path: &Path| in_dir(path, scratch);
+                let segments: Vec<_> = segments.iter().zip(&places).map(|(s, (_, targets))| without_writes_where(s, targets, &in_scratch)).collect();
                 let needs: Vec<bool> = segments
                     .iter()
-                    .zip(&dirs)
-                    .map(|(s, dir)| !crate::shell::segment_read_only(s) && !makes_scratch_dirs(s, dir, scratch))
+                    .zip(&places)
+                    .map(|(s, (dirs, _))| !crate::shell::segment_read_only(s) && !makes_dirs_where(s, dirs, &in_scratch))
                     .collect();
                 // A program fed by a pipe that needs approval (`pytest |
                 // sort -o out`) is a filter used to write: not granted
@@ -2629,6 +2778,24 @@ mod tests {
     }
 
     #[test]
+    fn what_acts_outside_is_seen_in_every_form_the_shell_has_for_it() {
+        let cwd = Path::new("/work/project");
+        let inside = |p: &Path| p.starts_with("/work/project");
+        let settings = PermissionsSettings { deny: vec!["Bash(git push origin:*)".into(), "Bash(curl -d:*)".into()], ..Default::default() };
+        let e = PermissionEngine::new(cwd.into(), vec![], PermissionMode::BypassPermissions, false, &settings, &[], &[]);
+        for (command, effect) in ACTS_OUTSIDE {
+            let input = json!({"command": command});
+            assert_eq!(external_effect("Bash", &input, cwd, &inside).as_deref(), *effect, "{command}");
+            // The rule for `curl -d` holds wherever it sends, also to this machine.
+            if effect.is_none() && command.contains("curl -s -d") {
+                continue;
+            }
+            let ruled = effect.is_some() && !command.contains("push $r");
+            assert_eq!(matches!(e.check("Bash", &input), Decision::Deny(_)), ruled, "{command}");
+        }
+    }
+
+    #[test]
     fn v13_subagents_are_read_only_by_what_they_can_do_not_by_name() {
         let def = |name: &str, builtin: bool, tools: Option<Vec<&str>>| crate::context::AgentDef {
             name: name.into(),
@@ -2652,5 +2819,11 @@ mod tests {
             def("helper", false, None),
         ]);
         assert_eq!(names, vec!["Plan".to_string(), "lookup".to_string()]);
+    }
+
+    #[test]
+    fn the_scratch_directory_is_shown_by_what_it_is() {
+        let dir = Path::new("/tmp/meccha-ann/6ff66469-0000");
+        assert_eq!(named_in("S=/tmp/meccha-ann/6ff66469-0000; python3 $S/a.py", dir), "S=<Meccha's scratch folder>; python3 $S/a.py");
     }
 }

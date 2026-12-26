@@ -449,7 +449,7 @@ pub fn rebuild(state: &mut SessionState, cwd: &Path, handoff: &str, reason: &str
 
 /// Summarizer instructions for a shift's handoff (appended to the
 /// compaction prompt): failed attempts as lessons, claims tagged.
-pub const HANDOFF_RULES: &str = "Shift rules for this handoff: reduce each failed attempt to one line, \"tried X; failed because Y, shown by Z\", and drop the failing text itself. Name criteria and facts by their ledger ids (C2, F3). Tag every claim you carry forward as (observed: <tool call id, `command` or file path>) when the transcript shows the result, or (claimed) when it does not. Never write that something passes, works or is done unless a tool result in the transcript shows it.";
+pub const HANDOFF_RULES: &str = "Shift rules for this handoff: reduce each failed attempt to one line, \"tried X; failed because Y, shown by Z\", and drop the failing text itself. Name criteria and facts by their ledger ids (C2, F3). Tag every claim you carry forward as (observed: <tool call id, `command` or file path>) when the transcript shows the result, or (claimed) when it does not. Never write that something passes, works or is done unless a tool result in the transcript shows it. What the transcript shows being written, run or answered is finished work: name it so, and the person's own words about it, and never call it unverified or somebody else's.";
 
 #[cfg(test)]
 mod tests {

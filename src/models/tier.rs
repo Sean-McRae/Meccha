@@ -42,13 +42,34 @@ pub struct TierSpec {
     /// Parameter descriptions left out of tool schemas (names, types,
     /// enums and required fields stay).
     pub bare_schemas: bool,
-    /// ToolSearch's catalog of deferred tools lists names only.
-    pub catalog_names_only: bool,
+    /// The kept tools go out in the words of `assets/core_tools.json`, with
+    /// every field they have.
+    pub core_tools: bool,
+    /// The tools in one line stand in ToolSearch's description, which calls
+    /// them by name: as tools of their own they would fill a small window.
+    pub lines_in_search: bool,
+}
+
+/// `def` in few words. The fields are the tool's own, so none can be
+/// missing here; one without a note stands with its name and type.
+fn in_few_words(def: &mut ToolDef) {
+    static CORE: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| serde_json::from_str(include_str!("../../assets/core_tools.json")).expect("core_tools.json"));
+    let Some(words) = CORE.get(&def.name) else { return };
+    def.description = words["say"].as_str().unwrap_or("").to_string();
+    def.input_schema = bare_schema(&def.input_schema);
+    for (field, form) in def.input_schema.get_mut("properties").and_then(Value::as_object_mut).into_iter().flatten() {
+        if let (Some(note), Some(form)) = (words[field.as_str()].as_str(), form.as_object_mut()) {
+            form.insert("description".into(), note.into());
+        }
+    }
 }
 
 impl TierSpec {
     /// A tool as this tier sends it.
     pub fn shape(&self, mut def: ToolDef) -> ToolDef {
+        if self.core_tools {
+            in_few_words(&mut def);
+        }
         if self.short_descriptions {
             def.description = first_sentence(&def.description);
         }
@@ -263,7 +284,27 @@ mod tests {
     use super::*;
 
     fn tiers() -> Vec<TierSpec> {
-        crate::models::table::builtin().tiers.clone()
+        ["full", "standard", "compact", "lean", "minimal"].iter().map(|n| TierSpec { name: n.to_string(), manual: *n == "full", ..Default::default() }).collect()
+    }
+
+    /// No field of a tool can be missing where it stands in few words, and
+    /// no word there is about a field it does not have.
+    #[test]
+    fn the_core_tools_in_few_words_have_every_field() {
+        let core = crate::models::table::builtin().tiers.iter().find(|t| t.name == "core").unwrap().clone();
+        for def in crate::tools::builtin_tool_defs().into_iter().filter(|d| core.keep_tools.contains(&d.name)) {
+            let sent = core.shape(def.clone());
+            let fields = |d: &ToolDef| d.input_schema["properties"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+            assert_eq!((fields(&sent), &sent.input_schema["required"]), (fields(&def), &def.input_schema["required"]), "{}", def.name);
+            assert!(tool_tokens(&sent) <= tool_tokens(&def), "{}", def.name);
+        }
+        let words: Value = serde_json::from_str(include_str!("../../assets/core_tools.json")).unwrap();
+        for (name, says) in words.as_object().unwrap() {
+            let def = crate::tools::builtin_tool_defs().into_iter().find(|d| &d.name == name).unwrap();
+            for field in says.as_object().unwrap().keys().filter(|f| *f != "say") {
+                assert!(def.input_schema["properties"].get(field).is_some(), "{name} has no {field}");
+            }
+        }
     }
 
     #[test]

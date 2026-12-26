@@ -1,6 +1,6 @@
 ---
 name: research
-description: Playbook for deep research - unfamiliar, novel or frontier work, or any task where the current state of the art matters (a domain, open problem, bug class or technique) - domain bootstrap, literature map, replicate then extend, hypothesis log, novelty check, field notes, building missing tools. Not for mechanical or small local tasks.
+description: Playbook for deep research - unfamiliar, novel or frontier work, or any task where the current state of the art matters (a domain, open problem, bug class or technique) - domain bootstrap, literature map, replicate then extend, hypothesis log, novelty check, field notes, building missing tools.
 user-invocable: false
 ---
 # Research playbook

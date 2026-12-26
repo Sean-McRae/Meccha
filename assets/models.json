@@ -12,10 +12,10 @@
       "fallback_output": 8192,
       "prefix_budget_pct": 18,
       "token_ratio": 1.0,
-      "tool_budget_pct": 12
+      "tool_budget_pct": 14
     },
     "reasoning": {
-      "replay": "current_loop",
+      "replay": "until_compaction",
       "inline_tags": [
         [
           "<think>",
@@ -149,147 +149,38 @@
       "drop_sections": [],
       "condense_sections": [],
       "short_descriptions": false,
-      "bare_schemas": false,
-      "catalog_names_only": false
+      "bare_schemas": false
     },
     {
-      "name": "standard",
+      "name": "core",
       "manual": false,
-      "defer_extensions": true,
-      "mcp_catalog_over": 12,
-      "keep_tools": [],
-      "keep_only": false,
-      "defer_tools": ["NotebookEdit", "ListMcpResourcesTool", "ReadMcpResourceTool", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "History", "CodeMap"],
+      "defer_extensions": false,
+      "mcp_catalog_over": null,
+      "keep_tools": ["Bash", "Read", "Write", "Edit", "WebSearch", "WebFetch", "ToolSearch", "Browser"],
+      "keep_only": true,
+      "defer_tools": [],
       "defer_over_tokens": null,
       "drop_sections": [],
       "condense_sections": [],
       "short_descriptions": false,
       "bare_schemas": false,
-      "catalog_names_only": false
+      "core_tools": true
     },
     {
-      "name": "compact",
+      "name": "small",
       "manual": false,
-      "defer_extensions": true,
-      "mcp_catalog_over": 12,
-      "keep_tools": [
-        "Read",
-        "Compare",
-        "Write",
-        "Edit",
-        "Bash",
-        "Glob",
-        "Grep",
-        "TodoWrite",
-        "ToolSearch"
-      ],
-      "keep_only": false,
-      "defer_tools": [
-        "NotebookEdit",
-        "ListMcpResourcesTool",
-        "ReadMcpResourceTool",
-        "TaskCreate",
-        "TaskGet",
-        "TaskList",
-        "TaskUpdate",
-        "TaskStop",
-        "EnterPlanMode",
-        "ExitPlanMode"
-      ],
-      "defer_over_tokens": 2000,
+      "defer_extensions": false,
+      "mcp_catalog_over": null,
+      "keep_tools": ["Bash", "Read", "Write", "Edit", "WebSearch", "WebFetch", "ToolSearch", "Browser"],
+      "keep_only": true,
+      "defer_tools": [],
+      "defer_over_tokens": null,
       "drop_sections": [],
       "condense_sections": [],
       "short_descriptions": false,
       "bare_schemas": false,
-      "catalog_names_only": false
-    },
-    {
-      "name": "lean",
-      "manual": false,
-      "defer_extensions": true,
-      "mcp_catalog_over": 12,
-      "keep_tools": [
-        "Read",
-        "Compare",
-        "Write",
-        "Edit",
-        "Bash",
-        "BashOutput",
-        "TaskStop",
-        "Glob",
-        "Grep",
-        "WebFetch",
-        "WebSearch",
-        "Agent",
-        "AgentWait",
-        "TodoWrite",
-        "GoalUpdate",
-        "AskUserQuestion",
-        "Skill",
-        "ToolSearch",
-        "EnterPlanMode",
-        "ExitPlanMode",
-        "Wait",
-        "Board",
-        "Talk"
-      ],
-      "keep_only": true,
-      "defer_tools": [],
-      "defer_over_tokens": null,
-      "drop_sections": [
-        "Match effort to the task",
-        "Spend effort where it adds value",
-        "Intent",
-        "Autonomy and computer use",
-        "Durable memory",
-        "Collaboration and delegation",
-        "Available subagents (Agent tool)",
-        "Automatic review"
-      ],
-      "condense_sections": [
-        "You are the capability", "Look first, then make"
-      ],
-      "short_descriptions": true,
-      "bare_schemas": false,
-      "catalog_names_only": false
-    },
-    {
-      "name": "minimal",
-      "manual": false,
-      "defer_extensions": true,
-      "mcp_catalog_over": 12,
-      "keep_tools": [
-        "Read",
-        "Compare",
-        "Write",
-        "Edit",
-        "Bash",
-        "Glob",
-        "Grep",
-        "TodoWrite",
-        "ToolSearch"
-      ],
-      "keep_only": true,
-      "defer_tools": [],
-      "defer_over_tokens": null,
-      "drop_sections": [
-        "Match effort to the task",
-        "Spend effort where it adds value",
-        "Intent",
-        "Autonomy and computer use",
-        "Durable memory",
-        "Collaboration and delegation",
-        "Available subagents (Agent tool)",
-        "Automatic review",
-        "Available skills",
-        "Project commands"
-      ],
-      "condense_sections": [
-        "You are the capability", "Look first, then make"
-      ],
-      "short_descriptions": true,
-      "bare_schemas": true,
-      "catalog_names_only": true
+      "core_tools": true,
+      "lines_in_search": true
     }
   ],
   "servers": [

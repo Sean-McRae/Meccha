@@ -58,21 +58,13 @@ fn kept(ctx: &ToolContext, file: &Path) -> PathBuf {
     dir.join(format!("{stem}-{:08x}.png", h.finish() as u32))
 }
 
-/// The one view of the thing that belongs to its sheet.
-pub fn view_beside(sheet: &Path) -> PathBuf {
-    sheet.with_extension("view.png")
-}
-
-/// Keeps both pictures, as old as the file they show: whoever asks when a
+/// Keeps the picture, as old as the file it shows: whoever asks when a
 /// picture was made asks about the thing in it.
-fn keep(sheet: &Path, picture: &[u8], view: &[u8], file: &Path) -> std::io::Result<()> {
+fn keep(sheet: &Path, picture: &[u8], file: &Path) -> std::io::Result<()> {
     let made = std::fs::metadata(file)?.modified()?;
     std::fs::create_dir_all(sheet.parent().unwrap_or(Path::new(".")))?;
-    for (to, bytes) in [(sheet.to_path_buf(), picture), (view_beside(sheet), view)] {
-        std::fs::write(&to, bytes)?;
-        std::fs::File::options().write(true).open(&to)?.set_modified(made)?;
-    }
-    Ok(())
+    std::fs::write(sheet, picture)?;
+    std::fs::File::options().write(true).open(sheet)?.set_modified(made)
 }
 
 /// Read of a 3D file: what is in it as measured facts, and the drawing.
@@ -89,9 +81,9 @@ pub async fn open(ctx: &ToolContext, file: &Path, input: &Value) -> ToolOutcome 
     };
     ctx.state.read_files.lock().unwrap().insert(file.to_path_buf());
     let mut source = super::fs_tools::rel_display(&ctx.cwd, file);
-    if let (true, Some(picture), Some(view)) = (whole, &report.picture, &report.view) {
+    if let (true, Some(picture)) = (whole, &report.picture) {
         let sheet = kept(ctx, file);
-        if keep(&sheet, picture, view, file).is_ok() {
+        if keep(&sheet, picture, file).is_ok() {
             source = sheet.display().to_string();
         }
     }
@@ -150,7 +142,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reading_a_3d_file_measures_and_shows_it_and_the_judge_sees_it_too() {
+    async fn reading_a_3d_file_measures_and_shows_it() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::tools::tests::test_context(dir.path());
         // File times are coarser than the clock.
@@ -161,30 +153,7 @@ mod tests {
         assert!(!read.is_error && read.output.contains("y 2 m (up)") && read.output.contains("12 triangles"), "{}", read.output);
         let Some(crate::provider::Block::Image { source, width, height, .. }) = &read.image else { panic!("no picture") };
         assert!(*width > 1000 && width.max(height) <= &super::super::fs_tools::MAX_IMAGE_SIDE);
-        let view = view_beside(Path::new(source));
-        assert!(Path::new(source).is_file() && view.is_file());
-
-        // Made since the request: the judge looks at it. Older: it does not.
-        let now = std::time::SystemTime::now();
-        let look = |since: std::time::SystemTime, before: Option<PathBuf>| {
-            let mut held = crate::judge::Held::new("crates", vec![], false);
-            (held.since, held.view) = (since, before);
-            *ctx.state.held.lock().unwrap() = Some(held);
-            let (ctx, call, mut read) = (ctx.clone(), call.clone(), read.clone());
-            async move {
-                assert!(crate::look::after(&ctx, "Read", &call, &mut read).await.is_none());
-                ctx.state.held.lock().unwrap().take().unwrap().view
-            }
-        };
-        let earlier = now - std::time::Duration::from_secs(600);
-        assert_eq!(look(earlier, None).await, Some(view.clone()));
-        assert_eq!(look(now + std::time::Duration::from_secs(600), None).await, None);
-        // A picture its maker took of this version says more than ours.
-        let shot = dir.path().join("render.png");
-        std::fs::write(&shot, "x").unwrap();
-        assert_eq!(look(earlier, Some(shot.clone())).await, Some(shot.clone()));
-        std::fs::File::options().write(true).open(&shot).unwrap().set_modified(earlier).unwrap();
-        assert_eq!(look(earlier, Some(shot)).await, Some(view));
+        assert!(Path::new(source).is_file());
 
         // Closer: one part, one point; a name that is not there says what is.
         let near = crate::tools::execute_tool(&ctx, "Read", &json!({"file_path": "crate.glb", "part": "crate", "from": "3, 2, 4"})).await;

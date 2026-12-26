@@ -393,7 +393,7 @@ mod tests {
             merge_patch(&mut base, &entry.profile);
             serde_json::from_value::<super::super::profile::ModelProfile>(base).unwrap_or_else(|e| panic!("{}: {e}", entry.name));
         }
-        assert!(table.tier("lean").is_some() && table.tier("standard").is_some() && table.tier("full").is_some());
+        assert!(["full", "core", "small"].iter().all(|t| table.tier(t).is_some()));
         // Every section a tier drops or condenses is one the prompt builder
         // writes (a renamed heading would silently stop matching).
         let builder = include_str!("../context.rs");

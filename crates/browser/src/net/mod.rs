@@ -49,6 +49,7 @@
 pub mod apis;
 pub mod console;
 pub mod downloads;
+pub mod errors;
 pub mod fetch;
 pub mod files;
 pub mod har;

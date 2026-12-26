@@ -1061,6 +1061,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::tools::tests::test_context(dir.path());
         let out = crate::tools::execute_tool(&ctx, "Computer", &json!({"action": "screenshot"})).await;
-        assert!(out.is_error && out.output.contains("opt-in"), "{}", out.output);
+        assert!(out.is_error && out.output.contains("Only the person can turn it on"), "{}", out.output);
     }
 }

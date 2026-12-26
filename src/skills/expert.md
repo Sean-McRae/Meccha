@@ -1,6 +1,6 @@
 ---
 name: expert
-description: Playbook for expert work in any field - looking at real examples first, its whole pipeline and professional checklist, building stage by stage, an independent check, presenting in the field's terms. For work with several stages; small work needs only the stance.
+description: Playbook for expert work in any field - looking at real examples first, its whole pipeline and professional checklist, building stage by stage, an independent check, presenting in the field's terms.
 user-invocable: false
 ---
 # Expert playbook

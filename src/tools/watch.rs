@@ -85,7 +85,7 @@ pub fn unfolds(path: &Path) -> bool {
 pub async fn open(ctx: &ToolContext, path: &Path) -> ToolOutcome {
     let mut seen = run(ctx, &json!({"file": path})).await;
     if !seen.is_error {
-        seen.output.push_str("\nWatch (ToolSearch loads it) opens one moment of it closely, or holds two such files against each other.");
+        seen.output.push_str("\nWatch opens one moment of it closely, or holds two such files against each other.");
     }
     seen
 }

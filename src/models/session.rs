@@ -71,6 +71,62 @@ pub async fn probe(provider: &ProviderClient, model: &str) -> Option<String> {
     report.server_version.clone()
 }
 
+/// A session whose prompt is open while the server is still being asked about
+/// itself: what its plan is made from once the answer is there, before the
+/// first call.
+pub struct Opening {
+    /// True when the server has answered, or will not.
+    asked: tokio::sync::watch::Receiver<bool>,
+    /// The output budget the command line sets.
+    max_tokens: Option<u32>,
+    /// Before a tier took anything out of it.
+    system_prompt: String,
+    tools: Vec<ToolDef>,
+}
+
+/// Ask the server about itself in the background; false when what it said a
+/// short while ago is used.
+pub fn ask(provider: &ProviderClient, model: &str) -> Option<tokio::sync::watch::Receiver<bool>> {
+    let mode = std::env::var("MECCHA_MODEL_PROBE").unwrap_or_default();
+    let (done, asked) = tokio::sync::watch::channel(false);
+    let (provider, model) = (provider.duplicate(), model.to_string());
+    if !mode.eq_ignore_ascii_case("refresh") {
+        if let Some(mut report) = provider.remembered(&model) {
+            report.server_kind = provider.models.kind_for(Some(&report));
+            provider.models.set_probe(report);
+            return None;
+        }
+    }
+    tokio::spawn(async move {
+        provider.start_session(&model, false).await;
+        let _ = done.send(true);
+    });
+    Some(asked)
+}
+
+impl Opening {
+    pub fn new(asked: tokio::sync::watch::Receiver<bool>, max_tokens: Option<u32>, system_prompt: String, tools: Vec<ToolDef>) -> Opening {
+        Opening { asked, max_tokens, system_prompt, tools }
+    }
+
+    /// Resolves when nothing more is to be waited for.
+    pub fn answered(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut asked = self.asked.clone();
+        async move {
+            let _ = asked.wait_for(|done| *done).await;
+        }
+    }
+
+    pub fn is_answered(&self) -> bool {
+        *self.asked.borrow()
+    }
+
+    pub fn plan(&self, provider: &ProviderClient, model: &str, tools: &ToolSettings) -> SessionStart {
+        let budget = self.max_tokens.or(Some(provider.config.max_tokens)).filter(|m| *m > 0);
+        plan(provider, model, budget, &self.system_prompt, &self.tools, tools)
+    }
+}
+
 /// Fix the session's plan. `explicit_max_tokens` is the CLI's or the
 /// config's output budget, when set; otherwise the profile's.
 pub fn plan(provider: &ProviderClient, model: &str, explicit_max_tokens: Option<u32>, system_prompt: &str, tools: &[ToolDef], tool_settings: &ToolSettings) -> SessionStart {
@@ -117,40 +173,26 @@ mod tests {
         ToolSettings::default()
     }
 
-    fn search_description(tools: &[ToolDef], plan: &SessionPlan) -> String {
-        let sent = registry::offered_defs(tools.to_vec(), &none().resolve("m"), &plan.tier.spec, &Default::default(), false, true);
-        sent.into_iter().find(|d| d.name == "ToolSearch").map(|d| d.description).unwrap_or_default()
+    fn sent(tools: &[ToolDef], plan: &SessionPlan) -> Vec<ToolDef> {
+        registry::offered_defs(tools.to_vec(), &none().resolve("m"), &plan.tier.spec, &Default::default(), false, true)
     }
 
+    /// Whatever the window: the same words and the same tools, all of them.
     #[test]
-    fn a_large_window_keeps_the_whole_prefix() {
-        let start = plan(&client(1_000_000), "m", None, &prompt(), &tools(), &none());
-        assert_eq!(start.plan.tier.name(), "standard", "the largest tier a window picks");
-        assert!(start.system_prompt.contains("# Durable memory"));
-        assert!(start.system_prompt.contains("make them in the same reply"));
-        assert_eq!(start.plan.window, 1_000_000);
-        // Only what is rarely used waits in ToolSearch.
-        assert!(start.plan.defers("NotebookEdit") && start.plan.defers("TaskCreate"));
-        assert!(["Read", "Bash", "WebFetch", "Agent"].iter().all(|n| !start.plan.defers(n)), "{:?}", start.plan.tier.deferred);
-    }
-
-    #[test]
-    fn a_small_window_gets_a_leaner_prefix_with_tools_on_demand() {
-        let start = plan(&client(40_000), "m", None, &prompt(), &tools(), &none());
-        assert_eq!(start.plan.tier.name(), "lean");
-        assert!(!start.system_prompt.contains("# Durable memory"));
-        assert!(start.system_prompt.contains("# How to work") && start.system_prompt.contains("# Environment"));
-        // The lean core stays; the rest waits in ToolSearch's catalog.
-        assert!(start.plan.defers("NotebookEdit") && start.plan.defers("TaskCreate"), "{:?}", start.plan.tier.deferred);
-        assert!(!start.plan.defers("Read") && !start.plan.defers("WebFetch") && !start.plan.defers("Agent"));
-        let catalog = search_description(&tools(), &start.plan);
-        assert!(catalog.contains("NotebookEdit — NotebookEdit does a thing.") && !catalog.contains("Read —"), "{catalog}");
-        let measured = &start.plan.tier.measured;
-        assert!(measured[1].1 > measured[3].1 && measured[3].1 > measured[4].1, "{measured:?}");
+    fn every_window_gets_the_whole_prompt_and_every_tool() {
+        for window in [200_000, 1_000_000] {
+            let start = plan(&client(window), "m", None, &prompt(), &tools(), &none());
+            assert_eq!(start.plan.tier.name(), "core");
+            assert!(start.system_prompt.contains("# Durable memory") && start.system_prompt.contains("make them in the same reply"));
+            assert_eq!(start.plan.window, window);
+            assert!(start.plan.defers("NotebookEdit") && !start.plan.defers("Read") && !start.plan.defers("WebFetch"));
+            let names: Vec<String> = sent(&tools(), &start.plan).into_iter().map(|d| d.name).collect();
+            assert_eq!(names, tools().into_iter().map(|d| d.name).collect::<Vec<_>>());
+        }
         // The output budget follows the profile, within half the window.
-        assert!(start.max_tokens as usize <= 20_000);
+        assert!(plan(&client(40_000), "m", None, &prompt(), &tools(), &none()).max_tokens as usize <= 20_000);
         assert_eq!(plan(&client(40_000), "m", Some(1234), &prompt(), &tools(), &none()).max_tokens, 1234);
-        // A set the user chose wins over the window.
+        // A set the user chose wins.
         let chosen: ToolSettings = serde_json::from_value(json!({"defaultSet": "full"})).unwrap();
         let forced = plan(&client(40_000), "m", None, &prompt(), &tools(), &chosen);
         assert!(forced.plan.tier.forced && forced.plan.tier.name() == "full");
@@ -176,32 +218,21 @@ mod tests {
     }
 
     #[test]
-    fn an_8k_window_keeps_the_prefix_under_its_budget_with_every_tool_registered() {
+    fn a_heavy_tool_nobody_knew_costs_one_line_until_it_is_used() {
         let mut tools = crate::tools::builtin_tool_defs();
         tools.extend(heavy_tools());
-        let fit_at = |window: usize| fit(client(window).models.resolve("m"), window, 1.0, "You are a test agent.", &tools, &none().resolve("m")).0;
-        let plan = fit_at(8_000);
-        let tier = &plan.tier;
-        assert_eq!(tier.name(), "minimal");
-        assert_eq!(tier.budget_tokens, 1_440, "18% of the window");
-        assert!(tier.prefix_tokens <= tier.budget_tokens, "{} tokens at {}: {:?}", tier.prefix_tokens, tier.name(), tier.measured);
-        for heavy in ["HeavyBrowser", "CodeRun", "Browser", "WebFetch", "Terminal", "Monitor"] {
-            assert!(tier.defers(heavy), "{heavy}: {:?}", tier.deferred);
+        let plan = fit(client(200_000).models.resolve("m"), 200_000, 1.0, "You are a test agent.", &tools, &none().resolve("m")).0;
+        let list = sent(&tools, &plan);
+        let cost: Vec<(usize, &str)> = list.iter().map(|d| (tier::tool_tokens(d), d.name.as_str())).collect();
+        eprintln!("{} tools, {} tokens: {cost:?}", list.len(), plan.tier.tool_tokens);
+        assert_eq!(list.len(), tools.len(), "every tool stands there");
+        for core in ["Read", "Write", "Edit", "Bash", "WebSearch", "WebFetch", "ToolSearch", "Browser"] {
+            assert!(!plan.tier.defers(core), "{core}");
         }
-        for core in ["Read", "Write", "Edit", "Bash", "Glob", "Grep", "ToolSearch"] {
-            assert!(!tier.defers(core), "{core} stays");
+        for one_line in ["HeavyBrowser", "CodeRun", "Terminal", "Agent", "Skill"] {
+            let (tokens, _) = cost.iter().find(|(_, n)| *n == one_line).unwrap();
+            assert!(plan.tier.defers(one_line) && *tokens < 200, "{one_line}: {tokens}");
         }
-        let catalog = search_description(&tools, &plan);
-        assert!(catalog.contains("HeavyBrowser") && catalog.contains("Terminal"), "{catalog}");
-        // A wide window sends everything but the extension tools; a
-        // middling one leaves the heavy ones to ToolSearch by size alone.
-        let wide = fit_at(400_000);
-        assert_eq!(wide.tier.name(), "standard");
-        assert!(!wide.tier.defers("HeavyBrowser") && !wide.tier.defers("Browser") && wide.tier.defers("Terminal"), "{:?}", wide.tier.deferred);
-        let middle = fit_at(48_000);
-        assert!(middle.tier.defers("HeavyBrowser") && middle.tier.defers("Browser") && !middle.tier.defers("Read"), "{}: {:?}", middle.tier.name(), middle.tier.deferred);
-        assert!(middle.tier.prefix_tokens <= middle.tier.budget_tokens, "{:?}", middle.tier.measured);
-        assert!(middle.tier.tool_tokens <= middle.tier.tool_budget_tokens, "{} tool tokens", middle.tier.tool_tokens);
     }
 
     #[test]

@@ -1,0 +1,9 @@
+{
+"Bash": {"say": "Run a shell command in the working folder. Returns output and exit code; long output is cut in the middle and saved to a file. What takes long goes on in the background by itself, and you are told when it ends.", "timeout": "Milliseconds: stops it then", "run_in_background": "For what never ends, or is known to take long: returns at once with an id", "keep": "Outlives this session; background only"},
+"Read": {"say": "Open a file: text with line numbers; PDF, Word, Excel, slides and notebooks as text; pictures as pictures; sound, video and 3D as views and measurements.", "offset": "First line", "limit": "Number of lines", "pages": "Of a PDF or slides: \"1-5\"", "cells": "Of a notebook: \"4\" or \"1-10\"", "sheet": "Of a workbook: name or number", "region": "Of a picture: crop in pixels", "zoom": "Of a picture: scale, 0.05 to 8", "part": "Of a 3D file: parts with this in their name", "from": "Of a 3D file: one large look from \"x, y, z\""},
+"Write": {"say": "Create a file or replace all of it."},
+"Edit": {"say": "Replace one exact piece of text in a file. Returns the changed lines."},
+"WebSearch": {"say": "Search the web. Returns titles, addresses and extracts.", "pictures": "Also show the pictures on the pages found"},
+"WebFetch": {"say": "Open a web page, PDF or picture by its address. Of a long page: an outline and the parts that fit prompt.", "prompt": "What you look for", "offset": "Read on from this character", "raw": "The whole text of the page", "pictures": "Also show the pictures on the page", "refresh": "Not from the cache", "quote": "Check instead that these exact words stand on the page"},
+"ToolSearch": {"say": "The full description and form of any tool in your list, for when its one line is not enough: select:Name1,Name2, or words for what you want to do.", "query": "select:Name1,Name2, or words"}
+}

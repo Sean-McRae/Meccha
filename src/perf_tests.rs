@@ -145,7 +145,6 @@ fn perf_prompt_prefix_size() {
         model: "mock",
         base_system_prompt: None,
         append_system_prompt: None,
-        auto_verify: true,
         memory_extra: None,
     });
     eprintln!("PERF prefix system prompt {} bytes ~{} tokens (memory {} bytes)", system.len(), system.len() / 4, loaded.memory.len());

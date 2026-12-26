@@ -538,22 +538,19 @@ mod tests {
         let settings = registry::ToolSettings::default();
         let names = |model: &str, loaded: &HashSet<String>| -> Vec<String> {
             let profile = registry::profile_for(&settings, &models, model);
-            registry::offered_defs(all.clone(), &profile, &tier("standard"), loaded, false, true).into_iter().map(|d| d.name).collect()
+            registry::offered_defs(all.clone(), &profile, &tier("core"), loaded, false, true).into_iter().map(|d| d.name).collect()
         };
-        let plain = names("qwen3-coder-30b", &HashSet::new());
-        assert!(TOOLS.iter().all(|t| !plain.iter().any(|n| n == t)), "{plain:?}");
-        let search = registry::offered_defs(all.clone(), &registry::profile_for(&settings, &models, "qwen3-coder-30b"), &tier("standard"), &HashSet::new(), false, true)
-            .into_iter()
-            .find(|d| d.name == "ToolSearch")
-            .unwrap();
-        assert!(search.description.contains("\n- Lsp — ") && search.description.contains("\n- DepSource — "), "{}", search.description);
-        assert!(names("qwen3-coder-30b", &["Lsp".to_string()].into()).iter().any(|n| n == "Lsp"));
+        for name in TOOLS {
+            assert!(names("qwen3-coder-30b", &HashSet::new()).iter().any(|n| n == name), "{name} stands in the list");
+        }
+        let line = |model: &str, tool: &str| {
+            registry::offered_defs(all.clone(), &registry::profile_for(&settings, &models, model), &tier("core"), &HashSet::new(), false, true).into_iter().find(|d| d.name == tool).unwrap()
+        };
         for model in ["gpt-5.1-codex", "openai/gpt-oss-120b"] {
-            let up_front = names(model, &HashSet::new());
-            assert!(up_front.iter().any(|n| n == "ApplyPatch") && up_front.iter().any(|n| n == "Edit"), "{model}: {up_front:?}");
+            assert!(line(model, "ApplyPatch").input_schema["properties"].as_object().is_some_and(|p| !p.is_empty()), "{model} has it whole");
         }
         // A subagent without ToolSearch gets the code tools its list names.
-        let explore: Vec<String> = registry::offered_defs(all.iter().filter(|d| ["Read", "CodeSearch", "Lsp"].contains(&d.name.as_str())).cloned().collect(), &registry::profile_for(&settings, &models, "m"), &tier("standard"), &HashSet::new(), false, false)
+        let explore: Vec<String> = registry::offered_defs(all.iter().filter(|d| ["Read", "CodeSearch", "Lsp"].contains(&d.name.as_str())).cloned().collect(), &registry::profile_for(&settings, &models, "m"), &tier("core"), &HashSet::new(), false, false)
             .into_iter()
             .map(|d| d.name)
             .collect();
