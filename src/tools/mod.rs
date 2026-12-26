@@ -10,6 +10,7 @@ pub mod computer;
 pub mod context_tools;
 pub mod fs_tools;
 pub mod generate;
+pub(crate) mod known;
 pub mod monitor;
 mod office;
 pub mod pages;
@@ -25,6 +26,7 @@ pub mod so_far;
 pub mod solid;
 pub mod stops;
 pub mod terminal;
+pub(crate) mod then;
 pub mod watch;
 pub mod web;
 pub mod worktree;
@@ -331,7 +333,7 @@ pub struct AppState {
     /// Calls refused this turn because nobody could be asked (see
     /// `TurnResult::permission_denials`).
     pub denials: Mutex<Vec<crate::permissions::Denial>>,
-    pub read_files: Mutex<HashSet<PathBuf>>,
+    pub read_files: Mutex<known::Known>,
     pub edited_files: Mutex<HashSet<PathBuf>>,
     pub edited_this_turn: Mutex<HashSet<PathBuf>>,
     pub subagents: Mutex<Vec<SubagentRecord>>,
@@ -387,7 +389,7 @@ impl Default for AppState {
             background: Mutex::new(HashMap::new()),
             checkpoints: Mutex::new(Vec::new()),
             checkpoint_index: Mutex::new(None),
-            read_files: Mutex::new(HashSet::new()),
+            read_files: Mutex::default(),
             edited_files: Mutex::new(HashSet::new()),
             edited_this_turn: Mutex::new(HashSet::new()),
             subagents: Mutex::new(Vec::new()),
@@ -424,6 +426,7 @@ impl AppState {
 
     /// Record what `path` is now as the outcome of its newest change.
     pub fn seal_checkpoint(&self, path: &std::path::Path) {
+        self.read_files.lock().unwrap().changed(path);
         let mut list = self.checkpoints.lock().unwrap();
         let Some(checkpoint) = list.iter_mut().rev().find(|c| c.path == path) else { return };
         checkpoint.after = Some(fingerprint(path));
@@ -938,6 +941,7 @@ pub fn truncate_text(text: &str, max_chars: usize) -> String {
 }
 
 pub fn checkpoint_file(ctx: &ToolContext, path: &std::path::Path) -> anyhow::Result<()> {
+    ctx.state.read_files.lock().unwrap().changes(path);
     let made_dir = path.ancestors().skip(1).take_while(|d| !d.as_os_str().is_empty() && !d.exists()).last().map(PathBuf::from);
     let existed = path.is_file();
     let backup = if existed {
@@ -1948,7 +1952,8 @@ fn core_tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string", "description": "File path to write."},
-                    "content": {"type": "string", "description": "Full file content."}
+                    "content": {"type": "string", "description": "Full file content."},
+                    "then": {"type": "string", "description": then::ABOUT}
                 },
                 "required": ["file_path", "content"]
             }),
@@ -1962,7 +1967,8 @@ fn core_tool_defs() -> Vec<ToolDef> {
                     "file_path": {"type": "string"},
                     "old_string": {"type": "string", "description": "Exact text to replace."},
                     "new_string": {"type": "string", "description": "Replacement text."},
-                    "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false)."}
+                    "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false)."},
+                    "then": {"type": "string", "description": then::ABOUT}
                 },
                 "required": ["file_path", "old_string", "new_string"]
             }),
@@ -1986,7 +1992,8 @@ fn core_tool_defs() -> Vec<ToolDef> {
                             },
                             "required": ["old_string", "new_string"]
                         }
-                    }
+                    },
+                    "then": {"type": "string", "description": then::ABOUT}
                 },
                 "required": ["file_path", "edits"]
             }),
