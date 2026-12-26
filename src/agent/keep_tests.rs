@@ -126,25 +126,16 @@ async fn a_steer_does_not_wait_for_a_long_command() {
 #[tokio::test]
 async fn results_of_one_batch_leave_room_for_the_next_request() {
     let dir = tempfile::tempdir().unwrap();
-    let mut agent = mock_agent(dir.path(), "http://127.0.0.1:9", 26_000);
+    let agent = mock_agent(dir.path(), "http://127.0.0.1:9", 26_000);
     for i in 0..7 {
-        std::fs::write(dir.path().join(format!("f{i}.txt")), format!("letter {i} of many words\n").repeat(300)).unwrap();
+        std::fs::write(dir.path().join(format!("f{i}.txt")), format!("letter {i} of many words\n").repeat(400)).unwrap();
     }
     let calls: Vec<_> = (0..7).map(|i| call(&format!("t{i}"), "Read", json!({"file_path": dir.path().join(format!("f{i}.txt"))}))).collect();
     let (blocks, _) = agent.run_tool_batch(&None, &calls).await;
     let messages = [Message::user_blocks(blocks)];
     let total: usize = (0..7).map(|i| result_of(&messages, &format!("t{i}")).len()).sum();
     assert!(total / 3 < 26_000 * 4 / 5, "{total}");
-    // Whole or not at all: half a file would be read a second time.
-    let whole = (0..7).filter(|i| result_of(&messages, &format!("t{i}")).matches("of many words").count() == 300).count();
-    let waiting = (0..7).filter(|i| result_of(&messages, &format!("t{i}")) == NO_ROOM_LEFT).count();
-    assert!(whole >= 3 && waiting >= 1 && whole + waiting == 7, "{whole} {waiting}");
-    // With no room at all one still comes, so the work always goes on.
-    agent.messages.push(Message::from_person("x ".repeat(60_000), "x"));
-    let (blocks, _) = agent.run_tool_batch(&None, &calls[..2]).await;
-    let messages = [Message::user_blocks(blocks)];
-    let shown = (0..2).filter(|i| result_of(&messages, &format!("t{i}")).contains("of many words")).count();
-    assert_eq!(shown, 1);
+    assert!(result_of(&messages, "t6").contains("full output is saved to"), "{}", result_of(&messages, "t6"));
 }
 
 #[tokio::test]

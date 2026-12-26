@@ -7,7 +7,7 @@
 
 use crate::session::Page;
 use crate::daemon_state::DaemonState;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -22,19 +22,23 @@ const SLOW: Duration = Duration::from_millis(250);
 /// The page, and whether it was held by nobody before.
 pub struct Held(Page, bool);
 
-/// Pages known to draw by themselves.
+/// Whether a page draws by itself, by target: found out once for each time
+/// it was loaded (`performance.timeOrigin`).
 #[derive(Default)]
-struct Drawn(Mutex<HashSet<String>>);
+struct Drawn(Mutex<HashMap<String, (f64, bool)>>);
 
-/// `target` was found drawing by itself, or not.
-pub(super) fn draws(state: &DaemonState, target: &str, does: bool) {
-    let drawn = state.ext::<Drawn>();
-    let mut drawn = drawn.0.lock().unwrap();
-    if does {
-        drawn.insert(target.to_string());
-    } else {
-        drawn.remove(target);
+/// `target` was found drawing by itself.
+pub(super) fn draws(state: &DaemonState, target: &str) {
+    state.ext::<Drawn>().0.lock().unwrap().entry(target.to_string()).or_default().1 = true;
+}
+
+/// Whether `page` moves by itself, as far as can be told without waiting.
+pub async fn moves(state: &DaemonState, page: &Page) -> bool {
+    const FILMS_JS: &str = "document.getAnimations().some((a) => a.playState === 'running')";
+    if state.ext::<Drawn>().0.lock().unwrap().get(page.target_id()).is_some_and(|(_, does)| *does) {
+        return true;
     }
+    tokio::time::timeout(SLOW, page.evaluate(FILMS_JS)).await.is_ok_and(|r| r.is_ok_and(|v| v == true))
 }
 
 /// What a page does when it is asked to hold its drawing.
@@ -77,10 +81,14 @@ pub async fn calm(state: &DaemonState, page: &Page) -> Option<Held> {
     if !headless || !super::super::stream::stream_state(state).cast.no_consumers() {
         return None;
     }
-    let known = state.ext::<Drawn>().0.lock().unwrap().contains(page.target_id());
     let asked = Instant::now();
-    let held = hush(page).await;
-    if known || asked.elapsed() >= SLOW {
+    let answer = tokio::time::timeout(PATIENCE, page.evaluate(&format!("[{HOLD_JS}\n, performance.timeOrigin]"))).await;
+    let (before, loaded) = answer.ok().and_then(|a| serde_json::from_value::<(f64, f64)>(a.ok()?).ok()).unwrap_or_default();
+    let held = Held(page.clone(), before != 2.0);
+    let found = state.ext::<Drawn>().0.lock().unwrap().get(page.target_id()).copied();
+    // One just loaded answers quickly, before its first frame: it is asked
+    // for one, whatever it seems.
+    if found.is_none_or(|(when, does)| does || when != loaded) || asked.elapsed() >= SLOW {
         // Only a whole frame tells: just woken, the page answers before its
         // first. One drawn while it was asked to hold counts.
         let left = tokio::time::timeout(PATIENCE, page.evaluate(&format!("{KEY}.step(1)"))).await;
@@ -89,7 +97,7 @@ pub async fn calm(state: &DaemonState, page: &Page) -> Option<Held> {
             Ok(Err(_)) => false,
             Err(_) => true,
         };
-        draws(state, page.target_id(), does);
+        state.ext::<Drawn>().0.lock().unwrap().insert(page.target_id().to_string(), (loaded, does));
         if does && asked.elapsed() >= SLOW {
             return Some(held);
         }

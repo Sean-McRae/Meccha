@@ -12,9 +12,6 @@ pub enum BrowserError {
     /// Chrome was found but could not be started or did not answer.
     #[error("browser launch failed: {0}")]
     Launch(String),
-    /// The machine has no memory for one more browser; the text says so.
-    #[error("{0}")]
-    NoRoom(String),
     /// The browser process is gone (crashed, killed, closed). The next
     /// [`super::Browser::start`] launches a fresh one; pages from the dead
     /// one stay dead.

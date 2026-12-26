@@ -7,7 +7,7 @@ use crate::research::backends::{self, BackendKind, Method, Outcome};
 use crate::research::chain::{self, Pace, Report};
 use crate::research::cache::{self, PageDecision, PageEntry, SearchEntry};
 use crate::research::rank::{self, Ranked};
-use crate::research::{self, chunks, citations, html, lookup, pdf, registry, sites, ResearchConfig, SearchQuery};
+use crate::research::{self, chunks, citations, html, pdf, registry, sites, ResearchConfig, SearchQuery};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -15,10 +15,6 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 const SEARCH_LIMIT: usize = 8;
-/// How long the search pages are alone before the services are asked too.
-const PAGES_FIRST: Duration = Duration::from_secs(5);
-/// The longest any search may take: all its parts end by themselves before.
-const WHOLE_SEARCH: Duration = Duration::from_secs(90);
 /// Pages up to this many chars are returned whole.
 const WHOLE_PAGE: usize = 16_000;
 /// Default length of one read (offset / no prompt).
@@ -90,16 +86,9 @@ pub(crate) fn fetch_client() -> Result<reqwest::Client, String> {
 fn nothing_found(report: &Report) -> String {
     let tried = if report.problems.is_empty() { String::new() } else { format!(" ({})", grouped(&report.problems)) };
     if report.answered == 0 {
-        return format!("WebSearch was refused, not empty: the search engines did not answer or turned the request away, and the places with a search of their own had nothing for these words{tried}. This says nothing about the query. If most of them timed out, it is the connection: the same search again is worth it. {REACHABLE}");
+        return format!("WebSearch got no answer from any search engine, and nothing for these words from the places with a search of their own{tried}. This says nothing about the query. If most of them timed out, it is the connection: the same search again is worth it. {REACHABLE}");
     }
     format!("WebSearch found no results{tried}. Try shorter, broader terms, or WebFetch a known source directly (official docs, docs.rs/<crate>, pypi.org/project/<name>, the project's GitHub).")
-}
-
-/// Whether the engines spoke about the query: when most of them refused or
-/// kept silent, one small index without a match did not.
-fn engines_spoke(report: &Report) -> bool {
-    let silent = report.problems.iter().filter(|p| [" blocked (", " skipped (", " failed (", " slow,"].iter().any(|s| p.contains(s))).count();
-    report.good > 0 || report.answered > silent
 }
 
 /// `exa skipped (x)`, `mwmbl skipped (x)` → `exa, mwmbl skipped (x)`.
@@ -116,12 +105,12 @@ fn grouped(problems: &[String]) -> String {
 }
 
 /// What still works while the engines do not answer.
-const REACHABLE: &str = "What works now, without waiting: WebSearch with allowed_domains searches a place itself, in few plain words: en.wikipedia.org, commons.wikimedia.org (with pictures), the Stack Exchange site of the subject (physics.stackexchange.com, diy.stackexchange.com, gamedev.stackexchange.com, …), github.com, arxiv.org, archive.org, or any official documentation or project site by its host. WebFetch opens every address you know, and what these pages cite and link leads to the rest; the Browser opens any site there is, search pages, videos and a project's list of examples too. The engines are asked again by themselves once their pause is over, so go on with what is reachable and look things up rather than rely on memory.";
+const REACHABLE: &str = "What works now, without waiting: WebSearch with allowed_domains searches a place itself, in few plain words: en.wikipedia.org, commons.wikimedia.org (with pictures), the Stack Exchange site of the subject (physics.stackexchange.com, diy.stackexchange.com, gamedev.stackexchange.com, …), github.com, arxiv.org, archive.org, or any official documentation or project site by its host. WebFetch opens every address you know, and what these pages cite and link leads to the rest. The engines are asked again by themselves once their pause is over, so go on with what is reachable and look things up rather than rely on memory.";
 
 /// The line that tells what a search without its engines stands on.
 fn without_engines(engines: &Report) -> String {
     let why = if engines.problems.is_empty() { "none is set up".to_string() } else { grouped(&engines.problems) };
-    format!("No search page or engine answered just now ({why}). These come from places with a search of their own, and from pages opened here before. {REACHABLE}")
+    format!("No search engine answered just now ({why}). These come from places with a search of their own, and from pages opened here before. {REACHABLE}")
 }
 
 struct RecentSearch {
@@ -220,72 +209,6 @@ async fn run_chain(cfg: &ResearchConfig, search: &SearchQuery) -> Report {
     chain::run(&kinds, search, &health, Pace::default(), |kind| query_backend(kind, search, cfg)).await
 }
 
-/// The search pages first; the services begin when these are silent for a
-/// moment or have failed. The first with something usable is the answer.
-async fn first_usable(cfg: &ResearchConfig, search: &SearchQuery, so_far: &SoFar) -> Report {
-    if cfg.backends.is_some() || !lookup::possible() {
-        return run_chain(cfg, search).await;
-    }
-    let failed = tokio::sync::Notify::new();
-    let look = async {
-        let answer = lookup::look(search).await;
-        if answer.good == 0 {
-            failed.notify_one();
-        }
-        let report = Report { answered: answer.used.len(), good: answer.good, lists: answer.lists, used: answer.used, problems: answer.problems };
-        keep(so_far, &report);
-        report
-    };
-    let services = async {
-        let _ = tokio::time::timeout(PAGES_FIRST, failed.notified()).await;
-        let report = run_chain(cfg, search).await;
-        keep(so_far, &report);
-        report
-    };
-    tokio::pin!(look, services);
-    let (first, second) = tokio::select! {
-        biased;
-        report = &mut look => if report.good > 0 { return report } else { (report, services.await) },
-        report = &mut services => if report.good > 0 { return report } else { (look.await, report) },
-    };
-    both(first, second)
-}
-
-/// The keyless services that answer best, when all of them have asked for a
-/// pause: why each is not asked.
-fn services_resting(cfg: &ResearchConfig) -> Option<Vec<String>> {
-    if cfg.backends.is_some() || cfg.searxng_url.is_some() || cfg.brave_key.is_some() || cfg.tavily_key.is_some() || cfg.exa_key.is_some() {
-        return None;
-    }
-    let now = SystemTime::now();
-    backends::with_health(|h| {
-        [BackendKind::Exa, BackendKind::Parallel, BackendKind::Firecrawl].iter()
-            .map(|k| h.available(*k, now).err().filter(|_| !h.only_soft(*k)).map(|(left, why)| format!("{} skipped ({why}; retry in {})", k.name(), backends::short_duration(left))))
-            .collect()
-    })
-}
-
-/// What the parts of a search have found so far, for the case that another
-/// part hangs.
-type SoFar = std::sync::Arc<Mutex<Vec<Report>>>;
-
-fn keep(so_far: &SoFar, report: &Report) {
-    so_far.lock().unwrap_or_else(|p| p.into_inner()).push(report.clone());
-}
-
-/// Two reports as one: what missed the point goes when the other did not.
-fn both(mut first: Report, mut second: Report) -> Report {
-    if first.good > 0 && second.good == 0 {
-        second.lists.clear();
-    } else if second.good > 0 && first.good == 0 {
-        first.lists.clear();
-    }
-    first.lists.append(&mut second.lists);
-    first.used.append(&mut second.used);
-    first.problems.append(&mut second.problems);
-    Report { good: first.good + second.good, answered: first.answered + second.answered, ..first }
-}
-
 /// Ask the places with a search of their own, the asked sites through what
 /// they publish about themselves, and what was opened here before.
 async fn run_places(ctx: &ToolContext, cfg: &ResearchConfig, search: &SearchQuery, cache_root: &std::path::Path) -> Report {
@@ -293,33 +216,18 @@ async fn run_places(ctx: &ToolContext, cfg: &ResearchConfig, search: &SearchQuer
     // Stack Exchange has no search over all its sites: when none is named,
     // the model says which ones fit.
     let ask_which = search.allowed.is_empty() && places.contains(&BackendKind::StackExchange);
-    let mut by_subject = Vec::new();
     if ask_which {
-        by_subject.extend(places.iter().copied().filter(|p| backends::BY_SUBJECT.contains(p)));
-        places.retain(|p| *p != BackendKind::StackExchange && !by_subject.contains(p));
+        places.retain(|p| *p != BackendKind::StackExchange);
     }
     let ask_exchange = async {
         if !ask_which {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         }
-        let (sites, subject) = fitting_places(ctx, &search.text).await;
-        let subject = SearchQuery { text: subject.unwrap_or_else(|| search.text.clone()), ..search.clone() };
-        let at_sites = sites.into_iter().map(|site| (BackendKind::StackExchange, site.clone(), SearchQuery { allowed: vec![site], ..search.clone() }));
-        let ask = at_sites.chain(by_subject.iter().map(|p| (*p, p.name().to_string(), subject.clone()))).map(|(kind, name, there)| async move {
-            let outcome = match backends::with_health(|h| h.available(kind, SystemTime::now())) {
-                Err((left, why)) if !backends::with_health(|h| h.only_soft(kind)) => Outcome::Blocked(format!("{why}; retry in {}", backends::short_duration(left))),
-                _ => query_backend(kind, &there, cfg).await,
-            };
-            (name, outcome)
-        });
-        // Videos too: their site is searched in the browser.
-        let videos = async {
-            let there = SearchQuery { allowed: vec!["youtube.com".into()], ..subject.clone() };
-            if cfg.backends.is_some() || !lookup::possible() || !search.admits("https://www.youtube.com/") { lookup::Answer::default() } else { lookup::look(&there).await }
-        };
-        let (mut answers, videos) = tokio::join!(futures_util::future::join_all(ask), videos);
-        answers.extend(videos.lists.into_iter().map(|hits| ("youtube".to_string(), Outcome::Results(hits))));
-        (answers, rank::content_terms(&subject.text))
+        let sites = fitting_sites(ctx, &search.text).await;
+        futures_util::future::join_all(sites.into_iter().map(|site| async move {
+            let there = SearchQuery { allowed: vec![site.clone()], ..search.clone() };
+            (site, query_backend(BackendKind::StackExchange, &there, cfg).await)
+        })).await
     };
     let health = backends::with_health(|h| h.clone());
     let pace = Pace::last_resort(places.len());
@@ -347,12 +255,11 @@ async fn run_places(ctx: &ToolContext, cfg: &ResearchConfig, search: &SearchQuer
             (report, found, exchange)
         }
         (report, found) = &mut rest => {
-            let left = Duration::from_secs(if report.good > 0 { 12 } else { 30 });
+            let left = Duration::from_secs(if report.good > 0 { 4 } else { 30 });
             let exchange = tokio::time::timeout(left, &mut ask_exchange).await.unwrap_or_default();
             (report, found, exchange)
         }
     };
-    let (exchange, subject) = exchange;
     for (site, outcome) in exchange {
         match outcome {
             Outcome::Results(hits) => {
@@ -384,50 +291,25 @@ async fn run_places(ctx: &ToolContext, cfg: &ResearchConfig, search: &SearchQuer
         report.used.push(format!("opened before ({})", known.len()));
         report.lists.push(known);
     }
-    if by_fit(&mut report.lists, &search.text, &subject) {
+    // Their searches take any of the words, so each result is judged: it
+    // has enough of the query, or the query names what it is about.
+    let fits = |h: &rank::SearchHit| rank::coverage(&h.text(), &terms) > 0.4 || rank::is_named_in(&h.title, &search.text);
+    if report.lists.iter().flatten().any(fits) {
+        report.lists.iter_mut().for_each(|l| l.retain(fits));
         report.good = report.good.max(1);
     }
     report
 }
 
-/// The searches of the places take any of the words, and the first of one
-/// may be worth less than the last of another. So each result is judged by
-/// itself, and how well it fits is its position; when something fits, what
-/// does not comes last.
-fn by_fit(lists: &mut [Vec<rank::SearchHit>], query: &str, subject: &[String]) -> bool {
-    let terms = rank::content_terms(query);
-    // A title may be only a name, so the text counts as much: a quarter is
-    // half the words in it and none in the title. Or the query names what
-    // it is about, or it has the whole subject of a long query.
-    let fits = |h: &rank::SearchHit| rank::fit(h, &terms) > 0.25 || rank::is_named_in(&h.title, query) || subject.len() > 1 && rank::fit(h, subject) >= 0.5;
-    let any = lists.iter().flatten().any(fits);
-    for list in lists {
-        for h in list.iter_mut() {
-            h.position = if any && !fits(h) { rank::LAST } else { 1 + ((1.0 - rank::fit(h, &terms)) * 40.0) as usize };
-        }
-    }
-    any
-}
-
-/// The Stack Exchange sites whose people would know, best first, and the
-/// subject of the search in a few words.
-async fn fitting_places(ctx: &ToolContext, query: &str) -> (Vec<String>, Option<String>) {
-    const ASK: &str = "Stack Exchange has a site for many subjects, such as physics.stackexchange.com, law.stackexchange.com or stackoverflow.com. Name up to three on which people who know would have answered the search you are given, best first. Answer with their host names only, separated by commas. On a second line write the subject of the search in two or three plain words, those that the title of a project, a video or a page about it would have.";
+/// The Stack Exchange sites whose people would know, best first.
+async fn fitting_sites(ctx: &ToolContext, query: &str) -> Vec<String> {
+    const ASK: &str = "Stack Exchange has a site for many subjects, such as physics.stackexchange.com, law.stackexchange.com or stackoverflow.com. Name up to three on which people who know would have answered the search you are given, best first. Answer with their host names only, separated by commas.";
     let request = crate::provider::ChatRequest::new(&ctx.runtime.model, ASK, vec![crate::provider::Message::user_blocks(vec![crate::provider::Block::Text { text: format!("The search: {query}") }])], Vec::new(), 1_500);
     let said = match tokio::time::timeout(Duration::from_secs(9), ctx.runtime.provider.complete(&request)).await {
         Ok(Ok(reply)) => reply.text(),
         _ => String::new(),
     };
-    let said = said.rsplit_once("</think>").map_or(said.as_str(), |(_, r)| r);
-    (named_sites(said), named_subject(said))
-}
-
-fn named_subject(said: &str) -> Option<String> {
-    let line = said.lines().map(str::trim).filter(|l| !l.is_empty()).last()?;
-    let line = line.rsplit_once(": ").map_or(line, |(_, l)| l).trim_matches(|c: char| !c.is_alphanumeric());
-    let sites = ["stackexchange", "stackoverflow", "superuser", "serverfault", "askubuntu", "mathoverflow"];
-    let fits = !line.is_empty() && line.chars().count() <= 60 && line.split_whitespace().count() <= 5 && !sites.iter().any(|s| line.to_ascii_lowercase().contains(s));
-    fits.then(|| line.to_string())
+    named_sites(said.rsplit_once("</think>").map_or(said.as_str(), |(_, r)| r))
 }
 
 fn named_sites(said: &str) -> Vec<String> {
@@ -531,7 +413,7 @@ fn string_list(input: &Value, key: &str) -> Vec<String> {
 
 pub fn web_search<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
     Box::pin(async move {
-        let (found, engines) = bounded_search(ctx, input).await;
+        let (found, engines) = web_search_unboxed(ctx, input).await;
         if input.get("pictures").and_then(Value::as_bool) != Some(true) || (found.is_error && engines) {
             return found;
         }
@@ -545,43 +427,6 @@ pub fn web_search<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, T
         }
         with_pictures(ctx, found, query, &pages).await
     })
-}
-
-/// A task that ends when it is no longer awaited.
-struct Ends<T>(tokio::task::JoinHandle<T>);
-
-impl<T> Drop for Ends<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-/// The search as a task of its own: whatever hangs in it, this comes back
-/// in time and says what was found until then.
-async fn bounded_search(ctx: &ToolContext, input: &Value) -> (ToolOutcome, bool) {
-    let so_far = SoFar::default();
-    let (own, asked, found) = (ctx.clone(), input.clone(), so_far.clone());
-    let mut task = Ends(tokio::spawn(async move { web_search_unboxed(&own, &asked, &found).await }));
-    match tokio::time::timeout(WHOLE_SEARCH, &mut task.0).await {
-        Ok(Ok(answer)) => answer,
-        ended => {
-            let why = if ended.is_ok() { "broke off" } else { "took too long and was ended" };
-            let reports = std::mem::take(&mut *so_far.lock().unwrap_or_else(|p| p.into_inner()));
-            (cut_short(input, why, reports), false)
-        }
-    }
-}
-
-fn cut_short(input: &Value, why: &str, reports: Vec<Report>) -> ToolOutcome {
-    let query = input["query"].as_str().unwrap_or("").trim();
-    let found = reports.into_iter().fold(Report::default(), both);
-    let ranked = rank::merge_rank(&found.lists, query, &ResearchConfig::default());
-    if ranked.is_empty() {
-        return ToolOutcome::err(format!("The search {why} before anything was found. This says nothing about the query: the same search again is worth it. {REACHABLE}"));
-    }
-    let shown: Vec<Ranked> = ranked.iter().take(SEARCH_LIMIT).cloned().collect();
-    let output = format_search_output(query, &shown, &found.used.join(", "), None, None, ranked.len() - shown.len());
-    ToolOutcome::ok(with_note(&output, &format!("The search {why}; this is what it had found by then.")))
 }
 
 /// `outcome` with the pictures of `pages` under it.
@@ -602,7 +447,7 @@ pub(crate) fn is_path(query: &str) -> bool {
 }
 
 /// The answer, and whether it rests on the search engines.
-async fn web_search_unboxed(ctx: &ToolContext, input: &Value, so_far: &SoFar) -> (ToolOutcome, bool) {
+async fn web_search_unboxed(ctx: &ToolContext, input: &Value) -> (ToolOutcome, bool) {
     let Some(query) = input.get("query").and_then(|v| v.as_str()).map(str::trim).filter(|q| !q.is_empty()) else {
         return (ToolOutcome::err("WebSearch requires 'query'."), true);
     };
@@ -654,29 +499,13 @@ async fn web_search_unboxed(ctx: &ToolContext, input: &Value, so_far: &SoFar) ->
     };
     let package = registry::detect(query, &deps);
     // The registry gets no longer than a search normally takes.
-    let registry = async { tokio::time::timeout(Duration::from_secs(3), lookup_package(&client, package, &deps)).await.ok().flatten() };
-    let resting = services_resting(&cfg);
-    // While the good services rest, the places are asked at the same moment
-    // as everything else; otherwise only when nothing else helped, for they
-    // have their patience too.
-    let ask = async {
-        let Some(why) = resting else { return (first_usable(&cfg, &search, so_far).await, None) };
-        let (others, places) = (first_usable(&cfg, &search, so_far), run_places(ctx, &cfg, &search, &cache_root));
-        tokio::pin!(others, places);
-        tokio::select! {
-            chain = &mut others => if chain.good > 0 { (chain, None) } else { (chain, Some(places.await)) },
-            found = &mut places => if found.good > 0 { (Report { problems: why, ..Default::default() }, Some(found)) } else { (others.await, Some(found)) },
-        }
-    };
-    let ((chain, early), registry_block) = tokio::join!(ask, registry);
-    let engines = engines_spoke(&chain);
+    let lookup = async { tokio::time::timeout(Duration::from_secs(3), lookup_package(&client, package, &deps)).await.ok().flatten() };
+    let (chain, registry_block) = tokio::join!(run_chain(&cfg, &search), lookup);
+    let engines = chain.answered > 0;
     let mut chain = chain;
     let mut note = None;
     if chain.good == 0 {
-        let places = match early {
-            Some(found) => found,
-            None => run_places(ctx, &cfg, &search, &cache_root).await,
-        };
+        let places = run_places(ctx, &cfg, &search, &cache_root).await;
         if !engines && !places.lists.is_empty() {
             note = Some(without_engines(&chain));
             chain.problems.clear();
@@ -708,10 +537,8 @@ async fn web_search_unboxed(ctx: &ToolContext, input: &Value, so_far: &SoFar) ->
         output = with_note(&output, "No result covers most of the query's words, so these may be off topic. Rephrase with the terms a page on the subject would use, or fewer of them, before relying on these.");
     }
     if let Some(note) = note {
-        // Kept for this session only: later the engines may be back.
-        let output = with_note(&output, &note);
-        remember_search(&root, &full_query, &output);
-        return (ToolOutcome::ok(output), false);
+        // Not kept: the next search may have its engines back.
+        return (ToolOutcome::ok(with_note(&output, &note)), false);
     }
     let ttl = if research::is_volatile_query(query) {
         cfg.search_ttl_secs.min(research::VOLATILE_SEARCH_TTL_SECS)
@@ -1064,10 +891,9 @@ pub fn present_page(text: &str, prompt: &str, offset: Option<usize>, limit: Opti
                 out.push_str(&format!("[chars {}–{}{under}]\n{}\n\n", c.start, c.end, c.text.trim()));
             }
             out.push_str(&format!(
-                "[Large page: {total_label} chars. Showed the outline and {} best-matching sections ({} chars). Read any part with offset=<char position> (from the outline or a section range) and optional limit (up to {MAX_READ});{} a different prompt picks other sections.]",
+                "[Large page: {total_label} chars. Showed the outline and {} best-matching sections ({} chars). Read any part with offset=<char position> (from the outline or a section range) and optional limit (up to {MAX_READ}); a different prompt picks other sections.]",
                 best.len(),
-                research::group_digits(shown),
-                listings_elsewhere(text, &best).replace('.', ";")
+                research::group_digits(shown)
             ));
             return out;
         }
@@ -1127,39 +953,19 @@ fn is_program(content_type: &str, url: &str) -> bool {
     })
 }
 
-/// A page short enough for one read of which a good part is code, or not
-/// much too long and with some: picked sections would leave its programs out.
+/// A page short enough for one read of which a good part is code: picked
+/// sections would tear its programs apart.
 fn mostly_listings(text: &str) -> bool {
     let total = text.chars().count();
     let code: usize = text.split("\n```").skip(1).step_by(2).map(|part| part.chars().count()).sum();
-    code > 0 && total > WHOLE_PAGE && (total <= WHOLE_PAGE * 3 / 2 || total <= MAX_READ && code * 5 >= total)
-}
-
-/// Where the code of a long page is that `shown` leaves out.
-fn listings_elsewhere(text: &str, shown: &[chunks::Chunk]) -> String {
-    let (mut at, mut starts) = (0, Vec::new());
-    for (i, part) in text.split("\n```").enumerate() {
-        if i % 2 == 1 && !shown.iter().any(|c| c.start <= at && at < c.end) {
-            starts.push((at - 4).to_string());
-        }
-        at += part.chars().count() + 4;
-    }
-    let more = starts.len().saturating_sub(12);
-    starts.truncate(12);
-    match (starts.is_empty(), more) {
-        (true, _) => String::new(),
-        (_, 0) => format!(" Code that is not shown starts at offset {}.", starts.join(", ")),
-        _ => format!(" Code that is not shown starts at offset {} and in {more} more places.", starts.join(", ")),
-    }
+    total > WHOLE_PAGE && total <= MAX_READ && code * 5 >= total
 }
 
 /// A program is read from its start on, in long pieces that end with a line.
 fn present_program(text: &str, prompt: &str, offset: Option<usize>, limit: Option<usize>) -> String {
     let total = text.chars().count();
     let start = offset.unwrap_or(0).min(total);
-    // A rest that is short is not worth another read.
-    let piece = if total - start <= MAX_READ * 3 / 2 { MAX_READ * 3 / 2 } else { MAX_READ };
-    let mut body = chunks::slice_chars(text, start, limit.map_or(piece, |l| l.clamp(200, MAX_READ)));
+    let mut body = chunks::slice_chars(text, start, limit.unwrap_or(MAX_READ).clamp(200, MAX_READ));
     let mut end = start + body.chars().count();
     if end < total {
         if let Some(line) = body.rfind('\n') {
@@ -1357,7 +1163,7 @@ mod tests {
         for (kind, url) in [("text/plain", "https://a.example/notes.txt"), ("text/plain", "https://raw.githubusercontent.com/a/b/main/README.md"), ("text/html", "https://a.example/a.js"), ("text/plain", "https://a.example"), ("text/plain", "https://a.example/v1.2")] {
             assert!(!is_program(kind, url), "{url}");
         }
-        let program: String = (0..5000).map(|i| format!("let v{i} = {i};\n")).collect();
+        let program: String = (0..4000).map(|i| format!("let v{i} = {i};\n")).collect();
         let first = present_program(&program, "v3999", None, None);
         let end: usize = first.split("offset=").nth(1).unwrap().split('.').next().unwrap().parse().unwrap();
         assert!(end > 39_900 && first.contains("the prompt fits best at offset"), "{}", &first[first.len() - 200..]);
@@ -1365,11 +1171,7 @@ mod tests {
         assert_eq!(format!("{}{}", first.split("\n\n[Showed").next().unwrap(), rest.split("\n\n[Showed").next().unwrap()), program);
         assert_eq!(present_program("a = 1\n", "", None, None), "a = 1\n");
         let post = |code: &str| format!("{}\n```\n{}\n```\nend", "Words of prose. ".repeat(900), code.repeat(500));
-        assert!(mostly_listings(&post("x = f(x);\n")) && mostly_listings(&post("x=1;\n")) && !mostly_listings(&"Words of prose. ".repeat(1_100)));
-        let long = format!("{}\n```\n{}\n```\n{}", "Words of prose.\n\n".repeat(1_200), "x = f(x);\n".repeat(20), "Apples grow here.\n\n".repeat(900));
-        let view = present_page(&long, "apples", None, None);
-        assert!(!mostly_listings(&long) && view.contains(&format!("Code that is not shown starts at offset {};", "Words of prose.\n\n".len() * 1_200)), "{}", &view[view.len() - 400..]);
-        assert_eq!(present_program(&"y = 1;\n".repeat(7_000), "", None, None).len(), 49_000);
+        assert!(mostly_listings(&post("x = f(x);\n")) && !mostly_listings(&post("x\n")));
     }
 
     #[test]
@@ -1421,39 +1223,12 @@ mod tests {
     }
 
     #[test]
-    fn a_search_that_is_cut_short_says_what_it_had() {
-        let hit = |title: &str| rank::SearchHit { title: title.into(), url: format!("https://a.example/{}", title.len()), snippet: String::new(), date: None, backend: "one".into(), position: 1 };
-        let part = |good, title: &str| Report { good, lists: vec![vec![hit(title)]], used: vec!["one (1)".into()], ..Default::default() };
-        let input = serde_json::json!({"query": "lime mortar"});
-        let cut = cut_short(&input, "took too long and was ended", vec![part(0, "Scooters"), part(1, "Lime mortar mix")]);
-        assert!(!cut.is_error && cut.output.contains("Lime mortar mix") && !cut.output.contains("Scooters") && cut.output.contains("was ended"), "{}", cut.output);
-        assert!(cut_short(&input, "broke off", Vec::new()).output.contains("says nothing about the query"));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_task_that_blocks_its_thread_does_not_hold_up_the_answer() {
-        let mut stuck = Ends(tokio::spawn(async { std::thread::sleep(Duration::from_millis(900)) }));
-        let began = Instant::now();
-        assert!(tokio::time::timeout(Duration::from_millis(100), &mut stuck.0).await.is_err());
-        drop(stuck);
-        assert!(began.elapsed() < Duration::from_millis(700));
-    }
-
-    #[test]
     fn engines_that_never_answered_say_nothing_about_the_query() {
         let report = |answered| crate::research::chain::Report { answered, problems: vec!["exa failed (timed out)".into(), "firecrawl blocked (free allowance used up for now)".into()], ..Default::default() };
         let silent = nothing_found(&report(0));
         assert!(silent.contains("says nothing about the query") && silent.contains("exa failed (timed out)") && !silent.contains("broader terms"), "{silent}");
         assert!(silent.contains("allowed_domains searches a place itself") && without_engines(&report(0)).contains("exa failed (timed out)"));
         assert!(nothing_found(&report(1)).contains("broader terms"));
-        assert!(silent.contains("refused, not empty") && silent.contains("Browser"));
-        let mut one = report(1);
-        one.problems.push("mwmbl returned nothing".into());
-        assert!(!engines_spoke(&one), "one small index is not the engines");
-        one.good = 1;
-        assert!(engines_spoke(&one) && engines_spoke(&crate::research::chain::Report { answered: 1, ..Default::default() }));
-        assert_eq!(named_subject("crafts.stackexchange.com\nSubject: lime mortar.").as_deref(), Some("lime mortar"));
-        assert_eq!(named_subject("physics.stackexchange.com, stackoverflow.com"), None);
         assert_eq!(named_sites("1. Physics.StackExchange.com, https://space.stackexchange.com/ and evil.example, stackoverflow.com."), ["physics.stackexchange.com", "space.stackexchange.com", "stackoverflow.com"]);
         assert_eq!(named_sites("I do not know"), ["stackoverflow.com"]);
         assert_eq!(grouped(&["exa skipped (rested)".into(), "you failed (x)".into(), "mwmbl skipped (rested)".into()]), "exa, mwmbl skipped (rested); you failed (x)");
@@ -1533,20 +1308,5 @@ mod tests {
         for search in ["rust borrow checker", "/r/rust", "/etc/fstab options explained", "and/or", "tokio::select!", "https://docs.rs/tokio"] {
             assert!(!is_path(search), "{search}");
         }
-    }
-
-    #[test]
-    fn what_places_brought_is_ordered_by_fit_and_what_fits_nothing_is_last() {
-        let hit = |title: &str, snippet: &str, backend: &str, position: usize| rank::SearchHit { title: title.into(), url: format!("https://{backend}.example/{position}"), snippet: snippet.into(), date: None, backend: backend.into(), position };
-        let mut lists = vec![
-            vec![hit("someone/ApexPlanet_Task", "Sharpening my skills through hands-on tasks in this environment.", "github", 1)],
-            vec![hit("Plane (tool)", "The iron of a plane is held by the frog.", "wikipedia", 1), hit("Hand plane sharpening", "How to sharpen the iron.", "wikipedia", 8)],
-        ];
-        assert!(by_fit(&mut lists, "how to sharpen a hand plane iron", &[]));
-        let order: Vec<String> = rank::merge_rank(&lists, "how to sharpen a hand plane iron", &ResearchConfig::default()).into_iter().map(|r| r.title).collect();
-        assert_eq!(order, ["Hand plane sharpening", "Plane (tool)", "someone/ApexPlanet_Task"]);
-        // When nothing fits, the answer says so.
-        let mut lists = vec![vec![hit("Weather", "Rain.", "wikipedia", 1)]];
-        assert!(!by_fit(&mut lists, "how to sharpen a hand plane iron", &[]) && lists[0].len() == 1);
     }
 }
