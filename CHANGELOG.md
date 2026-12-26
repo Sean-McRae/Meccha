@@ -2,6 +2,27 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.20.0 (2026-12-26)
+
+### Speed
+- On a line that is slow for what is sent, the next request sets out while the model is still writing. What it wrote and what its tools brought follow when they are there. Before, the whole conversation with its pictures only began to travel after the last word.
+- What is measured of a server, how fast the line to it is and how fast it reads, is written down while the work goes on. Before, a session that was stopped or closed kept nothing of it, and the next one had to find out anew.
+- When a session is taken up again, its first request begins with exactly what the server already has, so the server need not read it all again. Older pictures travel on only where that costs less time than one new reading without them.
+- The one picture a command made comes with the result of that command. No further step goes to opening it.
+- With a change to a file the model can name the command that shows whether it worked. Both come back as one step. Small models with little room are not offered this.
+- A message sent in the middle of work no longer holds the work up while Meccha looks things up for it. The work goes on, and what is found is handed in. The work's own request goes first, so it keeps its place on servers that serve only a few at once.
+- What was already looked up in a session is not looked up again for each further message, only what is new.
+
+### Long sessions
+- A file the session read or wrote stays known to it after a restart, as long as nobody changed it. Before, a change to it was refused until it had been read again.
+- When a long talk is summed up, the summary now says where things are, what they showed, with the numbers, why something was dropped, and what was already decided for the next step.
+- A picture that is put away to make room leaves a line behind: what the model said when it saw it.
+
+## v0.19.2 (2026-12-26)
+
+### Start
+- On Linux, also Linux on Windows, 0.19.1 stood still at the start when it was told to work without permission questions (`--dangerously-skip-permissions`, or set so in the config): 5 seconds for each process of another user above it, on Linux on Windows 15 seconds every time. It looks there whether an agent has started it, and took a process it may not look into for one that is just starting. It no longer waits for those. An update is advised.
+
 ## v0.19.1 (2026-12-26)
 
 ### Safety

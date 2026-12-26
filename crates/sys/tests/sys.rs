@@ -121,6 +121,16 @@ fn a_group_is_stopped_with_what_it_started() {
     proc::kill_group(outer);
 }
 
+/// The processes above this one often belong to the system.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_of_another_user_is_not_waited_for() {
+    let began = Instant::now();
+    let refused = std::fs::File::open("/proc/1/environ").is_err();
+    let told = proc::variable(1, "MECCHA_SYS_TEST");
+    assert!(told.is_none() && began.elapsed() < Duration::from_secs(2), "refused: {refused}, after {:?}", began.elapsed());
+}
+
 #[test]
 fn a_detached_process_is_known_by_its_start_and_stopped_by_its_id() {
     let mut child = sleeper().env("MECCHA_SYS_TEST", "a value").spawn_detached().unwrap();
