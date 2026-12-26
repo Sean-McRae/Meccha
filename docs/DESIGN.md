@@ -4251,8 +4251,9 @@ findings. It is read only at session start, as the `ledger` layer: refused
 fields are dropped, mostly-text calls switch to text mode, frequent
 cut-offs double the output budget, a probe that saw one call where two
 were asked turns parallel calls off, and a slow model (under
-`slow_below_tps`) gets the `slow_effort`, at most the `slow_max_tier`
-tier, and a smaller inline tool-output share.
+`slow_below_tps`) gets at most the `slow_max_tier` tier and a smaller
+inline tool-output share. It thinks as much as any other: `slow_effort`
+is unset and holds only where a profile sets it.
 
 ### Probe and doctor
 

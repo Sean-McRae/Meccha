@@ -73,6 +73,43 @@ async fn after_a_kill_the_calls_that_finished_are_known_and_what_became_of_the_o
     assert!(result_of(&reloaded, "t1").contains("made"));
 }
 
+/// The command that was to show a change did not come to its end: the change
+/// stands, and that the check did not finish is told, with what it had
+/// printed by then. Once it did, a kill in the next call takes nothing away.
+#[tokio::test]
+async fn a_command_after_a_change_that_was_cut_off_is_told_as_that() {
+    let run = |then: &str| (tempfile::tempdir().unwrap(), [
+        call("w", "Write", json!({"file_path": "a.txt", "content": "one", "then": then})),
+        call("b", "Bash", json!({"command": "sleep 30"})),
+    ]);
+    for (then, over, killed) in [("echo begun; sleep 30", false, true), ("echo begun; sleep 30", false, false), ("echo begun", true, true), ("echo begun; exit 3", true, true)] {
+        let (dir, calls) = run(then);
+        let mut agent = saved_agent(dir.path(), "http://127.0.0.1:9");
+        let id = agent.session_id.clone();
+        let asked = Message::assistant_blocks(calls.iter().map(|(id, name, input)| Block::ToolUse { id: id.clone(), name: name.clone(), input: input.clone() }).collect());
+        for message in [Message::from_person("write it", "write it"), asked] {
+            agent.persist_message(&message);
+            agent.messages.push(message);
+        }
+        let messages = {
+            let batch = agent.run_tool_batch(&None, &calls);
+            tokio::pin!(batch);
+            assert!(tokio::time::timeout(std::time::Duration::from_secs(3), &mut batch).await.is_err());
+            killed.then(|| SessionStore::open(dir.path(), &id).unwrap().1)
+        };
+        let messages = messages.unwrap_or_else(|| {
+            agent.abort_interrupted_turn();
+            agent.messages.clone()
+        });
+        let results: Vec<_> = messages.last().unwrap().content.iter().filter_map(|b| if let Block::ToolResult { tool_use_id, is_error, .. } = b { Some((tool_use_id.as_str(), *is_error)) } else { None }).collect();
+        let told = result_of(&messages, "w");
+        assert_eq!(results.iter().find(|r| r.0 == "w").unwrap().1, then != "echo begun", "{told}");
+        assert!(results.len() == 2 && result_of(&messages, "b").len() > 20, "{messages:?}");
+        assert!(told.contains("a.txt") && (told.contains("begun") || !killed), "{told}");
+        assert_eq!((told.contains("did not finish") || told.contains("Interrupted"), told.contains("the change itself did")), (!over, then != "echo begun"), "{told}");
+    }
+}
+
 #[test]
 fn a_reply_cut_off_by_a_kill_is_there_afterwards_as_far_as_it_got() {
     let dir = tempfile::tempdir().unwrap();
@@ -212,4 +249,46 @@ async fn standing_wishes_are_in_every_request_after_compactions_and_in_every_hel
     }
     let helpers = bodies[before..].iter().filter(|b| b["messages"][0].to_string().contains("Helper ")).count();
     assert_eq!(helpers, 2);
+}
+
+/// A server keeps what it read only up to the first changed byte: the same
+/// session taken up again a moment later goes on where its last request
+/// ended, with nothing before that said another way.
+#[tokio::test]
+async fn a_session_taken_up_again_begins_with_what_the_server_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let load = Reply::Tool { name: "ToolSearch".into(), input: json!({"query": "select:NotebookEdit"}) };
+    let through = Reply::Tool { name: "ToolSearch".into(), input: json!({"tool": "NotebookEdit", "input": {"notebook_path": "a.ipynb", "new_source": "x"}}) };
+    let long = Reply::Tool { name: "Bash".into(), input: json!({"command": "seq 1 6000"}) };
+    let server = MockServer::start(vec![load, through, long.clone(), long.clone(), long.clone(), long.clone(), long.clone(), long, Reply::Text("done".into())]).await;
+    let mut agent = saved_agent(dir.path(), &server.url);
+    let id = agent.session_id.clone();
+    agent.run_turn("look at the numbers", &None).await;
+    let last = server.bodies.lock().unwrap().last().unwrap().clone();
+    let sent = agent.session_dir.join("sent.json");
+    assert!(sent.is_file());
+    let again = |url: String| {
+        let (store, messages) = SessionStore::open(dir.path(), &id).unwrap();
+        let mut agent = mock_agent(dir.path(), &url, 100_000);
+        agent.load_session(store, messages);
+        agent
+    };
+    // The call log is written where the runtime of the first run kept it.
+    let first = |server: &MockServer| server.bodies.lock().unwrap()[0].clone();
+    let warm = MockServer::start(vec![Reply::Text("ok".into())]).await;
+    again(warm.url.clone()).run_turn("go on", &None).await;
+    let next = first(&warm);
+    let (before, now) = (last["messages"].as_array().unwrap(), next["messages"].as_array().unwrap());
+    assert!(before.to_vec().iter().any(|m| m.to_string().contains("turn_context")));
+    for (index, (a, b)) in before.iter().zip(now).enumerate() {
+        assert_eq!(a, b, "message {index}");
+    }
+    assert!(now.len() > before.len());
+    assert_eq!((&last["tools"], &last["system"]), (&next["tools"], &next["system"]));
+    // Another beginning is read anew anyway: old results go for free.
+    let other = MockServer::start(vec![Reply::Text("ok".into())]).await;
+    let mut agent = again(other.url.clone());
+    agent.system_prompt.push_str(" Changed.");
+    agent.run_turn("go on", &None).await;
+    assert!(first(&other)["messages"].to_string().contains("output cleared to save context"));
 }

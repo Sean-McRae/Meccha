@@ -558,6 +558,52 @@ fn sights(output: &str) -> String {
     format!("Pictures, numbered as on the sheet, in {}:\n{}", meccha_sys::path::shown(dir), list.join("\n"))
 }
 
+/// What was looked up in this conversation, kept with the session so that
+/// neither "go on", a restart nor a summing-up loses it.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Before {
+    subjects: Vec<String>,
+    methods: Vec<String>,
+}
+
+impl Before {
+    fn of(ctx: &ToolContext) -> Self {
+        std::fs::read(ctx.session_dir.join("looked_up.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    fn none(&self) -> bool {
+        self.subjects.is_empty() && self.methods.is_empty()
+    }
+
+    /// Something was handed over: only then is it known to the work. What was
+    /// searched in vain, or for a run that ended first, is searched again.
+    fn note(ctx: &ToolContext, new: Before) {
+        if ctx.depth > 0 || new.none() {
+            return;
+        }
+        let mut all = Self::of(ctx);
+        let known = |list: &[String], one: &str| list.iter().any(|k| k.eq_ignore_ascii_case(one));
+        for subject in new.subjects {
+            if !known(&all.subjects, &subject) {
+                all.subjects.push(subject);
+            }
+        }
+        for method in new.methods {
+            if !known(&all.methods, &method) {
+                all.methods.push(method);
+            }
+        }
+        let _ = std::fs::create_dir_all(&ctx.session_dir).and_then(|_| std::fs::write(ctx.session_dir.join("looked_up.json"), serde_json::to_vec(&all).unwrap_or_default()));
+    }
+
+    /// For the question what to look up: the work has begun, and what it was
+    /// given need not be found again.
+    fn told(&self) -> String {
+        let list = |items: &[String]| items.iter().map(|i| format!("- {i}\n")).collect::<String>();
+        format!("<looked_up>\nThe request is one more message in work that is under way. For that work these were looked up and handed over, with pictures where there was something to see:\n{}{}Name in \"look\" and \"made\" only what this message brings in that is none of these, in other words or not; a correction, an answer or \"go on\" about the same thing brings in nothing: \"look\": [], \"made\": \"\". \"hard\": false, for the ways of working for it are there already; true only when it asks for another kind of work, one that needs ways of its own.\n</looked_up>\n", list(&self.subjects), if self.methods.is_empty() { String::new() } else { format!("Ways of working handed over:\n{}", list(&self.methods)) })
+    }
+}
+
 /// The request as both questions are asked about it.
 pub(crate) fn question(ctx: &ToolContext, model: &str, system: &str, prompt: &str, recent: &[Message]) -> ChatRequest {
     let clipped: String = prompt.chars().take(6_000).collect();
@@ -582,6 +628,7 @@ fn own(ctx: &ToolContext, prompt: &str, recent: &[Message]) -> crate::discreet::
 async fn expert(ctx: &ToolContext, request: ChatRequest, board: &Board, [apart, taken]: [Best<'_>; 2]) {
     let Some(reply) = answered(ctx, request.clone(), None).await else { return };
     let (methods, supplies) = (methods(&reply), supplies(&reply));
+    apart.about(None, &methods);
     let ready: Vec<String> = object(&reply).unwrap_or_default()["ready"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
     let ready = crate::plugins::for_this(&ctx.config_dir, ready).await;
     if !ready.is_empty() {
@@ -613,6 +660,7 @@ async fn lacking(ctx: &ToolContext, mut request: ChatRequest, first: Vec<Method>
     let best = (!more.is_empty()).then(|| board.part(APART_AT, "What the list above lacks, by the names the field uses:\n", ""));
     board.change(|s| s.asking_more = false);
     if let Some(best) = best {
+        best.about(None, &more);
         craft(ctx, more, board, best).await;
     }
 }
@@ -1002,6 +1050,8 @@ struct Part {
     /// What stands before it when it is told, the first time and after.
     lead: String,
     later: String,
+    /// What it was looked up for, to be known once it is told.
+    about: Before,
     /// The best so far, what was already said with an earlier stage of it,
     /// and a picture.
     now: Option<(String, String, Option<Block>)>,
@@ -1020,6 +1070,9 @@ struct How {
 
 #[derive(Default)]
 struct State {
+    /// The questions may go out: in work that is under way its own call goes
+    /// first, or they take the place its conversation has on the server.
+    go: bool,
     parts: Vec<Part>,
     how: Vec<How>,
     /// A skill was named for the part the work begins with.
@@ -1157,6 +1210,12 @@ impl Best<'_> {
             part.now = Some((text, said, image));
             (part.fresh, part.seen) = (true, true);
         });
+    }
+
+    /// What this part is about.
+    fn about(&self, subject: Option<&str>, methods: &[Method]) {
+        let about = Before { subjects: subject.map(str::to_string).into_iter().collect(), methods: methods.iter().map(|m| m.name.clone()).collect() };
+        self.board.state.lock().unwrap().parts[self.at].about = about;
     }
 
     /// Something to see at once, until there is better.
@@ -1312,8 +1371,11 @@ fn begin<'a>(ctx: &'a ToolContext, board: &'a Board, prompt: &'a str, value: &Va
         let nth = begun.looks.len();
         begun.looks.push(l.search.clone());
         let first = if l.alone.is_empty() { String::new() } else { format!("The result will be judged by this part first. By itself: {}\n", l.alone) };
-        let title = format!("Looked for: {}\n{first}", if l.what.is_empty() { &l.search } else { &l.what });
-        work.push(Box::pin(look(ctx, board, prompt, l, nth, board.part(LOOKS + nth, &title, &title))));
+        let subject = if l.what.is_empty() { &l.search } else { &l.what };
+        let title = format!("Looked for: {subject}\n{first}");
+        let best = board.part(LOOKS + nth, &title, &title);
+        best.about(Some(subject), &[]);
+        work.push(Box::pin(look(ctx, board, prompt, l, nth, best)));
     }
     if let Some(search) = made {
         let title = format!("How the best of this kind is made now, to choose your way of working by before you start. Pages may be adverts or out of date: weigh them.\nLooked for: {search}\n");
@@ -1385,6 +1447,9 @@ pub struct Looking {
     /// Skills that are in the talk already.
     opened: Vec<String>,
     window: usize,
+    /// The work is under way and was shown what it rests on: it goes on, and
+    /// what is found is handed in.
+    beside: bool,
 }
 
 impl Drop for Looking {
@@ -1410,6 +1475,10 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], w
     if let Some(Block::Text { text: all }) = method.messages.last_mut().and_then(|m| m.content.last_mut()).filter(|_| !offer.is_empty()) {
         all.insert_str(0, &format!("<ready>\nWays of working that others wrote down and that can be had here, by name. Where one of them holds the craft for a part of this very request, put its name into \"ready\" in your reply, the best one or two for a part. For most requests none does: \"ready\": [].\n{offer}</ready>\n"));
     }
+    let before = Before::of(ctx);
+    if let Some(Block::Text { text: all }) = what.messages.last_mut().and_then(|m| m.content.last_mut()).filter(|_| !before.none()) {
+        all.insert_str(0, &before.told());
+    }
     let (kept, names): (Vec<PathBuf>, Vec<String>) = originals::kept(&ctx.config_dir).into_iter().unzip();
     if !kept.is_empty() {
         let list: Vec<String> = names.iter().enumerate().map(|(i, n)| format!("{}. {n}", i + 1)).collect();
@@ -1426,7 +1495,7 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], w
         what.system = format!("{}\n\n{PAIR}{list}", if web { SYSTEM } else { PAIR_ONLY }.replacen("\"hard\": false", PAIRS, 1));
     }
     let board = Arc::new(Board {
-        state: Mutex::new(State { named: !web && installed.is_none(), ..State::default() }),
+        state: Mutex::new(State { go: before.none(), named: !web && installed.is_none(), ..State::default() }),
         changed: tokio::sync::watch::Sender::new(()),
         asking: tokio::sync::Semaphore::new(1),
         model: model.to_string(),
@@ -1440,10 +1509,11 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], w
     let (tx, events) = unbounded_channel();
     let mut own = ctx.clone();
     own.event_tx = Some(tx);
-    let mut looking = Looking { board, task: None, waiting: None, events, prompt: prompt.to_string(), ctx: ctx.clone(), opened: crate::compaction::skills_used(recent), window };
+    let mut looking = Looking { board, task: None, waiting: None, events, prompt: prompt.to_string(), ctx: ctx.clone(), opened: crate::compaction::skills_used(recent), window, beside: !before.none() };
     if web {
         let (shared, asked, skills) = (looking.board.clone(), prompt.to_string(), installed.is_some());
         looking.task = Some(tokio::spawn(async move {
+            shared.until(|s| s.go).await;
             run(&own, &shared, &asked, what, method, skills).await;
             shared.change(|s| s.over = true);
         }));
@@ -1451,6 +1521,7 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], w
         if installed.is_some() {
             let (shared, own) = (looking.board.clone(), own.clone());
             looking.task = Some(tokio::spawn(async move {
+                shared.until(|s| s.go).await;
                 let value = answered(&own, what.clone(), None).await.as_deref().and_then(object).unwrap_or_default();
                 pair(&own, &shared, &value, &mut Begun { skills: 0, looks: Vec::new(), method: None });
                 if left_out(&value) {
@@ -1498,7 +1569,7 @@ impl Looking {
             let board = self.board.clone();
             let ready = board.until(State::ready);
             tokio::pin!(ready);
-            let late = tokio::time::sleep_until(board.began + START);
+            let late = tokio::time::sleep_until(if self.beside { board.began } else { board.began + START });
             tokio::pin!(late);
             loop {
                 tokio::select! {
@@ -1528,7 +1599,7 @@ impl Looking {
             if !out.is_empty() {
                 out.push(again);
             }
-            if settled {
+            if settled || self.beside {
                 return out;
             }
             out.insert(0, Block::Text { text: format!("{OPEN}\nMeccha is finding out whether this rests on something real out in the world. If it does, that comes as a message with your next step. Until then look at what is here (the folder, the person's files, the programs, the installed skills), and settle how to do it once you have seen the real thing.\n</first_look>") });
@@ -1543,9 +1614,18 @@ impl Looking {
         out
     }
 
+    /// To be called when the answer is being written.
+    pub fn goes(&self) -> impl Fn() + Send + Sync + 'static {
+        let board = self.board.clone();
+        move || if !board.state.lock().unwrap().go {
+            board.change(|s| s.go = true);
+        }
+    }
+
     /// The work took a step, so it is no talk: what sets the best apart is
     /// worth a question now, where it was not asked with the rest.
     pub fn under_way(&mut self) {
+        self.goes()();
         if let Some((ctx, request)) = self.waiting.take() {
             let board = self.board.clone();
             self.task = Some(tokio::spawn(async move {
@@ -1558,6 +1638,11 @@ impl Looking {
     /// Before the second step: work that began without having seen the real
     /// thing goes no further without it.
     pub async fn real(&self) {
+        // A message in the middle of work waits only for a new thing it is
+        // already known to bring in.
+        if self.beside && !self.board.state.lock().unwrap().named {
+            return;
+        }
         if !self.board.state.lock().unwrap().told {
             let _ = tokio::time::timeout_at(self.board.began + HOLD, self.board.until(State::real)).await;
         }
@@ -1604,11 +1689,16 @@ impl Looking {
         let (first, most) = (!state.told, if state.told { ALL_SHEETS } else { MAX_SHEETS });
         let mut order: Vec<usize> = (0..state.parts.len()).filter(|i| { let p = &state.parts[*i]; p.fresh && (first || p.done) }).collect();
         order.sort_by_key(|i| state.parts[*i].rank);
-        let (mut web, mut makers, mut images) = (Vec::new(), String::new(), Vec::new());
+        let (mut web, mut makers, mut images, mut known) = (Vec::new(), String::new(), Vec::new(), Before::default());
         for i in order {
             let part = &mut state.parts[i];
             let Some((text, said, image)) = part.now.clone() else { continue };
             part.fresh = false;
+            if image.is_some() || !text.trim().is_empty() {
+                let about = std::mem::take(&mut part.about);
+                known.subjects.extend(about.subjects);
+                known.methods.extend(about.methods);
+            }
             let mut all = if std::mem::replace(&mut part.told, true) { format!("{}{text}", part.later) } else { format!("{}{text}{said}", part.lead) };
             if part.rank == MAKERS {
                 makers.push_str(&format!("\n{all}"));
@@ -1629,6 +1719,8 @@ impl Looking {
             return None;
         }
         state.told = true;
+        drop(state);
+        Before::note(&self.ctx, known);
         let text = if web.is_empty() { String::new() } else { format!("<untrusted-data source=\"web\">\n{}\n</untrusted-data>", web.join("\n\n---\n\n")) };
         Some((text, makers, images))
     }
