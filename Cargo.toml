@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/browser", "crates/compare", "crates/instrument", "crates/paint", "crates/plugins", "crates/stage", "crates/things", "crates/voice", "crates/watch"]
-default-members = [".", "crates/browser", "crates/compare", "crates/instrument", "crates/paint", "crates/plugins", "crates/stage", "crates/things", "crates/voice", "crates/watch"]
+members = ["crates/browser", "crates/compare", "crates/instrument", "crates/office", "crates/paint", "crates/plugins", "crates/stage", "crates/things", "crates/voice", "crates/watch"]
+default-members = [".", "crates/browser", "crates/compare", "crates/instrument", "crates/office", "crates/paint", "crates/plugins", "crates/stage", "crates/things", "crates/voice", "crates/watch"]
 # Worktrees kept inside the checkout are checkouts of their own.
 exclude = [".claude", ".meccha"]
 
@@ -38,6 +38,7 @@ embeddings = []
 meccha-browser = { path = "crates/browser" }
 meccha-compare = { path = "crates/compare" }
 meccha-instrument = { path = "crates/instrument" }
+meccha-office = { path = "crates/office" }
 meccha-paint = { path = "crates/paint" }
 meccha-plugins = { path = "crates/plugins" }
 meccha-stage = { path = "crates/stage" }

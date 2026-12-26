@@ -322,12 +322,12 @@ fn attached_images(messages: &[Message], render: &shape::Render) -> Vec<bool> {
     // The real thing may be found while the work goes on; it stays as well.
     let started = messages.iter().take_while(|m| m.role != "assistant").count();
     let found = |m: &Message| matches!(m.content.first(), Some(Block::Text { text }) if text.starts_with(crate::first_look::OPEN));
-    let sizes: Vec<(usize, usize, bool)> = messages
+    let sizes: Vec<(usize, usize, bool, usize)> = messages
         .iter()
         .enumerate()
-        .flat_map(|(i, m)| m.content.iter().map(move |b| (i < started || found(m), b)))
-        .filter_map(|(opening, b)| match b {
-            Block::Image { data, width, height, .. } => Some((data.len(), crate::tools::picture::tokens(*width, *height), opening)),
+        .flat_map(|(i, m)| m.content.iter().map(move |b| (i < started || found(m), i, b)))
+        .filter_map(|(opening, i, b)| match b {
+            Block::Image { data, width, height, .. } => Some((data.len(), crate::tools::picture::tokens(*width, *height), opening, i)),
             _ => None,
         })
         .collect();
@@ -337,10 +337,20 @@ fn attached_images(messages: &[Message], render: &shape::Render) -> Vec<bool> {
     // A server that refused many images gets the newest ones only.
     let mut room = if render.older_image_tokens == 0 { 0 } else { OPENING_IMAGES };
     let stays: Vec<bool> = sizes.iter().map(|s| { let stays = s.2 && room > 0; room -= usize::from(stays); stays }).collect();
-    let sizes: Vec<(usize, usize)> = sizes.iter().zip(&stays).filter(|(_, stays)| !**stays).map(|(s, _)| (s.0, s.1)).collect();
+    let sizes: Vec<(usize, usize, usize)> = sizes.iter().zip(&stays).filter(|(_, stays)| !**stays).map(|(s, _)| (s.0, s.1, s.3)).collect();
     let mut first = 0;
     for end in 1..=sizes.len() {
-        let newest = end.saturating_sub(MAX_ATTACHED_IMAGES);
+        let mut newest = end.saturating_sub(MAX_ATTACHED_IMAGES);
+        // What came in one message is seen together, before any of it goes.
+        let (mut bytes, mut tokens) = (0, 0);
+        while newest > 0 && sizes[newest - 1].2 == sizes[end - 1].2 {
+            bytes += sizes[newest - 1].0;
+            tokens += sizes[newest - 1].1;
+            if bytes > 4 * OLDER_IMAGE_BYTES || tokens / 4 > render.older_image_tokens {
+                break;
+            }
+            newest -= 1;
+        }
         let older = &sizes[first.min(newest)..newest];
         let (bytes, tokens) = older.iter().fold((0, 0), |sum, size| (sum.0 + size.0, sum.1 + size.1));
         if bytes > OLDER_IMAGE_BYTES || tokens > render.older_image_tokens || older.len() > OLDER_IMAGES {
@@ -2996,6 +3006,12 @@ mod tests {
             }
         }
         assert_eq!(cuts, [16, 29]);
+        // Many at once are all seen, also after others.
+        let mut many = read(10);
+        many.push(Message::assistant_blocks((0..9).map(|i| Block::ToolUse { id: format!("m{i}"), name: "Read".into(), input: json!({}) }).collect()));
+        many.push(Message::user_blocks((0..9).flat_map(|i| [Block::ToolResult { tool_use_id: format!("m{i}"), content: "PNG image".into(), is_error: false }, image(&format!("m{i}.png"))]).collect()));
+        let converted = anthropic_messages(&many, false, true);
+        assert_eq!(converted[converted.len() - 1].to_string().matches("AAAA").count(), 9);
         // The picture the work started with stays through every cut.
         for count in [5, 16, 39] {
             let mut messages = vec![Message::user_blocks(vec![Block::Text { text: "like this".into() }, image("goal.png")])];

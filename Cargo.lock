@@ -1286,6 +1286,7 @@ dependencies = [
  "meccha-browser",
  "meccha-compare",
  "meccha-instrument",
+ "meccha-office",
  "meccha-paint",
  "meccha-plugins",
  "meccha-stage",
@@ -1375,6 +1376,13 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "meccha-office"
+version = "0.17.0"
+dependencies = [
+ "miniz_oxide 0.9.1",
 ]
 
 [[package]]

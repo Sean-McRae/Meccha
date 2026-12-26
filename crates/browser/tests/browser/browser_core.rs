@@ -482,6 +482,33 @@ async fn browsers_start_one_after_another() {
 }
 
 #[tokio::test]
+async fn extensions_run_in_a_place_of_its_own_too() {
+    let Some(chrome) = chrome() else { return };
+    let data = tempfile::tempdir().unwrap();
+    let base = fixture_server().await;
+    let mut cfg = config(&chrome, data.path());
+    // Small ones where the usual three are kept: nothing is fetched.
+    cfg.extensions = true;
+    cfg.extension_cache = data.path().join("extensions");
+    for ext in meccha_browser::extensions::DEFAULT_EXTENSIONS {
+        let dir = cfg.extension_cache.join(ext.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manifest.json"), r#"{"manifest_version":3,"name":"t","version":"1","content_scripts":[{"matches":["<all_urls>"],"js":["c.js"]}]}"#).unwrap();
+        std::fs::write(dir.join("c.js"), "document.documentElement.dataset.seen = 'yes'").unwrap();
+    }
+    let browser = Browser::new(cfg);
+    let inst = browser.start().await.unwrap();
+    let everywhere = inst.extensions_everywhere().await;
+    let place = inst.new_place().await.unwrap();
+    let page = inst.new_page_in(Some(&place), None).await.unwrap();
+    page.navigate(&format!("{base}/")).await.unwrap();
+    let seen = page.evaluate("document.documentElement.dataset.seen || ''").await.unwrap();
+    eprintln!("{}: in every place: {everywhere}", inst.version()["product"]);
+    assert_eq!(seen == json!("yes"), everywhere, "{seen}");
+    browser.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn persistent_profile_survives_restart() {
     let Some(chrome) = chrome() else { return };
     let data = tempfile::tempdir().unwrap();

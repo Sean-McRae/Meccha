@@ -121,6 +121,8 @@ pub(super) enum Look {
     Rests,
     /// It moves by itself, and its time cannot be held.
     Moves,
+    /// No memory for the copy: the page itself, as it stands.
+    Short,
     /// A copy at this moment, in ms after the page opened.
     Held(Region, f64),
 }
@@ -225,6 +227,9 @@ pub(super) async fn look(state: &Arc<DaemonState>, page: &Page, links: &CaptureL
     let left = WHOLE.saturating_sub(since.elapsed());
     if left < PATIENCE / 3 {
         return otherwise(moves);
+    }
+    if stills.stage.lock().await.as_ref().is_none_or(|s| !s.inst.is_alive()) && super::super::launch::room_for_another().is_err() {
+        return Look::Short;
     }
     match tokio::time::timeout(PATIENCE.min(left), taken(state, &stills, links, req, &probe, &codes, &mut moment)).await {
         Ok(Ok(region)) => {
