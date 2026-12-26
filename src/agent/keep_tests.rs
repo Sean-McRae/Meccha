@@ -213,3 +213,45 @@ async fn standing_wishes_are_in_every_request_after_compactions_and_in_every_hel
     let helpers = bodies[before..].iter().filter(|b| b["messages"][0].to_string().contains("Helper ")).count();
     assert_eq!(helpers, 2);
 }
+
+/// A server keeps what it read only up to the first changed byte: the same
+/// session taken up again a moment later goes on where its last request
+/// ended, with nothing before that said another way.
+#[tokio::test]
+async fn a_session_taken_up_again_begins_with_what_the_server_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let load = Reply::Tool { name: "ToolSearch".into(), input: json!({"query": "select:NotebookEdit"}) };
+    let through = Reply::Tool { name: "ToolSearch".into(), input: json!({"tool": "NotebookEdit", "input": {"notebook_path": "a.ipynb", "new_source": "x"}}) };
+    let long = Reply::Tool { name: "Bash".into(), input: json!({"command": "seq 1 6000"}) };
+    let server = MockServer::start(vec![load, through, long.clone(), long.clone(), long.clone(), long.clone(), long.clone(), long, Reply::Text("done".into())]).await;
+    let mut agent = saved_agent(dir.path(), &server.url);
+    let id = agent.session_id.clone();
+    agent.run_turn("look at the numbers", &None).await;
+    let last = server.bodies.lock().unwrap().last().unwrap().clone();
+    let sent = agent.session_dir.join("sent.json");
+    assert!(sent.is_file());
+    let again = |url: String| {
+        let (store, messages) = SessionStore::open(dir.path(), &id).unwrap();
+        let mut agent = mock_agent(dir.path(), &url, 100_000);
+        agent.load_session(store, messages);
+        agent
+    };
+    // The call log is written where the runtime of the first run kept it.
+    let first = |server: &MockServer| server.bodies.lock().unwrap()[0].clone();
+    let warm = MockServer::start(vec![Reply::Text("ok".into())]).await;
+    again(warm.url.clone()).run_turn("go on", &None).await;
+    let next = first(&warm);
+    let (before, now) = (last["messages"].as_array().unwrap(), next["messages"].as_array().unwrap());
+    assert!(before.to_vec().iter().any(|m| m.to_string().contains("turn_context")));
+    for (index, (a, b)) in before.iter().zip(now).enumerate() {
+        assert_eq!(a, b, "message {index}");
+    }
+    assert!(now.len() > before.len());
+    assert_eq!((&last["tools"], &last["system"]), (&next["tools"], &next["system"]));
+    // Another beginning is read anew anyway: old results go for free.
+    let other = MockServer::start(vec![Reply::Text("ok".into())]).await;
+    let mut agent = again(other.url.clone());
+    agent.system_prompt.push_str(" Changed.");
+    agent.run_turn("go on", &None).await;
+    assert!(first(&other)["messages"].to_string().contains("output cleared to save context"));
+}
