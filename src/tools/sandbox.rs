@@ -195,8 +195,7 @@ fn cache_dirs() -> Vec<PathBuf> {
 }
 
 pub(crate) fn which(program: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|dir| dir.join(program)).find(|p| p.is_file())
+    meccha_sys::path::find_program(program)
 }
 
 /// The Landlock ABI version the kernel supports (0 when none).
@@ -245,8 +244,9 @@ pub fn resolve(settings: &SandboxSettings, cwd: &Path, extra_dirs: &[PathBuf]) -
             writable.push(p);
         }
     };
-    add(std::env::temp_dir());
-    add(PathBuf::from("/tmp"));
+    for dir in meccha_sys::path::temp_dirs() {
+        add(dir);
+    }
     if let Some(scratch) = crate::permissions::scratch_dir() {
         add(scratch.to_path_buf());
     }
@@ -300,7 +300,7 @@ pub fn resolve(settings: &SandboxSettings, cwd: &Path, extra_dirs: &[PathBuf]) -
             if cfg!(target_os = "linux") {
                 "neither bwrap (bubblewrap) nor Landlock is available on this system".to_string()
             } else {
-                format!("no sandbox backend for {}", std::env::consts::OS)
+                format!("no sandbox backend for {}", if cfg!(windows) { "Windows yet" } else { std::env::consts::OS })
             }
         } else {
             format!("sandbox.backend `{wanted}` is not available here")
@@ -326,6 +326,9 @@ pub fn for_mode(cwd: &Path, extra_dirs: &[PathBuf]) -> Option<Policy> {
         _ => None,
     }
 }
+
+/// What someone who asked for the sandbox mode is told where there is none.
+pub const NOT_HERE: &str = "There is no sandbox on this system, so sandbox mode is not in effect: files in this folder are edited without asking, commands ask";
 
 /// The sandbox commands of an agreed test run in without a question. Of the
 /// network it has only the target. In the workspace they write only where
@@ -450,8 +453,8 @@ pub struct Prepared {
 pub fn prepare(ctx: &crate::tools::ToolContext, command: &str, input: &Value) -> Prepared {
     ctx.permissions.note_run(command);
     // After the shell's own start files, which set PATH anew.
-    let own: String = ctx.runtime.loaded.plugins.iter().filter_map(|p| p.bin.as_ref()).map(|b| format!("PATH=\"$PATH\":'{}'\n", b.to_string_lossy().replace('\'', r"'\''"))).collect();
-    let argv = vec!["bash".to_string(), "-lc".to_string(), format!("{own}{command}")];
+    let own: Vec<&Path> = ctx.runtime.loaded.plugins.iter().filter_map(|p| p.bin.as_deref()).collect();
+    let argv = meccha_sys::shell::run(&format!("{}{command}", meccha_sys::shell::also_on_path(&own)));
     let (policy, held) = policy_for(ctx, command, input);
     let mounts = policy.as_ref().is_some_and(|p| p.held.len() == held.kept.len());
     let mut wrapped = wrap(policy.as_ref(), &argv, Tty::No, crate::scope::fence::rules(ctx).as_ref());
@@ -482,7 +485,7 @@ impl Prepared {
     /// scope's fence, for a job another program starts; `None` when neither
     /// applies.
     pub fn shell_line(&self) -> Option<String> {
-        (self.wrapped.program != "bash").then(|| self.wrapped.shell_line())
+        (self.wrapped.program != meccha_sys::shell::run("")[0]).then(|| self.wrapped.shell_line())
     }
 }
 

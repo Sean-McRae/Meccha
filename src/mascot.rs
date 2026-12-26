@@ -859,13 +859,8 @@ pub fn printed_rows(text: &str, cols: usize) -> usize {
 }
 
 fn term_size() -> Option<(usize, usize)> {
-    for fd in [libc::STDOUT_FILENO, libc::STDIN_FILENO, libc::STDERR_FILENO] {
-        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-        if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 {
-            return Some((ws.ws_col as usize, ws.ws_row as usize));
-        }
-    }
-    None
+    use meccha_sys::term::{size, Stream};
+    [Stream::Out, Stream::In, Stream::Err].into_iter().find_map(size)
 }
 
 // ── Life ────────────────────────────────────────────────────────────────────

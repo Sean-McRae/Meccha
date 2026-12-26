@@ -1,0 +1,3 @@
+# The same bytes on every system: plugins and test pages are built in as they
+# are, and Git for Windows would give them other line endings.
+* -text

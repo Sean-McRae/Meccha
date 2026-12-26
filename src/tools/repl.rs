@@ -231,11 +231,8 @@ fn end(session: &Session) {
     if let Some(pgid) = session.pgid {
         super::shell::stop_group(pgid);
     }
-    #[cfg(unix)]
     if let Some(pid) = session.pid {
-        unsafe {
-            libc::kill(pid as i32, libc::SIGKILL);
-        }
+        meccha_sys::proc::kill(pid as i32);
     }
     SESSIONS.lock().unwrap().retain(|s| s.id != session.id);
 }
@@ -284,20 +281,7 @@ async fn start(ctx: &ToolContext, language: &str, name: &str, input: &Value) -> 
     for (k, v) in &wrapped.env {
         cmd.env(k, v);
     }
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-        // A program started in the background by a script inherits an ignored
-        // SIGINT, and an interpreter that inherits it can never be
-        // interrupted. SAFETY: `signal` is async-signal-safe.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::signal(libc::SIGINT, libc::SIG_DFL);
-                Ok(())
-            });
-        }
-    }
-    let mut child = cmd.spawn().map_err(|e| format!("Could not start {exe}: {e}"))?;
+    let mut child = meccha_sys::proc::spawn_interruptible(&mut cmd).map_err(|e| format!("Could not start {exe}: {e}"))?;
     let pid = child.id();
     let pgid = super::shell::register_group(pid);
     let stdin = child.stdin.take().ok_or("no stdin")?;
@@ -477,11 +461,8 @@ async fn exec(session: &Arc<Session>, code: &str, timeout: Duration, fresh: bool
             Ok(None) => break None,
             Err(_) if !interrupted => {
                 interrupted = true;
-                #[cfg(unix)]
                 if let Some(pid) = session.pid {
-                    unsafe {
-                        libc::kill(pid as i32, libc::SIGINT);
-                    }
+                    meccha_sys::proc::interrupt(pid as i32);
                 }
             }
             Err(_) => break None,
@@ -601,8 +582,21 @@ mod tests {
         run(&ctx, &json!({"action": "stop"})).await;
     }
 
+    /// How this test program is called to send Ctrl+C (Meccha calls itself).
+    #[cfg(windows)]
+    const HELPER: &[&str] = &["--exact", "tools::repl::tests::the_helper_that_interrupts"];
+
+    #[cfg(windows)]
+    #[test]
+    fn the_helper_that_interrupts() {
+        meccha_sys::proc::set_helper(HELPER);
+        meccha_sys::proc::run_helper();
+    }
+
     #[tokio::test]
     async fn a_long_run_is_interrupted_and_the_session_survives() {
+        #[cfg(windows)]
+        meccha_sys::proc::set_helper(HELPER);
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx(dir.path(), "repl-int");
         // As when a script started Meccha in the background.

@@ -121,11 +121,7 @@ pub fn mkdtemp(prefix: &str) -> std::io::Result<PathBuf> {
         let p = tmp.join(format!("{prefix}{suffix}"));
         match std::fs::create_dir(&p) {
             Ok(()) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700));
-                }
+                meccha_sys::fs::make_private(&p);
                 return Ok(p);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,

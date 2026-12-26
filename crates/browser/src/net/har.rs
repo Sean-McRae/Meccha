@@ -130,7 +130,7 @@ pub fn resolve_path(raw: &str) -> PathBuf {
             std::path::Component::CurDir => {}
             other => {
                 out.push(other);
-                if let Ok(real) = std::fs::canonicalize(&out) {
+                if let Ok(real) = meccha_sys::path::canonicalize(&out) {
                     out = real;
                 }
             }

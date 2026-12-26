@@ -19,6 +19,7 @@ fn repo(dir: &Path, files: &[(&str, &str)]) {
         assert!(ok, "git {args:?}");
     };
     git(&["init", "-q"]);
+    git(&["config", "core.autocrlf", "false"]);
     for (path, content) in files {
         let p = dir.join(path);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
