@@ -186,8 +186,14 @@ struct Learned {
     said: BTreeSet<String>,
     ledger: HashMap<String, ledger::LedgerEntry>,
     calls: calls::Log,
+    /// Bytes a second as last written down.
+    line: Option<f64>,
+    /// When the ledger was last written while the work went on.
+    written: Option<std::time::Instant>,
     /// How the server is silent, known from earlier or seen by now.
     signs: Option<crate::provider::silence::Signs>,
+    /// The longest it took to begin an answer, in milliseconds.
+    wait: Option<u64>,
 }
 
 /// One per provider endpoint, shared by every copy of its client.
@@ -327,6 +333,10 @@ impl Registry {
         }
         if let Some(signs) = ledger.as_ref().and_then(|l| l.signs_now()) {
             self.learned.lock().unwrap().signs.get_or_insert(signs);
+        }
+        if let Some(wait) = ledger.as_ref().and_then(|l| l.wait_now()) {
+            let mut learned = self.learned.lock().unwrap();
+            learned.wait = learned.wait.max(Some(wait));
         }
         let resolved = Arc::new(self.build(model, probe.as_deref(), ledger.as_ref()));
         self.resolved.lock().unwrap().entry(model.to_string()).or_insert(resolved).clone()
@@ -688,13 +698,64 @@ impl Registry {
         }
     }
 
+    /// The longest the server ever took to begin an answer.
+    pub fn longest_wait(&self) -> Option<std::time::Duration> {
+        self.learned.lock().unwrap().wait.map(std::time::Duration::from_millis)
+    }
+
+    pub fn note_wait(&self, model: &str, wait: std::time::Duration) {
+        let wait = wait.as_millis() as u64;
+        {
+            let mut learned = self.learned.lock().unwrap();
+            if learned.wait.is_some_and(|known| known >= wait) {
+                return;
+            }
+            learned.wait = Some(wait);
+        }
+        self.observe(model, |e| (e.wait, e.wait_at) = (Some(wait), chrono::Utc::now().timestamp()));
+    }
+
+    /// The line to the server takes `rate` bytes a second. Known at once to
+    /// the next session: one that is stopped or killed writes nothing at its
+    /// end, and the one after it would send its first calls in the slow way.
+    pub fn keep_line(&self, model: &str, rate: f64) {
+        self.observe(model, |e| e.record_line(rate));
+        let news = {
+            let mut learned = self.learned.lock().unwrap();
+            let news = learned.line.is_none_or(|kept| (kept / rate).max(rate / kept) > 1.3);
+            if news {
+                learned.line = Some(rate);
+            }
+            news
+        };
+        if news && self.record.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut delta = ledger::LedgerEntry { server: self.base_url.clone(), model: model.to_string(), ..Default::default() };
+            delta.record_line(rate);
+            ledger::flush(&self.base_url, model, &delta);
+        }
+    }
+
+    /// Write down what was observed while the work goes on, at most once a
+    /// minute: a turn can take hours, and a run that is stopped or killed in
+    /// the middle never comes to its end.
+    pub fn keep_ledger(&self) {
+        {
+            let mut learned = self.learned.lock().unwrap();
+            if learned.written.is_some_and(|at| at.elapsed().as_secs() < 60) || learned.ledger.values().all(|e| e.is_empty()) {
+                return;
+            }
+            learned.written = Some(std::time::Instant::now());
+        }
+        self.flush_ledger();
+    }
+
     /// Write this session's observations (called at the end of each turn).
     pub fn flush_ledger(&self) {
         // Not recording (tests, benchmarks): the observations stay pending.
         if !self.record.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        let deltas: Vec<(String, ledger::LedgerEntry)> = self.learned.lock().unwrap().ledger.drain().collect();
+        let deltas: Vec<(String, ledger::LedgerEntry)> = self.learned.lock().unwrap().ledger.iter_mut().map(|(model, seen)| (model.clone(), seen.take())).collect();
         let template = self.probe_report().and_then(|p| p.props.as_ref().and_then(|pp| pp.template_hash.clone()));
         for (model, mut delta) in deltas {
             delta.template_hash = template.clone();
@@ -913,6 +974,58 @@ mod tests {
 
     fn entry(json: Value) -> table::Entry {
         serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn what_is_observed_is_written_while_the_work_goes_on_and_seldom() {
+        let registry = Registry::new(&crate::config::ProviderConfig { base_url: "http://going.test:1".into(), model: "m".into(), ..Default::default() });
+        registry.record.store(true, std::sync::atomic::Ordering::Relaxed);
+        let kept = || ledger::load("http://going.test:1", "m");
+        registry.keep_ledger();
+        assert!(kept().is_none(), "nothing to say");
+        registry.observe("m", |e| e.record_rate(Some(50.0), Some(2_000.0)));
+        registry.keep_ledger();
+        assert_eq!(kept().unwrap().prefill_tps, Some(2_000.0));
+        // This session still knows it, and goes on from there.
+        assert_eq!(registry.pending("m").unwrap().reading(), Some(2_000.0));
+        registry.observe("m", |e| e.record_rate(Some(50.0), Some(3_000.0)));
+        assert_eq!(registry.pending("m").unwrap().reading().map(f64::round), Some(2_300.0));
+        registry.keep_ledger();
+        assert_eq!(kept().unwrap().rate_samples, 1, "not every reply writes");
+        registry.flush_ledger();
+        registry.flush_ledger();
+        let last = kept().unwrap();
+        assert_eq!((last.rate_samples, last.prefill_tps.map(f64::round)), (2, Some(2_090.0)), "each is counted once");
+    }
+
+    #[test]
+    fn the_longest_wait_is_known_to_the_next_session() {
+        let registry = Registry::new(&crate::config::ProviderConfig { base_url: "http://queue.test:1".into(), model: "m".into(), ..Default::default() });
+        registry.record.store(true, std::sync::atomic::Ordering::Relaxed);
+        let secs = std::time::Duration::from_secs;
+        assert_eq!(registry.longest_wait(), None);
+        registry.note_wait("m", secs(290));
+        registry.note_wait("m", secs(3));
+        assert_eq!(registry.longest_wait(), Some(secs(290)));
+        registry.flush_ledger();
+        registry.note_wait("m", secs(300));
+        registry.flush_ledger();
+        let kept = ledger::load("http://queue.test:1", "m").unwrap();
+        assert_eq!(kept.wait_now(), Some(300_000));
+        assert_eq!(ledger::LedgerEntry { wait_at: 0, ..kept }.wait_now(), None, "long ago");
+    }
+
+    #[test]
+    fn the_pace_of_the_line_is_known_to_the_next_session_before_this_one_ends() {
+        let registry = Registry::new(&crate::config::ProviderConfig { base_url: "http://line.test:1".into(), model: "m".into(), ..Default::default() });
+        registry.record.store(true, std::sync::atomic::Ordering::Relaxed);
+        let kept = || ledger::load("http://line.test:1", "m").and_then(|l| l.line_now());
+        registry.keep_line("m", 200_000.0);
+        assert_eq!(kept(), Some(200_000.0));
+        registry.keep_line("m", 210_000.0);
+        assert_eq!(kept(), Some(200_000.0), "no news");
+        registry.keep_line("m", 900_000.0);
+        assert!(kept().unwrap() > 300_000.0);
     }
 
     #[test]

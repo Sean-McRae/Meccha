@@ -571,6 +571,32 @@ mod tests {
         assert!(!refused_thinking("max_tokens is too large", &["output_config".into(), "thinking".into()]));
     }
 
+    /// On a slow machine at home the model has the same room to think, for
+    /// the first answer and for a step after a result.
+    #[test]
+    fn a_slow_server_has_the_same_room_to_think() {
+        use crate::models::ledger::LedgerEntry;
+        for (url, protocol) in [("http://10.0.0.9:8731", Protocol::Anthropic), ("http://10.0.0.9:8731", Protocol::Openai), ("https://api.anthropic.com", Protocol::Anthropic)] {
+            let bodies = |pace: f64| {
+                let config = ProviderConfig { base_url: url.into(), protocol, ..ProviderConfig::default() };
+                let reg = Registry::with_user(&config, vec![], vec![]);
+                let ledger = LedgerEntry { generation_tps: Some(pace), rate_samples: 40, ..Default::default() };
+                let resolved = reg.build("m", None, Some(&ledger));
+                let effort = &resolved.profile.effort;
+                let bodies = [false, true].map(|after_a_result| {
+                    let mut body = json!({"max_tokens": 32_000});
+                    let opts = CallOptions { lane: Lane::Main, effort: effort.step(after_a_result), ..CallOptions::default() };
+                    shape_body(&mut body, protocol, &resolved, &reg, "m", opts, None, true, effort.default);
+                    body
+                });
+                (resolved.profile.speed.is_slow(), bodies)
+            };
+            let ((slow, at_11), (fast, at_100)) = (bodies(11.0), bodies(100.0));
+            assert!(slow && !fast);
+            assert_eq!(at_11, at_100, "{url} {protocol:?}");
+        }
+    }
+
     #[test]
     fn a_side_call_thinks_briefly_on_any_server_of_the_protocol() {
         let side = |url: &str, protocol: Protocol, max_tokens: u64, effort| {
