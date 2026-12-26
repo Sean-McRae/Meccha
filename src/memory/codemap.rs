@@ -466,7 +466,7 @@ pub fn codemap_tool(ctx: &crate::tools::ToolContext, input: &serde_json::Value) 
     if text.is_empty() {
         return crate::tools::ToolOutcome::ok(format!(
             "No source definitions found under {} ({} source files recognised). Use Glob and Grep instead.",
-            ctx.cwd.display(),
+            meccha_sys::path::shown(&ctx.cwd),
             files.len()
         ));
     }

@@ -1,5 +1,5 @@
-//! `POST /act` and the single-action path every caller shares (§12, §15-§17): `/act`, each `batch` step and the
-//! `/stream` `act` op all go through [`dispatch_single`], which this
+//! `POST /act` and the single-action path every caller shares (§12, §15-§17): `/act` and each `batch` step
+//! go through [`dispatch_single`], which this
 //! module also exposes as [`ActDispatch`] ([`dispatcher`]).
 //!
 //! The registry is the session's action table (`S['tools']`, built at
@@ -415,7 +415,7 @@ fn abspath(p: &Path) -> PathBuf {
 /// names skipped (and not descended), capped so a huge tree stays cheap.
 fn glob_tree(root: &Path, out: &mut Vec<String>) {
     const CAP: usize = 200_000;
-    let walker = walkdir::WalkDir::new(root)
+    let walker = walkdir::WalkDir::new(meccha_sys::path::spelled(&root.to_string_lossy()))
         .min_depth(1)
         .follow_links(false)
         .into_iter()
@@ -443,10 +443,24 @@ pub fn available_file_paths(state: &DaemonState, name: &str, params: &Map<String
     }
     if name == "upload_file" {
         if let Some(path) = params.get("path").filter(|p| truthy(p)) {
-            allowed.push(abspath(&expand_user(&py_str(path))).to_string_lossy().to_string());
+            allowed.push(meccha_sys::path::spelled(&abspath(&expand_user(&meccha_sys::path::spelled(&py_str(path)))).to_string_lossy()));
         }
     }
     allowed
+}
+
+/// The file an `upload_file` names, by its whole path: one that is not whole
+/// is read from the working folder. If nothing is there it stays as written,
+/// for it may be a file of the browser's own.
+fn whole_path(state: &DaemonState, params: &mut Map<String, Value>) {
+    let Some(asked) = params.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()) else { return };
+    let path = expand_user(&meccha_sys::path::spelled(asked));
+    let folder = state.ext::<ControlState>().project_dir.lock().unwrap().clone();
+    let whole = abspath(&folder.unwrap_or_default().join(&path));
+    if path.is_absolute() || whole.is_file() {
+        let whole = meccha_sys::path::spelled(&whole.to_string_lossy());
+        params.insert("path".into(), json!(whole));
+    }
 }
 
 /// The `str()` of an action name as the contract prints it.
@@ -492,7 +506,6 @@ async fn action_ctx(
         page,
         state: state.clone(),
         index: wiring.index(state),
-        frames: wiring.frames(state),
         dispatch: Some(dispatcher(state)),
         available_file_paths: allowed,
         file_system_dir: state.paths.file_system_data_dir(),
@@ -516,9 +529,12 @@ async fn dispatch_inner(
     name: String,
     params: Value,
 ) -> Result<ActionResult, ActionError> {
-    let Value::Object(params) = params else {
+    let Value::Object(mut params) = params else {
         return Err(params_type_error(&params));
     };
+    if name == "upload_file" {
+        whole_path(&state, &mut params);
+    }
     super::super::capture::still::did(&state, &name, &params);
     let allowed = available_file_paths(&state, &name, &params);
     if name == "click" || name == "input" {
@@ -640,7 +656,7 @@ async fn error_reply(state: &DaemonState, name: &str, e: ActionError) -> (u16, V
     (500, out)
 }
 
-/// `_batch_step_dispatch` / the `/stream` act path: the single path
+/// `_batch_step_dispatch`: the single path
 /// as [`ActDispatch`]. Holds the daemon weakly so it can be stored anywhere.
 pub struct Dispatcher {
     state: Weak<DaemonState>,
@@ -661,7 +677,7 @@ impl ActDispatch for Dispatcher {
     }
 }
 
-/// The single-action path for `batch` and `/stream` `act`.
+/// The single-action path for `batch`.
 pub fn dispatcher(state: &Arc<DaemonState>) -> Arc<dyn ActDispatch> {
     Arc::new(Dispatcher {
         state: Arc::downgrade(state),
@@ -703,9 +719,6 @@ async fn act_locked(state: Arc<DaemonState>, name: String, params: Value, timeou
         out.insert("tab_lost".into(), json!(true));
         out.insert("note".into(), json!(note));
         eprintln!("\u{26a0}\u{fe0f}  tab lost: {note}");
-    }
-    for h in wiring.after_dispatch() {
-        h(state.clone()).await;
     }
     (200, Value::Object(out))
 }
@@ -946,7 +959,7 @@ mod tests {
 
     #[test]
     fn allowlist_and_paths() {
-        assert_eq!(abspath(Path::new("/a/b/../c/./d")), PathBuf::from("/a/c/d"));
+        assert_eq!(abspath(Path::new("/a/b/../c/./d")), if cfg!(windows) { std::env::current_dir().unwrap().join("/a/c/d") } else { PathBuf::from("/a/c/d") });
         assert_eq!(action_name(&Value::Null), "None");
         assert_eq!(action_name(&json!(5)), "5");
         assert_eq!(params_type_error(&Value::Null).to_string(), "TypeError: 'NoneType' object is not iterable");

@@ -1,6 +1,7 @@
 //! Alternate-screen terminal session for the viewer: raw mode, hidden cursor,
 //! key decoding, and a guard that restores everything on drop or panic.
 
+use meccha_sys::term as sys;
 use std::io::{IsTerminal, Write};
 use std::sync::{Mutex, Once};
 use std::time::Duration;
@@ -13,19 +14,17 @@ const LEAVE: &str = "\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l";
 
 /// Saved terminal attributes while a viewer is open; the panic hook restores
 /// them before printing the panic message.
-static SAVED: Mutex<Option<libc::termios>> = Mutex::new(None);
+static SAVED: Mutex<Option<sys::Mode>> = Mutex::new(None);
 static HOOK: Once = Once::new();
 
-fn restore(termios: &libc::termios) {
+fn restore(mode: &sys::Mode) {
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(LEAVE.as_bytes());
     let _ = out.flush();
-    unsafe {
-        libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, termios);
-        // Drop keys typed while the viewer was closing so nothing leaks into
-        // the next prompt.
-        libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
-    }
+    mode.set();
+    // Drop keys typed while the viewer was closing so nothing leaks into
+    // the next prompt.
+    sys::flush_input();
 }
 
 fn install_panic_hook() {
@@ -33,8 +32,8 @@ fn install_panic_hook() {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             if let Ok(mut saved) = SAVED.lock() {
-                if let Some(termios) = saved.take() {
-                    restore(&termios);
+                if let Some(mode) = saved.take() {
+                    restore(&mode);
                 }
             }
             previous(info);
@@ -65,17 +64,8 @@ impl Screen {
             return None;
         }
         install_panic_hook();
-        let fd = libc::STDIN_FILENO;
-        let mut original: libc::termios = unsafe { std::mem::zeroed() };
-        if unsafe { libc::tcgetattr(fd, &mut original) } != 0 {
-            return None;
-        }
-        let mut raw = original;
-        raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN);
-        raw.c_iflag &= !(libc::IXON | libc::ICRNL);
-        raw.c_cc[libc::VMIN] = 1;
-        raw.c_cc[libc::VTIME] = 0;
-        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
+        let original = sys::mode()?;
+        if !original.raw().set() {
             return None;
         }
         *SAVED.lock().unwrap() = Some(original);
@@ -134,8 +124,8 @@ impl Screen {
 impl Drop for Screen {
     fn drop(&mut self) {
         if let Ok(mut saved) = SAVED.lock() {
-            if let Some(termios) = saved.take() {
-                restore(&termios);
+            if let Some(mode) = saved.take() {
+                restore(&mode);
             }
         }
     }
@@ -143,10 +133,9 @@ impl Drop for Screen {
 
 /// Terminal size as (columns, rows).
 pub fn size() -> (usize, usize) {
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    for fd in [libc::STDOUT_FILENO, libc::STDIN_FILENO] {
-        if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
-            return (ws.ws_col as usize, ws.ws_row as usize);
+    for stream in [sys::Stream::Out, sys::Stream::In] {
+        if let Some((cols, rows)) = sys::size(stream).filter(|(_, rows)| *rows > 0) {
+            return (cols, rows);
         }
     }
     (80, 24)
@@ -256,20 +245,14 @@ pub struct Keys {
 }
 
 fn poll_stdin(timeout: Duration) -> bool {
-    let mut pfd = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
-    let ready = unsafe { libc::poll(&mut pfd, 1, timeout.as_millis() as libc::c_int) };
-    ready > 0 && (pfd.revents & libc::POLLIN) != 0
+    sys::wait_or_resize(timeout.as_millis() as i32) == sys::Ready::Yes
 }
 
 fn read_some(into: &mut Vec<u8>) -> bool {
     let mut buf = [0u8; 256];
-    let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-    if n > 0 {
-        into.extend_from_slice(&buf[..n as usize]);
-        true
-    } else {
-        false
-    }
+    let n = sys::read(&mut buf);
+    into.extend_from_slice(&buf[..n]);
+    n > 0
 }
 
 impl Keys {

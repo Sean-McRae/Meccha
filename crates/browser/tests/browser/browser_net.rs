@@ -833,6 +833,27 @@ async fn frames_js_focus_and_tabs() {
 // Security and about:blank watchdogs
 
 #[tokio::test]
+async fn the_page_log_says_why_the_browser_refused_a_file() {
+    let Some(chrome) = chrome() else { return };
+    let s = Session::start(&chrome, None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let work = meccha_sys::path::canonicalize(dir.path()).unwrap();
+    std::fs::write(work.join("mod.js"), "").unwrap();
+    std::fs::write(work.join("index.html"), "<script type=module src=mod.js></script>").unwrap();
+    let may = work.clone();
+    net::files::allow(&s.st, Arc::new(move |p| p.starts_with(&may)));
+    let at = |name: &str| format!("file://{}{}/{name}", if cfg!(windows) { "/" } else { "" }, meccha_sys::path::shown(&work));
+    s.goto(&at("index.html")).await;
+    let page = s.inst.focused_page().await.unwrap();
+    for _ in 0..2 {
+        // Asked again it says the same.
+        let why = net::refused::why(&net::refused::log(&page).await, &at("mod.js")).expect("a reason");
+        assert!(why.starts_with("Access to script from origin 'null' has been blocked by CORS policy: "), "{why}");
+    }
+    s.stop().await;
+}
+
+#[tokio::test]
 async fn hostless_navigation_is_bounced_and_the_last_tab_is_replaced() {
     let Some(chrome) = chrome() else { return };
     let base = fixture_server().await;
@@ -907,9 +928,7 @@ async fn dead_browser_is_reported_with_recovery() {
 
     // Kill the Chrome we spawned (only it, by pid).
     let pid = s.inst.pid();
-    unsafe {
-        libc::kill(pid as i32, libc::SIGKILL);
-    }
+    meccha_sys::proc::kill(pid as i32);
     tokio::time::timeout(Duration::from_secs(10), s.inst.wait_exit())
         .await
         .expect("exit noticed");

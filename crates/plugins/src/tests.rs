@@ -34,9 +34,9 @@ fn a_plugin_is_read_in_every_shape_it_comes_in() {
     let p = read(&full, None, &data);
     assert_eq!((p.name.as_str(), p.version.as_str(), p.skills.len(), p.commands.len()), ("full", "2", 2, 1));
     assert!(p.agents.len() == 1 && p.agents[0].ends_with("other/b.md"), "a named place stands instead of the usual one");
-    assert_eq!(p.servers["s"]["args"][0], json!(full.join("s.py").to_string_lossy()));
-    assert_eq!(p.servers["s"]["env"]["CLAUDE_PLUGIN_ROOT"], json!(full.to_string_lossy()));
-    assert_eq!(p.servers["s"]["args"][1], json!(data.to_string_lossy()));
+    assert_eq!(p.servers["s"]["args"][0], json!(meccha_sys::path::shown(full.join("s.py"))));
+    assert_eq!(p.servers["s"]["env"]["CLAUDE_PLUGIN_ROOT"], json!(meccha_sys::path::shown(&full)));
+    assert_eq!(p.servers["s"]["args"][1], json!(meccha_sys::path::shown(&data)));
     assert_eq!(p.brings(), "2 skills, 1 command, 1 agent, 1 hook, 2 tool servers, 1 language server");
     assert_eq!((&p.languages["go"]["command"], &p.languages["go"]["filetypes"]), (&json!("gopls"), &json!(["go"])));
     let runs = p.runs().join("\n");
@@ -78,8 +78,8 @@ fn what_other_agents_plugins_rely_on() {
     assert_eq!(p.brings(), "1 skill, 1 agent, 1 hook, 1 tool server, 1 shell command");
     let hook = &p.hooks[0]["Stop"][0]["hooks"];
     assert!(hook.as_array().unwrap().len() == 1 && p.hooks[0]["WorktreeCreate"].is_null(), "{hook}");
-    assert_eq!(hook[0]["args"], json!([made.join("a b.js").to_string_lossy(), "here"]));
-    assert_eq!((&hook[0]["env"]["CLAUDE_PLUGIN_OPTION_PLACE"], &hook[0]["env"]["CLAUDE_PLUGIN_ROOT"]), (&json!("here"), &json!(made.to_string_lossy())));
+    assert_eq!(hook[0]["args"], json!([meccha_sys::path::shown(made.join("a b.js")), "here"]));
+    assert_eq!((&hook[0]["env"]["CLAUDE_PLUGIN_OPTION_PLACE"], &hook[0]["env"]["CLAUDE_PLUGIN_ROOT"]), (&json!("here"), &json!(meccha_sys::path::shown(&made))));
     for said in ["prompt hook on Stop", "hook on WorktreeCreate", "straight into a shell", "output styles"] {
         assert!(p.notes.iter().any(|n| n.contains(said)), "{said}: {:?}", p.notes);
     }
@@ -91,7 +91,7 @@ fn what_other_agents_plugins_rely_on() {
     let p = store.read(&one);
     assert!(p.unset().next().is_none() && p.servers["db"]["args"][1] == "s3cret" && p.servers["db"]["env"]["A"] == "1");
     assert!(!p.runs().join(" ").contains("s3cret"), "{:?}", p.runs());
-    assert_eq!(p.fill("${user_config.place} ${user_config.key} mcp__plugin_made_db__ask ${CLAUDE_PLUGIN_ROOT}/x"), format!("here [key is kept secret] mcp__db__ask {}/x", made.display()));
+    assert_eq!(p.fill("${user_config.place} ${user_config.key} mcp__plugin_made_db__ask ${CLAUDE_PLUGIN_ROOT}/x"), format!("here [key is kept secret] mcp__db__ask {}/x", meccha_sys::path::shown(&made)));
 
     // A list that is its own plugins' folder and names some of the skills.
     put(&made, &[("skills/two/SKILL.md", SKILL)]);
@@ -169,7 +169,7 @@ fn installed_updated_switched_off_and_removed() {
     put(&repo, &[(".claude-plugin/marketplace.json", r#"{"name": "shop", "plugins": [{"name": "tool", "source": "./plugins/tool", "description": "Makes animations"}, {"name": "other", "source": "./plugins/other"}]}"#), ("plugins/tool/skills/s/SKILL.md", SKILL), ("plugins/other/readme", ""), ("big.bin", "x")]);
     commit(&repo);
     let store = Store::new(dir.path().join("plugins"));
-    let place = Place { url: format!("file://{}", repo.display()), ..Default::default() };
+    let place = Place { url: format!("file://{}{}", if cfg!(windows) { "/" } else { "" }, meccha_sys::path::shown(&repo)), ..Default::default() };
     assert!(store.known().unwrap()[0].0 == OWN && store.installed().unwrap().is_empty());
     assert_eq!(store.add_market(&place).unwrap().0.name, "shop");
     let found = store.search("animation of a cat").unwrap();

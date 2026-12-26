@@ -21,8 +21,6 @@
 //!
 //! - `index` ([`IndexSource`], the dom package): the selector map for `marks=1` and the
 //!   default `clip_index` resolver.
-//! - `frames` ([`FrameSource`], the stream package): the frame store behind full-viewport
-//!   shots. Without it every shot captures directly (`fresh=1` behaviour).
 //! - `resolver` ([`BoxResolver`]): the contract's `_resolve_target(index=N)` (the input package
 //!   owns it; synthetic indices need it). Unset, [`EngineResolver`] handles
 //!   engine indices exactly as `_resolve_target` does.
@@ -38,8 +36,11 @@
 
 pub mod align;
 pub mod blank;
+pub mod canvas;
+pub mod change;
 pub mod decode;
 pub mod diff;
+pub mod drive;
 pub mod hold;
 pub mod img;
 pub mod marks;
@@ -52,7 +53,7 @@ use super::daemon_state::DaemonState;
 use super::dispatch::{handler, Request, Response, Router};
 use super::error::BrowserError;
 use super::session::Page;
-use super::traits::{ActionError, FrameSource, IndexSource};
+use super::traits::{ActionError, IndexSource};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -74,7 +75,6 @@ pub trait BoxResolver: Send + Sync {
 #[derive(Clone, Default)]
 pub struct CaptureLinks {
     pub index: Option<Arc<dyn IndexSource>>,
-    pub frames: Option<Arc<dyn FrameSource>>,
     pub resolver: Option<Arc<dyn BoxResolver>>,
     /// `PROJECT_DIR`.
     pub project_dir: Option<PathBuf>,

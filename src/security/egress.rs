@@ -194,7 +194,8 @@ pub fn browser_url(input: &Value) -> String {
 /// A file that holds credentials (what an upload after untrusted content
 /// must not take without the user).
 pub fn credential_file(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
+    // A path from the working folder may begin with the telling folder.
+    let lower = format!("/{}", path.to_ascii_lowercase());
     let name = lower.rsplit('/').next().unwrap_or(&lower);
     let env = (name == ".env" || name.starts_with(".env.")) && !name.ends_with(".example") && !name.ends_with(".sample") && !name.ends_with(".template");
     env || [".netrc", ".git-credentials", ".pgpass", "credentials", "credentials.json", "id_rsa", "id_ed25519", "id_ecdsa"].contains(&name)
@@ -691,6 +692,16 @@ pub fn grant_hint(tool: &str, input: &Value) -> Option<crate::permissions::Sessi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_are_known_by_a_path_from_the_working_folder_too() {
+        for path in ["/home/a/.ssh/work", ".ssh/work", ".aws/config", "id_rsa", "conf/.env"] {
+            assert!(credential_file(path), "{path}");
+        }
+        for path in ["ssh/work", "notes.txt", ".env.example"] {
+            assert!(!credential_file(path), "{path}");
+        }
+    }
 
     // Whatever form a Browser call takes, what it types, sends or uploads is
     // judged.

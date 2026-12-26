@@ -26,15 +26,7 @@ pub fn owned_profile_marker(port: u16) -> String {
 pub fn cleanup_owned_profile_dir(state: &DaemonState) {
     let dir = state.session.lock().unwrap().owned_profile_dir.take();
     if let Some(d) = dir {
-        let _ = std::fs::remove_dir_all(d);
-    }
-}
-
-/// Run every teardown hook (Plus whatever a
-/// package flushes before the browser goes).
-pub async fn run_teardown(state: &Arc<DaemonState>) {
-    for h in state.ext::<Wiring>().teardown() {
-        h(state.clone()).await;
+        let _ = meccha_sys::fs::remove_dir_all(&d);
     }
 }
 
@@ -82,7 +74,6 @@ pub async fn kill_session_bounded(state: &Arc<DaemonState>, timeout: f64) {
 /// Always succeeds once admitted.
 pub async fn stop(state: Arc<DaemonState>, _req: Request) -> Response {
     let _session = state.locks.session.lock().await;
-    run_teardown(&state).await;
     kill_session_bounded(&state, KILL_TIMEOUT_S).await;
     cleanup_owned_profile_dir(&state);
     {
@@ -151,7 +142,7 @@ pub fn sweep_orphaned_profile_dirs(naming: &ProfileNaming, tmp: &Path, persisten
             if let Ok(entries) = std::fs::read_dir(tmp) {
                 for e in entries.flatten() {
                     if e.file_name().to_string_lossy().starts_with(&marker) {
-                        let _ = std::fs::remove_dir_all(e.path());
+                        let _ = meccha_sys::fs::remove_dir_all(&e.path());
                     }
                 }
             }

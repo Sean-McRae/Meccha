@@ -101,7 +101,7 @@ fn copy_with_tool(text: &str) -> Option<&'static str> {
             return Some("xsel");
         }
     }
-    if is_wsl() {
+    if cfg!(windows) || is_wsl() {
         // clip.exe reads UTF-16LE without mangling anything outside ASCII
         // (with a byte-order mark it would keep the mark as a character).
         let mut utf16: Vec<u8> = Vec::new();

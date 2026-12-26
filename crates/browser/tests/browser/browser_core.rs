@@ -88,6 +88,10 @@ async fn fixture_server() -> String {
 
 /// Processes whose command line contains `needle` (Linux /proc scan).
 fn processes_with(needle: &str) -> Vec<u32> {
+    #[cfg(windows)]
+    return meccha_sys::proc::started_as(needle).into_iter().map(|pid| pid as u32).collect();
+    #[cfg(not(windows))]
+    {
     let mut out = Vec::new();
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return out;
@@ -108,6 +112,7 @@ fn processes_with(needle: &str) -> Vec<u32> {
         }
     }
     out
+    }
 }
 
 async fn wait_no_processes(needle: &str) -> Vec<u32> {
@@ -347,9 +352,7 @@ async fn killed_browser_surfaces_errors_and_restarts() {
     let profile = inst.user_data_dir().to_path_buf();
 
     // Kill the Chrome we spawned (and only it), the way a crash would.
-    unsafe {
-        libc::kill(pid as i32, libc::SIGKILL);
-    }
+    meccha_sys::proc::kill(pid as i32);
     tokio::time::timeout(Duration::from_secs(10), inst.wait_exit())
         .await
         .expect("exit noticed");
@@ -479,6 +482,33 @@ async fn browsers_start_one_after_another() {
     }
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn extensions_run_in_a_place_of_its_own_too() {
+    let Some(chrome) = chrome() else { return };
+    let data = tempfile::tempdir().unwrap();
+    let base = fixture_server().await;
+    let mut cfg = config(&chrome, data.path());
+    // Small ones where the usual three are kept: nothing is fetched.
+    cfg.extensions = true;
+    cfg.extension_cache = data.path().join("extensions");
+    for ext in meccha_browser::extensions::DEFAULT_EXTENSIONS {
+        let dir = cfg.extension_cache.join(ext.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manifest.json"), r#"{"manifest_version":3,"name":"t","version":"1","content_scripts":[{"matches":["<all_urls>"],"js":["c.js"]}]}"#).unwrap();
+        std::fs::write(dir.join("c.js"), "document.documentElement.dataset.seen = 'yes'").unwrap();
+    }
+    let browser = Browser::new(cfg);
+    let inst = browser.start().await.unwrap();
+    let everywhere = inst.extensions_everywhere().await;
+    let place = inst.new_place().await.unwrap();
+    let page = inst.new_page_in(Some(&place), None).await.unwrap();
+    page.navigate(&format!("{base}/")).await.unwrap();
+    let seen = page.evaluate("document.documentElement.dataset.seen || ''").await.unwrap();
+    eprintln!("{}: in every place: {everywhere}", inst.version()["product"]);
+    assert_eq!(seen == json!("yes"), everywhere, "{seen}");
+    browser.shutdown().await.unwrap();
 }
 
 #[tokio::test]

@@ -11,10 +11,10 @@
 use crate::chrome;
 use futures_util::future::BoxFuture;
 use meccha_browser::input::{self, actions::input_actions};
-use meccha_browser::traits::{FakeFrames, FakeIndex};
+use meccha_browser::traits::FakeIndex;
 use meccha_browser::{
     ActDispatch, Action, ActionCtx, ActionError, ActionResult, Browser, BrowserInstance, DaemonState, EnhancedNode,
-    FrameSource, IndexSource, LaunchConfig, Page, SyntheticEntry,
+    IndexSource, LaunchConfig, Page, SyntheticEntry,
 };
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -133,7 +133,6 @@ struct Rig {
     xorigin: String,
     port: u16,
     index: Mutex<Arc<dyn IndexSource>>,
-    frames: Mutex<Option<Arc<dyn FrameSource>>>,
     actions: Vec<Arc<dyn Action>>,
     dispatch: Arc<RigDispatch>,
 }
@@ -175,7 +174,6 @@ impl Rig {
             xorigin: format!("http://127.0.0.1:{xport}"),
             port,
             index: Mutex::new(Arc::new(FakeIndex::default())),
-            frames: Mutex::new(None),
             actions,
             dispatch,
         };
@@ -193,7 +191,6 @@ impl Rig {
             page: self.page.clone(),
             state: self.state.clone(),
             index: self.index.lock().unwrap().clone(),
-            frames: self.frames.lock().unwrap().clone(),
             dispatch,
             available_file_paths: vec![],
             file_system_dir: self.fs_dir(),
@@ -845,18 +842,6 @@ async fn keys_typing_holds_and_foreground() {
     }
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(seen(&rig).await, "10|10");
-    // A known frame interval shortens the hold (the /stream case).
-    *rig.frames.lock().unwrap() = Some(Arc::new(FakeFrames {
-        interval_s: Some(1.0 / 60.0),
-        ..Default::default()
-    }));
-    rig.fixture("keypoll.html").await;
-    for _ in 0..10 {
-        rig.act("key_press", json!({"key": "z"})).await.unwrap();
-    }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(seen(&rig).await, "10|10");
-    *rig.frames.lock().unwrap() = None;
     rig.fixture("keypoll.html").await;
     rig.act("key_press", json!({"key": "z", "hold_ms": 0})).await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1293,9 +1278,9 @@ async fn visual_change_screenshot_and_batch() {
     // Woken by the change 1.5 s in, not before and not by the timeout. (Its
     // own clock starts later, when the first picture is there.)
     assert!(set_off.elapsed() >= Duration::from_millis(1500) && f(&r["elapsed_ms"]) <= 30_000.0, "{r}");
-    assert!(f(&r["after"][1]) - f(&r["before"][1]) > 50.0, "{r}");
+    assert!(f(&r["changed_points_after"][1]) - f(&r["changed_points_before"][1]) > 50.0, "{r}");
     let keys: Vec<&String> = r.as_object().unwrap().keys().collect();
-    assert_eq!(keys, ["changed", "elapsed_ms", "before", "after"]);
+    assert_eq!(keys, ["changed", "elapsed_ms", "percent", "where", "changed_points_before", "changed_points_after"]);
     rig.fixture("widget.html").await;
     let (cx, cy) = center(&rig).await;
     let r = rig
@@ -1304,32 +1289,6 @@ async fn visual_change_screenshot_and_batch() {
     assert!(r["changed"] == false && f(&r["elapsed_ms"]) >= 900.0, "{r}");
     let e = rig.act("wait_for_visual_change", json!({"x": 1})).await.unwrap_err();
     assert_eq!(e.message, "wait_for_visual_change needs an element \"index\" or explicit \"x\",\"y\"");
-
-    // -- fast path through the pushed-frame store (test_visual_change_fast)
-
-    step("fast path through the pushed-frame store");
-    let answer = json!({"changed": true, "elapsed_ms": 17, "before": [192, 57, 43], "after": [46, 204, 113], "via": "pushed-frames"});
-    *rig.frames.lock().unwrap() = Some(Arc::new(FakeFrames {
-        wait_answer: Some(answer.clone()),
-        ..Default::default()
-    }));
-    rig.fixture("reaction.html").await;
-    rig.js("arm(0, 1)").await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let body = rig
-        .act_json(
-            "batch",
-            json!({"steps": [
-                {"action": "wait_for_visual_change", "params": {"x": 250, "y": 250, "w": 120, "h": 120, "timeout_seconds": 3, "threshold": 30}},
-                {"action": "mouse_click", "params": {"x": 250, "y": 250, "straight": true}}], "fast": true}),
-        )
-        .await;
-    assert_eq!(body["ok"], true, "{body}");
-    let first: Value = serde_json::from_str(body["steps"][0]["extracted_content"].as_str().unwrap()).unwrap();
-    assert_eq!(first, answer);
-    let rounds = rig.js_json("JSON.stringify(window.__meccha.rounds)").await;
-    assert!(rounds[0].get("reaction_ms").is_some(), "{rounds}");
-    *rig.frames.lock().unwrap() = None;
 
     // -- screenshot: painted canvas, always persisted, unique names
 
@@ -1355,39 +1314,7 @@ async fn visual_change_screenshot_and_batch() {
     let r2 = rig.act("screenshot", json!({})).await.unwrap();
     assert!(r2.ends_with("_2.png") && r2 != text, "{r2}");
     let r3 = rig.act("screenshot", json!({"file_name": "My Shot"})).await.unwrap();
-    assert!(r3.ends_with("/My-Shot.png"), "{r3}");
-    // A live frame (JPEG) is saved as is, with its age; an explicit .png
-    // name gets it re-encoded as a real PNG (the capture package's action fills the slot).
-    let jpeg = {
-        let r = rig
-            .page
-            .send("Page.captureScreenshot", json!({"format": "jpeg", "quality": 80}))
-            .await
-            .unwrap();
-        meccha_browser::cdp::decode_base64_field(&r, "data").unwrap()
-    };
-    assert!(jpeg.starts_with(&[0xff, 0xd8]));
-    *rig.frames.lock().unwrap() = Some(Arc::new(FakeFrames {
-        capture: Some((jpeg.clone(), json!({"id": 3, "age_ms": 12, "source": "screencast"}))),
-        ..Default::default()
-    }));
-    let r4 = rig.act("screenshot", json!({})).await.unwrap();
-    assert!(r4.ends_with(".jpg (live frame, 12ms old)"), "{r4}");
-    let p4 = r4.strip_prefix("Screenshot saved to ").unwrap().trim_end_matches(" (live frame, 12ms old)");
-    assert_eq!(std::fs::read(p4).unwrap(), jpeg);
-    let r5 = rig.act("screenshot", json!({"file_name": "frame.png"})).await.unwrap();
-    assert!(r5.ends_with("/frame.png (live frame, 12ms old)"), "{r5}");
-    let p5 = r5.strip_prefix("Screenshot saved to ").unwrap().trim_end_matches(" (live frame, 12ms old)");
-    let png5 = std::fs::read(p5).unwrap();
-    assert!(png5.starts_with(b"\x89PNG"));
-    let top = meccha_browser::capture::img::open(&png5).unwrap().rgb();
-    let i = (((top.height / 4) * top.width + top.width / 2) as usize) * top.channels;
-    let near = |a: u8, b: u8| (a as i32 - b as i32).abs() <= 8;
-    assert!(
-        near(top.data[i], 0xd7) && near(top.data[i + 1], 0x26) && near(top.data[i + 2], 0x3d),
-        "the re-encoded PNG is the live frame's pixels"
-    );
-    *rig.frames.lock().unwrap() = None;
+    assert!(r3.replace('\\', "/").ends_with("/My-Shot.png"), "{r3}");
 
     // -- batch (test_batch_action)
 
