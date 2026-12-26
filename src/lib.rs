@@ -40,6 +40,7 @@ pub mod hooks;
 pub mod input;
 pub mod judge;
 pub mod look;
+pub mod made;
 pub mod originals;
 pub mod mascot;
 pub mod interactive;

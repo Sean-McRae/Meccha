@@ -357,7 +357,37 @@ reason is cut, never the countdown.
 A reply is over at its last event (`message_stop`, `[DONE]`), not when the
 server closes the connection: a server that keeps it open delays nothing.
 What is left of the body is read in the background for at most 5 s, so the
-connection can be used again.
+connection can be used again. A line that breaks after the stop reason costs
+nothing either: the reply is whole.
+
+**A silent server** (`provider/silence.rs`). A server of one's own may think
+for many minutes without a word, and its silence looks like a dead line. So
+silence alone is dead only after 30 minutes (`MECCHA_STALL_TIMEOUT` seconds).
+What a server shows makes that shorter, never its name:
+
+- Signs of life (pings, empty comments) count when one interrupted a silence
+  and the silence went on after it. A ping that comes together with other
+  events, as the first one of a reply does, proves nothing. From then on, no
+  byte for four times the longest silence the server ever came back from, at
+  least 2 minutes, is a dead line.
+- Where they were seen matters. Signs only before the reply begins say nothing
+  about its middle. Signs after it has begun and before its first word mean
+  that this server begins at once, so they hold for the wait before it too.
+- A wrong guess doubles the time for the same request, and a silence it came
+  back from is known from then on. The ledger keeps the signs for a day.
+- The connection is asked too (TCP keep-alive: first after 60 s, then every
+  30 s, gone after four without an answer). The other machine's system answers
+  while its server is silent, so that finds a vanished line behind any server,
+  unless a proxy stands between. MCP servers over HTTP and services that make
+  pictures or sound get the same connection (`reach::lasting`). A request that never got through is given up
+  on by the system itself, after about 15 minutes on Linux.
+
+**What had arrived of a broken reply** is not asked for again in the agent's
+own turns. Whole calls run. A text or call of more than 400 bytes is
+kept as at the output limit (stop reason `connection_lost`): the text goes on
+where it stops, the call is not run and its whole lines are in `cut-off/`.
+Anything shorter is thrown away and asked for again, as is every broken reply
+of a side call.
 
 The composer never disappears, and it is the same one: idle, during a turn and
 while a command or the prompt polish runs, with the same keys, history, menus
@@ -1577,11 +1607,27 @@ tool result tells the model exactly how to get more.
   text; after tool results it is inside the last one (chat templates would
   otherwise read trailing text as a new user query and drop the loop's
   reasoning). Requests with cache breakpoints keep it a separate block.
-- **Pictures.** The newest three are always attached; older ones stay until
-  together they pass 512 KB, 6,000 tokens (a sixteenth of a small window) or
-  12 pictures, then all but the newest three go at once. A server that
-  refuses that many gets the newest three from then on. A picture goes out as
-  the smallest PNG with the same pixels (`tools/picture.rs`).
+- **Pictures.** They stay while they fit into a quarter of the model's
+  window (and 16 MB, 96 pictures, 16 beside the opening ones where one is
+  over 2,000 pixels: servers take no more then). When they no longer do, the
+  older ones get smaller (about 600 pixels each way, 500 tokens), all in one
+  step, because what changes makes the server read the prompt anew from
+  there; the oldest go where that is not enough, down to three quarters.
+  What came last stays whole, and what came in one message stays together.
+  The text beside a picture says that it was larger when it came; in place of
+  one that went stands that the model saw it, that not all fit at once and how
+  to look again; or that it did not fit and was never seen.
+  Smaller before fewer: left with three (or four) of twelve pictures, a model
+  opened the others again and again and gave no answer in sixty requests.
+  A slow line (62 to 170 KB/s were measured; 2 MB of pictures take 12 to 30
+  seconds there before the first word) is treated alike: once sending the
+  older ones whole has cost as much time as a new reading, all but the last
+  get smaller, and one goes that has cost as much by then as a new look at
+  it (`weigh_older_pictures`); where the model does look again they stay twice
+  as long from then on. Twelve small ones wait no longer than three whole
+  ones (5.7 and 6.9 seconds; all twelve whole 13.4). A server that refuses
+  many gets the newest three from then on. A picture goes out as the smallest
+  PNG with the same pixels (`tools/picture.rs`).
 - **Loaded tools.** A tool ToolSearch loads stays off the tool list, which
   opens the prompt: the model calls it as `ToolSearch {tool, input}`
   (`agent/loaded_tools.rs`). It is unwrapped as it arrives, so permissions,
@@ -2865,7 +2911,10 @@ A new digest prints one muted line under the welcome:
   `<wakeup>` delta (why, how long, git HEAD/commits, working-tree changes,
   jobs that ended, model change, messages from the human) followed by
   `shift::rebuild` ground truth (every wake-up is a shift). Subagents and
-  headless runs block in place on a Wait with their slot lent.
+  headless runs block in place on a Wait with their slot lent. A `job` is
+  any task id a tool handed out: a managed job by its record, another command
+  by what this process knows of it, a background helper by its report. One
+  nothing is known of after a restart wakes the mission, which is told so.
 - Long jobs: in the daemon `Bash(run_in_background)` is a managed job: own
   process group, not stopped when Meccha exits, a wrapper records the exit
   code, `<session>/jobs/<id>.json` records PID, PGID, start time, command,
@@ -4518,8 +4567,21 @@ command to run; never ask for secrets in chat.
   / `"2,7-9"`, cut at the output budget with the range to continue from.
   `pdftotext` is used when installed; otherwise the page tree is followed in
   process (`research::pdf::page_texts`, object streams included). A single
-  selected page without a text layer comes back as an image when `pdftoppm`
-  is installed.
+  selected page without a text layer comes back as an image.
+- `look: true` shows the pages of a PDF, a document, slides or a sheet as
+  they look (`src/tools/pages.rs`): one large, several on one sheet with
+  their numbers; `region` draws a part of a page larger. Word, PowerPoint,
+  Excel or LibreOffice draw their files where they are installed
+  (`src/tools/office.rs`; from WSL those of Windows). Without them
+  `crates/office` turns the file into a page (`docs`, `slides`, `sheets`),
+  which a browser of Meccha's own lays out (`layout.js`: line breaks, page
+  breaks, columns, what stands beside text) and draws; the result says that
+  it is close, which fonts are missing and what is not shown (SmartArt).
+- A PDF page is drawn by `pdftoppm` where it is installed, otherwise by the
+  browser's own viewer, asked through `viewer.js`. The viewer paints only in
+  the tab in front, so one file at a time is drawn in one tab that turns the
+  pages. A picture counts once two in a row are the same, differ from the
+  page before and are not one plain color.
 - Notebooks come back as cells with their outputs: `[cell 2 · code · In
   [3]]`, the source, `[stdout]`, `[result]`, `[error] Name: value` with a
   trimmed traceback; image outputs are named, and attached when one cell is
@@ -4724,6 +4786,15 @@ Looking and moving the view are read-only. The lasting answer is for the
 sites of the call; a call on no site is remembered as exactly that call. The
 box and the transcript name an element as the page names it, not as the model
 does.
+
+**Helpers** (`tools::browser::aside`). Subagents that only look share one
+browser apart from the person's, signed in nowhere, opened for the first of
+them and closed two minutes after the last. Each has its own place in it (a
+browser context, with the usual extensions; a Chrome too old for that gives
+its own place to the first helper): none sees the cookies or tabs of another.
+A further browser opens only with 700 MB of memory left (`room_for_another`).
+Without, the call waits half a minute for one to close, then says so and that
+WebFetch works meanwhile; called again, it waits on.
 
 **Local files** (`crates/browser/src/net/files.rs`). `file://` opens what the
 agent may read without asking, in the working folder and the scratch folder.

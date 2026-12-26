@@ -312,20 +312,12 @@ pub async fn run_daemon(port: u16) -> std::io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     let state = daemon.state.clone();
     tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{signal, SignalKind};
-            let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else {
-                return;
-            };
-            tokio::select! {
-                _ = term.recv() => {}
-                _ = int.recv() => {}
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
+        let Ok(mut stop) = meccha_sys::proc::StopRequests::listen() else {
+            return;
+        };
+        tokio::select! {
+            _ = stop.recv() => {}
+            Ok(()) = tokio::signal::ctrl_c() => {}
         }
         super::super::launch::kill_spawned_browsers();
         super::stop::cleanup_owned_profile_dir(&state);

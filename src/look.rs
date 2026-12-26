@@ -101,7 +101,7 @@ fn moment_of(file: &Path) -> Moment {
 /// measures the processor.
 const NO_CARD: &str = "Pages are drawn by the processor here, without a graphics card: frame rates measured here do not tell how fast this runs on a machine with one.";
 
-const UNCERTAIN: &str = "This scene moves by itself, so how much of it changed since the last look is not certain.";
+const UNCERTAIN: &str = "This scene moves by itself, so how much of it changed since the last look is not certain. The same moment, before and after, is what `shot` shows with `at` (seconds after opening).";
 
 /// Where a look went.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -130,6 +130,11 @@ struct Eyes {
     shown: Option<(usize, usize)>,
     /// Where the pictures of rows go.
     folder: Option<PathBuf>,
+}
+
+/// The agent has a page of this computer open in the Browser.
+pub(crate) fn has_page_open(ctx: &ToolContext) -> bool {
+    ctx.state.looks.kept.lock().unwrap().eyes.get(&ctx.session_id).is_some_and(|e| e.local)
 }
 
 /// Calls that make or change things.
@@ -283,6 +288,9 @@ pub async fn after(ctx: &ToolContext, name: &str, input: &Value, outcome: &mut T
     let file = crate::config::resolve_user_path(file, &ctx.cwd);
     let solid = name == "Read" && crate::tools::solid::reads(&file);
     let (ctx, data, sheet, size, web) = (ctx.clone(), data.clone(), PathBuf::from(source), (*width, *height), name == "Browser");
+    // One taken between timed steps, or under a name of its own, says it in words.
+    let moving = web && outcome.output.contains(meccha_browser::capture::shot::MOVING);
+    let web = web.then(|| if moving { Moment::Unknown } else { moment_of(&file) });
     let seen = tokio::task::spawn_blocking(move || look(&ctx, spot, &file, bytes_of(&data, if solid { &sheet } else { &file })?, size, web, solid)).await.ok().flatten()?;
     if !seen.said.is_empty() {
         outcome.output.push_str(&format!("\n\n{}", seen.said.join("\n")));
@@ -297,14 +305,12 @@ pub async fn after(ctx: &ToolContext, name: &str, input: &Value, outcome: &mut T
 pub fn heard(ctx: &ToolContext, file: &Path, part: String, trace: meccha_watch::Trace) -> Option<String> {
     let looks = &ctx.state.looks;
     let written = std::fs::metadata(file).and_then(|m| m.modified()).ok()?;
-    if written + std::time::Duration::from_millis(50) < looks.began {
-        return None;
-    }
+    let found = written + std::time::Duration::from_millis(50) < looks.began;
     let mut kept = looks.kept.lock().unwrap();
     let worked = kept.eyes.entry(ctx.session_id.clone()).or_default().worked;
     let sounds = &mut kept.sounds;
     let before = sounds.iter().position(|s| s.who == ctx.session_id && s.file == file && s.part == part).map(|i| sounds.remove(i));
-    let said = before.filter(|b| b.worked < worked).and_then(|b| match b.written == written {
+    let said = before.filter(|b| b.worked < worked && !found).and_then(|b| match b.written == written {
         true => Some("This file was not written again since the last time it was heard.".to_string()),
         false => meccha_watch::changed(&b.trace, &trace),
     });
@@ -316,17 +322,28 @@ pub fn heard(ctx: &ToolContext, file: &Path, part: String, trace: meccha_watch::
 }
 
 /// One look at the agent's own work: what to say, and what to show with it.
-fn look(ctx: &ToolContext, mut at: Spot, file: &Path, now: Vec<u8>, size: (u32, u32), web: bool, solid: bool) -> Option<Seen> {
+fn look(ctx: &ToolContext, mut at: Spot, file: &Path, now: Vec<u8>, size: (u32, u32), web: Option<Moment>, solid: bool) -> Option<Seen> {
+    let (web, moment) = (web.is_some(), web.unwrap_or(Moment::Any));
     let written = std::fs::metadata(file).and_then(|m| m.modified()).ok();
     let looks = &ctx.state.looks;
     if !web {
         // Found on the web, or put together by Meccha: not made here.
         let found = crate::permissions::scratch_dir().unwrap_or(&ctx.session_dir).join("pictures");
         // The file system's clock runs some milliseconds behind.
-        if written? + std::time::Duration::from_millis(50) < looks.began || file.starts_with(found) {
+        if file.starts_with(found) {
             return None;
         }
-        at.place = file.display().to_string();
+        at.place = meccha_sys::path::shown(&file);
+        // It was there before the session: how it looked is news only once
+        // the agent has changed it.
+        if written? + std::time::Duration::from_millis(50) < looks.began {
+            let mut kept = looks.kept.lock().unwrap();
+            let Eyes { worked, loads, .. } = *kept.eyes.entry(ctx.session_id.clone()).or_default();
+            kept.views.retain(|v| v.who != ctx.session_id || v.at != at);
+            kept.views.push(View { who: ctx.session_id.clone(), at, picture: now, worked, loads, written, run: None, drift: 0.0, moment });
+            trim(&mut kept.views);
+            return None;
+        }
     }
     let mut said = Vec::new();
     let mut examples = Vec::new();
@@ -338,7 +355,6 @@ fn look(ctx: &ToolContext, mut at: Spot, file: &Path, now: Vec<u8>, size: (u32, 
             examples = if at.part.is_empty() { held.examples.clone() } else { Vec::new() };
         }
     }
-    let moment = if web { moment_of(file) } else { Moment::Any };
     let mut kept = looks.kept.lock().unwrap();
     let Kept { views, eyes, told_of_card, .. } = &mut *kept;
     if moment != Moment::Any && !*told_of_card && !meccha_browser::launch::drawn_by_card() {
@@ -406,10 +422,14 @@ fn look(ctx: &ToolContext, mut at: Spot, file: &Path, now: Vec<u8>, size: (u32, 
     }
     let (worked, loads) = (eyes.worked, eyes.loads);
     views.push(View { who: ctx.session_id.clone(), at, picture: now, worked, loads, written, run, drift, moment });
+    trim(views);
+    Some(Seen { said, row: row.map(|(block, _)| block), instead })
+}
+
+fn trim(views: &mut Vec<View>) {
     while views.len() > VIEWS || (views.len() > 1 && views.iter().map(|v| v.picture.len()).sum::<usize>() > VIEW_BYTES) {
         views.remove(0);
     }
-    Some(Seen { said, row: row.map(|(block, _)| block), instead })
 }
 
 /// What changed, before and now, for no more than the picture itself costs.
@@ -437,7 +457,7 @@ fn beside(ctx: &ToolContext, eyes: &mut Eyes, examples: &[PathBuf], before: Opti
     let real = if real == 1 { "a real one" } else { "two real ones" };
     let last = if before.is_some() { ", this at the last look, and now" } else { ", then this" };
     let text = format!("Attached first, small and side by side: {real}{last}. After it the picture itself.");
-    Some((crate::tools::picture::block(&picture, kind, to.display().to_string(), width, height), text))
+    Some((crate::tools::picture::block(&picture, kind, meccha_sys::path::shown(&to), width, height), text))
 }
 
 #[cfg(test)]
@@ -544,6 +564,21 @@ mod tests {
         assert!(said.is_empty() && row.is_none(), "{said}");
         // The real ones themselves are not its work.
         assert!(matches!(desk.read("a.png").await, (said, None) if said.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn a_file_the_person_brought_is_compared_once_it_is_changed() {
+        let desk = Desk::new(false);
+        let at = desk.put("theirs.png", &room(90, 100));
+        std::fs::File::options().write(true).open(&at).unwrap().set_modified(SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
+        // Looked at as often as it likes, it says nothing.
+        assert!(matches!(desk.read("theirs.png").await, (said, None) if said.is_empty()));
+        desk.work().await;
+        assert!(matches!(desk.read("theirs.png").await, (said, None) if said.is_empty()));
+        desk.work().await;
+        desk.put("theirs.png", &room(20, 100));
+        let (said, _) = desk.read("theirs.png").await;
+        assert!(said.contains("% of the picture changed, within x 9") && said.contains("only colour and light differ"), "{said}");
     }
 
     #[tokio::test]

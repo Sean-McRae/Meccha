@@ -54,6 +54,9 @@ pub struct LedgerEntry {
     /// Bytes a second to the server, as large requests went out, and when.
     pub line: Option<f64>,
     pub line_at: i64,
+    /// How the server is silent, and when that was last seen.
+    pub signs: Option<crate::provider::silence::Signs>,
+    pub signs_at: i64,
     pub cache_expected: u64,
     pub cache_reported: u64,
     /// Active `doctor --probe` findings.
@@ -104,6 +107,9 @@ impl LedgerEntry {
             let old = self.line.filter(|_| delta.line_at - self.line_at < REFUSAL_TTL_SECS);
             (self.line, self.line_at) = (ema(old, delta.line), delta.line_at);
         }
+        if delta.signs.is_some() {
+            (self.signs, self.signs_at) = (delta.signs, delta.signs_at);
+        }
         self.token_ratio = ema(self.token_ratio, delta.token_ratio);
         self.cache_expected += delta.cache_expected;
         self.cache_reported += delta.cache_reported;
@@ -123,13 +129,21 @@ impl LedgerEntry {
     }
 
     pub fn record_line(&mut self, rate: f64) {
-        self.line = ema(self.line, Some(rate));
+        // Many requests are in it already. Behind a relay on this machine the
+        // first of them seem to go out at the pace of memory.
+        self.line = Some(rate);
         self.line_at = chrono::Utc::now().timestamp();
     }
 
     /// The line as measured within the last day.
     pub fn line_now(&self) -> Option<f64> {
         self.line.filter(|_| chrono::Utc::now().timestamp() - self.line_at < REFUSAL_TTL_SECS)
+    }
+
+    /// The signs as seen within the last day: another program may answer
+    /// under the address by then.
+    pub fn signs_now(&self) -> Option<crate::provider::silence::Signs> {
+        self.signs.filter(|_| chrono::Utc::now().timestamp() - self.signs_at < REFUSAL_TTL_SECS)
     }
 
     pub fn record_ratio(&mut self, ratio: f64) {

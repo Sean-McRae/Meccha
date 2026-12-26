@@ -234,10 +234,11 @@ const fn p(name: &'static str, kind: ParamKind, optional: bool, default: Option<
 // ---------------------------------------------------------------------------
 // Descriptions and params (generated from the input package, verbatim)
 
-pub const VIEWPORT_SIZE_DESCRIPTION: &str = "The size of this tab's page area in pixels (the coordinate space for all mouse actions). With width and height it sets it, for this tab and until set again: a phone (390x844), a tablet (820x1180), a wide screen (1920x1080), or a small one, which draws faster.";
+pub const VIEWPORT_SIZE_DESCRIPTION: &str = "The size of this tab's page area in pixels (the coordinate space for all mouse actions). With width and height it sets it, for this tab and until set again: a phone (390x844), a tablet (820x1180), a wide screen (1920x1080), or a small one, which draws faster. phone=true makes it a real phone (390x844 unless said): touch, no mouse, and a page without a viewport tag laid out wide and shrunk.";
 pub const VIEWPORT_SIZE_PARAMS: &[ParamSpec] = &[
     p("width", ParamKind::Int, true, Some("null")),
     p("height", ParamKind::Int, true, Some("null")),
+    p("phone", ParamKind::Bool, true, Some("null")),
 ];
 
 pub const STOP_LOADING_DESCRIPTION: &str = "Recover a wedged session WITHOUT restarting it: abort any in-flight navigation (CDP Page.stopLoading), interrupt a currently-running script that is hogging the page's JS thread (CDP Runtime.terminateExecution), and dismiss a blocking JS dialog (alert/confirm/beforeunload). Use when /state or other reads time out because an unresponsive page is jamming the browser event bus -- either an ad-redirect loop that never settles (a stuck navigation) OR a heavy/hostile page whose own script (ad auctions, trackers, consent scripts) is pegging its JS thread so hard that nothing needing that thread (DOM reads, screenshots) can get a turn, even though nothing is still loading. This issues DIRECT CDP calls, which bypass the event bus, so it works even while the bus is stuck.";
@@ -452,23 +453,51 @@ pub const BATCH_PARAMS: &[ParamSpec] = &[
 // viewport_size, stop_loading
 
 /// `viewport {w}x{h}` (the layout viewport). With a size, this tab gets it
-/// first; one side alone keeps the other.
-pub async fn viewport_size(ctx: &ActionCtx, width: Option<i64>, height: Option<i64>) -> Result<ActionResult, ActionError> {
+/// first; one side alone keeps the other. `phone` gives it touch and the way
+/// a phone lays pages out; a size without it takes both away again.
+pub async fn viewport_size(ctx: &ActionCtx, width: Option<i64>, height: Option<i64>, phone: Option<bool>) -> Result<ActionResult, ActionError> {
     let (vw, vh) = main_viewport(&ctx.page).await?;
-    if width.is_none() && height.is_none() {
-        return Ok(ActionResult::content(format!("viewport {vw}x{vh}")));
+    let shrunk = shrunk(ctx).await;
+    if width.is_none() && height.is_none() && phone.is_none() {
+        return Ok(ActionResult::content(format!("viewport {vw}x{vh}{}", said_shrunk(shrunk))));
     }
-    let (w, h) = (width.unwrap_or(vw), height.unwrap_or(vh));
+    // The glass, not the page a phone shrinks onto it.
+    let glass = |side: i64| (side as f64 * shrunk).round() as i64;
+    let phone = phone == Some(true);
+    let (w, h) = match (width, height, phone) {
+        (None, None, true) => (390, 844),
+        _ => (width.unwrap_or(glass(vw)), height.unwrap_or(glass(vh))),
+    };
     let (Some(pw), Some(ph)) = (u32::try_from(w).ok().filter(|v| *v > 0), u32::try_from(h).ok().filter(|v| *v > 0)) else {
         return Err(ActionError::value(format!("a page cannot be {w}x{h}: width and height are pixels, 1 or more")));
     };
-    let size = json!({"width": w, "height": h, "deviceScaleFactor": 1.0, "mobile": false});
+    let size = json!({"width": w, "height": h, "deviceScaleFactor": 1.0, "mobile": phone});
     crate::stream::screencast::tab_sized(&ctx.state, &ctx.page, pw, ph);
     if let Err(e) = send(ctx.page.cdp(), "Emulation.setDeviceMetricsOverride", size, Some(ctx.page.session_id())).await {
-        crate::stream::screencast::tab_sized(&ctx.state, &ctx.page, vw as u32, vh as u32);
+        crate::stream::screencast::tab_sized(&ctx.state, &ctx.page, glass(vw) as u32, glass(vh) as u32);
         return Err(e);
     }
-    Ok(ActionResult::content(format!("viewport {w}x{h}, set for this tab (it was {vw}x{vh})")))
+    send(ctx.page.cdp(), "Emulation.setTouchEmulationEnabled", json!({"enabled": phone, "maxTouchPoints": if phone { 5 } else { 1 }}), Some(ctx.page.session_id())).await?;
+    if !phone {
+        return Ok(ActionResult::content(format!("viewport {w}x{h}, set for this tab (it was {vw}x{vh})")));
+    }
+    // The page is laid out anew in its next frame.
+    let _ = ctx.page.evaluate("new Promise(done => { requestAnimationFrame(() => requestAnimationFrame(done)); setTimeout(done, 500) })").await;
+    let said = said_shrunk(self::shrunk(ctx).await);
+    Ok(ActionResult::content(format!("viewport {w}x{h} as a phone with touch, set for this tab (it was {vw}x{vh}){said}. A page that asks for the device only while loading has to be loaded again. Sites that go by the browser's name still see a computer.")))
+}
+
+/// How much smaller than its own pixels the page is shown: 1 but on a phone.
+async fn shrunk(ctx: &ActionCtx) -> f64 {
+    let sizes = send(ctx.page.cdp(), "Page.getLayoutMetrics", Value::Null, Some(ctx.page.session_id())).await;
+    sizes.ok().and_then(|s| s["cssVisualViewport"]["scale"].as_f64()).filter(|s| *s > 0.0).unwrap_or(1.0)
+}
+
+fn said_shrunk(by: f64) -> String {
+    if (by - 1.0).abs() < 0.01 {
+        return String::new();
+    }
+    format!(", the page shown at {:.0} % of its size as on a phone: a place in a picture times {:.3} is the place for the mouse", by * 100.0, 1.0 / by)
 }
 
 /// How long `stop_loading` waits for `Runtime.terminateExecution`.
@@ -898,7 +927,7 @@ macro_rules! run_fn {
     };
 }
 
-run_fn!(run_viewport_size, |ctx, a| viewport_size(ctx, a.int("width"), a.int("height")).await);
+run_fn!(run_viewport_size, |ctx, a| viewport_size(ctx, a.int("width"), a.int("height"), a.get("phone").and_then(Value::as_bool)).await);
 run_fn!(run_stop_loading, |ctx, _a| stop_loading(ctx).await);
 run_fn!(run_evaluate, |ctx, a| evaluate(ctx, a.required_str("code")).await);
 run_fn!(run_element_bounds, |ctx, a| element_bounds(ctx, a.int("index").unwrap_or(0)).await);

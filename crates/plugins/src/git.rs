@@ -37,14 +37,14 @@ impl Place {
             _ => (said, String::new()),
         };
         let mut place = Place { at, ..Default::default() };
-        let local = body.starts_with(['/', '~']) || body == "." || body.starts_with("./") || body.starts_with("../");
+        let local = body.starts_with('~') || meccha_sys::path::is_rooted(body) || cfg!(windows) && (body.starts_with(".\\") || body.starts_with("..\\")) || body == "." || body.starts_with("./") || body.starts_with("../");
         if local {
             let path = match (body.strip_prefix("~"), home) {
                 (Some(rest), Some(home)) => home.join(rest.trim_start_matches('/')),
                 _ => cwd.join(body),
             };
-            let full = path.canonicalize().map_err(|_| format!("There is no folder {body}"))?;
-            place.url = full.to_string_lossy().to_string();
+            let full = meccha_sys::path::canonicalize(&path).map_err(|_| format!("There is no folder {body}"))?;
+            place.url = meccha_sys::path::shown(full);
         } else if short(body) {
             place.url = format!("https://github.com/{}.git", body.trim_end_matches(".git"));
         } else if let Some(rest) = body.strip_prefix("https://github.com/").or_else(|| body.strip_prefix("github.com/")) {
@@ -66,7 +66,7 @@ impl Place {
     }
 
     pub fn is_folder(&self) -> bool {
-        self.url.starts_with('/') || self.url.get(1..3) == Some(":\\")
+        self.url.starts_with('/') || matches!(self.url.get(1..3), Some(":\\" | ":/"))
     }
 
     /// Only addresses git fetches from, never one that runs a program.

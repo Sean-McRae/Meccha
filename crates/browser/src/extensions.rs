@@ -47,7 +47,22 @@ pub fn from_ours(event: &serde_json::Value) -> bool {
     // Where it was raised; what called that says nothing.
     let raised = frames.into_iter().flatten().chain([details]).filter_map(|at| at.get("url")?.as_str()).find(|url| !url.is_empty());
     let id = raised.and_then(|url| url.strip_prefix("chrome-extension://")).and_then(|rest| rest.split('/').next());
-    id.is_some_and(|id| DEFAULT_EXTENSIONS.iter().any(|ours| ours.id == id))
+    id.is_some_and(|id| DEFAULT_EXTENSIONS.iter().any(|ours| ours.id == id) || LOADED.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|ours| ours == id))
+}
+
+/// The ids Chrome gave the extensions Meccha loaded. One loaded from a folder
+/// is not known by the id it has in the store.
+static LOADED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The id Chrome gives an extension without a key of its own: the first half
+/// of the SHA-256 of its path, in the letters a to p.
+fn id_of_folder(dir: &Path) -> String {
+    #[cfg(windows)]
+    let path: Vec<u8> = std::os::windows::ffi::OsStrExt::encode_wide(dir.as_os_str()).flat_map(u16::to_le_bytes).collect();
+    #[cfg(not(windows))]
+    let path = dir.as_os_str().as_encoded_bytes().to_vec();
+    let hash = ring::digest::digest(&ring::digest::SHA256, &path);
+    hash.as_ref()[..16].iter().flat_map(|b| [b >> 4, b & 15]).map(|half| (b'a' + half) as char).collect()
 }
 
 /// The CRX download URL browser-use uses for `id`.
@@ -86,6 +101,8 @@ pub fn extension_args(dirs: &[PathBuf]) -> Vec<String> {
     if !dirs.is_empty() {
         let joined: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
         args.push(format!("--load-extension={}", joined.join(",")));
+        // Lets Meccha, and nobody else, have them run in places of their own.
+        args.push("--enable-unsafe-extension-debugging".into());
     }
     args
 }
@@ -123,6 +140,15 @@ pub async fn ensure_default_extensions(cache: &Path) -> Vec<PathBuf> {
             }
         };
         if ready && manifest_v3(&dir, ext.name) {
+            // Chrome goes by the path as given or by the real one.
+            let ids = [Some(dir.clone()), dir.canonicalize().ok()].into_iter().flatten().map(|dir| id_of_folder(&dir));
+            let mut loaded = LOADED.lock().unwrap_or_else(|p| p.into_inner());
+            for id in ids {
+                if !loaded.contains(&id) {
+                    loaded.push(id);
+                }
+            }
+            drop(loaded);
             out.push(dir);
         }
     }
@@ -290,10 +316,18 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_has_the_id_chrome_gives_it() {
+        let dir = Path::new("/home/x/.config/browseruse/extensions/ddkjiahejlhfcafbddmgiahcphecmpfh");
+        assert_eq!(id_of_folder(dir), "kbhkjpnnanlmjpojfejieogoinefpich");
+        LOADED.lock().unwrap().push(id_of_folder(dir));
+        assert!(from_ours(&serde_json::json!({"exceptionDetails": {"url": "chrome-extension://kbhkjpnnanlmjpojfejieogoinefpich/js/a.js"}})));
+    }
+
+    #[test]
     fn args_and_urls() {
         assert_eq!(extension_args(&[]).len(), 4);
         let a = extension_args(&[PathBuf::from("/a"), PathBuf::from("/b")]);
-        assert_eq!(a.last().unwrap(), "--load-extension=/a,/b");
+        assert!(a.iter().any(|arg| arg == "--load-extension=/a,/b"));
         assert!(crx_url("abc").ends_with("x=id%3Dabc%26uc"));
     }
 

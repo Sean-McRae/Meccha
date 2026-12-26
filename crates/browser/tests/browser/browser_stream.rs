@@ -399,6 +399,19 @@ impl WsClient {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_can_draw_in_3d() {
+    let Some(env) = Env::new().await else { return };
+    env.goto(&env.url("white.html")).await;
+    let got = env
+        .js("(() => { const g = document.createElement('canvas').getContext('webgl2'); if (!g) return 'no 3D'; \
+             g.clearColor(1, 0, 0, 1); g.clear(g.COLOR_BUFFER_BIT); const p = new Uint8Array(4); \
+             g.readPixels(0, 0, 1, 1, g.RGBA, g.UNSIGNED_BYTE, p); return [...p].join() })()")
+        .await;
+    assert_eq!(got, json!("255,0,0,255"));
+    env.done().await;
+}
+
 // ---------------------------------------------------------------------------
 // test_stream
 
@@ -441,6 +454,9 @@ async fn stream_socket_ops_ping_wait_change_and_freshness() {
     assert!(p["ts"].is_number() && p["frame"].as_u64() >= Some(1) && p["age_ms"].as_f64() >= Some(0.0), "{p}");
 
     // test_stream_wait_change_wakes_on_repaint_and_times_out_when_static
+    // Chrome draws the frame inside this page some milliseconds after the rest.
+    let drawn = c.op(json!({"op": "wait_stable", "quiet_ms": 300})).await;
+    assert_eq!(drawn["stable"], json!(true), "{drawn}");
     let base = c.op(json!({"op": "region", "x": 0, "y": 0, "w": 200, "h": 200})).await;
     let hash = base["hash"].clone();
     let quiet = c
@@ -585,9 +601,11 @@ async fn motion_finds_the_sprite_and_flags_full_repaints() {
         s.frame().unwrap();
         std::thread::sleep(Duration::from_millis(200));
         let mut hits = 0;
+        let mut seen = Vec::new();
         for _ in 0..5 {
             let sp = sprite();
             let m = s.motion(Map::new()).unwrap();
+            seen.push(format!("sprite {sp}, seen {:?}, now {}", m, sprite()));
             assert_eq!(m["ok"], json!(true), "{m:?}");
             assert_eq!(m["scrolling"], json!(false));
             assert!(m["dt_ms"].as_f64().unwrap() >= 0.0);
@@ -609,7 +627,7 @@ async fn motion_finds_the_sprite_and_flags_full_repaints() {
             );
             std::thread::sleep(Duration::from_millis(100));
         }
-        assert!(hits >= 4, "{hits}");
+        assert!(hits >= 4, "{hits}: {seen:#?}");
         let quiet = s
             .motion(json!({"x": 0, "y": 0, "w": 1280, "h": 300}).as_object().unwrap().clone())
             .unwrap();
@@ -1000,7 +1018,15 @@ document.body.appendChild(s); let i = 0; \
             let want = if i % 2 == 0 { [255u8, 0, 0] } else { [0, 160, 0] };
             env.js(&format!("document.body.style.background = 'rgb({},{},{})'; 0", want[0], want[1], want[2]))
                 .await;
-            let (jpeg, stamp) = stream::frame_capture(&env.state).await.expect("a frame");
+            let asked = Instant::now();
+            let Some((jpeg, stamp)) = stream::frame_capture(&env.state).await else {
+                wrong.push(format!("animated {animated} slowdown {slowdown} #{i}: no frame after {} ms", asked.elapsed().as_millis()));
+                continue;
+            };
+            // Chrome on Windows once took a second for each of these.
+            if cfg!(windows) && asked.elapsed() > Duration::from_millis(500) {
+                wrong.push(format!("animated {animated} slowdown {slowdown} #{i}: only after {} ms", asked.elapsed().as_millis()));
+            }
             let got = image::load_from_memory(&jpeg).unwrap().to_rgb8().get_pixel(640, 700).0;
             if (0..3).any(|c| got[c].abs_diff(want[c]) > 40) {
                 wrong.push(format!("animated {animated} slowdown {slowdown} #{i}: {got:?}, not {want:?} ({stamp})"));

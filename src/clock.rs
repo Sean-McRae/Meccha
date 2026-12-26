@@ -216,6 +216,13 @@ fn of_this_run() -> Option<Limit> {
 }
 
 /// The nearest end among the `timeout` commands above this process.
+#[cfg(not(unix))]
+fn under_timeout() -> Option<Limit> {
+    None
+}
+
+/// The nearest end among the `timeout` commands above this process.
+#[cfg(unix)]
 fn under_timeout() -> Option<Limit> {
     let up: f64 = std::fs::read_to_string("/proc/uptime").ok()?.split_whitespace().next()?.parse().ok()?;
     // SAFETY: asks the system for a constant.
@@ -242,6 +249,7 @@ fn under_timeout() -> Option<Limit> {
 }
 
 /// The time in `timeout [options] TIME command…`.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn timeout_of(words: &[String]) -> Option<Duration> {
     let program = words.first()?.rsplit('/').next()?;
     if !matches!(program, "timeout" | "gtimeout") {
@@ -297,6 +305,13 @@ fn series(root: &Path, files: &[(PathBuf, u64)]) -> Option<Made> {
         *kinds.entry(kind).or_default() += 1;
     }
     kinds.into_iter().max_by_key(|(_, n)| *n).filter(|(_, n)| *n > 1).map(|(kind, count)| Made { kind, count })
+}
+
+/// The files written since `since`, where the work is and in the scratch folder.
+pub fn touched(cwd: &Path, since: SystemTime) -> Vec<PathBuf> {
+    let scratch = crate::permissions::scratch_dir();
+    let dirs: Vec<&Path> = std::iter::once(cwd).chain(scratch.filter(|s| !s.starts_with(cwd))).collect();
+    new_files(&dirs, since).into_iter().map(|f| f.0).collect()
 }
 
 /// What a command made since `since`, where it works and in the scratch

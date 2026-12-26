@@ -451,7 +451,19 @@ async fn mouse_bounds_touch_and_modifiers() {
     assert!(rig.act("viewport_size", json!({"width": 960})).await.unwrap().starts_with("viewport 960x"));
     assert_eq!(rig.js("innerWidth").await, json!(960));
     assert!(rig.act("viewport_size", json!({"width": 0, "height": 5})).await.unwrap_err().to_string().contains("1 or more"));
+    // As a phone: touch, and a page that says nothing of phones laid out
+    // wide and shrunk. A size without it is a computer again.
+    let device = "[matchMedia('(pointer: coarse)').matches, matchMedia('(hover: hover)').matches, navigator.maxTouchPoints].join()";
+    let computer = rig.js(device).await;
+    let set = rig.act("viewport_size", json!({"phone": true})).await.unwrap();
+    assert!(set.starts_with("viewport 390x844 as a phone"), "{set}");
+    assert_eq!(rig.js(device).await, json!("true,false,5"));
+    let tagged = rig.js("!!document.querySelector('meta[name=viewport]')").await == json!(true);
+    assert_eq!(set.contains("% of its size"), !tagged, "{set}");
     rig.act("viewport_size", json!({"width": 1280, "height": 800})).await.unwrap();
+    // Whatever pointer this machine has.
+    let mice = |said: Value| said.as_str().unwrap().rsplit_once(',').unwrap().0.to_string();
+    assert_eq!(mice(rig.js(device).await), mice(computer));
     assert_eq!(rig.act("viewport_size", json!({})).await.unwrap(), vp);
 
     // -- element_bounds (test_element_bounds)
@@ -1355,7 +1367,7 @@ async fn visual_change_screenshot_and_batch() {
     let r2 = rig.act("screenshot", json!({})).await.unwrap();
     assert!(r2.ends_with("_2.png") && r2 != text, "{r2}");
     let r3 = rig.act("screenshot", json!({"file_name": "My Shot"})).await.unwrap();
-    assert!(r3.ends_with("/My-Shot.png"), "{r3}");
+    assert!(r3.replace('\\', "/").ends_with("/My-Shot.png"), "{r3}");
     // A live frame (JPEG) is saved as is, with its age; an explicit .png
     // name gets it re-encoded as a real PNG (the capture package's action fills the slot).
     let jpeg = {
@@ -1376,7 +1388,7 @@ async fn visual_change_screenshot_and_batch() {
     let p4 = r4.strip_prefix("Screenshot saved to ").unwrap().trim_end_matches(" (live frame, 12ms old)");
     assert_eq!(std::fs::read(p4).unwrap(), jpeg);
     let r5 = rig.act("screenshot", json!({"file_name": "frame.png"})).await.unwrap();
-    assert!(r5.ends_with("/frame.png (live frame, 12ms old)"), "{r5}");
+    assert!(r5.replace('\\', "/").ends_with("/frame.png (live frame, 12ms old)"), "{r5}");
     let p5 = r5.strip_prefix("Screenshot saved to ").unwrap().trim_end_matches(" (live frame, 12ms old)");
     let png5 = std::fs::read(p5).unwrap();
     assert!(png5.starts_with(b"\x89PNG"));
