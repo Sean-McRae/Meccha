@@ -78,6 +78,12 @@ impl Runtime {
         }
     }
 
+    /// Characters one result may take when the model asked for that much: a
+    /// tenth of the window, however large it is.
+    pub fn asked_output_limit(&self) -> usize {
+        self.inline_output_limit().max(self.window().saturating_mul(4) / 10)
+    }
+
     /// How much tool output goes into the conversation inline: a share of
     /// the window, smaller on a slow model (each token costs it time).
     pub fn inline_output_limit(&self) -> usize {
@@ -89,6 +95,18 @@ impl Runtime {
     pub fn at_probed_window(mut self) -> Runtime {
         self.context_window = self.provider.models.window(&self.model);
         self
+    }
+
+    /// This runtime as `start` plans it.
+    pub fn planned(&self, start: crate::models::session::SessionStart) -> Runtime {
+        Runtime {
+            server_version: start.server_version,
+            max_tokens: start.max_tokens,
+            context_window: start.plan.window,
+            system_prompt: start.system_prompt,
+            plan: start.plan,
+            ..self.with_cwd(self.cwd.clone(), Vec::new())
+        }
     }
 
     /// A copy of this runtime talking to another provider (`/provider`).

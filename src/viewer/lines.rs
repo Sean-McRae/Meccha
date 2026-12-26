@@ -236,10 +236,21 @@ impl EventBuilder {
 
     fn message(&mut self, message: &Message) {
         let assistant = message.role == "assistant";
-        for block in &message.content {
+        // Marked as the person's, a text that opens with a tag is theirs.
+        let old = message.typed_in_old_log();
+        let typed = message.said.as_deref().map(str::trim).filter(|said| !said.is_empty());
+        for (index, block) in message.content.iter().enumerate() {
             match block {
                 Block::Text { text } => {
                     if text.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some(typed) = old.as_ref().filter(|_| index == 0) {
+                        self.events.push(Event::User(typed.clone()));
+                        continue;
+                    }
+                    if let Some(said) = typed.filter(|said| index == 0 && is_meta_text(text) && (message.is_steer() || text.trim_start().starts_with(said))) {
+                        self.events.push(Event::User(said.to_string()));
                         continue;
                     }
                     if !assistant {
@@ -1047,6 +1058,15 @@ fn result_body(call: &ToolCall, result: &str, ctx: &RenderCtx) -> Vec<String> {
         "TodoWrite" => todo_rows(&call.input, ctx.width, color),
         "Skill" => vec![theme::paint_hex(theme::MUTED, "Loaded skill instructions", color)],
         "Agent" => markdown(&ctx.relative(strip_agent_hint(out)), ctx.width, color),
+        // Each report under what its agent was asked to do.
+        "AgentWait" if out.contains(crate::swarm::REPORT_OPEN) => {
+            let plain = |line: &str| match line.strip_prefix(crate::swarm::REPORT_OPEN).and_then(|rest| rest.split("description=\"").nth(1)) {
+                Some(rest) => format!("**{}**\n", rest.split('"').next().unwrap_or_default()),
+                None => line.to_string(),
+            };
+            let text = out.lines().filter(|l| *l != "</agent-report>").map(plain).collect::<Vec<_>>().join("\n");
+            markdown(&ctx.relative(&text), ctx.width, color)
+        }
         _ if out.trim().is_empty() => vec![theme::paint_hex(theme::MUTED, "(No content)", color)],
         _ => muted_all(out),
     }

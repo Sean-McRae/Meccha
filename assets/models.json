@@ -15,7 +15,7 @@
       "tool_budget_pct": 12
     },
     "reasoning": {
-      "replay": "current_loop",
+      "replay": "until_compaction",
       "inline_tags": [
         [
           "<think>",

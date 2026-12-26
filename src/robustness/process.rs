@@ -203,7 +203,7 @@ async fn symlink_loops_and_unreadable_entries_never_stop_a_search() {
 }
 
 #[tokio::test]
-async fn a_huge_file_is_refused_without_being_read() {
+async fn a_huge_file_that_is_not_text_is_refused_without_being_read() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = test_context(dir.path());
     let big = dir.path().join("big.log");
@@ -212,7 +212,7 @@ async fn a_huge_file_is_refused_without_being_read() {
     // Reading it would cost many seconds of copying zeros.
     let cpu = super::CpuTimer::start();
     let out = execute_tool(&ctx, "Read", &json!({"file_path": big.display().to_string()})).await;
-    assert!(out.is_error && out.output.contains("too large"), "{}", out.output);
+    assert!(out.is_error && out.output.contains("more than this machine has memory for"), "{}", out.output);
     assert!(cpu.spent() < Duration::from_secs(2), "{:?}", cpu.spent());
 }
 

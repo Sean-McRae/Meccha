@@ -515,13 +515,16 @@ impl Drive<'_> {
     async fn wait(&self, call: &Call) -> Outcome {
         let seconds = call.params.get("seconds").and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
         let text = |k: &str| call.params.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        // All agents share the browser, one call at a time: a longer wait is
+        // several, and the answer says so.
+        let more = if seconds.is_some_and(|s| s > 30.0) { ", the longest at once so that other agents get their turn; call wait again to go on" } else { "" };
         let (want, gone) = match (text("for"), text("gone")) {
             (Some(t), _) => (t, false),
             (None, Some(t)) => (t, true),
             _ => {
                 let s = seconds.unwrap_or(3.0).clamp(0.0, 30.0);
                 tokio::time::sleep(Duration::from_secs_f64(s)).await;
-                return Outcome::done(format!("Waited {s} s"));
+                return Outcome::done(format!("Waited {s} s{more}"));
             }
         };
         let limit = seconds.unwrap_or(10.0).clamp(0.0, 30.0);
@@ -533,7 +536,7 @@ impl Drive<'_> {
                 return Outcome::done(format!("\"{want}\" {} after {s:.1} s", if gone { "went" } else { "appeared" }));
             }
             if s >= limit {
-                return Outcome::failed(format!("\"{want}\" {} within {limit} s", if gone { "did not go" } else { "did not appear" }));
+                return Outcome::failed(format!("\"{want}\" {} within {limit} s{more}", if gone { "did not go" } else { "did not appear" }));
             }
             let Ok(page) = self.focused().await else {
                 return Outcome::failed("the tab is gone");

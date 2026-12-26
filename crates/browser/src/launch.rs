@@ -234,6 +234,8 @@ pub enum ProfileMode {
     /// ([`super::kept`]); else a fresh directory per launch, removed at
     /// shutdown.
     Temporary,
+    /// A fresh directory per launch whatever is kept: signed in nowhere.
+    Fresh,
 }
 
 /// An upstream proxy (`--proxy-server`). Credentials are carried for the
@@ -842,10 +844,10 @@ pub fn prepare_profile(mode: &ProfileMode) -> Result<ProfileDir> {
                 owned: false,
             })
         }
-        ProfileMode::Temporary => {
+        ProfileMode::Temporary | ProfileMode::Fresh => {
             sweep_orphan_profiles(&std::env::temp_dir());
             sweep_old_data(&std::env::temp_dir(), DATA_KEPT);
-            if let Some(path) = super::kept::profile() {
+            if let Some(path) = super::kept::profile().filter(|_| *mode != ProfileMode::Fresh) {
                 return Ok(ProfileDir { path, owned: false });
             }
             // mkdtemp-style: 8 characters of [a-z0-9_], mode 0700.
