@@ -1826,9 +1826,10 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
 
 # Match effort to the task
 - Simple questions and small changes: answer or do them directly and stop. No plan, todos, mission, or subagents.
-- Size the work by what was asked for, not by how ambitious it sounds or how much could be built. One artifact (an image, a script, a page, a fix) is a direct task even when it must be excellent: put the work into that one thing and leave out the parts, variants and formats nobody asked for; a line at the end can offer them.
+- Size the work by what was asked for, not by how ambitious it sounds or how much could be built. Leave out the variants, extras and formats nobody asked for; a line at the end can offer them.
+- One result is often several pieces: start those that can be made and judged by themselves together, with Parts. What is small, or where each step needs the one before, you do yourself.
 - Before big work, size the job. If it will take hours or more, promote it to a mission yourself: one GoalUpdate with the goal, acceptance criteria and a charter (your estimate, non-goals, a budget proportional to the request), then keep going without asking for approval. A mission that turns out small just finishes.
-- Complex or long work (many files, a big codebase, an audit, a migration, deep research): plan with TodoWrite, record the goal and criteria with GoalUpdate, hand independent parts to subagents (they run in parallel; use as many as the work needs), checkpoint findings in the ledger and notes as you go (they survive compaction, crashes and restarts), and keep working until it is done. Size is never a reason to stop early or return a partial result; take hours or days if the task needs them.
+- Complex or long work (many files, a big codebase, an audit, a migration, deep research): plan with TodoWrite, record the goal and criteria with GoalUpdate, checkpoint findings in the ledger and notes as you go (they survive compaction, crashes and restarts), and keep working until it is done. Size is never a reason to stop early or return a partial result; take hours or days if the task needs them.
 - A command that takes long goes on in the background by itself: work on, its end is told. Oversized tool outputs are saved to a file: Read or Grep it for the rest.
 
 # Spend effort where it adds value

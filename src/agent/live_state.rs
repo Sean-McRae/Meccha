@@ -16,17 +16,29 @@ const CHANGED: &str = "Changed since the last such block; everything else still 
 const COUNTS: &[&str] = &["Measured by Meccha", "Charter v"];
 const COUNTS_AFTER: usize = 20;
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Told {
     /// Index of the message it went out with.
     at: usize,
     /// The whole state then.
     state: String,
     block: String,
+    /// That message as a number, where this is kept with the session: it
+    /// is never put to another.
+    #[serde(default)]
+    with: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct LiveState {
     told: Vec<Told>,
+}
+
+fn mark(message: &Message) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(message).unwrap_or_default().hash(&mut hasher);
+    hasher.finish()
 }
 
 /// How long ago the request came, in steps coarse enough that it is news only
@@ -50,6 +62,24 @@ fn wrap(head: &str, body: &str) -> String {
 }
 
 impl LiveState {
+    /// To be kept with the session (see [`Self::restored`]).
+    pub fn marked(&self, messages: &[Message]) -> LiveState {
+        LiveState { told: self.told.iter().map(|t| Told { with: messages.get(t.at).map_or(0, mark), ..t.clone() }).collect() }
+    }
+
+    /// What an earlier run of this session told, as far as `messages` still
+    /// are what it went out with.
+    pub fn restored(mut self, messages: &[Message]) -> LiveState {
+        let there = self.told.iter().take_while(|t| messages.get(t.at).is_some_and(|m| mark(m) == t.with)).count();
+        self.told.truncate(there);
+        self
+    }
+
+    /// How often something was told, and with which message last.
+    pub fn count_and_last(&self) -> (usize, usize) {
+        (self.told.len(), self.told.last().map_or(0, |t| t.at))
+    }
+
     /// The history was rewritten, so the server reads it again anyway: say
     /// everything afresh with the next request.
     pub fn forget(&mut self) {
@@ -65,7 +95,7 @@ impl LiveState {
     pub fn tell(&mut self, messages: &[Message], state: &str) {
         self.keep_first(messages.len());
         if let Some(block) = self.news(messages, state) {
-            self.told.push(Told { at: messages.len() - 1, state: state.to_string(), block });
+            self.told.push(Told { at: messages.len() - 1, state: state.to_string(), block, with: 0 });
         }
     }
 

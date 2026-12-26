@@ -48,6 +48,10 @@ pub struct LedgerEntry {
     /// Exponential moving averages.
     pub generation_tps: Option<f64>,
     pub prefill_tps: Option<f64>,
+    /// The same two when this session last wrote them down: what is measured
+    /// next goes on from there.
+    #[serde(skip)]
+    pub before: (Option<f64>, Option<f64>),
     /// Replies the generation rate was measured on.
     pub rate_samples: u64,
     pub token_ratio: Option<f64>,
@@ -79,7 +83,7 @@ fn ema(old: Option<f64>, new: Option<f64>) -> Option<f64> {
 
 impl LedgerEntry {
     pub fn is_empty(&self) -> bool {
-        let blank = LedgerEntry { server: self.server.clone(), model: self.model.clone(), template_hash: self.template_hash.clone(), ..Default::default() };
+        let blank = LedgerEntry { server: self.server.clone(), model: self.model.clone(), template_hash: self.template_hash.clone(), before: self.before, ..Default::default() };
         *self == blank
     }
 
@@ -124,8 +128,24 @@ impl LedgerEntry {
     pub fn record_rate(&mut self, generation_tps: Option<f64>, prefill_tps: Option<f64>) {
         let generation_tps = generation_tps.filter(|v| v.is_finite() && *v > 0.0);
         self.rate_samples += generation_tps.is_some() as u64;
-        self.generation_tps = ema(self.generation_tps, generation_tps);
-        self.prefill_tps = ema(self.prefill_tps, prefill_tps.filter(|v| v.is_finite() && *v > 0.0));
+        let prefill_tps = prefill_tps.filter(|v| v.is_finite() && *v > 0.0);
+        if generation_tps.is_some() {
+            self.generation_tps = ema(self.generation_tps.or(self.before.0), generation_tps);
+        }
+        if prefill_tps.is_some() {
+            self.prefill_tps = ema(self.prefill_tps.or(self.before.1), prefill_tps);
+        }
+    }
+
+    /// Tokens a second the server read in this session.
+    pub fn reading(&self) -> Option<f64> {
+        self.prefill_tps.or(self.before.1)
+    }
+
+    /// What is to be written down now; what comes next is counted anew.
+    pub fn take(&mut self) -> LedgerEntry {
+        let next = LedgerEntry { server: self.server.clone(), model: self.model.clone(), before: (self.generation_tps.or(self.before.0), self.reading()), ..Default::default() };
+        std::mem::replace(self, next)
     }
 
     pub fn record_line(&mut self, rate: f64) {

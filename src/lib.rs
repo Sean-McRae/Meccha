@@ -56,6 +56,7 @@ pub mod textcalls;
 pub mod finish;
 pub mod page;
 pub mod panel;
+pub mod parts;
 pub mod presence;
 #[cfg(test)]
 mod perf_tests;

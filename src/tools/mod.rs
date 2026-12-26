@@ -10,6 +10,7 @@ pub mod computer;
 pub mod context_tools;
 pub mod fs_tools;
 pub mod generate;
+pub(crate) mod known;
 pub mod monitor;
 mod office;
 pub mod pages;
@@ -25,6 +26,7 @@ pub mod so_far;
 pub mod solid;
 pub mod stops;
 pub mod terminal;
+pub(crate) mod then;
 pub mod watch;
 pub mod web;
 pub mod worktree;
@@ -1707,6 +1709,7 @@ fn handle_task_stop(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         return ToolOutcome::ok(text);
     }
     if let Some(description) = ctx.state.background_agents.stop(id) {
+        crate::parts::dropped(ctx, id);
         agent::announce_stopped_subagent(ctx, id, &description);
         return ToolOutcome::ok(format!("Stopped background agent {id} ({description})."));
     }
@@ -1948,7 +1951,8 @@ fn core_tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string", "description": "File path to write."},
-                    "content": {"type": "string", "description": "Full file content."}
+                    "content": {"type": "string", "description": "Full file content."},
+                    "then": {"type": "string", "description": then::ABOUT}
                 },
                 "required": ["file_path", "content"]
             }),
@@ -1962,7 +1966,8 @@ fn core_tool_defs() -> Vec<ToolDef> {
                     "file_path": {"type": "string"},
                     "old_string": {"type": "string", "description": "Exact text to replace."},
                     "new_string": {"type": "string", "description": "Replacement text."},
-                    "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false)."}
+                    "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false)."},
+                    "then": {"type": "string", "description": then::ABOUT}
                 },
                 "required": ["file_path", "old_string", "new_string"]
             }),
@@ -1986,7 +1991,8 @@ fn core_tool_defs() -> Vec<ToolDef> {
                             },
                             "required": ["old_string", "new_string"]
                         }
-                    }
+                    },
+                    "then": {"type": "string", "description": then::ABOUT}
                 },
                 "required": ["file_path", "edits"]
             }),

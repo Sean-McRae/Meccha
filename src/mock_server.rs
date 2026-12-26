@@ -331,6 +331,8 @@ impl MockServer {
         let (ro, pa) = (routes.clone(), paths.clone());
         let side = Arc::new(Mutex::new(vec![
             ("pre-registered audit plan".to_string(), Reply::Text("PLAN:\n- none | expect: nothing pre-registered".to_string())),
+            // A test about parts puts its own answer first.
+            ("which pieces of it can be made at the same time".to_string(), Reply::Text(r#"{"pieces": []}"#.to_string())),
             (crate::autonomy::rubric::MARKER.to_string(), Reply::Text("RUBRIC:\n".to_string())),
         ]));
         let side_hits = Arc::new(AtomicUsize::new(0));
