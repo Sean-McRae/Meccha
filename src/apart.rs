@@ -143,14 +143,6 @@ impl Apart {
         Apart { methods: Vec::new(), told: BTreeSet::new(), started, took: None, checked: None, pending: None, beside: None }
     }
 
-    /// Before a new request: an account that was begun belongs to the work of
-    /// an earlier one. Its time and what was told then say nothing about this.
-    pub fn next_request(held: &mut Option<Apart>) {
-        if held.as_ref().is_some_and(|a| a.took.is_some() || a.checked.is_some() || a.beside.is_some()) {
-            *held = None;
-        }
-    }
-
     /// Whether to look again. Raising the work may take as long as making it
     /// did: a small thing stays quick, a large one gets its depth. And only
     /// what was changed since is looked at again.

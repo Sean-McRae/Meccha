@@ -738,6 +738,7 @@ Hook output handling:
   - `decision: "block"` + optional `reason`.
   - `continue: false` + optional `stopReason`: stops the turn (also blocks `PreToolUse`/`UserPromptSubmit`/`Stop`).
   - `additionalContext`: injected into the tool result (for tool hooks) or prompt/system context (for prompt/session hooks).
+  - `pictures`: files (paths, from the working folder) the model gets to see after the batch. `PostToolBatch` command hooks only: a hook can run what was just written and show what came out.
   - `hookSpecificOutput.permissionDecision`: `allow`, `deny`, or `ask`; `hookSpecificOutput.permissionDecisionReason`.
   - `hookSpecificOutput.updatedInput`: replaces tool input before permission checks/execution.
   - `hookSpecificOutput.additionalContext`: same as top-level `additionalContext`. `additionalContext` is also accepted at the top level.

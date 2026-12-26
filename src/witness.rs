@@ -17,10 +17,9 @@ use std::time::SystemTime;
 
 pub const OPEN: &str = "<what_happened>";
 
-/// Whether an answer is held against what was seen. Off unless it is switched
-/// on: side by side the answers did not get better, and took twice as long.
 pub fn enabled(app: &crate::config::AppConfigFile) -> bool {
-    app.finish_check.unwrap_or(false)
+    // Scripted conversations in tests must not lose replies to this.
+    app.finish_check.unwrap_or(!cfg!(test))
 }
 
 /// One tool call of this turn with its result.

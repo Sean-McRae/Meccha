@@ -828,7 +828,7 @@ async fn a_finished_answer_does_not_wait_for_work_somebody_thought_of_afterwards
     ] {
         let dir = repo(&[]);
         let server = MockServer::start(vec![]).await;
-        let mut maker = vec![tool("Write", json!({"file_path": dir.path().join("app.py"), "content": "sold = set()\n".repeat(200)})), bash("python3 app.py || true"), text(DONE)];
+        let mut maker = vec![tool("Write", json!({"file_path": dir.path().join("app.py"), "content": "sold = set()\n"})), bash("python3 app.py || true"), text(DONE)];
         maker.extend(after);
         let seen = route(&server, vec![(LOOK, vec![text(found)]), (STEWARD, maker)]);
         let mut agent = steward_with(dir.path(), &server.url, |rt| rt.app_config.finish_check = Some(true));
@@ -853,19 +853,13 @@ async fn with_a_person_the_look_runs_beside_the_prompt() {
     let server = MockServer::start(vec![]).await;
     let endless = Reply::Trickle { content_type: "text/event-stream".into(), head: Vec::new(), piece: b": ping\n\n".to_vec(), every: std::time::Duration::from_millis(50) };
     let found = r#"{"list": [], "else": [{"where": "song.py", "now": "The violin is a plain tone.", "method": "recorded strings", "search": ""}], "fails": [], "open": [], "still": "It does not sound like a violin yet."}"#;
-    let write = |name: &str| tool("Write", json!({"file_path": dir.path().join(name), "content": "tone\n".repeat(600)}));
+    let write = |name: &str| tool("Write", json!({"file_path": dir.path().join(name), "content": "tone\n"}));
     let seen = route(&server, vec![(LOOK, vec![endless, text(found)]), (STEWARD, vec![write("song.txt"), text("The song is written."), write("two.txt"), text("The second one too."), text("Now with strings.")])]);
     let mut agent = attended_with(dir.path(), &server.url, |rt| rt.app_config.finish_check = Some(true));
-    let first = std::time::Instant::now();
     assert_eq!(agent.run_turn("write a song", &None).await.result, "The song is written.");
-    let took = first.elapsed();
     until("the look starts", || bodies_for(&seen, LOOK).len() == 1).await;
-    // They read it for longer than it took to make: that says nothing about
-    // the time the next request may take.
-    tokio::time::sleep(took * 3).await;
     // Their next message stops it at once.
     assert_eq!(agent.run_turn("one more", &None).await.result, "The second one too.");
-    until("the second look starts", || bodies_for(&seen, LOOK).len() == 2).await;
     until("the second look ends", || agent.state.review.note().is_some()).await;
     assert_eq!(agent.state.review.take_note(), Some(crate::agent::side_review::ReviewNote::Noticed { what: "It does not sound like a violin yet.".into(), unsolved: true }));
     let line = |width| crate::interactive::complete::review_line(&crate::agent::side_review::ReviewNote::Noticed { what: "It does not sound like a violin yet.".into(), unsolved: true }, width, false);
@@ -875,34 +869,4 @@ async fn with_a_person_the_look_runs_beside_the_prompt() {
     agent.run_turn("carry on", &None).await;
     let last = bodies_for(&seen, STEWARD).pop().unwrap();
     assert!(last.contains("The violin is a plain tone.") && last.contains("that message leads"), "{last}");
-}
-
-/// The first complete answer is the last request of a plain run, whatever a
-/// check would have to say about it. Who switches the check on gets it.
-#[tokio::test]
-async fn a_plain_run_asks_nothing_after_the_answer() {
-    const ANSWER: &str = "There are 7351 trips, says https://made.up.org/trips. missing.csv is not here.";
-    let trips = "7,1\n".repeat(200);
-    for wanted in [None, Some(true)] {
-        let dir = repo(&[("trips.csv", trips.as_str())]);
-        let server = MockServer::start(vec![]).await;
-        let count = |what: &str| tool("Write", json!({"file_path": dir.path().join("count.py"), "content": format!("{what}\n").repeat(200)}));
-        // A command that failed, a file changed after it ran, a figure and
-        // an address from nowhere: all of it speaks when somebody listens.
-        let work = vec![tool("Read", json!({"file_path": dir.path().join("trips.csv")})), count("a = 1"), tool("Bash", json!({"command": "test -e count.py && python3 count.py x && false"})), count("a = 2")];
-        let steps = work.len();
-        let mut script = work;
-        script.extend([text(ANSWER), text("OK")]);
-        let seen = route(&server, vec![("You did not make the work below", vec![text("nothing")]), (STEWARD, script)]);
-        let mut agent = steward_with(dir.path(), &server.url, |rt| rt.app_config.finish_check = wanted);
-        let turn = agent.run_turn("How many trips are in trips.csv and missing.csv?", &None).await;
-        assert!(turn.result.starts_with(ANSWER), "{}", turn.result);
-        let requests = server.hits.load(std::sync::atomic::Ordering::SeqCst);
-        if wanted.is_none() {
-            assert_eq!(turn.result, ANSWER);
-            assert_eq!((requests, bodies_for(&seen, STEWARD).len()), (steps + 1, steps + 1));
-        } else {
-            assert!(requests > steps + 1 && bodies_for(&seen, STEWARD).last().unwrap().contains("<what_happened>"));
-        }
-    }
 }

@@ -3071,6 +3071,12 @@ impl Agent {
                 text: format!("<post_tool_batch>\n{}\n</post_tool_batch>", batch_context.join("\n\n")),
             });
         }
+        for picture in &batch.pictures {
+            match crate::tools::browser::image_block(picture) {
+                Ok(block) => result_blocks.push(block),
+                Err(why) => self.emit_tx(tx, AgentEvent::Notice(format!("Hook warning: {why}"))),
+            }
+        }
         result_blocks
     }
 
@@ -3257,8 +3263,6 @@ impl Agent {
         let mut method_used = None;
         let mut looking: Option<crate::first_look::Looking> = None;
         if self.depth == 0 && !prompt.trim_start().starts_with('<') {
-            // With or without a first look.
-            crate::apart::Apart::next_request(&mut self.state.apart.lock().unwrap());
             // How similar work went well before, once.
             if self.runtime.loaded.settings.memory.limits().keep_methods {
                 if let Some(method) = crate::memory::methods::find(&crate::memory::methods::root(&self.runtime.config_dir), prompt) {
@@ -3322,7 +3326,9 @@ impl Agent {
         let mut subtype = "success".to_string();
         let mut stop_reason: Option<String> = None;
         let mut reviewed_this_turn = false;
-        let mut rounds = Some(crate::judge::Rounds::after(shown_before));
+        // One switch for all that looks at an answer before it is handed over.
+        let judged = self.runtime.app_config.finish_check != Some(false);
+        let mut rounds = judged.then(|| crate::judge::Rounds::after(shown_before));
         let mut judging: Option<crate::judge::Judging> = None;
         let mut watching: Option<crate::apart::Beside> = None;
         // What was seen and said at a finish, and the answer it was about.
@@ -6826,6 +6832,32 @@ pub(crate) mod tests {
         agent.run_turn("now a page", &None).await;
         let said: Vec<&str> = agent.messages.iter().flat_map(|m| &m.content).filter_map(|b| match b { Block::ToolResult { content, .. } if content.contains("not opened yet") => Some(content.as_str()), _ => None }).collect();
         assert!(said.len() == 1 && said[0].ends_with("Written and not opened yet: index.html, a.js, b.js, c.js."), "{said:?}");
+    }
+
+    #[tokio::test]
+    async fn with_the_finish_check_off_nobody_judges_the_picture_either() {
+        let mut asked = Vec::new();
+        for on in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let picture = |name: &str, ink: u8| image::RgbImage::from_fn(400, 300, |x, y| image::Rgb([if x / 9 % 2 == 0 { ink } else { 200 }, y as u8, 90])).save(dir.path().join(name)).unwrap();
+            let real = ["r1.png", "r2.png", "r3.png", "r4.png"];
+            for (at, name) in real.iter().enumerate() {
+                picture(name, 40 + at as u8 * 9);
+            }
+            // The turn makes a new version: one that was judged before is not judged again.
+            picture("next.png", 130);
+            let mut script = vec![Reply::Tool { name: "Bash".into(), input: json!({"command": "cp next.png out.png"}) }];
+            script.extend((0..6).map(|_| Reply::Text("Here it is.".into())));
+            let server = MockServer::start(script).await;
+            let mut agent = agent_with(dir.path(), &server.url, 200_000, |runtime| runtime.app_config.finish_check = Some(on));
+            *agent.state.held.lock().unwrap() = Some(crate::judge::Held::new("rooms", real.iter().map(|name| dir.path().join(name)).collect(), true));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            picture("out.png", 90);
+            agent.state.held.lock().unwrap().as_mut().unwrap().note(&dir.path().join("out.png"));
+            agent.run_turn("make a room", &None).await;
+            asked.push(server.bodies.lock().unwrap().len());
+        }
+        assert!(asked[0] > 2 && asked[1] == 2, "{asked:?}");
     }
 
     #[tokio::test]

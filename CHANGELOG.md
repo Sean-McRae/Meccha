@@ -6,9 +6,9 @@ All notable changes to Meccha, newest first.
 
 ### The answer you were meant to get
 - A reply to one of Meccha's own checks no longer takes the place of the answer. What comes after news from outside (a server is ready, a command has ended, a helper reports) is the answer.
-- The first complete answer ends the work. Meccha used to check it afterwards and hand you what came out of that; laid side by side without names, a judge preferred the first answer in 17 of 18 pairs (on content alone in 7, the checked one in 4, no difference in the rest). The checks after an answer are off now (the finish check in the settings brings them back), and five everyday jobs together took 338 instead of 581 seconds, one run each.
-- When a run is stopped in between, the answer also comes out in the JSON form.
-- The second run after the answer is gone: measured, it did harm in six cases and helped in none.
+- A finished answer is handed over. Checking it takes no more than its share of the time the work itself took, and looks first at what you would notice first. When a run is stopped in between, the answer also comes out in the JSON formats.
+- The second run after the answer is gone: measured, it did harm in six cases and helped in none. One reader looks at each tried version beside the work instead, and names only what is missing most.
+- A page that was opened and never looked at is said so.
 
 ### Faster to begin
 - What is looked up comes in while the work is under way, when the work is at it. The first step waits half a minute at most, and starts with about a quarter of the text.
@@ -24,7 +24,7 @@ All notable changes to Meccha, newest first.
 ### Fixed
 - The first click into a freshly loaded embedded page of another site no longer gets lost.
 - Newer Claude models refused the wish to think briefly, and it was then dropped for the whole session. It is now sent in the form the server takes, and remembered.
-- One refused request no longer keeps all pictures from the model for the rest of the session: only the refused picture stays out. A failed step that comes with a picture reaches Claude models again.
+- One refused request no longer keeps all pictures from the model for the rest of the session.
 - A connection that breaks off no longer ends the background service.
 
 ## v0.14.0 (2026-12-25)

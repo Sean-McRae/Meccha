@@ -17,6 +17,8 @@ pub struct HookOutcome {
     pub reason: Option<String>,
     pub updated_input: Option<Value>,
     pub additional_context: Vec<String>,
+    /// Files a command hook wants the model to see, in its order.
+    pub pictures: Vec<PathBuf>,
     pub system_messages: Vec<String>,
     pub permission_decision: Option<String>,
     pub warnings: Vec<String>,
@@ -170,6 +172,11 @@ impl HookEngine {
                 match run_command_hook(command, action, &input, &self.cwd, timeout).await {
                     Ok((exit_code, stdout, stderr)) => {
                         merge_output(&mut outcome, event, exit_code, &stdout, &stderr);
+                        // Only a command here names files of this machine; an
+                        // answer from the network does not.
+                        if exit_code == 0 {
+                            outcome.pictures.extend(named_pictures(&stdout, &self.cwd));
+                        }
                     }
                     Err(err) => {
                         outcome.warnings.push(format!("hook for {event} failed to run: {err}"));
@@ -179,6 +186,13 @@ impl HookEngine {
         }
         outcome
     }
+}
+
+/// The files under `pictures` in a hook's answer.
+fn named_pictures(stdout: &str, cwd: &Path) -> Vec<PathBuf> {
+    let Ok(value) = serde_json::from_str::<Value>(stdout.trim()) else { return Vec::new() };
+    let named = value.get("pictures").or_else(|| value.pointer("/hookSpecificOutput/pictures"));
+    named.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(|name| cwd.join(name)).collect()
 }
 
 fn merge_output(outcome: &mut HookOutcome, event: &str, exit_code: i32, stdout: &str, stderr: &str) {
@@ -379,6 +393,16 @@ mod tests {
             .await;
         assert!(outcome.denied());
         assert_eq!(outcome.denial_reason(), "no rm file");
+    }
+
+    #[tokio::test]
+    async fn a_command_hook_names_pictures_for_the_model_and_plain_text_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook = |say: &str| HookEngine::new(HashMap::from([("PostToolBatch".into(), vec![HookMatcher { matcher: None, hooks: vec![HookAction { command: Some(format!("echo '{say}'")), ..Default::default() }] }])]), dir.path().to_path_buf(), false);
+        let shown = hook(r#"{"additionalContext": "two", "pictures": ["now.png", "/r/real.png"]}"#).run("PostToolBatch", "s", "default", &json!({}), None).await;
+        assert_eq!(shown.pictures, [dir.path().join("now.png"), PathBuf::from("/r/real.png")]);
+        assert_eq!(shown.additional_context, ["two"]);
+        assert!(hook("pictures: now.png").run("PostToolBatch", "s", "default", &json!({}), None).await.pictures.is_empty());
     }
 
     #[tokio::test]

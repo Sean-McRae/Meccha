@@ -473,8 +473,8 @@ pub struct AppConfigFile {
     /// (`crate::first_look`); on unless set to false.
     #[serde(rename = "lookFirst", default, skip_serializing_if = "Option::is_none")]
     pub look_first: Option<bool>,
-    /// Hold a finish against what was seen to happen (`crate::witness`); off
-    /// unless set to true.
+    /// Hold a finish against what was seen to happen (`crate::witness`) and a
+    /// picture against the real ones (`crate::judge`); on unless set to false.
     #[serde(rename = "finishCheck", default, skip_serializing_if = "Option::is_none")]
     pub finish_check: Option<bool>,
     /// Voice (`crate::dictate::Settings`: on, microphone, language, send,
