@@ -262,16 +262,23 @@ pub enum Block {
     },
 }
 
-/// The newest images are always sent. Older ones stay too, so the prompt
-/// keeps the bytes the server has read, until they are worth dropping: then
-/// all but the newest go at once (see [`attached_images`]). A dropped image
-/// becomes a line of text naming it, so the model can Read it again.
-pub const MAX_ATTACHED_IMAGES: usize = 3;
-/// How much the older ones may add at most: a sixteenth of the window, and
-/// this much in a request. On a slow line the agent lets them go sooner, when
-/// that pays (see [`ProviderClient::older_pictures`]).
-const OLDER_IMAGE_BYTES: usize = 8 * 1024 * 1024;
-const OLDER_IMAGES: usize = 12;
+/// Pictures stay in the request while they fit: a quarter of the model's
+/// window (`shape::Render::image_tokens`), and what one request can carry.
+/// Then the agent makes the older ones smaller, and the oldest go where that
+/// is not enough, down to three quarters of the room, so it happens seldom: each time
+/// the server reads the prompt anew from there. On a slow line it does so
+/// sooner, when that pays (see [`ProviderClient::older_pictures`]).
+const IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const IMAGES: usize = 96;
+/// Servers take more than twenty in one request only if none is larger.
+const IMAGES_WITH_LARGE: usize = 20;
+const LARGE_SIDE: u32 = 2_000;
+/// So many of the newest a server gets that refused more, and stay where
+/// older ones cost too much on the line.
+pub const FEW_IMAGES: usize = 3;
+/// What an older picture costs once room is short: about 600 pixels each way,
+/// where the writing of a page can still be read.
+const SMALL_TOKENS: usize = 500;
 /// The pictures the work started with (the person's own, or the real thing
 /// it is held against) stay in sight to the end. Dropping one would also
 /// make the server read everything after it again: over a minute, measured.
@@ -316,101 +323,288 @@ fn takes_no_pictures(refusal: &str) -> bool {
         && !has(&["format", "size", "large", "dimension", "exceed", "pixel", "mime", "media type", "media_type", "image/"])
 }
 
-/// Whether each `Block::Image` in `messages`, in order, is sent with its
-/// pixels. Depends only on the images up to each cut, so one more image
-/// never brings back or drops an earlier one unless a cut is due.
-fn attached_images(messages: &[Message], render: &shape::Render) -> Vec<bool> {
+/// A picture in the history, as far as its room goes.
+#[derive(Clone, Copy)]
+struct Taken {
+    bytes: usize,
+    tokens: usize,
+    large: bool,
+    /// The message it came in: what came together is seen together.
+    message: usize,
+}
+
+fn taken(block: &Block, message: usize) -> Option<Taken> {
+    let Block::Image { data, width, height, .. } = block else { return None };
+    Some(Taken { bytes: data.len(), tokens: crate::tools::picture::tokens(*width, *height), large: *width.max(height) > LARGE_SIDE, message })
+}
+
+/// Whether these fit into so many percent of the room.
+fn fit(images: &[Taken], tokens: usize, percent: usize) -> bool {
+    let count = if images.iter().any(|i| i.large) { IMAGES_WITH_LARGE - OPENING_IMAGES } else { IMAGES };
+    images.len() <= count * percent / 100 && images.iter().map(|i| i.bytes).sum::<usize>() <= IMAGE_BYTES / 100 * percent && images.iter().map(|i| i.tokens).sum::<usize>() <= tokens.saturating_mul(percent) / 100
+}
+
+/// The first of the newest that stay: `least` of them, those of the last
+/// message as far as they fit, and older ones that fit into `percent` of it.
+fn first_kept(images: &[Taken], tokens: usize, least: usize, percent: Option<usize>) -> usize {
+    let mut first = images.len().saturating_sub(least);
+    let last = images.last().map(|i| i.message);
+    while first > 0 && (Some(images[first - 1].message) == last && fit(&images[first - 1..], tokens, 100) || percent.is_some_and(|percent| fit(&images[first - 1..], tokens, percent))) {
+        first -= 1;
+    }
+    first
+}
+
+/// What the model has of a picture.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Sight {
+    Sent,
+    /// It was sent when it came.
+    Seen,
+    /// Too many came at once.
+    Never,
+}
+
+/// How things stand after each message in turn. Depends only on what came
+/// before, so one more picture brings back or drops none unless they no
+/// longer fit.
+fn sights(images: &[Taken], tokens: usize) -> Vec<Sight> {
+    let mut sights = vec![Sight::Sent; images.len()];
+    let mut first = 0;
+    for end in 1..=images.len() {
+        let message = images[end - 1].message;
+        if images.get(end).is_some_and(|next| next.message == message) || fit(&images[first..end], tokens, 100) {
+            continue;
+        }
+        // A server that refused many gets the newest few.
+        let (least, percent) = if tokens == 0 { (FEW_IMAGES, None) } else { (1, Some(50)) };
+        let kept = first_kept(&images[..end], tokens, least, percent).max(first);
+        for i in first..kept {
+            sights[i] = if images[i].message == message { Sight::Never } else { Sight::Seen };
+        }
+        first = kept;
+    }
+    sights
+}
+
+/// What is sent of each `Block::Image` in `messages`, in order.
+fn attached_images(messages: &[Message], render: &shape::Render) -> Vec<Sight> {
     // The real thing may be found while the work goes on; it stays as well.
     let started = messages.iter().take_while(|m| m.role != "assistant").count();
     let found = |m: &Message| matches!(m.content.first(), Some(Block::Text { text }) if text.starts_with(crate::first_look::OPEN));
-    let sizes: Vec<(usize, usize, bool, usize)> = messages
-        .iter()
-        .enumerate()
-        .flat_map(|(i, m)| m.content.iter().map(move |b| (i < started || found(m), i, b)))
-        .filter_map(|(opening, i, b)| match b {
-            Block::Image { data, width, height, .. } => Some((data.len(), crate::tools::picture::tokens(*width, *height), opening, i)),
-            _ => None,
-        })
-        .collect();
+    let images: Vec<(Taken, bool)> = messages.iter().enumerate().flat_map(|(i, m)| m.content.iter().filter_map(move |b| Some((taken(b, i)?, i < started || found(m))))).collect();
     if !render.images {
-        return vec![false; sizes.len()];
+        return vec![Sight::Never; images.len()];
     }
-    // A server that refused many images gets the newest ones only.
-    let mut room = if render.older_image_tokens == 0 { 0 } else { OPENING_IMAGES };
-    let stays: Vec<bool> = sizes.iter().map(|s| { let stays = s.2 && room > 0; room -= usize::from(stays); stays }).collect();
-    let sizes: Vec<(usize, usize, usize)> = sizes.iter().zip(&stays).filter(|(_, stays)| !**stays).map(|(s, _)| (s.0, s.1, s.3)).collect();
-    let mut first = 0;
-    for end in 1..=sizes.len() {
-        let mut newest = end.saturating_sub(MAX_ATTACHED_IMAGES);
-        // What came in one message is seen together, before any of it goes.
-        let (mut bytes, mut tokens) = (0, 0);
-        while newest > 0 && sizes[newest - 1].2 == sizes[end - 1].2 {
-            bytes += sizes[newest - 1].0;
-            tokens += sizes[newest - 1].1;
-            if bytes > 4 * OLDER_IMAGE_BYTES || tokens / 4 > render.older_image_tokens {
-                break;
-            }
-            newest -= 1;
-        }
-        let older = &sizes[first.min(newest)..newest];
-        let (bytes, tokens) = older.iter().fold((0, 0), |sum, size| (sum.0 + size.0, sum.1 + size.1));
-        if bytes > OLDER_IMAGE_BYTES || tokens > render.older_image_tokens || older.len() > OLDER_IMAGES {
-            first = newest;
-        }
-    }
-    let mut others = 0..sizes.len();
-    let mut attached: Vec<bool> = stays.iter().map(|stays| *stays || others.next().is_some_and(|i| i >= first)).collect();
+    let mut room = if render.image_tokens == 0 { 0 } else { OPENING_IMAGES };
+    let stays: Vec<bool> = images.iter().map(|(_, opening)| { let stays = *opening && room > 0; room -= usize::from(stays); stays }).collect();
+    let others: Vec<Taken> = images.iter().zip(&stays).filter(|(_, stays)| !**stays).map(|(i, _)| i.0).collect();
+    let mut others = sights(&others, render.image_tokens).into_iter();
+    let mut attached: Vec<Sight> = stays.iter().map(|stays| if *stays { Sight::Sent } else { others.next().unwrap_or(Sight::Sent) }).collect();
     if !render.refused_images.is_empty() {
         for (attached, data) in attached.iter_mut().zip(pictures(messages)) {
-            *attached = *attached && !render.refused_images.contains(&picture_key(data));
+            if render.refused_images.contains(&picture_key(data)) {
+                *attached = Sight::Never;
+            }
         }
     }
     attached
 }
 
-/// Drop the pixels of all but the newest images for good: for when the
-/// server reads the history again anyway. Of those, only the last keeps its
-/// full size where the line has no room for more (`small` characters each).
-pub fn drop_older_images(messages: &mut [Message], small: usize) {
-    let mut left = messages.iter().flat_map(|m| &m.content).filter(|b| matches!(b, Block::Image { .. })).count();
-    for message in messages {
+/// Which pictures stay when the history is rewritten.
+pub enum Keep {
+    /// What fits into three quarters of the room, so that the next ones find
+    /// some; older ones smaller if they need to be.
+    Most,
+    /// Those just come, and of the older ones so many.
+    Few(usize),
+    /// Those just come, and each older one, made smaller, until it has gone
+    /// along with so many requests that they came to so many bytes.
+    Worth(usize),
+}
+
+/// A key for each picture here.
+pub fn picture_keys(messages: &[Message]) -> std::collections::HashSet<u64> {
+    pictures(messages).map(picture_key).collect()
+}
+
+/// The pictures tools returned take room; the person's own always stay.
+fn all_taken(messages: &[Message]) -> Vec<Taken> {
+    let mut images = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        let mut result = false;
+        for block in &message.content {
+            if let Some(image) = taken(block, index) {
+                images.push(if result { image } else { Taken { bytes: 0, tokens: 0, large: false, message: index } });
+            } else {
+                result = matches!(block, Block::ToolResult { .. });
+            }
+        }
+    }
+    images
+}
+
+fn overflow(messages: &[Message], tokens: usize) -> bool {
+    let images = all_taken(messages);
+    let last = images.last().map(|i| i.message);
+    // Those a server refused to take together are not sent anyway.
+    tokens > 0 && images.iter().any(|i| i.bytes > 0 && Some(i.message) != last) && !fit(&images, tokens, 100)
+}
+
+struct Staying {
+    /// The first picture that stays.
+    first: usize,
+    /// What the model has seen of all.
+    sights: Vec<Sight>,
+    /// What each of the older ones may cost.
+    cost: usize,
+}
+
+/// Which stay. Older ones take at most `small` characters each.
+fn staying(messages: &[Message], tokens: usize, keep: &Keep, small: usize) -> Staying {
+    let mut images = all_taken(messages);
+    let sights = sights(&images, tokens);
+    let cost = if matches!(keep, Keep::Most) && !fit(&images, tokens, 75) { SMALL_TOKENS } else { usize::MAX };
+    if let (SMALL_TOKENS, Some(last)) = (cost, images.last().map(|i| i.message)) {
+        for image in images.iter_mut().filter(|i| i.message != last) {
+            *image = Taken { bytes: image.bytes.min(small), tokens: image.tokens.min(cost), large: false, ..*image };
+        }
+    }
+    let first = match keep {
+        _ if tokens == 0 => first_kept(&images, tokens, FEW_IMAGES, None),
+        Keep::Most => first_kept(&images, tokens, 1, Some(75)),
+        Keep::Few(least) => first_kept(&images, tokens, *least, None),
+        Keep::Worth(bytes) => {
+            let sent = |i: &Taken| messages[i.message..].iter().filter(|m| m.role == "assistant").count();
+            let worn = images.iter().take_while(|i| i.bytes == 0 || i.bytes.min(small).saturating_mul(sent(i)) >= *bytes).count();
+            worn.min(first_kept(&images, tokens, FEW_IMAGES, None))
+        }
+    };
+    Staying { first, sights, cost }
+}
+
+/// Drop the pixels of older images for good: for when the server reads the
+/// history again anyway. Of those that stay, what came last keeps its full
+/// size; the others get smaller where the line has no room for more (`small`
+/// characters each).
+fn drop_older_images(messages: &mut [Message], tokens: usize, keep: &Keep, small: usize) {
+    let Staying { first, sights, cost } = staying(messages, tokens, keep, small);
+    let last = last_with_pictures(messages);
+    let (mut at, newest) = (0, messages.len().saturating_sub(1));
+    for (index, message) in messages.iter_mut().enumerate() {
         let mut kept: Vec<Block> = Vec::with_capacity(message.content.len());
-        for block in std::mem::take(&mut message.content) {
-            if let Block::Image { source, .. } = &block {
-                left -= 1;
-                if left >= MAX_ATTACHED_IMAGES {
-                    if let Some(Block::ToolResult { content, .. }) = kept.last_mut() {
-                        // It said that the picture follows.
-                        *content = content.replace(crate::tools::fs_tools::IMAGE_ATTACHED, "");
-                        content.push('\n');
-                        content.push_str(&image_placeholder(source, true));
-                        continue;
-                    }
-                } else if left > 0 && matches!(kept.last(), Some(Block::ToolResult { .. })) {
-                    kept.push(crate::tools::picture::within(block, small));
-                    continue;
+        // Where the result stands that the next pictures belong to: one may
+        // bring several.
+        let mut result = None;
+        let mut blocks = std::mem::take(&mut message.content).into_iter().peekable();
+        while let Some(mut block) = blocks.next() {
+            if !matches!(block, Block::Image { .. }) {
+                result = matches!(block, Block::ToolResult { .. }).then_some(kept.len());
+                kept.push(block);
+                continue;
+            }
+            at += 1;
+            let Some(place) = result else {
+                kept.push(block);
+                continue;
+            };
+            if at > first && Some(index) == last {
+                kept.push(block);
+                continue;
+            }
+            let before = block_size(&block);
+            if at > first {
+                block = crate::tools::picture::smaller(block, small, cost);
+            }
+            let (Block::Image { source, .. }, Some(Block::ToolResult { content, .. })) = (&block, kept.get_mut(place)) else { continue };
+            if at <= first {
+                let unseen = index == newest || sights[at - 1] == Sight::Never;
+                *content = format!("{}\n{}", without_larger(content, source).0, put_away(source, if unseen { Sight::Never } else { Sight::Seen }));
+            } else if block_size(&block).0 < before.0 {
+                let (text, came) = without_larger(content, source);
+                *content = format!("{text}\n{}", larger(source, came.unwrap_or(before), block_size(&block)));
+            }
+            if at > first {
+                kept.push(block);
+            } else if place + 1 == kept.len() && !matches!(blocks.peek(), Some(Block::Image { .. })) {
+                // None is left of what came with this result.
+                if let Some(Block::ToolResult { content, .. }) = kept.get_mut(place) {
+                    *content = not_below(content);
                 }
             }
-            kept.push(block);
         }
         message.content = kept;
     }
 }
 
-fn image_placeholder(source: &str, images: bool) -> String {
-    if images {
-        format!("[You saw the image {source} here when it was new; it is not sent along any more. Read it again if you need another look.]")
-    } else {
-        format!("[image {source} not shown: the model server does not accept images]")
+const LOOK_AGAIN: &str = "For its details, look again.]";
+
+fn larger_opens(source: &str) -> String {
+    format!("[When it came you saw this picture ({source}) larger, ")
+}
+
+/// What stands beside a picture that was made smaller. The words that came
+/// with it name its size then, and places read off it are placed by that.
+fn larger(source: &str, came: (u32, u32), now: (u32, u32)) -> String {
+    format!(
+        "{}{}x{}; now it is {}x{}, and a point here times {:.2} is the point there. {LOOK_AGAIN}",
+        larger_opens(source),
+        came.0,
+        came.1,
+        now.0,
+        now.1,
+        f64::from(came.0) / f64::from(now.0.max(1))
+    )
+}
+
+/// A result without that line on this picture, and the size it came in.
+fn without_larger(result: &str, source: &str) -> (String, Option<(u32, u32)>) {
+    let Some((text, line)) = result.rsplit_once(&larger_opens(source)) else { return (result.to_string(), None) };
+    let Some((line, rest)) = line.split_once(LOOK_AGAIN) else { return (result.to_string(), None) };
+    let size = line.split_once(';').and_then(|(size, _)| size.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+    (format!("{}{rest}", text.trim_end()), size)
+}
+
+fn block_size(block: &Block) -> (u32, u32) {
+    if let Block::Image { width, height, .. } = block { (*width, *height) } else { (0, 0) }
+}
+
+fn last_with_pictures(messages: &[Message]) -> Option<usize> {
+    messages.iter().rposition(|m| m.content.iter().any(|b| matches!(b, Block::Image { .. })))
+}
+
+/// A result that said its picture follows, without that.
+fn not_below(result: &str) -> String {
+    result.replace(crate::tools::fs_tools::IMAGE_ATTACHED, "").trim_end().to_string()
+}
+
+/// Whether another picture of the same result comes after this one.
+fn more_follow(message: &Message, place: usize) -> bool {
+    matches!(message.content.get(place + 1), Some(Block::Image { .. }))
+}
+
+fn says_not_below(text: Option<&mut Value>) {
+    if let Some(Value::String(text)) = text {
+        *text = not_below(text);
+    }
+}
+
+fn put_away(source: &str, sight: Sight) -> String {
+    match sight {
+        Sight::Never => format!("[This picture ({source}) did not fit beside the others that came with it: you have not seen it. Look at it again, with fewer at once.]"),
+        _ => format!("[You saw this picture ({source}) when it came. It was put away to make room: they do not all fit at once, so note in words what you need from each. To see it again, Read the file again or take a new picture of the page.]"),
     }
 }
 
 /// What stands where a picture is not sent.
-fn left_out(source: &str, data: &str, render: &shape::Render) -> String {
+fn left_out(source: &str, data: &str, render: &shape::Render, sight: Sight) -> String {
     if render.images && !render.refused_images.is_empty() && render.refused_images.contains(&picture_key(data)) {
         return format!("[image {source} not shown: the model server refused it]");
     }
-    image_placeholder(source, render.images)
+    if !render.images {
+        return format!("[image {source} not shown: the model server does not accept images]");
+    }
+    put_away(source, sight)
 }
 
 fn pictures(messages: &[Message]) -> impl Iterator<Item = &str> {
@@ -1180,7 +1374,7 @@ impl ProviderClient {
             if let ProviderError::Http { status: status @ (400 | 413 | 415 | 422), body, .. } = perr {
                 let sent = self.sent_pictures(req, &resolved);
                 // With more than the newest in it, it may have been too many.
-                if sent.len() > MAX_ATTACHED_IMAGES && !self.models.is_rejected(MANY_IMAGES) {
+                if sent.len() > FEW_IMAGES && !self.models.is_rejected(MANY_IMAGES) {
                     self.models.reject(MANY_IMAGES, &req.model);
                     fewer = true;
                     continue;
@@ -1348,24 +1542,27 @@ impl ProviderClient {
     /// About how many bytes this request took.
     fn sent_bytes(&self, req: &ChatRequest, resolved: &crate::models::Resolved) -> usize {
         let render = shape::Render::from_profile(resolved, &self.models, self.images_allowed());
-        let sent = attached_images(&req.messages, &render).into_iter().zip(pictures(&req.messages)).filter(|(sent, _)| *sent);
+        let sent = attached_images(&req.messages, &render).into_iter().zip(pictures(&req.messages)).filter(|(sent, _)| *sent == Sight::Sent);
         sent_tokens(&req.system, &req.messages, &render, self.config.protocol) * 4 + sent.map(|(_, data)| data.len()).sum::<usize>()
     }
 
-    /// Characters of the pictures every request carries that would go if the
-    /// history were rewritten now (see [`drop_older_images`]).
-    pub fn older_pictures(&self, model: &str, messages: &[Message]) -> usize {
+    /// Characters of pictures every request carries that it would not after
+    /// `drop_older_pictures`.
+    pub fn older_pictures(&self, model: &str, messages: &[Message], keep: &Keep, small: usize) -> usize {
         let render = shape::Render::from_profile(&self.models.resolve(model), &self.models, self.images_allowed());
-        let mut sent = attached_images(messages, &render).into_iter();
-        let mut left = pictures(messages).count();
-        let mut saved = 0;
-        for message in messages {
+        let sent = attached_images(messages, &render);
+        let Staying { first, .. } = staying(messages, render.image_tokens, keep, small);
+        let last = last_with_pictures(messages);
+        let (mut at, mut saved) = (0, 0);
+        for (index, message) in messages.iter().enumerate() {
             let mut before: Option<&Block> = None;
             for block in &message.content {
                 if let Block::Image { data, .. } = block {
-                    left -= 1;
-                    if sent.next().unwrap_or(false) && left >= MAX_ATTACHED_IMAGES && matches!(before, Some(Block::ToolResult { .. })) {
-                        saved += data.len();
+                    at += 1;
+                    if matches!(before, Some(Block::ToolResult { .. })) {
+                        let left = if at <= first { 0 } else if Some(index) == last { data.len() } else { small };
+                        saved += if sent[at - 1] == Sight::Sent { data.len().saturating_sub(left) } else { 0 };
+                        continue;
                     }
                 }
                 before = Some(block);
@@ -1374,10 +1571,23 @@ impl ProviderClient {
         saved
     }
 
+    /// Whether the pictures need more room than there is, and older ones can
+    /// give way.
+    pub fn pictures_overflow(&self, model: &str, messages: &[Message]) -> bool {
+        let render = shape::Render::from_profile(&self.models.resolve(model), &self.models, self.images_allowed());
+        render.images && overflow(messages, render.image_tokens)
+    }
+
+    /// Let older pictures go for good, the history being rewritten anyway.
+    pub fn drop_older_pictures(&self, model: &str, messages: &mut [Message], keep: &Keep, small: usize) {
+        let render = shape::Render::from_profile(&self.models.resolve(model), &self.models, self.images_allowed());
+        drop_older_images(messages, render.image_tokens, keep, small);
+    }
+
     /// The pictures that go out with this request as things stand.
     fn sent_pictures(&self, req: &ChatRequest, resolved: &crate::models::Resolved) -> Vec<u64> {
         let render = shape::Render::from_profile(resolved, &self.models, self.images_allowed());
-        attached_images(&req.messages, &render).into_iter().zip(pictures(&req.messages)).filter(|(sent, _)| *sent).map(|(_, data)| picture_key(data)).collect()
+        attached_images(&req.messages, &render).into_iter().zip(pictures(&req.messages)).filter(|(sent, _)| *sent == Sight::Sent).map(|(_, data)| picture_key(data)).collect()
     }
 
     pub(crate) fn images_allowed(&self) -> bool {
@@ -2218,7 +2428,10 @@ fn sent_tokens(system: &str, messages: &[Message], render: &shape::Render, proto
                         _ => thinking.len(),
                     },
                 },
-                Block::Image { source, data, .. } if !attach.next().unwrap_or(false) => left_out(source, data, render).len(),
+                Block::Image { source, data, .. } => match attach.next().unwrap_or(Sight::Never) {
+                    Sight::Sent => crate::agent::block_chars(block),
+                    sight => left_out(source, data, render, sight).len(),
+                },
                 other => crate::agent::block_chars(other),
             };
         }
@@ -2436,7 +2649,8 @@ fn anthropic_messages_with(messages: &[Message], render: &shape::Render, _fields
                 content.push(json!({"type": "text", "text": std::mem::take(inline)}));
             }
         };
-        for block in &message.content {
+        let mut sent = false;
+        for (place, block) in message.content.iter().enumerate() {
             match block {
                 Block::Text { text } => {
                     if !inline.is_empty() {
@@ -2470,6 +2684,7 @@ fn anthropic_messages_with(messages: &[Message], render: &shape::Render, _fields
                     content: result,
                     is_error,
                 } => {
+                    sent = false;
                     if render.text_calls {
                         let name = names.get(tool_use_id.as_str()).copied();
                         content.push(json!({"type": "text", "text": crate::models::textmode::result_text(name, result, *is_error)}));
@@ -2483,10 +2698,16 @@ fn anthropic_messages_with(messages: &[Message], render: &shape::Render, _fields
                     }));
                 }
                 Block::Image { media_type, data, source, .. } => {
-                    let part = if attach.next().unwrap_or(false) {
+                    let sight = attach.next().unwrap_or(Sight::Never);
+                    sent |= sight == Sight::Sent;
+                    let part = if sight == Sight::Sent {
                         json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})
                     } else {
-                        json!({"type": "text", "text": left_out(source, data, render)})
+                        if let Some(result) = content.last_mut().filter(|last| last["type"] == "tool_result" && !sent && !more_follow(message, place)) {
+                            let text = if result["content"].is_string() { result.pointer_mut("/content") } else { result.pointer_mut("/content/0/text") };
+                            says_not_below(text);
+                        }
+                        json!({"type": "text", "text": left_out(source, data, render, sight)})
                     };
                     // An image shown by a tool goes inside that tool's
                     // result, where every Anthropic-style server takes it.
@@ -2613,7 +2834,8 @@ fn openai_messages_with(messages: &[Message], render: &shape::Render, fields: &m
             // Tool messages carry only text: a tool's image follows the
             // results as a user message.
             let mut image_parts: Vec<Value> = Vec::new();
-            for block in &message.content {
+            let mut sent = false;
+            for (place, block) in message.content.iter().enumerate() {
                 match block {
                     Block::Text { text } => {
                         if !text.is_empty() {
@@ -2625,6 +2847,7 @@ fn openai_messages_with(messages: &[Message], render: &shape::Render, fields: &m
                         content,
                         is_error,
                     } => {
+                        sent = false;
                         if render.text_calls {
                             let name = names.get(tool_use_id.as_str()).copied();
                             text_parts.push(crate::models::textmode::result_text(name, content, *is_error));
@@ -2642,14 +2865,19 @@ fn openai_messages_with(messages: &[Message], render: &shape::Render, fields: &m
                         }));
                     }
                     Block::Image { media_type, data, source, .. } => {
-                        if attach.next().unwrap_or(false) {
+                        let sight = attach.next().unwrap_or(Sight::Never);
+                        sent |= sight == Sight::Sent;
+                        if sight == Sight::Sent {
                             image_parts.push(json!({"type": "text", "text": format!("Image {source}:")}));
                             image_parts.push(json!({
                                 "type": "image_url",
                                 "image_url": {"url": format!("data:{media_type};base64,{data}")},
                             }));
                         } else {
-                            image_parts.push(json!({"type": "text", "text": left_out(source, data, render)}));
+                            if !sent && !more_follow(message, place) {
+                                says_not_below(tool_results.last_mut().and_then(|r: &mut Value| r.pointer_mut("/content")));
+                            }
+                            image_parts.push(json!({"type": "text", "text": left_out(source, data, render, sight)}));
                         }
                     }
                     _ => {}
@@ -3118,54 +3346,173 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn a_tools_image_rides_in_its_result_and_old_images_are_dropped_together() {
-        let read = |count: usize| -> Vec<Message> {
-            (0..count).flat_map(|i| read_with_image(&format!("t{i}"), &format!("r{i}.png"))).collect()
-        };
-        // Reading picture after picture: each request is the one before it
-        // with new bytes at the end, except where a batch is dropped.
-        let sent = |messages: &[Message]| -> [String; 2] {
-            [json!(anthropic_messages(messages, false, true)).to_string(), json!(openai_messages(messages, true)).to_string()]
-        };
-        let mut cuts = Vec::new();
-        for count in 2..40 {
-            let (before, now) = (sent(&read(count - 1)), sent(&read(count)));
-            let appended = (0..2).all(|i| now[i].starts_with(before[i].trim_end_matches(']')));
-            let attached = now[0].matches("AAAA").count();
-            assert_eq!(attached, now[1].matches("base64,AAAA").count());
-            assert!((MAX_ATTACHED_IMAGES.min(count)..=MAX_ATTACHED_IMAGES + OLDER_IMAGES).contains(&attached), "{count}: {attached}");
-            if !appended {
-                assert_eq!(attached, MAX_ATTACHED_IMAGES);
-                cuts.push(count);
+    /// Pictures of `side` pixels each way, looked at one after the other.
+    fn looks(count: usize, side: u32) -> Vec<Message> {
+        let mut messages: Vec<Message> = (0..count).flat_map(|i| read_with_image(&format!("t{i}"), &format!("r{i}.png"))).collect();
+        for block in messages.iter_mut().flat_map(|m| &mut m.content) {
+            match block {
+                Block::Image { width, height, .. } => (*width, *height) = (side, side),
+                Block::ToolResult { content, .. } => *content = format!("{content}. {}", crate::tools::fs_tools::IMAGE_ATTACHED),
+                _ => {}
             }
         }
-        assert_eq!(cuts, [16, 29]);
-        // Many at once are all seen, also after others.
-        let mut many = read(10);
-        many.push(Message::assistant_blocks((0..9).map(|i| Block::ToolUse { id: format!("m{i}"), name: "Read".into(), input: json!({}) }).collect()));
-        many.push(Message::user_blocks((0..9).flat_map(|i| [Block::ToolResult { tool_use_id: format!("m{i}"), content: "PNG image".into(), is_error: false }, image(&format!("m{i}.png"))]).collect()));
-        let converted = anthropic_messages(&many, false, true);
-        assert_eq!(converted[converted.len() - 1].to_string().matches("AAAA").count(), 9);
-        // The picture the work started with stays through every cut.
-        for count in [5, 16, 39] {
-            let mut messages = vec![Message::user_blocks(vec![Block::Text { text: "like this".into() }, image("goal.png")])];
-            messages.extend(read(count));
-            let converted = anthropic_messages(&messages, false, true);
-            assert_eq!(converted[0]["content"][1]["type"], "image", "{count}: {}", converted[0]);
-        }
-        // The history is read again anyway: only the newest stay.
-        let mut rewritten = read(6);
-        drop_older_images(&mut rewritten, usize::MAX);
-        assert_eq!(pictures(&rewritten).count(), MAX_ATTACHED_IMAGES);
-        assert!(matches!(&rewritten[1].content[..], [Block::ToolResult { content, .. }] if content.contains("r0.png here when it was new")));
+        messages
+    }
 
-        let messages = read(MAX_ATTACHED_IMAGES + OLDER_IMAGES + 1);
-        let converted = anthropic_messages(&messages, false, true);
+    /// As sent to a model with this window, in both forms.
+    fn sent_with(messages: &[Message], window: usize) -> [String; 2] {
+        let render = shape::Render { image_tokens: window / 4, replay: crate::models::Replay::None, ..shape::Render::plain(false, true) };
+        [json!(anthropic_messages_with(messages, &render, &mut Vec::new())).to_string(), json!(openai_messages_with(messages, &render, &mut Vec::new())).to_string()]
+    }
+
+    #[test]
+    fn pictures_stay_while_they_fit_the_window_and_go_several_at_once() {
+        // 1,365 tokens each: how many a window holds, and how often in forty
+        // looks the server has to read again.
+        for (window, most, breaks) in [(200_000, 36, 1), (32_000, 5, 12), (1_000_000, 40, 0)] {
+            let (mut held, mut cuts) = (0, 0);
+            for count in 2..=40 {
+                let (before, now) = (sent_with(&looks(count - 1, 1_012), window), sent_with(&looks(count, 1_012), window));
+                let attached = now[0].matches("\"AAAA\"").count();
+                assert_eq!(attached, now[1].matches("base64,AAAA").count());
+                // The one just come is there, and what is there was not put away.
+                assert!(attached >= 1 && now[0].matches("You saw this picture").count() == count - attached, "{window} {count}: {attached}");
+                // Nothing says "below" where there is nothing below.
+                assert_eq!((0..2).map(|i| now[i].matches("is attached below").count()).collect::<Vec<_>>(), [attached; 2]);
+                held = held.max(attached);
+                if !(0..2).all(|i| now[i].starts_with(before[i].trim_end_matches(']'))) {
+                    assert!(attached <= most / 2 + 1, "{window} {count}: {attached} left");
+                    cuts += 1;
+                }
+            }
+            assert!(held == most && cuts <= breaks, "{window}: {held} held, {cuts} cuts");
+        }
+        // More than twenty go only where none is larger than servers take then.
+        assert_eq!(sent_with(&looks(17, 2_048), 10_000_000)[0].matches("\"AAAA\"").count(), 8);
+        assert_eq!(sent_with(&looks(40, 1_990), 10_000_000)[0].matches("\"AAAA\"").count(), 40);
+    }
+
+    #[test]
+    fn a_picture_made_smaller_says_by_how_much() {
+        let came = "Image a.png. Shown at 768x380.";
+        let once = format!("{came}\n{}", larger("a [1].png", (768, 380), (576, 285)));
+        assert!(once.contains("(a [1].png) larger, 768x380; now it is 576x285, and a point here times 1.33 "), "{once}");
+        // Smaller once more: still by the size it came in, and said once.
+        assert_eq!(without_larger(&once, "a [1].png"), (came.to_string(), Some((768, 380))));
+        // Of another picture it says nothing.
+        assert_eq!(without_larger(&once, "b.png"), (once.clone(), None));
+    }
+
+    /// One result may bring several pictures.
+    #[test]
+    fn several_pictures_of_one_result_get_smaller_and_go_like_single_ones() {
+        use crate::tools::fs_tools::IMAGE_ATTACHED;
+        let sheet = image::RgbImage::from_fn(1_400, 1_050, |x, y| if (x / 9 + y / 14) % 5 == 0 && y % 40 < 24 { image::Rgb([30, 30, 30]) } else { image::Rgb([250, 248, 242]) });
+        let mut png = std::io::Cursor::new(Vec::new());
+        sheet.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::tools::fs_tools::base64(&png.into_inner());
+        let picture = |source: String| Block::Image { media_type: "image/png".into(), data: data.clone(), source, width: 1_400, height: 1_050 };
+        let mut messages = vec![Message::assistant_blocks(vec![Block::ToolUse { id: "b".into(), name: "browser".into(), input: json!({}) }])];
+        let mut content = vec![Block::ToolResult { tool_use_id: "b".into(), content: format!("Six. {IMAGE_ATTACHED}"), is_error: false }];
+        content.extend((0..6).map(|i| picture(format!("b{i}.png"))));
+        messages.push(Message::user_blocks(content));
+        messages.extend(looks(1, 8));
+        let said = |messages: &[Message]| if let Block::ToolResult { content, .. } = &messages[1].content[0] { content.clone() } else { String::new() };
+        drop_older_images(&mut messages, 12_000, &Keep::Most, usize::MAX);
+        let widths: Vec<u32> = messages[1].content.iter().filter_map(|b| if let Block::Image { width, .. } = b { Some(*width) } else { None }).collect();
+        assert!(widths.len() == 6 && widths.iter().all(|w| *w < 1_400), "{widths:?}");
+        assert!((0..6).all(|i| said(&messages).matches(&larger_opens(&format!("b{i}.png"))).count() == 1), "{}", said(&messages));
+        // Some go: the text still says that pictures follow, and of which not.
+        drop_older_images(&mut messages, 3_000, &Keep::Most, usize::MAX);
+        let (left, text) = (pictures(&messages[1..2]).count(), said(&messages));
+        assert!((1..6).contains(&left) && text.contains(IMAGE_ATTACHED), "{left} {text}");
+        assert_eq!((text.matches("It was put away").count(), text.matches("larger, ").count()), (6 - left, left), "{text}");
+        for sent in sent_with(&messages, 200_000) {
+            assert!(sent.contains(IMAGE_ATTACHED), "{sent}");
+        }
+        // All go, and nothing is said to be below.
+        drop_older_images(&mut messages, 50_000, &Keep::Few(1), usize::MAX);
+        drop_older_images(&mut messages, 100, &Keep::Most, usize::MAX);
+        let text = said(&messages);
+        assert_eq!((pictures(&messages[1..2]).count(), text.matches("It was put away").count()), (0, 6), "{text}");
+        assert!(!text.contains(IMAGE_ATTACHED) && !text.contains("larger, "), "{text}");
+    }
+
+    /// What an agent does before each request: older pictures get smaller
+    /// first, so a small window holds many more of them.
+    #[test]
+    fn a_small_window_keeps_older_pictures_smaller_before_any_goes() {
+        let sheet = image::RgbImage::from_fn(1_400, 1_050, |x, y| if (x / 9 + y / 14) % 5 == 0 && y % 40 < 24 { image::Rgb([30, 30, 30]) } else { image::Rgb([250, 248, 242]) });
+        let mut png = std::io::Cursor::new(Vec::new());
+        sheet.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::tools::fs_tools::base64(&png.into_inner());
+        for (window, most_rewrites, whole_run) in [(32_000, 5, 12), (64_000, 2, 12), (200_000, 0, 12)] {
+            let (mut messages, mut rewrites) = (Vec::new(), 0);
+            for i in 0..whole_run {
+                let mut look = looks(1, 8);
+                if let Block::Image { data: d, width, height, source, .. } = &mut look[1].content[1] {
+                    (*d, *width, *height, *source) = (data.clone(), 1_400, 1_050, format!("{i}.png"));
+                }
+                messages.extend(look);
+                if overflow(&messages, window / 4) {
+                    drop_older_images(&mut messages, window / 4, &Keep::Most, usize::MAX);
+                    rewrites += 1;
+                }
+                assert!(!overflow(&messages, window / 4), "{window} {i}");
+                let sizes: Vec<u32> = messages.iter().flat_map(|m| &m.content).filter_map(|b| if let Block::Image { width, .. } = b { Some(*width) } else { None }).collect();
+                assert_eq!(sizes.last(), Some(&1_400), "what just came is whole");
+                assert_eq!(sent_with(&messages, window)[0].matches("\"type\":\"image\"").count(), sizes.len());
+            }
+            let left = pictures(&messages).count();
+            assert!(rewrites <= most_rewrites && left >= [8, 12][usize::from(window > 32_000)], "{window}: {rewrites} rewrites, {left} left");
+        }
+    }
+
+    #[test]
+    fn what_came_together_is_seen_together_and_what_did_not_fit_is_said() {
+        let many = |count: usize| {
+            let mut messages = looks(20, 1_012);
+            messages.push(Message::assistant_blocks((0..count).map(|i| Block::ToolUse { id: format!("m{i}"), name: "Read".into(), input: json!({}) }).collect()));
+            let one = |i: usize| [Block::ToolResult { tool_use_id: format!("m{i}"), content: "PNG image".into(), is_error: false }, Block::Image { media_type: "image/png".into(), data: "BBBB".into(), source: format!("m{i}.png"), width: 1_012, height: 1_012 }];
+            messages.push(Message::user_blocks((0..count).flat_map(one).collect()));
+            messages
+        };
+        let sent = sent_with(&many(30), 200_000)[0].clone();
+        assert_eq!((sent.matches("\"BBBB\"").count(), sent.matches("you have not seen it").count()), (30, 0));
+        let sent = sent_with(&many(50), 200_000)[0].clone();
+        assert_eq!((sent.matches("\"BBBB\"").count(), sent.matches("you have not seen it").count()), (36, 14));
+        assert!(sent.matches("You saw this picture").count() == 20 && sent.contains("(m13.png) did not fit") && !sent.contains("(m14.png) did not fit"));
+        // It stays said when the work goes on.
+        let mut later = many(50);
+        later.extend(read_with_image("z", "z.png"));
+        assert_eq!(sent_with(&later, 200_000)[0].matches("you have not seen it").count(), 14);
+        // A history rewritten before the answer keeps what just came.
+        let mut rewritten = many(9);
+        drop_older_images(&mut rewritten, 50_000, &Keep::Few(1), usize::MAX);
+        assert_eq!(pictures(&rewritten).filter(|d| *d == "BBBB").count(), 9);
+        assert_eq!(pictures(&rewritten).count(), 9);
+    }
+
+    #[test]
+    fn a_tools_image_rides_in_its_result_and_the_opening_one_stays() {
+        for count in [5, 16, 60] {
+            let mut messages = vec![Message::user_blocks(vec![Block::Text { text: "like this".into() }, image("goal.png")])];
+            messages.extend(looks(count, 1_012));
+            assert!(sent_with(&messages, 32_000)[0].starts_with(&json!(anthropic_messages(&messages[..1], false, true)).to_string()[..80]), "{count}");
+        }
+        // The history is read again anyway: there is room for the next ones.
+        let mut rewritten = looks(80, 1_012);
+        drop_older_images(&mut rewritten, 50_000, &Keep::Most, usize::MAX);
+        assert_eq!(pictures(&rewritten).count(), 72);
+        assert!(matches!(&rewritten[1].content[..], [Block::ToolResult { content, .. }] if content.contains("You saw this picture (r0.png)") && !content.contains("below")));
+
+        let messages = looks(6, 1_012);
+        let render = shape::Render { image_tokens: 8_000, ..shape::Render::plain(false, true) };
+        let converted = anthropic_messages_with(&messages, &render, &mut Vec::new());
         let oldest = &converted[1]["content"][0];
         assert_eq!(oldest["type"], "tool_result");
-        assert_eq!(oldest["content"][0]["text"], "r0.png: PNG image");
-        assert!(oldest["content"][1]["text"].as_str().unwrap().contains("r0.png here when it was new"), "{oldest}");
+        assert_eq!(oldest["content"][0]["text"], "r0.png: PNG image.");
+        assert!(oldest["content"][1]["text"].as_str().unwrap().contains("You saw this picture (r0.png)"), "{oldest}");
         let newest = &converted[converted.len() - 1]["content"][0];
         assert_eq!(newest["content"][1]["type"], "image");
         assert_eq!(newest["content"][1]["source"]["data"], "AAAA");
@@ -3338,16 +3685,16 @@ mod tests {
         }
         let small = 40 * 1024;
         let client = mock_client("http://127.0.0.1:9");
-        let saved = client.older_pictures("m", &messages);
+        let saved = client.older_pictures("m", &messages, &Keep::Few(FEW_IMAGES), small);
         let length = |messages: &[Message]| pictures(messages).map(str::len).sum::<usize>();
         let before = length(&messages);
-        drop_older_images(&mut messages, small);
+        drop_older_images(&mut messages, 50_000, &Keep::Few(FEW_IMAGES), small);
         let sizes: Vec<usize> = pictures(&messages).map(str::len).collect();
         assert_eq!((sizes.len(), sizes[0], sizes[3]), (4, data.len(), data.len()), "the opening one and the newest as they were");
         assert!(sizes[1] <= small && sizes[2] <= small, "{sizes:?}");
-        assert!(matches!(&messages[2].content[..], [Block::ToolResult { content, .. }] if content.contains("/w/r0.png here when it was new")));
+        assert!(matches!(&messages[2].content[..], [Block::ToolResult { content, .. }] if content.contains("You saw this picture (/w/r0.png)")));
         assert!(before - length(&messages) >= saved && saved >= 3 * data.len(), "{saved}");
-        assert_eq!(client.older_pictures("m", &messages), 0, "nothing left to gain");
+        assert_eq!(client.older_pictures("m", &messages, &Keep::Few(FEW_IMAGES), small), 0, "nothing left to gain");
     }
 
     #[test]
@@ -3381,7 +3728,7 @@ mod tests {
         request.messages = (0..5).flat_map(|i| read_with_image(&format!("t{i}"), "shot.png")).collect();
         assert_eq!(client.complete(&request).await.unwrap().text(), "seen");
         let sent: Vec<usize> = server.bodies.lock().unwrap().iter().map(|b| b.to_string().matches("AAAA").count()).collect();
-        assert_eq!(sent, [5, MAX_ATTACHED_IMAGES]);
+        assert_eq!(sent, [5, FEW_IMAGES]);
         assert!(client.images_allowed());
     }
 
