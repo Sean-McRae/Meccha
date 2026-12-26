@@ -78,7 +78,7 @@
     if (full && drew) doubt = foul.has(drew.canvas); judge(); if (drew) drew.getError(); await breath(); };
   Object.defineProperty(w, D, { configurable: true, value: {
     // On by `ms`, or as far as `most` real ms last; with `whole`, every step is drawn, with `last`, the last one.
-    go: async (ms, whole, ends, most) => { const until = goal + ms - EACH / 2, end = real() + most; while (goal < until && real() < end) await step(whole || (ends && goal + EACH >= until)); return [(goal - from) / 1000, Math.max(0, until - goal > 0 ? until - goal + EACH / 2 : 0), steps, drawn, all || (builds ? 'each frame builds on the one before' : ''), !!all, doubt]; },
+    go: async (ms, whole, ends, most) => { const until = goal + ms - EACH / 2, end = real() + most; while (w[D] && goal < until && real() < end) await step(whole || (ends && goal + EACH >= until)); return [(goal - from) / 1000, Math.max(0, until - goal > 0 ? until - goal + EACH / 2 : 0), steps, drawn, all || (builds ? 'each frame builds on the one before' : ''), !!all, doubt]; },
     end: () => { for (const u of undo.reverse()) u(); delete t.ask; delete w[D]; for (const a of films) if (a.playState === 'paused' && !halted(a)) a.play();
       w.setTimeout = T.set; w.setInterval = T.every; for (const x of timers) T.to.set(x.id, x.every ? T.every.call(w, x.f, x.every, ...x.a) : T.set.call(w, (...a) => { T.to.delete(x.id); run(x.f, a); }, Math.max(0, x.at - t.at), ...x.a));
       w.clearTimeout = w.clearInterval = (i) => { const n = T.to.get(i); T.to.delete(i); T.clear.call(w, n ?? i); };

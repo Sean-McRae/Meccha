@@ -1029,22 +1029,56 @@ mod tests {
     async fn bash_output_returns_only_new_output_and_can_wait() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
-        // Starting watches the command for a moment: print after that.
-        let cmd = "sleep 1.7; echo fir''st; sleep 1.5; echo sec''ond";
-        let new_output = |out: &str| out.split("New output:").nth(1).unwrap_or("").to_string();
+        // Each line comes when the test lets it, however slow the machine is.
+        let cmd = "until [ -e one ]; do sleep 0.05; done; echo fir''st; until [ -e two ]; do sleep 0.05; done; echo sec''ond";
+        let new_output = |out: &str| out.split("New output:").nth(1).and_then(|o| o.split("Still running").next()).unwrap_or("").to_string();
         let started = execute_tool(&ctx, "Bash", &json!({"command": cmd, "run_in_background": true})).await;
         assert!(!started.is_error, "{}", started.output);
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        let one = execute_tool(&ctx, "BashOutput", &json!({"task_id": "bg_1"})).await;
-        assert!(new_output(&one.output).contains("first") && !new_output(&one.output).contains("second"), "{}", one.output);
-        assert!(one.output.contains("[running"), "{}", one.output);
+        // Read at once, again and again, until `what` is there.
+        let read_until = |what: &'static str| {
+            let ctx = &ctx;
+            async move {
+                for _ in 0..300 {
+                    let out = execute_tool(ctx, "BashOutput", &json!({"task_id": "bg_1"})).await.output;
+                    if out.contains(what) {
+                        return out;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                panic!("no {what:?}");
+            }
+        };
+        std::fs::write(dir.path().join("one"), "").unwrap();
+        let one = read_until("first").await;
+        assert!(new_output(&one).contains("first") && one.contains("[running"), "{one}");
         // Blocks until the next line (or exit) instead of returning at once.
-        let two = execute_tool(&ctx, "BashOutput", &json!({"task_id": "bg_1", "wait": 10})).await;
+        let go = dir.path().join("two");
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            std::fs::write(go, "").unwrap();
+        });
+        let two = execute_tool(&ctx, "BashOutput", &json!({"task_id": "bg_1", "wait": 60})).await;
         assert!(new_output(&two.output).contains("second") && !new_output(&two.output).contains("first"), "{}", two.output);
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let three = execute_tool(&ctx, "BashOutput", &json!({"task_id": "bg_1"})).await;
-        assert!(three.output.contains("[exited 0"), "{}", three.output);
-        assert!(three.output.contains("(no new output"), "{}", three.output);
+        let three = read_until("[exited 0").await;
+        assert!(three.contains("(no new output"), "{three}");
+    }
+
+    /// `"wait": true` names no length, but says plainly that there is to be a
+    /// wait. As recorded, it was read as none at all and asked for again.
+    #[tokio::test]
+    async fn wait_true_waits_for_the_next_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        execute_tool(&ctx, "Bash", &json!({"command": "sleep 4; echo rea''dy; sleep 30", "run_in_background": true})).await;
+        let seen = execute_tool(&ctx, "BashOutput", &json!({"task_id": "bg_1", "wait": true})).await;
+        assert!(seen.output.contains("ready") && seen.output.contains("[running"), "{}", seen.output);
+        // Not waited for: `false`, and what has ended.
+        let began = std::time::Instant::now();
+        let still = execute_tool(&ctx, "BashOutput", &json!({"task_id": "bg_1", "wait": false})).await;
+        assert!(still.output.contains("Still running") && still.output.contains("wait: 600"), "{}", still.output);
+        execute_tool(&ctx, "TaskStop", &json!({"task_id": "bg_1"})).await;
+        execute_tool(&ctx, "BashOutput", &json!({"task_id": "bg_1", "wait": true})).await;
+        assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
     }
 
     #[tokio::test]
