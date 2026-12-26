@@ -28,7 +28,7 @@ miniz_oxide = "=0.9.1"
 png = "=0.18.1"
 rand = "=0.10.5"
 regex = "=1.11.1"
-reqwest = { version = "=0.12.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls", "stream"] }
 ring = { version = "=0.17.14", default-features = false }
 # The sandboxed JavaScript policy of the frame-speed loop.
 rquickjs = { version = "=0.15.0", features = ["std"] }

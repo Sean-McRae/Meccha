@@ -603,9 +603,11 @@ fn kept_part(dir: &std::path::Path, tool: &str, raw: &str) -> Option<String> {
 
 /// The result for a tool call that was not run because its arguments were
 /// incomplete.
-fn incomplete_call_message(cut_off: bool, max_tokens: u32, detail: &str) -> String {
+fn incomplete_call_message(stop_reason: &str, max_tokens: u32, detail: &str) -> String {
     let detail = if detail.is_empty() { String::new() } else { format!(" ({detail})") };
-    if cut_off {
+    if stop_reason == crate::provider::LINE_BROKE {
+        "Not run: the connection broke before this call's arguments were complete. Nothing was executed or written. Send the call again.".to_string()
+    } else if stop_reason == "max_tokens" {
         format!(
             "Not run: your reply reached the output limit ({max_tokens} tokens, reasoning included) before this call's arguments were complete{detail}. Nothing was executed or written. Large outputs must be split: write a file's first part with Write, then add the remaining parts with Edit, one call per part; keep reasoning short and put content directly in the tool call rather than drafting it first."
         )
@@ -695,7 +697,7 @@ impl Early {
             let reply = runtime.provider.stream_with_options(&request, options, &on_delta, &on_retry).await;
             let is_answer = reply.as_ref().is_ok_and(|r| {
                 let text = r.text();
-                !text.trim().is_empty() && r.stop_reason != "max_tokens" && !r.content.iter().any(|b| matches!(b, Block::ToolUse { .. }))
+                !text.trim().is_empty() && !r.cut_off() && !r.content.iter().any(|b| matches!(b, Block::ToolUse { .. }))
                     && crate::textcalls::extract(&text, &request.tools).is_none()
             });
             let _ = done.send(Some(is_answer));
@@ -1315,7 +1317,7 @@ impl Agent {
             content.push(Block::ToolUse { id: crate::models::ids::mint(), name: call.name, input: call.input });
         }
         let found = content.iter().any(|b| matches!(b, Block::ToolUse { .. }));
-        if found && response.stop_reason != "max_tokens" {
+        if found && !response.cut_off() {
             response.stop_reason = "tool_use".to_string();
         }
         response.content = content;
@@ -1746,7 +1748,7 @@ impl Agent {
         let request = self.build_request();
         self.messages.pop();
         let effort = self.runtime.provider.models.resolve(&self.model).profile.effort.step(false);
-        let options = crate::models::CallOptions { effort, ..crate::models::CallOptions::lane(crate::models::Lane::Main) };
+        let options = crate::models::CallOptions { effort, goes_on: true, ..crate::models::CallOptions::lane(crate::models::Lane::Main) };
         Some(Early::begin(self.runtime.clone(), request, options))
     }
 
@@ -4093,7 +4095,7 @@ impl Agent {
             // Between two steps the next result says more than more thought.
             let after_a_result = self.messages.last().is_some_and(|m| m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })));
             let effort = if only_thought.0 > 0 { Some(crate::models::Effort::Low) } else { self.runtime.provider.models.resolve(&self.model).profile.effort.step(after_a_result) };
-            let options = crate::models::CallOptions { effort, no_thought: only_thought.0 > usize::from(only_thought.1), ..crate::models::CallOptions::lane(lane) };
+            let options = crate::models::CallOptions { effort, no_thought: only_thought.0 > usize::from(only_thought.1), goes_on: true, ..crate::models::CallOptions::lane(lane) };
             let early = early.take().filter(|e| e.messages == request.messages.len() && e.model == request.model);
             let ask = async {
                 match early {
@@ -4246,6 +4248,10 @@ impl Agent {
             // tool's schema ("True" → true, "30" → 30), so a call never
             // silently does something other than intended.
             let mut response = response;
+            let line_broke = response.stop_reason == crate::provider::LINE_BROKE;
+            if line_broke {
+                self.emit_tx(tx, AgentEvent::Notice("Connection lost mid-reply · going on from what had arrived".to_string()));
+            }
             // The text of a cut-off call goes no further than this turn.
             let partial: Option<String> = response.content.iter_mut().rev().find_map(|b| match b {
                 Block::ToolUse { input, .. } => input.as_object_mut()?.remove(crate::provider::PARTIAL_ARGS_KEY)?.as_str().map(str::to_string),
@@ -4395,12 +4401,12 @@ impl Agent {
                 // Cut off in the middle, a reply goes on where it stopped for
                 // as long as each piece says something new.
                 let piece = response.text();
-                if response.stop_reason == "max_tokens" && !goes_in_circles(&said, &piece) {
+                if response.cut_off() && !goes_in_circles(&said, &piece) {
                     said.push_str(&piece);
-                    self.push_harness_message(tx, format!("{CUT_OFF_OPEN}\nYour reply reached the output limit and stops in the middle; the person has everything up to there. Go on exactly where it stops, in the middle of the sentence if need be: no introduction, nothing twice.\n</reply_cut_off>"));
+                    self.push_harness_message(tx, format!("{CUT_OFF_OPEN}\n{} stops in the middle; the person has everything up to there. Go on exactly where it stops, in the middle of the sentence if need be: no introduction, nothing twice.\n</reply_cut_off>", if line_broke { "The connection broke during your reply: it" } else { "Your reply reached the output limit and" }));
                     continue;
                 }
-                if std::mem::take(&mut came_between) && response.stop_reason != "max_tokens" {
+                if std::mem::take(&mut came_between) && !response.cut_off() {
                     // What they were told belongs to the way there.
                     heard = told_them(so_far);
                     said.clear();
@@ -4435,8 +4441,8 @@ impl Agent {
                     continue;
                 }
                 stop_reason = Some(response.stop_reason.clone());
-                if response.stop_reason == "max_tokens" {
-                    let note = cut_off_note(self.runtime.max_tokens);
+                if response.cut_off() {
+                    let note = if line_broke { "The connection broke during the reply · ask to continue".to_string() } else { cut_off_note(self.runtime.max_tokens) };
                     if self.depth == 0 {
                         self.emit_tx(tx, AgentEvent::Notice(note));
                     } else {
@@ -4579,7 +4585,7 @@ impl Agent {
             // A call cut off by the output limit, or whose arguments did not
             // parse, never runs: half a file must not be written. The model
             // is told plainly why, so its next attempt can be smaller.
-            let cut_off = response.stop_reason == "max_tokens";
+            let cut_off = response.cut_off();
             let last_id = tool_uses.last().map(|(id, _, _)| id.clone());
             let (blocked, runnable): (Vec<_>, Vec<_>) = tool_uses.iter().cloned().partition(|(id, _, input)| {
                 input.get(crate::provider::INCOMPLETE_ARGS_KEY).is_some() || (cut_off && Some(id) == last_id.as_ref())
@@ -4597,7 +4603,7 @@ impl Agent {
             for (id, name, input) in &blocked {
                 let detail = input.get(crate::provider::INCOMPLETE_ARGS_KEY).and_then(Value::as_str).unwrap_or("");
                 let kept = partial.as_deref().filter(|_| Some(id) == last_id.as_ref()).and_then(|raw| kept_part(&self.session_dir, name, raw)).unwrap_or_default();
-                let output = format!("{}{kept}", incomplete_call_message(cut_off, self.runtime.max_tokens, detail));
+                let output = format!("{}{kept}", incomplete_call_message(&response.stop_reason, self.runtime.max_tokens, detail));
                 self.emit_tx(tx, AgentEvent::ToolStart { id: id.clone(), name: name.clone(), input: json!({}) });
                 self.emit_tx(
                     tx,
@@ -8037,6 +8043,43 @@ pub(crate) mod tests {
         let quick = helper_with_patience(&ctx, &input, std::time::Duration::from_secs(30)).await.unwrap();
         assert!(quick.contains("Quick."), "{quick}");
         assert!(!ctx.state.background_agents.has_reports(&ctx.session_id), "a report is handed over once");
+    }
+
+    /// The line breaks in the middle of a reply: what had arrived is used,
+    /// and the work goes on from there.
+    #[tokio::test]
+    async fn nothing_that_had_arrived_is_lost_when_the_line_breaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let block = |index: usize, name: &str, json: &str| {
+            [
+                json!({"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": format!("toolu_{index}"), "name": name, "input": {}}}),
+                json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": json}}),
+            ].iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap())).collect::<String>()
+        };
+        let broken = |blocks: String| Reply::Chunks { content_type: Some("text/event-stream".into()), pieces: vec![blocks.into_bytes()], gap: std::time::Duration::ZERO };
+        let write = |name: &str, text: &str| json!({"file_path": dir.path().join(name), "content": text}).to_string();
+        let long = write("long.py", &"class A:\n    pass\n".repeat(30));
+        let half: String = (1..20).map(|n| format!("Point {n} of a long answer. ")).collect();
+        let server = MockServer::start(vec![
+            // A whole call, and the beginning of a second.
+            broken(block(0, "Write", &write("one.txt", "one")) + &block(1, "Write", "{\"file_path\": ")),
+            // Most of a long one.
+            broken(block(0, "Write", &long[..long.len() - 2])),
+            Reply::DropMidStream(half.clone()),
+            Reply::Text("And the second.".into()),
+        ])
+        .await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        let result = agent.run_turn("write them", &None).await;
+        assert_eq!(result.result, format!("{half}And the second."));
+        assert_eq!(server.hits.load(std::sync::atomic::Ordering::SeqCst), 4, "nothing was asked for twice");
+        assert_eq!(std::fs::read_to_string(dir.path().join("one.txt")).unwrap(), "one");
+        assert!(!dir.path().join("long.py").exists(), "half a file is never put in its place");
+        assert_eq!(std::fs::read_to_string(agent.session_dir.join("cut-off/1-long.py")).unwrap().lines().count(), 60);
+        let sent = serde_json::to_string(&agent.messages).unwrap();
+        assert!(sent.contains("Not run: the connection broke before this call's arguments were complete"), "{sent}");
+        assert!(sent.contains("The connection broke during your reply: it stops in the middle"), "{sent}");
+        assert!(!sent.contains("output limit"), "{sent}");
     }
 
     #[tokio::test]

@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/single-native-binary-2dd4bf?style=for-the-badge" alt="Single native binary" />
   <img src="https://img.shields.io/badge/local--first-no_telemetry-38bdf8?style=for-the-badge" alt="Local-first, no telemetry" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=for-the-badge" alt="Apache-2.0 license" />
-  <img src="https://img.shields.io/badge/version-v0.17.0-a78bfa?style=for-the-badge" alt="Version 0.17.0" />
+  <img src="https://img.shields.io/badge/version-v0.17.1-a78bfa?style=for-the-badge" alt="Version 0.17.1" />
 </p>
 
 <h1 align="center">Meccha</h1>
@@ -103,8 +103,8 @@ If there is no build for the platform, the machine is offline, or the rate limit
 Release binaries come from `.github/workflows/release.yml`, which runs on every pushed `v*` tag (and when a release is published, or by hand for an existing tag). It builds for x86_64 and aarch64 Linux (glibc 2.35+, plus a static x86_64 musl build), and x86_64 and aarch64 macOS (on Windows, run the Linux build under WSL), then uploads each archive and its `.sha256` file to the tag's release. It creates the release if it is missing and never changes existing release notes. To give a release cut from this machine a binary for it before CI finishes:
 
 ```bash
-git checkout v0.17.0 && cargo build --release
-scripts/upload-release-asset.sh v0.17.0    # needs gh, logged in; the release must exist
+git checkout v0.17.1 && cargo build --release
+scripts/upload-release-asset.sh v0.17.1    # needs gh, logged in; the release must exist
 ```
 
 Run the unit tests:
@@ -570,7 +570,7 @@ Memory stays local and inspectable: plain files under `.meccha/`, no embedding s
 
 Meccha matches effort to the task: simple questions get a direct answer, and complex work (a large codebase audit, a migration, deep research) is planned, persisted, fanned out to subagents, and carried on until it is done, for hours or days if needed. What keeps such a run alive:
 
-- **Outages are waited out.** Connection refused/reset, timeouts, DNS failures, HTTP 408/409/425/429/5xx/529 and streams cut off mid-reply are retried with exponential backoff (jittered, capped at 60 s, `Retry-After` honoured) until the server is back. A half-streamed reply is discarded and regenerated, marked as such in the transcript. The row above the prompt counts down (`Connection lost · retrying in 30s`) while the line runs out, and Esc still stops it. Auth and request errors (401/403/404/400/422) fail at once with a hint. Cap the retries with `"max_retries": N` in the provider config or `MECCHA_MAX_RETRIES=N`. One-shot runs (`-p`) stop after 10 minutes of failures in a row instead, so that no script hangs forever; `--max-retry-time` changes that. A local model may stream for as long as it needs; only 30 minutes without a single byte (`MECCHA_STALL_TIMEOUT` seconds) counts as a dropped connection.
+- **Outages are waited out.** Connection refused/reset, timeouts, DNS failures, HTTP 408/409/425/429/5xx/529 and streams cut off mid-reply are retried with exponential backoff (jittered, capped at 60 s, `Retry-After` honoured) until the server is back. What had arrived of a broken reply is used: whole calls run, a long text goes on where it stopped; only a short beginning is asked for again, marked as such in the transcript. The row above the prompt counts down (`Connection lost · retrying in 30s`) while the line runs out, and Esc still stops it. Auth and request errors (401/403/404/400/422) fail at once with a hint. Cap the retries with `"max_retries": N` in the provider config or `MECCHA_MAX_RETRIES=N`. One-shot runs (`-p`) stop after 10 minutes of failures in a row instead, so that no script hangs forever; `--max-retry-time` changes that. A local model may think and stream for as long as it needs; only 30 minutes without a single byte (`MECCHA_STALL_TIMEOUT` seconds) counts as a dropped connection. A server that is known to show signs of life while it works is asked again after about 2 minutes without any, and a connection whose other end vanished is noticed after about 3.
 - **Context never runs out.** Compaction keeps the most recent fifth of the window verbatim and carries the user's requests and the files edited forward exactly, so dozens of compactions do not decay into a summary of a summary; the mission ledger, todos, and tasks are re-injected every turn. If the summary call fails, older messages are dropped without a summary instead of stopping the run. Any tool output larger than about a tenth of the window is saved under the session's `tool-output/` with a head/tail preview and its path.
 - **Long commands run in the background.** A `Bash` command that is not done after a few steps' worth of waiting goes on in the background while the model works on, which is told when it ends; never more than a bounded head and tail of the output is held in memory. `BashOutput` returns only what is new since the last check and its `wait` parameter blocks until new output or exit, so polling for days stays cheap.
 - **Loops are prevented at the source, not policed.** Local servers often decode greedily when no sampling is sent, which makes models repeat themselves and makes every retry identical. Meccha always sends sampling (temperature 0.7, top-p 0.95 by default; `temperature` / `top_p` in config) to any server other than the vendors' own APIs. Thinking goes back to such servers unchanged until the history is compacted, so they do not have to read the session again at every new prompt; compaction then leaves the older thinking out. Commands killed by a signal say which one and why (e.g. a `pkill -f` that matched its own shell), so the model never has to guess at a bare failure. No nudges are injected into the conversation.

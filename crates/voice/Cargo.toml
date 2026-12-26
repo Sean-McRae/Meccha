@@ -8,7 +8,7 @@ repository.workspace = true
 
 [dependencies]
 libc = "=0.2.192"
-reqwest = { version = "=0.12.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls", "stream"] }
 ring = { version = "=0.17.14", default-features = false }
 # Runs the speech model's ONNX files on the CPU, in plain Rust.
 rten = "=0.28.0"

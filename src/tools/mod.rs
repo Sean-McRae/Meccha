@@ -720,7 +720,8 @@ impl ToolContext {
 
 /// Bring a tool call's arguments in line with the tool's JSON Schema where
 /// the intent is unambiguous: `"true"`/`"False"` for a boolean, `"30"` for a
-/// number, a JSON-encoded string for an object or array. Models (and
+/// number, a number for a text (what is to be typed is `25`), a JSON-encoded
+/// string for an object or array. Models (and
 /// servers' tool parsers) often send such strings; reading them as missing
 /// silently changes what the call does. Anything that doesn't convert
 /// cleanly is left as it was, for the tool to report.
@@ -747,6 +748,9 @@ pub fn coerce_to_schema(value: &mut Value, schema: &Value) {
         if let Some(converted) = converted {
             *value = converted;
         }
+    }
+    if value.is_number() && schema["type"] == "string" {
+        *value = Value::String(value.to_string());
     }
     match value {
         Value::Object(map) => {
@@ -2778,6 +2782,9 @@ pub(crate) mod tests {
         let mut input = json!({"run_in_background": "True", "timeout": " 5000 ", "command": "true", "edits": "[{\"replace_all\": \"false\"}]"});
         coerce_to_schema(&mut input, &schema);
         assert_eq!(input, json!({"run_in_background": true, "timeout": 5000, "command": "true", "edits": [{"replace_all": false}]}));
+        let mut typed = json!({"command": 25});
+        coerce_to_schema(&mut typed, &schema);
+        assert_eq!(typed, json!({"command": "25"}));
         let mut odd = json!({"run_in_background": "maybe", "timeout": "soon"});
         coerce_to_schema(&mut odd, &schema);
         assert_eq!(odd, json!({"run_in_background": "maybe", "timeout": "soon"}));

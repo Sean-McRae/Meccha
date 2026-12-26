@@ -408,6 +408,8 @@ async fn prepare_target(
                 )
                 .await;
             }
+            let ours = json!({"source": super::capture::canvas::CANVAS_JS, "worldName": super::capture::canvas::WORLD, "runImmediately": true});
+            step(&cdp, &sid, "Page.addScriptToEvaluateOnNewDocument", ours).await;
         }
         "iframe" => {
             step(&cdp, &sid, "Target.setAutoAttach", auto_attach).await;

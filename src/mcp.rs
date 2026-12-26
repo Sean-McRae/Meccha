@@ -146,7 +146,7 @@ struct HttpMcpClient {
 
 impl HttpMcpClient {
     fn new(url: String, headers: HashMap<String, String>) -> Result<Self> {
-        let http = reqwest::Client::builder()
+        let http = crate::provider::reach::lasting(reqwest::Client::builder())
             .user_agent(format!("meccha/{VERSION}"))
             .build()
             .map_err(|e| anyhow!("building HTTP MCP client: {e}"))?;

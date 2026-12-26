@@ -2,6 +2,25 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+### A line that breaks
+- A server that shows signs of life while it works (pings, empty comments) and then goes silent is asked again after about 2 minutes, not after 30. A server that never shows any keeps the 30 minutes, because it may still be thinking. What a server does is learned from its replies and kept for a day.
+- A connection that vanished without a goodbye is noticed after about 3 minutes, also with a silent server: its machine is asked whether the connection still stands.
+- What had arrived of a reply when the line broke is no longer thrown away. Whole calls run, a long text goes on where it stopped, and the lines of a long file are kept beside the session.
+
+### Looking at a page that moves
+- A picture of a moving page shows the page as it stands, after everything done on it. Before, Meccha could be shown a fresh copy in which its own clicks and changes were missing. A copy is used only when a certain moment is asked for, and the picture says so.
+- With a picture of a moving page Meccha is told what could mislead it: that it is one moment of a moving page, that a page draws coarser than the screen because the machine is slow, and that a canvas (a drawing area) is empty only because its size was set after the last drawing.
+
+## v0.17.1 (2026-12-26)
+
+### Web pages that move
+- A page that draws slowly no longer stands still for up to ten seconds after Meccha has read it twice in a row. This came with 0.17.0.
+- After such a page has rested between two calls, its clock goes on from where it stood. In 0.17.0 it jumped by the length of the rest, so that a game or an animation made a leap. Not cured yet: the one frame a page asked for before its very first rest can get a time that is off, once.
+- A game could run at double speed after Meccha had looked at it, until it was loaded again. It is rare: the page has to stop its drawing loop and start it anew just when it wakes. This is in 0.16.0 and 0.17.0.
+- Meccha no longer forgets that a page draws slowly when it reads it again at once. In 0.17.0 such readings took longer than they need to; nothing in them was wrong.
+
 ## v0.17.0 (2026-12-25)
 
 ### Searching the web

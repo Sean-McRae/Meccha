@@ -80,6 +80,8 @@ pub async fn download_chrome_for_testing() -> Result<PathBuf> {
     })?;
     let http = reqwest::Client::builder()
         .user_agent(concat!("meccha/", env!("CARGO_PKG_VERSION")))
+        // A large download outlasts a line that is away for a minute.
+        .tcp_keepalive(None)
         .build()
         .map_err(|e| BrowserError::Io(e.to_string()))?;
     let index: Value = http

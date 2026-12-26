@@ -245,7 +245,16 @@ pub fn client_builder() -> reqwest::ClientBuilder {
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .user_agent(concat!("meccha/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15));
+        .connect_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Duration::from_secs(60))
+        .tcp_keepalive_interval(Duration::from_secs(30))
+        .tcp_keepalive_retries(4);
+    // Else a busy service that has not read a large request for 30 s is
+    // given up on (as `lasting` in Meccha's provider/reach.rs).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        builder = builder.tcp_user_timeout(None);
+    }
     let excluded = ["NO_PROXY", "no_proxy"].iter().find_map(|n| env::var(n)).and_then(|list| reqwest::NoProxy::from_string(&list));
     type Make = fn(String) -> reqwest::Result<reqwest::Proxy>;
     let kinds: [(&[&str], Make); 2] = [

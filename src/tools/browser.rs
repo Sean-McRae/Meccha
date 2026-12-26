@@ -443,10 +443,16 @@ impl Hub {
     /// [`Hub::call`] for an agent that may open the local files `files` lets
     /// it.
     pub(crate) async fn call_with(self: &Arc<Self>, client: &Client, input: &Value, files: Option<net::files::MayOpen>) -> Reply {
-        let call = match parse_call(input) {
+        let mut call = match parse_call(input) {
             Ok(c) => c,
             Err(e) => return Reply::error(e),
         };
+        // The same wish by its other name: all that `shot` knows of a page
+        // is told whoever asks for a picture. (With a file name it is saved
+        // there; between timed steps nothing may come in between.)
+        if call.action == "screenshot" && call.params.get("file_name").is_none_or(Value::is_null) {
+            call.action = "shot".into();
+        }
         if call.action == "help" {
             let about = ["about", "topic", "name", "action"].iter().find_map(|k| call.params.get(*k).and_then(Value::as_str)).unwrap_or("");
             return Reply::text(help(registry(self.state()).as_ref(), about));
