@@ -10,8 +10,6 @@ use std::sync::{Arc, Mutex, RwLock};
 
 #[cfg(test)]
 mod everyday;
-#[cfg(test)]
-mod mixtures;
 mod fetched;
 mod project;
 mod reached;
@@ -287,134 +285,6 @@ static READ_ONLY_AGENTS: RwLock<Vec<(PathBuf, Vec<String>)>> = RwLock::new(Vec::
 
 const BUILTIN_READ_ONLY_AGENTS: &[&str] = &["Explore", "Plan", "file-picker", "code-reviewer", "ux-reviewer", "researcher"];
 
-/// Whether this is one of the built-in helpers that only look: they change
-/// no files, and what acts outside in the person's name is not theirs.
-pub fn only_looks(agent: &crate::context::AgentDef) -> bool {
-    agent.builtin && BUILTIN_READ_ONLY_AGENTS.contains(&agent.name.as_str())
-}
-
-/// The sessions of helpers that only look.
-static LOOKERS: std::sync::RwLock<std::collections::BTreeSet<String>> = std::sync::RwLock::new(std::collections::BTreeSet::new());
-
-pub fn note_looker(session_id: &str) {
-    LOOKERS.write().unwrap_or_else(|p| p.into_inner()).insert(session_id.to_string());
-}
-
-/// Whether this session is a helper's that only looks. Its browser is one
-/// of its own, signed in nowhere (see `tools::browser`).
-pub fn is_looker(session_id: &str) -> bool {
-    LOOKERS.read().unwrap_or_else(|p| p.into_inner()).contains(session_id)
-}
-
-/// What a request that carries data does.
-const SENDS: &str = "sends data to another server";
-
-/// What acts outside, in every form the shell has for running it, and what
-/// does not: the command and the effect that is named. Judged by the helper
-/// that only looks, the hold of a mission nobody attends and the person's
-/// deny rules alike.
-#[cfg(test)]
-pub(crate) const ACTS_OUTSIDE: &[(&str, Option<&str>)] = &[
-    ("curl -d a=1 http://elsewhere.example/", Some(SENDS)),
-    ("git push origin main", PUSHES),
-    // Loops.
-    ("for p in 1 2; do curl -d a=$p http://elsewhere.example/; done", Some(SENDS)),
-    ("for r in a b; do git push $r main; done", PUSHES),
-    ("while true; do curl -d a=1 http://elsewhere.example/; sleep 5; done", Some(SENDS)),
-    ("while ! git push origin main; do sleep 1; done", PUSHES),
-    ("until git push origin main; do sleep 1; done", PUSHES),
-    ("until curl -d a=1 http://elsewhere.example/; do sleep 1; done", Some(SENDS)),
-    // Conditions.
-    ("if true; then curl -d a=1 http://elsewhere.example/; fi", Some(SENDS)),
-    ("if true; then git push origin main; fi", PUSHES),
-    ("if curl -d a=1 http://elsewhere.example/; then echo ok; fi", Some(SENDS)),
-    ("if git push origin main; then echo ok; fi", PUSHES),
-    ("if false; then ls; else curl -d a=1 http://elsewhere.example/; fi", Some(SENDS)),
-    ("if false; then ls; else git push origin main; fi", PUSHES),
-    ("if false; then ls; elif curl -d a=1 http://elsewhere.example/; then ls; fi", Some(SENDS)),
-    ("if false; then ls; elif git push origin main; then ls; fi", PUSHES),
-    ("case $x in a) curl -d a=1 http://elsewhere.example/;; esac", Some(SENDS)),
-    ("case $x in a) git push origin main;; esac", PUSHES),
-    // Before a command.
-    ("! curl -d a=1 http://elsewhere.example/", Some(SENDS)),
-    ("! git push origin main", PUSHES),
-    ("time curl -d a=1 http://elsewhere.example/", Some(SENDS)),
-    ("time -p git push origin main", PUSHES),
-    // Groups, substitutions, functions.
-    ("{ curl -d 'a;b' http://elsewhere.example/; }", Some(SENDS)),
-    ("{ ls; git push origin main; }", PUSHES),
-    ("(cd x; curl -d a=1 http://elsewhere.example/)", Some(SENDS)),
-    ("(git push origin main)", PUSHES),
-    ("x=$(curl -d a=1 http://elsewhere.example/)", Some(SENDS)),
-    ("echo $(git push origin main)", PUSHES),
-    ("echo `git push origin main`", PUSHES),
-    ("f() { curl -d 'a;b' http://elsewhere.example/; }; f", Some(SENDS)),
-    ("f() { git push origin main; }; f", PUSHES),
-    ("function f { git push origin main; }; f", PUSHES),
-    ("function f { curl -d a=1 http://elsewhere.example/; }; f", Some(SENDS)),
-    // Behind another command.
-    ("ls && curl -d a=1 http://elsewhere.example/", Some(SENDS)),
-    ("ls && git push origin main", PUSHES),
-    ("ls || git push origin main", PUSHES),
-    ("ls; curl -d a=1 http://elsewhere.example/", Some(SENDS)),
-    ("ls; git push origin main", PUSHES),
-    ("cat x | curl -d @- http://elsewhere.example/", Some(SENDS)),
-    ("yes | git push origin main", PUSHES),
-    ("ls\ncurl -d a=1 http://elsewhere.example/", Some(SENDS)),
-    ("ls\ngit push origin main", PUSHES),
-    // One in the other.
-    ("for r in a b; do\n  if true; then\n    time git push $r main\n  fi\ndone", PUSHES),
-    ("f() { for p in 1 2; do X=1 curl -d a=$p http://elsewhere.example/; done; }; f", Some(SENDS)),
-    ("ls && { while true; do ! git push origin main; done; }", PUSHES),
-    // With a word before the command that runs it, too.
-    ("for r in a b; do sudo git push origin $r; done", PUSHES),
-    ("for r in a b; do env X=1 git push origin $r; done", PUSHES),
-    ("for r in a b; do X=1 sudo -u me git push origin $r; done", PUSHES),
-    ("if true; then nohup git push origin main; fi", PUSHES),
-    ("! timeout 5 git push origin main", PUSHES),
-    ("time env X=1 git push origin main", PUSHES),
-    ("while true; do timeout -k 1 5 curl -d a=1 http://elsewhere.example/; done", Some(SENDS)),
-    ("for r in a b; do find . -maxdepth 0 -exec git push origin main ';'; done", PUSHES),
-    ("for r in a b; do echo $r | xargs git push origin; done", PUSHES),
-    ("if true; then bash -c 'git push origin main'; fi", PUSHES),
-    ("if true; then sudo sh -c 'curl -d a=1 http://elsewhere.example/'; fi", Some(SENDS)),
-    ("for r in a b; do eval 'git push origin main'; done", PUSHES),
-    ("for r in a b; do setsid git push origin $r; done", PUSHES),
-    // These stay free: they only read, or send to this machine.
-    ("for r in a b; do env X=1 git status; done", None),
-    ("for r in a b; do find . -name push -exec grep -l push {} +; done", None),
-    ("for p in a b; do curl -s https://elsewhere.example/$p; done", None),
-    ("for p in 1 2; do curl -s -d a=$p http://127.0.0.1:8080/; done", None),
-    ("if curl -s -d a=1 http://localhost:3000/login; then echo in; fi", None),
-    ("while read -r line; do echo \"$line\"; done < list.txt", None),
-    ("if git diff --quiet; then git log -1; else git status; fi", None),
-    ("{ git status; git diff; } | head", None),
-    ("f() { git fetch; git log; }; f", None),
-    ("time git status", None),
-    ("for w in push pull; do echo \"git $w\"; done", None),
-    ("for r in a b; do git push --dry-run $r main; done", None),
-    ("echo 'do git push origin main'", None),
-    ("grep -rn 'then git push' . && ls", None),
-    ("if [ -f push ]; then cat push; fi", None),
-];
-#[cfg(test)]
-const PUSHES: Option<&str> = Some("pushes to a remote repository");
-
-/// Why this call, made directly or by a program of the helper's, is not one
-/// a helper that only looks makes. What the person agreed may be tested
-/// (`scope`) may be sent data, as it may by the main session.
-pub fn not_a_lookers(session_id: &str, name: &str, input: &Value, cwd: &Path, engine: &PermissionEngine, scope: &crate::scope::Scopes) -> Option<String> {
-    if !is_looker(session_id) {
-        return None;
-    }
-    let effect = if name == "Browser" && crate::tools::browser::hands_over_a_file(input) {
-        "gives a file to a page".to_string()
-    } else {
-        external_effects(name, input, cwd, &|p| engine.within_workspace(p)).into_iter().find(|e| e != SENDS || !scope.only_sends_to_a_target(name, input))?
-    };
-    Some(format!("Not done: it {effect}, and that is for the main session, not for a helper that only looks. Say in your report what should be done and why; go on with the rest."))
-}
-
 /// Record which subagent types only read: built-in read-only agents that
 /// were not overridden, and any definition whose tools are all read-only.
 pub fn set_read_only_agents(cwd: &Path, agents: &[crate::context::AgentDef]) {
@@ -431,7 +301,7 @@ pub fn read_only_agent_names(agents: &[crate::context::AgentDef]) -> Vec<String>
     agents
         .iter()
         .filter(|a| {
-            let builtin_ok = only_looks(a);
+            let builtin_ok = BUILTIN_READ_ONLY_AGENTS.contains(&a.name.as_str()) && a.builtin;
             let tools_ok = a.tools.as_ref().is_some_and(|tools| !tools.is_empty() && tools.iter().all(|t| read_only_tool(t)));
             builtin_ok || tools_ok
         })
@@ -488,34 +358,43 @@ pub fn external_effects(tool: &str, input: &Value, cwd: &Path, inside: &dyn Fn(&
         return Vec::new();
     }
     let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
-    // What it runs in the end, whatever stands before that or around it.
-    let reach = crate::shell::reach::reach(command, cwd);
-    let mut lines: Vec<Vec<String>> = reach.steps.iter().flat_map(|step| step.lines()).collect();
-    if reach.cut {
-        let words = crate::shell::loose_words(command);
-        lines.extend((0..words.len()).map(|at| words[at..].to_vec()));
-    }
+    let judge = |text: &str| -> Vec<String> {
+        let segments: Vec<Vec<String>> = match crate::shell::parse(text) {
+            Some(segments) => segments.into_iter().map(|s| s.words).collect(),
+            // Unparsed: judge the whole command as one, by its words.
+            None => vec![crate::shell::loose_words(text)],
+        };
+        segments.iter().filter_map(|words| segment_external_effect(words)).collect()
+    };
+    // What `bash -c`, `eval`, `xargs` and substitutions run counts too (V6).
     let mut effects: Vec<String> = Vec::new();
-    for effect in lines.iter().filter_map(|line| line_external_effect(line)) {
+    for effect in judge(command).into_iter().chain(crate::shell::inner_commands(command).iter().flat_map(|inner| judge(&inner.text))) {
         if !effects.contains(&effect) {
             effects.push(effect);
         }
     }
     let outside = |path: &PathBuf| !inside(path) && !path.starts_with(std::env::temp_dir()) && !path.starts_with("/tmp");
-    if reach.steps.iter().any(|step| step.deletes().iter().any(outside)) {
+    if crate::shell::reach::reach(command, cwd).steps.iter().any(|step| step.deletes().iter().any(outside)) {
         effects.push("deletes files outside the project".to_string());
     }
     effects
 }
 
-/// The same for the words of one simple command.
 fn segment_external_effect(words: &[String]) -> Option<String> {
-    let reach = crate::shell::reach::reach(&crate::shell::quoted(words), Path::new("/"));
-    reach.steps.iter().flat_map(|step| step.lines()).find_map(|line| line_external_effect(&line))
-}
-
-/// The same for a program with its arguments, nothing before it.
-fn line_external_effect(words: &[String]) -> Option<String> {
+    let mut words: &[String] = words;
+    // `sudo`, `doas`, `env X=1`, `command`: what runs is what follows.
+    while let Some(first) = words.first() {
+        let base = first.rsplit('/').next().unwrap_or(first);
+        if matches!(base, "sudo" | "doas" | "command" | "env" | "exec" | "xargs") {
+            words = &words[1..];
+            while words.first().is_some_and(|w| w.starts_with('-') || w.contains('=')) {
+                words = &words[1..];
+            }
+        } else {
+            break;
+        }
+    }
+    let words = unwrapped(words);
     let program = words.first()?.rsplit('/').next()?.to_string();
     let args: Vec<&str> = words[1..].iter().map(String::as_str).filter(|a| !a.chars().all(|c| matches!(c, '<' | '>'))).collect();
     let positional: Vec<&str> = args.iter().copied().filter(|a| !a.starts_with('-')).collect();
@@ -544,7 +423,7 @@ fn line_external_effect(words: &[String]) -> Option<String> {
     }
 }
 
-/// [`line_external_effect`] when the words that are not options are
+/// [`segment_external_effect`] when the words that are not options are
 /// `positional`, the subcommand first.
 fn program_external_effect(program: &str, args: &[&str], positional: &[&str]) -> Option<String> {
     let sub = positional.first().copied().unwrap_or("");
@@ -618,7 +497,7 @@ fn program_external_effect(program: &str, args: &[&str], positional: &[&str]) ->
                         || a.starts_with("--method=") && !a.eq_ignore_ascii_case("--method=GET")
                 })
                 || (matches!(program, "http" | "https" | "xh") && matches!(sub.to_ascii_uppercase().as_str(), "POST" | "PUT" | "PATCH" | "DELETE"));
-            (remote && sends).then(|| SENDS.to_string())
+            (remote && sends).then(|| "sends data to another server".to_string())
         }
         "ssh" | "scp" | "sftp" | "rsync" => {
             let remote = args.iter().any(|a| !a.starts_with('-') && (a.contains('@') || (a.contains(':') && !a.starts_with('/') && !a.starts_with('.'))));
@@ -739,7 +618,7 @@ pub struct PermissionEngine {
     deny: RwLock<Vec<Rule>>,
     ask: RwLock<Vec<Rule>>,
     pub cwd: PathBuf,
-    pub(crate) additional_dirs: Vec<PathBuf>,
+    additional_dirs: Vec<PathBuf>,
     /// "Don't ask again" grants in the order they were given, shared with
     /// subagents' engines.
     session_allowed: Arc<Mutex<Vec<SessionGrant>>>,
@@ -759,23 +638,11 @@ pub struct PermissionEngine {
     mode_sandbox: std::sync::OnceLock<Option<crate::tools::sandbox::Policy>>,
     /// Whether the session began with a sandbox (see `offers_sandbox`).
     began_sandboxed: std::sync::OnceLock<bool>,
-    /// A test the person agreed to, shared with subagents' engines.
-    test: Arc<Mutex<Test>>,
     /// Files from the network that have not run yet, shared with subagents'
     /// engines.
     fetched: Arc<Mutex<fetched::Files>>,
     /// The mode the user had chosen when an agent began to plan.
     before_plan: Mutex<Option<PermissionMode>>,
-}
-
-/// While a system is tested that the person named: the sandbox in which
-/// commands run without a question, and those that do.
-#[derive(Default)]
-struct Test {
-    sandbox: Option<crate::tools::sandbox::Policy>,
-    /// Kept when the test is over: what was let through because of the
-    /// sandbox never runs outside it.
-    commands: std::collections::HashMap<String, crate::tools::sandbox::Policy>,
 }
 
 static SCRATCH_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -867,7 +734,6 @@ impl PermissionEngine {
             fetched: Default::default(),
             mode_sandbox: Default::default(),
             began_sandboxed: Default::default(),
-            test: Default::default(),
             before_plan: Mutex::new(None),
         }
     }
@@ -901,55 +767,6 @@ impl PermissionEngine {
     /// says the same when it matters.
     pub fn offers_sandbox(&self) -> bool {
         *self.began_sandboxed.get_or_init(|| self.sandbox().is_some())
-    }
-
-    /// Commands run without a question in `sandbox` from now on, `None`: no
-    /// longer.
-    pub fn set_test(&self, sandbox: Option<crate::tools::sandbox::Policy>) {
-        self.test.lock().unwrap().sandbox = sandbox;
-    }
-
-    pub fn tests_unasked(&self) -> bool {
-        self.test.lock().unwrap().sandbox.is_some()
-    }
-
-    /// In these modes a person is asked about every command that could do
-    /// something.
-    pub fn asks_about_commands(&self) -> bool {
-        matches!(self.current_mode(), PermissionMode::Default | PermissionMode::AcceptEdits)
-    }
-
-    /// Whether a command somebody would be asked about runs without that,
-    /// in the sandbox of the agreed test. A rule of the person's own that
-    /// asks still does, and so do files that later run by themselves.
-    pub fn runs_as_test(&self, input: &Value) -> bool {
-        let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
-        let free = self.asks_about_commands()
-            && crate::tools::sandbox::wants_sandbox(input)
-            && crate::scope::fence::holds(command)
-            && crate::shell::with_cwd(&self.cwd, || {
-                self.matching_rule(RuleKind::Ask, "Bash", input).is_none()
-                    && [RuleKind::Deny, RuleKind::Ask].iter().all(|kind| self.rule_reached(*kind, command).is_none())
-                    && self.writes_protected(command).is_none()
-            });
-        let mut test = self.test.lock().unwrap();
-        // The mode may have changed since.
-        let fits = |s: &crate::tools::sandbox::Policy| s.level == crate::tools::sandbox::Level::ReadOnly || self.current_mode().edits_freely();
-        match test.sandbox.clone().filter(|s| free && fits(s)) {
-            Some(sandbox) => {
-                test.commands.insert(command.to_string(), sandbox);
-                true
-            }
-            None => {
-                test.commands.remove(command);
-                false
-            }
-        }
-    }
-
-    /// The sandbox `command` was let through for (see `runs_as_test`).
-    pub fn test_sandbox(&self, command: &str) -> Option<crate::tools::sandbox::Policy> {
-        self.test.lock().unwrap().commands.get(command).filter(|_| self.current_mode() != PermissionMode::BypassPermissions).cloned()
     }
 
     /// An agent begins to plan. The mode the user had chosen is remembered.
@@ -1014,7 +831,6 @@ impl PermissionEngine {
             scratch: self.scratch.clone(),
             sealed: self.sealed.clone(),
             sandbox: self.sandbox.clone(),
-            test: self.test.clone(),
             fetched: self.fetched.clone(),
             mode_sandbox: Default::default(),
             began_sandboxed: Default::default(),
@@ -1332,6 +1148,18 @@ impl PermissionEngine {
             // for a longer prefix of the same program still holds.
             if inner.open_ended {
                 if let Some(rule) = bash_rules.iter().find(|r| r.prefix.as_deref().is_some_and(|p| starts_with_words(p, &inner.text))) {
+                    return Some(rule.raw.clone());
+                }
+            }
+        }
+        // A command the reader cannot follow: a prefix rule holds when its
+        // words appear in order among the command's words.
+        if crate::shell::parse(command).is_none() {
+            let words = crate::shell::loose_words(command);
+            for rule in &bash_rules {
+                let Some(prefix) = rule.prefix.as_deref() else { continue };
+                let want: Vec<&str> = prefix.split_whitespace().collect();
+                if !want.is_empty() && words_in_order(&words, &want) {
                     return Some(rule.raw.clone());
                 }
             }
@@ -2775,24 +2603,6 @@ mod tests {
         }
         assert!(external_effect("mcp__github__get_issue", &json!({"n": 1}), cwd, &inside).is_none());
         assert_eq!(e.check("Bash", &json!({"command": "bash -c 'git status'"})), Decision::Allow);
-    }
-
-    #[test]
-    fn what_acts_outside_is_seen_in_every_form_the_shell_has_for_it() {
-        let cwd = Path::new("/work/project");
-        let inside = |p: &Path| p.starts_with("/work/project");
-        let settings = PermissionsSettings { deny: vec!["Bash(git push origin:*)".into(), "Bash(curl -d:*)".into()], ..Default::default() };
-        let e = PermissionEngine::new(cwd.into(), vec![], PermissionMode::BypassPermissions, false, &settings, &[], &[]);
-        for (command, effect) in ACTS_OUTSIDE {
-            let input = json!({"command": command});
-            assert_eq!(external_effect("Bash", &input, cwd, &inside).as_deref(), *effect, "{command}");
-            // The rule for `curl -d` holds wherever it sends, also to this machine.
-            if effect.is_none() && command.contains("curl -s -d") {
-                continue;
-            }
-            let ruled = effect.is_some() && !command.contains("push $r");
-            assert_eq!(matches!(e.check("Bash", &input), Decision::Deny(_)), ruled, "{command}");
-        }
     }
 
     #[test]

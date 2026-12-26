@@ -276,7 +276,7 @@ impl SubagentEntry {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SubagentRecord {
     pub id: String,
     pub agent_type: String,
@@ -819,28 +819,6 @@ impl LinePreview {
     pub fn omitted(&self) -> bool {
         self.tail_from > self.head_lines
     }
-}
-
-/// The longest wait a call may ask for, in seconds: a month, so that adding
-/// it to a clock never overflows. How long to wait is the model's to say; a
-/// wait ends at once when the person writes.
-pub const LONGEST_WAIT: u64 = 30 * 24 * 3600;
-
-/// `Err` says why this machine cannot keep one more program open beside the
-/// `open` ones: what it holds in memory decides, not a number.
-pub fn room_for_one_more(open: usize) -> Result<(), String> {
-    match free_memory() {
-        Some(free) if free < 512 << 20 => Err(format!("This machine has only {} of memory left", human_bytes(free))),
-        None if open >= 64 => Err(format!("{open} are open")),
-        _ => Ok(()),
-    }
-}
-
-/// Bytes of memory free on this machine, where the system says it.
-pub fn free_memory() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kb: u64 = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse().ok()?;
-    Some(kb * 1024)
 }
 
 /// About `max_chars` of `text`: whole lines from the start (three
@@ -1390,15 +1368,14 @@ fn handle_tool_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         .get("max_results")
         .and_then(|v| v.as_u64())
         .unwrap_or(5)
-        .max(1) as usize;
+        .clamp(1, 20) as usize;
     if query.is_empty() {
         if let Some(tool) = input.get("tool").and_then(Value::as_str) {
             return ToolOutcome::err(format!("'{tool}' is not a tool you can use. Search with 'query' to see what there is."));
         }
         return ToolOutcome::err("ToolSearch requires a non-empty 'query' (or 'tool' and 'input' to call a loaded tool).");
     }
-    let mut found = registry::search(registry::catalog(ctx), &query, usize::MAX);
-    let further: Vec<String> = found.split_off(found.len().min(max_results)).into_iter().map(|def| def.name).collect();
+    let found = registry::search(registry::catalog(ctx), &query, max_results);
     if found.is_empty() {
         return ToolOutcome::ok(format!("No tools matched '{query}'."));
     }
@@ -1413,9 +1390,6 @@ fn handle_tool_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             def.description,
             serde_json::to_string_pretty(&def.input_schema).unwrap_or_default()
         ));
-    }
-    if !further.is_empty() && !query.starts_with("select:") {
-        out.push_str(&format!("Matched as well, less closely, and not loaded: {}", further.join(", ")));
     }
     ToolOutcome::ok(format!(
         "Loaded {}.\nCall one that is not in your tool list as ToolSearch {{\"tool\": NAME, \"input\": {{…}}}}.\n\n{out}",
@@ -1758,7 +1732,7 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(task) = task else {
         return ToolOutcome::err(format!("No background task with id '{id}'. {}", known_background_ids(&ctx.state)));
     };
-    let wait_secs = input.get("wait").and_then(|v| v.as_u64()).unwrap_or(0).min(LONGEST_WAIT);
+    let wait_secs = input.get("wait").and_then(|v| v.as_u64()).unwrap_or(0).min(600);
     let size = |path: &std::path::Path| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let offset = task.read_offset.load(Ordering::SeqCst);
     let watched = behind::Watched::begin(&task.going);
@@ -1889,7 +1863,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
     vec![
         ToolDef::new(
             "Read",
-            &format!("Read a file. Text comes back as lines with 1-based line numbers; use offset and limit for large files. Read a file before editing it. Images (PNG, JPEG, GIF, WebP) are shown to you, so you can look at a render, plot or screenshot you made. Video and sound are opened as timed frames, measured movement, loudness and pitch, so you can check what moves or sounds. 3D files (GLB, glTF, OBJ, STL, PLY) are drawn from all sides and measured: size, parts, holes, what floats or crosses; part or from looks closer.{} Files of any size are read in parts. Secret values in .env files come as stand-ins, which you can use in commands as they are.", readers::DESCRIPTION_NOTE),
+            &format!("Read a file. Text comes back as lines with 1-based line numbers; use offset and limit for large files. Read a file before editing it. Images (PNG, JPEG, GIF, WebP) are shown to you, so you can look at a render, plot or screenshot you made. Video and sound are opened as timed frames, measured movement, loudness and pitch, so you can check what moves or sounds. 3D files (GLB, glTF, OBJ, STL, PLY) are drawn from all sides and measured: size, parts, holes, what floats or crosses; part or from looks closer.{} Other binary files and secret .env files are refused.", readers::DESCRIPTION_NOTE),
             {
                 let mut schema = json!({
                     "type": "object",
@@ -1974,12 +1948,12 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "Bash",
-            "Execute a shell command with bash in the working directory. Returns stdout, stderr, and exit code. Use for builds, tests, git, and other terminal work. A command that takes long goes on in the background by itself and you are told when it ends; meanwhile work on, or wait with BashOutput. For what never ends (servers) or is known to be long set run_in_background=true. TaskStop stops either.",
+            "Execute a shell command with bash in the working directory. Returns stdout, stderr, and exit code. Use for builds, tests, git, and other terminal work. A command that takes long goes on in the background by itself and you are told when it ends; meanwhile work on, or wait with BashOutput. Only a short timeout (ms) stops it. For what never ends (servers) or is known to be long set run_in_background=true. TaskStop stops either.",
             json!({
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "Shell command to execute."},
-                    "timeout": {"type": "integer", "minimum": 1000, "maximum": 3600000, "description": "How long to wait for it, in milliseconds; then it goes on in the background."},
+                    "timeout": {"type": "integer", "minimum": 1000, "maximum": 3600000, "description": "Timeout in milliseconds (default 120000)."},
                     "description": {"type": "string", "description": "Short human-readable description of what the command does."},
                     "run_in_background": {"type": "boolean", "description": "Run it in the background and return a task id."},
                     "keep": {"type": "boolean", "description": "Outlives Meccha. Background only, for what the person goes on using."}
@@ -2040,7 +2014,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "WebSearch",
-            "Search the whole web: ordinary search pages in a browser of its own, search services and open archives; the first usable list, with title, URL, snippet and date. A site named in allowed_domains (youtube.com, github.com, any other) is searched itself. Package questions also get the registry's facts (latest version, docs, repo, the version this project locks). Recent identical searches are answered from the research cache. Use short, broad queries first, then narrow, in the words a page on the subject would use. Follow up with WebFetch to read a result. Use allowed_domains or blocked_domains to scope results (not both). With pictures, you also see what the pages show: when how something looks matters, look.",
+            "Search the public web: results from several engines, merged and ranked (first-party docs, registries, project repos, papers and public bodies first), with title, URL, snippet, engine and date. Package questions also get the registry's facts (latest version, docs, repo, the version this project locks). Recent identical searches are answered from the research cache. Use short, broad queries first, then narrow, in the words a page on the subject would use. Follow up with WebFetch to read a result. Use allowed_domains or blocked_domains to scope results (not both). With pictures, you also see what the pages show: when how something looks matters, look.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2079,7 +2053,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "ids": {"type": "array", "items": {"type": "string"}, "description": "Agent ids to wait for (default: all of your background agents)."},
-                    "timeout_s": {"type": "integer", "minimum": 1, "description": "Optional: return after this many seconds even if some are still running."}
+                    "timeout_s": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Optional: return after this many seconds even if some are still running."}
                 }
             }),
         ),
@@ -2221,7 +2195,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "task_id": {"type": "string", "description": "Task id returned by a background Bash call."},
-                    "wait": {"type": "integer", "minimum": 0, "description": "Seconds to wait for new output or exit before returning (default 0)."}
+                    "wait": {"type": "integer", "minimum": 0, "maximum": 600, "description": "Seconds to wait for new output or exit before returning (default 0)."}
                 },
                 "required": ["task_id"]
             }),
@@ -2299,7 +2273,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Keywords, or select:Name1,Name2."},
-                    "max_results": {"type": "integer", "minimum": 1, "description": "Default 5."},
+                    "max_results": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Default 5."},
                     "tool": {"type": "string", "description": "Call this loaded tool."},
                     "input": {"type": "object", "description": "Its input."}
                 }
@@ -2621,18 +2595,6 @@ pub(crate) mod tests {
         assert!(!dir.path().join("b.txt").exists());
         // Rewinding all three also removes the originally created a.txt.
         assert!(!dir.path().join("a.txt").exists());
-    }
-
-    #[tokio::test]
-    async fn tool_search_names_what_it_did_not_load() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = test_context(dir.path());
-        let one = execute_tool(&ctx, "ToolSearch", &json!({"query": "file", "max_results": 1})).await;
-        let rest = one.output.split("not loaded: ").nth(1).unwrap_or_else(|| panic!("{}", one.output));
-        assert!(rest.split(", ").count() > 5, "{rest}");
-        assert_eq!(ctx.state.loaded_tools.lock().unwrap().len(), 1);
-        let all = execute_tool(&ctx, "ToolSearch", &json!({"query": "file", "max_results": 100})).await;
-        assert!(!all.output.contains("not loaded: ") && ctx.state.loaded_tools.lock().unwrap().len() > 20, "{}", all.output.len());
     }
 
     #[tokio::test]

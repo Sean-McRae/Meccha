@@ -405,7 +405,7 @@ async fn waiting_finding_and_reading_tell_the_truth() {
     assert!(out.contains("appeared after"), "{out}");
     // A call that is not right is answered in one line.
     let out = a.no("send_keys", json!({"shortcut": "Enter"})).await;
-    assert!(out.contains("keys: Field required") && out.contains("send_keys takes: keys") && out.len() < 200, "{out}");
+    assert!(out.contains("send_keys takes keys; keys: Field required") && out.len() < 200, "{out}");
     let out = a.no("wait", json!({"for": "Refund", "seconds": 0.3})).await;
     assert!(out.contains("did not appear within 0.3 s"), "{out}");
     let out = a.no("find_text", json!({"text": "secret phrase"})).await;
@@ -696,6 +696,10 @@ async fn playing_shows_what_happens_over_time() {
     assert!(r.output.contains("What each did") && r.output.contains("changed, with no one direction"), "{}", r.output);
     let held = a.ok("key_hold", json!({"key": "a", "seconds": 0.4})).await;
     assert!(held.contains("nothing changed") && held.contains("not pressed in this run"), "{held}");
+    // What is asked of the page on the way is answered too, by its time.
+    let ask = json!({"action": "evaluate", "code": "[x > 40, 'moved'.length].join('-')"});
+    let asked = a.ok("play", json!({"steps": [{"action": "key_down", "key": "ArrowRight"}, {"action": "wait", "seconds": 0.4}, ask, {"action": "shot"}, {"action": "key_up", "key": "ArrowRight"}]})).await;
+    assert!(asked.contains("true-5") && asked.contains("screenshot-"), "{asked}");
     let failed = a.no("play", json!({"steps": [{"action": "key_press", "key": "a"}, {"action": "key_press", "key": "nokey"}, {"action": "wait", "seconds": 5}]})).await;
     assert!(failed.contains("step 2"), "{failed}");
     a.no("play", json!({"steps": [{"nothing": 1}]})).await;
@@ -705,8 +709,81 @@ async fn playing_shows_what_happens_over_time() {
     a.stop().await;
 }
 
-// The picture of a held moment is taken from a copy: the page being played
-// keeps its keys, its state and its frames, and what was run on it shows.
+// A page that takes a quarter of a second to draw is played on its own clock:
+// what lasts a second lasts a second for it, by its frames, its timers and its
+// `Date`, however long that takes here; one that is quick, in real time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_page_is_played_on_its_own_clock() {
+    let game = |busy: u32| format!("<style>body{{margin:0}}#m{{width:20px;height:20px;background:#0a0;animation:m 4s linear infinite}}@keyframes m{{to{{transform:translateX(400px)}}}}</style>\
+        <canvas id=c width=600 height=300></canvas><div id=m></div><script>const s={{x:0,n:0,ticks:0,late:0,on:false,t0:0,day:0,longest:0}},g=c.getContext('2d');let last=performance.now();\
+        onkeydown=e=>{{if(e.code=='ArrowRight'&&!s.on){{s.on=true;s.t0=performance.now();s.day=Date.now();setTimeout(()=>s.late=performance.now()-s.t0,500);s.i=setInterval(()=>s.ticks++,100)}}}};onkeyup=()=>{{s.on=false;clearInterval(s.i);s.day=Date.now()-s.day}};\
+        requestAnimationFrame(function f(t){{const dt=Math.min(performance.now()-last,50);s.longest=Math.max(s.longest,t-last);last=performance.now();s.n++;if(s.on)s.x+=dt*.1;\
+        g.fillStyle='#111';g.fillRect(0,0,600,300);g.fillStyle='#d33';g.fillRect(s.x,100,40,40);const e=Date.now()+{busy};while(Date.now()<e&&{busy});requestAnimationFrame(f)}})</script>");
+    // Busy by the count of what it does, not by a clock.
+    let heavy = game(0).replace("const e=Date.now()+0;while(Date.now()<e&&0);", "for(let i=0,z=0;i<6e7;i++)z+=i%7;for(let i=0,z=0;i<6e7;i++)z+=i%5;for(let i=0,z=0;i<6e7;i++)z+=i%3;");
+    let Some(a) = Agent::on(&[("/heavy", &heavy), ("/quick", &game(0))]).await else { return };
+    let play = json!({"clock": "own", "steps": [{"action": "wait", "seconds": 0.5}, {"action": "key_hold", "key": "ArrowRight", "seconds": 1}, {"action": "evaluate", "code": "JSON.stringify([s.x,s.ticks,s.late,s.day])"}, {"action": "shot"},
+        {"action": "evaluate", "code": "await new Promise(r => { const n = s.n, i = setInterval(() => { if (s.n > n + 20) { clearInterval(i); r(); } }, 50); }); 'waited'"}], "seconds": 0.5});
+    a.go("/heavy").await;
+    let r = a.call("play", play).await;
+    assert!(!r.is_error && r.output.contains("on the page's own clock") && r.output.contains("screenshot-") && r.output.contains("\"waited\""), "{}", r.output);
+    let list = |out: &str| -> Vec<f64> {
+        let at = out.find("[\\\"").or_else(|| out.find("\"[")).unwrap_or_else(|| panic!("{out}"));
+        out[at..].trim_start_matches(['"', '[']).split(']').next().unwrap().split(',').map(|n| n.trim().parse().unwrap_or_else(|_| panic!("{out}"))).collect()
+    };
+    let v = list(&r.output);
+    assert!((v[0] - 100.0).abs() < 8.0 && (9.0..=11.0).contains(&v[1]) && (v[2] - 500.0).abs() < 40.0 && (v[3] - 1000.0).abs() < 80.0, "{v:?} {}", r.output);
+    // Afterwards it goes on by itself, its clock without a leap, its style too.
+    let read = async || -> Vec<f64> { list(&a.js("JSON.stringify([s.n,s.longest,setTimeout.toString().includes('native')?1:0,document.getAnimations()[0].playState=='running'?1:0])").await) };
+    let before = read().await;
+    a.ok("wait", json!({"seconds": 2})).await;
+    let after = read().await;
+    assert!(after[0] > before[0] && after[1] < 3000.0 && after[2] == 1.0 && after[3] == 1.0, "{before:?} {after:?}");
+    a.go("/quick").await;
+    let r = a.ok("play", json!({"steps": [{"action": "wait", "seconds": 0.3}]})).await;
+    assert!(r.contains("The page drew") && !r.contains("own clock"), "{r}");
+    a.stop().await;
+}
+
+// What nobody looks at is not drawn on the way, and what is looked at is the
+// same as when it is; a page whose card remembers its last frame is drawn whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_played_short_shows_what_it_shows_played_whole() {
+    let page = |frame: &str| format!("<style>body{{margin:0}}</style><canvas id=c width=400 height=300></canvas><script>const g=c.getContext('webgl');\
+        const P=(f)=>{{const p=g.createProgram();for(const [k,s] of [[g.VERTEX_SHADER,'attribute vec2 p;varying vec2 u;void main(){{u=p*.5+.5;gl_Position=vec4(p,0,1);}}'],[g.FRAGMENT_SHADER,'precision highp float;varying vec2 u;uniform sampler2D a;uniform float t;void main(){{'+f+'}}']]){{const x=g.createShader(k);g.shaderSource(x,s);g.compileShader(x);g.attachShader(p,x)}}g.bindAttribLocation(p,0,'p');g.linkProgram(p);return p}};\
+        g.bindBuffer(g.ARRAY_BUFFER,g.createBuffer());g.bufferData(g.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),g.STATIC_DRAW);g.enableVertexAttribArray(0);g.vertexAttribPointer(0,2,g.FLOAT,false,0,0);\
+        const B=[0,1].map(()=>{{const t=g.createTexture();g.bindTexture(g.TEXTURE_2D,t);g.texImage2D(g.TEXTURE_2D,0,g.RGBA,256,256,0,g.RGBA,g.UNSIGNED_BYTE,null);for(const k of [g.TEXTURE_MIN_FILTER,g.TEXTURE_MAG_FILTER])g.texParameteri(g.TEXTURE_2D,k,g.LINEAR);for(const k of [g.TEXTURE_WRAP_S,g.TEXTURE_WRAP_T])g.texParameteri(g.TEXTURE_2D,k,g.CLAMP_TO_EDGE);const f=g.createFramebuffer();g.bindFramebuffer(g.FRAMEBUFFER,f);g.framebufferTexture2D(g.FRAMEBUFFER,g.COLOR_ATTACHMENT0,g.TEXTURE_2D,t,0);return {{t,f}}}});\
+        const draw=(p,into,from,t)=>{{g.useProgram(p);g.bindFramebuffer(g.FRAMEBUFFER,into&&into.f);g.viewport(0,0,into?256:400,into?256:300);g.bindTexture(g.TEXTURE_2D,from&&from.t);g.uniform1f(g.getUniformLocation(p,'t'),t);g.drawArrays(g.TRIANGLES,0,3)}};\
+        const show=P('gl_FragColor=vec4(texture2D(a,u).rgb,1.);');let n=0;{frame};window.begin=()=>requestAnimationFrame(function f(){{n++;frame();requestAnimationFrame(f)}})</script>");
+    let scene = page("const made=P('vec2 q=u-.5-.3*vec2(sin(t/20.),cos(t/31.));gl_FragColor=vec4(step(dot(q,q),.02),u,1.);');const frame=()=>{draw(made,B[0],null,n);draw(show,null,B[0],n)}");
+    let pond = page("const flows=P('vec2 q=u-.5-.3*vec2(sin(t/9.),cos(t/7.));vec4 o=texture2D(a,u);gl_FragColor=vec4(max(o.r*.99,step(dot(q,q),.004)),o.g*.98+.01*u.x,0.,1.);');const frame=()=>{draw(flows,B[1-n%2],B[n%2],n);draw(show,null,B[1-n%2],n)}");
+    // Drawn once, late, from what is drawn in every frame and left out on the way.
+    let once = page("const made=P('gl_FragColor=vec4(step(abs(u.x-.5),.2+t/900.),u,1.);');const frame=()=>{draw(made,B[0],null,n);if(n==40)draw(show,B[1],B[0],n);draw(show,null,B[1],n)}");
+    let Some(a) = Agent::on(&[("/scene", &scene), ("/pond", &pond), ("/once", &once)]).await else { return };
+    for at in ["/scene", "/pond", "/once"] {
+        let mut seen = Vec::new();
+        for clock in ["whole", "own"] {
+            a.go(at).await;
+            let r = a.ok("play", json!({"clock": clock, "steps": [{"action": "evaluate", "code": "begin(); 1"}, {"action": "wait", "seconds": 2}, {"action": "shot"}, {"action": "evaluate", "code": "'n=' + n"}]})).await;
+            let path = r.split("\"path\":\"").filter_map(|p| p.split('"').next()).find(|p| p.contains("screenshot-")).unwrap_or_else(|| panic!("{r}"));
+            let count = |after: &str| r.split(after).skip(1).find_map(|t| t.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok()).unwrap_or_else(|| panic!("{r}"));
+            seen.push((image::open(path).unwrap().to_rgb8(), count("n="), count("thirtieth of a second, "), r));
+        }
+        let (whole, own) = (&seen[0], &seen[1]);
+        assert_eq!(whole.0.dimensions(), own.0.dimensions());
+        let apart = whole.0.pixels().zip(own.0.pixels()).filter(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 24)).count();
+        let lit = whole.0.pixels().filter(|p| p[0] > 200 && p[2] < 250).count();
+        let doubt = |r: &str| r.contains("may lack something");
+        assert!(whole.1 == own.1 && lit > 100 && !doubt(&whole.3), "{at}: {} {} {lit}\n{}", whole.1, own.1, whole.3);
+        assert!(if at == "/once" { doubt(&own.3) } else { apart < 40 && !doubt(&own.3) }, "{at}: {apart}\n{}", own.3);
+        assert!(own.2 * 2 < whole.2 && whole.2 > 50, "{} {}", own.3, whole.3);
+        assert_eq!(own.3.contains("each frame builds on the one before"), at == "/pond", "{}", own.3);
+    }
+    a.stop().await;
+}
+
+// A look shows the page as it stands, with what was run on it and the keys
+// held. A moment asked for is taken from a copy, on which that is run too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_moment_leaves_the_page_in_play_alone() {
     let game = "<style>body{margin:0;background:#111}</style><canvas id=c width=600 height=300></canvas><script>\
@@ -722,18 +799,28 @@ async fn a_held_moment_leaves_the_page_in_play_alone() {
         (has([0xcc, 0x33, 0x33]), has([0x33, 0xcc, 0x33]))
     };
     let out = a.ok("shot", json!({})).await;
-    assert!(out.contains("clock held") && ink(&out) == (true, false), "{out}");
-    // What was run on the page is run on the copy.
+    assert!(out.contains("as it stands now") && ink(&out) == (true, false), "{out}");
+    let out = a.ok("screenshot", json!({})).await;
+    assert!(out.contains("as it stands now") && ink(&out) == (true, false), "by its other name: {out}");
+    // Between other steps, and under a name of its own, it says so too.
+    let out = a.ok("batch", json!({"steps": [{"action": "wait", "seconds": 0.2}, {"action": "screenshot"}]})).await;
+    assert!(out.contains("moves by itself"), "{out}");
+    let out = a.ok("screenshot", json!({"file_name": "mine.png"})).await;
+    assert!(out.contains("moves by itself"), "{out}");
+    let out = a.ok("shot", json!({"at": 1})).await;
+    assert!(out.contains("clock held") && !out.contains("run on the copy") && ink(&out) == (true, false), "{out}");
     a.ok("evaluate", json!({"code": "s.ink = '#3c3'"})).await;
     let out = a.ok("shot", json!({})).await;
-    assert!(out.contains("clock held") && ink(&out) == (false, true), "{out}");
+    assert!(out.contains("as it stands now") && ink(&out) == (false, true), "{out}");
+    let out = a.ok("shot", json!({"at": 1})).await;
+    assert!(out.contains("run on the copy too") && ink(&out) == (false, true), "{out}");
     let own = a.js("JSON.stringify([s.ups, s.blurs, localStorage.runs, document.hidden])").await;
     assert!(own.contains("[0,0,\\\"1\\\",false]"), "{own}");
     assert_eq!(a.ok("tabs", json!({})).await.matches("tab_id").count(), 1);
     // In play: the page itself, its key still down, and on it goes.
     a.ok("key_down", json!({"key": "w"})).await;
-    let out = a.ok("shot", json!({})).await;
-    assert!(!out.contains("clock held") && out.contains("by itself"), "{out}");
+    let out = a.ok("shot", json!({"at": 1})).await;
+    assert!(!out.contains("clock held") && out.contains("not the moment asked for: the page was played with"), "{out}");
     let frames = async || a.js("s.frames").await.chars().filter(char::is_ascii_digit).collect::<String>().parse::<u64>().unwrap();
     let before = frames().await;
     a.ok("wait", json!({"seconds": 1})).await;

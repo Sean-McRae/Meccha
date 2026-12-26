@@ -78,12 +78,6 @@ impl Runtime {
         }
     }
 
-    /// Characters one result may take when the model asked for that much: a
-    /// tenth of the window, however large it is.
-    pub fn asked_output_limit(&self) -> usize {
-        self.inline_output_limit().max(self.window().saturating_mul(4) / 10)
-    }
-
     /// How much tool output goes into the conversation inline: a share of
     /// the window, smaller on a slow model (each token costs it time).
     pub fn inline_output_limit(&self) -> usize {
