@@ -47,6 +47,11 @@ fn sum(path: &Path) -> std::io::Result<String> {
     }
 }
 
+/// Bytes of a file that an earlier try brought.
+pub fn begun(home: &Path, file: &File) -> u64 {
+    std::fs::metadata(beside(&home.join(&file.to), ".part")).map_or(0, |m| m.len().min(file.bytes))
+}
+
 /// Fetch what is missing into `home`, going on where an earlier try stopped.
 pub async fn fetch(client: &reqwest::Client, home: &Path, files: &[&File], progress: Progress<'_>) -> Result<(), Problem> {
     let want = missing(home, files);

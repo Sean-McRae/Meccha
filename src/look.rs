@@ -94,7 +94,7 @@ struct Eyes {
 }
 
 /// Calls that make or change things.
-fn works(name: &str) -> bool {
+pub(crate) fn works(name: &str) -> bool {
     matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "SymbolEdit" | "Bash" | "Script" | "Repl" | "Terminal" | "Agent" | "AgentWait" | "Paint" | "Generate") || name.starts_with("mcp__")
 }
 
@@ -223,9 +223,9 @@ pub async fn after(ctx: &ToolContext, name: &str, input: &Value, outcome: &mut T
     let Some(Block::Image { data, source, width, height, .. }) = &outcome.image else { return None };
     let file = if name == "Read" { input["file_path"].as_str().unwrap_or(source) } else { source };
     let file = crate::config::resolve_user_path(file, &ctx.cwd);
-    let solid = (name == "Read" && crate::tools::solid::reads(&file)).then(|| crate::tools::solid::view_beside(Path::new(source)));
+    let solid = name == "Read" && crate::tools::solid::reads(&file);
     let (ctx, data, sheet, size, web) = (ctx.clone(), data.clone(), PathBuf::from(source), (*width, *height), name == "Browser");
-    let (said, row) = tokio::task::spawn_blocking(move || look(&ctx, spot, &file, bytes_of(&data, solid.as_ref().map_or(&file, |_| &sheet))?, size, web, solid)).await.ok().flatten()?;
+    let (said, row) = tokio::task::spawn_blocking(move || look(&ctx, spot, &file, bytes_of(&data, if solid { &sheet } else { &file })?, size, web, solid)).await.ok().flatten()?;
     if !said.is_empty() {
         outcome.output.push_str(&format!("\n\n{}", said.join("\n")));
     }
@@ -233,7 +233,7 @@ pub async fn after(ctx: &ToolContext, name: &str, input: &Value, outcome: &mut T
 }
 
 /// One look at the agent's own work: what to say, and what to show with it.
-fn look(ctx: &ToolContext, mut at: Spot, file: &Path, now: Vec<u8>, size: (u32, u32), web: bool, solid: Option<PathBuf>) -> Option<(Vec<String>, Option<Block>)> {
+fn look(ctx: &ToolContext, mut at: Spot, file: &Path, now: Vec<u8>, size: (u32, u32), web: bool, solid: bool) -> Option<(Vec<String>, Option<Block>)> {
     let written = std::fs::metadata(file).and_then(|m| m.modified()).ok();
     let looks = &ctx.state.looks;
     if !web {
@@ -248,10 +248,10 @@ fn look(ctx: &ToolContext, mut at: Spot, file: &Path, now: Vec<u8>, size: (u32, 
     let mut said = Vec::new();
     let mut examples = Vec::new();
     if let Some(held) = ctx.state.held.lock().unwrap().as_mut().filter(|h| web || h.is_newer(written)) {
-        if let Some(view) = solid {
-            held.looked_at_solid(view);
-        } else if !held.examples.contains(&file.to_path_buf()) {
-            said.extend(held.looked(file, at.part.is_empty().then_some(&now[..])));
+        // The sheet of a 3D file, many views at once, is nothing to hold
+        // against a picture of a real one.
+        if !solid && !held.examples.contains(&file.to_path_buf()) {
+            said.extend(held.looked(at.part.is_empty().then_some(&now[..])));
             examples = if at.part.is_empty() { held.examples.clone() } else { Vec::new() };
         }
     }
@@ -355,7 +355,7 @@ mod tests {
             let desk = Desk { dir, ctx };
             if held {
                 let real = ["a.png", "b.png", "c.png"].map(|n| desk.put(n, &room(90, 150))).into();
-                *desk.ctx.state.held.lock().unwrap() = Some(crate::judge::Held::new("rooms", real, true));
+                *desk.ctx.state.held.lock().unwrap() = Some(crate::judge::Held::new("rooms", real));
                 // File times are coarser than the clock.
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
@@ -487,14 +487,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn what_reads_otherwise_than_the_real_ones_is_measured_and_is_what_is_judged() {
+    async fn what_reads_otherwise_than_the_real_ones_is_measured() {
         let desk = Desk::new(true);
         let mut dark = std::io::Cursor::new(Vec::new());
         image::RgbImage::from_pixel(480, 320, image::Rgb([2, 2, 2])).write_to(&mut dark, image::ImageFormat::Png).unwrap();
-        let at = desk.put("dark.png", dark.get_ref());
+        desk.put("dark.png", dark.get_ref());
         let (said, _) = desk.read("dark.png").await;
         assert!(said.contains("100% of it is almost black, of the real ones 0 to ") && said.contains("one even tone"), "{said}");
-        assert_eq!(desk.ctx.state.held.lock().unwrap().as_ref().unwrap().view, Some(at));
         assert!(!desk.read("dark.png").await.0.contains("almost black"), "said once");
     }
 }
