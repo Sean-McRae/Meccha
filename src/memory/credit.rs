@@ -155,6 +155,8 @@ pub fn in_context(runtime: &Runtime, system_prompt: &str, messages: &[Message]) 
                 }
                 None => {}
             },
+            // Handed over at the start of its part of the work.
+            Block::Text { text } => skills.extend(crate::skill_text::opened_in(text).map(str::to_string)),
             _ => {}
         }
     }

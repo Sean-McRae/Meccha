@@ -37,6 +37,7 @@ use crate::harness::{self, Mission, SessionState};
 use crate::permissions::PermissionEngine;
 use crate::provider::{ToolDef, Usage};
 use crate::runtime::Runtime;
+use crate::skill_names::Hit;
 use crate::ui::Prompter;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -340,6 +341,8 @@ pub struct AppState {
     pub held: Mutex<Option<crate::judge::Held>>,
     /// What a search the person did not ask for must not say.
     pub own: Mutex<Option<crate::discreet::Own>>,
+    /// Installed skills that wait for their part of the work.
+    pub skills_due: Mutex<crate::skill_due::Waiting>,
     /// How the work looked the last time each part of it was looked at.
     pub looks: crate::look::Looks,
     /// What the call that runs now would hand back if it were stopped.
@@ -392,6 +395,7 @@ impl Default for AppState {
             loaded_tools: Mutex::new(HashSet::new()),
             held: Mutex::new(None),
             own: Mutex::new(None),
+            skills_due: Mutex::default(),
             looks: Default::default(),
             so_far: Default::default(),
             clock: Default::default(),
@@ -1848,34 +1852,30 @@ async fn handle_skill(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let name = name.trim().trim_start_matches('/');
     let args = input.get("args").and_then(|v| v.as_str()).unwrap_or("");
     let loaded = &ctx.runtime.loaded;
-    let later = if ctx.runtime.skill(name).is_none() { crate::plugins::skill(&ctx.config_dir, name) } else { None };
-    let Some(skill) = ctx.runtime.skill(name).or(later.as_ref()) else {
+    let hit = crate::skill_names::find(&ctx.runtime, name);
+    if !matches!(&hit, Hit::Skill(s) if s.name == name) {
         // A plugin's own name shows what it brings; its commands open as skills do.
         if let Some(command) = loaded.commands.get(name).filter(|c| c.plugin.is_some()) {
             return ToolOutcome::ok(crate::skill_text::command(ctx, command, args).await);
         }
-        if let Some(text) = crate::context::plugin_contents(loaded, name) {
+        let contents = loaded.plugins.iter().find(|p| p.name == name && p.pack.root.is_dir()).and_then(|_| crate::context::plugin_contents(loaded, name));
+        if let Some(mut text) = contents.or_else(|| crate::skill_names::contents(&ctx.runtime, name)) {
+            if let Some(pack) = crate::skill_names::packs(&ctx.runtime).iter().rev().find(|p| p.name == name) {
+                text.extend(crate::plugins::lacks(&ctx.config_dir, pack).await.into_iter().map(|l| format!("\n{l}")));
+            }
             return ToolOutcome::ok(text);
         }
-        let available: String = if ctx.runtime.loaded.skills.is_empty() {
-            "(none)".to_string()
-        } else {
-            ctx.runtime
-                .loaded
-                .skills
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        return ToolOutcome::err(format!(
-            "Skill '{name}' not found. Available skills: {available}"
-        ));
+    }
+    let skill = match hit {
+        Hit::Skill(skill) => skill,
+        Hit::Several(names) => return ToolOutcome::err(format!("'{name}' fits several skills: {}. Open the one you mean by that name.", names.join(", "))),
+        Hit::None => return ToolOutcome::err(crate::skill_names::unknown(&ctx.runtime, name)),
     };
-    let mut out = crate::skill_text::skill(ctx, skill, args).await;
+    let mut out = crate::skill_text::skill(ctx, &skill, args).await;
     // The skill a plugin is named after stands for all of it.
-    if let Some(all) = loaded.plugins.iter().find(|p| p.name == skill.name && p.skills.len() > 1) {
-        out.push_str(&format!("\nThis plugin also has the skills {}.", all.skills.iter().filter(|s| **s != skill.name).cloned().collect::<Vec<_>>().join(", ")));
+    let others: Vec<String> = crate::skill_names::of(&ctx.runtime, &skill.name).into_iter().map(|s| s.name).filter(|n| *n != skill.name).collect();
+    if !others.is_empty() {
+        out.push_str(&format!("\nThis plugin also has the skills {}.", others.join(", ")));
     }
     ToolOutcome::ok(out)
 }
@@ -2256,7 +2256,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "Skill",
-            "Load a skill's full instructions by name. Use when a task matches an available skill. The result includes the skill base directory; resolve scripts/ and references/ relative to it.",
+            "Load a skill's full instructions by name. Use when a part of the work matches an available skill. The result includes the skill base directory; resolve scripts/ and references/ relative to it.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2505,6 +2505,7 @@ pub(crate) mod tests {
             mcp_servers: BTreeMap::new(),
             setting_files: vec![],
             warnings: vec![],
+            gone: vec![],
             restricted: vec![],
         };
         let permissions = Arc::new(PermissionEngine::new(
