@@ -13,6 +13,12 @@ use std::path::Path;
 
 /// Why `path` is protected, or `None`. `cwd` is the workspace root.
 pub fn reason(path: &Path, cwd: &Path) -> Option<&'static str> {
+    reason_with(path, cwd, crate::security::gitcfg::hooks_dir(cwd).as_deref())
+}
+
+/// The same for a caller with many paths, who looked up the folder of the
+/// repository's hooks once.
+fn reason_with(path: &Path, cwd: &Path, hooks: Option<&Path>) -> Option<&'static str> {
     let path = crate::config::normalize_path(path);
     let home = crate::config::home_dir();
     if let Ok(rel) = path.strip_prefix(crate::config::config_dir()) {
@@ -38,12 +44,13 @@ pub fn reason(path: &Path, cwd: &Path) -> Option<&'static str> {
     let rel = rel?.to_string_lossy().replace('\\', "/");
     let rel = rel.trim_start_matches("./");
     let name = rel.rsplit('/').next().unwrap_or(rel);
-    let under = |dir: &str| rel == dir || rel.starts_with(&format!("{dir}/"));
+    // In this folder or any below it: a project may hold others.
+    let inside = |dir: &str| format!("/{rel}/").contains(&format!("/{dir}/"));
     // Meccha's control plane.
     if matches!(name, "MECCHA.md" | "MECCHA.local.md" | "AGENTS.md") && !rel.contains("/.meccha/memory") {
         return Some("instructions Meccha loads into every session");
     }
-    if let Some(inner) = rel.strip_prefix(".meccha/") {
+    if let Some(inner) = rel.strip_prefix(".meccha/").or_else(|| rel.rsplit_once("/.meccha/").map(|(_, inner)| inner)) {
         if inner.starts_with("settings") && inner.ends_with(".json") || inner == "mcp.json" {
             return Some("Meccha's project settings (hooks, MCP servers, permissions)");
         }
@@ -56,32 +63,56 @@ pub fn reason(path: &Path, cwd: &Path) -> Option<&'static str> {
             return Some("instructions Meccha loads into every session");
         }
     }
-    if rel == ".mcp.json" {
+    if name == ".mcp.json" {
         return Some("MCP servers other tools start on their own");
     }
-    // Git: commands run what these name.
-    if rel == ".git/config" || under(".git/hooks") || under(".git/info") || rel == ".gitmodules" {
+    // Git: commands run what these name, in a repository inside this one too.
+    let git = |rest: &str| rest == "config" || rest.starts_with("config.") || rest == "hooks" || rest.starts_with("hooks/") || rest == "info" || rest.starts_with("info/");
+    if rel.strip_prefix(".git/").or_else(|| rel.rsplit_once("/.git/").map(|(_, rest)| rest)).is_some_and(|rest| git(rest) || rest.rsplit_once("modules/").is_some_and(|(_, sub)| sub.split_once('/').is_some_and(|(_, rest)| git(rest)))) || name == ".gitmodules" {
         return Some("git runs the commands these name");
     }
+    // As a file it says where the repository is.
+    if name == ".git" && !path.is_dir() {
+        return Some("git runs the commands of the repository it names");
+    }
+    if inside(".husky") || inside(".githooks") || hooks.is_some_and(|dir| path.starts_with(dir)) {
+        return Some("git runs it by itself");
+    }
     // Shell, env and package managers.
-    if rel == ".envrc" || name == ".envrc" {
+    if name == ".envrc" {
         return Some("direnv runs it when you enter the folder");
     }
     let template = matches!(name, ".env.example" | ".env.sample" | ".env.template" | ".env.dist");
     if (name == ".env" || name.starts_with(".env.")) && !template {
         return Some("environment values programs load on their own");
     }
-    if under(".cargo") && name.starts_with("config") || matches!(name, ".npmrc" | ".yarnrc" | ".yarnrc.yml" | "pip.conf" | ".pypirc" | ".ripgreprc") {
+    if inside(".cargo") && name.starts_with("config") || matches!(name, ".npmrc" | ".yarnrc" | ".yarnrc.yml" | "pip.conf" | ".pypirc" | ".ripgreprc") {
         return Some("package managers and tools run what it names");
     }
     // IDEs, containers, CI.
-    if under(".vscode") || under(".idea") || under(".devcontainer") || name.ends_with(".code-workspace") {
+    if inside(".vscode") || inside(".idea") || inside(".devcontainer") || name == ".devcontainer.json" || name.ends_with(".code-workspace") {
         return Some("your editor runs tasks and extensions it names");
     }
-    if under(".github/workflows") || rel == ".gitlab-ci.yml" || under(".circleci") {
-        return Some("CI runs it with the repository's secrets");
+    if inside(".github/workflows") || inside(".github/actions") || inside(".circleci") || matches!(name, ".gitlab-ci.yml" | "Jenkinsfile" | "azure-pipelines.yml" | ".pre-commit-config.yaml") {
+        return Some("CI or git hooks run it by themselves");
+    }
+    // What other coding tools load and run on their own.
+    if (inside(".claude") || inside(".codex") || inside(".cursor") || inside(".gemini") || inside(".opencode")) && !name.ends_with(".md") {
+        return Some("another coding tool runs the commands it names");
     }
     None
+}
+
+/// A protected file that runs, or that names what runs, without anyone
+/// starting it. The rest (`.env`) only holds values: a build that writes
+/// one is not stopped for it.
+pub fn runs_by_itself(path: &Path, cwd: &Path) -> bool {
+    runs_by_itself_with(path, cwd, crate::security::gitcfg::hooks_dir(cwd).as_deref())
+}
+
+pub fn runs_by_itself_with(path: &Path, cwd: &Path, hooks: Option<&Path>) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    reason_with(path, cwd, hooks).is_some() && !(name == ".git" || name == ".env" || name.starts_with(".env."))
 }
 
 /// Harness files a shell redirect must never write (the file tools have
@@ -133,10 +164,19 @@ mod tests {
             "x.code-workspace",
             ".devcontainer/devcontainer.json",
             ".github/workflows/ci.yml",
+            "sub/.git/hooks/pre-push",
+            "sub/.git/config",
+            "sub/.git",
+            ".git/modules/lib/hooks/post-checkout",
+            "sub/.vscode/tasks.json",
+            "sub/.cargo/config.toml",
+            "sub/.meccha/settings.json",
+            ".husky/pre-commit",
+            ".claude/settings.json",
         ] {
             assert!(reason(&cwd.join(rel), &cwd).is_some(), "{rel}");
         }
-        for rel in ["src/main.rs", "README.md", ".gitignore", ".meccha/memory/notes/a.md", "docs/env.md", ".github/ISSUE_TEMPLATE.md"] {
+        for rel in ["src/main.rs", "README.md", ".gitignore", ".meccha/memory/notes/a.md", "docs/env.md", ".github/ISSUE_TEMPLATE.md", ".git/index", ".git/refs/heads/x", "src/config.toml", "hooks/use.ts", ".github/dependabot.yml"] {
             assert!(reason(&cwd.join(rel), &cwd).is_none(), "{rel}");
         }
         assert!(harness_file(&cwd.join(".meccha/memory/episodes/2026-12/s.jsonl"), &cwd));

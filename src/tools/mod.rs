@@ -348,6 +348,7 @@ impl AppState {
     pub fn mark_edited(&self, path: &PathBuf) {
         self.edited_files.lock().unwrap().insert(path.clone());
         self.edited_this_turn.lock().unwrap().insert(path.clone());
+        sandbox::held::edited(path);
         self.seal_checkpoint(path);
     }
 

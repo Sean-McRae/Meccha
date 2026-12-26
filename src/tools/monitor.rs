@@ -136,7 +136,9 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let (tx, mut rx) = unbounded_channel::<Item>();
     let producer = match kind {
         "command" => {
-            let (mut cmd, _) = super::sandbox::bash(ctx, &value, input);
+            let mut prepared = super::sandbox::prepare(ctx, &value, input);
+            let before = prepared.before.take();
+            let (mut cmd, _) = prepared.command();
             cmd.current_dir(&ctx.cwd)
                 .env("MECCHA", "1")
                 .stdin(std::process::Stdio::null())
@@ -171,6 +173,10 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                         None => "the command was killed by a signal".to_string(),
                     },
                     Err(e) => format!("the command failed: {e}"),
+                };
+                let text = match before.and_then(|before| before.after()) {
+                    Some(note) => format!("{text}\n{note}"),
+                    None => text,
                 };
                 let _ = tx2.send(Item::End(text));
             })

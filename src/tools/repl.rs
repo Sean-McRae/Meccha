@@ -269,7 +269,7 @@ async fn start(ctx: &ToolContext, language: &str, name: &str, input: &Value) -> 
     }
     let exe = interpreter(ctx, language).ok_or_else(|| format!("No {language} interpreter found on PATH. Install it, or use Bash."))?;
     let argv: Vec<String> = if language == "node" { vec![exe.clone(), "-e".into(), NODE_DRIVER.into()] } else { vec![exe.clone(), "-u".into(), "-c".into(), PYTHON_DRIVER.into()] };
-    let wrapped = super::sandbox::wrap_for(ctx, &argv, input, super::sandbox::Tty::No);
+    let (wrapped, _) = super::sandbox::wrap_for(ctx, &argv, input, super::sandbox::Tty::No);
     let token = format!("\u{1e}MECCHA-REPL-{}\u{1f}", uuid::Uuid::new_v4().simple());
     let mut cmd = tokio::process::Command::new(&wrapped.program);
     cmd.args(&wrapped.args)

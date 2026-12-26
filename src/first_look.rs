@@ -1369,7 +1369,7 @@ impl Looking {
             return told.map(|(text, makers, sheets)| self.message(&format!("{text}\n{hand}"), &makers, sheets, ""));
         }
         let (text, makers, sheets) = told?;
-        let after = if step.is_none() { " The person has your last message. If this changes something, put that right and give the full answer again; if it changes nothing, reply with only OK." } else { "" };
+        let after = if step.is_none() { " The person has your last message, and what you write now comes after it. If this changes something, say what; if it changes nothing, reply with only OK." } else { "" };
         Some(self.message(&text, &makers, sheets, after))
     }
 

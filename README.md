@@ -628,7 +628,7 @@ Safety behavior:
 - `Edit` and `MultiEdit` require the file to have been read in the session. `MultiEdit` writes nothing if any edit fails.
 - Large tool outputs are saved under the session `.files/` directory instead of flooding context.
 - `Bash` sets `MECCHA=1` and `MECCHA_SESSION_ID` for child processes.
-- Catastrophic shell patterns (recursive deletes of root/home, raw block-device writes, fork bombs, piping downloads into a shell) are blocked even under `bypassPermissions`.
+- Catastrophic shell patterns (recursive deletes of root/home or of what the project lies in, raw block-device writes, fork bombs, piping downloads into a shell) are blocked even under `bypassPermissions`. What counts is the folder a command would reach, however it is written.
 - Explicit deny rules and hook denials still apply under `bypassPermissions`.
 
 ## Permissions
@@ -666,7 +666,7 @@ Answer with the arrow keys and `Enter`, with `y`, `a` or `n`, or with `1`, `2`, 
 
 "Don't ask again" covers what the option names, for this session. Where one of your `ask` rules applies, it is not offered, because the rule asks every time. In headless mode, an approval request is denied with a message explaining which flags or rules would allow it. `ExitPlanMode` is an approval prompt in `plan` mode: approving returns to `default`, to accepting edits, or to the sandbox or bypass mode you had chosen before the plan. The approved plan stays in the transcript.
 
-`sandbox` mode uses Landlock or bubblewrap on Linux and `sandbox-exec` on macOS; where there is none, `Shift+Tab` leaves it out. It limits what a command can write and reach over the network, not what it can read, and a program that talks to a local service through a socket file (such as Docker) acts through that service.
+`sandbox` mode uses Landlock or bubblewrap on Linux and `sandbox-exec` on macOS; where there is none, `Shift+Tab` leaves it out. Files in the workspace that later run by themselves (git hooks and config, editor and CI settings, `MECCHA.md`) are read-only in there; a command that names one asks first, and a new one that appears is put aside and reported. When git changes the checkout beside another program (`git pull && make`), what git brought stays and any other change to such a file is put back; what that program commits counts as git's. It limits what a command can write and reach over the network, not what it can read, and a program that talks to a local service through a socket file (such as Docker) acts through that service.
 
 Rule syntax (`allow`, `deny`, `ask`, `--allowed-tools`, `--disallowed-tools`):
 
@@ -677,6 +677,7 @@ Rule syntax (`allow`, `deny`, `ask`, `--allowed-tools`, `--disallowed-tools`):
   - `"Browser(domain:example.com)"` (acting on a site in the browser; an allow rule holds only when it covers every site a call acts on)
   - `"WebFetch(domain:example.com)"` or `"WebFetch(https://example.com/*)"`
   - `"Agent(Explore)"`, `"Skill(my-skill)"`, `"mcp__server__tool"`
+- A rule about a file holds for every tool that gets to it: `Read(./private/**)` also for searches and for commands that read it, `Edit` and `Write` rules for each other and for commands that write. A rule about a command holds however its program is called (`/bin/rm`, `git -C . push`). Where Meccha cannot tell whether a deny rule is meant, it asks. A program you let run can still open files by itself; for that, limit it from outside.
 - Deny rules are evaluated first, then catastrophic checks, then ask rules, then mode behavior, then allow rules, then the session allowlist.
 
 Settings can add rules and extra directories:
@@ -697,6 +698,8 @@ Settings can add rules and extra directories:
 
 - **Folder trust.** A folder's own settings, hooks, MCP servers and agents take effect only after you trust it (`meccha trust`, `/security trust`, `--trust-project`). The dialog lists what they do: what runs and when, what starts, what is allowed without asking. When they change it asks again and names what changed; a rule you save yourself in `/permissions` does not count as a change. No folder can choose bypass mode for you, neither in its settings nor through an agent definition.
 - **Requests that carry data.** Reading, searching and following links never ask. After web pages or other third-party content entered the session, a request asks when it carries this machine's text, something that reads as encoded, or an upload; so does an upload to an address only a page named. A registered secret going to a host it is not set up for always asks. This is a check of what a command says it does, not a wall: a program an agent wrote and you allowed can still send data itself. When that matters, limit the network with the [sandbox](docs/DESIGN.md#security-model).
+- **What hiding secrets does not cover.** A secret in a `.env` file is hidden by its value. A command that changes the text (`rev .env`) shows the changed secret. And outside the sandbox a program you allowed can open any file you can, also one a deny rule names: rules bind Meccha's tools and what a command says, not what a program does once it runs. If a file must stay unread, deny it (`"Read(./.env)"`) and do not allow programs you do not know.
+- **Downloaded programs.** In default and accept-edits mode, a file that a command saved from the network asks once before its first run and names where it came from, also when a rule allows the command. Files unpacked from an archive or cloned are not followed. With nobody there to answer, in the sandbox and in bypass mode nothing changes.
 - **Files that run by themselves** (git hooks, shell startup files, CI workflows, project settings) ask before an edit, also in accept-edits mode.
 - **Messages are signed on this machine.** A `.meccha/talk` file that arrives with a repository is shown as unverified text and never acted on.
 - **Your decisions are yours.** An agent's commands cannot answer, approve, trust a folder or record a lesson for you. A check an agent writes for its own work passes the same permission rules as any other command, and never pushes, publishes or deploys.
@@ -714,7 +717,7 @@ Supported events:
 | --- | --- | --- | --- |
 | `SessionStart` | Startup, resume, or `/clear` | source (`startup`, `resume`, `clear`) | `source` |
 | `UserPromptSubmit` | Before a user prompt enters the turn | — | `prompt` |
-| `PreToolUse` | Before permission checks | tool name | `tool_name`, `tool_input`, `tool_use_id` |
+| `PreToolUse` | Before permission checks | tool name; a tool that runs a command or changes a file is also shown as the `Bash`, `Write` or `Edit` call it amounts to, with its own name in `via_tool` | `tool_name`, `tool_input`, `tool_use_id` |
 | `PostToolUse` | After a successful tool call | tool name | tool fields plus `tool_response` |
 | `PostToolUseFailure` | After a failed tool call | tool name | tool fields plus `error` and `tool_response` |
 | `Notification` | When an interactive permission prompt is about to appear | tool name | `message`, `title`, `notification_type: permission_required` |

@@ -286,7 +286,7 @@ async fn start(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     } else {
         vec!["bash".into(), "-lc".into(), command.clone()]
     };
-    let wrapped = super::sandbox::wrap_for(ctx, &argv, input, super::sandbox::Tty::Yes);
+    let (wrapped, before) = super::sandbox::wrap_for(ctx, &argv, input, super::sandbox::Tty::Yes);
     let system = portable_pty::native_pty_system();
     let pair = match system.openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }) {
         Ok(p) => p,
@@ -340,7 +340,7 @@ async fn start(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         size: Mutex::new((rows, cols)),
         sandboxed: wrapped.label.is_some(),
     });
-    spawn_reader(&session, reader);
+    spawn_reader(&session, reader, before);
     SESSIONS.lock().unwrap().push(session.clone());
     let note = wait_until(&session, input, 0, input.get("wait_seconds").and_then(|v| v.as_u64()).unwrap_or(10).min(300)).await;
     let mut out = format!("Started terminal session {} running `{shown}`", session.id);
@@ -352,7 +352,7 @@ async fn start(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     ToolOutcome::ok(out)
 }
 
-fn spawn_reader(session: &Arc<Session>, mut reader: Box<dyn Read + Send>) {
+fn spawn_reader(session: &Arc<Session>, mut reader: Box<dyn Read + Send>, before: Option<super::sandbox::held::Before>) {
     let parser = session.parser.clone();
     let log = session.log.clone();
     let generation = session.generation.clone();
@@ -389,6 +389,11 @@ fn spawn_reader(session: &Arc<Session>, mut reader: Box<dyn Read + Send>) {
                 }
                 *last_output.lock().unwrap() = Instant::now();
                 generation.fetch_add(1, Ordering::SeqCst);
+            }
+            if let Some(note) = before.and_then(|before| before.after()) {
+                let note = format!("\r\n{note}\r\n");
+                parser.lock().unwrap().process(note.as_bytes());
+                log.lock().unwrap().extend_from_slice(note.as_bytes());
             }
             eof.store(true, Ordering::SeqCst);
             generation.fetch_add(1, Ordering::SeqCst);

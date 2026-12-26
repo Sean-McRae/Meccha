@@ -3824,10 +3824,51 @@ harness's own records is never auto-allowed. One approval, a per-file
 user's bypass mode allows them as before. Writes are judged on the real
 path, through every symlink (dangling ones included).
 
-**Commands that only read.** The read-only classifier refuses what it
-cannot follow (brace expansion, nested shells through substitutions),
-denies options that run programs (`rg --pre/--hostname-bin`, `git
-ls-remote --upload-pack`, `sort -o`), and keeps git in the workspace's own
+Folders of this kind further down in the workspace count too, and so do
+`.husky`, the folder `core.hooksPath` names, and other agents' settings. In
+the sandbox the ones that exist are read-only for the command itself
+(`tools::sandbox::held`: mounts of its own on Linux, a rule in the macOS
+profile). Files that were not there cannot be held: one that names a program
+to run is renamed to `….set-aside` when the command ended, and an entry new
+in `.git/config` that is more than a note git keeps for itself (a remote, a
+branch) puts the old config back. A command whose every write is known
+(`echo`, `mkdir`, `rm`, redirections) holds nothing and costs nothing. Where the system gives no user
+namespaces, changed files are put back the same way. Git commands that
+change the checkout or the config may write what they are about. With
+another program in the same command (`git pull && make`) either may have
+written such a file, so tracked ones are compared when the command ended:
+one that says what the commit, the index or a stash of before holds stays, a
+merge under way too, and so does what an edit tool wrote meanwhile. Anything
+else is set aside, and what the checked-out commit has (or the user's own
+uncommitted text) stands there again. Untracked ones stay read-only. A
+program that commits its change passes. A git command alone is not compared
+and costs nothing more. Terminal and Monitor commands are looked at when
+they end, as Bash is.
+
+**Files from the network (`permissions::fetched`).** An allow rule for
+`bash` was given before the script was there. So the engine notes which files
+a command saves from the network (`curl -o`, `wget`, a redirection, `tee`)
+and follows them through `cp` and `mv`. The first command that starts one, by
+path, name or interpreter, asks and names the address; once it ran it is not
+new any more, until it is fetched again. Only in default and acceptEdits,
+only where somebody can answer, and not where the sandbox lets the command
+run. Unpacked archives, clones and package managers are not followed: that is
+everyday installing. Of 286 everyday commands and 27 ways to install
+something, for a user who allowed all of Bash, three ask: those that save an
+installer and run it.
+
+**What a command reaches (`shell::reach`).** One place works out what a
+command reads, writes, deletes and runs, and in which folder, through `cd`
+in any form, variables, loops, globs, substitutions and nested shells. What
+it cannot follow stays unknown, and unknown asks. The read-only check,
+acceptEdits, protected paths, rules and the check for catastrophic deletes
+all ask it (`permissions::reached`), so they judge resolved paths, not
+spellings. It reads the command, not the programs: what a script does once
+it runs is for the sandbox.
+
+**Commands that only read.** Each program has a list of the options known
+to only read; any other, an abbreviation included, asks. The classifier
+refuses what it cannot follow, and keeps git in the workspace's own
 repository (`-C`, `--git-dir`, `--work-tree`, `cd elsewhere && git`).
 Auto-allowed runs get environment overrides so a repository's config cannot
 turn them into running a program: `core.fsmonitor`, `core.hooksPath`,

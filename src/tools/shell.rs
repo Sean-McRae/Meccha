@@ -447,13 +447,15 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
             Ok(f) => f,
             Err(err) => return ToolOutcome::err(format!("Cannot clone background log handle: {err}")),
         };
+        let mut prepared = crate::tools::sandbox::prepare(ctx, command, input);
         let child = if managed {
             drop((log_file, stderr_file));
-            let run = crate::tools::sandbox::as_shell_line(ctx, command, input);
+            let run = prepared.shell_line();
             crate::daemon::jobs::spawn_managed(&ctx.session_dir, dir, &ctx.session_id, &id, command, run.as_deref(), &description, &output_path)
                 .map(|(child, _)| child)
         } else {
-            crate::tools::sandbox::bash(ctx, command, input)
+            prepared
+                .command()
                 .0
                 .current_dir(dir)
                 .env("MECCHA", "1")
@@ -476,6 +478,8 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
         let status = Arc::new(Mutex::new("running".to_string()));
         let waiter_slot = child_slot.clone();
         let waiter_status = status.clone();
+        let before = prepared.before.take();
+        let note_path = output_path.clone();
         tokio::spawn(async move {
             let born = Instant::now();
             loop {
@@ -510,6 +514,10 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
                 if done {
                     break;
                 }
+            }
+            if let Some(note) = before.and_then(|before| before.after()) {
+                use std::io::Write;
+                let _ = fs::OpenOptions::new().append(true).open(&note_path).and_then(|mut log| writeln!(log, "\n{note}"));
             }
         });
         let task = BackgroundTask {
@@ -582,7 +590,8 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
         (Ok(o), Ok(e)) => (o, e),
         (Err(err), _) | (_, Err(err)) => return ToolOutcome::err(format!("Cannot create output files: {err}")),
     };
-    let (mut command_builder, sandboxed) = crate::tools::sandbox::bash(ctx, command, input);
+    let prepared = crate::tools::sandbox::prepare(ctx, command, input);
+    let (mut command_builder, sandboxed) = prepared.command();
     let denial_mark = crate::tools::sandbox::denial_mark();
     command_builder
         .current_dir(dir)
@@ -684,6 +693,9 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
             if let Some(hint) = crate::tools::sandbox::denial_hint(&label, &format!("{stdout}\n{stderr}"), denial_mark) {
                 out.output.push_str(&format!("\n\n{hint}"));
             }
+        }
+        if let Some(note) = prepared.before.and_then(|before| before.after()) {
+            out.output.push_str(&format!("\n\n{note}"));
         }
         out.output.push_str(&format!("\n[sandbox: {label}]"));
     }
