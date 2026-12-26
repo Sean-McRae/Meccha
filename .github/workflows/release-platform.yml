@@ -10,7 +10,9 @@ on:
       os: { required: true, type: string }
       smoke: { required: true, type: boolean }
       optional: { required: true, type: boolean }
+      # Empty: built and tried, not uploaded to a release.
       tag: { required: true, type: string }
+      ref: { required: true, type: string }
       version: { required: true, type: string }
 
 permissions:
@@ -29,10 +31,12 @@ jobs:
       TARGET: ${{ inputs.target }}
       VERSION: ${{ inputs.version }}
       MACOSX_DEPLOYMENT_TARGET: "11.0"
+      # The Windows binary brings the C runtime with it: a new machine has none.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
       - uses: actions/checkout@v7.0.1
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Install Rust
         shell: bash
@@ -84,7 +88,14 @@ jobs:
             shasum -a 256 "$archive" > "$archive.sha256"
           fi
           cat "$archive.sha256"
-          echo "binary=dist/$name/meccha$exe" >> "$GITHUB_OUTPUT"
+          # What is started below comes out of the archive people get.
+          mkdir ../unpacked && cd ../unpacked
+          case "$archive" in
+            *.zip) pwsh -NoProfile -Command "Expand-Archive -Path '../dist/$archive' -DestinationPath ." ;;
+            *) tar -xzf "../dist/$archive" ;;
+          esac
+          ls -l "$name"
+          echo "binary=unpacked/$name/meccha$exe" >> "$GITHUB_OUTPUT"
       - name: Smoke test
         if: inputs.smoke
         shell: bash
@@ -107,6 +118,7 @@ jobs:
   publish:
     name: Upload to the release
     needs: build
+    if: inputs.tag != ''
     continue-on-error: ${{ inputs.optional }}
     runs-on: ubuntu-latest
     permissions:
@@ -124,6 +136,7 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+          [ -n "$TAG" ] || { echo "::error::no tag to upload to"; exit 1; }
           shopt -s nullglob
           files=(dist/*.tar.gz dist/*.zip dist/*.sha256)
           if [ ${#files[@]} -eq 0 ]; then

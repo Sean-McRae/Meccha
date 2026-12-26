@@ -11,7 +11,7 @@
 //! taken of it at rest.
 
 use super::super::daemon_state::DaemonState;
-use super::super::session::Page;
+use super::super::session::{EvalOptions, Page};
 use super::still;
 use serde_json::Value;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -19,6 +19,15 @@ use std::time::Duration;
 
 /// A page that does not answer is left as it is.
 const PATIENCE: Duration = Duration::from_secs(10);
+
+/// The same for whoever takes its clock.
+pub struct Long(pub Mutex<Duration>);
+
+impl Default for Long {
+    fn default() -> Self {
+        Long(Mutex::new(Duration::from_secs(90)))
+    }
+}
 
 static REST_JS: LazyLock<String> = LazyLock::new(|| include_str!("rest.js").trim_end().replace("HOLD", include_str!("hold.js").trim_start_matches(|c| c != '\n')));
 
@@ -53,6 +62,37 @@ pub async fn rest(state: &Arc<DaemonState>) {
     asked.push((page, tokio::spawn(async move { drop(say(&to, 1).await) })));
 }
 
+/// Put `page` to rest for whoever moves its clock on (see [`super::drive`]);
+/// left alone after that, the next call wakes it. Or why it does not rest.
+pub(super) async fn lay(state: &Arc<DaemonState>, page: &Page) -> Result<(), String> {
+    let rests = state.ext::<Rests>();
+    let mut asked = rests.asked.lock().await;
+    asked.retain(|(p, _)| p.target_id() != page.target_id());
+    asked.push((page.clone(), tokio::spawn(async {})));
+    drop(asked);
+    // The slower it draws, the later it answers, and the more it needs this.
+    let most = *state.ext::<Long>().0.lock().unwrap();
+    let long = EvalOptions { timeout: Some(most), ..EvalOptions::default() };
+    let said = tokio::time::timeout(most, page.evaluate_with(&format!("{}(1)", *REST_JS), long)).await;
+    let why = match said.map(|r| r.map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))) {
+        Ok(Ok(v)) if v == "1" => return Ok(()),
+        Ok(Ok(v)) if v == "media" => "a video or sound on it keeps its own time".into(),
+        Ok(Ok(v)) if v == "hidden" => "it is not the page in front".into(),
+        Ok(Ok(_)) => "it does not let its clock be held".into(),
+        Ok(Err(e)) if !e.to_string().to_lowercase().contains("time") => format!("it could not be asked: {e}"),
+        _ => format!("it did not answer for {} s", most.as_secs()),
+    };
+    // What was asked of it may still come through.
+    raise(state, page).await;
+    Err(why)
+}
+
+/// The end of it.
+pub(super) async fn raise(state: &Arc<DaemonState>, page: &Page) {
+    state.ext::<Rests>().asked.lock().await.retain(|(p, _)| p.target_id() != page.target_id());
+    let _ = say(page, 0).await;
+}
+
 /// Until the focused page is at rest, if it was put there just now.
 pub(super) async fn asleep(state: &DaemonState) {
     let Some(target) = state.instance().and_then(|i| i.focused_target()) else { return };
@@ -79,7 +119,7 @@ pub async fn wake(state: &Arc<DaemonState>) -> Option<f64> {
     // Woken at once it may not have asked for its next frame yet: that it
     // draws no more is only found out by asking it for one.
     if waiting > 0.0 {
-        super::hold::draws(state, &target, true);
+        super::hold::draws(state, &target);
     }
     let mut been = rests.been.lock().unwrap();
     been.push((target, still::epoch_ms(), gone));

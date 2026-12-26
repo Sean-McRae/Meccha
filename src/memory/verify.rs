@@ -182,7 +182,7 @@ fn gather(events: &[Event], rel: &str, text: &str, updated: Option<DateTime<Utc>
     let mut cited: BTreeSet<String> = frontmatter_list(text, "derived_from").into_iter().collect();
     cited.extend(body.split(|c: char| c.is_whitespace() || "()[],;".contains(c)).filter(|w| w.starts_with("ep:")).map(|w| w.trim_end_matches('.').to_string()));
     // The session that last wrote the note: what it saw, the note rests on.
-    let author = events.iter().rev().find(|e| e.kind == "edit" && e.data.get("path").and_then(|p| p.as_str()).is_some_and(|p| p.ends_with(&format!("/memory/{rel}")))).map(|e| e.session.as_str());
+    let author = events.iter().rev().find(|e| e.kind == "edit" && e.data.get("path").and_then(|p| p.as_str()).is_some_and(|p| meccha_sys::path::shown(p).ends_with(&format!("/memory/{rel}")))).map(|e| e.session.as_str());
     // One entry per distinct text, the newest: a command run thirty times
     // with the same result is one observation.
     let mut distinct: BTreeMap<&str, &Event> = BTreeMap::new();
@@ -221,10 +221,10 @@ fn gather(events: &[Event], rel: &str, text: &str, updated: Option<DateTime<Utc>
 fn attach_sources(check: &mut Check, cwd: &Path, may_read: &(dyn Fn(&Path) -> bool + Sync)) {
     let body = notes::parse_frontmatter(&check.text).1;
     let words: BTreeSet<String> = search::tokenize(&body).into_iter().filter(|w| w.len() > 2).collect();
-    let project = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let project = meccha_sys::path::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     for path in check.changed.iter().take(3) {
         let full = crate::config::resolve_user_path(path, cwd);
-        let Ok(real) = std::fs::canonicalize(&full) else {
+        let Ok(real) = meccha_sys::path::canonicalize(&full) else {
             check.items.push(Item { id: format!("file:{path}"), ts: String::new(), text: "this source file no longer exists".into(), refutes: true, cited: true });
             continue;
         };

@@ -403,7 +403,9 @@ impl Walk {
             first.truncate(1);
         }
         let head = heads.first().map(Val::plain).unwrap_or_default();
-        let program = base(&head).to_string();
+        let mut program = [base(&head).to_string()];
+        meccha_sys::shell::as_known(&mut program);
+        let [program] = program;
         let texts: Vec<String> = call.words.iter().skip(1).map(|w| w[0].plain()).collect();
         let args: Vec<&str> = texts.iter().map(String::as_str).collect();
         let mut step = Step {
@@ -704,7 +706,7 @@ fn moved_to(word: &[Val], dirs: &Dirs) -> Dirs {
             out.known = false;
             continue;
         }
-        out.known &= val.sure && !val.has_glob() && (val.text.starts_with('/') || dirs.known);
+        out.known &= val.sure && !val.has_glob() && (meccha_sys::path::is_rooted(&val.text) || dirs.known);
         for dir in &dirs.paths {
             for path in expand(&val.text, dir) {
                 let path = crate::config::normalize_path(&path);
@@ -1130,11 +1132,12 @@ fn spread(items: Vec<Part>, out: &mut Vec<Vec<Part>>, depth: usize) {
 
 /// The paths `text` names from `dir`, globs expanded against what is there.
 fn expand(text: &str, dir: &Path) -> Vec<PathBuf> {
-    let full = if text.starts_with('/') { PathBuf::from(text) } else { dir.join(text) };
+    let full = if meccha_sys::path::is_rooted(text) { meccha_sys::path::native(text) } else { dir.join(text) };
     if !text.contains([STAR, ANY, SET]) {
         return vec![full];
     }
-    let mut found = vec![PathBuf::from("/")];
+    // The root it is under: on Windows with its drive.
+    let mut found = vec![full.components().take_while(|c| !matches!(c, std::path::Component::Normal(_))).collect::<PathBuf>()];
     let mut looked = 0;
     for part in full.components().filter_map(|c| match c {
         std::path::Component::Normal(name) => Some(name.to_string_lossy().to_string()),
@@ -1195,7 +1198,7 @@ pub fn place(vals: &[Val], dirs: &Dirs) -> Place {
             out.sure = false;
             continue;
         }
-        let absolute = val.text.starts_with('/');
+        let absolute = meccha_sys::path::is_rooted(&val.text);
         out.sure &= val.sure && !val.has_glob() && !val.text.is_empty() && (absolute || dirs.known);
         for dir in dirs.paths.iter().take(if absolute { 1 } else { usize::MAX }) {
             for path in expand(&val.text, dir) {
@@ -1205,7 +1208,7 @@ pub fn place(vals: &[Val], dirs: &Dirs) -> Place {
                 }
             }
             // `dir/*`, `dir/.*`: everything in it.
-            let (parent, last) = val.text.trim_end_matches('/').rsplit_once('/').map_or(("", val.text.as_str()), |(p, l)| (if p.is_empty() { "/" } else { p }, l));
+            let (parent, last) = val.text.trim_end_matches('/').rsplit_once('/').map_or(("", val.text.as_str()), |(p, l)| (if p.is_empty() || p.ends_with(':') { &val.text[..=p.len()] } else { p }, l));
             if last.contains(STAR) && last.chars().all(|c| matches!(c, STAR | ANY | SET | '.' | '!' | '^' | ']')) {
                 for path in expand(parent, dir) {
                     out.contents.push(crate::security::paths::resolve_real(&path));
