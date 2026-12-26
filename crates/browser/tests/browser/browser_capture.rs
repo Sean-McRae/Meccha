@@ -1076,3 +1076,59 @@ async fn a_moving_page_looked_at_again_shows_the_same_moment() {
     assert!(still.get("at").is_none() && still.get("moves").is_none(), "{still}");
     d.stop().await;
 }
+
+// Read twice in a row a page that draws slowly stands still for both, and
+// then goes on by itself, also where nothing puts it to rest in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_page_read_twice_in_a_row_goes_on() {
+    use meccha_browser::capture::hold;
+    let Some(chrome) = chrome() else { return };
+    let slow = "<!doctype html><script>window.n=0;requestAnimationFrame(function f(){const e=performance.now()+400;while(performance.now()<e);n++;requestAnimationFrame(f)})</script>";
+    let d = Daemon::start(&chrome, BTreeMap::from([("slow.html".to_string(), slow.to_string())])).await;
+    d.page.navigate(&format!("{}/slow.html", d.base)).await.unwrap();
+    let mut first = None;
+    for _ in 0..20 {
+        first = hold::calm(&d.state, &d.page).await;
+        if first.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(130)).await;
+    }
+    first.expect("held for the first reading").ease().await;
+    hold::calm(&d.state, &d.page).await.expect("and for the second").ease().await;
+    let frames = async || d.page.evaluate("n").await.unwrap().as_i64().unwrap();
+    let before = frames().await;
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    let after = frames().await;
+    assert!(after - before >= 3, "{before} {after}");
+    d.stop().await;
+}
+
+// One held while it was read and then put to rest: however long that lasts,
+// for the page it did not happen, by either of its clocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_page_put_to_rest_keeps_its_time() {
+    use meccha_browser::capture::{hold, rest};
+    let Some(chrome) = chrome() else { return };
+    let slow = "<!doctype html><script>window.s=[0,0,0];let a=performance.now(),b=a;requestAnimationFrame(function f(t){\
+        s[0]++;s[1]=Math.max(s[1],t-a);a=t;const e=performance.now()+400;s[2]=Math.max(s[2],e-400-b);b=e;while(performance.now()<e);requestAnimationFrame(f)})</script>";
+    let d = Daemon::start(&chrome, BTreeMap::from([("slow.html".to_string(), slow.to_string())])).await;
+    d.page.navigate(&format!("{}/slow.html", d.base)).await.unwrap();
+    let mut held = None;
+    for _ in 0..20 {
+        held = hold::calm(&d.state, &d.page).await;
+        if held.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(130)).await;
+    }
+    held.expect("held while it is read").ease().await;
+    rest::rest(&d.state).await;
+    tokio::time::sleep(std::time::Duration::from_secs(9)).await;
+    let stood = rest::wake(&d.state).await.expect("it stood still");
+    assert!(stood > 7.0, "{stood}");
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let s = d.page.evaluate("s").await.unwrap();
+    assert!(s[0].as_i64() > Some(3) && s[1].as_f64() < Some(6000.0) && s[2].as_f64() < Some(6000.0), "{s}");
+    d.stop().await;
+}
