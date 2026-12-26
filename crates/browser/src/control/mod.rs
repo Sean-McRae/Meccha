@@ -23,19 +23,13 @@
 //! | [`Wiring::add_action_source`] / [`Wiring::set_registry_builder`] | `make_tools` (registry at /start) | the actions package, the input package |
 //! | [`Wiring::set_frame_act`] | `frame_act` | the input package |
 //! | [`Wiring::set_index`] | `session._meccha_frame_index`, `get_element_by_index` | the dom package |
-//! | [`Wiring::set_frames`] | the pushed-frame store | the stream package |
 //! | [`Wiring::set_stealth_scope`] | `reset_stealth_timer` | the input package |
 //! | [`Wiring::add_before_dispatch`] | `ensure_foreground` | the input package |
-//! | [`Wiring::add_after_dispatch`] | `_screencast_retarget` | the stream package |
-//! | [`Wiring::add_teardown`] | `_teardown_screencast` | the stream package |
 //! | [`Wiring::add_on_stop`] | browser-use `BrowserStopEvent` inside `session.kill()` (HAR write) | the net package |
 //! | [`Wiring::add_on_start`] | console capture, `install_dialog_handler`, HAR | the net package, the input package |
 //! | [`Wiring::set_state_build`] | `get_browser_state_summary` (what `/tabs` runs first) | the dom package, the net package |
 //! | [`Wiring::set_dialog`] | `_meccha_pending_dialog` | the input package |
 //! | [`Wiring::set_keys`] | `valid_keys` | the input package |
-//! | [`Wiring::set_stream_client`] | the `stream_client` recipe | the stream package |
-//! | [`Wiring::set_stream_op`] | `/stream` ops for the in-process tool | the stream package |
-//! | [`Wiring::set_ws_handler`] | `/screencast`, `/stream` upgrades over HTTP | the stream package |
 //! | [`Wiring::set_box_resolver`] | `_resolve_target(index=N)` for `/shot?clip_index=` | the input package |
 
 pub mod act;
@@ -60,7 +54,7 @@ use super::net;
 use super::daemon_state::DaemonState;
 use super::dispatch::{handler, Request, Response, Router, ROUTES};
 use super::session::BrowserInstance;
-use super::traits::{Action, ActionCtx, ActionError, ActionResult, FrameSource, IndexSource};
+use super::traits::{Action, ActionCtx, ActionError, ActionResult, IndexSource};
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value};
 use std::path::PathBuf;
@@ -77,8 +71,6 @@ pub type FrameAct =
     Arc<dyn Fn(ActionCtx, String, Map<String, Value>) -> BoxFuture<'static, Result<ActionResult, ActionError>> + Send + Sync>;
 /// The last `/state`'s index for this daemon.
 pub type IndexProvider = Arc<dyn Fn(&Arc<DaemonState>) -> Arc<dyn IndexSource> + Send + Sync>;
-/// The pushed-frame store, when one is running.
-pub type FramesProvider = Arc<dyn Fn(&Arc<DaemonState>) -> Option<Arc<dyn FrameSource>> + Send + Sync>;
 /// Run the future inside a fresh stealth
 /// accumulator and return the intentional delay it reported, in seconds.
 pub type StealthScope = Arc<dyn Fn(BoxFuture<'static, ()>) -> BoxFuture<'static, f64> + Send + Sync>;
@@ -87,11 +79,6 @@ pub type SessionHook = Arc<dyn Fn(Arc<DaemonState>) -> BoxFuture<'static, ()> + 
 /// Run after a successful launch: `(state, browser, har path)`.
 pub type StartHook = Arc<dyn Fn(Arc<DaemonState>, Arc<BrowserInstance>, Option<String>) -> BoxFuture<'static, ()> + Send + Sync>;
 pub type KeysFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
-/// The `stream_client` text: `(host of the HTTP listener if any, owner)`.
-pub type StreamClientFn = Arc<dyn Fn(Option<&str>, &str) -> String + Send + Sync>;
-/// One `/stream` op for an in-process caller: `(state, client id, message
-/// {op, ...params})` -> the reply the socket would send.
-pub type StreamOpFn = Arc<dyn Fn(Arc<DaemonState>, String, Value) -> BoxFuture<'static, Value> + Send + Sync>;
 
 /// The input package's pending-dialog state, as /act's staleness rule needs it.
 #[derive(Clone)]
@@ -109,19 +96,13 @@ pub struct Wiring {
     registry_builder: Mutex<Option<RegistryBuilder>>,
     frame_act: Mutex<Option<FrameAct>>,
     index: Mutex<Option<IndexProvider>>,
-    frames: Mutex<Option<FramesProvider>>,
     stealth_scope: Mutex<Option<StealthScope>>,
     before_dispatch: Mutex<Vec<SessionHook>>,
-    after_dispatch: Mutex<Vec<SessionHook>>,
-    teardown: Mutex<Vec<SessionHook>>,
     on_stop: Mutex<Vec<SessionHook>>,
     state_build: Mutex<Option<crate::net::StateHook>>,
     on_start: Mutex<Vec<StartHook>>,
     dialog: Mutex<Option<DialogHooks>>,
     keys: Mutex<Option<KeysFn>>,
-    stream_client: Mutex<Option<StreamClientFn>>,
-    stream_op: Mutex<Option<StreamOpFn>>,
-    ws: Mutex<Option<http::WsHandler>>,
     box_resolver: Mutex<Option<Arc<dyn BoxResolver>>>,
 }
 
@@ -150,20 +131,14 @@ macro_rules! list {
 impl Wiring {
     list!(action_sources, add_action_source, action_sources, ActionSource);
     list!(before_dispatch, add_before_dispatch, before_dispatch, SessionHook);
-    list!(after_dispatch, add_after_dispatch, after_dispatch, SessionHook);
-    list!(teardown, add_teardown, teardown, SessionHook);
     list!(on_stop, add_on_stop, on_stop, SessionHook);
     list!(on_start, add_on_start, on_start, StartHook);
     getter!(registry_builder, set_registry_builder, registry_builder, RegistryBuilder);
     getter!(frame_act, set_frame_act, frame_act, FrameAct);
     getter!(index_provider, set_index, index, IndexProvider);
-    getter!(frames_provider, set_frames, frames, FramesProvider);
     getter!(stealth_scope, set_stealth_scope, stealth_scope, StealthScope);
     getter!(dialog, set_dialog, dialog, DialogHooks);
     getter!(keys, set_keys, keys, KeysFn);
-    getter!(stream_client, set_stream_client, stream_client, StreamClientFn);
-    getter!(stream_op, set_stream_op, stream_op, StreamOpFn);
-    getter!(ws_handler, set_ws_handler, ws, http::WsHandler);
     getter!(box_resolver, set_box_resolver, box_resolver, Arc<dyn BoxResolver>);
     getter!(state_build, set_state_build, state_build, crate::net::StateHook);
 
@@ -182,10 +157,6 @@ impl Wiring {
             Some(p) => p(state),
             None => Arc::new(super::traits::FakeIndex::default()),
         }
-    }
-
-    pub fn frames(&self, state: &Arc<DaemonState>) -> Option<Arc<dyn FrameSource>> {
-        self.frames_provider().and_then(|p| p(state))
     }
 }
 
@@ -234,8 +205,6 @@ pub enum ProfileNaming {
 pub struct ControlState {
     /// `S['tools']`: the registry built by the last successful /start.
     pub tools: RwLock<Option<Arc<dyn ActionRegistry>>>,
-    /// `host:port` of the loopback listener (the contract's `stream_client`).
-    pub listen_host: Mutex<Option<String>>,
     pub naming: Mutex<ProfileNaming>,
     /// `PROJECT_DIR` (the upload allowlist's second root): the agent's
     /// working directory in the tool, the current directory over HTTP.
@@ -261,7 +230,7 @@ pub fn install(r: &mut Router) {
     r.set("POST", "/stop", handler(stop::stop));
 }
 
-/// Every merged package's routes (the rest stay 501 stubs until they land).
+/// Every package's routes.
 pub fn register_packages(r: &mut Router) {
     capture::register(r); // The capture package: /shot /decode /diff /align
     // The net package: /apis /downloads /console /fetch and /js /tabs /frames /focus;
@@ -269,8 +238,6 @@ pub fn register_packages(r: &mut Router) {
     net::register_with(r, |_route, h| bounded::raising(h));
     // The dom package: GET /state (and ?lite=1).
     r.set("GET", "/state", handler(state_route));
-    // The other packages' routes plug in here as they merge, e.g.:
-    //   crate::stream::install(r);   // The stream package: /screencast /stream
 }
 
 /// The dom package's GET /state, after browser-use's BrowserStateRequestEvent has
@@ -348,7 +315,7 @@ pub fn wire_packages(w: &Wiring) {
 }
 
 /// Hand each package what it reads from the others: the capture package's
-/// [`CaptureLinks`] (the `/state` index, the frame store, `_resolve_target`
+/// [`CaptureLinks`] (the `/state` index, `_resolve_target`
 /// and `PROJECT_DIR`, the same root the upload allowlist uses). Called when
 /// a daemon is composed, at every `/start`, and when `PROJECT_DIR` is set.
 /// Also the net package's state hook ([`Wiring::set_state_build`]).
@@ -364,7 +331,6 @@ pub fn link_packages(state: &Arc<DaemonState>) {
         state,
         CaptureLinks {
             index: Some(w.index(state)),
-            frames: w.frames(state),
             resolver: w.box_resolver(),
             project_dir,
         },

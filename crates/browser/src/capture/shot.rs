@@ -5,10 +5,10 @@ use super::img::{self, Filter, PngLevel};
 use super::hold::Drawing;
 use super::region::{self, Region};
 use super::still::{self, Look};
-use super::{blank, focused_page, links, marks, py_float_parse, CaptureState};
+use super::{focused_page, links, marks, py_float_parse, CaptureState};
 use crate::daemon_state::DaemonState;
 use crate::dispatch::{Request, Response};
-use crate::pyfmt::{py_round_int, py_str};
+use crate::pyfmt::py_round_int;
 use crate::session::Page;
 use crate::traits::{Action, ActionCtx, ActionError, ActionResult, ParamKind, ParamSpec};
 use futures_util::future::BoxFuture;
@@ -114,6 +114,29 @@ fn mapping(data: &[u8], clip: Option<[f64; 4]>, css: Option<(f64, f64)>) -> Opti
 
 /// The viewport's size in CSS pixels, scroll bars included: the picture's
 /// own frame, and the mouse's.
+/// The largest canvas, if it fills much of the window and is drawn with
+/// fewer pixels than it is shown with.
+const COARSE_JS: &str = "(() => { let b = null, most = innerWidth * innerHeight / 4;
+  for (const c of document.querySelectorAll('canvas')) { const r = c.getBoundingClientRect(); if (r.width * r.height > most) { most = r.width * r.height; b = [c, r]; } }
+  if (!b) return null; const [c, r] = b, w = Math.round(r.width * devicePixelRatio), h = Math.round(r.height * devicePixelRatio);
+  return c.width < w * 0.9 && !/pixelated|crisp/.test(getComputedStyle(c).imageRendering) ? `${c.width}×${c.height} pixels, enlarged to ${w}×${h}` : null; })()";
+
+pub(super) async fn coarse(page: &Page) -> Option<String> {
+    page.evaluate(COARSE_JS).await.ok()?.as_str().map(str::to_string)
+}
+
+/// Said with every picture of a page whose largest canvas is coarse.
+pub async fn blurred(page: &Page) -> Option<String> {
+    coarse(page).await.map(|sizes| coarse_words(&sizes))
+}
+
+fn coarse_words(sizes: &str) -> String {
+    format!("the page drew this coarser than the screen: {sizes}. Pages do so by themselves where drawing is slow, as on this machine, so blur here need not be a fault of the work. For a sharp picture let the page draw at full size while you look")
+}
+
+/// Stands with a picture of a moving page that `/shot` did not take.
+pub const MOVING: &str = "the page moves by itself: this is one moment of it";
+
 async fn css_viewport(page: &Page) -> Option<(f64, f64)> {
     let v = page.evaluate("[innerWidth, innerHeight]").await.ok()?;
     let f = |i: usize| v.get(i).and_then(Value::as_f64).filter(|v| *v > 0.0);
@@ -266,68 +289,56 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
     let links = links(&state);
     let scale = parse_scale(req.query_get("scale"));
     let page = focused_page(&state).await;
-    let live = if !query_flag(&req, "fresh") && req.query_get("clip").is_none() && req.query_get("clip_index").is_none()
-    {
-        match &links.frames {
-            Some(f) => f.frame_capture().await,
-            None => None,
-        }
-    } else {
-        None
-    };
     // Of a page that moves by itself, the moment shown, in ms, where it is known.
-    let mut moves: Option<Option<f64>> = None;
-    let (mut data, stamp, clip_desc, blank, clip) = match live {
-        Some((data, stamp)) => {
-            let mut blank = blank::is_blank(&data);
-            let mut data = data;
-            if blank {
-                (data, blank) = blank::alt_captures(page.as_ref().ok(), data).await;
-            }
-            (data, Some(stamp), None, blank, None)
+    let moves: Option<Option<f64>>;
+    let (mut repeated, mut not, mut coarse, mut sized) = (0, None, None, None);
+    let p = page.as_ref().map_err(Clone::clone)?;
+    // Behind a dialog the page answers nothing.
+    let open = crate::input::pending_dialog(&state, p.instance()).is_some_and(|d| !d.is_null());
+    let since = std::time::Instant::now();
+    // At rest it need not draw for a picture that is taken of a copy.
+    super::rest::asleep(&state).await;
+    let rests = !open && super::hold::rests(p).await;
+    let mut held = if open || rests { Drawing::None } else { super::hold::hold(p).await };
+    let draws = rests || !matches!(held, Drawing::None);
+    // A picture drawn anew all the time is large as a PNG, and slow
+    // to pack; `fresh` still asks for one without loss, and a part
+    // of the page is small and wanted for its detail.
+    let mut req = req.clone();
+    let part = ["clip", "clip_index"].iter().any(|k| req.query_get(k).is_some());
+    if draws && !part && !query_flag(&req, "fresh") && req.query_get("quality").is_none() {
+        req.query.push(("quality".into(), "90".into()));
+    }
+    let look = if open { Look::Rests } else { still::look(&state, p, &links, &req, draws, since).await };
+    let taken = if let Look::Held(region, at, ran, rough) = look {
+        coarse = rough.filter(|_| !part);
+        moves = Some(Some(at));
+        repeated = ran;
+        Ok(region)
+    } else {
+        moves = matches!(look, Look::Moves | Look::Not(_, true)).then_some(None);
+        if let Look::Not(why, _) = look {
+            not = Some(why);
         }
-        None => {
-            let p = page.as_ref().map_err(Clone::clone)?;
-            // Behind a dialog the page answers nothing.
-            let open = crate::input::pending_dialog(&state, p.instance()).is_some_and(|d| !d.is_null());
-            let since = std::time::Instant::now();
-            // At rest it need not draw for a picture that is taken of a copy.
-            super::rest::asleep(&state).await;
-            let rests = !open && super::hold::rests(p).await;
-            let mut held = if open || rests { Drawing::None } else { super::hold::hold(p).await };
-            let draws = rests || !matches!(held, Drawing::None);
-            // A picture drawn anew all the time is large as a PNG, and slow
-            // to pack; `fresh` still asks for one without loss, and a part
-            // of the page is small and wanted for its detail.
-            let mut req = req.clone();
-            let part = ["clip", "clip_index"].iter().any(|k| req.query_get(k).is_some());
-            if draws && !part && !query_flag(&req, "fresh") && req.query_get("quality").is_none() {
-                req.query.push(("quality".into(), "90".into()));
-            }
-            let look = if open { Look::Rests } else { still::look(&state, p, &links, &req, draws, since).await };
-            let taken = if let Look::Held(region, at) = look {
-                moves = Some(Some(at));
-                Ok(region)
-            } else {
-                moves = matches!(look, Look::Moves).then_some(None);
-                if rests {
-                    held = super::hold::hold(p).await;
-                }
-                region::capture_region(p, &links, &req).await
-            };
-            if let Drawing::Held(h) = held {
-                h.release().await;
-            }
-            match taken? {
-                Region::Invalid(resp) => return Ok(resp),
-                Region::Captured {
-                    data,
-                    clip_desc,
-                    blank,
-                    clip,
-                } => (data, None, clip_desc, blank, clip),
-            }
+        if rests {
+            held = super::hold::hold(p).await;
         }
+        region::capture_region(p, &links, &req).await
+    };
+    if matches!(moves, Some(None)) && !part {
+        (coarse, sized) = tokio::join!(self::coarse(p), super::canvas::sizes(p));
+    }
+    if let Drawing::Held(h) = held {
+        h.release().await;
+    }
+    let (mut data, clip_desc, blank, clip) = match taken? {
+        Region::Invalid(resp) => return Ok(resp),
+        Region::Captured {
+            data,
+            clip_desc,
+            blank,
+            clip,
+        } => (data, clip_desc, blank, clip),
     };
     let opened;
     (data, opened) = flatten_opened(data);
@@ -373,12 +384,24 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
     out.insert("blank_suspected".into(), Value::Bool(blank));
     if let Some(at) = moves {
         match at {
-            None => out.insert("moves".into(), json!("by itself: two pictures of it differ without any change")),
-            Some(at) => out.insert("at".into(), json!(format!("{} s after opening, in a new copy of the page with its clock held", (at / 100.0).round() / 10.0))),
+            None => out.insert("moves".into(), json!("by itself; this is the page as it stands now, after everything done on it")),
+            Some(at) => {
+                let ran = if repeated > 0 { "; what you ran on the page was run on the copy too" } else { "" };
+                out.insert("at".into(), json!(format!("{} s after opening, in a copy of the page with its clock held{ran}", (at / 100.0).round() / 10.0)))
+            }
         };
     }
-    if let Some(s) = stamp {
-        out.insert("frame".into(), s);
+    if let Some(sizes) = coarse {
+        out.insert("canvas".into(), json!(coarse_words(&sizes)));
+    }
+    let (emptied, often) = sized.unwrap_or_default();
+    for (key, which) in [("canvas_empty", emptied), ("canvas_sized", often)] {
+        if let Some(which) = which {
+            out.insert(key.into(), Value::String(which));
+        }
+    }
+    if let Some(why) = not {
+        out.insert("not_at".into(), json!(format!("this is the page as it stands now, not the moment asked for: {why}")));
     }
     if let Some(v) = visual {
         out.insert("visual".into(), v);
@@ -411,17 +434,12 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
 // The `screenshot` action (the input package override)
 
 /// the `screenshot` action's description (verbatim).
-pub const SCREENSHOT_DESCRIPTION: &str = "Take a screenshot of the current viewport and save it to a file, returning the path. Served from the live frame store (a JPEG, ~0.1s) when one is running; GET /shot?fresh=1 forces a lossless PNG capture. If file_name is omitted, a unique name is auto-generated every call (safe to call repeatedly in a fast batch to catch a transient animation/spinner — each call always gets its OWN file, never overwriting a previous one).";
+pub const SCREENSHOT_DESCRIPTION: &str = "Take a screenshot of the current viewport and save it to a file, returning the path. If file_name is omitted, a unique name is auto-generated every call (safe to call repeatedly in a fast batch to catch a transient animation/spinner — each call always gets its OWN file, never overwriting a previous one).";
 
 /// `time.monotonic_ns()` (CLOCK_MONOTONIC on Linux, as CPython).
 pub fn monotonic_ns() -> u128 {
-    #[cfg(unix)]
-    {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        // SAFETY: clock_gettime writes into the timespec we own.
-        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
-            return ts.tv_sec as u128 * 1_000_000_000 + ts.tv_nsec as u128;
-        }
+    if let Some(now) = meccha_sys::clock::monotonic() {
+        return now.as_nanos();
     }
     use std::sync::OnceLock;
     static START: OnceLock<std::time::Instant> = OnceLock::new();
@@ -458,38 +476,21 @@ pub fn sanitize_filename(file_name: &str) -> String {
     format!("{name}.{}", ext.to_lowercase())
 }
 
-/// the `screenshot` action: served from the frame store when it has
-/// a frame (a JPEG; an explicit `.png` name is re-encoded as a real PNG),
-/// else captured directly; always persisted under the FileSystem dir, with
+/// the `screenshot` action: always persisted under the FileSystem dir, with
 /// a unique auto name (monotonic ns + a call counter) when none is given.
 pub async fn screenshot_action(ctx: &ActionCtx, file_name: Option<String>) -> Result<ActionResult, ActionError> {
     super::super::pages::start::without(Some(&ctx.page), screenshot_of(ctx, file_name)).await
 }
 
 async fn screenshot_of(ctx: &ActionCtx, file_name: Option<String>) -> Result<ActionResult, ActionError> {
-    let live = match &ctx.frames {
-        Some(f) => f.frame_capture().await,
-        None => None,
-    };
     let mut note = String::new();
-    let wants_png = file_name
-        .as_deref()
-        .is_some_and(|n| !n.is_empty() && n.to_lowercase().ends_with(".png"));
-    let bytes = match live {
-        Some((bytes, stamp)) => {
-            note = format!(
-                " (live frame, {}ms old)",
-                py_str(stamp.get("age_ms").unwrap_or(&Value::Null))
-            );
-            if wants_png {
-                let o = img::open(&bytes).map_err(|e| ActionError::new(e.type_name, e.message))?;
-                img::encode_png(&o.rgb(), PngLevel::Fast)
-            } else {
-                bytes
-            }
+    let bytes = region::take_screenshot(&ctx.page).await?;
+    if super::hold::moves(&ctx.state, &ctx.page).await {
+        note.push_str(&format!("; {MOVING}"));
+        if let Some(words) = blurred(&ctx.page).await {
+            note.push_str(&format!("; {words}"));
         }
-        None => region::take_screenshot(&ctx.page).await?,
-    };
+    }
     let ext = if img::is_jpeg(&bytes) { "jpg" } else { "png" };
     let mut name = match file_name.filter(|n| !n.is_empty()) {
         Some(n) => n,

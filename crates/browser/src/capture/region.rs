@@ -58,7 +58,7 @@ pub async fn take_screenshot(page: &Page) -> Result<Vec<u8>, ActionError> {
 
 /// `Page.captureScreenshot(params)` -> decoded bytes (`KeyError: 'data'`
 /// when Chrome answers without it).
-async fn capture(page: &Page, params: Value) -> Result<Vec<u8>, ActionError> {
+pub(super) async fn capture(page: &Page, params: Value) -> Result<Vec<u8>, ActionError> {
     let r = page.send("Page.captureScreenshot", params).await.map_err(browser_exc)?;
     decode_base64_field(&r, "data").map_err(|_| ActionError::new("KeyError", "'data'"))
 }

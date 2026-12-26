@@ -13,7 +13,6 @@ testkit = []
 [dependencies]
 ab_glyph = { version = "=0.2.33", default-features = false, features = ["std"] }
 base64 = "=0.22.1"
-blake2 = "=0.10.6"
 bytes = "=1.10.0"
 chrono = { version = "=0.4.39", features = ["serde"] }
 dirs = "=5.0.1"
@@ -24,21 +23,19 @@ image = { version = "=0.25.10", default-features = false, features = ["png", "jp
 indexmap = { version = "=2.7.0", features = ["serde"] }
 libc = "=0.2.192"
 log = "=0.4.35"
+meccha-sys = { path = "../sys" }
 miniz_oxide = "=0.9.1"
 png = "=0.18.1"
 rand = "=0.10.5"
 regex = "=1.11.1"
-reqwest = { version = "=0.12.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls", "stream"] }
 ring = { version = "=0.17.14", default-features = false }
-# The sandboxed JavaScript policy of the frame-speed loop.
-rquickjs = { version = "=0.15.0", features = ["std"] }
 # 0.8.0: the last release whose regex requirement fits the regex pin.
 rxing = { version = "=0.8.0", default-features = false }
 serde = { version = "=1.0.217", features = ["derive"] }
 # unbounded_depth: deep documents nest past the default 128 levels; cdp.rs
 # bounds depth itself. preserve_order: JSON key order is part of the contract.
 serde_json = { version = "=1.0.134", features = ["preserve_order", "unbounded_depth"] }
-sha1 = "=0.10.6"
 thiserror = "=2.0.9"
 tokio = { version = "=1.43.0", features = ["rt-multi-thread", "macros", "process", "fs", "io-util", "io-std", "signal", "time", "sync", "net"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }

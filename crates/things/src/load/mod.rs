@@ -171,7 +171,7 @@ pub(crate) struct Beside {
 impl Beside {
     fn new(file: &Path, options: &crate::Options, spent: usize) -> Beside {
         let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let real = |p: &Path| p.canonicalize().ok();
+        let real = |p: &Path| meccha_sys::path::canonicalize(p).ok();
         let roots: Vec<PathBuf> = real(folder).into_iter().chain(options.within.as_deref().and_then(real)).collect();
         Beside { folder: roots.first().cloned().unwrap_or(folder.to_path_buf()), roots, may_open: options.may_open.clone(), left: (MAX_BYTES.saturating_sub(spent as u64)).into() }
     }
@@ -190,7 +190,7 @@ impl Beside {
                 other => named.push(other),
             }
         }
-        let real = self.folder.join(&name).canonicalize();
+        let real = meccha_sys::path::canonicalize(self.folder.join(&name));
         let at = real.as_deref().unwrap_or(&named);
         if !self.roots.iter().any(|r| at.starts_with(r)) {
             return Err("it lies outside the folder of this file".into());

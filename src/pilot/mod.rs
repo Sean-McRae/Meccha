@@ -25,7 +25,7 @@ pub mod page;
 pub mod steps;
 pub mod watch;
 
-use crate::browser::capture::hold;
+use crate::browser::capture::{change, hold};
 use crate::browser::control::Daemon;
 use crate::browser::daemon_state::DaemonState;
 use crate::browser::dispatch::{Body, Request};
@@ -95,7 +95,7 @@ pub fn handles(call: &Call) -> bool {
         || (a == "state" && !call.params.get("lite").is_some_and(on) && !call.params.get("raw").is_some_and(on))
         || a == "batch"
         || (a == "act" && call.params.get("action").is_some_and(Value::is_string))
-        || (call.params.contains_key("target") && a != "stream")
+        || call.params.contains_key("target")
 }
 
 fn on(v: &Value) -> bool {
@@ -517,13 +517,18 @@ impl Drive<'_> {
         out.join("\n")
     }
 
-    /// `wait`: for something to appear or go, or just for a while.
+    /// `wait`: for something to appear or go, for the page or a part of it to
+    /// be at rest, or just for a while.
     async fn wait(&self, call: &Call) -> Outcome {
         let seconds = call.params.get("seconds").and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
         let text = |k: &str| call.params.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         // All agents share the browser, one call at a time: a longer wait is
         // several, and the answer says so.
         let more = if seconds.is_some_and(|s| s > 30.0) { ", the longest at once so that other agents get their turn; call wait again to go on" } else { "" };
+        if let Some(still) = call.params.get("still").filter(|v| on(v)) {
+            let rest = still.as_f64().or_else(|| still.as_str()?.parse().ok()).filter(|s| *s > 0.0).unwrap_or(0.5);
+            return self.at_rest(call, rest.min(30.0), seconds.unwrap_or(10.0).clamp(0.1, 30.0), more).await;
+        }
         let (want, gone) = match (text("for"), text("gone")) {
             (Some(t), _) => (t, false),
             (None, Some(t)) => (t, true),
@@ -551,6 +556,47 @@ impl Drive<'_> {
             if watch::change_within(&page, slice).await.is_none() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
+        }
+    }
+
+    /// `wait {still}`: until nothing moves, in the page, an element or a
+    /// region (x,y its middle, w,h).
+    async fn at_rest(&self, call: &Call, rest: f64, limit: f64, more: &str) -> Outcome {
+        let page = match self.focused().await {
+            Ok(p) => p,
+            Err(e) => return Outcome::failed(e),
+        };
+        let num = |k: &str| call.params.get(k).and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
+        let mut region = None;
+        if let Some(i) = call.params.get("index").and_then(aim::as_index) {
+            let Some(boxes) = crate::browser::capture::links(self.state).resolver() else {
+                return Outcome::failed("the element cannot be found on the page");
+            };
+            match boxes.resolve_index(&page, i as i64).await {
+                Ok(b) => region = Some(b),
+                Err(e) => return Outcome::failed(e.message),
+            }
+        } else if let (Some(x), Some(y)) = (num("x"), num("y")) {
+            let (w, h) = (num("w").unwrap_or(1.0).max(1.0), num("h").unwrap_or(1.0).max(1.0));
+            region = Some([x - w / 2.0, y - h / 2.0, w, h]);
+        }
+        let what = if region.is_some() { "The region" } else { "The page" };
+        match change::still(&page, region, Duration::from_secs_f64(rest), Duration::from_secs_f64(limit)).await {
+            Ok(change::Rest::Still { after, rest }) => {
+                Outcome::done(format!("{what} was at rest for {:.1} s, from {:.1} s after the start", rest.as_secs_f64(), after.as_secs_f64()))
+            }
+            // A machine too busy to look often enough: not known, and said so.
+            Ok(change::Rest::Moves(_, ago, looks)) if ago.as_secs_f64() >= rest.min(limit) => {
+                Outcome::failed(format!("{what} may be at rest: nothing changed in the last {:.1} s, but only {looks} pictures could be taken in that time, too few to be sure{more}", ago.as_secs_f64()))
+            }
+            Ok(change::Rest::Moves(last, ago, _)) => {
+                let last = last.map(|c| {
+                    let [x, y, w, h] = c.area.map(|v| v.round() as i64);
+                    format!("; the last change was {:.1} s before the end, {}% of it, at left {x}, top {y}, {w} wide, {h} high", ago.as_secs_f64(), c.percent)
+                });
+                Outcome::failed(format!("{what} was not at rest for {rest} s within {limit} s{}{more}", last.unwrap_or_default()))
+            }
+            Err(e) => Outcome::failed(e.message),
         }
     }
 

@@ -9,10 +9,10 @@ use super::super::pyfmt::{py_repr, truthy};
 use super::super::traits::ActionError;
 use super::act::{action_docs, registry};
 use super::bounded::raised;
-use super::docs::{endpoint_docs, stream_client, stream_op_docs, valid_keys, STREAM_OPS};
+use super::docs::{endpoint_docs, valid_keys};
 use super::lock::client_id;
 use super::signals::fresh_visual;
-use super::stop::{cleanup_owned_profile_dir, kill_session_bounded, owned_profile_marker, run_teardown, KILL_TIMEOUT_S};
+use super::stop::{cleanup_owned_profile_dir, kill_session_bounded, owned_profile_marker, KILL_TIMEOUT_S};
 use super::{ControlState, ProfileNaming, Wiring};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -121,11 +121,7 @@ pub fn mkdtemp(prefix: &str) -> std::io::Result<PathBuf> {
         let p = tmp.join(format!("{prefix}{suffix}"));
         match std::fs::create_dir(&p) {
             Ok(()) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700));
-                }
+                meccha_sys::fs::make_private(&p);
                 return Ok(p);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -155,18 +151,13 @@ pub fn start_contract(state: &DaemonState, har: &Value, proxy_on: bool) -> Map<S
     actions.sort();
     let owner = state.owner.lock().unwrap().owner.clone();
     let wiring = state.ext::<Wiring>();
-    let host = state.ext::<ControlState>().listen_host.lock().unwrap().clone();
-    let owner_s = owner.clone().unwrap_or_else(|| "None".into());
     let mut out = Map::new();
     out.insert("ok".into(), json!(true));
     out.insert("har".into(), har.clone());
     out.insert("proxy".into(), json!(proxy_on));
     out.insert("actions".into(), json!(actions));
     out.insert("action_docs".into(), Value::Object(action_docs(reg.as_ref())));
-    out.insert("stream_ops".into(), json!(STREAM_OPS));
-    out.insert("stream_op_docs".into(), Value::Object(stream_op_docs()));
     out.insert("endpoints".into(), Value::Object(endpoint_docs()));
-    out.insert("stream_client".into(), json!(stream_client(&wiring, host.as_deref(), &owner_s)));
     out.insert("keys".into(), json!(valid_keys(&wiring)));
     out.insert("client_id".into(), json!(owner));
     if owner.as_deref() == Some("anonymous") {
@@ -222,7 +213,6 @@ pub async fn start(state: Arc<DaemonState>, req: Request) -> Response {
 
     kill_session_bounded(&state, KILL_TIMEOUT_S).await;
     cleanup_owned_profile_dir(&state);
-    run_teardown(&state).await;
     *state.visual.lock().unwrap() = fresh_visual();
 
     let base = state.browser.config().clone();

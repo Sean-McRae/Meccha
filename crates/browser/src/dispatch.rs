@@ -1,6 +1,6 @@
 //! The one entry point for every contract endpoint: a [`Request`] in, a
 //! [`Response`] out. The Meccha `Browser` tool (`src/tools/browser.rs`)
-//! and the optional loopback HTTP/WS listener (the control package `control::http`) both call
+//! and the optional loopback HTTP listener (the control package `control::http`) both call
 //! [`Router::dispatch`], so the two surfaces cannot drift.
 //!
 //! [`ROUTES`] is the contract's router table in registration order (that order is
@@ -36,8 +36,6 @@ pub struct Request {
     pub body: Option<Vec<u8>>,
     /// `X-Meccha-Client` or `anonymous`.
     pub client_id: String,
-    /// A WebSocket upgrade (`/screencast`, `/stream`).
-    pub websocket: bool,
 }
 
 impl Request {
@@ -177,7 +175,6 @@ pub struct Route {
     pub handler: &'static str,
     /// Wrapped in `bounded_read` (25 s, 504 + stop_loading).
     pub bounded_read: bool,
-    pub websocket: bool,
     /// The work package that implements it.
     pub owner: &'static str,
 }
@@ -187,7 +184,6 @@ const fn r(
     path: &'static str,
     handler: &'static str,
     bounded_read: bool,
-    websocket: bool,
     owner: &'static str,
 ) -> Route {
     Route {
@@ -195,37 +191,34 @@ const fn r(
         path,
         handler,
         bounded_read,
-        websocket,
         owner,
     }
 }
 
 /// The contract's router table, in registration order.
 pub const ROUTES: &[Route] = &[
-    r("POST", "/start", "start", false, false, "control"),
-    r("POST", "/act", "act", false, false, "control"),
-    r("GET", "/state", "state", true, false, "dom"),
-    r("GET", "/shot", "shot", true, false, "capture"),
-    r("GET", "/decode", "decode", true, false, "capture"),
-    r("GET", "/diff", "diff", true, false, "capture"),
-    r("GET", "/align", "align", true, false, "capture"),
-    r("GET", "/screencast", "screencast_ws", false, true, "stream"),
-    r("GET", "/stream", "stream_ws", false, true, "stream"),
-    r("GET", "/apis", "apis", true, false, "net"),
-    r("GET", "/downloads", "downloads", true, false, "net"),
-    r("GET", "/console", "console_log", true, false, "net"),
-    r("POST", "/js", "js", true, false, "net"),
-    r("GET", "/tabs", "tabs", true, false, "net"),
-    r("GET", "/frames", "frames", true, false, "net"),
-    r("GET", "/focus", "focus", true, false, "net"),
-    r("GET", "/fetch", "fetch", true, false, "net"),
-    r("POST", "/observer_note", "observer_note", false, false, "control"),
-    r("POST", "/handoff", "handoff", false, false, "control"),
-    r("POST", "/heartbeat", "heartbeat", false, false, "control"),
-    r("GET", "/memory", "memory", false, false, "control"),
-    r("POST", "/memory", "memory", false, false, "control"),
-    r("GET", "/history", "history", false, false, "control"),
-    r("POST", "/stop", "stop", false, false, "control"),
+    r("POST", "/start", "start", false, "control"),
+    r("POST", "/act", "act", false, "control"),
+    r("GET", "/state", "state", true, "dom"),
+    r("GET", "/shot", "shot", true, "capture"),
+    r("GET", "/decode", "decode", true, "capture"),
+    r("GET", "/diff", "diff", true, "capture"),
+    r("GET", "/align", "align", true, "capture"),
+    r("GET", "/apis", "apis", true, "net"),
+    r("GET", "/downloads", "downloads", true, "net"),
+    r("GET", "/console", "console_log", true, "net"),
+    r("POST", "/js", "js", true, "net"),
+    r("GET", "/tabs", "tabs", true, "net"),
+    r("GET", "/frames", "frames", true, "net"),
+    r("GET", "/focus", "focus", true, "net"),
+    r("GET", "/fetch", "fetch", true, "net"),
+    r("POST", "/observer_note", "observer_note", false, "control"),
+    r("POST", "/handoff", "handoff", false, "control"),
+    r("POST", "/heartbeat", "heartbeat", false, "control"),
+    r("GET", "/memory", "memory", false, "control"),
+    r("POST", "/memory", "memory", false, "control"),
+    r("GET", "/history", "history", false, "control"),
+    r("POST", "/stop", "stop", false, "control"),
 ];
 
 /// `"METHOD /path"` for every route, in order (the contract's `endpoints`).
@@ -372,7 +365,7 @@ mod tests {
         let names = endpoint_names();
         assert_eq!(names.first().unwrap(), "POST /start");
         assert_eq!(names.last().unwrap(), "POST /stop");
-        assert_eq!(names.len(), 24);
+        assert_eq!(names.len(), 22);
         assert_eq!(Request::new("POST", "/act").json_body().unwrap(), Map::new());
         let mut r = Request::new("POST", "/act");
         r.body = Some(b"null".to_vec());

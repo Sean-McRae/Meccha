@@ -8,14 +8,23 @@
 use super::ToolContext;
 use std::path::Path;
 
+#[cfg(unix)]
 const CHECK: &str = include_str!("stops.bash");
 /// What a new bash reads: cheap, the check itself only when it is needed.
+#[cfg(unix)]
 const START: &str = r#"case ":$PATH:" in *":$MECCHA_STOPS:"*) ;; *) PATH="$MECCHA_STOPS:$PATH" ;; esac
 kill() { . "$MECCHA_STOPS/check"; _meccha_stop kill "$@"; }
 if [ -n "${MECCHA_BASH_ENV-}" ] && [ -r "$MECCHA_BASH_ENV" ]; then . "$MECCHA_BASH_ENV"; fi
 "#;
+#[cfg(unix)]
 const PROGRAMS: [&str; 4] = ["kill", "pkill", "killall", "fuser"];
 
+#[cfg(not(unix))]
+fn put_in_place(_: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(unix)]
 fn put_in_place(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     if dir.join("start").exists() {
@@ -102,8 +111,7 @@ fn first_word(line: &str) -> String {
 
 /// What a finished command left running: its processes, by number.
 pub fn left_running(pgid: i32) -> Option<String> {
-    // SAFETY: signal 0 only asks whether the group has anyone left.
-    if unsafe { libc::killpg(pgid, 0) } != 0 {
+    if !meccha_sys::proc::group_alive(pgid) {
         return None;
     }
     let listed = std::process::Command::new("ps").args(["-A", "-o", "pid=,pgid=,stat=,args="]).output().ok()?;
@@ -156,7 +164,7 @@ mod tests {
 
     impl Drop for Theirs {
         fn drop(&mut self) {
-            unsafe { libc::kill(self.0, libc::SIGKILL) };
+            meccha_sys::proc::kill(self.0);
         }
     }
 
