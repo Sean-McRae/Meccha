@@ -254,9 +254,6 @@ pub struct DaemonSettings {
 #[derive(Clone, Debug)]
 pub struct DaemonConfig {
     pub max_agents: usize,
-    /// Nobody set a number and the service is hosted: it gets as many as it
-    /// answers, beginning with `max_agents`.
-    pub agents_open: bool,
     pub crash_window_secs: u64,
     pub stall_pause_secs: u64,
     pub breaker_threshold: u32,
@@ -291,8 +288,7 @@ impl DaemonConfig {
             crate::swarm::REMOTE_DEFAULT
         };
         Self {
-            max_agents: settings.max_agents.unwrap_or(default_agents).max(1),
-            agents_open: settings.max_agents.is_none() && !local,
+            max_agents: settings.max_agents.unwrap_or(default_agents).clamp(1, crate::swarm::MAX_SLOTS),
             crash_window_secs: settings.crash_window_secs.unwrap_or(supervisor::DEFAULT_WINDOW_SECS),
             stall_pause_secs: settings.stall_pause_secs.unwrap_or(60).max(1),
             breaker_threshold: settings.breaker_threshold.unwrap_or(breaker::DEFAULT_THRESHOLD).max(1),
