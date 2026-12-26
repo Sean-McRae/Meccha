@@ -203,6 +203,7 @@ struct Told<'a> {
     list: Vec<Value>,
     /// The browser itself was opened anew.
     reopened: Option<&'a str>,
+    no_window: Option<&'a str>,
     facts: Vec<Fact>,
     /// The page put something else into a field than was typed.
     differs: Vec<String>,
@@ -271,6 +272,8 @@ impl<'a> Told<'a> {
                 t.moved = Some(at);
             } else if l.starts_with(crate::tools::browser::REOPENED) {
                 t.reopened = Some(l);
+            } else if l.starts_with(crate::tools::browser::NO_WINDOW) {
+                t.no_window = Some(l);
             } else if let Some((_, url)) = l.strip_prefix("new tab ").and_then(|l| l.split_once(": ")) {
                 t.tabs.push(url.split(" (switch").next().unwrap_or(url));
             } else if let Some(o) = l.strip_prefix("options now: ") {
@@ -551,6 +554,9 @@ pub fn result_rows(input: &Value, output: &str, is_error: bool, width: usize, mo
             rows.extend(after.iter().take(11).map(|l| muted(&plain(unnumbered(l).1))));
         }
     }
+    if let Some(l) = t.no_window {
+        rows.push(warn(&capital(l)));
+    }
     if let Some(r) = t.reopened {
         let r = r.trim_start_matches(crate::tools::browser::REOPENED).split(';').next().unwrap_or(r);
         rows.push(warn(&capital(r)));
@@ -811,6 +817,11 @@ mod tests {
         // A browser that had to be opened anew says why, in one row.
         let gone = format!("{{\"ok\":true}}\n{}the window was closed · opened a new one; its pages are gone\n--- page: A https://a.test/ ---", crate::tools::browser::REOPENED);
         assert_eq!(rows(json!({"action": "navigate", "url": "https://a.test"}), &gone, false), ["⚠ The window was closed · opened a new one", "A a.test"]);
+        let bare = format!("{{\"ok\":true}}\n{}Missing X server or $DISPLAY\n--- page: A https://a.test/ ---", crate::tools::browser::NO_WINDOW);
+        assert_eq!(
+            rows(json!({"action": "navigate", "url": "https://a.test"}), &bare, false),
+            ["⚠ No window could be opened, so this browser runs without one: Missing X server or $DISPLAY", "A a.test"]
+        );
     }
 
     #[test]

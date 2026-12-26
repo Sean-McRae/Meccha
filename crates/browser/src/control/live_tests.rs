@@ -604,3 +604,58 @@ async fn a_page_can_draw_in_3d() {
     assert_eq!(got, json!("255,0,0,255"));
     assert_eq!(post(&d, "/stop", None, json!({})).await.0, 200);
 }
+
+/// Without a window Chrome needs no display, yet its 3D looks for the one that
+/// is named: an SSH session or a container can name one where nobody answers.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_display_that_is_gone_does_not_take_3d_with_it() {
+    // The second as with a graphics card, but drawn by the processor all the
+    // same: a test touches no card.
+    for graphics in ["software", "card"] {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "control::live_tests::a_page_can_draw_in_3d"])
+            .env_remove("WAYLAND_DISPLAY")
+            .env("DISPLAY", ":77")
+            .env("MECCHA_BROWSER_GRAPHICS", graphics)
+            .env("MECCHA_TEST_CHROME_ARG", "--use-angle=swiftshader")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{graphics}: {said}{}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+/// A display can be named and gone: X and Wayland alike. No window can be had
+/// there, but a browser can.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn where_no_window_can_be_had_the_browser_comes_without_one() {
+    if std::env::var_os("MECCHA_TEST_GONE").is_none() {
+        for (name, gone) in [("DISPLAY", ":77"), ("WAYLAND_DISPLAY", "wayland-gone")] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "control::live_tests::where_no_window_can_be_had_the_browser_comes_without_one"])
+                .env_remove("DISPLAY")
+                .env_remove("WAYLAND_DISPLAY")
+                .env(name, gone)
+                .env("MECCHA_TEST_GONE", "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{name}: {said}{}", String::from_utf8_lossy(&out.stderr));
+        }
+        return;
+    }
+    let Some(chrome) = chrome() else { return };
+    let data = tempfile::tempdir().unwrap();
+    let fx = fixture_server().await;
+    let d = daemon(config(&chrome, data.path()), ProfileNaming::Process);
+    let (st, b) = post(&d, "/start", None, json!({})).await;
+    assert_eq!(st, 200, "{b}");
+    assert_eq!(act(&d, None, "navigate", json!({"url": format!("{fx}/white.html")})).await.0, 200);
+    let inst = d.state.instance().unwrap();
+    let why = inst.take_no_window().unwrap_or_default();
+    assert!(inst.headless() && (why == "Missing X server or $DISPLAY" || why.starts_with("Failed to connect to Wayland display")), "{why}");
+    assert_eq!(inst.take_no_window(), None, "told once");
+    assert_eq!(post(&d, "/stop", None, json!({})).await.0, 200);
+}

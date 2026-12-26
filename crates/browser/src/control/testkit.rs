@@ -25,7 +25,9 @@ pub fn chrome() -> Option<PathBuf> {
 pub fn config(chrome: &Path, data: &Path) -> LaunchConfig {
     LaunchConfig {
         chrome_path: Some(chrome.to_path_buf()),
-        headless: Some(true),
+        // A test of a display that is gone wants a window there.
+        headless: std::env::var_os("MECCHA_TEST_GONE").is_none().then_some(true),
+        extra_args: std::env::var("MECCHA_TEST_CHROME_ARG").into_iter().collect(),
         data_dir: data.to_path_buf(),
         // No network in tests: extensions download on first use.
         extensions: false,

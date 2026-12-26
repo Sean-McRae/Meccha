@@ -588,6 +588,32 @@ async fn a_call_is_shown_with_the_pages_own_names() {
     a.stop().await;
 }
 
+// Where the display is gone, the browser comes without its window, and says so
+// with Chrome's reason, once.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_browser_that_cannot_have_its_window_says_why_once() {
+    if std::env::var_os("MECCHA_TEST_GONE").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "pilot::tests::a_browser_that_cannot_have_its_window_says_why_once"])
+            .env_remove("WAYLAND_DISPLAY")
+            .env("DISPLAY", ":77")
+            .env("MECCHA_TEST_GONE", "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+        return;
+    }
+    let Some(a) = Agent::on(&[("/", "<button>Buy</button>")]).await else { return };
+    let said = format!("{}Missing X server or $DISPLAY", crate::tools::browser::NO_WINDOW);
+    let out = a.go("/").await;
+    assert!(out.contains(&said) && out.contains("button \"Buy\""), "{out}");
+    let out = a.go("/").await;
+    assert!(!out.contains("no window could be opened"), "told once: {out}");
+    a.stop().await;
+}
+
 // A browser that went away is replaced by the next call, which says so, and
 // what was meant for the old page is not done to the empty one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

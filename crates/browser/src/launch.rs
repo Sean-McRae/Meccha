@@ -552,6 +552,16 @@ pub fn resolve_headless(explicit: Option<bool>, env: impl Fn(&str) -> Option<Str
     !(set("DISPLAY") || set("WAYLAND_DISPLAY"))
 }
 
+/// Said when 3D looks for a display and nobody answers there.
+pub(crate) const NO_DISPLAY_FOR_3D: &str = "xcb_connect() failed";
+
+/// Chrome's own words, among what it said, for a display that is gone.
+pub(crate) fn no_display(said: &str) -> Option<&str> {
+    let gone = ["Missing X server", "connect to Wayland display", NO_DISPLAY_FOR_3D];
+    let line = said.split(" | ").find(|l| gone.iter().any(|g| l.contains(g)))?;
+    Some(line.rsplit_once("] ").map_or(line, |(_, words)| words).trim())
+}
+
 // ---------------------------------------------------------------------------
 // Finding Chrome
 
@@ -984,10 +994,13 @@ pub(crate) struct Spawned {
 /// Start Chrome with `args` plus `--remote-debugging-pipe`, in its own
 /// process group, wired to the returned pipe ends: on Unix its fds 3 and 4,
 /// where it looks by itself; on Windows two handles it has to be told.
-pub(crate) fn spawn_chrome(chrome: &Path, args: &[String]) -> Result<Spawned> {
+pub(crate) fn spawn_chrome(chrome: &Path, args: &[String], display: bool) -> Result<Spawned> {
     use tokio::io::AsyncBufReadExt;
 
     let mut cmd = tokio::process::Command::new(chrome);
+    if !display {
+        cmd.env_remove("DISPLAY");
+    }
     cmd.args(args)
         .arg("--remote-debugging-pipe")
         .stdin(std::process::Stdio::null())

@@ -471,6 +471,8 @@ pub struct BrowserInstance {
     pid: u32,
     chrome_path: PathBuf,
     headless: bool,
+    /// Why there is no window where one was wanted, until that is told.
+    no_window: Mutex<Option<String>>,
     version: Value,
     profile: ProfileDir,
     data_dir: PathBuf,
@@ -533,9 +535,24 @@ impl BrowserInstance {
         Self::launch_with_hooks(config, Arc::new(Mutex::new(hooks_))).await
     }
 
+    /// With a window where that is wanted and can be had: where the display is
+    /// gone, a browser without one is better than none. Without a window it
+    /// needs no display, yet its 3D connects to the one that is named, and is
+    /// gone where nobody answers. Drawing in software it is not told of any;
+    /// with a card, where that is not tried, only once it has said so.
     async fn launch_with_hooks(config: &LaunchConfig, hooks: Hooks) -> Result<Arc<Self>> {
-        let chrome = launch::find_chrome(config.chrome_path.as_deref())?;
         let headless = launch::resolve_headless(config.headless, |k| std::env::var(k).ok());
+        let display = !headless || launch::drawn_by_card();
+        let first = Self::launch_as(config, hooks.clone(), headless, display).await;
+        let Err(BrowserError::Launch(said)) = &first else { return first };
+        let Some(why) = launch::no_display(said).filter(|_| display) else { return first };
+        let instance = Self::launch_as(config, hooks, true, false).await?;
+        *instance.no_window.lock().unwrap() = (!headless).then(|| why.to_string());
+        Ok(instance)
+    }
+
+    async fn launch_as(config: &LaunchConfig, hooks: Hooks, headless: bool, display: bool) -> Result<Arc<Self>> {
+        let chrome = launch::find_chrome(config.chrome_path.as_deref())?;
         launch::create_private_dir(&config.downloads_dir())?;
         let user_agent = match (&config.user_agent, headless) {
             (Some(ua), _) => Some(ua.clone()),
@@ -566,7 +583,7 @@ impl BrowserInstance {
             launch::in_container(),
             config.extensions.then_some(extension_dirs.as_slice()),
         );
-        let spawned = match launch::spawn_chrome(&chrome, &args) {
+        let spawned = match launch::spawn_chrome(&chrome, &args, display) {
             Ok(s) => s,
             Err(e) => {
                 if profile.owned {
@@ -628,6 +645,7 @@ impl BrowserInstance {
             pid,
             chrome_path: chrome.clone(),
             headless,
+            no_window: Mutex::default(),
             version: Value::Null,
             profile: profile.clone(),
             data_dir: config.data_dir.clone(),
@@ -645,7 +663,9 @@ impl BrowserInstance {
         });
         // From here, dropping `instance` on error kills Chrome and removes
         // the profile.
-        let version = match first_answer(&cdp, pid, config.launch_timeout).await {
+        let answer = first_answer(&cdp, pid, config.launch_timeout).await;
+        let blind = headless && display && instance.stderr_tail().iter().any(|l| l.contains(launch::NO_DISPLAY_FOR_3D));
+        let version = match answer.and_then(|v| if blind { Err("it has no 3D".into()) } else { Ok(v) }) {
             Ok(v) => v,
             Err(e) => {
                 // Let the waiter record the exit, if that is what happened.
@@ -833,6 +853,10 @@ impl BrowserInstance {
     }
     pub fn headless(&self) -> bool {
         self.headless
+    }
+    /// Why it has no window although one was wanted; once.
+    pub fn take_no_window(&self) -> Option<String> {
+        self.no_window.lock().unwrap().take()
     }
     /// `Browser.getVersion` (`product`, `userAgent`, `protocolVersion`, ...).
     /// The cursor drawn over the window; `None` without one to draw on, or

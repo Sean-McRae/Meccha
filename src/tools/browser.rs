@@ -38,6 +38,8 @@ const NO_SESSION_NEEDED: &[&str] = &["help", "start", "stop", "memory", "history
 
 /// How a reply says that the browser had to be opened anew, and why.
 pub const REOPENED: &str = "new browser: ";
+/// The line about a browser that could not have the window it was to have.
+pub const NO_WINDOW: &str = "no window could be opened, so this browser runs without one: ";
 
 /// What Meccha itself knows of the page a call is for (`{sites, names}`),
 /// added to the input while it is judged and shown (see [`placed`]); never
@@ -562,6 +564,7 @@ impl Hub {
         // What nobody asked for but everybody has to know, whatever the call.
         let mut told: Vec<String> = reopened.into_iter().collect();
         if let Some(inst) = self.state().instance() {
+            told.extend(inst.take_no_window().map(|why| format!("{NO_WINDOW}{why}")));
             told.extend(crate::pilot::watch::answered_dialogs(self.state(), &inst));
         }
         if let Some(seconds) = stood.filter(|s| *s >= 1.0) {
