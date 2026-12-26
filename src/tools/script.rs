@@ -19,8 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// What a script may log before the rest is dropped, for this machine's sake.
-const LOG_ROOM: usize = 16 << 20;
+const OUTPUT_CAP: usize = 20_000;
 const MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 /// Tools a script may not call: itself, and mode or context changes that
 /// belong to the agent's own turn.
@@ -34,7 +33,7 @@ pub fn tool_def() -> ToolDef {
             "type": "object",
             "properties": {
                 "code": {"type": "string", "description": "The JavaScript program. Top-level await is allowed."},
-                "timeout_ms": {"type": "integer", "minimum": 1000, "description": "Deadline for the whole program, tool calls included (default 120000)."},
+                "timeout_ms": {"type": "integer", "minimum": 1000, "maximum": 600000, "description": "Deadline for the whole program, tool calls included (default 120000)."},
                 "description": {"type": "string", "description": "What the script does, in a few words."}
             },
             "required": ["code"]
@@ -103,7 +102,7 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(code) = input.get("code").and_then(|v| v.as_str()).filter(|c| !c.trim().is_empty()) else {
         return ToolOutcome::err("Script needs `code`: a JavaScript program.");
     };
-    let timeout = Duration::from_millis(input.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(120_000).clamp(1_000, super::LONGEST_WAIT * 1_000));
+    let timeout = Duration::from_millis(input.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(120_000).clamp(1_000, 600_000));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Request>();
     let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<Finished>();
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -143,12 +142,9 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                     };
                     let _ = reply.send(out.to_string());
                 }
-                Some(Request::Log(line)) if log_len <= LOG_ROOM => {
+                Some(Request::Log(line)) if log_len <= OUTPUT_CAP => {
                     log_len += line.len() + 1;
                     logs.push(line);
-                    if log_len > LOG_ROOM {
-                        logs.push(format!("[the log is full at {} MB; write the rest to a file]", LOG_ROOM >> 20));
-                    }
                 }
                 Some(Request::Log(_)) | None => {}
             },
@@ -184,6 +180,7 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     if out.is_empty() {
         out = "(the script printed nothing and its last expression had no value)".to_string();
     }
+    let mut out = super::truncate_text(&out, OUTPUT_CAP);
     if !finished.calls.is_empty() {
         let mut counts: Vec<(String, usize)> = Vec::new();
         for name in &finished.calls {

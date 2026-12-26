@@ -733,10 +733,9 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
     }
     let (began, since) = (Instant::now(), std::time::SystemTime::now());
     let expected = ctx.state.runs.expected(command);
-    // A timeout is a guess of how long it takes: where a command can go on in
-    // the background it says how long to wait, and no work is lost by it.
-    let patience = if ctx.long_goes_on { super::behind::patience(ctx, expected.as_ref().map(|e| e.took)).min(given.map_or(Duration::MAX, |_| Duration::from_millis(timeout_ms))) } else { Duration::MAX };
-    let limit = if ctx.long_goes_on { Duration::MAX } else { Duration::from_millis(timeout_ms) };
+    let patience = if ctx.long_goes_on { super::behind::patience(ctx, expected.as_ref().map(|e| e.took)) } else { Duration::MAX };
+    // One that goes on in the background is not stopped at its timeout.
+    let limit = Duration::from_millis(if given.is_none() && ctx.long_goes_on { MAX_TIMEOUT_MS } else { timeout_ms });
     let mut progress = crate::clock::Progress::default();
     let mut looked = began;
     let waited = tokio::time::timeout(limit, async {

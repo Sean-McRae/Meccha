@@ -19,7 +19,7 @@ pub fn shared_options() -> CallOptions {
 /// Options for a summary on its own prefix: its own slot and the side-call
 /// effort (off where the profile maps it).
 pub fn separate_options(side_effort: Option<Effort>) -> CallOptions {
-    CallOptions { lane: Lane::Side, effort: side_effort, ..CallOptions::default() }
+    CallOptions { lane: Lane::Side, effort: side_effort }
 }
 
 #[cfg(test)]

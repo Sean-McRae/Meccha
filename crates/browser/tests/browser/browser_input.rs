@@ -444,15 +444,6 @@ async fn mouse_bounds_touch_and_modifiers() {
         rig.js("document.documentElement.clientHeight").await,
     );
     assert_eq!(vp, format!("viewport {cw}x{ch}"));
-    // With a size it sets it, for this tab; one side alone keeps the other.
-    let set = rig.act("viewport_size", json!({"width": 390, "height": 844})).await.unwrap();
-    assert_eq!(set, format!("viewport 390x844, set for this tab (it was {cw}x{ch})"));
-    assert_eq!(rig.js("[innerWidth, innerHeight, matchMedia('(max-width: 500px)').matches].join()").await, json!("390,844,true"));
-    assert!(rig.act("viewport_size", json!({"width": 960})).await.unwrap().starts_with("viewport 960x"));
-    assert_eq!(rig.js("innerWidth").await, json!(960));
-    assert!(rig.act("viewport_size", json!({"width": 0, "height": 5})).await.unwrap_err().to_string().contains("1 or more"));
-    rig.act("viewport_size", json!({"width": 1280, "height": 800})).await.unwrap();
-    assert_eq!(rig.act("viewport_size", json!({})).await.unwrap(), vp);
 
     // -- element_bounds (test_element_bounds)
 

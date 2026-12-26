@@ -144,6 +144,12 @@ impl ResearchConfig {
     }
 }
 
+/// True for agent types meant for research (`researcher`, or any custom
+/// agent whose name says research). Such agents never sit queued.
+pub fn is_research_agent(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("research")
+}
+
 /// The root session id of a (sub)agent session: subagent ids are
 /// `<parent>-sub-<n>-<hex>`, and a whole agent tree is one research session.
 pub fn session_root(session_id: &str) -> &str {
@@ -515,6 +521,7 @@ mod tests {
         let stem = key_file_stem("https://docs.rs/tokio");
         assert!(stem.starts_with("https-docs-rs-tokio-"), "{stem}");
         assert_eq!(session_root("s1-sub-3-abc123-sub-4-def"), "s1");
+        assert!(is_research_agent("researcher") && is_research_agent("deep-Research") && !is_research_agent("Explore"));
         assert_eq!(group_digits(1234567), "1,234,567");
     }
 }

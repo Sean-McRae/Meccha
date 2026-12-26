@@ -791,7 +791,7 @@ async fn swarm_command(agent: &mut Agent, args: &str, color: bool) -> Result<()>
             }
             let limit = match (snap.limit, &snap.measured) {
                 (Limit::Fixed(n), _) => format!("{n} (fixed)"),
-                (Limit::Auto, _) if snap.remote => format!("auto · {} now, more or fewer as the service answers", stats.capacity),
+                (Limit::Auto, _) if snap.remote => format!("auto · {} for hosted APIs", swarm::REMOTE_DEFAULT),
                 (Limit::Auto, Some(m)) => {
                     let when = chrono::DateTime::parse_from_rfc3339(&m.measured_at)
                         .map(|t| t.with_timezone(&chrono::Local).format("%b %-d %H:%M").to_string())

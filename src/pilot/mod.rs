@@ -217,12 +217,29 @@ impl Drive<'_> {
         self.state.ext::<DomState>()
     }
 
+    /// What the engine's report of invalid parameters comes to, in a line.
+    fn wrong_params(&self, action: &str, o: &Outcome) -> Option<String> {
+        let (_, report) = o.body.get("error").and_then(Value::as_str)?.split_once(" validation error")?;
+        let mut lines = report.lines().skip(1).filter(|l| !l.starts_with("    "));
+        let mut wrong = Vec::new();
+        while let (Some(name), Some(why)) = (lines.next(), lines.next()) {
+            wrong.push(format!("{name}: {}", why.trim().split(" [type=").next().unwrap_or("")));
+        }
+        let reg = crate::browser::control::act::registry(self.state);
+        let takes: Vec<&str> = reg.params(action).unwrap_or(&[]).iter().map(|p| p.name).collect();
+        (!wrong.is_empty()).then(|| format!("{action} takes {}; {}", takes.join(", "), wrong.join("; ")))
+    }
+
     /// Run one call as it is.
     async fn send(&self, call: &Call) -> Outcome {
         let resp = self.daemon.call(call.request(self.who)).await;
         match resp.body {
             Body::Json(v) => {
-                Outcome::from(resp.status, v)
+                let o = Outcome::from(resp.status, v);
+                match self.wrong_params(&call.action, &o) {
+                    Some(why) => Outcome::failed(why),
+                    None => o,
+                }
             }
             Body::Text(t) | Body::Html(t) => {
                 if resp.status >= 400 { Outcome { status: resp.status, ..Outcome::failed(t) } } else { Outcome::done(t) }
@@ -506,16 +523,13 @@ impl Drive<'_> {
     async fn wait(&self, call: &Call) -> Outcome {
         let seconds = call.params.get("seconds").and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
         let text = |k: &str| call.params.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-        // All agents share the browser, one call at a time: a longer wait is
-        // several, and the answer says so.
-        let more = if seconds.is_some_and(|s| s > 30.0) { ", the longest at once so that other agents get their turn; call wait again to go on" } else { "" };
         let (want, gone) = match (text("for"), text("gone")) {
             (Some(t), _) => (t, false),
             (None, Some(t)) => (t, true),
             _ => {
                 let s = seconds.unwrap_or(3.0).clamp(0.0, 30.0);
                 tokio::time::sleep(Duration::from_secs_f64(s)).await;
-                return Outcome::done(format!("Waited {s} s{more}"));
+                return Outcome::done(format!("Waited {s} s"));
             }
         };
         let limit = seconds.unwrap_or(10.0).clamp(0.0, 30.0);
@@ -527,7 +541,7 @@ impl Drive<'_> {
                 return Outcome::done(format!("\"{want}\" {} after {s:.1} s", if gone { "went" } else { "appeared" }));
             }
             if s >= limit {
-                return Outcome::failed(format!("\"{want}\" {} within {limit} s{more}", if gone { "did not go" } else { "did not appear" }));
+                return Outcome::failed(format!("\"{want}\" {} within {limit} s", if gone { "did not go" } else { "did not appear" }));
             }
             let Ok(page) = self.focused().await else {
                 return Outcome::failed("the tab is gone");
