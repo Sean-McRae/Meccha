@@ -292,7 +292,8 @@ struct LineError {
     input: ErrInput,
 }
 
-/// pydantic's `ValidationError`.
+/// pydantic's `ValidationError`. A model is shown [`ValidationError::lines`];
+/// the whole text is what the rules are checked against.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValidationError {
     pub title: String,
@@ -302,6 +303,18 @@ pub struct ValidationError {
 impl ValidationError {
     pub fn error_count(&self) -> usize {
         self.errors.len()
+    }
+
+    /// Each fault in a few words: the parameter, what is wrong, what came.
+    pub fn lines(&self) -> Vec<String> {
+        self.errors
+            .iter()
+            .map(|e| match &e.input {
+                ErrInput::Whole(_) => format!("{}: {}", e.loc, e.msg),
+                ErrInput::Value(_) if e.kind == "extra_forbidden" => format!("{}: not one of its parameters", e.loc),
+                ErrInput::Value(v) => format!("{}: {}, got {}", e.loc, e.msg, truncate_repr(&py_repr(v))),
+            })
+            .collect()
     }
 }
 

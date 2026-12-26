@@ -102,6 +102,11 @@ mod tests {
         }
         std::fs::write(kept.path.join("Cookies"), "session").unwrap();
 
+        // A browser that is to be signed in nowhere does not get it.
+        let fresh = prepare_profile(&ProfileMode::Fresh).unwrap();
+        assert!(fresh.owned && !fresh.path.join("Cookies").exists());
+        std::fs::remove_dir_all(fresh.path).unwrap();
+
         // The next browser of this session finds it again.
         let again = prepare_profile(&ProfileMode::Temporary).unwrap();
         assert_eq!(std::fs::read_to_string(again.path.join("Cookies")).unwrap(), "session");

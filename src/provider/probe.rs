@@ -8,8 +8,8 @@ use crate::models::probe::{self as mp, ProbeReport, ProbedModel};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
-/// Per request: a slow or absent endpoint must not hold up startup.
-const PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
+/// Per request: a slow or absent endpoint must not hold up the first prompt.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(4000);
 
 /// The server's root (`http://host:port`) without `/v1` or an endpoint.
 pub fn server_root(base_url: &str) -> String {
@@ -23,9 +23,18 @@ pub fn server_root(base_url: &str) -> String {
 }
 
 impl ProviderClient {
+    /// The error as text; one that means no connection is remembered.
+    fn not_there(&self, err: &reqwest::Error) -> String {
+        let text = super::network_error_text(err);
+        if err.is_connect() {
+            self.reach.unreachable(&self.config.model, &super::ProviderError::Connect(text.clone()));
+        }
+        text
+    }
+
     async fn probe_get(&self, url: &str) -> Result<Value, String> {
         let headers = self.headers().map_err(|e| e.to_string())?;
-        let response = self.client.get(url).headers(headers).timeout(PROBE_TIMEOUT).send().await.map_err(|e| super::network_error_text(&e))?;
+        let response = self.client.get(url).headers(headers).timeout(PROBE_TIMEOUT).send().await.map_err(|e| self.not_there(&e))?;
         let status = response.status();
         let text = response.text().await.map_err(|e| e.to_string())?;
         if !status.is_success() {
@@ -37,13 +46,27 @@ impl ProviderClient {
     async fn probe_post(&self, url: &str, body: &Value) -> Result<Value, String> {
         let headers = self.headers().map_err(|e| e.to_string())?;
         let response =
-            self.client.post(url).headers(headers).json(body).timeout(PROBE_TIMEOUT).send().await.map_err(|e| super::network_error_text(&e))?;
+            self.client.post(url).headers(headers).json(body).timeout(PROBE_TIMEOUT).send().await.map_err(|e| self.not_there(&e))?;
         let status = response.status();
         let text = response.text().await.map_err(|e| e.to_string())?;
         if !status.is_success() {
             return Err(format!("HTTP {}", status.as_u16()));
         }
         serde_json::from_str(&text).map_err(|_| "not JSON".to_string())
+    }
+
+    /// The extra endpoints of `steps`, at the same time.
+    async fn probe_all(&self, root: &str, model: &str, steps: &[String]) -> Vec<(String, Result<Value, String>)> {
+        futures_util::future::join_all(steps.iter().map(|step| async move {
+            let answer = match step.as_str() {
+                "props" => self.probe_get(&format!("{root}/props")).await,
+                "ollama_show" => self.probe_post(&format!("{root}/api/show"), &json!({"model": model})).await,
+                "ollama_ps" => self.probe_get(&format!("{root}/api/ps")).await,
+                _ => Ok(Value::Null),
+            };
+            (step.clone(), answer)
+        }))
+        .await
     }
 
     /// Ask the server about itself and `model`.
@@ -56,60 +79,69 @@ impl ProviderClient {
             rev: mp::PROBE_REV,
             ..Default::default()
         };
-        match self.probe_get(&self.config.models_endpoint()).await {
+        let root = server_root(&self.config.base_url);
+        let known = |report: &ProbeReport| self.models.kind_for(Some(report)).is_some();
+        // What the address alone says is asked for together with the list. Of
+        // a server nobody can name, the two that say most: a busy one takes
+        // its time for each.
+        let mut asked = self.models.probe_steps(&report);
+        let unnamed = !known(&report);
+        if unnamed && !asked.iter().any(|s| s == "props") {
+            asked.push("props".to_string());
+        }
+        let health = async { if unnamed { self.probe_get(&format!("{root}/health")).await.ok() } else { None } };
+        let endpoint = self.config.models_endpoint();
+        let (list, early, health) = tokio::join!(self.probe_get(&endpoint), self.probe_all(&root, model, &asked), health);
+        match list {
             Ok(body) => {
                 report.listed = true;
                 mp::parse_model_list(&body, &mut report);
             }
             Err(err) => report.notes.push(format!("model list: {err}")),
         }
-        let root = server_root(&self.config.base_url);
         let mut steps = self.models.probe_steps(&report);
         // A list that identifies no server kind: ask `/props` too (one
         // cheap request; llama.cpp-based servers answer it).
-        if report.listed && self.models.kind_for(Some(&report)).is_none() && !steps.iter().any(|s| s == "props") {
+        if report.listed && !known(&report) && !steps.iter().any(|s| s == "props") {
             steps.push("props".to_string());
         }
-        for step in steps {
-            match step.as_str() {
-                "props" => match self.probe_get(&format!("{root}/props")).await {
-                    Ok(body) => report.props = mp::parse_props(&body),
-                    Err(err) => report.notes.push(format!("/props: {err}")),
-                },
-                "ollama_show" => match self.probe_post(&format!("{root}/api/show"), &json!({"model": model})).await {
-                    Ok(body) => {
-                        let index = match report.models.iter().position(|m| m.id == model) {
-                            Some(i) => i,
-                            None => {
-                                report.models.push(ProbedModel { id: model.to_string(), ..Default::default() });
-                                report.models.len() - 1
-                            }
-                        };
-                        let entry = &mut report.models[index];
-                        mp::parse_ollama_show(&body, entry);
-                        if let (Some(trained), false) = (entry.trained_window, self.models.is_rejected(super::ollama::NATIVE)) {
-                            let room = super::ollama::window(trained, entry.token_bytes, super::ollama::free_memory(&root));
-                            entry.served_window = Some(room.max(entry.served_window.unwrap_or(0)).min(trained));
+        let missing: Vec<String> = steps.iter().filter(|s| !asked.contains(s)).cloned().collect();
+        let late = self.probe_all(&root, model, &missing).await;
+        for (step, answer) in early.into_iter().chain(late).filter(|(step, _)| steps.contains(step)) {
+            match (step.as_str(), answer) {
+                ("props", Ok(body)) => report.props = mp::parse_props(&body),
+                ("ollama_show", Ok(body)) => {
+                    let index = match report.models.iter().position(|m| m.id == model) {
+                        Some(i) => i,
+                        None => {
+                            report.models.push(ProbedModel { id: model.to_string(), ..Default::default() });
+                            report.models.len() - 1
                         }
+                    };
+                    let entry = &mut report.models[index];
+                    mp::parse_ollama_show(&body, entry);
+                    if let (Some(trained), false) = (entry.trained_window, self.models.is_rejected(super::ollama::NATIVE)) {
+                        let room = super::ollama::window(trained, entry.token_bytes, super::ollama::free_memory(&root));
+                        entry.served_window = Some(room.max(entry.served_window.unwrap_or(0)).min(trained));
                     }
-                    Err(err) => report.notes.push(format!("/api/show: {err}")),
-                },
-                "ollama_ps" => match self.probe_get(&format!("{root}/api/ps")).await {
-                    Ok(body) => report.ollama_loaded_ctx = mp::parse_ollama_ps(&body, model),
-                    Err(err) => report.notes.push(format!("/api/ps: {err}")),
-                },
-                other => report.notes.push(format!("unknown probe step `{other}`")),
+                }
+                ("ollama_ps", Ok(body)) => report.ollama_loaded_ctx = mp::parse_ollama_ps(&body, model),
+                (step, Ok(_)) => report.notes.push(format!("unknown probe step `{step}`")),
+                (step, Err(err)) => report.notes.push(format!("{step}: {err}")),
             }
         }
         // Still no window, and a server Meccha has no entry for: many state
         // it in their health answer.
-        if report.listed && report.models.len() <= 1 && report.served_window(model).is_none() && self.models.kind_for(Some(&report)).is_none() {
-            if let Ok(body) = self.probe_get(&format!("{root}/health")).await {
-                report.server_window = mp::parse_server_window(&body);
-            }
+        if report.listed && report.models.len() <= 1 && report.served_window(model).is_none() && !known(&report) {
+            report.server_window = health.as_ref().and_then(mp::parse_server_window);
         }
         report.elapsed_ms = started.elapsed().as_millis() as u64;
         report
+    }
+
+    /// What the server said about itself a short while ago.
+    pub fn remembered(&self, model: &str) -> Option<ProbeReport> {
+        mp::load_cached(&self.config.base_url, model, chrono::Utc::now().timestamp())
     }
 
     /// The session's probe: a fresh cached one, else a new one (saved).
@@ -120,8 +152,7 @@ impl ProviderClient {
             return None;
         }
         let refresh = refresh || mode.eq_ignore_ascii_case("refresh");
-        let now = chrono::Utc::now().timestamp();
-        let report = match (!refresh).then(|| mp::load_cached(&self.config.base_url, model, now)).flatten() {
+        let report = match (!refresh).then(|| self.remembered(model)).flatten() {
             Some(cached) => cached,
             None => {
                 let fresh = self.probe_server(model).await;
@@ -188,8 +219,10 @@ mod tests {
         assert_eq!(resolved.profile.limits.window(), 12_288);
         assert!(resolved.profile.matched.contains(&"qwen3".to_string()));
         assert_eq!(client.models.slot_for("qwen3-8b", crate::models::Lane::Main), Some(0));
-        let paths = server.paths.lock().unwrap().clone();
-        assert_eq!(paths, vec!["GET /v1/models", "GET /props"], "no model tokens spent");
+        // All at once, so in any order.
+        let mut paths = server.paths.lock().unwrap().clone();
+        paths.sort();
+        assert_eq!(paths, vec!["GET /health", "GET /props", "GET /v1/models"], "no model tokens spent");
     }
 
     #[tokio::test]

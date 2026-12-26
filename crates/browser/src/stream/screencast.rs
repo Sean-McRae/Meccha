@@ -38,7 +38,7 @@ use crate::traits::ActionError;
 use crate::{BrowserEvent, BrowserInstance, EventFilter};
 use base64::Engine as _;
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -93,6 +93,9 @@ pub struct Cast {
     focus_watch: Mutex<Option<(Weak<BrowserInstance>, JoinHandle<()>)>>,
     /// Holds back clip-sized frames ([`SizeGate`]).
     size_gate: Mutex<SizeGate>,
+    /// The size a tab was given (`viewport_size`), by its session: what its
+    /// frames have instead of the configured viewport.
+    sizes: Mutex<HashMap<String, (u32, u32)>>,
     /// The store's frame id when the current cast started (cleared once a
     /// newer frame arrived): until then the latest frame may be another
     /// tab's ([`ensure_fresh_frame`] waits for the new cast's first frame).
@@ -110,6 +113,7 @@ impl Default for Cast {
             shot_timer: Mutex::new((0, None)),
             focus_watch: Mutex::new(None),
             size_gate: Mutex::new(SizeGate::default()),
+            sizes: Mutex::new(HashMap::new()),
             started_at_frame: Mutex::new(None),
         }
     }
@@ -184,6 +188,12 @@ impl SizeGate {
 }
 
 impl Cast {
+    /// The gate for a cast of this tab.
+    fn gate_for(&self, state: &DaemonState, page: &Page) -> SizeGate {
+        let given = self.sizes.lock().unwrap().get(page.session_id()).copied();
+        SizeGate::new(given.or(state.browser.config().viewport))
+    }
+
     /// `_SCREENCAST_CDP` (a clone of the page handle).
     pub fn target(&self) -> Option<Page> {
         self.target.lock().unwrap().clone()
@@ -219,7 +229,7 @@ impl Cast {
     pub fn viewer_count(&self) -> usize {
         self.viewers.lock().unwrap().len()
     }
-    fn no_consumers(&self) -> bool {
+    pub(crate) fn no_consumers(&self) -> bool {
         self.viewers.lock().unwrap().is_empty() && self.clients.lock().unwrap().is_empty()
     }
     /// `_SCREENCAST_CLIENTS.add(ws)`: register a viewer.
@@ -380,6 +390,17 @@ async fn focused_session(state: &DaemonState) -> Result<Page, ActionError> {
     inst.focused_page().await.map_err(browser_exc)
 }
 
+/// This tab is `w` x `h` from now on: its frames come in that size, and what
+/// the store holds of it is of the past.
+pub fn tab_sized(state: &DaemonState, page: &Page, w: u32, h: u32) {
+    let ss = stream_state(state);
+    ss.cast.sizes.lock().unwrap().insert(page.session_id().to_string(), (w, h));
+    if ss.cast.target().is_some_and(|t| t.session_id() == page.session_id()) {
+        *ss.cast.size_gate.lock().unwrap() = ss.cast.gate_for(state, page);
+        *ss.cast.started_at_frame.lock().unwrap() = Some(ss.frames.id());
+    }
+}
+
 /// Start the shared cast for the first
 /// consumer of either kind; a no-op while one runs.
 pub async fn screencast_acquire(state: &DaemonState) -> Result<(), ActionError> {
@@ -387,7 +408,7 @@ pub async fn screencast_acquire(state: &DaemonState) -> Result<(), ActionError> 
     let _g = state.locks.screencast.lock().await;
     if ss.cast.target().is_none() {
         let page = focused_session(state).await?;
-        *ss.cast.size_gate.lock().unwrap() = SizeGate::new(state.browser.config().viewport);
+        *ss.cast.size_gate.lock().unwrap() = ss.cast.gate_for(state, &page);
         *ss.cast.started_at_frame.lock().unwrap() = Some(ss.frames.id());
         ss.cast.set_handler(Some(spawn_frame_handler(ss.clone(), page.clone())));
         page.send("Page.startScreencast", cast_params())
@@ -429,7 +450,7 @@ pub async fn screencast_retarget(state: &DaemonState) -> Result<(), ActionError>
         return Ok(());
     }
     let _ = old.send("Page.stopScreencast", Value::Null).await;
-    *ss.cast.size_gate.lock().unwrap() = SizeGate::new(state.browser.config().viewport);
+    *ss.cast.size_gate.lock().unwrap() = ss.cast.gate_for(state, &new);
     *ss.cast.started_at_frame.lock().unwrap() = Some(ss.frames.id());
     ss.cast.set_handler(Some(spawn_frame_handler(ss.clone(), new.clone())));
     new.send("Page.startScreencast", cast_params())

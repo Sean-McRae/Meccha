@@ -244,6 +244,22 @@ impl ParamSpec {
     }
 }
 
+/// The answer to a call that does not fit, in one line: what is wrong, then
+/// what the action takes (`(name, required)`, as declared).
+pub fn wrong_params(action: &str, wrong: &[String], params: &[(&str, bool)]) -> String {
+    let named = |required: bool| params.iter().filter(|p| p.1 == required).map(|p| p.0).collect::<Vec<_>>().join(", ");
+    let (needed, free) = (named(true), named(false));
+    let takes = match (needed.is_empty(), params.len()) {
+        (_, 0) => "nothing".to_string(),
+        (true, 1) => format!("{free}, optional"),
+        (true, 2) => format!("{free}, both optional"),
+        (true, _) => format!("{free}, all optional"),
+        (false, _) if free.is_empty() => needed,
+        (false, _) => format!("{needed}; optional: {free}"),
+    };
+    format!("Invalid parameters for {action}: {}. {action} takes: {takes}", wrong.join("; "))
+}
+
 /// browser-use's `ActionResult`. `_result_dict` emits the fields in the
 /// order `extracted_content, error, long_term_memory, is_done, success`,
 /// skipping `None` and `false`.

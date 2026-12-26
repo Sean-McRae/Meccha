@@ -35,10 +35,15 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{oneshot, watch};
 
-/// Upper bound for slots, measured or configured.
-pub const MAX_SLOTS: usize = 16;
-/// Slots used for hosted APIs (never probed: probing costs money).
+/// The most agents at once a local server is measured with.
+pub const MAX_SLOTS: usize = 64;
+/// Slots a hosted API begins with. It is never probed (that costs money): its
+/// own answers say how many it takes (see [`answered`]).
 pub const REMOTE_DEFAULT: usize = 8;
+/// How long after a hosted API said "too many" nothing is added.
+const EASED_FOR: Duration = Duration::from_secs(60);
+/// Agents at once on a local model whose speed could not be measured.
+const NOT_MEASURABLE: usize = 3;
 /// Queue positions beyond this are announced once (when enqueued) and then
 /// refreshed only when they move into the window, so a queue of thousands
 /// costs O(window) events per dispatch instead of O(queue).
@@ -68,7 +73,7 @@ impl Limit {
         raw.parse::<usize>()
             .ok()
             .filter(|n| *n >= 1)
-            .map(|n| Limit::Fixed(n.min(MAX_SLOTS * 4)))
+            .map(Limit::Fixed)
     }
 
     pub fn from_value(value: &Value) -> Option<Limit> {
@@ -478,11 +483,14 @@ pub struct AgentReport {
     pub text: String,
 }
 
+/// How every report in a message begins.
+pub const REPORT_OPEN: &str = "<agent-report id=";
+
 impl AgentReport {
     /// The user-side message the parent sees.
     pub fn to_message_text(&self) -> String {
         format!(
-            "<agent-report id=\"{}\" description=\"{}\" status=\"{}\">\n{}\n</agent-report>",
+            "{REPORT_OPEN}\"{}\" description=\"{}\" status=\"{}\">\n{}\n</agent-report>",
             self.id,
             self.description.replace('"', "'"),
             self.status,
@@ -679,8 +687,10 @@ impl ProbeResult {
 /// Minimum gain for one more parallel agent to be worth it.
 pub const PROBE_MIN_GAIN: f64 = 1.10;
 
-/// Walk k = 1, 2, 3… while each step improves aggregate throughput by at least
-/// 10% over the best so far; stop at the first step that does not (or fails).
+/// Walk k = 1, 2, 3, 4, 6, 8, 12… while each step improves aggregate throughput
+/// by at least 10% over the best so far; stop at the first step that does not
+/// (or fails). The steps widen, or one more agent beside ten could never show
+/// such a gain.
 /// Returns None when even k = 1 failed.
 pub async fn run_probe<M, Fut, S>(max_k: usize, mut measure: M, mut on_step: S) -> Option<ProbeResult>
 where
@@ -690,7 +700,8 @@ where
 {
     let mut samples: Vec<(usize, f64)> = Vec::new();
     let mut best: Option<(usize, f64)> = None;
-    for k in 1..=max_k.max(1) {
+    let steps = [1, 2, 3].into_iter().chain((2..).flat_map(|n| [1 << n, 3 << (n - 1)]));
+    for k in steps.take_while(|k| *k <= max_k.max(1)) {
         on_step(k);
         let Some(tok_s) = measure(k).await else {
             break;
@@ -736,8 +747,10 @@ async fn measure_streams(client: &ProviderClient, model: &str, k: usize) -> Opti
         tokens: u64,
         first: Option<Instant>,
         last: Option<Instant>,
+        /// Output tokens as the server counted them.
+        counted: u64,
     }
-    let tally = Mutex::new(Tally { tokens: 0, first: None, last: None });
+    let tally = Mutex::new(Tally { tokens: 0, first: None, last: None, counted: 0 });
     let failed = AtomicU64::new(0);
     let started = Instant::now();
     let futures = (0..k).map(|i| {
@@ -761,8 +774,15 @@ async fn measure_streams(client: &ProviderClient, model: &str, k: usize) -> Opti
                 t.first.get_or_insert(now);
                 t.last = Some(now);
             };
-            if client.stream(&request, &count).await.is_err() {
-                failed.fetch_add(1, Ordering::Relaxed);
+            match client.stream(&request, &count).await {
+                Ok(response) => {
+                    let mut t = tally.lock().unwrap();
+                    t.counted += response.usage.output_tokens;
+                    t.last = Some(Instant::now());
+                }
+                Err(_) => {
+                    failed.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     });
@@ -790,7 +810,14 @@ async fn measure_streams(client: &ProviderClient, model: &str, k: usize) -> Opti
         return None;
     };
     let secs = last.duration_since(first).as_secs_f64();
-    (t.tokens > 1 && secs > 0.05).then(|| t.tokens as f64 / secs)
+    if t.tokens > 1 && secs > 0.05 {
+        return Some(t.tokens as f64 / secs);
+    }
+    // All of it came in one burst (a model that thinks unseen first): then
+    // the whole time counts, and what the server says it wrote.
+    let whole = last.duration_since(started).as_secs_f64();
+    let tokens = t.counted.max(t.tokens);
+    (tokens > 1 && whole > 0.05).then(|| tokens as f64 / whole)
 }
 
 /// Measure this endpoint now. `on_step(k)` reports progress.
@@ -875,6 +902,10 @@ struct Control {
     key: Option<String>,
     measured: Option<ProbeResult>,
     remote: bool,
+    /// Agents at once the hosted API takes, by its answers so far, and when
+    /// it last said they were too many.
+    room: usize,
+    eased: Option<Instant>,
     /// A probe that got no answer this session: do not retry it on every
     /// fan-out (`/swarm bench` still can).
     failed_key: Option<String>,
@@ -888,6 +919,8 @@ fn control() -> &'static Mutex<Control> {
             key: None,
             measured: None,
             remote: false,
+            room: REMOTE_DEFAULT,
+            eased: None,
             failed_key: None,
         })
     })
@@ -913,17 +946,27 @@ pub fn limit() -> Limit {
     control().lock().unwrap().limit
 }
 
+/// Agents at once on a local server nobody has measured. Every server takes
+/// two calls, at worst one after the other, and with no more than that there
+/// is nothing a measurement could tell.
+pub const UNMEASURED: usize = 2;
+
+/// The row shown while the server is being measured.
+pub const MEASURING: &str = "Finding out how many agents can work at once";
+
 fn apply_auto(control: &Control) {
     if control.limit != Limit::Auto {
         return;
     }
     if control.remote {
-        pool().set_capacity(REMOTE_DEFAULT);
+        pool().set_capacity(control.room);
     } else if let Some(measured) = &control.measured {
         pool().set_capacity(measured.k);
+    } else if control.failed_key.is_some() && control.failed_key == control.key {
+        // It could not be measured, which says nothing against several.
+        pool().set_capacity(NOT_MEASURABLE);
     } else {
-        // Unknown until measured: one at a time is always safe on a local box.
-        pool().set_capacity(1);
+        pool().set_capacity(UNMEASURED);
     }
 }
 
@@ -939,9 +982,48 @@ pub fn prepare(config: &ProviderConfig, model: &str) {
     control.remote = !is_local_endpoint(&config.base_url);
     control.measured = load_cache().entries.get(&key).cloned();
     control.key = Some(key);
+    (control.room, control.eased) = (REMOTE_DEFAULT, None);
     if let Limit::Fixed(n) = control.limit {
         pool().set_capacity(n);
     } else {
+        apply_auto(&control);
+    }
+}
+
+/// Slots after an answer of a hosted API: half of those at work when it was
+/// too much for it, one more when it answered while others stood waiting.
+fn next_room(room: usize, at: PoolStats, too_many: bool, eased: Option<Duration>, memory: bool) -> usize {
+    let lately = eased.is_some_and(|since| since < EASED_FOR);
+    match too_many {
+        // Those sent before it said so say it as well.
+        true if lately => room,
+        true => (at.in_use.min(room) / 2).max(UNMEASURED),
+        false if at.queued > 0 && at.in_use >= room && !lately && memory => room + 1,
+        false => room,
+    }
+}
+
+/// Whether this machine has memory for one more agent and what it runs.
+fn memory_to_spare() -> bool {
+    match crate::tools::free_memory() {
+        Some(free) => free > 2 << 30,
+        None => pool().stats().capacity < MAX_SLOTS,
+    }
+}
+
+/// The server at `base_url` answered a request, or said it gets too many.
+pub fn answered(base_url: &str, too_many: bool) {
+    let mut control = control().lock().unwrap();
+    if !control.remote || control.limit != Limit::Auto || !control.key.as_deref().is_some_and(|k| k.starts_with(&cache_key(base_url, ""))) {
+        return;
+    }
+    let at = pool().stats();
+    let room = next_room(control.room, at, too_many, control.eased.map(|t| t.elapsed()), at.queued == 0 || memory_to_spare());
+    if too_many && room != control.room {
+        control.eased = Some(Instant::now());
+    }
+    if room != control.room {
+        control.room = room;
         apply_auto(&control);
     }
 }
@@ -964,7 +1046,7 @@ pub fn snapshot() -> Snapshot {
     }
 }
 
-/// Before a fan-out (more than one agent at once): in auto mode on a local
+/// Before a fan-out (more than `UNMEASURED` agents at once): in auto mode on a local
 /// model that was never measured, run the probe first. Returns the result
 /// line to show when a probe ran.
 pub async fn ensure_measured(config: &ProviderConfig, model: &str) -> Option<String> {
@@ -993,7 +1075,10 @@ pub async fn bench<S: FnMut(usize)>(config: &ProviderConfig, model: &str, on_ste
     match probe_provider(config, model, on_step).await {
         Some(result) => {
             save_cache_entry(&key, &result);
-            let line = format!("Parallel agents: {}", result.summary());
+            let line = match result.k {
+                1 => "One agent works at a time: more would not get done sooner on this server".to_string(),
+                k => format!("{k} agents work at once on this server"),
+            };
             let mut control = control().lock().unwrap();
             control.key = Some(key);
             control.remote = !is_local_endpoint(&config.base_url);
@@ -1002,8 +1087,10 @@ pub async fn bench<S: FnMut(usize)>(config: &ProviderConfig, model: &str, on_ste
             line
         }
         None => {
-            control().lock().unwrap().failed_key = Some(key);
-            "Parallel agents: 1 (throughput probe got no answer from the model)".to_string()
+            let mut control = control().lock().unwrap();
+            control.failed_key = Some(key);
+            apply_auto(&control);
+            format!("{NOT_MEASURABLE} agents work at once: the server did not answer when it was measured")
         }
     }
 }
@@ -1360,6 +1447,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_model_that_thinks_unseen_first_is_measured_all_the_same() {
+        // Nothing for a while, then the whole reply at once.
+        let events = [
+            r#"{"type":"message_start","message":{"id":"m","role":"assistant","content":[],"usage":{"input_tokens":5,"output_tokens":0}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"one"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":192}}"#,
+            r#"{"type":"message_stop"}"#,
+        ];
+        let burst: String = events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", serde_json::from_str::<serde_json::Value>(e).unwrap()["type"].as_str().unwrap())).collect();
+        let reply = crate::mock_server::Reply::Chunks { content_type: Some("text/event-stream".into()), pieces: vec![b": thinking\n\n".to_vec(), burst.into_bytes()], gap: Duration::from_millis(200) };
+        let server = crate::mock_server::MockServer::start(vec![reply]).await;
+        let config = ProviderConfig { base_url: server.url.clone(), model: "mock".into(), auth: Some("none".into()), ..Default::default() };
+        let client = ProviderClient::new(config).unwrap();
+        let speed = measure_streams(&client, "mock", 1).await.expect("measured");
+        assert!(speed > 100.0 && speed < 1_000.0, "{speed}");
+    }
+
+    #[tokio::test]
     async fn probe_is_bounded() {
         let calls = Arc::new(AtomicUsize::new(0));
         let c = calls.clone();
@@ -1374,7 +1481,27 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(r.k, MAX_SLOTS);
-        assert_eq!(calls.load(Ordering::SeqCst), MAX_SLOTS);
+        assert_eq!(calls.load(Ordering::SeqCst), 12);
+        assert_eq!(r.samples.iter().map(|s| s.0).collect::<Vec<_>>(), [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64]);
+    }
+
+    #[test]
+    fn a_hosted_service_gets_as_many_agents_as_it_answers() {
+        let at = |in_use, queued| PoolStats { capacity: in_use, in_use, queued, returning: 0 };
+        let long_ago = Some(EASED_FOR * 2);
+        // Nobody waits: as it was. Somebody does: one more for each answer.
+        assert_eq!(next_room(8, at(8, 0), false, None, true), 8);
+        assert_eq!(next_room(8, at(8, 5), false, None, true), 9);
+        assert_eq!((8..108).fold(8, |room, _| next_room(room, at(room, 900), false, None, true)), 108);
+        // Too many: half, once for all that were under way, and no more for a while.
+        assert_eq!(next_room(40, at(40, 9), true, None, true), 20);
+        assert_eq!(next_room(20, at(30, 9), true, Some(Duration::from_secs(1)), true), 20);
+        assert_eq!(next_room(20, at(20, 9), false, Some(Duration::from_secs(1)), true), 20);
+        assert_eq!(next_room(20, at(20, 9), false, long_ago, true), 21);
+        // One agent that meets a limit still leaves room for a helper.
+        assert_eq!(next_room(8, at(1, 0), true, None, true), UNMEASURED);
+        // The machine is full: not one more.
+        assert_eq!(next_room(8, at(8, 5), false, None, false), 8);
     }
 
     /// Live check against a real server:
@@ -1398,6 +1525,7 @@ mod tests {
     fn limits_parse_and_endpoints_classify() {
         assert_eq!(Limit::parse("auto"), Some(Limit::Auto));
         assert_eq!(Limit::parse(" 4 "), Some(Limit::Fixed(4)));
+        assert_eq!(Limit::parse("500"), Some(Limit::Fixed(500)), "the person's number is taken as it is");
         assert_eq!(Limit::parse("0"), None);
         assert_eq!(Limit::parse("lots"), None);
         assert_eq!(Limit::from_value(&serde_json::json!(3)), Some(Limit::Fixed(3)));

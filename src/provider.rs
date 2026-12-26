@@ -5,8 +5,10 @@
 mod golden;
 pub mod ollama;
 pub mod probe;
+pub mod reach;
 pub mod shape;
 pub mod think;
+mod upload;
 
 use crate::config::{Protocol, ProviderConfig};
 use crate::models::{CallOptions, Lane};
@@ -63,6 +65,12 @@ impl Usage {
 pub struct Message {
     pub role: String,
     pub content: Vec<Block>,
+    /// What the person typed, word for word, when `content` carries it
+    /// (reworded, wrapped, or with context beside it); empty when Meccha
+    /// wrote the message. Never sent. None on tool results, on the model's
+    /// messages, and in logs older than this mark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 impl Message {
@@ -70,13 +78,79 @@ impl Message {
         Self {
             role: "user".to_string(),
             content: vec![Block::Text { text: text.into() }],
+            said: None,
         }
+    }
+
+    /// `text` as the model gets it, for what the person typed as `said`.
+    pub fn from_person(text: impl Into<String>, said: impl Into<String>) -> Self {
+        Self { said: Some(said.into()), ..Self::user_text(text) }
+    }
+
+    /// A message in the person's place that Meccha wrote.
+    pub fn from_meccha(text: impl Into<String>) -> Self {
+        Self::from_person(text, "")
+    }
+
+    /// The person's own words in this message, if it holds any. A log from
+    /// before the mark is read by its tags.
+    pub fn person_said(&self) -> Option<String> {
+        if self.role != "user" {
+            return None;
+        }
+        let words = match &self.said {
+            Some(said) => said.trim().to_string(),
+            None if self.typed_in_old_log().is_some() => self.typed_in_old_log().unwrap_or_default(),
+            None if self.content.iter().any(|b| matches!(b, Block::ToolResult { .. })) => return None,
+            None => {
+                let text = self.prompt_text();
+                let text = text.split("\n\n<session_resumed>").next().unwrap_or("").trim();
+                match text.strip_prefix("<steer>").and_then(|t| t.strip_suffix("</steer>")) {
+                    Some(steer) => steer.trim().to_string(),
+                    None if text.starts_with('<') || UNTAGGED.iter().any(|open| text.starts_with(open)) => return None,
+                    None => text.to_string(),
+                }
+            }
+        };
+        (!words.is_empty()).then_some(words)
+    }
+
+    /// The prompt this message was, as typed. None for what was sent while a
+    /// turn ran and for what Meccha wrote.
+    pub fn prompt_shown(&self) -> Option<String> {
+        self.person_said().filter(|_| !self.is_steer())
+    }
+
+    fn tagged(&self, tag: &str) -> Option<String> {
+        self.content.iter().find_map(|b| match b {
+            Block::Text { text } => Some(text.strip_prefix(&format!("<{tag}>\n"))?.split(&format!("\n</{tag}>")).next()?.trim().to_string()),
+            _ => None,
+        })
+    }
+
+    /// Up to 0.15 a reworded prompt was sent in place of the typed one,
+    /// which stood in a block of its own.
+    pub fn typed_in_old_log(&self) -> Option<String> {
+        self.tagged("original_message")
+    }
+
+    /// The rewording that went along with what was typed (`crate::polish`).
+    pub fn reworded(&self) -> Option<String> {
+        self.tagged("reworded_message").or_else(|| self.typed_in_old_log().map(|_| self.prompt_text().trim().to_string()))
+    }
+
+    /// Whether the person sent it while a turn ran.
+    pub fn is_steer(&self) -> bool {
+        let wrapped = |text: &str| ["<steer>\n", "<quick_request>\n"].iter().any(|open| text.starts_with(open));
+        let opens = matches!(self.content.first(), Some(Block::Text { text }) if wrapped(text.trim_start()));
+        opens && !self.said.as_deref().is_some_and(wrapped)
     }
 
     pub fn assistant_text(text: impl Into<String>) -> Self {
         Self {
             role: "assistant".to_string(),
             content: vec![Block::Text { text: text.into() }],
+            said: None,
         }
     }
 
@@ -84,6 +158,7 @@ impl Message {
         Self {
             role: "user".to_string(),
             content,
+            said: None,
         }
     }
 
@@ -91,6 +166,7 @@ impl Message {
         Self {
             role: "assistant".to_string(),
             content,
+            said: None,
         }
     }
 
@@ -127,6 +203,9 @@ impl Message {
     }
 }
 
+/// How messages Meccha wrote began in logs from before they were marked.
+const UNTAGGED: [&str; 4] = ["Stop hook feedback", "Auto-review findings", "Your final response did not match", "Repeated tool call"];
+
 /// Opens a block of volatile harness state (date, mission ledger, todos).
 /// It goes out with the newest message when the state changed and is
 /// replayed there ever after (see `agent::live_state`), so everything the
@@ -151,6 +230,7 @@ pub enum Block {
         field: Option<String>,
         /// The exact bytes to replay when they are not `thinking` itself:
         /// inline tags with their whitespace, a `reasoning_details` array.
+        /// For signed thinking a hash of what it followed (never sent).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         raw: Option<Value>,
     },
@@ -747,12 +827,15 @@ pub struct ProviderClient {
     /// are sent as text naming them, so a text-only model keeps working
     /// after a tool showed it a picture). Shared by every copy.
     pub models: std::sync::Arc<crate::models::Registry>,
+    /// Whether the server answers, shared the same way.
+    pub reach: std::sync::Arc<reach::Reach>,
 }
 
 impl ProviderClient {
     pub fn new(config: ProviderConfig) -> Result<Self> {
+        let reach = std::sync::Arc::new(reach::Reach::default());
         let client = Client::builder()
-            .connect_timeout(Duration::from_secs(20))
+            .connector_layer(reach::Patience(reach.clone()))
             // No total timeout: a slow local model may stream one long reply
             // for many minutes. A server that goes silent mid-request (no
             // bytes at all, not even SSE pings or the first token) for this
@@ -763,7 +846,7 @@ impl ProviderClient {
             .context("building HTTP client")?;
         let retry = RetryPolicy::from_config(&config);
         let models = std::sync::Arc::new(crate::models::Registry::new(&config));
-        Ok(Self { config, retry, client, models })
+        Ok(Self { config, retry, client, models, reach })
     }
 
     pub fn endpoint(&self) -> String {
@@ -778,6 +861,7 @@ impl ProviderClient {
             retry: self.retry.clone(),
             client: self.client.clone(),
             models: self.models.clone(),
+            reach: self.reach.clone(),
         }
     }
 
@@ -895,6 +979,7 @@ impl ProviderClient {
         // When this request first failed in a way that is retried.
         let mut failing_since: Option<std::time::Instant> = None;
         let resolved = self.profile(&req.model);
+        self.reach.begin();
         loop {
             let emitted = AtomicBool::new(false);
             let first_token: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
@@ -929,6 +1014,8 @@ impl ProviderClient {
                     }
                     self.models.settle_pictures(&self.sent_pictures(req, &resolved), &std::mem::take(&mut doubted.keys));
                     crate::daemon::breaker::record(&self.config.base_url, Ok(()));
+                    crate::swarm::answered(&self.config.base_url, false);
+                    self.reach.clear();
                     let first = *first_token.lock().unwrap();
                     return Ok(self.finish_response(req, opts, &resolved, response, started, first));
                 }
@@ -938,6 +1025,9 @@ impl ProviderClient {
                 return Err(err);
             };
             crate::daemon::breaker::record(&self.config.base_url, Err(perr));
+            if matches!(perr, ProviderError::Http { status: 429 | 529, .. }) {
+                crate::swarm::answered(&self.config.base_url, true);
+            }
             // The daemon parks agents on an outage instead of retrying.
             if crate::daemon::breaker::gate_open(&self.config.base_url) {
                 return Err(err.context("the provider circuit is open (repeated outages)"));
@@ -963,12 +1053,12 @@ impl ProviderClient {
                     // is next, and nothing is given up without a word.
                     if self.config.protocol == Protocol::Anthropic && shape::refused_thinking(body, &candidates) {
                         refusals += 1;
+                        if let Some(form) = shape::refused_form(body, &candidates) {
+                            self.models.reject(form, &req.model);
+                        }
                         let refused = self.models.refused(&req.model, &resolved);
-                        if shape::THINKING_FIELDS.iter().any(|f| refused.contains(*f)) {
-                            self.models.reject(shape::NO_WORDS, &req.model);
-                            self.models.notice_once(&format!("refused:{}:{}", shape::NO_WORDS, req.model), format!("The server takes neither a number of tokens nor an effort for how much {} thinks: it decides that itself from now on.", req.model));
-                        } else {
-                            self.models.reject(shape::THINKING_FIELDS[0], &req.model);
+                        if shape::FORMS[..2].iter().all(|f| refused.contains(*f)) {
+                            self.models.notice_once(&format!("refused:thinking:{}", req.model), format!("The server takes neither a number of tokens nor an effort for how much {} thinks: it decides that itself from now on.", req.model));
                         }
                         continue;
                     }
@@ -1017,6 +1107,23 @@ impl ProviderClient {
             let class = perr.retry_class();
             if class == RetryClass::Overflow {
                 return Err(err);
+            }
+            let status = match perr {
+                ProviderError::Http { status, .. } => Some(*status),
+                _ => None,
+            };
+            let failed = |attempt: u32, delay: Duration| RetryStatus {
+                attempt,
+                max_retries: policy.max_retries,
+                delay,
+                reason: perr.short_reason(),
+                error: perr.to_string(),
+                status,
+                discarded_partial: emitted.load(Ordering::SeqCst),
+            };
+            let shut = matches!(perr, ProviderError::Connect(_)) || matches!(status, Some(401 | 403 | 404));
+            if shut {
+                self.reach.note(&req.model, failed(retries + 1, Duration::ZERO), true);
             }
             // A provider that has never answered in this process and still
             // cannot be connected to is most likely down or misconfigured:
@@ -1074,18 +1181,11 @@ impl ProviderClient {
                 // The last attempt comes at the limit, not a backoff past it.
                 _ => policy.delay(retries, perr.retry_after()).min(left.unwrap_or(Duration::MAX)),
             };
-            on_retry(RetryStatus {
-                attempt,
-                max_retries: policy.max_retries,
-                delay,
-                reason: perr.short_reason(),
-                error: perr.to_string(),
-                status: match perr {
-                    ProviderError::Http { status, .. } => Some(*status),
-                    _ => None,
-                },
-                discarded_partial: emitted.load(Ordering::SeqCst),
-            });
+            let status = failed(attempt, delay);
+            if !shut && class == RetryClass::Transient {
+                self.reach.note(&req.model, status.clone(), false);
+            }
+            on_retry(status);
             tokio::time::sleep(delay).await;
         }
     }
@@ -1188,16 +1288,23 @@ impl ProviderClient {
         if !system.trim().is_empty() {
             body["system"] = json!(system);
         }
+        // Anthropic's own API holds back each argument until it is whole: of a
+        // file cut off at the output limit nothing would arrive.
+        let as_written = self.models.probe_report().and_then(|p| Some(p.model_entry(&req.model)?.states)).unwrap_or(false) && !self.models.is_rejected(AS_WRITTEN);
         if native_tools {
             body["tools"] = Value::Array(
                 req.tools
                     .iter()
                     .map(|t| {
-                        json!({
+                        let mut tool = json!({
                             "name": t.name,
                             "description": t.description,
                             "input_schema": if self.models.is_rejected(MIXED_TYPES) { shape::one_type(&t.input_schema) } else { t.input_schema.clone() },
-                        })
+                        });
+                        if as_written {
+                            tool[AS_WRITTEN] = json!(true);
+                        }
+                        tool
                     })
                     .collect(),
             );
@@ -1210,6 +1317,7 @@ impl ProviderClient {
         let mut fields = shape::shape_body(&mut body, Protocol::Anthropic, resolved, &self.models, &req.model, opts, req.temperature, native_tools, effort).fields;
         fields.extend(message_fields);
         fields.extend(marked.then(|| CACHE_MARK.to_string()));
+        fields.extend((native_tools && as_written).then(|| AS_WRITTEN.to_string()));
         (body, fields)
     }
 
@@ -1257,22 +1365,33 @@ impl ProviderClient {
         &self,
         url: &str,
         body: &Value,
+        model: &str,
     ) -> Result<reqwest::Response> {
         let headers = self.headers()?;
-        let response = self
-            .client
-            .post(url)
-            .headers(headers)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_connect() {
-                    ProviderError::Connect(network_error_text(&e))
-                } else {
-                    ProviderError::Network(network_error_text(&e))
-                }
-            })?;
+        let bytes = serde_json::to_vec(body)?;
+        let failed = |e: reqwest::Error| {
+            if e.is_connect() {
+                ProviderError::Connect(network_error_text(&e))
+            } else {
+                ProviderError::Network(network_error_text(&e))
+            }
+        };
+        let post = |headers| self.client.post(url).headers(headers);
+        let mut response = if bytes.len() >= upload::LARGE {
+            let (measured, pace) = upload::measured(bytes);
+            let response = post(headers.clone()).body(measured).send().await.map_err(failed)?;
+            if let Some(rate) = pace.get() {
+                crate::tools::picture::line(&self.config.base_url, rate);
+                self.models.observe(model, |e| e.record_line(rate));
+            }
+            response
+        } else {
+            post(headers.clone()).body(bytes).send().await.map_err(failed)?
+        };
+        // A measured body cannot be sent on to another address by itself.
+        if matches!(response.status().as_u16(), 307 | 308) {
+            response = post(headers).json(body).send().await.map_err(failed)?;
+        }
         mark_reached(&self.config.base_url);
         let status = response.status();
         if !status.is_success() {
@@ -1299,12 +1418,15 @@ impl ProviderClient {
         on_delta: DeltaCallback<'_>,
     ) -> Result<LlmResponse> {
         let resolved = self.profile(&req.model);
-        let (body, fields) = self.anthropic_body(req, opts, &resolved);
+        let (mut body, fields) = self.anthropic_body(req, opts, &resolved);
+        let before = self.leave_out_moved_thinking(&mut body, &req.messages);
         *added.lock().unwrap() = fields;
         self.before_send(&req.model, opts, &body);
         let url = self.endpoint();
-        let response = self.send_stream_request(&url, &body).await?;
-        self.read_reply(response, AnthropicReply::new(&req.model, resolved.profile.calls.repair), None, on_delta).await
+        let response = self.send_stream_request(&url, &body, &req.model).await?;
+        let mut reply = self.read_reply(response, AnthropicReply::new(&req.model, resolved.profile.calls.repair), None, on_delta).await?;
+        note_what_it_followed(&mut reply.content, before);
+        Ok(reply)
     }
 
     async fn stream_openai(
@@ -1323,7 +1445,7 @@ impl ProviderClient {
             let room = ollama::room(&format!("{root} {}", req.model), ollama::need(&body), resolved.profile.limits.window());
             let body = ollama::body(&body, room);
             self.before_send(&req.model, opts, &body);
-            match self.send_stream_request(&format!("{root}/api/chat"), &body).await {
+            match self.send_stream_request(&format!("{root}/api/chat"), &body, &req.model).await {
                 Ok(response) => return self.read_reply(response, grammar, Some(ollama::Lines::default()), on_delta).await,
                 // Also its answer for a model it does not have: the other
                 // address says that then.
@@ -1336,7 +1458,7 @@ impl ProviderClient {
         }
         self.before_send(&req.model, opts, &body);
         let url = self.endpoint();
-        let response = self.send_stream_request(&url, &body).await?;
+        let response = self.send_stream_request(&url, &body, &req.model).await?;
         self.read_reply(response, grammar, None, on_delta).await
     }
 
@@ -1595,7 +1717,7 @@ fn parse_anthropic_message(value: &Value) -> Result<LlmResponse> {
                         .unwrap_or("")
                         .to_string();
                     let signature = block.get("signature").and_then(|v| v.as_str()).map(str::to_string);
-                    if !thinking.is_empty() {
+                    if !thinking.is_empty() || signature.as_ref().is_some_and(|s| !s.is_empty()) {
                         content.push(Block::Thinking { thinking, signature, field: None, raw: None });
                     }
                 }
@@ -1709,6 +1831,8 @@ fn parse_openai_completion_with(value: &Value, repair: bool) -> Result<LlmRespon
 pub const INCOMPLETE_ARGS_KEY: &str = "__meccha_incomplete_arguments";
 /// The text itself of a call the output limit cut off, for the agent loop,
 /// which takes it out again.
+/// Asks for a call's arguments as they are written.
+const AS_WRITTEN: &str = "eager_input_streaming";
 pub const PARTIAL_ARGS_KEY: &str = "__meccha_partial_arguments";
 
 /// A tool call's arguments: parsed as sent; else repaired from the common
@@ -1817,11 +1941,15 @@ fn merge_details(details: Vec<Value>) -> Vec<Value> {
     out
 }
 
-/// What the harness says while the work goes on: its turn context, a judge's
-/// findings, a helper's report, a decision about a held action. Nobody asked
+/// Opened what the checks of versions up to 0.15 said; older conversations
+/// still hold them.
+const OLD_CHECKS: [&str; 3] = ["<blind_judge>", "<held_against_the_best>", "<what_happened>"];
+
+/// What the harness says while the work goes on: its turn context, a helper's
+/// report, a decision about a held action. Nobody asked
 /// anything new, so the reasoning so far still counts.
 fn is_turn_context(block: &Block) -> bool {
-    matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN) || text.starts_with(crate::judge::OPEN) || text.starts_with(crate::apart::OPEN) || text.starts_with(crate::first_look::OPEN) || text.starts_with("<agent-report ") || text.starts_with(crate::agent::CUT_OFF_OPEN) || text.starts_with(crate::agent::REPORT_OPEN) || text.starts_with(crate::agent::ONLY_THOUGHT_OPEN) || text.starts_with(crate::witness::OPEN) || crate::mission::is_notice(text))
+    matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN) || OLD_CHECKS.iter().any(|open| text.starts_with(open)) || text.starts_with(crate::first_look::OPEN) || text.starts_with("<agent-report ") || text.starts_with(crate::agent::CUT_OFF_OPEN) || text.starts_with(crate::agent::REPORT_OPEN) || text.starts_with(crate::agent::GO_ON_OPEN) || text.starts_with(crate::agent::ONLY_THOUGHT_OPEN) || crate::mission::is_notice(text))
 }
 
 /// A message of its own that holds only what the harness said.
@@ -1873,6 +2001,7 @@ fn fold_turn_context(messages: &[Message]) -> std::borrow::Cow<'_, [Message]> {
 fn sent_tokens(system: &str, messages: &[Message], render: &shape::Render, protocol: Protocol) -> usize {
     let loop_start = current_tool_loop_start(messages);
     let mut attach = attached_images(messages, render).into_iter();
+    let shared = shared_signatures(messages);
     let mut chars = system.len();
     for (index, message) in messages.iter().enumerate() {
         let keep = render.keeps_reasoning(index, loop_start);
@@ -1883,7 +2012,7 @@ fn sent_tokens(system: &str, messages: &[Message], render: &shape::Render, proto
                 }
                 Block::Thinking { .. } if !keep => 0,
                 Block::Thinking { thinking, signature, field, raw } => match protocol {
-                    Protocol::Anthropic if signature.as_ref().map_or(render.replay_unsigned, |sig| !render.stale_thinking.contains(sig)) => thinking.len(),
+                    Protocol::Anthropic if signature.as_ref().map_or(render.replay_unsigned, |sig| !stays_out(sig, render, &shared)) => thinking.len(),
                     Protocol::Anthropic => 0,
                     Protocol::Openai => match field.as_deref().or(render.default_field.as_deref()).unwrap_or("reasoning_content") {
                         f if render.blocked_fields.iter().any(|b| b == f) => 0,
@@ -1908,6 +2037,56 @@ impl ProviderClient {
     }
 }
 
+fn signatures(content: &[Block]) -> impl Iterator<Item = &str> {
+    content.iter().filter_map(|b| match b {
+        Block::Thinking { signature, .. } => signature.as_deref(),
+        _ => None,
+    })
+}
+
+/// Signatures that stand on more than one thought: a server that writes the
+/// same on all of them binds none of them to a place.
+fn shared_signatures(messages: &[Message]) -> std::collections::HashSet<&str> {
+    let mut seen = std::collections::HashSet::new();
+    messages.iter().flat_map(|m| signatures(&m.content)).filter(|s| !seen.insert(*s)).collect()
+}
+
+/// How a signature is remembered whose thought has something else before it
+/// now. One the server refused is remembered as it is.
+const MOVED: &str = "moved ";
+
+/// Whether the thought with this signature stays out of the request.
+fn stays_out(signature: &str, render: &shape::Render, shared: &std::collections::HashSet<&str>) -> bool {
+    render.stale_thinking.contains(signature) || !shared.contains(signature) && render.stale_thinking.contains(&format!("{MOVED}{signature}"))
+}
+
+/// What signed thinking followed, kept with it in the session.
+const FOLLOWED: &str = "after";
+
+/// Note in a reply's signed thinking what it followed.
+fn note_what_it_followed(content: &mut [Block], before: u64) {
+    for block in content {
+        if let Block::Thinking { signature: Some(signature), raw: raw @ None, .. } = block {
+            if !signature.is_empty() {
+                *raw = Some(json!({FOLLOWED: before}));
+            }
+        }
+    }
+}
+
+/// `before` and `part` of a request after it, cache marks aside.
+fn hash_on(before: u64, part: &Value) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let bare = part.get("cache_control").map(|_| {
+        let mut part = part.clone();
+        part.as_object_mut().map(|p| p.remove("cache_control"));
+        part
+    });
+    (before, bare.as_ref().unwrap_or(part).to_string()).hash(&mut hasher);
+    hasher.finish()
+}
+
 impl ProviderClient {
     /// Signed thinking can be bound to everything before it, so a server may
     /// refuse it once the history was rewritten (masked output, a dropped
@@ -1928,11 +2107,51 @@ impl ProviderClient {
                 _ => false,
             }
         });
-        let signatures = req.messages.iter().flat_map(|m| &m.content).filter_map(|b| match b {
-            Block::Thinking { signature, .. } => signature.clone(),
-            _ => None,
-        });
-        points_at_thinking && self.models.drop_thinking(signatures.collect())
+        points_at_thinking && self.models.drop_thinking(req.messages.iter().flat_map(|m| signatures(&m.content)).map(str::to_string).collect())
+    }
+
+    /// A signature holds for exactly what came before it: the system
+    /// prompt, the tools and the messages as they were sent. Thinking that
+    /// has something else before it now (cleared output, a resumed session)
+    /// would be refused, so it is taken out of the request; not where one
+    /// signature stands on several thoughts, which binds nothing. Returns
+    /// what a reply to this request follows.
+    fn leave_out_moved_thinking(&self, body: &mut Value, messages: &[Message]) -> u64 {
+        let shared = shared_signatures(messages);
+        let followed: HashMap<&str, u64> = messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                Block::Thinking { signature: Some(signature), raw: Some(raw), .. } if !shared.contains(signature.as_str()) => Some((signature.as_str(), raw.get(FOLLOWED)?.as_u64()?)),
+                _ => None,
+            })
+            .collect();
+        let head = |part: Option<&Value>, before| part.and_then(Value::as_array).into_iter().flatten().fold(before, hash_on);
+        let mut before = head(body.get("tools"), head(body.get("system"), body.get("system").filter(|s| s.is_string()).map_or(0, |s| hash_on(0, s))));
+        let mut moved: Vec<String> = Vec::new();
+        for message in body["messages"].as_array_mut().into_iter().flatten() {
+            let role = message["role"].clone();
+            let Some(content) = message["content"].as_array_mut() else { continue };
+            content.retain(|block| {
+                if block["type"] != "thinking" {
+                    before = hash_on(hash_on(before, &role), block);
+                    return true;
+                }
+                let signature = block["signature"].as_str().unwrap_or("");
+                let stays = followed.get(signature).is_none_or(|then| *then == before);
+                if !stays {
+                    moved.push(format!("{MOVED}{signature}"));
+                }
+                stays
+            });
+        }
+        if !moved.is_empty() {
+            if let Some(messages) = body["messages"].as_array_mut() {
+                messages.retain(|m| m["content"].as_array().is_none_or(|content| !content.is_empty()));
+            }
+            self.models.drop_thinking(moved);
+        }
+        before
     }
 
     /// The history is read again anyway: where the model's profile keeps
@@ -1975,10 +2194,9 @@ fn current_tool_loop_start(messages: &[Message]) -> usize {
 }
 
 /// Messages in Anthropic form. Thinking is replayed in full to Anthropic's
-/// own API, which uses it (and checks it). Other servers get only the
-/// thinking of the current tool loop, as open models' chat templates expect:
-/// they paste replayed thinking into the context as plain text, so a long
-/// history of old reasoning crowds the window and invites imitation.
+/// own API, which uses it (and checks it), and to other servers until the
+/// history is rewritten, unless their profile says `current_loop`: taking it
+/// out earlier makes them read everything after it again.
 #[cfg(test)]
 fn anthropic_messages(messages: &[Message], replay_all_thinking: bool, images: bool) -> Vec<Value> {
     anthropic_messages_with(messages, &shape::Render::plain(replay_all_thinking, images), &mut Vec::new())
@@ -2003,6 +2221,7 @@ fn anthropic_messages_with(messages: &[Message], render: &shape::Render, _fields
     let loop_start = current_tool_loop_start(messages);
     let mut attach = attached_images(messages, render).into_iter();
     let names = if render.text_calls { call_names(messages) } else { HashMap::new() };
+    let shared = shared_signatures(messages);
     let mut out = Vec::new();
     for (index, message) in messages.iter().enumerate() {
         let keep_thinking = render.keeps_reasoning(index, loop_start);
@@ -2027,7 +2246,7 @@ fn anthropic_messages_with(messages: &[Message], render: &shape::Render, _fields
                 Block::Thinking { field: Some(field), raw: Some(Value::String(raw)), .. } if field == think::INLINE_FIELD => {
                     inline.push_str(raw);
                 }
-                Block::Thinking { signature: Some(sig), thinking, .. } if keep_thinking && !render.stale_thinking.contains(sig) => {
+                Block::Thinking { signature: Some(sig), thinking, .. } if keep_thinking && !stays_out(sig, render, &shared) => {
                     flush(&mut inline, &mut content);
                     content.push(json!({"type": "thinking", "thinking": thinking, "signature": sig}));
                 }
@@ -2323,7 +2542,7 @@ mod tests {
                 let mut blocks = if thinking { vec![think(signature)] } else { vec![] };
                 blocks.push(Block::ToolUse { id: format!("t{i}"), name: "Read".into(), input: json!({"file_path": "a"}) });
                 out.push(Message::assistant_blocks(blocks));
-                out.push(Message { role: "user".into(), content: vec![Block::ToolResult { tool_use_id: format!("t{i}"), content: "seen".into(), is_error: false }] });
+                out.push(Message { role: "user".into(), content: vec![Block::ToolResult { tool_use_id: format!("t{i}"), content: "seen".into(), is_error: false }], said: None });
             }
             out
         };
@@ -2361,7 +2580,7 @@ mod tests {
     #[test]
     fn what_the_harness_says_meanwhile_does_not_end_the_tool_loop() {
         let result = |id: &str| Message::user_blocks(vec![Block::ToolResult { tool_use_id: id.into(), content: "done".into(), is_error: false }]);
-        let messages = vec![Message::user_text("make a lamp"), result("a"), Message::user_text(format!("{}\ntoo dark\n</blind_judge>", crate::judge::OPEN)), result("b")];
+        let messages = vec![Message::user_text("make a lamp"), result("a"), Message::user_text("<blind_judge>\ntoo dark\n</blind_judge>".to_string()), result("b")];
         assert_eq!(current_tool_loop_start(&messages), 1);
         let sent = fold_turn_context(&messages);
         assert_eq!(sent.len(), 3);
@@ -2953,6 +3172,117 @@ mod tests {
         assert!(!has(2, "old") && has(2, "new"));
     }
 
+    #[tokio::test]
+    async fn thinking_goes_back_only_behind_what_it_followed_also_after_a_resume() {
+        let thinks = |signature: &str| {
+            let event = |kind: &str, data: Value| format!("event: {kind}\ndata: {data}\n\n").into_bytes();
+            let pieces = vec![
+                event("message_start", json!({"type": "message_start", "message": {"id": "m", "role": "assistant", "content": [], "usage": {"input_tokens": 1, "output_tokens": 1}}})),
+                event("content_block_start", json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}})),
+                event("content_block_delta", json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": signature}})),
+                event("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
+                event("content_block_start", json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}})),
+                event("content_block_delta", json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "ok"}})),
+                event("content_block_stop", json!({"type": "content_block_stop", "index": 1})),
+                event("message_delta", json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}})),
+                event("message_stop", json!({"type": "message_stop"})),
+            ];
+            Reply::Chunks { content_type: Some("text/event-stream".into()), pieces, gap: std::time::Duration::ZERO }
+        };
+        let server = MockServer::start(["one", "two", "three", "four", "five"].map(thinks).into()).await;
+        let client = || {
+            let mut config = mock_client(&server.url).config;
+            config.profile = Some(json!({"reasoning": {"replay": "all"}}));
+            ProviderClient::new(config).unwrap()
+        };
+        let mut request = req();
+        request.messages = vec![Message::user_text("hi")];
+        let mut now = client();
+        for step in 0..5 {
+            match step {
+                // Another process reads the session from its log.
+                2 => {
+                    now = client();
+                    request.messages = serde_json::from_str(&serde_json::to_string(&request.messages).unwrap()).unwrap();
+                }
+                // Old output is cleared: "two" and "three" stand behind it.
+                3 => request.messages[2] = Message::user_text("cleared"),
+                4 => request.system = "Another system prompt.".into(),
+                _ => {}
+            }
+            let reply = now.complete(&request).await.unwrap();
+            request.messages.extend([Message::assistant_blocks(reply.content), Message::user_text("next")]);
+        }
+        let bodies = server.bodies.lock().unwrap();
+        let sent = |i: usize| ["one", "two", "three", "four"].into_iter().filter(|s| bodies[i].to_string().contains(&format!("\"signature\":\"{s}\""))).collect::<Vec<_>>();
+        assert_eq!(bodies.len(), 5, "nothing was refused");
+        assert_eq!((sent(1), sent(2), sent(3), sent(4)), (vec!["one"], vec!["one", "two"], vec!["one"], vec![]));
+    }
+
+    /// A stream with one thought and one word; `signature` as the server gives it.
+    fn thinks(thought: &str, signature: Option<&str>) -> Reply {
+        let event = |kind: &str, data: Value| format!("event: {kind}\ndata: {data}\n\n").into_bytes();
+        let mut pieces = vec![
+            event("message_start", json!({"type": "message_start", "message": {"id": "m", "role": "assistant", "content": [], "usage": {"input_tokens": 1, "output_tokens": 1}}})),
+            event("content_block_start", json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}})),
+            event("content_block_delta", json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": thought}})),
+        ];
+        pieces.extend(signature.map(|s| event("content_block_delta", json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": s}}))));
+        pieces.extend([
+            event("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
+            event("content_block_start", json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}})),
+            event("content_block_delta", json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "ok"}})),
+            event("content_block_stop", json!({"type": "content_block_stop", "index": 1})),
+            event("message_delta", json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}})),
+            event("message_stop", json!({"type": "message_stop"})),
+        ]);
+        Reply::Chunks { content_type: Some("text/event-stream".into()), pieces, gap: std::time::Duration::ZERO }
+    }
+
+    #[tokio::test]
+    async fn every_thought_goes_back_whatever_the_server_signs_it_with() {
+        for how in ["the same on every thought", "its own"] {
+            let own: Vec<String> = (0..12).map(|i| format!("signature-{i}")).collect();
+            let signature = |i: usize| match how {
+                "its own" => Some(own[i].as_str()),
+                _ => Some("house"),
+            };
+            let server = MockServer::start((0..12).map(|i| thinks(&format!("thought-{i};"), signature(i))).collect()).await;
+            let client = mock_client(&server.url);
+            let mut request = req();
+            request.messages = vec![Message::user_text("hi")];
+            for _ in 0..12 {
+                let reply = client.complete(&request).await.unwrap();
+                request.messages.extend([Message::assistant_blocks(reply.content), Message::user_text("next")]);
+            }
+            let bodies = server.bodies.lock().unwrap();
+            let sent: Vec<usize> = bodies.iter().map(|b| (0..12).filter(|i| b.to_string().contains(&format!("thought-{i};"))).count()).collect();
+            assert_eq!(sent, (0..12).collect::<Vec<_>>(), "signature: {how}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signature_shared_by_thoughts_says_nothing_of_where_they_stood_but_a_refusal_counts() {
+        let refused = Reply::Status { code: 400, headers: vec![], body: json!({"type": "error", "error": {"type": "invalid_request_error", "message": "messages.1.content.0: Invalid `signature` in `thinking` block"}}).to_string() };
+        let mut replies: Vec<Reply> = (0..3).map(|i| thinks(&format!("thought-{i};"), Some("house"))).collect();
+        replies.extend([refused, thinks("thought-3;", Some("house"))]);
+        let server = MockServer::start(replies).await;
+        let client = mock_client(&server.url);
+        let mut request = req();
+        request.messages = vec![Message::user_text("hi")];
+        for step in 0..4 {
+            // The only thought so far has something else before it now.
+            if step == 1 {
+                request.system = "Another system prompt.".into();
+            }
+            let reply = client.complete(&request).await.unwrap();
+            request.messages.extend([Message::assistant_blocks(reply.content), Message::user_text("next")]);
+        }
+        let bodies = server.bodies.lock().unwrap();
+        let sent: Vec<usize> = bodies.iter().map(|b| (0..4).filter(|i| b.to_string().contains(&format!("thought-{i};"))).count()).collect();
+        assert_eq!(sent, [0, 0, 2, 3, 0], "one alone may be bound, two with one signature are not; refused, all go");
+    }
+
     #[test]
     fn a_pictures_base64_text_is_not_counted_as_prompt() {
         let mut png = std::io::Cursor::new(Vec::new());
@@ -3138,6 +3468,71 @@ mod tests {
         let other = ChatRequest { model: "older".into(), ..request.clone() };
         client.stream_with_options(&other, options, &|_| {}, &|_| {}).await.unwrap();
         assert_eq!(server.bodies.lock().unwrap().last().unwrap()["thinking"]["budget_tokens"], 1_024);
+    }
+
+    /// The question beside the talk is the first that has a wish at all: it
+    /// is not the one to find out what the server takes.
+    #[tokio::test]
+    async fn a_question_beside_the_talk_meets_no_refusal_the_model_list_announced() {
+        let server = MockServer::start(vec![Reply::Text("ok".into())]).await;
+        let no = json!({"supported": false});
+        let yes = json!({"supported": true});
+        server.route("/v1/models", json!({"data": [
+            {"id": "newer", "capabilities": {"effort": yes, "thinking": {"supported": true, "types": {"enabled": no, "adaptive": yes, "disabled": no}}}},
+            {"id": "older", "capabilities": {"effort": no, "thinking": {"supported": true, "types": {"enabled": yes, "adaptive": no, "disabled": yes}}}},
+        ]}));
+        *server.router.lock().unwrap() = Some(Box::new(|body: &Value| {
+            let refused = if body["model"] == "newer" { body["thinking"]["type"].is_string() } else { body.get("output_config").is_some() || body["thinking"]["type"] == "adaptive" };
+            Some(if refused { Reply::Status { code: 400, headers: vec![], body: json!({"error": {"message": "thinking: not supported for this model"}}).to_string() } } else { Reply::Text("ok".into()) })
+        }));
+        let client = mock_client(&server.url);
+        let report = client.probe_server("newer").await;
+        client.models.set_probe(report);
+        for model in ["newer", "newer", "older"] {
+            for no_thought in [false, true] {
+                let options = CallOptions { effort: Some(crate::models::Effort::Low), no_thought, ..CallOptions::lane(crate::models::Lane::Side) };
+                let request = ChatRequest::new(model, "Which kind of request is this?", vec![Message::user_text("hi")], Vec::new(), 8_000);
+                client.stream_with_options(&request, options, &|_| {}, &|_| {}).await.unwrap();
+            }
+        }
+        let sent: Vec<Value> = server.bodies.lock().unwrap().iter().filter(|b| b["model"].is_string()).map(|b| json!([b["output_config"]["effort"], b["thinking"]["type"]])).collect();
+        let effort = || json!(["low", null]);
+        assert_eq!(sent, [effort(), effort(), effort(), effort(), json!([null, "enabled"]), json!([null, "disabled"])], "each sent once, none refused");
+        assert!(client.models.pending("newer").is_none_or(|e| e.rejected_fields.is_empty()));
+    }
+
+    /// Anthropic's own API sends an argument only when it is whole, unless
+    /// asked; nobody else is asked for it.
+    #[tokio::test]
+    async fn arguments_come_as_they_are_written_where_the_server_can() {
+        let server = MockServer::start(vec![Reply::Text("ok".into())]).await;
+        server.route("/v1/models", json!({"data": [{"id": "own", "capabilities": {"thinking": {"supported": true}}}, {"id": "other"}]}));
+        let client = mock_client(&server.url);
+        let report = client.probe_server("own").await;
+        client.models.set_probe(report);
+        for model in ["own", "other"] {
+            let request = ChatRequest::new(model, "", vec![Message::user_text("hi")], vec![ToolDef::new("Write", "Writes.", json!({"type": "object"}))], 8_000);
+            client.stream_with_options(&request, CallOptions::default(), &|_| {}, &|_| {}).await.unwrap();
+        }
+        let asked: Vec<bool> = server.bodies.lock().unwrap().iter().filter(|b| b["tools"].is_array()).map(|b| b["tools"][0]["eager_input_streaming"] == true).collect();
+        assert_eq!(asked, [true, false]);
+    }
+
+    #[tokio::test]
+    async fn one_reply_without_any_thought_where_the_server_allows_it() {
+        let server = MockServer::start(vec![Reply::Text("ok".into())]).await;
+        *server.router.lock().unwrap() = Some(Box::new(|body: &Value| Some(match body["thinking"]["type"].as_str() {
+            Some("disabled") if body["model"] == "always" => Reply::Status { code: 400, headers: vec![], body: json!({"error": {"message": "\"thinking.type.disabled\" is not supported for this model."}}).to_string() },
+            _ => Reply::Text("ok".into()),
+        })));
+        let client = mock_client(&server.url);
+        let options = CallOptions { effort: Some(crate::models::Effort::Low), no_thought: true, ..CallOptions::default() };
+        for model in ["free", "always", "always"] {
+            let request = ChatRequest::new(model, "You are Meccha.", vec![Message::user_text("hi")], Vec::new(), 8_000);
+            client.stream_with_options(&request, options, &|_| {}, &|_| {}).await.unwrap();
+        }
+        let sent: Vec<String> = server.bodies.lock().unwrap().iter().map(|b| b["thinking"]["type"].as_str().unwrap_or("").to_string()).collect();
+        assert_eq!(sent, ["disabled", "disabled", "enabled", "enabled"]);
     }
 
     #[tokio::test]

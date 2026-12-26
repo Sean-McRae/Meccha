@@ -191,13 +191,6 @@ pub fn blind_row(examples: &[PathBuf], result: &Path, seed: u64) -> Result<(Repo
     Ok((report, place + 1))
 }
 
-/// The example `mine` was taken from, when most of it still follows that one
-/// step for step, whatever the colors.
-pub fn taken_from(mine: &[u8], examples: &[PathBuf]) -> Option<(PathBuf, f64)> {
-    let near = examples.iter().filter_map(|p| Some((p.clone(), picture::follows(mine, &std::fs::read(p).ok()?)?)));
-    near.max_by(|a, b| a.1.total_cmp(&b.1)).filter(|(_, share)| *share >= set::TAKEN)
-}
-
 /// Where a picture reads otherwise at a glance than all of `real` do.
 pub fn at_a_glance(mine: &[u8], real: &[[f64; 3]]) -> Vec<String> {
     let Some(mine) = picture::glance(mine).filter(|_| real.len() >= 3) else { return Vec::new() };
@@ -218,7 +211,7 @@ pub fn row(pictures: &[Vec<u8>]) -> Option<Vec<u8>> {
     if all.last().is_some_and(|p| all.len() > 1 && picture::is_large(p)) { picture::tiles(&all) } else { picture::line_up(&all) }
 }
 
-pub use picture::Change;
+pub use picture::{part, Change, Part};
 
 /// Pictures beside each other in one small one, to see at once how they
 /// differ: the file, its type, width and height. At most about 530 tokens.

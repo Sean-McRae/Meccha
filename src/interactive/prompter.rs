@@ -194,7 +194,8 @@ fn warnings(tool: &str, input: &Value, reason: &str) -> Vec<String> {
     };
     let effects = crate::permissions::external_effects(tool, input, &cwd, &inside).into_iter().map(|effect| sentence(&effect));
     let unconfined = (tool == "Bash" && crate::tools::sandbox::leaves(input)).then(|| "Runs outside the sandbox: it can change any file and use the network".to_string());
-    effects.chain(unconfined).chain(informative_reason(reason)).map(|text| theme::reveal_controls(&text)).collect()
+    let stays = (tool == "Bash" && crate::tools::shell::stays(input)).then(|| "Goes on running after Meccha exits".to_string());
+    effects.chain(unconfined).chain(stays).chain(informative_reason(reason)).map(|text| theme::reveal_controls(&text)).collect()
 }
 
 /// Reasons worth showing: the title already says "approval needed", so the

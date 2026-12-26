@@ -299,7 +299,13 @@ pub struct EgressAsk {
 /// nobody is there. Private addresses the call may reach are permitted for the
 /// fetcher's resolver here.
 pub async fn egress_gate(permissions: &PermissionEngine, state: &AppState, tool: &str, input: &Value, unattended: bool) -> Option<EgressAsk> {
-    let sinks = egress::sinks(tool, input, &mcp_pin::read_only);
+    let mut sinks = egress::sinks(tool, input, &mcp_pin::read_only);
+    // In the sandbox of an agreed test nothing gets anywhere but the target:
+    // another address there is only part of what is sent.
+    if tool == "Bash" && permissions.test_sandbox(input["command"].as_str().unwrap_or("")).is_some() && crate::tools::sandbox::wants_sandbox(input) {
+        let scope = state.scope.current().unwrap_or_default();
+        sinks.retain(|sink| scope.names_host(&sink.host));
+    }
     if sinks.is_empty() {
         return None;
     }
