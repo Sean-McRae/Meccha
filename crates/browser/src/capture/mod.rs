@@ -38,11 +38,13 @@
 
 pub mod align;
 pub mod blank;
+pub mod canvas;
 pub mod decode;
 pub mod diff;
 pub mod hold;
 pub mod img;
 pub mod marks;
+mod measured;
 pub mod region;
 pub mod rest;
 pub mod shot;

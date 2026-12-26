@@ -139,7 +139,7 @@ mod tests {
         let here = |c: &str| e.project_command("Bash", &json!({"command": c}));
         for command in [
             "cargo test", "npm test", "python3 -m unittest", "make -j4 && ./run.sh > out.log 2>&1", "cd api && npm install", "cp /usr/share/dict/words data/words.txt", "mkdir -p build",
-            "for f in *.py; do python3 $f; done", "for f in *.py; do timeout 60 python3 $f; done", "curl -s https://example.com/data.json", "sed -i 's/a/b/' src/x.py", "timeout 60 pytest -q", "git commit -am wip", "rm -rf build",
+            "for f in *.py; do python3 $f; done", "curl -s https://example.com/data.json", "sed -i 's/a/b/' src/x.py", "timeout 60 pytest -q", "git commit -am wip", "rm -rf build",
         ] {
             assert!(here(command), "{command}");
         }

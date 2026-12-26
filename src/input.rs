@@ -183,25 +183,35 @@ pub fn in_foreground() -> bool {
 }
 
 /// The line to print when Meccha exits on a signal (the resume hint).
-static EXIT_NOTE: Mutex<Option<ExitNote>> = Mutex::new(None);
-
-type ExitNote = Box<dyn Fn() -> Option<String> + Send>;
+static EXIT_NOTE: Mutex<Option<String>> = Mutex::new(None);
 
 /// Set (or clear) what a signal exit prints after restoring the terminal.
 pub fn set_exit_note(note: Option<String>) {
-    *EXIT_NOTE.lock().unwrap_or_else(|p| p.into_inner()) = note.map(|note| Box::new(move || Some(note.clone())) as ExitNote);
+    *EXIT_NOTE.lock().unwrap_or_else(|p| p.into_inner()) = note;
 }
 
-/// The same, worked out only when the signal comes.
-pub fn owe_on_exit(note: impl Fn() -> Option<String> + Send + 'static) {
-    *EXIT_NOTE.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(note));
-}
-
-/// How to go on, said on stderr when a signal ends the run.
+/// An answer still being written, printed when a signal cuts it off and no
+/// whole one is there; and how to go on, said on stderr.
+static EXIT_PARTIAL: Mutex<String> = Mutex::new(String::new());
 static EXIT_HINT: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn add_exit_partial(text: &str) {
+    EXIT_PARTIAL.lock().unwrap_or_else(|p| p.into_inner()).push_str(text);
+}
+
+pub fn clear_exit_partial() {
+    EXIT_PARTIAL.lock().unwrap_or_else(|p| p.into_inner()).clear();
+}
 
 pub fn set_exit_hint(hint: Option<String>) {
     *EXIT_HINT.lock().unwrap_or_else(|p| p.into_inner()) = hint;
+}
+
+/// What a signal exit prints when there is no such line: worked out then.
+static EXIT_REPORT: Mutex<Option<Box<dyn Fn() -> String + Send>>> = Mutex::new(None);
+
+pub fn set_exit_report(report: Option<Box<dyn Fn() -> String + Send>>) {
+    *EXIT_REPORT.lock().unwrap_or_else(|p| p.into_inner()) = report;
 }
 
 /// An exit signal arrived; the watcher thread is stopping commands.
@@ -320,8 +330,11 @@ fn install_exit_handlers_for(signals: &[libc::c_int]) {
                 crate::sessions::save_replies();
                 crate::tools::shell::leave_for_good();
                 restore_terminal();
-                let note = EXIT_NOTE.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|note| note());
-                if let Some(note) = note {
+                let partial = crate::render::sanitize(&EXIT_PARTIAL.lock().unwrap_or_else(|p| p.into_inner()));
+                let whole = EXIT_NOTE.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                let report = EXIT_REPORT.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|report| report()).unwrap_or_default();
+                let pieces = format!("{}\n\n{report}", partial.trim());
+                if let Some(note) = whole.or(Some(pieces.trim().to_string()).filter(|p| !p.is_empty())) {
                     let mut out = std::io::stdout().lock();
                     let _ = writeln!(out, "{note}");
                     let _ = out.flush();

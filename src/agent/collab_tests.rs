@@ -95,6 +95,8 @@ fn steward_with(dir: &Path, url: &str, set: impl FnOnce(&mut Runtime)) -> Agent 
         Vec::new(),
     );
     agent.max_turns = 14;
+    // The clock of a test says nothing about the work.
+    agent.work_took = Some(std::time::Duration::from_secs(3_600));
     agent
 }
 
@@ -691,40 +693,26 @@ async fn a_review_never_takes_the_place_of_the_answer() {
     }
 }
 
-/// Work that goes on after an answer may come to its end, however short the
-/// work before it was, and what came of it stands behind the answer.
+/// Findings that come after the answer do not hold it back for long: it goes
+/// out, and says what is open.
 #[tokio::test]
-async fn work_begun_after_an_answer_comes_to_its_end() {
+async fn an_answer_does_not_wait_for_what_a_review_thought_of() {
+    use std::time::Duration;
     let dir = repo(&[("a.txt", "one\n")]);
     let write = |name: &str| tool("Write", json!({"file_path": dir.path().join(name), "content": "two\n"}));
     let server = MockServer::start(vec![]).await;
     let seen = route(&server, vec![
         (REVIEWER, vec![text("app.py:3 two servers at once can sell a seat twice")]),
-        (STEWARD, vec![write("c.txt"), write("d.txt"), text("Fixed, and a test covers it."), tool("Bash", json!({"command": "sleep 18; echo sold once > proof.txt"})), text("Two servers no longer sell a seat twice: proof.txt.")]),
+        (STEWARD, vec![write("c.txt"), write("d.txt"), text("Fixed, and a test covers it."), tool("Bash", json!({"command": "sleep 60"}))]),
     ]);
     let mut agent = steward_with(dir.path(), &server.url, |rt| rt.auto_verify = true);
+    (agent.check_least, agent.work_took) = (Duration::from_secs(2), Some(Duration::from_secs(2)));
+    let began = std::time::Instant::now();
     let turn = agent.run_turn("The shop sells a seat twice. Fix it.", &None).await;
-    assert_eq!(turn.result, "Fixed, and a test covers it.\n\nTwo servers no longer sell a seat twice: proof.txt.");
-    assert_eq!(std::fs::read_to_string(dir.path().join("proof.txt")).unwrap(), "sold once\n");
-    assert!(!bodies_for(&seen, STEWARD).last().unwrap().contains("Stopped: "));
-}
-
-/// A one-shot run does not end under a command the model put in the
-/// background, without a word: it is told once, and may wait.
-#[tokio::test]
-async fn a_run_does_not_end_under_what_it_started_in_the_background() {
-    let dir = repo(&[("a.txt", "one\n")]);
-    let server = MockServer::start(vec![]).await;
-    let seen = route(&server, vec![(STEWARD, vec![
-        tool("Bash", json!({"command": "sleep 5; echo done > film.txt", "run_in_background": true})),
-        text("It is rendering."),
-        tool("BashOutput", json!({"task_id": "bg_1", "wait": 60})),
-        text("The film is film.txt."),
-    ])]);
-    let mut agent = steward_with(dir.path(), &server.url, |_| {});
-    assert_eq!(agent.run_turn("Make a film.", &None).await.result, "The film is film.txt.");
-    assert_eq!(std::fs::read_to_string(dir.path().join("film.txt")).unwrap(), "done\n");
-    assert_eq!(bodies_for(&seen, STEWARD).last().unwrap().matches("It ends with this run.").count(), 1);
+    assert!(began.elapsed() < Duration::from_secs(30), "{:?}", began.elapsed());
+    assert!(!turn.is_error && turn.result.starts_with("Fixed, and a test covers it.\n\nStill open: ") && turn.result.contains("sell a seat twice"), "{}", turn.result);
+    let last = bodies_for(&seen, STEWARD).last().unwrap().clone();
+    assert!(last.contains("The time for this is over") && last.contains("longer than the finished answer may wait"), "{last}");
 }
 
 /// The first complete answer is the last request of a run, whatever there
