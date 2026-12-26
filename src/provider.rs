@@ -1817,11 +1817,15 @@ fn merge_details(details: Vec<Value>) -> Vec<Value> {
     out
 }
 
-/// What the harness says while the work goes on: its turn context, a judge's
-/// findings, a helper's report, a decision about a held action. Nobody asked
+/// Opened what the checks of versions up to 0.15 said; older conversations
+/// still hold them.
+const OLD_CHECKS: [&str; 3] = ["<blind_judge>", "<held_against_the_best>", "<what_happened>"];
+
+/// What the harness says while the work goes on: its turn context, a helper's
+/// report, a decision about a held action. Nobody asked
 /// anything new, so the reasoning so far still counts.
 fn is_turn_context(block: &Block) -> bool {
-    matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN) || text.starts_with(crate::judge::OPEN) || text.starts_with(crate::apart::OPEN) || text.starts_with(crate::first_look::OPEN) || text.starts_with("<agent-report ") || text.starts_with(crate::agent::CUT_OFF_OPEN) || text.starts_with(crate::agent::REPORT_OPEN) || text.starts_with(crate::agent::ONLY_THOUGHT_OPEN) || text.starts_with(crate::witness::OPEN) || crate::mission::is_notice(text))
+    matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN) || OLD_CHECKS.iter().any(|open| text.starts_with(open)) || text.starts_with(crate::first_look::OPEN) || text.starts_with("<agent-report ") || text.starts_with(crate::agent::CUT_OFF_OPEN) || text.starts_with(crate::agent::REPORT_OPEN) || text.starts_with(crate::agent::ONLY_THOUGHT_OPEN) || crate::mission::is_notice(text))
 }
 
 /// A message of its own that holds only what the harness said.
@@ -2361,7 +2365,7 @@ mod tests {
     #[test]
     fn what_the_harness_says_meanwhile_does_not_end_the_tool_loop() {
         let result = |id: &str| Message::user_blocks(vec![Block::ToolResult { tool_use_id: id.into(), content: "done".into(), is_error: false }]);
-        let messages = vec![Message::user_text("make a lamp"), result("a"), Message::user_text(format!("{}\ntoo dark\n</blind_judge>", crate::judge::OPEN)), result("b")];
+        let messages = vec![Message::user_text("make a lamp"), result("a"), Message::user_text("<blind_judge>\ntoo dark\n</blind_judge>".to_string()), result("b")];
         assert_eq!(current_tool_loop_start(&messages), 1);
         let sent = fold_turn_context(&messages);
         assert_eq!(sent.len(), 3);

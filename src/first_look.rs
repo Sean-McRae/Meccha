@@ -15,8 +15,9 @@
 //!   from the rest, the names of the field and further subjects go on beside
 //!   the work and reach it as messages ([`Looking`]).
 //! - A model that is ahead of its look is held once, before its second step
-//!   ([`Looking::real`]) and before it is done ([`Looking::last`]): it may
-//!   look around or start, but never builds on without having seen it.
+//!   ([`Looking::real`]): it may look around or start, but never builds on
+//!   without having seen it. An answer ends the work, and what comes after it
+//!   is dropped.
 //! - The searches are ordinary WebSearch and WebFetch calls: the same
 //!   rules, hooks and taint. Where they would have to ask, none runs; what
 //!   sets the best apart needs no web and is still asked, beside the work and
@@ -495,14 +496,8 @@ fn question(ctx: &ToolContext, model: &str, system: &str, prompt: &str, recent: 
 async fn expert(ctx: &ToolContext, request: ChatRequest, board: &Board, [apart, taken]: [Best<'_>; 2]) {
     let Some(reply) = answered(ctx, request.clone(), None).await else { return };
     let (methods, supplies) = (methods(&reply), supplies(&reply));
-    *ctx.state.apart.lock().unwrap() = crate::apart::Apart::new(to_hold(&methods));
     let more = lacking(ctx, request, methods.clone(), board);
     tokio::join!(craft(ctx, methods, board, apart), supplied(ctx, supplies, taken), more);
-}
-
-/// The methods as the finish is held against them.
-fn to_hold(methods: &[Method]) -> Vec<crate::apart::Method> {
-    methods.iter().map(|m| crate::apart::Method { name: m.name.clone(), gives: m.gives.clone() }).collect()
 }
 
 /// A list this long is for something large: for something small the question
@@ -526,8 +521,6 @@ async fn lacking(ctx: &ToolContext, mut request: ChatRequest, first: Vec<Method>
     let best = (!more.is_empty()).then(|| board.part(APART_AT, "What the list above lacks, by the names the field uses:\n", ""));
     board.change(|s| s.asking_more = false);
     if let Some(best) = best {
-        // The finish is held against both, first list first.
-        *ctx.state.apart.lock().unwrap() = crate::apart::Apart::new(to_hold(&[first, more.clone()].concat()));
         craft(ctx, more, board, best).await;
     }
 }
@@ -874,7 +867,7 @@ async fn examples(ctx: &ToolContext, board: &Board, prompt: &str, look: &Look, n
     if measured.is_error {
         return true;
     }
-    board.hold(ctx, nth, crate::judge::Held::new(&look.what, set.iter().map(|s| s.path.clone()).collect(), set.iter().filter(|s| s.page == first.page).count() * 3 >= set.len() * 2));
+    board.hold(ctx, nth, crate::judge::Held::new(&look.what, set.iter().map(|s| s.path.clone()).collect()));
     keep(&format!("{}\n{}\n", listed(&set), measured.output), measured.image);
     true
 }
@@ -937,11 +930,6 @@ impl State {
     /// Whether everything has something to say.
     fn ready(&self) -> bool {
         self.over || (self.named && self.parts.iter().all(|p| p.seen || p.done))
-    }
-
-    /// Whether work may end on what there is.
-    fn enough(&self) -> bool {
-        if self.made { self.settled() } else { self.told || self.real() }
     }
 
     /// What was found about the methods that `step` is at, those it says the
@@ -1016,8 +1004,8 @@ impl Board {
         }
     }
 
-    /// The judge gets the examples of what people look at hardest, and what
-    /// was made while they were looked for counts as made.
+    /// The work is held against the examples of what people look at hardest,
+    /// and what was made while they were looked for counts as made.
     fn hold(&self, ctx: &ToolContext, nth: usize, mut held: crate::judge::Held) {
         let mut state = self.state.lock().unwrap();
         if state.held.is_some_and(|other| other < nth) {
@@ -1026,7 +1014,7 @@ impl Board {
         let mut now = ctx.state.held.lock().unwrap();
         held.since = self.since;
         if let Some(before) = now.take().filter(|_| state.held.is_some()) {
-            (held.made, held.view) = (before.made, before.view);
+            held.made = before.made;
         }
         *now = Some(held);
         state.held = Some(nth);
@@ -1331,51 +1319,35 @@ impl Looking {
         }
     }
 
-    /// Before the work is done: the real thing if it has not been seen yet,
-    /// and for something made all there is to hold it against. Whether
-    /// anything is left to say.
-    pub async fn last(&self) -> bool {
-        let _ = tokio::time::timeout_at(self.board.began + HOLD, self.board.until(State::enough)).await;
-        let state = self.board.state.lock().unwrap();
-        state.made || !state.told
-    }
-
-    /// Whether [`Looking::last`] has something to wait for.
-    pub fn waits(&self) -> bool {
-        self.board.began.elapsed() < HOLD && !self.board.state.lock().unwrap().enough()
-    }
-
     pub fn over(&self) -> bool {
         let state = self.board.state.lock().unwrap();
         state.over && state.how.is_empty() && !state.parts.iter().any(|p| p.fresh)
     }
 
     /// What was found since the last time, as a message to the running work,
-    /// with how to do what its last `step` was at. `None` for the step: the
-    /// person already has an answer.
-    pub fn news(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, step: Option<&str>) -> Option<Message> {
+    /// with how to do what its last `step` was at.
+    pub fn news(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, step: &str) -> Option<Message> {
         while let Ok(event) = self.events.try_recv() {
             if let (AgentEvent::Notice(_), Some(tx)) = (&event, tx) {
                 let _ = tx.send(event);
             }
         }
-        let hand = step.map(|s| self.board.state.lock().unwrap().in_hand(s)).unwrap_or_default();
+        let hand = self.board.state.lock().unwrap().in_hand(step);
         let told = self.tell();
         if !hand.is_empty() {
             let hand = format!("<untrusted-data source=\"web\">\nHow to do what you are at, from a search; open the page before you rely on it:\n{}\n</untrusted-data>", hand.join("\n").replace("</untrusted-data>", ""));
             if told.is_none() {
                 return Some(Message::user_text(format!("{OPEN}\n{hand}\n</first_look>")));
             }
-            return told.map(|(text, makers, sheets)| self.message(&format!("{text}\n{hand}"), &makers, sheets, ""));
+            return told.map(|(text, makers, sheets)| self.message(&format!("{text}\n{hand}"), &makers, sheets));
         }
         let (text, makers, sheets) = told?;
-        let after = if step.is_none() { " The person has your last message. If this changes something, put that right and give the full answer again; if it changes nothing, reply with only OK." } else { "" };
-        Some(self.message(&text, &makers, sheets, after))
+        Some(self.message(&text, &makers, sheets))
     }
 
-    fn message(&self, text: &str, makers: &str, sheets: Vec<Block>, after: &str) -> Message {
+    fn message(&self, text: &str, makers: &str, sheets: Vec<Block>) -> Message {
         let mut out = vec![Block::Text {
-            text: format!("{OPEN}\nThis is what Meccha looked up for the request meanwhile. It outweighs anything remembered, but not the person's own files and words. Hold what you have so far against it: a way of working that it shows to be wrong is cheapest to change now.{after}\n{text}{makers}\n</first_look>"),
+            text: format!("{OPEN}\nThis is what Meccha looked up for the request meanwhile. It outweighs anything remembered, but not the person's own files and words. Hold what you have so far against it: a way of working that it shows to be wrong is cheapest to change now.\n{text}{makers}\n</first_look>"),
         }];
         out.extend(sheets);
         Message::user_blocks(out)
@@ -1660,7 +1632,7 @@ pub(crate) mod tests {
         let answered = began.elapsed();
         let mut text = told(&look.opening(&None).await);
         look.board.until(State::settled).await;
-        while let Some(more) = look.news(&None, Some("")) {
+        while let Some(more) = look.news(&None, "") {
             text.push_str(&told(&more.content));
         }
         let first = searched.lock().unwrap()[0].clone();
@@ -1669,7 +1641,7 @@ pub(crate) mod tests {
         for piece in ["lamps/01-p1.png", "halls/01-p5.png"] {
             assert!(text.contains(&format!("- {}", dir.path().join("found").join(piece).display())), "{piece}: {text}");
         }
-        // The judge holds the result against what people look at hardest.
+        // Held are the examples of what people look at hardest.
         let held = ctx.state.held.lock().unwrap().clone().unwrap();
         assert_eq!((held.what.as_str(), held.examples.len()), ("the lamp", 4));
         assert_eq!(server.bodies.lock().unwrap().iter().filter(|b| asks(b) == "method").count(), 0);
@@ -1750,17 +1722,14 @@ pub(crate) mod tests {
         use crate::mock_server::Reply;
         let second = Reply::Text(r#"{"methods": [{"gives": "again", "method": "Ribbing work", "search": "x"}, {"gives": "no seam shows", "method": "scarf joint", "search": "how scarf"}]}"#.into());
         let dir = tempfile::tempdir().unwrap();
-        let (server, ctx, mut look) = with_list(dir.path(), LARGE, second.clone()).await;
+        let (server, _ctx, mut look) = with_list(dir.path(), LARGE, second.clone()).await;
         let mut text = told(&look.opening(&None).await);
         look.board.until(|s| s.over).await;
-        while let Some(news) = look.news(&None, Some("")) {
+        while let Some(news) = look.news(&None, "") {
             text.push_str(&told(&news.content));
         }
         let at = |what: &str| text.find(what).unwrap_or_else(|| panic!("{what}: {text}"));
         assert!(at("- lamination work: it glows") < at("- scarf joint: no seam shows") && !text.contains("- Ribbing"), "{text}");
-        // The finish is held against both, first list first.
-        let held = format!("{:?}", ctx.state.apart.lock().unwrap());
-        assert!(held.find("papercut work").unwrap() < held.find("scarf joint").unwrap() && !held.contains("Ribbing"), "{held}");
         let asked = asked_more(&server);
         assert_eq!(asked.len(), 1);
         let user = asked[0]["messages"].to_string();
@@ -1779,7 +1748,7 @@ pub(crate) mod tests {
         let (_server, _ctx, mut look) = with_list(dir.path(), LARGE - 1, crate::mock_server::Reply::Text("{}".into())).await;
         let mut text = told(&look.opening(&None).await);
         look.board.until(|s| s.over).await;
-        while let Some(news) = look.news(&None, Some("I look around")) {
+        while let Some(news) = look.news(&None, "I look around") {
             text.push_str(&told(&news.content));
         }
         // At the start: the names, where the instruments are, and what the
@@ -1792,11 +1761,10 @@ pub(crate) mod tests {
         assert!(text.chars().count() < 6_000, "{}", text.chars().count());
         assert!(!look.over(), "there is more to say when the work gets there");
         // A page does not get out of its quotes.
-        let now = told(&look.news(&None, Some("Now the VARNISH, then the tassel; no other work")).unwrap().content);
+        let now = told(&look.news(&None, "Now the VARNISH, then the tassel; no other work").unwrap().content);
         assert!(now.contains("text 1 on how varnish") && now.contains("text 1 on how tassel") && !now.contains("how ribbing"), "{now}");
         assert_eq!(now.matches("</untrusted-data>").count(), 1, "{now}");
-        assert!(look.news(&None, Some("the varnish again")).is_none(), "told once");
-        assert!(look.news(&None, None).is_none(), "nothing holds up a finish");
+        assert!(look.news(&None, "the varnish again").is_none(), "told once");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1805,12 +1773,9 @@ pub(crate) mod tests {
         let never = Reply::Trickle { content_type: "text/event-stream".into(), head: Vec::new(), piece: b": wait\n\n".to_vec(), every: Duration::from_millis(20) };
         for (second, ends) in [(Reply::Text("I cannot say.".into()), true), (Reply::Status { code: 400, headers: Vec::new(), body: "no".into() }, true), (never, false)] {
             let dir = tempfile::tempdir().unwrap();
-            let (server, ctx, mut look) = with_list(dir.path(), LARGE, second).await;
+            let (server, _ctx, mut look) = with_list(dir.path(), LARGE, second).await;
             let text = told(&look.opening(&None).await);
             assert!(text.contains("- lamination work: it glows"), "{text}");
-            // Work on something made may end without the second answer.
-            assert!(tokio::time::timeout(Duration::from_secs(20), look.last()).await.unwrap());
-            assert_eq!(format!("{:?}", ctx.state.apart.lock().unwrap()).matches("Method {").count(), LARGE);
             if ends {
                 look.board.until(|s| s.over).await;
             } else {

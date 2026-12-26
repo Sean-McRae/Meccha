@@ -191,13 +191,6 @@ pub fn blind_row(examples: &[PathBuf], result: &Path, seed: u64) -> Result<(Repo
     Ok((report, place + 1))
 }
 
-/// The example `mine` was taken from, when most of it still follows that one
-/// step for step, whatever the colors.
-pub fn taken_from(mine: &[u8], examples: &[PathBuf]) -> Option<(PathBuf, f64)> {
-    let near = examples.iter().filter_map(|p| Some((p.clone(), picture::follows(mine, &std::fs::read(p).ok()?)?)));
-    near.max_by(|a, b| a.1.total_cmp(&b.1)).filter(|(_, share)| *share >= set::TAKEN)
-}
-
 /// Where a picture reads otherwise at a glance than all of `real` do.
 pub fn at_a_glance(mine: &[u8], real: &[[f64; 3]]) -> Vec<String> {
     let Some(mine) = picture::glance(mine).filter(|_| real.len() >= 3) else { return Vec::new() };

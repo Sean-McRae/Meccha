@@ -473,10 +473,10 @@ pub struct AppConfigFile {
     /// (`crate::first_look`); on unless set to false.
     #[serde(rename = "lookFirst", default, skip_serializing_if = "Option::is_none")]
     pub look_first: Option<bool>,
-    /// Hold a finish against what was seen to happen (`crate::witness`); off
-    /// unless set to true.
-    #[serde(rename = "finishCheck", default, skip_serializing_if = "Option::is_none")]
-    pub finish_check: Option<bool>,
+    /// A setting of version 0.15 and before. It does nothing any more, is no
+    /// mistake in the file, and goes with the next change of it.
+    #[serde(rename = "finishCheck", default, skip_serializing)]
+    pub finish_check: Option<serde_json::Value>,
     /// Voice (`crate::dictate::Settings`: on, microphone, language, send,
     /// animation), kept as raw JSON. Only ever read from this file, never
     /// from a project's settings.
@@ -857,7 +857,7 @@ mod tests {
     fn keys_that_do_nothing_are_named_and_kept_when_the_file_is_saved() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        std::fs::write(&path, r#"{"base_url": "http://localhost:1", "api_key_env": "K", "themee": "dark", "theme": "light"}"#).unwrap();
+        std::fs::write(&path, r#"{"base_url": "http://localhost:1", "api_key_env": "K", "themee": "dark", "finishCheck": true, "theme": "light"}"#).unwrap();
         let config = load_app_config_at(&path).unwrap();
         let problems = config.problems();
         assert_eq!(problems.len(), 3, "{problems:?}");

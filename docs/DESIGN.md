@@ -1699,7 +1699,7 @@ asks what sets the best of its kind apart; when that names a long list, a
 third shows the model its own list and asks what is missing from it, part by
 part, because what comes to mind first is not all it knows. It runs beside
 the searches for the first list, nobody waits for it, and what it adds goes
-to the work and to the check at the finish (`src/apart.rs`). Meccha runs the searches through
+to the work. Meccha runs the searches through
 the same permission check and hooks as any call of the model's
 (`guarded_call`), only when they are allowed without asking, and adds what
 they bring as untrusted data.
@@ -1733,10 +1733,9 @@ they bring as untrusted data.
   (`tools::picture::{within, fit}`): a coarser JPEG first, then a smaller one,
   and none is left out. The files on disk stay as they are.
 - A model that feels sure still sees the real thing before it settles: work
-  that began without it is held before its second step, and an answer given
-  without it is held against it. Something made does not end before its
-  examples are there. All of this counts from the start of the look and ends
-  after 120 s, which is less than everybody used to wait.
+  that began without it is held before its second step, for 120 s from the
+  start of the look at most. An answer ends the work: what the look finds
+  after it is dropped.
 - For pictures the model points at the real ones on a numbered sheet, one
   better search is allowed when too few are, more of the same are taken from
   the page that had the best one, and `Compare` measures what they share. A
@@ -1744,8 +1743,8 @@ they bring as untrusted data.
   printed on ten things is one picture (`meccha_compare::originals`), shown by
   the copy with the most detail; sizes are judged against each other, never by
   a number, because a sprite is rightly small.
-- The judge holds the result against the examples of the first subject: what
-  people look at hardest.
+- Held beside the maker's own pictures (`src/look.rs`) are the examples of
+  the first subject: what people look at hardest.
 - `lookFirst: false` in the config turns it off.
 
 **Pictures (`src/research/pictures.rs`, `src/tools/pictures.rs`).** `pictures:
@@ -1784,18 +1783,19 @@ layer's inner detail is measured against the pieces of the real pictures,
 and the flat ones are named. The definition loads on
 demand (ToolSearch).
 
-**The blind judge (`src/judge.rs`).** The maker is a poor judge of a match:
-it knows what it meant. When a turn made something and the first look has at
-least three real examples of it, a fresh question goes out before the turn
-ends: a row of real ones with the result among them, unlabelled. A page or
-scene is opened in the browser and photographed first. If the odd one is
-found, the reasons go back as the next piece of work. Each new version is
-held against the best one so far, in both orders, and the best is kept as a
-copy; the work goes on for as long as it gets closer and ends after three
-versions in a row that do not. A version nobody picks out twice has passed,
-and that outcome is what lets its method be kept. The same small model that drew a flat figure picked
-it out three times of three and named what was flat, so the eye was there
-and only the way back was missing.
+**The first complete answer ends the work (`src/last_word.rs`).** Up to 0.15
+an answer was held against what Meccha had seen happen, a blind judge and a
+list of what the best have, and the model was asked once more. Laid side by
+side without names, the first answer was better in 17 of 18 pairs, and the
+checks took about as long again as the work. They are gone. A turn ends with an answer, and only with one: a
+reply given while a helper, a command or a monitor is awaited does not end it,
+nor does a call written down as text, nor a reply cut off at the output limit.
+What was said meanwhile gives way to the answer when it was only a word in
+between; a report stays, and what is said later comes behind it. The same
+holds for the two things that may come after an answer because the person
+asked for them, a Stop hook and the automatic review of a one-shot run. When
+the work breaks off after something was said, that is handed over with the
+names of the files changed since.
 
 **Methods (`src/memory/methods.rs`).** When a turn's checks settle and all
 pass, the harness writes down what it saw: the request, the steps in order,
@@ -2324,8 +2324,7 @@ test more it hands over: what works, what does not, what was tried, and the
 best version put back if the workspace is worse. One that did nothing at all
 between the three is not asked further. `meccha daemon status` shows the same
 failure with its count, fresh starts, goals proven and the last progress. None
-of this runs outside a mission, where only one rule is new: the same failure
-under another command is held against the answer once, not each time.
+of this runs outside a mission.
 
 **What a mission needs from an absent user.** An approval is for what a call
 does: the same command under another description or time limit is the same

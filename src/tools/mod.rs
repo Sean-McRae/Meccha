@@ -290,8 +290,6 @@ pub struct AppState {
     pub loaded_tools: Mutex<HashSet<String>>,
     /// The real examples this session's work is held against (`crate::judge`).
     pub held: Mutex<Option<crate::judge::Held>>,
-    /// What sets the best of this request's kind apart (`crate::apart`).
-    pub apart: Mutex<Option<crate::apart::Apart>>,
     /// How the work looked the last time each part of it was looked at.
     pub looks: crate::look::Looks,
     /// Subagents started with `run_in_background` and their unread reports.
@@ -331,7 +329,6 @@ impl Default for AppState {
             usage: Mutex::new(Usage::default()),
             loaded_tools: Mutex::new(HashSet::new()),
             held: Mutex::new(None),
-            apart: Mutex::new(None),
             looks: Default::default(),
             background_agents: crate::swarm::BackgroundAgents::default(),
             review: Default::default(),
