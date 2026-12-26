@@ -2,6 +2,17 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+### Browser
+- When memory is short for a moment, a page or document that is to be seen as a picture waits up to 30 seconds for it, or takes a place in a browser that has opened meanwhile. Before, it failed at once.
+
+### Secrets
+- A public address such as `www.example.org` is no longer hidden as a secret because it stands beside a name such as `COOKIE_DOMAIN` or in the `Domain` of a cookie. What is called a password, a secret or a token stays hidden, whatever it looks like.
+
+### Processes
+- On a busy Linux machine Meccha could miss which session a process that had only just started belongs to. It now waits until the start is done, not for a fixed 20 milliseconds.
+
 ## v0.19.0 (2026-12-26)
 
 ### Skills
