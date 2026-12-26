@@ -176,7 +176,7 @@ pub async fn gather(ctx: &ToolContext, query: &str, pages: &[String]) -> ToolOut
         Ok(dir) => dir,
         Err(e) => return ToolOutcome::err(format!("Cannot save the pictures: {e}")),
     };
-    let mut out = format!("{} pictures, numbered as on the attached sheet and saved as they are on the web in {}:\n", got.len(), dir.display());
+    let mut out = format!("{} pictures, numbered as on the attached sheet and saved as they are on the web in {}:\n", got.len(), meccha_sys::path::shown(&dir));
     let mut read = Vec::new();
     for (i, g) in got.iter().enumerate() {
         let name = format!("{:02}-{}", i + 1, g.name);
@@ -197,7 +197,7 @@ pub async fn gather(ctx: &ToolContext, query: &str, pages: &[String]) -> ToolOut
     let image = sheet.and_then(|png| {
         let path = dir.join("sheet.png");
         let _ = std::fs::write(&path, &png);
-        super::paint::attach(png, path.display().to_string())
+        super::paint::attach(png, meccha_sys::path::shown(&path))
     });
     ToolOutcome { output: out, is_error: false, image }
 }

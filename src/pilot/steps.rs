@@ -6,6 +6,7 @@ use super::aim::{as_index, Picked, Want};
 use super::page::{cap, Change, Line};
 use super::watch::Watch;
 use super::{on, Drive, Outcome};
+use crate::browser::input::WINDMOUSE_ACTIONS;
 use crate::browser::traits::IndexSource;
 use crate::tools::browser::{parse_call, Call};
 use serde_json::{json, Map, Value};
@@ -17,7 +18,7 @@ const PAGE_STEPS: &[&str] = &[
     "scroll", "find_text", "mouse_click", "mouse_drag", "drag_native", "resolve_dialog",
 ];
 /// Half gestures and timed input: run back to back, as the engine's batch does.
-const RAW_STEPS: &[&str] = &[
+pub(super) const RAW_STEPS: &[&str] = &[
     "mouse_move", "mouse_click", "mouse_down", "mouse_up", "mouse_hold", "mouse_drag", "drag_native", "mouse_wheel", "touch_swipe", "touch_tap",
     "key_press", "key_hold", "key_down", "key_up", "type_paced", "wait_for_visual_change", "wait",
 ];
@@ -344,20 +345,46 @@ impl Drive<'_> {
     /// `batch {steps, fast?}`: every step may be anything the tool can do.
     pub(super) async fn batch(&self, c: &Call, watch: &mut Watch, notes: &mut Vec<String>) -> Outcome {
         let steps = c.params.get("steps").and_then(Value::as_array).cloned().unwrap_or_default();
-        let parsed: Vec<Call> = steps.iter().filter_map(|s| parse_call(s).ok()).collect();
-        let raw = |s: &Call| RAW_STEPS.contains(&s.action.as_str()) && !["target", "to", "from", "for", "gone"].iter().any(|k| s.params.contains_key(*k));
+        let mut parsed: Vec<Call> = steps.iter().filter_map(|s| parse_call(s).ok()).collect();
+        let fast = c.params.get("fast").is_some_and(on);
+        // What only this layer knows, which the daemon would leave out.
+        let ours = |s: &Call| ["target", "to", "from", "for", "gone"].iter().any(|k| s.params.contains_key(*k));
+        let raw = |s: &Call| (fast || RAW_STEPS.contains(&s.action.as_str())) && !ours(s);
         // Timed input runs in the daemon, with nothing in between.
-        if parsed.len() != steps.len() || parsed.is_empty() || c.params.get("fast").is_some_and(on) || parsed.iter().all(raw) {
-            let mut o = self.send(c).await;
+        if parsed.len() != steps.len() || parsed.is_empty() || parsed.iter().all(raw) {
+            let mut c = c.clone();
+            if parsed.len() == steps.len() {
+                // As they were read: a step may be written flat, too.
+                let step = |s: Call| {
+                    let mut one = json!({"action": s.action, "params": s.params});
+                    if let Some(t) = s.timeout {
+                        one["timeout"] = t;
+                    }
+                    one
+                };
+                c.params.insert("steps".into(), parsed.into_iter().map(step).collect());
+            }
+            let mut o = self.send(&c).await;
             // Its report is JSON text.
-            if let Some(Ok(Value::Object(inner))) = o.body.get("extracted_content").and_then(Value::as_str).map(serde_json::from_str) {
+            if let Some(Ok(Value::Object(mut inner))) = o.body.get("extracted_content").and_then(Value::as_str).map(serde_json::from_str) {
                 let ok = inner.get("ok") == Some(&json!(true));
+                // Which step it was and why stands in front, as below.
+                if let (false, false, Some(ran)) = (ok, inner.contains_key("error"), inner.get("steps").and_then(Value::as_array).cloned()) {
+                    let why = ran.last().and_then(|s| s.get("error")).and_then(Value::as_str).filter(|w| !w.is_empty()).unwrap_or(super::NO_REASON);
+                    inner.insert("error".into(), json!(format!("step {}: {why}", ran.len())));
+                    if ran.len() < steps.len() {
+                        inner.insert("not_run".into(), json!(steps.len() - ran.len()));
+                    }
+                }
                 o = Outcome { ok, status: o.status, body: inner };
             }
             return o;
         }
         let mut done: Vec<Value> = Vec::new();
         let mut ok = true;
+        for s in parsed.iter_mut().filter(|s| fast && WINDMOUSE_ACTIONS.contains(&s.action.as_str())) {
+            s.params.insert("straight".into(), json!(true));
+        }
         for (i, s) in parsed.iter().enumerate() {
             let name = s.action.clone();
             let (o, extra) = match name.as_str() {
@@ -399,7 +426,7 @@ impl Drive<'_> {
             body.insert("not_run".into(), json!(parsed.len() - done.len()));
         }
         if let Some(Value::Object(l)) = done.last().filter(|_| !ok) {
-            body.insert("error".into(), json!(format!("step {}: {}", done.len(), l.get("error").and_then(Value::as_str).unwrap_or("failed"))));
+            body.insert("error".into(), json!(format!("step {}: {}", done.len(), l.get("error").and_then(Value::as_str).filter(|w| !w.is_empty()).unwrap_or(super::NO_REASON))));
         }
         body.insert("steps".into(), json!(done));
         Outcome { ok, status: 200, body }

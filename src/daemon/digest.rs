@@ -64,7 +64,7 @@ pub fn build(state_dir: &Path, missions: &[MissionRecord], since: DateTime<Utc>,
     ));
     for m in &touched {
         out.push_str(&format!("\n### {} · {} ({})\n", m.goal.lines().next().unwrap_or(""), m.status.label(), m.short_id()));
-        out.push_str(&format!("- Directory: {}\n", m.cwd.display()));
+        out.push_str(&format!("- Directory: {}\n", meccha_sys::path::shown(&m.cwd)));
         out.push_str(&format!(
             "- Spent: {:.1}h working · {} tokens{}\n",
             m.spend.hours(),
@@ -116,7 +116,7 @@ pub fn build(state_dir: &Path, missions: &[MissionRecord], since: DateTime<Utc>,
         out.push_str("\n### Memory\n");
         for (cwd, lines) in &memory {
             for line in lines {
-                out.push_str(&format!("- {}: {line}\n", cwd.display()));
+                out.push_str(&format!("- {}: {line}\n", meccha_sys::path::shown(&cwd)));
             }
         }
     }

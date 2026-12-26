@@ -154,10 +154,12 @@ impl Rule {
                 let expanded_spec = expand_tilde(spec);
                 let normalized_spec = expanded_spec.replace('\\', "/").trim_start_matches("./").to_string();
                 let stripped_spec = normalized_spec.strip_prefix('/').unwrap_or(&normalized_spec);
+                let same = |pattern: &str, path: &str| match meccha_sys::path::ANY_CASE {
+                    true => wildcard_match(&pattern.to_lowercase(), &path.to_lowercase()),
+                    false => wildcard_match(pattern, path),
+                };
                 candidates.iter().any(|candidate| {
-                    wildcard_match(&normalized_spec, candidate.trim_start_matches('/'))
-                        || wildcard_match(stripped_spec, candidate.trim_start_matches('/'))
-                        || wildcard_match(spec, candidate)
+                    same(&normalized_spec, candidate.trim_start_matches('/')) || same(stripped_spec, candidate.trim_start_matches('/')) || same(spec, candidate)
                 })
             }
             "WebFetch" => {
@@ -501,7 +503,7 @@ pub fn external_effects(tool: &str, input: &Value, cwd: &Path, inside: &dyn Fn(&
             effects.push(effect);
         }
     }
-    let outside = |path: &PathBuf| !inside(path) && !path.starts_with(std::env::temp_dir()) && !path.starts_with("/tmp");
+    let outside = |path: &PathBuf| !inside(path) && !project::in_temp(path);
     if reach.steps.iter().any(|step| step.deletes().iter().any(outside)) {
         effects.push("deletes files outside the project".to_string());
     }
@@ -787,8 +789,8 @@ pub fn init_scratch_dir(session_id: &str) -> Option<&'static Path> {
     if let Some(dir) = SCRATCH_DIR.get() {
         return Some(dir);
     }
-    let user = std::env::var("USER").unwrap_or_default();
-    let parent = std::env::temp_dir().join(format!("meccha-{}", if user.is_empty() { "user".into() } else { user }));
+    let user = std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" }).unwrap_or_default();
+    let parent = meccha_sys::path::temp_dirs()[0].join(format!("meccha-{}", if user.is_empty() { "user".into() } else { user }));
     let name: String = session_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
     if name.is_empty() {
         return None;
@@ -1438,7 +1440,7 @@ impl PermissionEngine {
         if named || granted {
             return None;
         }
-        Some(format!("{} is protected: {reason}", real.strip_prefix(&self.cwd).unwrap_or(&real).display()))
+        Some(format!("{} is protected: {reason}", meccha_sys::path::shown(real.strip_prefix(&self.cwd).unwrap_or(&real))))
     }
 
     /// Why a write a tool found while running (an AstGrep rewrite, an Lsp
@@ -1812,7 +1814,7 @@ const NO_PREFIX_TOOLS: &[&str] = &[
     "killall", "shutdown", "reboot", "bash", "sh", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "env",
     "xargs", "eval", "exec", "source", ".", "ssh", "scp", "rsync", "curl", "wget", "nohup", "time",
     "timeout", "watch", "nice", "strace", "node", "deno", "bun", "perl", "ruby", "php", "lua",
-    "osascript", "powershell", "pwsh", "cmd", "mv", "cp", "ln", "tee", "truncate", "shred", "find",
+    "osascript", "powershell", "pwsh", "cmd", "wsl", "start", "winpty", "mv", "cp", "ln", "tee", "truncate", "shred", "find",
     "git", "awk", "sed",
 ];
 
@@ -2163,7 +2165,7 @@ mod tests {
     #[test]
     fn sandbox_mode_runs_what_it_holds_and_asks_for_the_rest() {
         let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().canonicalize().unwrap();
+        let cwd = meccha_sys::path::canonicalize(&dir.path()).unwrap();
         let e = PermissionEngine::new(cwd.clone(), vec![], PermissionMode::Default, true, &Default::default(), &[], &[]);
         let bash = |command: &str| e.check("Bash", &json!({"command": command}));
         assert!(matches!(bash("make all"), Decision::Ask(_)) && e.sandbox().is_none());
@@ -2347,9 +2349,14 @@ mod tests {
         assert!(matches!(e.check("Bash", &json!({"command": "cargo test"})), Decision::Ask(_)));
     }
 
+    fn scratch() -> PathBuf {
+        let dir = "/tmp/meccha-u/s1";
+        if cfg!(windows) { resolve_user_path(dir, Path::new("/")) } else { dir.into() }
+    }
+
     #[test]
     fn writes_into_the_scratch_directory_never_ask() {
-        let e = engine(PermissionMode::Default).with_scratch(Some(Path::new("/tmp/meccha-u/s1")));
+        let e = engine(PermissionMode::Default).with_scratch(Some(&scratch()));
         assert_eq!(e.check("Write", &json!({"file_path": "/tmp/meccha-u/s1/probe.py"})), Decision::Allow);
         assert!(matches!(e.check("Write", &json!({"file_path": "/tmp/meccha-u/s1/../elsewhere.py"})), Decision::Ask(_)));
         assert!(matches!(e.check("Write", &json!({"file_path": "src/main.rs"})), Decision::Ask(_)));
@@ -2367,13 +2374,13 @@ mod tests {
         assert!(matches!(e.check("Bash", &json!({"command": "mkdir -p /tmp/meccha-u/s1/t /etc/x"})), Decision::Ask(_)));
         // Subagents share the scratch directory; plan mode stays read-only.
         assert_eq!(e.child(PermissionMode::Default).check("Write", &json!({"file_path": "/tmp/meccha-u/s1/a"})), Decision::Allow);
-        let plan = engine(PermissionMode::Plan).with_scratch(Some(Path::new("/tmp/meccha-u/s1")));
+        let plan = engine(PermissionMode::Plan).with_scratch(Some(&scratch()));
         assert!(matches!(plan.check("Write", &json!({"file_path": "/tmp/meccha-u/s1/a"})), Decision::Deny(_)));
     }
 
     #[test]
     fn a_variable_the_command_sets_is_judged_by_its_value() {
-        let e = engine(PermissionMode::Default).with_scratch(Some(Path::new("/tmp/meccha-u/s1")));
+        let e = engine(PermissionMode::Default).with_scratch(Some(&scratch()));
         let render = "cd cathedral && S=/tmp/meccha-u/s1 && timeout 600 blender -b --python gen.py -- --out $S/look/a.png > ${S}/look/a.log 2>&1 | grep -E 'WROTE|Error' | head";
         assert!(matches!(e.check("Bash", &json!({"command": render})), Decision::Ask(_)));
         e.remember_session("Bash", &json!({"command": render}));
@@ -2390,7 +2397,7 @@ mod tests {
 
     #[test]
     fn shell_writes_follow_where_the_command_cds_and_the_edit_grant() {
-        let e = engine(PermissionMode::Default).with_scratch(Some(Path::new("/tmp/meccha-u/s1")));
+        let e = engine(PermissionMode::Default).with_scratch(Some(&scratch()));
         // `cd scratch && cat > probe.py` writes into scratch.
         let probe = "cd /tmp/meccha-u/s1 && cat > probe.py <<'EOF'\nimport bpy\nEOF";
         assert_eq!(e.check("Bash", &json!({"command": probe})), Decision::Allow);

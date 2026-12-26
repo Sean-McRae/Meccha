@@ -271,12 +271,7 @@ impl Store {
         let mut all: BTreeMap<String, Value> = read(&path)?;
         if value.is_empty() { all.remove(key) } else { all.insert(key.into(), value.into()) };
         write(&path, &serde_json::to_string_pretty(&all).unwrap_or_default())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
-        }
-        Ok(())
+        meccha_sys::fs::try_make_private(&path).map_err(|e| e.to_string())
     }
 
     /// The plugins in use.
