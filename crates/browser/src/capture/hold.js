@@ -7,6 +7,8 @@
   const real = (f) => R.call(w, f), run = (t) => { now = q; q = []; while (now.length) { const [, f] = now.shift(); try { f(t); } catch (e) { w.reportError(e); } } };
   const me = {
     waiting: () => q.length,
+    // One frame of the page's own code, at `t`.
+    run,
     // What is laid around the page's own drawing now has to be there when the hold is gone.
     under: (lay) => { R = lay(R); own.requestAnimationFrame = { ...own.requestAnimationFrame, value: R }; },
     // A frame already on its way when the hold came is the first of the `n`, drawn by now or not.
