@@ -47,7 +47,7 @@ impl Pace {
 /// query itself is likely the problem.
 const MAX_WEAK: usize = 3;
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default)]
 pub struct Report {
     /// Results per backend, in chain order.
     pub lists: Vec<Vec<SearchHit>>,

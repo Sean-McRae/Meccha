@@ -28,7 +28,7 @@ waited for up to 2.5 s. If several match, nothing is done and you get the list.
 - Several steps at once: batch {steps: [{action, params}, ...]}. It stops at the first step that fails.
 - See it move (a game, an animation, a drag): play {steps: [{action: "key_hold", key: "ArrowUp", seconds: 2},
   {action: "key_press", key: "space"}], seconds?}. Same steps as batch, answered with a strip of timed pictures,
-  script errors and how often the page drew. key_down … key_up hold several keys at once.
+  script errors, how often the page drew, and what an evaluate or shot among the steps said. key_down … key_up hold several keys at once.
 - Wait: wait {for: "Payment received"}, wait {gone: "Loading"}, or {seconds}. Actions already wait for the
   page to come to rest, and say when a request is still open.
 

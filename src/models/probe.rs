@@ -14,7 +14,7 @@ pub const PROBE_TTL_SECS: i64 = 600;
 
 /// Raised when the probe asks something new, so an older cached answer is
 /// asked again instead of trusted.
-pub const PROBE_REV: u32 = 5;
+pub const PROBE_REV: u32 = 4;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -34,8 +34,6 @@ pub struct ProbedModel {
     /// Ways to say how much to think that the server says this model does
     /// not take (`provider::shape`): never sent, so never refused.
     pub refuses: Vec<String>,
-    /// The list says what the model can do in Anthropic's own form.
-    pub states: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -185,7 +183,6 @@ pub fn parse_model_list(body: &Value, report: &mut ProbeReport) {
             supported_parameters: strings("supported_parameters"),
             capabilities: strings("capabilities"),
             refuses: crate::provider::shape::stated_refusals(&item["capabilities"]),
-            states: item["capabilities"]["thinking"].is_object(),
         });
     }
     report.item_fields.sort();

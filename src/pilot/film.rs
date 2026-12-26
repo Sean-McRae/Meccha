@@ -50,6 +50,13 @@ fn key_name(key: &str) -> String {
     }
 }
 
+/// What the one step of a batch answered, beyond that it was done.
+fn answer_of(o: &Outcome) -> Option<String> {
+    let mut said = o.body.get("steps")?.get(0)?.as_object()?.clone();
+    said.retain(|k, v| !matches!(k.as_str(), "action" | "ok" | "error") && !v.is_null() && v != "see below");
+    (!said.is_empty()).then(|| Value::Object(said).to_string())
+}
+
 /// The size pictures are compared at to see which way they went.
 const SMALL: (u32, u32) = (160, 90);
 
@@ -214,6 +221,12 @@ impl Drive<'_> {
                 if ["key", "drag", "mouse", "scroll", "touch", "swipe"].iter().any(|w| step.action.contains(w)) {
                     acts.push((started, ended, name.clone()));
                 }
+                // What it asked of the page, by its time.
+                if !ACTS.contains(&step.action.as_str()) && !steps::RAW_STEPS.contains(&step.action.as_str()) {
+                    if let Some(said) = answer_of(&o) {
+                        notes.push(format!("{started:.1} s {name}: {said}"));
+                    }
+                }
                 done.push((started, ended, name));
                 if !o.ok {
                     let why = o.text();
@@ -235,6 +248,9 @@ impl Drive<'_> {
         let mut said = format!("Filmed {to:.1} s: {}", if what.is_empty() { "watched only" } else { &what });
         if let Some(rate) = rate {
             said.push_str(&format!(". The page drew {rate:.0} times a second"));
+        }
+        if let Some(words) = crate::browser::capture::shot::blurred(&page).await {
+            said.push_str(&format!(". In these pictures {words}"));
         }
         // What each control did, for a program that is steered.
         let spans: Vec<(String, Vec<Arc<String>>)> = acts.iter().take(12).map(|(a, b, name)| {

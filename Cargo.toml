@@ -5,7 +5,7 @@ default-members = [".", "crates/browser", "crates/compare", "crates/instrument",
 exclude = [".claude", ".meccha"]
 
 [workspace.package]
-version = "0.17.0"
+version = "0.15.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/Sean-McRae/Meccha"
