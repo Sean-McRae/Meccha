@@ -1,6 +1,8 @@
 //! The OS sandbox as commands meet it: `meccha __sandbox <policy> -- cmd`
 //! applies Landlock and seccomp, then execs the command.
 
+#![cfg(unix)]
+
 use serde_json::json;
 use std::process::Command;
 

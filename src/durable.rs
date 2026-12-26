@@ -44,26 +44,26 @@ fn write_all_checked(file: &mut std::fs::File, path: &Path, bytes: &[u8]) -> io:
 /// key is never briefly world-readable); `None` keeps the target's current
 /// permissions, or the default for a new file.
 pub fn write_atomic(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    use meccha_sys::fs as sys;
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let mode = mode.or_else(|| std::fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o7777));
+    let mode = mode.or_else(|| sys::mode(path));
     let temp = temp_path(path);
     let result = (|| {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         if let Some(mode) = mode {
-            options.mode(mode);
+            sys::with_mode(&mut options, mode);
         }
         let mut file = options.open(&temp)?;
         if let Some(mode) = mode {
             // The umask may have narrowed the mode given at creation.
-            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            sys::set_mode(&file, &temp, mode)?;
         }
         write_all_checked(&mut file, path, bytes)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&temp, path)
+        sys::replace(&temp, path)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
@@ -78,13 +78,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<
 /// Whether the file's last byte is something other than a newline (a writer
 /// died, or the disk filled, in the middle of a record).
 fn ends_mid_line(file: &std::fs::File) -> io::Result<bool> {
-    use std::os::unix::fs::FileExt as _;
     let len = file.metadata()?.len();
     if len == 0 {
         return Ok(false);
     }
     let mut last = [0u8; 1];
-    file.read_at(&mut last, len - 1)?;
+    meccha_sys::fs::read_at(file, &mut last, len - 1)?;
     Ok(last[0] != b'\n')
 }
 
@@ -154,7 +153,7 @@ pub mod inject {
     /// While the guard lives, every durable write under `dir` writes half of
     /// its bytes and then fails with `ENOSPC`.
     pub fn fail_writes_under(dir: &Path) -> Guard {
-        FAILING.lock().unwrap_or_else(|p| p.into_inner()).push((dir.to_path_buf(), libc::ENOSPC));
+        FAILING.lock().unwrap_or_else(|p| p.into_inner()).push((dir.to_path_buf(), meccha_sys::fs::DISK_FULL));
         ACTIVE.fetch_add(1, Ordering::SeqCst);
         Guard(dir.to_path_buf())
     }
@@ -181,14 +180,13 @@ mod tests {
         {
             let _full = inject::fail_writes_under(dir.path());
             let err = write_atomic(&path, b"{\"v\":2,\"long\":\"................\"}", None).unwrap_err();
-            assert_eq!(err.raw_os_error(), Some(libc::ENOSPC));
+            assert_eq!(err.raw_os_error(), Some(meccha_sys::fs::DISK_FULL));
         }
         assert_eq!(std::fs::read(&path).unwrap(), b"{\"v\":1}");
         let leftovers: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(leftovers.len(), 1, "{leftovers:?}");
-        use std::os::unix::fs::PermissionsExt as _;
         write_atomic(&path, b"{\"v\":3}", None).unwrap();
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "permissions are kept");
+        assert!(meccha_sys::fs::is_private(&path), "permissions are kept");
     }
 
     #[test]

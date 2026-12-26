@@ -7,6 +7,7 @@
 //! restarted and is no longer the job's parent. A job's exit is a wake-up
 //! condition; no tokens are spent while it runs.
 
+use meccha_sys::proc::SpawnGroup as _;
 use crate::tools::{AppState, BackgroundTask};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -91,11 +92,6 @@ pub fn state(record: &JobRecord) -> JobState {
     }
 }
 
-/// The wrapper: run the command in a login shell, then write its exit code
-/// atomically. The command and the path are passed as arguments, never
-/// spliced into the script.
-const WRAPPER: &str = r#"bash -lc "$1"; code=$?; printf '%s' "$code" > "$2.tmp" && mv -f "$2.tmp" "$2"; exit $code"#;
-
 /// Start `command` as a managed job: own process group, not stopped when
 /// Meccha exits, exit code recorded. Returns the child (its waiter keeps the
 /// in-process status current while this process lives) and the record. `run`
@@ -116,12 +112,8 @@ pub fn spawn_managed(
     let exit_file = jobs_dir(session_dir).join(format!("{id}.exit"));
     std::fs::create_dir_all(jobs_dir(session_dir))?;
     let _ = std::fs::remove_file(&exit_file);
-    let child = tokio::process::Command::new("bash")
-        .arg("-c")
-        .arg(WRAPPER)
-        .arg("meccha-job")
-        .arg(run.unwrap_or(command))
-        .arg(&exit_file)
+    let argv = meccha_sys::shell::run_recorded(run.unwrap_or(command), &exit_file);
+    let child = tokio::process::Command::from(meccha_sys::shell::command(&argv))
         .current_dir(cwd)
         .env("MECCHA", "1")
         .env("MECCHA_SESSION_ID", session_id)
@@ -130,10 +122,9 @@ pub fn spawn_managed(
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(err_file))
-        .process_group(0)
         // The job outlives the daemon: a restart must not take it down.
         .kill_on_drop(false)
-        .spawn()?;
+        .spawn_detached()?;
     let pid = child.id().unwrap_or(0) as i32;
     let record = JobRecord {
         id: id.to_string(),
@@ -227,7 +218,7 @@ pub fn reattach_report(session_dir: &Path, input: &Value) -> Option<String> {
         JobState::Running => format!(
             "Command started in the background.\nTask ID: {}\nOutput: {}\n(Reattached after a restart: still running as PID {}.) Register Wait with condition {{\"type\": \"job\", \"job\": \"{}\"}} to sleep until it ends, or check it with BashOutput.",
             record.id,
-            record.log.display(),
+            meccha_sys::path::shown(&record.log),
             record.pid,
             record.id
         ),
@@ -235,7 +226,7 @@ pub fn reattach_report(session_dir: &Path, input: &Value) -> Option<String> {
             "The background command {} {} while Meccha was restarting. Output: {}",
             record.id,
             other.label(),
-            record.log.display()
+            meccha_sys::path::shown(&record.log)
         ),
     })
 }

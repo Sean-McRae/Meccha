@@ -48,7 +48,7 @@ impl ProviderProblem {
     pub fn repl_step(&self) -> String {
         match self {
             ProviderProblem::NotConfigured => "/provider to connect one".to_string(),
-            ProviderProblem::MissingKey { env: Some(env) } => format!("/provider to add one, or export {env}"),
+            ProviderProblem::MissingKey { env: Some(env) } => format!("/provider to add one, or {} {env}", if cfg!(windows) { "set" } else { "export" }),
             ProviderProblem::MissingKey { env: None } => "/provider to add one".to_string(),
         }
     }
@@ -57,8 +57,9 @@ impl ProviderProblem {
     pub fn next_step(&self) -> String {
         match self {
             ProviderProblem::NotConfigured => {
-                "export ANTHROPIC_API_KEY, or run meccha config set-provider".to_string()
+                format!("{} ANTHROPIC_API_KEY, or run meccha config set-provider", if cfg!(windows) { "set" } else { "export" })
             }
+            ProviderProblem::MissingKey { env: Some(env) } if cfg!(windows) => format!("$env:{env} = \"…\""),
             ProviderProblem::MissingKey { env: Some(env) } => format!("export {env}=…"),
             ProviderProblem::MissingKey { env: None } => {
                 "meccha config set-provider --api-key-env <VAR>".to_string()

@@ -959,9 +959,7 @@ async fn run_shell(agent: &mut Agent, command: &str, echo: bool, color: bool) {
         return;
     }
     let ctx = agent.tool_context();
-    let child = tokio::process::Command::new("bash")
-        .arg("-lc")
-        .arg(command)
+    let child = tokio::process::Command::from(meccha_sys::shell::command(&meccha_sys::shell::run(command)))
         .current_dir(&ctx.cwd)
         .env("MECCHA", "1")
         .env("MECCHA_SESSION_ID", &ctx.session_id)
@@ -973,7 +971,7 @@ async fn run_shell(agent: &mut Agent, command: &str, echo: bool, color: bool) {
     let child = match child {
         Ok(child) => child,
         Err(err) => {
-            write_out(&result_block(&[theme::paint_hex(theme::ERROR, &format!("Could not start bash: {err}"), color)], color));
+            write_out(&result_block(&[theme::paint_hex(theme::ERROR, &format!("Could not start {}: {err}", meccha_sys::shell::name()), color)], color));
             return;
         }
     };
@@ -990,8 +988,8 @@ async fn run_shell(agent: &mut Agent, command: &str, echo: bool, color: bool) {
             return;
         }
     };
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let stdout = meccha_sys::term::decode(&output.stdout);
+    let stderr = meccha_sys::term::decode(&output.stderr);
     let saved = if stdout.len() + stderr.len() > SHELL_SAVE_CHARS {
         save_shell_output(&ctx.session_dir, &ctx.cwd, command, &stdout, &stderr)
     } else {

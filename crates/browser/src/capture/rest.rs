@@ -53,6 +53,22 @@ pub async fn rest(state: &Arc<DaemonState>) {
     asked.push((page, tokio::spawn(async move { drop(say(&to, 1).await) })));
 }
 
+/// Put `page` to rest for whoever moves its clock on (see [`super::drive`]);
+/// left alone after that, the next call wakes it. Whether it rests.
+pub(super) async fn lay(state: &Arc<DaemonState>, page: &Page) -> bool {
+    let rests = state.ext::<Rests>();
+    let mut asked = rests.asked.lock().await;
+    asked.retain(|(p, _)| p.target_id() != page.target_id());
+    asked.push((page.clone(), tokio::spawn(async {})));
+    say(page, 1).await.is_some_and(|v| v == 1)
+}
+
+/// The end of it.
+pub(super) async fn raise(state: &Arc<DaemonState>, page: &Page) {
+    state.ext::<Rests>().asked.lock().await.retain(|(p, _)| p.target_id() != page.target_id());
+    let _ = say(page, 0).await;
+}
+
 /// Until the focused page is at rest, if it was put there just now.
 pub(super) async fn asleep(state: &DaemonState) {
     let Some(target) = state.instance().and_then(|i| i.focused_target()) else { return };
@@ -79,7 +95,7 @@ pub async fn wake(state: &Arc<DaemonState>) -> Option<f64> {
     // Woken at once it may not have asked for its next frame yet: that it
     // draws no more is only found out by asking it for one.
     if waiting > 0.0 {
-        super::hold::draws(state, &target, true);
+        super::hold::draws(state, &target);
     }
     let mut been = rests.been.lock().unwrap();
     been.push((target, still::epoch_ms(), gone));
