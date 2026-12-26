@@ -47,13 +47,30 @@ fn file(config: &Path) -> PathBuf {
     config.join("machine.json")
 }
 
+fn read(dir: &Path) -> Machine {
+    std::fs::read(file(dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Where what was tried is kept for all sessions of this machine, whatever
+/// configuration they use.
+fn shared() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    std::env::var_os("MECCHA_MACHINE_DIR").map(PathBuf::from).or_else(|| Some(dirs::cache_dir()?.join("meccha")))
+}
+
 fn load(config: &Path) -> Machine {
-    std::fs::read(file(config)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let mut machine = read(config);
+    if let Some(dir) = shared() {
+        machine.tried.extend(read(&dir).tried);
+    }
+    machine
 }
 
 fn change<T>(config: &Path, with: impl FnOnce(&mut Machine) -> T) -> T {
     let _one = FILE.lock().unwrap_or_else(|p| p.into_inner());
-    let mut machine = load(config);
+    let mut machine = read(config);
     let out = with(&mut machine);
     if let Ok(text) = serde_json::to_vec_pretty(&machine) {
         let _ = crate::durable::write_atomic(&file(config), &text, Some(0o600));
@@ -78,18 +95,20 @@ struct Probe {
     name: &'static str,
     program: &'static str,
     daily: bool,
+    /// The memory it may take, in MB.
+    takes: u64,
     run: fn(&Path) -> String,
 }
 
 const PROBES: &[Probe] = &[
-    Probe { name: "Python", program: "python3", daily: true, run: python },
-    Probe { name: "Compilers", program: "", daily: true, run: compilers },
-    Probe { name: "ffmpeg", program: "ffmpeg", daily: false, run: ffmpeg },
-    Probe { name: "Fonts", program: "fc-list", daily: true, run: fonts },
-    Probe { name: "Sound", program: "", daily: true, run: sound },
-    Probe { name: "Ollama models", program: "ollama", daily: true, run: ollama },
+    Probe { name: "Python", program: "python3", daily: true, takes: 200, run: python },
+    Probe { name: "Compilers", program: "", daily: true, takes: 500, run: compilers },
+    Probe { name: "ffmpeg", program: "ffmpeg", daily: false, takes: 500, run: ffmpeg },
+    Probe { name: "Fonts", program: "fc-list", daily: true, takes: 50, run: fonts },
+    Probe { name: "Sound", program: "", daily: true, takes: 50, run: sound },
+    Probe { name: "Ollama models", program: "ollama", daily: true, takes: 50, run: ollama },
     // The slowest last.
-    Probe { name: "Blender", program: "blender", daily: false, run: blender },
+    Probe { name: "Blender", program: "blender", daily: false, takes: 1500, run: blender },
 ];
 
 fn find(program: &str) -> Option<PathBuf> {
@@ -112,7 +131,10 @@ fn identity(probe: &Probe) -> Option<String> {
         let path = find(probe.program)?;
         let path = meccha_sys::path::canonicalize(&path).unwrap_or(path);
         let meta = std::fs::metadata(&path).ok()?;
-        let changed = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        // A small one is a script that starts another program, and may be
+        // written anew with the same words.
+        let same = if meta.len() < 65_536 { std::fs::read(&path).ok().map(|b| crate::memory::content_hash(&b)) } else { None };
+        let changed = same.unwrap_or_else(|| meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs()).to_string());
         of.push_str(&format!(" {} {} {changed}", path.display(), meta.len()));
     }
     Some(of)
@@ -144,6 +166,33 @@ fn run(dir: &Path, program: &str, args: &[&str], most: Duration) -> (bool, Durat
         }
     };
     (well, began.elapsed(), std::fs::read(&out).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default())
+}
+
+/// Where a program is that a plugin names, if it is here.
+pub fn place(program: &str) -> Option<PathBuf> {
+    let on = |name: &str| if cfg!(windows) || name.contains(std::path::is_separator) { meccha_sys::path::find_program(name) } else { find(name) };
+    // `python3` is `python` on Windows.
+    on(program).or_else(|| on(program.trim_end_matches(|c: char| c.is_ascii_digit())))
+}
+
+/// The version of a program that is here, as it says itself (empty when it
+/// says none); nothing when it is not here. Each is asked once.
+pub fn version(program: &str) -> Option<String> {
+    static KNOWN: Mutex<std::collections::BTreeMap<String, Option<String>>> = Mutex::new(std::collections::BTreeMap::new());
+    if let Some(known) = KNOWN.lock().unwrap().get(program) {
+        return known.clone();
+    }
+    let version = place(program).map(|path| {
+        let dir = std::env::temp_dir().join(format!("meccha-version-{}", uuid::Uuid::new_v4().simple()));
+        if std::fs::create_dir(&dir).is_err() {
+            return String::new();
+        }
+        let (_, _, said) = run(&dir, &path.to_string_lossy(), &["--version"], SHORT);
+        let _ = std::fs::remove_dir_all(&dir);
+        said.split(|c: char| c.is_whitespace() || c == ',').map(|w| w.trim_start_matches(|c: char| !c.is_ascii_digit())).map(|w| w.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect::<String>()).find(|w| w.trim_end_matches('.').contains('.')).unwrap_or_default().trim_end_matches('.').to_string()
+    });
+    KNOWN.lock().unwrap().insert(program.into(), version.clone());
+    version
 }
 
 /// The line that says why, from what a program printed.
@@ -315,15 +364,31 @@ pub fn find_out(ctx: &ToolContext) {
     if cfg!(test) || BUSY.swap(true, Ordering::SeqCst) {
         return;
     }
-    let config = ctx.config_dir.clone();
+    let place = shared().unwrap_or_else(|| ctx.config_dir.clone());
     std::thread::spawn(move || {
-        try_all(&config);
+        try_all(&place);
         BUSY.store(false, Ordering::SeqCst);
     });
 }
 
+/// Whether trying something leaves the work beside it enough: three times
+/// what it may take is free. Where the system does not say, it is tried.
+fn roomy(takes: u64, free: Option<u64>) -> bool {
+    free.is_none_or(|free| free >= takes * 3 << 20)
+}
+
+/// One process of the machine tries; the others go on without, and read what
+/// it found as soon as it is there.
 fn try_all(config: &Path) {
-    let kept = load(config);
+    let open = |path: PathBuf| std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).ok();
+    let lock = std::fs::create_dir_all(config).ok().and_then(|_| open(config.join("trying.lock")));
+    let Some(_one) = lock.filter(|f| meccha_sys::fs::try_lock(f).is_ok()) else { return };
+    // Sessions that each have a home of their own still share the memory.
+    let everywhere = if cfg!(test) { None } else { open("/dev/shm/meccha-trying.lock".into()) };
+    if everywhere.as_ref().is_some_and(|f| meccha_sys::fs::try_lock(f).is_err()) {
+        return;
+    }
+    let kept = read(config);
     let place = config.join(format!("trying-{}", std::process::id()));
     if std::fs::create_dir_all(&place).is_err() {
         return;
@@ -332,6 +397,9 @@ fn try_all(config: &Path) {
     for probe in PROBES {
         let Some(of) = identity(probe) else { continue };
         if kept.tried.get(probe.name).is_some_and(|f| f.of == of || f.of == today()) {
+            continue;
+        }
+        if !roomy(probe.takes, crate::tools::free_memory()) {
             continue;
         }
         let dir = place.join(probe.name.replace(' ', "-"));
@@ -411,6 +479,16 @@ pub fn note_failure(ctx: &ToolContext, command: &str, output: &str) -> Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_are_tried_by_one_session_and_with_room_beside_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = std::fs::File::create(dir.path().join("trying.lock")).unwrap();
+        meccha_sys::fs::try_lock(&other).unwrap();
+        try_all(dir.path());
+        assert!(!file(dir.path()).exists(), "another one is at it");
+        assert!(roomy(1500, Some(5 << 30)) && !roomy(1500, Some(4 << 30)) && roomy(1500, None));
+    }
 
     #[test]
     fn a_failure_of_the_machine_is_known_in_the_next_session() {
