@@ -44,7 +44,7 @@ impl Render {
             merge_user_turns: false,
             text_calls: false,
             images,
-            older_image_tokens: usize::MAX,
+            older_image_tokens: super::OLDER_IMAGE_TOKENS,
             stale_thinking: Default::default(),
             refused_images: Default::default(),
             blocked_fields: Vec::new(),
@@ -67,7 +67,7 @@ impl Render {
             merge_user_turns: p.messages.merge_user_turns,
             text_calls: p.calls.mode == crate::models::CallMode::Text,
             images,
-            older_image_tokens: if registry.is_rejected(super::MANY_IMAGES) { 0 } else { p.limits.window() / 16 },
+            older_image_tokens: if registry.is_rejected(super::MANY_IMAGES) { 0 } else { (p.limits.window() / 16).min(super::OLDER_IMAGE_TOKENS) },
             stale_thinking: registry.stale_thinking(),
             refused_images: registry.refused_pictures(),
             blocked_fields: blocked,
@@ -276,10 +276,16 @@ pub fn shape_body(
     });
     if let Some(patch) = &patch {
         merge_patch(body, patch);
-        // Thinking may not have more room than the whole reply.
+        // Thinking may not have more room than the whole reply. As much as
+        // there is leaves a quarter for what the thought comes to.
         let room = body["max_tokens"].as_u64().unwrap_or(u64::MAX);
         if body["thinking"]["budget_tokens"].as_u64().is_some_and(|b| b >= room) {
-            body.as_object_mut().map(|m| m.remove("thinking"));
+            let most = room - room / 4;
+            if effort == Some(crate::models::Effort::Max) && most >= 1_024 {
+                body["thinking"]["budget_tokens"] = json!(most);
+            } else {
+                body.as_object_mut().map(|m| m.remove("thinking"));
+            }
         }
         for key in patch.as_object().map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default() {
             if !resolved.user_set(&format!("effort.levels.{}", effort.map(|e| e.as_str()).unwrap_or(""))) {
@@ -588,13 +594,18 @@ mod tests {
         assert!(side(house, Protocol::Openai, 4_000, Some(Effort::Low)).get("thinking").is_none());
         assert_eq!(side("https://api.anthropic.com", Protocol::Anthropic, 4_000, Some(Effort::Low))["thinking"], json!({"type": "adaptive"}));
         assert!(side("https://api.anthropic.com", Protocol::Anthropic, 4_000, None).get("thinking").is_none());
-        // A step after a result; a first answer and a chosen effort are left alone.
-        let effort = |url: &str, chosen: Option<&str>| {
-            let config = ProviderConfig { base_url: url.into(), effort: chosen.map(str::to_string), ..ProviderConfig::default() };
+        // A step after a result is asked to think, for models that do so only
+        // then, with all the room there is; a first answer and a chosen
+        // effort are left alone.
+        let most = |max_tokens| side(house, Protocol::Anthropic, max_tokens, Some(Effort::Max)).get("thinking").cloned();
+        assert_eq!((most(32_768), most(1_000)), (Some(json!({"type": "enabled", "budget_tokens": 24_576})), None));
+        let effort = |url: &str, chosen: Option<&str>, says: Value| {
+            let config = ProviderConfig { base_url: url.into(), effort: chosen.map(str::to_string), profile: Some(says), ..ProviderConfig::default() };
             Registry::with_user(&config, vec![], vec![]).build("m", None, None).profile.effort
         };
-        assert_eq!(effort(house, None).step(true), Some(Effort::Medium));
-        assert_eq!((effort(house, None).step(false), effort(house, Some("high")).step(true), effort("https://api.anthropic.com", None).step(true)), (None, None, None));
+        let medium = json!({"effort": {"steps": "medium"}});
+        assert_eq!((effort(house, None, json!({})).step(true), effort("https://api.anthropic.com", None, json!({})).step(true)), (Some(Effort::Max), None));
+        assert_eq!((effort(house, None, medium.clone()).step(true), effort(house, None, medium.clone()).step(false), effort(house, Some("high"), medium).step(true)), (Some(Effort::Medium), None, None));
     }
 
     #[test]

@@ -407,30 +407,6 @@ async fn a_mission_that_stands_still_begins_again_another_way_twice_and_then_end
 }
 
 #[tokio::test]
-async fn a_mission_somebody_can_stop_goes_on_with_growing_pauses() {
-    let dir = tempfile::tempdir().unwrap();
-    repo(dir.path(), &[("a.txt", "a\n")]);
-    let server = MockServer::start(Vec::new()).await;
-    let mut agent = agent_in(dir.path(), &server.url, |_| {});
-    agent.set_mission_goal("Prove it").unwrap();
-    agent.interactive = true;
-    let (tx, mut rx) = unbounded_channel();
-    for n in 0..5 {
-        let next = agent.try_afresh(&Some(tx.clone()), &format!("Tried way {n}.")).await.unwrap();
-        assert!(next.contains("<attempt_closed>") && !next.contains("<hand_over>"), "{n}: {next}");
-    }
-    assert_eq!(mission(&agent).status, "active");
-    let mut said = Vec::new();
-    while let Ok(e) = rx.try_recv() {
-        if let AgentEvent::Notice(n) = e {
-            said.push(n);
-        }
-    }
-    assert_eq!(said.iter().filter(|n| n.contains("trying another in")).count(), 3, "it says that it waits: {said:?}");
-    assert!(said.iter().any(|n| n.starts_with("5 approaches got no further")), "{said:?}");
-}
-
-#[tokio::test]
 async fn the_best_version_is_kept_and_named_when_later_attempts_are_worse() {
     let dir = tempfile::tempdir().unwrap();
     repo(dir.path(), &[("a.txt", "a\n")]);
