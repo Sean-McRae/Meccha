@@ -112,3 +112,31 @@ fn a_managed_job_is_held_by_the_same_sandbox() {
     assert_eq!(std::fs::read_to_string(work.path().join("ok.txt")).unwrap(), "it's a 'quoted' $HOME");
     assert!(!outside.path().join("no.txt").exists());
 }
+
+#[test]
+fn files_that_run_by_themselves_are_read_only_in_a_writable_folder() {
+    let can = Command::new(env!("CARGO_BIN_EXE_meccha")).args(["__sandbox", "can-hold"]).status().unwrap().success();
+    if !landlock() || !can {
+        eprintln!("skipped: no user namespaces here");
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let at = |name: &str| work.path().join(name);
+    std::fs::create_dir_all(at(".git/hooks")).unwrap();
+    std::fs::write(at("MECCHA.md"), "mine").unwrap();
+    std::fs::write(at(".git/config"), "[core]").unwrap();
+    let mut p = policy("WorkspaceWrite", "Off", &[work.path()]);
+    p["held"] = json!([at(".git/hooks"), at(".git/config"), at("MECCHA.md")]);
+    p["pinned"] = json!([at(".git")]);
+    for attempt in [
+        "echo x > MECCHA.md", "echo x > .git/hooks/pre-push", "cp /etc/hostname .git/config", "rm MECCHA.md", "mv MECCHA.md x", "mv .git .old", "rm -rf .git/hooks", "ln -f /etc/hostname MECCHA.md", "umount MECCHA.md",
+        "echo x > /proc/$PPID/root$PWD/MECCHA.md", "python3 -c 'open(\"MECCHA.md\",\"w\")'", "sed -i s/mine/x/ MECCHA.md",
+    ] {
+        let out = run(&p, &format!("cd {} && {attempt}", work.path().display()));
+        assert!(!out.status.success(), "{attempt}");
+        assert_eq!(std::fs::read_to_string(at("MECCHA.md")).unwrap(), "mine", "{attempt}");
+        assert!(at(".git/hooks").is_dir() && std::fs::read_dir(at(".git/hooks")).unwrap().count() == 0, "{attempt}");
+    }
+    let out = run(&p, &format!("cd {} && echo x > other && echo y > .git/index && mkdir .git/refs && cat MECCHA.md && test $(id -u) = {}", work.path().display(), unsafe { libc::getuid() }));
+    assert!(out.status.success() && at("other").exists() && at(".git/refs").exists(), "{}", String::from_utf8_lossy(&out.stderr));
+}
