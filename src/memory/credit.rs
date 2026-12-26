@@ -412,6 +412,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_turn_whose_checks_settle_is_credited_to_what_was_in_context_and_the_prompt_stays_the_same() {
+        if crate::bench::test_support::no_make() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path();
         std::fs::write(cwd.join("Makefile"), "test:\n\t@test -f ok\n").unwrap();

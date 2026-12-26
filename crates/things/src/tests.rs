@@ -306,6 +306,12 @@ fn files_named_inside_are_opened_only_where_they_may_be() {
         std::os::unix::fs::symlink(own.join("denied.png"), own.join("other.png")).unwrap();
         names.extend([("link.png".into(), Some("lies outside")), ("up/secret.png".into(), Some("lies outside")), ("other.png".into(), Some("not allowed"))]);
     }
+    // Links to folders that everybody may make.
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).args([own.join("up"), dir.0.clone()]).output().unwrap();
+        names.extend([("up/secret.png".into(), Some("lies outside")), (r"\\host\share\a.png".into(), Some("an address"))]);
+    }
     let options = Options { may_open: Some(std::sync::Arc::new(|p: &Path| !p.ends_with("denied.png"))), ..Options::default() };
     let part = [("Box", block([0.0; 3], [1.0; 3]))];
     let told = |file: &Path, options: &Options| load::load(file, options).map_or_else(|e| e, |s| s.notes.join(" "));

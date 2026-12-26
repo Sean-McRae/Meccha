@@ -419,12 +419,7 @@ fn ensure_private(path: &Path) {
         let _ = fs::create_dir_all(parent);
     }
     let mut options = fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
+    meccha_sys::fs::private(options.create(true).append(true));
     if options.open(path).is_err() {
         return;
     }

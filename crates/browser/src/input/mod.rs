@@ -3,7 +3,7 @@
 //!
 //! | Module | The contract |
 //! |---|---|
-//! | [`keys`] | `KEY_MAP`, `_PUNCT_CODE`, `_vk_for`, `_dom_key`, `_raw_key`, `valid_keys`, `_space_from_last_release`, `_adaptive_hold_s`, `key_press`, `type_paced`, `key_hold`, `key_down`, `key_up` |
+//! | [`keys`] | `KEY_MAP`, `_PUNCT_CODE`, `_vk_for`, `_dom_key`, `_raw_key`, `valid_keys`, `_space_from_last_release`, `key_press`, `type_paced`, `key_hold`, `key_down`, `key_up` |
 //! | [`windmouse`] | `_wind_mouse_path` and its constants (seedable generator) |
 //! | [`mouse`] | `MOD_BITS`, `BUTTON_BITS`, `_combined_mods`, `_move_to`, `mouse_move/click/down/up/drag`, `drag_native`, `mouse_hold`, `mouse_wheel` |
 //! | [`touch`] | `touch_tap`, `touch_swipe` |

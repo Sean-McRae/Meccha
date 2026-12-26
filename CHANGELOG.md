@@ -2,6 +2,56 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.18.0 (2026-12-26)
+
+### A line that breaks
+- A server that shows signs of life while it works (pings, empty comments) and then goes silent is asked again after about 2 minutes, not after 30. A server that never shows any keeps the 30 minutes, because it may still be thinking. What a server does is learned from its replies and kept for a day.
+- A connection that vanished without a goodbye is noticed after about 3 minutes, also with a silent server: its machine is asked whether the connection still stands.
+- What had arrived of a reply when the line broke is no longer thrown away. Whole calls run, a long text goes on where it stopped, and the lines of a long file are kept beside the session.
+
+### Looking at a page that moves
+- A `wait` between other steps lasts as long as asked. Before, parts of a second were rounded away: a key pressed, held for half a second and let go was let go at once, in `batch` and in `play`, and a game seemed not to answer. A wait for a text to come or go also works in a `fast` batch.
+- A picture of a moving page shows the page as it stands, after everything done on it. Before, a moving page on this computer that nobody had clicked was shown as a copy, in which Meccha ran its own changes again; making it could take many seconds. A copy is now used only when a certain moment is asked for, and the picture says so. If that moment cannot be had, for example because the page was clicked, Meccha shows the page as it stands and says why.
+- With a picture of a moving page Meccha is told what could mislead it: that it is one moment of a moving page; that a page draws coarser than the screen, which pages often do by themselves on a slow machine, so blur need not be a fault of the work; and, where Meccha could see it, when a canvas (a drawing area) is empty because its size was set after the last drawing.
+- `play` on a page that draws too slowly for this machine now goes by the page's own clock: a key held for two seconds is held for two seconds of the game, however long that takes to draw. The answer says so, gives the time of every key, and shows the pictures and values asked for in between. What nobody looks at is not drawn. Pages that draw quickly are played in real time as before.
+- Known limits of that: sound, workers and timers set before `play` go by real time. A page with a video or sound playing, one that somebody watches, or one that is not of this computer is played in real time, and the answer says why. A page that reads its own picture back in every frame has to be drawn whole, which can take many minutes for a long play. A key pressed and let go in two separate steps (`key_down`, `key_up`) is held a little too long, in one test 1.63 seconds instead of 1.5; `key_hold` and `key_press` are not affected.
+- When Meccha changes a picture or a page of a document that was there before the session, it is now shown what changed.
+
+### The browser
+- `wait_for_visual_change` sees what moves. It compared the average colour of a region, so a figure moving across it was reported as "no change". It now compares point by point, says how much of the region changed and where, and watches a named element whole instead of one point in its middle.
+- `wait` with `still: true` waits until nothing moves any more, on the page or in a part of it, and says how long it was at rest. On a page that never rests it ends at its limit and says so.
+- `stream` and `screencast` are gone from the `Browser` tool. They were named in it but never connected, so every call was refused. What they were meant for is done by `play`, `shot`, `diff`, `js` and `wait_for_visual_change`.
+- A file to upload can be named by its path from the working folder, as everywhere else in Meccha. Before, only its whole path worked, and the refusal advised something nobody using Meccha can do.
+- When Chrome refuses a file of a page, Meccha is told why in Chrome's own words, not only ERR_FAILED.
+- A page of this computer that draws in 3D (WebGL) and does not check itself whether that worked now tells its faults: when a shader does not compile, the compiler's words with the source line they mean; when a program does not link, the linker's words; when the browser took away a drawing context because the page has too many, the browser's own sentence. It stands among the errors the page reported, once, until something changes.
+- Known limits of that: a drawing context lost for another reason (for example a graphics crash) is not told. On a page with such a fault, fetching the words holds the page up for about one to two seconds, once per fault.
+
+### Tools
+- `Terminal` called by its name is `Terminal`, also before the model has loaded it. Before, the call ran as a plain shell command, because other tools call theirs `terminal`.
+
+### Windows
+- Meccha builds and runs natively on Windows 10 and 11 (x86_64), without WSL: the terminal, the agent and its tools, the browser, the daemon with its jobs, updates.
+- Commands run in Git Bash where Git for Windows is installed, else in PowerShell, and the model is told which. `MECCHA_SHELL` chooses another. A stopped command takes everything it started with it.
+- Permissions know drive letters, backslashes, short names, capitals and PowerShell. A path on another computer is not looked at by itself, because Windows would log in there. A protected file is known under a second name (a hard link) too. With PowerShell more commands ask.
+- On Windows Chrome decides itself whether the graphics card draws, as your own Chrome does. A card it distrusts is used only with `MECCHA_BROWSER_GRAPHICS=card`. Forced to it on a machine without a real card, it took up to a second for a picture of a page at rest.
+- Not there yet: `sandbox` mode (it is left out, and commands ask) and voice input.
+
+### Several agents at work
+- With more agents than may talk to the model at once, a finished command no longer lies unread while the others work on. An agent that had handed on its place during a command got it back only when another had to wait itself; in one session that took 37 minutes. Now agents take turns between two requests, more seldom where the server would have to read a long prompt again. Without a person at the prompt the main agent hands on its place during long commands too.
+- When a helper ends while a command of its still runs, the one who sent it hears how the command ended. Before, nobody did.
+
+### Waiting for work in the background
+- Meccha can wait for everything that goes on in the background. `Wait` refused a command that Meccha itself had moved there because it took long, and outside of missions every other one too, so the model had to find another way.
+- A mission asleep on such a command wakes when it ends, and also when nothing is known of it after a restart.
+
+### Meccha looks at documents the way you do
+- Ask about a Word, PowerPoint, Excel or PDF file and the model can see its pages as pictures, not only read the words in them. Nothing has to be installed besides the browser Meccha uses.
+- Where Word, PowerPoint or Excel is on the machine, their own drawing is used (15 to 24 seconds a file, one of each tried). Without them Meccha draws the file itself, and the answer says so and names fonts that are missing. 20 files, 15 of them Microsoft's templates, were held against Office's own drawing: close page by page, but lines and pages can end elsewhere.
+- PDF pages no longer need `pdftoppm`; it is still used where it is installed. A part of a page can be shown larger.
+- When a model looks at several files in one step it now gets all the pictures, up to about a quarter of what it can hold. Before, only the newest few reached it.
+- Helpers that only look things up share one browser of their own, apart from yours and signed in nowhere. Each has its own place in it and does not see the cookies of the others. When memory is too short to open that browser, a helper waits for room and is told so, instead of losing the browser.
+- Not there yet: SmartArt is a grey box with its words, 3D charts are drawn flat. Not tried: Windows without WSL, Mac, LibreOffice, password-protected files.
+
 ## v0.17.1 (2026-12-26)
 
 ### Web pages that move

@@ -629,6 +629,7 @@ mod tests {
         let repo = dir.path();
         let g = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(repo).output().unwrap().status.success(), "{args:?}");
         g(&["init", "-q"]);
+        g(&["config", "core.autocrlf", "false"]);
         std::fs::write(repo.join("a.txt"), "one\n").unwrap();
         g(&["add", "."]);
         g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);

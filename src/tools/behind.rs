@@ -27,6 +27,8 @@ pub struct Going {
     /// The model has seen how it ended.
     pub told: AtomicBool,
     pub progress: Mutex<Progress>,
+    /// The agent that waited for it.
+    pub owner: std::sync::OnceLock<String>,
 }
 
 impl Going {
@@ -134,6 +136,7 @@ fn notice(task: &BackgroundTask, status: &str, text: &str) -> String {
 pub fn look_after(ctx: &ToolContext, task: &BackgroundTask, reads: bool, began: Instant) {
     let (ctx, task) = (ctx.clone(), task.clone());
     task.going.moved.store(true, Ordering::SeqCst);
+    let _ = task.going.owner.set(ctx.session_id.clone());
     tokio::spawn(async move {
         let what = first_words(&task.command);
         let (mut warned, mut turns) = (false, 0u32);
@@ -151,7 +154,7 @@ pub fn look_after(ctx: &ToolContext, task: &BackgroundTask, reads: bool, began: 
                 if let (false, Some(needs), Some(left)) = (warned, task.going.left(), left) {
                     if needs > left {
                         warned = true;
-                        super::registry::post_notice(&ctx.session_id, notice(&task, "running", &format!("`{what}` will not be done in time: {}, and {} are left. Stop it and choose what fits, or keep what it has made by then.", task.going.text().unwrap_or_default(), clock::say(left))));
+                        super::registry::post_notice(&ctx.state.hears(&ctx.session_id), notice(&task, "running", &format!("`{what}` will not be done in time: {}, and {} are left. Stop it and choose what fits, or keep what it has made by then.", task.going.text().unwrap_or_default(), clock::say(left))));
                     }
                 }
             }
@@ -168,7 +171,7 @@ pub fn look_after(ctx: &ToolContext, task: &BackgroundTask, reads: bool, began: 
         }
         let shown = if tail.trim().is_empty() { "(it printed nothing)" } else { tail.trim_end() };
         let chance = chance.map(|c| format!("\n{c}")).unwrap_or_default();
-        super::registry::post_notice(&ctx.session_id, notice(&task, &status, &format!("`{what}` has ended ({status}) after {}. The end of its output ({}):\n{shown}{chance}", clock::say(took), task.output_path.display())));
+        super::registry::post_notice(&ctx.state.hears(&ctx.session_id), notice(&task, &status, &format!("`{what}` has ended ({status}) after {}. The end of its output ({}):\n{shown}{chance}", clock::say(took), task.output_path.display())));
     });
 }
 
@@ -193,6 +196,7 @@ where
     let Ok((id, output_path)) = new_task(ctx) else { return work.await };
     let _ = std::fs::write(&output_path, "");
     going.moved.store(true, Ordering::SeqCst);
+    let _ = going.owner.set(ctx.session_id.clone());
     let task = BackgroundTask {
         id: id.clone(),
         command: what.to_string(),
@@ -224,7 +228,7 @@ where
             *shown = status.into();
         }
         if !going.told.swap(true, Ordering::SeqCst) {
-            super::registry::post_notice(&ctx.session_id, notice(&task, status, &format!("{} after {}:\n{}", task.command, clock::say(began.elapsed()), shown(&done.output, &task.output_path))));
+            super::registry::post_notice(&ctx.state.hears(&ctx.session_id), notice(&task, status, &format!("{} after {}:\n{}", task.command, clock::say(began.elapsed()), shown(&done.output, &task.output_path))));
         }
     });
     told
@@ -233,11 +237,13 @@ where
 /// What still runs of the work, for the moment the model wants to end it:
 /// once for each. With a person at the prompt a command the model put in the
 /// background goes on after the answer. Where the process ends with the
-/// answer (`ends_too`) it would end as well, unless it is to be kept.
+/// answer (`ends_too`) it would end as well, unless it is to be kept. What
+/// another agent waits for is that agent's.
 pub fn still_running(ctx: &ToolContext, ends_too: bool) -> Vec<String> {
     let tasks: Vec<BackgroundTask> = ctx.state.background.lock().unwrap().values().filter(|t| t.status.lock().unwrap().as_str() == "running").cloned().collect();
     let kept = |t: &BackgroundTask| t.child.lock().unwrap().as_ref().and_then(|c| c.id()).is_some_and(|pid| crate::tools::shell::kept(pid as i32));
-    let news = tasks.iter().filter_map(|t| {
+    let own = |t: &&BackgroundTask| t.going.owner.get().is_none_or(|o| ctx.state.hears(o) == ctx.session_id);
+    let news = tasks.iter().filter(own).filter_map(|t| {
         let moved = t.going.moved.load(Ordering::SeqCst);
         (moved || ends_too && !kept(t)).then(|| {
             let ends = if ends_too { " It ends with this run." } else { "" };
@@ -309,6 +315,42 @@ mod tests {
         assert!(seen.output.contains("exited 0") && seen.output.contains("done"), "{}", seen.output);
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert_eq!(take_notices("long-1"), Vec::<String>::new());
+    }
+
+    /// Helpers share one list of commands. Each hears of its own, and of
+    /// those of a helper that is done the one who sent it.
+    #[tokio::test]
+    async fn the_command_of_a_helper_that_is_done_is_told_to_its_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second, parent) = ("long-first", "long-second", "long-parent");
+        let ctx = context(dir.path(), first);
+        for id in [first, second] {
+            ctx.state.start_subagent(crate::tools::SubagentRecord {
+                id: id.into(),
+                agent_type: "general-purpose".into(),
+                description: String::new(),
+                model: String::new(),
+                parent_id: parent.into(),
+                status: "running".into(),
+                started_at: chrono::Utc::now().to_rfc3339(),
+                duration_ms: 0,
+                turns: 0,
+                tool_calls: 0,
+                thinking: String::new(),
+                report: String::new(),
+                entries: Vec::new(),
+                prompt: String::new(),
+                session_dir: String::new(),
+            });
+        }
+        known(&ctx, "sleep 4; echo whole");
+        execute_tool(&ctx, "Bash", &json!({"command": "sleep 4; echo whole"})).await;
+        let runs_for = |who: &str| still_running(&ToolContext { session_id: who.into(), ..ctx.clone() }, false).len();
+        assert_eq!((runs_for(first), runs_for(second), runs_for(parent)), (1, 0, 0));
+        ctx.state.finish_subagent(first, "completed", String::new(), 0, 1);
+        assert_eq!((runs_for(second), runs_for(parent)), (0, 1));
+        let said = told(parent).await;
+        assert!(said.contains("has ended (exited 0)") && said.contains("whole"), "{said}");
     }
 
     #[tokio::test]

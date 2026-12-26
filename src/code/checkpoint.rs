@@ -206,7 +206,7 @@ fn snapshot_diff(ctx: &ToolContext, name: &str, file: Option<&PathBuf>) -> ToolO
         Ok(c) => c,
         Err(err) => return ToolOutcome::err(err),
     };
-    let relative = file.map(|p| p.strip_prefix(&ctx.cwd).unwrap_or(p).display().to_string());
+    let relative = file.map(|p| meccha_sys::path::shown(p.strip_prefix(&ctx.cwd).unwrap_or(p)));
     match crate::snapshot::changes_since(&ctx.session_dir, &ctx.cwd, &commit, relative.as_deref()) {
         Ok(text) if text.trim().is_empty() => ToolOutcome::ok(format!("No changes since `{name}`.")),
         Ok(text) => ToolOutcome::ok(format!("Changes since `{name}`:\n{}", text.trim_end())),
