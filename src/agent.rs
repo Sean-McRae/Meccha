@@ -364,6 +364,15 @@ pub struct Agent {
     /// Seconds the older pictures have taken on the line since the history
     /// was last rewritten.
     carried: f64,
+    /// How much of the last request went out only when it was due.
+    late: f64,
+    /// Tokens a second the server read in an earlier run of this session.
+    read_before: Option<f64>,
+    /// The history was made ready for a server that has forgotten it, and
+    /// nothing was sent since.
+    made_ready: bool,
+    /// What of [`kept`] is on disk.
+    kept: kept::Saved,
     /// Pictures that were put away or made smaller, and how much longer than
     /// at first they stay since the model looked at one of them again.
     put_away: std::collections::HashSet<u64>,
@@ -978,6 +987,10 @@ impl Agent {
             shown: Default::default(),
             outputs_go_soon: false,
             carried: 0.0,
+            late: 1.0,
+            read_before: None,
+            made_ready: false,
+            kept: Default::default(),
             put_away: Default::default(),
             wanted_again: 1.0,
             streamed_reply: Default::default(),
@@ -1194,7 +1207,7 @@ impl Agent {
             self.history_rewritten_keeping(Keep::Most, crate::tools::picture::room() / 2);
             self.save_rewritten_history();
         }
-        if let (Some(line), Some(reading)) = (crate::tools::picture::pace(&self.runtime.provider.config.base_url), self.reading_speed()) {
+        if let Some((line, reading)) = self.measured_way() {
             self.weigh_pictures_at(line, reading);
         }
     }
@@ -1206,17 +1219,45 @@ impl Agent {
                 self.wanted_again = (self.wanted_again * 2.0).min(64.0);
             }
         }
-        // A new look: the model asks for it, the picture goes out and is read.
-        let look = 2.0 + crate::tools::picture::room_on(Some(line)) as f64 / line + 2_000.0 / reading;
-        let small = crate::tools::picture::room_on(Some(line)) / 2;
-        let worth = || Keep::Worth((look * self.wanted_again * line) as usize);
-        let older = self.runtime.provider.older_pictures(&self.model, &self.messages, &worth(), small) as f64 / line;
+        let (worth, small) = self.worth_of_pictures(line, reading);
+        let older = self.older_pictures_take(line, reading);
         self.carried += older;
         if older > 0.0 && self.carried >= self.estimate_request_tokens() as f64 / reading {
-            let worth = worth();
-            self.history_rewritten_keeping(worth, small);
+            self.history_rewritten_keeping(Keep::Worth(worth), small);
             self.save_rewritten_history();
         }
+    }
+
+    /// Characters of pictures sent again that cost as much as a new look at
+    /// one, and how many an older one gets.
+    fn worth_of_pictures(&self, line: f64, reading: f64) -> (usize, usize) {
+        let room = crate::tools::picture::room_on(Some(line));
+        // A new look: the model asks for it, the picture goes out and is read.
+        let look = 2.0 + room as f64 / line + 2_000.0 / reading;
+        // What is on its way before anybody waits for it costs little.
+        ((look * self.wanted_again * line / self.late.max(0.05)) as usize, room / 2)
+    }
+
+    /// Seconds of waiting the older pictures add to every request.
+    fn older_pictures_take(&self, line: f64, reading: f64) -> f64 {
+        let (worth, small) = self.worth_of_pictures(line, reading);
+        self.runtime.provider.older_pictures(&self.model, &self.messages, &Keep::Worth(worth), small) as f64 / line * self.late
+    }
+
+    /// Whether what the older pictures will still cost is more than reading
+    /// the whole prompt once more: asked where a run takes a session up
+    /// again, with all of them there at once. As much work is taken to come
+    /// as has been done: nothing better is known of how long work goes on.
+    fn afresh_pays(&self, line: f64, reading: f64) -> bool {
+        let steps = self.messages.iter().filter(|m| m.role == "assistant").count();
+        self.older_pictures_take(line, reading) * steps as f64 > self.estimate_request_tokens() as f64 / reading
+    }
+
+    /// Bytes a second to the server and tokens a second it reads, as far as
+    /// this session or an earlier one has measured them.
+    fn measured_way(&self) -> Option<(f64, f64)> {
+        let reading = self.reading_speed().or(self.read_before)?;
+        Some((crate::tools::picture::pace(&self.runtime.provider.config.base_url)?, reading))
     }
 
     pub fn persist_harness_state(&self) -> Result<()> {
@@ -1230,6 +1271,7 @@ impl Agent {
         let (state, notice) = SessionState::load_reporting(&self.session_dir);
         self.state_notice = notice;
         self.apply_harness_state(state);
+        self.restore_kept();
     }
 
     /// Make `state` the live mission, todos and tasks.
@@ -1785,6 +1827,9 @@ impl Agent {
         if self.estimate_request_tokens() > self.window() / 2 {
             return None;
         }
+        // Otherwise the history changes after this has gone out, and the
+        // server reads it twice.
+        self.mask_if_cache_cold(&None, self.window().max(8_000));
         self.messages.push(message.clone());
         let state = self.live_state_text();
         self.live.tell(&self.messages, &state);
@@ -1909,8 +1954,23 @@ impl Agent {
         }
     }
 
+    /// [`Self::history_rewritten`] where nothing else saves what it changed:
+    /// the next start has to begin with what was sent.
+    fn history_rewritten_for_good(&mut self) {
+        let size = |agent: &Self| agent.messages.iter().map(|m| serde_json::to_string(m).map_or(0, |text| text.len())).sum::<usize>();
+        let before = size(self);
+        self.history_rewritten();
+        if let Some((line, reading)) = self.measured_way() {
+            let (worth, small) = self.worth_of_pictures(line, reading);
+            self.history_rewritten_keeping(Keep::Worth(worth), small);
+        }
+        if size(self) != before {
+            self.save_rewritten_history();
+        }
+    }
+
     /// When the server's prompt cache has expired anyway (no request for
-    /// `memory.cacheColdAfterSecs`, or a resumed session's first request),
+    /// `memory.cacheColdAfterSecs`, an earlier run's included),
     /// clearing old tool outputs invalidates nothing: do it before the next
     /// request, whatever the threshold says.
     fn mask_if_cache_cold(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, context_window: usize) {
@@ -1921,14 +1981,14 @@ impl Agent {
         let cold_after = limits.cache_cold_after(swarm::is_local_endpoint(&self.runtime.provider.config.base_url));
         let cold = match self.state.memory.since_last_request() {
             Some(idle) => idle >= cold_after,
-            // Nothing sent yet by this process: a resumed session's cache
-            // is as cold as it gets.
-            None => self.session.is_some(),
+            // Nothing sent yet by this process: the server still has what an
+            // earlier run sent a moment ago, if this one begins the same.
+            None => self.session.is_some() && (!self.sent_lately(cold_after) || self.measured_way().is_some_and(|(line, reading)| self.afresh_pays(line, reading))),
         };
-        if !cold {
+        if !cold || std::mem::replace(&mut self.made_ready, true) {
             return;
         }
-        self.history_rewritten();
+        self.history_rewritten_for_good();
         let keep_from = self.mask_keep_from(context_window);
         let history = self.history_log().is_some();
         let (cleared, _) = crate::compaction::mask_old_observations_with(&mut self.messages, keep_from, history);
@@ -2275,7 +2335,7 @@ impl Agent {
     fn rehydration(&self, prefix: &[Message], tail: &[Message], edited: &[String], context_window: usize) -> Option<String> {
         let budget_chars = (context_window * 4 / 10).min(100_000);
         let runtime = self.runtime.clone();
-        let skill_body = move |name: &str| runtime.skill(name).map(crate::skill_text::unopened);
+        let skill_body = move |name: &str| runtime.find_skill(name).map(|s| crate::skill_text::kept(&runtime, &s));
         let mut focus = crate::memory::codemap::Focus { files: crate::compaction::recent_files(prefix), idents: Vec::new() };
         for file in edited {
             if !focus.files.contains(file) {
@@ -3771,9 +3831,15 @@ impl Agent {
         if resumed {
             effective_prompt = format!("{effective_prompt}\n\n{}", crate::sessions::RESUMED_NOTE);
         }
+        // What is installed may be another set than the one it worked with.
+        let skills = if self.depth == 0 && self.asked_at.is_none() && self.session.is_some() { crate::skill_list::changed(&self.session_dir, &self.runtime.loaded) } else { None };
         let mut user_message = Message::from_person(effective_prompt, said.as_str());
         if !left.is_empty() {
             user_message.content.push(Block::Text { text: format!("<background_commands>\nCommands the earlier run of this session had in the background:\n{}\n</background_commands>", left.join("\n")) });
+        }
+        if let Some(changed) = skills {
+            self.emit_tx(tx, AgentEvent::Notice(changed.clone()));
+            user_message.content.push(Block::Text { text: format!("<skills_changed>\n{changed} The list of skills above is the one that counts.\n</skills_changed>") });
         }
         if original.is_some() {
             user_message.content.push(Block::Text { text: crate::polish::reading_block(prompt) });
@@ -4029,6 +4095,13 @@ impl Agent {
                     looking = None;
                 }
             }
+            // Skills it named after the start.
+            if self.depth == 0 && turns > 0 && !self.state.skills_due.lock().unwrap().is_empty() {
+                let window = self.window();
+                if let Some(text) = crate::skill_due::hand_over(&self.tool_context(), tx, window, &crate::compaction::skills_used(&self.messages)).await {
+                    self.push_harness_message(tx, text);
+                }
+            }
             self.meet_late_tools(tx);
             self.inject_talk(tx).await;
             // The human's mission controls and answers, and questions whose
@@ -4083,6 +4156,7 @@ impl Agent {
             let state = self.live_state_text();
             self.live.tell(&self.messages, &state);
             let request = self.build_request();
+            self.save_kept(&request);
             let tx_for_delta = tx.clone();
             // Tool-call markup a local model writes as text never reaches the
             // screen; it is turned into real calls below.
@@ -4161,6 +4235,7 @@ impl Agent {
             api_ms += api_started.elapsed().as_millis() as u64;
             self.state.clock.note_step(api_started.elapsed());
             self.state.memory.note_request();
+            self.made_ready = false;
             let held = markup_filter.lock().unwrap().finish();
             let profile = self.runtime.provider.profile(&self.model);
             let calls = &profile.profile.calls;
@@ -4236,6 +4311,9 @@ impl Agent {
                 }
             };
             turns += 1;
+            // One reply says little: what it left to wait for depends on how
+            // long the one before it took to write.
+            self.late = self.late * 0.7 + response.late * 0.3;
             self.record_usage(&response.usage, &response.model, &mut model_usage);
             if let Some(slot) = &self.slot {
                 let cached = response.usage.cache_read_input_tokens;
@@ -5674,11 +5752,15 @@ impl Agent {
         self.permissions.seal_dir(&harness::sealed_dir(&self.session_dir));
         self.session = Some(store);
         self.messages = messages;
-        self.history_rewritten();
         self.sent_init = false;
         crate::tools::open_checkpoints(&self.state, &self.session_dir);
         self.state.clear_edited_this_turn();
         self.restore_harness_state();
+        self.outputs_go_soon = false;
+        let limits = self.runtime.loaded.settings.memory.limits();
+        if !self.sent_lately(limits.cache_cold_after(swarm::is_local_endpoint(&self.runtime.provider.config.base_url))) {
+            self.history_rewritten_for_good();
+        }
     }
 }
 
@@ -5904,24 +5986,15 @@ fn subagent_system_prompt(
         }
     }
     for name in &skill_names {
-        match runtime.loaded.skills.get(name) {
-            Some(skill) => {
-                prompt.push_str(&format!(
-                    "\n\n# Preloaded skill: {}\nBase directory: {}\n\n{}\n",
-                    skill.name,
-                    meccha_sys::path::shown(&skill.base_dir),
-                    crate::skill_text::unopened(skill).trim()
-                ));
-            }
-            None => {
-                let available: Vec<String> = runtime.loaded.skills.keys().cloned().collect();
-                prompt.push_str(&format!(
-                    "\n\n# Missing requested skill\nSkill '{}' was not found. Continue without it. Available skills: {}.\n",
-                    name,
-                    available.join(", ")
-                ));
-            }
+        match runtime.find_skill(name) {
+            Some(skill) => prompt.push_str(&format!("\n\n# Preloaded skill: {}\n{}\n", skill.name, crate::skill_text::kept(runtime, &skill))),
+            None => prompt.push_str(&format!("\n\n# Missing requested skill\n{}\n", crate::skill_names::unknown(runtime, name))),
         }
+    }
+    // What it can open it has to know of.
+    let has = |list: &[String]| list.iter().any(|t| t == "Skill" || t.starts_with("Skill("));
+    if def.tools.as_deref().is_none_or(has) && !def.disallowed_tools.iter().any(|t| t == "Skill") {
+        prompt.push_str(&crate::skill_list::fit(&crate::skill_list::section(&runtime.loaded, &runtime.cwd), runtime.context_window));
     }
     // Per-agent persistent memory file.
     if def.memory {
@@ -7025,6 +7098,7 @@ pub mod side_review;
 mod fan_out;
 mod live_state;
 mod loaded_tools;
+mod kept;
 mod steer_reading;
 #[cfg(test)]
 mod mission_tests;
@@ -7072,7 +7146,7 @@ pub(crate) mod tests {
     /// never where they cost nothing, in few steps where they cost much.
     /// Of noise, as large as they come on a slow line; each another one.
     fn photograph(i: u32) -> String {
-        let noise = image::RgbImage::from_fn(420, 420, |x, y| image::Rgb([0, 1, 2].map(|c| (((x + i) * 7919 + y * 104_729 + c * 31) % 251) as u8)));
+        let noise = image::RgbImage::from_fn(686, 686, |x, y| image::Rgb([0, 1, 2].map(|c| (((x + i) * 7919 + y * 104_729 + c * 31) % 251) as u8)));
         let mut file = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 70).encode_image(&noise).unwrap();
         crate::tools::fs_tools::base64(&file)
@@ -7091,7 +7165,7 @@ pub(crate) mod tests {
                 agent.messages.push(Message::assistant_blocks(vec![Block::ToolUse { id: id.clone(), name: "Read".into(), input: json!({}) }]));
                 agent.messages.push(Message::user_blocks(vec![
                     Block::ToolResult { tool_use_id: id, content: "shot".into(), is_error: false },
-                    Block::Image { media_type: "image/jpeg".into(), data: data[i].clone(), source: format!("/w/{i}.jpg"), width: 420, height: 420 },
+                    Block::Image { media_type: "image/jpeg".into(), data: data[i].clone(), source: format!("/w/{i}.jpg"), width: 686, height: 686 },
                 ]));
                 let before = agent.messages.len();
                 let away = agent.put_away.len();
@@ -7105,12 +7179,34 @@ pub(crate) mod tests {
         let whole = (0, data.iter().map(String::len).collect());
         assert_eq!(looks(50e6), whole);
         // All twelve can stay, smaller; the newest is whole.
-        let (rewrites, left) = looks(150e3);
-        assert!((1..=4).contains(&rewrites) && left.len() == 12 && left[0] <= 48 * 1024 && left[11] == data[11].len(), "{rewrites}: {left:?}");
-        for line in [60e3, 10e3] {
+        let (rewrites, left) = looks(400e3);
+        assert!((1..=4).contains(&rewrites) && left.len() == 12 && left[0] <= 128 * 1024 && left[11] == data[11].len(), "{rewrites}: {left:?}");
+        for line in [160e3, 27e3] {
             let (rewrites, left) = looks(line);
             assert!((1..=11).contains(&rewrites) && (3..=12).contains(&left.len()), "{line} {rewrites}: {left:?}");
         }
+    }
+
+    /// A session taken up again with all its pictures: they go where they
+    /// would cost more than reading everything once more, and only there.
+    #[tokio::test]
+    async fn a_run_that_goes_on_takes_old_pictures_along_only_where_they_cost_little() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = mock_agent(dir.path(), "http://127.0.0.1:9", 500_000);
+        agent.messages.push(Message::user_text("x".repeat(40_000)));
+        for i in 0..12 {
+            let id = format!("t{i}");
+            agent.messages.push(Message::assistant_blocks(vec![Block::ToolUse { id: id.clone(), name: "Read".into(), input: json!({}) }]));
+            agent.messages.push(Message::user_blocks(vec![
+                Block::ToolResult { tool_use_id: id, content: "shot".into(), is_error: false },
+                Block::Image { media_type: "image/jpeg".into(), data: photograph(i), source: format!("/w/{i}.jpg"), width: 686, height: 686 },
+            ]));
+        }
+        assert!(agent.afresh_pays(200e3, 2_000.0));
+        assert!(!agent.afresh_pays(11e6, 2_000.0), "a good line");
+        // Nearly all of it is on its way before anybody waits.
+        agent.late = 0.02;
+        assert!(!agent.afresh_pays(200e3, 2_000.0));
     }
 
     /// Twelve pictures to compare on a slow line: a model that opens again
@@ -7118,7 +7214,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn pictures_that_are_opened_again_stay_longer() {
         let sheets: Vec<String> = (0..12).map(photograph).collect();
-        for line in [150e3, 60e3, 25e3] {
+        for line in [400e3, 160e3, 67e3] {
             let dir = tempfile::tempdir().unwrap();
             let mut agent = mock_agent(dir.path(), "http://127.0.0.1:9", 200_000);
             agent.messages.push(Message::user_text("compare them"));
@@ -7132,7 +7228,7 @@ pub(crate) mod tests {
                 agent.messages.push(Message::assistant_blocks(vec![Block::ToolUse { id: id.clone(), name: "Read".into(), input: json!({}) }]));
                 agent.messages.push(Message::user_blocks(vec![
                     Block::ToolResult { tool_use_id: id, content: "shot".into(), is_error: false },
-                    Block::Image { media_type: "image/jpeg".into(), data: sheets[i].clone(), source: format!("{i}.jpg"), width: 420, height: 420 },
+                    Block::Image { media_type: "image/jpeg".into(), data: sheets[i].clone(), source: format!("{i}.jpg"), width: 686, height: 686 },
                 ]));
                 agent.weigh_pictures_at(line, 2_000.0);
             }
@@ -8796,11 +8892,17 @@ pub(crate) mod tests {
     #[test]
     fn every_delegated_agent_gets_the_research_stance_and_researchers_the_loop() {
         let dir = tempfile::tempdir().unwrap();
-        let runtime = crate::tools::tests::test_runtime(dir.path(), "http://127.0.0.1:9", 100_000, 5);
+        let mut runtime = crate::tools::tests::test_runtime(dir.path(), "http://127.0.0.1:9", 100_000, 5);
+        Arc::get_mut(&mut runtime).unwrap().loaded.skills = crate::context::builtin_skills(dir.path()).into_iter().map(|s| (s.name.clone(), s)).collect();
         let defs = crate::context::builtin_agents();
         let def = |name: &str| defs.iter().find(|d| d.name == name).unwrap().clone();
         let note = crate::context::SUBAGENT_RESEARCH_NOTE.trim();
         let researcher = subagent_system_prompt(&runtime, &def("researcher"), "survey prior art on X", &[]);
+        // Who can open a skill sees which there are.
+        let own = |tools: Option<Vec<String>>| subagent_system_prompt(&runtime, &crate::context::AgentDef { tools, ..def("general-purpose") }, "task", &["nothing-like-it".into()]);
+        assert!(own(None).contains("# Available skills\n") && own(None).contains("- expert (built in): ") && own(Some(vec!["Skill".into()])).contains("# Available skills\n"));
+        assert!(!own(Some(vec!["Read".into()])).contains("# Available skills\n"));
+        assert!(own(None).contains("There is no skill 'nothing-like-it'.") && !own(None).contains("Continue without it"));
         assert!(researcher.contains("find where the prior work stops") && researcher.contains(note), "{researcher}");
         // Org workers, brainstorm generators and investigators are subagents too.
         for name in ["general-purpose", "Explore", "security-auditor"] {

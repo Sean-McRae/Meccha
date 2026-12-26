@@ -32,7 +32,14 @@ const APART: f64 = 256.0 * 1024.0;
 
 /// Characters of base64 text a picture has room for on the slowest and on
 /// the fastest line.
-const LEAST: usize = 96 * 1024;
+const LEAST: usize = 256 * 1024;
+/// A picture somebody wants to look at has at least so many pixels along its
+/// longer side, whatever the line: fine work is judged by it. Seen: an
+/// outline drawn over a photograph 1920 wide arrived 480 wide, and that it
+/// ran through a window instead of along the roof was not noticed. The
+/// second it saves is spent once; what the picture costs with every later
+/// request is saved when it is no longer the newest.
+const LOOK: u32 = 1200;
 const MOST: usize = 1536 * 1024;
 
 /// A large request to `server` went out at this pace.
@@ -212,7 +219,7 @@ fn lighter(bytes: &[u8], media_type: &str, source: String, size: (u32, u32), roo
         _ => return full,
     }
     let given = Block::Image { media_type: media_type.into(), data: super::fs_tools::base64(bytes), source, width: size.0, height: size.1 };
-    let smaller = within(given, room);
+    let smaller = fitted(given, room, usize::MAX, LOOK);
     match (&smaller, &full) {
         (Block::Image { data: a, .. }, Block::Image { data: b, .. }) if a.len() < b.len() => smaller,
         _ => full,
@@ -235,6 +242,11 @@ pub fn within(picture: Block, most: usize) -> Block {
 
 /// The same, and it costs the model at most about so many tokens.
 pub fn smaller(picture: Block, most: usize, cost: usize) -> Block {
+    fitted(picture, most, cost, 0)
+}
+
+/// The same, but its longer side keeps `side` pixels, if it has them.
+fn fitted(picture: Block, most: usize, cost: usize, side: u32) -> Block {
     let Block::Image { data, source, width, height, .. } = &picture else { return picture };
     let now = tokens(*width, *height);
     if data.len() <= most && now <= cost {
@@ -251,8 +263,10 @@ pub fn smaller(picture: Block, most: usize, cost: usize) -> Block {
     let mut best: Option<(String, u32, u32)> = None;
     // Fine writing keeps its size longest, a photograph its smoothness.
     let steps = if hard_edges(&pixels) { [(80, 1.0), (70, 1.0), (60, 1.0), (70, 0.75), (70, 0.55), (60, 0.4), (60, 0.25)] } else { [(80, 1.0), (70, 1.0), (75, 0.75), (75, 0.6), (70, 0.5), (60, 0.4), (60, 0.25)] };
+    let least = (side as f32 / flat.width().max(flat.height()).max(1) as f32).min(1.0);
     for (quality, scale) in steps {
-        let scale = scale * less;
+        let last = scale * less <= least;
+        let (quality, scale) = if last { (quality.max(75), least) } else { (quality, scale * less) };
         let (w, h) = (((flat.width() as f32 * scale) as u32).max(1), ((flat.height() as f32 * scale) as u32).max(1));
         let mut out = Vec::new();
         let sized = if scale < 1.0 { image::imageops::thumbnail(&flat, w, h) } else { flat.clone() };
@@ -264,7 +278,7 @@ pub fn smaller(picture: Block, most: usize, cost: usize) -> Block {
         if text.len() < best.as_ref().map_or(if less < 1.0 { usize::MAX } else { data.len() }, |b| b.0.len()) {
             best = Some((text, w, h));
         }
-        if fits {
+        if fits || last && quality <= 75 {
             break;
         }
     }
@@ -552,23 +566,30 @@ mod tests {
 
     #[test]
     fn a_photograph_follows_the_line_and_a_page_keeps_its_pixels() {
-        let photo = jpeg(&photograph(800, 600), 92);
-        let whole = |room| sent(&whole_in(&photo, "image/jpeg", "p.jpg".into(), (800, 600), room));
-        let (_, fast, w, _) = whole(MOST);
-        assert_eq!(w, 800, "a fast line shows it in full");
-        for room in [LEAST, 130_000] {
+        let photo = jpeg(&photograph(1800, 1350), 92);
+        let whole = |room| sent(&whole_in(&photo, "image/jpeg", "p.jpg".into(), (1800, 1350), room));
+        let (_, fast, w, _) = whole(4 * MOST);
+        assert_eq!(w, 1800, "a fast line shows it in full");
+        for room in [10_000, LEAST, 700_000] {
             let (kind, len, w, h) = whole(room);
-            assert!(kind == "image/jpeg" && len <= room && len < fast && w < 800 && w >= 200, "{room}: {len} at {w}x{h}");
+            assert!(kind == "image/jpeg" && len < fast && w < 1800 && w >= LOOK, "{room}: {len} at {w}x{h}");
+            assert!(len <= room || w == LOOK, "{room}: {len} at {w}x{h}");
             assert!((w as f32 / h as f32 - 4.0 / 3.0).abs() < 0.01);
             assert_eq!(whole(room), (kind, len, w, h), "the same every time");
         }
         // Where coordinates are given in the picture it is never scaled.
-        assert_eq!(sent(&sized(&photo, "image/jpeg", "p.jpg".into(), (800, 600), LEAST)).2, 800);
+        assert_eq!(sent(&sized(&photo, "image/jpeg", "p.jpg".into(), (1800, 1350), LEAST)).2, 1800);
+        // Nor is one that has no more pixels than a look needs.
+        let little = jpeg(&photograph(1000, 750), 92);
+        assert_eq!(sent(&whole_in(&little, "image/jpeg", "l.jpg".into(), (1000, 750), 10_000)).2, 1000);
+        // What was seen and stays only to be known again may be smaller.
+        let older = |most| sent(&within(whole_in(&photo, "image/jpeg", "p.jpg".into(), (1800, 1350), LEAST), most));
+        assert!(older(LEAST / 2).1 <= LEAST / 2);
         // One whose points may be clicked says how to get from one to the other.
-        let (block, note) = shot_in(&photo, "image/jpeg", "p.jpg".into(), (800, 600), LEAST);
+        let (block, note) = shot_in(&photo, "image/jpeg", "p.jpg".into(), (1800, 1350), LEAST);
         let (_, len, w, _) = sent(&block);
-        assert!(len <= LEAST && w < 800 && note.contains(&format!("times {:.2}", 800.0 / f64::from(w))), "{len} {w} {note}");
-        assert_eq!(shot_in(&photo, "image/jpeg", "p.jpg".into(), (800, 600), MOST).1, "");
+        assert!(w < 1800 && note.contains(&format!("times {:.2}", 1800.0 / f64::from(w))), "{len} {w} {note}");
+        assert_eq!(shot_in(&photo, "image/jpeg", "p.jpg".into(), (1800, 1350), 4 * MOST).1, "");
         // A page: lines of small marks on an even ground.
         let page = image::RgbaImage::from_fn(700, 500, |x, y| {
             let mark = y % 20 < 9 && (x / 2 * 7 + y / 20 * 13) % 11 < 3;
@@ -634,7 +655,7 @@ mod tests {
 
     #[test]
     fn the_room_follows_the_measured_line() {
-        for (rate, wanted) in [(None, STAYS), (Some(50_000.0), LEAST), (Some(1_000_000.0), 250_000), (Some(90_000_000.0), MOST)] {
+        for (rate, wanted) in [(None, STAYS), (Some(50_000.0), LEAST), (Some(2_000_000.0), 500_000), (Some(90_000_000.0), MOST)] {
             assert_eq!(room_on(rate), wanted);
         }
     }
