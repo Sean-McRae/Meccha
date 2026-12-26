@@ -52,7 +52,7 @@ fn clip(text: &str, max: usize) -> String {
     format!("{cut}…")
 }
 
-fn parse_time(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+pub(crate) fn parse_time(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     chrono::DateTime::parse_from_rfc3339(text).ok().map(|t| t.with_timezone(&chrono::Utc))
 }
 

@@ -306,6 +306,35 @@ async fn a_mention_of_an_idle_identity_starts_a_run_that_answers_in_the_thread()
     assert!(log.lock().unwrap().iter().any(|(k, _)| k.starts_with("You were started")), "the reviewer ran");
 }
 
+/// A mission begins with the first step here: what comes with it must not
+/// make the server read everything again.
+#[tokio::test]
+async fn talk_joins_a_running_session_without_changing_what_the_server_has_read() {
+    let dir = repo();
+    let server = MockServer::start(vec![
+        tool("GoalUpdate", json!({"goal": "Tidy", "criteria": [{"text": "tidy"}]})),
+        tool("ToolSearch", json!({"tool": "Talk", "input": {"action": "inbox"}})),
+        text("Nothing there."),
+    ])
+    .await;
+    let mut agent = root_agent(dir.path(), &server.url, "You are the steward.");
+    agent.max_turns = 3;
+    let _ = agent.run_turn("tidy up", &None).await;
+    let bodies = server.bodies.lock().unwrap().clone();
+    assert!(bodies.len() >= 3, "{}", bodies.len());
+    for body in &bodies[1..3] {
+        assert_eq!(body["tools"].to_string(), bodies[0]["tools"].to_string());
+    }
+    let told = bodies[1]["messages"].to_string();
+    assert!(told.contains("You now have Talk.") && told.contains("waiting_on"), "{told}");
+    assert_eq!(bodies[2]["messages"].to_string().matches("You now have Talk.").count(), 1);
+    let used = agent.messages.iter().flat_map(|m| &m.content).any(|b| matches!(b, Block::ToolUse { name, .. } if name == "Talk"));
+    assert!(used, "called through ToolSearch it is Talk's own call");
+    // Read again anyway, it is in the list like any other.
+    agent.history_rewritten();
+    assert!(agent.tool_definitions().iter().any(|def| def.name == "Talk"));
+}
+
 #[tokio::test]
 async fn ordinary_turns_get_no_talk_tool_and_no_talk_text() {
     let dir = repo();
