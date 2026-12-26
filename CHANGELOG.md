@@ -2,6 +2,11 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.19.2 (2026-12-26)
+
+### Start
+- On Linux, also Linux on Windows, 0.19.1 stood still at the start when it was told to work without permission questions (`--dangerously-skip-permissions`, or set so in the config): 5 seconds for each process of another user above it, on Linux on Windows 15 seconds every time. It looks there whether an agent has started it, and took a process it may not look into for one that is just starting. It no longer waits for those. An update is advised.
+
 ## v0.19.1 (2026-12-26)
 
 ### Safety
