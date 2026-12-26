@@ -40,6 +40,7 @@ pub mod align;
 pub mod blank;
 pub mod decode;
 pub mod diff;
+pub mod drive;
 pub mod hold;
 pub mod img;
 pub mod marks;

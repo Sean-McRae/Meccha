@@ -19,10 +19,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+const MAX_SESSIONS: usize = 4;
 const IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
-const LOG_CAP: usize = 8 << 20;
-/// The end of the log `wait_for` looks through.
-const LOOKED_AT: usize = 256 << 10;
+const LOG_CAP: usize = 256 * 1024;
 const SHELLS: &[&str] = &["bash", "sh", "zsh", "fish", "dash", "ksh", "mksh", "tcsh", "csh", "nu", "pwsh", "powershell", "cmd", "cmd.exe"];
 
 struct Session {
@@ -75,8 +74,8 @@ pub fn tool_def() -> ToolDef {
                 "text": {"type": "string", "description": "write/paste: text to type. A newline in it presses Enter."},
                 "keys": {"type": "array", "items": {"type": "string"}, "description": "write: named keys pressed after the text, e.g. [\"enter\"] or [\"ctrl+c\"]."},
                 "wait_for": {"type": "string", "description": "A regex: return as soon as it matches the screen or new output (e.g. a prompt like `>>> $`)."},
-                "wait_seconds": {"type": "integer", "minimum": 0, "description": "Longest wait for output to settle or wait_for (default 10)."},
-                "settle_ms": {"type": "integer", "minimum": 50, "description": "Return once no output arrived for this long (default 300)."},
+                "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 300, "description": "Longest wait for output to settle or wait_for (default 10)."},
+                "settle_ms": {"type": "integer", "minimum": 50, "maximum": 10000, "description": "Return once no output arrived for this long (default 300)."},
                 "mode": {"type": "string", "enum": ["screen", "log"], "description": "read: the screen (default) or the output since the last log read."},
                 "rows": {"type": "integer", "minimum": 5, "maximum": 200, "description": "start: screen rows (default 40)."},
                 "cols": {"type": "integer", "minimum": 20, "maximum": 400, "description": "start: screen columns (default 120)."},
@@ -182,11 +181,9 @@ fn kill_session(session: &Arc<Session>) {
     SESSIONS.lock().unwrap().retain(|s| s.id != session.id);
 }
 
-/// Sessions of helpers that are done end after a while, in case they are
-/// resumed. While its agent is there a session stays open, however long it
-/// is left alone: a server or a debugger runs on unseen.
+/// Sessions of agents that are gone, or idle too long, end.
 fn reap_idle() {
-    let idle: Vec<Arc<Session>> = SESSIONS.lock().unwrap().iter().filter(|s| crate::agent::is_done(&s.owner) && s.last_used.lock().unwrap().elapsed() > IDLE_LIMIT).cloned().collect();
+    let idle: Vec<Arc<Session>> = SESSIONS.lock().unwrap().iter().filter(|s| s.last_used.lock().unwrap().elapsed() > IDLE_LIMIT).cloned().collect();
     for session in idle {
         kill_session(&session);
     }
@@ -216,17 +213,13 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             if str_of(input, "mode") == "log" {
                 let raw = std::mem::take(&mut *session.log.lock().unwrap());
                 let text = clean_log(&String::from_utf8_lossy(&raw));
-                let text = match text.trim().is_empty() {
-                    true => "(no new output since the last log read)".to_string(),
-                    false if raw.len() >= LOG_CAP => format!("[only the last {} MB: what came before was not kept; read the log more often or write it to a file]\n{text}", LOG_CAP >> 20),
-                    false => text,
-                };
+                let text = if text.trim().is_empty() { "(no new output since the last log read)".to_string() } else { super::truncate_text(&text, 20_000) };
                 ToolOutcome::ok(format!("{}\n{text}", header(&session, None)))
             } else {
                 let wait = input.get("wait_seconds").and_then(|v| v.as_u64()).unwrap_or(0);
                 if wait > 0 || input.get("wait_for").is_some() {
                     let gen = session.generation.load(Ordering::SeqCst);
-                    let note = wait_until(ctx, &session, input, gen, wait).await;
+                    let note = wait_until(&session, input, gen, wait.min(300)).await;
                     return ToolOutcome::ok(view(&session, note.as_deref(), true));
                 }
                 ToolOutcome::ok(view(&session, None, true))
@@ -276,8 +269,8 @@ fn status(session: &Session) -> String {
 
 async fn start(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let open = SESSIONS.lock().unwrap().iter().filter(|s| s.owner == ctx.session_id).count();
-    if let Err(why) = super::room_for_one_more(open) {
-        return ToolOutcome::err(format!("{why}; kill a terminal first. {}", known(ctx)));
+    if open >= MAX_SESSIONS {
+        return ToolOutcome::err(format!("Already {MAX_SESSIONS} terminal sessions open; kill one first. {}", known(ctx)));
     }
     let command = str_of(input, "command").trim().to_string();
     let rows = input.get("rows").and_then(|v| v.as_u64()).unwrap_or(40).clamp(5, 200) as u16;
@@ -352,7 +345,7 @@ async fn start(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     });
     spawn_reader(&session, reader, before);
     SESSIONS.lock().unwrap().push(session.clone());
-    let note = wait_until(ctx, &session, input, 0, input.get("wait_seconds").and_then(|v| v.as_u64()).unwrap_or(10)).await;
+    let note = wait_until(&session, input, 0, input.get("wait_seconds").and_then(|v| v.as_u64()).unwrap_or(10).min(300)).await;
     let mut out = format!("Started terminal session {} running `{shown}`", session.id);
     if let Some(label) = &wrapped.label {
         out.push_str(&format!(" [sandbox: {label}]"));
@@ -502,7 +495,7 @@ fn send(session: &Session, bytes: &[u8]) -> std::io::Result<()> {
     w.flush()
 }
 
-async fn write(ctx: &ToolContext, session: &Arc<Session>, input: &Value, paste: bool) -> ToolOutcome {
+async fn write(_ctx: &ToolContext, session: &Arc<Session>, input: &Value, paste: bool) -> ToolOutcome {
     if session.eof.load(Ordering::SeqCst) {
         return ToolOutcome::err(format!("{}\nThe program has exited; start a new session.", view(session, None, true)));
     }
@@ -561,14 +554,14 @@ async fn write(ctx: &ToolContext, session: &Arc<Session>, input: &Value, paste: 
     if let Err(err) = send(session, &bytes) {
         return ToolOutcome::err(format!("Could not write to {}: {err}", session.id));
     }
-    let wait = input.get("wait_seconds").and_then(|v| v.as_u64()).unwrap_or(10);
-    let note = wait_until(ctx, session, input, before, wait).await;
+    let wait = input.get("wait_seconds").and_then(|v| v.as_u64()).unwrap_or(10).min(300);
+    let note = wait_until(session, input, before, wait).await;
     ToolOutcome::ok(view(session, note.as_deref(), true))
 }
 
 /// Wait for `wait_for`, for output to settle after `since`, for the program
 /// to exit, or for `wait_secs`. Returns a note about how the wait ended.
-async fn wait_until(ctx: &ToolContext, session: &Arc<Session>, input: &Value, since: u64, wait_secs: u64) -> Option<String> {
+async fn wait_until(session: &Arc<Session>, input: &Value, since: u64, wait_secs: u64) -> Option<String> {
     let pattern = str_of(input, "wait_for");
     let regex = if pattern.is_empty() {
         None
@@ -578,16 +571,13 @@ async fn wait_until(ctx: &ToolContext, session: &Arc<Session>, input: &Value, si
             Err(err) => return Some(format!("wait_for is not a valid regex ({err}); returned at once")),
         }
     };
-    let settle = Duration::from_millis(input.get("settle_ms").and_then(|v| v.as_u64()).unwrap_or(300).clamp(50, 600_000));
-    let deadline = Instant::now() + Duration::from_secs(wait_secs.min(super::LONGEST_WAIT));
+    let settle = Duration::from_millis(input.get("settle_ms").and_then(|v| v.as_u64()).unwrap_or(300).clamp(50, 10_000));
+    let deadline = Instant::now() + Duration::from_secs(wait_secs);
     let started = Instant::now();
     loop {
         if let Some(re) = &regex {
             let screen = screen_text(session);
-            let log = {
-                let log = session.log.lock().unwrap();
-                String::from_utf8_lossy(&log[log.len().saturating_sub(LOOKED_AT)..]).to_string()
-            };
+            let log = String::from_utf8_lossy(&session.log.lock().unwrap()).to_string();
             if re.is_match(&screen) || re.is_match(&clean_log(&log)) {
                 return Some(format!("wait_for matched /{pattern}/"));
             }
@@ -599,9 +589,6 @@ async fn wait_until(ctx: &ToolContext, session: &Arc<Session>, input: &Value, si
         let quiet = session.last_output.lock().unwrap().elapsed();
         if regex.is_none() && started.elapsed() >= settle && quiet >= settle && (gen != since || started.elapsed() >= settle * 2) {
             return None;
-        }
-        if crate::agent::person_waits(ctx) {
-            return Some("the person wrote to you; the program goes on".to_string());
         }
         if Instant::now() >= deadline {
             return Some(match &regex {

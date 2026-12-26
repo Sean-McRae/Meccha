@@ -208,7 +208,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         access: |_| Access::Ask,
         parallel: false,
         opt_in: false,
-        label: |i| (format!("Best of {}", i.get("n").and_then(|n| n.as_u64()).unwrap_or(2).max(2)), described(i, "prompt")),
+        label: |i| (format!("Best of {}", i.get("n").and_then(|n| n.as_u64()).unwrap_or(2).clamp(2, 4)), described(i, "prompt")),
     },
     ExtTool {
         name: "ContextStatus",
@@ -602,18 +602,6 @@ impl Profile {
         }
     }
 
-    /// The tools in `at_hand` are loaded from the start and all others wait,
-    /// except where the person or a model table chose otherwise.
-    pub fn starts_with(&mut self, at_hand: &[String], all: &[ToolDef]) {
-        for def in all {
-            if Self::listed(&self.load, &def.name) || Self::listed(&self.defer, &def.name) {
-                continue;
-            }
-            let list = if Self::listed(at_hand, &def.name) { &mut self.load } else { &mut self.defer };
-            list.push(def.name.clone());
-        }
-    }
-
     /// Whether `def` waits behind ToolSearch: the one deferral rule. What
     /// the user or a model table lists wins (`load`, `defer`, code mode);
     /// otherwise the session's tier decides (extension tools, a large MCP
@@ -853,9 +841,6 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
     }
     if let Some(updated) = &pre.updated_input {
         input = updated.clone();
-    }
-    if let Some(why) = crate::scope::not_a_lookers(ctx, name, &input).await {
-        return ToolOutcome::err(why);
     }
     let mut decision = ctx.permissions.check(name, &crate::tools::browser::placed(&ctx.session_id, name, &input));
     if pre.permission_decision.as_deref() == Some("allow") && matches!(decision, Decision::Ask(_)) {

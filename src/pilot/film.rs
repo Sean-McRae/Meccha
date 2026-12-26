@@ -6,6 +6,7 @@
 //! page drew: enough to play a game, watch an animation or feel a drag.
 
 use super::*;
+use crate::browser::capture::drive::{self, Own, See};
 use crate::browser::input::secret;
 use crate::browser::stream::{screencast::ConsumerGuard, stream_state};
 use std::sync::atomic::AtomicBool;
@@ -48,6 +49,13 @@ fn key_name(key: &str) -> String {
             _ => key.to_string(),
         },
     }
+}
+
+/// What the one step of a batch answered, beyond that it was done.
+fn answer_of(o: &Outcome) -> Option<String> {
+    let mut said = o.body.get("steps")?.get(0)?.as_object()?.clone();
+    said.retain(|k, v| !matches!(k.as_str(), "action" | "ok" | "error") && !v.is_null() && v != "see below");
+    (!said.is_empty()).then(|| Value::Object(said).to_string())
 }
 
 /// The size pictures are compared at to see which way they went.
@@ -144,7 +152,119 @@ fn during(done: &[(f64, f64, String)], t: f64) -> String {
     }
 }
 
+/// The pictures of a page on its own clock.
+struct Reel<'a> {
+    own: &'a Own,
+    kept: Mutex<Kept>,
+    /// How far apart, in seconds.
+    gap: f64,
+}
+
+impl Reel<'_> {
+    fn new<'a>(own: &'a Own, steps: &[Call], after: f64) -> Reel<'a> {
+        let all = steps.iter().map(|s| s.params.get("seconds").and_then(Value::as_f64).unwrap_or(0.1)).sum::<f64>() + after;
+        Reel { own, kept: Mutex::default(), gap: (all / (SHOWN - 1) as f64).max(0.2) }
+    }
+
+    /// One of now, unless the last is less than `apart` seconds old.
+    async fn picture(&self, apart: f64) {
+        let at = self.own.played().at;
+        if self.kept.lock().unwrap().last().is_some_and(|(t, _)| at - t <= apart) {
+            return;
+        }
+        if let Some(data) = self.own.picture().await {
+            self.kept.lock().unwrap().push((self.own.played().at, Arc::new(data)));
+        }
+    }
+
+    /// On by `seconds`, with the pictures that are due on the way.
+    async fn go(&self, seconds: f64) {
+        let until = self.own.played().at + seconds;
+        loop {
+            let at = self.own.played().at;
+            let next = self.kept.lock().unwrap().last().map_or(at, |(t, _)| t + self.gap);
+            if next > until - drive::STEP {
+                // What comes after is looked at, or pressed: seen from here.
+                return self.own.go(until - at, See::Last).await;
+            }
+            self.own.go((next - at).max(drive::STEP), See::Last).await;
+            self.picture(0.0).await;
+        }
+    }
+}
+
 impl Drive<'_> {
+    /// The page's clock in our hands, where it draws too slowly to be played
+    /// in real time (`clock`: "own", "whole" and "real" ask for one way). That
+    /// it cannot be had is said.
+    async fn own_clock(&self, page: &Page, call: &Call, notes: &mut Vec<String>) -> Option<Own> {
+        let asked = call.params.get("clock").and_then(Value::as_str).unwrap_or("");
+        let pace = if asked == "real" { return None } else { drive::pace(page).await? };
+        if pace >= drive::SLOW && asked.is_empty() {
+            return None;
+        }
+        match Own::begin(self.state, page, asked == "whole").await {
+            Ok(own) => Some(own),
+            Err(why) => {
+                notes.push(format!("(it draws {pace:.1} times a second here and could not be played on its own clock, because {why}: this is real time, on this machine)"));
+                None
+            }
+        }
+    }
+
+    /// One step while the page's clock is ours: what lasts goes by it.
+    async fn on_own_clock(&self, reel: &Reel<'_>, step: &Call, one: &Call, watch: &mut Watch, notes: &mut Vec<String>) -> Outcome {
+        let only = |names: &[&str]| step.params.keys().all(|k| names.contains(&k.as_str()));
+        let seconds = step.params.get("seconds").and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
+        let key = |action: &str| {
+            let mut one = one.clone();
+            let mut params = step.params.clone();
+            params.shift_remove("seconds");
+            params.shift_remove("hold_ms");
+            one.params.insert("steps".into(), json!([{"action": action, "params": params}]));
+            one
+        };
+        match (step.action.as_str(), seconds) {
+            ("wait", Some(s)) if only(&["seconds"]) => {
+                reel.go(s.clamp(0.0, LONGEST)).await;
+                Outcome::done("")
+            }
+            ("key_hold", Some(_)) | ("key_press", _) if only(&["key", "seconds", "hold_ms"]) => {
+                let held = step.params.get("hold_ms").and_then(Value::as_f64).map(|ms| ms / 1000.0);
+                let o = Box::pin(self.batch(&key("key_down"), watch, notes)).await;
+                if !o.ok {
+                    return o;
+                }
+                reel.go(seconds.or(held).unwrap_or(2.0 * drive::STEP).clamp(drive::STEP, 30.0)).await;
+                let o = Box::pin(self.batch(&key("key_up"), watch, notes)).await;
+                reel.own.go(drive::STEP, See::Last).await;
+                o
+            }
+            // Asked of the page as it stands, with what is on screen drawn.
+            (action, _) if !ACTS.contains(&action) && !steps::RAW_STEPS.contains(&action) => {
+                if !reel.own.fresh() {
+                    reel.own.go(drive::STEP, See::Last).await;
+                }
+                Box::pin(self.batch(one, watch, notes)).await
+            }
+            // Anything else has its own course: the clock runs along.
+            _ => {
+                let over = AtomicBool::new(false);
+                let work = async {
+                    let o = Box::pin(self.batch(one, watch, notes)).await;
+                    over.store(true, Ordering::Relaxed);
+                    o
+                };
+                let run = async {
+                    while !over.load(Ordering::Relaxed) {
+                        reel.own.go(drive::STEP, See::Nothing).await;
+                    }
+                };
+                tokio::join!(work, run).0
+            }
+        }
+    }
+
     /// Run `work` while the page is filmed; `after`: seconds to go on
     /// watching. What the film shows goes to `body` and `notes`.
     pub(super) async fn filmed(&self, call: &Call, watch: &mut Watch, notes: &mut Vec<String>) -> Outcome {
@@ -162,26 +282,39 @@ impl Drive<'_> {
             Ok(p) => p,
             Err(e) => return Outcome::failed(e),
         };
+        plain.params.shift_remove("clock");
+        let own = self.own_clock(&page, call, notes).await;
         let before = stream_state(self.state).frames.frame().map_or(0, |f| f.id);
         let guard = ConsumerGuard::new(self.state).await;
-        if guard.acquire().await.is_err() {
+        if own.is_none() && guard.acquire().await.is_err() {
             guard.release().await;
             notes.push("(it could not be filmed: the browser gives no live pictures)".into());
             return self.batch(&plain, watch, notes).await;
         }
-        let _ = page.evaluate(COUNT_JS).await;
+        if own.is_none() {
+            let _ = page.evaluate(COUNT_JS).await;
+        }
         let stream = stream_state(self.state);
         let store = &stream.frames;
         // The cursor leaves the picture first, which is no movement.
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        if own.is_none() {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
         // And nothing starts before the camera runs: a busy machine takes most
         // of a second for its first picture, and half the movement was over.
-        store.wait_frame_after(before, Duration::from_secs(1)).await;
+        if own.is_none() {
+            store.wait_frame_after(before, Duration::from_secs(1)).await;
+        }
         let over = AtomicBool::new(false);
         let from = clock();
+        let now = || own.as_ref().map_or_else(|| clock() - from, |o| o.played().at);
+        let reel = own.as_ref().map(|own| Reel::new(own, &steps, after));
         let film = async {
             let mut kept: Kept = Vec::new();
             let (mut seen, mut gap) = (0, 0.0);
+            if own.is_some() {
+                return kept;
+            }
             while !over.load(Ordering::Relaxed) {
                 if let Some(f) = store.frame().filter(|f| f.id > seen) {
                     seen = f.id;
@@ -208,11 +341,27 @@ impl Drive<'_> {
                     shown.clear();
                 }
                 let name = crate::tools::browser::call_label(&json!({"action": step.action, "params": shown}));
-                let started = clock() - from;
-                let o = Box::pin(self.batch(&one, watch, notes)).await;
-                let ended = clock() - from;
-                if ["key", "drag", "mouse", "scroll", "touch", "swipe"].iter().any(|w| step.action.contains(w)) {
+                let presses = ["key", "drag", "mouse", "scroll", "touch", "swipe"].iter().any(|w| step.action.contains(w));
+                if let Some(reel) = reel.as_ref().filter(|_| presses) {
+                    reel.picture(0.3).await;
+                }
+                let started = now();
+                let o = match &reel {
+                    Some(reel) => self.on_own_clock(reel, step, &one, watch, notes).await,
+                    None => Box::pin(self.batch(&one, watch, notes)).await,
+                };
+                if let Some(reel) = reel.as_ref().filter(|_| presses) {
+                    reel.picture(0.0).await;
+                }
+                let ended = now();
+                if presses {
                     acts.push((started, ended, name.clone()));
+                }
+                // What it asked of the page, by its time.
+                if !ACTS.contains(&step.action.as_str()) && !steps::RAW_STEPS.contains(&step.action.as_str()) {
+                    if let Some(said) = answer_of(&o) {
+                        notes.push(format!("{started:.1} s {name}: {said}"));
+                    }
                 }
                 done.push((started, ended, name));
                 if !o.ok {
@@ -221,20 +370,46 @@ impl Drive<'_> {
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_secs_f64(after)).await;
+            match &reel {
+                Some(reel) => {
+                    reel.go(after).await;
+                    reel.picture(0.0).await;
+                }
+                None => tokio::time::sleep(Duration::from_secs_f64(after)).await,
+            }
             over.store(true, Ordering::Relaxed);
             (outcome, done, acts)
         };
         let (mut kept, (mut outcome, done, acts)) = tokio::join!(film, work);
-        let to = clock() - from;
-        guard.release().await;
-        let rate = page.evaluate(COUNTED_JS).await.ok().and_then(|v| v.as_f64());
-        kept.iter_mut().for_each(|k| k.0 -= from);
+        let to = now();
+        let mut rate = None;
+        if let Some(reel) = reel {
+            kept = reel.kept.into_inner().unwrap();
+        } else {
+            guard.release().await;
+            rate = page.evaluate(COUNTED_JS).await.ok().and_then(|v| v.as_f64());
+            kept.iter_mut().for_each(|k| k.0 -= from);
+        }
+        let played = match own {
+            Some(own) => Some(own.end().await),
+            None => None,
+        };
         let shown = pick(&kept, 0.0, to);
         let what = done.iter().map(|(a, _, s)| format!("{a:.1} s {s}")).collect::<Vec<_>>().join(", ");
         let mut said = format!("Filmed {to:.1} s: {}", if what.is_empty() { "watched only" } else { &what });
+        if let Some(p) = &played {
+            said.push_str(&format!(". This was played on the page's own clock, as fast as it would go where drawing is quick: {} steps of a thirtieth of a second, {} of them drawn", p.steps, p.drawn));
+            said.push_str(&if p.carries.is_empty() { ", the ones shown here".to_string() } else { format!(", all that were needed, because {}", p.carries) });
+            if let Some((at, why)) = &p.lost {
+                said.push_str(&format!(". From {at:.1} s on it is real time, because {why}"));
+            }
+            said.push_str(&format!(". It took {:.0} s", clock() - from));
+        }
         if let Some(rate) = rate {
             said.push_str(&format!(". The page drew {rate:.0} times a second"));
+        }
+        if let Some(words) = crate::browser::capture::shot::blurred(&page).await {
+            said.push_str(&format!(". In these pictures {words}"));
         }
         // What each control did, for a program that is steered.
         let spans: Vec<(String, Vec<Arc<String>>)> = acts.iter().take(12).map(|(a, b, name)| {
