@@ -594,6 +594,7 @@ impl Hub {
             self.keep_tab(&client.id);
             return reply;
         }
+        crate::pilot::passes(self.state(), call);
         let resp = self.send(call.request(&speaker)).await;
         if call.action == "start" && resp.status == 200 {
             self.after_start();
@@ -980,16 +981,34 @@ fn usual_name(action: &str, params: &mut Map<String, Value>) -> String {
             rename(params, "option", "text");
             rename(params, "value", "text");
         }
-        "wait" => {
-            rename(params, "text", "for");
-            rename(params, "time", "seconds");
-        }
+        "wait" => rename(params, "text", "for"),
         "js" | "evaluate" => {
+            rename(params, "text", "code");
             rename(params, "script", "code");
             rename(params, "js", "code");
             rename(params, "expression", "code");
         }
         _ => {}
+    }
+    // One key, whichever way it is written; several are not one.
+    if matches!(known, "key_hold" | "key_down" | "key_up") {
+        if let Some(Value::Array(one)) = params.get("keys").filter(|k| k.as_array().is_some_and(|k| k.len() == 1)) {
+            let one = one[0].clone();
+            params.insert("keys".into(), one);
+        }
+        rename(params, "keys", "key");
+    }
+    // How long, by the names others give it: dropped, it would silently be
+    // another length.
+    if matches!(known, "wait" | "key_hold" | "mouse_hold") {
+        rename(params, "time", "seconds");
+        rename(params, "duration", "seconds");
+        for name in ["ms", "milliseconds", "duration_ms", "time_ms"] {
+            if let (false, Some(ms)) = (params.contains_key("seconds"), params.get(name).and_then(|v| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()))) {
+                params.shift_remove(name);
+                params.insert("seconds".into(), json!(ms / 1000.0));
+            }
+        }
     }
     if matches!(known, "click" | "input" | "select_dropdown" | "upload_file" | "mouse_move") && !params.contains_key("index") {
         rename(params, "element", "target");
@@ -1239,7 +1258,8 @@ async fn browser_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             crate::browser::control::link_packages(hub.state());
         }
     }
-    let reply = hub.call_with(&Client::for_session(&ctx.session_id), input, Some(openable(ctx))).await;
+    let client = Client::for_session(&ctx.session_id);
+    let reply = super::so_far::watched(ctx, hub.call_with(&client, input, Some(openable(ctx)))).await;
     note_provenance(ctx, input, &reply);
     reply.into_outcome()
 }

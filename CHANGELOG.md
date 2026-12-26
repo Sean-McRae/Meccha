@@ -2,6 +2,16 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+### Playing a page
+- A long `play` now shows how far it is, and when it is stopped, by Esc or by a time limit, it hands back what it has: the time played, the values and the pictures. Keys it held down are let go.
+- In a `play` on a page too slow for this machine, a key pressed and let go in two separate steps (`key_down`, `key_up`) is now held exactly as long as asked, like `key_hold`.
+- Known limits: the pictures come at even distances, so the last one can be some seconds older than the stop. Before the play itself begins nothing is handed back.
+
+### Several agents at work
+- An agent with a long talk no longer keeps its place for minutes because a server had lost the last piece of a short prompt. Meccha took that for a server that forgets all the rest.
+
 ## v0.18.0 (2026-12-26)
 
 ### A line that breaks
@@ -35,6 +45,9 @@ All notable changes to Meccha, newest first.
 - Permissions know drive letters, backslashes, short names, capitals and PowerShell. A path on another computer is not looked at by itself, because Windows would log in there. A protected file is known under a second name (a hard link) too. With PowerShell more commands ask.
 - On Windows Chrome decides itself whether the graphics card draws, as your own Chrome does. A card it distrusts is used only with `MECCHA_BROWSER_GRAPHICS=card`. Forced to it on a machine without a real card, it took up to a second for a picture of a page at rest.
 - Not there yet: `sandbox` mode (it is left out, and commands ask) and voice input.
+
+### Long talks
+- Summing up a long talk no longer makes a model server at home read the talk again. The request now goes on from the last one to the byte and only adds the task; before, it left out the end and could bring back pictures the talk had dropped. In one session that took 140 seconds before the first word.
 
 ### Several agents at work
 - With more agents than may talk to the model at once, a finished command no longer lies unread while the others work on. An agent that had handed on its place during a command got it back only when another had to wait itself; in one session that took 37 minutes. Now agents take turns between two requests, more seldom where the server would have to read a long prompt again. Without a person at the prompt the main agent hands on its place during long commands too.
