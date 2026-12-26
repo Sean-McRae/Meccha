@@ -103,7 +103,8 @@ fn collect(agent: &Agent) -> Vec<Item> {
         }
     }
 
-    for (root, scope, place) in [(memory::project_root(cwd), Scope::Project, "here"), (memory::global_root(config_dir), Scope::Global, "everywhere")] {
+    let here = memory::own::stores(cwd).into_iter().map(|root| (root, Scope::Project, "here"));
+    for (root, scope, place) in here.chain([(memory::global_root(config_dir), Scope::Global, "everywhere")]) {
         let used = memory::usage::load(&root);
         for note in memory::notes::note_states(&root, scope).into_values().filter(|n| !n.is_feedback() && !n.is_rollup()) {
             let times = used.get(&note.rel).map(|reads| reads.len()).unwrap_or(0);
@@ -138,8 +139,8 @@ fn collect(agent: &Agent) -> Vec<Item> {
 
     // What loaded at the start, and what was written since.
     let mut files: Vec<PathBuf> = agent.runtime.loaded.memory_files.iter().map(PathBuf::from).collect();
-    for name in ["MECCHA.md", "AGENTS.md", ".meccha/MECCHA.md", ".meccha/memory/INDEX.md", "MECCHA.local.md"] {
-        let path = cwd.join(name);
+    let written = ["MECCHA.md", "AGENTS.md", ".meccha/MECCHA.md", ".meccha/memory/INDEX.md", "MECCHA.local.md"].map(|name| cwd.join(name));
+    for path in written.into_iter().chain([memory::project_root(cwd).join("INDEX.md")]) {
         if !files.contains(&path) {
             files.push(path);
         }

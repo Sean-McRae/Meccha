@@ -64,8 +64,7 @@ pub fn session8(session: &str) -> String {
 }
 
 fn is_user_text(message: &Message) -> bool {
-    message.role == "user"
-        && message.content.iter().any(|b| matches!(b, Block::Text { text } if !text.trim_start().starts_with('<') && !text.trim().is_empty()))
+    message.person_said().is_some()
 }
 
 fn refresh(path: &Path, index: &mut LogIndex) {

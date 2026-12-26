@@ -533,6 +533,7 @@ async fn dispatch_inner(
     let Value::Object(params) = params else {
         return Err(params_type_error(&params));
     };
+    super::super::capture::still::did(&state, &name, &params);
     let allowed = available_file_paths(&state, &name, &params);
     if name == "click" || name == "input" {
         if params.get("frame_id").is_some_and(truthy) && params.get("selector").is_some_and(truthy) {
@@ -594,6 +595,9 @@ pub async fn dispatch_single(state: Arc<DaemonState>, name: String, params: Valu
     let mut hush = keyed.is_some() && secret::focused(&state, &inst).await;
     let fut = dispatch_inner(state.clone(), inst.clone(), name.clone(), params.clone());
     let mut outcome = run_bounded(fut, bound(timeout)).await;
+    if name == "evaluate" && !matches!(&outcome, Ok(Ok(r)) if r.error.is_none()) {
+        super::super::capture::still::refused(&state);
+    }
     if let Some(text) = &keyed {
         // A frame named in the call got the focus only on the way.
         hush = hush || params.get("frame_id").is_some_and(truthy) && secret::focused(&state, &inst).await;

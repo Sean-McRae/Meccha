@@ -726,6 +726,74 @@ pub fn change(before: &[u8], now: &[u8]) -> Option<Change> {
     Some(Change { share: n as f64 / changed.len() as f64, area: [x0, y0, x1 - x0, y1 - y0], tones: lines >= 60 && kept * 100 >= lines * 94, was: None })
 }
 
+/// The part of a picture that changed, as it was and as it is, beside each
+/// other and enlarged.
+pub struct Part {
+    pub data: Vec<u8>,
+    pub media_type: &'static str,
+    pub size: (u32, u32),
+    /// Of the picture: x, y, width, height.
+    pub area: Rect,
+    pub enlarged: u32,
+    /// Before above now, not left of it.
+    pub stacked: bool,
+}
+
+/// `area` of `before` and `now` with a little around it, in no more pixels
+/// and no more than `most` bytes, so that both together cost no more than
+/// the one picture. With `whole` a change in much of the picture brings all
+/// of both, made smaller; without it, nothing.
+pub fn part(before: &[u8], now: &[u8], area: Rect, most: usize, whole: bool) -> Option<Part> {
+    let (a, b) = (image::load_from_memory(before).ok()?.into_rgb8(), image::load_from_memory(now).ok()?.into_rgb8());
+    let (w, h) = b.dimensions();
+    if a.dimensions() != (w, h) {
+        return None;
+    }
+    const GAP: u32 = 8;
+    let around = |at: u32, long: u32, of: u32| {
+        let more = (long / 2).max(of / 40).max(8);
+        let from = at.saturating_sub(more);
+        (from, (at + long + more).min(of) - from)
+    };
+    let ((x, pw), (y, ph)) = (around(area[0], area[2], w), around(area[1], area[3], h));
+    let all = pw as u64 * ph as u64 * 5 > w as u64 * h as u64 * 2;
+    if all && !whole {
+        return None;
+    }
+    let [x, y, pw, ph] = if all { [0, 0, w, h] } else { [x, y, pw, ph] };
+    let stacked = pw > ph * 2;
+    let room = (w as f64 * h as f64).min(2.0 * GLIMPSE);
+    let mut scale = (room / (2.0 * pw as f64 * ph as f64)).sqrt().min(8.0);
+    if scale >= 1.0 {
+        scale = scale.floor();
+    }
+    for quality in [90, 80, 70, 60, 60, 60] {
+        let (cw, ch) = (((pw as f64 * scale) as u32).max(1), ((ph as f64 * scale) as u32).max(1));
+        let size = if stacked { (cw, 2 * ch + GAP) } else { (2 * cw + GAP, ch) };
+        let mut out = image::RgbImage::from_pixel(size.0, size.1, image::Rgb([120, 120, 128]));
+        for (i, img) in [&a, &b].into_iter().enumerate() {
+            let cut = imageops::crop_imm(img, x, y, pw, ph).to_image();
+            let cell = if scale >= 1.0 { imageops::resize(&cut, cw, ch, imageops::FilterType::Nearest) } else { imageops::thumbnail(&cut, cw, ch) };
+            let at = i as i64 * if stacked { ch + GAP } else { cw + GAP } as i64;
+            imageops::replace(&mut out, &cell, if stacked { 0 } else { at }, if stacked { at } else { 0 });
+        }
+        let mut data = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, quality).encode_image(&out).ok()?;
+        let mut media_type = "image/jpeg";
+        let drawn = png(image::DynamicImage::ImageRgb8(out).into_rgba8())?;
+        if drawn.len() <= data.len() {
+            (data, media_type) = (drawn, "image/png");
+        }
+        if data.len() <= most {
+            return Some(Part { data, media_type, size, area: [x, y, pw, ph], enlarged: scale as u32, stacked });
+        }
+        if quality <= 70 {
+            scale = if scale > 2.0 { (scale * 0.7).floor() } else { scale * 0.7 };
+        }
+    }
+    None
+}
+
 /// How many pieces a picture falls into: drawn areas that do not touch.
 fn loose(img: &RgbaImage) -> usize {
     let (w, h) = (img.width() as i64, img.height() as i64);

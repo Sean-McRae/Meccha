@@ -13,6 +13,8 @@
 //!    just before it execs the command: filesystem write rules, and with
 //!    ABI 4+ TCP connect rules; plus a seccomp filter that refuses mount,
 //!    kexec, module loading and (network off) internet sockets.
+//!    Single files in a writable folder are held with read-only mounts in a
+//!    mount namespace of the command's own (see [`held`]).
 //! 3. macOS: `sandbox-exec` with a generated profile.
 //!
 //! Without any of them the sandbox reports itself unavailable and commands
@@ -23,6 +25,8 @@
 //! in default mode, workspace writes in accept-edits) runs without a
 //! prompt, provided its network is not fully open. `sandbox: false` on a
 //! call runs it outside the sandbox, under the normal prompt.
+
+pub(crate) mod held;
 
 use crate::config::PermissionMode;
 use crate::provider::ToolDef;
@@ -107,6 +111,11 @@ pub struct Policy {
     /// The allowlist proxy's port, once started (allowlist only).
     #[serde(default)]
     pub proxy_port: Option<u16>,
+    /// Read-only although what holds them is writable (see [`held`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned: Vec<PathBuf>,
 }
 
 impl Policy {
@@ -228,6 +237,7 @@ pub fn resolve(settings: &SandboxSettings, cwd: &Path, extra_dirs: &[PathBuf]) -
     }
     if level == Level::WorkspaceWrite {
         add(cwd.to_path_buf());
+        crate::memory::own::written(cwd).into_iter().for_each(&mut add);
         for dir in extra_dirs {
             add(dir.clone());
         }
@@ -282,7 +292,7 @@ pub fn resolve(settings: &SandboxSettings, cwd: &Path, extra_dirs: &[PathBuf]) -
         };
         return Resolved::Unavailable(why);
     };
-    Resolved::Active(Policy { level, network, writable, hosts, backend, auto_allow: settings.auto_allow.unwrap_or(true), proxy_port: None })
+    Resolved::Active(Policy { level, network, writable, hosts, backend, auto_allow: settings.auto_allow.unwrap_or(true), proxy_port: None, held: Vec::new(), pinned: Vec::new() })
 }
 
 /// The sandbox of the permission mode of that name: writes in the workspace,
@@ -383,24 +393,47 @@ pub struct Wrapped {
     pub label: Option<String>,
 }
 
-/// `bash -lc <command>` for the Bash tool, in the sandbox when one applies
-/// and the call did not opt out. The label names the sandbox.
-pub fn bash(ctx: &crate::tools::ToolContext, command: &str, input: &Value) -> (tokio::process::Command, Option<String>) {
-    let policy = ctx.permissions.sandbox().filter(|_| wants_sandbox(input));
-    // After the shell's own start files, which set PATH anew.
-    let own: String = ctx.runtime.loaded.plugins.iter().filter_map(|p| p.bin.as_ref()).map(|b| format!("PATH=\"$PATH\":'{}'\n", b.to_string_lossy().replace('\'', r"'\''"))).collect();
-    let w = wrap(policy.as_ref(), &["bash".to_string(), "-lc".to_string(), format!("{own}{command}")], Tty::No);
-    let mut cmd = tokio::process::Command::new(&w.program);
-    cmd.args(&w.args).envs(w.env);
-    (cmd, w.label)
+/// A command about to run: in the agent's sandbox when one applies and the
+/// call did not opt out, and behind the scope's fence.
+pub struct Prepared {
+    wrapped: Wrapped,
+    /// How the workspace stood; [`held::Before::after`] is due at the end.
+    pub before: Option<held::Before>,
 }
 
-/// `command` as a shell line that runs it in the agent's sandbox, for a job
-/// another program starts; `None` when no sandbox applies.
-pub fn as_shell_line(ctx: &crate::tools::ToolContext, command: &str, input: &Value) -> Option<String> {
-    let w = wrap_for(ctx, &["bash".to_string(), "-lc".to_string(), command.to_string()], input, Tty::No);
-    w.label.as_ref()?;
-    Some(w.shell_line())
+pub fn prepare(ctx: &crate::tools::ToolContext, command: &str, input: &Value) -> Prepared {
+    ctx.permissions.note_run(command);
+    // After the shell's own start files, which set PATH anew.
+    let own: String = ctx.runtime.loaded.plugins.iter().filter_map(|p| p.bin.as_ref()).map(|b| format!("PATH=\"$PATH\":'{}'\n", b.to_string_lossy().replace('\'', r"'\''"))).collect();
+    let argv = vec!["bash".to_string(), "-lc".to_string(), format!("{own}{command}")];
+    let (policy, held) = policy_for(ctx, command, input);
+    let mounts = policy.as_ref().is_some_and(|p| p.held.len() == held.kept.len());
+    let mut wrapped = wrap(policy.as_ref(), &argv, Tty::No);
+    // As walled in as ever, it only does not end with Meccha.
+    if crate::tools::shell::stays(input) {
+        if let Some(at) = wrapped.args.iter().take_while(|a| *a != "--").position(|a| a == "--die-with-parent") {
+            wrapped.args.remove(at);
+        }
+    }
+    crate::scope::fence::around(ctx, Some(command), &mut wrapped);
+    Prepared { wrapped, before: held::Before::look(&ctx.permissions.cwd, &held, mounts) }
+}
+
+impl Prepared {
+    /// The command and the sandbox's label.
+    pub fn command(&self) -> (tokio::process::Command, Option<String>) {
+        let w = &self.wrapped;
+        let mut cmd = tokio::process::Command::new(&w.program);
+        cmd.args(&w.args).envs(w.env.iter().cloned());
+        (cmd, w.label.clone())
+    }
+
+    /// The command as a shell line that runs it in the sandbox and behind the
+    /// scope's fence, for a job another program starts; `None` when neither
+    /// applies.
+    pub fn shell_line(&self) -> Option<String> {
+        (self.wrapped.program != "bash").then(|| self.wrapped.shell_line())
+    }
 }
 
 impl Wrapped {
@@ -412,10 +445,41 @@ impl Wrapped {
     }
 }
 
-/// Wrap `argv` for the agent's sandbox (Terminal, Repl).
-pub fn wrap_for(ctx: &crate::tools::ToolContext, argv: &[String], input: &Value, tty: Tty) -> Wrapped {
-    let policy = ctx.permissions.sandbox().filter(|_| wants_sandbox(input));
-    wrap(policy.as_ref(), argv, tty)
+/// Wrap `argv` for the agent's sandbox (Terminal, Repl). Where a program
+/// runs beside git's change of the checkout, [`held::Before::after`] is due
+/// at the end.
+pub fn wrap_for(ctx: &crate::tools::ToolContext, argv: &[String], input: &Value, tty: Tty) -> (Wrapped, Option<held::Before>) {
+    let line = argv.iter().map(|arg| format!("'{}'", arg.replace('\'', "'\\''"))).collect::<Vec<_>>().join(" ");
+    ctx.permissions.note_run(&line);
+    let (policy, held) = policy_for(ctx, &line, input);
+    let mounts = policy.as_ref().is_some_and(|p| p.held.len() == held.kept.len());
+    let before = held.is_shared().then(|| held::Before::look(&ctx.permissions.cwd, &held, mounts)).flatten();
+    let mut w = wrap(policy.as_ref(), argv, tty);
+    crate::scope::fence::around(ctx, None, &mut w);
+    (w, before)
+}
+
+/// The sandbox `command` runs in, with what it may not write there.
+fn policy_for(ctx: &crate::tools::ToolContext, command: &str, input: &Value) -> (Option<Policy>, held::Held) {
+    let Some(mut policy) = ctx.permissions.sandbox().filter(|_| wants_sandbox(input)) else { return Default::default() };
+    if policy.level != Level::WorkspaceWrite {
+        return (Some(policy), held::Held::default());
+    }
+    let held = held::of(&ctx.permissions, command);
+    if held != held::Held::default() && (!matches!(policy.backend, Backend::Landlock { .. }) || can_hold()) {
+        (policy.held, policy.pinned) = (held.kept.clone(), held.pinned.clone());
+    }
+    (Some(policy), held)
+}
+
+/// Whether the helper can hold single files here (it needs a user namespace
+/// of its own, which some systems do not give to programs).
+fn can_hold() -> bool {
+    static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CAN.get_or_init(|| {
+        let probe = std::process::Command::new(helper_exe()).args([HELPER_ARG, "can-hold"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+        probe.is_ok_and(|status| status.success())
+    })
 }
 
 /// Whether the command's TTY is shared (PTYs): bwrap then keeps the session
@@ -453,6 +517,12 @@ pub fn wrap(policy: Option<&Policy>, argv: &[String], tty: Tty) -> Wrapped {
                 let d = dir.to_string_lossy().to_string();
                 args.extend(["--bind".to_string(), d.clone(), d]);
             }
+            for (how, paths) in [("--bind", &policy.pinned), ("--ro-bind", &policy.held)] {
+                for path in paths {
+                    let p = path.to_string_lossy().to_string();
+                    args.extend([how.to_string(), p.clone(), p]);
+                }
+            }
             if policy.network == Net::Off {
                 args.push("--unshare-net".into());
             }
@@ -484,6 +554,12 @@ fn seatbelt_profile(policy: &Policy) -> String {
         p.push_str(&format!(" (subpath \"{}\")", dir.to_string_lossy().replace('"', "\\\"")));
     }
     p.push_str(")\n");
+    for path in &policy.held {
+        p.push_str(&format!("(deny file-write* (subpath \"{}\"))\n", path.to_string_lossy().replace('"', "\\\"")));
+    }
+    for path in &policy.pinned {
+        p.push_str(&format!("(deny file-write-unlink (literal \"{}\"))\n", path.to_string_lossy().replace('"', "\\\"")));
+    }
     match policy.network {
         Net::On => {}
         Net::Off => p.push_str("(deny network-outbound (remote ip))\n"),
@@ -502,7 +578,7 @@ pub const HELPER_ARG: &str = "__sandbox";
 static HELPER_OVERRIDE: Mutex<Option<String>> = Mutex::new(None);
 
 /// The program that applies Landlock and execs: this Meccha binary.
-fn helper_exe() -> String {
+pub(crate) fn helper_exe() -> String {
     if let Some(path) = HELPER_OVERRIDE.lock().unwrap().clone() {
         return path;
     }
@@ -520,6 +596,9 @@ pub fn set_helper_exe(path: Option<String>) {
 /// only when the arguments are not a helper call.
 pub fn maybe_run_helper() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(crate::scope::fence::HELPER_ARG) {
+        std::process::exit(crate::scope::fence::run_helper(&args[2..]));
+    }
     if args.get(1).map(String::as_str) != Some(HELPER_ARG) {
         return;
     }
@@ -528,6 +607,10 @@ pub fn maybe_run_helper() {
 }
 
 fn run_helper(args: &[String]) -> i32 {
+    #[cfg(target_os = "linux")]
+    if args == ["can-hold"] {
+        return i32::from(!linux::can_hold());
+    }
     let (Some(policy), Some(sep)) = (args.first(), args.get(1)) else {
         eprintln!("meccha sandbox: usage: meccha {HELPER_ARG} <policy-json> -- program [args…]");
         return 125;
@@ -580,7 +663,7 @@ pub fn denial_hint(policy_label: &str, output: &str, since: usize) -> Option<Str
         return None;
     }
     Some(format!(
-        "[this command ran in the sandbox ({policy_label}): writes outside the workspace, temp dirs and caches, and network beyond what the policy allows, are refused. If that is what failed, add the path to sandbox.allowWrite or the host to sandbox.allowHosts in settings.json, or rerun with sandbox: false (asks for approval)]"
+        "[this command ran in the sandbox ({policy_label}): writes outside the workspace, temp dirs and caches, and network beyond what the policy allows, are refused, and so are changes to files that run by themselves (git hooks and config, editor and CI settings, MECCHA.md). If that is what failed, add the path to sandbox.allowWrite or the host to sandbox.allowHosts in settings.json, or rerun with sandbox: false (asks for approval)]"
     ))
 }
 
@@ -593,6 +676,9 @@ pub fn note_words(line: &str) -> Option<Option<String>> {
     }
     if line.starts_with("[this command ran in the sandbox (") {
         return Some(Some("It ran in the sandbox, which may be what stopped it".to_string()));
+    }
+    if line.starts_with("[the sandbox keeps files that run by themselves closed: ") {
+        return Some(Some("The sandbox put aside files that would run by themselves".to_string()));
     }
     let (_, rest) = line.strip_prefix("[sandbox (")?.split_once(") refused connections to ")?;
     let hosts = rest.split_once(": add the host").map(|(hosts, _)| hosts).unwrap_or(rest);
@@ -660,7 +746,82 @@ mod linux {
         std::io::Error::last_os_error()
     }
 
+    /// `struct mount_attr`
+    #[repr(C)]
+    struct MountAttr {
+        attr_set: u64,
+        attr_clr: u64,
+        propagation: u64,
+        userns_fd: u64,
+    }
+
+    /// Give this process a mount table of its own.
+    fn own_mounts() -> std::io::Result<()> {
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
+            return Err(errno());
+        }
+        std::fs::write("/proc/self/setgroups", "deny")?;
+        std::fs::write("/proc/self/uid_map", format!("{uid} {uid} 1"))?;
+        std::fs::write("/proc/self/gid_map", format!("{gid} {gid} 1"))?;
+        // What is mounted outside later still shows up here, never the other
+        // way round.
+        mount(std::path::Path::new("/"), libc::MS_REC | libc::MS_SLAVE)
+    }
+
+    fn mount(path: &std::path::Path, flags: libc::c_ulong) -> std::io::Result<()> {
+        let path = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+        let r = unsafe { libc::mount(path.as_ptr(), path.as_ptr(), std::ptr::null(), flags, std::ptr::null()) };
+        if r != 0 { Err(errno()) } else { Ok(()) }
+    }
+
+    /// Mount `path` over itself, read-only.
+    fn close(path: &std::path::Path) -> std::io::Result<()> {
+        mount(path, libc::MS_BIND)?;
+        let name = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+        const RDONLY: u64 = 1;
+        let attr = MountAttr { attr_set: RDONLY, attr_clr: 0, propagation: 0, userns_fd: 0 };
+        let r = unsafe { libc::syscall(libc::SYS_mount_setattr, libc::AT_FDCWD, name.as_ptr(), 0u32, &attr as *const MountAttr, std::mem::size_of::<MountAttr>()) };
+        if r != 0 { Err(errno()) } else { Ok(()) }
+    }
+
+    /// Whether [`hold`] works here, tried in a process that ends after it:
+    /// a namespace that gives no rights would only get in the command's way.
+    pub fn can_hold() -> bool {
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            let works = own_mounts().and_then(|()| close(std::path::Path::new("/tmp"))).is_ok();
+            unsafe { libc::_exit(i32::from(!works)) };
+        }
+        let mut status = 0;
+        child > 0 && unsafe { libc::waitpid(child, &mut status, 0) } == child && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+    }
+
+    /// Keep the policy's held files closed to this process and all it
+    /// starts. Where [`can_hold`] says that cannot be done the policy names
+    /// none, and what the command changed in them is put back when it ended
+    /// (see `held::Before`).
+    fn hold(policy: &Policy) -> Result<(), String> {
+        if policy.held.is_empty() && policy.pinned.is_empty() {
+            return Ok(());
+        }
+        let here = std::env::current_dir();
+        own_mounts().map_err(|e| format!("mounts: {e}"))?;
+        for path in policy.pinned.iter().filter(|p| p.exists()) {
+            mount(path, libc::MS_BIND | libc::MS_REC).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        for path in policy.held.iter().filter(|p| p.exists()) {
+            close(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        // The working folder may lie below one of the new mounts.
+        if let Ok(here) = here {
+            let _ = std::env::set_current_dir(here);
+        }
+        Ok(())
+    }
+
     pub fn apply(policy: &Policy) -> Result<(), String> {
+        hold(policy)?;
         unsafe {
             if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                 return Err(format!("no_new_privs: {}", errno()));
@@ -795,6 +956,9 @@ mod linux {
             libc::SYS_mount,
             libc::SYS_umount2,
             libc::SYS_pivot_root,
+            libc::SYS_move_mount,
+            libc::SYS_open_tree,
+            libc::SYS_mount_setattr,
             libc::SYS_kexec_load,
             libc::SYS_kexec_file_load,
             libc::SYS_reboot,
@@ -1049,7 +1213,7 @@ mod tests {
     }
 
     fn policy(level: Level, network: Net, backend: Backend) -> Policy {
-        Policy { level, network, writable: vec![PathBuf::from("/work"), PathBuf::from("/tmp")], hosts: vec![], backend, auto_allow: true, proxy_port: None }
+        Policy { level, network, writable: vec![PathBuf::from("/work"), PathBuf::from("/tmp")], hosts: vec![], backend, auto_allow: true, proxy_port: None, held: vec![], pinned: vec![] }
     }
 
     #[test]

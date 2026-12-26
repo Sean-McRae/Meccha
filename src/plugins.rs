@@ -383,6 +383,11 @@ pub fn access(input: &Value) -> crate::tools::registry::Access {
 pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
     Box::pin(async move {
         let text = |key: &str| input[key].as_str().unwrap_or("").trim().to_string();
+        // Gigabytes: fetched the way that knows the time left and goes on
+        // in the background.
+        if text("action") == "install" && crate::tools::generate::has_card(&ctx.config_dir, &text("name")) {
+            return crate::tools::generate::run(ctx, &json!({"action": "get", "name": text("name")})).await;
+        }
         let what = match text("action").as_str() {
             "list" => Act::List,
             "find" => Act::Search { words: text("query").split_whitespace().map(str::to_string).collect() },

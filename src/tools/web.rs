@@ -275,10 +275,22 @@ async fn with_pictures(ctx: &ToolContext, mut outcome: ToolOutcome, query: &str,
     outcome
 }
 
+/// Whether all of `query` is the path of a file or folder: no engine knows
+/// it, and what somebody's folders are called is nobody else's business.
+pub(crate) fn is_path(query: &str) -> bool {
+    let query = query.trim().trim_matches(['"', '\'', '`']);
+    let drive = matches!(query.as_bytes(), [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic());
+    let rooted = query.starts_with('/') && query.trim_end_matches('/').matches('/').count() >= 3;
+    !query.contains(char::is_whitespace) && (drive || rooted || ["~/", "./", "../", "file:/"].iter().any(|start| query.starts_with(start)))
+}
+
 async fn web_search_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(query) = input.get("query").and_then(|v| v.as_str()).map(str::trim).filter(|q| !q.is_empty()) else {
         return ToolOutcome::err("WebSearch requires 'query'.");
     };
+    if is_path(query) {
+        return ToolOutcome::err(format!("Not searched: {query} is a path, and the web does not know it. Read opens a file on this machine and Glob finds one. To learn about something of that name on the web, search for it in words."));
+    }
     let (allowed, blocked) = (string_list(input, "allowed_domains"), string_list(input, "blocked_domains"));
     if !allowed.is_empty() && !blocked.is_empty() {
         return ToolOutcome::err("WebSearch: allowed_domains and blocked_domains cannot be combined; use one.");
@@ -939,5 +951,15 @@ mod tests {
         assert!(output.contains("https://a.example"));
         assert!(recent_duplicate("dedupe-root", "python asyncio gather", now).is_none());
         assert!(recent_duplicate("other-root", "tokio select macro example", now).is_none(), "per session");
+    }
+
+    #[test]
+    fn a_path_is_no_web_search() {
+        for path in ["/home/user/images/2026-12-25", "~/notes.txt", "./src/main.rs", "C:\\Users\\ann\\a.txt", "\"/srv/www/index.html\""] {
+            assert!(is_path(path), "{path}");
+        }
+        for search in ["rust borrow checker", "/r/rust", "/etc/fstab options explained", "and/or", "tokio::select!", "https://docs.rs/tokio"] {
+            assert!(!is_path(search), "{search}");
+        }
     }
 }
