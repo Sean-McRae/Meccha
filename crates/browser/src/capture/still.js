@@ -32,8 +32,9 @@
     if (this.loading === 'lazy') return src.set.call(this, v);
     let open = true; busy++; const done = () => { if (open) busy--; open = false; };
     this.addEventListener('load', done, { once: true }); this.addEventListener('error', done, { once: true }); src.set.call(this, v); } });
-  // What has a time of its own and tells the page of it.
-  for (const k of ['Worker', 'WebSocket', 'EventSource']) if (w[k]) w[k] = new Proxy(w[k], { construct(t, a, n) { const o = Reflect.construct(t, a, n); o.addEventListener('message', () => { if (driven) own.add(k); }); return o; } });
+  // What has a time of its own and tells the page of it. It needs a while to start, longer than the way to the moment may take.
+  let begun = -Infinity; const START = 500;
+  for (const k of ['Worker', 'WebSocket', 'EventSource']) if (w[k]) w[k] = new Proxy(w[k], { construct(t, a, n) { const o = Reflect.construct(t, a, n); begun = real(); o.addEventListener('message', () => { if (driven) own.add(k); }); return o; } });
   const play = HTMLMediaElement.prototype.play; HTMLMediaElement.prototype.play = function () { if (this.localName === 'video') own.add('video'); return play.call(this); };
   // On the way to the moment what goes straight to the screen is not drawn; what a page draws for itself is.
   const get = HTMLCanvasElement.prototype.getContext, seen = new WeakSet();
@@ -73,5 +74,5 @@
       while (now + each < t) await step(now + each, true);
       if (last) { await step(t, false); if (busy) await calm(2000); inner(); }
       return each; },
-    own: () => [...own] } });
+    own: async () => { while (!own.size && real() - begun < START) await new Promise((r) => wait(r, 8)); return [...own]; } } });
 })();

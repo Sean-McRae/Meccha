@@ -71,12 +71,7 @@ fn load_or_create(path: &Path) -> Option<String> {
         ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).ok()?;
         let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
+        meccha_sys::fs::private(options.write(true).create_new(true));
         match options.open(path) {
             Ok(mut file) => {
                 use std::io::Write as _;
@@ -101,7 +96,7 @@ fn decode_hex(hex: &str) -> Option<Vec<u8>> {
 /// its folder (a moved repository's records stop verifying; see
 /// [`super::Store::adopt`]).
 pub fn binding(dir: &Path) -> String {
-    std::fs::canonicalize(dir).unwrap_or_else(|_| crate::config::normalize_path(dir)).to_string_lossy().to_string()
+    meccha_sys::path::canonicalize(dir).unwrap_or_else(|_| crate::config::normalize_path(dir)).to_string_lossy().to_string()
 }
 
 fn message(binding: &str, seq: u64, event: &str) -> Vec<u8> {

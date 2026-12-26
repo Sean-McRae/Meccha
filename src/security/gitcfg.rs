@@ -229,7 +229,7 @@ mod tests {
         git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "one"]);
         assert!(programs(root).is_empty());
         let marker = root.join("ran");
-        let run = format!("sh -c 'touch {}; cat'", marker.display());
+        let run = format!("sh -c 'touch {}; cat'", meccha_sys::path::shown(&marker));
         for key in ["filter.x.clean", "diff.x.textconv", "core.fsmonitor"] {
             git(&["config", key, &run]);
         }

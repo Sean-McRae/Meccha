@@ -10,7 +10,6 @@ use crate::harness::{state_path, Mission, SessionState};
 use crate::provider::{Block, Message};
 use crate::sessions::{append_log_record, close_dangling_tool_calls, read_message_log, SessionRecord};
 use serde_json::json;
-use std::path::Path;
 
 fn record(message: Message) -> SessionRecord {
     SessionRecord::Message { message, timestamp: "2026-12-23T00:00:00Z".into() }
@@ -294,11 +293,6 @@ fn a_damaged_sealed_check_file_does_not_panic() {
 
 // ── Config ─────────────────────────────────────────────────────────────────
 
-fn mode(path: &Path) -> u32 {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
-}
-
 #[test]
 fn a_config_that_does_not_parse_is_never_replaced_by_defaults() {
     let dir = tempfile::tempdir().unwrap();
@@ -316,7 +310,7 @@ fn concurrent_config_updates_lose_nothing_and_stay_private() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
     save_app_config_at(&path, &AppConfigFile { fallback_model: Some("keep-me".into()), ..AppConfigFile::default() }).unwrap();
-    assert_eq!(mode(&path), 0o600);
+    assert!(meccha_sys::fs::is_private(&path));
     let threads: Vec<_> = (0..2)
         .map(|t| {
             let path = path.clone();
@@ -341,7 +335,7 @@ fn concurrent_config_updates_lose_nothing_and_stay_private() {
     assert_eq!(app.theme.as_deref(), Some("theme-59"));
     assert_eq!(app.max_turns, Some(59));
     assert_eq!(app.fallback_model.as_deref(), Some("keep-me"));
-    assert_eq!(mode(&path), 0o600);
+    assert!(meccha_sys::fs::is_private(&path));
 }
 
 #[test]

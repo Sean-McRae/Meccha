@@ -358,15 +358,11 @@ async fn run_command_hook(
     use tokio::io::AsyncWriteExt;
     let mut process = match &action.args {
         Some(args) => {
-            let mut process = tokio::process::Command::new(command);
+            let mut process = tokio::process::Command::new(meccha_sys::path::to_start(command));
             process.args(args);
             process
         }
-        None => {
-            let mut process = tokio::process::Command::new("bash");
-            process.arg("-lc").arg(command);
-            process
-        }
+        None => tokio::process::Command::from(meccha_sys::shell::command(&meccha_sys::shell::run(command))),
     };
     let mut child = process
         .envs(&action.env)

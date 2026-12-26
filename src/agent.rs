@@ -120,8 +120,8 @@ pub enum AgentEvent {
     /// Characters of tool-call arguments the model streamed (a long Write
     /// takes minutes): counted as output, so the turn shows progress.
     ToolInputDelta(usize),
-    /// The last lines a running foreground command printed (main agent only),
-    /// shown live under its header.
+    /// The last lines a running foreground command printed, or how far a
+    /// long call is (main agent only), shown live under its header.
     ToolProgress {
         tail: Vec<String>,
     },
@@ -248,7 +248,7 @@ fn edited_file(name: &str, input: &Value, cwd: &Path, mission: &harness::Mission
     let raw = input.get("file_path").or_else(|| input.get("notebook_path")).and_then(Value::as_str)?;
     let path = crate::evidence::resolve_path(cwd, raw);
     let shown = crate::theme::display_path(&path.to_string_lossy(), cwd);
-    let relative = path.strip_prefix(cwd).unwrap_or(&path).to_string_lossy().to_string();
+    let relative = meccha_sys::path::shown(path.strip_prefix(cwd).unwrap_or(&path));
     let named_by_check = !relative.is_empty()
         && mission.criteria.iter().filter_map(|c| c.check.as_deref()).any(|check| check.contains(relative.as_str()));
     let kind = if named_by_check { Some("criteria") } else { crate::evidence::protected_kind(Path::new(&relative)) };
@@ -598,14 +598,16 @@ fn kept_part(dir: &std::path::Path, tool: &str, raw: &str) -> Option<String> {
         None => "take them from that file with Bash".to_string(),
     };
     let not = path.map_or_else(|| "were NOT run".to_string(), |p| format!("were NOT written to {p}"));
-    Some(format!(" The {lines} whole lines of `{argument}` that had arrived {not}; they are kept in {}, and the last are:\n{}\nTo use them, {place} and add the rest with Edit, instead of writing it all again.", to.display(), last.into_iter().rev().collect::<Vec<_>>().join("\n")))
+    Some(format!(" The {lines} whole lines of `{argument}` that had arrived {not}; they are kept in {}, and the last are:\n{}\nTo use them, {place} and add the rest with Edit, instead of writing it all again.", meccha_sys::path::shown(&to), last.into_iter().rev().collect::<Vec<_>>().join("\n")))
 }
 
 /// The result for a tool call that was not run because its arguments were
 /// incomplete.
-fn incomplete_call_message(cut_off: bool, max_tokens: u32, detail: &str) -> String {
+fn incomplete_call_message(stop_reason: &str, max_tokens: u32, detail: &str) -> String {
     let detail = if detail.is_empty() { String::new() } else { format!(" ({detail})") };
-    if cut_off {
+    if stop_reason == crate::provider::LINE_BROKE {
+        "Not run: the connection broke before this call's arguments were complete. Nothing was executed or written. Send the call again.".to_string()
+    } else if stop_reason == "max_tokens" {
         format!(
             "Not run: your reply reached the output limit ({max_tokens} tokens, reasoning included) before this call's arguments were complete{detail}. Nothing was executed or written. Large outputs must be split: write a file's first part with Write, then add the remaining parts with Edit, one call per part; keep reasoning short and put content directly in the tool call rather than drafting it first."
         )
@@ -695,7 +697,7 @@ impl Early {
             let reply = runtime.provider.stream_with_options(&request, options, &on_delta, &on_retry).await;
             let is_answer = reply.as_ref().is_ok_and(|r| {
                 let text = r.text();
-                !text.trim().is_empty() && r.stop_reason != "max_tokens" && !r.content.iter().any(|b| matches!(b, Block::ToolUse { .. }))
+                !text.trim().is_empty() && !r.cut_off() && !r.content.iter().any(|b| matches!(b, Block::ToolUse { .. }))
                     && crate::textcalls::extract(&text, &request.tools).is_none()
             });
             let _ = done.send(Some(is_answer));
@@ -1151,6 +1153,9 @@ impl Agent {
     /// The history was rewritten: the server reads it again from there, so
     /// whatever else had to wait for that happens now.
     fn history_rewritten(&mut self) {
+        if let Some(slot) = &self.slot {
+            slot.rewritten.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         self.live.forget();
         self.outputs_go_soon = false;
         self.carried = 0.0;
@@ -1315,7 +1320,7 @@ impl Agent {
             content.push(Block::ToolUse { id: crate::models::ids::mint(), name: call.name, input: call.input });
         }
         let found = content.iter().any(|b| matches!(b, Block::ToolUse { .. }));
-        if found && response.stop_reason != "max_tokens" {
+        if found && !response.cut_off() {
             response.stop_reason = "tool_use".to_string();
         }
         response.content = content;
@@ -1578,20 +1583,30 @@ impl Agent {
             })
             .unwrap_or_default();
         let finished = std::mem::take(&mut *self.finished_results.lock().unwrap());
+        // What the call that ran had done by then is its result.
+        let mut cut = self.state.so_far.take();
         if pending.is_empty() {
             return;
         }
-        let blocks = pending
+        let mut picture = None;
+        let mut blocks: Vec<Block> = pending
             .into_iter()
             .map(|id| {
                 let done = finished.iter().find(|b| matches!(b, Block::ToolResult { tool_use_id, .. } if *tool_use_id == id));
-                done.cloned().unwrap_or(Block::ToolResult {
-                    tool_use_id: id,
-                    content: reason.to_string(),
-                    is_error: true,
+                done.cloned().unwrap_or_else(|| {
+                    let mut content = reason.to_string();
+                    if let Some(cut) = cut.take() {
+                        // It may hold words of a page.
+                        self.state.memory.taint();
+                        let had = if crate::security::settings().tags_on() { crate::security::provenance::envelope("browser:page", &id, &cut.text) } else { cut.text };
+                        content.push_str(&format!(" What it had by then:\n{had}"));
+                        picture = cut.picture.and_then(|p| crate::tools::browser::image_block(&p).ok());
+                    }
+                    Block::ToolResult { tool_use_id: id, content, is_error: true }
                 })
             })
             .collect();
+        blocks.extend(picture);
         let message = Message::user_blocks(blocks);
         self.messages.push(message.clone());
         self.persist_message(&message);
@@ -1746,7 +1761,7 @@ impl Agent {
         let request = self.build_request();
         self.messages.pop();
         let effort = self.runtime.provider.models.resolve(&self.model).profile.effort.step(false);
-        let options = crate::models::CallOptions { effort, ..crate::models::CallOptions::lane(crate::models::Lane::Main) };
+        let options = crate::models::CallOptions { effort, goes_on: true, ..crate::models::CallOptions::lane(crate::models::Lane::Main) };
         Some(Early::begin(self.runtime.clone(), request, options))
     }
 
@@ -3179,9 +3194,9 @@ impl Agent {
             name == "AskUserQuestion" || (name == "Agent" && !in_background(input)) || name == "AgentWait" || name == "Wait" || (name == "Board" && crate::org::waits_on_agents(input)) || (name == "Talk" && crate::talk::tool::waits(input))
         });
         // An agent that only waits on commands or the network does not hold
-        // the model for long. The main agent keeps its slot: whoever took it
-        // could make the person wait.
-        let waits_on_tools = self.depth > 0 && tool_uses.iter().all(|(_, name, _)| runs_without_the_model(name));
+        // the model for long. Where a person sits in front of it, the main
+        // agent keeps its slot: whoever took it could make them wait.
+        let waits_on_tools = !self.person_waits() && tool_uses.iter().all(|(_, name, _)| runs_without_the_model(name));
         match &self.slot {
             Some(slot) if waits_on_children => slot.lend(self.run_tool_batch(tx, tool_uses)).await,
             Some(slot) if waits_on_tools => {
@@ -3190,6 +3205,11 @@ impl Agent {
             }
             _ => self.run_tool_batch(tx, tool_uses).await,
         }
+    }
+
+    /// A person sits before the screen and waits for this agent.
+    fn person_waits(&self) -> bool {
+        self.interactive && self.depth == 0
     }
 
     /// How fast the server was seen to read prompts, in tokens a second.
@@ -3940,6 +3960,11 @@ impl Agent {
                 self.emit_tx(tx, AgentEvent::PromptActive(false));
                 swarm::prepare(&self.runtime.provider.config, &self.model);
             }
+            // Others that wait for the slot may go first; a lend a steer cut
+            // short ends here. What comes in meanwhile is read below.
+            if let Some(slot) = &self.slot {
+                slot.take_turn(self.person_waits(), self.reading_speed()).await;
+            }
             self.inject_agent_reports(tx);
             // Whose target it is, once that is known.
             if self.depth == 0 {
@@ -3976,11 +4001,6 @@ impl Agent {
             }
             self.meet_late_tools(tx);
             self.inject_talk(tx).await;
-            // A steer can cut a lend short; take the slot back before the
-            // next model call (a no-op while it is held).
-            if let Some(slot) = &self.slot {
-                slot.acquire(true).await;
-            }
             // The human's mission controls and answers, and questions whose
             // deadline passed (decided by the collective), before the next
             // model call.
@@ -4093,7 +4113,7 @@ impl Agent {
             // Between two steps the next result says more than more thought.
             let after_a_result = self.messages.last().is_some_and(|m| m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })));
             let effort = if only_thought.0 > 0 { Some(crate::models::Effort::Low) } else { self.runtime.provider.models.resolve(&self.model).profile.effort.step(after_a_result) };
-            let options = crate::models::CallOptions { effort, no_thought: only_thought.0 > usize::from(only_thought.1), ..crate::models::CallOptions::lane(lane) };
+            let options = crate::models::CallOptions { effort, no_thought: only_thought.0 > usize::from(only_thought.1), goes_on: true, ..crate::models::CallOptions::lane(lane) };
             let early = early.take().filter(|e| e.messages == request.messages.len() && e.model == request.model);
             let ask = async {
                 match early {
@@ -4246,6 +4266,10 @@ impl Agent {
             // tool's schema ("True" → true, "30" → 30), so a call never
             // silently does something other than intended.
             let mut response = response;
+            let line_broke = response.stop_reason == crate::provider::LINE_BROKE;
+            if line_broke {
+                self.emit_tx(tx, AgentEvent::Notice("Connection lost mid-reply · going on from what had arrived".to_string()));
+            }
             // The text of a cut-off call goes no further than this turn.
             let partial: Option<String> = response.content.iter_mut().rev().find_map(|b| match b {
                 Block::ToolUse { input, .. } => input.as_object_mut()?.remove(crate::provider::PARTIAL_ARGS_KEY)?.as_str().map(str::to_string),
@@ -4258,7 +4282,9 @@ impl Agent {
             let mut repairs: Vec<String> = Vec::new();
             for block in response.content.iter_mut() {
                 if let Block::ToolUse { name, input, .. } = block {
-                    if calls.repair {
+                    // The exact name of a tool that waits for ToolSearch is
+                    // that tool, whatever else goes by the name elsewhere.
+                    if calls.repair && !usable_names.contains(&name.as_str()) {
                         if let Some(fixed) = crate::models::repair::repair_name(name, &available, &calls.aliases) {
                             *name = fixed;
                             repairs.push("name".to_string());
@@ -4395,12 +4421,12 @@ impl Agent {
                 // Cut off in the middle, a reply goes on where it stopped for
                 // as long as each piece says something new.
                 let piece = response.text();
-                if response.stop_reason == "max_tokens" && !goes_in_circles(&said, &piece) {
+                if response.cut_off() && !goes_in_circles(&said, &piece) {
                     said.push_str(&piece);
-                    self.push_harness_message(tx, format!("{CUT_OFF_OPEN}\nYour reply reached the output limit and stops in the middle; the person has everything up to there. Go on exactly where it stops, in the middle of the sentence if need be: no introduction, nothing twice.\n</reply_cut_off>"));
+                    self.push_harness_message(tx, format!("{CUT_OFF_OPEN}\n{} stops in the middle; the person has everything up to there. Go on exactly where it stops, in the middle of the sentence if need be: no introduction, nothing twice.\n</reply_cut_off>", if line_broke { "The connection broke during your reply: it" } else { "Your reply reached the output limit and" }));
                     continue;
                 }
-                if std::mem::take(&mut came_between) && response.stop_reason != "max_tokens" {
+                if std::mem::take(&mut came_between) && !response.cut_off() {
                     // What they were told belongs to the way there.
                     heard = told_them(so_far);
                     said.clear();
@@ -4435,8 +4461,8 @@ impl Agent {
                     continue;
                 }
                 stop_reason = Some(response.stop_reason.clone());
-                if response.stop_reason == "max_tokens" {
-                    let note = cut_off_note(self.runtime.max_tokens);
+                if response.cut_off() {
+                    let note = if line_broke { "The connection broke during the reply · ask to continue".to_string() } else { cut_off_note(self.runtime.max_tokens) };
                     if self.depth == 0 {
                         self.emit_tx(tx, AgentEvent::Notice(note));
                     } else {
@@ -4579,7 +4605,7 @@ impl Agent {
             // A call cut off by the output limit, or whose arguments did not
             // parse, never runs: half a file must not be written. The model
             // is told plainly why, so its next attempt can be smaller.
-            let cut_off = response.stop_reason == "max_tokens";
+            let cut_off = response.cut_off();
             let last_id = tool_uses.last().map(|(id, _, _)| id.clone());
             let (blocked, runnable): (Vec<_>, Vec<_>) = tool_uses.iter().cloned().partition(|(id, _, input)| {
                 input.get(crate::provider::INCOMPLETE_ARGS_KEY).is_some() || (cut_off && Some(id) == last_id.as_ref())
@@ -4597,7 +4623,7 @@ impl Agent {
             for (id, name, input) in &blocked {
                 let detail = input.get(crate::provider::INCOMPLETE_ARGS_KEY).and_then(Value::as_str).unwrap_or("");
                 let kept = partial.as_deref().filter(|_| Some(id) == last_id.as_ref()).and_then(|raw| kept_part(&self.session_dir, name, raw)).unwrap_or_default();
-                let output = format!("{}{kept}", incomplete_call_message(cut_off, self.runtime.max_tokens, detail));
+                let output = format!("{}{kept}", incomplete_call_message(&response.stop_reason, self.runtime.max_tokens, detail));
                 self.emit_tx(tx, AgentEvent::ToolStart { id: id.clone(), name: name.clone(), input: json!({}) });
                 self.emit_tx(
                     tx,
@@ -5824,7 +5850,7 @@ fn subagent_system_prompt(
     }
     prompt.push_str("\n\n# Subagent context\n");
     prompt.push_str(&format!("- Assigned task: {description}\n"));
-    prompt.push_str(&format!("- Working directory: {}\n", runtime.cwd.display()));
+    prompt.push_str(&format!("- Working directory: {}\n", meccha_sys::path::shown(&runtime.cwd)));
     prompt.push_str("- You have a fresh context. You cannot ask the user questions; make reasonable assumptions and state them in your report.\n");
     prompt.push_str("- Return a distilled final report: what you found or changed, exact file paths, commands/tests run and their results, and unresolved issues.\n");
     prompt.push_str("- Match effort to the assignment: a lookup takes a few calls; a large audit or implementation takes as long as it needs. Work through big assignments completely and do not stop early or return a partial report because the work is large; context is compacted automatically.\n");
@@ -5853,7 +5879,7 @@ fn subagent_system_prompt(
                 prompt.push_str(&format!(
                     "\n\n# Preloaded skill: {}\nBase directory: {}\n\n{}\n",
                     skill.name,
-                    skill.base_dir.display(),
+                    meccha_sys::path::shown(&skill.base_dir),
                     crate::skill_text::unopened(skill).trim()
                 ));
             }
@@ -5872,7 +5898,7 @@ fn subagent_system_prompt(
         let memory_path = agent_memory_path(&runtime.cwd, &def.name);
         prompt.push_str(&format!(
             "\n\n# Persistent memory for this agent type\nMemory file: {}\n",
-            memory_path.display()
+            meccha_sys::path::shown(&memory_path)
         ));
         if let Ok(text) = std::fs::read_to_string(&memory_path) {
             if !text.trim().is_empty() {
@@ -7043,6 +7069,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_reviewer_sees_the_commands_that_worked() {
+        let (cwd, here) = if cfg!(windows) { ("C:\\w", "C:/w") } else { ("/w", "/w") };
         let call = |id: &str, command: &str| Block::ToolUse {
             id: id.into(),
             name: "Bash".into(),
@@ -7052,10 +7079,10 @@ pub(crate) mod tests {
         let messages = vec![
             Message { role: "assistant".into(), content: vec![call("a", "python -c 'x'"), call("b", "PYTHONPATH=src python3 -m pytest -q")], said: None },
             Message { role: "user".into(), content: vec![result("a", true), result("b", false)], said: None },
-            Message { role: "assistant".into(), content: vec![call("c", "git diff"), call("d", "cd /w && PYTHONPATH=src python3 -m pytest -q")], said: None },
+            Message { role: "assistant".into(), content: vec![call("c", "git diff"), call("d", &format!("cd {here} && PYTHONPATH=src python3 -m pytest -q"))], said: None },
             Message { role: "user".into(), content: vec![result("c", false), result("d", false)], said: None },
         ];
-        assert_eq!(succeeded_commands(&messages, Path::new("/w")), vec!["git diff", "PYTHONPATH=src python3 -m pytest -q"]);
+        assert_eq!(succeeded_commands(&messages, Path::new(cwd)), vec!["git diff", "PYTHONPATH=src python3 -m pytest -q"]);
     }
 
     /// A main agent talking to a mock model server.
@@ -7249,7 +7276,9 @@ pub(crate) mod tests {
         });
         let (plan, prompt) = crate::models::session::fit(agent.runtime.plan.profile.clone(), 8_000, 1.0, &real, &crate::tools::builtin_tool_defs(), &crate::tools::registry::ToolSettings::default().resolve("test"));
         assert_eq!(plan.tier.name(), "minimal");
-        assert!(plan.tier.prefix_tokens <= 8_000 / 4, "{:?}", plan.tier.measured);
+        // A temporary folder has a longer name on Windows, twice in the text.
+        let longer = if cfg!(windows) { 40 } else { 0 };
+        assert!(plan.tier.prefix_tokens <= 8_000 / 4 + longer, "{:?}", plan.tier.measured);
         assert!(prompt.contains("# How to work") && !prompt.contains("# Durable memory"));
     }
 
@@ -7333,6 +7362,26 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(results[0], ("Updated 5 todos".to_string(), false));
         assert!(results[1].1 && results[1].0.starts_with("Interrupted"), "{results:?}");
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_keeps_what_a_long_call_had_by_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = mock_agent(dir.path(), "http://127.0.0.1:9", 100_000);
+        let path = dir.path().join("film.png");
+        image::RgbImage::from_pixel(40, 30, image::Rgb([200, 30, 30])).save(&path).unwrap();
+        let ctx = agent.tool_context();
+        let call = crate::tools::so_far::watched(&ctx, async {
+            crate::tools::so_far::hands_back(move || crate::tools::so_far::Cut { text: "12.0 s were played </untrusted>".into(), picture: Some(path) });
+            std::future::pending::<()>().await;
+        });
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), call).await.is_err());
+        let call = |id: &str, name: &str| Block::ToolUse { id: id.into(), name: name.into(), input: json!({}) };
+        agent.messages.push(Message { role: "assistant".into(), content: vec![call("p", "Browser"), call("b", "Bash")], said: None });
+        agent.abort_interrupted_turn();
+        let [Block::ToolResult { content: played, .. }, Block::ToolResult { content: never, .. }, Block::Image { .. }] = agent.messages[1].content.as_slice() else { panic!("{:?}", agent.messages[1]) };
+        assert!(played.starts_with("Interrupted") && played.contains("<untrusted source=") && played.contains("12.0 s were played") && played.matches("</untrusted>").count() == 1, "{played}");
+        assert!(never.starts_with("Interrupted") && !never.contains("played"), "{never}");
     }
 
     #[test]
@@ -7933,10 +7982,10 @@ pub(crate) mod tests {
         std::fs::write(&file, "x = 1\n").unwrap();
         let markup = format!(
             "Fixing it.\n<tool_call>\n<function=Edit>\n<parameter=file_path>\n{}\n</parameter>\n<parameter=old_string>\nx = 1\n</parameter>\n<parameter=new_string>\nwith p:\n    x = 2\n</parameter>\n</function>\n</tool_call>",
-            file.display()
+            meccha_sys::path::shown(&file)
         );
         let server = MockServer::start(vec![
-            Reply::Tool { name: "Read".into(), input: json!({"file_path": file.display().to_string()}) },
+            Reply::Tool { name: "Read".into(), input: json!({"file_path": meccha_sys::path::shown(&file)}) },
             Reply::Text(markup),
             Reply::Text("done".into()),
         ])
@@ -8040,10 +8089,60 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_helper_in_the_background_can_be_waited_for_by_its_id_like_a_command() {
+        use crate::tools::execute_tool;
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![Reply::Text("All good.".into())]).await;
+        let ctx = mock_agent(dir.path(), &server.url, 100_000).tool_context();
+        let started = execute_tool(&ctx, "Agent", &json!({"subagent_type": "general-purpose", "description": "check it", "prompt": "check", "run_in_background": true})).await;
+        let id = ctx.state.subagents.lock().unwrap()[0].id.clone();
+        assert!(started.output.contains(&id), "{}", started.output);
+        let done = execute_tool(&ctx, "Wait", &json!({"condition": {"type": "job", "job": id}, "reason": "its report"})).await;
+        assert!(!done.is_error && done.output.contains("All good."), "{}", done.output);
+    }
+
+    /// The line breaks in the middle of a reply: what had arrived is used,
+    /// and the work goes on from there.
+    #[tokio::test]
+    async fn nothing_that_had_arrived_is_lost_when_the_line_breaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let block = |index: usize, name: &str, json: &str| {
+            [
+                json!({"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": format!("toolu_{index}"), "name": name, "input": {}}}),
+                json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": json}}),
+            ].iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap())).collect::<String>()
+        };
+        let broken = |blocks: String| Reply::Chunks { content_type: Some("text/event-stream".into()), pieces: vec![blocks.into_bytes()], gap: std::time::Duration::ZERO };
+        let write = |name: &str, text: &str| json!({"file_path": dir.path().join(name), "content": text}).to_string();
+        let long = write("long.py", &"class A:\n    pass\n".repeat(30));
+        let half: String = (1..20).map(|n| format!("Point {n} of a long answer. ")).collect();
+        let server = MockServer::start(vec![
+            // A whole call, and the beginning of a second.
+            broken(block(0, "Write", &write("one.txt", "one")) + &block(1, "Write", "{\"file_path\": ")),
+            // Most of a long one.
+            broken(block(0, "Write", &long[..long.len() - 2])),
+            Reply::DropMidStream(half.clone()),
+            Reply::Text("And the second.".into()),
+        ])
+        .await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        let result = agent.run_turn("write them", &None).await;
+        assert_eq!(result.result, format!("{half}And the second."));
+        assert_eq!(server.hits.load(std::sync::atomic::Ordering::SeqCst), 4, "nothing was asked for twice");
+        assert_eq!(std::fs::read_to_string(dir.path().join("one.txt")).unwrap(), "one");
+        assert!(!dir.path().join("long.py").exists(), "half a file is never put in its place");
+        assert_eq!(std::fs::read_to_string(agent.session_dir.join("cut-off/1-long.py")).unwrap().lines().count(), 60);
+        let sent = serde_json::to_string(&agent.messages).unwrap();
+        assert!(sent.contains("Not run: the connection broke before this call's arguments were complete"), "{sent}");
+        assert!(sent.contains("The connection broke during your reply: it stops in the middle"), "{sent}");
+        assert!(!sent.contains("output limit"), "{sent}");
+    }
+
+    #[tokio::test]
     async fn a_call_cut_off_by_the_output_limit_is_never_run() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("big.py");
-        let partial = format!("{{\"file_path\": \"{}\", \"content\": \"{}class TestBasics(", target.display(), "class A:\\n    pass\\n".repeat(30));
+        let partial = format!("{{\"file_path\": \"{}\", \"content\": \"{}class TestBasics(", meccha_sys::path::shown(&target), "class A:\\n    pass\\n".repeat(30));
         let server = MockServer::start(vec![
             Reply::CutOffTool { name: "Write".into(), partial_json: partial },
             Reply::Text("ok, writing it in parts".into()),
@@ -8593,6 +8692,32 @@ pub(crate) mod tests {
         agent.allowed_tools = Some(vec!["Read".into(), "WebFetch".into(), "NotebookEdit".into(), "TaskCreate".into()]);
         let kept: std::collections::BTreeSet<String> = names(&agent).into_iter().collect();
         assert_eq!(kept, ["NotebookEdit", "Read", "TaskCreate", "WebFetch"].into_iter().map(String::from).collect());
+    }
+
+    // Another tool's name for a command is `terminal`; ours is `Terminal`,
+    // and it means itself also before ToolSearch has loaded it.
+    #[tokio::test]
+    async fn a_tool_called_by_its_own_name_is_that_tool_loaded_or_not() {
+        for (called, ran) in [("Terminal", "Terminal"), ("terminal", "Bash"), ("shell", "Bash")] {
+            let dir = tempfile::tempdir().unwrap();
+            let call = Reply::Tool { name: called.into(), input: json!({"action": "start", "command": "echo seen-here"}) };
+            let server = MockServer::start(vec![call, Reply::Text("done".into())]).await;
+            let lean = crate::models::table::builtin().tiers.iter().find(|t| t.name == "lean").unwrap().clone();
+            let mut agent = agent_with(dir.path(), &server.url, 100_000, |rt| {
+                let plan = crate::models::SessionPlan {
+                    tier: crate::models::tier::TierChoice { spec: lean, ..Default::default() },
+                    ..crate::models::SessionPlan::fixed(100_000)
+                };
+                rt.plan = Arc::new(plan);
+            });
+            assert!(!agent.tool_definitions().iter().any(|d| d.name == "Terminal"), "it waits for ToolSearch");
+            assert_eq!(agent.run_turn("show it", &None).await.result, "done");
+            let blocks = || agent.messages.iter().flat_map(|m| &m.content);
+            let used: Vec<&str> = blocks().filter_map(|b| if let Block::ToolUse { name, .. } = b { Some(name.as_str()) } else { None }).collect();
+            assert_eq!(used, [ran], "called {called}");
+            let seen = blocks().any(|b| matches!(b, Block::ToolResult { .. }) && serde_json::to_string(b).unwrap().contains("seen-here"));
+            assert!(seen, "called {called}: {:?}", agent.messages);
+        }
     }
 
     #[test]
