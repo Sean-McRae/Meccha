@@ -5,7 +5,7 @@
 
 use super::super::cdp::{CdpClient, EventFilter};
 use super::super::daemon_state::DaemonState;
-use super::super::session::{Browser, BrowserInstance};
+use super::super::session::{AttachHook, Browser, BrowserInstance};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -52,13 +52,17 @@ async fn watch(cdp: &CdpClient, sid: &str) {
 
 /// Every page attached from now on, before it runs.
 pub fn install(browser: &Browser) {
-    browser.on_attach(Arc::new(|t| {
+    browser.on_attach(hook());
+}
+
+pub(crate) fn hook() -> AttachHook {
+    Arc::new(|t| {
         Box::pin(async move {
             if matches!(t.target.kind.as_str(), "page" | "iframe") {
                 watch(&t.cdp, &t.session_id).await;
             }
         })
-    }));
+    })
 }
 
 /// Answer the held requests of `inst` until it is gone.

@@ -91,6 +91,18 @@ impl Runtime {
         self
     }
 
+    /// This runtime as `start` plans it.
+    pub fn planned(&self, start: crate::models::session::SessionStart) -> Runtime {
+        Runtime {
+            server_version: start.server_version,
+            max_tokens: start.max_tokens,
+            context_window: start.plan.window,
+            system_prompt: start.system_prompt,
+            plan: start.plan,
+            ..self.with_cwd(self.cwd.clone(), Vec::new())
+        }
+    }
+
     /// A copy of this runtime talking to another provider (`/provider`).
     /// Everything else (context, hooks, MCP, permissions) is shared; running
     /// subagents keep the runtime they started with.

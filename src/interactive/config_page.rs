@@ -42,7 +42,6 @@ enum What {
     Model,
     Effort,
     LookFirst,
-    FinishCheck,
     Permissions,
     Sandbox,
     Review,
@@ -79,7 +78,6 @@ const SETTINGS: &[Setting] = &[
         about: "How long the model thinks before it acts, from the next session on",
     },
     Setting { section: "Work", label: "Look first", what: What::LookFirst, saved: Saved::Config(&["lookFirst"]), options: ON_OFF, opens: None, about: "Look at the real thing on the web before starting work that rests on it" },
-    Setting { section: "Work", label: "Finish check", what: What::FinishCheck, saved: Saved::Config(&["finishCheck"]), options: OFF_ON, opens: None, about: "Hold an answer against what was seen to happen (files half read, missing or broken, commands that failed) before it reaches you" },
     Setting { section: "Work", label: "Second opinion", what: What::Review, saved: Saved::Either(&["autoVerify"], &["auto_verify"]), options: ON_OFF, opens: None, about: "Have larger changes reviewed by a separate agent" },
     Setting {
         section: "Work",
@@ -244,7 +242,6 @@ fn now(agent: &Agent, setting: &Setting, files: &Files) -> Value {
         What::Sandbox => json!(settings.sandbox.mode.as_deref().unwrap_or("off")),
         What::Review => json!(agent.runtime.auto_verify),
         What::LookFirst => json!(agent.runtime.app_config.look_first.unwrap_or(true)),
-        What::FinishCheck => json!(crate::witness::enabled(&agent.runtime.app_config)),
         What::Agents => crate::swarm::limit().to_value(),
         What::Questions => json!(settings.missions.deadline_secs(false)),
         What::Advisers => json!(settings.missions.collective()),
@@ -315,7 +312,6 @@ fn apply(agent: &mut Agent, what: What, value: &Value) -> Option<String> {
         What::Sandbox => settings.sandbox.mode = text(),
         What::Review => runtime.auto_verify = value.as_bool().unwrap_or(true),
         What::LookFirst => runtime.app_config.look_first = value.as_bool(),
-        What::FinishCheck => runtime.app_config.finish_check = value.as_bool(),
         What::Questions => settings.missions.question_deadline_secs = value.as_u64(),
         What::Advisers => settings.missions.collective_size = value.as_u64().map(|n| n as usize),
         What::Notify => settings.notify.when = text(),
@@ -702,14 +698,8 @@ mod tests {
                 crate::config::set_json_key(&mut root, path, Some(parsed(option.0))).unwrap();
                 let app: crate::config::AppConfigFile = serde_json::from_value(root.clone()).unwrap();
                 assert!(app.unknown.is_empty(), "{root}");
-                // Off until somebody wants it, and then it stays on.
-                if setting.what == What::FinishCheck {
-                    assert_eq!(json!(crate::witness::enabled(&app)), parsed(option.0));
-                }
             }
         }
-        let finish = SETTINGS.iter().find(|s| s.what == What::FinishCheck).unwrap();
-        assert_eq!(parsed(finish.options[0].0), json!(crate::witness::enabled(&Default::default())), "the page shows what is so");
     }
 
     #[test]

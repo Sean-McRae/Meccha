@@ -1,6 +1,7 @@
 //! Built-in tool definitions, shared tool state, checkpoints, and dispatch.
 
 mod ask;
+pub mod behind;
 pub mod browser;
 pub mod compare;
 pub mod paint;
@@ -14,10 +15,12 @@ pub mod picture;
 pub mod readers;
 pub mod registry;
 pub mod repl;
+pub mod running;
 pub mod sandbox;
 pub mod script;
 pub mod shell;
 pub mod solid;
+pub mod stops;
 pub mod terminal;
 pub mod watch;
 pub mod web;
@@ -69,7 +72,7 @@ impl ToolOutcome {
     }
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Checkpoint {
     pub path: PathBuf,
     pub backup: Option<PathBuf>,
@@ -84,6 +87,25 @@ pub struct Checkpoint {
     /// changed it, so undoing keeps a copy.
     #[serde(default)]
     pub during_command: bool,
+    /// The file's permissions before, where its backup has others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+    /// The topmost folder that was made for the file: it goes with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_dir: Option<PathBuf>,
+    /// Undoing does not bring this back, and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<String>,
+    /// Not a change to undo, only something to know when undoing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aside: bool,
+}
+
+/// How many of the newest entries hold the last `count` changes, with what
+/// there is to know beside them.
+pub fn newest_changes(list: &[Checkpoint], count: usize) -> usize {
+    let mut changes = list.iter().rev().enumerate().filter(|(_, c)| !c.aside).map(|(n, _)| n + 1);
+    changes.nth(count.saturating_sub(1)).unwrap_or(list.len())
 }
 
 /// What undoing one change came to.
@@ -96,6 +118,8 @@ pub enum Reverted {
     Gone(PathBuf),
     /// Left alone: it changed after Meccha's edit.
     Kept(PathBuf),
+    /// Not brought back, and why.
+    Lost(PathBuf, String),
 }
 
 /// The result of `/undo`, `/rewind` and the Checkpoint tool.
@@ -107,9 +131,22 @@ pub struct Undone {
 }
 
 impl Undone {
-    /// Changes undone (not those left alone).
+    /// Changes undone (not those left alone or lost).
     pub fn count(&self) -> usize {
-        self.steps.iter().filter(|s| !matches!(s, Reverted::Kept(_))).count()
+        self.steps.iter().filter(|s| !matches!(s, Reverted::Kept(_) | Reverted::Lost(..))).count()
+    }
+
+    /// What was not brought back, each once, and why.
+    pub fn lost(&self) -> Vec<(PathBuf, String)> {
+        let mut out: Vec<(PathBuf, String)> = Vec::new();
+        for step in &self.steps {
+            if let Reverted::Lost(path, why) = step {
+                if !out.iter().any(|(p, w)| p == path && w == why) {
+                    out.push((path.clone(), why.clone()));
+                }
+            }
+        }
+        out
     }
 
     /// Each file put back, once, and whether it was deleted.
@@ -124,6 +161,8 @@ impl Undone {
             out.retain(|(p, _)| p != path);
             out.push((path.clone(), removed));
         }
+        // Back to a later state than the one asked for is not back.
+        out.retain(|(p, _)| !self.steps.iter().any(|s| matches!(s, Reverted::Lost(l, _) if l == p)));
         out
     }
 
@@ -154,11 +193,14 @@ impl std::fmt::Display for Undone {
                 Reverted::Restored(p) => format!("Restored {}", p.display()),
                 Reverted::Removed(p) => format!("Removed newly created file {}", p.display()),
                 Reverted::Gone(p) => format!("Nothing to restore for {}", p.display()),
-                Reverted::Kept(_) => continue,
+                Reverted::Kept(_) | Reverted::Lost(..) => continue,
             });
         }
         for path in self.kept() {
             lines.push(format!("Left alone {}: it changed after Meccha's edit (by the user or another program), so undoing would lose that change", path.display()));
+        }
+        for (path, why) in self.lost() {
+            lines.push(format!("Not brought back: {}: {why}", path.display()));
         }
         match self.copies.as_slice() {
             [] => {}
@@ -167,6 +209,7 @@ impl std::fmt::Display for Undone {
         }
         match lines.len() {
             0 => write!(f, "No file checkpoints to undo."),
+            _ if self.count() == 0 => write!(f, "Nothing was undone:\n- {}", lines.join("\n- ")),
             _ => write!(f, "Rewound {} checkpoint(s):\n- {}", self.count(), lines.join("\n- ")),
         }
     }
@@ -184,6 +227,7 @@ pub struct BackgroundTask {
     /// Bytes of the log already returned by BashOutput (each poll returns
     /// only what is new).
     pub read_offset: Arc<AtomicU64>,
+    pub going: Arc<behind::Going>,
 }
 
 impl Clone for BackgroundTask {
@@ -197,6 +241,7 @@ impl Clone for BackgroundTask {
             status: self.status.clone(),
             started_at: self.started_at.clone(),
             read_offset: self.read_offset.clone(),
+            going: self.going.clone(),
         }
     }
 }
@@ -290,10 +335,16 @@ pub struct AppState {
     pub loaded_tools: Mutex<HashSet<String>>,
     /// The real examples this session's work is held against (`crate::judge`).
     pub held: Mutex<Option<crate::judge::Held>>,
-    /// What sets the best of this request's kind apart (`crate::apart`).
-    pub apart: Mutex<Option<crate::apart::Apart>>,
+    /// What a search the person did not ask for must not say.
+    pub own: Mutex<Option<crate::discreet::Own>>,
     /// How the work looked the last time each part of it was looked at.
     pub looks: crate::look::Looks,
+    /// How long the work has gone on, and when it has to be over.
+    pub clock: crate::clock::Clock,
+    /// How earlier runs of a command went.
+    pub runs: crate::again::Runs,
+    /// Something is to be made: what works on this machine is worth telling.
+    pub making: std::sync::atomic::AtomicBool,
     /// Subagents started with `run_in_background` and their unread reports.
     pub background_agents: crate::swarm::BackgroundAgents,
     /// The automatic review that runs beside the prompt (attended sessions).
@@ -309,6 +360,10 @@ pub struct AppState {
     pub org: crate::org::OrgHooks,
     /// What the session saw, by origin, for the egress gate (`security`).
     pub security: crate::security::SessionSecurity,
+    /// What the person wants kept to, for every agent of the session.
+    pub rules: crate::rules::Register,
+    /// What may be attacked in this session (`crate::scope`).
+    pub scope: crate::scope::Scopes,
 }
 
 impl Default for AppState {
@@ -331,8 +386,11 @@ impl Default for AppState {
             usage: Mutex::new(Usage::default()),
             loaded_tools: Mutex::new(HashSet::new()),
             held: Mutex::new(None),
-            apart: Mutex::new(None),
+            own: Mutex::new(None),
             looks: Default::default(),
+            clock: Default::default(),
+            runs: Default::default(),
+            making: Default::default(),
             background_agents: crate::swarm::BackgroundAgents::default(),
             review: Default::default(),
             observations: Mutex::new(crate::evidence::ObservationLog::default()),
@@ -340,6 +398,8 @@ impl Default for AppState {
             daemon: crate::daemon::AgentHooks::default(),
             org: crate::org::OrgHooks::default(),
             security: crate::security::SessionSecurity::default(),
+            rules: Default::default(),
+            scope: Default::default(),
         }
     }
 }
@@ -348,6 +408,7 @@ impl AppState {
     pub fn mark_edited(&self, path: &PathBuf) {
         self.edited_files.lock().unwrap().insert(path.clone());
         self.edited_this_turn.lock().unwrap().insert(path.clone());
+        sandbox::held::edited(path);
         self.seal_checkpoint(path);
     }
 
@@ -644,6 +705,9 @@ pub struct ToolContext {
     pub prompter: Arc<dyn Prompter>,
     pub interactive: bool,
     pub event_tx: Option<UnboundedSender<AgentEvent>>,
+    /// The model itself made this call: one that takes long may go on in the
+    /// background. A program or another tool that called needs the result.
+    pub long_goes_on: bool,
 }
 
 impl ToolContext {
@@ -827,6 +891,7 @@ pub fn truncate_text(text: &str, max_chars: usize) -> String {
 }
 
 pub fn checkpoint_file(ctx: &ToolContext, path: &std::path::Path) -> anyhow::Result<()> {
+    let made_dir = path.ancestors().skip(1).take_while(|d| !d.as_os_str().is_empty() && !d.exists()).last().map(PathBuf::from);
     let existed = path.is_file();
     let backup = if existed {
         let dir = ctx.session_dir.join("checkpoints");
@@ -844,8 +909,8 @@ pub fn checkpoint_file(ctx: &ToolContext, path: &std::path::Path) -> anyhow::Res
         backup,
         existed,
         created_at: chrono::Utc::now().to_rfc3339(),
-        after: None,
-        during_command: false,
+        made_dir,
+        ..Default::default()
     });
     save_checkpoints(&ctx.state);
     Ok(())
@@ -884,24 +949,31 @@ pub fn save_checkpoints(state: &AppState) {
 }
 
 /// Make `session_dir` the session whose file changes this state tracks,
-/// with those an earlier run of it made (their backups still there).
+/// with those an earlier run of it made.
 pub fn open_checkpoints(state: &AppState, session_dir: &std::path::Path) {
     let index = session_dir.join("checkpoints").join("index.json");
     let list: Vec<Checkpoint> = fs::read(&index).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    *state.checkpoints.lock().unwrap() = list.into_iter().filter(|c| c.backup.as_ref().is_none_or(|b| b.exists())).collect();
+    *state.checkpoints.lock().unwrap() = list;
     *state.checkpoint_index.lock().unwrap() = Some(index);
 }
 
 /// Undo the newest file change. `force` also undoes one whose file changed
 /// since, keeping a copy of what it replaces.
 pub fn undo_last_checkpoint(ctx: &ToolContext, force: bool) -> anyhow::Result<Undone> {
-    revert_checkpoints(ctx, 1, force)
+    let newest = newest_changes(&ctx.state.checkpoints.lock().unwrap(), 1);
+    revert_checkpoints(ctx, newest, force)
 }
 
 /// Roll back the last `count` file mutations, newest first. A file that
 /// changed after Meccha's edit is left alone.
 pub fn rewind_checkpoints(ctx: &ToolContext, count: usize) -> anyhow::Result<Undone> {
-    revert_checkpoints(ctx, count.max(1), false)
+    let newest = newest_changes(&ctx.state.checkpoints.lock().unwrap(), count.max(1));
+    revert_checkpoints(ctx, newest, false)
+}
+
+/// Roll back the newest `entries` of the list, whatever they are.
+pub fn rewind_entries(ctx: &ToolContext, entries: usize) -> anyhow::Result<Undone> {
+    revert_checkpoints(ctx, entries, false)
 }
 
 /// A change leaves the list only once it is undone: one left alone, or that
@@ -909,12 +981,23 @@ pub fn rewind_checkpoints(ctx: &ToolContext, count: usize) -> anyhow::Result<Und
 fn revert_checkpoints(ctx: &ToolContext, count: usize, force: bool) -> anyhow::Result<Undone> {
     let mut done = Undone::default();
     let mut failed = None;
+    // Files as a command left them, whose content before it is lost: an
+    // older copy is still better, and nobody else's change is in the way.
+    let mut as_left: HashSet<PathBuf> = HashSet::new();
     {
         let mut list = ctx.state.checkpoints.lock().unwrap();
         let start = list.len().saturating_sub(count);
         for index in (start..list.len()).rev() {
-            match restore_checkpoint(&list[index], &ctx.session_dir, force, &mut done.copies) {
+            let path = list[index].path.clone();
+            match restore_checkpoint(&list[index], &ctx.session_dir, force || as_left.contains(&path), &mut done.copies) {
                 Ok(step) => {
+                    match step {
+                        Reverted::Lost(..) if !list[index].aside && list[index].after.as_ref() == Some(&fingerprint(&path)) => {
+                            as_left.insert(path);
+                        }
+                        Reverted::Restored(_) | Reverted::Removed(_) => done.steps.retain(|s| !matches!(s, Reverted::Lost(p, _) if *p == path)),
+                        _ => {}
+                    }
                     if !matches!(step, Reverted::Kept(_)) {
                         list.remove(index);
                     }
@@ -928,9 +1011,20 @@ fn revert_checkpoints(ctx: &ToolContext, count: usize, force: bool) -> anyhow::R
         }
     }
     save_checkpoints(&ctx.state);
+    // Old files beside newer ones: a build folder like that misleads the next
+    // build.
+    let back: Vec<PathBuf> = done.steps.iter().filter_map(|s| if let Reverted::Restored(p) = s { Some(p.clone()) } else { None }).collect();
+    for step in &mut done.steps {
+        if let Reverted::Lost(folder, why) = step {
+            let mixed = back.iter().filter(|p| **p != *folder && p.starts_with(&*folder)).count();
+            if mixed > 0 && *folder != ctx.cwd {
+                why.push_str(&format!("; {mixed} deleted file{} came back beside that: if something is built there, build it again from clean", if mixed == 1 { "" } else { "s" }));
+            }
+        }
+    }
     match failed {
         None => Ok(done),
-        Some(err) if done.count() == 0 => Err(err),
+        Some(err) if done.steps.is_empty() => Err(err),
         Some(err) => Err(err.context(format!("{done}\nThen stopped"))),
     }
 }
@@ -946,7 +1040,7 @@ pub fn list_checkpoints(ctx: &ToolContext) -> String {
             "- #{} {} ({})",
             index + 1,
             checkpoint.path.display(),
-            if checkpoint.existed { "restore previous" } else { "remove created" }
+            if checkpoint.lost.is_some() { "cannot be brought back" } else if checkpoint.existed { "restore previous" } else { "remove created" }
         ));
     }
     lines.join("\n")
@@ -954,11 +1048,22 @@ pub fn list_checkpoints(ctx: &ToolContext) -> String {
 
 fn restore_checkpoint(checkpoint: &Checkpoint, session_dir: &std::path::Path, force: bool, copies: &mut Vec<(PathBuf, PathBuf)>) -> anyhow::Result<Reverted> {
     let path = &checkpoint.path;
+    if let Some(why) = &checkpoint.lost {
+        return Ok(Reverted::Lost(path.clone(), why.clone()));
+    }
+    // A folder a command made and left empty: it goes if it still is.
+    if checkpoint.during_command && !checkpoint.existed && path.is_dir() {
+        if fs::remove_dir(path).is_err() {
+            return Ok(Reverted::Kept(path.clone()));
+        }
+        remove_made_dirs(checkpoint);
+        return Ok(Reverted::Removed(path.clone()));
+    }
     let now = fingerprint(path);
-    let backup = match (checkpoint.existed, &checkpoint.backup) {
-        (true, None) => anyhow::bail!("checkpoint has no backup file"),
-        (true, Some(backup)) => Some(backup),
-        (false, _) => None,
+    let backup = match &checkpoint.backup {
+        Some(backup) if crate::security::rewind::holds(backup) => Some(backup),
+        _ if checkpoint.existed => return Ok(Reverted::Lost(path.clone(), "the copy from before is gone".into())),
+        _ => None,
     };
     let target = backup.map_or_else(|| "absent".to_string(), |b| fingerprint(b));
     let ours = checkpoint.after.as_ref() == Some(&now);
@@ -977,17 +1082,30 @@ fn restore_checkpoint(checkpoint: &Checkpoint, session_dir: &std::path::Path, fo
     }
     match backup {
         Some(backup) => {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
+            crate::security::rewind::put_back(backup, path)?;
+            #[cfg(unix)]
+            if let Some(mode) = checkpoint.mode {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
             }
-            fs::copy(backup, path)?;
             Ok(Reverted::Restored(path.clone()))
         }
         None if path.exists() => {
             fs::remove_file(path)?;
+            remove_made_dirs(checkpoint);
             Ok(Reverted::Removed(path.clone()))
         }
         None => Ok(Reverted::Gone(path.clone())),
+    }
+}
+
+/// The folders made for a file go with it, those with nothing else in them.
+fn remove_made_dirs(checkpoint: &Checkpoint) {
+    let Some(top) = &checkpoint.made_dir else { return };
+    for dir in checkpoint.path.ancestors().skip(1).take_while(|d| d.starts_with(top)) {
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
     }
 }
 
@@ -1617,21 +1735,26 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let wait_secs = input.get("wait").and_then(|v| v.as_u64()).unwrap_or(0).min(600);
     let size = |path: &std::path::Path| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let offset = task.read_offset.load(Ordering::SeqCst);
+    let watched = behind::Watched::begin(&task.going);
     // Wait (cheaply, without the model polling) for new output or the end.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
     while std::time::Instant::now() < deadline
-        && size(&task.output_path) <= offset
+        // The end of what was only waited for is wanted, not its next line.
+        && (size(&task.output_path) <= offset || task.going.moved.load(Ordering::SeqCst))
         && task.status.lock().unwrap().as_str() == "running"
+        // What the person writes goes before what is waited for.
+        && !agent::person_waits(ctx)
     {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
-    let status = task.status.lock().unwrap().clone();
+    let status = watched.end(&task);
     let total = size(&task.output_path);
     let (new_text, skipped) = read_log_range(&task.output_path, offset.min(total), total, BASH_OUTPUT_MAX_BYTES);
     task.read_offset.store(total, Ordering::SeqCst);
     let elapsed = chrono::DateTime::parse_from_rfc3339(&task.started_at)
         .map(|start| (chrono::Utc::now() - start.with_timezone(&chrono::Utc)).num_seconds().max(0) as u64)
         .unwrap_or(0);
+    let elapsed_time = std::time::Duration::from_secs(elapsed);
     let elapsed = if elapsed >= 3600 {
         format!("{}h {:02}m", elapsed / 3600, elapsed % 3600 / 60)
     } else {
@@ -1650,9 +1773,11 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         new_text
     };
     let hint = if status == "running" {
-        "\n\nStill running. Check again with a wait value to block until new output or exit, instead of polling rapidly."
+        let since = std::time::SystemTime::now() - elapsed_time;
+        let known = behind::outlook(ctx, &task.going, &ctx.cwd, since, None);
+        format!("\n\nStill running. {known}Check again with a wait value to block until {} exit, instead of polling rapidly.", if task.going.moved.load(Ordering::SeqCst) { "its" } else { "new output or" })
     } else {
-        ""
+        String::new()
     };
     ToolOutcome::ok(format!(
         "Task {id} [{status} · {elapsed} elapsed · {} output]\nCommand: {}\nOutput file: {}\n\nNew output:\n{body}{hint}",
@@ -1738,7 +1863,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
     vec![
         ToolDef::new(
             "Read",
-            &format!("Read a file from the local filesystem. Text comes back as lines with 1-based line numbers; use offset and limit for large files. Read a file before editing it. Images (PNG, JPEG, GIF, WebP) are shown to you, so you can look at a render, plot or screenshot you made. Video and sound are opened as timed frames, measured movement, loudness and pitch, so you can check what moves or sounds. 3D files (GLB, glTF, OBJ, STL, PLY) are drawn from all sides and measured: size, parts, holes, what floats or crosses; part or from looks closer.{} Other binary files and secret .env files are refused.", readers::DESCRIPTION_NOTE),
+            &format!("Read a file. Text comes back as lines with 1-based line numbers; use offset and limit for large files. Read a file before editing it. Images (PNG, JPEG, GIF, WebP) are shown to you, so you can look at a render, plot or screenshot you made. Video and sound are opened as timed frames, measured movement, loudness and pitch, so you can check what moves or sounds. 3D files (GLB, glTF, OBJ, STL, PLY) are drawn from all sides and measured: size, parts, holes, what floats or crosses; part or from looks closer.{} Other binary files and secret .env files are refused.", readers::DESCRIPTION_NOTE),
             {
                 let mut schema = json!({
                     "type": "object",
@@ -1823,14 +1948,15 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "Bash",
-            "Execute a shell command with bash in the working directory. Returns stdout, stderr, and exit code. Use for builds, tests, git, and other terminal work. Default timeout 120000 ms, max 3600000 ms (1 hour). For anything that may run longer than a few minutes (big builds, full test suites, data jobs) or never ends (servers), set run_in_background=true, then check it with BashOutput (use its wait parameter) and stop it with TaskStop.",
+            "Execute a shell command with bash in the working directory. Returns stdout, stderr, and exit code. Use for builds, tests, git, and other terminal work. A command that takes long goes on in the background by itself and you are told when it ends; meanwhile work on, or wait with BashOutput. Only a short timeout (ms) stops it. For what never ends (servers) or is known to be long set run_in_background=true. TaskStop stops either.",
             json!({
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "Shell command to execute."},
                     "timeout": {"type": "integer", "minimum": 1000, "maximum": 3600000, "description": "Timeout in milliseconds (default 120000)."},
                     "description": {"type": "string", "description": "Short human-readable description of what the command does."},
-                    "run_in_background": {"type": "boolean", "description": "Start the command in the background and return a task id."}
+                    "run_in_background": {"type": "boolean", "description": "Run it in the background and return a task id."},
+                    "keep": {"type": "boolean", "description": "Outlives Meccha. Background only, for what the person goes on using."}
                 },
                 "required": ["command"]
             }),
@@ -2286,6 +2412,7 @@ pub(crate) mod tests {
             prompter: Arc::new(DenyPrompter),
             interactive: false,
             event_tx: None,
+            long_goes_on: false,
         }
     }
 

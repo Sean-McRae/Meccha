@@ -14,6 +14,7 @@ pub mod cache;
 pub mod chain;
 pub mod chunks;
 pub mod citations;
+pub mod exchange;
 pub mod html;
 #[cfg(test)]
 mod live_bench;
@@ -22,6 +23,7 @@ pub mod pictures;
 pub mod rank;
 pub mod registry;
 pub mod shell_fetch;
+pub mod sites;
 
 use serde_json::Value;
 
