@@ -23,8 +23,13 @@ fn status(config: &Path) -> Option<serde_json::Value> {
 }
 
 fn alive(pid: i32) -> bool {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-    !stat.is_empty() && stat.rsplit(')').next().map(|r| !r.trim_start().starts_with('Z')).unwrap_or(false)
+    #[cfg(windows)]
+    return meccha_sys::proc::alive(pid);
+    #[cfg(not(windows))]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        !stat.is_empty() && stat.rsplit(')').next().map(|r| !r.trim_start().starts_with('Z')).unwrap_or(false)
+    }
 }
 
 fn wait_for(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
@@ -52,9 +57,12 @@ fn the_daemon_starts_detached_survives_its_process_dying_and_stops() {
     let pidfile: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(state.join("daemon.pid")).unwrap()).unwrap();
     let watchdog = pidfile["pid"].as_i64().unwrap() as i32;
     // Its own session: closing the terminal does not reach it.
-    let stat = std::fs::read_to_string(format!("/proc/{watchdog}/stat")).unwrap();
-    let fields: Vec<&str> = stat.rsplit(')').next().unwrap().split_whitespace().collect();
-    assert_eq!(fields[3].parse::<i32>().unwrap(), watchdog, "the watchdog leads its own session");
+    #[cfg(not(windows))]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{watchdog}/stat")).unwrap();
+        let fields: Vec<&str> = stat.rsplit(')').next().unwrap().split_whitespace().collect();
+        assert_eq!(fields[3].parse::<i32>().unwrap(), watchdog, "the watchdog leads its own session");
+    }
     let first = status(config).expect("daemon answers");
     let serve = first["pid"].as_i64().unwrap() as i32;
     assert_ne!(serve, watchdog);
@@ -62,7 +70,7 @@ fn the_daemon_starts_detached_survives_its_process_dying_and_stops() {
     assert!(String::from_utf8_lossy(&meccha(config, &["daemon", "start"]).stdout).contains("already running"));
 
     // The daemon process dies: the watchdog brings it back.
-    unsafe { libc::kill(serve, libc::SIGKILL) };
+    meccha_sys::proc::kill(serve);
     wait_for("a restarted daemon", 30, || status(config).map(|s| s["pid"].as_i64() != Some(serve as i64)).unwrap_or(false));
     let restarted = status(config).unwrap()["pid"].as_i64().unwrap() as i32;
 
@@ -85,6 +93,7 @@ fn write_config(config: &Path) {
 
 /// Meccha processes working in this state directory (the watchdog and the
 /// daemon run with it as their working directory).
+#[cfg(not(windows))]
 fn daemon_processes(state: &Path) -> Vec<i32> {
     let Ok(state) = std::fs::canonicalize(state) else { return Vec::new() };
     let exe = std::fs::canonicalize(env!("CARGO_BIN_EXE_meccha")).unwrap();
@@ -98,6 +107,15 @@ fn daemon_processes(state: &Path) -> Vec<i32> {
         .collect()
 }
 
+/// The same on Windows, where no process sees another's working directory:
+/// the ones that say it in their environment.
+#[cfg(windows)]
+fn daemon_processes(state: &Path) -> Vec<i32> {
+    let config = state.parent().unwrap().display().to_string();
+    let exe = meccha_sys::path::canonicalize(env!("CARGO_BIN_EXE_meccha")).unwrap();
+    meccha_sys::proc::running(&exe).into_iter().filter(|pid| meccha_sys::proc::variable(*pid, "MECCHA_CONFIG_DIR").as_deref() == Some(&config)).collect()
+}
+
 /// Kills, by PID, the processes a test left in its state directory, even
 /// when an assertion failed part way.
 struct Reap(std::path::PathBuf);
@@ -105,7 +123,7 @@ struct Reap(std::path::PathBuf);
 impl Drop for Reap {
     fn drop(&mut self) {
         for pid in daemon_processes(&self.0) {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+            meccha_sys::proc::kill(pid);
         }
     }
 }
@@ -172,10 +190,10 @@ fn a_second_daemon_waits_instead_of_stealing_the_socket() {
     assert_eq!(status(config).expect("the first still answers")["pid"].as_i64(), Some(first as i64));
     // When the first goes (its watchdog is stopped), the waiting one takes
     // over the socket.
-    unsafe { libc::kill(watchdog, libc::SIGTERM) };
+    meccha_sys::proc::terminate(watchdog);
     wait_for("the first daemon and its watchdog to exit", 20, || !alive(first) && !alive(watchdog));
     wait_for("the second daemon to take over", 20, || status(config).is_some_and(|s| s["pid"].as_i64() == Some(second.id() as i64)));
-    unsafe { libc::kill(second.id() as i32, libc::SIGTERM) };
+    meccha_sys::proc::terminate(second.id() as i32);
     let _ = second.wait();
 }
 
@@ -188,7 +206,10 @@ fn stale_sockets_and_pid_files_neither_block_a_start_nor_get_a_stranger_killed()
     let _reap = Reap(state.clone());
     std::fs::create_dir_all(&state).unwrap();
     // A socket nobody listens on, left by a daemon that was killed.
+    #[cfg(unix)]
     drop(std::os::unix::net::UnixListener::bind(state.join("daemon.sock")).unwrap());
+    #[cfg(windows)]
+    std::fs::write(state.join("daemon.sock"), r"\\.\pipe\meccha-nobody").unwrap();
     // A pid file naming a live process that is not the daemon (its PID was
     // reused): a process this test owns.
     let mut stranger = Command::new("sleep").arg("60").spawn().unwrap();
@@ -222,7 +243,7 @@ fn a_stop_while_the_watchdog_is_restarting_the_daemon_stops_it() {
     let watchdog = watchdog_pid(&state);
     let serve = status(config).expect("daemon answers")["pid"].as_i64().unwrap() as i32;
     // The daemon dies; the stop arrives while the watchdog waits to restart it.
-    unsafe { libc::kill(serve, libc::SIGKILL) };
+    meccha_sys::proc::kill(serve);
     wait_for("the daemon to die", 10, || !alive(serve));
     let out = meccha(config, &["daemon", "stop"]);
     assert!(String::from_utf8_lossy(&out.stdout).contains("Daemon stopped"), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));

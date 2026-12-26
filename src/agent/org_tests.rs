@@ -24,6 +24,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 fn repo() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     git(dir.path(), &["init", "-q", "-b", "main"]);
+    git(dir.path(), &["config", "core.autocrlf", "false"]);
     git(dir.path(), &["config", "user.name", "Test"]);
     git(dir.path(), &["config", "user.email", "test@example.com"]);
     std::fs::write(dir.path().join("README.md"), "# project\n").unwrap();

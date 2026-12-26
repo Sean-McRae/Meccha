@@ -6,11 +6,15 @@
 # it, and uploads them to the GitHub release for the tag, creating the
 # release if it is missing. Existing release notes are never touched; assets
 # with the same name are replaced, so re-running is safe.
+#
+# On a branch try/dist** it is a dry run: the same builds, kept with the run
+# for a week. Nothing is tagged, released or uploaded to a release.
 name: Release binaries
 
 on:
   push:
     tags: ["v*"]
+    branches: ["try/dist**"]
   release:
     types: [published]
   workflow_dispatch:
@@ -34,8 +38,10 @@ jobs:
     name: Resolve the tag
     runs-on: ubuntu-latest
     outputs:
+      # Empty in a dry run, and without a tag nothing is uploaded.
       tag: ${{ steps.tag.outputs.tag }}
-      version: ${{ steps.tag.outputs.version }}
+      ref: ${{ steps.tag.outputs.ref }}
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Read the tag
         id: tag
@@ -43,26 +49,32 @@ jobs:
         env:
           TAG: ${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
         run: |
+          if [[ "$GITHUB_REF" == refs/heads/try/dist* ]]; then
+            echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           case "$TAG" in
             v[0-9]*) ;;
             *) echo "::error::'$TAG' is not a v<version> tag"; exit 1 ;;
           esac
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "ref=refs/tags/$TAG" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7.0.1
         with:
-          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          ref: ${{ steps.tag.outputs.ref }}
           persist-credentials: false
       - name: Check that Cargo.toml matches the tag
+        id: version
         shell: bash
         env:
-          VERSION: ${{ steps.tag.outputs.version }}
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
           crate=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          if [ "$crate" != "$VERSION" ]; then
-            echo "::error::Cargo.toml has version $crate but the tag is v$VERSION"
+          if [ -n "$TAG" ] && [ "v$crate" != "$TAG" ]; then
+            echo "::error::Cargo.toml has version $crate but the tag is $TAG"
             exit 1
           fi
+          echo "version=$crate" >> "$GITHUB_OUTPUT"
 
   platform:
     name: ${{ matrix.target }}
@@ -83,8 +95,7 @@ jobs:
           # it cannot be started there before upload.
           - { target: x86_64-apple-darwin, os: macos-26-intel, smoke: true, optional: false }
           - { target: aarch64-apple-darwin, os: macos-26-intel, smoke: false, optional: false }
-          # No native Windows build: the terminal, signal and socket code is Unix
-          # only. Windows runs the Linux binary under WSL.
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, smoke: true, optional: false }
     uses: ./.github/workflows/release-platform.yml
     with:
       target: ${{ matrix.target }}
@@ -92,4 +103,5 @@ jobs:
       smoke: ${{ matrix.smoke }}
       optional: ${{ matrix.optional }}
       tag: ${{ needs.meta.outputs.tag }}
+      ref: ${{ needs.meta.outputs.ref }}
       version: ${{ needs.meta.outputs.version }}

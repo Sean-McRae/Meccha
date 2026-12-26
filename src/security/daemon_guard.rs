@@ -19,34 +19,22 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Peer {
     pub uid: Option<u32>,
+    /// It runs as the daemon's own user, as far as the system tells.
+    pub same_user: bool,
     pub pid: Option<i32>,
     /// The agent session whose shell this is, if any.
     pub agent_session: Option<String>,
 }
 
 impl Peer {
-    pub fn of(stream: &tokio::net::UnixStream) -> Peer {
-        match stream.peer_cred() {
-            Ok(cred) => {
-                let pid = cred.pid();
-                Peer { uid: Some(cred.uid()), pid, agent_session: pid.and_then(agent_session_of) }
-            }
-            Err(_) => Peer::default(),
-        }
+    pub fn of(stream: &meccha_sys::ipc::Stream) -> Peer {
+        let caller = stream.caller();
+        Peer { uid: caller.uid, same_user: caller.same_user, pid: caller.pid, agent_session: caller.pid.and_then(agent_session_of) }
     }
 
     /// The same user as the daemon (an unknown peer is refused).
     pub fn same_user(&self) -> bool {
-        #[cfg(unix)]
-        {
-            // SAFETY: getuid has no failure mode.
-            let me = unsafe { libc::getuid() };
-            self.uid == Some(me)
-        }
-        #[cfg(not(unix))]
-        {
-            true
-        }
+        self.same_user
     }
 
     pub fn describe(&self) -> String {
@@ -61,7 +49,7 @@ impl Peer {
 /// The Meccha session a process works for: one that carries
 /// `MECCHA_SESSION_ID`, or was started (however deep) by a process that
 /// does or by a running Meccha itself. The environment alone would miss a
-/// monitor, a REPL, a polled command or `env -u`. (Linux `/proc`; other
+/// monitor, a REPL, a polled command or `env -u`. (Linux and Windows; other
 /// systems report none. A process that both drops the variable and detaches
 /// from its parents is not recognised: same user, same rights.)
 pub fn agent_session_of(pid: i32) -> Option<String> {
@@ -97,26 +85,18 @@ pub fn refuse_from_agent(what: &str) -> Result<(), String> {
     Err(format!("Refused: a shell inside Meccha session {session} cannot {what} for the user. They can do it in their own terminal."))
 }
 
-fn parent_of(pid: i32) -> Option<i32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // `pid (comm) state ppid …`; comm may hold spaces and parentheses.
-    stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
-}
+use meccha_sys::proc::parent as parent_of;
 
 /// `pid` is a Meccha that runs agents: the same program as this one (an
 /// updated binary reads as ` (deleted)`).
 fn hosts_agents(pid: i32) -> bool {
     let name = |path: std::path::PathBuf| path.file_name().map(|n| n.to_string_lossy().trim_end_matches(" (deleted)").to_string());
-    let theirs = std::fs::read_link(format!("/proc/{pid}/exe")).ok().and_then(name);
+    let theirs = meccha_sys::proc::program(pid).and_then(name);
     theirs.is_some() && theirs == std::env::current_exe().ok().and_then(name)
 }
 
 fn session_in_environ(pid: i32) -> Option<String> {
-    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-    environ.split(|b| *b == 0).find_map(|var| {
-        let text = String::from_utf8_lossy(var);
-        text.strip_prefix("MECCHA_SESSION_ID=").filter(|s| !s.is_empty()).map(str::to_string)
-    })
+    meccha_sys::proc::variable(pid, "MECCHA_SESSION_ID").filter(|s| !s.is_empty())
 }
 
 /// Whether a submit may run with what it asks for. Letting commands run
@@ -221,11 +201,15 @@ mod tests {
 
     #[tokio::test]
     async fn v9_peers_are_identified_and_bypass_needs_the_users_say() {
-        let (a, _b) = tokio::net::UnixStream::pair().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s.sock");
+        let mut listener = meccha_sys::ipc::Listener::bind(&socket).unwrap();
+        let (a, _b) = tokio::join!(listener.accept(), meccha_sys::ipc::Stream::connect(&socket));
+        let a = a.unwrap();
         // (The test may itself run in a Meccha shell: judged as the user.)
         let peer = Peer { agent_session: None, ..Peer::of(&a) };
         assert!(peer.same_user(), "{peer:?}");
-        let stranger = Peer { uid: Some(peer.uid.unwrap() + 1), ..Default::default() };
+        let stranger = Peer { same_user: false, ..Default::default() };
         assert!(!stranger.same_user());
         let state = tempfile::tempdir().unwrap();
         let bypass = json!({"op": "submit", "permission_mode": "bypassPermissions"});

@@ -460,7 +460,8 @@ mod tests {
         // What it starts is shown first, and a no leaves nothing behind.
         let seen = std::sync::Mutex::new(Vec::new());
         let no = |_: &str, runs: &[String]| { seen.lock().unwrap().extend(runs.to_vec()); false };
-        assert!(act(&ctx.config_dir, dir.path(), install(false), &no).await.unwrap_err().contains("was not installed"));
+        let refused = act(&ctx.config_dir, dir.path(), install(false), &no).await.unwrap_err();
+        assert!(refused.contains("was not installed"), "{refused}");
         assert!(seen.lock().unwrap().iter().any(|r| r.contains("cam")) && seen.lock().unwrap().iter().any(|r| r.contains("on Stop")));
         assert!(store(&ctx.config_dir).installed().unwrap().is_empty() && skill(&ctx.config_dir, "film").is_none());
 
@@ -468,7 +469,7 @@ mod tests {
         assert!(done.title.contains("2 skills") && done.plain().contains("Makes films"), "{}", done.plain());
         // Ready in the session that installed it.
         let used = crate::tools::execute_tool(&ctx, "Skill", &json!({"skill": "film"})).await;
-        assert!(!used.is_error && used.output.contains(&*made.join("x.py").to_string_lossy()), "{}", used.output);
+        assert!(!used.is_error && used.output.contains(&meccha_sys::path::shown(made.join("x.py"))), "{}", used.output);
         let plugins = store(&ctx.config_dir).plugins().unwrap();
         let skills = crate::context::plugin_skills(&plugins, |n| n == "research");
         assert!(skills.iter().any(|s| s.name == "made:research") && skills.iter().all(|s| s.model.is_none()));

@@ -36,6 +36,9 @@ pub enum Reply {
     /// client goes away (a stream that never finishes: keep-alives only, or
     /// bytes trickling in).
     Trickle { content_type: String, head: Vec<u8>, piece: Vec<u8>, every: std::time::Duration },
+    /// Takes the request, answers after `open` (`None`: never), sends each
+    /// piece after its pause, and then nothing: the connection stays open.
+    Paced { open: Option<std::time::Duration>, pieces: Vec<(std::time::Duration, String)> },
     /// An OpenAI-style streamed reply (`chat.completion.chunk` events).
     OpenAi(OpenAiReply),
 }
@@ -249,6 +252,35 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> Option<(String, Val
     }
 }
 
+static GIVEN: Mutex<std::collections::BTreeSet<u16>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// What `bind` binds, at a port that no server of this test run had before.
+/// The program remembers much by a server's address (an open circuit, what it
+/// refuses, how slow its line is). That is right for one server, and wrong
+/// for two tests whose servers were given the same port one after the other.
+pub fn own_port<T>(mut bind: impl FnMut() -> T, port: impl Fn(&T) -> u16) -> T {
+    // Those turned down stay bound for now, or the system gives them again.
+    let mut had = Vec::new();
+    loop {
+        let bound = bind();
+        if GIVEN.lock().unwrap().insert(port(&bound)) {
+            return bound;
+        }
+        had.push(bound);
+    }
+}
+
+/// A listener for a server of a test's own, at such a port.
+pub fn listener() -> TcpListener {
+    listener_at(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+}
+
+fn listener_at(bind: impl FnMut() -> std::net::TcpListener) -> TcpListener {
+    let bound = own_port(bind, |l| l.local_addr().unwrap().port());
+    bound.set_nonblocking(true).unwrap();
+    TcpListener::from_std(bound).unwrap()
+}
+
 /// A port where connections are refused until a server comes back on it. The
 /// socket is bound but not listening: the OS refuses connections and gives
 /// the port to nobody else, so tests running in parallel need no lock.
@@ -259,8 +291,12 @@ pub struct DeadPort {
 
 impl DeadPort {
     pub fn reserve() -> DeadPort {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let bind = || {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            socket
+        };
+        let socket = own_port(bind, |s| s.local_addr().unwrap().port());
         let addr = socket.local_addr().unwrap();
         DeadPort { socket, addr }
     }
@@ -280,7 +316,10 @@ impl MockServer {
     /// Serve from a shared queue the test can extend while it runs; when the
     /// queue holds one reply it is repeated forever.
     pub async fn start_with(queue: Arc<Mutex<std::collections::VecDeque<Reply>>>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::serve(listener(), queue)
+    }
+
+    fn serve(listener: TcpListener, queue: Arc<Mutex<std::collections::VecDeque<Reply>>>) -> Self {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let hits = Arc::new(AtomicUsize::new(0));
         let bodies = Arc::new(Mutex::new(Vec::new()));
@@ -378,6 +417,19 @@ impl MockServer {
                             let _ = stream.shutdown().await;
                             return;
                         }
+                        Reply::Paced { open, pieces } => {
+                            if let Some(open) = open {
+                                tokio::time::sleep(open).await;
+                                let _ = stream.write_all(sse_head.as_bytes()).await;
+                                for (pause, piece) in pieces {
+                                    tokio::time::sleep(pause).await;
+                                    let _ = stream.write_all(piece.as_bytes()).await;
+                                }
+                            }
+                            // Until the client goes away.
+                            let _ = stream.read(&mut [0u8; 1]).await;
+                            return;
+                        }
                         Reply::Trickle { content_type, head, piece, every } => {
                             let start = format!("HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\nconnection: close\r\n\r\n");
                             if stream.write_all(start.as_bytes()).await.is_err() || stream.write_all(&head).await.is_err() {
@@ -402,5 +454,35 @@ impl MockServer {
     /// Answer `path` with this JSON (status 200).
     pub fn route(&self, path: &str, body: Value) {
         self.routes.lock().unwrap().insert(path.to_string(), (200, body.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::breaker;
+    use crate::provider::ProviderError;
+
+    /// The circuit of a server that is gone was found open by the next test
+    /// whose server the system gave the same port.
+    #[test]
+    fn a_new_server_inherits_nothing_from_an_old_one() {
+        let run = || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let old = run().block_on(async {
+            let server = MockServer::start(Vec::new()).await;
+            breaker::enforce(&server.url, breaker::DEFAULT_THRESHOLD, breaker::DEFAULT_COOLDOWN_SECS);
+            breaker::record(&server.url, Err(&ProviderError::Stream("gone".into())));
+            assert!(breaker::trip(&server.url) && breaker::gate_open(&server.url));
+            server.url.rsplit(':').next().unwrap().parse::<u16>().unwrap()
+        });
+        run().block_on(async {
+            let mut offered = [old].into_iter();
+            let listener = listener_at(|| {
+                let same = offered.next().and_then(|port| std::net::TcpListener::bind(("127.0.0.1", port)).ok());
+                same.unwrap_or_else(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            });
+            let server = MockServer::serve(listener, Arc::new(Mutex::new(Default::default())));
+            assert!(!breaker::gate_open(&server.url), "{} is known from before", server.url);
+        });
     }
 }
