@@ -405,7 +405,7 @@ async fn waiting_finding_and_reading_tell_the_truth() {
     assert!(out.contains("appeared after"), "{out}");
     // A call that is not right is answered in one line.
     let out = a.no("send_keys", json!({"shortcut": "Enter"})).await;
-    assert!(out.contains("send_keys takes keys; keys: Field required") && out.len() < 200, "{out}");
+    assert!(out.contains("keys: Field required") && out.contains("send_keys takes: keys") && out.len() < 200, "{out}");
     let out = a.no("wait", json!({"for": "Refund", "seconds": 0.3})).await;
     assert!(out.contains("did not appear within 0.3 s"), "{out}");
     let out = a.no("find_text", json!({"text": "secret phrase"})).await;

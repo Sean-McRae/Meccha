@@ -178,11 +178,7 @@ fn instructions(ctx: &ToolContext, paths: &[PathBuf]) -> Vec<String> {
 pub fn notes_covering(ctx: &ToolContext, path: &Path) -> Vec<String> {
     let path = crate::config::normalize_path(path);
     let mut out = Vec::new();
-    for (root, scope) in [
-        (super::project_root(&ctx.cwd), Scope::Project),
-        (super::local_root(&ctx.cwd), Scope::Local),
-        (super::global_root(&ctx.config_dir), Scope::Global),
-    ] {
+    for (root, scope) in super::roots(&ctx.cwd).into_iter().chain([(super::global_root(&ctx.config_dir), Scope::Global)]) {
         if !root.is_dir() {
             continue;
         }

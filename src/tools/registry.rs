@@ -846,6 +846,11 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
     if pre.permission_decision.as_deref() == Some("allow") && matches!(decision, Decision::Ask(_)) {
         decision = Decision::Allow;
     }
+    if !matches!(decision, Decision::Deny(_)) {
+        if let Some(text) = crate::scope::gate(ctx, name, &input).await {
+            return ToolOutcome::err(text);
+        }
+    }
     match decision {
         Decision::Allow => {}
         Decision::Deny(reason) => return ToolOutcome::err(crate::ui::rule_denial_message(&reason)),
@@ -870,7 +875,8 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
             }
         }
     }
-    let outcome = super::execute_tool(ctx, name, &input).await;
+    // Whoever called needs the result, however long it takes.
+    let outcome = super::execute_tool(&ToolContext { long_goes_on: false, ..ctx.clone() }, name, &input).await;
     let event = if outcome.is_error { "PostToolUseFailure" } else { "PostToolUse" };
     let payload = json!({
         "tool_name": name,

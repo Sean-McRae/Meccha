@@ -1,5 +1,5 @@
 //! The research cache: one JSON file per fetched page, search or package
-//! lookup, under `<project>/.meccha/research/` (or `<session>/research/`
+//! lookup, under Meccha's own place for the project (or `<session>/research/`
 //! when the working directory is not a project). Schema:
 //!
 //! `pages/<stem>.json`
@@ -73,12 +73,13 @@ pub struct SearchEntry {
     pub registry: Option<String>,
 }
 
-/// Where the cache lives: the project's `.meccha/research/` when the
-/// working directory is a project (has `.git` or `.meccha`), else the
+/// Where the cache lives: Meccha's own place for the folder when it is a
+/// project (has `.git`) or Meccha keeps notes on it, else the
 /// session's own `research/` directory.
 pub fn cache_root(cwd: &Path, session_dir: &Path) -> PathBuf {
-    if cwd.join(".meccha").is_dir() || cwd.join(".git").exists() {
-        cwd.join(".meccha").join("research")
+    let own = crate::memory::own::dir(cwd);
+    if own.is_dir() || cwd.join(".git").exists() {
+        own.join("research")
     } else {
         session_dir.join("research")
     }
@@ -278,6 +279,6 @@ mod tests {
         let session = dir.path().join("session");
         assert_eq!(cache_root(dir.path(), &session), session.join("research"));
         std::fs::create_dir_all(dir.path().join(".git")).unwrap();
-        assert_eq!(cache_root(dir.path(), &session), dir.path().join(".meccha/research"));
+        assert_eq!(cache_root(dir.path(), &session), crate::memory::own::dir(dir.path()).join("research"));
     }
 }

@@ -216,29 +216,12 @@ impl Drive<'_> {
         self.state.ext::<DomState>()
     }
 
-    /// What the engine's report of invalid parameters comes to, in a line.
-    fn wrong_params(&self, action: &str, o: &Outcome) -> Option<String> {
-        let (_, report) = o.body.get("error").and_then(Value::as_str)?.split_once(" validation error")?;
-        let mut lines = report.lines().skip(1).filter(|l| !l.starts_with("    "));
-        let mut wrong = Vec::new();
-        while let (Some(name), Some(why)) = (lines.next(), lines.next()) {
-            wrong.push(format!("{name}: {}", why.trim().split(" [type=").next().unwrap_or("")));
-        }
-        let reg = crate::browser::control::act::registry(self.state);
-        let takes: Vec<&str> = reg.params(action).unwrap_or(&[]).iter().map(|p| p.name).collect();
-        (!wrong.is_empty()).then(|| format!("{action} takes {}; {}", takes.join(", "), wrong.join("; ")))
-    }
-
     /// Run one call as it is.
     async fn send(&self, call: &Call) -> Outcome {
         let resp = self.daemon.call(call.request(self.who)).await;
         match resp.body {
             Body::Json(v) => {
-                let o = Outcome::from(resp.status, v);
-                match self.wrong_params(&call.action, &o) {
-                    Some(why) => Outcome::failed(why),
-                    None => o,
-                }
+                Outcome::from(resp.status, v)
             }
             Body::Text(t) | Body::Html(t) => {
                 if resp.status >= 400 { Outcome { status: resp.status, ..Outcome::failed(t) } } else { Outcome::done(t) }

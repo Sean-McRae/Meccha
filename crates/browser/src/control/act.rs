@@ -13,7 +13,7 @@ use super::super::dispatch::{Request, Response};
 use super::super::pyfmt::{py_float, py_float_str, py_repr, py_round_int, py_str, truthy};
 use super::super::session::BrowserInstance;
 use super::super::traits::{
-    ActDispatch, ActionCtx, ActionError, ActionResult, IndexSource, ParamKind, ParamSpec,
+    wrong_params, ActDispatch, ActionCtx, ActionError, ActionResult, IndexSource, ParamKind, ParamSpec,
 };
 use super::bounded::{best_effort_stop_loading, bound, raised, run_bounded};
 use super::lock::lenient_json;
@@ -43,10 +43,6 @@ pub const DEAD_BROWSER_SIGNS: &[&str] = &[
     "the browser is not running",
     "browser connection closed",
 ];
-
-/// The 400 hint for a parameter validation failure.
-pub const INVALID_PARAMS_HINT: &str =
-    "check the parameter names/types in action_docs from POST /start; numeric coordinates may be floats (they are rounded)";
 
 /// The 504 hint for a timed-out `navigate`.
 pub const NAVIGATE_TIMEOUT_HINT: &str = "navigation aborted; the session is usable again \u{2014} re-/state and retry";
@@ -226,8 +222,7 @@ fn coerce_kind(kind: ParamKind, v: &Value) -> Result<Value, &'static str> {
 }
 
 /// Validate and complete params against the model (defaults filled in;
-/// unknown keys passed through). `Err` is browser-use's text after
-/// `Invalid parameters ... for action {name}: `.
+/// unknown keys passed through). `Err` is [`wrong_params`]' line.
 fn validate(name: &str, specs: &[ParamSpec], params: Map<String, Value>) -> Result<Map<String, Value>, String> {
     let mut out = Map::new();
     let mut errors: Vec<String> = Vec::new();
@@ -240,7 +235,7 @@ fn validate(name: &str, specs: &[ParamSpec], params: Map<String, Value>) -> Resu
                 None if spec.optional => {
                     out.insert(spec.name.into(), Value::Null);
                 }
-                None => errors.push(format!("{}\n  Field required [type=missing]", spec.name)),
+                None => errors.push(format!("{}: Field required", spec.name)),
             },
             Some(Value::Null) if spec.optional || spec.default == Some("null") => {
                 out.insert(spec.name.into(), Value::Null);
@@ -249,7 +244,7 @@ fn validate(name: &str, specs: &[ParamSpec], params: Map<String, Value>) -> Resu
                 Ok(c) => {
                     out.insert(spec.name.into(), c);
                 }
-                Err(msg) => errors.push(format!("{}\n  {msg} [input_value={}]", spec.name, py_repr(v))),
+                Err(msg) => errors.push(format!("{}: {msg}, got {}", spec.name, py_repr(v))),
             },
         }
     }
@@ -261,12 +256,8 @@ fn validate(name: &str, specs: &[ParamSpec], params: Map<String, Value>) -> Resu
     if errors.is_empty() {
         return Ok(out);
     }
-    let n = errors.len();
-    Err(format!(
-        "<class 'pydantic_core._pydantic_core.ValidationError'>: {n} validation error{} for {name}_Params\n{}",
-        if n == 1 { "" } else { "s" },
-        errors.join("\n")
-    ))
+    let takes: Vec<(&str, bool)> = specs.iter().map(|s| (s.name, s.default.is_none() && !s.optional)).collect();
+    Err(wrong_params(name, &errors, &takes))
 }
 
 impl ActionRegistry for SimpleRegistry {
@@ -289,12 +280,7 @@ impl ActionRegistry for SimpleRegistry {
             let Some(action) = self.actions.get(name) else {
                 return Err(ActionError::value(format!("Action {name} not found")));
             };
-            let shown = py_repr(&Value::Object(params.clone()));
-            let params = validate(name, action.params(), params).map_err(|msg| {
-                ActionError::runtime(format!(
-                    "Error executing action {name}: Invalid parameters {shown} for action {name}: {msg}"
-                ))
-            })?;
+            let params = validate(name, action.params(), params).map_err(ActionError::runtime)?;
             action.run(ctx, params).await.map_err(|e| wrap_action_error(name, e))
         })
     }
@@ -645,7 +631,6 @@ async fn error_reply(state: &DaemonState, name: &str, e: ActionError) -> (u16, V
         out["hint"] = json!(note);
     }
     if error.contains("Invalid parameters") {
-        out["hint"] = json!(INVALID_PARAMS_HINT);
         return (400, out);
     }
     (500, out)
@@ -863,7 +848,7 @@ mod tests {
     fn validation_text_and_errors() {
         let err = validate("mouse_click", IntAction.params_static(), json!({"x": 1}).as_object().unwrap().clone())
             .unwrap_err();
-        assert!(err.contains("1 validation error for mouse_click_Params\ny\n  Field required"));
+        assert_eq!(err, "Invalid parameters for mouse_click: y: Field required. mouse_click takes: x, y; optional: seconds");
         let ok = validate("mouse_click", IntAction.params_static(), json!({"x": "5", "y": 2.0}).as_object().unwrap().clone())
             .unwrap();
         assert_eq!(Value::Object(ok), json!({"x": 5, "y": 2, "seconds": 0.5}));

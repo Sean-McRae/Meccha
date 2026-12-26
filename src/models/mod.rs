@@ -314,6 +314,9 @@ impl Registry {
         }
         let probe = self.probe_report();
         let ledger = if cfg!(test) { None } else { ledger::load(&self.base_url, model) };
+        if let Some(rate) = ledger.as_ref().and_then(|l| l.line_now()) {
+            crate::tools::picture::line_was(&self.base_url, rate);
+        }
         let resolved = Arc::new(self.build(model, probe.as_deref(), ledger.as_ref()));
         self.resolved.lock().unwrap().entry(model.to_string()).or_insert(resolved).clone()
     }

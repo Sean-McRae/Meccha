@@ -82,7 +82,7 @@ pub const BROWSER_ACTIONS: &[(&str, &str)] = &[
     ("write_file", "file_name,content"),
     ("replace_file", "file_name,old_str,new_str"),
     ("element_bounds", "index"),
-    ("viewport_size", ""),
+    ("viewport_size", "width?,height?"),
     ("mouse_move", "x,y"),
     ("mouse_click", "x,y,button,clicks"),
     ("mouse_down", "x,y,button"),
