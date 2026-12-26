@@ -5,6 +5,8 @@
 //! key is routed to it; otherwise lone Esc and Ctrl+C interrupt the turn and
 //! typed lines become steering messages without leaving the running turn.
 
+use meccha_sys::signals;
+use meccha_sys::term::{self, Ready};
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,38 +32,25 @@ pub enum LineOutcome {
     Interrupted,
 }
 
-struct TermiosGuard {
-    fd: libc::c_int,
-    original: libc::termios,
+struct RawKeys {
+    original: term::Mode,
 }
 
-impl TermiosGuard {
+impl RawKeys {
     fn enter() -> Option<Self> {
         if !std::io::stdin().is_terminal() || std::env::var("TERM").is_ok_and(|term| term == "dumb") {
             return None;
         }
         crate::theme::backdrop::finish();
-        let fd = libc::STDIN_FILENO;
-        let mut original: libc::termios = unsafe { std::mem::zeroed() };
-        if unsafe { libc::tcgetattr(fd, &mut original) } != 0 {
-            return None;
-        }
-        let mut raw = original;
-        // Raw keys: Ctrl+C arrives as byte 0x03, Esc as a lone 0x1b.
-        raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN);
-        raw.c_iflag &= !(libc::IXON | libc::ICRNL);
-        raw.c_cc[libc::VMIN] = 1;
-        raw.c_cc[libc::VTIME] = 0;
-        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
-            return None;
-        }
-        Some(Self { fd, original })
+        let original = term::mode()?;
+        // Ctrl+C arrives as byte 0x03, Esc as a lone 0x1b.
+        original.raw().set().then_some(Self { original })
     }
 }
 
 /// Raw keys until the guard is dropped (`None` without a terminal).
 pub fn raw_keys() -> Option<impl Drop> {
-    TermiosGuard::enter()
+    RawKeys::enter()
 }
 
 /// Between readers the terminal is in its normal mode, so keys typed ahead
@@ -69,7 +58,7 @@ pub fn raw_keys() -> Option<impl Drop> {
 /// a whole line. This keeps them unseen and as they were typed (Enter is
 /// Enter, not a new line) until the next reader. Ctrl+C still signals.
 /// Restores the terminal on drop.
-pub struct QuietTypeahead(Option<libc::termios>);
+pub struct QuietTypeahead(Option<term::Mode>);
 
 pub fn quiet_typeahead() -> QuietTypeahead {
     if !std::io::stdin().is_terminal() || crate::bottom::plain() {
@@ -77,34 +66,20 @@ pub fn quiet_typeahead() -> QuietTypeahead {
     }
     // It puts back the settings it found.
     crate::theme::backdrop::finish();
-    let mut original: libc::termios = unsafe { std::mem::zeroed() };
-    if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut original) } != 0 || original.c_lflag & libc::ECHO == 0 {
-        return QuietTypeahead(None);
-    }
-    let mut quiet = original;
-    quiet.c_lflag &= !(libc::ECHO | libc::ECHONL | libc::ICANON);
-    quiet.c_iflag &= !libc::ICRNL;
-    if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &quiet) } != 0 {
-        return QuietTypeahead(None);
-    }
-    QuietTypeahead(Some(original))
+    QuietTypeahead(term::mode().filter(|original| original.echoes() && original.quiet().set()))
 }
 
 impl QuietTypeahead {
     /// Run `f` (a program the user talks to, such as an editor) with the
     /// terminal as it was.
     pub fn echoing<T>(f: impl FnOnce() -> T) -> T {
-        let mut current: libc::termios = unsafe { std::mem::zeroed() };
-        let saved = std::io::stdin().is_terminal() && unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut current) } == 0;
-        if saved {
-            let mut echo = current;
-            echo.c_lflag |= libc::ECHO | libc::ICANON;
-            echo.c_iflag |= libc::ICRNL;
-            unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &echo) };
+        let current = term::mode().filter(|_| std::io::stdin().is_terminal());
+        if let Some(current) = &current {
+            current.echoing().set();
         }
         let out = f();
-        if saved {
-            unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &current) };
+        if let Some(current) = &current {
+            current.set();
         }
         out
     }
@@ -113,31 +88,27 @@ impl QuietTypeahead {
 impl Drop for QuietTypeahead {
     fn drop(&mut self) {
         if let Some(original) = &self.0 {
-            unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, original) };
+            original.set();
         }
     }
 }
 
-impl Drop for TermiosGuard {
+impl Drop for RawKeys {
     fn drop(&mut self) {
-        unsafe {
-            libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
-        }
+        self.original.set();
     }
 }
 
 // ── Terminal restore on exit signals ────────────────────────────────────────
 
-/// Terminal attributes from before Meccha changed anything.
-static STARTUP_TERMIOS: OnceLock<Option<libc::termios>> = OnceLock::new();
+/// The keyboard's settings from before Meccha changed anything.
+static STARTUP_MODE: OnceLock<Option<term::Mode>> = OnceLock::new();
 /// Bracketed paste is on (a turn is running).
 static PASTE_ON: AtomicBool = AtomicBool::new(false);
-/// Write end of the pipe the signal handler pokes.
-static SIGNAL_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 /// Put the terminal back the way the user had it: leave the viewer's
 /// alternate screen, reset attributes, turn bracketed paste off, show the
-/// cursor, restore the startup termios, and end on a fresh line. Safe to
+/// cursor, restore the startup settings, and end on a fresh line. Safe to
 /// call from any exit path.
 pub fn restore_terminal() {
     // The terminal belongs to whatever runs in front of a background job:
@@ -168,19 +139,12 @@ pub fn restore_terminal() {
         let _ = out.write_all(seq.as_bytes());
         let _ = out.flush();
     }
-    if let Some(Some(termios)) = STARTUP_TERMIOS.get() {
-        unsafe {
-            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, termios);
-        }
+    if let Some(Some(mode)) = STARTUP_MODE.get() {
+        mode.set();
     }
 }
 
-/// Whether this process may use its terminal: false for a job the shell put
-/// in the background (`mech -p … &`). True without a terminal.
-pub fn in_foreground() -> bool {
-    let front = [libc::STDIN_FILENO, libc::STDERR_FILENO, libc::STDOUT_FILENO].into_iter().map(|fd| unsafe { libc::tcgetpgrp(fd) }).find(|pgrp| *pgrp > 0);
-    front.is_none_or(|pgrp| pgrp == unsafe { libc::getpgrp() })
-}
+pub use term::in_foreground;
 
 /// The line to print when Meccha exits on a signal (the resume hint).
 static EXIT_NOTE: Mutex<Option<ExitNote>> = Mutex::new(None);
@@ -204,77 +168,41 @@ pub fn set_exit_hint(hint: Option<String>) {
     *EXIT_HINT.lock().unwrap_or_else(|p| p.into_inner()) = hint;
 }
 
-/// An exit signal arrived; the watcher thread is stopping commands.
-static EXITING: AtomicBool = AtomicBool::new(false);
-
 /// Never returns once an exit signal arrived. Stopping the commands takes a
 /// moment, in which a run whose command just died must not go on to its next
 /// step, or finish as if nothing happened.
 pub async fn hold_if_exiting() {
-    if EXITING.load(Ordering::SeqCst) {
+    if signals::exiting() {
         std::future::pending::<()>().await;
-    }
-}
-
-extern "C" fn on_exit_signal(signal: libc::c_int) {
-    // Async-signal-safe: hand the signal to the watcher thread.
-    EXITING.store(true, Ordering::SeqCst);
-    let fd = SIGNAL_PIPE.load(Ordering::SeqCst);
-    let byte = signal as u8;
-    unsafe {
-        libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
-    }
-}
-
-extern "C" fn on_resize(signal: libc::c_int) {
-    let byte = signal as u8;
-    unsafe {
-        libc::write(SIGNAL_PIPE.load(Ordering::SeqCst), &byte as *const u8 as *const libc::c_void, 1);
     }
 }
 
 /// Stop like any program whose reader went away (`… | head`): the commands
 /// it started end too, and the exit code is SIGPIPE's (141).
 pub fn exit_on_broken_pipe() {
-    if SIGNAL_PIPE.load(Ordering::SeqCst) < 0 {
+    if !signals::end_for(signals::SIGPIPE) {
         crate::tools::shell::leave_for_good();
-        std::process::exit(128 + libc::SIGPIPE);
+        std::process::exit(128 + signals::SIGPIPE);
     }
-    on_exit_signal(libc::SIGPIPE);
 }
 
 /// For output that is streamed as the work happens: stop when the pipe's
 /// reader leaves, not only at the next write, which may be minutes away.
 pub fn exit_when_reader_leaves() {
     static WATCHING: AtomicBool = AtomicBool::new(false);
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    let is_pipe = unsafe { libc::fstat(libc::STDOUT_FILENO, &mut stat) } == 0 && stat.st_mode & libc::S_IFMT == libc::S_IFIFO;
-    if !is_pipe || WATCHING.swap(true, Ordering::SeqCst) {
-        return;
+    if !WATCHING.swap(true, Ordering::SeqCst) {
+        term::when_reader_leaves(exit_on_broken_pipe);
     }
-    std::thread::spawn(|| loop {
-        // No events asked for: only an error (no reader left) wakes it.
-        let mut fd = libc::pollfd { fd: libc::STDOUT_FILENO, events: 0, revents: 0 };
-        let ready = unsafe { libc::poll(&mut fd, 1, -1) };
-        if ready > 0 {
-            if fd.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
-                exit_on_broken_pipe();
-            }
-            return;
-        }
-        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            return;
-        }
-    });
 }
 
 /// Restore the terminal and exit with 128 + signal number on SIGTERM,
-/// SIGHUP, or SIGQUIT, even while a dialog or turn holds the terminal in raw
-/// mode with the cursor hidden; and lay the prompt out again when the window
-/// changes its size. Call once at interactive startup.
+/// SIGHUP, or SIGQUIT (on Windows when the window closes), even while a
+/// dialog or turn holds the terminal in raw mode with the cursor hidden; and
+/// lay the prompt out again when the window changes its size. Call once at
+/// interactive startup.
 pub fn install_exit_handlers() {
-    install_exit_handlers_for(&[libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT]);
-    handle_signal(libc::SIGWINCH, on_resize);
+    install_exit_handlers_for(false);
+    signals::watch_size(crate::bottom::resized);
     // A panic of the main thread ends the program: its message goes to a
     // terminal that works. (One in a task is caught, and the prompt lives.)
     let previous = std::panic::take_hook();
@@ -289,69 +217,42 @@ pub fn install_exit_handlers() {
 /// Headless runs also stop on Ctrl+C (SIGINT); interactive mode reads Ctrl+C
 /// as a key instead.
 pub fn install_headless_exit_handlers() {
-    install_exit_handlers_for(&[libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT, libc::SIGINT]);
+    install_exit_handlers_for(true);
 }
 
-fn install_exit_handlers_for(signals: &[libc::c_int]) {
-    if STARTUP_TERMIOS.get().is_some() {
+fn install_exit_handlers_for(ctrl_c: bool) {
+    if STARTUP_MODE.get().is_some() {
         return;
     }
-    let saved = std::io::stdin().is_terminal().then(|| {
-        if let Some(original) = crate::theme::backdrop::original_termios() {
-            return Some(original);
+    let saved = std::io::stdin().is_terminal().then(|| crate::theme::backdrop::original_mode().or_else(term::mode));
+    let _ = STARTUP_MODE.set(saved.flatten());
+    signals::watch_exit(ctrl_c, |signal| {
+        crate::sessions::save_replies();
+        crate::tools::shell::leave_for_good();
+        restore_terminal();
+        let note = EXIT_NOTE.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|note| note());
+        if let Some(note) = note {
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{note}");
+            let _ = out.flush();
         }
-        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
-        (unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut termios) } == 0).then_some(termios)
-    });
-    let _ = STARTUP_TERMIOS.set(saved.flatten());
-    let mut fds = [0 as libc::c_int; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return;
-    }
-    SIGNAL_PIPE.store(fds[1], Ordering::SeqCst);
-    let read_fd = fds[0];
-    std::thread::spawn(move || {
-        let mut byte = 0u8;
-        loop {
-            let n = unsafe { libc::read(read_fd, &mut byte as *mut u8 as *mut libc::c_void, 1) };
-            if n == 1 && byte == libc::SIGWINCH as u8 {
-                crate::bottom::resized();
-            } else if n == 1 {
-                crate::sessions::save_replies();
-                crate::tools::shell::leave_for_good();
-                restore_terminal();
-                let note = EXIT_NOTE.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|note| note());
-                if let Some(note) = note {
-                    let mut out = std::io::stdout().lock();
-                    let _ = writeln!(out, "{note}");
-                    let _ = out.flush();
-                }
-                if let Some(hint) = EXIT_HINT.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
-                    eprintln!("{hint}");
-                }
-                if let Some(note) = crate::tools::shell::kept_note() {
-                    let _ = writeln!(std::io::stderr(), "{note}");
-                }
-                std::process::exit(128 + byte as i32);
-            }
-            if n == 0 || (n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted) {
-                return;
-            }
+        if let Some(hint) = EXIT_HINT.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            eprintln!("{hint}");
         }
+        if let Some(note) = crate::tools::shell::kept_note() {
+            let _ = writeln!(std::io::stderr(), "{note}");
+        }
+        leave(128 + signal);
     });
-    for &signal in signals {
-        handle_signal(signal, on_exit_signal);
-    }
 }
 
-fn handle_signal(signal: libc::c_int, handler: extern "C" fn(libc::c_int)) {
-    unsafe {
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = handler as *const () as usize;
-        action.sa_flags = libc::SA_RESTART;
-        libc::sigemptyset(&mut action.sa_mask);
-        libc::sigaction(signal, &action, std::ptr::null_mut());
-    }
+/// End the program now. Every way out ends here.
+pub fn leave(code: i32) -> ! {
+    // Windows runs no exit handlers: the browser's profile goes here.
+    #[cfg(windows)]
+    meccha_browser::kill_spawned_browsers();
+    term::restore_output();
+    std::process::exit(code)
 }
 
 /// One decoded key press. Escape sequences (arrows, Home/End, Shift+Tab),
@@ -412,42 +313,22 @@ enum RawRead {
 
 /// Read one byte from stdin, waiting at most `timeout_ms` (negative waits forever).
 fn read_raw_byte(timeout_ms: i32) -> RawRead {
-    loop {
-        let mut pfd = libc::pollfd {
-            fd: libc::STDIN_FILENO,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        if ready < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
+    match term::wait(timeout_ms) {
+        Ready::No => RawRead::Timeout,
+        Ready::Closed => RawRead::Eof,
+        Ready::Yes => {
+            let mut byte = [0u8];
+            match term::read(&mut byte) {
+                0 => RawRead::Eof,
+                _ => RawRead::Byte(byte[0]),
             }
-            return RawRead::Eof;
         }
-        if ready == 0 {
-            return RawRead::Timeout;
-        }
-        if (pfd.revents & libc::POLLIN) == 0 {
-            return RawRead::Eof;
-        }
-        let mut byte = 0u8;
-        let n = unsafe { libc::read(libc::STDIN_FILENO, &mut byte as *mut u8 as *mut libc::c_void, 1) };
-        if n == 1 {
-            return RawRead::Byte(byte);
-        }
-        if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        return RawRead::Eof;
     }
 }
 
 /// Wait up to `most` for a key, and leave it to be read.
 pub fn typed_within(most: Duration) -> bool {
-    let mut pfd = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
-    let ready = unsafe { libc::poll(&mut pfd, 1, most.as_millis().min(i32::MAX as u128) as i32) };
-    ready > 0
+    term::wait(most.as_millis().min(i32::MAX as u128) as i32) != Ready::No
 }
 
 /// Longest wait between the bytes of one escape sequence or UTF-8 character.
@@ -1321,7 +1202,7 @@ pub fn wait_prompt_ready(timeout: Duration) {
 /// terminal is put in raw mode for the reader's lifetime.
 pub struct KeyReader {
     session: Option<Arc<InputSession>>,
-    _guard: Option<TermiosGuard>,
+    _guard: Option<RawKeys>,
     /// Bracketed paste was turned on for this reader (no turn running), so
     /// a pasted newline never confirms a choice.
     paste: bool,
@@ -1341,7 +1222,7 @@ impl KeyReader {
                 });
             }
         }
-        let guard = TermiosGuard::enter()?;
+        let guard = RawKeys::enter()?;
         let paste = std::io::stdout().is_terminal() && !PASTE_ON.swap(true, Ordering::SeqCst);
         if paste {
             write_stdout_raw("\x1b[?2004h");
@@ -1389,16 +1270,7 @@ impl Drop for KeyReader {
 /// sits in another group of the same session. Stopping otherwise would
 /// leave nobody to send `fg`.
 pub(crate) fn can_suspend() -> bool {
-    if !std::io::stdin().is_terminal() {
-        return false;
-    }
-    unsafe {
-        let group = libc::getpgrp();
-        let parent = libc::getppid();
-        libc::tcgetpgrp(libc::STDIN_FILENO) == group
-            && libc::getpgid(parent) != group
-            && libc::getsid(parent) == libc::getsid(0)
-    }
+    std::io::stdin().is_terminal() && term::can_suspend()
 }
 
 /// Ctrl+Z: hand the terminal back to the shell in the state Meccha found it
@@ -1407,7 +1279,7 @@ pub(crate) fn can_suspend() -> bool {
 /// false) when no shell could resume Meccha.
 pub fn suspend() -> bool {
     let farewell = crate::theme::paint_hex(crate::theme::MUTED, "Meccha is suspended · run fg to bring it back", true);
-    can_suspend() && lend_terminal(&format!("{farewell}\x1b[0m\r\n"), || unsafe { stop_group() }).is_some()
+    can_suspend() && lend_terminal(&format!("{farewell}\x1b[0m\r\n"), term::suspend).is_some()
 }
 
 /// Run `f`, which takes over the terminal (the person's text editor), and
@@ -1437,23 +1309,17 @@ fn lend_terminal<T>(farewell: &str, f: impl FnOnce() -> T) -> Option<T> {
     if !crate::bottom::hand_over(&seq) {
         return None;
     }
-    let mut current: libc::termios = unsafe { std::mem::zeroed() };
-    let have_current = unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut current) } == 0;
-    let cooked = match STARTUP_TERMIOS.get() {
+    let current = term::mode();
+    let cooked = match STARTUP_MODE.get() {
         Some(Some(startup)) => Some(*startup),
-        _ => have_current.then(|| {
-            let mut cooked = current;
-            cooked.c_lflag |= libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN;
-            cooked.c_iflag |= libc::IXON | libc::ICRNL;
-            cooked
-        }),
+        _ => current.map(term::Mode::cooked),
     };
     if let Some(cooked) = cooked {
-        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &cooked) };
+        cooked.set();
     }
     let out = f();
-    if have_current {
-        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &current) };
+    if let Some(current) = current {
+        current.set();
     }
     if PASTE_ON.load(Ordering::SeqCst) {
         write_stdout_raw("\x1b[?2004h");
@@ -1463,20 +1329,6 @@ fn lend_terminal<T>(farewell: &str, f: impl FnOnce() -> T) -> Option<T> {
     }
     crate::bottom::take_back();
     Some(out)
-}
-
-/// Stop the whole process group, once, and return when it runs again. The
-/// group's signal reaches this process on any thread, maybe after this one
-/// has run on (writing the frame and raw mode meant for after `fg`), so
-/// this process ignores that one and stops by a signal raised on this
-/// thread, which takes effect before the next instruction. Two stops would
-/// make `fg` stop again at once.
-#[cfg(unix)]
-unsafe fn stop_group() {
-    let before = libc::signal(libc::SIGTSTP, libc::SIG_IGN);
-    libc::kill(0, libc::SIGTSTP);
-    libc::signal(libc::SIGTSTP, if before == libc::SIG_ERR { libc::SIG_DFL } else { before });
-    libc::raise(libc::SIGTSTP);
 }
 
 // ── Pastes ──────────────────────────────────────────────────────────────────
@@ -1524,12 +1376,13 @@ fn shell_words(text: &str) -> Option<Vec<String>> {
                 loop {
                     match chars.next()? {
                         '"' => break,
-                        '\\' => word.push(chars.next()?),
+                        '\\' if !cfg!(windows) => word.push(chars.next()?),
                         c => word.push(c),
                     }
                 }
             }
-            '\\' => {
+            // On Windows it separates folders.
+            '\\' if !cfg!(windows) => {
                 in_word = true;
                 word.push(chars.next()?);
             }
@@ -1557,11 +1410,13 @@ fn dropped_path(word: &str) -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
     let path = if let Some(uri) = word.strip_prefix("file://") {
         let uri = uri.strip_prefix("localhost").unwrap_or(uri);
+        // `file:///C:/a.png`
+        let uri = uri.strip_prefix('/').filter(|rest| cfg!(windows) && rest.as_bytes().get(1) == Some(&b':')).unwrap_or(uri);
         PathBuf::from(percent_decode(uri)?)
     } else if let Some(rest) = word.strip_prefix("~/") {
         dirs::home_dir()?.join(rest)
-    } else if word.starts_with('/') {
-        PathBuf::from(word)
+    } else if word.starts_with('/') || cfg!(windows) && meccha_sys::path::is_rooted(word) {
+        meccha_sys::path::native(word)
     } else {
         let bytes = word.as_bytes();
         if bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
@@ -1604,8 +1459,8 @@ pub fn dropped_paths(text: &str, cwd: &std::path::Path) -> Option<String> {
     for word in &words {
         let path = dropped_path(word)?;
         let shown = match path.strip_prefix(cwd) {
-            Ok(rel) if !rel.as_os_str().is_empty() => rel.to_string_lossy().to_string(),
-            _ => path.to_string_lossy().to_string(),
+            Ok(rel) if !rel.as_os_str().is_empty() => meccha_sys::path::shown(rel),
+            _ => meccha_sys::path::shown(&path),
         };
         let shown = if path.is_dir() && !shown.ends_with('/') { format!("{shown}/") } else { shown };
         out.push(if shown.chars().any(char::is_whitespace) {
@@ -1872,7 +1727,7 @@ mod live_tests {
 /// A live input session for one interactive turn.
 pub struct TurnInput {
     session: Arc<InputSession>,
-    guard: Option<TermiosGuard>,
+    guard: Option<RawKeys>,
     handle: Option<JoinHandle<()>>,
     /// The prompt was on screen before.
     shown_before: bool,
@@ -1880,7 +1735,7 @@ pub struct TurnInput {
 
 impl TurnInput {
     pub fn start(steer_enabled: bool) -> Option<Self> {
-        let guard = TermiosGuard::enter()?;
+        let guard = RawKeys::enter()?;
         // Bracketed paste: a multi-line paste arrives as one key instead of
         // submitting each line as a separate steering message.
         if std::io::stdout().is_terminal() {
@@ -2105,7 +1960,6 @@ mod tests {
         decode_key(bytes[0], &mut next)
     }
 
-    #[cfg(unix)]
     #[test]
     fn keys_typed_before_the_composer_reach_it() {
         let typed = |text: &str| typed_ahead_in(text.as_bytes());
@@ -2115,6 +1969,7 @@ mod tests {
         assert_eq!(typed("\n\n"), (None, String::new()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_suspended_meccha_runs_again_after_one_fg() {
         for _ in 0..20 {
@@ -2124,7 +1979,7 @@ mod tests {
                 if pid == 0 {
                     // Only async-signal-safe calls in the child.
                     libc::setpgid(0, 0);
-                    stop_group();
+                    term::suspend();
                     libc::_exit(7);
                 }
                 let mut status = 0;
@@ -2364,7 +2219,7 @@ mod tests {
         let notes = cwd.join("my notes.md").display().to_string();
         assert_eq!(dropped_paths(&main, cwd).as_deref(), Some("@src/main.rs "));
         assert_eq!(dropped_paths(&format!("'{main}' "), cwd).as_deref(), Some("@src/main.rs "));
-        assert_eq!(dropped_paths(&notes.replace(' ', "\\ "), cwd).as_deref(), Some("\"my notes.md\" "));
+        assert_eq!(dropped_paths(&if cfg!(windows) { format!("\"{notes}\"") } else { notes.replace(' ', "\\ ") }, cwd).as_deref(), Some("\"my notes.md\" "));
         assert_eq!(dropped_paths(&format!("file://{}", notes.replace(' ', "%20")), cwd).as_deref(), Some("\"my notes.md\" "));
         assert_eq!(
             dropped_paths(&format!("{main} '{notes}'"), cwd).as_deref(),

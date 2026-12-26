@@ -15,13 +15,17 @@ const BUFFERED: usize = 640 * 1024;
 /// A body of this size is worth measuring.
 pub const LARGE: usize = 1024 * 1024;
 
-/// Bytes a second, once enough has gone out.
+/// Bytes a second, once enough has gone out, and when the last of it went.
 #[derive(Clone, Default)]
-pub struct Pace(Arc<Mutex<Option<f64>>>);
+pub struct Pace(Arc<Mutex<Option<f64>>>, Arc<Mutex<Option<Instant>>>);
 
 impl Pace {
     pub fn get(&self) -> Option<f64> {
         *self.0.lock().unwrap()
+    }
+
+    pub fn last(&self) -> Option<Instant> {
+        *self.1.lock().unwrap()
     }
 }
 
@@ -58,6 +62,7 @@ impl http_body::Body for Upload {
             _ => {}
         }
         self.gone += take;
+        *self.pace.1.lock().unwrap() = Some(Instant::now());
         Poll::Ready(Some(Ok(http_body::Frame::data(piece))))
     }
 

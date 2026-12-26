@@ -19,9 +19,7 @@ use crate::tools::{Checkpoint, ToolContext};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::Metadata;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -42,6 +40,17 @@ const IGNORED_TIME: Duration = Duration::from_millis(60);
 /// are themselves called `<device>-<inode>-<modified>-<length>`.
 const LINKS: &str = "links-";
 
+/// Who may read, write and run a file, where the disk says it in a number.
+fn mode_of(meta: &Metadata) -> u32 {
+    #[cfg(unix)]
+    return std::os::unix::fs::MetadataExt::mode(meta) & 0o7777;
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Seen {
     len: u64,
@@ -53,7 +62,7 @@ struct Seen {
 
 impl Seen {
     fn new(meta: &Metadata, blob: Result<PathBuf, String>) -> Seen {
-        Seen { len: meta.len(), modified: meta.modified().ok(), mode: meta.mode() & 0o7777, blob }
+        Seen { len: meta.len(), modified: meta.modified().ok(), mode: mode_of(meta), blob }
     }
 
     fn is(&self, meta: &Metadata) -> bool {
@@ -177,7 +186,8 @@ fn walk(ctx: &ToolContext) -> Walk {
 /// Give the file a second name in `dir`, or a clone where the disk can.
 fn second_name(path: &Path, meta: &Metadata, dir: &Path) -> Option<PathBuf> {
     let modified = meta.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_nanos();
-    let name = dir.join(format!("{:x}-{:x}-{modified}-{}", meta.dev(), meta.ino(), meta.len()));
+    let (id, _) = meccha_sys::fs::identity(path)?;
+    let name = dir.join(format!("{:x}-{:x}-{modified}-{}", id.device, id.file, meta.len()));
     if name.exists() {
         return Some(name);
     }
@@ -189,6 +199,7 @@ fn second_name(path: &Path, meta: &Metadata, dir: &Path) -> Option<PathBuf> {
 #[cfg(target_os = "linux")]
 fn clone_file(from: &Path, to: &Path) -> bool {
     use std::os::unix::{fs::OpenOptionsExt as _, io::AsRawFd as _};
+    use std::sync::atomic::{AtomicBool, Ordering};
     static CANNOT: AtomicBool = AtomicBool::new(false);
     if CANNOT.load(Ordering::Relaxed) {
         return false;
@@ -237,9 +248,10 @@ pub fn put_back(blob: &Path, path: &Path) -> std::io::Result<()> {
     if !is_link(blob) {
         return std::fs::copy(blob, path).map(|_| ());
     }
-    if let (Some(here), Some(kept)) = (file_at(path), file_at(blob)) {
+    if file_at(path).is_some() && file_at(blob).is_some() {
         // The same file under both names: copying would empty it.
-        if (here.dev(), here.ino()) == (kept.dev(), kept.ino()) {
+        let file = |path: &Path| meccha_sys::fs::identity(path).map(|(id, _)| id);
+        if file(path) == file(blob) {
             return Ok(());
         }
         std::fs::remove_file(path)?;
@@ -468,7 +480,7 @@ fn only_here(blob: &Path) -> u64 {
     if !is_link(blob) {
         return 0;
     }
-    file_at(blob).filter(|m| m.nlink() == 1).map_or(0, |m| m.len())
+    file_at(blob).filter(|_| meccha_sys::fs::identity(blob).is_some_and(|(_, names)| names == 1)).map_or(0, |m| m.len())
 }
 
 #[cfg(test)]
@@ -497,7 +509,7 @@ mod tests {
         let mut kept: Vec<(String, String)> = undone
             .copies
             .iter()
-            .map(|(path, copy)| (path.strip_prefix(ws).unwrap().display().to_string(), std::fs::read_to_string(copy).unwrap()))
+            .map(|(path, copy)| (meccha_sys::path::shown(path.strip_prefix(ws).unwrap()), std::fs::read_to_string(copy).unwrap()))
             .collect();
         kept.sort();
         let expect = [("a/notes.md", "before\nmine-a\n"), ("b/notes.md", "before\nmine-b\n"), ("mine.txt", "mine\n")];

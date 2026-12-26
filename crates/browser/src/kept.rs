@@ -41,26 +41,16 @@ fn take(dir: &Path) -> Result<PathBuf, String> {
     if held.as_ref().is_none_or(|(of, _)| of != dir) {
         let failed = |e: std::io::Error| format!("{}: {e}", dir.display());
         create_private_dir(dir).map_err(failed)?;
-        only_ours(dir).map_err(failed)?;
+        meccha_sys::fs::try_make_private(dir).map_err(failed)?;
         let lock = File::options().create(true).truncate(false).write(true).open(dir.join("in-use")).map_err(failed)?;
         lock.try_lock().map_err(|_| "another Meccha has it open".to_string())?;
         *held = Some((dir.to_path_buf(), lock));
     }
-    if let Some(pid) = profile_in_use(&profile) {
-        return Err(format!("a Chrome has it open (pid {pid})"));
+    if let Some(which) = profile_in_use(&profile) {
+        return Err(format!("a Chrome has it open{which}"));
     }
     create_private_dir(&profile).map_err(|e| format!("{}: {e}", profile.display()))?;
     Ok(profile)
-}
-
-#[cfg(unix)]
-fn only_ours(dir: &Path) -> std::io::Result<()> {
-    std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-}
-
-#[cfg(not(unix))]
-fn only_ours(_dir: &Path) -> std::io::Result<()> {
-    Ok(())
 }
 
 /// Delete everything kept under `dir`: cookies, logins, site data, history.
@@ -70,15 +60,14 @@ pub fn forget_logins(dir: &Path) -> Result<bool, String> {
         return Ok(false);
     }
     let profile = take(dir)?;
-    std::fs::remove_dir_all(&profile).map_err(|e| format!("{}: {e}", profile.display()))?;
+    meccha_sys::fs::remove_dir_all(&profile).map_err(|e| format!("{}: {e}", profile.display()))?;
     Ok(true)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::launch::{prepare_profile, ProfileMode};
-    use std::os::unix::fs::PermissionsExt;
 
     /// One test: what it is about is one per process.
     #[test]
@@ -93,12 +82,13 @@ mod tests {
 
         // Folders others could read are closed to them.
         std::fs::create_dir(&dir).unwrap();
-        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         keep_logins_in(Some(dir.clone()));
         let kept = prepare_profile(&ProfileMode::Temporary, false).unwrap();
         assert!(!kept.owned && kept.path == dir.join("profile"));
         for d in [&dir, &kept.path] {
-            assert_eq!(std::fs::metadata(d).unwrap().permissions().mode() & 0o777, 0o700, "{}", d.display());
+            assert!(meccha_sys::fs::is_private_dir(d) && meccha_sys::fs::mode(d).is_none_or(|m| m == 0o700), "{}", d.display());
         }
         std::fs::write(kept.path.join("Cookies"), "session").unwrap();
 

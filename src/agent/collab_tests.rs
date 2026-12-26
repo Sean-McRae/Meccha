@@ -26,6 +26,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 fn repo_at(dir: &Path, files: &[(&str, &str)]) {
     std::fs::create_dir_all(dir).unwrap();
     git(dir, &["init", "-q", "-b", "main"]);
+    git(dir, &["config", "core.autocrlf", "false"]);
     git(dir, &["config", "user.name", "Test"]);
     git(dir, &["config", "user.email", "test@example.com"]);
     std::fs::write(dir.join(".gitignore"), ".meccha/\n.meccha-test/\n").unwrap();
@@ -564,7 +565,7 @@ async fn a_hook_never_takes_the_place_of_the_answer() {
         let mut agent = steward_with(dir.path(), &server.url, |rt| {
             let script = dir.path().join("stop.sh");
             std::fs::write(&script, "test -e said && exit 0; touch said; echo look again >&2; exit 2").unwrap();
-            let hooks = serde_json::from_value(json!({"Stop": [{"hooks": [{"type": "command", "command": format!("sh {}", script.display())}]}]})).unwrap();
+            let hooks = serde_json::from_value(json!({"Stop": [{"hooks": [{"type": "command", "command": format!("sh {}", meccha_sys::path::shown(&script))}]}]})).unwrap();
             rt.hooks = Arc::new(crate::hooks::HookEngine::new(hooks, dir.path().to_path_buf(), false));
         });
         let turn = agent.run_turn("What is wrong with the shop?", &None).await;
