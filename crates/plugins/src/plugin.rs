@@ -38,6 +38,11 @@ pub struct Plugin {
     pub settings: Vec<Setting>,
     /// Other plugins it works with (`dependencies`): `name` or `name@market`.
     pub needs: Vec<String>,
+    /// The programs it was made for, each with the version it says
+    /// (`engines`, as in an npm package): `blender`, `>=5.2`.
+    pub engines: Vec<(String, String)>,
+    /// What else it needs, in its maker's words (`compatibility`).
+    pub compatibility: String,
     /// Read from a project's own folder (`.claude`): its texts and scripts
     /// expect that folder where the work is.
     pub home: Option<&'static str>,
@@ -130,6 +135,16 @@ impl Plugin {
         text
     }
 
+    /// The skills in its folder beside those it brings: what lies inside
+    /// another skill's folder, and what a marketplace left out. The files
+    /// are here, so they open by name.
+    pub fn more(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        everywhere(&self.root, 7, &mut out);
+        out.retain(|p| !self.skills.contains(p));
+        out
+    }
+
     /// What it still needs from its user.
     pub fn unset(&self) -> impl Iterator<Item = &Setting> {
         self.settings.iter().filter(|s| s.required && s.value.is_none())
@@ -178,6 +193,21 @@ fn skills_in(dir: &Path, deep: usize) -> Vec<PathBuf> {
     let mut below: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect();
     below.sort();
     below.iter().flat_map(|d| skills_in(d, deep - 1)).collect()
+}
+
+/// Every skill below `dir`, also inside another one. What is hidden or
+/// fetched by a program belongs to somebody else.
+fn everywhere(dir: &Path, deep: usize, out: &mut Vec<PathBuf>) {
+    let own = dir.join("SKILL.md");
+    if own.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        out.push(own);
+    }
+    if deep == 0 {
+        return;
+    }
+    let mut below: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).filter(|e| e.file_name().to_str().is_some_and(|n| !n.starts_with('.') && n != "node_modules")).map(|e| e.path()).collect();
+    below.sort();
+    below.iter().for_each(|d| everywhere(d, deep - 1, out));
 }
 
 /// A field that is a path or a list of them.
@@ -269,6 +299,11 @@ fn from_file(path: &Path) -> Result<Value, String> {
     serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())
 }
 
+/// The programs a manifest or a list names: `"engines": {"node": ">=22"}`.
+pub fn engines(said: &Value) -> Vec<(String, String)> {
+    said["engines"].as_object().into_iter().flatten().filter_map(|(name, version)| Some((name.trim().to_string(), version.as_str()?.trim().to_string()))).filter(|(name, _)| !name.is_empty() && !name.starts_with('-') && name.chars().all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))).collect()
+}
+
 /// Read the plugin in `root`. `entry` is what a marketplace says about it.
 pub fn read(root: &Path, entry: Option<&Value>, data: &Path) -> Plugin {
     let mut out = Plugin { root: root.to_path_buf(), data: data.to_path_buf(), ..Default::default() };
@@ -327,6 +362,13 @@ pub fn read(root: &Path, entry: Option<&Value>, data: &Path) -> Plugin {
         Some(d["marketplace"].as_str().map_or(name.clone(), |m| format!("{name}@{m}")))
     }).collect();
     out.needs.dedup();
+    out.compatibility = text("compatibility");
+    out.engines = engines(&manifest);
+    for one in engines(entry) {
+        if !out.engines.iter().any(|(name, _)| *name == one.0) {
+            out.engines.push(one);
+        }
+    }
     out.bin = inside(root, "bin").filter(|b| std::fs::read_dir(b).is_ok_and(|mut d| d.next().is_some()));
 
     // `hooks/hooks.json` first, then what the manifests say.

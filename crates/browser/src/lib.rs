@@ -81,6 +81,7 @@ pub mod daemon_state;
 pub mod dispatch;
 pub mod error;
 pub mod extensions;
+pub mod graphics;
 pub mod launch;
 pub mod pyfmt;
 pub mod session;
