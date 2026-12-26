@@ -95,6 +95,14 @@ Reply with only JSON:
 /// Asked with the first list in sight: a model that has just named what came
 /// to mind first sees what is missing from it, part by part.
 const MORE: &str = "You are the best there is in the field of the request below. An able colleague listed what will set the result apart. Go through the finished work in your mind part by part, near and far, at rest and in motion (or, for something found out, step by step), and say what is still missing: what the real thing or the best one does there, that nobody would get from this list. Name each by the exact term the field uses. Reply with only JSON: {\"methods\": [{\"gives\": \"what the person will notice\", \"method\": \"its name in the field\", \"search\": \"a few search words for how it is done\"}]}";
+/// Where there are skills, the form asks for them like for the rest: what
+/// only stands beside the form is left out of a short answer.
+const PAIRS: &str = "\"hard\": false, \"skills\": [{\"skill\": \"its name\", \"for\": \"the part of the work it is for\"}]";
+/// Added to [`SYSTEM`] then, with one list of those that are installed and
+/// those that can be had. In two lists what is installed hid what fits better.
+const PAIR: &str = "There are skills here: each tells whoever does the work how experts do one kind of it, step by step. Say which of them this request needs, by what has to be done, not by the subject alone. \"skills\" in the JSON: each by its name, with the part of the work it is \"for\" in the words whoever is at that part would use, in the order the work gets to them. Where two teach the same, one is enough: the one that teaches it best. \"skills\": [] when none of them teaches what has to be done, which is so for most requests.\nThe skills; those marked + are not installed yet and are brought in by themselves when you name them:\n";
+/// The same where the web may not be asked without the person's word.
+const PAIR_ONLY: &str = "Somebody is about to do the request below. Reply with only JSON: {\"hard\": false}. Answer right away: they are waiting.";
 const CHOOSE: &str = "The numbered sheets (A, B, C) show pictures found for a request, and under them are the pages the searches named. Say which pictures are the very thing the result will be held against, in its own original form: finished pieces by whoever makes them best, as many of one kind as there are.
 
 What counts depends on what will be made. For one thing, pictures of that thing on its own; one that only contains it somewhere (a scene, a sheet of mixed things, a screenshot) is none. For a whole (a scene, a place, a room, a page, a screen, a game, a film), pictures of such a whole, as it really looks or as the best finished work shows it.
@@ -432,7 +440,7 @@ const METHOD_TEXT: usize = 900;
 const IN_HAND: usize = 2;
 
 const APART: &str = "What sets the best of this kind apart, by the names the field uses. Worked out for this request, which need not have named any of it. Take what serves it, leave what does not, add what is missing; read up on one before you build on it, and see that the result really has it. This list was made before there was a result. Once there is one, go on the same way: look at it as the expert who sees it for the first time, say what is wrong with it first, name the method that cures that, do it, look again.\n";
-const TAKEN: &str = "What the best at this work with and look at, with where a search says it is. Use the real instrument for the parts people look at closest: a shape, a surface or a sound made in the program the trade makes it with has a finish that code written by hand, out of plain shapes, does not reach. See what is on this machine first; Plugins finds what drives a program well. What is missing and free belongs into a folder of the person's before the first draft: with a lesser means the whole work stays lesser. These are your tools; what the person gets is something else, and opens for them with a click. Look at the real thing from every side and measure it while making yours. Unless the person asked for ready-made parts, what is delivered is made here, from nothing.\n";
+const TAKEN: &str = "What the best at this work with and look at, with where a search says it is. Use the real instrument for the parts people look at closest: a shape, a surface or a sound made in the program the trade makes it with has a finish that code written by hand, out of plain shapes, does not reach. See what is on this machine first, the installed skills too; Plugins finds what drives a program well. What is missing and free belongs into a folder of the person's before the first draft: with a lesser means the whole work stays lesser. These are your tools; what the person gets is something else, and opens for them with a click. Look at the real thing from every side and measure it while making yours. Unless the person asked for ready-made parts, what is delivered is made here, from nothing.\n";
 
 fn by_name(list: &[Method], found: impl Fn(usize) -> String) -> String {
     let line = |(i, m): (usize, &Method)| format!("- {}{}{}", m.name, if m.gives.is_empty() { String::new() } else { format!(": {}", m.gives) }, found(i));
@@ -462,11 +470,14 @@ async fn craft(ctx: &ToolContext, methods: Vec<Method>, board: &Board, best: Bes
     best.set(by_name(&methods, |_| String::new()), "", None);
     drop(best);
     let words: Vec<Vec<String>> = methods.iter().map(|m| telling_words(&m.name)).collect();
-    searched(ctx, &methods, |i, output| {
-        // A word that several share tells none of them.
+    // A word that several share tells none of them.
+    let own = |i: usize| {
         let own: Vec<String> = words[i].iter().filter(|w| words.iter().filter(|l| l.contains(w)).count() == 1).cloned().collect();
+        if own.is_empty() { words[i].clone() } else { own }
+    };
+    searched(ctx, &methods, |i, output| {
         let text = format!("- {}\n{}", methods[i].name, clip(&results(&output, 3, 400), METHOD_TEXT));
-        board.change(|s| s.how.push(How { words: if own.is_empty() { words[i].clone() } else { own }, text }));
+        board.change(|s| s.how.push(How { words: own(i), text }));
     }).await;
 }
 
@@ -1006,6 +1017,8 @@ struct How {
 struct State {
     parts: Vec<Part>,
     how: Vec<How>,
+    /// A skill was named for the part the work begins with.
+    paired: bool,
     /// It is known what there is to look at.
     named: bool,
     /// Something is to be made.
@@ -1230,6 +1243,9 @@ async fn look(ctx: &ToolContext, board: &Board, prompt: &str, look: Look, nth: u
 
 /// What was already begun, of all an answer may name.
 struct Begun {
+    /// How many skills were named, and whether the first is known.
+    skills: usize,
+    paired: bool,
     looks: Vec<String>,
     /// The question about methods, until it is wanted.
     method: Option<ChatRequest>,
@@ -1237,8 +1253,40 @@ struct Begun {
 
 type Work<'a> = FuturesUnordered<BoxFuture<'a, ()>>;
 
+/// The skills an answer names for the parts of the work.
+fn pair(ctx: &ToolContext, board: &Board, prompt: &str, value: &Value, begun: &mut Begun) {
+    for item in value["skills"].as_array().into_iter().flatten().skip(begun.skills) {
+        begun.skills += 1;
+        let text = |k: &str| item[k].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>();
+        let (name, part) = (text("skill").trim_start_matches(['+', ' ']).to_string(), text("for"));
+        if name.is_empty() {
+            continue;
+        }
+        let here = ctx.runtime.find_skill(&name).filter(|s| !s.builtin).map(|s| s.name);
+        if let Some(skill) = here.or_else(|| crate::plugins::offered(&ctx.config_dir, &name)) {
+            let first = !std::mem::replace(&mut begun.paired, true);
+            crate::skill_due::add(ctx, prompt, skill, part, first);
+            board.change(|s| s.paired = true);
+        }
+    }
+}
+
+/// An answer that says nothing of the skills is asked for them, once: that it
+/// needs none is an answer too, and nothing else is.
+async fn pair_left_out(ctx: &ToolContext, board: &Board, prompt: &str, mut what: ChatRequest, value: &Value) {
+    what.messages.push(Message::assistant_text(value.to_string()));
+    what.messages.push(Message::user_text("\"skills\" is missing in your answer. Reply with only JSON: {\"skills\": []}, with those the request needs, or empty when it needs none."));
+    let value = answered(ctx, what, None).await.as_deref().and_then(object).unwrap_or_default();
+    pair(ctx, board, prompt, &value, &mut Begun { skills: 0, paired: false, looks: Vec::new(), method: None });
+}
+
+fn left_out(value: &Value) -> bool {
+    value.is_object() && !value["skills"].is_array()
+}
+
 /// Begin what the answer names and nobody has begun. `whole`: it is finished.
 fn begin<'a>(ctx: &'a ToolContext, board: &'a Board, prompt: &'a str, value: &Value, whole: bool, begun: &mut Begun, work: &Work<'a>) {
+    pair(ctx, board, prompt, value, begun);
     // Whose it is comes first: nothing is looked for before that is known.
     let personal = value["personal"].as_bool();
     if !whole && (personal.is_none() || !value["own"].is_array()) {
@@ -1281,10 +1329,11 @@ fn begin<'a>(ctx: &'a ToolContext, board: &'a Board, prompt: &'a str, value: &Va
 
 /// The whole look: what there is to see, how it is made, and what sets the
 /// best apart, each begun as soon as it is known to be wanted.
-async fn run(ctx: &ToolContext, board: &Board, prompt: &str, what: ChatRequest, method: ChatRequest) {
+async fn run(ctx: &ToolContext, board: &Board, prompt: &str, what: ChatRequest, method: ChatRequest, skills: bool) {
     let (heard, mut hears) = unbounded_channel::<String>();
-    let mut begun = Begun { looks: Vec::new(), method: Some(method) };
+    let mut begun = Begun { skills: 0, paired: false, looks: Vec::new(), method: Some(method) };
     let mut work: Work<'_> = FuturesUnordered::new();
+    let again = skills.then(|| what.clone());
     let asking = asked(ctx, what, Some(&heard));
     tokio::pin!(asking);
     let mut named = false;
@@ -1302,7 +1351,13 @@ async fn run(ctx: &ToolContext, board: &Board, prompt: &str, what: ChatRequest, 
                     Value::Null
                 });
                 begin(ctx, board, prompt, &value, true, &mut begun, &work);
-                board.change(|s| s.named = true);
+                match again.clone().filter(|_| left_out(&value)) {
+                    Some(what) => work.push(Box::pin(async move {
+                        pair_left_out(ctx, board, prompt, what, &value).await;
+                        board.change(|s| s.named = true);
+                    })),
+                    None => board.change(|s| s.named = true),
+                }
             }
             Some(text) = hears.recv(), if !named => {
                 if let Some(value) = so_far(&text) {
@@ -1323,6 +1378,10 @@ pub struct Looking {
     waiting: Option<(ToolContext, ChatRequest)>,
     events: UnboundedReceiver<AgentEvent>,
     prompt: String,
+    /// To open a skill with, as the work itself would.
+    ctx: ToolContext,
+    /// Skills that are in the talk already.
+    opened: Vec<String>,
 }
 
 impl Drop for Looking {
@@ -1352,8 +1411,18 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], w
             all.insert_str(0, &text);
         }
     }
+    // Which skill is for which part of the work is chosen before it, of those
+    // that are here and those that can be had: whoever is at work does not
+    // stop to fetch one. The list stands at the end of what is the same every
+    // time.
+    let installed = crate::skill_list::installed(&ctx.runtime.loaded, &ctx.cwd, window);
+    let store = crate::skill_list::half(crate::plugins::on_offer(&ctx.config_dir), window);
+    let skills = installed.is_some() || !store.is_empty();
+    if skills {
+        what.system = format!("{}\n\n{PAIR}{store}{}", if web { SYSTEM } else { PAIR_ONLY }.replacen("\"hard\": false", PAIRS, 1), installed.as_deref().unwrap_or_default());
+    }
     let board = Arc::new(Board {
-        state: Mutex::new(State { named: !web, ..State::default() }),
+        state: Mutex::new(State { named: !web && !skills, ..State::default() }),
         changed: tokio::sync::watch::Sender::new(()),
         asking: tokio::sync::Semaphore::new(1),
         model: model.to_string(),
@@ -1367,14 +1436,25 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], w
     let (tx, events) = unbounded_channel();
     let mut own = ctx.clone();
     own.event_tx = Some(tx);
-    let mut looking = Looking { board, task: None, waiting: None, events, prompt: prompt.to_string() };
+    let mut looking = Looking { board, task: None, waiting: None, events, prompt: prompt.to_string(), ctx: ctx.clone(), opened: crate::compaction::skills_used(recent) };
     if web {
         let (shared, asked) = (looking.board.clone(), prompt.to_string());
         looking.task = Some(tokio::spawn(async move {
-            run(&own, &shared, &asked, what, method).await;
+            run(&own, &shared, &asked, what, method, skills).await;
             shared.change(|s| s.over = true);
         }));
     } else {
+        if skills {
+            let (shared, own, asked) = (looking.board.clone(), own.clone(), prompt.to_string());
+            looking.task = Some(tokio::spawn(async move {
+                let value = answered(&own, what.clone(), None).await.as_deref().and_then(object).unwrap_or_default();
+                pair(&own, &shared, &asked, &value, &mut Begun { skills: 0, paired: false, looks: Vec::new(), method: None });
+                if left_out(&value) {
+                    pair_left_out(&own, &shared, &asked, what, &value).await;
+                }
+                shared.change(|s| s.named = true);
+            }));
+        }
         looking.waiting = Some((own, method));
     }
     Some(looking)
@@ -1393,7 +1473,7 @@ impl Looking {
     pub fn wanted(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         let board = self.board.clone();
         async move {
-            board.until(|s| !s.parts.is_empty()).await;
+            board.until(|s| s.paired || !s.parts.is_empty()).await;
         }
     }
 
@@ -1434,22 +1514,28 @@ impl Looking {
             show(AgentEvent::ToolResult { tool_use_id: id, name, output: "Goes on beside the work.".into(), is_error: false });
         }
         let settled = { let state = self.board.state.lock().unwrap(); state.settled() && !state.asking_more };
-        let Some((text, makers, sheets)) = self.tell() else {
-            if settled {
-                return Vec::new();
-            }
-            return vec![Block::Text { text: format!("{OPEN}\nMeccha is finding out whether this rests on something real out in the world. If it does, that comes as a message with your next step. Until then look at what is here (the folder, the person's files, the programs), and settle how to do it once you have seen the real thing.\n</first_look>") }];
-        };
-        let more = if settled { "" } else { " More is being looked up and comes as a message while you work." };
-        let mut out = vec![Block::Text {
-            text: format!("{OPEN}\nBefore you started, Meccha looked at the real things this request rests on. This is what the web shows now; it outweighs anything remembered, but not the person's own files and words. If it is beside the point, leave it aside. Else look closer at what the result will be held against (open it, measure it), look again if this is not it, and hold the result against it before you finish. It is a start, not the research: what the work needs to know and this does not say, look up yourself.{more}\n{text}{makers}\n</first_look>"),
-        }];
-        out.extend(sheets);
+        let mut out: Vec<Block> = crate::skill_due::first(&self.ctx, tx, &self.board.model, &self.opened).await.map(|text| Block::Text { text }).into_iter().collect();
         // What was found is far longer than the request and stands after it, so
         // the request is what is read last: a small model answers what it read
         // last. A long one is named instead of repeated.
         let again = if self.prompt.chars().count() <= 1_500 { format!("the request, once more:\n{}", self.prompt.trim()) } else { "the request stands at the top of this message, before what was looked up.".to_string() };
-        out.push(Block::Text { text: format!("<request_again>\nNow {again}\n</request_again>") });
+        let again = Block::Text { text: format!("<request_again>\nNow {again}\n</request_again>") };
+        let Some((text, makers, sheets)) = self.tell() else {
+            if !out.is_empty() {
+                out.push(again);
+            }
+            if settled {
+                return out;
+            }
+            out.insert(0, Block::Text { text: format!("{OPEN}\nMeccha is finding out whether this rests on something real out in the world. If it does, that comes as a message with your next step. Until then look at what is here (the folder, the person's files, the programs, the installed skills), and settle how to do it once you have seen the real thing.\n</first_look>") });
+            return out;
+        };
+        let more = if settled { "" } else { " More is being looked up and comes as a message while you work." };
+        out.insert(0, Block::Text {
+            text: format!("{OPEN}\nBefore you started, Meccha looked at the real things this request rests on. This is what the web shows now; it outweighs anything remembered, but not the person's own files and words. If it is beside the point, leave it aside. Else look closer at what the result will be held against (open it, measure it), look again if this is not it, and hold the result against it before you finish. It is a start, not the research: what the work needs to know and this does not say, look up yourself.{more}\n{text}{makers}\n</first_look>"),
+        });
+        out.extend(sheets);
+        out.push(again);
         out
     }
 
@@ -1521,7 +1607,7 @@ impl Looking {
             part.fresh = false;
             let mut all = if std::mem::replace(&mut part.told, true) { format!("{}{text}", part.later) } else { format!("{}{text}{said}", part.lead) };
             if part.rank == MAKERS {
-                makers = format!("\n{all}");
+                makers.push_str(&format!("\n{all}"));
                 continue;
             }
             if let Some(Block::Image { source, .. }) = &image {
@@ -1696,7 +1782,7 @@ pub(crate) mod tests {
     pub(crate) fn asks(body: &Value) -> &'static str {
         let system = body["system"].to_string();
         let is = |text: &str| system.contains(text);
-        if is("decide what has to be looked up") { "what" } else if is("You are the expert in its field") { "method" } else if is("An able colleague listed") { "more" } else if is("The numbered sheets") { "choose" } else { "work" }
+        if is("decide what has to be looked up") { "what" } else if is("You are the expert in its field") { "method" } else if is("An able colleague listed") { "more" } else if is("The numbered sheets") { "choose" } else if is("There are skills here") { "pair" } else { "work" }
     }
 
     #[test]
@@ -1913,12 +1999,19 @@ pub(crate) mod tests {
 
     /// A look whose first list has `count` names; `more` is the second answer.
     async fn with_list(dir: &Path, count: usize, more: crate::mock_server::Reply) -> (crate::mock_server::MockServer, ToolContext, Looking) {
+        with_skills(dir, count, more, &[]).await
+    }
+
+    /// The same with a pack installed, and what the model says of its skills.
+    async fn with_skills(dir: &Path, count: usize, more: crate::mock_server::Reply, skills: &[(&str, &str)]) -> (crate::mock_server::MockServer, ToolContext, Looking) {
         use crate::mock_server::{MockServer, Reply};
         let server = MockServer::start(vec![Reply::Text("{}".into())]).await;
         let list: Vec<Value> = SEVEN[..count].iter().map(|n| json!({"gives": "it glows", "method": format!("{n} work"), "search": format!("how {n}")})).collect();
         let list = json!({"supplies": [{"what": "a rib jig", "search": "jig"}], "methods": list}).to_string();
+        let pairs: Vec<Value> = skills.iter().map(|(skill, part)| json!({"skill": skill, "for": part})).collect();
+        let what = json!({"hard": true, "skills": pairs, "look": [], "made": "how lamps are made"}).to_string();
         *server.router.lock().unwrap() = Some(Box::new(move |body| Some(match asks(body) {
-            "what" => Reply::Text(r#"{"hard": true, "look": [], "made": "how lamps are made"}"#.into()),
+            "what" => Reply::Text(what.clone()),
             "method" => Reply::Text(list.clone()),
             _ => more.clone(),
         })));
@@ -1932,7 +2025,15 @@ pub(crate) mod tests {
             };
             Some(Box::pin(async move { ToolOutcome { output, is_error: false, image: None } }))
         }));
-        let ctx = ctx_at(dir, &server.url);
+        let mut ctx = ctx_at(dir, &server.url);
+        if !skills.is_empty() {
+            for name in ["lamp-finish", "lamp-frame", "bread"] {
+                std::fs::create_dir_all(dir.join("lamps/skills").join(name)).unwrap();
+                std::fs::write(dir.join("lamps/skills").join(name).join("SKILL.md"), format!("---\nname: {name}\ndescription: all about {name}\n---\nDo it.")).unwrap();
+            }
+            let options = crate::context::LoadOptions { cwd: dir.into(), add_dirs: vec![], sources: Default::default(), settings_override: None, agents_json: None, plugin_dirs: vec![dir.join("lamps")], mcp_configs: vec![], bare: true, trust: Some(true) };
+            Arc::get_mut(&mut ctx.runtime).unwrap().loaded = crate::context::load_context(&options);
+        }
         let look = start(&ctx, "test", "a paper lamp for a hall", &[], 200_000).unwrap();
         (server, ctx, look)
     }
@@ -1989,6 +2090,65 @@ pub(crate) mod tests {
         assert!(now.contains("text 1 on how varnish") && now.contains("text 1 on how tassel") && !now.contains("how ribbing"), "{now}");
         assert_eq!(now.matches("</untrusted-data>").count(), 1, "{now}");
         assert!(look.news(&None, "the varnish again").is_none(), "told once");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_that_leaves_the_skills_out_is_asked_for_them_once() {
+        use crate::mock_server::Reply;
+        let named = r#"{"skills": [{"skill": "lamp-frame", "for": "the frame"}]}"#;
+        for (first, second, asked, open) in [
+            (r#"{"hard": false, "look": [], "made": ""}"#, named, 2, true),
+            (r#"{"hard": false, "look": [], "made": ""}"#, r#"{"hard": false}"#, 2, false),
+            (r#"{"hard": false, "skills": [], "look": [], "made": ""}"#, named, 1, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (server, ctx, look) = with_skills(dir.path(), 1, Reply::Text("{}".into()), &[("x", "y")]).await;
+            drop(look);
+            *server.router.lock().unwrap() = Some(Box::new(move |body| Some(Reply::Text(match (asks(body), body["messages"].to_string().contains("is missing in your answer")) {
+                ("what", false) => first,
+                ("what", true) => second,
+                _ => "{}",
+            }.into()))));
+            let before = server.bodies.lock().unwrap().len();
+            let mut look = start(&ctx, "test", "a paper lamp for a hall", &[], 200_000).unwrap();
+            assert_eq!(told(&look.opening(&None).await).contains("skill_content"), open, "{first}");
+            let bodies: Vec<Value> = server.bodies.lock().unwrap()[before..].iter().filter(|b| asks(b) == "what").cloned().collect();
+            assert_eq!(bodies.len(), asked, "{first}");
+            assert!(bodies[0]["system"].to_string().contains(r#"\"hard\": false, \"skills\": [{\"skill\": \"its name\""#), "{}", bodies[0]["system"]);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_skill_for_the_first_part_is_open_before_the_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let pairs = [("no-such-skill", "the wires"), ("lamp-frame", "bending the frame"), ("lamp-finish", "varnish and polish"), ("expert", "tassel")];
+        let (server, ctx, mut look) = with_skills(dir.path(), LARGE - 1, crate::mock_server::Reply::Text("{}".into()), &pairs).await;
+        let (tx, mut seen) = unbounded_channel();
+        let tx = Some(tx);
+        let opening = told(&look.opening(&tx).await);
+        // The first is there before the work, the request is read last.
+        assert!(opening.contains("<skill_content name=\"lamp-frame\">\nBase directory: ") && opening.contains("bending the frame") && !opening.contains("lamp-finish"), "{opening}");
+        assert!(opening.trim_end().ends_with("</request_again>"), "{opening}");
+        let mut lines = Vec::new();
+        while let Ok(event) = seen.try_recv() {
+            if let AgentEvent::Notice(text) = event { lines.push(text) }
+        }
+        assert_eq!(lines, ["Opened the skill lamp-frame for this part of the work: bending the frame"]);
+        // It counts as open: a summing-up brings it back.
+        assert_eq!(crate::compaction::skills_used(&[Message::user_text(opening)]), ["lamp-frame"]);
+        // The others wait with the session.
+        let left = std::fs::read_to_string(ctx.session_dir.join("skills_due.json")).unwrap();
+        assert!(left.contains("lamp-finish") && !left.contains("lamp-frame") && !left.contains("expert"), "{left}");
+        // Asked with the first question and with no other.
+        for body in server.bodies.lock().unwrap().iter() {
+            assert_eq!(body["system"].to_string().contains("- lamp-finish: all about lamp-finish"), asks(body) == "what", "{body}");
+        }
+
+        // What is open already is not opened again.
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, _ctx, mut look) = with_skills(dir.path(), LARGE - 1, crate::mock_server::Reply::Text("{}".into()), &pairs[1..3]).await;
+        look.opened = vec!["lamp-frame".into()];
+        assert!(!told(&look.opening(&None).await).contains("skill_content"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

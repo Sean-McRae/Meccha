@@ -40,7 +40,7 @@ fn lamps(dir: &Path, wait: Duration) {
     }));
 }
 
-const LAMP: &str = r#"{"hard": false, "look": [{"for": "the lamp", "search": "lamps", "pictures": true}], "made": ""}"#;
+const LAMP: &str = r#"{"hard": false, "skills": [], "look": [{"for": "the lamp", "search": "lamps", "pictures": true}], "made": ""}"#;
 
 /// The requests of the work itself, as sent.
 fn work(server: &MockServer) -> Vec<String> {
@@ -51,6 +51,7 @@ fn route(server: &MockServer, what: &'static str, mut steps: Vec<Reply>) {
     steps.reverse();
     *server.router.lock().unwrap() = Some(Box::new(move |body| Some(match asks(body) {
         "what" => Reply::Text(what.into()),
+        "pair" => Reply::Text(r#"{"hard": false, "skills": []}"#.into()),
         "choose" => Reply::Text(r#"{"real": ["A1", "A2", "A3", "A4"]}"#.into()),
         "method" => Reply::Text(r#"{"supplies": [], "methods": [{"gives": "it glows", "method": "washi lamination", "search": ""}]}"#.into()),
         _ => if steps.len() > 1 { steps.pop().unwrap() } else { steps[0].clone() },
@@ -98,7 +99,7 @@ async fn a_quick_look_is_there_at_the_start_and_a_small_request_costs_one_questi
 
     let dir = tempfile::tempdir().unwrap();
     let server = MockServer::start(vec![Reply::Text("Done.".into())]).await;
-    route(&server, r#"{"hard": false, "look": [], "made": ""}"#, vec![Reply::Text("Renamed.".into())]);
+    route(&server, r#"{"hard": false, "skills": [], "look": [], "made": ""}"#, vec![Reply::Text("Renamed.".into())]);
     agent_on(dir.path(), &server.url).run_turn("rename the function foo to bar", &None).await;
     let sent = work(&server);
     assert!(sent.len() == 1 && !sent[0].contains("first_look"), "{sent:?}");
@@ -110,13 +111,17 @@ async fn a_hard_problem_without_anything_to_see_still_gets_the_names_of_the_fiel
     let dir = tempfile::tempdir().unwrap();
     let server = MockServer::start(vec![Reply::Text("Done.".into())]).await;
     lamps(dir.path(), Duration::ZERO);
-    route(&server, r#"{"hard": true, "look": [], "made": ""}"#, vec![Reply::Text("42".into())]);
+    route(&server, r#"{"hard": true, "skills": [], "look": [], "made": ""}"#, vec![Reply::Text("42".into())]);
     agent_on(dir.path(), &server.url).run_turn("count the tilings of the floor", &None).await;
-    assert!(work(&server)[0].contains("- washi lamination: it glows"));
+    let sent = &work(&server)[0];
+    assert!(sent.contains("- washi lamination: it glows"));
+    // What the store has stands in the first question, not in the work.
+    let asked = |what: &str| server.bodies.lock().unwrap().iter().find(|b| asks(b) == what).map(|b| b["system"].to_string()).unwrap();
+    assert!(asked("what").contains("- + animation-skills: Sixteen kinds") && !asked("method").contains("animation-skills") && !sent.contains("animation-skills"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn where_searches_would_ask_the_names_still_come_and_talk_costs_nothing() {
+async fn where_searches_would_ask_the_names_still_come_and_talk_costs_one_short_question() {
     let ask = |dir: &Path, url: &str| {
         let mut agent = agent_on(dir, url);
         let settings = serde_json::from_value(json!({"ask": ["WebSearch"]})).unwrap();
@@ -139,5 +144,6 @@ async fn where_searches_would_ask_the_names_still_come_and_talk_costs_nothing() 
     let server = MockServer::start(vec![Reply::Text("Done.".into())]).await;
     route(&server, LAMP, vec![Reply::Text("Good evening.".into())]);
     ask(dir.path(), &server.url).run_turn("good evening to you", &None).await;
-    assert_eq!(server.hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Which skill it needs is asked of every request, as with the web.
+    assert_eq!((work(&server).len(), server.hits.load(std::sync::atomic::Ordering::SeqCst)), (1, 2));
 }
