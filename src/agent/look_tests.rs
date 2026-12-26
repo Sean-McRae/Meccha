@@ -52,7 +52,7 @@ fn route(server: &MockServer, what: &'static str, mut steps: Vec<Reply>) {
     *server.router.lock().unwrap() = Some(Box::new(move |body| Some(match asks(body) {
         "what" => Reply::Text(what.into()),
         "choose" => Reply::Text(r#"{"real": ["A1", "A2", "A3", "A4"]}"#.into()),
-        "method" => Reply::Text(r#"{"supplies": [], "methods": [{"gives": "it glows", "method": "washi lamination", "search": ""}]}"#.into()),
+        "method" => Reply::Text(r#"{"ready": ["paper-lamps", "animation-skills"], "supplies": [], "methods": [{"gives": "it glows", "method": "washi lamination", "search": ""}]}"#.into()),
         _ => if steps.len() > 1 { steps.pop().unwrap() } else { steps[0].clone() },
     })));
 }
@@ -112,7 +112,13 @@ async fn a_hard_problem_without_anything_to_see_still_gets_the_names_of_the_fiel
     lamps(dir.path(), Duration::ZERO);
     route(&server, r#"{"hard": true, "look": [], "made": ""}"#, vec![Reply::Text("42".into())]);
     agent_on(dir.path(), &server.url).run_turn("count the tilings of the floor", &None).await;
-    assert!(work(&server)[0].contains("- washi lamination: it glows"));
+    let sent = &work(&server)[0];
+    assert!(sent.contains("- washi lamination: it glows"));
+    // What the store has for it, known only once its name was picked from the list.
+    let asked = server.bodies.lock().unwrap().iter().find(|b| asks(b) == "method").map(|b| b["messages"].to_string()).unwrap();
+    assert!(asked.contains("animation-skills: Sixteen kinds") && !asked.contains("paper-lamps"), "{asked}");
+    let ready = sent.split("not installed yet").nth(1).unwrap_or_else(|| panic!("{sent}"));
+    assert!(ready.contains("- animation-skills: Sixteen kinds") && !ready.contains("paper-lamps") && !ready.contains("</untrusted-data>"), "{ready}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

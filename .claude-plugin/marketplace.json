@@ -44,6 +44,8 @@
       ],
       "license": "GPL-3.0",
       "homepage": "https://github.com/ahujasid/mcp-for-blender",
+      "compatibility": "a screen: it works in a Blender window that is open, with its add-on installed and switched on there. A Blender without a window is refused.",
+      "engines": {"blender": "*", "uv": "*"},
       "source": {
         "source": "git-subdir",
         "url": "ahujasid/mcp-for-blender",
@@ -123,6 +125,7 @@
       ],
       "license": "Apache-2.0",
       "homepage": "https://github.com/heygen-com/hyperframes",
+      "engines": {"node": "*", "ffmpeg": "*"},
       "source": {
         "source": "git-subdir",
         "url": "heygen-com/hyperframes",
@@ -144,6 +147,7 @@
       ],
       "license": "Apache-2.0",
       "homepage": "https://github.com/Vincentwei1021/video-shotcraft",
+      "engines": {"node": "*"},
       "source": {
         "source": "github",
         "repo": "Vincentwei1021/video-shotcraft",
@@ -244,6 +248,7 @@
       ],
       "license": "Apache-2.0",
       "homepage": "https://github.com/Tejashmakwana/motionmaxxing",
+      "engines": {"node": ">=22", "python3": "*", "ffmpeg": "*"},
       "source": {
         "source": "github",
         "repo": "Tejashmakwana/motionmaxxing",
@@ -274,6 +279,7 @@
       ],
       "license": "MIT",
       "homepage": "https://github.com/majidmanzarpour/blender-game-skills",
+      "engines": {"blender": ">=4.2"},
       "source": {
         "source": "git-subdir",
         "url": "majidmanzarpour/blender-game-skills",
@@ -387,6 +393,7 @@
       ],
       "license": "MIT",
       "homepage": "https://github.com/EL4CTEO/blender-skills",
+      "engines": {"blender": ">=5.2"},
       "source": {
         "source": "git-subdir",
         "url": "EL4CTEO/blender-skills",
@@ -492,6 +499,7 @@
       ],
       "license": "Apache-2.0",
       "homepage": "https://github.com/gamedev-skills/awesome-gamedev-agent-skills",
+      "engines": {"godot": "*"},
       "source": {
         "source": "git-subdir",
         "url": "gamedev-skills/awesome-gamedev-agent-skills",
@@ -541,6 +549,7 @@
       ],
       "license": "MIT",
       "homepage": "https://github.com/owoevan-dev/sfx-skill",
+      "engines": {"python3": "*"},
       "source": {
         "source": "github",
         "repo": "owoevan-dev/sfx-skill",
@@ -570,6 +579,7 @@
       ],
       "license": "MIT AND GPL-3.0-or-later",
       "homepage": "https://github.com/owoevan-dev/music-skill",
+      "engines": {"python3": "*"},
       "source": {
         "source": "github",
         "repo": "owoevan-dev/music-skill",
@@ -597,6 +607,8 @@
       ],
       "license": "GPL-3.0-or-later",
       "homepage": "https://projects.blender.org/lab/blender_mcp",
+      "compatibility": "a screen for most of it: it works in a Blender window that is open, with its add-on installed and switched on there. Without a window it can still run a script on a saved scene, sum the scene up and search the manual.",
+      "engines": {"blender": ">=5.1", "uv": "*"},
       "source": {
         "source": "git-subdir",
         "url": "https://projects.blender.org/lab/blender_mcp.git",
@@ -764,6 +776,7 @@
       ],
       "license": "BSD-3-Clause",
       "homepage": "https://github.com/ChromeDevTools/chrome-devtools-mcp",
+      "engines": {"node": ">=20.19"},
       "source": {
         "source": "github",
         "repo": "ChromeDevTools/chrome-devtools-mcp",
@@ -825,6 +838,8 @@
       ],
       "license": "MIT",
       "homepage": "https://github.com/CoplayDev/unity-mcp",
+      "compatibility": "a screen: it works in a Unity editor that is open with your project.",
+      "engines": {"uv": "*"},
       "source": {
         "source": "git-subdir",
         "url": "CoplayDev/unity-mcp",
@@ -862,6 +877,7 @@
       ],
       "license": "MIT",
       "homepage": "https://github.com/doorlessai/explainer-video",
+      "engines": {"node": "*", "ffmpeg": "*", "python3": "*"},
       "source": {
         "source": "git-subdir",
         "url": "doorlessai/explainer-video",
@@ -884,6 +900,7 @@
       ],
       "license": "MIT AND CC-BY-NC-4.0",
       "homepage": "https://github.com/lemomo-ai/lemo-opuscar",
+      "engines": {"node": ">=20", "ffmpeg": ">=7", "python3": ">=3.11"},
       "source": {
         "source": "git-subdir",
         "url": "lemomo-ai/lemo-opuscar",
@@ -927,6 +944,7 @@
       ],
       "license": "Apache-2.0",
       "homepage": "https://github.com/nexu-io/openmotion",
+      "engines": {"node": ">=22.18"},
       "source": {
         "source": "git-subdir",
         "url": "nexu-io/openmotion",
@@ -1092,6 +1110,7 @@
       ],
       "license": "Apache-2.0",
       "homepage": "https://github.com/Sean-McRae/Meccha",
+      "engines": {"python3": "*"},
       "source": "./plugins/pixel-and-block-art",
       "version": "1.0.0"
     },

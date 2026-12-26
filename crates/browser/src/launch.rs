@@ -50,31 +50,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub use super::cft::download_chrome_for_testing;
+pub use super::graphics::drawn_by_card;
+use super::graphics::{self, Way};
 
-/// Whether pages are drawn by the graphics card. Under WSL the card is
-/// reached through the host's driver, where a fault can take the whole
-/// machine down, so there and where Linux has no driver it is the processor.
-pub fn drawn_by_card() -> bool {
-    match std::env::var("MECCHA_BROWSER_GRAPHICS").as_deref() {
-        Ok("card") => return true,
-        Ok("software") => return false,
-        _ => {}
-    }
-    if !cfg!(target_os = "linux") {
-        return true;
-    }
-    let node = std::fs::read_dir("/dev/dri").is_ok_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("renderD")));
-    let driver = ["/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d"].iter().any(|d| {
-        std::fs::read_dir(d).is_ok_and(|d| d.flatten().any(|e| !e.file_name().to_string_lossy().starts_with("lvp")))
-    });
-    node && driver && !Path::new("/dev/dxg").exists()
-}
-
-/// The contract's own flags (`STEALTH_ARGS`), in order, and how 3D is drawn:
-/// Metal on macOS, Chrome's own choice on Windows, Vulkan on Linux with a
-/// card. Without one Chrome has to be told to draw 3D in software: since it
-/// stopped falling back to that by itself, a page gets no WebGL at all.
-pub fn stealth_args() -> Vec<String> {
+/// The contract's own flags (`STEALTH_ARGS`), in order, and how pages are drawn.
+pub fn stealth_args(way: Way) -> Vec<String> {
     let mut args = vec![
         "--no-sandbox",
         "--disable-dev-shm-usage",
@@ -88,12 +68,7 @@ pub fn stealth_args() -> Vec<String> {
     if !cfg!(windows) || std::env::var("MECCHA_BROWSER_GRAPHICS").is_ok() {
         args.push("--ignore-gpu-blocklist");
     }
-    args.extend_from_slice(match drawn_by_card() {
-        false => &["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
-        true if cfg!(target_os = "macos") => &["--use-gl=angle", "--use-angle=metal", "--enable-gpu-rasterization", "--enable-zero-copy"],
-        true if cfg!(windows) => &["--enable-gpu-rasterization", "--enable-zero-copy"],
-        true => &["--use-gl=angle", "--use-angle=vulkan", "--disable-vulkan-surface", "--enable-gpu-rasterization", "--enable-zero-copy"],
-    });
+    args.extend_from_slice(way.args());
     args.into_iter().map(str::to_string).collect()
 }
 
@@ -758,8 +733,9 @@ pub fn build_args(
     user_agent: Option<&str>,
     container: bool,
     extension_dirs: Option<&[PathBuf]>,
+    way: Way,
 ) -> Vec<String> {
-    let mut user_args = stealth_args();
+    let mut user_args = stealth_args(way);
     user_args.extend(cfg.extra_args.iter().cloned());
     if headless && !user_args.iter().any(|a| a.starts_with("--screen-info")) {
         // Headless reports an 800x600 screen under a bigger window otherwise.
@@ -984,11 +960,12 @@ pub(crate) struct Spawned {
 /// Start Chrome with `args` plus `--remote-debugging-pipe`, in its own
 /// process group, wired to the returned pipe ends: on Unix its fds 3 and 4,
 /// where it looks by itself; on Windows two handles it has to be told.
-pub(crate) fn spawn_chrome(chrome: &Path, args: &[String]) -> Result<Spawned> {
+pub(crate) fn spawn_chrome(chrome: &Path, args: &[String], way: Way) -> Result<Spawned> {
     use tokio::io::AsyncBufReadExt;
 
     let mut cmd = tokio::process::Command::new(chrome);
     cmd.args(args)
+        .envs(way.env())
         .arg("--remote-debugging-pipe")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -1322,7 +1299,7 @@ mod tests {
     fn chrome_on_windows_chooses_itself_whether_the_card_draws() {
         let forced = |extra: &[&str]| {
             let cfg = LaunchConfig { extra_args: extra.iter().map(|s| s.to_string()).collect(), ..LaunchConfig::default() };
-            build_args(&cfg, true, Path::new("/u"), None, false, None).iter().any(|a| a == "--ignore-gpu-blocklist")
+            build_args(&cfg, true, Path::new("/u"), None, false, None, graphics::way()).iter().any(|a| a == "--ignore-gpu-blocklist")
         };
         assert_eq!(forced(&[]), !cfg!(windows));
         assert!(forced(&["--ignore-gpu-blocklist"]));
@@ -1338,7 +1315,7 @@ mod tests {
             ],
             ..LaunchConfig::default()
         };
-        let args = build_args(&cfg, true, Path::new("/u"), Some("UA/1"), false, None);
+        let args = build_args(&cfg, true, Path::new("/u"), Some("UA/1"), false, None, Way::Processor);
         let count = |p: &str| args.iter().filter(|a| a.starts_with(p)).count();
         assert_eq!(count("--disable-features="), 1);
         let feats = args.iter().find(|a| a.starts_with("--disable-features=")).unwrap();
@@ -1355,8 +1332,8 @@ mod tests {
         assert!(args.contains(&"--host-resolver-rules=MAP x 127.0.0.1".to_string()));
         assert!(args.contains(&"--simulate-outdated-no-au=\"Tue, 31 Dec 2099 23:59:59 GMT\"".to_string()));
         let dirs = vec![PathBuf::from("/e1"), PathBuf::from("/e2")];
-        let headful = build_args(&cfg, false, Path::new("/u"), None, false, Some(&dirs));
-        let plain = build_args(&LaunchConfig { plain: true, ..LaunchConfig::default() }, true, Path::new("/u"), None, false, None);
+        let headful = build_args(&cfg, false, Path::new("/u"), None, false, Some(&dirs), Way::Processor);
+        let plain = build_args(&LaunchConfig { plain: true, ..LaunchConfig::default() }, true, Path::new("/u"), None, false, None, Way::Processor);
         assert!(!plain.iter().any(|a| a.contains("AutomationControlled") || a.contains("user-agent") || a.contains("ignore-certificate")), "{plain:?}");
         assert!(!headful.iter().any(|a| a.starts_with("--headless")));
         let pos = |a: &str| headful.iter().position(|x| x == a).unwrap();
