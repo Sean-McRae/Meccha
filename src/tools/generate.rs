@@ -38,7 +38,7 @@ pub fn tool_def() -> ToolDef {
 
 fn machine() -> Machine {
     let wsl = cfg!(target_os = "linux") && std::fs::read_to_string("/proc/version").is_ok_and(|v| v.to_lowercase().contains("microsoft")) && Path::new("/mnt/c/Windows/System32/cmd.exe").exists();
-    let memory_gb = std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| Some(t.lines().find(|l| l.starts_with("MemTotal:"))?.split_whitespace().nth(1)?.parse::<f64>().ok()? / 1_048_576.0));
+    let memory_gb = meccha_sys::machine::memory().map(|m| m.total as f64 / 1_073_741_824.0);
     let graphics_gb = crate::envsnap::graphics(Instant::now() + std::time::Duration::from_secs(5)).and_then(|all| all.lines().filter_map(|l| l.rsplit(',').next()?.trim().split(' ').next()?.parse::<f64>().ok()).collect::<Vec<_>>().into_iter().reduce(f64::max)).map(|mb| mb / 1024.0);
     // On Apple's processors the graphics part uses the machine's memory.
     Machine { system: if wsl { "wsl" } else { std::env::consts::OS }.into(), processor: std::env::consts::ARCH.into(), memory_gb, graphics_gb }
@@ -64,6 +64,10 @@ fn home(machine: &Machine, name: &str) -> PathBuf {
         if let Some(folder) = folder {
             return Path::new(&folder).join("meccha/instruments").join(name);
         }
+    }
+    if cfg!(windows) {
+        // The same folder: what Linux on Windows fetched is here already.
+        return dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("meccha/instruments").join(name);
     }
     let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"));
     data.join("meccha/instruments").join(name)
@@ -130,7 +134,7 @@ fn state(card: &Card, machine: &Machine, home: &Path, choices: &Choices) -> (boo
     if !missing.is_empty() {
         return (false, format!("not here yet: {} to fetch{but}", instrument::size_text(left_to_fetch(home, &files))));
     }
-    if !program.contains('/') && !std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).filter(|d| !d.starts_with("/mnt")).any(|d| d.join(&program).is_file())) {
+    if !program.contains(meccha_sys::path::is_separator) && !std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).filter(|d| !d.starts_with("/mnt")).any(|d| meccha_sys::path::find_program(&d.join(&program).to_string_lossy()).is_some())) {
         return (false, format!("its program {program} is not installed"));
     }
     (true, format!("ready{but}"))
@@ -652,9 +656,8 @@ async fn fetch_card(card: &Card, machine: &Machine, config: &Path, state: &super
         why = too_late => return Err(why),
     }
     crate::here::note_speed(config, fastest.into_inner().unwrap());
-    for program in card.program(machine, &home).iter().filter(|p| p.contains('/')) {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755));
+    for program in card.program(machine, &home).iter().filter(|p| p.contains(meccha_sys::path::is_separator)) {
+        let _ = meccha_sys::fs::make_executable(Path::new(program));
     }
     Ok(Some(format!("Fetched {} in {:.0} s into {}, checksums right.", instrument::size_text(size), started.elapsed().as_secs_f32(), home.display())))
 }
@@ -741,8 +744,7 @@ mod tests {
         assert_eq!(choices.key(&card("https://far.example/v1")).as_deref(), Some("k-1"));
         assert_eq!(choices.key(&card("https://mine.example/v1")).as_deref(), Some("p-1"));
         assert_eq!(choices.key(&card("https://far.example.evil.example/v1")), None);
-        use std::os::unix::fs::PermissionsExt as _;
-        assert_eq!(std::fs::metadata(choices_file(&ctx)).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(meccha_sys::fs::is_private(&choices_file(&ctx)));
         assert_eq!(Choices::load(&ctx).keys.len(), 1);
         assert!(!std::fs::read_to_string(choices_file(&ctx)).unwrap().contains("p-1"), "the provider's key stays where it is");
         let asked = run(&ctx, &json!({"action": "set_up"})).await;

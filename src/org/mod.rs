@@ -432,9 +432,9 @@ pub fn check_write(state: &crate::tools::AppState, session: &str, path: &Path) -
     let Ok(rel) = path.strip_prefix(&root) else {
         return Some(format!(
             "Refused: {} is outside {}'s file scope ({allowed} under {}). Write only inside the scope; if the task truly needs this file, say so in your handoff (concerns) so the steward can re-scope it.",
-            path.display(),
+            meccha_sys::path::shown(&path),
             scope.owner,
-            root.display()
+            meccha_sys::path::shown(&root)
         ));
     };
     let rel = rel.to_string_lossy().replace('\\', "/");
@@ -482,7 +482,7 @@ pub fn prompt_lines(mission: &Mission, org: &OrgState) -> String {
         org.id,
         org.mode,
         org.cycle,
-        dir.display()
+        meccha_sys::path::shown(&dir)
     );
     let entries = ledger::entries(&dir);
     let pending = pending_proposals(&org.repo_or(&dir));

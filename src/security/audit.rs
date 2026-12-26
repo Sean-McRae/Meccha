@@ -76,12 +76,7 @@ pub fn record(kind: &str, subject: &str, target: &str, detail: &str) {
     let mut record = body;
     record["hash"] = Value::String(hash);
     let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
+    meccha_sys::fs::private(options.create(true).append(true));
     if let Ok(mut file) = options.open(&path) {
         let _ = writeln!(file, "{record}");
         let _ = file.sync_data();

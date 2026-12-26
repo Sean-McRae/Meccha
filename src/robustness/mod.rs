@@ -27,11 +27,7 @@ impl CpuTimer {
     }
 
     fn now() -> std::time::Duration {
-        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        // SAFETY: fills the timespec we own; the clock exists on every Unix.
-        let ok = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
-        assert_eq!(ok, 0);
-        std::time::Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+        meccha_sys::clock::thread_cpu().expect("every system tells a thread its time")
     }
 }
 

@@ -4,6 +4,7 @@
 //! and when the pipe closes it stops those still alive. A record on disk
 //! for each running command lets a resumed session say what became of it.
 
+use meccha_sys::proc::SpawnGroup as _;
 use serde::{Deserialize, Serialize};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -37,11 +38,14 @@ kill -KILL -- $all 2>/dev/null
 static WATCHER: Mutex<Option<ChildStdin>> = Mutex::new(None);
 
 fn start_watcher() -> Option<ChildStdin> {
-    use std::os::unix::process::CommandExt as _;
+    // Windows stops what a program started when it ends, however it ends.
+    if cfg!(windows) {
+        return None;
+    }
     let mut watcher = std::process::Command::new("bash");
     // A group of its own: what is sent to Meccha's must not reach it.
-    watcher.args(["-c", WATCH, "meccha-watch"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
-    watcher.spawn().ok()?.stdin.take()
+    watcher.args(["-c", WATCH, "meccha-watch"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    watcher.spawn_group().ok()?.stdin.take()
 }
 
 /// Tell the watcher of a group that started (`groups` are all that run), or
@@ -117,7 +121,7 @@ impl Record {
     fn state(&self) -> String {
         let files = self.output.iter().filter(|p| p.is_file()).map(|p| p.display().to_string()).collect::<Vec<_>>().join(" and ");
         if self.alive() {
-            format!("It still runs, as process {} (`kill -- -{}` stops it). Do not start it again beside itself. Its output goes to {files}.", self.pid, self.pid)
+            format!("It still runs, as process {} (`{}` stops it). Do not start it again beside itself. Its output goes to {files}.", self.pid, super::shell::how_to_stop(self.pid))
         } else {
             let printed = if files.is_empty() { String::new() } else { format!(" What it had printed is in {files}.") };
             format!("It had started and was stopped with the session, so it may be half done.{printed}")

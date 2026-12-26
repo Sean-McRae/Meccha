@@ -50,7 +50,7 @@ fn run(cwd: &Path, program: &str, args: &[&str], deadline: Instant) -> Option<St
     }
     let mut command = match program {
         "git" => crate::security::gitcfg::command(cwd),
-        _ => Command::new(program),
+        _ => Command::new(meccha_sys::path::to_start(program)),
     };
     let mut child = command
         .args(args)
@@ -301,7 +301,7 @@ const INSTRUMENTS: &[&str] = &[
 /// none has a program by its Linux name.
 fn on_path(names: &[&str], path: &std::ffi::OsStr, deadline: Instant) -> Vec<String> {
     let dirs: Vec<std::path::PathBuf> = std::env::split_paths(path).filter(|d| !d.starts_with("/mnt")).collect();
-    names.iter().filter(|n| dirs.iter().any(|d| Instant::now() < deadline && d.join(n).is_file())).map(|n| n.to_string()).collect()
+    names.iter().filter(|n| dirs.iter().any(|d| Instant::now() < deadline && meccha_sys::path::find_program(&d.join(n).to_string_lossy()).is_some())).map(|n| n.to_string()).collect()
 }
 
 /// The graphics cards, one a line: name, memory.
@@ -318,10 +318,7 @@ pub fn graphics(deadline: Instant) -> Option<String> {
 /// rests on.
 fn machine() -> String {
     let cores = std::thread::available_parallelism().map(|n| format!("{n} processor threads")).unwrap_or_default();
-    let memory = std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| {
-        let kb: f64 = t.lines().find(|l| l.starts_with("MemTotal:"))?.split_whitespace().nth(1)?.parse().ok()?;
-        Some(format!("{:.0} GB memory", kb / 1_048_576.0))
-    });
+    let memory = meccha_sys::machine::memory().map(|m| format!("{:.0} GB memory", m.total as f64 / 1_073_741_824.0));
     [Some(cores).filter(|c| !c.is_empty()), memory].into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
@@ -376,7 +373,7 @@ pub fn snapshot_at(cwd: &Path, budget: Duration, stamp: &str) -> String {
     let mut out = format!(
         "{ENV_OPEN}\nSnapshot of the workspace when this session started ({stamp}). It is not refreshed: re-check anything that may have changed since.\n"
     );
-    out.push_str(&format!("Working directory: {}\n", cwd.display()));
+    out.push_str(&format!("Working directory: {}\n", meccha_sys::path::shown(cwd)));
     if let Some(status) = status {
         let mut line = summarize_git_status(&status);
         if let Some(commit) = last_commit.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
@@ -476,7 +473,7 @@ mod tests {
         let unhurried = Duration::from_secs(120);
         let first = snapshot_at(root, unhurried, "T");
         assert!(first.starts_with(ENV_OPEN) && first.ends_with(ENV_CLOSE), "{first}");
-        assert!(first.contains(&format!("Working directory: {}", root.display())), "{first}");
+        assert!(first.contains(&format!("Working directory: {}", meccha_sys::path::shown(root))), "{first}");
         assert!(first.contains("Project: Go (go.mod)"), "{first}");
         assert!(first.contains("Likely build/test commands: go build ./... · go test ./..."), "{first}");
         assert!(first.contains("Top level: go.mod, src/"), "{first}");
@@ -498,7 +495,9 @@ mod tests {
     #[test]
     fn programs_for_making_things_are_found_on_the_path() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("ffmpeg"), "").unwrap();
+        let program = dir.path().join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+        std::fs::write(&program, "").unwrap();
+        meccha_sys::fs::make_executable(&program).unwrap();
         std::fs::create_dir(dir.path().join("sox")).unwrap();
         let later = Instant::now() + Duration::from_secs(60);
         assert_eq!(on_path(&["blender", "ffmpeg", "sox"], dir.path().as_os_str(), later), ["ffmpeg"]);

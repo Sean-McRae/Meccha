@@ -1,13 +1,14 @@
 //! A held moment of a page that moves by itself.
 //!
-//! Two pictures of a running scene differ even when nobody changed it, so
-//! what a change did cannot be told from them. A page of this computer that
-//! nobody has played with is therefore looked at in a copy: a browser of its
+//! A look shows the page itself, as it stands. Two of a running scene differ
+//! even when nobody changed it, so what a change did cannot be told from
+//! them. Whoever asks for a moment (`at`) of a page of this computer that
+//! nobody has played with therefore gets it from a copy: a browser of its
 //! own that no one sees, where the page's clock stands and is driven to the
 //! moment, chance repeats, and what was run on the page is run again. The
-//! same page looked at again shows the same moment. The page itself is not
-//! touched. One that was played with, or keeps a time of its own (a worker,
-//! a video, a socket), is taken as it is, and that it moves is said.
+//! same moment asked for again shows the same. The page itself is not
+//! touched. Of one that was played with, or keeps a time of its own (a
+//! worker, a video, a socket), there is no such moment, and that is said.
 
 use super::super::daemon_state::DaemonState;
 use super::super::dispatch::Request;
@@ -24,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const STILL_JS: &str = include_str!("still.js");
 const KEY: &str = "window[Symbol.for('meccha.still')]";
 /// A copy that takes longer is given up, and not tried again on that page.
-const PATIENCE: Duration = Duration::from_secs(13);
+const PATIENCE: Duration = Duration::from_secs(18);
 /// How long a busy page may take to say what it is.
 const ANSWER: Duration = Duration::from_secs(8);
 /// A look has to be over by then, and the page itself takes its time too.
@@ -37,16 +38,15 @@ const DONE: usize = 400;
 
 /// What the page itself says before the look.
 const PROBE_JS: &str = "(() => { const all = (f) => { try { return Object.entries(f()); } catch { return []; } }; let cookie = ''; try { cookie = document.cookie; } catch {}
-  return { url: location.href, began: performance.timeOrigin, now: performance.now(), played: !!(navigator.userActivation && navigator.userActivation.hasBeenActive),
+  return { url: location.href, began: performance.timeOrigin, played: !!(navigator.userActivation && navigator.userActivation.hasBeenActive),
     films: document.getAnimations().some((a) => a.playState === 'running'), scroll: [scrollX, scrollY], size: [innerWidth, innerHeight, devicePixelRatio],
     kept: [all(() => localStorage), all(() => sessionStorage), cookie] }; })()";
 
 #[derive(Deserialize)]
 struct Probe {
     url: String,
-    /// When it was opened, and how long ago, in ms.
+    /// When it was opened, in ms.
     began: f64,
-    now: f64,
     played: bool,
     films: bool,
     scroll: [f64; 2],
@@ -58,7 +58,6 @@ struct Probe {
 enum What {
     /// Code, and whether the page refused it.
     Ran(String, bool),
-    Waited(f64),
     /// Something a copy cannot repeat.
     Touched,
 }
@@ -74,9 +73,8 @@ struct Done {
 struct Way {
     url: String,
     size: [i64; 2],
-    waited: i64,
     /// The moment asked for, in ms.
-    asked: Option<i64>,
+    asked: i64,
 }
 
 /// The moment shown of it, in ms, and all that makes it the same again.
@@ -119,10 +117,13 @@ pub struct Stills {
 pub(super) enum Look {
     /// It stands still.
     Rests,
-    /// It moves by itself, and its time cannot be held.
+    /// It moves by itself.
     Moves,
-    /// A copy at this moment, in ms after the page opened.
-    Held(Region, f64),
+    /// A copy at this moment, in ms after the page opened, and how much of
+    /// what was run on the page was run on it; its canvas, if coarse.
+    Held(Region, f64, usize, Option<String>),
+    /// The moment asked for is not to be had, and why; whether it moves.
+    Not(String, bool),
 }
 
 pub(super) fn epoch_ms() -> f64 {
@@ -137,8 +138,7 @@ pub fn did(state: &DaemonState, name: &str, params: &Map<String, Value>) {
             Some(code) => What::Ran(super::super::actions::builtin::evaluate::validate_and_fix_javascript(code), false),
             None => return,
         },
-        "wait" => What::Waited(params.get("seconds").and_then(Value::as_f64).unwrap_or(0.0)),
-        "navigate" | "go_back" | "go_forward" | "reload" | "scroll" | "find_text" | "screenshot" | "extract" | "read" | "find_elements" | "search_page" | "dropdown_options"
+        "wait" | "navigate" | "go_back" | "go_forward" | "reload" | "scroll" | "find_text" | "screenshot" | "extract" | "read" | "find_elements" | "search_page" | "dropdown_options"
         | "wait_for_visual_change" | "stop_loading" | "dialog_mode" | "viewport_size" | "batch" | "switch" | "close" | "search" | "element_box" => return,
         _ => What::Touched,
     };
@@ -187,31 +187,30 @@ pub(super) async fn look(state: &Arc<DaemonState>, page: &Page, links: &CaptureL
     let Some(probe) = probe.ok().and_then(|v| serde_json::from_value::<Probe>(v).ok()) else { return otherwise(draws) };
     let moves = draws || probe.films;
     // What is numbered is numbered on the page itself.
-    if asked == Some("now") || probe.played || ["clip_index", "marks"].iter().any(|k| req.query_get(k).is_some()) {
-        return otherwise(moves);
-    }
-    let Some(url) = local(&probe.url) else { return otherwise(moves) };
+    let numbered = ["clip_index", "marks"].iter().any(|k| req.query_get(k).is_some());
+    let Some(at) = asked.and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && !numbered) else { return otherwise(moves) };
+    let at = (at.clamp(0.0, 3600.0) * 1000.0).max(1.0);
+    let not = |why: &str| Look::Not(why.to_string(), moves);
+    let Some(url) = local(&probe.url) else { return not("the page is not of this computer") };
     let stills = state.ext::<Stills>();
-    let (mut codes, mut waited, mut touched) = (Vec::new(), 0.0, false);
+    let (mut codes, mut touched) = (Vec::new(), probe.played);
     for d in stills.done.lock().unwrap().iter().filter(|d| d.target == page.target_id() && d.at >= probe.began) {
         match &d.what {
             What::Ran(code, refused) => codes.push((d.at - probe.began - super::rest::stood(state, &d.target, probe.began, d.at), code.clone(), *refused)),
-            What::Waited(s) => waited += s,
             What::Touched => touched = true,
         }
     }
-    let asked = asked.and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).map(|s| (s.clamp(0.0, 3600.0) * 1000.0).max(1.0));
-    let way = Way { url, size: [probe.size[0] as i64, probe.size[1] as i64], waited: (waited * 10.0).round() as i64, asked: asked.map(|at| at as i64) };
+    let way = Way { url, size: [probe.size[0] as i64, probe.size[1] as i64], asked: at as i64 };
     let known = stills.moments.lock().unwrap().iter().rev().find(|(w, _)| *w == way).map(|(_, m)| m.clone());
-    if !moves && known.is_none() && asked.is_none() {
-        return Look::Rests;
-    }
     let this = (probe.url.clone(), probe.began);
-    if touched || stills.loose.lock().unwrap().contains(&this) {
-        return otherwise(moves);
+    if touched {
+        return not("the page was played with, which a copy cannot repeat; loaded anew it can be shown at a moment");
+    }
+    if stills.loose.lock().unwrap().contains(&this) {
+        return not("no moment of this page could be held before");
     }
     let mut moment = known.unwrap_or_else(|| Moment {
-        at: asked.unwrap_or((probe.now / 100.0).round().max(1.0) * 100.0),
+        at,
         each: 0.0,
         date: probe.began,
         kept: probe.kept.clone(),
@@ -224,10 +223,13 @@ pub(super) async fn look(state: &Arc<DaemonState>, page: &Page, links: &CaptureL
     }
     let left = WHOLE.saturating_sub(since.elapsed());
     if left < PATIENCE / 3 {
-        return otherwise(moves);
+        return not("the page was too busy");
+    }
+    if stills.stage.lock().await.as_ref().is_none_or(|s| !s.inst.is_alive()) && super::super::launch::room_for_another().is_err() {
+        return not("this machine has too little memory left for the copy it is taken in");
     }
     match tokio::time::timeout(PATIENCE.min(left), taken(state, &stills, links, req, &probe, &codes, &mut moment)).await {
-        Ok(Ok(region)) => {
+        Ok(Ok((region, coarse))) => {
             let at = moment.at;
             let mut moments = stills.moments.lock().unwrap();
             moments.retain(|(w, _)| *w != way);
@@ -236,22 +238,26 @@ pub(super) async fn look(state: &Arc<DaemonState>, page: &Page, links: &CaptureL
                 moments.remove(0);
             }
             drop(moments);
-            Look::Held(region, at)
+            Look::Held(region, at, codes.len(), coarse)
         }
         other => {
-            log::debug!("browser: no moment of {} could be held: {:?}", this.0, other.map(|r| r.err()));
+            let why = match other {
+                Ok(r) => r.err().unwrap_or_default(),
+                Err(_) => "its copy was not ready in time".to_string(),
+            };
+            log::debug!("browser: no moment of {} could be held: {why}", this.0);
             let mut loose = stills.loose.lock().unwrap();
             loose.push(this);
             if loose.len() > MOMENTS {
                 loose.remove(0);
             }
-            otherwise(moves)
+            not(&why)
         }
     }
 }
 
 /// The picture, taken in a new copy that is gone afterwards.
-async fn taken(state: &Arc<DaemonState>, stills: &Stills, links: &CaptureLinks, req: &Request, probe: &Probe, codes: &[(f64, String, bool)], moment: &mut Moment) -> Result<Region, String> {
+async fn taken(state: &Arc<DaemonState>, stills: &Stills, links: &CaptureLinks, req: &Request, probe: &Probe, codes: &[(f64, String, bool)], moment: &mut Moment) -> Result<(Region, Option<String>), String> {
     let mut stage = stills.stage.lock().await;
     if stage.as_ref().is_none_or(|s| !s.inst.is_alive()) {
         *stage = Some(open(state).await?);
@@ -270,7 +276,7 @@ async fn taken(state: &Arc<DaemonState>, stills: &Stills, links: &CaptureLinks, 
     region
 }
 
-async fn drawn(page: &Page, links: &CaptureLinks, req: &Request, probe: &Probe, codes: &[(f64, String, bool)], moment: &mut Moment) -> Result<Region, String> {
+async fn drawn(page: &Page, links: &CaptureLinks, req: &Request, probe: &Probe, codes: &[(f64, String, bool)], moment: &mut Moment) -> Result<(Region, Option<String>), String> {
     let said = |e: super::super::error::BrowserError| e.to_string();
     let [w, h, dense] = probe.size;
     page.send("Emulation.setDeviceMetricsOverride", json!({"width": w as i64, "height": h as i64, "deviceScaleFactor": dense, "mobile": false})).await.map_err(said)?;
@@ -306,7 +312,8 @@ async fn drawn(page: &Page, links: &CaptureLinks, req: &Request, probe: &Probe, 
     if own.as_array().is_none_or(|l| !l.is_empty()) {
         return Err(format!("it keeps a time of its own: {own}"));
     }
-    region::capture_region(page, links, req).await.map_err(|e| e.to_string())
+    let coarse = super::shot::coarse(page).await;
+    Ok((region::capture_region(page, links, req).await.map_err(|e| e.to_string())?, coarse))
 }
 
 async fn go(page: &Page, to: f64, moment: &mut Moment, last: bool) -> Result<(), String> {

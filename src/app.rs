@@ -260,6 +260,13 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
     ));
     permissions.start_in(mode);
     let sandbox = crate::tools::sandbox::configure(&permissions, &loaded.settings.sandbox, &cwd, &add_dirs);
+    let mode = if mode == PermissionMode::Sandbox && !permissions.sandbox_available() {
+        loaded.warnings.push(crate::tools::sandbox::NOT_HERE.to_string());
+        permissions.start_in(PermissionMode::AcceptEdits);
+        PermissionMode::AcceptEdits
+    } else {
+        mode
+    };
     let hooks = Arc::new(HookEngine::new(
         loaded.settings.hooks.clone(),
         cwd.clone(),
@@ -547,7 +554,7 @@ fn resolve_cwd(cli: &Cli) -> Result<PathBuf> {
         Some(path) => process_cwd.join(path),
         None => process_cwd,
     };
-    let cwd = std::fs::canonicalize(&raw).unwrap_or(raw);
+    let cwd = meccha_sys::path::canonicalize(&raw).unwrap_or(raw);
     if !cwd.is_dir() {
         return Err(anyhow!("working directory does not exist: {}", cwd.display()));
     }
@@ -1737,7 +1744,7 @@ async fn run_source_update(source: Option<PathBuf>, color: bool) -> Result<i32> 
     cli_out::put(&theme::status_ok(&format!("Built in {}", theme::format_duration(t.elapsed().as_millis() as u64)), color));
     let installed = crate::update::installed_binary()?;
     let new_version = crate::update::probe_version(&built).await.unwrap_or_else(|_| "?".to_string());
-    if std::fs::canonicalize(&built).unwrap_or_else(|_| built.clone()) == installed {
+    if meccha_sys::path::canonicalize(&built).unwrap_or_else(|_| built.clone()) == installed {
         cli_out::put(&theme::status_ok(&format!("meccha {new_version} is running from the build output {}", cli_out::muted(&theme::short_path(&built), color)), color));
         return Ok(0);
     }
@@ -2054,18 +2061,11 @@ const STDIN_WAIT_MS: i32 = 3000;
 /// a prompt argument it is context, read only if it starts within
 /// [`STDIN_WAIT_MS`].
 fn read_piped_stdin(have_argument: bool) -> Result<Option<String>> {
-    #[cfg(unix)]
-    if have_argument {
-        let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
-        // SAFETY: one valid pollfd for stdin, which stays open.
-        let ready = unsafe { libc::poll(&mut fd, 1, STDIN_WAIT_MS) };
-        if ready == 0 {
-            let text = format!("stdin sent nothing in {}s; running without it", STDIN_WAIT_MS / 1000);
-            cli_out::warn_as(&crate::render::capitalize(&text), &format!("meccha: {text}\n"));
-            return Ok(None);
-        }
+    if have_argument && meccha_sys::term::wait(STDIN_WAIT_MS) == meccha_sys::term::Ready::No {
+        let text = format!("stdin sent nothing in {}s; running without it", STDIN_WAIT_MS / 1000);
+        cli_out::warn_as(&crate::render::capitalize(&text), &format!("meccha: {text}\n"));
+        return Ok(None);
     }
-    let _ = have_argument;
     let mut buffer = String::new();
     std::io::stdin().read_to_string(&mut buffer).context("reading the prompt from stdin")?;
     let text = buffer.trim();
@@ -2127,10 +2127,7 @@ fn runs_missions(command: Option<&CliCommand>) -> bool {
 /// child-process pipes (MCP servers, hooks, tools), where SIG_DFL would kill
 /// the process instead of surfacing EPIPE.
 fn quiet_broken_pipes() {
-    #[cfg(unix)]
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
+    meccha_sys::term::die_on_broken_pipe();
 }
 
 /// `✗ message`, indented causes, and the next step when one is known.
@@ -2184,6 +2181,9 @@ pub fn main() {
     // `meccha __sandbox …` applies the OS sandbox and execs a command; it
     // never starts the runtime.
     crate::tools::sandbox::maybe_run_helper();
+    #[cfg(windows)]
+    meccha_sys::proc::run_helper();
+    meccha_sys::term::prepare_output();
     // Before any project settings change this process's environment.
     crate::voice::env::remember();
     async_main();
@@ -2211,7 +2211,7 @@ async fn async_main() {
     if let Some(note) = crate::tools::shell::kept_note() {
         cli_out::put_err(&format!("{note}\n"));
     }
-    std::process::exit(code);
+    crate::input::leave(code);
 }
 
 async fn run(mut cli: Cli) -> Result<i32> {
