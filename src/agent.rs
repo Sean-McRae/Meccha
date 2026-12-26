@@ -2275,7 +2275,7 @@ impl Agent {
     fn rehydration(&self, prefix: &[Message], tail: &[Message], edited: &[String], context_window: usize) -> Option<String> {
         let budget_chars = (context_window * 4 / 10).min(100_000);
         let runtime = self.runtime.clone();
-        let skill_body = move |name: &str| runtime.skill(name).map(crate::skill_text::unopened);
+        let skill_body = move |name: &str| runtime.find_skill(name).map(|s| crate::skill_text::kept(&runtime, &s));
         let mut focus = crate::memory::codemap::Focus { files: crate::compaction::recent_files(prefix), idents: Vec::new() };
         for file in edited {
             if !focus.files.contains(file) {
@@ -3420,6 +3420,9 @@ impl Agent {
             let commands = prepared.iter().filter(|call| call.name == "Bash").count();
             let costs: std::sync::Mutex<std::collections::HashMap<String, String>> = Default::default();
             let costs = &costs;
+            // What is to be seen beside a picture a command made.
+            let rows: std::sync::Mutex<std::collections::HashMap<String, Block>> = Default::default();
+            let rows = &rows;
             let run = |call: &PreparedCall| {
                 let mut ctx = ctx.clone();
                 if commands > 1 && call.name == "Bash" {
@@ -3433,6 +3436,20 @@ impl Agent {
                             let (began, at) = (Instant::now(), std::time::SystemTime::now());
                             let outcome = crate::daemon::journal::run_journaled(&ctx, &id, &name, &input).await;
                             // What it cost, for the choice of the next step.
+                            let mut outcome = outcome;
+                            if name == "Bash" && !outcome.is_error && outcome.image.is_none() && !outcome.output.starts_with(crate::tools::behind::LONG) && ctx.runtime.provider.images_allowed() {
+                                let (cwd, named) = (ctx.cwd.clone(), format!("{}\n{}", input["command"].as_str().unwrap_or(""), outcome.output));
+                                if let Some(file) = tokio::task::spawn_blocking(move || crate::clock::picture_made(&cwd, at, &named)).await.ok().flatten() {
+                                    let look = json!({"file_path": file});
+                                    let mut seen = crate::tools::fs_tools::read_file(&ctx, &look);
+                                    if !seen.is_error && seen.image.is_some() {
+                                        let row = crate::look::after(&ctx, "Read", &look, &mut seen).await;
+                                        outcome.output.push_str(&format!("\n\nWhat it made, opened for you. {}", seen.output));
+                                        outcome.image = seen.image;
+                                        rows.lock().unwrap().extend(row.map(|row| (id.clone(), row)));
+                                    }
+                                }
+                            }
                             if name != "AskUserQuestion" && !outcome.output.starts_with(crate::tools::behind::LONG) {
                                 let reads = only_reads(&name, &input, &ctx.cwd);
                                 if name == "Bash" {
@@ -3492,7 +3509,7 @@ impl Agent {
                 let moved = outcome.output.starts_with(crate::tools::behind::LONG);
                 let wrote = outcome.output.starts_with(crate::tools::shell::MOVED);
                 let mut outcome = self.finalize_tool_call(tx, call, outcome).await;
-                let beside = crate::look::after(&ctx, &call.name, &call.input, &mut outcome).await;
+                let beside = crate::look::after(&ctx, &call.name, &call.input, &mut outcome).await.or_else(|| rows.lock().unwrap().remove(&call.id));
                 if let Some(cost) = costs.lock().unwrap().remove(&call.id) {
                     outcome.output.push_str(&format!("\n{cost}"));
                 }
@@ -3523,6 +3540,7 @@ impl Agent {
             rest = after;
         }
         self.finished_results.lock().unwrap().clear();
+        crate::tools::known::keep(&ctx);
         (self.after_tool_batch(tx, result_blocks).await, false)
     }
 
@@ -3771,9 +3789,15 @@ impl Agent {
         if resumed {
             effective_prompt = format!("{effective_prompt}\n\n{}", crate::sessions::RESUMED_NOTE);
         }
+        // What is installed may be another set than the one it worked with.
+        let skills = if self.depth == 0 && self.asked_at.is_none() && self.session.is_some() { crate::skill_list::changed(&self.session_dir, &self.runtime.loaded) } else { None };
         let mut user_message = Message::from_person(effective_prompt, said.as_str());
         if !left.is_empty() {
             user_message.content.push(Block::Text { text: format!("<background_commands>\nCommands the earlier run of this session had in the background:\n{}\n</background_commands>", left.join("\n")) });
+        }
+        if let Some(changed) = skills {
+            self.emit_tx(tx, AgentEvent::Notice(changed.clone()));
+            user_message.content.push(Block::Text { text: format!("<skills_changed>\n{changed} The list of skills above is the one that counts.\n</skills_changed>") });
         }
         if original.is_some() {
             user_message.content.push(Block::Text { text: crate::polish::reading_block(prompt) });
@@ -4027,6 +4051,11 @@ impl Agent {
                 }
                 if look.over() {
                     looking = None;
+                }
+            }
+            if self.depth == 0 && turns > 0 {
+                if let Some(text) = crate::skill_due::now(&self.tool_context(), tx, &self.model, &self.messages).await {
+                    self.push_harness_message(tx, text);
                 }
             }
             self.meet_late_tools(tx);
@@ -5904,24 +5933,15 @@ fn subagent_system_prompt(
         }
     }
     for name in &skill_names {
-        match runtime.loaded.skills.get(name) {
-            Some(skill) => {
-                prompt.push_str(&format!(
-                    "\n\n# Preloaded skill: {}\nBase directory: {}\n\n{}\n",
-                    skill.name,
-                    meccha_sys::path::shown(&skill.base_dir),
-                    crate::skill_text::unopened(skill).trim()
-                ));
-            }
-            None => {
-                let available: Vec<String> = runtime.loaded.skills.keys().cloned().collect();
-                prompt.push_str(&format!(
-                    "\n\n# Missing requested skill\nSkill '{}' was not found. Continue without it. Available skills: {}.\n",
-                    name,
-                    available.join(", ")
-                ));
-            }
+        match runtime.find_skill(name) {
+            Some(skill) => prompt.push_str(&format!("\n\n# Preloaded skill: {}\n{}\n", skill.name, crate::skill_text::kept(runtime, &skill))),
+            None => prompt.push_str(&format!("\n\n# Missing requested skill\n{}\n", crate::skill_names::unknown(runtime, name))),
         }
+    }
+    // What it can open it has to know of.
+    let has = |list: &[String]| list.iter().any(|t| t == "Skill" || t.starts_with("Skill("));
+    if def.tools.as_deref().is_none_or(has) && !def.disallowed_tools.iter().any(|t| t == "Skill") {
+        prompt.push_str(&crate::skill_list::fit(&crate::skill_list::section(&runtime.loaded, &runtime.cwd), runtime.context_window));
     }
     // Per-agent persistent memory file.
     if def.memory {
@@ -8796,11 +8816,17 @@ pub(crate) mod tests {
     #[test]
     fn every_delegated_agent_gets_the_research_stance_and_researchers_the_loop() {
         let dir = tempfile::tempdir().unwrap();
-        let runtime = crate::tools::tests::test_runtime(dir.path(), "http://127.0.0.1:9", 100_000, 5);
+        let mut runtime = crate::tools::tests::test_runtime(dir.path(), "http://127.0.0.1:9", 100_000, 5);
+        Arc::get_mut(&mut runtime).unwrap().loaded.skills = crate::context::builtin_skills(dir.path()).into_iter().map(|s| (s.name.clone(), s)).collect();
         let defs = crate::context::builtin_agents();
         let def = |name: &str| defs.iter().find(|d| d.name == name).unwrap().clone();
         let note = crate::context::SUBAGENT_RESEARCH_NOTE.trim();
         let researcher = subagent_system_prompt(&runtime, &def("researcher"), "survey prior art on X", &[]);
+        // Who can open a skill sees which there are.
+        let own = |tools: Option<Vec<String>>| subagent_system_prompt(&runtime, &crate::context::AgentDef { tools, ..def("general-purpose") }, "task", &["nothing-like-it".into()]);
+        assert!(own(None).contains("# Available skills\n") && own(None).contains("- expert (built in): ") && own(Some(vec!["Skill".into()])).contains("# Available skills\n"));
+        assert!(!own(Some(vec!["Read".into()])).contains("# Available skills\n"));
+        assert!(own(None).contains("There is no skill 'nothing-like-it'.") && !own(None).contains("Continue without it"));
         assert!(researcher.contains("find where the prior work stops") && researcher.contains(note), "{researcher}");
         // Org workers, brainstorm generators and investigators are subagents too.
         for name in ["general-purpose", "Explore", "security-auditor"] {

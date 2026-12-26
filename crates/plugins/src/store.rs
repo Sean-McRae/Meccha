@@ -229,6 +229,15 @@ impl Store {
             let Ok(list) = self.market(&market) else { continue };
             all.extend(list.entries.into_iter().map(|entry| Found { installed: installed.iter().any(|i| i.name == entry.name && i.market == market), market: market.clone(), entry, share: 1.0 }));
         }
+        // What was added straight from its address stands in no list.
+        let unlisted: Vec<&Installed> = installed.iter().filter(|i| !all.iter().any(|f| f.installed && f.market == i.market && f.entry.name == i.name)).collect();
+        for one in unlisted {
+            let plugin = self.read(one);
+            // It says little about itself; the names of its skills say more.
+            let words = plugin.skills.iter().filter_map(|p| p.parent()?.file_name()?.to_str().map(str::to_lowercase)).collect();
+            let description = Some(plugin.description.clone()).filter(|d| !d.is_empty()).unwrap_or_else(|| plugin.brings());
+            all.push(Found { market: one.market.clone(), entry: Entry { name: one.name.clone(), description, category: String::new(), words, license: plugin.license, source: Source::Git(one.place.clone()), raw: one.entry.clone() }, installed: true, share: 1.0 });
+        }
         if words.trim().is_empty() {
             return Ok(all);
         }
@@ -252,6 +261,12 @@ impl Store {
 
     fn data(&self, id: &str) -> PathBuf {
         self.dir.join("data").join(id.chars().map(|c| if c.is_ascii_alphanumeric() || "_-".contains(c) { c } else { '-' }).collect::<String>())
+    }
+
+    /// The installed ones that are switched on and whose folder is not
+    /// there any more: what they brought is missing.
+    pub fn gone(&self) -> Result<Vec<Installed>, String> {
+        Ok(self.installed()?.into_iter().filter(|i| i.enabled && !i.root.is_dir()).collect())
     }
 
     pub fn read(&self, one: &Installed) -> Plugin {

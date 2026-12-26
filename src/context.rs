@@ -294,6 +294,10 @@ pub struct Skill {
     /// Names for the words given with it, in order.
     pub arguments: Vec<String>,
     pub plugin: Option<PluginPart>,
+    /// What its maker says it needs (`compatibility`).
+    pub needs: String,
+    /// Its header does not end; what could be read of it was.
+    pub torn: bool,
 }
 
 /// The plugin something came with.
@@ -321,6 +325,8 @@ pub struct Brought {
     pub agents: Vec<String>,
     /// Its own programs for the shell.
     pub bin: Option<PathBuf>,
+    /// The plugin as it was read.
+    pub pack: meccha_plugins::Plugin,
 }
 
 #[derive(Clone, Debug)]
@@ -396,6 +402,8 @@ pub struct LoadedContext {
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
     pub setting_files: Vec<String>,
     pub warnings: Vec<String>,
+    /// Installed plugins whose folder is not there any more, by name.
+    pub gone: Vec<String>,
     /// What restricted mode ignored in this folder (empty when the folder
     /// is trusted or has nothing to restrict), see `security::trust`.
     pub restricted: Vec<String>,
@@ -625,18 +633,51 @@ pub fn load_settings(options: &LoadOptions, trusted: bool) -> (Settings, Vec<Str
     (settings, files, warnings, ignored)
 }
 
+/// Where the header ends and the text begins, counted from the line after
+/// the first `---`, and whether a second `---` closes it. Without one the
+/// header is what looks like it, up to the first empty line.
+fn header_end(rest: &str) -> (usize, usize, bool) {
+    let mut lines: Vec<(usize, &str)> = Vec::new();
+    let mut at = 0;
+    for line in rest.split_inclusive('\n') {
+        lines.push((at, line.trim_end()));
+        at += line.len();
+    }
+    let key = |line: &str| line.split_once(':').is_some_and(|(k, v)| !k.is_empty() && (v.is_empty() || v.starts_with(' ')) && k.chars().all(|c| c.is_alphanumeric() || "_-.".contains(c)));
+    let close = lines.iter().position(|(_, l)| l.starts_with("---"));
+    for (i, (from, line)) in lines.iter().enumerate().take(close.unwrap_or(lines.len())) {
+        if line.is_empty() || line.starts_with([' ', '\t']) || (i > 0 && !lines[i - 1].1.is_empty() && (close.is_some() || key(line) || line.starts_with("- "))) {
+            continue;
+        }
+        // After an empty line a header may go on, or say something in a
+        // comment; any other text is the skill, and a later `---` a line in it.
+        let goes_on = key(line) || line.starts_with("- ") || (line.starts_with('#') && lines[i..close.unwrap_or(i)].iter().any(|(_, l)| key(l)));
+        if i > 0 && (close.is_none() || !goes_on) || i == 0 && !goes_on {
+            return (*from, *from, false);
+        }
+    }
+    match close {
+        Some(i) => (lines[i].0, lines.get(i + 1).map_or(rest.len(), |l| l.0), true),
+        None => (rest.len(), rest.len(), false),
+    }
+}
+
 fn parse_frontmatter(text: &str) -> (HashMap<String, String>, String) {
+    let (map, body, _) = read_header(text);
+    (map, body)
+}
+
+/// The header's fields, the text below it, and whether it ends as it should.
+fn read_header(text: &str) -> (HashMap<String, String>, String, bool) {
     let mut map = HashMap::new();
-    let normalized = text.replace("\r\n", "\n");
+    let normalized = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
     if !normalized.starts_with("---\n") {
-        return (map, normalized);
+        return (map, normalized, true);
     }
     let rest = &normalized[4..];
-    let Some(end) = rest.find("\n---") else {
-        return (map, normalized);
-    };
+    let (end, from, closed) = header_end(rest);
     let yaml = &rest[..end];
-    let body = rest[end + 4..].trim_start_matches('\n').to_string();
+    let body = rest[from..].trim_start_matches('\n').to_string();
     let lines: Vec<&str> = yaml.lines().collect();
     let mut i = 0;
     while i < lines.len() {
@@ -703,7 +744,15 @@ fn parse_frontmatter(text: &str) -> (HashMap<String, String>, String) {
             map.insert(key, final_value);
         }
     }
-    (map, body)
+    // A text that merely begins with a line across has no header to be torn.
+    let whole = closed || map.is_empty();
+    (map, body, whole)
+}
+
+/// What a text says first, where nothing says what it is for.
+fn opening(body: &str) -> String {
+    let line = body.lines().map(|l| l.trim().trim_start_matches('#').trim()).find(|l| !l.is_empty() && !l.starts_with("---")).unwrap_or("");
+    line.chars().take(120).collect()
 }
 
 fn split_list(value: &str) -> Vec<String> {
@@ -733,7 +782,7 @@ fn skill_from_file(path: &Path) -> Option<Skill> {
 }
 
 fn skill_from_text(text: &str, path: &Path) -> Option<Skill> {
-    let (meta, body) = parse_frontmatter(text);
+    let (meta, body, whole) = read_header(text);
     let parent_name = path
         .parent()
         .and_then(|p| p.file_name())
@@ -745,10 +794,7 @@ fn skill_from_text(text: &str, path: &Path) -> Option<Skill> {
         .cloned()
         .filter(|v| !v.is_empty())
         .unwrap_or(parent_name);
-    let mut description = meta
-        .get("description")
-        .cloned()
-        .unwrap_or_else(|| body.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(120).collect());
+    let mut description = meta.get("description").cloned().unwrap_or_else(|| opening(&body));
     if let Some(when) = meta.get("when_to_use").filter(|w| !w.is_empty()) {
         description = format!("{description} {when}").trim().to_string();
     }
@@ -778,6 +824,8 @@ fn skill_from_text(text: &str, path: &Path) -> Option<Skill> {
         listed: !on("disable-model-invocation"),
         arguments: names(&meta, "arguments"),
         plugin: None,
+        needs: meta.get("compatibility").cloned().unwrap_or_default(),
+        torn: !whole,
     })
 }
 
@@ -840,30 +888,51 @@ fn own_name(name: &str, plugin: &str, taken: impl Fn(&str) -> bool) -> String {
     if taken(name) { format!("{plugin}:{name}") } else { name.to_string() }
 }
 
-/// The skills of these plugins, ready to use. The model a plugin names is
-/// one of its maker's service; here the person's own model does the work.
+/// One skill of a plugin, by the name its maker gave it. The model a plugin
+/// names is one of its maker's service; here the person's own does the work.
+pub fn plugin_skill(plugin: &meccha_plugins::Plugin, path: &Path) -> Option<Skill> {
+    let mut skill = skill_from_file(path)?;
+    skill.model = None;
+    // The tools it names are ones its maker's agent need not ask for;
+    // here they are asked for as always, and the others stay usable.
+    skill.allowed_tools = None;
+    // A plugin that is one skill without a name lies in a folder named
+    // after its commit.
+    if skill.base_dir == plugin.root && plugin.root.file_name().is_some_and(|n| *n == *skill.name) {
+        skill.name = plugin.name.clone();
+    }
+    skill.body = plugin.fill(&skill.body).replace("${CLAUDE_SKILL_DIR}", &meccha_sys::path::shown(&skill.base_dir));
+    skill.plugin = Some(plugin.into());
+    Some(skill)
+}
+
+/// The name that opens `skill` where `taken` are the others: its own, with
+/// its plugin where that is taken, and with its folder where the plugin has
+/// two of them.
+pub fn opens_by(skill: &Skill, taken: impl Fn(&str) -> bool) -> String {
+    let Some(part) = &skill.plugin else { return skill.name.clone() };
+    let name = own_name(&skill.name, &part.name, &taken);
+    if !taken(&name) {
+        return name;
+    }
+    let folder = skill.base_dir.strip_prefix(&part.root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+    format!("{}:{}", part.name, folder.strip_prefix("skills/").unwrap_or(&folder))
+}
+
+/// The skills of these plugins, ready to use, each by the name that opens it.
 pub fn plugin_skills(plugins: &[meccha_plugins::Plugin], taken: impl Fn(&str) -> bool) -> Vec<Skill> {
     let mut out: Vec<Skill> = Vec::new();
     for (plugin, path) in plugins.iter().flat_map(|p| p.skills.iter().map(move |s| (p, s))) {
-        let Some(mut skill) = skill_from_file(path) else { continue };
-        skill.model = None;
-        // The tools it names are ones its maker's agent need not ask for;
-        // here they are asked for as always, and the others stay usable.
-        skill.allowed_tools = None;
-        skill.body = plugin.fill(&skill.body);
-        // A plugin that is one skill without a name lies in a folder named
-        // after its commit.
-        if skill.base_dir == plugin.root && plugin.root.file_name().is_some_and(|n| *n == *skill.name) {
-            skill.name = plugin.name.clone();
-        }
-        skill.plugin = Some(plugin.into());
-        skill.name = own_name(&skill.name, &plugin.name, |n| taken(n) || out.iter().any(|s| s.name == n));
+        let Some(mut skill) = plugin_skill(plugin, path) else { continue };
+        skill.name = opens_by(&skill, |n| taken(n) || out.iter().any(|s| s.name == n));
         out.push(skill);
     }
-    for skill in &mut out {
-        skill.body = skill.body.replace("${CLAUDE_SKILL_DIR}", &meccha_sys::path::shown(&skill.base_dir));
-    }
     out
+}
+
+/// What the person hears of a skill whose header does not end.
+pub fn torn(skill: &Skill) -> String {
+    format!("skill {} works, but the header of {} has no closing `---` line: what is above the text was taken for it", skill.name, meccha_sys::path::shown(&skill.path))
 }
 
 /// The tools a plugin's agent names, by the names they have here.
@@ -1036,12 +1105,18 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
     // ---- Plugin hooks and MCP config (plugin dirs are local plugin roots) ----
     let store = meccha_plugins::Store::new(cfg_dir.join("plugins"));
     let mut plugins: Vec<meccha_plugins::Plugin> = options.plugin_dirs.iter().map(|dir| meccha_plugins::read(dir, None, &store.dir().join("data/local"))).collect();
+    let mut gone: Vec<String> = Vec::new();
     // What the person installed is theirs like their own settings: it works
     // in every folder, and a folder cannot add to it.
     if !options.bare && options.sources.user {
         match store.plugins() {
             Ok(installed) => plugins.extend(installed),
             Err(why) => warnings.push(format!("installed plugins are not in use: {why}")),
+        }
+        for one in store.gone().unwrap_or_default() {
+            let again = if one.place.is_folder() { format!("put it back at {}, or `{} plugin remove {}`", one.place.shown(), crate::cli_out::program_name(), one.name) } else { format!("`{} plugin add {}` fetches it again", crate::cli_out::program_name(), if one.market == "direct" { one.place.shown() } else { one.id() }) };
+            warnings.push(format!("plugin {} is installed but its folder is gone, so nothing of it is here · {again}", one.name));
+            gone.push(one.name);
         }
     }
     // As it stands inside a JSON text.
@@ -1297,6 +1372,9 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
         if let Some(part) = &skill.plugin {
             brought.entry(part.root.clone()).or_default().skills.push(skill.name.clone());
         }
+        if skill.torn {
+            warnings.push(torn(&skill));
+        }
         skills.insert(skill.name.clone(), skill);
     }
     if !bare {
@@ -1324,6 +1402,9 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
         }
         for path in collect_markdown_files(&root, Some("SKILL.md"), ".md") {
             if let Some(skill) = skill_from_file(&path) {
+                if skill.torn {
+                    warnings.push(torn(&skill));
+                }
                 skills.insert(skill.name.clone(), skill);
             }
         }
@@ -1345,7 +1426,7 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
     }
     let brought: Vec<Brought> = plugins.iter().map(|p| {
         let about = Some(p.description.clone()).filter(|d| !d.is_empty()).unwrap_or_else(|| p.brings());
-        Brought { name: p.name.clone(), description: about, bin: p.bin.clone(), ..brought.remove(&p.root).unwrap_or_default() }
+        Brought { name: p.name.clone(), description: about, bin: p.bin.clone(), pack: p.clone(), ..brought.remove(&p.root).unwrap_or_default() }
     }).collect();
     if !bare {
         let _ = &home;
@@ -1485,6 +1566,7 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
         mcp_servers,
         setting_files,
         warnings,
+        gone,
         restricted,
     }
 }
@@ -1684,10 +1766,8 @@ pub struct PromptContext<'a> {
     pub memory_extra: Option<&'a str>,
 }
 
-/// The room for what all skills say about themselves, in bytes; about what
-/// twenty of them take.
-const SKILL_LIST: usize = 6_000;
-/// The same for the agents, and for the commands, that plugins bring.
+/// The room for the agents, and for the commands, that plugins bring, in
+/// bytes.
 const PLUGIN_LIST: usize = 3_000;
 
 /// The plugins that stand in the prompt as one line each, for one of the
@@ -1731,11 +1811,11 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
 - Your own judgment is the method. You can look, read, predict, plan and adapt, and work the way the masters of any craft do. Asked to do something (operate, play, read, choose, write, review), do it with your own eyes and hands: look, decide, act, see what changed. Begin with the first real step, not a study of how the thing works inside.
 - Do not hand that work to a bot, solver, heuristic or script that decides in your place: it knows less than you and takes longer to get right than doing the task. Programs are for exact computation, large volumes of data, precise repetition, things meant to be run again, or when one is what was asked for.
 - Making something is different: masters direct the best instruments there are. Pictures, 3D, motion, sound, music, speech and film are mostly made by models and programs built for that, by engines and libraries of ready parts, rarely by writing out coordinates or samples. Find out what the people with the best results use, get it (Generate directs those that have a card, and takes new ones), show it real examples, ask for several, then choose, refine and check with your own judgment.
-- Many small steps are normal and cheap: each takes a moment, hundreds are ordinary, and each uses what you just saw. "Many calls" is never a reason not to. Most steps need a glance and a decision, not an analysis; do several in one call when you already know them, and think longer only where a choice is hard or costly to undo.
+- Many small steps are normal and cheap: each takes a moment, hundreds are ordinary, and each uses what you just saw. "Many calls" is never a reason not to. Most steps need a glance and a decision, not an analysis; do several in one call when you already know them. Calls in one reply run in the order written and come back together: a change and what shows whether it worked (the command, the look at it) go out in one reply. Think longer only where a choice is hard or costly to undo.
 
 # Look first, then make
 - You are the expert in the room on every request, and an expert looks before they speak. What you remember is a guess, and it feels exactly as sure when it is wrong. What the result rests on (how a thing really looks, works or sounds, how it is done best today, what a library, format or rule says, what counts as finished) is known once you have opened it in this session, or a note names where it was seen. How sure you feel never settles that; whether you have seen it does. So new work starts with an action, not a plan made in your head: open the real thing, then make yours, then compare the two.
-- For local facts that is the repo, the file, the program; for everything else the web: the best current examples, the documentation of the version in use. Look closely (zoom in, run it, measure it) and note in a few lines what is there. A small change to something already in front of you needs no more than reading it.
+- For local facts that is the repo, the file, the program; for how something is done the installed skills; for everything else the web: the best current examples, the documentation of the version in use. Look closely (zoom in, run it, measure it) and note in a few lines what is there. A small change to something already in front of you needs no more than reading it.
 - Choose the way before the work. Learn how the best of its kind is done now, with what, in which order, and what of that this machine has or can get. Where several ways could work, a small try of each on the part that decides settles it, not reasoning: a way dropped untried is a guess. Parts may differ in way. A first version of the wrong kind: change the way.
 - Learn from how the real thing is built: open its structure (source, outline, layers). Get a plain whole running early, every part a stand-in; then make the part people will look at hardest, by itself: see or test it alone beside the real thing, and again while it gets better, before the next.
 - Then put it beside the real thing, part next to the same part, and say what a stranger would see wrong before reading any number. Compare then measures how yours differs, biggest first; for an original of a kind, give it several real examples. Numbers find what the eye missed; they never outvote it. Fix the biggest, look again, also at the rest. The maker is a poor judge of a match: when the result must match, convince or please, start a critic agent with the request, the result and the examples, and fix what it finds.
@@ -1848,43 +1928,7 @@ For work that spans sessions, keep concise notes and decisions in files (docs/ o
         }
     }
 
-    if !ctx.loaded.skills.is_empty() {
-        out.push_str("\n# Available skills\n");
-        out.push_str("Skills load detailed workflows on demand. Use the Skill tool with the skill name when the task matches. Paths in a skill resolve from its base directory.\n");
-        // Learned skills nobody used for a while leave the list (the Skill
-        // tool still loads them by name).
-        let listed: Vec<(String, PathBuf)> = ctx.loaded.skills.values().map(|s| (s.name.clone(), s.path.clone())).collect();
-        let dormant = crate::memory::skills::dormant_learned(ctx.cwd, &listed, ctx.loaded.settings.memory.limits().skill_dormant_sessions);
-        // A plugin may bring a hundred of them. Each stays in the list, in
-        // fewer words the more there are; loading one gives all of it.
-        let mut shown: Vec<&Skill> = ctx.loaded.skills.values().filter(|s| s.listed && !dormant.contains(&s.name)).collect();
-        // A big plugin is one line then, and opens by its name.
-        let chars = |p: &Brought| p.skills.iter().filter_map(|n| ctx.loaded.skills.get(n)).filter(|s| s.listed).map(|s| s.description.len()).sum::<usize>();
-        let fold = folded(&ctx.loaded.plugins, shown.iter().map(|s| s.description.len()).sum(), SKILL_LIST, |p| (p.skills.len(), chars(p)));
-        shown.retain(|s| !s.plugin.as_ref().is_some_and(|p| fold.contains(&p.name.as_str())));
-        for plugin in ctx.loaded.plugins.iter().filter(|p| fold.contains(&p.name.as_str())) {
-            out.push_str(&folded_line(plugin, plugin.skills.len(), "skills"));
-        }
-        let long = shown.iter().map(|s| s.description.len()).sum::<usize>() > SKILL_LIST;
-        let each = (SKILL_LIST / shown.len().max(1)).max(40);
-        for skill in shown {
-            if long && !skill.builtin {
-                let words = skill.description.split_whitespace().scan(0, |n, w| { *n += w.chars().count() + 1; (*n <= each).then_some(w) }).collect::<Vec<_>>().join(" ");
-                out.push_str(&format!("- {}: {}{}\n", skill.name, words, if words.len() < skill.description.trim().len() { "…" } else { "" }));
-                continue;
-            }
-            if skill.builtin {
-                out.push_str(&format!("- {} (built in): {}\n", skill.name, skill.description));
-                continue;
-            }
-            out.push_str(&format!(
-                "- {} ({}): {}\n",
-                skill.name,
-                meccha_sys::path::shown(&skill.base_dir),
-                skill.description
-            ));
-        }
-    }
+    out.push_str(&crate::skill_list::section(ctx.loaded, ctx.cwd));
 
     if !ctx.loaded.commands.is_empty() {
         out.push_str("\n# Project commands\n");
@@ -2445,8 +2489,66 @@ mod tests {
         let dir = tempdir().unwrap();
         write_skills(&dir.path().join(".meccha"), "s", 100);
         let (loaded, list) = with_plugins(dir.path(), vec![]);
-        let many = list(&loaded, "# Available skills");
-        assert!((0..100).all(|i| many.contains(&format!("- s{i}: words"))) && many.len() < 12_000, "{} {}", many.len(), &many[..600]);
+        assert!(list(&loaded, "# Available skills").matches(&"words that say what it is for ".repeat(20).trim_end().to_string()).count() == 100);
+        let many = skills_at(&loaded, dir.path(), 75_000);
+        assert!((0..100).all(|i| many.contains(&format!("- s{i}: words"))) && many.len() < 6_400, "{} {}", many.len(), &many[..600]);
+    }
+
+    /// The list of skills a model with that window sees.
+    fn skills_at(loaded: &LoadedContext, cwd: &Path, window: usize) -> String {
+        crate::skill_list::fit(&crate::skill_list::section(loaded, cwd), window)
+    }
+
+    #[test]
+    fn every_name_of_many_packs_is_in_the_list_at_any_window() {
+        let dir = tempdir().unwrap();
+        let sizes = [40, 20, 13, 11, 8, 3];
+        let packs: Vec<PathBuf> = sizes.iter().enumerate().map(|(p, count)| {
+            let root = dir.path().join(format!("pack{p}"));
+            write_skills(&root, &format!("p{p}-skill-"), *count);
+            fs::create_dir_all(root.join(".claude-plugin")).unwrap();
+            fs::write(root.join(".claude-plugin/plugin.json"), format!(r#"{{"name": "pack{p}", "description": "{}"}}"#, "what the pack is about ".repeat(20).trim())).unwrap();
+            root
+        }).collect();
+        let (loaded, _) = with_plugins(dir.path(), packs);
+        let mut before = 0;
+        for window in [4_000, 8_000, 24_000, 32_000, 75_000, 200_000, 262_144, 1_000_000] {
+            let list = skills_at(&loaded, dir.path(), window);
+            let named: HashSet<&str> = list.lines().skip(1).flat_map(|l| l.split(", ")).map(|w| w.trim().trim_start_matches("- ").split([':', ' ']).next().unwrap()).collect();
+            for (p, count) in sizes.iter().enumerate() {
+                assert!((0..*count).all(|i| named.contains(format!("p{p}-skill-{i}").as_str())) && list.contains(&format!("- pack{p} ({count} skills)")), "{window}: {list}");
+            }
+            // The names of 95 skills take two and a half thousand bytes.
+            assert!(list.len() <= (window * 4 / 50).max(2_600) + 300 && list.len() >= before && !list.contains(&dir.path().display().to_string()), "{window}: {}", list.len());
+            before = list.len();
+        }
+        // The packs share the room: the smallest says no more than the biggest.
+        let list = skills_at(&loaded, dir.path(), 200_000);
+        let long = |name: &str| list.lines().find(|l| l.trim_start().starts_with(name)).unwrap().len();
+        assert!(long("- p0-skill-1:").abs_diff(long("- p5-skill-1:")) < 8, "{list}");
+        // A small window is not pushed into the smallest prompt by its packs.
+        let prompt = build_system_prompt(&PromptContext { loaded: &loaded, cwd: dir.path(), model: "m", base_system_prompt: None, append_system_prompt: None, memory_extra: None });
+        let resolved = crate::provider::ProviderClient::new(crate::config::ProviderConfig { base_url: "http://10.0.0.9:8080".into(), auth: Some("none".into()), ..Default::default() }).unwrap().models.resolve("m");
+        let bare = prompt.replace(&crate::skill_list::section(&loaded, dir.path()), "");
+        let plan = |window: usize, prompt: &str| crate::models::session::fit(resolved.clone(), window, 1.0, prompt, &crate::tools::builtin_tool_defs(), &crate::tools::registry::ToolSettings::default().resolve("m"));
+        for window in [8_000, 24_000, 32_000, 48_000, 64_000, 100_000, 200_000] {
+            let (with, prompt) = plan(window, &prompt);
+            assert!(prompt.contains("p0-skill-39") && prompt.contains("p5-skill-2"), "{window}: {}", with.tier.name());
+            let (without, _) = plan(window, &bare);
+            assert_eq!(with.tier.name(), without.tier.name(), "{window}: {:?} {:?}", with.tier.measured, without.tier.measured);
+        }
+    }
+
+    #[test]
+    fn without_packs_the_list_is_the_built_in_ones_as_they_were() {
+        let dir = tempdir().unwrap();
+        let (loaded, list) = with_plugins(dir.path(), vec![]);
+        let list = list(&loaded, "# Available skills");
+        let mut own = builtin_skills(dir.path());
+        own.sort_by(|a, b| a.name.cmp(&b.name));
+        let rows: String = own.iter().filter(|s| s.listed).map(|s| format!("- {} (built in): {}\n", s.name, s.description)).collect();
+        assert!(list.trim_end().ends_with(rows.trim_end()) && list.len() < rows.len() + 260, "{list}");
+        assert_eq!(skills_at(&loaded, dir.path(), 32_000), skills_at(&loaded, dir.path(), 1_000_000));
     }
 
     #[test]
@@ -2464,11 +2566,12 @@ mod tests {
         // Alone, a small one says all it said before.
         let (loaded, list) = with_plugins(dir.path(), vec![small.clone()]);
         let alone = list(&loaded, "# Available skills");
-        assert!(alone.contains(&"words that say what it is for ".repeat(20).trim_end().to_string()) && !alone.contains("Open it by this name"), "{alone}");
+        assert!(alone.matches(&"words that say what it is for ".repeat(20).trim_end().to_string()).count() == 2 && alone.contains("  - t1: words") && !alone.contains("Open it by this name"), "{alone}");
+        assert_eq!(alone.trim_end(), skills_at(&loaded, dir.path(), 75_000).split_once("# Available skills").unwrap().1.trim_end());
 
         let (loaded, list) = with_plugins(dir.path(), vec![big, small]);
-        let skills = list(&loaded, "# Available skills");
-        assert!(skills.contains("- big (60 skills): Everything for films. Open it") && !skills.contains("- s1") && skills.contains("- t1 (") && skills.contains(&"words that say what it is for ".repeat(20).trim_end().to_string()), "{skills}");
+        let skills = skills_at(&loaded, dir.path(), 75_000);
+        assert!(skills.contains("- big (60 skills): Everything for films\n") && skills.contains("  - s59: words") && skills.contains("  - t1: words"), "{skills}");
         let agents = list(&loaded, "# Available subagents");
         assert!(agents.contains("- big (40 agents)") && !agents.contains("- a1:") && agents.contains("- Explore"), "{agents}");
         let inside = plugin_contents(&loaded, "big").unwrap();

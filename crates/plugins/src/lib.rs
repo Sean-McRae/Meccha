@@ -14,5 +14,5 @@ mod tests;
 
 pub use git::Place;
 pub use market::{parse as parse_market, Entry, Market, Source, MARKETS};
-pub use plugin::{inside, read, Plugin, Setting, EVENTS, MANIFESTS};
+pub use plugin::{engines, inside, read, Plugin, Setting, EVENTS, MANIFESTS};
 pub use store::{Found, Installed, Known, Store, Wanted, OWN};
