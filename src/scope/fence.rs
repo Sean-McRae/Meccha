@@ -18,55 +18,22 @@ use std::path::{Path, PathBuf};
 
 pub const HELPER_ARG: &str = "__scope";
 
-/// Services on this machine: their ports, and their sockets in the file
-/// system (a container engine, a terminal multiplexer, the desktop).
+/// Ports with a service on this machine.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Listening {
     pub tcp: Vec<u16>,
     pub udp: Vec<u16>,
-    #[serde(default)]
-    pub sockets: Vec<String>,
 }
 
 impl Listening {
     /// Something listens on `port` now that did not before: the work's own.
     pub fn own(&self, port: u16) -> bool {
-        !self.tcp.contains(&port) && ports().tcp.contains(&port)
+        !self.tcp.contains(&port) && listening().tcp.contains(&port)
     }
 }
 
-pub fn listening() -> Listening {
-    Listening { sockets: sockets(), ..ports() }
-}
-
-/// Whether something listens on `port` of this machine, seen without
-/// knocking at it; where that cannot be seen, it does.
-pub fn taken(port: u16) -> bool {
-    let tcp = ports().tcp;
-    tcp.is_empty() || tcp.contains(&port)
-}
-
-/// Names of the sockets that take connections or messages; one without a
-/// file begins with `@`.
-fn sockets() -> Vec<String> {
-    let text = std::fs::read("/proc/net/unix").unwrap_or_default();
-    // Address, count, protocol, flags, type, state, number, name.
-    let name = |line: &str| {
-        let mut rest = line;
-        let mut columns = [""; 7];
-        for column in &mut columns {
-            (*column, rest) = rest.trim_start().split_once(' ')?;
-        }
-        (!rest.is_empty() && (columns[3] == "00010000" || columns[4] == "0002")).then(|| rest.to_string())
-    };
-    let mut names: Vec<String> = String::from_utf8_lossy(&text).lines().skip(1).filter_map(name).collect();
-    names.sort_unstable();
-    names.dedup();
-    names
-}
-
 #[cfg(target_os = "linux")]
-fn ports() -> Listening {
+pub fn listening() -> Listening {
     // `local_address` is the second column, the state the fourth: 0A
     // listens; UDP has no such state, a bound socket shows 07.
     let ports = |files: [&str; 2], state: &str| {
@@ -88,11 +55,11 @@ fn ports() -> Listening {
         out.dedup();
         out
     };
-    Listening { tcp: ports(["/proc/net/tcp", "/proc/net/tcp6"], "0A"), udp: ports(["/proc/net/udp", "/proc/net/udp6"], "07"), sockets: Vec::new() }
+    Listening { tcp: ports(["/proc/net/tcp", "/proc/net/tcp6"], "0A"), udp: ports(["/proc/net/udp", "/proc/net/udp6"], "07") }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn ports() -> Listening {
+pub fn listening() -> Listening {
     let text = std::process::Command::new("netstat").arg("-an").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let mut tcp: Vec<u16> = text
         .lines()
@@ -101,7 +68,7 @@ fn ports() -> Listening {
         .collect();
     tcp.sort_unstable();
     tcp.dedup();
-    Listening { tcp, ..Default::default() }
+    Listening { tcp, udp: Vec::new() }
 }
 
 /// Where the watcher writes what it refused.
@@ -109,24 +76,16 @@ pub fn list(session_dir: &Path) -> PathBuf {
     session_dir.join("scope-refused.txt")
 }
 
-/// What may be reached: told to the watcher, and to the sandbox's proxy,
-/// which connects in the place of a command.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// What the watcher is told.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Rules {
     /// Addresses that may be reached; no port: all of them.
     pub allow: Vec<(IpAddr, Option<u16>)>,
-    /// The same by name, for who connects by name.
-    #[serde(default)]
-    pub names: Vec<(String, Option<u16>)>,
     pub before: Listening,
     pub list: PathBuf,
     /// Follow the program, also where it could be done without.
     #[serde(default)]
     pub follow: bool,
-    /// The web is closed too, and every service of this machine that takes
-    /// orders through a socket: for commands nobody is asked about.
-    #[serde(default)]
-    pub closed: bool,
 }
 
 /// How connections are watched on this system.
@@ -171,9 +130,12 @@ pub fn holds(command: &str) -> bool {
     !crate::shell::loose_words(command).iter().any(|w| w == "sudo" || how == How::Followed && matches!(w.as_str(), "gdb" | "strace" | "ltrace" | "rr" | "lldb"))
 }
 
-/// What may be reached now, `None` when nothing is being tried.
-pub fn rules(ctx: &crate::tools::ToolContext) -> Option<Rules> {
-    let scope = ctx.state.scope.current()?;
+/// `program args…` behind the fence, when something is being tried.
+pub fn around(ctx: &crate::tools::ToolContext, command: Option<&str>, wrapped: &mut crate::tools::sandbox::Wrapped) {
+    let Some(scope) = ctx.state.scope.current() else { return };
+    if !holds(command.unwrap_or("")) {
+        return;
+    }
     let mut allow: Vec<(IpAddr, Option<u16>)> = Vec::new();
     for target in &scope.targets {
         if super::loopback(&target.host) {
@@ -181,130 +143,49 @@ pub fn rules(ctx: &crate::tools::ToolContext) -> Option<Rules> {
         }
         allow.extend(target.ips.iter().map(|ip| (*ip, target.port)));
     }
-    let names = scope.targets.iter().map(|t| (t.host.clone(), t.port)).collect();
-    Some(Rules { allow, names, before: scope.before, list: list(&ctx.session_dir), follow: false, closed: false })
-}
-
-/// `program args…` behind the fence that lets nothing through but the target
-/// and what the work started itself.
-pub fn close(ctx: &crate::tools::ToolContext, wrapped: &mut crate::tools::sandbox::Wrapped) {
-    let nothing = || Rules { allow: Vec::new(), names: Vec::new(), before: listening(), list: list(&ctx.session_dir), follow: false, closed: true };
-    let _ = std::fs::create_dir_all(&ctx.session_dir);
-    enclose(&Rules { closed: true, follow: how() == Some(How::Followed), ..rules(ctx).unwrap_or_else(nothing) }, wrapped);
-}
-
-fn enclose(rules: &Rules, wrapped: &mut crate::tools::sandbox::Wrapped) {
-    let mut args = vec![HELPER_ARG.to_string(), serde_json::to_string(rules).unwrap_or_default(), "--".to_string(), std::mem::take(&mut wrapped.program)];
-    args.append(&mut wrapped.args);
-    wrapped.program = crate::tools::sandbox::helper_exe();
-    wrapped.args = args;
-}
-
-/// Whether the closed fence holds around `sandbox` on this system: tried with
-/// a program that knocks at a service of ours, and must be turned away there.
-pub fn proved(sandbox: &crate::tools::sandbox::Policy) -> bool {
-    let Some(how) = how() else { return false };
-    let Ok(open) = std::net::TcpListener::bind(("127.0.0.1", 0)) else { return false };
-    let Ok(port) = open.local_addr().map(|a| a.port()) else { return false };
-    let knock = [crate::tools::sandbox::helper_exe(), HELPER_ARG.into(), "knock".into(), port.to_string()];
-    let mut wrapped = crate::tools::sandbox::wrap(Some(sandbox), &knock, crate::tools::sandbox::Tty::No, None);
-    let before = Listening { tcp: vec![port], ..Default::default() };
-    enclose(&Rules { allow: Vec::new(), names: Vec::new(), before, list: "/dev/null".into(), follow: how == How::Followed, closed: true }, &mut wrapped);
-    let run = std::process::Command::new(&wrapped.program).args(&wrapped.args).envs(wrapped.env.iter().cloned()).stdin(std::process::Stdio::null()).output();
-    run.is_ok_and(|out| out.status.code() == Some(7))
-}
-
-/// `program args…` behind the fence, when something is being tried.
-pub fn around(ctx: &crate::tools::ToolContext, command: Option<&str>, wrapped: &mut crate::tools::sandbox::Wrapped) {
-    let Some(mut rules) = rules(ctx).filter(|_| holds(command.unwrap_or(""))) else { return };
     // The way out to the web may be a proxy on this machine.
     for name in ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
         let set = wrapped.env.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()).or_else(|| std::env::var(name).ok());
         if let Some(proxy) = set.and_then(|v| super::Target::read(&v)) {
             let ip = if super::loopback(&proxy.host) { Some(IpAddr::from([127, 0, 0, 1])) } else { proxy.host.parse().ok() };
-            rules.allow.extend(ip.map(|ip| (ip, proxy.port)));
+            allow.extend(ip.map(|ip| (ip, proxy.port)));
         }
     }
-    rules.follow = how() == Some(How::Followed);
+    let rules = Rules { allow, before: scope.before, list: list(&ctx.session_dir), follow: how() == Some(How::Followed) };
     let _ = std::fs::create_dir_all(&ctx.session_dir);
-    enclose(&rules, wrapped);
-}
-
-/// Why a connection is not made.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refusal {
-    /// Nothing this system knows of listens there: closed, or a service
-    /// outside it (a container, the host of this machine).
-    Closed,
-    /// Somebody else's.
-    Theirs,
-}
-
-/// This machine or its network.
-pub fn near(ip: IpAddr) -> bool {
-    crate::security::egress::private_kind(ip).is_some()
+    let mut args = vec![HELPER_ARG.to_string(), serde_json::to_string(&rules).unwrap_or_default(), "--".to_string(), std::mem::take(&mut wrapped.program)];
+    args.append(&mut wrapped.args);
+    wrapped.program = crate::tools::sandbox::helper_exe();
+    wrapped.args = args;
 }
 
 impl Rules {
-    /// `ip` at `port` is a target.
-    pub fn allows(&self, ip: IpAddr, port: u16) -> bool {
-        self.allow.iter().any(|(a, p)| (*a == ip || super::is_loopback(ip) && super::is_loopback(*a)) && p.is_none_or(|p| p == port))
-    }
-
-    /// `host` at `port` is a target, or lies under its name.
-    pub fn calls(&self, host: &str, port: u16) -> bool {
-        self.names.iter().any(|(name, p)| crate::security::egress::domain_matches(host, name.trim_start_matches("www.")) && p.is_none_or(|p| p == port))
-    }
-
-    /// `None`: it may go.
-    pub fn judge(&self, ip: IpAddr, port: u16, udp: bool) -> Option<Refusal> {
+    /// `None`: it may go. Else the error the program gets.
+    #[cfg(target_os = "linux")]
+    fn refuses(&self, ip: IpAddr, port: u16, udp: bool) -> Option<i32> {
         let ip = match ip {
             IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
             _ => ip,
         };
-        if self.allows(ip, port) || !near(ip) && !self.closed {
+        // Names have to be looked up.
+        if port == 53 || crate::security::egress::private_kind(ip).is_none() {
             return None;
         }
-        if !super::is_loopback(ip) {
-            return Some(Refusal::Theirs);
+        let here = super::is_loopback(ip);
+        if self.allow.iter().any(|(a, p)| (*a == ip || here && super::is_loopback(*a)) && p.is_none_or(|p| p == port)) {
+            return None;
         }
-        let now = ports();
+        if !here {
+            return Some(libc::EACCES);
+        }
+        let now = listening();
         let (before, now) = if udp { (&self.before.udp, &now.udp) } else { (&self.before.tcp, &now.tcp) };
         match (now.contains(&port), before.contains(&port)) {
             (true, false) => None,
-            (false, false) => Some(Refusal::Closed),
-            _ => Some(Refusal::Theirs),
-        }
-    }
-
-    /// The same as the error a program gets.
-    #[cfg(target_os = "linux")]
-    fn refuses(&self, ip: IpAddr, port: u16, udp: bool) -> Option<i32> {
-        // Names have to be looked up; behind the closed fence what is asked
-        // for a name could carry anything out.
-        if port == 53 && !self.closed {
-            return None;
-        }
-        self.judge(ip, port, udp).map(|why| if why == Refusal::Closed { libc::ECONNREFUSED } else { libc::EACCES })
-    }
-
-    /// The socket was made by the work itself. `name` as the program gave
-    /// it, `real` without links.
-    #[cfg(target_os = "linux")]
-    fn own_socket(&self, name: &str, real: &str) -> bool {
-        let now = sockets();
-        [name, real].iter().any(|n| now.iter().any(|s| s == n)) && ![name, real].iter().any(|n| self.before.sockets.iter().any(|s| s == n))
-    }
-
-    /// For the note after the command. That the web is closed is said there
-    /// anyway.
-    pub fn tell(&self, place: std::net::SocketAddr) {
-        use std::io::Write;
-        if !near(place.ip()) {
-            return;
-        }
-        if let Ok(mut list) = std::fs::OpenOptions::new().create(true).append(true).open(&self.list) {
-            let _ = list.write_all(format!("{place}\n").as_bytes());
+            // Nothing this system knows of listens there: closed, or a
+            // service outside it (a container, the host of this machine).
+            (false, false) => Some(libc::ECONNREFUSED),
+            _ => Some(libc::EACCES),
         }
     }
 }
@@ -322,7 +203,8 @@ pub use linux::run_helper;
 mod linux {
     use super::Rules;
     use std::collections::BTreeSet;
-    use std::net::{IpAddr, SocketAddr};
+    use std::io::Write;
+    use std::net::IpAddr;
 
     const SET_MODE_FILTER: libc::c_ulong = 1;
     const NEW_LISTENER: libc::c_ulong = 1 << 3;
@@ -392,7 +274,7 @@ mod linux {
             let list = dir.join(if follow { "followed" } else { "notified" });
             let Ok(open) = std::net::TcpListener::bind(("127.0.0.1", 0)) else { return false };
             let port = open.local_addr().map(|a| a.port()).unwrap_or(0);
-            let rules = Rules { allow: Vec::new(), names: Vec::new(), before: super::Listening { tcp: vec![port], ..Default::default() }, list: list.clone(), follow, closed: false };
+            let rules = Rules { allow: Vec::new(), before: super::Listening { tcp: vec![port], udp: Vec::new() }, list: list.clone(), follow };
             let me = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
             let args = [serde_json::to_string(&rules).unwrap_or_default(), "--".into(), me, super::HELPER_ARG.into(), "knock".into(), port.to_string()];
             run_helper(&args) == 7 && std::fs::read_to_string(&list).is_ok_and(|l| l.contains(&format!(":{port}\n")))
@@ -586,15 +468,24 @@ mod linux {
         }
         let udp = i64::from(call.nr) == libc::SYS_sendto as i64;
         let (at, len) = if udp { (call.args[4], call.args[5]) } else { (call.args[1], call.args[2]) };
-        let refused = refused(rules, call.pid, at, len, udp);
+        let place = place(call.pid, at, len);
         // The process may be gone, and its number somebody else's.
         if libc::ioctl(listener, IOCTL_ID_VALID as _, &call.id as *const u64) != 0 {
             return;
         }
+        let refused = match place {
+            Ok(place) => place.and_then(|(ip, port)| rules.refuses(ip, port, udp).map(|error| (ip, port, error))),
+            // What cannot be read cannot be let through.
+            Err(_) => {
+                let answer = Answer { id: call.id, val: 0, error: -libc::EACCES, flags: 0 };
+                libc::ioctl(listener, IOCTL_SEND as _, &answer as *const Answer);
+                return;
+            }
+        };
         let answer = match refused {
             None => Answer { id: call.id, val: 0, error: 0, flags: FLAG_CONTINUE },
-            Some((error, place)) => {
-                tell(rules, place, error, told);
+            Some((ip, port, error)) => {
+                tell(rules, ip, port, error, told);
                 Answer { id: call.id, val: 0, error: -error, flags: 0 }
             }
         };
@@ -603,10 +494,15 @@ mod linux {
 
     /// For the note after the command: what is there and was held back. Where
     /// nothing listens, "refused" is the whole truth and needs no note.
-    fn tell(rules: &Rules, place: Option<SocketAddr>, error: i32, told: &mut BTreeSet<String>) {
-        let Some(place) = place.filter(|_| error != libc::ECONNREFUSED) else { return };
-        if told.insert(place.to_string()) {
-            rules.tell(place);
+    fn tell(rules: &Rules, ip: IpAddr, port: u16, error: i32, told: &mut BTreeSet<String>) {
+        if error == libc::ECONNREFUSED {
+            return;
+        }
+        let shown = std::net::SocketAddr::new(ip, port).to_string();
+        if told.insert(shown.clone()) {
+            if let Ok(mut list) = std::fs::OpenOptions::new().create(true).append(true).open(&rules.list) {
+                let _ = list.write_all(format!("{shown}\n").as_bytes());
+            }
         }
     }
 
@@ -636,7 +532,9 @@ mod linux {
             0 => go(libc::PTRACE_CONT as _, signal),
             libc::PTRACE_EVENT_SECCOMP => {
                 if let Some((error, place)) = refusal(rules, pid) {
-                    tell(rules, place, error, told);
+                    if let Some((ip, port)) = place {
+                        tell(rules, ip, port, error, told);
+                    }
                     // A call that cannot be turned away is not made at all.
                     if !turn_away(pid, error) {
                         libc::kill(pid, libc::SIGKILL);
@@ -651,7 +549,7 @@ mod linux {
     }
 
     /// The error a followed process gets for the call it is about to make.
-    unsafe fn refusal(rules: &Rules, pid: i32) -> Option<(i32, Option<SocketAddr>)> {
+    unsafe fn refusal(rules: &Rules, pid: i32) -> Option<(i32, Option<(IpAddr, u16)>)> {
         /// `ptrace_syscall_info` as it is for a filter's stop.
         #[repr(C)]
         #[derive(Default)]
@@ -673,21 +571,8 @@ mod linux {
         }
         let udp = info.nr == libc::SYS_sendto as u64;
         let (at, len) = if udp { (info.args[4], info.args[5]) } else { (info.args[1], info.args[2]) };
-        refused(rules, pid as u32, at, len, udp)
-    }
-
-    /// The error for a connection that may not be made, and where it went.
-    fn refused(rules: &Rules, pid: u32, at: u64, len: u64, udp: bool) -> Option<(i32, Option<SocketAddr>)> {
-        match place(pid, at, len) {
-            Ok(Place::Net(ip, port)) => rules.refuses(ip, port, udp).map(|error| (error, Some(SocketAddr::new(ip, port)))),
-            Ok(Place::Socket(name)) => {
-                let real = std::path::Path::new(&format!("/proc/{pid}/cwd")).join(&name).canonicalize().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-                (rules.closed && !rules.own_socket(&name, &real)).then_some((libc::EACCES, None))
-            }
-            // The host of a virtual machine, among others. What a program
-            // asks its own kernel about the network goes on.
-            Ok(Place::Other(family)) => (rules.closed && ![libc::AF_UNSPEC, libc::AF_NETLINK].contains(&family)).then_some((libc::EACCES, None)),
-            // What cannot be read cannot be let through.
+        match place(pid as u32, at, len) {
+            Ok(place) => place.and_then(|(ip, port)| rules.refuses(ip, port, udp).map(|error| (error, Some((ip, port))))),
             Err(_) => Some((libc::EACCES, None)),
         }
     }
@@ -714,32 +599,18 @@ mod linux {
         libc::ptrace(libc::PTRACE_SETREGSET, pid, PRSTATUS, &mut all as *mut libc::iovec) == 0 && libc::ptrace(libc::PTRACE_SETREGSET, pid, SYSTEM_CALL, &mut call as *mut libc::iovec) == 0
     }
 
-    enum Place {
-        Net(IpAddr, u16),
-        Socket(String),
-        Other(i32),
-    }
-
-    /// Where a process is about to connect to.
-    fn place(pid: u32, at: u64, len: u64) -> std::io::Result<Place> {
+    /// The address a process is about to connect to, `None` when it is none
+    /// of the network's.
+    fn place(pid: u32, at: u64, len: u64) -> std::io::Result<Option<(IpAddr, u16)>> {
         use std::os::unix::fs::FileExt;
-        let mut raw = [0u8; 110];
+        let mut raw = [0u8; 28];
         let len = (len as usize).min(raw.len());
         std::fs::File::open(format!("/proc/{pid}/mem"))?.read_exact_at(&mut raw[..len], at)?;
         let port = u16::from_be_bytes([raw[2], raw[3]]);
         Ok(match i32::from(u16::from_ne_bytes([raw[0], raw[1]])) {
-            libc::AF_INET if len >= 8 => Place::Net(IpAddr::from([raw[4], raw[5], raw[6], raw[7]]), port),
-            libc::AF_INET6 if len >= 24 => Place::Net(<[u8; 16]>::try_from(&raw[8..24]).map(IpAddr::from).map_err(std::io::Error::other)?, port),
-            // Too short to lead anywhere.
-            libc::AF_INET | libc::AF_INET6 => Place::Other(libc::AF_UNSPEC),
-            libc::AF_UNIX => {
-                let name = &raw[2..len.max(2)];
-                Place::Socket(match name.first() {
-                    Some(0) => String::from_utf8_lossy(name).replace('\0', "@"),
-                    _ => String::from_utf8_lossy(name.split(|b| *b == 0).next().unwrap_or(&[])).into_owned(),
-                })
-            }
-            family => Place::Other(family),
+            libc::AF_INET if len >= 8 => Some((IpAddr::from([raw[4], raw[5], raw[6], raw[7]]), port)),
+            libc::AF_INET6 if len >= 24 => <[u8; 16]>::try_from(&raw[8..24]).ok().map(|b| (IpAddr::from(b), port)),
+            _ => None,
         })
     }
 }

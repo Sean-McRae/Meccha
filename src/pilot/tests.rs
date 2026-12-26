@@ -705,8 +705,8 @@ async fn playing_shows_what_happens_over_time() {
     a.stop().await;
 }
 
-// The picture of a held moment is taken from a copy: the page being played
-// keeps its keys, its state and its frames, and what was run on it shows.
+// A look shows the page as it stands, with what was run on it and the keys
+// held. A moment asked for is taken from a copy, on which that is run too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_moment_leaves_the_page_in_play_alone() {
     let game = "<style>body{margin:0;background:#111}</style><canvas id=c width=600 height=300></canvas><script>\
@@ -722,18 +722,28 @@ async fn a_held_moment_leaves_the_page_in_play_alone() {
         (has([0xcc, 0x33, 0x33]), has([0x33, 0xcc, 0x33]))
     };
     let out = a.ok("shot", json!({})).await;
-    assert!(out.contains("clock held") && ink(&out) == (true, false), "{out}");
-    // What was run on the page is run on the copy.
+    assert!(out.contains("as it stands now") && ink(&out) == (true, false), "{out}");
+    let out = a.ok("screenshot", json!({})).await;
+    assert!(out.contains("as it stands now") && ink(&out) == (true, false), "by its other name: {out}");
+    // Between other steps, and under a name of its own, it says so too.
+    let out = a.ok("batch", json!({"steps": [{"action": "wait", "seconds": 0.2}, {"action": "screenshot"}]})).await;
+    assert!(out.contains("moves by itself"), "{out}");
+    let out = a.ok("screenshot", json!({"file_name": "mine.png"})).await;
+    assert!(out.contains("moves by itself"), "{out}");
+    let out = a.ok("shot", json!({"at": 1})).await;
+    assert!(out.contains("clock held") && !out.contains("run on the copy") && ink(&out) == (true, false), "{out}");
     a.ok("evaluate", json!({"code": "s.ink = '#3c3'"})).await;
     let out = a.ok("shot", json!({})).await;
-    assert!(out.contains("clock held") && ink(&out) == (false, true), "{out}");
+    assert!(out.contains("as it stands now") && ink(&out) == (false, true), "{out}");
+    let out = a.ok("shot", json!({"at": 1})).await;
+    assert!(out.contains("run on the copy too") && ink(&out) == (false, true), "{out}");
     let own = a.js("JSON.stringify([s.ups, s.blurs, localStorage.runs, document.hidden])").await;
     assert!(own.contains("[0,0,\\\"1\\\",false]"), "{own}");
     assert_eq!(a.ok("tabs", json!({})).await.matches("tab_id").count(), 1);
     // In play: the page itself, its key still down, and on it goes.
     a.ok("key_down", json!({"key": "w"})).await;
-    let out = a.ok("shot", json!({})).await;
-    assert!(!out.contains("clock held") && out.contains("by itself"), "{out}");
+    let out = a.ok("shot", json!({"at": 1})).await;
+    assert!(!out.contains("clock held") && out.contains("not the moment asked for: the page was played with"), "{out}");
     let frames = async || a.js("s.frames").await.chars().filter(char::is_ascii_digit).collect::<String>().parse::<u64>().unwrap();
     let before = frames().await;
     a.ok("wait", json!({"seconds": 1})).await;

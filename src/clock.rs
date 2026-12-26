@@ -300,13 +300,11 @@ fn series(root: &Path, files: &[(PathBuf, u64)]) -> Option<Made> {
 }
 
 /// What a command made since `since`, where it works and in the scratch
-/// folder; not the pictures a look-up beside it fetched meanwhile.
+/// folder.
 pub fn made(cwd: &Path, since: SystemTime) -> Option<Made> {
     let scratch = crate::permissions::scratch_dir();
-    let dirs: Vec<&Path> = std::iter::once(cwd).chain(scratch.filter(|s| !s.starts_with(cwd))).collect();
-    let mut files = new_files(&dirs, since);
-    files.retain(|(path, _)| !scratch.is_some_and(|s| path.starts_with(s.join("pictures"))));
-    series(cwd, &files)
+    let dirs: Vec<&Path> = std::iter::once(cwd).chain(scratch.as_deref().filter(|s| !s.starts_with(cwd))).collect();
+    series(cwd, &new_files(&dirs, since))
 }
 
 /// What a step cost, for the end of its result; nothing for a quick one.
@@ -320,11 +318,12 @@ pub fn cost(state: &AppState, took: Duration, made: Option<&Made>) -> Option<Str
     if let (Some(m), Some(one)) = (made, one) {
         out.push_str(&format!(": {} files {}, {} each", m.count, m.kind, each(one)));
     }
-    // What is left is told where something can be reckoned with it. Said after
-    // every step it was a countdown, and work was handed in at half time.
-    if let (Some(limit), Some(one)) = (&limit, one) {
-        let left = state.clock.work_left().map_or(limit.left(), |w| w.min(limit.left()));
-        out.push_str(&format!("; {} of {} left, room for about {} more like these", say(limit.left()), say(limit.whole), (left.as_secs_f64() / one.as_secs_f64()) as u64));
+    if let Some(limit) = &limit {
+        out.push_str(&format!("; {} of {} left", say(limit.left()), say(limit.whole)));
+        if let Some(one) = one {
+            let left = state.clock.work_left().map_or(limit.left(), |w| w.min(limit.left()));
+            out.push_str(&format!(", room for about {} more like these", (left.as_secs_f64() / one.as_secs_f64()) as u64));
+        }
     }
     Some(format!("[{out}]"))
 }
@@ -368,7 +367,7 @@ pub fn state_lines(state: &AppState, cwd: &Path) -> Option<String> {
     let whole = say(limit.whole);
     let who = match &limit.ends {
         Ends::Person(words) => format!("the person gave {whole} (\"{words}\")"),
-        _ => format!("{whole} in all. Shortly before the end you are asked for your last message to the person, and what is in their folder stays"),
+        _ => format!("{whole} in all, then this run is ended from outside and nothing more reaches the person"),
     };
     // Facts only: a clock that pushes makes a model stop early.
     let left = limit.left();
@@ -381,11 +380,10 @@ pub fn state_lines(state: &AppState, cwd: &Path) -> Option<String> {
 }
 
 /// Said when the time for work is over: only the message is left to write.
-pub fn time_is_up(state: &AppState, cwd: &Path, answered: bool) -> String {
+pub fn time_is_up(state: &AppState, cwd: &Path) -> String {
     let files = state.clock.since().map(|since| there(cwd, since)).unwrap_or_default();
     let left = state.clock.run_left().unwrap_or_default();
-    let alone = if answered { "it comes after the answer you gave, which they get as well" } else { "it is the only thing they get, and nothing you wrote before has reached them" };
-    format!("<time_is_up>\nThis run is ended from outside in {}. Nothing can be made or run any more; what was still running has been stopped. Write the message to the person now, without any call: {alone}. New in their folder: {files}. Say what of it is what they asked for and how to open it, and plainly what is missing, unfinished or was never tried.\n</time_is_up>", say(left))
+    format!("<time_is_up>\nThis run is ended from outside in {}. Nothing can be made or run any more; what was still running has been stopped. Write the message to the person now, without any call: it is the only thing they get, and nothing you wrote before has reached them. New in their folder: {files}. Say what of it is what they asked for and how to open it, and plainly what is missing, unfinished or was never tried.\n</time_is_up>", say(left))
 }
 
 /// For a run that is ended before it said anything: what is there.
@@ -513,8 +511,6 @@ mod tests {
         state.clock.ends_in(S(400));
         let said = cost(&state, S(60), Some(&three)).unwrap();
         assert!(said.contains("of 6m 40s left, room for about 18 more"), "{said}");
-        // No countdown behind every step.
-        assert_eq!(cost(&state, S(61), None).as_deref(), Some("[took 1m 01s]"));
     }
 
     #[test]
@@ -528,15 +524,6 @@ mod tests {
         std::fs::write(dir.path().join("film.py"), "x").unwrap();
         assert_eq!(made(dir.path(), start), Some(Made { kind: "frames/f_#.png".into(), count: 3 }));
         assert_eq!(made(dir.path(), SystemTime::now() + S(60)), None);
-        // What was looked up meanwhile is no work of the command.
-        let own: &'static Path = Box::leak(tempfile::tempdir().unwrap().into_path().into_boxed_path());
-        crate::permissions::TEST_SCRATCH.set(Some(own));
-        std::fs::create_dir_all(own.join("pictures/boats")).unwrap();
-        for i in 0..9 {
-            std::fs::write(own.join(format!("pictures/boats/{i}-boat.jpg")), "x").unwrap();
-        }
-        assert_eq!(made(dir.path(), start).map(|m| m.count), Some(3));
-        std::fs::remove_dir_all(own).unwrap();
     }
 
     #[test]
@@ -590,7 +577,7 @@ mod tests {
         state.clock.inner().run.as_mut().unwrap().until = Instant::now() + S(300);
         let half = state_lines(&state, dir.path()).unwrap();
         assert!(half.contains("so far: film.py (7 B)"), "{half}");
-        assert!(time_is_up(&state, dir.path(), false).contains("film.py (7 B)"));
+        assert!(time_is_up(&state, dir.path()).contains("film.py (7 B)"));
     }
 
     #[test]
