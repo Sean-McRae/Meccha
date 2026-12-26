@@ -1014,7 +1014,6 @@ impl ProviderClient {
                     }
                     self.models.settle_pictures(&self.sent_pictures(req, &resolved), &std::mem::take(&mut doubted.keys));
                     crate::daemon::breaker::record(&self.config.base_url, Ok(()));
-                    crate::swarm::answered(&self.config.base_url, false);
                     self.reach.clear();
                     let first = *first_token.lock().unwrap();
                     return Ok(self.finish_response(req, opts, &resolved, response, started, first));
@@ -1025,9 +1024,6 @@ impl ProviderClient {
                 return Err(err);
             };
             crate::daemon::breaker::record(&self.config.base_url, Err(perr));
-            if matches!(perr, ProviderError::Http { status: 429 | 529, .. }) {
-                crate::swarm::answered(&self.config.base_url, true);
-            }
             // The daemon parks agents on an outage instead of retrying.
             if crate::daemon::breaker::gate_open(&self.config.base_url) {
                 return Err(err.context("the provider circuit is open (repeated outages)"));
@@ -1053,12 +1049,12 @@ impl ProviderClient {
                     // is next, and nothing is given up without a word.
                     if self.config.protocol == Protocol::Anthropic && shape::refused_thinking(body, &candidates) {
                         refusals += 1;
-                        if let Some(form) = shape::refused_form(body, &candidates) {
-                            self.models.reject(form, &req.model);
-                        }
                         let refused = self.models.refused(&req.model, &resolved);
-                        if shape::FORMS[..2].iter().all(|f| refused.contains(*f)) {
-                            self.models.notice_once(&format!("refused:thinking:{}", req.model), format!("The server takes neither a number of tokens nor an effort for how much {} thinks: it decides that itself from now on.", req.model));
+                        if shape::THINKING_FIELDS.iter().any(|f| refused.contains(*f)) {
+                            self.models.reject(shape::NO_WORDS, &req.model);
+                            self.models.notice_once(&format!("refused:{}:{}", shape::NO_WORDS, req.model), format!("The server takes neither a number of tokens nor an effort for how much {} thinks: it decides that itself from now on.", req.model));
+                        } else {
+                            self.models.reject(shape::THINKING_FIELDS[0], &req.model);
                         }
                         continue;
                     }
@@ -1288,23 +1284,16 @@ impl ProviderClient {
         if !system.trim().is_empty() {
             body["system"] = json!(system);
         }
-        // Anthropic's own API holds back each argument until it is whole: of a
-        // file cut off at the output limit nothing would arrive.
-        let as_written = self.models.probe_report().and_then(|p| Some(p.model_entry(&req.model)?.states)).unwrap_or(false) && !self.models.is_rejected(AS_WRITTEN);
         if native_tools {
             body["tools"] = Value::Array(
                 req.tools
                     .iter()
                     .map(|t| {
-                        let mut tool = json!({
+                        json!({
                             "name": t.name,
                             "description": t.description,
                             "input_schema": if self.models.is_rejected(MIXED_TYPES) { shape::one_type(&t.input_schema) } else { t.input_schema.clone() },
-                        });
-                        if as_written {
-                            tool[AS_WRITTEN] = json!(true);
-                        }
-                        tool
+                        })
                     })
                     .collect(),
             );
@@ -1317,7 +1306,6 @@ impl ProviderClient {
         let mut fields = shape::shape_body(&mut body, Protocol::Anthropic, resolved, &self.models, &req.model, opts, req.temperature, native_tools, effort).fields;
         fields.extend(message_fields);
         fields.extend(marked.then(|| CACHE_MARK.to_string()));
-        fields.extend((native_tools && as_written).then(|| AS_WRITTEN.to_string()));
         (body, fields)
     }
 
@@ -1831,8 +1819,6 @@ fn parse_openai_completion_with(value: &Value, repair: bool) -> Result<LlmRespon
 pub const INCOMPLETE_ARGS_KEY: &str = "__meccha_incomplete_arguments";
 /// The text itself of a call the output limit cut off, for the agent loop,
 /// which takes it out again.
-/// Asks for a call's arguments as they are written.
-const AS_WRITTEN: &str = "eager_input_streaming";
 pub const PARTIAL_ARGS_KEY: &str = "__meccha_partial_arguments";
 
 /// A tool call's arguments: parsed as sent; else repaired from the common
@@ -2001,7 +1987,6 @@ fn fold_turn_context(messages: &[Message]) -> std::borrow::Cow<'_, [Message]> {
 fn sent_tokens(system: &str, messages: &[Message], render: &shape::Render, protocol: Protocol) -> usize {
     let loop_start = current_tool_loop_start(messages);
     let mut attach = attached_images(messages, render).into_iter();
-    let shared = shared_signatures(messages);
     let mut chars = system.len();
     for (index, message) in messages.iter().enumerate() {
         let keep = render.keeps_reasoning(index, loop_start);
@@ -2012,7 +1997,7 @@ fn sent_tokens(system: &str, messages: &[Message], render: &shape::Render, proto
                 }
                 Block::Thinking { .. } if !keep => 0,
                 Block::Thinking { thinking, signature, field, raw } => match protocol {
-                    Protocol::Anthropic if signature.as_ref().map_or(render.replay_unsigned, |sig| !stays_out(sig, render, &shared)) => thinking.len(),
+                    Protocol::Anthropic if signature.as_ref().map_or(render.replay_unsigned, |sig| !render.stale_thinking.contains(sig)) => thinking.len(),
                     Protocol::Anthropic => 0,
                     Protocol::Openai => match field.as_deref().or(render.default_field.as_deref()).unwrap_or("reasoning_content") {
                         f if render.blocked_fields.iter().any(|b| b == f) => 0,
@@ -2042,22 +2027,6 @@ fn signatures(content: &[Block]) -> impl Iterator<Item = &str> {
         Block::Thinking { signature, .. } => signature.as_deref(),
         _ => None,
     })
-}
-
-/// Signatures that stand on more than one thought: a server that writes the
-/// same on all of them binds none of them to a place.
-fn shared_signatures(messages: &[Message]) -> std::collections::HashSet<&str> {
-    let mut seen = std::collections::HashSet::new();
-    messages.iter().flat_map(|m| signatures(&m.content)).filter(|s| !seen.insert(*s)).collect()
-}
-
-/// How a signature is remembered whose thought has something else before it
-/// now. One the server refused is remembered as it is.
-const MOVED: &str = "moved ";
-
-/// Whether the thought with this signature stays out of the request.
-fn stays_out(signature: &str, render: &shape::Render, shared: &std::collections::HashSet<&str>) -> bool {
-    render.stale_thinking.contains(signature) || !shared.contains(signature) && render.stale_thinking.contains(&format!("{MOVED}{signature}"))
 }
 
 /// What signed thinking followed, kept with it in the session.
@@ -2113,16 +2082,14 @@ impl ProviderClient {
     /// A signature holds for exactly what came before it: the system
     /// prompt, the tools and the messages as they were sent. Thinking that
     /// has something else before it now (cleared output, a resumed session)
-    /// would be refused, so it is taken out of the request; not where one
-    /// signature stands on several thoughts, which binds nothing. Returns
-    /// what a reply to this request follows.
+    /// would be refused, so it is taken out of the request. Returns what a
+    /// reply to this request follows.
     fn leave_out_moved_thinking(&self, body: &mut Value, messages: &[Message]) -> u64 {
-        let shared = shared_signatures(messages);
         let followed: HashMap<&str, u64> = messages
             .iter()
             .flat_map(|m| &m.content)
             .filter_map(|b| match b {
-                Block::Thinking { signature: Some(signature), raw: Some(raw), .. } if !shared.contains(signature.as_str()) => Some((signature.as_str(), raw.get(FOLLOWED)?.as_u64()?)),
+                Block::Thinking { signature: Some(signature), raw: Some(raw), .. } => Some((signature.as_str(), raw.get(FOLLOWED)?.as_u64()?)),
                 _ => None,
             })
             .collect();
@@ -2140,7 +2107,7 @@ impl ProviderClient {
                 let signature = block["signature"].as_str().unwrap_or("");
                 let stays = followed.get(signature).is_none_or(|then| *then == before);
                 if !stays {
-                    moved.push(format!("{MOVED}{signature}"));
+                    moved.push(signature.to_string());
                 }
                 stays
             });
@@ -2221,7 +2188,6 @@ fn anthropic_messages_with(messages: &[Message], render: &shape::Render, _fields
     let loop_start = current_tool_loop_start(messages);
     let mut attach = attached_images(messages, render).into_iter();
     let names = if render.text_calls { call_names(messages) } else { HashMap::new() };
-    let shared = shared_signatures(messages);
     let mut out = Vec::new();
     for (index, message) in messages.iter().enumerate() {
         let keep_thinking = render.keeps_reasoning(index, loop_start);
@@ -2246,7 +2212,7 @@ fn anthropic_messages_with(messages: &[Message], render: &shape::Render, _fields
                 Block::Thinking { field: Some(field), raw: Some(Value::String(raw)), .. } if field == think::INLINE_FIELD => {
                     inline.push_str(raw);
                 }
-                Block::Thinking { signature: Some(sig), thinking, .. } if keep_thinking && !stays_out(sig, render, &shared) => {
+                Block::Thinking { signature: Some(sig), thinking, .. } if keep_thinking && !render.stale_thinking.contains(sig) => {
                     flush(&mut inline, &mut content);
                     content.push(json!({"type": "thinking", "thinking": thinking, "signature": sig}));
                 }
@@ -2827,8 +2793,6 @@ mod tests {
     async fn a_provider_never_reached_gives_up_after_the_grace_period() {
         let port = crate::mock_server::DeadPort::reserve();
         let addr = port.addr;
-        // Another test's server may have answered on this port before.
-        REACHED.lock().unwrap().retain(|url| !url.contains(&addr.to_string()));
         let mut client = mock_client(&format!("http://{addr}"));
         client.retry.unreached_grace = Duration::from_millis(150);
         let (result, retries, _) = run(&client).await;
@@ -3221,70 +3185,6 @@ mod tests {
         assert_eq!((sent(1), sent(2), sent(3), sent(4)), (vec!["one"], vec!["one", "two"], vec!["one"], vec![]));
     }
 
-    /// A stream with one thought and one word; `signature` as the server gives it.
-    fn thinks(thought: &str, signature: Option<&str>) -> Reply {
-        let event = |kind: &str, data: Value| format!("event: {kind}\ndata: {data}\n\n").into_bytes();
-        let mut pieces = vec![
-            event("message_start", json!({"type": "message_start", "message": {"id": "m", "role": "assistant", "content": [], "usage": {"input_tokens": 1, "output_tokens": 1}}})),
-            event("content_block_start", json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}})),
-            event("content_block_delta", json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": thought}})),
-        ];
-        pieces.extend(signature.map(|s| event("content_block_delta", json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": s}}))));
-        pieces.extend([
-            event("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
-            event("content_block_start", json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}})),
-            event("content_block_delta", json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "ok"}})),
-            event("content_block_stop", json!({"type": "content_block_stop", "index": 1})),
-            event("message_delta", json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}})),
-            event("message_stop", json!({"type": "message_stop"})),
-        ]);
-        Reply::Chunks { content_type: Some("text/event-stream".into()), pieces, gap: std::time::Duration::ZERO }
-    }
-
-    #[tokio::test]
-    async fn every_thought_goes_back_whatever_the_server_signs_it_with() {
-        for how in ["the same on every thought", "its own"] {
-            let own: Vec<String> = (0..12).map(|i| format!("signature-{i}")).collect();
-            let signature = |i: usize| match how {
-                "its own" => Some(own[i].as_str()),
-                _ => Some("house"),
-            };
-            let server = MockServer::start((0..12).map(|i| thinks(&format!("thought-{i};"), signature(i))).collect()).await;
-            let client = mock_client(&server.url);
-            let mut request = req();
-            request.messages = vec![Message::user_text("hi")];
-            for _ in 0..12 {
-                let reply = client.complete(&request).await.unwrap();
-                request.messages.extend([Message::assistant_blocks(reply.content), Message::user_text("next")]);
-            }
-            let bodies = server.bodies.lock().unwrap();
-            let sent: Vec<usize> = bodies.iter().map(|b| (0..12).filter(|i| b.to_string().contains(&format!("thought-{i};"))).count()).collect();
-            assert_eq!(sent, (0..12).collect::<Vec<_>>(), "signature: {how}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_signature_shared_by_thoughts_says_nothing_of_where_they_stood_but_a_refusal_counts() {
-        let refused = Reply::Status { code: 400, headers: vec![], body: json!({"type": "error", "error": {"type": "invalid_request_error", "message": "messages.1.content.0: Invalid `signature` in `thinking` block"}}).to_string() };
-        let mut replies: Vec<Reply> = (0..3).map(|i| thinks(&format!("thought-{i};"), Some("house"))).collect();
-        replies.extend([refused, thinks("thought-3;", Some("house"))]);
-        let server = MockServer::start(replies).await;
-        let client = mock_client(&server.url);
-        let mut request = req();
-        request.messages = vec![Message::user_text("hi")];
-        for step in 0..4 {
-            // The only thought so far has something else before it now.
-            if step == 1 {
-                request.system = "Another system prompt.".into();
-            }
-            let reply = client.complete(&request).await.unwrap();
-            request.messages.extend([Message::assistant_blocks(reply.content), Message::user_text("next")]);
-        }
-        let bodies = server.bodies.lock().unwrap();
-        let sent: Vec<usize> = bodies.iter().map(|b| (0..4).filter(|i| b.to_string().contains(&format!("thought-{i};"))).count()).collect();
-        assert_eq!(sent, [0, 0, 2, 3, 0], "one alone may be bound, two with one signature are not; refused, all go");
-    }
-
     #[test]
     fn a_pictures_base64_text_is_not_counted_as_prompt() {
         let mut png = std::io::Cursor::new(Vec::new());
@@ -3470,71 +3370,6 @@ mod tests {
         let other = ChatRequest { model: "older".into(), ..request.clone() };
         client.stream_with_options(&other, options, &|_| {}, &|_| {}).await.unwrap();
         assert_eq!(server.bodies.lock().unwrap().last().unwrap()["thinking"]["budget_tokens"], 1_024);
-    }
-
-    /// The question beside the talk is the first that has a wish at all: it
-    /// is not the one to find out what the server takes.
-    #[tokio::test]
-    async fn a_question_beside_the_talk_meets_no_refusal_the_model_list_announced() {
-        let server = MockServer::start(vec![Reply::Text("ok".into())]).await;
-        let no = json!({"supported": false});
-        let yes = json!({"supported": true});
-        server.route("/v1/models", json!({"data": [
-            {"id": "newer", "capabilities": {"effort": yes, "thinking": {"supported": true, "types": {"enabled": no, "adaptive": yes, "disabled": no}}}},
-            {"id": "older", "capabilities": {"effort": no, "thinking": {"supported": true, "types": {"enabled": yes, "adaptive": no, "disabled": yes}}}},
-        ]}));
-        *server.router.lock().unwrap() = Some(Box::new(|body: &Value| {
-            let refused = if body["model"] == "newer" { body["thinking"]["type"].is_string() } else { body.get("output_config").is_some() || body["thinking"]["type"] == "adaptive" };
-            Some(if refused { Reply::Status { code: 400, headers: vec![], body: json!({"error": {"message": "thinking: not supported for this model"}}).to_string() } } else { Reply::Text("ok".into()) })
-        }));
-        let client = mock_client(&server.url);
-        let report = client.probe_server("newer").await;
-        client.models.set_probe(report);
-        for model in ["newer", "newer", "older"] {
-            for no_thought in [false, true] {
-                let options = CallOptions { effort: Some(crate::models::Effort::Low), no_thought, ..CallOptions::lane(crate::models::Lane::Side) };
-                let request = ChatRequest::new(model, "Which kind of request is this?", vec![Message::user_text("hi")], Vec::new(), 8_000);
-                client.stream_with_options(&request, options, &|_| {}, &|_| {}).await.unwrap();
-            }
-        }
-        let sent: Vec<Value> = server.bodies.lock().unwrap().iter().filter(|b| b["model"].is_string()).map(|b| json!([b["output_config"]["effort"], b["thinking"]["type"]])).collect();
-        let effort = || json!(["low", null]);
-        assert_eq!(sent, [effort(), effort(), effort(), effort(), json!([null, "enabled"]), json!([null, "disabled"])], "each sent once, none refused");
-        assert!(client.models.pending("newer").is_none_or(|e| e.rejected_fields.is_empty()));
-    }
-
-    /// Anthropic's own API sends an argument only when it is whole, unless
-    /// asked; nobody else is asked for it.
-    #[tokio::test]
-    async fn arguments_come_as_they_are_written_where_the_server_can() {
-        let server = MockServer::start(vec![Reply::Text("ok".into())]).await;
-        server.route("/v1/models", json!({"data": [{"id": "own", "capabilities": {"thinking": {"supported": true}}}, {"id": "other"}]}));
-        let client = mock_client(&server.url);
-        let report = client.probe_server("own").await;
-        client.models.set_probe(report);
-        for model in ["own", "other"] {
-            let request = ChatRequest::new(model, "", vec![Message::user_text("hi")], vec![ToolDef::new("Write", "Writes.", json!({"type": "object"}))], 8_000);
-            client.stream_with_options(&request, CallOptions::default(), &|_| {}, &|_| {}).await.unwrap();
-        }
-        let asked: Vec<bool> = server.bodies.lock().unwrap().iter().filter(|b| b["tools"].is_array()).map(|b| b["tools"][0]["eager_input_streaming"] == true).collect();
-        assert_eq!(asked, [true, false]);
-    }
-
-    #[tokio::test]
-    async fn one_reply_without_any_thought_where_the_server_allows_it() {
-        let server = MockServer::start(vec![Reply::Text("ok".into())]).await;
-        *server.router.lock().unwrap() = Some(Box::new(|body: &Value| Some(match body["thinking"]["type"].as_str() {
-            Some("disabled") if body["model"] == "always" => Reply::Status { code: 400, headers: vec![], body: json!({"error": {"message": "\"thinking.type.disabled\" is not supported for this model."}}).to_string() },
-            _ => Reply::Text("ok".into()),
-        })));
-        let client = mock_client(&server.url);
-        let options = CallOptions { effort: Some(crate::models::Effort::Low), no_thought: true, ..CallOptions::default() };
-        for model in ["free", "always", "always"] {
-            let request = ChatRequest::new(model, "You are Meccha.", vec![Message::user_text("hi")], Vec::new(), 8_000);
-            client.stream_with_options(&request, options, &|_| {}, &|_| {}).await.unwrap();
-        }
-        let sent: Vec<String> = server.bodies.lock().unwrap().iter().map(|b| b["thinking"]["type"].as_str().unwrap_or("").to_string()).collect();
-        assert_eq!(sent, ["disabled", "disabled", "enabled", "enabled"]);
     }
 
     #[tokio::test]

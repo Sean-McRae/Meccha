@@ -123,14 +123,11 @@ pub struct CallOptions {
     pub lane: Lane,
     /// Overrides the session effort (side calls run at `side_calls`).
     pub effort: Option<Effort>,
-    /// This one reply without any thought, where the server allows it; else
-    /// at `effort`.
-    pub no_thought: bool,
 }
 
 impl CallOptions {
     pub fn lane(lane: Lane) -> CallOptions {
-        CallOptions { lane, ..CallOptions::default() }
+        CallOptions { lane, effort: None }
     }
 }
 
@@ -322,13 +319,6 @@ impl Registry {
         }
         let resolved = Arc::new(self.build(model, probe.as_deref(), ledger.as_ref()));
         self.resolved.lock().unwrap().entry(model.to_string()).or_insert(resolved).clone()
-    }
-
-    /// As a later session finds it, with what an earlier one wrote down.
-    #[cfg(test)]
-    pub fn after(&self, model: &str, earlier: &ledger::LedgerEntry) {
-        let resolved = Arc::new(self.build(model, self.probe_report().as_deref(), Some(earlier)));
-        self.resolved.lock().unwrap().insert(model.to_string(), resolved);
     }
 
     /// Resolution itself, with every input explicit (tests call it).
@@ -563,8 +553,6 @@ impl Registry {
         self.observe(model, move |e| {
             e.rejected_fields.insert(field.clone());
         });
-        // At once: a session that is stopped has learned it too.
-        self.flush_ledger();
     }
 
     /// Send again what was refused for a reason that may have been another.
@@ -635,13 +623,11 @@ impl Registry {
         }
     }
 
-    /// What was refused for this model, now or in an earlier session, and
-    /// what the server says it would refuse.
+    /// What was refused for this model, now or in an earlier session.
     pub fn refused(&self, model: &str, resolved: &Resolved) -> BTreeSet<String> {
         let learned = self.learned.lock().unwrap();
         let now = learned.refused.iter().filter(|(m, _)| m == model).map(|(_, f)| f.clone());
-        let stated = self.probe_report().and_then(|p| Some(p.model_entry(model)?.refuses.clone())).unwrap_or_default();
-        now.chain(resolved.profile.request.drop_fields.iter().cloned()).chain(stated).collect()
+        now.chain(resolved.profile.request.drop_fields.iter().cloned()).collect()
     }
 
     pub fn is_rejected(&self, field: &str) -> bool {

@@ -2,23 +2,9 @@
 
 All notable changes to Meccha, newest first.
 
-## v0.16.0 (2026-12-25)
-
-- A deny or ask rule for a command now also holds inside loops and conditions. In 0.15.0 and earlier, `for …; do git push; done` ran despite a deny rule if permissions were skipped or Bash was allowed as a whole.
-- Not caught: a script or build file that itself calls the command. A program name that is only put together when it runs is asked about.
-
-### Nothing found is lost
-- A run with `-p` that is stopped before its answer (Ctrl+C, a time limit, a limit of calls or money, a lost server) prints what is there: what was said along the way, a reply that was being written, the last result and the files that were changed. It used to print nothing, or only why it stopped.
-- A reply that reached the output limit while the model was still thinking is not lost: the thought goes back to it, and the next reply goes on from there instead of thinking it all again.
-- What had arrived of a long file, edit or command when a reply was cut off is kept beside the session, never run and never put into your folder, and the model is told where it is.
-- When a server refuses a way of asking for thought, that is remembered for helpers and later sessions, so the refused request is not sent again.
+## Unreleased
 
 ### Safer without getting in the way
-- A test of your own system no longer asks about every command. You name the target in your request and say once that it may be tested; commands for it then run in a sandbox that reaches only the target and what Meccha started itself, not the web, and changes nothing but temp folders (in accept-edits mode also the project). Anything else still asks. Where a system has no such sandbox every command asks as before, and a line says why. In three trial runs on each side this was about 2 questions instead of 15; 11 against 12 of 15 planted holes were found, too few runs to tell a difference.
-- Before you have agreed to a test, Meccha does not even knock at the target; one you leave out of several is not touched. The question says that testing can slow a system down or stop it.
-- Sending, pushing and publishing are recognised in loops, conditions, groups and functions too (`for r in a b; do git push $r; done`). They used to slip past the hold while you are away, too.
-- In the sandbox, programs that use several processes (Python's `multiprocessing`, for data, pictures and sums) run: a command has shared memory of its own there. They used to stop with "Permission denied".
-- While a system is tested, the sandbox's network proxy reaches of this machine and its network only the target, by address and port and whatever name leads there, and what the work started itself. It used to reach every port of this machine.
 - What a command reads, writes, deletes and runs is worked out in one place, through variables, loops, folders and nested shells. The check for deletes of the home folder, the system or the project goes by the resolved paths, not by the spelling.
 - A program counts as only reading when its options are known to only read. Accepting edits follows the folder a command is in.
 - A deny rule for a file, a program or a website holds for every tool that gets to it. With `.env` denied, `rev .env` and `cat .env | tr` are refused too.
@@ -31,27 +17,11 @@ All notable changes to Meccha, newest first.
 
 ### Time
 - A command that takes longer than one waits for it goes on in the background by itself, from its one start, while the work goes on; its end is told. What a long step cost, and what one piece of it cost, is said with its result.
-- A timeout the model gives with a command no longer kills it: it says how long to wait, then the command goes on in the background.
-- Work that goes on after an answer comes to its end; only a limit of yours stops it, and then the answer that is there is handed over with it. A run with `-p` no longer ends under a command it started in the background without a word: the model is told once and can wait for it.
 - `--time-limit 12m` (or a `timeout` command around Meccha) is known from the start: what is left is said, long downloads that cannot be done in time are not begun, and before the end there is a last message about what is there.
 - What really runs on this machine (renderers, encoders, compilers) is tried once and known in later sessions. A check that comes out differently with nothing changed is named as such.
 
 ### The first complete answer ends the work
 - What was left of the checks after an answer is gone, and the "Finish check" setting with them. `finishCheck` in an old configuration file does nothing and is no mistake. Pictures that were fetched, and look-ups that come back late, still count while the work goes on.
-
-### Looking at pages
-- Two looks at a scene that moves by itself show the same moment, so what differs between them is what was changed. This holds for pages of this computer that nobody has played with; of any other moving page it is said that the difference is not certain, and no number is given.
-- What changed on a page comes close up, before and now side by side, instead of the whole picture again.
-- A page of this computer in a window nobody sees stops drawing between two calls, and goes on where it stood. Without a graphics card it is said once that frame rates measured here do not tell those of another machine.
-- Errors a page reports (uncaught exceptions, `console.error`, a shader that does not compile) stand in the next browser result, whatever was asked. Each is told once until the page is loaded again.
-- The model can give a tab the size of a phone, a tablet or a wide screen (`viewport_size` with width and height). A wrong call of a browser action is answered in one line, with what the action takes.
-- When several browsers are wanted at once, they start one after another, and a slow start on a busy machine is waited for as long as Chrome works at it. A further browser beside the first is opened only with 700 MB of memory free; a helper that gets none is told why.
-
-### Fewer fixed limits
-- Helpers can use the browser, the web, the shell and every other tool; those that only look are held back from changing files and from sending, buying or publishing in your name. To a system you agreed to have tested, that address and port, they may send data. They have a browser of their own that is signed in nowhere.
-- Helpers may start helpers as deep as the work needs. Only work that three in a row handed on untouched is refused. A hosted service gets as many of them at once as it answers.
-- Terminals, sessions, attempts and waits go by the machine and by what was asked for, not by fixed numbers. A mission that stands still tries another approach after a growing pause instead of ending, as long as somebody can stop it.
-- Read takes the lines asked for out of a file of any size. A result too long to show is in a file that the answer names.
 
 ### Searches that say nothing of yours
 - What Meccha looks up on its own before the work goes out in general words: names, places, sums and dates of yours stay out of it, and a request about somebody's own life searches only what it cannot do without. A search you ask for is made as you ask for it.

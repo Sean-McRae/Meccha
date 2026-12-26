@@ -405,7 +405,7 @@ async fn waiting_finding_and_reading_tell_the_truth() {
     assert!(out.contains("appeared after"), "{out}");
     // A call that is not right is answered in one line.
     let out = a.no("send_keys", json!({"shortcut": "Enter"})).await;
-    assert!(out.contains("keys: Field required") && out.contains("send_keys takes: keys") && out.len() < 200, "{out}");
+    assert!(out.contains("send_keys takes keys; keys: Field required") && out.len() < 200, "{out}");
     let out = a.no("wait", json!({"for": "Refund", "seconds": 0.3})).await;
     assert!(out.contains("did not appear within 0.3 s"), "{out}");
     let out = a.no("find_text", json!({"text": "secret phrase"})).await;
@@ -840,5 +840,26 @@ async fn code_that_waits_for_the_clock_does_not_hang_a_page_at_rest() {
     }
     let out = a.js("[n > 20, back]").await;
     assert!(out.contains("[true,0]") || out.contains("[true, 0]"), "timers went on and the clock never went back: {out}");
+    a.stop().await;
+}
+
+// A page whose every frame takes long is not read between its frames: it
+// draws one, stands still until it is read, and goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_that_draws_slowly_is_read_between_few_frames() {
+    let slow = "<button>Dive 0</button><script>let n=0;requestAnimationFrame(function f(){const e=performance.now()+400;while(performance.now()<e);document.querySelector('button').textContent='Dive '+ ++n;requestAnimationFrame(f)})</script>";
+    let Some(a) = Agent::on(&[("/", slow)]).await else { return };
+    a.go("/").await;
+    let read = async || -> i64 {
+        let out = a.ok("state", json!({})).await;
+        out.split("Dive ").nth(1).and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next()).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{out}"))
+    };
+    let mut seen = vec![read().await];
+    for _ in 0..3 {
+        seen.push(read().await);
+    }
+    assert!(seen[3] - seen[0] <= 9, "frames at each reading: {seen:?}");
+    a.ok("wait", json!({"seconds": 4})).await;
+    assert!(read().await - seen[3] >= 5, "it goes on");
     a.stop().await;
 }

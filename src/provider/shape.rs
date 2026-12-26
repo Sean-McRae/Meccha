@@ -267,12 +267,8 @@ pub fn shape_body(
         _ => opts.effort.or(session_effort),
     };
     let patch = effort.and_then(|e| {
-        let refused = registry.refused(model, resolved);
-        if opts.no_thought && protocol == Protocol::Anthropic && !refused.contains(ALWAYS_THINKS) {
-            return Some(json!({"thinking": {"type": "disabled"}}));
-        }
         let patch = p.effort.patch(e)?;
-        Some(if protocol == Protocol::Anthropic { thinking_words(patch, e, &refused) } else { patch.clone() })
+        Some(if protocol == Protocol::Anthropic { thinking_words(patch, e, &registry.refused(model, resolved)) } else { patch.clone() })
     });
     if let Some(patch) = &patch {
         merge_patch(body, patch);
@@ -285,10 +281,6 @@ pub fn shape_body(
             if !resolved.user_set(&format!("effort.levels.{}", effort.map(|e| e.as_str()).unwrap_or(""))) {
                 added.push(&key);
             }
-        }
-        // So that a refusal is remembered of the form that was sent.
-        if protocol == Protocol::Anthropic {
-            forms_of(body).into_iter().for_each(|form| added.push(form));
         }
     }
     match protocol {
@@ -372,64 +364,37 @@ pub fn one_type(schema: &Value) -> Value {
 
 /// The fields that say how much to think, on the Anthropic protocol.
 pub const THINKING_FIELDS: [&str; 2] = ["thinking", "output_config"];
-/// Remembered of a model whose server does not let it answer without thought.
-pub const ALWAYS_THINKS: &str = "no thought";
-/// The forms of the wish to think so much, as they are remembered of a model
-/// whose server refused them.
-pub const FORMS: [&str; 3] = [EFFORT, TOKENS, ADAPTIVE];
-const EFFORT: &str = "an effort";
-const TOKENS: &str = "a number of tokens";
-const ADAPTIVE: &str = "adaptive thinking";
+/// Remembered of a model whose server refused the second way to say it too.
+pub const NO_WORDS: &str = "how much to think";
 
-/// The forms a request says it in: one, or an effort beside another.
-fn forms_of(says: &Value) -> Vec<&'static str> {
-    let kind = match says["thinking"]["type"].as_str() {
-        Some("enabled") => Some(TOKENS),
-        Some("adaptive") => Some(ADAPTIVE),
-        Some("disabled") => Some(ALWAYS_THINKS),
-        _ => None,
-    };
-    kind.into_iter().chain(says.get("output_config").map(|_| EFFORT)).collect()
-}
-
-/// Which of the forms that were sent a refusal is about.
-pub fn refused_form(error_body: &str, sent: &[String]) -> Option<&'static str> {
-    let mut forms = [ALWAYS_THINKS, TOKENS, ADAPTIVE, EFFORT].into_iter().filter(|f| sent.iter().any(|s| s == f));
-    let first = forms.next()?;
-    // Only the effort is named: then it is not what stands beside it.
-    Some(if error_body.contains("thinking") { first } else { forms.next().unwrap_or(first) })
-}
-
-/// What a model list says about them (`capabilities` of an entry).
-pub fn stated_refusals(capabilities: &Value) -> Vec<String> {
-    [(EFFORT, "/effort/supported"), (TOKENS, "/thinking/types/enabled/supported"), (ADAPTIVE, "/thinking/types/adaptive/supported"), (ALWAYS_THINKS, "/thinking/types/disabled/supported")]
-        .iter().filter(|(_, at)| capabilities.pointer(at) == Some(&Value::Bool(false))).map(|(form, _)| form.to_string()).collect()
-}
-
-/// How much to think can be said in several forms, and which of them a
-/// server takes changes from model to model. `patch` is the profile's; where
-/// that is refused the same wish is said in the first form that is not, and
-/// with none left the model decides itself.
+/// How much to think can be said in two ways, a number of tokens or an
+/// effort, and a server takes one, the other, both or none, which changes
+/// from model to model. `patch` is the profile's way; once that was refused
+/// the same wish is said in the other.
 fn thinking_words(patch: &Value, effort: crate::models::Effort, refused: &std::collections::BTreeSet<String>) -> Value {
     use crate::models::Effort;
-    if !forms_of(patch).iter().any(|own| refused.contains(*own)) {
+    let says = THINKING_FIELDS.iter().any(|f| patch.get(f).is_some());
+    if !says || !THINKING_FIELDS.iter().any(|f| refused.contains(*f)) {
         return patch.clone();
     }
     let mut other = patch.clone();
     if let Some(map) = other.as_object_mut() {
         map.retain(|k, _| !THINKING_FIELDS.contains(&k.as_str()));
     }
-    let word = if effort == Effort::Off { Effort::Low } else { effort };
-    let tokens = match effort {
-        Effort::Off | Effort::Low => 1_024,
-        Effort::Medium => 4_096,
-        Effort::High => 16_384,
-        Effort::Max => 32_768,
-    };
-    match [EFFORT, TOKENS].into_iter().find(|form| !refused.contains(*form)) {
-        Some(EFFORT) => other["output_config"] = json!({"effort": word.as_str()}),
-        Some(_) => other["thinking"] = json!({"type": "enabled", "budget_tokens": tokens}),
-        None => {}
+    if refused.contains(NO_WORDS) {
+        return other;
+    }
+    if patch["thinking"]["type"] == "enabled" {
+        let word = if effort == Effort::Off { Effort::Low } else { effort };
+        other["output_config"] = json!({"effort": word.as_str()});
+    } else {
+        let tokens = match effort {
+            Effort::Off | Effort::Low => 1_024,
+            Effort::Medium => 4_096,
+            Effort::High => 16_384,
+            Effort::Max => 32_768,
+        };
+        other["thinking"] = json!({"type": "enabled", "budget_tokens": tokens});
     }
     other
 }
@@ -553,21 +518,17 @@ mod tests {
             let ledger = LedgerEntry { rejected_fields: refused.iter().map(|f| f.to_string()).collect(), ..Default::default() };
             let resolved = reg.build("m", None, Some(&ledger));
             let mut body = json!({"max_tokens": 32_000});
-            shape_body(&mut body, Protocol::Anthropic, &resolved, &reg, "m", CallOptions { lane: Lane::Main, effort: Some(effort), ..CallOptions::default() }, None, false, None);
+            shape_body(&mut body, Protocol::Anthropic, &resolved, &reg, "m", CallOptions { lane: Lane::Main, effort: Some(effort) }, None, false, None);
             body.as_object_mut().unwrap().retain(|k, _| THINKING_FIELDS.contains(&k.as_str()));
             body
         };
         let (house, first) = ("http://10.0.0.9:8731", "https://api.anthropic.com");
-        assert_eq!(body(house, &[TOKENS], Effort::Medium), json!({"output_config": {"effort": "medium"}}));
-        assert_eq!(body(house, &[TOKENS], Effort::Off), json!({"output_config": {"effort": "low"}}));
-        assert_eq!(body(house, &[EFFORT], Effort::Low), json!({"thinking": {"type": "enabled", "budget_tokens": 1024}}), "what it does not use may be refused");
-        assert_eq!(body(first, &[ADAPTIVE], Effort::Low), json!({"output_config": {"effort": "low"}}));
-        assert_eq!(body(first, &[ADAPTIVE, EFFORT], Effort::Low), json!({"thinking": {"type": "enabled", "budget_tokens": 1024}}));
-        assert_eq!(body(first, &[EFFORT], Effort::High), json!({"thinking": {"type": "enabled", "budget_tokens": 16384}}));
-        assert_eq!(body(house, &[TOKENS, EFFORT], Effort::Low), json!({}));
+        assert_eq!(body(house, &["thinking"], Effort::Medium), json!({"output_config": {"effort": "medium"}}));
+        assert_eq!(body(house, &["thinking"], Effort::Off), json!({"output_config": {"effort": "low"}}));
+        assert_eq!(body(first, &["thinking"], Effort::Low), json!({"thinking": {"type": "enabled", "budget_tokens": 1024}}));
+        assert_eq!(body(first, &["output_config"], Effort::High), json!({"thinking": {"type": "enabled", "budget_tokens": 16384}}));
+        assert_eq!(body(house, &["thinking", NO_WORDS], Effort::Low), json!({}));
         assert!(refused_thinking("This model does not support the effort parameter.", &["output_config".into()]));
-        let both = [EFFORT.to_string(), ADAPTIVE.to_string()];
-        assert_eq!([refused_form("This model does not support the effort parameter.", &both), refused_form("adaptive thinking is not supported", &both), refused_form("output_config: no", &both[..1])], [Some(EFFORT), Some(ADAPTIVE), Some(EFFORT)]);
         assert!(!refused_thinking("max_tokens is too large", &["output_config".into(), "thinking".into()]));
     }
 
@@ -577,7 +538,7 @@ mod tests {
             let reg = Registry::with_user(&ProviderConfig { base_url: url.into(), protocol, ..ProviderConfig::default() }, vec![], vec![]);
             let resolved = reg.build("m", None, None);
             let mut body = json!({"max_tokens": max_tokens});
-            shape_body(&mut body, protocol, &resolved, &reg, "m", CallOptions { lane: Lane::Side, effort, ..CallOptions::default() }, None, false, None);
+            shape_body(&mut body, protocol, &resolved, &reg, "m", CallOptions { lane: Lane::Side, effort }, None, false, None);
             body
         };
         use crate::models::Effort;
