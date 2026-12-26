@@ -1803,6 +1803,77 @@ the ones that failed and what proved the result. No model is asked. The
 closest one is given once with similar work later, for any model, and is
 settled by the checks of that turn. Local files, secrets replaced.
 
+**Practice (`src/practice.rs`, `src/agent/practice.rs`).** Some requests have
+no finished, only better: a record, a score, an error, a price, how much was
+found. Measured on such tasks, a strong model worked from memory though the
+method that holds the record had been named to it, looked nothing up,
+stopped at half the time given and wrote down itself what it would do next.
+So for these, and only these:
+
+- The first look's question about the best also says whether the request is
+  of this kind, its field, its measure, the minutes the person gave, and
+  which earlier work was the same field (the list of fields goes with the
+  question, so the match does not depend on the wording). Everything else
+  gets `null` and none of what follows.
+- **Study.** A helper finds the best published result and reads the source
+  of it to the end, downloads code or data, tries the core on a case with a
+  known answer and reports BEST KNOWN, WAY, TEST CASE, TRIED, TRAPS, FILES,
+  each with its address. The maker sets up the measurement meanwhile. Where
+  the server runs one agent at a time, the study goes first.
+- **Score** (tool, loaded for this work, ToolSearch otherwise) runs one
+  measurement per try, through the same check as Bash, and writes down what
+  was tried, where the idea is from and what it brought. `check` runs the
+  measurement on a known case first; a wrong one scores nothing. The files of
+  the best version are copied beside the record (secrets redacted, 12 MB at
+  most).
+- **Two judges.** With `result` (the file a person would open) a try is also
+  held against the best one by somebody who does not know which is which:
+  pictures and texts in both orders (`judge::better`), everything else is used
+  by a helper the way the person would. Better is only what the number and
+  the look call better. When they disagree both are kept, and the look at the
+  next try decides about it. The measurement may print `part NAME: number`;
+  the part furthest behind is named.
+- **Back.** After a try that brought nothing the files this session changed
+  since the best one are put back: all of them or none, never one that
+  something else changed since, never a new file or one that only grew. The
+  try is kept in `<session>/practice/try-N`.
+- **Going on.** The first whole version is the answer. Rounds follow only
+  when the best was asked for, time was given, or nobody is there to say
+  (headless, an unattended mission, a person who is away); then while the
+  last one brought something better, and for two after it did not (four while
+  more than 40% of the time given is left). A round is a helper with a fresh
+  talk: the person's words, the record, the answer they have, where the log
+  is. No advice to do something different: measured elsewhere, that changed
+  nothing, while fresh starts from the same files did (arXiv 2610.07447).
+  Only a round that brought a better version replaces the answer. A `limit`
+  that is reached, the end of the time or a word from the person ends it.
+- **The folder holds the last good version** (`practice::rounds`). A round
+  works in a copy (the worktree of an isolated helper; a folder without git
+  gets a stand-in). What it scores as better is a commit there, and that
+  commit goes into the folder when the round ends: all of it or nothing, each
+  file replaced in one step, only where the folder is still as it was copied,
+  with checkpoints for `/undo`. What was never scored does not go in; it is
+  kept as `<session>/practice/round-N.patch`. Esc, the clock and a message
+  end a round the same way at once; after a crash the next turn does, from
+  `<session>/practice/under-way.json`, and says which round it was, what the
+  folder holds and what was half done.
+- **Said, not guessed.** A folder too large to copy, no git on the machine,
+  or a measurement that does not run in the copy (what git ignores is not in
+  it; a program may be bound to its place): no rounds, and the answer says
+  why. Edits that name the person's folder are refused with the right place.
+  A command that writes to a fixed place cannot be stopped from doing so:
+  what changed in the folder during a round is named. The first whole version
+  is made in the folder itself, for there is nothing good in it before.
+- **The record** is `<config dir>/memory/practice/<field>/record.json`: the
+  way as studied, and for each piece of work its tries. What raised the score
+  and what did not is worked out from the numbers, not asked for. The next
+  session in the field starts from it, its study looks only for what is
+  better, and every helper of the session gets it with its brief. `/memory`
+  shows and forgets it; `memory.keepMethods: false` keeps nothing.
+
+It takes the place of the check against the list of methods and of the kept
+method (`memory::methods`) where it applies.
+
 Beyond that no gate enforces any of this: the harness adds no research triggers,
 detectors or nudges. Every subagent's prompt gets one line of the same
 method (`context::SUBAGENT_RESEARCH_NOTE`), which reaches
@@ -3824,10 +3895,31 @@ harness's own records is never auto-allowed. One approval, a per-file
 user's bypass mode allows them as before. Writes are judged on the real
 path, through every symlink (dangling ones included).
 
-**Commands that only read.** The read-only classifier refuses what it
-cannot follow (brace expansion, nested shells through substitutions),
-denies options that run programs (`rg --pre/--hostname-bin`, `git
-ls-remote --upload-pack`, `sort -o`), and keeps git in the workspace's own
+Folders of this kind further down in the workspace count too, and so do
+`.husky`, the folder `core.hooksPath` names, and other agents' settings. In
+the sandbox the ones that exist are read-only for the command itself
+(`tools::sandbox::held`: mounts of its own on Linux, a rule in the macOS
+profile). Files that were not there cannot be held: one that names a program
+to run is renamed to `….set-aside` when the command ended, and an entry new
+in `.git/config` that is more than a note git keeps for itself (a remote, a
+branch) puts the old config back. A command whose every write is known
+(`echo`, `mkdir`, `rm`, redirections) holds nothing and costs nothing. Where the system gives no user
+namespaces, changed files are put back the same way. Git commands that
+change the checkout or the config may write what they are about, so a
+program started in the same command may too.
+
+**What a command reaches (`shell::reach`).** One place works out what a
+command reads, writes, deletes and runs, and in which folder, through `cd`
+in any form, variables, loops, globs, substitutions and nested shells. What
+it cannot follow stays unknown, and unknown asks. The read-only check,
+acceptEdits, protected paths, rules and the check for catastrophic deletes
+all ask it (`permissions::reached`), so they judge resolved paths, not
+spellings. It reads the command, not the programs: what a script does once
+it runs is for the sandbox.
+
+**Commands that only read.** Each program has a list of the options known
+to only read; any other, an abbreviation included, asks. The classifier
+refuses what it cannot follow, and keeps git in the workspace's own
 repository (`-C`, `--git-dir`, `--work-tree`, `cd elsewhere && git`).
 Auto-allowed runs get environment overrides so a repository's config cannot
 turn them into running a program: `core.fsmonitor`, `core.hooksPath`,

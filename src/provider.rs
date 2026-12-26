@@ -963,12 +963,12 @@ impl ProviderClient {
                     // is next, and nothing is given up without a word.
                     if self.config.protocol == Protocol::Anthropic && shape::refused_thinking(body, &candidates) {
                         refusals += 1;
+                        if let Some(form) = shape::refused_form(body, &candidates) {
+                            self.models.reject(form, &req.model);
+                        }
                         let refused = self.models.refused(&req.model, &resolved);
-                        if shape::THINKING_FIELDS.iter().any(|f| refused.contains(*f)) {
-                            self.models.reject(shape::NO_WORDS, &req.model);
-                            self.models.notice_once(&format!("refused:{}:{}", shape::NO_WORDS, req.model), format!("The server takes neither a number of tokens nor an effort for how much {} thinks: it decides that itself from now on.", req.model));
-                        } else {
-                            self.models.reject(shape::THINKING_FIELDS[0], &req.model);
+                        if shape::FORMS[..2].iter().all(|f| refused.contains(*f)) {
+                            self.models.notice_once(&format!("refused:thinking:{}", req.model), format!("The server takes neither a number of tokens nor an effort for how much {} thinks: it decides that itself from now on.", req.model));
                         }
                         continue;
                     }
@@ -1821,7 +1821,7 @@ fn merge_details(details: Vec<Value>) -> Vec<Value> {
 /// findings, a helper's report, a decision about a held action. Nobody asked
 /// anything new, so the reasoning so far still counts.
 fn is_turn_context(block: &Block) -> bool {
-    matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN) || text.starts_with(crate::judge::OPEN) || text.starts_with(crate::apart::OPEN) || text.starts_with(crate::first_look::OPEN) || text.starts_with("<agent-report ") || text.starts_with(crate::agent::CUT_OFF_OPEN) || text.starts_with(crate::agent::REPORT_OPEN) || text.starts_with(crate::agent::ONLY_THOUGHT_OPEN) || text.starts_with(crate::witness::OPEN) || crate::mission::is_notice(text))
+    matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN) || text.starts_with(crate::judge::OPEN) || text.starts_with(crate::apart::OPEN) || text.starts_with(crate::first_look::OPEN) || text.starts_with("<agent-report ") || text.starts_with(crate::agent::CUT_OFF_OPEN) || text.starts_with(crate::agent::REPORT_OPEN) || text.starts_with(crate::agent::ONLY_THOUGHT_OPEN) || text.starts_with(crate::practice::OPEN) || text.starts_with(crate::witness::OPEN) || crate::mission::is_notice(text))
 }
 
 /// A message of its own that holds only what the harness said.
@@ -3138,6 +3138,54 @@ mod tests {
         let other = ChatRequest { model: "older".into(), ..request.clone() };
         client.stream_with_options(&other, options, &|_| {}, &|_| {}).await.unwrap();
         assert_eq!(server.bodies.lock().unwrap().last().unwrap()["thinking"]["budget_tokens"], 1_024);
+    }
+
+    /// The question beside the talk is the first that has a wish at all: it
+    /// is not the one to find out what the server takes.
+    #[tokio::test]
+    async fn a_question_beside_the_talk_meets_no_refusal_the_model_list_announced() {
+        let server = MockServer::start(vec![Reply::Text("ok".into())]).await;
+        let no = json!({"supported": false});
+        let yes = json!({"supported": true});
+        server.route("/v1/models", json!({"data": [
+            {"id": "newer", "capabilities": {"effort": yes, "thinking": {"supported": true, "types": {"enabled": no, "adaptive": yes, "disabled": no}}}},
+            {"id": "older", "capabilities": {"effort": no, "thinking": {"supported": true, "types": {"enabled": yes, "adaptive": no, "disabled": yes}}}},
+        ]}));
+        *server.router.lock().unwrap() = Some(Box::new(|body: &Value| {
+            let refused = if body["model"] == "newer" { body["thinking"]["type"].is_string() } else { body.get("output_config").is_some() || body["thinking"]["type"] == "adaptive" };
+            Some(if refused { Reply::Status { code: 400, headers: vec![], body: json!({"error": {"message": "thinking: not supported for this model"}}).to_string() } } else { Reply::Text("ok".into()) })
+        }));
+        let client = mock_client(&server.url);
+        let report = client.probe_server("newer").await;
+        client.models.set_probe(report);
+        for model in ["newer", "newer", "older"] {
+            for no_thought in [false, true] {
+                let options = CallOptions { effort: Some(crate::models::Effort::Low), no_thought, ..CallOptions::lane(crate::models::Lane::Side) };
+                let request = ChatRequest::new(model, "Which kind of request is this?", vec![Message::user_text("hi")], Vec::new(), 8_000);
+                client.stream_with_options(&request, options, &|_| {}, &|_| {}).await.unwrap();
+            }
+        }
+        let sent: Vec<Value> = server.bodies.lock().unwrap().iter().filter(|b| b["model"].is_string()).map(|b| json!([b["output_config"]["effort"], b["thinking"]["type"]])).collect();
+        let effort = || json!(["low", null]);
+        assert_eq!(sent, [effort(), effort(), effort(), effort(), json!([null, "enabled"]), json!([null, "disabled"])], "each sent once, none refused");
+        assert!(client.models.pending("newer").is_none_or(|e| e.rejected_fields.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn one_reply_without_any_thought_where_the_server_allows_it() {
+        let server = MockServer::start(vec![Reply::Text("ok".into())]).await;
+        *server.router.lock().unwrap() = Some(Box::new(|body: &Value| Some(match body["thinking"]["type"].as_str() {
+            Some("disabled") if body["model"] == "always" => Reply::Status { code: 400, headers: vec![], body: json!({"error": {"message": "\"thinking.type.disabled\" is not supported for this model."}}).to_string() },
+            _ => Reply::Text("ok".into()),
+        })));
+        let client = mock_client(&server.url);
+        let options = CallOptions { effort: Some(crate::models::Effort::Low), no_thought: true, ..CallOptions::default() };
+        for model in ["free", "always", "always"] {
+            let request = ChatRequest::new(model, "You are Meccha.", vec![Message::user_text("hi")], Vec::new(), 8_000);
+            client.stream_with_options(&request, options, &|_| {}, &|_| {}).await.unwrap();
+        }
+        let sent: Vec<String> = server.bodies.lock().unwrap().iter().map(|b| b["thinking"]["type"].as_str().unwrap_or("").to_string()).collect();
+        assert_eq!(sent, ["disabled", "disabled", "enabled", "enabled"]);
     }
 
     #[tokio::test]

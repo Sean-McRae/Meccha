@@ -139,6 +139,17 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         label: |i| ("Paint".into(), field(i, "to").rsplit('/').next().unwrap_or_default().to_string()),
     },
     ExtTool {
+        name: crate::practice::TOOL,
+        summary: "measure a try at work that can always be better (a record, a score, an error, a speed), hold it against the best so far and keep the best version",
+        def: crate::practice::tool_def,
+        run: crate::practice::run,
+        // The measurement is checked as the Bash call it is.
+        access: |_| Access::ReadOnly,
+        parallel: false,
+        opt_in: false,
+        label: crate::practice::label,
+    },
+    ExtTool {
         name: "Terminal",
         summary: "interactive PTY sessions (REPLs, TUIs, git rebase -i, prompts) with keys, screens and handover to the user",
         def: super::terminal::tool_def,

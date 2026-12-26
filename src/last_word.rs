@@ -9,12 +9,14 @@
 //! is held beside the answer it follows, and takes its place only if it can.
 //!
 //! News from outside is another matter: a watched program is ready, a command
-//! ended, a helper reports, somebody writes. Then what was said before was
-//! often only that something is awaited, and what comes after is the answer.
+//! ended, a helper reports, somebody writes. That belongs to the work, and a
+//! reply given while something is awaited does not end it (`Said`): what comes
+//! after the news is the answer, and nobody has to be asked.
 
 use crate::provider::{Block, ChatRequest, Message};
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime};
 
 const TIME: Duration = Duration::from_secs(60);
 
@@ -154,17 +156,6 @@ pub fn with_open_points(answer: &str, raised: &[String]) -> String {
     out
 }
 
-/// What came between an answer and the reply after it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Since {
-    /// Meccha sent word back about the answer.
-    Check,
-    /// Something happened outside: an event, a finished command, a message.
-    Event,
-    /// A helper reported, or something looked up arrived.
-    Report,
-}
-
 fn words(text: &str) -> BTreeSet<String> {
     text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
 }
@@ -183,19 +174,80 @@ fn plain(before: &str, after: &str) -> Option<Goes> {
     (kept * 10 >= old.len() * 6 && after.chars().count() * 2 >= before.chars().count()).then_some(Goes::After)
 }
 
-/// Where nobody has to be asked. After an event the reply is the answer
-/// unless it is so much shorter that a report may be lost with the old one;
-/// after a helper's report a shorter one may only speak of the report.
-fn at_once(before: &str, after: &str, since: Since) -> Option<Goes> {
-    plain(before, after).or_else(|| {
-        let (old, new) = (before.chars().count(), after.chars().count());
-        let takes_over = match since {
-            Since::Check => false,
-            Since::Event => new * 2 >= old,
-            Since::Report => new >= old,
-        };
-        takes_over.then_some(Goes::After)
-    })
+/// Up to here a reply is a word in between: it runs, you will hear.
+const A_WORD: usize = 160;
+
+/// What the person was told while the work was not over yet.
+#[derive(Clone, Debug)]
+pub struct Said {
+    pub text: String,
+    at: SystemTime,
+    /// It was an answer, and more work began after it.
+    pub whole: bool,
+}
+
+impl Said {
+    fn new(text: String, whole: bool) -> Option<Said> {
+        (!text.trim().is_empty() && !crate::witness::stands(&text)).then(|| Said { text, at: SystemTime::now(), whole })
+    }
+
+    /// Said while something was still awaited.
+    pub fn meanwhile(text: String) -> Option<Said> {
+        Said::new(text, false)
+    }
+
+    /// Said as the answer. Whatever comes, it stays.
+    pub fn answer(text: String) -> Option<Said> {
+        Said::new(text, true)
+    }
+
+    fn stays(&self) -> bool {
+        self.whole || self.text.chars().count() > A_WORD
+    }
+
+    /// What they have been told once this was said too. A word in between
+    /// gives way; a report never does, unless it is given again: a short
+    /// remark comes after it. `form`: whether the old and the new text have
+    /// the form that was asked for (JSON of a schema).
+    pub fn then(&self, after: &str, form: Option<(bool, bool)>) -> String {
+        if let Some((old, new)) = form {
+            return if new || !old { after.to_string() } else { self.text.clone() };
+        }
+        match plain(&self.text, after) {
+            Some(goes) => goes.text(&self.text, after),
+            None if self.stays() => Goes::Both.text(&self.text, after),
+            None => after.to_string(),
+        }
+    }
+
+    /// For the model, when what it waited for is there.
+    pub fn go_on(&self) -> String {
+        let theirs = if self.stays() { "The person has your last message; what you write now comes after it, so do not say it again." } else { "What you write to the person then takes the place of your last message." };
+        format!("{}\nWhat you were waiting for follows. It belongs to the work: do what it calls for, then tell the person what came of it. {theirs}\n</report_after_answer>", crate::agent::REPORT_OPEN)
+    }
+
+    /// When the work broke off after this was said.
+    pub fn broken_off(&self, cwd: &Path, why: &str) -> String {
+        format!("{}\n\n[Work went on after this and did not come to its end. {}{}]", self.text.trim_end(), self.changed(cwd), why.trim()).replace(" ]", "]")
+    }
+
+    /// The files that are newer than what was said about them.
+    pub fn changed(&self, cwd: &Path) -> String {
+        const NAMED: usize = 6;
+        let files = crate::witness::changed(cwd, self.at);
+        if files.is_empty() {
+            return String::new();
+        }
+        let names: Vec<String> = files.iter().take(NAMED).map(|p| p.strip_prefix(cwd).unwrap_or(p).display().to_string()).collect();
+        let more = files.len().saturating_sub(NAMED);
+        format!("Changed since, so what is said above may not fit any more: {}{}. ", names.join(", "), if more > 0 { format!(" and {more} more") } else { String::new() })
+    }
+}
+
+/// Said when a reply holds a call of a tool between its sentences: the model
+/// wanted to go on.
+pub fn call_not_run(tool: &str) -> String {
+    format!("{}\nYour reply has a call of {tool} written between sentences. Written that way nothing was run. To run it, make the call by itself, as the last thing in a reply, and wait for its result. If it was only an example, reply with only OK.\n</report_after_answer>", crate::agent::REPORT_OPEN)
 }
 
 /// Asked for when a reply holds news and is no answer.
@@ -204,7 +256,6 @@ pub fn one_text() -> String {
 }
 
 const CHECKED: &str = "Somebody asked for a piece of work and X was written to them as the answer. Then a colleague had it checked, and Y is what was said after the check. The person has not heard of any check. Decide what they are given.";
-const NEWS: &str = "Somebody asked for a piece of work and X was said while something was still awaited. Then it came in (something happened, or a helper reported), and Y is what was said after it. Decide what the person is given. When X says little more than what is awaited or under way, it is \"Y\".";
 const ASK: &str = "
 
 \"Y\": it takes the place of X. On its own it gives them everything X gave them, put right where it had to be.
@@ -234,18 +285,18 @@ pub fn worked_since(messages: &[Message]) -> bool {
 }
 
 /// What the person gets of an answer and the reply that came after word was
-/// sent back about it, or news came in. `worked`: something was done in
+/// sent back about it. `worked`: something was done in
 /// between. `whole`: whether the answer, and the reply, have the form that
 /// was asked for (JSON of a schema); `None` when no form was asked for.
-pub async fn which(provider: &crate::provider::ProviderClient, model: &str, before: &str, after: &str, since: Since, worked: bool, whole: Option<(bool, bool)>) -> Goes {
-    if let Some((old, new)) = whole {
-        return if new || (!old && since != Since::Check) { Goes::After } else { Goes::Before };
+pub async fn which(provider: &crate::provider::ProviderClient, model: &str, before: &str, after: &str, worked: bool, whole: Option<(bool, bool)>) -> Goes {
+    if let Some((_, new)) = whole {
+        return if new { Goes::After } else { Goes::Before };
     }
-    if let Some(goes) = at_once(before, after, since) {
+    if let Some(goes) = plain(before, after) {
         return goes;
     }
     let text = format!("<X>\n{}\n</X>\n\n<Y>\n{}\n</Y>\n\nY was written {}.", view(before), view(after), if worked { "after more work was done" } else { "without any more work being done" });
-    let ask = format!("{}{ASK}", if since == Since::Check { CHECKED } else { NEWS });
+    let ask = format!("{CHECKED}{ASK}");
     let request = ChatRequest::new(model, &ask, vec![Message::user_text(text)], Vec::new(), 4_000);
     let said = match tokio::time::timeout(TIME, provider.complete(&request)).await {
         Ok(Ok(reply)) => crate::judge::choice_of(&reply.text(), "gets", &['X', 'Y', 'B']),
@@ -257,8 +308,7 @@ pub async fn which(provider: &crate::provider::ProviderClient, model: &str, befo
         Some(_) => Goes::Before,
         // Nobody could say: nothing is lost, and talk about a check that
         // changed nothing stays out.
-        None if since != Since::Check && after.chars().count() * 2 >= before.chars().count() => Goes::After,
-        None if worked || since != Since::Check => Goes::Both,
+        None if worked => Goes::Both,
         None => Goes::Before,
     }
 }
@@ -282,15 +332,34 @@ mod tests {
     }
 
     #[test]
-    fn what_comes_after_news_is_the_answer_unless_much_would_be_lost() {
-        let (waiting, up) = ("waiting for the server", "the server is ready");
-        assert_eq!(at_once(waiting, up, Since::Event), Some(Goes::After));
-        // About a check, or a helper's report, somebody is asked.
-        assert_eq!((at_once(waiting, up, Since::Check), at_once(waiting, up, Since::Report)), (None, None));
-        assert_eq!(at_once("Two.", "There are three of them.", Since::Report), Some(Goes::After));
-        let report = "Six findings. Any order can be read by its number, and the template runs what is typed into it.";
-        assert_eq!(at_once(report, "Build done, no change.", Since::Event), None);
-        assert_eq!(at_once(report, "OK", Since::Event), Some(Goes::Before));
+    fn what_comes_after_news_is_the_answer_and_no_report_is_lost() {
+        let report = "Six findings. Any order can be read by its number, and the template runs what is typed into it. The price of an order is taken from the browser, and nobody checks it at the till either.";
+        let (waits, reports) = (Said::meanwhile("waiting for the server".into()).unwrap(), Said::meanwhile(report.into()).unwrap());
+        assert_eq!(waits.then("the server is ready", None), "the server is ready");
+        assert!(waits.go_on().contains("takes the place of your last message"));
+        // Both, in order, unless the report is given again.
+        assert_eq!(reports.then("Build done, no change.", None), format!("{report}\n\nBuild done, no change."));
+        assert_eq!(reports.then(&report.replace("Six", "Five"), None), report.replace("Six", "Five"));
+        assert_eq!((reports.then("OK", None).as_str(), reports.then(" ", None).as_str()), (report, report));
+        assert!(reports.go_on().contains("comes after it"));
+        // An answer stays, however short it is.
+        assert_eq!(Said::answer("Both say two.".into()).unwrap().then("c.txt says three now.", None), "Both say two.\n\nc.txt says three now.");
+        // Of two JSON texts one goes out, never both.
+        assert_eq!((reports.then("{}", Some((false, true))).as_str(), reports.then("x", Some((true, false))).as_str(), reports.then("x", Some((false, false))).as_str()), ("{}", report, "x"));
+        assert!(Said::meanwhile("OK".into()).is_none() && Said::answer("\n".into()).is_none());
+    }
+
+    #[test]
+    fn what_was_said_names_the_files_that_are_newer() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("old.txt"), "1").unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let said = Said::answer("The song is 60 seconds long.".into()).unwrap();
+        assert_eq!(said.broken_off(dir.path(), "Out of time."), "The song is 60 seconds long.\n\n[Work went on after this and did not come to its end. Out of time.]");
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(dir.path().join("song.wav"), "2").unwrap();
+        let text = said.broken_off(dir.path(), "");
+        assert!(text.ends_with("may not fit any more: song.wav.]"), "{text}");
     }
 
     #[test]

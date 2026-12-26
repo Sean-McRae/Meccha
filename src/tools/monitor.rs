@@ -136,7 +136,7 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let (tx, mut rx) = unbounded_channel::<Item>();
     let producer = match kind {
         "command" => {
-            let (mut cmd, _) = super::sandbox::bash(ctx, &value, input);
+            let (mut cmd, _) = super::sandbox::prepare(ctx, &value, input).command();
             cmd.current_dir(&ctx.cwd)
                 .env("MECCHA", "1")
                 .stdin(std::process::Stdio::null())

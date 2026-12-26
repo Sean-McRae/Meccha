@@ -292,6 +292,8 @@ pub struct AppState {
     pub held: Mutex<Option<crate::judge::Held>>,
     /// What sets the best of this request's kind apart (`crate::apart`).
     pub apart: Mutex<Option<crate::apart::Apart>>,
+    /// Work that has no finish, only better, and its tries (`crate::practice`).
+    pub practice: Mutex<Option<crate::practice::Practice>>,
     /// How the work looked the last time each part of it was looked at.
     pub looks: crate::look::Looks,
     /// Subagents started with `run_in_background` and their unread reports.
@@ -332,6 +334,7 @@ impl Default for AppState {
             loaded_tools: Mutex::new(HashSet::new()),
             held: Mutex::new(None),
             apart: Mutex::new(None),
+            practice: Mutex::new(None),
             looks: Default::default(),
             background_agents: crate::swarm::BackgroundAgents::default(),
             review: Default::default(),
@@ -991,6 +994,11 @@ fn restore_checkpoint(checkpoint: &Checkpoint, session_dir: &std::path::Path, fo
     }
 }
 
+/// The list, when something in it still runs.
+pub fn running_tasks(state: &AppState) -> String {
+    Some(list_background_tasks(state)).filter(|l| l.contains("[running]")).unwrap_or_default()
+}
+
 pub fn list_background_tasks(state: &AppState) -> String {
     let mut tasks: Vec<BackgroundTask> = state.background.lock().unwrap().values().cloned().collect();
     tasks.sort_by_key(|t| t.id.trim_start_matches("bg_").parse::<u64>().unwrap_or(u64::MAX));
@@ -1516,7 +1524,7 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
 }
 
-fn handle_task_stop(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+pub(crate) fn handle_task_stop(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let id = input
         .get("task_id")
         .or_else(|| input.get("taskId"))

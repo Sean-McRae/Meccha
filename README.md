@@ -628,7 +628,7 @@ Safety behavior:
 - `Edit` and `MultiEdit` require the file to have been read in the session. `MultiEdit` writes nothing if any edit fails.
 - Large tool outputs are saved under the session `.files/` directory instead of flooding context.
 - `Bash` sets `MECCHA=1` and `MECCHA_SESSION_ID` for child processes.
-- Catastrophic shell patterns (recursive deletes of root/home, raw block-device writes, fork bombs, piping downloads into a shell) are blocked even under `bypassPermissions`.
+- Catastrophic shell patterns (recursive deletes of root/home or of what the project lies in, raw block-device writes, fork bombs, piping downloads into a shell) are blocked even under `bypassPermissions`. What counts is the folder a command would reach, however it is written.
 - Explicit deny rules and hook denials still apply under `bypassPermissions`.
 
 ## Permissions
@@ -666,7 +666,7 @@ Answer with the arrow keys and `Enter`, with `y`, `a` or `n`, or with `1`, `2`, 
 
 "Don't ask again" covers what the option names, for this session. Where one of your `ask` rules applies, it is not offered, because the rule asks every time. In headless mode, an approval request is denied with a message explaining which flags or rules would allow it. `ExitPlanMode` is an approval prompt in `plan` mode: approving returns to `default`, to accepting edits, or to the sandbox or bypass mode you had chosen before the plan. The approved plan stays in the transcript.
 
-`sandbox` mode uses Landlock or bubblewrap on Linux and `sandbox-exec` on macOS; where there is none, `Shift+Tab` leaves it out. It limits what a command can write and reach over the network, not what it can read, and a program that talks to a local service through a socket file (such as Docker) acts through that service.
+`sandbox` mode uses Landlock or bubblewrap on Linux and `sandbox-exec` on macOS; where there is none, `Shift+Tab` leaves it out. Files in the workspace that later run by themselves (git hooks and config, editor and CI settings, `MECCHA.md`) are read-only in there; a command that names one asks first, and a new one that appears is put aside and reported. It limits what a command can write and reach over the network, not what it can read, and a program that talks to a local service through a socket file (such as Docker) acts through that service.
 
 Rule syntax (`allow`, `deny`, `ask`, `--allowed-tools`, `--disallowed-tools`):
 
@@ -677,6 +677,7 @@ Rule syntax (`allow`, `deny`, `ask`, `--allowed-tools`, `--disallowed-tools`):
   - `"Browser(domain:example.com)"` (acting on a site in the browser; an allow rule holds only when it covers every site a call acts on)
   - `"WebFetch(domain:example.com)"` or `"WebFetch(https://example.com/*)"`
   - `"Agent(Explore)"`, `"Skill(my-skill)"`, `"mcp__server__tool"`
+- A rule about a file holds for every tool that gets to it: `Read(./private/**)` also for searches and for commands that read it, `Edit` and `Write` rules for each other and for commands that write. A rule about a command holds however its program is called (`/bin/rm`, `git -C . push`). Where Meccha cannot tell whether a deny rule is meant, it asks. A program you let run can still open files by itself; for that, limit it from outside.
 - Deny rules are evaluated first, then catastrophic checks, then ask rules, then mode behavior, then allow rules, then the session allowlist.
 
 Settings can add rules and extra directories:
@@ -714,7 +715,7 @@ Supported events:
 | --- | --- | --- | --- |
 | `SessionStart` | Startup, resume, or `/clear` | source (`startup`, `resume`, `clear`) | `source` |
 | `UserPromptSubmit` | Before a user prompt enters the turn | — | `prompt` |
-| `PreToolUse` | Before permission checks | tool name | `tool_name`, `tool_input`, `tool_use_id` |
+| `PreToolUse` | Before permission checks | tool name; a tool that runs a command or changes a file is also shown as the `Bash`, `Write` or `Edit` call it amounts to, with its own name in `via_tool` | `tool_name`, `tool_input`, `tool_use_id` |
 | `PostToolUse` | After a successful tool call | tool name | tool fields plus `tool_response` |
 | `PostToolUseFailure` | After a failed tool call | tool name | tool fields plus `error` and `tool_response` |
 | `Notification` | When an interactive permission prompt is about to appear | tool name | `message`, `title`, `notification_type: permission_required` |

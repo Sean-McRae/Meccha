@@ -37,6 +37,7 @@ pub mod input;
 pub mod witness;
 pub mod judge;
 pub mod apart;
+pub mod practice;
 pub mod look;
 pub mod originals;
 pub mod mascot;

@@ -671,6 +671,114 @@ async fn best_of_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     ToolOutcome::ok(format!("{landed}\n{out}{judged}\n\nWinner's report:\n{}", super::truncate_text(&win.report, 8_000)))
 }
 
+// ── A copy for one round of work (`practice::rounds`) ───────────────────────
+
+/// A copy of the folder as it is now, for folders without git too.
+pub(crate) fn copy_of(ctx: &ToolContext, description: &str) -> Result<Isolated, String> {
+    if toplevel(&ctx.cwd).is_some() {
+        return create(ctx, None, description);
+    }
+    let repo = stand_in(ctx)?;
+    let mut from = ctx.clone();
+    from.cwd = repo.clone();
+    let mut entry = create(&from, None, description).inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(&repo);
+    })?;
+    entry.home = Some(std::fs::canonicalize(&ctx.cwd).unwrap_or(ctx.cwd.clone()));
+    save(&entry);
+    Ok(entry)
+}
+
+pub(crate) fn inside(ctx: &ToolContext, entry: &Isolated) -> ToolContext {
+    worker_ctx(ctx, entry)
+}
+
+/// The caller's directory in the copy.
+pub(crate) fn place(entry: &Isolated) -> PathBuf {
+    if entry.subdir.is_empty() { entry.path.clone() } else { entry.path.join(&entry.subdir) }
+}
+
+/// Write the copy down as it is now, with `also` even when git ignores it:
+/// the commit.
+pub(crate) fn keep_state(entry: &Isolated, also: Option<&Path>) -> Result<String, String> {
+    if let Some(also) = also.filter(|p| p.starts_with(&entry.path) && p.exists()) {
+        git(&entry.path, &["add", "-f", "--", &also.to_string_lossy()])?;
+    }
+    settle(entry)?;
+    git(&entry.path, &["rev-parse", "HEAD"])
+}
+
+/// Put what `commit` changed about the copied folder into the folder: all of
+/// it or nothing, and only where the folder is still as it was copied. Done
+/// again after half of it, it does the rest.
+pub(crate) fn land(ctx: &ToolContext, entry: &Isolated, commit: &str) -> Result<(), String> {
+    // The copy shows that version again: its files are what lands, as this
+    // system writes them.
+    git(&entry.path, &["checkout", "-q", "--force", "--detach", commit])?;
+    let target = entry.home.as_ref().unwrap_or(&entry.repo);
+    let raw = git(&entry.repo, &["diff", "--raw", "--no-abbrev", "--no-renames", "-z", &entry.base, commit])?;
+    let mut fields = raw.split('\0').filter(|f| !f.is_empty());
+    let mut todo: Vec<(String, bool)> = Vec::new();
+    let mut foreign: Vec<String> = Vec::new();
+    while let (Some(about), Some(rel)) = (fields.next(), fields.next()) {
+        let ids: Vec<&str> = about.split(' ').collect();
+        let (Some(was), Some(new)) = (ids.get(2), ids.get(3)) else { return Err(format!("git diff said: {about}")) };
+        let file = target.join(rel);
+        let now = if file.is_file() { git(&entry.repo, &["hash-object", "--path", rel, &file.to_string_lossy()])? } else { "0".repeat(was.len()) };
+        if now == *new {
+            continue;
+        }
+        if now != *was || file.is_dir() {
+            foreign.push(rel.to_string());
+        }
+        todo.push((rel.to_string(), new.contains(|c| c != '0')));
+    }
+    if !foreign.is_empty() {
+        return Err(format!("somebody or something else changed {} meanwhile.", foreign.join(", ")));
+    }
+    for (rel, stays) in todo {
+        let (from, to) = (entry.path.join(&rel), target.join(&rel));
+        let text = |e: String| format!("{rel} could not be written: {e}.");
+        super::checkpoint_file(ctx, &to).map_err(|e| text(e.to_string()))?;
+        if stays {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&from).map(|m| m.permissions().mode() & 0o7777).ok();
+            let bytes = std::fs::read(&from).map_err(|e| text(e.to_string()))?;
+            crate::durable::write_atomic(&to, &bytes, mode).map_err(|e| text(e.to_string()))?;
+        } else {
+            std::fs::remove_file(&to).map_err(|e| text(e.to_string()))?;
+        }
+        ctx.state.mark_edited(&to);
+        ctx.state.read_files.lock().unwrap().remove(&to);
+    }
+    Ok(())
+}
+
+/// What the copy holds beyond `good` (else beyond what was copied), written
+/// to `patch`: its files, or nothing.
+pub(crate) fn rest(entry: &Isolated, good: Option<&str>, patch: &Path) -> Option<Vec<String>> {
+    // Landed already in part: then the branch holds all of it.
+    if git(&entry.path, &["symbolic-ref", "-q", "HEAD"]).is_ok() {
+        settle(entry).ok()?;
+    }
+    let from = good.unwrap_or(&entry.base);
+    let files: Vec<String> = git(&entry.repo, &["diff", "--name-only", from, &entry.branch]).ok()?.lines().map(str::to_string).collect();
+    if files.is_empty() {
+        return None;
+    }
+    let text = git(&entry.repo, &["diff", "--binary", from, &entry.branch]).ok()?;
+    std::fs::write(patch, format!("{text}\n")).ok()?;
+    Some(files)
+}
+
+/// The copy goes, and the stand-in it was made from.
+pub(crate) fn let_go(entry: &Isolated) {
+    remove(entry);
+    if entry.home.is_some() {
+        let _ = std::fs::remove_dir_all(&entry.repo);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
