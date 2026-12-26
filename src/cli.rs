@@ -203,6 +203,10 @@ pub struct Cli {
     #[arg(long = "max-budget-usd", value_name = "USD", help_heading = H_LIMITS, hide_short_help = true)]
     pub max_budget_usd: Option<f64>,
 
+    /// How long this run may take, e.g. 12m; what is there is told before it ends [default: no limit]
+    #[arg(long = "time-limit", value_name = "TIME", help_heading = H_LIMITS, hide_short_help = true)]
+    pub time_limit: Option<RetryTime>,
+
     /// With -p: how long a request to a failing server is retried, e.g. 90s, 2h or unlimited [default: 10m]
     #[arg(long = "max-retry-time", value_name = "TIME", help_heading = H_LIMITS, hide_short_help = true)]
     pub max_retry_time: Option<RetryTime>,

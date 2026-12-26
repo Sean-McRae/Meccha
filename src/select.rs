@@ -444,7 +444,22 @@ impl Dialog {
                 continue;
             }
             let typing = last_typed.is_some_and(|at| at.elapsed() < TYPING_PAUSE);
+            // A letter held back was the start of a word after all.
+            if let Some(first) = state.early_word(&key, std::time::Instant::now()) {
+                to_draft(&first);
+                to_draft(&key);
+                last_typed = Some(std::time::Instant::now());
+                continue;
+            }
             if spec.guards(opened.elapsed(), guard) && (is_type_ahead(&key) || (typing && crate::input::is_draft_edit(&key))) {
+                // The letter of a row with nothing begun in the prompt is an
+                // answer given too soon, not a message: it is held, and
+                // counts for nothing unless a word follows.
+                let answer = !spec.type_to_edit && matches!(route_key(&key, typing, &spec.hotkeys), Route::Letter(_));
+                if answer && crate::input::draft_is_empty() {
+                    state.early = Some((key, std::time::Instant::now()));
+                    continue;
+                }
                 if !spec.type_to_edit && to_draft(&key) {
                     last_typed = Some(std::time::Instant::now());
                 }
@@ -515,11 +530,13 @@ fn screen_size() -> (usize, usize) {
 struct Painter {
     stage: meccha_stage::Stage,
     color: bool,
+    /// The terminal's size at the last drawing.
+    size: Option<meccha_stage::Size>,
 }
 
 impl Painter {
     fn new(color: bool) -> Self {
-        Self { stage: meccha_stage::Stage::default(), color }
+        Self { stage: meccha_stage::Stage::default(), color, size: None }
     }
 
     fn write(&self, text: &str) {
@@ -530,11 +547,21 @@ impl Painter {
         if crate::bottom::left() {
             return;
         }
+        // Like the prompt, once when the window is still: each drawing on the
+        // way leaves half a question behind. The size can be seen here before
+        // the signal is.
+        let size = crate::bottom::size();
+        if self.size.replace(size).is_some_and(|drawn| drawn != size) {
+            crate::bottom::resized();
+        }
+        if crate::bottom::unsettled() {
+            return;
+        }
         if self.color {
             self.stage.set_canvas(&theme::canvas());
         }
         self.stage.set(meccha_stage::Frame::of(rows));
-        let bytes = self.stage.draw(std::time::Instant::now(), crate::bottom::size());
+        let bytes = self.stage.draw(std::time::Instant::now(), size);
         self.stage.send(&mut std::io::stdout().lock(), &bytes);
     }
 
@@ -564,6 +591,8 @@ struct State {
     voice: Option<Dictation>,
     /// The letter of the focused row, pressed and not yet followed.
     lone: Option<Lone>,
+    /// The letter of a row that came before the question could be read.
+    early: Option<(Key, std::time::Instant)>,
 }
 
 impl State {
@@ -579,7 +608,14 @@ impl State {
             notes: vec![false; n],
             voice: None,
             lone: None,
+            early: None,
         }
+    }
+
+    /// The letter held back, when `key` makes it the start of a word.
+    fn early_word(&mut self, key: &Key, now: std::time::Instant) -> Option<Key> {
+        let (first, at) = self.early.take()?;
+        (typed_text(key).is_some() && *key != first && now.duration_since(at) < LONE_LETTER).then_some(first)
     }
 
     /// The letter of row `index` was pressed: focus it, and wait whether
@@ -599,8 +635,13 @@ impl State {
     /// A key after a row's letter. Text makes both the start of a note:
     /// `Some(None)`, or `Some(Some(letter))` in a dialog without a note,
     /// where they belong to the composer. Any other key is the dialog's, with
-    /// the letter's row in focus: `None`.
+    /// the letter's row in focus: `None`. The same letter again is no word
+    /// but the answer meant, also beside a message half written.
     fn after_letter(&mut self, spec: &SelectSpec, key: &Key) -> Option<Option<Key>> {
+        if let Some(lone) = self.lone.as_mut().filter(|lone| lone.key == *key) {
+            lone.at = Some(std::time::Instant::now() + LONE_LETTER);
+            return Some(None);
+        }
         let lone = self.lone.take()?;
         typed_text(key)?;
         self.focus = lone.back;
@@ -953,7 +994,7 @@ fn spoken_lines(state: &State, index: usize, placeholder: &str, width: usize, co
 /// Typed text with a block cursor, wrapped by characters to `width`.
 /// When empty and focused, the placeholder is shown dim behind the cursor.
 /// `marks` are the spoken words that are still changing or in doubt.
-fn input_lines(
+pub(crate) fn input_lines(
     text: &str,
     cursor: usize,
     focused: bool,
@@ -1363,6 +1404,27 @@ mod tests {
         st.letter(&plain, 1, Key::Char('n'), None);
         assert_eq!(st.after_letter(&plain, &Key::Char('o')), Some(Some(Key::Char('n'))));
         assert_eq!(st.focus, 0);
+    }
+
+    #[test]
+    fn a_letter_pressed_too_soon_or_twice_is_never_a_note() {
+        let now = std::time::Instant::now();
+        let s = SelectSpec::new(vec![Choice::new("Yes"), Choice::new("No").editable("why")], false);
+        let mut st = State::new(&s);
+        st.early = Some((Key::Char('y'), now));
+        assert_eq!(st.early_word(&Key::Char('y'), now), None, "pressed again");
+        assert!(st.early.is_none());
+        st.early = Some((Key::Char('y'), now));
+        assert_eq!(st.early_word(&Key::Char('e'), now), Some(Key::Char('y')), "a word begins");
+        st.early = Some((Key::Char('y'), now));
+        assert_eq!(st.early_word(&Key::Char('e'), now + LONE_LETTER), None, "long past");
+        // Beside a half-written message one letter only marks the row; the
+        // same again answers, and "No" gets no note.
+        st.letter(&s, 0, Key::Char('y'), None);
+        assert!(!st.lone_settled(now + LONE_LETTER * 9));
+        assert_eq!(st.after_letter(&s, &Key::Char('y')), Some(None));
+        assert_eq!((st.focus, st.text(1)), (0, String::new()));
+        assert!(st.lone_settled(std::time::Instant::now() + LONE_LETTER));
     }
 
     #[test]

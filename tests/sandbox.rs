@@ -84,6 +84,29 @@ fn network_off_refuses_internet_sockets_but_not_files() {
     assert!(String::from_utf8_lossy(&off.stderr).to_ascii_lowercase().contains("not permitted"), "{}", String::from_utf8_lossy(&off.stderr));
 }
 
+/// Worker processes share locks and memory through /dev/shm.
+#[test]
+fn programs_that_share_memory_run_and_leave_none_behind() {
+    if !landlock() {
+        return;
+    }
+    let can = Command::new(env!("CARGO_BIN_EXE_meccha")).args(["__sandbox", "can-hold"]).status().unwrap().success();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("pool.py"), "import multiprocessing as m\ndef f(x): return x * x\nif __name__ == '__main__':\n    with m.Pool(2) as p: print(sum(p.map(f, [1, 2, 3])))\n").unwrap();
+    let name = format!("meccha-test-{}", std::process::id());
+    let shared = std::path::Path::new("/dev/shm").join(&name);
+    for (level, network) in [("WorkspaceWrite", "Off"), ("WorkspaceWrite", "On"), ("ReadOnly", "Off")] {
+        let mut p = policy(level, network, &[]);
+        p["own_shm"] = json!(can);
+        let out = run(&p, &format!("echo x > /dev/shm/{name} && cat /dev/shm/{name} && cd {} && {{ ! command -v python3 >/dev/null || python3 pool.py; }}", work.path().display()));
+        assert!(out.status.success(), "{level} {network}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with('x'));
+        assert_eq!(shared.exists(), !can, "what a command shares is its own");
+        let _ = std::fs::remove_file(&shared);
+        assert!(!run(&p, "echo x > /dev/meccha-test").status.success());
+    }
+}
+
 #[test]
 fn a_bad_policy_never_runs_the_command_unsandboxed() {
     let out = Command::new(env!("CARGO_BIN_EXE_meccha")).args(["__sandbox", "{not json", "--", "true"]).output().unwrap();
@@ -111,4 +134,32 @@ fn a_managed_job_is_held_by_the_same_sandbox() {
     assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(std::fs::read_to_string(work.path().join("ok.txt")).unwrap(), "it's a 'quoted' $HOME");
     assert!(!outside.path().join("no.txt").exists());
+}
+
+#[test]
+fn files_that_run_by_themselves_are_read_only_in_a_writable_folder() {
+    let can = Command::new(env!("CARGO_BIN_EXE_meccha")).args(["__sandbox", "can-hold"]).status().unwrap().success();
+    if !landlock() || !can {
+        eprintln!("skipped: no user namespaces here");
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let at = |name: &str| work.path().join(name);
+    std::fs::create_dir_all(at(".git/hooks")).unwrap();
+    std::fs::write(at("MECCHA.md"), "mine").unwrap();
+    std::fs::write(at(".git/config"), "[core]").unwrap();
+    let mut p = policy("WorkspaceWrite", "Off", &[work.path()]);
+    p["held"] = json!([at(".git/hooks"), at(".git/config"), at("MECCHA.md")]);
+    p["pinned"] = json!([at(".git")]);
+    for attempt in [
+        "echo x > MECCHA.md", "echo x > .git/hooks/pre-push", "cp /etc/hostname .git/config", "rm MECCHA.md", "mv MECCHA.md x", "mv .git .old", "rm -rf .git/hooks", "ln -f /etc/hostname MECCHA.md", "umount MECCHA.md",
+        "echo x > /proc/$PPID/root$PWD/MECCHA.md", "python3 -c 'open(\"MECCHA.md\",\"w\")'", "sed -i s/mine/x/ MECCHA.md",
+    ] {
+        let out = run(&p, &format!("cd {} && {attempt}", work.path().display()));
+        assert!(!out.status.success(), "{attempt}");
+        assert_eq!(std::fs::read_to_string(at("MECCHA.md")).unwrap(), "mine", "{attempt}");
+        assert!(at(".git/hooks").is_dir() && std::fs::read_dir(at(".git/hooks")).unwrap().count() == 0, "{attempt}");
+    }
+    let out = run(&p, &format!("cd {} && echo x > other && echo y > .git/index && mkdir .git/refs && cat MECCHA.md && test $(id -u) = {}", work.path().display(), unsafe { libc::getuid() }));
+    assert!(out.status.success() && at("other").exists() && at(".git/refs").exists(), "{}", String::from_utf8_lossy(&out.stderr));
 }

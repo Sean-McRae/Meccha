@@ -39,7 +39,7 @@ pub fn tool_def() -> ToolDef {
 fn originals(ctx: &ToolContext) -> BTreeMap<PathBuf, Option<String>> {
     let checkpoints = ctx.state.checkpoints.lock().unwrap();
     let mut out = BTreeMap::new();
-    for c in checkpoints.iter() {
+    for c in checkpoints.iter().filter(|c| c.lost.is_none()) {
         out.entry(c.path.clone()).or_insert_with(|| if c.existed { c.backup.as_ref().and_then(|b| crate::code::read_to_string(b).ok()) } else { None });
     }
     out
@@ -88,7 +88,11 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                 return ToolOutcome::err("restore needs file_path, count or name.");
             };
             let count = count.clamp(1, 10_000) as usize;
-            let undone: Vec<PathBuf> = ctx.state.checkpoints.lock().unwrap().iter().rev().take(count).map(|c| c.path.clone()).collect();
+            let undone: Vec<PathBuf> = {
+                let list = ctx.state.checkpoints.lock().unwrap();
+                let newest = crate::tools::newest_changes(&list, count);
+                list.iter().rev().take(newest).filter(|c| c.lost.is_none()).map(|c| c.path.clone()).collect()
+            };
             if let Err(err) = super::guard_protected(ctx, "Checkpoint", input, &undone.iter().map(PathBuf::as_path).collect::<Vec<_>>()) {
                 return ToolOutcome::err(err);
             }
@@ -102,7 +106,7 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
 }
 
 fn list(ctx: &ToolContext) -> ToolOutcome {
-    let writes: Vec<(PathBuf, bool)> = ctx.state.checkpoints.lock().unwrap().iter().map(|c| (c.path.clone(), c.existed)).collect();
+    let writes: Vec<(PathBuf, bool)> = ctx.state.checkpoints.lock().unwrap().iter().filter(|c| c.lost.is_none()).map(|c| (c.path.clone(), c.existed)).collect();
     let mut out = String::new();
     if writes.is_empty() {
         out.push_str("No file writes this session.");
@@ -205,7 +209,7 @@ fn snapshot_diff(ctx: &ToolContext, name: &str, file: Option<&PathBuf>) -> ToolO
     let relative = file.map(|p| p.strip_prefix(&ctx.cwd).unwrap_or(p).display().to_string());
     match crate::snapshot::changes_since(&ctx.session_dir, &ctx.cwd, &commit, relative.as_deref()) {
         Ok(text) if text.trim().is_empty() => ToolOutcome::ok(format!("No changes since `{name}`.")),
-        Ok(text) => ToolOutcome::ok(format!("Changes since `{name}`:\n{}", crate::tools::truncate_text(text.trim_end(), 12_000))),
+        Ok(text) => ToolOutcome::ok(format!("Changes since `{name}`:\n{}", text.trim_end())),
         Err(err) => ToolOutcome::err(format!("Could not diff against `{name}`: {err}")),
     }
 }

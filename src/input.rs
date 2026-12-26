@@ -148,6 +148,7 @@ pub fn restore_terminal() {
     }
     crate::oneshot::erase_status();
     if !crate::bottom::plain() {
+        crate::bottom::settle();
         // The prompt goes, so the shell's does not stand under a dead one.
         let mut seq = crate::bottom::leave();
         let erased = !seq.is_empty();
@@ -182,11 +183,25 @@ pub fn in_foreground() -> bool {
 }
 
 /// The line to print when Meccha exits on a signal (the resume hint).
-static EXIT_NOTE: Mutex<Option<String>> = Mutex::new(None);
+static EXIT_NOTE: Mutex<Option<ExitNote>> = Mutex::new(None);
+
+type ExitNote = Box<dyn Fn() -> Option<String> + Send>;
 
 /// Set (or clear) what a signal exit prints after restoring the terminal.
 pub fn set_exit_note(note: Option<String>) {
-    *EXIT_NOTE.lock().unwrap_or_else(|p| p.into_inner()) = note;
+    *EXIT_NOTE.lock().unwrap_or_else(|p| p.into_inner()) = note.map(|note| Box::new(move || Some(note.clone())) as ExitNote);
+}
+
+/// The same, worked out only when the signal comes.
+pub fn owe_on_exit(note: impl Fn() -> Option<String> + Send + 'static) {
+    *EXIT_NOTE.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(note));
+}
+
+/// How to go on, said on stderr when a signal ends the run.
+static EXIT_HINT: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn set_exit_hint(hint: Option<String>) {
+    *EXIT_HINT.lock().unwrap_or_else(|p| p.into_inner()) = hint;
 }
 
 /// An exit signal arrived; the watcher thread is stopping commands.
@@ -222,7 +237,7 @@ extern "C" fn on_resize(signal: libc::c_int) {
 /// it started end too, and the exit code is SIGPIPE's (141).
 pub fn exit_on_broken_pipe() {
     if SIGNAL_PIPE.load(Ordering::SeqCst) < 0 {
-        crate::tools::shell::stop_all_commands();
+        crate::tools::shell::leave_for_good();
         std::process::exit(128 + libc::SIGPIPE);
     }
     on_exit_signal(libc::SIGPIPE);
@@ -302,12 +317,20 @@ fn install_exit_handlers_for(signals: &[libc::c_int]) {
             if n == 1 && byte == libc::SIGWINCH as u8 {
                 crate::bottom::resized();
             } else if n == 1 {
-                crate::tools::shell::stop_all_commands();
+                crate::sessions::save_replies();
+                crate::tools::shell::leave_for_good();
                 restore_terminal();
-                if let Some(note) = EXIT_NOTE.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                let note = EXIT_NOTE.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|note| note());
+                if let Some(note) = note {
                     let mut out = std::io::stdout().lock();
                     let _ = writeln!(out, "{note}");
                     let _ = out.flush();
+                }
+                if let Some(hint) = EXIT_HINT.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                    eprintln!("{hint}");
+                }
+                if let Some(note) = crate::tools::shell::kept_note() {
+                    let _ = writeln!(std::io::stderr(), "{note}");
                 }
                 std::process::exit(128 + byte as i32);
             }
@@ -985,7 +1008,7 @@ impl SessionState {
     /// A line sent while the turn runs. Pastes stay folded while it waits;
     /// they expand when the message reaches the model.
     fn send(&self, message: String) {
-        let after = |message| QUEUED_COMMANDS.lock().unwrap().push(message);
+        let after = |message: String| queue_command(&message);
         if crate::mission::quick_request(&message).is_some() {
             // `/quick …` (`/btw …`): a side request, delivered now.
             self.composer().messages.push_back(message);
@@ -1001,7 +1024,8 @@ impl SessionState {
             // `/mission`, `/inbox` and `/digest` opened over it.
         } else if names_command(&message) || message.starts_with(['!', '#']) {
             // Commands, shell lines and lessons are the person's own, never
-            // sent to the model: they run after the turn.
+            // sent to the model: they run after the turn, or at its next
+            // step ([`take_setup_command`]).
             after(message);
         } else {
             sent(&message);
@@ -1100,9 +1124,37 @@ impl SessionState {
 /// `/command` lines typed during a turn, in order.
 static QUEUED_COMMANDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+static COMMAND_QUEUED: Notify = Notify::const_new();
+
 /// Run `/command` after the turn ends (a held approval from the panel).
 pub fn queue_command(command: &str) {
     QUEUED_COMMANDS.lock().unwrap().push(command.to_string());
+    COMMAND_QUEUED.notify_waiters();
+}
+
+/// The oldest line that sets Meccha up, for a turn that is between two steps.
+pub(crate) fn take_setup_command() -> Option<String> {
+    let mut commands = QUEUED_COMMANDS.lock().unwrap();
+    let at = commands.iter().position(|c| crate::interactive::sets_up(c))?;
+    Some(commands.remove(at))
+}
+
+/// What a waiting line may do has changed: see [`command_waits`].
+pub(crate) fn look_again() {
+    COMMAND_QUEUED.notify_waiters();
+}
+
+/// Until a line waits that `wanted` picks.
+pub(crate) async fn command_waits(wanted: impl Fn(&str) -> bool) {
+    loop {
+        let queued = COMMAND_QUEUED.notified();
+        tokio::pin!(queued);
+        queued.as_mut().enable();
+        if QUEUED_COMMANDS.lock().unwrap().iter().any(|c| wanted(c)) {
+            return;
+        }
+        queued.await;
+    }
 }
 
 /// Drain the `/command` lines typed during the turn, oldest first.

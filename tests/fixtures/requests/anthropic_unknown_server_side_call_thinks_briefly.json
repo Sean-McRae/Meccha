@@ -16,6 +16,11 @@
       "role": "assistant",
       "content": [
         {
+          "type": "thinking",
+          "thinking": "old reasoning",
+          "signature": "sig"
+        },
+        {
           "type": "text",
           "text": "done"
         }
