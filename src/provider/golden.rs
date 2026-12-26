@@ -230,11 +230,13 @@ async fn golden_request_bodies() {
 async fn request_bodies_carry_what_their_profiles_say() {
     let by_name = |name: &str| cases().into_iter().find(|c| c.name == name).unwrap();
     // Unknown Anthropic-style server: sampling set (never a greedy default),
-    // only signed thinking of the current loop, inline reasoning as text.
+    // only signed thinking, inline reasoning as text. That of older loops
+    // stays: taken out at the next prompt, the server reads the whole
+    // session again.
     let body = body_of(&by_name("anthropic_unknown_server")).await;
     assert_eq!((body["temperature"].clone(), body["top_p"].clone()), (json!(0.7), json!(0.95)));
     let sent = body.to_string();
-    assert!(sent.contains("current reasoning") && !sent.contains("old reasoning"), "{sent}");
+    assert!(sent.contains("current reasoning") && sent.contains("old reasoning"), "{sent}");
     assert!(sent.contains("<think>\\nrun it\\n</think>\\n\\nRunning it."), "{sent}");
     assert!(body.get("stream_options").is_none() && body.get("parallel_tool_calls").is_none());
     // A Claude model: configured sampling, one of the exclusive pair.
@@ -242,12 +244,12 @@ async fn request_bodies_carry_what_their_profiles_say() {
     assert_eq!(body["temperature"], json!(0.3));
     assert!(body.get("top_p").is_none(), "{body}");
     // Unknown OpenAI-style server: usage in the stream, parallel calls,
-    // reasoning of the current loop in the field it came in.
+    // reasoning in the field it came in.
     let body = body_of(&by_name("openai_unknown_server")).await;
     assert_eq!(body["stream_options"], json!({"include_usage": true}));
     assert_eq!(body["parallel_tool_calls"], json!(true));
     let messages = body["messages"].as_array().unwrap();
-    assert_eq!(messages[2].get("reasoning_content"), None, "an old loop's reasoning is not replayed");
+    assert_eq!(messages[2]["reasoning_content"], json!("old reasoning"));
     assert_eq!(messages[4]["reasoning_content"], json!("current reasoning"));
     assert_eq!(messages[6]["content"], json!("<think>\nrun it\n</think>\n\nRunning it."));
     // llama.cpp + Qwen3: the model's sampling, every loop's reasoning,

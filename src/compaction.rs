@@ -28,10 +28,14 @@ pub const COMPACTION_CLOSE: &str = "</compaction_request>";
 pub const REHYDRATED_OPEN: &str = "<rehydrated_context>";
 pub const REHYDRATED_CLOSE: &str = "</rehydrated_context>";
 
-/// Requests kept verbatim: the first few (the original task) and the latest.
-const KEEP_FIRST_REQUESTS: usize = 4;
-const KEEP_LAST_REQUESTS: usize = 16;
-const MAX_REQUEST_CHARS: usize = 2_000;
+/// How the polished reading of a request follows the words as typed.
+const READ_AS: &str = "(reworded for you as) ";
+/// Closes the list when messages had to be left out, with how many.
+const LEFT_OUT: &str = " of the person's messages left out here; History(action=\"grep\") finds them";
+/// Stands where the middle of a long message was cut out.
+const CUT: &str = "[… cut here; History(action=\"grep\") finds the rest …]";
+/// The least of a message worth keeping when space is short.
+const LEAST_OF_ONE: usize = 240;
 const MAX_FILES: usize = 80;
 /// Cap on an earlier summary carried into a summary-free fallback.
 const MAX_CARRIED_SUMMARY_CHARS: usize = 12_000;
@@ -67,7 +71,9 @@ pub fn tail_start(messages: &[Message], budget_tokens: usize) -> usize {
 }
 
 fn section<'a>(text: &'a str, heading: &str) -> Option<&'a str> {
-    let start = text.find(heading)? + heading.len();
+    // At the start of a line: the person's own words are indented, so a
+    // heading they wrote is never taken for one of these.
+    let start = text.match_indices(heading).map(|(at, _)| at).find(|at| *at == 0 || text[..*at].ends_with('\n'))? + heading.len();
     let rest = &text[start..];
     // The model-written summary is the last section and may hold `## `
     // headings of its own: it runs to the closing tag.
@@ -108,61 +114,189 @@ pub fn next_compaction_number(messages: &[Message]) -> usize {
         + 1
 }
 
-/// Harness-generated user messages that are not the user's own words.
-fn is_injected(text: &str) -> bool {
-    let t = text.trim_start();
-    t.starts_with('<')
-        || t.starts_with("Stop hook feedback")
-        || t.starts_with("Auto-review findings")
-        || t.starts_with("Your final response did not match")
-        || t.starts_with("Repeated tool call")
-}
-
-/// The user's own requests in `messages`, verbatim (steering included),
-/// following any carried forward by an earlier summary.
+/// What the person said in `messages`, word for word and whole (what they
+/// sent while a turn ran, their answers and their notes on a refused call
+/// too), after what an earlier summary carries. A request that went out
+/// polished has that reading on lines of its own.
 pub fn user_requests(messages: &[Message]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let mut calls: std::collections::HashMap<&str, &str> = Default::default();
     for message in messages {
-        if message.role != "user" {
-            continue;
+        for block in &message.content {
+            match block {
+                Block::ToolUse { id, name, .. } => {
+                    calls.insert(id, name);
+                }
+                Block::ToolResult { tool_use_id, content, .. } => out.extend(said_in_result(calls.get(tool_use_id.as_str()).copied().unwrap_or(""), content)),
+                _ => {}
+            }
         }
         if is_summary(message) {
-            let text = message.text();
-            if let Some(list) = section(&text, REQUESTS_HEADING) {
-                let mut current = String::new();
-                for line in list.lines() {
-                    if let Some(item) = line.strip_prefix("- ") {
-                        if item.starts_with("… ") && item.ends_with("requests omitted") {
-                            continue;
-                        }
-                        if !current.is_empty() {
-                            out.push(std::mem::take(&mut current));
-                        }
-                        current = item.to_string();
-                    } else if line.starts_with("  ") && !current.is_empty() {
-                        current.push('\n');
-                        current.push_str(&line[2..]);
-                    }
-                }
-                if !current.is_empty() {
-                    out.push(current);
-                }
-            }
+            out.extend(carried(&message.text(), REQUESTS_HEADING).into_iter().filter(|item| !item.ends_with(LEFT_OUT) && !(item.starts_with("… ") && item.ends_with("requests omitted"))));
             continue;
         }
-        if message.content.iter().any(|b| matches!(b, Block::ToolResult { .. })) {
-            continue;
-        }
-        let text = message.prompt_text();
-        let text = text.split("\n\n<session_resumed>").next().unwrap_or("").trim();
-        let text = match text.strip_prefix("<steer>").and_then(|t| t.strip_suffix("</steer>")) {
-            Some(steer) => format!("(steering) {}", steer.trim()),
-            None if text.is_empty() || is_injected(text) => continue,
-            None => text.to_string(),
-        };
-        out.push(clip(&text, MAX_REQUEST_CHARS));
+        let Some(said) = message.person_said() else { continue };
+        let said = if message.is_steer() { format!("(steering) {said}") } else { said };
+        out.push(match message.reworded() {
+            Some(reading) => format!("{said}\n{READ_AS}{reading}"),
+            None => said,
+        });
     }
     out
+}
+
+/// The person's words inside a tool result: an answer to a question, or
+/// what they said when they refused a call.
+fn said_in_result(tool: &str, content: &str) -> Option<String> {
+    let said = match tool {
+        "AskUserQuestion" => format!("(answered) {}", content.strip_prefix("User answers:\n")?.trim()),
+        _ if content.starts_with(crate::ui::USER_DENIED_PREFIX) => format!("(refusing {tool}) {}", content.split_once(" The user said: ")?.1.trim()),
+        _ => return None,
+    };
+    Some(said)
+}
+
+/// The items of one of the lists an earlier summary carries.
+fn carried(text: &str, heading: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in section(text, heading).unwrap_or("").lines() {
+        if let Some(item) = line.strip_prefix("- ") {
+            out.push(item.to_string());
+        } else if let Some(last) = out.last_mut() {
+            last.push('\n');
+            last.push_str(line.strip_prefix("  ").unwrap_or(line));
+        }
+    }
+    out
+}
+
+fn item(text: &str) -> String {
+    format!("- {}\n", text.trim_end().replace('\n', "\n  "))
+}
+
+/// What the person said, as it goes into the summary.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Said {
+    pub requests: Vec<String>,
+    /// Messages of theirs no longer in the list, in all compactions.
+    pub left_out: usize,
+}
+
+impl Said {
+    /// What `messages` hold of it, whole.
+    pub fn in_messages(messages: &[Message]) -> Self {
+        let summary = messages.iter().find(|m| is_summary(m)).map(Message::text).unwrap_or_default();
+        let left_out = carried(&summary, REQUESTS_HEADING).iter().filter_map(|item| item.strip_suffix(LEFT_OUT)?.trim_start_matches("… ").parse::<usize>().ok()).sum();
+        Self { requests: user_requests(messages), left_out }
+    }
+
+    /// Fit the requests into `budget` bytes. True when words of theirs had
+    /// to go. The short ones stay whole and the long ones give: polished
+    /// readings go first, then the middle of the longest, then all but the
+    /// last of those that read the same but for a number, then those that
+    /// say the least the others do not.
+    pub fn fit(&mut self, budget: usize) -> bool {
+        let size = |requests: &[String], most: usize| requests.iter().map(|r| r.len().min(most) + 4).sum::<usize>();
+        if size(&self.requests, usize::MAX) <= budget {
+            return false;
+        }
+        for request in self.requests.iter_mut() {
+            if let Some(at) = request.find(&format!("\n{READ_AS}")) {
+                request.truncate(at);
+            }
+        }
+        if size(&self.requests, usize::MAX) <= budget {
+            return false;
+        }
+        if size(&self.requests, LEAST_OF_ONE) > budget {
+            let mut later: std::collections::HashSet<Vec<String>> = Default::default();
+            let before = self.requests.len();
+            let mut kept: Vec<String> = std::mem::take(&mut self.requests).into_iter().rev().filter(|r| later.insert(words_of(r).into_iter().filter(|w| !w.chars().all(char::is_numeric)).collect())).collect();
+            kept.reverse();
+            self.left_out += before - kept.len();
+            self.requests = kept;
+        }
+        if size(&self.requests, LEAST_OF_ONE) > budget {
+            // How much each says that no other does, for its size.
+            let mut count: std::collections::HashMap<String, usize> = Default::default();
+            let words: Vec<std::collections::BTreeSet<String>> = self.requests.iter().map(|r| words_of(r).into_iter().collect()).collect();
+            for word in words.iter().flatten() {
+                *count.entry(word.clone()).or_default() += 1;
+            }
+            let mut order: Vec<(usize, usize)> = words.iter().enumerate().map(|(i, w)| (w.iter().filter(|w| count[*w] == 1).count(), i)).collect();
+            order.sort();
+            let mut used = size(&self.requests, LEAST_OF_ONE);
+            // What came first and what came last stay.
+            let last = self.requests.len() - 1;
+            let mut gone = std::collections::HashSet::new();
+            for (_, i) in order.into_iter().filter(|(_, i)| *i != 0 && *i != last) {
+                if used <= budget {
+                    break;
+                }
+                used -= self.requests[i].len().min(LEAST_OF_ONE) + 4;
+                gone.insert(i);
+            }
+            self.left_out += gone.len();
+            let mut i = 0;
+            self.requests.retain(|_| (!gone.contains(&i), i += 1).0);
+        }
+        // The most each may take so that together they fit.
+        let (mut low, mut high) = (LEAST_OF_ONE, budget.max(LEAST_OF_ONE));
+        while low + 1 < high {
+            let middle = (low + high) / 2;
+            if size(&self.requests, middle) <= budget { low = middle } else { high = middle }
+        }
+        for request in self.requests.iter_mut() {
+            *request = ends_of(request, low);
+        }
+        true
+    }
+
+    fn sections(&self) -> String {
+        let mut out = String::new();
+        if !self.requests.is_empty() {
+            out.push_str(&format!("{REQUESTS_HEADING}\n{}", self.requests.iter().map(|r| item(r)).collect::<String>()));
+            if self.left_out > 0 {
+                out.push_str(&item(&format!("… {}{LEFT_OUT}", self.left_out)));
+            }
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// The bytes of a summary that may be the person's own words: a tenth of
+/// the window.
+pub fn said_budget(context_window: usize) -> usize {
+    (context_window * 4 / 10).clamp(3_000, 100_000)
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn words_of(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// The start and the end of a text, together at most `max` bytes, cut
+/// between words.
+fn ends_of(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let half = max.saturating_sub(CUT.len() + 2) / 2;
+    let (mut head, mut tail) = (half, text.len() - half);
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    // A language without spaces is cut between characters.
+    let head = text[..head].rfind(char::is_whitespace).filter(|at| *at > half * 2 / 3).unwrap_or(head);
+    let tail = text[tail..].find(char::is_whitespace).filter(|at| *at < half / 3).map_or(tail, |at| tail + at);
+    format!("{}\n{CUT}\n{}", text[..head].trim_end(), text[tail..].trim_start())
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -175,41 +309,22 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
-fn request_lines(requests: &[String]) -> String {
-    let mut out = String::new();
-    let skip = requests.len().saturating_sub(KEEP_FIRST_REQUESTS + KEEP_LAST_REQUESTS);
-    for (index, request) in requests.iter().enumerate() {
-        if skip > 0 && index == KEEP_FIRST_REQUESTS {
-            out.push_str(&format!("- … {skip} intermediate requests omitted\n"));
-        }
-        if skip > 0 && index >= KEEP_FIRST_REQUESTS && index < KEEP_FIRST_REQUESTS + skip {
-            continue;
-        }
-        let mut lines = request.lines();
-        out.push_str(&format!("- {}\n", lines.next().unwrap_or("")));
-        for line in lines {
-            out.push_str(&format!("  {line}\n"));
-        }
-    }
-    out
-}
-
 /// The message that replaces compacted history.
 pub fn summary_message(number: usize, requests: &[String], files: &[String], summary: &str) -> Message {
-    summary_message_with(number, requests, files, &[], summary)
+    summary_message_with(number, &Said { requests: requests.to_vec(), ..Default::default() }, "", files, &[], summary)
 }
 
 /// [`summary_message`] with the citable history lines (see
 /// [`history_line`]): which exact messages each compaction covered, kept
-/// by the harness so the ids survive whatever the model writes.
-pub fn summary_message_with(number: usize, requests: &[String], files: &[String], history: &[String], summary: &str) -> Message {
+/// by the harness so the ids survive whatever the model writes. `rules` is
+/// the section of what the person wants kept to (`crate::rules`).
+pub fn summary_message_with(number: usize, said: &Said, rules: &str, files: &[String], history: &[String], summary: &str) -> Message {
     let mut text = format!(
-        "{SUMMARY_OPEN}\nThis summary replaces earlier messages (compaction {number}). Treat it as accurate context. The persisted mission, todos and tasks in the <turn_context> blocks are the source of truth for open work; the most recent messages follow verbatim.\n\n"
+        "{SUMMARY_OPEN}\nThis summary replaces earlier messages (compaction {number}) of this same conversation: what it says was done, you did, and the person saw it. Treat it as accurate context. The persisted mission, todos and tasks in the <turn_context> blocks are the source of truth for open work; the most recent messages follow verbatim.\n\n"
     );
-    if !requests.is_empty() {
-        text.push_str(REQUESTS_HEADING);
-        text.push('\n');
-        text.push_str(&request_lines(requests));
+    text.push_str(&said.sections());
+    if !rules.is_empty() {
+        text.push_str(rules);
         text.push('\n');
     }
     if !files.is_empty() {
@@ -235,9 +350,11 @@ pub fn summary_message_with(number: usize, requests: &[String], files: &[String]
     }
     text.push_str(SUMMARY_HEADING);
     text.push('\n');
-    text.push_str(summary.trim());
+    let summary = summary.trim();
+    // Some models write the heading themselves.
+    text.push_str(summary.strip_prefix(SUMMARY_HEADING).filter(|rest| rest.starts_with('\n')).unwrap_or(summary).trim_start());
     text.push_str(&format!("\n{SUMMARY_CLOSE}"));
-    Message::user_text(text)
+    Message::from_meccha(text)
 }
 
 /// Transcript of the part being compacted, with an earlier summary reduced
@@ -529,7 +646,7 @@ pub fn summary_char_budget(prefix_chars: usize) -> usize {
 /// The instruction appended (as the final user text) to the unchanged
 /// history for a summary request that shares the prompt cache with normal
 /// turns: same system prompt, same tools, same messages, plus this.
-pub fn compaction_instruction(state_block: &str, tier: Tier, budget_chars: usize) -> String {
+pub fn compaction_instruction(state_block: &str, tier: Tier, budget_chars: usize, rules: Option<&str>) -> String {
     let words = (budget_chars / 6).max(150);
     let mut out = format!("{COMPACTION_OPEN}\nThe conversation above is about to be compacted. Do not continue the task and do not call any tools: write the handoff summary now.\n\n{SUMMARIZER_SYSTEM}\n\n{}", crate::shift::HANDOFF_RULES);
     if !state_block.trim().is_empty() {
@@ -542,6 +659,9 @@ pub fn compaction_instruction(state_block: &str, tier: Tier, budget_chars: usize
             "\n\nThe previous attempt was too long or empty. Use terse bullet points only, about half the length: at most {} words.",
             words / 2
         )),
+    }
+    if let Some(rules) = rules {
+        out.push_str(&format!("\n\n{rules}\n"));
     }
     out.push_str("\nReply with the summary only, as plain Markdown.\n");
     out.push_str(COMPACTION_CLOSE);
@@ -783,6 +903,52 @@ mod tests {
         assert!(start > 1 && start < messages.len());
         // Nothing fits: empty tail.
         assert_eq!(tail_start(&messages, 10), messages.len());
+    }
+
+    /// Many rounds of compaction, as the agent does them.
+    fn squeeze(messages: Vec<Message>, budget: usize, rounds: usize) -> String {
+        let mut messages = messages;
+        for round in 1..=rounds {
+            let mut said = Said::in_messages(&messages);
+            said.fit(budget);
+            messages = vec![summary_message_with(round, &said, "", &[], &[], "Work is under way."), Message::from_person(format!("go on with part {round}"), format!("go on with part {round}"))];
+        }
+        messages[0].text()
+    }
+
+    fn typed(text: &str) -> Message {
+        Message::from_person(text, text)
+    }
+
+    #[test]
+    fn a_rule_survives_many_compactions_wherever_it_was_said() {
+        let filler = |i: usize| typed(&format!("Please also look at chapter {i} and tell me whether the tone of {} fits.", ["the opening", "the talk by the river", "the letter", "the last scene"][i % 4]));
+        let mut messages: Vec<Message> = (0..44).map(filler).collect();
+        messages[7] = typed("By the way, prices are always net, and zebra.txt stays as it is.");
+        messages[20] = typed("<h1>Shop</h1>\nThis heading must stay purple.");
+        let mut paste = "a line of the pasted log that says nothing much\n".repeat(600);
+        paste.push_str("And never write to the archive folder.");
+        messages[30] = typed(&paste);
+        let kept = squeeze(messages, 8_000, 12);
+        for rule in ["prices are always net, and zebra.txt stays as it is", "This heading must stay purple", "never write to the archive folder"] {
+            assert!(kept.contains(rule), "{rule}: {kept}");
+        }
+        assert!(kept.len() < 10_000, "{}", kept.len());
+    }
+
+    #[test]
+    fn the_words_typed_stay_beside_the_polished_reading() {
+        let (typed, precise) = ("mak bakery page!! hours too, NO popups", "Build a bakery page with opening hours.");
+        let mut asked = Message::from_person(typed, typed);
+        asked.content.push(Block::Text { text: crate::polish::reading_block(precise) });
+        // As logs up to 0.15 have it.
+        let mut old = Message::user_text(precise);
+        old.content.push(Block::Text { text: format!("<original_message>\n{typed}\n</original_message>\nThe message above was rewritten.") });
+        for asked in [asked, old] {
+            assert_eq!(asked.prompt_shown().as_deref(), Some(typed));
+            let kept = squeeze(vec![asked, Message::assistant_text("done")], 8_000, 5);
+            assert!(kept.contains(&format!("{typed}\n  {READ_AS}{precise}")), "{kept}");
+        }
     }
 
     #[test]

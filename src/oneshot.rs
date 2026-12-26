@@ -54,13 +54,21 @@ pub async fn run_turn(agent: &mut Agent, prompt: &str, opts: RenderOptions, no_c
     let changes_before = agent.state.checkpoints.lock().unwrap().len();
     let (tx, rx) = unbounded_channel();
     let (forward_tx, forward_rx) = unbounded_channel();
+    let text = opts.format == OutputFormat::Text && agent.output_schema.is_none();
+    if text {
+        // A run that is ended in the middle still says what it leaves.
+        let (cwd, since) = (agent.runtime.cwd.clone(), std::time::SystemTime::now());
+        crate::input::set_exit_report(Some(Box::new(move || crate::render::sanitize(&crate::clock::cut_short(&cwd, since)))));
+    }
     // What must match a schema is not known to match before the end.
-    let note = agent.output_schema.is_none().then(|| (opts.format, agent.session_id.clone()));
+    let owed = agent.output_schema.is_none().then(|| Owed { format: opts.format, session: agent.session_id.clone(), cwd: agent.runtime.cwd.clone(), said: None, newer: String::new() });
     let render = tokio::spawn(render_events(forward_rx, opts));
-    let present = tokio::spawn(present(rx, forward_tx, show, note));
+    crate::input::set_exit_hint(continue_command(agent).map(|command| format!("Stopped. What was done and said so far is kept: `{command}` goes on from there.")));
+    let present = tokio::spawn(present(rx, forward_tx, show, owed));
     let maybe_tx = Some(tx);
     let result = agent.run_turn(prompt, &maybe_tx).await;
     crate::input::hold_if_exiting().await;
+    crate::input::set_exit_report(None);
     drop(maybe_tx);
     let _ = present.await;
     let _ = render.await;
@@ -98,14 +106,17 @@ struct Status {
     running: usize,
     /// A wait before the next attempt: why, until when, which attempt.
     retry: Option<(String, Instant, u32)>,
+    /// When something last came.
+    heard: Instant,
 }
 
 impl Status {
     fn new() -> Self {
-        Self { started: Instant::now(), doing: "Working".to_string(), running: 0, retry: None }
+        Self { started: Instant::now(), doing: "Working".to_string(), running: 0, retry: None, heard: Instant::now() }
     }
 
     fn note(&mut self, event: &AgentEvent) {
+        self.heard = Instant::now();
         match event {
             AgentEvent::Retrying { attempt, delay_ms, reason, discarded_partial, .. } => {
                 let cut = if *discarded_partial { " mid-reply" } else { "" };
@@ -134,41 +145,74 @@ impl Status {
                 let left = until.saturating_duration_since(now).as_millis().div_ceil(1000) as u64;
                 format!("{} · {elapsed}", crate::render::retry_status_text(reason, Some(left), *attempt, false))
             }
+            None if self.running == 0 && now.duration_since(self.heard) >= crate::render::LONG_SILENCE => {
+                format!("Nothing from the model for {} · {elapsed}", crate::render::short_elapsed(now.duration_since(self.heard).as_secs()))
+            }
             None => format!("{} · {elapsed}", self.doing),
         }
     }
 }
 
-/// A run stopped while a last check still goes on prints the answer it
-/// already has instead of nothing, in the form that was asked for.
-fn note_answer(event: &AgentEvent, format: OutputFormat, session: &str) {
-    if let Some(note) = noted(event, format, session) {
-        crate::input::set_exit_note(note);
-    }
+/// What a run that is stopped still owes: the answer that is there, in the
+/// form that was asked for, and which files are newer than it.
+struct Owed {
+    format: OutputFormat,
+    session: String,
+    cwd: PathBuf,
+    said: Option<crate::last_word::Said>,
+    /// Said after a tool was used, a text may speak of older files.
+    newer: String,
 }
 
-/// `Some(None)` when nothing is owed any more.
-fn noted(event: &AgentEvent, format: OutputFormat, session: &str) -> Option<Option<String>> {
-    match event {
-        AgentEvent::AssistantMessage(message) => {
-            let calls = message.content.iter().any(|b| matches!(b, crate::provider::Block::ToolUse { .. }));
-            let said: Vec<&str> = message.content.iter().filter_map(|b| match b {
-                crate::provider::Block::Text { text } => Some(text.as_str()),
-                _ => None,
-            }).collect();
-            let said = said.join("");
-            if calls || said.trim().is_empty() || crate::witness::stands(&said) {
-                return None;
-            }
-            if format == OutputFormat::Text {
-                return Some(Some(crate::render::sanitize(&said)));
-            }
-            let mut result = TurnResult::new(session, "success", false);
-            result.result = said;
-            Some(serde_json::to_string(&result).ok())
+impl Owed {
+    /// A reply as far as it got, for when it is stopped in the middle.
+    fn note_partial(&self, event: &AgentEvent) {
+        match event {
+            AgentEvent::TextDelta(text) if self.format == OutputFormat::Text => crate::input::add_exit_partial(text),
+            AgentEvent::Retrying { .. } | AgentEvent::AssistantMessage(_) => crate::input::clear_exit_partial(),
+            _ => {}
         }
-        AgentEvent::Result(_) => Some(None),
-        _ => None,
+    }
+
+    /// Whether what is owed is another than before.
+    fn hear(&mut self, event: &AgentEvent) -> bool {
+        match event {
+            AgentEvent::AssistantMessage(message) => {
+                let calls = message.content.iter().any(|b| matches!(b, crate::provider::Block::ToolUse { .. }));
+                let text = message.text();
+                if calls || text.trim().is_empty() || crate::last_word::stands(&text) {
+                    return false;
+                }
+                let all = self.said.as_ref().map_or(text.clone(), |said| said.then(&text, None));
+                self.said = crate::last_word::Said::meanwhile(all);
+                self.newer.clear();
+                true
+            }
+            AgentEvent::ToolResult { .. } => {
+                let newer = self.said.as_ref().map(|said| said.changed(&self.cwd)).unwrap_or_default();
+                let another = newer != self.newer;
+                self.newer = newer;
+                another
+            }
+            AgentEvent::Result(_) => {
+                self.said = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn note(&self) -> Option<String> {
+        let mut text = self.said.as_ref()?.text.trim_end().to_string();
+        if !self.newer.is_empty() {
+            text.push_str(&format!("\n\n[The run was stopped while work went on. {}]", self.newer.trim_end()));
+        }
+        if self.format == OutputFormat::Text {
+            return Some(crate::render::sanitize(&text));
+        }
+        let mut result = TurnResult::new(&self.session, "success", false);
+        result.result = text;
+        serde_json::to_string(&result).ok()
     }
 }
 
@@ -177,7 +221,7 @@ const QUIET_START: Duration = Duration::from_millis(1200);
 
 /// Pass the run's events on to the plain renderer, keeping the status line
 /// on stderr and showing the outcome for a person where one is reading.
-async fn present(mut rx: UnboundedReceiver<AgentEvent>, forward: UnboundedSender<AgentEvent>, show: Show, note: Option<(OutputFormat, String)>) {
+async fn present(mut rx: UnboundedReceiver<AgentEvent>, forward: UnboundedSender<AgentEvent>, show: Show, mut owed: Option<Owed>) {
     let mut status = Status::new();
     let mut done = false;
     // Without color the glyph is still, so a second is often enough.
@@ -190,8 +234,14 @@ async fn present(mut rx: UnboundedReceiver<AgentEvent>, forward: UnboundedSender
                 if show.status {
                     status.note(&event);
                 }
-                if let Some((format, session)) = &note {
-                    note_answer(&event, *format, session);
+                if matches!(event, AgentEvent::Result(_)) {
+                    crate::input::set_exit_hint(None);
+                }
+                if let Some(owed) = &mut owed {
+                    owed.note_partial(&event);
+                    if owed.hear(&event) {
+                        crate::input::set_exit_note(owed.note());
+                    }
                 }
                 let event = match event {
                     // The status line counts the wait down instead.
@@ -269,7 +319,7 @@ struct Changed {
 fn changed_files(agent: &Agent, before: usize) -> Vec<Changed> {
     let checkpoints = agent.state.checkpoints.lock().unwrap();
     let mut out: Vec<Changed> = Vec::new();
-    for c in checkpoints.iter().skip(before) {
+    for c in checkpoints.iter().skip(before).filter(|c| c.lost.is_none()) {
         if out.iter().any(|f| f.path == c.path) {
             continue; // the first copy is what the file was
         }
@@ -389,17 +439,26 @@ fn denial_notice(denials: &[crate::permissions::Denial], mode: crate::config::Pe
 mod tests {
     use super::*;
 
-    /// Time ends while the answer is being checked: it is printed all the
-    /// same, and the talk with the check never takes its place.
+    /// Time ends while the work goes on: the answer that is there is printed
+    /// all the same, and says when files are newer than it.
     #[test]
     fn an_answer_that_is_there_is_owed_until_the_run_is_over() {
         let said = |text: &str| AgentEvent::AssistantMessage(crate::provider::Message::assistant_blocks(vec![crate::provider::Block::Text { text: text.into() }]));
-        assert_eq!(noted(&said("The seat bug is fixed."), OutputFormat::Text, "s"), Some(Some("The seat bug is fixed.".into())));
-        assert_eq!(noted(&said("OK"), OutputFormat::Text, "s"), None);
-        let json: serde_json::Value = serde_json::from_str(&noted(&said("Fixed."), OutputFormat::Json, "s").unwrap().unwrap()).unwrap();
+        let done = || AgentEvent::ToolResult { tool_use_id: "1".into(), name: "Write".into(), output: String::new(), is_error: false };
+        let dir = tempfile::tempdir().unwrap();
+        let owed = |format| Owed { format, session: "s".into(), cwd: dir.path().into(), said: None, newer: String::new() };
+        let mut run = owed(OutputFormat::Text);
+        assert!(run.hear(&said("The song is 60 seconds long.")) && !run.hear(&said("OK")) && !run.hear(&done()));
+        assert_eq!(run.note().as_deref(), Some("The song is 60 seconds long."));
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(dir.path().join("song.wav"), "x").unwrap();
+        assert!(run.hear(&done()));
+        assert!(run.note().unwrap().ends_with("may not fit any more: song.wav.]"), "{:?}", run.note());
+        assert!(run.hear(&AgentEvent::Result(TurnResult::new("s", "success", false))) && run.note().is_none());
+        let mut run = owed(OutputFormat::Json);
+        run.hear(&said("Fixed."));
+        let json: serde_json::Value = serde_json::from_str(&run.note().unwrap()).unwrap();
         assert_eq!((json["result"].as_str(), json["is_error"].as_bool()), (Some("Fixed."), Some(false)));
-        let result = TurnResult::new("s", "success", false);
-        assert_eq!(noted(&AgentEvent::Result(result), OutputFormat::Text, "s"), Some(None));
     }
     use crate::permissions::Denial;
     use serde_json::json;
@@ -436,6 +495,7 @@ mod tests {
         status.note(&start("1", "Edit", json!({"file_path": "src/app.py"})));
         let at = status.started + Duration::from_secs(6);
         assert_eq!(status.text(at), "Editing app.py · 6s");
+        assert_eq!(Status::new().text(Instant::now() + Duration::from_millis(70_300)), "Nothing from the model for 1m 10s · 1m 10s");
         status.note(&AgentEvent::ToolResult { tool_use_id: "1".into(), name: "Edit".into(), output: String::new(), is_error: false });
         assert_eq!(status.text(at), "Working · 6s");
         status.note(&AgentEvent::Retrying { attempt: 3, max_retries: None, delay_ms: 3000, reason: "Server error 500".into(), error: String::new(), status: Some(500), discarded_partial: false });

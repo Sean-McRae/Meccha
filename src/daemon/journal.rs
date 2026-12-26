@@ -224,7 +224,7 @@ pub async fn recover(ctx: &ToolContext, messages: &mut [Message]) -> Vec<String>
     for message in messages.iter_mut() {
         for block in message.content.iter_mut() {
             let Block::ToolResult { tool_use_id, content, is_error } = block else { continue };
-            if content != crate::sessions::DANGLING_RESULT || finished.contains(tool_use_id.as_str()) {
+            if !content.starts_with(crate::sessions::DANGLING_RESULT) || finished.contains(tool_use_id.as_str()) {
                 continue;
             }
             let Some((tool, input)) = calls.get(tool_use_id.as_str()).cloned() else { continue };
@@ -242,7 +242,8 @@ pub async fn recover(ctx: &ToolContext, messages: &mut [Message]) -> Vec<String>
                     Some(text) => (text, false),
                     None => (INTERRUPTED_UNKNOWN.to_string(), true),
                 },
-                Recovery::Unknown => (INTERRUPTED_UNKNOWN.to_string(), true),
+                // With what is known of a command: whether it still runs.
+                Recovery::Unknown => (format!("{INTERRUPTED_UNKNOWN}{}", content.strip_prefix(crate::sessions::DANGLING_RESULT).unwrap_or("")), true),
             };
             report.push(format!("{tool} {tool_use_id}: {recovery:?}"));
             *content = text;

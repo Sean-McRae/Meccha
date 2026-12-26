@@ -209,12 +209,12 @@ pub fn settle(state: &crate::tools::AppState, runtime: &Runtime, session: &str, 
 
 pub(super) fn append(root: &Path, turn: &Turn) {
     if let Ok(line) = serde_json::to_string(turn) {
-        let _ = super::append_line(&root.join(FILE), &line);
+        let _ = super::append_line(&super::own::books(root).join(FILE), &line);
     }
 }
 
 pub fn turns(root: &Path) -> Vec<Turn> {
-    super::read(&root.join(FILE)).map(|t| t.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()).unwrap_or_default()
+    super::read(&super::own::books(root).join(FILE)).map(|t| t.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()).unwrap_or_default()
 }
 
 /// What followed an entry, and the project's other turns to compare with.

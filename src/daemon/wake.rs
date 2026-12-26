@@ -672,6 +672,9 @@ async fn wait_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                 Err(_) => return ToolOutcome::err("The wait's check failed to run."),
             }
         }
+        if crate::agent::person_waits(ctx) {
+            return ToolOutcome::ok(format!("Stopped waiting ({what}): the person wrote to you, and it follows. Call Wait again if it still matters."));
+        }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
 }
