@@ -8533,6 +8533,43 @@ pub(crate) mod tests {
         feed.join().unwrap();
     }
 
+    #[tokio::test]
+    async fn files_looked_at_side_by_side_keep_their_order_and_a_write_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = agent_with(dir.path(), "http://127.0.0.1:9", 100_000, |_| {});
+        // The first takes longest by far.
+        image::RgbImage::from_fn(1_600, 1_200, |x, y| image::Rgb([(x ^ y) as u8, (x / 7) as u8, (y * 3) as u8])).save(dir.path().join("slow.png")).unwrap();
+        for name in ["old", "note"] {
+            std::fs::write(dir.path().join(format!("{name}.txt")), format!("{name} words\n")).unwrap();
+        }
+        let read = |name: &str| ("Read", json!({"file_path": name}), !name.starts_with("missing"));
+        let asked = [
+            read("slow.png"),
+            read("missing.txt"),
+            read("old.txt"),
+            ("Grep", json!({"pattern": "words", "path": "note.txt", "output_mode": "content"}), true),
+            ("Write", json!({"file_path": "old.txt", "content": "new words\n"}), true),
+            read("old.txt"),
+            read("note.txt"),
+        ];
+        let calls: Vec<_> = asked.iter().enumerate().map(|(at, (name, input, _))| (at.to_string(), name.to_string(), input.clone())).collect();
+        let (blocks, stopped) = agent.run_tool_batch(&None, &calls).await;
+        assert!(!stopped);
+        let results: Vec<(&str, &str, bool)> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::ToolResult { tool_use_id, content, is_error } => Some((tool_use_id.as_str(), content.as_str(), !is_error)),
+                _ => None,
+            })
+            .collect();
+        let expected = ["slow.png", "missing.txt", "old words", "note", "", "new words", "note words"];
+        assert_eq!(results.len(), calls.len());
+        for (at, (id, content, went_well)) in results.iter().enumerate() {
+            assert!(*id == at.to_string() && content.contains(expected[at]) && *went_well == asked[at].2, "{at}: {content}");
+        }
+        assert!(!results[2].1.contains("new words"), "a look before the write sees what was there");
+    }
+
     #[test]
     fn tool_scoping_matches_mcp_server_patterns() {
         assert!(tool_scope_matches("mcp__mock__*", "mcp__mock__echo"));

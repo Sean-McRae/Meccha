@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/browser", "crates/compare", "crates/instrument", "crates/office", "crates/paint", "crates/plugins", "crates/stage", "crates/sys", "crates/things", "crates/voice", "crates/watch"]
-default-members = [".", "crates/browser", "crates/compare", "crates/instrument", "crates/office", "crates/paint", "crates/plugins", "crates/stage", "crates/sys", "crates/things", "crates/voice", "crates/watch"]
+members = ["crates/browser", "crates/compare", "crates/instrument", "crates/office", "crates/paint", "crates/pixels", "crates/plugins", "crates/stage", "crates/sys", "crates/things", "crates/voice", "crates/watch"]
+default-members = [".", "crates/browser", "crates/compare", "crates/instrument", "crates/office", "crates/paint", "crates/pixels", "crates/plugins", "crates/stage", "crates/sys", "crates/things", "crates/voice", "crates/watch"]
 # Worktrees kept inside the checkout are checkouts of their own.
 exclude = [".claude", ".meccha"]
 
@@ -40,6 +40,7 @@ meccha-compare = { path = "crates/compare" }
 meccha-instrument = { path = "crates/instrument" }
 meccha-office = { path = "crates/office" }
 meccha-paint = { path = "crates/paint" }
+meccha-pixels = { path = "crates/pixels" }
 meccha-plugins = { path = "crates/plugins" }
 meccha-stage = { path = "crates/stage" }
 meccha-sys = { path = "crates/sys" }
@@ -114,6 +115,22 @@ meccha-browser = { path = "crates/browser", features = ["testkit"] }
 opt-level = 2
 
 [profile.dev.package.meccha-paint]
+opt-level = 2
+
+[profile.dev.package.meccha-pixels]
+opt-level = 2
+
+# What reads and packs PNG and JPEG files under it.
+[profile.dev.package.png]
+opt-level = 2
+
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+
+[profile.dev.package.fdeflate]
+opt-level = 2
+
+[profile.dev.package.zune-jpeg]
 opt-level = 2
 
 [profile.dev.package.meccha-things]

@@ -2,6 +2,13 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+### Speed
+- Looking at a picture costs less time. Its pixels are read once, the ways to send it are tried side by side, and the best PNG is only finished where it can still win. What the model sees is the same.
+- Several files looked at or searched in one answer are looked at side by side; before, each waited for the one before it.
+- When older pictures of a long talk are made smaller, that is done for all of them at once. A picture looked at a second time is not worked out again.
+
 ## v0.19.0 (2026-12-26)
 
 ### Skills

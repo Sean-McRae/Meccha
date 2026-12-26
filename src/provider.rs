@@ -491,6 +491,8 @@ fn drop_older_images(messages: &mut [Message], tokens: usize, keep: &Keep, small
     let Staying { first, sights, cost } = staying(messages, tokens, keep, small);
     let last = last_with_pictures(messages);
     let (mut at, newest) = (0, messages.len().saturating_sub(1));
+    // After hours they are dozens: made side by side, then put in place.
+    let mut ready = crate::tools::picture::smaller_all(older_ones(messages, first, last), small, cost).into_iter();
     for (index, message) in messages.iter_mut().enumerate() {
         let mut kept: Vec<Block> = Vec::with_capacity(message.content.len());
         // Where the result stands that the next pictures belong to: one may
@@ -514,7 +516,7 @@ fn drop_older_images(messages: &mut [Message], tokens: usize, keep: &Keep, small
             }
             let before = block_size(&block);
             if at > first {
-                block = crate::tools::picture::smaller(block, small, cost);
+                block = ready.next().unwrap_or(block);
             }
             let (Block::Image { source, .. }, Some(Block::ToolResult { content, .. })) = (&block, kept.get_mut(place)) else { continue };
             if at <= first {
@@ -535,6 +537,26 @@ fn drop_older_images(messages: &mut [Message], tokens: usize, keep: &Keep, small
         }
         message.content = kept;
     }
+}
+
+/// The pictures from the `first` that stays on that came with a result, but
+/// for those of the `last` message that has some.
+fn older_ones(messages: &[Message], first: usize, last: Option<usize>) -> Vec<Block> {
+    let (mut at, mut older) = (0, Vec::new());
+    for (index, message) in messages.iter().enumerate() {
+        let mut result = false;
+        for block in &message.content {
+            if !matches!(block, Block::Image { .. }) {
+                result = matches!(block, Block::ToolResult { .. });
+                continue;
+            }
+            at += 1;
+            if result && at > first && Some(index) != last {
+                older.push(block.clone());
+            }
+        }
+    }
+    older
 }
 
 const LOOK_AGAIN: &str = "For its details, look again.]";

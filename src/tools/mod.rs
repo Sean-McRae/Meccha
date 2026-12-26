@@ -1215,6 +1215,13 @@ async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> T
     outcome
 }
 
+/// A look at files, on a thread of its own: those of one answer go side by
+/// side, and the screen goes on meanwhile.
+async fn aside(ctx: &ToolContext, value: Value, look: fn(&ToolContext, &Value) -> ToolOutcome) -> ToolOutcome {
+    let ctx = ctx.clone();
+    tokio::task::spawn_blocking(move || look(&ctx, &value)).await.unwrap_or_else(|why| ToolOutcome::err(format!("The look at it broke off: {why}")))
+}
+
 async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutcome {
     let value = value.clone();
     // A specialist's or task's file scope (organizations only; a map lookup
@@ -1232,7 +1239,7 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
             Some(path) if pages::reads(&path) => pages::open(ctx, &path, &value).await,
             // Asked for by line, one that is text is read as text.
             Some(path) if solid::reads(&path) && value["offset"].is_null() && value["limit"].is_null() => solid::open(ctx, &path, &value).await,
-            _ => fs_tools::read_file(ctx, &value),
+            _ => aside(ctx, value, fs_tools::read_file).await,
         },
         "MemorySearch" => crate::memory::tool::memory_search(ctx, &value),
         "Memory" => crate::memory::tool::memory_tool(ctx, &value),
@@ -1241,8 +1248,8 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "FieldNotes" => crate::fieldnotes::run(ctx, &value),
         // With post-edit checks (placeholders, whitespace, format, diagnostics).
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => crate::code::checks::edit_tool(ctx, name, &value).await,
-        "Glob" => fs_tools::glob_files(ctx, &value),
-        "Grep" => fs_tools::grep_files(ctx, &value),
+        "Glob" => aside(ctx, value, fs_tools::glob_files).await,
+        "Grep" => aside(ctx, value, fs_tools::grep_files).await,
         // `apply_patch <<'EOF'` from models trained on the shell form.
         "Bash" if value.get("command").and_then(|v| v.as_str()).and_then(crate::code::patch::from_shell_command).is_some() => {
             crate::code::patch::apply(ctx, value["command"].as_str().unwrap_or("")).await
@@ -2565,6 +2572,27 @@ pub(crate) mod tests {
         for absent in ["background", "worktree"] {
             assert!(!props.contains_key(absent), "unexpected Agent property {absent}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_look_at_a_file_leaves_the_others_of_one_answer_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        // On this one thread: the look ends only once the other has gone on.
+        static WENT_ON: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+        static TOLD: std::sync::Condvar = std::sync::Condvar::new();
+        let look = aside(&ctx, json!({}), |_, _| {
+            let waited = TOLD.wait_timeout_while(WENT_ON.lock().unwrap(), std::time::Duration::from_secs(20), |on| !*on).unwrap();
+            ToolOutcome::ok(if waited.1.timed_out() { "alone" } else { "beside" })
+        });
+        let other = async {
+            *WENT_ON.lock().unwrap() = true;
+            TOLD.notify_all();
+        };
+        assert_eq!(tokio::join!(look, other).0.output, "beside");
+        // One that breaks says so and takes nothing with it.
+        let broken = aside(&ctx, json!({}), |_, _| panic!("a broken file")).await;
+        assert!(broken.is_error && broken.output.contains("broke off"), "{}", broken.output);
     }
 
     #[tokio::test]
