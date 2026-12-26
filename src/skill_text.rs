@@ -127,7 +127,7 @@ async fn run(ctx: &ToolContext, command: &str) -> String {
 
 /// The text with everything in its place, after `fill` put the arguments in.
 async fn whole(ctx: &ToolContext, body: &str, fill: impl Fn(&str) -> String) -> String {
-    let session = |text: &str| text.replace("${CLAUDE_SESSION_ID}", &ctx.session_id).replace("${CLAUDE_PROJECT_DIR}", &ctx.cwd.to_string_lossy());
+    let session = |text: &str| text.replace("${CLAUDE_SESSION_ID}", &ctx.session_id).replace("${CLAUDE_PROJECT_DIR}", &meccha_sys::path::shown(&ctx.cwd));
     let mut out = String::new();
     for part in parts(body) {
         match part {
@@ -150,10 +150,10 @@ pub fn unopened(skill: &Skill) -> String {
 fn whereabouts(base: &Path, plugin: Option<&PluginPart>) -> String {
     let other = plugin.filter(|p| p.root != base).map(|p| match p.home {
         // Its scripts write next to themselves: in the plugin that would be lost.
-        Some(home) => format!("Plugin directory: {0}. It was made to stand inside a project: before you follow a step that names {home}/, copy it to where the work is, once (cp -rn {0}/{home} .)\n", p.root.display()),
-        None => format!("Plugin directory: {} (a path that is not in the base directory is here)\n", p.root.display()),
+        Some(home) => format!("Plugin directory: {0}. It was made to stand inside a project: before you follow a step that names {home}/, copy it to where the work is, once (cp -rn {0}/{home} .)\n", meccha_sys::path::shown(&p.root)),
+        None => format!("Plugin directory: {} (a path that is not in the base directory is here)\n", meccha_sys::path::shown(&p.root)),
     }).unwrap_or_default();
-    format!("Base directory: {}\n{other}", base.display())
+    format!("Base directory: {}\n{other}", meccha_sys::path::shown(base))
 }
 
 /// The `Skill` tool's answer, and what `/name` sends.

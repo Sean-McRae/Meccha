@@ -54,6 +54,7 @@ pub mod fetch;
 pub mod files;
 pub mod har;
 pub mod permissions;
+pub mod refused;
 pub mod security;
 
 use super::cdp::CdpError;

@@ -12,6 +12,7 @@
 
 use super::color::{parse_hex, to_hex, Rgb};
 use crate::voice::env::var;
+use meccha_sys::term::{self, Ready};
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
@@ -31,7 +32,7 @@ const REST: Duration = Duration::from_millis(75);
 static ANSWERED: Mutex<Option<Rgb>> = Mutex::new(None);
 static LISTENER: Mutex<Option<std::thread::JoinHandle<Vec<u8>>>> = Mutex::new(None);
 static STOP: AtomicBool = AtomicBool::new(false);
-static ORIGINAL: Mutex<Option<libc::termios>> = Mutex::new(None);
+static ORIGINAL: Mutex<Option<term::Mode>> = Mutex::new(None);
 static TYPED: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 /// The terminal's background: its answer, or the one it gave last time.
@@ -93,20 +94,12 @@ fn begin() {
     if matches!(var("TERM").as_deref(), None | Some("dumb" | "linux")) {
         return;
     }
-    let mut original: libc::termios = unsafe { std::mem::zeroed() };
-    // SAFETY: plain termios calls on stdin with a valid struct.
-    if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut original) } != 0 {
-        return;
-    }
+    let Some(original) = term::mode() else { return };
     // In the background another program owns the keyboard.
-    if unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) != libc::getpgrp() } {
+    if !term::in_foreground() {
         return;
     }
-    let mut listening = original;
-    listening.c_lflag &= !(libc::ICANON | libc::ECHO);
-    listening.c_cc[libc::VMIN] = 1;
-    listening.c_cc[libc::VTIME] = 0;
-    if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &listening) } != 0 {
+    if !original.listening().set() {
         return;
     }
     STOP.store(false, Ordering::SeqCst);
@@ -114,14 +107,12 @@ fn begin() {
     put_question(&format!("{QUESTION}{LAST_WORD}"));
     let listener = std::thread::Builder::new().name("meccha-backdrop".into()).spawn(move || {
         let typed = listen();
-        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &original) };
+        original.set();
         typed
     });
     match listener {
         Ok(thread) => *LISTENER.lock().unwrap_or_else(|p| p.into_inner()) = Some(thread),
-        Err(_) => unsafe {
-            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &original);
-        },
+        Err(_) => drop(original.set()),
     }
 }
 
@@ -135,7 +126,7 @@ pub fn ask_again() {
 }
 
 /// The terminal's settings from before the question, once it was put.
-pub fn original_termios() -> Option<libc::termios> {
+pub fn original_mode() -> Option<term::Mode> {
     *ORIGINAL.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -170,21 +161,19 @@ fn listen() -> Vec<u8> {
             break;
         }
         let wait = if replies.halfway() { REST } else { Duration::from_millis(5) };
-        let mut fd = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
-        // SAFETY: one valid pollfd, and a buffer of the length given.
-        let ready = unsafe { libc::poll(&mut fd, 1, wait.as_millis() as libc::c_int) };
-        if ready == 0 && replies.halfway() {
+        let ready = term::wait_or_resize(wait.as_millis() as i32);
+        if ready == Ready::No && replies.halfway() {
             replies.give_up();
         }
-        if ready <= 0 {
+        if ready == Ready::No {
             continue;
         }
         let mut buffer = [0u8; 256];
-        let n = unsafe { libc::read(libc::STDIN_FILENO, buffer.as_mut_ptr().cast(), buffer.len()) };
-        if n <= 0 {
+        let n = term::read(&mut buffer);
+        if n == 0 {
             break;
         }
-        for reply in replies.feed(&buffer[..n as usize]) {
+        for reply in replies.feed(&buffer[..n]) {
             answer(&reply);
         }
     }
