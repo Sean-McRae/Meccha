@@ -174,7 +174,7 @@ pub fn sweep_orphaned_profile_dirs(naming: &ProfileNaming, tmp: &Path, persisten
 pub fn persistent_profile(state: &DaemonState) -> Option<PathBuf> {
     match &state.browser.config().profile {
         super::super::launch::ProfileMode::Persistent(p) => Some(p.clone()),
-        _ => None,
+        super::super::launch::ProfileMode::Temporary => None,
     }
 }
 
