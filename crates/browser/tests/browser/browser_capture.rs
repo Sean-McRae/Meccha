@@ -1041,13 +1041,19 @@ async fn a_moving_page_looked_at_again_shows_the_same_moment() {
         tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
         d.shot(q).await
     };
-    let first = look(restless("#c33", ""), 300, &[]).await;
+    // The page itself, as it stands: nobody asked for a moment.
+    let now = look(restless("#c33", ""), 300, &[]).await;
+    assert!(now.get("at").is_none() && now["moves"].as_str().is_some_and(|s| s.contains("as it stands now")) && path_in(&now).contains("-moving"), "{now}");
+    assert!(now.get("canvas").is_none(), "{now}");
+    let coarse = look(restless("#c33", "c.style.width=c.width+'px';c.style.height=c.height+'px';c.width=600;"), 300, &[]).await;
+    assert!(coarse["canvas"].as_str().is_some_and(|s| s.contains("600×480 pixels, enlarged to 1200×480")), "{coarse}");
+    let first = look(restless("#c33", ""), 300, &[("at", "1.5")]).await;
     assert!(first["at"].as_str().is_some_and(|s| s.contains("clock held")) && path_in(&first).contains("-at"), "{first}");
     // Nothing was changed: nothing differs, however long the page ran.
-    let again = look(restless("#c33", ""), 900, &[]).await;
+    let again = look(restless("#c33", ""), 900, &[("at", "1.5")]).await;
     assert_eq!((apart(path_in(&first), path_in(&again)), &again["at"]), (None, &first["at"]));
     // One thing was changed: that and nothing else differs.
-    let lamp = look(restless("#3c3", ""), 0, &[]).await;
+    let lamp = look(restless("#3c3", ""), 0, &[("at", "1.5")]).await;
     let [x0, y0, x1, y1] = apart(path_in(&first), path_in(&lamp)).expect("a lamp of another colour");
     assert!(x0 >= 998 && y0 >= 598 && x1 <= 1041 && y1 <= 641, "{x0} {y0} {x1} {y1}");
     // Another moment for who asks for one, and the page itself.
@@ -1057,8 +1063,8 @@ async fn a_moving_page_looked_at_again_shows_the_same_moment() {
     assert!(real.get("at").is_none() && path_in(&real).contains("-moving"), "{real}");
     // What keeps a time of its own cannot be held, and that is said.
     let own = "const k=new Worker(URL.createObjectURL(new Blob(['setInterval(()=>postMessage(1),20)'])));k.onmessage=()=>{};";
-    let own = look(restless("#3c3", own), 300, &[]).await;
-    assert!(own.get("at").is_none() && own["moves"].as_str().is_some_and(|s| s.contains("by itself")) && path_in(&own).contains("-moving"), "{own}");
+    let own = look(restless("#3c3", own), 300, &[("at", "1")]).await;
+    assert!(own.get("at").is_none() && own["moves"].as_str().is_some_and(|s| s.contains("by itself")) && own["not_at"].as_str().is_some_and(|s| s.contains("time of its own")) && path_in(&own).contains("-moving"), "{own}");
     // Neither is one that is too slow to say what it does: no moment, no number.
     let slow = "(function g(){const e=performance.now()+5000;while(performance.now()<e);requestAnimationFrame(g)})()";
     let slow = look(restless("#3c3", slow), 0, &[]).await;

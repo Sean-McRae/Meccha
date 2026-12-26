@@ -17,7 +17,7 @@ const PAGE_STEPS: &[&str] = &[
     "scroll", "find_text", "mouse_click", "mouse_drag", "drag_native", "resolve_dialog",
 ];
 /// Half gestures and timed input: run back to back, as the engine's batch does.
-const RAW_STEPS: &[&str] = &[
+pub(super) const RAW_STEPS: &[&str] = &[
     "mouse_move", "mouse_click", "mouse_down", "mouse_up", "mouse_hold", "mouse_drag", "drag_native", "mouse_wheel", "touch_swipe", "touch_tap",
     "key_press", "key_hold", "key_down", "key_up", "type_paced", "wait_for_visual_change", "wait",
 ];
@@ -348,7 +348,13 @@ impl Drive<'_> {
         let raw = |s: &Call| RAW_STEPS.contains(&s.action.as_str()) && !["target", "to", "from", "for", "gone"].iter().any(|k| s.params.contains_key(*k));
         // Timed input runs in the daemon, with nothing in between.
         if parsed.len() != steps.len() || parsed.is_empty() || c.params.get("fast").is_some_and(on) || parsed.iter().all(raw) {
-            let mut o = self.send(c).await;
+            // As they were read: a step may have its parameters beside its name.
+            let mut c = c.clone();
+            if parsed.len() == steps.len() && !parsed.is_empty() {
+                let read = |s: &Call| s.timeout.as_ref().map_or_else(|| json!({"action": s.action, "params": s.params}), |t| json!({"action": s.action, "params": s.params, "timeout": t}));
+                c.params.insert("steps".into(), parsed.iter().map(read).collect());
+            }
+            let mut o = self.send(&c).await;
             // Its report is JSON text.
             if let Some(Ok(Value::Object(inner))) = o.body.get("extracted_content").and_then(Value::as_str).map(serde_json::from_str) {
                 let ok = inner.get("ok") == Some(&json!(true));

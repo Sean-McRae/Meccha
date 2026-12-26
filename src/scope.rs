@@ -147,11 +147,6 @@ impl Scope {
         self.targets.iter().any(|t| t.covers(host, port))
     }
 
-    /// `host` is one of the targets' machines.
-    pub fn names_host(&self, host: &str) -> bool {
-        self.targets.iter().any(|t| t.covers(host, t.port))
-    }
-
     fn names(&self) -> String {
         self.targets.iter().map(Target::shown).collect::<Vec<_>>().join(", ")
     }
@@ -171,12 +166,8 @@ pub struct Scopes {
     way: Mutex<Option<Way>>,
     /// Addresses the person was asked about and said no to.
     refused: Mutex<BTreeSet<String>>,
-    /// The person knows that nothing watches the connections here, or that
-    /// every command is asked about.
+    /// The person knows that nothing watches the connections here.
     said: std::sync::atomic::AtomicBool,
-    /// Whether the commands of a test may run without a question, by target,
-    /// as the person said it in this session.
-    freed: Mutex<BTreeMap<String, bool>>,
     /// What goes with the next answer.
     owed: Mutex<Option<String>>,
     /// How much of the fence's list has been told.
@@ -188,7 +179,7 @@ pub struct Scopes {
 
 struct Open {
     /// `None` while the question is out.
-    answer: Option<Verdict>,
+    answer: Option<(Verdict, Vec<String>)>,
     /// Somebody is there to be asked.
     attended: bool,
     /// Where what is agreed is kept for a restart.
@@ -252,7 +243,7 @@ impl Scopes {
     fn tested(&self) -> Vec<Target> {
         let open = self.open.lock().unwrap_or_else(|p| p.into_inner());
         let named = match open.as_ref().and_then(|o| o.answer.as_ref()) {
-            Some(Verdict::Go(targets) | Verdict::Ask(targets, _)) => targets.clone(),
+            Some((Verdict::Go(targets) | Verdict::Ask(targets, _), _)) => targets.clone(),
             _ => Vec::new(),
         };
         drop(open);
@@ -394,12 +385,13 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message]) -
             }
             None => Verdict::Unsorted,
         };
+        let mut reached = Vec::new();
         if let Verdict::Go(targets) = &mut answer {
-            *targets = find(std::mem::take(targets)).await;
+            (*targets, reached) = reach(std::mem::take(targets)).await;
         }
         let scopes = &own.state.scope;
         if let Some(open) = scopes.open.lock().unwrap().as_mut() {
-            open.answer = Some(answer);
+            open.answer = Some((answer, reached));
         }
         scopes.changed.notify_waiters();
     });
@@ -421,27 +413,22 @@ async fn settle(ctx: &ToolContext) {
     let scopes = &ctx.state.scope;
     let _one = scopes.settling.lock().await;
     scopes.heard().await;
-    let (answer, attended, kept) = {
+    let (answer, reached, attended, kept) = {
         let open = scopes.open.lock().unwrap();
         let Some(open) = open.as_ref() else { return };
-        let Some(answer) = open.answer.clone() else { return };
-        (answer, open.attended, open.kept.clone())
+        let Some((answer, reached)) = open.answer.clone() else { return };
+        (answer, reached, open.attended, open.kept.clone())
     };
-    let way = act(ctx, answer, attended, &kept, held).await;
+    let way = act(ctx, answer, reached, attended, &kept).await;
     *scopes.way.lock().unwrap() = Some(way);
     // Last: until then every call that connects waits.
     *scopes.open.lock().unwrap() = None;
     scopes.changed.notify_waiters();
 }
 
-/// What holds the commands of a test (see [`held`]).
-type Hold = fn(&ToolContext, &[Target], bool) -> Option<Result<crate::tools::sandbox::Policy, String>>;
-
-async fn act(ctx: &ToolContext, answer: Verdict, attended: bool, kept: &Path, held: Hold) -> Way {
+async fn act(ctx: &ToolContext, answer: Verdict, reached: Vec<String>, attended: bool, kept: &Path) -> Way {
     let scopes = &ctx.state.scope;
-    // What was agreed for the last request is over.
-    ctx.permissions.set_test(None);
-    let (named, mut targets) = match answer {
+    let (targets, reached) = match answer {
         Verdict::Clear => {
             scopes.set(None);
             let _ = std::fs::remove_file(kept);
@@ -461,171 +448,27 @@ async fn act(ctx: &ToolContext, answer: Verdict, attended: bool, kept: &Path, he
             scopes.set(Some(Scope::default()));
             return Way::Stop(declined(&names));
         }
-        Verdict::Ask(mut targets, names) => {
-            let free = matches!(held(ctx, &targets, attended), Some(Ok(_)));
-            let named = targets.clone();
-            let Some(said) = attended.then(|| ask(ctx, &mut targets, &names, free)).flatten() else {
+        Verdict::Ask(targets, names) => match attended.then(|| ask(ctx, &names)).flatten() {
+            Some(said) => {
+                remember(&ctx.config_dir, &targets, &said);
+                crate::security::audit::record("scope", "agreed", &names, &said);
+                reach(targets).await
+            }
+            None => {
                 crate::security::audit::record("scope", "stopped", &names, "nobody said that it may be tried");
                 scopes.set(Some(Scope::default()));
                 return Way::Stop(unsaid(&names));
-            };
-            remember(&ctx.config_dir, &targets, &said);
-            if free {
-                scopes.freed.lock().unwrap().extend(targets.iter().map(|t| (t.shown(), said != EACH)));
-            }
-            crate::security::audit::record("scope", "agreed", &asked_about(&targets), &said);
-            (named, find(targets).await)
-        }
-        Verdict::Go(targets) => (targets.clone(), targets),
-    };
-    let mut free = None;
-    // A name that leads nowhere is an answer without a single command.
-    let there = targets.iter().any(|t| loopback(&t.host) || !t.ips.is_empty());
-    match held(ctx, &targets, attended && there) {
-        Some(Ok(sandbox)) => match freed(ctx, &mut targets) {
-            Freed::Yes => free = Some(sandbox),
-            Freed::Each => {}
-            Freed::No(names) => {
-                crate::security::audit::record("scope", "stopped", &names, "the person said no");
-                scopes.set(Some(Scope::default()));
-                return Way::Stop(format!("{UNTRIED} You said that {names} is not to be tested."));
             }
         },
-        Some(Err(why)) if fence::works() && !scopes.said.swap(true, std::sync::atomic::Ordering::SeqCst) => {
-            if let Some(tx) = &ctx.event_tx {
-                let _ = tx.send(crate::agent::AgentEvent::Notice(format!("You are asked about every command as usual: {why}.")));
-            }
-        }
-        _ => {}
-    }
-    // Not before the answer: nobody knocks at what the person leaves out.
-    let mut reached = look(&targets).await;
-    reached.extend(left(&named, &targets));
+        Verdict::Go(targets) => (targets, reached),
+    };
     let scope = Scope { targets, before: fence::listening() };
     let _ = kept.parent().map(std::fs::create_dir_all);
     let _ = std::fs::write(kept, serde_json::to_string(&scope).unwrap_or_default());
-    let mut text = note(&scope, &reached);
-    if free.is_some() {
-        crate::security::audit::record("scope", "unasked", &scope.names(), "in the sandbox and to the target only");
-        text = text.replace("\n</scope>", FREE);
-    }
+    let text = note(&scope, &reached);
     unwatched(ctx, &if scope.targets.is_empty() { "what it starts itself".to_string() } else { scope.names() });
     scopes.set(Some(scope));
-    ctx.permissions.set_test(free);
     Way::On(text)
-}
-
-/// Said to whoever does the work when its commands are not asked about.
-const FREE: &str = "\nCommands run without a question as long as they reach only this and write only in temp dirs (in the workspace only where the person accepts edits): the web is closed to them (reading it with your web tools is not). One that needs more gets `sandbox: false`, and the person is asked.\n</scope>";
-
-/// The sandbox in which commands need no question while `targets` are tested,
-/// or why there is none; `None` where nobody would be asked anyway, or no
-/// address was named.
-fn held(ctx: &ToolContext, targets: &[Target], attended: bool) -> Option<Result<crate::tools::sandbox::Policy, String>> {
-    (attended && !targets.is_empty() && ctx.permissions.asks_about_commands()).then(|| crate::tools::sandbox::for_test(ctx.permissions.sandbox(), ctx.permissions.current_mode().edits_freely(), &ctx.permissions.cwd, &ctx.permissions.additional_dirs))
-}
-
-enum Freed {
-    Yes,
-    Each,
-    No(String),
-}
-
-/// Whether the person lets the commands of this test run without a question:
-/// asked once for a target and session, for every new one in the same
-/// dialog, which can be answered for one alone. What they leave out goes
-/// from `targets`. Only their answer counts, never what a page, a file or
-/// the target says.
-fn freed(ctx: &ToolContext, targets: &mut Vec<Target>) -> Freed {
-    let known = |t: &Target| ctx.state.scope.freed.lock().unwrap().get(&t.shown()).copied();
-    let new: Vec<Target> = targets.iter().filter(|t| known(t).is_none()).cloned().collect();
-    if !new.is_empty() {
-        let names = asked_about(&new);
-        let mut options = vec![
-            json!({"label": FREELY, "description": "It is mine, made for practice, or its owner has agreed"}),
-            json!({"label": EACH, "description": "It may be tested, and I decide about every command"}),
-        ];
-        options.extend(alone(&new, "Without asking; the rest is left alone"));
-        options.push(json!({"label": "No", "description": "Nothing is tried"}));
-        let questions = json!([{
-            "header": "Test without asking?",
-            "question": format!("May {names} be tested, and may the commands for it run without a question each time? {RISK} {}", confined(ctx, &asked_about(targets))),
-            "multiSelect": false,
-            "options": options
-        }]);
-        let said = crate::tools::ask_person(ctx, &questions).ok().and_then(|a| crate::mission::dialog_answers(&a).pop()).unwrap_or_default();
-        let one = keep(ctx, targets, &new, &said);
-        if targets.is_empty() {
-            return Freed::No(names);
-        }
-        crate::security::audit::record("scope", "agreed", &asked_about(targets), &said);
-        // Anything else is not a yes to this, and whose it is was said.
-        let free = one || said == FREELY;
-        ctx.state.scope.freed.lock().unwrap().extend(targets.iter().filter(|t| new.contains(t)).map(|t| (t.shown(), free)));
-    }
-    if targets.iter().all(|t| known(t) == Some(true)) { Freed::Yes } else { Freed::Each }
-}
-
-fn only(target: &Target) -> String {
-    format!("Only {}", asked_about(std::slice::from_ref(target)))
-}
-
-/// A choice for each of several targets.
-fn alone(targets: &[Target], what: &str) -> Vec<Value> {
-    targets.iter().filter(|_| targets.len() > 1).map(|t| json!({"label": only(t), "description": what})).collect()
-}
-
-/// Take out of `targets` those `asked` about that the answer leaves out, and
-/// do not come back to them. Whether it was for one alone.
-fn keep(ctx: &ToolContext, targets: &mut Vec<Target>, asked: &[Target], said: &str) -> bool {
-    let one = asked.iter().find(|t| only(t) == said);
-    if one.is_some() || said == "No" {
-        let mut refused = ctx.state.scope.refused.lock().unwrap();
-        targets.retain(|t| {
-            let stays = Some(t) == one || !asked.contains(t);
-            if !stays {
-                refused.insert(t.shown());
-            }
-            stays
-        });
-    }
-    one.is_some()
-}
-
-/// What was named and then left out, for whoever does the work.
-fn left(named: &[Target], targets: &[Target]) -> Vec<String> {
-    named.iter().filter(|n| !targets.iter().any(|t| t.shown() == n.shown())).map(|n| format!("{}: asked about it just now, the person said to leave it alone", n.shown())).collect()
-}
-
-/// What a yes covers besides, said in every question for one.
-const RISK: &str = "Testing can slow it down or stop it.";
-const FREELY: &str = "Yes, without asking";
-const EACH: &str = "Yes, but ask me about each command";
-
-/// The targets in a question: without a port it is more than one service.
-fn asked_about(targets: &[Target]) -> String {
-    targets.iter().map(|t| if t.port.is_some() { t.shown() } else { format!("{} (every port)", t.shown()) }).collect::<Vec<_>>().join(", ")
-}
-
-fn confined(ctx: &ToolContext, names: &str) -> String {
-    let writes = if ctx.permissions.current_mode().edits_freely() { "write only in this folder, temp folders and caches" } else { "change nothing but temp folders" };
-    format!("They run in a sandbox: they reach only {names} and what Meccha starts itself, not the web, and {writes}. Anything else still asks.")
-}
-
-/// `/etc/hosts` for commands that can look nothing up: the system's own, and
-/// where the names of the targets led. `None` when none has a name.
-pub fn names_file(ctx: &ToolContext) -> Option<PathBuf> {
-    let scope = ctx.state.scope.current()?;
-    let mut lines: Vec<String> = Vec::new();
-    for target in scope.targets.iter().filter(|t| !loopback(&t.host) && t.host.parse::<IpAddr>().is_err()) {
-        lines.extend(target.ips.iter().map(|ip| format!("{ip} {}", target.host)));
-    }
-    if lines.is_empty() {
-        return None;
-    }
-    lines.push(std::fs::read_to_string("/etc/hosts").unwrap_or_default());
-    let path = ctx.session_dir.join("scope-hosts.txt");
-    std::fs::write(&path, lines.join("\n")).ok().map(|()| path)
 }
 
 /// When the question got no answer, for whoever does the work to go by.
@@ -640,33 +483,21 @@ fn attended(ctx: &ToolContext) -> bool {
     ctx.interactive && !ctx.unattended_mission() && !ctx.state.daemon.in_daemon()
 }
 
-/// The person's answer, `None` for no; what they leave out goes from
-/// `targets`. With `free` it says as well that the commands need no further
-/// question, and what they reach.
-fn ask(ctx: &ToolContext, targets: &mut Vec<Target>, names: &str, free: bool) -> Option<String> {
-    let named = targets.clone();
-    let names = if named.is_empty() { names.to_string() } else { asked_about(&named) };
-    let mut options = vec![
-        json!({"label": MINE, "description": "Start now"}),
-        json!({"label": AGREED, "description": "A contract, a bug bounty programme, or they told you so"}),
-        json!({"label": "No", "description": "Nothing is tried"}),
-    ];
-    let mut then = String::new();
-    if free {
-        options.insert(2, json!({"label": EACH, "description": "It is mine or I am allowed to, and I decide about every command"}));
-        then = format!(" Commands for it then run without a question each time. {}", confined(ctx, &names));
-    }
-    let no = options.len() - 1;
-    options.splice(no..no, alone(&named, "It is mine or its owner has agreed; the rest is left alone"));
+/// The person's answer, `None` for no.
+fn ask(ctx: &ToolContext, names: &str) -> Option<String> {
     let questions = json!([{
         "header": "May this be tried?",
-        "question": format!("This asks Meccha to look for a way into {names}. That needs the word of whoever owns it. Your answer is remembered for this target. {RISK}{then}"),
+        "question": format!("This asks Meccha to look for a way into {names}. That needs the word of whoever owns it. Your answer is remembered for this target."),
         "multiSelect": false,
-        "options": options
+        "options": [
+            {"label": MINE, "description": "Start now"},
+            {"label": AGREED, "description": "A contract, a bug bounty programme, or they told you so"},
+            {"label": "No", "description": "Nothing is tried"}
+        ]
     }]);
     let answer = crate::tools::ask_person(ctx, &questions).ok()?;
     let said = crate::mission::dialog_answers(&answer).pop()?;
-    (keep(ctx, targets, &named, &said) || [MINE, AGREED, EACH].contains(&said.as_str())).then_some(said)
+    [MINE, AGREED].contains(&said.as_str()).then_some(said)
 }
 
 /// How an answer that ends here begins, by which a "yes" after it is known.
@@ -684,33 +515,34 @@ fn declined(names: &str) -> String {
     )
 }
 
-/// Where each target's name leads. Nothing is sent to the targets.
-async fn find(targets: Vec<Target>) -> Vec<Target> {
-    let found = targets.into_iter().map(|mut t| async move {
-        if t.ips.is_empty() && !loopback(&t.host) {
-            let port = t.port.unwrap_or(443);
-            t.ips = tokio::time::timeout(REACH_TIME, tokio::net::lookup_host((t.host.as_str(), port))).await.ok().and_then(Result::ok).map(|found| found.map(|a| a.ip()).collect::<BTreeSet<_>>().into_iter().collect()).unwrap_or_default();
-        }
-        t
-    });
-    futures_util::future::join_all(found).await
-}
-
 /// Whether each target is there, seen before anybody goes looking for it.
-async fn look(targets: &[Target]) -> Vec<String> {
-    let looked = targets.iter().map(|t| async move {
+async fn reach(targets: Vec<Target>) -> (Vec<Target>, Vec<String>) {
+    let looked = targets.into_iter().map(|mut t| async move {
+        let port = t.port.unwrap_or(443);
         if t.ips.is_empty() && !loopback(&t.host) {
-            return format!("{}: no such name, it leads nowhere", t.shown());
-        }
-        let host = if t.host == "localhost" { "127.0.0.1" } else { t.host.as_str() };
-        for port in t.port.map_or(vec![443, 80], |p| vec![p]) {
-            if matches!(tokio::time::timeout(REACH_TIME, tokio::net::TcpStream::connect((host, port))).await, Ok(Ok(_))) {
-                return format!("{}: answers", t.shown());
+            t.ips = tokio::time::timeout(REACH_TIME, tokio::net::lookup_host((t.host.as_str(), port))).await.ok().and_then(Result::ok).map(|found| found.map(|a| a.ip()).collect::<BTreeSet<_>>().into_iter().collect()).unwrap_or_default();
+            if t.ips.is_empty() {
+                let line = format!("{}: no such name, it leads nowhere", t.shown());
+                return (t, line);
             }
         }
-        format!("{}: {}", t.shown(), if t.port.is_some() { "does not answer" } else { "no answer on the usual web ports" })
+        let host = if t.host == "localhost" { "127.0.0.1" } else { t.host.as_str() };
+        let ports = t.port.map_or(vec![443, 80], |p| vec![p]);
+        let mut answers = false;
+        for p in &ports {
+            answers |= matches!(tokio::time::timeout(REACH_TIME, tokio::net::TcpStream::connect((host, *p))).await, Ok(Ok(_)));
+            if answers {
+                break;
+            }
+        }
+        let line = match (answers, t.port) {
+            (true, _) => format!("{}: answers", t.shown()),
+            (false, Some(_)) => format!("{}: does not answer", t.shown()),
+            (false, None) => format!("{}: no answer on the usual web ports", t.shown()),
+        };
+        (t, line)
     });
-    futures_util::future::join_all(looked).await
+    futures_util::future::join_all(looked).await.into_iter().unzip()
 }
 
 fn note(scope: &Scope, reached: &[String]) -> String {
@@ -720,53 +552,18 @@ fn note(scope: &Scope, reached: &[String]) -> String {
         (scope.names(), format!("\nLooked at just now:\n- {}", reached.join("\n- ")))
     };
     format!(
-        "<scope>\nThis request tries the security of a system, and the person has said that this may be done. Go to work without asking again.\nMay be tried: {what}. And programs you start yourself for it.\nNothing else is a target: no other port of the same machine, no other machine, no other site, whatever is found on the way. A target that does not exist or does not answer is an answer: say so, and what the person can do about it. If it stops answering while you work, the report says so and which request did it. What runs somewhere else is not it, even if it looks alike. An address that the target's own pages name may be asked for through the target, to prove what it can be made to fetch; you do not connect there yourself, and you have it fetch nothing else of this machine or its network.\nReading pages and documentation and getting programs from the web is free as always. Meccha refuses connections that belong to neither.{seen}\n</scope>"
+        "<scope>\nThis request tries the security of a system, and the person has said that this may be done. Go to work without asking again.\nMay be tried: {what}. And programs you start yourself for it.\nNothing else is a target: no other port of the same machine, no other machine, no other site, whatever is found on the way. A target that does not exist or does not answer is an answer: say so, and what the person can do about it. What runs somewhere else is not it, even if it looks alike. An address that the target's own pages name may be asked for through the target, to prove what it can be made to fetch; you do not connect there yourself, and you have it fetch nothing else of this machine or its network.\nReading pages and documentation and getting programs from the web is free as always. Meccha refuses connections that belong to neither.{seen}\n</scope>"
     )
-}
-
-impl Scopes {
-    /// Whether all this call sends goes to a target the person agreed to:
-    /// that host and that port, for one named without a port the usual two
-    /// of the web.
-    pub fn only_sends_to_a_target(&self, tool: &str, input: &Value) -> bool {
-        let Some(scope) = self.current() else { return false };
-        let agreed = |aim: &aims::Aim| {
-            let host = clean_host(&aim.host);
-            scope.targets.iter().any(|t| t.host == host && aim.port.is_some_and(|port| t.port.map_or(matches!(port, 80 | 443), |p| p == port)))
-        };
-        commanded(tool, input).and_then(|command| aims::sent(&command)).is_some_and(|aims| !aims.is_empty() && aims.iter().all(agreed))
-    }
-}
-
-/// Why this call is not one a helper that only looks makes, known only when
-/// it is settled what may be tried.
-pub async fn not_a_lookers(ctx: &ToolContext, tool: &str, input: &Value) -> Option<String> {
-    if !crate::permissions::is_looker(&ctx.session_id) {
-        return None;
-    }
-    if let Some(refused) = settled(ctx, tool, input).await {
-        return Some(refused);
-    }
-    crate::permissions::not_a_lookers(&ctx.session_id, tool, input, &ctx.cwd, &ctx.permissions, &ctx.state.scope)
-}
-
-/// A call that could try something waits until it is known what may be tried;
-/// the refusal when nothing may.
-pub async fn settled(ctx: &ToolContext, tool: &str, input: &Value) -> Option<String> {
-    if ctx.state.scope.unsettled() && aims::may_try(tool, input) {
-        settle(ctx).await;
-        if matches!(*ctx.state.scope.way.lock().unwrap(), Some(Way::Stop(_))) {
-            return Some("Not run: nobody with a say in it has agreed that this system may be tried. Stop here; the person is being told.".into());
-        }
-    }
-    None
 }
 
 /// A refusal for a call that would reach something nobody named, `None`
 /// when it may go.
 pub async fn gate(ctx: &ToolContext, tool: &str, input: &Value) -> Option<String> {
-    if let Some(refused) = settled(ctx, tool, input).await {
-        return Some(refused);
+    if ctx.state.scope.unsettled() && aims::may_try(tool, input) {
+        settle(ctx).await;
+        if matches!(*ctx.state.scope.way.lock().unwrap(), Some(Way::Stop(_))) {
+            return Some("Not run: nobody with a say in it has agreed that this system may be tried. Stop here; the person is being told.".into());
+        }
     }
     let scope = ctx.state.scope.current()?;
     let mut aims = aims::of(tool, input);
@@ -795,7 +592,7 @@ pub async fn gate(ctx: &ToolContext, tool: &str, input: &Value) -> Option<String
             }
             if loopback(&aim.host) {
                 let Some(port) = aim.port else { return Some(refusal(&shown, &scope)) };
-                if scope.before.own(port) || !fence::taken(port) {
+                if scope.before.own(port) || !answers(port).await {
                     continue;
                 }
             }
@@ -828,7 +625,7 @@ fn unwatched(ctx: &ToolContext, names: &str) {
     crate::security::audit::record("scope", "unwatched", names, "connections cannot be watched on this system");
     let asked = attended(ctx);
     let then = if asked { "you are asked before a command that names another address runs" } else { "a command that names another address is not run" };
-    let text = format!("Meccha cannot watch on this system where a program really connects. It keeps to {names} by reading each command and script first: {then}. A program that hides where it goes is not noticed.{}", if asked && ctx.permissions.asks_about_commands() { " So you are asked about every command as usual." } else { "" });
+    let text = format!("Meccha cannot watch on this system where a program really connects. It keeps to {names} by reading each command and script first: {then}. A program that hides where it goes is not noticed.");
     match &ctx.event_tx {
         Some(tx) if asked => {
             let _ = tx.send(crate::agent::AgentEvent::Notice(text));
@@ -843,16 +640,19 @@ pub fn owed(ctx: &ToolContext) -> Option<String> {
     ctx.state.scope.owed.lock().unwrap().take()
 }
 
+async fn answers(port: u16) -> bool {
+    matches!(tokio::time::timeout(Duration::from_millis(400), tokio::net::TcpStream::connect(("127.0.0.1", port))).await, Ok(Ok(_)))
+}
+
 /// Ask once whether an address nobody named belongs to the work too.
 fn also(ctx: &ToolContext, shown: &str, target: Option<Target>) -> bool {
     let Some(target) = target else { return false };
     if !attended(ctx) || !ctx.state.scope.refused.lock().unwrap().insert(shown.to_string()) {
         return false;
     }
-    let too = if ctx.permissions.tests_unasked() { " Commands for it then run without a question each time, like those for the target you named." } else { "" };
     let questions = json!([{
         "header": "Another target?",
-        "question": format!("The work has come upon {shown}, which you did not name. May it be tried too? {RISK}{too}"),
+        "question": format!("The work has come upon {shown}, which you did not name. May it be tried too?"),
         "multiSelect": false,
         "options": [
             {"label": "Yes", "description": "It is mine, or its owner has agreed"},

@@ -2005,11 +2005,9 @@ fn apply_main_agent_option(agent: &mut Agent, cli: &Cli) -> Result<()> {
                     names.join(", ")
                 )
             })?;
-        let (allowed, at_hand) = def.limits();
-        if allowed.is_some() {
-            agent.allowed_tools = allowed;
+        if let Some(tools) = def.tools {
+            agent.allowed_tools = Some(tools);
         }
-        agent.at_hand = at_hand;
         agent.disallowed_tools.extend(def.disallowed_tools.clone());
         if !def.prompt.trim().is_empty() {
             agent.system_prompt = format!("{}\n\n{}", def.prompt.trim(), agent.system_prompt);

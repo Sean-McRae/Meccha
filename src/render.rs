@@ -5041,9 +5041,9 @@ impl InteractiveUi {
             }
             AgentEvent::SubagentState { id, state } => self.subagent_state(&id, state),
             AgentEvent::ToolProgress { tail } => {
-                // Foreground commands run one at a time: the newest running
-                // Bash call owns the tail.
-                if let Some(tool) = self.tools.iter_mut().rev().find(|t| t.name == "Bash") {
+                // Such calls run one at a time: the newest running one owns
+                // the tail.
+                if let Some(tool) = self.tools.iter_mut().rev().find(|t| matches!(t.name.as_str(), "Bash" | "Browser")) {
                     tool.tail = tail;
                 }
             }
