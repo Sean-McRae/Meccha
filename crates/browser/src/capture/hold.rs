@@ -81,8 +81,8 @@ pub async fn calm(state: &DaemonState, page: &Page) -> Option<Held> {
     let asked = Instant::now();
     let held = hush(page).await;
     if known || asked.elapsed() >= SLOW {
-        // Only a whole frame tells: just woken, the page answers before its first.
-        let asked = Instant::now();
+        // Only a whole frame tells: just woken, the page answers before its
+        // first. One drawn while it was asked to hold counts.
         let left = tokio::time::timeout(PATIENCE, page.evaluate(&format!("{KEY}.step(1)"))).await;
         let does = match &left {
             Ok(Ok(n)) => n.as_u64() > Some(0),

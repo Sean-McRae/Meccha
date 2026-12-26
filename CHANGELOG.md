@@ -2,6 +2,14 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.17.1 (2026-12-26)
+
+### Web pages that move
+- A page that draws slowly no longer stands still for up to ten seconds after Meccha has read it twice in a row. This came with 0.17.0.
+- After such a page has rested between two calls, its clock goes on from where it stood. In 0.17.0 it jumped by the length of the rest, so that a game or an animation made a leap. Not cured yet: the one frame a page asked for before its very first rest can get a time that is off, once.
+- A game could run at double speed after Meccha had looked at it, until it was loaded again. It is rare: the page has to stop its drawing loop and start it anew just when it wakes. This is in 0.16.0 and 0.17.0.
+- Meccha no longer forgets that a page draws slowly when it reads it again at once. In 0.17.0 such readings took longer than they need to; nothing in them was wrong.
+
 ## v0.17.0 (2026-12-25)
 
 ### Searching the web
