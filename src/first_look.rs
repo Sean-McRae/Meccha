@@ -21,6 +21,8 @@
 //!   rules, hooks and taint. Where they would have to ask, none runs; what
 //!   sets the best apart needs no web and is still asked, beside the work and
 //!   once it takes a first step: talk takes none ([`Looking::under_way`]).
+//! - No search says anything of the person's: each query is held against
+//!   their words and files before it goes out ([`crate::discreet`]).
 //! - Setting `lookFirst: false` turns it off.
 
 use crate::agent::AgentEvent;
@@ -66,13 +68,15 @@ Look up the real thing the result will be held against:
 
 Nothing has to be looked up when everything it needs is in the request, the conversation or the person's own files: most questions about their files, fixes, renames, small edits, small programs with ordinary tools, and talk.
 
-Reply with only JSON:
-{\"hard\": false, \"look\": [{\"for\": \"what to see or learn, in a few words\", \"alone\": \"\", \"search\": \"the search\", \"originals\": [\"a search\", \"another\", \"a third\"], \"pictures\": true}], \"made\": \"\"}
+Reply with only JSON, in this order:
+{\"personal\": false, \"own\": [], \"hard\": false, \"look\": [{\"for\": \"what to see or learn, in a few words\", \"alone\": \"\", \"search\": \"the search\", \"originals\": [\"a search\", \"another\", \"a third\"], \"pictures\": true}], \"made\": \"\"}
+- \"personal\": true when it is about somebody's own life or affairs, the person's or that of people they know: health, money, work, family, home, quarrels, letters and papers of theirs, anything they would not tell a stranger. Then look only when it cannot be done well without knowing something from outside (a rule, a rate, what a term means), and ask for that in general, as if for anybody: nothing that says it happened to them. Writing, sorting, explaining or advising that needs no such thing: \"look\": [].
+- \"own\": every name of a private person or of a firm, school, doctor or office they deal with, every address, password and number of theirs in the request, the files and the conversation, each as it is written there. Never what is known to everybody and has to be looked up. [] when there is none.
 - \"hard\": true when an ordinary attempt would come out only passable: something made whose quality shows, or something to solve, decide or find out that takes a method. false for plain questions, fixes, renames, small edits and talk.
 - \"made\": only when something is to be made whose quality counts and that is not ordinary code or text: one search for how the people who get the best results make this kind of thing today, whatever they make it with: the whole way of working, its programs, models and materials. Else \"\".
-- Where files are shown, search for what they are about, by the exact things named in them, not for the subject in general.
+- Where files are shown, search for the exact kind of thing they are about, not for the subject in general, and never with names, numbers or sentences taken from them.
 - Only what the request itself asks for: nothing for extras, variants or later steps nobody mentioned.
-- Usually one, at most 4. When something is made, the first is the part of it that people will look at or test hardest: that part itself, not the setting it stands in. Then one more for each other thing they will look at just as closely, if there are any: who is in it, what it is about, the place it happens in. \"alone\", for that one: how it is seen or tested by itself while it is being made, in a few words; else \"\". {\"hard\": false, \"look\": [], \"made\": \"\"} when there is nothing.
+- Usually one, at most 4. When something is made, the first is the part of it that people will look at or test hardest: that part itself, not the setting it stands in. Then one more for each other thing they will look at just as closely, if there are any: who is in it, what it is about, the place it happens in. \"alone\", for that one: how it is seen or tested by itself while it is being made, in a few words; else \"\". \"look\": [] and \"made\": \"\" when there is nothing.
 - \"pictures\": true whenever the thing, or what will be made, is something people look at: drawn, designed, rendered, built or laid out. Then add \"originals\": three short searches for places that keep many originals of exactly that part, each a different kind of place and in different words: a complete list or database of them, an archive or collection of the files themselves, a wiki or gallery page. For something built in space, one of the three asks for the same one from all its sides: front, side, back, drawings with measures. Not reviews; screenshots only when what will be made is itself a scene, a page or a screen: then the best finished ones of its kind are the originals.
 - Word a search as a page that shows the thing would: its full proper name (spelling corrected) and the exact part of it that is meant, in its own terms; no words such as style, example, reference or tutorial. Never private details: no paths, keys, personal names of private people, or the person's own data.";
 
@@ -81,14 +85,14 @@ Reply with only JSON:
 const CRAFT: &str = "Somebody is about to do the request below. You are the expert in its field. Before the work starts, you say what the best at it do that an ordinary attempt does not. You know this: answer right away, the work itself comes later.
 
 Reply with only JSON:
-{\"supplies\": [{\"what\": \"what it is\", \"search\": \"where it is\", \"run\": \"\", \"get\": \"\"}], \"methods\": [{\"gives\": \"what the person will notice\", \"method\": \"its name in the field\", \"search\": \"how it is done\"}]}
+{\"supplies\": [{\"what\": \"what it is\", \"search\": \"where it is\", \"run\": \"\", \"get\": \"\"}], \"methods\": [{\"gives\": \"what the person will notice\", \"method\": \"its name in the field\", \"search\": \"a few search words for how it is done\"}]}
 - \"supplies\": what whoever does this best has open in front of them before starting. For something made: the program or instrument it is really made with (one that people of the trade use, that costs nothing and that the maker can drive without a screen), never a finished piece to put in: the work is made from nothing, by the maker. It is the maker's tool and says nothing about what the person receives. \"run\": the command that starts it, if it is a program, else \"\"; \"get\": how to have it for nothing in a folder of one's own, without rights over the machine. And what they keep looking at while making it: drawings with measures, photographs of the real thing from every side, recordings to listen to. For something found out, decided, solved or repaired: the records, standards, measurements and test cases nobody serious works without. Each with a search for the place that has it, for whatever will be looked at closest first. Only what this very request needs; [] where a pen would do. At most 4.
 - \"methods\": when something is to be made, solved or found out that an ordinary attempt would do only passably: what sets the best results of this kind apart, the most telling first: as many as make a difference that shows, a few for something small, a dozen for something large. The person says what they want to get or feel, and mostly does not know what brings it about; you do. \"gives\": the difference it makes, in plain words. \"method\": the exact name that people who do this for a living use for what produces it: something that can be carried out, never a quality (professional, clean, stunning, thorough name nothing anybody can do). \"search\": how it is done with the means this work will use. Begin with whoever will use the result: who they are, on what device, when and how they open it, what they do with it first. Unless they said otherwise, what they get opens with a click where they are, with nothing to install, type or know. Then cover each part of it: what an ordinary attempt would leave out, fake or get wrong there, and what cures that. Do not forget the hardest part, and how the result is proved right. Else [].
 - Keep each entry to one line. {\"methods\": [], \"supplies\": []} for questions with a plain answer, fixes, renames, small edits and talk. Never private details in a search: no paths, keys, personal names of private people, or the person's own data.";
 
 /// Asked with the first list in sight: a model that has just named what came
 /// to mind first sees what is missing from it, part by part.
-const MORE: &str = "You are the best there is in the field of the request below. An able colleague listed what will set the result apart. Go through the finished work in your mind part by part, near and far, at rest and in motion (or, for something found out, step by step), and say what is still missing: what the real thing or the best one does there, that nobody would get from this list. Name each by the exact term the field uses. Reply with only JSON: {\"methods\": [{\"gives\": \"what the person will notice\", \"method\": \"its name in the field\", \"search\": \"how it is done\"}]}";
+const MORE: &str = "You are the best there is in the field of the request below. An able colleague listed what will set the result apart. Go through the finished work in your mind part by part, near and far, at rest and in motion (or, for something found out, step by step), and say what is still missing: what the real thing or the best one does there, that nobody would get from this list. Name each by the exact term the field uses. Reply with only JSON: {\"methods\": [{\"gives\": \"what the person will notice\", \"method\": \"its name in the field\", \"search\": \"a few search words for how it is done\"}]}";
 const CHOOSE: &str = "The numbered sheets (A, B, C) show pictures found for a request, and under them are the pages the searches named. Say which pictures are the very thing the result will be held against, in its own original form: finished pieces by whoever makes them best, as many of one kind as there are.
 
 What counts depends on what will be made. For one thing, pictures of that thing on its own; one that only contains it somewhere (a scene, a sheet of mixed things, a screenshot) is none. For a whole (a scene, a place, a room, a page, a screen, a game, a film), pictures of such a whole, as it really looks or as the best finished work shows it.
@@ -167,6 +171,8 @@ pub struct Look {
     /// For pictures: other wordings, for where the originals are kept.
     pub originals: Vec<String>,
     pub pictures: bool,
+    /// Of the finds kept from earlier looks, the one that shows it, from 1.
+    pub kept: usize,
 }
 
 /// The looks in a model's reply, however it wrapped the JSON.
@@ -202,7 +208,7 @@ fn looks(value: &Value) -> Vec<Look> {
             }
         }
         originals.truncate(3);
-        out.push(Look { what: text("for"), alone: text("alone"), search, originals, pictures });
+        out.push(Look { what: text("for"), alone: text("alone"), search, originals, pictures, kept: item["kept"].as_u64().map(|n| n as usize).or_else(|| item["kept"].as_str()?.trim().parse().ok()).unwrap_or(0) });
     }
     out.truncate(MAX_LOOKS);
     out
@@ -354,7 +360,7 @@ fn named(reply: &str, list: &str, called: &str, most: usize) -> Vec<Method> {
         if name.is_empty() || matches!(name.to_lowercase().as_str(), "its name in the field" | "none" | "n/a") || name == "what it is" || out.iter().any(|m| m.name.eq_ignore_ascii_case(&name)) {
             continue;
         }
-        out.push(Method { gives, search: if search == "how it is done" || search == "where it is" { String::new() } else { search }, name });
+        out.push(Method { gives, search: if search == "how it is done" || search == "a few search words for how it is done" || search == "where it is" { String::new() } else { search }, name });
     }
     out.truncate(most);
     out
@@ -491,6 +497,18 @@ fn question(ctx: &ToolContext, model: &str, system: &str, prompt: &str, recent: 
     ChatRequest::new(model, system, vec![Message::user_text(user)], Vec::new(), 16_000)
 }
 
+/// What the side questions are shown and no search may repeat: the person's
+/// words, and all else as what stands in their files.
+fn own(ctx: &ToolContext, prompt: &str, recent: &[Message]) -> crate::discreet::Own {
+    let said = recent.iter().filter(|m| m.role == "user").flat_map(|m| &m.content).filter_map(|b| match b {
+        // What stands in angle brackets was put there by Meccha.
+        Block::Text { text } if !text.trim_start().starts_with('<') => Some(text.as_str()),
+        _ => None,
+    });
+    let words = said.chain([prompt]).collect::<Vec<_>>().join("\n");
+    crate::discreet::Own::new(&words, &(files(&ctx.cwd) + &given(ctx, prompt) + &crate::polish::context_from(&ctx.cwd, recent)))
+}
+
 /// What sets the best apart, and what they take ready.
 async fn expert(ctx: &ToolContext, request: ChatRequest, board: &Board, [apart, taken]: [Best<'_>; 2]) {
     let Some(reply) = answered(ctx, request.clone(), None).await else { return };
@@ -565,7 +583,14 @@ async fn practice(ctx: &ToolContext, search: String, best: Best<'_>) {
 pub const TOOLS: &[&str] = &["Paint", "Generate"];
 
 /// One call as the agent would make it, shown as such.
-pub(crate) async fn call(ctx: &ToolContext, name: &str, input: Value) -> ToolOutcome {
+pub(crate) async fn call(ctx: &ToolContext, name: &str, mut input: Value) -> ToolOutcome {
+    // The person did not ask for this search: nothing of theirs is in it.
+    if let Some(own) = ctx.state.own.lock().unwrap().as_ref() {
+        if let Some(query) = input["query"].as_str() {
+            let Some(general) = own.query(query) else { return ToolOutcome::err("Not looked up: it would have told the web something of the person's.") };
+            input["query"] = general.into();
+        }
+    }
     // The work may be going on by now: no question in the middle of it.
     if !matches!(ctx.permissions.check(name, &input), crate::permissions::Decision::Allow) {
         return ToolOutcome::err("Not looked up: it would have to be asked for.");
@@ -868,8 +893,15 @@ async fn examples(ctx: &ToolContext, board: &Board, prompt: &str, look: &Look, n
     };
     if set.len() >= ENOUGH && !kept {
         let (dir, all) = (ctx.config_dir.clone(), set.clone());
-        let words = format!("{} {} {}", look.what, look.search, look.originals.join(" "));
-        let _ = tokio::task::spawn_blocking(move || originals::keep(&dir, &words, &all)).await;
+        // Later requests see these words: none of this person's affairs.
+        let words = [&look.what, &look.search].into_iter().chain(&look.originals);
+        let words = match ctx.state.own.lock().unwrap().as_ref() {
+            Some(own) => words.filter_map(|w| own.query(w)).collect::<Vec<_>>().join(" "),
+            None => words.cloned().collect::<Vec<_>>().join(" "),
+        };
+        if !words.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || originals::keep(&dir, &words, &all)).await;
+        }
     }
     if measured.is_error {
         return true;
@@ -974,6 +1006,8 @@ struct Board {
     model: String,
     /// Characters for all there is to tell.
     whole: usize,
+    /// What earlier looks found, in the order the side question lists it.
+    kept: Vec<PathBuf>,
     began: Instant,
     since: SystemTime,
 }
@@ -1088,16 +1122,27 @@ async fn look(ctx: &ToolContext, board: &Board, prompt: &str, look: Look, nth: u
         };
         let mut words: Vec<String> = std::iter::once(&look.search).chain(&look.originals).take(if nth == 0 { 4 } else { 2 }).cloned().collect();
         let mut found: Vec<ToolOutcome> = Vec::new();
-        // What an earlier look found is asked about; one search goes on
-        // meanwhile, so that there is something to see whatever comes of it.
+        // What an earlier look found is asked about. Where it was chosen from
+        // the list it is seen at once and nothing is searched; where only the
+        // words are alike, one search goes on meanwhile, so that there is
+        // something to see whatever comes of it.
         let (at, asked) = (ctx.clone(), look.search.clone());
-        if let Some(kept) = aside(move || originals::offer(&at, &asked)).await {
+        let chosen = look.kept.checked_sub(1).and_then(|n| board.kept.get(n)).cloned();
+        let named = chosen.is_some();
+        if let Some(kept) = aside(move || originals::offer(&at, &asked, chosen.as_deref())).await {
             let keep = |text: &str, image: Option<Block>| best.set(clip(text, best.room() * 3 / 4), "", image);
-            let (real, one) = tokio::join!(examples(ctx, board, prompt, &look, nth, vec![kept], true, &keep), search(words.remove(0)));
-            if real {
-                return;
+            if named {
+                best.first(clip(&sights(&kept.output), best.room()), kept.image.clone());
+                if examples(ctx, board, prompt, &look, nth, vec![kept], true, &keep).await {
+                    return;
+                }
+            } else {
+                let (real, one) = tokio::join!(examples(ctx, board, prompt, &look, nth, vec![kept], true, &keep), search(words.remove(0)));
+                if real {
+                    return;
+                }
+                found.push(one);
             }
-            found.push(one);
         }
         found.extend(join_all(words.iter().cloned().map(&search)).await);
         // No picture anywhere is nearly always the network, not the world.
@@ -1138,7 +1183,17 @@ type Work<'a> = FuturesUnordered<BoxFuture<'a, ()>>;
 
 /// Begin what the answer names and nobody has begun. `whole`: it is finished.
 fn begin<'a>(ctx: &'a ToolContext, board: &'a Board, prompt: &'a str, value: &Value, whole: bool, begun: &mut Begun, work: &Work<'a>) {
+    // Whose it is comes first: nothing is looked for before that is known.
+    let personal = value["personal"].as_bool();
+    if !whole && (personal.is_none() || !value["own"].is_array()) {
+        return;
+    }
     let (found, made) = (looks(value), way(value).filter(|_| whole));
+    let listed = value["own"].as_array().into_iter().flatten().filter_map(|o| Some(o.as_str()?.to_string())).collect();
+    if let Some(own) = ctx.state.own.lock().unwrap().as_mut() {
+        let needed = found.iter().flat_map(|l| std::iter::once(&l.search).chain(&l.originals)).chain(&made).cloned().collect();
+        own.judged(personal, listed, needed);
+    }
     let wanted = value["hard"].as_bool().unwrap_or(whole && (made.is_some() || !found.is_empty()));
     for l in found {
         if begun.looks.len() == MAX_LOOKS || begun.looks.iter().any(|b| b.eq_ignore_ascii_case(&l.search)) {
@@ -1226,7 +1281,16 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], w
     }
     // Where a search would have to ask, the model asks when it needs one.
     let web = matches!(ctx.permissions.check("WebSearch", &json!({"query": "x"})), crate::permissions::Decision::Allow);
-    let (what, method) = (question(ctx, model, SYSTEM, prompt, recent), question(ctx, model, CRAFT, prompt, recent));
+    *ctx.state.own.lock().unwrap() = Some(own(ctx, prompt, recent));
+    let (mut what, method) = (question(ctx, model, SYSTEM, prompt, recent), question(ctx, model, CRAFT, prompt, recent));
+    let (kept, names): (Vec<PathBuf>, Vec<String>) = originals::kept(&ctx.config_dir).into_iter().unzip();
+    if !kept.is_empty() {
+        let list: Vec<String> = names.iter().enumerate().map(|(i, n)| format!("{}. {n}", i + 1)).collect();
+        let text = format!("<kept>\nPictures of real things on this machine already, from earlier looks:\n{}\nWhere one of them shows the very thing an entry of \"look\" is after, whatever words it is listed under, add \"kept\": its number to that entry, and it is shown without a search. A thing of another kind or name is not it.\n</kept>\n", list.join("\n"));
+        if let Some(Block::Text { text: all }) = what.messages.last_mut().and_then(|m| m.content.last_mut()) {
+            all.insert_str(0, &text);
+        }
+    }
     let board = Arc::new(Board {
         state: Mutex::new(State { named: !web, ..State::default() }),
         changed: tokio::sync::watch::Sender::new(()),
@@ -1235,6 +1299,7 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], w
         // At most a tenth of the window (four characters a token), and no
         // more than is read before starting: three thousand tokens.
         whole: (window * 4 / 10).clamp(3_000, 12_000),
+        kept,
         began: Instant::now(),
         since: SystemTime::now(),
     });
@@ -1369,7 +1434,7 @@ impl Looking {
             return told.map(|(text, makers, sheets)| self.message(&format!("{text}\n{hand}"), &makers, sheets, ""));
         }
         let (text, makers, sheets) = told?;
-        let after = if step.is_none() { " The person has your last message. If this changes something, put that right and give the full answer again; if it changes nothing, reply with only OK." } else { "" };
+        let after = if step.is_none() { " The person has your last message, and what you write now comes after it. If this changes something, say what; if it changes nothing, reply with only OK." } else { "" };
         Some(self.message(&text, &makers, sheets, after))
     }
 
@@ -1463,7 +1528,7 @@ pub(crate) mod tests {
     fn looks_are_read_from_any_wrapping() {
         let looks = parse("<think>hm {x}</think>```json\n{\"look\": [{\"for\": \"the lamp\", \"search\": \" Akari  lamp \", \"originals\": \"lamp archive\", \"pictures\": true}, {\"search\": \"akari lamp\"}, {\"search\": \"\"}, {\"search\": \"b\"}, {\"search\": \"c\"}, {\"search\": \"d\"}]}\n```");
         assert_eq!(looks.len(), 4);
-        assert_eq!(looks[0], Look { what: "the lamp".into(), alone: String::new(), search: "Akari lamp".into(), originals: vec!["lamp archive".into()], pictures: true });
+        assert_eq!(looks[0], Look { what: "the lamp".into(), alone: String::new(), search: "Akari lamp".into(), originals: vec!["lamp archive".into()], pictures: true, kept: 0 });
         assert!(parse("{\"look\": [{\"search\": \"a\", \"pictures\": \"True\"}]}")[0].pictures && parse("{\"look\": [{\"search\": \"a\", \"originals\": [\"b\"]}]}")[0].pictures && !looks[1].pictures);
         assert!(parse("{\"look\": []}").is_empty() && parse("nothing to look up").is_empty() && parse("}{").is_empty());
     }
@@ -1638,7 +1703,7 @@ pub(crate) mod tests {
         for (kind, v) in [("content_block_stop", json!({"index": 0})), ("message_delta", json!({"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}})), ("message_stop", json!({}))] {
             tail.extend(sse(kind, v));
         }
-        let what = Reply::Chunks { content_type: Some("text/event-stream".into()), pieces: vec![head, say(r#"{"hard": false, "look": [{"for": "the lamp", "search": "lamps", "pictures": true}"#), tail], gap: Duration::from_millis(400) };
+        let what = Reply::Chunks { content_type: Some("text/event-stream".into()), pieces: vec![head, say(r#"{"personal": false, "own": [], "hard": false, "look": [{"for": "the lamp", "search": "lamps", "pictures": true}"#), tail], gap: Duration::from_millis(400) };
         *server.router.lock().unwrap() = Some(Box::new(move |body| Some(match asks(body) {
             "what" => what.clone(),
             _ => Reply::Text(r#"{"real": ["A1", "A2", "A3", "A4"], "open": [], "search": ""}"#.into()),
@@ -1711,6 +1776,76 @@ pub(crate) mod tests {
         assert!(of("a shell").contains("Here: /"), "{all:?}");
         assert!(of("a kiln").contains("no-such-kiln-7 was not found here") && of("a kiln").ends_with("unpack it in ~/kiln"), "{all:?}");
         assert_eq!((of("photographs"), of("odd"), all.len()), (String::new(), String::new(), 4));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_is_on_the_machine_already_is_shown_without_a_search() {
+        use crate::mock_server::{MockServer, Reply};
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![Reply::Text("{}".into())]).await;
+        let listed = Arc::new(Mutex::new(false));
+        let saw = listed.clone();
+        *server.router.lock().unwrap() = Some(Box::new(move |body| Some(match asks(body) {
+            "what" => {
+                *saw.lock().unwrap() = body["messages"].to_string().contains("1. all paper lamps of a museum (4 pictures)");
+                Reply::Text(r#"{"personal": false, "own": [], "hard": false, "look": [{"for": "the light", "search": "akari sculptures", "originals": ["a", "b"], "pictures": true, "kept": 1}], "made": ""}"#.into())
+            }
+            _ => Reply::Text(r#"{"real": ["A1", "A2", "A3", "A4"], "open": [], "search": ""}"#.into()),
+        })));
+        let searched: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = searched.clone();
+        set_web(dir.path(), Arc::new(move |name, _| {
+            if !name.starts_with("Web") {
+                return None;
+            }
+            seen.lock().unwrap().push(name.into());
+            Some(Box::pin(async { ToolOutcome::err("refused") }))
+        }));
+        let ctx = ctx_at(dir.path(), &server.url);
+        let set: Vec<Shown> = (1..5).map(|n| put(&dir.path().join("then"), &format!("0{n}-lamp{n}.png"), &scene(300 + n, 200, n), "https://a.example/lamps")).collect();
+        originals::keep(&ctx.config_dir, "all paper lamps of a museum", &set).unwrap();
+        let mut look = start(&ctx, "test", "a glowing thing of paper for my table", &[], 200_000).unwrap();
+        look.board.until(State::settled).await;
+        let mut text = told(&look.opening(&None).await);
+        while let Some(more) = look.news(&None, Some("")) {
+            text.push_str(&told(&more.content));
+        }
+        assert!(*listed.lock().unwrap(), "the finds are named in the question");
+        assert!(text.contains("lamp1.png"), "{text}");
+        assert!(searched.lock().unwrap().is_empty(), "{searched:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_search_of_a_look_says_anything_of_the_persons() {
+        use crate::mock_server::{MockServer, Reply};
+        for (what, general) in [
+            // It needs a rule from outside, and says more than that.
+            (r#"{"personal": true, "own": ["mr okafor"], "hard": true, "look": [{"for": "the rule", "search": "Karin Holm dismissed Nordlicht notice period"}, {"for": "his rule", "search": "okafor 14350"}], "made": "dismissal reply for Holm wording"}"#, true),
+            // It needs nothing: no search at all, whatever else is asked.
+            (r#"{"personal": true, "own": [], "hard": true, "look": [], "made": ""}"#, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("letter.txt"), "Dear Karin Holm, we end your contract. You owe us 14,350 EUR.\nTobias Reuter, Nordlicht Logistics").unwrap();
+            let server = MockServer::start(vec![Reply::Text("{}".into())]).await;
+            *server.router.lock().unwrap() = Some(Box::new(move |body| Some(match asks(body) {
+                "what" => Reply::Text(what.into()),
+                "method" => Reply::Text(r#"{"supplies": [{"what": "the law", "search": "labour law Tobias Reuter"}], "methods": [{"gives": "calm", "method": "plain wording", "search": "formal reply letter Nordlicht wording"}]}"#.into()),
+                _ => Reply::Text("{}".into()),
+            })));
+            let left: Arc<Mutex<Vec<String>>> = Arc::default();
+            let seen = left.clone();
+            set_web(dir.path(), Arc::new(move |_, input| { seen.lock().unwrap().push(input.to_string().to_lowercase()); Some(Box::pin(async { ToolOutcome::err("nothing") })) }));
+            let ctx = ctx_at(dir.path(), &server.url);
+            let look = start(&ctx, "test", "what do i answer mr okafor and them", &[], 200_000).unwrap();
+            tokio::time::timeout(Duration::from_secs(20), look.board.until(|s| s.over)).await.unwrap();
+            let left = left.lock().unwrap().clone();
+            assert_eq!(!left.is_empty(), general, "{left:?}");
+            for word in ["karin", "holm", "nordlicht", "reuter", "okafor", "14350"] {
+                assert!(!left.iter().any(|q| q.contains(word)), "{word}: {left:?}");
+            }
+            assert!(!general || left.iter().any(|q| q.contains("notice period")), "{left:?}");
+            assert!(!left.iter().any(|q| q.contains("formal reply letter")), "how it is done well is not searched: {left:?}");
+        }
     }
 
     const SEVEN: [&str; 7] = ["lamination", "ribbing", "varnish", "tassel", "footring", "papercut", "hinge"];

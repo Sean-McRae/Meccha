@@ -30,6 +30,7 @@ pub mod envsnap;
 pub mod evolve;
 pub mod evidence;
 pub mod fieldnotes;
+pub mod discreet;
 pub mod first_look;
 pub mod harness;
 pub mod hooks;

@@ -16,12 +16,8 @@ const MACHINE: &[&str] = &[
     "winget", "choco", "scoop", "defaults", "security", "keyctl", "gpg", "ssh-keygen", "ssh-add",
 ];
 
-/// Programs that write the files they name, and whether only the last one is
-/// written (a copy reads the others).
-const WRITERS: &[(&str, bool)] = &[
-    ("cp", true), ("install", true), ("ln", true), ("mv", false), ("tee", false), ("touch", false), ("mkdir", false), ("chmod", false), ("chown", false),
-    ("chgrp", false), ("truncate", false), ("sed", false), ("perl", false), ("patch", false), ("unlink", false),
-];
+/// Programs that write the files they name.
+const WRITERS: &[&str] = &["cp", "install", "ln", "mv", "tee", "touch", "mkdir", "chmod", "chown", "chgrp", "truncate", "sed", "perl", "patch", "unlink"];
 
 impl PermissionEngine {
     /// Does this call run a command that works inside the project?
@@ -67,10 +63,16 @@ impl PermissionEngine {
         if depth > 4 {
             return false;
         }
+        // Wherever it goes and whatever it writes there, as far as that shows.
+        let near = |path: &PathBuf| self.within_workspace(path) || in_temp(path) || self.in_scratch(path);
+        let reach = crate::shell::reach::reach(command, &self.cwd);
+        if !reach.steps.iter().all(|step| step.dirs.known && step.dirs.paths.iter().all(near)) || !reached::writes(&reach).iter().all(|(_, path)| self.may_write_here(path)) {
+            return false;
+        }
         let inside = match crate::shell::parse(command).map(|s| crate::shell::bind_variables(&s)) {
             Some(segments) => {
-                let dirs = segment_dirs(&segments, &self.cwd);
-                segments.iter().zip(&dirs).all(|(segment, dir)| self.segment_stays_inside(segment, dir))
+                let places = segment_places(command, &self.cwd, segments.len());
+                segments.iter().zip(&places).all(|(segment, (_, targets))| self.segment_stays_inside(segment, targets))
             }
             // Not followed word by word (a loop, a here-document): no program
             // that acts on the machine, and no path outside the project.
@@ -94,12 +96,8 @@ impl PermissionEngine {
         !(system || in_temp(&path) || self.in_scratch(&path) || self.within_workspace(&path))
     }
 
-    fn segment_stays_inside(&self, segment: &crate::shell::Segment, dir: &Path) -> bool {
-        if !(self.within_workspace(dir) || in_temp(dir) || self.in_scratch(dir)) {
-            return false;
-        }
-        let written = without_writes_where(segment, dir, &|path| self.may_write_here(path));
-        if written.writes_file() {
+    fn segment_stays_inside(&self, segment: &crate::shell::Segment, targets: &[Place]) -> bool {
+        if without_writes_where(segment, targets, &|path| self.may_write_here(path)).writes_file() {
             return false;
         }
         let words = unwrapped(&segment.words);
@@ -113,15 +111,8 @@ impl PermissionEngine {
         if args.iter().any(|a| global_flag(a) || a == "-g" && matches!(program, "npm" | "pnpm" | "yarn" | "bun")) || (program == "cargo" && args.first().is_some_and(|a| a == "install")) {
             return false;
         }
-        let Some((_, last_only)) = WRITERS.iter().find(|(name, _)| *name == program) else { return true };
-        // `sed` and `perl` take a script first, and write only with `-i`.
-        let script = matches!(program, "sed" | "perl");
-        if script && !args.iter().any(|a| a.starts_with("-") && !a.starts_with("--") && a.contains('i') || a.starts_with("--in-place")) {
-            return true;
-        }
-        let named: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).skip(script as usize).collect();
-        let named = if *last_only { named.last().map(|n| vec![*n]).unwrap_or_default() } else { named };
-        named.iter().all(|word| !word.contains('$') && self.may_write_here(&resolve_user_path(word, dir)))
+        // One of these may write what shows only when it runs.
+        !WRITERS.contains(&program) || !args.iter().any(|a| a.contains('$')) || matches!(program, "sed" | "perl") && !args.iter().any(|a| a.starts_with("-i") || a.starts_with("--in-place"))
     }
 }
 

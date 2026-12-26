@@ -2,11 +2,22 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+### Safer without getting in the way
+- What a command reads, writes, deletes and runs is worked out in one place, through variables, loops, folders and nested shells. The check for deletes of the home folder, the system or the project goes by the resolved paths, not by the spelling.
+- A program counts as only reading when its options are known to only read. Accepting edits follows the folder a command is in.
+- A deny rule for a file, a program or a website holds for every tool that gets to it. With `.env` denied, `rev .env` and `cat .env | tr` are refused too.
+- Hooks for Bash, Write and Edit also see other tools that amount to one.
+- In the sandbox, files that later run by themselves (Git hooks and config, editor and CI settings) are read-only. Commands that start a program take about 70 ms longer there.
+- A password inside an address is hidden like any other secret.
+- 286 everyday commands are decided exactly as before.
+
 ## v0.15.0 (2026-12-25)
 
 ### The answer you were meant to get
 - A reply to one of Meccha's own checks no longer takes the place of the answer. What comes after news from outside (a server is ready, a command has ended, a helper reports) is the answer.
-- The first complete answer ends the work. Meccha used to check it afterwards and hand you what came out of that; laid side by side without names, a judge preferred the first answer in 17 of 18 pairs (on content alone in 7, the checked one in 4, no difference in the rest). The checks after an answer are off now (the finish check in the settings brings them back), and five everyday jobs together took 338 instead of 581 seconds, one run each.
+- The first complete answer ends the work. Meccha used to check it afterwards and hand you what came out of that; laid side by side without names, a judge preferred the first answer in 17 of 18 pairs (on content alone in 7, the checked one in 4, no difference in the rest). The checks after an answer are off now (the finish check in the settings brings them back); only a comparison with real pictures that were fetched, or a look-up that comes back late, can still follow an answer, and five everyday jobs together took 338 instead of 581 seconds, one run each.
 - When a run is stopped in between, the answer also comes out in the JSON form.
 - The second run after the answer is gone: measured, it did harm in six cases and helped in none.
 

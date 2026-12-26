@@ -738,37 +738,34 @@ async fn a_version_that_was_tried_is_looked_at_while_the_work_goes_on() {
 
 /// News from outside is no reply to a check: what comes after a watched
 /// program's line, a finished command or a helper's report is the answer.
-/// Only a report that a short aside would push out stays.
+/// A report that was given stays, and a short aside comes after it.
 #[tokio::test]
 async fn what_comes_after_news_from_outside_is_the_answer() {
     const WAITS: &str = "I started it and wait until it is up; then I will tell you where to find it.";
     const REPORT: &str = "Six findings about the shop.\n\n1. Any order can be read by its number.\n2. The template runs what is typed into it.\n3. The price of an order is taken from the browser.";
+    let again = REPORT.replace("Six", "Five");
     const EVENT: &str = "<monitor-event id=\"mon_1\">\nready on 3000\n</monitor-event>";
     const ENDED: &str = "<background-command id=\"bg_1\">\nexited 0\n</background-command>";
-    // What is said and what comes in right after it; how the question which
-    // one goes to the person is answered, if it is asked; what they get.
-    type Case<'a> = (&'a str, Vec<(&'a str, Option<&'a str>)>, Option<&'a str>, &'a str);
+    let both = |then: &str| format!("{REPORT}\n\n{then}");
+    // What is said and what comes in right after it; what they get.
+    type Case<'a> = (&'a str, Vec<(&'a str, Option<&'a str>)>, String);
     let cases: Vec<Case> = vec![
-        ("an event", vec![("waiting for the server", Some(EVENT)), ("the server is ready", None)], None, "the server is ready"),
-        ("a second event", vec![("waiting for the server", Some(EVENT)), ("the first is up, one to go", Some(EVENT)), ("both servers are up", None)], None, "both servers are up"),
-        ("a short answer after a long wait", vec![(WAITS, Some(EVENT)), ("Up: port 3000.", None)], Some("Y"), "Up: port 3000."),
-        ("a finished command", vec![("The build still runs.", Some(ENDED)), ("The build is done.", None)], None, "The build is done."),
-        ("a finished command that changes nothing", vec![(REPORT, Some(ENDED)), ("The build ended too, that changes nothing above.", None)], Some("X"), REPORT),
-        ("only OK", vec![(REPORT, Some(ENDED)), ("OK", None)], None, REPORT),
+        ("an event", vec![("waiting for the server", Some(EVENT)), ("the server is ready", None)], "the server is ready".into()),
+        ("a second event", vec![("waiting for the server", Some(EVENT)), ("the first is up, one to go", Some(EVENT)), ("both servers are up", None)], "both servers are up".into()),
+        ("a short answer after a long wait", vec![(WAITS, Some(EVENT)), ("Up: port 3000.", None)], "Up: port 3000.".into()),
+        ("a finished command", vec![("The build still runs.", Some(ENDED)), ("The build is done.", None)], "The build is done.".into()),
+        ("a report, then a short aside", vec![(REPORT, Some(ENDED)), ("The build ended too, that changes nothing above.", None)], both("The build ended too, that changes nothing above.")),
+        ("a report given again", vec![(REPORT, Some(ENDED)), (again.as_str(), None)], again.clone()),
+        ("only OK", vec![(REPORT, Some(ENDED)), ("OK", None)], REPORT.into()),
     ];
-    for (name, said, verdict, want) in cases {
+    for (name, said, want) in cases {
         let dir = repo(&[]);
         let server = MockServer::start(vec![]).await;
         let mut agent = steward_with(dir.path(), &server.url, |_| {});
         let session = agent.session_id.clone();
-        let asked = Arc::new(Mutex::new(0));
         let mut script: VecDeque<(String, Option<String>)> = said.iter().map(|(t, n)| (t.to_string(), n.map(str::to_string))).collect();
-        let (count, answer) = (asked.clone(), verdict.map(|v| text(&format!("{{\"gets\": \"{v}\"}}"))));
-        *server.router.lock().unwrap() = Some(Box::new(move |body: &Value| {
-            if body["system"].to_string().contains("something was still awaited") {
-                *count.lock().unwrap() += 1;
-                return answer.clone();
-            }
+        let calls = script.len();
+        *server.router.lock().unwrap() = Some(Box::new(move |_: &Value| {
             let (reply, news) = script.pop_front()?;
             if let Some(news) = news {
                 crate::tools::registry::post_notice(&session, news);
@@ -777,18 +774,17 @@ async fn what_comes_after_news_from_outside_is_the_answer() {
         }));
         let turn = agent.run_turn("Start it and tell me when it is up", &None).await;
         assert_eq!(turn.result, want, "{name}");
-        assert_eq!(*asked.lock().unwrap(), usize::from(verdict.is_some()), "{name}: asked only where it is not plain");
+        assert_eq!(server.hits.load(std::sync::atomic::Ordering::SeqCst), calls, "{name}: nobody is asked which text it is");
     }
 
     // A helper's report, both ways.
-    for (first, then, verdict, want) in [
-        ("A helper counts them; you will hear how many there are.", "There are 2 trips.", "Y", "There are 2 trips."),
-        (REPORT, "The helper agrees; all of it stays as I wrote.", "X", REPORT),
+    for (first, then, want) in [
+        ("A helper counts them; you will hear how many there are.", "There are 2 trips.", "There are 2 trips.".to_string()),
+        (REPORT, "The helper agrees; all of it stays as I wrote.", both("The helper agrees; all of it stays as I wrote.")),
     ] {
         let dir = repo(&[]);
         let server = MockServer::start(vec![]).await;
         let seen = route(&server, vec![
-            ("something was still awaited", vec![text(&format!("{{\"gets\": \"{verdict}\"}}"))]),
             ("Count the trips in the file", vec![text("2 trips")]),
             ("You are the steward under test.", vec![
                 tool("Agent", json!({"description": "count", "subagent_type": "general-purpose", "prompt": "Count the trips in the file", "run_in_background": true})),
@@ -803,6 +799,55 @@ async fn what_comes_after_news_from_outside_is_the_answer() {
         if bodies.len() == 3 {
             assert_eq!(turn.result, want);
         }
+    }
+}
+
+/// A call written between sentences was meant to go on: the turn does not end
+/// there. Neither does a turn that breaks off lose what was said before.
+#[tokio::test]
+async fn only_an_answer_ends_a_turn() {
+    const REPORT: &str = "Six findings about the shop, each with its place in the source and what it costs.\n\n1. Any order can be read by its number.\n2. The template runs what is typed into it.\n3. The price of an order is taken from the browser.";
+    let written = "I will look first.\n{\"name\": \"Bash\", \"arguments\": {\"command\": \"wc -l trips.csv\"}}\nThen I will tell you.";
+    let dir = repo(&[("trips.csv", "a\nb\n")]);
+    let server = MockServer::start(vec![]).await;
+    let seen = route(&server, vec![(STEWARD, vec![text(written), tool("Bash", json!({"command": "wc -l trips.csv"})), text("There are 2 trips.")])]);
+    let mut agent = steward_with(dir.path(), &server.url, |_| {});
+    assert_eq!(agent.run_turn("How many trips?", &None).await.result, "There are 2 trips.");
+    assert!(bodies_for(&seen, STEWARD)[1].contains("nothing was run"));
+
+    // The calls run out after a report, with a file made since.
+    let server = MockServer::start(vec![]).await;
+    let mut agent = steward_with(dir.path(), &server.url, |_| {});
+    agent.max_turns = 2;
+    let session = agent.session_id.clone();
+    let song = tool("Bash", json!({"command": "sleep 0.1; echo x > song.wav"}));
+    let mut script: VecDeque<Reply> = vec![text(REPORT), song].into();
+    *server.router.lock().unwrap() = Some(Box::new(move |_: &Value| {
+        if script.len() == 2 {
+            crate::tools::registry::post_notice(&session, "<background-command id=\"bg_1\">\nexited 0\n</background-command>".into());
+        }
+        script.pop_front()
+    }));
+    let turn = agent.run_turn("What is wrong with the shop?", &None).await;
+    assert!(turn.is_error && turn.result.contains(REPORT) && turn.result.contains("song.wav") && turn.result.contains("--max-turns"), "{}", turn.result);
+}
+
+/// Without a person at the prompt the review comes after the answer too: what
+/// was put right for it is said behind the answer, never in its place.
+#[tokio::test]
+async fn a_review_never_takes_the_place_of_the_answer() {
+    for (then, want) in [("c.txt says three now.", "Both files say two.\n\nc.txt says three now."), ("OK", "Both files say two.")] {
+        let dir = repo(&[("a.txt", "one\n")]);
+        let write = |name: &str, what: &str| tool("Write", json!({"file_path": dir.path().join(name), "content": what}));
+        let server = MockServer::start(vec![]).await;
+        let mut maker = vec![write("c.txt", "two\n"), write("d.txt", "two\n"), text("Both files say two.")];
+        if then != "OK" {
+            maker.push(tool("Bash", json!({"command": "echo three > c.txt"})));
+        }
+        maker.push(text(then));
+        route(&server, vec![(REVIEWER, vec![text("c.txt:1 says two where three was asked")]), (STEWARD, maker)]);
+        let mut agent = steward_with(dir.path(), &server.url, |rt| rt.auto_verify = true);
+        assert_eq!(agent.run_turn("write three into c and two into d", &None).await.result, want);
     }
 }
 

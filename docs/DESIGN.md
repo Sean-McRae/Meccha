@@ -1722,6 +1722,24 @@ they bring as untrusted data.
   only what Read may open without asking, nothing named like a secret):
   asked without them, "our oldest customers" became old people, and a list
   of tablets was looked up in general.
+- No search the person did not ask for says anything of theirs
+  (`src/discreet.rs`). The side question says first whether the request is
+  about somebody's own life and lists the names, numbers and addresses that
+  are theirs; no search starts before that is known. But a promise of a model
+  is not the guard: every query of the look, of the methods and of the check
+  at the finish goes out through one function (`first_look::call`), and there
+  names (told by their shape, in any language that writes them with a
+  capital), figures, codes, passwords and whole sentences that stand in the
+  person's files, or in a request about their own life, are taken out of it;
+  what is left without a general meaning does not go. Where the model does
+  not say, the strict reading holds. For a personal request
+  only the searches it cannot do without go out, not those for how such a
+  thing is done well; mostly that is none. A name typed in small letters has no shape
+  and rests on the list alone.
+- What an earlier look found is offered first (`src/originals.rs`): the finds
+  are named in the side question, which picks one by its meaning, and it is
+  shown at once and without a search. Matching words found the same thing
+  only when it was asked for in the same words.
 - What the maker works with and what the person gets are two things, and the
   question keeps them apart: a request for something to write expenses in
   once became a command-line program because its tools were asked for in the
@@ -1731,7 +1749,9 @@ they bring as untrusted data.
 - Pictures that stay in sight to the end go along with every request, so each
   gets at most 336 KB and an opening message at most 1 MB
   (`tools::picture::{within, fit}`): a coarser JPEG first, then a smaller one,
-  and none is left out. The files on disk stay as they are.
+  and none is left out. The files on disk stay as they are. The picture of
+  any other tool gets a coarser JPEG in the same way (`picture::block`), but
+  keeps its size in pixels, because positions are read off it.
 - A model that feels sure still sees the real thing before it settles: work
   that began without it is held before its second step, and an answer given
   without it is held against it. Something made does not end before its
@@ -3824,10 +3844,31 @@ harness's own records is never auto-allowed. One approval, a per-file
 user's bypass mode allows them as before. Writes are judged on the real
 path, through every symlink (dangling ones included).
 
-**Commands that only read.** The read-only classifier refuses what it
-cannot follow (brace expansion, nested shells through substitutions),
-denies options that run programs (`rg --pre/--hostname-bin`, `git
-ls-remote --upload-pack`, `sort -o`), and keeps git in the workspace's own
+Folders of this kind further down in the workspace count too, and so do
+`.husky`, the folder `core.hooksPath` names, and other agents' settings. In
+the sandbox the ones that exist are read-only for the command itself
+(`tools::sandbox::held`: mounts of its own on Linux, a rule in the macOS
+profile). Files that were not there cannot be held: one that names a program
+to run is renamed to `….set-aside` when the command ended, and an entry new
+in `.git/config` that is more than a note git keeps for itself (a remote, a
+branch) puts the old config back. A command whose every write is known
+(`echo`, `mkdir`, `rm`, redirections) holds nothing and costs nothing. Where the system gives no user
+namespaces, changed files are put back the same way. Git commands that
+change the checkout or the config may write what they are about, so a
+program started in the same command may too.
+
+**What a command reaches (`shell::reach`).** One place works out what a
+command reads, writes, deletes and runs, and in which folder, through `cd`
+in any form, variables, loops, globs, substitutions and nested shells. What
+it cannot follow stays unknown, and unknown asks. The read-only check,
+acceptEdits, protected paths, rules and the check for catastrophic deletes
+all ask it (`permissions::reached`), so they judge resolved paths, not
+spellings. It reads the command, not the programs: what a script does once
+it runs is for the sandbox.
+
+**Commands that only read.** Each program has a list of the options known
+to only read; any other, an abbreviation included, asks. The classifier
+refuses what it cannot follow, and keeps git in the workspace's own
 repository (`-C`, `--git-dir`, `--work-tree`, `cd elsewhere && git`).
 Auto-allowed runs get environment overrides so a repository's config cannot
 turn them into running a program: `core.fsmonitor`, `core.hooksPath`,

@@ -449,7 +449,9 @@ pub fn tool_def() -> crate::provider::ToolDef {
 
 pub fn codemap_tool(ctx: &crate::tools::ToolContext, input: &serde_json::Value) -> crate::tools::ToolOutcome {
     let tokens = input.get("tokens").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(DEFAULT_TOKENS).clamp(128, 8192);
-    let files = scan(&ctx.cwd);
+    let mut files = scan(&ctx.cwd);
+    let unread = ctx.permissions.unread();
+    files.retain(|rel, _| !unread.leaves_out(&ctx.cwd.join(rel)));
     let mut focus = Focus::default();
     let items = crate::memory::registers::list_of(input, "focus");
     for item in items {

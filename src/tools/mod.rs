@@ -292,6 +292,8 @@ pub struct AppState {
     pub held: Mutex<Option<crate::judge::Held>>,
     /// What sets the best of this request's kind apart (`crate::apart`).
     pub apart: Mutex<Option<crate::apart::Apart>>,
+    /// What a search the person did not ask for must not say.
+    pub own: Mutex<Option<crate::discreet::Own>>,
     /// How the work looked the last time each part of it was looked at.
     pub looks: crate::look::Looks,
     /// Subagents started with `run_in_background` and their unread reports.
@@ -332,6 +334,7 @@ impl Default for AppState {
             loaded_tools: Mutex::new(HashSet::new()),
             held: Mutex::new(None),
             apart: Mutex::new(None),
+            own: Mutex::new(None),
             looks: Default::default(),
             background_agents: crate::swarm::BackgroundAgents::default(),
             review: Default::default(),

@@ -18,18 +18,28 @@ const QUALITY: u8 = 90;
 
 /// The block for a picture file.
 pub fn block(bytes: &[u8], media_type: &str, source: String, width: u32, height: u32) -> Block {
-    let mut smaller = if media_type == "image/png" && bytes.len() > SMALL { smaller_png(bytes) } else { None };
     let mut media_type = media_type;
-    if let Some(fine) = fine_jpeg(bytes, media_type, smaller.as_ref().map_or(bytes.len(), Vec::len)) {
-        (smaller, media_type) = (Some(fine), "image/jpeg");
+    // The best a PNG can do for a photograph takes seconds on a busy machine
+    // and is thrown away: what is clearly one becomes a JPEG at once.
+    let mut smaller = if media_type == "image/png" && bytes.len() > 2 * LARGE { fine_jpeg(bytes, media_type, bytes.len()).filter(|fine| fine.len() * 3 <= bytes.len()) } else { None };
+    if smaller.is_some() {
+        media_type = "image/jpeg";
+    } else {
+        smaller = if media_type == "image/png" && bytes.len() > SMALL { smaller_png(bytes) } else { None };
+        if let Some(fine) = fine_jpeg(bytes, media_type, smaller.as_ref().map_or(bytes.len(), Vec::len)) {
+            (smaller, media_type) = (Some(fine), "image/jpeg");
+        }
     }
-    Block::Image {
+    // Whatever tool it comes from, it goes along with every later request.
+    // Its size in pixels stays: positions are read off it.
+    let whole = Block::Image {
         media_type: media_type.to_string(),
         data: super::fs_tools::base64(smaller.as_deref().unwrap_or(bytes)),
         source,
         width,
         height,
-    }
+    };
+    coarser(whole, STAYS, &[(80, 1.0), (70, 1.0), (60, 1.0)])
 }
 
 /// Characters of base64 text one picture may take that goes along with every
@@ -43,6 +53,11 @@ pub const OPENING: usize = 1024 * 1024;
 /// then a smaller one. The file it was made from is still there to look at
 /// closely. What cannot be read or is small enough stays as it is.
 pub fn within(picture: Block, most: usize) -> Block {
+    coarser(picture, most, &[(80, 1.0), (70, 1.0), (60, 1.0), (70, 0.75), (70, 0.55), (60, 0.4), (60, 0.25)])
+}
+
+/// The first of these qualities and scales that fits, else the smallest.
+fn coarser(picture: Block, most: usize, steps: &[(u8, f32)]) -> Block {
     use image::ImageDecoder as _;
     let Block::Image { data, source, .. } = &picture else { return picture };
     if data.len() <= most {
@@ -64,7 +79,7 @@ pub fn within(picture: Block, most: usize) -> Block {
         *to = image::Rgb([0, 1, 2].map(|c| ((u32::from(from[c]) * a + 222 * (255 - a)) / 255) as u8));
     }
     let mut best: Option<(String, u32, u32)> = None;
-    for (quality, scale) in [(80, 1.0), (70, 1.0), (60, 1.0), (70, 0.75), (70, 0.55), (60, 0.4), (60, 0.25)] {
+    for &(quality, scale) in steps {
         let (w, h) = (((flat.width() as f32 * scale) as u32).max(1), ((flat.height() as f32 * scale) as u32).max(1));
         let mut out = Vec::new();
         let sized = if scale < 1.0 { image::imageops::thumbnail(&flat, w, h) } else { flat.clone() };
@@ -282,7 +297,8 @@ mod tests {
         let seen = image::load_from_memory(&sent).unwrap().into_rgb8();
         let off: u64 = seen.pixels().zip(scene(255).pixels()).map(|(a, b)| (0..3).map(|i| u64::from(a[i].abs_diff(b[i]))).sum::<u64>()).sum();
         assert!(off / (960 * 540 * 3) < 3, "looks the same: {off}");
-        let Block::Image { media_type, .. } = block(&plain_png(&scene(90)), "image/png", "b.png".into(), 960, 540) else { panic!() };
+        let clear = image::imageops::crop_imm(&scene(90), 0, 0, 400, 300).to_image();
+        let Block::Image { media_type, .. } = block(&plain_png(&clear), "image/png", "b.png".into(), 400, 300) else { panic!() };
         assert_eq!(media_type, "image/png");
     }
 
@@ -314,6 +330,21 @@ mod tests {
         let mut content = vec![small];
         fit(&mut content);
         assert!(matches!(&content[0], Block::Image { data, .. } if *data == before));
+    }
+
+    #[test]
+    fn a_picture_from_any_tool_fits_the_room_one_has_in_its_full_size() {
+        // Detail everywhere, as in a sheet of photographs.
+        let sheet = image::RgbaImage::from_fn(2_048, 614, |x, y| {
+            let n = (x / 2 + 2_048 * (y / 2)).wrapping_mul(2_654_435_761).rotate_left(13).wrapping_mul(1_103_515_245);
+            let light = 120.0 + 80.0 * (x as f32 / 17.0).sin() * (y as f32 / 13.0).cos();
+            image::Rgba([(light + (n >> 28) as f32) as u8, (light + (n >> 27) as f32) as u8, light as u8, 255])
+        });
+        let Block::Image { data, media_type, width, height, .. } = block(&plain_png(&sheet), "image/png", "s.png".into(), 2_048, 614) else { panic!() };
+        assert!(data.len() <= STAYS, "{}", data.len());
+        assert_eq!((media_type.as_str(), width, height), ("image/jpeg", 2_048, 614));
+        let shown = image::load_from_memory(&decoded(&data).unwrap()).unwrap();
+        assert_eq!((shown.width(), shown.height()), (2_048, 614));
     }
 
     #[test]
