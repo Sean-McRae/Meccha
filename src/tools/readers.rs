@@ -8,10 +8,11 @@
 //! installed (better layout, and scanned pages as images), never required.
 
 use super::{ToolContext, ToolOutcome};
+pub use meccha_office::xml::{attr, scan_xml, unescape, Xml};
+use meccha_office::xml::local;
+pub use meccha_office::Zip;
 use serde_json::Value;
 use std::path::Path;
-
-const MAX_UNZIPPED: usize = 64 * 1024 * 1024;
 
 /// Read-tool parameters this module adds (merged into Read's schema).
 pub fn schema_properties() -> Value {
@@ -19,7 +20,8 @@ pub fn schema_properties() -> Value {
         "pages": {"type": "string", "description": "PDF pages or presentation slides to read, e.g. \"3\", \"1-5\", \"2,7-9\" (default: all, as far as the output budget allows)."},
         "cells": {"type": "string", "description": "Notebook cells to read, e.g. \"4\" or \"1-10\"; one cell shows its image output."},
         "sheet": {"type": "string", "description": "Spreadsheet sheet to read, by name or 1-based number (default: all)."},
-        "region": {"type": "object", "description": "Image crop in pixels of the original image.", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "width": {"type": "integer"}, "height": {"type": "integer"}}},
+        "look": {"type": "boolean", "description": "PDF or Office file: show its pages as pictures."},
+        "region": {"type": "object", "description": "Crop in pixels of the image, or of the page as look shows it.", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "width": {"type": "integer"}, "height": {"type": "integer"}}},
         "zoom": {"type": "number", "description": "Image scale factor, 0.05 to 8 (0.5 halves, 2 doubles), applied after region."},
         "part": {"type": "string", "description": "3D file: only the parts with this in their name."},
         "from": {"type": "string", "description": "3D file: one large look from this point, \"x, y, z\", or from one point at another, \"x, y, z, x, y, z\"."}
@@ -27,7 +29,7 @@ pub fn schema_properties() -> Value {
 }
 
 /// Read's description, extended with what this module handles.
-pub const DESCRIPTION_NOTE: &str = " PDFs come back as text page by page (pages=\"1-5\"; a page without a text layer is shown as an image when poppler is installed). Jupyter notebooks come back as cells with their outputs (cells=\"3-6\"; offset/limit show the raw JSON). Word, PowerPoint, Excel and OpenDocument files come back as text (sheet= picks a sheet; pages= picks slides). Images larger than the limit are downscaled to fit; region={x,y,width,height} crops and zoom scales, to look closer at part of a screenshot.";
+pub const DESCRIPTION_NOTE: &str = " PDFs come back as text page by page (pages=\"1-5\"; a page without text is shown as a picture). Jupyter notebooks come back as cells with their outputs (cells=\"3-6\"; offset/limit show the raw JSON). Word, PowerPoint, Excel and OpenDocument files come back as text (sheet= picks a sheet; pages= picks slides). Images larger than the limit are downscaled to fit; region={x,y,width,height} crops and zoom scales, to look closer at part of a screenshot.";
 
 fn budget(ctx: &ToolContext) -> usize {
     super::fs_tools::output_budget(ctx, 100_000)
@@ -76,9 +78,9 @@ pub fn read_document(ctx: &ToolContext, path: &Path, bytes: &[u8], input: &Value
     }
     if bytes.starts_with(b"PK\x03\x04") {
         let kind = match ext.as_str() {
-            "docx" | "docm" | "dotx" => "docx",
-            "pptx" | "pptm" | "ppsx" => "pptx",
-            "xlsx" | "xlsm" | "xltx" => "xlsx",
+            "docx" | "docm" | "dotx" | "dotm" => "docx",
+            "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" => "pptx",
+            "xlsx" | "xlsm" | "xltx" | "xltm" => "xlsx",
             "odt" | "ods" | "odp" => "odf",
             _ => return None,
         };
@@ -108,7 +110,7 @@ pub fn read_document(ctx: &ToolContext, path: &Path, bytes: &[u8], input: &Value
 fn pdftotext(path: &Path, page: usize) -> Option<String> {
     let exe = super::sandbox::which("pdftotext")?;
     let out = std::process::Command::new(exe).args(["-layout", "-q", "-f", &page.to_string(), "-l", &page.to_string()]).arg(path).arg("-").output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string()).filter(|text| !text.is_empty())
 }
 
 fn pdf_page_count(path: &Path) -> Option<usize> {
@@ -117,9 +119,30 @@ fn pdf_page_count(path: &Path) -> Option<usize> {
     String::from_utf8_lossy(&out.stdout).lines().find_map(|l| l.strip_prefix("Pages:").and_then(|n| n.trim().parse().ok()))
 }
 
-fn render_page(path: &Path, page: usize) -> Option<Vec<u8>> {
+/// How many pages a PDF has, where that can be told.
+pub fn pdf_pages(path: &Path, bytes: &[u8]) -> Option<usize> {
+    pdf_page_count(path).or_else(|| crate::research::pdf::page_texts(bytes).map(|p| p.len()))
+}
+
+/// Whether Read is asked for one page and it has no text in it.
+pub fn one_page_without_text(path: &Path, bytes: &[u8], input: &Value) -> bool {
+    let own = crate::research::pdf::page_texts(bytes);
+    let Some(count) = pdf_page_count(path).or_else(|| own.as_ref().map(|p| p.len())) else {
+        return crate::research::pdf::extract_text(bytes).is_none();
+    };
+    let page = match input["pages"].as_str().filter(|s| !s.trim().is_empty()) {
+        Some(spec) => parse_ranges(spec, count).ok().filter(|p| p.len() == 1).map(|p| p[0]),
+        None => (count == 1).then_some(1),
+    };
+    let blank = |text: Option<String>| text.is_none_or(|t| t.trim().is_empty());
+    page.is_some_and(|n| blank(own.and_then(|p| p.get(n - 1).cloned())) && blank(pdftotext(path, n)))
+}
+
+/// The page with its longer side of `side` pixels, or the part of that at
+/// x, y, width, height.
+pub fn render_page(path: &Path, page: usize, side: u32, part: Option<[u32; 4]>) -> Option<Vec<u8>> {
     let exe = super::sandbox::which("pdftoppm")?;
-    let out = std::process::Command::new(exe).args(["-png", "-r", "110", "-f", &page.to_string(), "-l", &page.to_string(), "-singlefile"]).arg(path).arg("-").output().ok()?;
+    let out = std::process::Command::new(exe).args(["-png", "-scale-to", &side.to_string(), "-f", &page.to_string(), "-l", &page.to_string(), "-singlefile"]).args(part.into_iter().flat_map(|p| ["-x", "-y", "-W", "-H"].into_iter().zip(p).flat_map(|(k, v)| [k.to_string(), v.to_string()]))).arg(path).arg("-").output().ok()?;
     (out.status.success() && out.stdout.starts_with(b"\x89PNG")).then_some(out.stdout)
 }
 
@@ -140,7 +163,7 @@ fn read_pdf(ctx: &ToolContext, path: &Path, bytes: &[u8], input: &Value) -> Tool
     let Some(count) = count else {
         return match crate::research::pdf::extract_text(bytes) {
             Some(text) => ToolOutcome::ok(format!("PDF {shown} (page boundaries not found; whole text):\n{}", text)),
-            None => ToolOutcome::err(format!("No text could be read from PDF {shown}. It may be scanned or use custom font encodings; installing poppler-utils (pdftotext, pdftoppm) lets Read handle it.")),
+            None => ToolOutcome::err(format!("No text could be read from PDF {shown}. It may be scanned or use custom font encodings.")),
         };
     };
     let wanted = match input.get("pages").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
@@ -171,16 +194,8 @@ fn read_pdf(ctx: &ToolContext, path: &Path, bytes: &[u8], input: &Value) -> Tool
     if wanted.len() != count {
         head.push_str(&format!(", showing {}", input["pages"].as_str().unwrap_or("")));
     }
-    // A single selected page without text: show it as a picture when we can.
-    if wanted.len() == 1 && blank.len() == 1 {
-        if let Some(png) = render_page(path, wanted[0]) {
-            if let Some(outcome) = image_outcome(ctx, path, &png, &format!("{head}. Page {} has no text layer; its image is attached below.", wanted[0]), None, None) {
-                return outcome;
-            }
-        }
-        head.push_str(". This page has no text layer (a scan?); install poppler-utils (pdftoppm) to see it as an image");
-    } else if !blank.is_empty() && wanted.len() > 1 {
-        head.push_str(&format!(". Pages without text: {} (read one alone with pages=N to see it as an image)", blank.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ")));
+    if !blank.is_empty() && wanted.len() > 1 {
+        head.push_str(&format!(". Pages without text: {} (look=true shows them)", blank.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ")));
     }
     ToolOutcome::ok(format!("{head}{out}"))
 }
@@ -314,7 +329,7 @@ pub fn view_image(ctx: &ToolContext, path: &Path, bytes: &[u8], (media_type, wid
 
 /// Decode, crop to `region`, scale by `zoom`, fit within the size limits,
 /// and attach as PNG (JPEG when PNG is too large).
-fn image_outcome(ctx: &ToolContext, path: &Path, bytes: &[u8], about: &str, region: Option<&Value>, zoom: Option<f64>) -> Option<ToolOutcome> {
+pub fn image_outcome(ctx: &ToolContext, path: &Path, bytes: &[u8], about: &str, region: Option<&Value>, zoom: Option<f64>) -> Option<ToolOutcome> {
     let mut img = super::picture::upright(bytes)?;
     let (w0, h0) = (img.width(), img.height());
     let mut notes: Vec<String> = Vec::new();
@@ -376,189 +391,6 @@ fn image_outcome(ctx: &ToolContext, path: &Path, bytes: &[u8], about: &str, regi
         is_error: false,
         image: Some(picture),
     })
-}
-
-// ───────────────────────────── ZIP ─────────────────────────────
-
-/// The entries of a ZIP archive (stored and deflated; no ZIP64).
-pub struct Zip<'a> {
-    bytes: &'a [u8],
-    entries: Vec<(String, u16, usize, usize, usize)>, // name, method, local offset, compressed, uncompressed
-}
-
-impl<'a> Zip<'a> {
-    pub fn parse(bytes: &'a [u8]) -> Result<Self, String> {
-        let le16 = |at: usize| -> Option<usize> { bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize) };
-        let le32 = |at: usize| -> Option<usize> { bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize) };
-        let search_from = bytes.len().saturating_sub(22 + 65_535);
-        let eocd = (search_from..bytes.len().saturating_sub(21)).rev().find(|&i| bytes[i..].starts_with(b"PK\x05\x06")).ok_or("no end-of-archive record")?;
-        let count = le16(eocd + 10).ok_or("truncated")?;
-        let mut at = le32(eocd + 16).ok_or("truncated")?;
-        let mut entries = Vec::new();
-        for _ in 0..count {
-            if !bytes.get(at..).is_some_and(|b| b.starts_with(b"PK\x01\x02")) {
-                return Err("damaged central directory".into());
-            }
-            let method = le16(at + 10).ok_or("truncated")? as u16;
-            let compressed = le32(at + 20).ok_or("truncated")?;
-            let size = le32(at + 24).ok_or("truncated")?;
-            let name_len = le16(at + 28).ok_or("truncated")?;
-            let extra = le16(at + 30).ok_or("truncated")?;
-            let comment = le16(at + 32).ok_or("truncated")?;
-            let local = le32(at + 42).ok_or("truncated")?;
-            let name = String::from_utf8_lossy(bytes.get(at + 46..at + 46 + name_len).ok_or("truncated")?).to_string();
-            if compressed == 0xffff_ffff || local == 0xffff_ffff {
-                return Err("ZIP64 archives are not supported".into());
-            }
-            entries.push((name, method, local, compressed, size));
-            at += 46 + name_len + extra + comment;
-        }
-        Ok(Zip { bytes, entries })
-    }
-
-    pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.entries.iter().map(|e| e.0.as_str())
-    }
-
-    pub fn read(&self, name: &str) -> Option<Vec<u8>> {
-        let (_, method, local, compressed, size) = self.entries.iter().find(|e| e.0 == name)?;
-        let b = self.bytes;
-        if !b.get(*local..)?.starts_with(b"PK\x03\x04") || *size > MAX_UNZIPPED {
-            return None;
-        }
-        let name_len = u16::from_le_bytes([b[local + 26], b[local + 27]]) as usize;
-        let extra = u16::from_le_bytes([b[local + 28], b[local + 29]]) as usize;
-        let start = local + 30 + name_len + extra;
-        let data = b.get(start..start + compressed)?;
-        match method {
-            0 => Some(data.to_vec()),
-            8 => miniz_oxide::inflate::decompress_to_vec_with_limit(data, MAX_UNZIPPED).ok(),
-            _ => None,
-        }
-    }
-
-    pub fn text(&self, name: &str) -> Option<String> {
-        self.read(name).map(|b| String::from_utf8_lossy(&b).to_string())
-    }
-}
-
-// ───────────────────────────── XML ─────────────────────────────
-
-pub enum Xml<'a> {
-    Open(&'a str, &'a str),
-    /// A self-closing tag.
-    Empty(&'a str, &'a str),
-    Close(&'a str),
-    Text(String),
-}
-
-/// Walk XML: tags (name, raw attributes) and entity-decoded text.
-pub fn scan_xml(xml: &str, mut on: impl FnMut(Xml)) {
-    let mut rest = xml;
-    while !rest.is_empty() {
-        match rest.find('<') {
-            Some(0) => {
-                if rest.starts_with("<!--") {
-                    rest = rest.find("-->").map(|i| &rest[i + 3..]).unwrap_or("");
-                    continue;
-                }
-                if rest.starts_with("<![CDATA[") {
-                    let end = rest.find("]]>").unwrap_or(rest.len());
-                    on(Xml::Text(rest[9..end].to_string()));
-                    rest = rest.get(end + 3..).unwrap_or("");
-                    continue;
-                }
-                let Some(end) = rest.find('>') else { break };
-                let tag = &rest[1..end];
-                rest = &rest[end + 1..];
-                if tag.starts_with('?') || tag.starts_with('!') {
-                    continue;
-                }
-                if let Some(name) = tag.strip_prefix('/') {
-                    on(Xml::Close(name.trim()));
-                    continue;
-                }
-                let (body, empty) = match tag.strip_suffix('/') {
-                    Some(b) => (b, true),
-                    None => (tag, false),
-                };
-                let (name, attrs) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
-                on(if empty { Xml::Empty(name, attrs) } else { Xml::Open(name, attrs) });
-            }
-            Some(i) => {
-                on(Xml::Text(unescape(&rest[..i])));
-                rest = &rest[i..];
-            }
-            None => {
-                on(Xml::Text(unescape(rest)));
-                break;
-            }
-        }
-    }
-}
-
-pub fn unescape(text: &str) -> String {
-    if !text.contains('&') {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(i) = rest.find('&') {
-        out.push_str(&rest[..i]);
-        rest = &rest[i..];
-        let Some(end) = rest.find(';').filter(|&e| e <= 10) else {
-            out.push('&');
-            rest = &rest[1..];
-            continue;
-        };
-        let entity = &rest[1..end];
-        let ch = match entity {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            e if e.starts_with("#x") || e.starts_with("#X") => u32::from_str_radix(&e[2..], 16).ok().and_then(char::from_u32),
-            e if e.starts_with('#') => e[1..].parse().ok().and_then(char::from_u32),
-            _ => None,
-        };
-        match ch {
-            Some(c) => {
-                out.push(c);
-                rest = &rest[end + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-pub fn attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
-    let mut rest = attrs;
-    while let Some(i) = rest.find(key) {
-        let before_ok = i == 0 || rest[..i].ends_with(char::is_whitespace);
-        let after = rest[i + key.len()..].trim_start();
-        if before_ok {
-            if let Some(value) = after.strip_prefix('=') {
-                let value = value.trim_start();
-                let quote = value.chars().next()?;
-                if quote == '"' || quote == '\'' {
-                    let body = &value[1..];
-                    return body.find(quote).map(|e| &body[..e]);
-                }
-            }
-        }
-        rest = &rest[i + key.len()..];
-    }
-    None
-}
-
-fn local(name: &str) -> &str {
-    name.rsplit(':').next().unwrap_or(name)
 }
 
 // ───────────────────────────── Office ─────────────────────────────
@@ -904,7 +736,7 @@ fn odf(zip: &Zip) -> Result<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 

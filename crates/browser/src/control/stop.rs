@@ -26,7 +26,7 @@ pub fn owned_profile_marker(port: u16) -> String {
 pub fn cleanup_owned_profile_dir(state: &DaemonState) {
     let dir = state.session.lock().unwrap().owned_profile_dir.take();
     if let Some(d) = dir {
-        let _ = std::fs::remove_dir_all(d);
+        let _ = meccha_sys::fs::remove_dir_all(&d);
     }
 }
 
@@ -151,7 +151,7 @@ pub fn sweep_orphaned_profile_dirs(naming: &ProfileNaming, tmp: &Path, persisten
             if let Ok(entries) = std::fs::read_dir(tmp) {
                 for e in entries.flatten() {
                     if e.file_name().to_string_lossy().starts_with(&marker) {
-                        let _ = std::fs::remove_dir_all(e.path());
+                        let _ = meccha_sys::fs::remove_dir_all(&e.path());
                     }
                 }
             }

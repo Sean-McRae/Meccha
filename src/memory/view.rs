@@ -50,10 +50,10 @@ fn header(root: &Path, scope: Scope) -> String {
     match scope {
         Scope::Global => format!(
             "## Global memory ({}) · user preferences and machine facts; project memory and the code win over it",
-            root.display()
+            meccha_sys::path::shown(&root)
         ),
-        Scope::Project => format!("## Memory index ({}/INDEX.md)", root.display()),
-        Scope::Local => format!("## Local memory ({}) · personal, not committed", root.display()),
+        Scope::Project => format!("## Memory index ({}/INDEX.md)", meccha_sys::path::shown(&root)),
+        Scope::Local => format!("## Local memory ({}) · personal, not committed", meccha_sys::path::shown(&root)),
     }
 }
 

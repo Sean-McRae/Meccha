@@ -27,6 +27,10 @@ struct Tab {
     new: Vec<(String, usize)>,
     /// Shown before, of this document.
     told: HashSet<String>,
+    /// What Chrome said of its drawing ([`super::drawing`]).
+    drawing: HashSet<String>,
+    /// Which document of the tab this is.
+    document: usize,
 }
 
 /// By session.
@@ -86,6 +90,8 @@ pub(super) fn note(state: &DaemonState, event: &Event) {
         if about["isDefault"] == true && about["frameId"] == tab.target.as_str() {
             tab.new.clear();
             tab.told.clear();
+            tab.drawing.clear();
+            tab.document += 1;
         }
         return;
     }
@@ -108,6 +114,26 @@ pub async fn since(state: &Arc<DaemonState>) -> Option<String> {
         // What it said so far comes again.
         let _ = tokio::time::timeout(Duration::from_secs(1), page.send("Runtime.enable", Value::Null)).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if ours {
+        let errors = state.ext::<Errors>();
+        let known = errors.0.lock().unwrap().get(page.session_id()).map(|tab| (tab.document, tab.drawing.clone()));
+        if let Some((document, mut seen)) = known {
+            let faults = super::drawing::faults(&page, &mut seen).await;
+            let mut tabs = errors.0.lock().unwrap();
+            if let Some(tab) = tabs.get_mut(page.session_id()).filter(|tab| tab.document == document) {
+                tab.drawing = seen;
+                for said in faults {
+                    // The page may have asked the compiler itself.
+                    let words = said.splitn(3, ": ").nth(2).unwrap_or(&said);
+                    let all_in = |known: &String| words.lines().filter(|l| !l.starts_with("line ")).all(|l| known.contains(l));
+                    if !tab.new.iter().map(|(known, _)| known).chain(&tab.told).any(all_in) {
+                        state.push_console(serde_json::json!({"kind": "browser", "type": "error", "args": [said], "timestamp": null}));
+                        tab.new.push((said, 1));
+                    }
+                }
+            }
+        }
     }
     // What came with the answer has been noted.
     tokio::time::sleep(Duration::from_millis(5)).await;

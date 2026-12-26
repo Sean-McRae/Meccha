@@ -172,6 +172,9 @@ pub trait ReplyGrammar {
     fn whole(&mut self, value: &Value, on_delta: DeltaCallback<'_>) -> Result<LlmResponse>;
     /// The streamed reply, assembled.
     fn into_response(self) -> LlmResponse;
+    /// What there is of a reply that broke off, as if the output limit had
+    /// ended it.
+    fn broken_off(self) -> LlmResponse;
 }
 
 /// How a body is framed: decided once, from the Content-Type or the first
@@ -250,6 +253,38 @@ impl<G: ReplyGrammar> ReplyReader<G> {
     }
 
     /// The body ended: the reply, or why there is none.
+    /// The reply said that it is finished, whatever became of the line.
+    pub fn complete(&self) -> bool {
+        self.framing == Framing::Sse && self.grammar.complete()
+    }
+
+    /// The end of the stream: what is left over counts too, and the reply
+    /// has to be whole.
+    pub fn close(&mut self, on_delta: DeltaCallback<'_>) -> Result<()> {
+        if self.framing != Framing::Sse {
+            return Ok(());
+        }
+        // What is left was never terminated: a payload that does not
+        // parse was cut by the connection ending, not malformed.
+        for payload in self.decoder.finish() {
+            if let Err(err) = self.event(&payload, on_delta) {
+                if matches!(err.downcast_ref::<ProviderError>(), Some(ProviderError::Invalid(_))) {
+                    return Err(ProviderError::Stream("the response stream ended in the middle of an event".to_string()).into());
+                }
+                return Err(err);
+            }
+        }
+        if !self.grammar.complete() {
+            return Err(ProviderError::Stream("the response stream ended before the reply was complete".to_string()).into());
+        }
+        Ok(())
+    }
+
+    /// What had arrived when the line broke.
+    pub fn broken_off(self) -> Option<LlmResponse> {
+        self.saw_event.then(|| self.grammar.broken_off())
+    }
+
     pub fn finish(mut self, on_delta: DeltaCallback<'_>) -> Result<LlmResponse> {
         match self.framing {
             Framing::Undecided if self.body.iter().all(|b| b.is_ascii_whitespace()) => {
@@ -259,19 +294,7 @@ impl<G: ReplyGrammar> ReplyReader<G> {
             }
             Framing::Undecided | Framing::Json => self.finish_json(on_delta),
             Framing::Sse => {
-                // What is left was never terminated: a payload that does not
-                // parse was cut by the connection ending, not malformed.
-                for payload in self.decoder.finish() {
-                    if let Err(err) = self.event(&payload, on_delta) {
-                        if matches!(err.downcast_ref::<ProviderError>(), Some(ProviderError::Invalid(_))) {
-                            return Err(ProviderError::Stream("the response stream ended in the middle of an event".to_string()).into());
-                        }
-                        return Err(err);
-                    }
-                }
-                if !self.grammar.complete() {
-                    return Err(ProviderError::Stream("the response stream ended before the reply was complete".to_string()).into());
-                }
+                self.close(on_delta)?;
                 Ok(self.grammar.into_response())
             }
         }
@@ -493,6 +516,11 @@ impl ReplyGrammar for AnthropicReply {
         Ok(parsed)
     }
 
+    fn broken_off(mut self) -> LlmResponse {
+        self.stop_reason = "max_tokens".to_string();
+        self.into_response()
+    }
+
     fn into_response(self) -> LlmResponse {
         let mut content = Vec::new();
         for (_, partial) in self.blocks {
@@ -669,6 +697,11 @@ impl ReplyGrammar for OpenAiReply {
             }
         }
         Ok(parsed)
+    }
+
+    fn broken_off(mut self) -> LlmResponse {
+        self.stop_reason = "max_tokens".to_string();
+        self.into_response()
     }
 
     fn into_response(self) -> LlmResponse {

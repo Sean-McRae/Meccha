@@ -11,6 +11,16 @@
 
 use std::path::Path;
 
+/// `path` from `base` with forward slashes, in small letters where capital
+/// and small ones name the same file.
+fn inside(path: &Path, base: &Path) -> Option<String> {
+    if !meccha_sys::path::ANY_CASE {
+        return path.strip_prefix(base).ok().map(|rel| rel.to_string_lossy().replace('\\', "/"));
+    }
+    let lower = |p: &Path| std::path::PathBuf::from(p.to_string_lossy().to_lowercase());
+    lower(path).strip_prefix(lower(base)).ok().map(|rel| rel.to_string_lossy().replace('\\', "/"))
+}
+
 /// Why `path` is protected, or `None`. `cwd` is the workspace root.
 pub fn reason(path: &Path, cwd: &Path) -> Option<&'static str> {
     reason_with(path, cwd, crate::security::gitcfg::hooks_dir(cwd).as_deref())
@@ -21,15 +31,13 @@ pub fn reason(path: &Path, cwd: &Path) -> Option<&'static str> {
 fn reason_with(path: &Path, cwd: &Path, hooks: Option<&Path>) -> Option<&'static str> {
     let path = crate::config::normalize_path(path);
     let home = crate::config::home_dir();
-    if let Ok(rel) = path.strip_prefix(crate::config::config_dir()) {
-        let first = rel.components().next().map(|c| c.as_os_str().to_string_lossy().to_string()).unwrap_or_default();
-        if !matches!(first.as_str(), "projects" | "daemon") {
+    if let Some(rel) = inside(&path, &crate::config::config_dir()) {
+        if !matches!(rel.split('/').next(), Some("projects" | "daemon")) {
             return Some("Meccha's own settings and permissions");
         }
     }
-    let rel = path.strip_prefix(cwd).ok();
-    if let Ok(rel) = path.strip_prefix(&home) {
-        let rel = rel.to_string_lossy().replace('\\', "/");
+    let rel = inside(&path, cwd);
+    if let Some(rel) = inside(&path, &home) {
         let home_files = [
             ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".zshrc", ".zprofile", ".zshenv", ".zlogin", ".profile",
             ".gitconfig", ".config/git/config", ".npmrc", ".pypirc", ".netrc", ".git-credentials", ".ripgreprc", ".inputrc",
@@ -40,14 +48,18 @@ fn reason_with(path: &Path, cwd: &Path, hooks: Option<&Path>) -> Option<&'static
         if rel.starts_with(".ssh/") || rel.starts_with(".config/autostart/") || rel.starts_with(".config/systemd/") {
             return Some("your login and services use it on their own");
         }
+        if cfg!(windows) && (rel.contains("documents/powershell/") || rel.contains("documents/windowspowershell/") || rel.contains("/start menu/programs/startup/")) {
+            return Some("PowerShell or your login runs it on its own");
+        }
     }
-    let rel = rel?.to_string_lossy().replace('\\', "/");
+    let rel = rel?;
     let rel = rel.trim_start_matches("./");
     let name = rel.rsplit('/').next().unwrap_or(rel);
     // In this folder or any below it: a project may hold others.
-    let inside = |dir: &str| format!("/{rel}/").contains(&format!("/{dir}/"));
+    let below = |dir: &str| format!("/{rel}/").contains(&format!("/{dir}/"));
+    let same = |own: &str, name: &str| own == name || meccha_sys::path::ANY_CASE && own.eq_ignore_ascii_case(name);
     // Meccha's control plane.
-    if matches!(name, "MECCHA.md" | "MECCHA.local.md" | "AGENTS.md") && !rel.contains("/.meccha/memory") {
+    if ["MECCHA.md", "MECCHA.local.md", "AGENTS.md"].iter().any(|n| same(n, name)) && !rel.contains("/.meccha/memory") {
         return Some("instructions Meccha loads into every session");
     }
     if let Some(inner) = rel.strip_prefix(".meccha/").or_else(|| rel.rsplit_once("/.meccha/").map(|(_, inner)| inner)) {
@@ -59,7 +71,7 @@ fn reason_with(path: &Path, cwd: &Path, hooks: Option<&Path>) -> Option<&'static
                 return Some("Meccha's project agents, skills, commands and rules");
             }
         }
-        if inner == "MECCHA.md" || inner == "lessons.jsonl" {
+        if same("MECCHA.md", inner) || inner == "lessons.jsonl" {
             return Some("instructions Meccha loads into every session");
         }
     }
@@ -75,7 +87,7 @@ fn reason_with(path: &Path, cwd: &Path, hooks: Option<&Path>) -> Option<&'static
     if name == ".git" && !path.is_dir() {
         return Some("git runs the commands of the repository it names");
     }
-    if inside(".husky") || inside(".githooks") || hooks.is_some_and(|dir| path.starts_with(dir)) {
+    if below(".husky") || below(".githooks") || hooks.is_some_and(|dir| path.starts_with(dir)) {
         return Some("git runs it by itself");
     }
     // Shell, env and package managers.
@@ -86,18 +98,18 @@ fn reason_with(path: &Path, cwd: &Path, hooks: Option<&Path>) -> Option<&'static
     if (name == ".env" || name.starts_with(".env.")) && !template {
         return Some("environment values programs load on their own");
     }
-    if inside(".cargo") && name.starts_with("config") || matches!(name, ".npmrc" | ".yarnrc" | ".yarnrc.yml" | "pip.conf" | ".pypirc" | ".ripgreprc") {
+    if below(".cargo") && name.starts_with("config") || matches!(name, ".npmrc" | ".yarnrc" | ".yarnrc.yml" | "pip.conf" | ".pypirc" | ".ripgreprc") {
         return Some("package managers and tools run what it names");
     }
     // IDEs, containers, CI.
-    if inside(".vscode") || inside(".idea") || inside(".devcontainer") || name == ".devcontainer.json" || name.ends_with(".code-workspace") {
+    if below(".vscode") || below(".idea") || below(".devcontainer") || name == ".devcontainer.json" || name.ends_with(".code-workspace") {
         return Some("your editor runs tasks and extensions it names");
     }
-    if inside(".github/workflows") || inside(".github/actions") || inside(".circleci") || matches!(name, ".gitlab-ci.yml" | "Jenkinsfile" | "azure-pipelines.yml" | ".pre-commit-config.yaml") {
+    if below(".github/workflows") || below(".github/actions") || below(".circleci") || matches!(name, ".gitlab-ci.yml" | "Jenkinsfile" | "azure-pipelines.yml" | ".pre-commit-config.yaml") {
         return Some("CI or git hooks run it by themselves");
     }
     // What other coding tools load and run on their own.
-    if (inside(".claude") || inside(".codex") || inside(".cursor") || inside(".gemini") || inside(".opencode")) && !name.ends_with(".md") {
+    if (below(".claude") || below(".codex") || below(".cursor") || below(".gemini") || below(".opencode")) && !name.ends_with(".md") {
         return Some("another coding tool runs the commands it names");
     }
     None
@@ -119,8 +131,7 @@ pub fn runs_by_itself_with(path: &Path, cwd: &Path, hooks: Option<&Path>) -> boo
 /// their own guard): episode logs, registers, the subagent inbox, usage.
 pub fn harness_file(path: &Path, cwd: &Path) -> bool {
     let path = crate::config::normalize_path(path);
-    let Ok(inner) = path.strip_prefix(cwd.join(".meccha")).or_else(|_| path.strip_prefix(crate::memory::own::dir(cwd))) else { return false };
-    let inner = inner.to_string_lossy().replace('\\', "/");
+    let Some(inner) = inside(&path, &cwd.join(".meccha")).or_else(|| inside(&path, &crate::memory::own::dir(cwd))) else { return false };
     let Some((store, rest)) = inner.split_once('/') else { return false };
     store.starts_with("memory") && (rest.starts_with("episodes") || rest.starts_with("registers") || rest.starts_with("inbox") || rest == ".usage.json" || rest.starts_with("decisions"))
 }
@@ -182,5 +193,17 @@ mod tests {
         assert!(harness_file(&cwd.join(".meccha/memory/episodes/2026-12/s.jsonl"), &cwd));
         assert!(!harness_file(&cwd.join(".meccha/memory/notes/a.md"), &cwd));
         assert!(reason(&crate::config::home_dir().join(".bashrc"), &cwd).is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capitals_do_not_get_around_the_protection() {
+        let cwd = PathBuf::from("C:/Work/Repo");
+        for path in ["c:/work/repo/.Meccha/Settings.json", "C:/WORK/REPO/mecCHA.md", "C:/Work/Repo/.GIT/hooks/pre-commit", "C:\\Work\\Repo\\.ENV"] {
+            assert!(reason(Path::new(path), &cwd).is_some(), "{path}");
+        }
+        assert!(harness_file(Path::new("C:/work/repo/.meccha/Memory/Episodes/x.jsonl"), &cwd));
+        let profile = crate::config::home_dir().join("Documents/WindowsPowerShell/profile.ps1");
+        assert!(reason(&profile, &cwd).is_some());
     }
 }

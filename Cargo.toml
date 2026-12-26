@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/browser", "crates/compare", "crates/instrument", "crates/paint", "crates/plugins", "crates/stage", "crates/things", "crates/voice", "crates/watch"]
-default-members = [".", "crates/browser", "crates/compare", "crates/instrument", "crates/paint", "crates/plugins", "crates/stage", "crates/things", "crates/voice", "crates/watch"]
+members = ["crates/browser", "crates/compare", "crates/instrument", "crates/office", "crates/paint", "crates/plugins", "crates/stage", "crates/sys", "crates/things", "crates/voice", "crates/watch"]
+default-members = [".", "crates/browser", "crates/compare", "crates/instrument", "crates/office", "crates/paint", "crates/plugins", "crates/stage", "crates/sys", "crates/things", "crates/voice", "crates/watch"]
 # Worktrees kept inside the checkout are checkouts of their own.
 exclude = [".claude", ".meccha"]
 
@@ -38,9 +38,11 @@ embeddings = []
 meccha-browser = { path = "crates/browser" }
 meccha-compare = { path = "crates/compare" }
 meccha-instrument = { path = "crates/instrument" }
+meccha-office = { path = "crates/office" }
 meccha-paint = { path = "crates/paint" }
 meccha-plugins = { path = "crates/plugins" }
 meccha-stage = { path = "crates/stage" }
+meccha-sys = { path = "crates/sys" }
 meccha-things = { path = "crates/things" }
 meccha-voice = { path = "crates/voice" }
 meccha-watch = { path = "crates/watch" }
@@ -76,7 +78,7 @@ regex = "=1.11.1"
 # `meccha update`: SHA-256 of downloaded release archives. Already in the
 # tree via rustls.
 ring = { version = "=0.17.14", default-features = false }
-reqwest = { version = "=0.12.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls", "stream"] }
 # Script: sandboxed JavaScript (QuickJS) calling Meccha tools.
 rquickjs = { version = "=0.15.0", features = ["std"] }
 # `buffer-redux`: keys read ahead survive leaving and re-entering the prompt

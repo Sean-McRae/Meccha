@@ -86,6 +86,8 @@ pub fn extension_args(dirs: &[PathBuf]) -> Vec<String> {
     if !dirs.is_empty() {
         let joined: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
         args.push(format!("--load-extension={}", joined.join(",")));
+        // Lets Meccha, and nobody else, have them run in places of their own.
+        args.push("--enable-unsafe-extension-debugging".into());
     }
     args
 }
@@ -293,7 +295,7 @@ mod tests {
     fn args_and_urls() {
         assert_eq!(extension_args(&[]).len(), 4);
         let a = extension_args(&[PathBuf::from("/a"), PathBuf::from("/b")]);
-        assert_eq!(a.last().unwrap(), "--load-extension=/a,/b");
+        assert!(a.iter().any(|arg| arg == "--load-extension=/a,/b"));
         assert!(crx_url("abc").ends_with("x=id%3Dabc%26uc"));
     }
 

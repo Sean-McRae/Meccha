@@ -14,7 +14,7 @@ pub(crate) async fn browser_command(args: &str, color: bool) -> Result<()> {
     let dir = crate::tools::browser::logins_dir();
     match args.trim() {
         "" | "status" => match kept::logins_kept_in() {
-            Some(dir) => out_note(&format!("The browser keeps your logins in {}, which only you can read · /browser forget deletes them · /browser private keeps none", dir.display()), color),
+            Some(dir) => out_note(&format!("The browser keeps your logins in {}, which only you can read · /browser forget deletes them · /browser private keeps none", meccha_sys::path::shown(dir)), color),
             None => out_note("The browser forgets your logins when it closes · /browser keep to keep them", color),
         },
         "private" => {

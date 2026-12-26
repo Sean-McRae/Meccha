@@ -48,7 +48,7 @@ fn git(session_dir: &Path, cwd: &Path, args: &[&str]) -> Result<String> {
 
 fn ensure(session_dir: &Path, cwd: &Path) -> Result<()> {
     let home = crate::config::home_dir();
-    if cwd == Path::new("/") || cwd == home {
+    if cwd.parent().is_none() || cwd == home {
         bail!("not taken: the workspace is the home or root directory");
     }
     let dir = shadow_dir(session_dir);

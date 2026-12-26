@@ -49,11 +49,13 @@
 pub mod apis;
 pub mod console;
 pub mod downloads;
+mod drawing;
 pub mod errors;
 pub mod fetch;
 pub mod files;
 pub mod har;
 pub mod permissions;
+pub mod refused;
 pub mod security;
 
 use super::cdp::CdpError;
