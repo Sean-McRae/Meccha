@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
-/// The most of one event that is shown at once; the whole is in a file then.
+const LINE_CAP: usize = 500;
 const EVENT_CAP: usize = 4_000;
 
 struct Monitor {
@@ -49,8 +49,8 @@ pub fn tool_def() -> ToolDef {
                 "task_id": {"type": "string", "description": "A background Bash task id (bg_N) whose new output is streamed."},
                 "filter": {"type": "string", "description": "Regex: only lines matching it are delivered."},
                 "until": {"type": "string", "description": "Regex: stop at the first matching line (delivered) and keep the turn open until then."},
-                "timeout_ms": {"type": "integer", "minimum": 1000, "description": "Deadline for the watch (default 300000 = 5 min; as long as you need)."},
-                "max_events": {"type": "integer", "minimum": 1, "description": "Stop after this many lines are delivered (default 50)."},
+                "timeout_ms": {"type": "integer", "minimum": 1000, "maximum": 1800000, "description": "Deadline for the watch (default 300000 = 5 min, max 30 min)."},
+                "max_events": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Stop after this many lines are delivered (default 50)."},
                 "coalesce_ms": {"type": "integer", "minimum": 0, "maximum": 60000, "description": "Batch lines arriving within this long into one message (default 500)."},
                 "description": {"type": "string", "description": "What the watch is for."}
             }
@@ -114,8 +114,8 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Ok(r) => r,
         Err(e) => return ToolOutcome::err(e),
     };
-    let timeout = Duration::from_millis(input.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(300_000).clamp(1_000, super::LONGEST_WAIT * 1_000));
-    let max_events = input.get("max_events").and_then(|v| v.as_u64()).unwrap_or(50).max(1) as usize;
+    let timeout = Duration::from_millis(input.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(300_000).clamp(1_000, 1_800_000));
+    let max_events = input.get("max_events").and_then(|v| v.as_u64()).unwrap_or(50).clamp(1, 500) as usize;
     let coalesce = Duration::from_millis(input.get("coalesce_ms").and_then(|v| v.as_u64()).unwrap_or(500).min(60_000));
     let field = |k: &str| input.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let sources: Vec<(&str, String)> = ["command", "file", "watch", "socket", "task_id"].iter().filter_map(|k| field(k).map(|v| (*k, v))).collect();
@@ -217,7 +217,6 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     drop(tx);
     MONITORS.lock().unwrap().push(monitor.clone());
     let owner = monitor.owner.clone();
-    let session_dir = ctx.session_dir.clone();
     let id = monitor.id.clone();
     let source = monitor.source.clone();
     let watcher = monitor.clone();
@@ -230,7 +229,10 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             if lines.is_empty() && end.is_none() {
                 return;
             }
-            let body = crate::compaction::kept_whole(&session_dir, "monitor", &lines.join("\n"), EVENT_CAP);
+            let mut body = lines.join("\n");
+            if body.len() > EVENT_CAP {
+                body = super::truncate_text(&body, EVENT_CAP);
+            }
             let end_attr = end.map(|e| format!(" ended=\"{}\"", e.replace('"', "'"))).unwrap_or_default();
             let text = if body.is_empty() {
                 format!("<monitor-event id=\"{id}\" source=\"{}\"{end_attr} />", source.replace('"', "'"))
@@ -259,6 +261,7 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             };
             match item {
                 Some(Item::Line(line)) => {
+                    let line: String = if line.chars().count() > LINE_CAP { format!("{}…", line.chars().take(LINE_CAP).collect::<String>()) } else { line };
                     let hit = until.as_ref().is_some_and(|re| re.is_match(&line));
                     if !hit && filter.as_ref().is_some_and(|re| !re.is_match(&line)) {
                         continue;
@@ -515,17 +518,6 @@ mod tests {
         assert!(got.contains("lines=\"2\""), "coalesced into one event: {got}");
         assert!(registry::stop_task(&id).is_some());
         assert!(registry::stop_task(&id).is_none());
-    }
-
-    #[tokio::test]
-    async fn an_event_too_long_to_show_names_the_file_it_is_in() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = ctx(dir.path(), "mon-long");
-        let out = run(&ctx, &json!({"command": "for i in $(seq 900); do echo \"line number $i\"; done", "coalesce_ms": 2000, "max_events": 900})).await;
-        assert!(!out.is_error, "{}", out.output);
-        let got = notices_until("mon-long", "ended=").await;
-        let path = got.split("saved to ").nth(1).and_then(|rest| rest.split(": Read(").next()).unwrap_or_else(|| panic!("{got}"));
-        assert!(std::fs::read_to_string(path).unwrap().contains("line number 450\n"), "{got}");
     }
 
     #[tokio::test]

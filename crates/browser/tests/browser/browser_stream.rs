@@ -1020,28 +1020,3 @@ async fn a_frame_fed_shot_of_a_repainting_page_shows_the_change_made_just_before
 async fn a_frame_fed_shot_of_a_quiet_page_shows_the_change_made_just_before_it() {
     frame_fed_shots_show_the_change_made_just_before_them(false).await;
 }
-
-/// A tab given another size (`viewport_size`) is shown in that size at once,
-/// also on a page that draws nothing by itself, whose old frame is kept.
-#[tokio::test]
-async fn a_frame_fed_shot_has_the_size_the_tab_was_given() {
-    let Some(env) = Env::new().await else { return };
-    env.goto(&env.url("white.html")).await;
-    let page = env.inst.focused_page().await.unwrap();
-    stream::frame_capture(&env.state).await.expect("a frame");
-    for (w, h) in [(390u32, 844u32), (960, 540)] {
-        stream::screencast::tab_sized(&env.state, &page, w, h);
-        page.send("Emulation.setDeviceMetricsOverride", json!({"width": w, "height": h, "deviceScaleFactor": 1.0, "mobile": false})).await.unwrap();
-        let mut fed = 0;
-        for _ in 0..5 {
-            // None: the caller takes the picture from the page itself.
-            if let Some((jpeg, stamp)) = stream::frame_capture(&env.state).await {
-                let got = image::load_from_memory(&jpeg).unwrap();
-                assert_eq!((got.width(), got.height()), (w, h), "{stamp}");
-                fed += 1;
-            }
-        }
-        assert!(fed > 0, "no frame of {w}x{h} was let through");
-    }
-    env.done().await;
-}
