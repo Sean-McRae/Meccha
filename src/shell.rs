@@ -739,8 +739,6 @@ impl<'a> Parser<'a> {
                 (Some(q), _) if c == q => quote = None,
                 (None, '\'' | '"') => quote = Some(c),
                 (None, _) if c == open => depth += 1,
-                // `case x in a) …`: this one ends a pattern.
-                (None, ')') if depth == 1 && in_case(&self.chars[start..self.pos - 1]) && self.src[self.offset()..].contains("esac") => {}
                 (None, _) if c == close => {
                     depth -= 1;
                     if depth == 0 {
@@ -1579,19 +1577,6 @@ pub struct Inner {
     /// More words arrive at run time (`xargs git` reads `push origin` from
     /// its input): a rule for a longer prefix may still match.
     pub open_ended: bool,
-}
-
-/// `text` ends inside a `case … in` that is still open.
-fn in_case(text: &[(usize, char)]) -> bool {
-    let text: String = text.iter().map(|(_, c)| *c).collect();
-    let words: Vec<&str> = text.split(|c: char| c.is_whitespace() || matches!(c, ';' | '(' | ')')).filter(|w| !w.is_empty()).collect();
-    let opened = words.windows(3).filter(|w| w[0] == "case" && w[2] == "in").count();
-    opened > words.iter().filter(|w| **w == "esac").count()
-}
-
-/// `words` as a command line that is read as just these words.
-pub(crate) fn quoted(words: &[String]) -> String {
-    words.iter().map(|w| format!("'{}'", w.replace('\'', "'\\''"))).collect::<Vec<_>>().join(" ")
 }
 
 /// Every command `command` runs that its own segments do not show,

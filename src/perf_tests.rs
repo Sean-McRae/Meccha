@@ -199,7 +199,7 @@ fn perf_session_save_load() {
 fn perf_compaction_local_work() {
     let history = long_history(3_000, 4_000);
     let tail = time(5, || crate::compaction::tail_start(&history, 40_000));
-    let transcript = time(3, || crate::compaction::transcript(&history, history.len(), 600_000).len());
+    let transcript = time(3, || crate::compaction::transcript(&history, 600_000).len());
     let mask = time(3, || {
         let mut copy = history.clone();
         crate::compaction::mask_old_observations(&mut copy, 5_000)
