@@ -23,7 +23,7 @@ const FIND: Duration = Duration::from_secs(6);
 const GET: Duration = Duration::from_secs(7);
 const MAX_PICTURE: usize = 12 << 20;
 
-fn allowed(ctx: &ToolContext, url: &str) -> bool {
+pub(crate) fn allowed(ctx: &ToolContext, url: &str) -> bool {
     crate::security::egress::check_literal(url).is_ok() && matches!(ctx.permissions.check("WebFetch", &json!({"url": url})), Decision::Allow)
 }
 
@@ -75,6 +75,8 @@ async fn offers(client: &reqwest::Client, page: &str, query: &str, with_library:
             Ok(base) => vec![pictures::of_page(&String::from_utf8_lossy(&bytes), &base, query)],
             Err(_) => Vec::new(),
         },
+        // A wiki asked for pictures on a subject answers with their facts.
+        Some((kind, bytes)) if kind.contains("json") => vec![pictures::of_wiki(&String::from_utf8_lossy(&bytes), query)],
         Some((kind, _)) if kind.starts_with("image/") => vec![vec![Picture { url: page.to_string(), shown: page.to_string(), page: page.to_string(), about: String::new(), kind: String::new(), score: 1.0 }]],
         _ => Vec::new(),
     }

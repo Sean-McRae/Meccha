@@ -625,16 +625,6 @@ pub fn spill_tool_output(session_dir: &Path, tool: &str, output: &str, limit: us
     Some((preview, path))
 }
 
-/// `text` when it is at most `limit` characters, else a preview that names
-/// the file all of it is in. For what does not go through the agent's own
-/// step for results (events, notices): a tool never cuts its result itself.
-pub fn kept_whole(session_dir: &Path, tool: &str, text: &str, limit: usize) -> String {
-    match spill_tool_output(session_dir, tool, text, limit) {
-        Some((preview, _)) => preview,
-        None => crate::tools::truncate_text(text, limit),
-    }
-}
-
 // ───────────────────────── cache-sharing compaction ─────────────────────────
 
 /// How hard a summary request asks the model to compress. Tiers run in

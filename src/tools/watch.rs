@@ -71,7 +71,14 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
         ctx.state.read_files.lock().unwrap().extend([Some(file.clone()), against.clone()].into_iter().flatten());
         let shown = super::fs_tools::rel_display(&ctx.cwd, against.as_deref().unwrap_or(&file));
         let image = report.picture.and_then(|png| super::paint::attach(png, shown));
-        ToolOutcome { output: report.text, is_error: false, image }
+        let mut output = report.text;
+        if let Some(sound) = report.sound {
+            let part = format!("{:?} {:?}", number("start"), number("end"));
+            if let Some(said) = crate::look::heard(ctx, &file, part, sound) {
+                output.push_str(&format!("\n\n{said}"));
+            }
+        }
+        ToolOutcome { output, is_error: false, image }
     })
 }
 
@@ -96,12 +103,7 @@ const DESCRIPTION: &str = "Lets you watch a video or animation and hear a sound,
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn reading_a_sound_tells_what_is_heard() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = crate::tools::tests::test_context(dir.path());
-        // Half a second of silence, then half a second of 440 Hz.
-        let samples: Vec<i16> = (0..16_000).map(|i| if i < 8_000 { 0 } else { ((i as f32 * 440.0 * std::f32::consts::TAU / 16_000.0).sin() * 12_000.0) as i16 }).collect();
+    fn wav(samples: &[i16]) -> Vec<u8> {
         let mut wav = b"RIFF".to_vec();
         wav.extend((36 + samples.len() as u32 * 2).to_le_bytes());
         wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
@@ -110,7 +112,42 @@ mod tests {
         wav.extend(b"\x02\0\x10\0data");
         wav.extend((samples.len() as u32 * 2).to_le_bytes());
         wav.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
-        std::fs::write(ctx.cwd.join("tone.wav"), wav).unwrap();
+        wav
+    }
+
+    #[tokio::test]
+    async fn a_sound_heard_again_says_which_stretch_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::tools::tests::test_context(dir.path());
+        // Six notes of half a second.
+        let tune = |notes: [f32; 6]| wav(&(0..48_000).map(|i| ((i as f32 * notes[i / 8_000] * std::f32::consts::TAU / 16_000.0).sin() * 9_000.0) as i16).collect::<Vec<_>>());
+        let hear = async |notes| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::write(ctx.cwd.join("tune.wav"), tune(notes)).unwrap();
+            let mut made = ToolOutcome { output: String::new(), is_error: false, image: None };
+            crate::look::after(&ctx, "Write", &json!({"file_path": "tune.py"}), &mut made).await;
+            crate::tools::execute_tool(&ctx, "Read", &json!({"file_path": "tune.wav"})).await.output
+        };
+        let first = hear([440.0, 494.0, 523.0, 587.0, 659.0, 698.0]).await;
+        assert!(!first.contains("last time"), "{first}");
+        let same = hear([440.0, 494.0, 523.0, 587.0, 659.0, 698.0]).await;
+        assert!(same.contains("no difference was measured in the level of any pitch."), "{same}");
+        // One note a semitone higher.
+        let one = hear([440.0, 494.0, 554.0, 587.0, 659.0, 698.0]).await;
+        let said = one.split("to about a tenth of a second:").nth(1).unwrap_or_else(|| panic!("{one}"));
+        let line = said.trim().lines().next().unwrap();
+        assert!(["1.0 to 1.5 s", "1.0 to 1.6 s", "0.9 to 1.5 s", "0.9 to 1.6 s"].iter().any(|t| line.starts_with(t)), "{line}");
+        assert!(line.contains(" Hz (C5); now ") && line.ends_with(" Hz (C#5)"), "{line}");
+        assert_eq!(said.matches(" s: before").count(), 1, "{said}");
+    }
+
+    #[tokio::test]
+    async fn reading_a_sound_tells_what_is_heard() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::tools::tests::test_context(dir.path());
+        // Half a second of silence, then half a second of 440 Hz.
+        let samples: Vec<i16> = (0..16_000).map(|i| if i < 8_000 { 0 } else { ((i as f32 * 440.0 * std::f32::consts::TAU / 16_000.0).sin() * 12_000.0) as i16 }).collect();
+        std::fs::write(ctx.cwd.join("tone.wav"), wav(&samples)).unwrap();
         let read = crate::tools::execute_tool(&ctx, "Read", &json!({"file_path": "tone.wav"})).await;
         assert!(!read.is_error && read.output.contains("SOUND") && read.image.is_some(), "{}", read.output);
     }

@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/single-native-binary-2dd4bf?style=for-the-badge" alt="Single native binary" />
   <img src="https://img.shields.io/badge/local--first-no_telemetry-38bdf8?style=for-the-badge" alt="Local-first, no telemetry" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=for-the-badge" alt="Apache-2.0 license" />
-  <img src="https://img.shields.io/badge/version-v0.16.0-a78bfa?style=for-the-badge" alt="Version 0.16.0" />
+  <img src="https://img.shields.io/badge/version-v0.15.0-a78bfa?style=for-the-badge" alt="Version 0.15.0" />
 </p>
 
 <h1 align="center">Meccha</h1>
@@ -103,8 +103,8 @@ If there is no build for the platform, the machine is offline, or the rate limit
 Release binaries come from `.github/workflows/release.yml`, which runs on every pushed `v*` tag (and when a release is published, or by hand for an existing tag). It builds for x86_64 and aarch64 Linux (glibc 2.35+, plus a static x86_64 musl build), and x86_64 and aarch64 macOS (on Windows, run the Linux build under WSL), then uploads each archive and its `.sha256` file to the tag's release. It creates the release if it is missing and never changes existing release notes. To give a release cut from this machine a binary for it before CI finishes:
 
 ```bash
-git checkout v0.16.0 && cargo build --release
-scripts/upload-release-asset.sh v0.16.0    # needs gh, logged in; the release must exist
+git checkout v0.15.0 && cargo build --release
+scripts/upload-release-asset.sh v0.15.0    # needs gh, logged in; the release must exist
 ```
 
 Run the unit tests:
@@ -296,9 +296,7 @@ Text lines that are not valid JSON are treated as plain prompts. Unknown event t
 
  The `result` object includes `subtype`, `is_error`, `result`, `session_id`, `num_turns`, `duration_ms`, `duration_api_ms`, `stop_reason`, `usage`, `modelUsage`, `permission_denials` (each with `tool_name`, `tool_use_id`, `tool_input` and `reason`), `structured_output` (when `--json-schema` succeeds), and `total_cost_usd` (estimated only when `provider.pricing` is configured).
 
-The `result` `subtype` is `success` or one of `error_max_turns`, `error_max_budget`, `error_invalid_output`, `error_empty_response`, `error_during_execution`; `interrupted` when a signal ended the run before there was an answer.
-
-A run that does not come to its end (Ctrl+C, SIGTERM as from `timeout`, a limit of calls or money, a lost server) prints what is there: the last answer, or what was said along the way, a reply that was being written, the last result and the files that were made or changed. Not with `--json-schema`.
+The `result` `subtype` is `success` or one of `error_max_turns`, `error_max_budget`, `error_invalid_output`, `error_empty_response`, `error_during_execution`.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -671,8 +669,6 @@ Answer with the arrow keys and `Enter`, with `y`, `a` or `n`, or with `1`, `2`, 
 
 `sandbox` mode uses Landlock or bubblewrap on Linux and `sandbox-exec` on macOS; where there is none, `Shift+Tab` leaves it out. Files in the workspace that later run by themselves (git hooks and config, editor and CI settings, `MECCHA.md`) are read-only in there; a command that names one asks first, and a new one that appears is put aside and reported. When git changes the checkout beside another program (`git pull && make`), what git brought stays and any other change to such a file is put back; what that program commits counts as git's. It limits what a command can write and reach over the network, not what it can read, and a program that talks to a local service through a socket file (such as Docker) acts through that service.
 
-When you ask for a test of a system of your own ("find the holes in http://127.0.0.1:8080, my practice shop"), Meccha asks once whether it may be tested and whether its commands may run without a question. They then run in a sandbox that reaches only the addresses you named and what Meccha started itself: not the web, no other port or machine, no service behind a socket file. They change nothing but temp folders, and in accept-edits mode also the workspace. Whatever needs more asks, and so do your `ask` rules. When you name several systems, all of them stand in that question and you can agree to one alone. Nothing a page, a file or the target says adds a target. This needs Linux with bubblewrap or Landlock; elsewhere every command asks and a line says why.
-
 Rule syntax (`allow`, `deny`, `ask`, `--allowed-tools`, `--disallowed-tools`):
 
 - `Tool` matches all uses of that tool.
@@ -820,7 +816,7 @@ Configure servers in `.meccha/mcp.json`, `~/.config/meccha/mcp.json`, `settings.
 
 ## Subagents
 
-Subagents run with their own context and return only a final report. They can start subagents of their own, as deep as the work needs; only work that three in a row handed on untouched is refused. When a batch has multiple tool calls and at least one is `Agent`, the ready calls run concurrently; batches made only of read-only tools (`Read`, `Glob`, `Grep`, `WebFetch`, `WebSearch`, `ToolSearch`, MCP resource reads, task reads, `BashOutput`) also run concurrently.
+Subagents run with their own context and return only a final report. They cannot recurse past depth 3. When a batch has multiple tool calls and at least one is `Agent`, the ready calls run concurrently; batches made only of read-only tools (`Read`, `Glob`, `Grep`, `WebFetch`, `WebSearch`, `ToolSearch`, MCP resource reads, task reads, `BashOutput`) also run concurrently.
 
 Agent capabilities are unlocked through the `Agent` tool itself, not new human commands:
 

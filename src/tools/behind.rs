@@ -114,15 +114,6 @@ impl Drop for Watched<'_> {
     }
 }
 
-/// A result as a notice carries it: the start and the end of a long one, and
-/// where all of it is.
-fn shown(output: &str, file: &Path) -> String {
-    if output.chars().count() <= 6_000 {
-        return output.to_string();
-    }
-    format!("{}\n[all of it: Read(file_path=\"{}\")]", super::line_preview(output, 6_000).text, file.display())
-}
-
 fn notice(task: &BackgroundTask, status: &str, text: &str) -> String {
     format!("<background-task id=\"{}\" status=\"{status}\">\n{text}\n</background-task>", task.id)
 }
@@ -224,27 +215,17 @@ where
             *shown = status.into();
         }
         if !going.told.swap(true, Ordering::SeqCst) {
-            super::registry::post_notice(&ctx.session_id, notice(&task, status, &format!("{} after {}:\n{}", task.command, clock::say(began.elapsed()), shown(&done.output, &task.output_path))));
+            super::registry::post_notice(&ctx.session_id, notice(&task, status, &format!("{} after {}:\n{}", task.command, clock::say(began.elapsed()), super::truncate_text(&done.output, 6_000))));
         }
     });
     told
 }
 
-/// What still runs of the work, for the moment the model wants to end it:
-/// once for each. With a person at the prompt a command the model put in the
-/// background goes on after the answer. Where the process ends with the
-/// answer (`ends_too`) it would end as well, unless it is to be kept.
-pub fn still_running(ctx: &ToolContext, ends_too: bool) -> Vec<String> {
-    let tasks: Vec<BackgroundTask> = ctx.state.background.lock().unwrap().values().filter(|t| t.status.lock().unwrap().as_str() == "running").cloned().collect();
-    let kept = |t: &BackgroundTask| t.child.lock().unwrap().as_ref().and_then(|c| c.id()).is_some_and(|pid| crate::tools::shell::kept(pid as i32));
-    let news = tasks.iter().filter_map(|t| {
-        let moved = t.going.moved.load(Ordering::SeqCst);
-        (moved || ends_too && !kept(t)).then(|| {
-            let ends = if ends_too { " It ends with this run." } else { "" };
-            format!("<still_running>\n{} (`{}`) is still running and its result is not in yet.{ends} If the work needs it, wait for it with BashOutput; if not, stop it with TaskStop, and say so where the person would miss it.\n</still_running>", t.id, first_words(&t.command))
-        })
-    });
-    news.collect()
+/// What still runs of what was moved to the background, for the moment the
+/// model wants to end its work: once for each.
+pub fn still_running(ctx: &ToolContext) -> Vec<String> {
+    let tasks: Vec<BackgroundTask> = ctx.state.background.lock().unwrap().values().filter(|t| t.going.moved.load(Ordering::SeqCst) && t.status.lock().unwrap().as_str() == "running").cloned().collect();
+    tasks.iter().map(|t| format!("<still_running>\n{} (`{}`) is still running and its result is not in yet. If the work needs it, wait for it with BashOutput; if not, stop it with TaskStop, and say so where the person would miss it.\n</still_running>", t.id, first_words(&t.command))).collect()
 }
 
 /// Stop what this session still runs in the background: its time is over.
@@ -297,10 +278,10 @@ mod tests {
         known(&ctx, command);
         let out = execute_tool(&ctx, "Bash", &json!({"command": command})).await;
         assert!(out.output.starts_with(LONG) && out.output.contains("the same command took 10m 00s before") && out.output.contains("part 1/4"), "{}", out.output);
-        assert_eq!(still_running(&ctx, false).len(), 1);
+        assert_eq!(still_running(&ctx).len(), 1);
         let said = told("long-1").await;
         assert!(said.contains("has ended (exited 0)") && said.contains("part 4/4"), "{said}");
-        assert!(dir.path().join("film.txt").is_file() && still_running(&ctx, false).is_empty());
+        assert!(dir.path().join("film.txt").is_file() && still_running(&ctx).is_empty());
         // Seen by BashOutput, the end is not told again.
         known(&ctx, "sleep 3; echo done");
         execute_tool(&ctx, "Bash", &json!({"command": "sleep 3; echo done"})).await;
@@ -312,16 +293,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_short_timeout_ends_the_wait_and_a_nested_call_stops_at_it() {
+    async fn a_short_timeout_stops_and_a_nested_call_waits() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path(), "long-2");
         let out = execute_tool(&ctx, "Bash", &json!({"command": "echo a; sleep 60", "timeout": 1_500})).await;
-        assert!(!out.is_error && out.output.starts_with(LONG), "{}", out.output);
-        execute_tool(&ctx, "TaskStop", &json!({"task_id": "bg_1"})).await;
+        assert!(out.is_error && out.output.starts_with("Command timed out"), "{}", out.output);
         known(&ctx, "sleep 3; echo b");
         let nested = ToolContext { long_goes_on: false, ..ctx.clone() };
-        let out = execute_tool(&nested, "Bash", &json!({"command": "echo a; sleep 60", "timeout": 1_500})).await;
-        assert!(out.is_error && out.output.starts_with("Command timed out"), "{}", out.output);
         let out = execute_tool(&nested, "Bash", &json!({"command": "sleep 3; echo b"})).await;
         assert!(!out.output.starts_with(LONG) && out.output.contains('b'), "{}", out.output);
     }

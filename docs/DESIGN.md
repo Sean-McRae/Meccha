@@ -1819,10 +1819,7 @@ nor does a call written down as text, nor a reply cut off at the output limit.
 What was said meanwhile gives way to the answer when it was only a word in
 between; a report stays, and what is said later comes behind it. The same
 holds for the two things that may come after an answer because the person
-asked for them, a Stop hook and the automatic review of a one-shot run. Work
-after an answer has no time limit of its own: each kind of news that can follow
-an answer comes once, so a turn ends without one, and an answer that is there
-is handed over also when the run is stopped. When
+asked for them, a Stop hook and the automatic review of a one-shot run. When
 the work breaks off after something was said, that is handed over with the
 names of the files changed since.
 
@@ -4100,11 +4097,13 @@ the profile's `default_output` (≤ `max_output`, ≤ half the window) unless
   profile to a merge patch (`reasoning_effort`, `thinking`,
   `chat_template_kwargs.enable_thinking`…). Unmapped levels send nothing.
   `steps` is the effort of a call that follows a tool result, where the
-  profile sets it and the person chose none: over 533 recorded calls of a
-  local model an eighth of them held 64% of all thinking, and half of those
-  ended in an action of a line or two. A step thinks briefly, acts and sees;
-  the number of steps has no limit, and a first answer thinks as long as it
-  likes.
+  profile sets it and the person chose none. Servers of the Anthropic
+  protocol get `max`: some models think only when asked with a number, so it
+  is the largest there is, all of the reply but a quarter. It was 4,096,
+  since over 533 recorded calls of a local model an eighth of them held 64%
+  of all thinking; but that cut 3 of 129 thoughts in mid-sentence, the plans
+  of its three largest pieces. A thought that fills the whole reply is kept,
+  and the next goes on from it.
 - **Request fields**: `parallel_tool_calls`, `stream_options.include_usage`,
   `max_completion_tokens`, `extra_body` (llama.cpp `cache_prompt`),
   `drop_fields`, `tool_choice`. A 400/422 naming a field Meccha added on
@@ -4422,7 +4421,7 @@ prompt bytes or requests until it is used.
   their last state), `handover`, `take`, `kill`, `list`.
 - Every call waits for output to settle (`settle_ms`, default 300) or for
   `wait_for` (a regex over the screen and new output), up to `wait_seconds`
-  (default 10), and returns `[term_1 · running · 40x120 · cursor
+  (default 10, max 300), and returns `[term_1 · running · 40x120 · cursor
   3:5 · wait_for matched />>> ?$/]` then the screen. After the first look
   only the changed rows are shown (`  7│text`) when that is shorter.
 - The reader thread answers cursor-position and device-attribute queries,
@@ -4432,8 +4431,7 @@ prompt bytes or requests until it is used.
   submits (what was typed since the last Enter) is checked as a Bash
   command. Text or Enter sent to any other program needs the terminal's
   approval as itself; navigation and control keys alone are free.
-- Any number of sessions. One stays open as long as its agent is there;
-  those of a helper that is done end after 30 minutes without use.
+- At most four sessions per agent; idle ones end after 30 minutes.
   TaskStop takes a terminal id.
 
 #### Handover
@@ -4618,9 +4616,7 @@ command to run; never ask for secrets in chat.
 - A result that took five seconds or more ends with what it cost, and with
   the cost of one piece when it made several numbered files: `[took 1m 00s:
   3 files frames/f_#.png, 20 s each; 6m 10s of 12m 00s left, room for about
-  17 more like these]`. Quicker results carry nothing, and without pieces to
-  reckon with the time left is not repeated: behind every step it read as a
-  countdown, and models handed in at half time.
+  17 more like these]`. Quicker results carry nothing.
 - Limits: `--time-limit`, a `timeout` command above the process (read from
   `/proc`), the mission's minutes, or the person's own words (first look
   quotes them, and a quote that is not in the request is dropped). The live
@@ -4635,13 +4631,11 @@ command to run; never ask for secrets in chat.
   as a task; the rest of that batch is not run, and its end comes as a
   `<background-task>` notice. A command whose earlier run took far longer is
   not waited for; one that differs from an earlier run in a single number is
-  taken to grow with it. A `timeout` says how long to wait for a
-  command and stops none: stopped, it would be started again from the
-  beginning. Calls from Script
+  taken to grow with it. A `timeout` stops a command only while it is waited
+  for: stopped later, it would be started again from the beginning. Calls from Script
   and other tools wait for the end, as they need the result.
 - An answer given while such a command still runs does not end the work: that
-  is said once, before the turn is over. A one-shot run says it of every
-  command in the background that would end with it. An answer that names a result lying
+  is said once, before the turn is over. An answer that names a result lying
   only in the scratch folder stands, and where the result is now comes after it.
 - `Generate` downloads and runs do the same. A download that breaks is taken
   up again while that brings more, is not started when the measured line is

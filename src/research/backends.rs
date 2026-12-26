@@ -10,17 +10,24 @@
 //! robots.txt keeps programs off `/search`, Bing answers programs with
 //! results for the query's first word or two, Mojeek with a CAPTCHA. So is
 //! You.com, whose keyless access is meant for evaluation.
+//!
+//! When no engine answers, the places with a search of their own are asked
+//! (`PLACES`, see `places_for`). How each service fared is kept in one file
+//! for all sessions on this computer: they share its address, so they share
+//! the services' patience too.
 
 use super::html::{strip_html, unescape};
 use super::rank::SearchHit;
 use super::{shorten, ResearchConfig, SearchQuery};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum BackendKind {
     Searxng,
     Brave,
@@ -36,6 +43,15 @@ pub enum BackendKind {
     Mojeek,
     Marginalia,
     Arxiv,
+    Wikipedia,
+    Wikibooks,
+    /// Pictures only (see `commons_pictures`).
+    Commons,
+    StackExchange,
+    Github,
+    Crossref,
+    Archive,
+    HackerNews,
 }
 
 /// Best measured first.
@@ -48,7 +64,43 @@ pub const KEYLESS: [BackendKind; 6] = [
     BackendKind::DuckDuckGo,
 ];
 
+/// Places with a search of their own, open to programs without a key.
+pub const PLACES: [BackendKind; 8] = [
+    BackendKind::Wikipedia,
+    BackendKind::StackExchange,
+    BackendKind::Github,
+    BackendKind::Arxiv,
+    BackendKind::Crossref,
+    BackendKind::Wikibooks,
+    BackendKind::Archive,
+    BackendKind::HackerNews,
+];
+
 impl BackendKind {
+    /// The sites a place holds; none for an engine.
+    pub fn sites(self) -> &'static [&'static str] {
+        match self {
+            BackendKind::Wikipedia => &["wikipedia.org"],
+            BackendKind::Wikibooks => &["wikibooks.org"],
+            BackendKind::Commons => &["commons.wikimedia.org"],
+            BackendKind::StackExchange => &["stackoverflow.com", "stackexchange.com", "superuser.com", "serverfault.com", "askubuntu.com", "mathoverflow.net"],
+            BackendKind::Github => &["github.com"],
+            BackendKind::Arxiv => &["arxiv.org"],
+            BackendKind::Crossref => &["doi.org"],
+            BackendKind::Archive => &["archive.org"],
+            BackendKind::HackerNews => &["news.ycombinator.com"],
+            _ => &[],
+        }
+    }
+
+    /// Which service's patience a request uses up.
+    fn service(self) -> BackendKind {
+        match self {
+            BackendKind::Wikibooks | BackendKind::Commons => BackendKind::Wikipedia,
+            other => other,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             BackendKind::Searxng => "searxng",
@@ -64,6 +116,14 @@ impl BackendKind {
             BackendKind::Mojeek => "mojeek",
             BackendKind::Marginalia => "marginalia",
             BackendKind::Arxiv => "arxiv",
+            BackendKind::Wikipedia => "wikipedia",
+            BackendKind::Wikibooks => "wikibooks",
+            BackendKind::Commons => "commons",
+            BackendKind::StackExchange => "stackexchange",
+            BackendKind::Github => "github",
+            BackendKind::Crossref => "crossref",
+            BackendKind::Archive => "archive",
+            BackendKind::HackerNews => "hackernews",
         }
     }
 
@@ -82,7 +142,7 @@ impl BackendKind {
             "mojeek" => BackendKind::Mojeek,
             "marginalia" => BackendKind::Marginalia,
             "arxiv" => BackendKind::Arxiv,
-            _ => return None,
+            other => return PLACES.into_iter().find(|p| p.name() == other),
         })
     }
 
@@ -144,6 +204,52 @@ pub fn chain(cfg: &ResearchConfig, papers: bool) -> Vec<BackendKind> {
     out
 }
 
+/// The places that can answer a search, and the asked sites none of them
+/// holds: those are searched through what they publish about themselves
+/// (`super::sites`).
+pub fn places_for(search: &SearchQuery) -> (Vec<BackendKind>, Vec<String>) {
+    let within = |a: &str, b: &str| a == b || a.ends_with(&format!(".{b}"));
+    let holds = |p: BackendKind, d: &str| p.sites().iter().any(|s| within(d, s) || within(s, d));
+    let places = PLACES
+        .into_iter()
+        .filter(|p| search.allowed.is_empty() || search.allowed.iter().any(|d| holds(*p, d)))
+        .filter(|p| !p.sites().iter().all(|s| search.blocked.iter().any(|d| within(s, d))))
+        .collect();
+    let others = search.allowed.iter().filter(|d| !PLACES.iter().any(|p| holds(*p, d))).cloned().collect();
+    (places, others)
+}
+
+/// The Wikipedia to ask: the one named, else the one of the query's script.
+fn wiki_language(search: &SearchQuery) -> &str {
+    if let Some(named) = search.allowed.iter().find_map(|d| d.strip_suffix(".wikipedia.org").or_else(|| d.strip_suffix(".wikibooks.org"))) {
+        return named.trim_end_matches(".m");
+    }
+    let has = |from: u32, to: u32| search.text.chars().any(|c| (from..=to).contains(&(c as u32)));
+    match () {
+        _ if has(0x3040, 0x30FF) => "ja",
+        _ if has(0xAC00, 0xD7AF) => "ko",
+        _ if has(0x4E00, 0x9FFF) => "zh",
+        _ if has(0x0400, 0x04FF) => "ru",
+        _ if has(0x0370, 0x03FF) => "el",
+        _ if has(0x0590, 0x05FF) => "he",
+        _ if has(0x0600, 0x06FF) => "ar",
+        _ if has(0x0900, 0x097F) => "hi",
+        _ if has(0x0E00, 0x0E7F) => "th",
+        _ => "en",
+    }
+}
+
+/// A wiki's own search: any of the words, best match first.
+fn wiki_search(host: &str, search: &SearchQuery, more: &str) -> String {
+    let any = super::query_terms(&search.text).join(" OR ");
+    format!("https://{host}/w/api.php?action=query&format=json&generator=search&gsrsearch={}&{more}", encode_component(&any, true))
+}
+
+/// Pictures on a subject in Wikimedia Commons, as an address to open.
+pub fn commons_pictures(search: &SearchQuery) -> String {
+    wiki_search("commons.wikimedia.org", search, "gsrnamespace=6&gsrlimit=40&prop=imageinfo&iiprop=url%7Csize%7Cmime&iiurlwidth=1600")
+}
+
 pub fn encode_component(input: &str, space_plus: bool) -> String {
     let mut out = String::new();
     for byte in input.as_bytes() {
@@ -198,6 +304,30 @@ pub fn build_request(kind: BackendKind, search: &SearchQuery, cfg: &ResearchConf
             "https://export.arxiv.org/api/query?search_query=all:{}&start=0&max_results=5&sortBy=relevance",
             encode_component(&search.text, true)
         )),
+        BackendKind::Wikipedia | BackendKind::Wikibooks => {
+            let site = if kind == BackendKind::Wikipedia { "wikipedia" } else { "wikibooks" };
+            let more = "gsrlimit=8&prop=info%7Cextracts&inprop=url&exintro=1&explaintext=1&exlimit=max&exchars=600";
+            get(wiki_search(&format!("{}.{site}.org", wiki_language(search)), search, more))
+        }
+        BackendKind::Commons => get(commons_pictures(search)),
+        BackendKind::StackExchange => {
+            let site = search.allowed.iter().find(|d| kind.sites().iter().any(|s| d.ends_with(s)) && *d != "stackexchange.com");
+            get(format!(
+                "https://api.stackexchange.com/2.3/similar?order=desc&sort=relevance&pagesize=8&filter=withbody&site={}&title={}",
+                site.map(String::as_str).unwrap_or("stackoverflow.com"),
+                encode_component(&search.text, true)
+            ))
+        }
+        BackendKind::Github => get(format!("https://api.github.com/search/repositories?per_page=8&q={}", encode_component(&first_words(search), true))),
+        BackendKind::Crossref => get(format!(
+            "https://api.crossref.org/works?rows=8&select=DOI,title,abstract,issued&query.bibliographic={}",
+            encode_component(&search.text, true)
+        )),
+        BackendKind::Archive => get(format!(
+            "https://archive.org/advancedsearch.php?rows=8&output=json&fl[]=identifier&fl[]=title&fl[]=description&fl[]=date&q={}",
+            encode_component(&format!("title:({0}) OR subject:({0})", first_words(search)), true)
+        )),
+        BackendKind::HackerNews => get(format!("https://hn.algolia.com/api/v1/search?tags=story&hitsPerPage=8&query={0}&optionalWords={0}", encode_component(&search.text, true))),
         BackendKind::Searxng => get(format!(
             "{}/search?q={q}&format=json",
             cfg.searxng_url.as_deref().unwrap_or("").trim_end_matches('/')
@@ -267,6 +397,12 @@ pub fn build_request(kind: BackendKind, search: &SearchQuery, cfg: &ResearchConf
     }
 }
 
+/// A place that wants every word gets only the first few, which name the
+/// subject.
+fn first_words(search: &SearchQuery) -> String {
+    super::query_terms(&search.text).into_iter().map(|t| t.replace([':', '/'], " ")).take(3).collect::<Vec<_>>().join(" ")
+}
+
 /// What one backend request produced.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
@@ -311,6 +447,9 @@ pub fn classify(kind: BackendKind, status: u16, body: &str) -> Outcome {
     if let Some(reason) = block_reason(status, body) {
         return Outcome::Blocked(reason);
     }
+    if !kind.sites().is_empty() && kind != BackendKind::Arxiv {
+        return place_outcome(kind, status, body);
+    }
     if !(200..300).contains(&status) {
         return Outcome::Failed(format!("HTTP {status}"));
     }
@@ -327,8 +466,59 @@ pub fn classify(kind: BackendKind, status: u16, body: &str) -> Outcome {
         BackendKind::Brave => parse_brave(body),
         BackendKind::Tavily => parse_json_results(body, "results", "url", "title", &["content"], &["published_date"]),
         BackendKind::Exa => parse_json_results(body, "results", "url", "title", &["text", "summary"], &["publishedDate"]),
+        _ => return place_outcome(kind, status, body),
     };
     results(kind, hits)
+}
+
+/// Read what a place's own search answered. Some say in the body that they
+/// are busy or have had enough.
+fn place_outcome(kind: BackendKind, status: u16, body: &str) -> Outcome {
+    let data = serde_json::from_str::<Value>(body).unwrap_or(Value::Null);
+    let said = format!("{}{}{}", data["error"]["code"], data["error_name"], data["error"]["info"]).to_ascii_lowercase();
+    if ["throttle", "busy", "ratelimited", "too many"].iter().any(|m| said.contains(m)) {
+        return Outcome::Blocked("busy".into());
+    }
+    if !(200..300).contains(&status) {
+        return Outcome::Failed(format!("HTTP {status}"));
+    }
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let text = |v: &Value| match v {
+        Value::Array(parts) => parts.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "),
+        other => other.as_str().unwrap_or("").to_string(),
+    };
+    let day = |v: &Value| v.as_i64().and_then(|s| chrono::DateTime::from_timestamp(s, 0)).map(|d| d.format("%Y-%m-%d").to_string());
+    let hits: Vec<SearchHit> = match kind {
+        BackendKind::Wikipedia | BackendKind::Wikibooks | BackendKind::Commons => {
+            let mut pages: Vec<Value> = data["query"]["pages"].as_object().map(|p| p.values().cloned().collect()).unwrap_or_default();
+            pages.sort_by_key(|p| p["index"].as_i64().unwrap_or(i64::MAX));
+            pages.iter().map(|p| hit(&text(&p["title"]), p["fullurl"].as_str().or(p["imageinfo"][0]["descriptionurl"].as_str()).unwrap_or(""), &text(&p["extract"]), None)).collect()
+        }
+        BackendKind::StackExchange => list(&data["items"]).iter().map(|q| {
+            let state = format!("{} answers, {} votes. ", q["answer_count"], q["score"]);
+            hit(&clean(&text(&q["title"])), q["link"].as_str().unwrap_or(""), &format!("{state}{}", clean(&text(&q["body"]))), day(&q["creation_date"]))
+        }).collect(),
+        BackendKind::Github => list(&data["items"]).iter().map(|r| {
+            hit(&text(&r["full_name"]), r["html_url"].as_str().unwrap_or(""), format!("{} ({} stars)", text(&r["description"]), r["stargazers_count"]).trim(), r["pushed_at"].as_str().and_then(normalize_date))
+        }).collect(),
+        BackendKind::Crossref => list(&data["message"]["items"]).iter().map(|w| {
+            let year = w["issued"]["date-parts"][0][0].as_i64().map(|y| y.to_string());
+            hit(&clean(&text(&w["title"])), &w["DOI"].as_str().map(|d| format!("https://doi.org/{d}")).unwrap_or_default(), &clean(&text(&w["abstract"])), year)
+        }).collect(),
+        BackendKind::Archive => list(&data["response"]["docs"]).iter().map(|d| {
+            hit(&text(&d["title"]), &d["identifier"].as_str().map(|i| format!("https://archive.org/details/{i}")).unwrap_or_default(), &clean(&text(&d["description"])), d["date"].as_str().and_then(normalize_date))
+        }).collect(),
+        _ => list(&data["hits"]).iter().map(|s| {
+            let about = s["url"].as_str().map(|u| format!(" of {u}")).unwrap_or_default();
+            hit(&text(&s["title"]), &s["objectID"].as_str().map(|i| format!("https://news.ycombinator.com/item?id={i}")).unwrap_or_default(), &format!("A discussion{about}, {} comments", s["num_comments"]), s["created_at"].as_str().and_then(normalize_date))
+        }).collect(),
+    };
+    results(kind, hits.into_iter().filter(|h| h.url.starts_with("http") && !h.title.is_empty()).collect())
+}
+
+/// How long a service asked to be left alone inside its answer.
+pub fn asked_rest(kind: BackendKind, body: &str) -> Option<Duration> {
+    (kind == BackendKind::StackExchange).then(|| serde_json::from_str::<Value>(body).ok()?["backoff"].as_u64().map(Duration::from_secs)).flatten()
 }
 
 fn results(kind: BackendKind, hits: Vec<SearchHit>) -> Outcome {
@@ -658,21 +848,33 @@ fn parse_brave(body: &str) -> Vec<SearchHit> {
 
 // ── Health: cooldowns, backoff, pacing ──────────────────────────────────
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
 struct State {
     strikes: u32,
     /// The last failure was not the service refusing: it may be the network.
     soft: bool,
-    cooldown_until: Option<Instant>,
+    cooldown_until: Option<SystemTime>,
     reason: String,
-    next_slot: Option<Instant>,
+    next_slot: Option<SystemTime>,
+    /// Requests of the last minute.
+    asked: Vec<SystemTime>,
 }
 
-/// Per-backend health for this process (one session and its subagents).
-#[derive(Debug, Default)]
+/// How each service fared, for all sessions on this computer.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Health {
     states: HashMap<BackendKind, State>,
 }
+
+/// A request that would have to wait longer than this for its turn goes to
+/// another service.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// For a place asked because no engine answers there is no better choice:
+/// several searches at once line up.
+const LAST_PATIENCE: Duration = Duration::from_secs(16);
+const LONGEST_REST: Duration = Duration::from_secs(24 * 3600);
+const MINUTE: Duration = Duration::from_secs(60);
 
 /// Cooldown after `strikes` consecutive failures: 60 s for blocks and 20 s
 /// for soft failures (empty page, network error), doubling per strike,
@@ -689,11 +891,16 @@ pub fn random_jitter() -> f64 {
     (uuid::Uuid::new_v4().as_u128() % 10_000) as f64 / 10_000.0
 }
 
+fn left(until: SystemTime, now: SystemTime) -> Duration {
+    until.duration_since(now).unwrap_or_default()
+}
+
 impl Health {
     /// `Err((remaining, reason))` while the backend is cooling down.
-    pub fn available(&self, kind: BackendKind, now: Instant) -> Result<(), (Duration, String)> {
-        match self.states.get(&kind).and_then(|s| s.cooldown_until.map(|u| (u, s.reason.clone()))) {
-            Some((until, reason)) if until > now => Err((until - now, reason)),
+    pub fn available(&self, kind: BackendKind, now: SystemTime) -> Result<(), (Duration, String)> {
+        match self.states.get(&kind.service()).and_then(|s| s.cooldown_until.map(|u| (left(u, now), s.reason.clone()))) {
+            // Longer than any rest: the clock was changed.
+            Some((rest, reason)) if !rest.is_zero() && rest <= LONGEST_REST => Err((rest, reason)),
             _ => Ok(()),
         }
     }
@@ -701,47 +908,118 @@ impl Health {
     /// Cooling down only after an empty page or a network failure: worth
     /// asking when nothing healthier is left. A block never is.
     pub fn only_soft(&self, kind: BackendKind) -> bool {
-        self.states.get(&kind).map(|s| s.soft).unwrap_or(true)
+        self.states.get(&kind.service()).map(|s| s.soft).unwrap_or(true)
+    }
+
+    /// `kinds` with the busiest of the keyless engines further back, so that
+    /// many searches in a row do not wear out the first ones.
+    pub fn spread(&self, kinds: Vec<BackendKind>, now: SystemTime) -> Vec<BackendKind> {
+        let lately = |k: &BackendKind| self.states.get(k).map(|s| s.asked.iter().filter(|t| now.duration_since(**t).is_ok_and(|d| d < MINUTE)).count()).unwrap_or(0);
+        let open: Vec<usize> = (0..kinds.len()).filter(|i| KEYLESS.contains(&kinds[*i])).collect();
+        let mut order: Vec<(usize, usize)> = open.iter().enumerate().map(|(n, i)| (n + lately(&kinds[*i]), *i)).collect();
+        order.sort();
+        let mut out = kinds.clone();
+        for (to, (_, from)) in open.into_iter().zip(order) {
+            out[to] = kinds[from];
+        }
+        out
     }
 
     /// Note an answer; `retry_after` is the wait the service itself asked
-    /// for, kept when it is longer than the backoff (at most a day).
-    pub fn record(&mut self, kind: BackendKind, outcome: &Outcome, retry_after: Option<Duration>, now: Instant, jitter: f64) {
-        let state = self.states.entry(kind).or_default();
+    /// for (at most a day). After a first refusal it is taken at its word,
+    /// after more the longer of that and the backoff.
+    pub fn record(&mut self, kind: BackendKind, outcome: &Outcome, retry_after: Option<Duration>, now: SystemTime, jitter: f64) {
+        let resting = self.available(kind, now).is_err();
+        let state = self.states.entry(kind.service()).or_default();
+        let asked = retry_after.map(|d| d.min(LONGEST_REST));
         let (soft, reason) = match outcome {
             Outcome::Results(_) => {
                 state.strikes = 0;
-                state.cooldown_until = None;
-                state.reason.clear();
+                state.cooldown_until = asked.map(|d| now + d);
+                state.reason = if asked.is_some() { "it asked for a pause".into() } else { String::new() };
+                state.soft = false;
                 return;
             }
             Outcome::Blocked(reason) => (false, reason.clone()),
             Outcome::Empty => (true, "empty result page".to_string()),
             Outcome::Failed(reason) => (true, reason.clone()),
         };
+        // Requests that were under way together are refused together: one
+        // strike, and an empty page does not shorten a refusal.
+        if resting && (soft || !state.soft) {
+            if let (Some(asked), Some(until)) = (asked, state.cooldown_until) {
+                state.cooldown_until = Some(until.max(now + asked));
+            }
+            return;
+        }
         state.strikes += 1;
         state.soft = soft;
         state.reason = reason;
-        let asked = retry_after.unwrap_or_default().min(Duration::from_secs(24 * 3600));
-        state.cooldown_until = Some(now + cooldown(state.strikes, soft, jitter).max(asked));
+        let backoff = cooldown(state.strikes, soft, jitter);
+        let rest = match asked {
+            Some(asked) if state.strikes == 1 => asked.max(Duration::from_secs(5)),
+            Some(asked) => asked.max(backoff),
+            None => backoff,
+        };
+        state.cooldown_until = Some(now + rest);
     }
 
     /// Reserve the next request slot for a backend; returns how long to
     /// wait first so requests to one backend are at least `interval` apart.
-    pub fn reserve(&mut self, kind: BackendKind, now: Instant, interval: Duration) -> Duration {
-        let state = self.states.entry(kind).or_default();
-        let at = match state.next_slot {
-            Some(next) if next > now => next,
-            _ => now,
-        };
-        state.next_slot = Some(at + interval);
-        at - now
+    /// `None` when so many are in line that another service is the better
+    /// choice.
+    pub fn reserve(&mut self, kind: BackendKind, now: SystemTime, interval: Duration) -> Option<Duration> {
+        let state = self.states.entry(kind.service()).or_default();
+        let wait = state.next_slot.map(|next| left(next, now)).filter(|w| *w <= MINUTE).unwrap_or_default();
+        let patience = if PLACES.contains(&kind) { LAST_PATIENCE } else { PATIENCE };
+        if wait > patience {
+            return None;
+        }
+        state.next_slot = Some(now + wait + interval);
+        state.asked.retain(|t| now.duration_since(*t).is_ok_and(|d| d < MINUTE));
+        state.asked.push(now);
+        Some(wait)
     }
 }
 
-pub fn health() -> &'static Mutex<Health> {
+/// The file the sessions share; tests keep theirs in memory.
+fn health_file() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    crate::config::config_file().parent().map(|dir| dir.join("cache").join("search-health.json"))
+}
+
+/// Look at or change what is known about the services.
+pub fn with_health<T>(work: impl FnOnce(&mut Health) -> T) -> T {
     static HEALTH: OnceLock<Mutex<Health>> = OnceLock::new();
-    HEALTH.get_or_init(|| Mutex::new(Health::default()))
+    let mut own = HEALTH.get_or_init(|| Mutex::new(Health::default())).lock().unwrap_or_else(|p| p.into_inner());
+    match health_file() {
+        Some(file) => with_health_at(&file, &mut own, work),
+        None => work(&mut own),
+    }
+}
+
+/// The file wins over what this session remembers; without a usable file
+/// the session's own memory serves.
+fn with_health_at<T>(file: &Path, own: &mut Health, work: impl FnOnce(&mut Health) -> T) -> T {
+    let _ = file.parent().map(std::fs::create_dir_all);
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(file.with_extension("lock")).ok();
+    // Held for a moment only; a session that hangs with it holds nobody up.
+    let held = lock.as_ref().is_some_and(|l| (0..25).any(|_| l.try_lock().is_ok() || { std::thread::sleep(Duration::from_millis(8)); false }));
+    if let Some(shared) = std::fs::read(file).ok().and_then(|b| serde_json::from_slice::<Health>(&b).ok()) {
+        *own = shared;
+    }
+    let before = serde_json::to_vec(own).unwrap_or_default();
+    let out = work(own);
+    let after = serde_json::to_vec(own).unwrap_or_default();
+    if held && before != after {
+        let part = file.with_extension(format!("part-{}", std::process::id()));
+        if std::fs::write(&part, &after).is_ok() {
+            let _ = std::fs::rename(&part, file);
+        }
+    }
+    out
 }
 
 /// "2m", "45s".
@@ -920,10 +1198,15 @@ Evaluation</title><summary>We test long context models.</summary></entry></feed>
     #[test]
     fn a_service_can_ask_for_a_longer_rest() {
         let mut health = Health::default();
-        let t0 = Instant::now();
+        let t0 = SystemTime::now();
         health.record(BackendKind::Exa, &Outcome::Blocked("x".into()), Some(Duration::from_secs(900)), t0, 0.5);
         assert!(health.available(BackendKind::Exa, t0 + Duration::from_secs(890)).is_err());
         assert!(health.available(BackendKind::Exa, t0 + Duration::from_secs(901)).is_ok());
+        // And for a shorter one, which a first refusal is granted.
+        health.record(BackendKind::Mwmbl, &Outcome::Blocked("x".into()), Some(Duration::from_secs(8)), t0, 0.5);
+        assert!(health.available(BackendKind::Mwmbl, t0 + Duration::from_secs(9)).is_ok());
+        health.record(BackendKind::Mwmbl, &Outcome::Blocked("x".into()), Some(Duration::from_secs(8)), t0 + Duration::from_secs(9), 0.5);
+        assert!(health.available(BackendKind::Mwmbl, t0 + Duration::from_secs(60)).is_err(), "refused again: the backoff");
     }
 
     #[test]
@@ -961,13 +1244,16 @@ Evaluation</title><summary>We test long context models.</summary></entry></feed>
         assert_eq!(cooldown(1, false, 1.0), Duration::from_secs(72));
 
         let mut health = Health::default();
-        let t0 = Instant::now();
+        let t0 = SystemTime::now();
         let kind = BackendKind::DuckDuckGo;
         assert!(health.available(kind, t0).is_ok());
         health.record(kind, &Outcome::Blocked("CAPTCHA page".into()), None, t0, 0.5);
         let (left, reason) = health.available(kind, t0 + Duration::from_secs(10)).unwrap_err();
         assert_eq!((left, reason.as_str()), (Duration::from_secs(50), "CAPTCHA page"));
         assert!(health.available(kind, t0 + Duration::from_secs(61)).is_ok());
+        health.record(kind, &Outcome::Blocked("sent together".into()), None, t0, 0.5);
+        assert!(health.available(kind, t0 + Duration::from_secs(61)).is_ok(), "no second strike for the same moment");
+        let t0 = t0 + Duration::from_secs(61);
         health.record(kind, &Outcome::Blocked("again".into()), None, t0, 0.5);
         assert!(health.available(kind, t0 + Duration::from_secs(100)).is_err(), "second strike doubles");
         health.record(kind, &Outcome::Results(vec![]), None, t0, 0.5);
@@ -978,13 +1264,93 @@ Evaluation</title><summary>We test long context models.</summary></entry></feed>
     #[test]
     fn pacing_spaces_requests_per_backend() {
         let mut health = Health::default();
-        let t0 = Instant::now();
+        let t0 = SystemTime::now();
         let gap = Duration::from_millis(1500);
-        assert_eq!(health.reserve(BackendKind::Bing, t0, gap), Duration::ZERO);
-        assert_eq!(health.reserve(BackendKind::Bing, t0, gap), gap);
-        assert_eq!(health.reserve(BackendKind::Bing, t0 + Duration::from_millis(500), gap), Duration::from_millis(2500));
-        assert_eq!(health.reserve(BackendKind::Mojeek, t0, gap), Duration::ZERO);
+        assert_eq!(health.reserve(BackendKind::Bing, t0, gap), Some(Duration::ZERO));
+        assert_eq!(health.reserve(BackendKind::Bing, t0, gap), Some(gap));
+        assert_eq!(health.reserve(BackendKind::Bing, t0 + Duration::from_millis(500), gap), Some(Duration::from_millis(2500)));
+        assert_eq!(health.reserve(BackendKind::Mojeek, t0, gap), Some(Duration::ZERO));
         assert_eq!(short_duration(Duration::from_secs(61)), "2m");
         assert_eq!(percent_decode("a%2Fb+c%zz"), "a/b c%zz");
+    }
+
+    #[test]
+    fn sessions_share_the_services_patience() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cache/search-health.json");
+        let (mut one, mut two) = (Health::default(), Health::default());
+        let t0 = SystemTime::now();
+        with_health_at(&file, &mut one, |h| h.record(BackendKind::Exa, &Outcome::Blocked("rate limited (HTTP 429)".into()), None, t0, 0.5));
+        assert!(with_health_at(&file, &mut two, |h| h.available(BackendKind::Exa, t0)).is_err(), "what one learned the other knows");
+        assert_eq!(with_health_at(&file, &mut one, |h| h.reserve(BackendKind::Mwmbl, t0, MINUTE / 20)), Some(Duration::ZERO));
+        assert_eq!(with_health_at(&file, &mut two, |h| h.reserve(BackendKind::Mwmbl, t0, MINUTE / 20)), Some(MINUTE / 20), "in line behind the other");
+        // A damaged file is as good as none.
+        std::fs::write(&file, "{").unwrap();
+        assert!(with_health_at(&file, &mut two, |h| h.available(BackendKind::Exa, t0)).is_err());
+    }
+
+    #[test]
+    fn many_searches_are_spread_and_a_long_line_is_left() {
+        let mut health = Health::default();
+        let t0 = SystemTime::now();
+        let first = |h: &Health, now| h.spread(chain(&ResearchConfig::default(), false), now)[..2].to_vec();
+        assert_eq!(first(&health, t0), KEYLESS[..2]);
+        for _ in 0..3 {
+            health.reserve(BackendKind::Exa, t0, Duration::ZERO);
+            health.reserve(BackendKind::Parallel, t0, Duration::ZERO);
+        }
+        assert_eq!(first(&health, t0), [BackendKind::Firecrawl, BackendKind::Exa]);
+        assert_eq!(first(&health, t0 + MINUTE), KEYLESS[..2], "a minute later the best come first again");
+        let keyed = ResearchConfig { brave_key: Some("k".into()), ..Default::default() };
+        assert_eq!(health.spread(chain(&keyed, true), t0)[0], BackendKind::Brave, "what the user set up stays first");
+        let slow = Duration::from_secs(4);
+        let mut waits = |kind| (0..4).map(|_| health.reserve(kind, t0, slow)).collect::<Vec<_>>();
+        assert_eq!(waits(BackendKind::Mojeek), [Some(Duration::ZERO), Some(slow), None, None], "another engine is the better choice");
+        assert_eq!(waits(BackendKind::Github), [Some(Duration::ZERO), Some(slow), Some(2 * slow), Some(3 * slow)], "a place is the last one left: several searches at once line up");
+    }
+
+    #[test]
+    fn places_are_chosen_by_the_asked_sites() {
+        let ask = |allowed: &[&str], blocked: &[&str]| {
+            let own = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            places_for(&SearchQuery::parse("nozzle thrust", &own(allowed), &own(blocked)))
+        };
+        assert_eq!(ask(&[], &[]), (PLACES.to_vec(), vec![]));
+        assert_eq!(ask(&["physics.stackexchange.com", "docs.python.org"], &[]), (vec![BackendKind::StackExchange], vec!["docs.python.org".to_string()]));
+        assert!(!ask(&[], &["wikipedia.org"]).0.contains(&BackendKind::Wikipedia));
+        let url = |kind, text: &str, allowed: &[String]| build_request(kind, &SearchQuery::parse(text, allowed, &[]), &ResearchConfig::default()).url;
+        assert!(url(BackendKind::StackExchange, "nozzle", &["physics.stackexchange.com".into()]).contains("site=physics.stackexchange.com&title=nozzle"));
+        assert!(url(BackendKind::Wikipedia, "how to fly a kite", &[]).starts_with("https://en.wikipedia.org/w/api.php?action=query&format=json&generator=search&gsrsearch=fly+OR+kite&"));
+        assert!(url(BackendKind::Wikipedia, "水ロケット", &[]).starts_with("https://ja.wikipedia.org/"));
+        assert!(url(BackendKind::Wikipedia, "Rakete", &["de.wikipedia.org".into()]).starts_with("https://de.wikipedia.org/"));
+        assert_eq!(BackendKind::from_name("github"), Some(BackendKind::Github));
+    }
+
+    #[test]
+    fn places_answer_and_say_when_they_are_busy() {
+        let read = |kind, body: &str| match classify(kind, 200, body) {
+            Outcome::Results(hits) => hits[0].clone(),
+            other => panic!("{kind:?}: {other:?}"),
+        };
+        let wiki = read(BackendKind::Wikipedia, r#"{"query":{"pages":{"9":{"index":2,"title":"B","fullurl":"https://en.wikipedia.org/wiki/B"},"7":{"index":1,"title":"Water rocket","extract":"A toy.","fullurl":"https://en.wikipedia.org/wiki/Water_rocket"}}}}"#);
+        assert_eq!((wiki.title.as_str(), wiki.snippet.as_str(), wiki.position), ("Water rocket", "A toy.", 1));
+        let q = read(BackendKind::StackExchange, r#"{"items":[{"title":"Can a nozzle &amp; more","link":"https://physics.stackexchange.com/q/1","body":"<p>Hello</p>","answer_count":2,"score":5,"creation_date":1500000000}],"backoff":10}"#);
+        assert_eq!((q.title.as_str(), q.snippet.as_str(), q.date.as_deref()), ("Can a nozzle & more", "2 answers, 5 votes. Hello", Some("2017-07-14")));
+        assert_eq!(asked_rest(BackendKind::StackExchange, r#"{"items":[],"backoff":10}"#), Some(Duration::from_secs(10)));
+        let paper = read(BackendKind::Crossref, r#"{"message":{"items":[{"DOI":"10.1/x","title":["Nozzles"],"issued":{"date-parts":[[1999]]}}]}}"#);
+        assert_eq!((paper.url.as_str(), paper.date.as_deref()), ("https://doi.org/10.1/x", Some("1999")));
+        let book = read(BackendKind::Archive, r#"{"response":{"docs":[{"identifier":"abc","title":"Rockets","description":["one","two"]}]}}"#);
+        assert_eq!((book.url.as_str(), book.snippet.as_str()), ("https://archive.org/details/abc", "one two"));
+        let talk = read(BackendKind::HackerNews, r#"{"hits":[{"objectID":"5","title":"T","url":"https://a.example","num_comments":3}]}"#);
+        assert!(talk.url.ends_with("item?id=5") && talk.snippet.contains("https://a.example"));
+        assert_eq!(read(BackendKind::Github, r#"{"items":[{"full_name":"a/b","html_url":"https://github.com/a/b","description":null,"stargazers_count":4}]}"#).snippet, " (4 stars)".trim());
+        for (kind, status, body) in [
+            (BackendKind::Wikipedia, 200, r#"{"error":{"code":"cirrussearch-too-busy-error","info":"Search is currently too busy."}}"#),
+            (BackendKind::Wikipedia, 429, "You are making too many requests"),
+            (BackendKind::StackExchange, 400, r#"{"error_id":502,"error_name":"throttle_violation"}"#),
+        ] {
+            assert!(matches!(classify(kind, status, body), Outcome::Blocked(_)), "{body}");
+        }
+        assert_eq!(classify(BackendKind::Wikipedia, 200, r#"{"batchcomplete":""}"#), Outcome::Empty);
     }
 }

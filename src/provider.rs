@@ -1014,7 +1014,6 @@ impl ProviderClient {
                     }
                     self.models.settle_pictures(&self.sent_pictures(req, &resolved), &std::mem::take(&mut doubted.keys));
                     crate::daemon::breaker::record(&self.config.base_url, Ok(()));
-                    crate::swarm::answered(&self.config.base_url, false);
                     self.reach.clear();
                     let first = *first_token.lock().unwrap();
                     return Ok(self.finish_response(req, opts, &resolved, response, started, first));
@@ -1025,9 +1024,6 @@ impl ProviderClient {
                 return Err(err);
             };
             crate::daemon::breaker::record(&self.config.base_url, Err(perr));
-            if matches!(perr, ProviderError::Http { status: 429 | 529, .. }) {
-                crate::swarm::answered(&self.config.base_url, true);
-            }
             // The daemon parks agents on an outage instead of retrying.
             if crate::daemon::breaker::gate_open(&self.config.base_url) {
                 return Err(err.context("the provider circuit is open (repeated outages)"));
@@ -1288,23 +1284,16 @@ impl ProviderClient {
         if !system.trim().is_empty() {
             body["system"] = json!(system);
         }
-        // Anthropic's own API holds back each argument until it is whole: of a
-        // file cut off at the output limit nothing would arrive.
-        let as_written = self.models.probe_report().and_then(|p| Some(p.model_entry(&req.model)?.states)).unwrap_or(false) && !self.models.is_rejected(AS_WRITTEN);
         if native_tools {
             body["tools"] = Value::Array(
                 req.tools
                     .iter()
                     .map(|t| {
-                        let mut tool = json!({
+                        json!({
                             "name": t.name,
                             "description": t.description,
                             "input_schema": if self.models.is_rejected(MIXED_TYPES) { shape::one_type(&t.input_schema) } else { t.input_schema.clone() },
-                        });
-                        if as_written {
-                            tool[AS_WRITTEN] = json!(true);
-                        }
-                        tool
+                        })
                     })
                     .collect(),
             );
@@ -1317,7 +1306,6 @@ impl ProviderClient {
         let mut fields = shape::shape_body(&mut body, Protocol::Anthropic, resolved, &self.models, &req.model, opts, req.temperature, native_tools, effort).fields;
         fields.extend(message_fields);
         fields.extend(marked.then(|| CACHE_MARK.to_string()));
-        fields.extend((native_tools && as_written).then(|| AS_WRITTEN.to_string()));
         (body, fields)
     }
 
@@ -1831,8 +1819,6 @@ fn parse_openai_completion_with(value: &Value, repair: bool) -> Result<LlmRespon
 pub const INCOMPLETE_ARGS_KEY: &str = "__meccha_incomplete_arguments";
 /// The text itself of a call the output limit cut off, for the agent loop,
 /// which takes it out again.
-/// Asks for a call's arguments as they are written.
-const AS_WRITTEN: &str = "eager_input_streaming";
 pub const PARTIAL_ARGS_KEY: &str = "__meccha_partial_arguments";
 
 /// A tool call's arguments: parsed as sent; else repaired from the common
@@ -2827,8 +2813,6 @@ mod tests {
     async fn a_provider_never_reached_gives_up_after_the_grace_period() {
         let port = crate::mock_server::DeadPort::reserve();
         let addr = port.addr;
-        // Another test's server may have answered on this port before.
-        REACHED.lock().unwrap().retain(|url| !url.contains(&addr.to_string()));
         let mut client = mock_client(&format!("http://{addr}"));
         client.retry.unreached_grace = Duration::from_millis(150);
         let (result, retries, _) = run(&client).await;
@@ -3501,23 +3485,6 @@ mod tests {
         let effort = || json!(["low", null]);
         assert_eq!(sent, [effort(), effort(), effort(), effort(), json!([null, "enabled"]), json!([null, "disabled"])], "each sent once, none refused");
         assert!(client.models.pending("newer").is_none_or(|e| e.rejected_fields.is_empty()));
-    }
-
-    /// Anthropic's own API sends an argument only when it is whole, unless
-    /// asked; nobody else is asked for it.
-    #[tokio::test]
-    async fn arguments_come_as_they_are_written_where_the_server_can() {
-        let server = MockServer::start(vec![Reply::Text("ok".into())]).await;
-        server.route("/v1/models", json!({"data": [{"id": "own", "capabilities": {"thinking": {"supported": true}}}, {"id": "other"}]}));
-        let client = mock_client(&server.url);
-        let report = client.probe_server("own").await;
-        client.models.set_probe(report);
-        for model in ["own", "other"] {
-            let request = ChatRequest::new(model, "", vec![Message::user_text("hi")], vec![ToolDef::new("Write", "Writes.", json!({"type": "object"}))], 8_000);
-            client.stream_with_options(&request, CallOptions::default(), &|_| {}, &|_| {}).await.unwrap();
-        }
-        let asked: Vec<bool> = server.bodies.lock().unwrap().iter().filter(|b| b["tools"].is_array()).map(|b| b["tools"][0]["eager_input_streaming"] == true).collect();
-        assert_eq!(asked, [true, false]);
     }
 
     #[tokio::test]

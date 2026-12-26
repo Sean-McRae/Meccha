@@ -7,12 +7,12 @@ use crate::research::backends::{self, BackendKind, Method, Outcome};
 use crate::research::chain::{self, Pace, Report};
 use crate::research::cache::{self, PageDecision, PageEntry, SearchEntry};
 use crate::research::rank::{self, Ranked};
-use crate::research::{self, chunks, citations, html, pdf, registry, ResearchConfig, SearchQuery};
+use crate::research::{self, chunks, citations, html, pdf, registry, sites, ResearchConfig, SearchQuery};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const SEARCH_LIMIT: usize = 8;
 /// Pages up to this many chars are returned whole.
@@ -37,7 +37,9 @@ fn meccha_ua() -> String {
 }
 
 fn search_client(kind: Option<BackendKind>) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(12)).user_agent(meccha_ua());
+    // A place is the last resort: the same patience a page gets.
+    let (connect, whole) = if kind.is_some_and(|k| backends::PLACES.contains(&k)) { (15, 30) } else { (8, 12) };
+    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(connect)).timeout(Duration::from_secs(whole)).user_agent(meccha_ua());
     if kind == Some(BackendKind::Exa) {
         // Its keyless access is documented for IPv4 connections only.
         builder = builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
@@ -53,7 +55,7 @@ fn same_site(a: &reqwest::Url, b: &reqwest::Url) -> bool {
 
 /// Follows redirects within a site; a redirect to another host is returned
 /// to the caller (it may need its own permission).
-pub(super) fn fetch_client() -> Result<reqwest::Client, String> {
+pub(crate) fn fetch_client() -> Result<reqwest::Client, String> {
     let policy = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 10 {
             return attempt.error("too many redirects");
@@ -81,12 +83,34 @@ pub(super) fn fetch_client() -> Result<reqwest::Client, String> {
 
 /// The error for a search without results. Only an engine that answered
 /// says anything about the query.
-fn nothing_found(report: &crate::research::chain::Report) -> String {
-    let tried = if report.problems.is_empty() { String::new() } else { format!(" ({})", report.problems.join("; ")) };
+fn nothing_found(report: &Report) -> String {
+    let tried = if report.problems.is_empty() { String::new() } else { format!(" ({})", grouped(&report.problems)) };
     if report.answered == 0 {
-        return format!("WebSearch got no answer from any search engine{tried}. This says nothing about the query: the engines, or the network, could not be reached just now. Retry the same search shortly, or WebFetch a known source directly.");
+        return format!("WebSearch got no answer from any search engine, and nothing for these words from the places with a search of their own{tried}. This says nothing about the query. If most of them timed out, it is the connection: the same search again is worth it. {REACHABLE}");
     }
     format!("WebSearch found no results{tried}. Try shorter, broader terms, or WebFetch a known source directly (official docs, docs.rs/<crate>, pypi.org/project/<name>, the project's GitHub).")
+}
+
+/// `exa skipped (x)`, `mwmbl skipped (x)` → `exa, mwmbl skipped (x)`.
+fn grouped(problems: &[String]) -> String {
+    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+    for problem in problems {
+        let (name, state) = problem.split_once(' ').unwrap_or((problem, ""));
+        match groups.iter_mut().find(|(s, _)| *s == state) {
+            Some((_, names)) => names.push(name),
+            None => groups.push((state, vec![name])),
+        }
+    }
+    groups.iter().map(|(state, names)| format!("{} {state}", names.join(", ")).trim_end().to_string()).collect::<Vec<_>>().join("; ")
+}
+
+/// What still works while the engines do not answer.
+const REACHABLE: &str = "What works now, without waiting: WebSearch with allowed_domains searches a place itself, in few plain words: en.wikipedia.org, commons.wikimedia.org (with pictures), the Stack Exchange site of the subject (physics.stackexchange.com, diy.stackexchange.com, gamedev.stackexchange.com, …), github.com, arxiv.org, archive.org, or any official documentation or project site by its host. WebFetch opens every address you know, and what these pages cite and link leads to the rest. The engines are asked again by themselves once their pause is over, so go on with what is reachable and look things up rather than rely on memory.";
+
+/// The line that tells what a search without its engines stands on.
+fn without_engines(engines: &Report) -> String {
+    let why = if engines.problems.is_empty() { "none is set up".to_string() } else { grouped(&engines.problems) };
+    format!("No search engine answered just now ({why}). These come from places with a search of their own, and from pages opened here before. {REACHABLE}")
 }
 
 struct RecentSearch {
@@ -137,7 +161,9 @@ async fn query_backend(kind: BackendKind, search: &SearchQuery, cfg: &ResearchCo
         BackendKind::Exa | BackendKind::Parallel | BackendKind::You | BackendKind::Firecrawl => AGENT_ENDPOINT_INTERVAL.min(Duration::from_millis(cfg.min_interval_ms)),
         _ => Duration::from_millis(cfg.min_interval_ms),
     };
-    let wait = backends::health().lock().unwrap_or_else(|p| p.into_inner()).reserve(kind, Instant::now(), interval);
+    let Some(wait) = backends::with_health(|h| h.reserve(kind, SystemTime::now(), interval)) else {
+        return Outcome::Failed("busy with other searches".into());
+    };
     if !wait.is_zero() {
         tokio::time::sleep(wait).await;
     }
@@ -148,10 +174,7 @@ async fn query_backend(kind: BackendKind, search: &SearchQuery, cfg: &ResearchCo
         let lite = backends::Request { url: request.url.replace("html.duckduckgo.com/html/", "lite.duckduckgo.com/lite/"), ..request };
         (outcome, retry_after) = send_search(&client, &lite, kind).await;
     }
-    backends::health()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .record(kind, &outcome, retry_after, Instant::now(), backends::random_jitter());
+    backends::with_health(|h| h.record(kind, &outcome, retry_after, SystemTime::now(), backends::random_jitter()));
     outcome
 }
 
@@ -172,14 +195,147 @@ async fn send_search(client: &reqwest::Client, request: &backends::Request, kind
             let status = response.status().as_u16();
             let retry_after = header_value(&response, reqwest::header::RETRY_AFTER).and_then(|v| v.trim().parse().ok()).map(Duration::from_secs);
             let body = response.text().await.unwrap_or_default();
-            (backends::classify(kind, status, &body), retry_after)
+            (backends::classify(kind, status, &body), retry_after.or_else(|| backends::asked_rest(kind, &body)))
         }
     }
 }
 
 async fn run_chain(cfg: &ResearchConfig, search: &SearchQuery) -> Report {
-    let kinds = backends::chain(cfg, backends::looks_paper_query(&search.text));
-    chain::run(&kinds, search, backends::health(), Pace::default(), |kind| query_backend(kind, search, cfg)).await
+    let mut kinds = backends::chain(cfg, backends::looks_paper_query(&search.text));
+    let health = backends::with_health(|h| h.clone());
+    if cfg.backends.is_none() {
+        kinds = health.spread(kinds, SystemTime::now());
+    }
+    chain::run(&kinds, search, &health, Pace::default(), |kind| query_backend(kind, search, cfg)).await
+}
+
+/// Ask the places with a search of their own, the asked sites through what
+/// they publish about themselves, and what was opened here before.
+async fn run_places(ctx: &ToolContext, cfg: &ResearchConfig, search: &SearchQuery, cache_root: &std::path::Path) -> Report {
+    let (mut places, others) = backends::places_for(search);
+    // Stack Exchange has no search over all its sites: when none is named,
+    // the model says which ones fit.
+    let ask_which = search.allowed.is_empty() && places.contains(&BackendKind::StackExchange);
+    if ask_which {
+        places.retain(|p| *p != BackendKind::StackExchange);
+    }
+    let ask_exchange = async {
+        if !ask_which {
+            return Vec::new();
+        }
+        let sites = fitting_sites(ctx, &search.text).await;
+        futures_util::future::join_all(sites.into_iter().map(|site| async move {
+            let there = SearchQuery { allowed: vec![site.clone()], ..search.clone() };
+            (site, query_backend(BackendKind::StackExchange, &there, cfg).await)
+        })).await
+    };
+    let health = backends::with_health(|h| h.clone());
+    let pace = Pace::last_resort(places.len());
+    let client = fetch_client().ok();
+    let open = |url: String| -> BoxFuture<'_, Option<sites::Page>> { Box::pin(open_page(ctx, client.as_ref(), url)) };
+    let ask_sites = futures_util::future::join_all(others.iter().take(3).map(|host| async {
+        tokio::time::timeout(Duration::from_secs(20), sites::search(host, &search.text, &open)).await.unwrap_or_default()
+    }));
+    let ask_places = async {
+        let began = Instant::now();
+        let first = chain::run(&places, search, &health, pace, |kind| query_backend(kind, search, cfg)).await;
+        // All gone at once and quickly is the connection of this moment.
+        if first.answered > 0 || places.is_empty() || began.elapsed() > Duration::from_secs(10) {
+            return first;
+        }
+        let health = backends::with_health(|h| h.clone());
+        chain::run(&places, search, &health, pace, |kind| query_backend(kind, search, cfg)).await
+    };
+    // Good answers do not wait long for the last site; no answer does.
+    let rest = async { tokio::join!(ask_places, ask_sites) };
+    tokio::pin!(ask_exchange, rest);
+    let (mut report, found, exchange) = tokio::select! {
+        exchange = &mut ask_exchange => {
+            let (report, found) = rest.await;
+            (report, found, exchange)
+        }
+        (report, found) = &mut rest => {
+            let left = Duration::from_secs(if report.good > 0 { 4 } else { 30 });
+            let exchange = tokio::time::timeout(left, &mut ask_exchange).await.unwrap_or_default();
+            (report, found, exchange)
+        }
+    };
+    for (site, outcome) in exchange {
+        match outcome {
+            Outcome::Results(hits) => {
+                report.answered += 1;
+                report.used.push(format!("{site} ({})", hits.len()));
+                report.lists.push(hits);
+            }
+            Outcome::Empty => report.answered += 1,
+            Outcome::Blocked(why) | Outcome::Failed(why) => report.problems.push(format!("{site} failed ({why})")),
+        }
+    }
+    for (host, hits) in others.iter().zip(found) {
+        if hits.is_empty() {
+            report.problems.push(format!("{host} has no index that fits"));
+        } else {
+            report.used.push(format!("{host} ({})", hits.len()));
+            report.lists.push(hits);
+        }
+    }
+    let terms = rank::content_terms(&search.text);
+    let known: Vec<rank::SearchHit> = cache::known_pages(cache_root, &terms)
+        .into_iter()
+        .filter(|e| search.admits(&e.final_url))
+        .map(|e| rank::SearchHit { title: e.title.unwrap_or_else(|| e.final_url.clone()), url: e.final_url, snippet: rank::best_passage(&e.text, &terms, 1_000), date: None, backend: "opened before".into(), position: 1 })
+        // A long page has most words somewhere: one place must have them.
+        .filter(|h| rank::coverage(&h.snippet.to_lowercase(), &terms) > 0.6)
+        .collect();
+    if !known.is_empty() {
+        report.used.push(format!("opened before ({})", known.len()));
+        report.lists.push(known);
+    }
+    // Their searches take any of the words, so each result is judged: it
+    // has enough of the query, or the query names what it is about.
+    let fits = |h: &rank::SearchHit| rank::coverage(&h.text(), &terms) > 0.4 || rank::is_named_in(&h.title, &search.text);
+    if report.lists.iter().flatten().any(fits) {
+        report.lists.iter_mut().for_each(|l| l.retain(fits));
+        report.good = report.good.max(1);
+    }
+    report
+}
+
+/// The Stack Exchange sites whose people would know, best first.
+async fn fitting_sites(ctx: &ToolContext, query: &str) -> Vec<String> {
+    const ASK: &str = "Stack Exchange has a site for many subjects, such as physics.stackexchange.com, law.stackexchange.com or stackoverflow.com. Name up to three on which people who know would have answered the search you are given, best first. Answer with their host names only, separated by commas.";
+    let request = crate::provider::ChatRequest::new(&ctx.runtime.model, ASK, vec![crate::provider::Message::user_blocks(vec![crate::provider::Block::Text { text: format!("The search: {query}") }])], Vec::new(), 1_500);
+    let said = match tokio::time::timeout(Duration::from_secs(9), ctx.runtime.provider.complete(&request)).await {
+        Ok(Ok(reply)) => reply.text(),
+        _ => String::new(),
+    };
+    named_sites(said.rsplit_once("</think>").map_or(said.as_str(), |(_, r)| r))
+}
+
+fn named_sites(said: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in said.to_ascii_lowercase().split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))) {
+        let word = word.trim_matches(['.', '-']).to_string();
+        let known = BackendKind::StackExchange.sites().iter().any(|s| *s != "stackexchange.com" && *s == word) || word.strip_suffix(".stackexchange.com").is_some_and(|w| !w.is_empty() && w != "www");
+        if known && !out.contains(&word) && out.len() < 3 {
+            out.push(word);
+        }
+    }
+    if out.is_empty() {
+        out.push("stackoverflow.com".into());
+    }
+    out
+}
+
+/// A file of a site for its search, under the rules of a WebFetch of it.
+async fn open_page(ctx: &ToolContext, client: Option<&reqwest::Client>, url: String) -> Option<sites::Page> {
+    if !super::pictures::allowed(ctx, &url) {
+        return None;
+    }
+    let response = client?.get(&url).send().await.ok().filter(|r| r.status().is_success())?;
+    let url = response.url().to_string();
+    let (bytes, cut) = read_limited(response, MAX_BODY).await.ok()?;
+    (!cut).then(|| sites::Page { url, body: String::from_utf8_lossy(&bytes).into_owned() })
 }
 
 async fn get_json(client: &reqwest::Client, url: &str) -> Option<String> {
@@ -257,13 +413,19 @@ fn string_list(input: &Value, key: &str) -> Vec<String> {
 
 pub fn web_search<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
     Box::pin(async move {
-        let found = web_search_unboxed(ctx, input).await;
-        if found.is_error || input.get("pictures").and_then(Value::as_bool) != Some(true) {
+        let (found, engines) = web_search_unboxed(ctx, input).await;
+        if input.get("pictures").and_then(Value::as_bool) != Some(true) || (found.is_error && engines) {
             return found;
         }
+        let query = input["query"].as_str().unwrap_or("");
         // The pages found, in their order: the lines that are only an address.
-        let pages: Vec<String> = found.output.lines().map(str::trim).filter(|l| l.starts_with("http") && !l.contains(' ')).map(str::to_string).collect();
-        with_pictures(ctx, found, input["query"].as_str().unwrap_or(""), &pages).await
+        let mut pages: Vec<String> = if found.is_error { Vec::new() } else { found.output.lines().map(str::trim).filter(|l| l.starts_with("http") && !l.contains(' ')).map(str::to_string).collect() };
+        let search = SearchQuery::parse(query, &string_list(input, "allowed_domains"), &string_list(input, "blocked_domains"));
+        if !engines && search.admits("https://commons.wikimedia.org/") {
+            // An open archive of pictures with a search of its own.
+            pages.insert(0, backends::commons_pictures(&search));
+        }
+        with_pictures(ctx, found, query, &pages).await
     })
 }
 
@@ -284,25 +446,26 @@ pub(crate) fn is_path(query: &str) -> bool {
     !query.contains(char::is_whitespace) && (drive || rooted || ["~/", "./", "../", "file:/"].iter().any(|start| query.starts_with(start)))
 }
 
-async fn web_search_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+/// The answer, and whether it rests on the search engines.
+async fn web_search_unboxed(ctx: &ToolContext, input: &Value) -> (ToolOutcome, bool) {
     let Some(query) = input.get("query").and_then(|v| v.as_str()).map(str::trim).filter(|q| !q.is_empty()) else {
-        return ToolOutcome::err("WebSearch requires 'query'.");
+        return (ToolOutcome::err("WebSearch requires 'query'."), true);
     };
     if is_path(query) {
-        return ToolOutcome::err(format!("Not searched: {query} is a path, and the web does not know it. Read opens a file on this machine and Glob finds one. To learn about something of that name on the web, search for it in words."));
+        return (ToolOutcome::err(format!("Not searched: {query} is a path, and the web does not know it. Read opens a file on this machine and Glob finds one. To learn about something of that name on the web, search for it in words.")), true);
     }
     let (allowed, blocked) = (string_list(input, "allowed_domains"), string_list(input, "blocked_domains"));
     if !allowed.is_empty() && !blocked.is_empty() {
-        return ToolOutcome::err("WebSearch: allowed_domains and blocked_domains cannot be combined; use one.");
+        return (ToolOutcome::err("WebSearch: allowed_domains and blocked_domains cannot be combined; use one."), true);
     }
     let search = SearchQuery::parse(query, &allowed, &blocked);
     let full_query = search.with_sites();
     let root = research::session_root(&ctx.session_id).to_string();
     if let Some((earlier, output)) = recent_duplicate(&root, &full_query, Instant::now()) {
-        return ToolOutcome::ok(with_note(
+        return (ToolOutcome::ok(with_note(
             &output,
             &format!("Same results as the near-identical search \"{earlier}\" earlier in this session (not searched again). Change the terms substantially, or WebFetch a result to go deeper."),
-        ));
+        )), true);
     }
     let cfg = ResearchConfig::load();
     let cache_root = cache::cache_root(&ctx.cwd, &ctx.session_dir);
@@ -328,26 +491,43 @@ async fn web_search_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             results.len().saturating_sub(SEARCH_LIMIT),
         );
         remember_search(&root, &full_query, &output);
-        return ToolOutcome::ok(output);
+        return (ToolOutcome::ok(output), true);
     }
     let client = match search_client(None) {
         Ok(c) => c,
-        Err(e) => return ToolOutcome::err(e),
+        Err(e) => return (ToolOutcome::err(e), true),
     };
     let package = registry::detect(query, &deps);
     // The registry gets no longer than a search normally takes.
     let lookup = async { tokio::time::timeout(Duration::from_secs(3), lookup_package(&client, package, &deps)).await.ok().flatten() };
     let (chain, registry_block) = tokio::join!(run_chain(&cfg, &search), lookup);
+    let engines = chain.answered > 0;
+    let mut chain = chain;
+    let mut note = None;
+    if chain.good == 0 {
+        let places = run_places(ctx, &cfg, &search, &cache_root).await;
+        if !engines && !places.lists.is_empty() {
+            note = Some(without_engines(&chain));
+            chain.problems.clear();
+        }
+        if places.good > 0 {
+            chain.lists.clear();
+        }
+        chain.lists.extend(places.lists);
+        chain.used.extend(places.used);
+        chain.problems.extend(places.problems);
+        chain.good = places.good;
+    }
     let results = rank::merge_rank(&chain.lists, &search.text, &cfg);
     if results.is_empty() && registry_block.is_none() {
-        return ToolOutcome::err(nothing_found(&chain));
+        return (ToolOutcome::err(nothing_found(&Report { answered: engines as usize, ..chain })), engines);
     }
     let mut sources = chain.used.join(", ");
     if !chain.problems.is_empty() {
         if !sources.is_empty() {
             sources.push_str(" · ");
         }
-        sources.push_str(&chain.problems.join(", "));
+        sources.push_str(&grouped(&chain.problems));
     }
     let shown: Vec<Ranked> = results.iter().take(SEARCH_LIMIT).cloned().collect();
     citations::record_seen(&ctx.session_id, shown.iter().map(|r| r.url.as_str()));
@@ -355,6 +535,10 @@ async fn web_search_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let off_topic = chain.good == 0 && !results.is_empty();
     if off_topic {
         output = with_note(&output, "No result covers most of the query's words, so these may be off topic. Rephrase with the terms a page on the subject would use, or fewer of them, before relying on these.");
+    }
+    if let Some(note) = note {
+        // Not kept: the next search may have its engines back.
+        return (ToolOutcome::ok(with_note(&output, &note)), false);
     }
     let ttl = if research::is_volatile_query(query) {
         cfg.search_ttl_secs.min(research::VOLATILE_SEARCH_TTL_SECS)
@@ -378,13 +562,17 @@ async fn web_search_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         let _ = cache::save_search(&cache_root, &entry);
     }
     remember_search(&root, &full_query, &output);
-    ToolOutcome::ok(output)
+    (ToolOutcome::ok(output), true)
 }
 
 // ── WebFetch ────────────────────────────────────────────────────────────
 
-/// Known-site rewrites: GitHub file pages to the raw file.
+/// Known-site rewrites: GitHub file pages to the raw file, a question to
+/// where its site gives it to programs.
 pub fn rewrite_url(url: &str) -> Option<(String, &'static str)> {
+    if let Some(there) = research::exchange::address(url) {
+        return Some((there, "the question with its answers from the site's own service for programs"));
+    }
     let parsed = reqwest::Url::parse(url).ok()?;
     let host = parsed.host_str()?.trim_start_matches("www.");
     if host == "github.com" {
@@ -474,7 +662,7 @@ enum Fetched {
     Error(String),
 }
 
-pub(super) async fn read_limited(mut response: reqwest::Response, max: usize) -> Result<(Vec<u8>, bool), String> {
+pub(crate) async fn read_limited(mut response: reqwest::Response, max: usize) -> Result<(Vec<u8>, bool), String> {
     let mut body = Vec::new();
     loop {
         match response.chunk().await {
@@ -495,6 +683,25 @@ pub(super) async fn read_limited(mut response: reqwest::Response, max: usize) ->
 const SPARSE_PAGE: usize = 1000;
 const SCRIPTED_NOTE: &str = "\n\n[This page also runs scripts, which WebFetch does not: text and links they add are missing above. A real browser (Browser) shows them.]";
 
+/// The text of a body in the encoding it is written in: as its header says,
+/// or a mark at its start, or the page itself; else UTF-8 where that fits.
+pub(crate) fn text_of(content_type: &str, bytes: &[u8]) -> String {
+    let named = |text: &str| {
+        let at = text.to_ascii_lowercase().find("charset=").or_else(|| text.to_ascii_lowercase().find("encoding="))?;
+        let name: String = text[at..].split_once('=')?.1.trim_start_matches(['"', '\'', ' ']).chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
+        encoding_rs::Encoding::for_label(name.as_bytes())
+    };
+    if let Some((mark, _)) = encoding_rs::Encoding::for_bom(bytes) {
+        return mark.decode(bytes).0.into_owned();
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    let head: String = bytes.iter().take(2_048).map(|b| if b.is_ascii() { *b as char } else { ' ' }).collect();
+    let named = named(content_type).or_else(|| if head.contains('<') { named(&head) } else { None });
+    named.unwrap_or(encoding_rs::UTF_8).decode(bytes).0.into_owned()
+}
+
 /// Turn a response body into a cache entry's text.
 pub fn page_text(content_type: &str, bytes: &[u8], final_url: &str, raw: bool) -> Result<(Option<String>, String, Option<String>), String> {
     if pdf::is_pdf(content_type, bytes) {
@@ -507,7 +714,11 @@ pub fn page_text(content_type: &str, bytes: &[u8], final_url: &str, raw: bool) -
         };
     }
     let lower_ct = content_type.to_ascii_lowercase();
-    let text = String::from_utf8_lossy(bytes).to_string();
+    let text = text_of(&lower_ct, bytes);
+    if research::exchange::is_answer(final_url) {
+        let (title, posts) = research::exchange::posts(&text)?;
+        return Ok((Some(title), posts.iter().map(|(place, text)| format!("## {place}\n\n{text}")).collect::<Vec<_>>().join("\n\n"), None));
+    }
     let head = text.trim_start().chars().take(200).collect::<String>().to_ascii_lowercase();
     let is_html = lower_ct.contains("html") || head.starts_with("<!doctype html") || head.starts_with("<html");
     if is_html {
@@ -516,13 +727,15 @@ pub fn page_text(content_type: &str, bytes: &[u8], final_url: &str, raw: bool) -
         let full = if raw { Some(html::extract(&text, base.as_ref(), true).text) } else { None };
         // With this little text, what a page's scripts add may be all that
         // matters: say it is missing, or it reads as not being there.
-        let note = |text: String| if extracted.scripted && text.chars().count() < SPARSE_PAGE { format!("{text}{SCRIPTED_NOTE}") } else { text };
+        let note = |shown: String| if extracted.scripted && shown.chars().count() < SPARSE_PAGE { format!("{shown}{}{SCRIPTED_NOTE}", own_scripts(&text, base.as_ref())) } else { shown };
         return Ok((extracted.title.clone(), note(extracted.text.clone()), full.map(note)));
     }
     let textual = lower_ct.is_empty()
         || lower_ct.starts_with("text/")
         || ["json", "xml", "javascript", "yaml", "toml", "csv", "markdown", "x-sh", "x-python"].iter().any(|t| lower_ct.contains(t));
     let binary = bytes.iter().take(4096).filter(|b| **b == 0).count() > 0;
+    // Servers that do not know a language's files call them plain bytes.
+    let textual = textual || std::str::from_utf8(bytes).is_ok();
     if !textual || binary {
         return Err(format!(
             "WebFetch reads web pages, text and PDFs; this is {} content. Download it with Bash (curl -o) if you need the file.",
@@ -541,6 +754,12 @@ async fn fetch_page(
     raw: bool,
     cfg: &ResearchConfig,
 ) -> Fetched {
+    let exchange = research::exchange::is_answer(target);
+    if exchange {
+        if let Err(why) = research::exchange::may_ask() {
+            return Fetched::Error(why);
+        }
+    }
     let mut request = client.get(target);
     for (name, value) in &headers {
         request = request.header(name.as_str(), value.as_str());
@@ -579,6 +798,10 @@ async fn fetch_page(
     if !status.is_success() {
         let code = status.as_u16();
         citations::record_failure(&ctx.session_id, target, Some(code), "WebFetch");
+        if exchange {
+            research::exchange::answered(code, &response.text().await.unwrap_or_default());
+            return Fetched::Error(format!("Stack Exchange's service for programs answered HTTP {code}. That is final: use another source."));
+        }
         let cache_root = cache::cache_root(&ctx.cwd, &ctx.session_dir);
         let close = citations::FetchView::for_session(&ctx.session_id, &cache_root).close_link(&final_url);
         let site = if matches!(code, 404 | 410) && close.is_none() {
@@ -597,6 +820,9 @@ async fn fetch_page(
         Ok(b) => b,
         Err(e) => return Fetched::Error(e),
     };
+    if exchange {
+        research::exchange::answered(200, &String::from_utf8_lossy(&bytes));
+    }
     let (title, mut text, full_text) = match page_text(&content_type, &bytes, &final_url, raw) {
         Ok(t) => t,
         Err(e) => return Fetched::Error(e),
@@ -608,7 +834,7 @@ async fn fetch_page(
         schema: cache::SCHEMA,
         kind: "page".into(),
         url: research::normalize_url(target),
-        final_url: final_url.clone(),
+        final_url: research::exchange::page(&final_url).unwrap_or(final_url),
         fetched_at: now.to_rfc3339(),
         validated_at: now.to_rfc3339(),
         ttl_secs: cfg.page_ttl_secs,
@@ -682,6 +908,84 @@ pub fn present_page(text: &str, prompt: &str, offset: Option<usize>, limit: Opti
     out
 }
 
+/// The programs written into a page itself, and the addresses of those it
+/// loads: on a page with hardly any text they are what there is to read.
+fn own_scripts(html: &str, base: Option<&reqwest::Url>) -> String {
+    static SCRIPT: OnceLock<regex::Regex> = OnceLock::new();
+    static NAMED: OnceLock<regex::Regex> = OnceLock::new();
+    let script = SCRIPT.get_or_init(|| regex::Regex::new(r"(?is)<script\b([^>]*)>(.*?)</script>").unwrap());
+    let named = NAMED.get_or_init(|| regex::Regex::new(r#"(?i)\b(src|type)\s*=\s*["']?([^"'\s>]+)"#).unwrap());
+    let (mut written, mut loaded) = (String::new(), Vec::new());
+    for found in script.captures_iter(html) {
+        let attr = |name: &str| named.captures_iter(&found[1]).find(|c| c[1].eq_ignore_ascii_case(name)).map(|c| c[2].to_string());
+        let kind = attr("type").unwrap_or_default().to_ascii_lowercase();
+        let body = found[2].trim_matches(['\n', '\r']).trim_end();
+        if let Some(src) = attr("src") {
+            loaded.extend(base.and_then(|b| b.join(&src).ok()).map(|u| u.to_string()));
+        } else if !body.trim().is_empty() && !kind.contains("json") && body.len() / body.lines().count().max(1) < 200 {
+            written.push_str(&format!("\n\n```{}\n{body}\n```", if kind.contains("shader") { "glsl" } else { "js" }));
+        }
+    }
+    if !written.is_empty() {
+        written.insert_str(0, "\n\nPrograms written into the page:");
+    }
+    if !loaded.is_empty() {
+        written.push_str(&format!("\n\nPrograms the page loads: {}", loaded.join(" ")));
+    }
+    written
+}
+
+/// The source of a program: a file by its own, neither prose nor data.
+fn is_program(content_type: &str, url: &str) -> bool {
+    const OTHER: &[&str] = &[
+        "md", "mdx", "markdown", "txt", "text", "rst", "adoc", "org", "tex", "bib", "html", "htm", "xhtml", "php", "asp", "aspx", "jsp", "pdf", "json", "jsonl", "ndjson", "geojson",
+        "csv", "tsv", "xml", "rss", "atom", "yaml", "yml", "toml", "ini", "log", "lock", "svg", "srt", "vtt", "diff", "patch",
+    ];
+    let kind = content_type.to_ascii_lowercase();
+    if ["html", "pdf", "json", "xml", "csv", "markdown"].iter().any(|k| kind.contains(k)) {
+        return false;
+    }
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    let name = path.split_once("://").map_or(path, |(_, rest)| rest).split('/').skip(1).last().unwrap_or("");
+    name.rsplit_once('.').is_some_and(|(_, end)| {
+        let end = end.to_ascii_lowercase();
+        (1..=8).contains(&end.len()) && end.chars().all(|c| c.is_ascii_alphanumeric()) && end.chars().any(|c| c.is_ascii_alphabetic()) && !OTHER.contains(&end.as_str())
+    })
+}
+
+/// A page short enough for one read of which a good part is code: picked
+/// sections would tear its programs apart.
+fn mostly_listings(text: &str) -> bool {
+    let total = text.chars().count();
+    let code: usize = text.split("\n```").skip(1).step_by(2).map(|part| part.chars().count()).sum();
+    total > WHOLE_PAGE && total <= MAX_READ && code * 5 >= total
+}
+
+/// A program is read from its start on, in long pieces that end with a line.
+fn present_program(text: &str, prompt: &str, offset: Option<usize>, limit: Option<usize>) -> String {
+    let total = text.chars().count();
+    let start = offset.unwrap_or(0).min(total);
+    let mut body = chunks::slice_chars(text, start, limit.unwrap_or(MAX_READ).clamp(200, MAX_READ));
+    let mut end = start + body.chars().count();
+    if end < total {
+        if let Some(line) = body.rfind('\n') {
+            body.truncate(line + 1);
+            end = start + body.chars().count();
+        }
+    }
+    if start == 0 && end >= total {
+        return body;
+    }
+    let shown = format!("Showed chars {}–{} of {}", research::group_digits(start), research::group_digits(end), research::group_digits(total));
+    if end >= total {
+        return format!("{body}\n\n[{shown}: the end of the file.]");
+    }
+    let mut fits: Vec<usize> = if offset.is_none() && !prompt.trim().is_empty() { chunks::best_chunks(&chunks::chunk_text(text, &[], CHUNK_TARGET), prompt, CHUNK_BUDGET).iter().map(|c| c.start).filter(|&at| at >= end).collect() } else { Vec::new() };
+    fits.truncate(5);
+    let further = if fits.is_empty() { String::new() } else { format!(" Further on, the prompt fits best at offset {}.", fits.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")) };
+    format!("{body}\n\n[{shown}: the file goes on. Continue with offset={end}.{further}]")
+}
+
 fn llms_probes() -> &'static Mutex<HashMap<String, Option<String>>> {
     static PROBES: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
     PROBES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -714,8 +1018,8 @@ async fn llms_note(client: &reqwest::Client, url: &str, prompt: &str) -> Option<
 
 pub fn web_fetch<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
     Box::pin(async move {
-        let mut found = web_fetch_unboxed(ctx, input).await;
         let url = input.get("url").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let mut found = web_fetch_unboxed(ctx, input).await;
         let is_picture = found.is_error && found.output.contains(" is image/");
         if !is_picture && input.get("pictures").and_then(Value::as_bool) != Some(true) {
             return found;
@@ -807,7 +1111,11 @@ async fn web_fetch_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         out.push_str(&format!("Prompt: {}\n", research::shorten(&prompt, 200)));
     }
     out.push('\n');
-    out.push_str(&present_page(&text, &prompt, offset, limit));
+    if is_program(&entry.content_type, &entry.final_url) || offset.is_none() && limit.is_none() && mostly_listings(&text) {
+        out.push_str(&present_program(&text, &prompt, offset, limit));
+    } else {
+        out.push_str(&present_page(&text, &prompt, offset, limit));
+    }
     if entry.content_type.contains("html") && offset.is_none() {
         if let Some(note) = llms_note(&client, &entry.final_url, &prompt).await {
             out.push_str("\n\n");
@@ -846,6 +1154,32 @@ mod tests {
         );
         assert_eq!(rewrite_url("https://github.com/tokio-rs/tokio"), None);
         assert_eq!(rewrite_url("https://github.com/tokio-rs/tokio/tree/master/tokio"), None);
+    }
+
+    #[test]
+    fn a_program_is_shown_whole_and_goes_on_at_a_line() {
+        assert!(is_program("text/plain; charset=utf-8", "https://raw.githubusercontent.com/a/b/main/src/Water.js"));
+        assert!(is_program("application/octet-stream", "https://a.example/sky.frag?v=2"));
+        for (kind, url) in [("text/plain", "https://a.example/notes.txt"), ("text/plain", "https://raw.githubusercontent.com/a/b/main/README.md"), ("text/html", "https://a.example/a.js"), ("text/plain", "https://a.example"), ("text/plain", "https://a.example/v1.2")] {
+            assert!(!is_program(kind, url), "{url}");
+        }
+        let program: String = (0..4000).map(|i| format!("let v{i} = {i};\n")).collect();
+        let first = present_program(&program, "v3999", None, None);
+        let end: usize = first.split("offset=").nth(1).unwrap().split('.').next().unwrap().parse().unwrap();
+        assert!(end > 39_900 && first.contains("the prompt fits best at offset"), "{}", &first[first.len() - 200..]);
+        let rest = present_program(&program, "v3999", Some(end), None);
+        assert_eq!(format!("{}{}", first.split("\n\n[Showed").next().unwrap(), rest.split("\n\n[Showed").next().unwrap()), program);
+        assert_eq!(present_program("a = 1\n", "", None, None), "a = 1\n");
+        let post = |code: &str| format!("{}\n```\n{}\n```\nend", "Words of prose. ".repeat(900), code.repeat(500));
+        assert!(mostly_listings(&post("x = f(x);\n")) && !mostly_listings(&post("x\n")));
+    }
+
+    #[test]
+    fn a_page_without_text_shows_its_own_programs() {
+        let page = "<html><head><script type=\"application/ld+json\">{\"a\":1}</script><script src=\"lib/a.js\"></script></head><body><div id=x></div><script type=\"x-shader/x-vertex\">\nvoid main() {\n  gl_Position = p;\n}\n</script><script type=module>\nimport * as T from 'three';\n</script></body></html>";
+        let text = page_text("text/html", page.as_bytes(), "https://a.example/demo/", false).unwrap().1;
+        assert!(text.contains("```glsl\nvoid main() {\n  gl_Position = p;\n}\n```") && text.contains("```js\nimport * as T from 'three';\n```"), "{text}");
+        assert!(text.contains("https://a.example/demo/lib/a.js") && !text.contains("\"a\":1"), "{text}");
     }
 
     fn big_page() -> String {
@@ -893,7 +1227,11 @@ mod tests {
         let report = |answered| crate::research::chain::Report { answered, problems: vec!["exa failed (timed out)".into(), "firecrawl blocked (free allowance used up for now)".into()], ..Default::default() };
         let silent = nothing_found(&report(0));
         assert!(silent.contains("says nothing about the query") && silent.contains("exa failed (timed out)") && !silent.contains("broader terms"), "{silent}");
+        assert!(silent.contains("allowed_domains searches a place itself") && without_engines(&report(0)).contains("exa failed (timed out)"));
         assert!(nothing_found(&report(1)).contains("broader terms"));
+        assert_eq!(named_sites("1. Physics.StackExchange.com, https://space.stackexchange.com/ and evil.example, stackoverflow.com."), ["physics.stackexchange.com", "space.stackexchange.com", "stackoverflow.com"]);
+        assert_eq!(named_sites("I do not know"), ["stackoverflow.com"]);
+        assert_eq!(grouped(&["exa skipped (rested)".into(), "you failed (x)".into(), "mwmbl skipped (rested)".into()]), "exa, mwmbl skipped (rested); you failed (x)");
     }
 
     #[test]
@@ -908,6 +1246,15 @@ mod tests {
         assert!(!text(data, false).contains("runs scripts"), "data is not a program");
         let long = format!("<html><body><p>{}</p><script src=/s.js></script></body></html>", "Plenty to read here. ".repeat(80));
         assert!(!text(&long, false).contains("runs scripts"));
+    }
+
+    #[test]
+    fn pages_in_older_encodings_are_readable() {
+        let (sjis, _, _) = encoding_rs::SHIFT_JIS.encode("<html><head><meta charset=\"Shift_JIS\"><title>坊っちゃん</title></head><body><p>親譲りの無鉄砲で小供の時から損ばかりしている。</p></body></html>");
+        let (title, text, _) = page_text("text/html", &sjis, "https://x.example/", false).unwrap();
+        assert!(title.as_deref() == Some("坊っちゃん") && text.contains("親譲りの無鉄砲"), "{text}");
+        assert_eq!(text_of("text/plain; charset=ISO-8859-1", b"caf\xe9"), "café");
+        assert_eq!(text_of("text/plain; charset=ISO-8859-1", "café".as_bytes()), "café", "a header that is wrong");
     }
 
     #[test]

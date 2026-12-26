@@ -8,7 +8,7 @@
 //! real ones, the last look and this one beside each other. The same thing
 //! seen again is known by how it was reached: the same file, the same page
 //! after the same steps, the same command. All of it is measured; what it
-//! means is for whoever looks. Of a page, what changed comes instead of the
+//! means is for whoever looks. What changed comes instead of the
 //! whole: before and now side by side, close up, for the price of one picture.
 
 use crate::provider::Block;
@@ -49,6 +49,17 @@ struct Kept {
     /// By agent: each has its own page and its own work.
     eyes: HashMap<String, Eyes>,
     told_of_card: bool,
+    sounds: Vec<Sound>,
+}
+
+/// One sound as it was heard the last time.
+struct Sound {
+    who: String,
+    file: PathBuf,
+    part: String,
+    trace: meccha_watch::Trace,
+    worked: usize,
+    written: SystemTime,
 }
 
 /// One thing as it looked the last time.
@@ -282,6 +293,28 @@ pub async fn after(ctx: &ToolContext, name: &str, input: &Value, outcome: &mut T
     seen.row
 }
 
+/// A sound of the agent's own was heard: what is different since the last time.
+pub fn heard(ctx: &ToolContext, file: &Path, part: String, trace: meccha_watch::Trace) -> Option<String> {
+    let looks = &ctx.state.looks;
+    let written = std::fs::metadata(file).and_then(|m| m.modified()).ok()?;
+    if written + std::time::Duration::from_millis(50) < looks.began {
+        return None;
+    }
+    let mut kept = looks.kept.lock().unwrap();
+    let worked = kept.eyes.entry(ctx.session_id.clone()).or_default().worked;
+    let sounds = &mut kept.sounds;
+    let before = sounds.iter().position(|s| s.who == ctx.session_id && s.file == file && s.part == part).map(|i| sounds.remove(i));
+    let said = before.filter(|b| b.worked < worked).and_then(|b| match b.written == written {
+        true => Some("This file was not written again since the last time it was heard.".to_string()),
+        false => meccha_watch::changed(&b.trace, &trace),
+    });
+    sounds.push(Sound { who: ctx.session_id.clone(), file: file.to_path_buf(), part, trace, worked, written });
+    while sounds.len() > VIEWS || (sounds.len() > 1 && sounds.iter().map(|s| s.trace.size()).sum::<usize>() > VIEW_BYTES) {
+        sounds.remove(0);
+    }
+    said
+}
+
 /// One look at the agent's own work: what to say, and what to show with it.
 fn look(ctx: &ToolContext, mut at: Spot, file: &Path, now: Vec<u8>, size: (u32, u32), web: bool, solid: bool) -> Option<Seen> {
     let written = std::fs::metadata(file).and_then(|m| m.modified()).ok();
@@ -307,7 +340,7 @@ fn look(ctx: &ToolContext, mut at: Spot, file: &Path, now: Vec<u8>, size: (u32, 
     }
     let moment = if web { moment_of(file) } else { Moment::Any };
     let mut kept = looks.kept.lock().unwrap();
-    let Kept { views, eyes, told_of_card } = &mut *kept;
+    let Kept { views, eyes, told_of_card, .. } = &mut *kept;
     if moment != Moment::Any && !*told_of_card && !meccha_browser::launch::drawn_by_card() {
         *told_of_card = true;
         said.push(NO_CARD.to_string());
@@ -361,9 +394,11 @@ fn look(ctx: &ToolContext, mut at: Spot, file: &Path, now: Vec<u8>, size: (u32, 
         }
     }
     let mut instead = None;
-    if let (true, true, None, Some(old), Some(change)) = (web, same, &row, &old, change.filter(|c| c.share > 0.0 && c.was.is_none())) {
+    // Both of a page of a document would be too small to read.
+    let close = !at.part.is_empty() && (web || at.part.contains("region=") || at.part.contains("zoom="));
+    if let (true, true, None, Some(old), Some(change)) = (!solid, same, &row, &old, change.filter(|c| c.share > 0.0 && c.was.is_none())) {
         if ctx.runtime.provider.images_allowed() {
-            instead = closer(ctx, eyes, &old.picture, &now, change.area, !at.part.is_empty()).map(|(block, text)| {
+            instead = closer(ctx, eyes, &old.picture, &now, change.area, close).map(|(block, text)| {
                 said.push(text);
                 block
             });
@@ -592,6 +627,39 @@ mod tests {
             assert!(if file.contains('4') { said.is_empty() } else { said == UNCERTAIN } && w == 480, "{file}: {said}");
         }
         assert!(matches!((moment_of(Path::new("/x/screenshot-6-moving.jpg")), moment_of(Path::new("screenshot-6.jpg"))), (Moment::Unknown, Moment::Any)));
+    }
+
+    #[tokio::test]
+    async fn what_changed_in_a_file_comes_close_up_too() {
+        let desk = Desk::new(false);
+        let lamp = |lamp: u8| {
+            let mut img = image::load_from_memory(&room(90, 100)).unwrap().into_rgb8();
+            image::imageops::replace(&mut img, &image::RgbImage::from_pixel(20, 20, image::Rgb([lamp, 30, 30])), 400, 40);
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        for (input, ink) in [(json!({"file_path": "out.png"}), 200), (json!({"file_path": "doc.pdf", "pages": "2"}), 200)] {
+            let name = input["file_path"].as_str().unwrap().to_string();
+            let look = async |picture: &[u8]| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let at = desk.put(&name, picture);
+                let image = crate::tools::picture::block(picture, "image/png", at.display().to_string(), 480, 320);
+                let mut outcome = ToolOutcome { output: String::new(), is_error: false, image: Some(image) };
+                after(&desk.ctx, "Read", &input, &mut outcome).await;
+                let Some(Block::Image { width, .. }) = outcome.image else { panic!("a picture") };
+                (outcome.output.trim().to_string(), width)
+            };
+            desk.work().await;
+            assert_eq!(look(&lamp(ink)).await.1, 480);
+            desk.work().await;
+            let (said, width) = look(&lamp(90)).await;
+            assert!(said.contains("less than 1% of the picture changed") && said.contains("times enlarged, left at the last look, right now.") && width != 480, "{name}: {said}");
+            // Much of it changed: the picture itself.
+            desk.work().await;
+            let (said, width) = look(&room(0, 30)).await;
+            assert!(said.contains("of the picture changed") && width == 480, "{name}: {said}");
+        }
     }
 
     #[tokio::test]
