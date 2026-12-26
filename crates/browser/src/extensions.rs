@@ -38,6 +38,18 @@ pub const DEFAULT_EXTENSIONS: &[DefaultExtension] = &[
 /// browser-use's `cookie_whitelist_domains` default.
 pub const COOKIE_WHITELIST_DOMAINS: &[&str] = &["nature.com", "qatarairways.com"];
 
+/// Whether a console message or an exception (the event's parameters) comes
+/// from a script of an extension Meccha loads itself: it runs in every page
+/// and says nothing about the page.
+pub fn from_ours(event: &serde_json::Value) -> bool {
+    let details = event.get("exceptionDetails").unwrap_or(event);
+    let frames = details.pointer("/stackTrace/callFrames").and_then(serde_json::Value::as_array);
+    // Where it was raised; what called that says nothing.
+    let raised = frames.into_iter().flatten().chain([details]).filter_map(|at| at.get("url")?.as_str()).find(|url| !url.is_empty());
+    let id = raised.and_then(|url| url.strip_prefix("chrome-extension://")).and_then(|rest| rest.split('/').next());
+    id.is_some_and(|id| DEFAULT_EXTENSIONS.iter().any(|ours| ours.id == id))
+}
+
 /// The CRX download URL browser-use uses for `id`.
 pub fn crx_url(id: &str) -> String {
     format!(
@@ -283,5 +295,18 @@ mod tests {
         let a = extension_args(&[PathBuf::from("/a"), PathBuf::from("/b")]);
         assert_eq!(a.last().unwrap(), "--load-extension=/a,/b");
         assert!(crx_url("abc").ends_with("x=id%3Dabc%26uc"));
+    }
+
+    #[test]
+    fn what_our_own_extensions_say_is_not_the_pages() {
+        use serde_json::json;
+        let ours = format!("chrome-extension://{}/js/scripting/isolated-api.js", DEFAULT_EXTENSIONS[0].id);
+        let thrown = |urls: &[&str], url: &str| json!({"exceptionDetails": {"url": url, "stackTrace": {"callFrames": urls.iter().map(|u| json!({"url": u})).collect::<Vec<_>>()}}});
+        assert!(from_ours(&thrown(&[&ours, "file:///game.html"], "")) && from_ours(&thrown(&[], &ours)));
+        assert!(from_ours(&json!({"type": "error", "stackTrace": {"callFrames": [{"url": ours}]}})));
+        // The page's own error, reached through a function the extension
+        // wrapped; and an extension somebody is working on.
+        assert!(!from_ours(&thrown(&["file:///game.html", &ours], "")));
+        assert!(!from_ours(&thrown(&["chrome-extension://abcdefghijklmnop/a.js"], "")) && !from_ours(&thrown(&[], "")) && !from_ours(&json!({})));
     }
 }

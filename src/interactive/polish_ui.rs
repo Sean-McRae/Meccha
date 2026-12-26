@@ -17,19 +17,19 @@ pub(crate) enum PolishDecision {
 
 /// Polish a submitted prompt. `shown` is the line as typed (pastes still
 /// folded, so the translator never retypes pasted text);
-/// `edited_from` is set when this line is a polished text the person edited
-/// in preview, which is sent as it is, with that original.
+/// `edited` is set when this line is a polished text the person edited in
+/// preview: their own words now, sent as they are.
 pub(crate) async fn polish_prompt(
     agent: &Agent,
     shown: &str,
-    edited_from: Option<String>,
+    edited: bool,
     color: bool,
 ) -> PolishDecision {
     // A new prompt is what the model is for now, from its first call on.
     agent.state.review.pause().await;
     let expanded = expand_pastes(shown);
-    if let Some(original) = edited_from {
-        return PolishDecision::Send { prompt: expanded, original: Some(original) };
+    if edited {
+        return PolishDecision::Send { prompt: expanded, original: None };
     }
     let settings = polish::settings(&agent.runtime.app_config);
     if settings.mode == PolishMode::Off || polish::skip_reason(&crate::composer::paste::shown(shown), PolishKind::Prompt).is_some() {
@@ -107,7 +107,16 @@ fn preview_rows(polished: &str, width: usize, color: bool) -> Vec<String> {
 async fn polish_with_spinner(agent: &Agent, shown: &str) -> Option<PolishOutcome> {
     let text = crate::composer::paste::shown(shown);
     let work = polish::polish_message(&agent.runtime, &agent.model, PolishKind::Prompt, &text, &agent.messages);
-    let outcome = while_working(work, Working::new("Polishing your prompt", "esc to send as typed"), |_| {}).await?;
+    // A server that is not there is said at once: the turn goes on to it, and
+    // to the command that changes it.
+    let work = async {
+        let reach = &agent.runtime.provider.reach;
+        tokio::select! {
+            outcome = reach.while_open(&agent.model, work, |_| {}) => Some(outcome.unwrap_or_else(|t| PolishOutcome::Refused(t.retry.reason))),
+            _ = crate::input::command_waits(changes_server) => None,
+        }
+    };
+    let outcome = while_working(work, Working::new("Polishing your prompt", "esc to send as typed"), |_| {}).await??;
     Some(match outcome {
         PolishOutcome::Polished { polished } => PolishOutcome::Polished { polished: crate::composer::paste::marks_back(&polished, shown) },
         other => other,
@@ -197,7 +206,7 @@ async fn plain_summary(agent: &mut Agent, color: bool) -> Result<()> {
             }
         }
         PolishOutcome::Unchanged => out_note("The last answer is already plain", color),
-        PolishOutcome::Failed(reason) => out_err(&format!("Could not rewrite the last answer: {reason}"), color),
+        PolishOutcome::Failed(reason) | PolishOutcome::Refused(reason) => out_err(&format!("Could not rewrite the last answer: {reason}"), color),
         PolishOutcome::Skipped(_) => out_note("No answer yet to rewrite", color),
     }
     Ok(())

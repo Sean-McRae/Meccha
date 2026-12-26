@@ -54,7 +54,7 @@ pub use super::cft::download_chrome_for_testing;
 /// Whether pages are drawn by the graphics card. Under WSL the card is
 /// reached through the host's driver, where a fault can take the whole
 /// machine down, so there and where Linux has no driver it is the processor.
-fn drawn_by_card() -> bool {
+pub fn drawn_by_card() -> bool {
     match std::env::var("MECCHA_BROWSER_GRAPHICS").as_deref() {
         Ok("card") => return true,
         Ok("software") => return false,
@@ -234,6 +234,8 @@ pub enum ProfileMode {
     /// ([`super::kept`]); else a fresh directory per launch, removed at
     /// shutdown.
     Temporary,
+    /// A fresh directory per launch whatever is kept: signed in nowhere.
+    Fresh,
 }
 
 /// An upstream proxy (`--proxy-server`). Credentials are carried for the
@@ -291,7 +293,8 @@ pub struct LaunchConfig {
     /// Scripts run in every page before its own scripts (after the built-in
     /// window-geometry patch).
     pub init_scripts: Vec<String>,
-    /// How long Chrome may take to answer its first command.
+    /// A Chrome that does nothing for ten times this long, before its first
+    /// answer, is stuck. One that works is waited for.
     pub launch_timeout: Duration,
     /// Default deadline of each CDP command.
     pub command_timeout: Duration,
@@ -311,6 +314,9 @@ pub struct LaunchConfig {
     pub stealth_all_tabs: bool,
     /// The cursor drawn over a visible window (see [`super::cursor`]).
     pub cursor: super::cursor::Show,
+    /// One beside the browser the work is done in: opened only where the
+    /// machine has memory for it.
+    pub further: bool,
 }
 
 impl Default for LaunchConfig {
@@ -332,6 +338,7 @@ impl Default for LaunchConfig {
             extension_cache: super::extensions::cache_dir(),
             stealth_all_tabs: false,
             cursor: super::cursor::Show::Visible,
+            further: false,
         }
     }
 }
@@ -842,10 +849,10 @@ pub fn prepare_profile(mode: &ProfileMode) -> Result<ProfileDir> {
                 owned: false,
             })
         }
-        ProfileMode::Temporary => {
+        ProfileMode::Temporary | ProfileMode::Fresh => {
             sweep_orphan_profiles(&std::env::temp_dir());
             sweep_old_data(&std::env::temp_dir(), DATA_KEPT);
-            if let Some(path) = super::kept::profile() {
+            if let Some(path) = super::kept::profile().filter(|_| *mode != ProfileMode::Fresh) {
                 return Ok(ProfileDir { path, owned: false });
             }
             // mkdtemp-style: 8 characters of [a-z0-9_], mode 0700.
@@ -1141,6 +1148,40 @@ pub(crate) fn register_spawned(pid: u32, owned_profile: Option<PathBuf>) {
     }
 }
 
+/// Whether this machine has memory for one more browser beside those open.
+pub fn room_for_another() -> Result<()> {
+    let open = SPAWNED.lock().map(|v| v.len()).unwrap_or(0);
+    match no_room(open, memory_left()) {
+        Some(why) => Err(BrowserError::NoRoom(why)),
+        None => Ok(()),
+    }
+}
+
+/// What a browser with a page or two takes, and some room beside it.
+const ONE_BROWSER: u64 = 700 << 20;
+
+fn no_room(open: usize, left: Option<u64>) -> Option<String> {
+    let left = left.filter(|left| open > 0 && *left < ONE_BROWSER)?;
+    Some(format!("this machine has {} MB of memory left and {open} browser{} open, so a further one is not opened now. It can be tried again later; WebFetch reads pages without a browser", left >> 20, if open == 1 { " is" } else { "s are" }))
+}
+
+/// Bytes of memory free on this machine, where the system says it.
+fn memory_left() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: u64 = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse().ok()?;
+    Some(kb * 1024)
+}
+
+/// The processor time a process has used, in the system's ticks; `None`
+/// where the system does not say.
+#[cfg(unix)]
+pub(crate) fn work_of(pid: u32) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name before the bracket may hold blanks.
+    let mut after = text.rsplit_once(')')?.1.split_whitespace().skip(11);
+    Some(after.next()?.parse::<u64>().ok()? + after.next()?.parse::<u64>().ok()?)
+}
+
 pub(crate) fn unregister_spawned(pid: u32) {
     if let Ok(mut v) = SPAWNED.lock() {
         v.retain(|(p, _)| *p != pid);
@@ -1190,6 +1231,27 @@ pub fn kill_spawned_browsers() {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_further_browser_needs_room_and_the_first_is_always_tried() {
+        assert_eq!(no_room(0, Some(1 << 20)), None);
+        assert_eq!(no_room(2, Some(4 << 30)), None);
+        assert_eq!(no_room(2, None), None);
+        let why = no_room(1, Some(300 << 20)).unwrap();
+        assert!(why.contains("300 MB") && why.contains("1 browser is open"), "{why}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_that_works_is_told_from_one_that_does_not() {
+        let before = work_of(std::process::id()).unwrap();
+        let until = std::time::Instant::now() + Duration::from_millis(200);
+        while std::time::Instant::now() < until {
+            std::hint::black_box((0..1000u64).sum::<u64>());
+        }
+        assert!(work_of(std::process::id()).unwrap() > before);
+        assert_eq!(work_of(u32::MAX), None);
+    }
 
     #[test]
     fn env_beats_config_file_and_defaults_hold() {

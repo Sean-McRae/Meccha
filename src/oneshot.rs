@@ -9,12 +9,14 @@
 
 use crate::agent::{Agent, AgentEvent, TurnResult};
 use crate::cli_out;
+use crate::last_word::Said;
 use crate::render::{render_events, OutputFormat, RenderOptions};
 use crate::theme::{self, glyph, paint_hex, MUTED};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 /// What a one-shot shows on this terminal, beyond the plain output.
@@ -55,9 +57,13 @@ pub async fn run_turn(agent: &mut Agent, prompt: &str, opts: RenderOptions, no_c
     let (tx, rx) = unbounded_channel();
     let (forward_tx, forward_rx) = unbounded_channel();
     // What must match a schema is not known to match before the end.
-    let note = agent.output_schema.is_none().then(|| (opts.format, agent.session_id.clone()));
+    let owed = agent.output_schema.is_none().then(|| Arc::new(Mutex::new(Owed::new(opts.format, &agent.session_id, &agent.runtime.cwd))));
+    if let Some(owed) = owed.clone() {
+        crate::input::owe_on_exit(move || owed.lock().unwrap_or_else(|p| p.into_inner()).note());
+    }
     let render = tokio::spawn(render_events(forward_rx, opts));
-    let present = tokio::spawn(present(rx, forward_tx, show, note));
+    crate::input::set_exit_hint(continue_command(agent).map(|command| format!("Stopped. What was done and said so far is kept: `{command}` goes on from there.")));
+    let present = tokio::spawn(present(rx, forward_tx, show, owed));
     let maybe_tx = Some(tx);
     let result = agent.run_turn(prompt, &maybe_tx).await;
     crate::input::hold_if_exiting().await;
@@ -98,14 +104,17 @@ struct Status {
     running: usize,
     /// A wait before the next attempt: why, until when, which attempt.
     retry: Option<(String, Instant, u32)>,
+    /// When something last came.
+    heard: Instant,
 }
 
 impl Status {
     fn new() -> Self {
-        Self { started: Instant::now(), doing: "Working".to_string(), running: 0, retry: None }
+        Self { started: Instant::now(), doing: "Working".to_string(), running: 0, retry: None, heard: Instant::now() }
     }
 
     fn note(&mut self, event: &AgentEvent) {
+        self.heard = Instant::now();
         match event {
             AgentEvent::Retrying { attempt, delay_ms, reason, discarded_partial, .. } => {
                 let cut = if *discarded_partial { " mid-reply" } else { "" };
@@ -134,41 +143,149 @@ impl Status {
                 let left = until.saturating_duration_since(now).as_millis().div_ceil(1000) as u64;
                 format!("{} · {elapsed}", crate::render::retry_status_text(reason, Some(left), *attempt, false))
             }
+            None if self.running == 0 && now.duration_since(self.heard) >= crate::render::LONG_SILENCE => {
+                format!("Nothing from the model for {} · {elapsed}", crate::render::short_elapsed(now.duration_since(self.heard).as_secs()))
+            }
             None => format!("{} · {elapsed}", self.doing),
         }
     }
 }
 
-/// A run stopped while a last check still goes on prints the answer it
-/// already has instead of nothing, in the form that was asked for.
-fn note_answer(event: &AgentEvent, format: OutputFormat, session: &str) {
-    if let Some(note) = noted(event, format, session) {
-        crate::input::set_exit_note(note);
-    }
+/// What a run that does not come to its end still owes, whatever ended it (a
+/// signal, a limit, a lost server): what was said until then, in the form
+/// that was asked for, and what is there beside it. Most of what a model
+/// finds out it says beside its steps, long before it writes an answer, and
+/// here nobody has seen it.
+struct Owed {
+    format: OutputFormat,
+    session: String,
+    cwd: PathBuf,
+    began: SystemTime,
+    said: Option<Said>,
+    /// Said beside the steps since then, oldest first.
+    remarks: Vec<String>,
+    /// The reply that is being written.
+    writing: String,
+    /// Commands that have begun and not ended: the call, and what it does.
+    steps: Vec<(String, String)>,
+    /// What the last commands worked out, until it is spoken of. What was
+    /// only read or looked up is nobody's result.
+    results: Vec<(String, String)>,
 }
 
-/// `Some(None)` when nothing is owed any more.
-fn noted(event: &AgentEvent, format: OutputFormat, session: &str) -> Option<Option<String>> {
-    match event {
-        AgentEvent::AssistantMessage(message) => {
-            let calls = message.content.iter().any(|b| matches!(b, crate::provider::Block::ToolUse { .. }));
-            let said: Vec<&str> = message.content.iter().filter_map(|b| match b {
-                crate::provider::Block::Text { text } => Some(text.as_str()),
-                _ => None,
-            }).collect();
-            let said = said.join("");
-            if calls || said.trim().is_empty() || crate::witness::stands(&said) {
-                return None;
+/// Of the remarks, the newest ones up to this many characters.
+const REMARKS: usize = 8_000;
+/// Of a result nobody has spoken of yet, its beginning and end.
+const RESULT: usize = 1_600;
+/// A command that settles something small may come after one that counts.
+const RESULTS: usize = 3;
+
+impl Owed {
+    fn new(format: OutputFormat, session: &str, cwd: &Path) -> Self {
+        Owed { format, session: session.into(), cwd: cwd.into(), began: SystemTime::now(), said: None, remarks: Vec::new(), writing: String::new(), steps: Vec::new(), results: Vec::new() }
+    }
+
+    fn hear(&mut self, event: &AgentEvent) {
+        match event {
+            AgentEvent::TextDelta(text) => self.writing.push_str(text),
+            AgentEvent::Retrying { discarded_partial: true, .. } => self.writing.clear(),
+            AgentEvent::AssistantMessage(message) => {
+                self.writing.clear();
+                let text = message.text();
+                if text.trim().is_empty() || crate::last_word::stands(&text) {
+                    return;
+                }
+                self.results.clear();
+                let calls = message.content.iter().any(|b| matches!(b, crate::provider::Block::ToolUse { .. }));
+                // A word in between ("it runs, you will hear") is one more
+                // remark; an answer says what the remarks said.
+                if calls || (!self.remarks.is_empty() && text.chars().count() <= crate::last_word::A_WORD) {
+                    self.remarks.push(text.trim().to_string());
+                    return;
+                }
+                let all = self.said.as_ref().map_or(text.clone(), |said| said.then(&text, None));
+                self.said = Said::meanwhile(all);
+                self.remarks.clear();
             }
-            if format == OutputFormat::Text {
-                return Some(Some(crate::render::sanitize(&said)));
+            AgentEvent::ToolStart { id, name, input } if matches!(name.as_str(), "Bash" | "Repl" | "Terminal") => {
+                self.steps.push((id.clone(), crate::panel::activity_phrase(name, &crate::render::activity_target(name, input))));
             }
-            let mut result = TurnResult::new(session, "success", false);
-            result.result = said;
-            Some(serde_json::to_string(&result).ok())
+            AgentEvent::ToolResult { tool_use_id, output, .. } => {
+                let Some(at) = self.steps.iter().position(|(id, _)| id == tool_use_id) else { return };
+                let what = self.steps.remove(at).1;
+                let came = crate::security::provenance::body(output).trim();
+                let came = came.strip_prefix("stdout:\n").unwrap_or(came).trim_end_matches("Exit code: 0").trim_end();
+                if !came.is_empty() && came != "(no output)" {
+                    self.results.push((what, crate::tools::truncate_text(came, RESULT)));
+                    let old = self.results.len().saturating_sub(RESULTS);
+                    self.results.drain(..old);
+                }
+            }
+            _ => {}
         }
-        AgentEvent::Result(_) => Some(None),
-        _ => None,
+    }
+
+    /// All of it for the person, or nothing when nothing is there.
+    fn text(&self) -> Option<String> {
+        let mut parts: Vec<String> = self.said.iter().map(|said| said.text.trim_end().to_string()).collect();
+        if self.said.is_none() && self.remarks.is_empty() && !(self.results.is_empty() && self.writing.trim().is_empty()) {
+            parts.push("[Stopped before the answer was written.]".into());
+        }
+        if !self.remarks.is_empty() {
+            let mut room = REMARKS;
+            let newest: Vec<&str> = self.remarks.iter().rev().map(String::as_str).enumerate().take_while(|(n, r)| { let fits = *n == 0 || r.len() <= room; room = room.saturating_sub(r.len()); fits }).map(|(_, r)| r).collect();
+            let left_out = self.remarks.len() - newest.len();
+            let earlier = if left_out > 0 { format!(" The first {left_out} are left out here.") } else { String::new() };
+            parts.push(match self.said {
+                Some(_) => format!("[Said after that, while work went on.{earlier}]"),
+                None => format!("[Stopped before the answer was written. This was said along the way.{earlier}]"),
+            });
+            parts.extend(newest.iter().rev().map(|r| r.to_string()));
+        }
+        if !self.writing.trim().is_empty() {
+            parts.push(format!("[Being written when it stopped]\n{}", self.writing.trim()));
+        }
+        parts.extend(self.results.iter().map(|(what, came)| format!("[Result, not spoken of yet: {what}]\n{came}")));
+        let changed = match &self.said {
+            Some(said) => said.changed(&self.cwd),
+            None => crate::last_word::files_since(&self.cwd, self.began).map(|files| format!("Made or changed until then: {files}. ")).unwrap_or_default(),
+        };
+        if !changed.is_empty() {
+            parts.push(format!("[The run was stopped while work went on. {}]", changed.trim_end()));
+        }
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
+    }
+
+    /// For a run that a signal ends.
+    fn note(&self) -> Option<String> {
+        if self.format == OutputFormat::Text {
+            return Some(crate::render::sanitize(&self.text().unwrap_or_else(|| crate::clock::cut_short(&self.cwd, self.began))));
+        }
+        let text = self.text()?;
+        let mut result = match self.said {
+            Some(_) => TurnResult::new(&self.session, "success", false),
+            None => TurnResult::new(&self.session, "interrupted", true),
+        };
+        result.result = text;
+        serde_json::to_string(&result).ok()
+    }
+
+    /// The run is over. One that failed or came to a limit is given what is
+    /// there; as text that goes where an answer goes, and why it ended is
+    /// told beside it.
+    fn settle(&mut self, result: &mut TurnResult) -> Option<String> {
+        let there = result.is_error.then(|| self.text()).flatten();
+        let said = self.said.take().map(|said| said.text).unwrap_or_default();
+        *self = Owed::new(self.format, &self.session, &self.cwd);
+        let there = there?;
+        // The agent repeats what was said last where nobody saw the rest.
+        let why = result.result.split(crate::agent::LAST_TEXT).next().unwrap_or("").replacen(said.trim_end(), "", 1).trim().to_string();
+        if self.format == OutputFormat::Text {
+            result.result = why;
+            return Some(crate::render::sanitize(&there));
+        }
+        result.result = format!("{there}\n\n[{why}]");
+        None
     }
 }
 
@@ -177,7 +294,7 @@ const QUIET_START: Duration = Duration::from_millis(1200);
 
 /// Pass the run's events on to the plain renderer, keeping the status line
 /// on stderr and showing the outcome for a person where one is reading.
-async fn present(mut rx: UnboundedReceiver<AgentEvent>, forward: UnboundedSender<AgentEvent>, show: Show, note: Option<(OutputFormat, String)>) {
+async fn present(mut rx: UnboundedReceiver<AgentEvent>, forward: UnboundedSender<AgentEvent>, show: Show, owed: Option<Arc<Mutex<Owed>>>) {
     let mut status = Status::new();
     let mut done = false;
     // Without color the glyph is still, so a second is often enough.
@@ -190,15 +307,31 @@ async fn present(mut rx: UnboundedReceiver<AgentEvent>, forward: UnboundedSender
                 if show.status {
                     status.note(&event);
                 }
-                if let Some((format, session)) = &note {
-                    note_answer(&event, *format, session);
+                if matches!(event, AgentEvent::Result(_)) {
+                    crate::input::set_exit_hint(None);
+                    crate::input::set_exit_note(None);
                 }
+                let mut there = None;
+                let event = match (event, &owed) {
+                    (AgentEvent::Result(mut result), Some(owed)) => {
+                        there = owed.lock().unwrap_or_else(|p| p.into_inner()).settle(&mut result);
+                        AgentEvent::Result(result)
+                    }
+                    (event, Some(owed)) => {
+                        owed.lock().unwrap_or_else(|p| p.into_inner()).hear(&event);
+                        event
+                    }
+                    (event, None) => event,
+                };
                 let event = match event {
                     // The status line counts the wait down instead.
                     AgentEvent::Retrying { .. } if show.status => continue,
                     AgentEvent::Result(result) => {
                         erase_status();
                         done = true;
+                        if let Some(there) = there {
+                            cli_out::put(&format!("{there}\n"));
+                        }
                         AgentEvent::Result(outcome(result, show))
                     }
                     other => other,
@@ -269,7 +402,7 @@ struct Changed {
 fn changed_files(agent: &Agent, before: usize) -> Vec<Changed> {
     let checkpoints = agent.state.checkpoints.lock().unwrap();
     let mut out: Vec<Changed> = Vec::new();
-    for c in checkpoints.iter().skip(before) {
+    for c in checkpoints.iter().skip(before).filter(|c| c.lost.is_none()) {
         if out.iter().any(|f| f.path == c.path) {
             continue; // the first copy is what the file was
         }
@@ -389,18 +522,108 @@ fn denial_notice(denials: &[crate::permissions::Denial], mode: crate::config::Pe
 mod tests {
     use super::*;
 
-    /// Time ends while the answer is being checked: it is printed all the
-    /// same, and the talk with the check never takes its place.
+    fn said(text: &str) -> AgentEvent {
+        AgentEvent::AssistantMessage(crate::provider::Message::assistant_blocks(vec![crate::provider::Block::Text { text: text.into() }]))
+    }
+
+    /// A step with something said beside it, and what came of it.
+    fn step(owed: &mut Owed, says: &str, does: &str, came: &str) {
+        let input = json!({"command": "x", "description": does});
+        let mut blocks = vec![crate::provider::Block::ToolUse { id: "1".into(), name: "Bash".into(), input: input.clone() }];
+        if !says.is_empty() {
+            blocks.insert(0, crate::provider::Block::Text { text: says.into() });
+        }
+        owed.hear(&AgentEvent::TextDelta(says.into()));
+        owed.hear(&AgentEvent::AssistantMessage(crate::provider::Message::assistant_blocks(blocks)));
+        owed.hear(&AgentEvent::ToolStart { id: "1".into(), name: "Bash".into(), input });
+        owed.hear(&AgentEvent::ToolResult { tool_use_id: "1".into(), name: "Bash".into(), output: came.into(), is_error: false });
+    }
+
+    /// Time ends while the work goes on: the answer that is there is printed
+    /// all the same, and says when files are newer than it.
     #[test]
     fn an_answer_that_is_there_is_owed_until_the_run_is_over() {
-        let said = |text: &str| AgentEvent::AssistantMessage(crate::provider::Message::assistant_blocks(vec![crate::provider::Block::Text { text: text.into() }]));
-        assert_eq!(noted(&said("The seat bug is fixed."), OutputFormat::Text, "s"), Some(Some("The seat bug is fixed.".into())));
-        assert_eq!(noted(&said("OK"), OutputFormat::Text, "s"), None);
-        let json: serde_json::Value = serde_json::from_str(&noted(&said("Fixed."), OutputFormat::Json, "s").unwrap().unwrap()).unwrap();
-        assert_eq!((json["result"].as_str(), json["is_error"].as_bool()), (Some("Fixed."), Some(false)));
-        let result = TurnResult::new("s", "success", false);
-        assert_eq!(noted(&AgentEvent::Result(result), OutputFormat::Text, "s"), Some(None));
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = Owed::new(OutputFormat::Text, "s", dir.path());
+        assert!(run.note().unwrap().contains("no closing message"));
+        run.hear(&said("The song is 60 seconds long."));
+        run.hear(&said("OK"));
+        assert_eq!(run.note().as_deref(), Some("The song is 60 seconds long."));
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(dir.path().join("song.wav"), "x").unwrap();
+        assert!(run.note().unwrap().ends_with("may not fit any more: song.wav.]"), "{:?}", run.note());
+        let mut result = TurnResult::new("s", "success", false);
+        result.result = "Done.".into();
+        assert!(run.settle(&mut result).is_none() && run.text().is_none() && result.result == "Done.");
+        let mut run = Owed::new(OutputFormat::Json, "s", dir.path());
+        run.hear(&said("Fixed."));
+        let json: serde_json::Value = serde_json::from_str(&run.note().unwrap()).unwrap();
+        assert!(json["result"].as_str().unwrap().starts_with("Fixed.") && json["is_error"] == false, "{json}");
     }
+
+    /// Stopped before there is an answer: what was found out is not lost.
+    #[test]
+    fn without_an_answer_what_was_said_along_the_way_is_owed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = Owed::new(OutputFormat::Text, "s", dir.path());
+        step(&mut run, "I will read both price lists.", "Read the lists", "a.csv b.csv");
+        step(&mut run, "The wood costs 412.50 euros.", "Add up the screws", "stdout:\nscrews 38.20\n\nExit code: 0");
+        let note = run.note().unwrap();
+        let at = |text: &str| note.find(text).unwrap_or_else(|| panic!("{text} is not in {note}"));
+        assert!(at("Stopped before the answer") < at("both price lists") && at("both price lists") < at("412.50") && at("412.50") < at("Add up the screws") && at("Add up the screws") < at("screws 38.20"));
+        assert!(!note.contains("a.csv"), "what was spoken of since is not given raw: {note}");
+        // A short word does not take the place of what was said before it.
+        run.hear(&said("It runs, you will hear."));
+        assert!(run.note().unwrap().contains("412.50"));
+        // The answer was being written.
+        run.hear(&AgentEvent::TextDelta("Dear Ms Berg, the shed comes to".into()));
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(dir.path().join("letter.md"), "x").unwrap();
+        let note = run.note().unwrap();
+        assert!(note.contains("the shed comes to") && note.contains("letter.md"), "{note}");
+        // An answer says what the remarks said.
+        run.hear(&said(&"The shed costs 450.70 euros in all. ".repeat(8)));
+        assert!(!run.note().unwrap().contains("412.50"));
+        let mut run = Owed::new(OutputFormat::Json, "s", dir.path());
+        step(&mut run, "Half is done.", "Add it up", "stdout:\n1001.25\n\nExit code: 0");
+        step(&mut run, "", "Install a package", "ok");
+        step(&mut run, "", "Make a folder", "(no output)\n\nExit code: 0");
+        run.hear(&AgentEvent::ToolStart { id: "2".into(), name: "Read".into(), input: json!({"file_path": "notes.txt"}) });
+        run.hear(&AgentEvent::ToolResult { tool_use_id: "2".into(), name: "Read".into(), output: "their own notes".into(), is_error: false });
+        assert!(run.text().is_some_and(|t| t.contains("1001.25\n\n[Result") && !t.contains("their own notes") && !t.contains("Make a folder")), "{:?}", run.text());
+        let json: serde_json::Value = serde_json::from_str(&run.note().unwrap()).unwrap();
+        assert!(json["is_error"] == true && json["result"].as_str().unwrap().contains("Half is done."), "{json}");
+    }
+
+    /// Days of work leave more remarks than anybody reads: the newest count.
+    #[test]
+    fn of_many_remarks_the_newest_are_owed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = Owed::new(OutputFormat::Text, "s", dir.path());
+        for n in 0..400 {
+            step(&mut run, &format!("Finding number {n}: {}", "words ".repeat(10)), "Go on", "ok");
+        }
+        let note = run.note().unwrap();
+        assert!(note.contains("number 399:") && !note.contains("number 0:") && note.contains("are left out here") && note.len() < REMARKS + 1_500, "{}", note.len());
+    }
+
+    /// A limit in money or calls: the same is there, and why it ended.
+    #[test]
+    fn a_run_that_comes_to_a_limit_gives_what_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let ended = |format| {
+            let mut run = Owed::new(format, "s", dir.path());
+            step(&mut run, "Three of five offers are compared.", "Read the fourth", "");
+            let mut result = TurnResult::new("s", "error_max_turns", true);
+            result.result = format!("Stopped after 2 model calls.{}Three of five offers are compared.", crate::agent::LAST_TEXT);
+            (run.settle(&mut result), result.result)
+        };
+        let (there, why) = ended(OutputFormat::Text);
+        assert!(there.unwrap().contains("Three of five") && why == "Stopped after 2 model calls.");
+        let (there, all) = ended(OutputFormat::Json);
+        assert!(there.is_none() && all.matches("Three of five").count() == 1 && all.ends_with("[Stopped after 2 model calls.]"), "{all}");
+    }
+
     use crate::permissions::Denial;
     use serde_json::json;
 
@@ -436,6 +659,7 @@ mod tests {
         status.note(&start("1", "Edit", json!({"file_path": "src/app.py"})));
         let at = status.started + Duration::from_secs(6);
         assert_eq!(status.text(at), "Editing app.py · 6s");
+        assert_eq!(Status::new().text(Instant::now() + Duration::from_millis(70_300)), "Nothing from the model for 1m 10s · 1m 10s");
         status.note(&AgentEvent::ToolResult { tool_use_id: "1".into(), name: "Edit".into(), output: String::new(), is_error: false });
         assert_eq!(status.text(at), "Working · 6s");
         status.note(&AgentEvent::Retrying { attempt: 3, max_retries: None, delay_ms: 3000, reason: "Server error 500".into(), error: String::new(), status: Some(500), discarded_partial: false });

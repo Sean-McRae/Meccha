@@ -25,6 +25,7 @@ pub mod page;
 pub mod steps;
 pub mod watch;
 
+use crate::browser::capture::hold;
 use crate::browser::control::Daemon;
 use crate::browser::daemon_state::DaemonState;
 use crate::browser::dispatch::{Body, Request};
@@ -216,29 +217,12 @@ impl Drive<'_> {
         self.state.ext::<DomState>()
     }
 
-    /// What the engine's report of invalid parameters comes to, in a line.
-    fn wrong_params(&self, action: &str, o: &Outcome) -> Option<String> {
-        let (_, report) = o.body.get("error").and_then(Value::as_str)?.split_once(" validation error")?;
-        let mut lines = report.lines().skip(1).filter(|l| !l.starts_with("    "));
-        let mut wrong = Vec::new();
-        while let (Some(name), Some(why)) = (lines.next(), lines.next()) {
-            wrong.push(format!("{name}: {}", why.trim().split(" [type=").next().unwrap_or("")));
-        }
-        let reg = crate::browser::control::act::registry(self.state);
-        let takes: Vec<&str> = reg.params(action).unwrap_or(&[]).iter().map(|p| p.name).collect();
-        (!wrong.is_empty()).then(|| format!("{action} takes {}; {}", takes.join(", "), wrong.join("; ")))
-    }
-
     /// Run one call as it is.
     async fn send(&self, call: &Call) -> Outcome {
         let resp = self.daemon.call(call.request(self.who)).await;
         match resp.body {
             Body::Json(v) => {
-                let o = Outcome::from(resp.status, v);
-                match self.wrong_params(&call.action, &o) {
-                    Some(why) => Outcome::failed(why),
-                    None => o,
-                }
+                Outcome::from(resp.status, v)
             }
             Body::Text(t) | Body::Html(t) => {
                 if resp.status >= 400 { Outcome { status: resp.status, ..Outcome::failed(t) } } else { Outcome::done(t) }
@@ -255,8 +239,15 @@ impl Drive<'_> {
         // taken again here rather than by the agent.
         let mut tries = 0;
         let (resp, body) = loop {
-            // Asked again, a page that keeps itself busy drawing stands still for it.
-            let held = if tries > 0 { crate::browser::capture::hold::hold(&page).await } else { None };
+            // A page that keeps itself busy drawing stands still for it; asked
+            // again, with a frame drawn before.
+            let held = match tries {
+                0 => Some(hold::hush(&page).await),
+                _ => match hold::hold(&page).await {
+                    hold::Drawing::Held(h) => Some(h),
+                    _ => None,
+                },
+            };
             let resp = self.daemon.call(Request::get("/state").with_client(self.who)).await;
             if let Some(h) = held {
                 h.release().await;
@@ -515,13 +506,16 @@ impl Drive<'_> {
     async fn wait(&self, call: &Call) -> Outcome {
         let seconds = call.params.get("seconds").and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
         let text = |k: &str| call.params.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        // All agents share the browser, one call at a time: a longer wait is
+        // several, and the answer says so.
+        let more = if seconds.is_some_and(|s| s > 30.0) { ", the longest at once so that other agents get their turn; call wait again to go on" } else { "" };
         let (want, gone) = match (text("for"), text("gone")) {
             (Some(t), _) => (t, false),
             (None, Some(t)) => (t, true),
             _ => {
                 let s = seconds.unwrap_or(3.0).clamp(0.0, 30.0);
                 tokio::time::sleep(Duration::from_secs_f64(s)).await;
-                return Outcome::done(format!("Waited {s} s"));
+                return Outcome::done(format!("Waited {s} s{more}"));
             }
         };
         let limit = seconds.unwrap_or(10.0).clamp(0.0, 30.0);
@@ -533,7 +527,7 @@ impl Drive<'_> {
                 return Outcome::done(format!("\"{want}\" {} after {s:.1} s", if gone { "went" } else { "appeared" }));
             }
             if s >= limit {
-                return Outcome::failed(format!("\"{want}\" {} within {limit} s", if gone { "did not go" } else { "did not appear" }));
+                return Outcome::failed(format!("\"{want}\" {} within {limit} s{more}", if gone { "did not go" } else { "did not appear" }));
             }
             let Ok(page) = self.focused().await else {
                 return Outcome::failed("the tab is gone");

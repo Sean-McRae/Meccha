@@ -75,7 +75,7 @@ pub fn tool_def() -> ToolDef {
                 "expression": {"type": "string", "description": "eval: expression to evaluate in the current frame."},
                 "frame": {"type": "integer", "minimum": 0, "description": "vars/eval: stack frame index (0 = top)."},
                 "name": {"type": "string", "description": "vars: a variable to expand (dotted path, e.g. self.items)."},
-                "timeout": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Seconds to wait for the program to stop (default 30)."}
+                "timeout": {"type": "integer", "minimum": 1, "description": "Seconds to wait for the program to stop (default 30)."}
             },
             "required": ["action"]
         }),
@@ -621,7 +621,7 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
 
 async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(action) = str_arg(input, "action") else { return ToolOutcome::err("Debug requires 'action'.") };
-    let timeout = Duration::from_secs(int_arg(input, "timeout", 30, 1, 600));
+    let timeout = Duration::from_secs(int_arg(input, "timeout", 30, 1, crate::tools::LONGEST_WAIT));
     match action {
         "launch" | "attach" => start(ctx, input, action == "attach", timeout).await,
         "status" => match current(ctx) {
@@ -665,7 +665,7 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                 }
                 "output" => {
                     let output = session.inbox.state.lock().unwrap().output.clone();
-                    ToolOutcome::ok(if output.is_empty() { "No program output yet.".to_string() } else { crate::tools::truncate_text(&output, 12_000) })
+                    ToolOutcome::ok(if output.is_empty() { "No program output yet.".to_string() } else { output })
                 }
                 other => ToolOutcome::err(format!("Unknown Debug action '{other}'.")),
             }
