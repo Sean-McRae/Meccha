@@ -29,8 +29,8 @@ waited for up to 2.5 s. If several match, nothing is done and you get the list.
 - See it move (a game, an animation, a drag): play {steps: [{action: "key_hold", key: "ArrowUp", seconds: 2},
   {action: "key_press", key: "space"}], seconds?}. Same steps as batch, answered with a strip of timed pictures,
   script errors, how often the page drew, and what an evaluate or shot among the steps said. key_down … key_up hold several keys at once.
-  A page that draws too slowly for this machine is played on its own clock, and the answer says so (clock:
-  "own", "real", or "whole", which draws every step, asks for one way). Sound, workers and timers set
+  A page that draws too slowly for this machine is played on its own clock, also in a batch with a key held
+  down, and the answer says so (clock: "own", "real", or "whole", which draws every step, asks play for one way). Sound, workers and timers set
   before go by real time.
 - Wait: wait {for: "Payment received"}, wait {gone: "Loading"}, or {seconds}. Actions already wait for the
   page to come to rest, and say when a request is still open.

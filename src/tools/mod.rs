@@ -21,6 +21,7 @@ pub mod running;
 pub mod sandbox;
 pub mod script;
 pub mod shell;
+pub mod so_far;
 pub mod solid;
 pub mod stops;
 pub mod terminal;
@@ -341,6 +342,8 @@ pub struct AppState {
     pub own: Mutex<Option<crate::discreet::Own>>,
     /// How the work looked the last time each part of it was looked at.
     pub looks: crate::look::Looks,
+    /// What the call that runs now would hand back if it were stopped.
+    pub so_far: so_far::SoFar,
     /// How long the work has gone on, and when it has to be over.
     pub clock: crate::clock::Clock,
     /// How earlier runs of a command went.
@@ -390,6 +393,7 @@ impl Default for AppState {
             held: Mutex::new(None),
             own: Mutex::new(None),
             looks: Default::default(),
+            so_far: Default::default(),
             clock: Default::default(),
             runs: Default::default(),
             making: Default::default(),
@@ -1776,7 +1780,13 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(task) = task else {
         return ToolOutcome::err(format!("No background task with id '{id}'. {}", known_background_ids(&ctx.state)));
     };
-    let wait_secs = input.get("wait").and_then(|v| v.as_u64()).unwrap_or(0).min(LONGEST_WAIT);
+    let wait_secs = match input.get("wait") {
+        // Until there is something. A command that never says a word (a
+        // server) does not hold the talk for ever: the answer is then that
+        // it still runs.
+        Some(Value::Bool(true)) => 600,
+        length => length.and_then(Value::as_u64).unwrap_or(0).min(LONGEST_WAIT),
+    };
     let size = |path: &std::path::Path| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let offset = task.read_offset.load(Ordering::SeqCst);
     let watched = behind::Watched::begin(&task.going);
@@ -1819,7 +1829,7 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let hint = if status == "running" {
         let since = std::time::SystemTime::now() - elapsed_time;
         let known = behind::outlook(ctx, &task.going, &ctx.cwd, since, None);
-        format!("\n\nStill running. {known}Check again with a wait value to block until {} exit, instead of polling rapidly.", if task.going.moved.load(Ordering::SeqCst) { "its" } else { "new output or" })
+        format!("\n\nStill running. {known}Check again with wait, in seconds (wait: 600), to block until {} exit, instead of polling rapidly.", if task.going.moved.load(Ordering::SeqCst) { "its" } else { "new output or" })
     } else {
         String::new()
     };
@@ -2441,6 +2451,11 @@ pub(crate) mod tests {
         assert!(dropped > 3_000, "{dropped}");
     }
 
+    /// Held by a test with a browser of its own. One of them says for all of
+    /// this program that memory is short, and another that wants to open its
+    /// browser just then would be told so.
+    pub(crate) static A_BROWSER_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     pub(crate) fn test_context(cwd: &std::path::Path) -> ToolContext {
         let runtime = test_runtime(cwd, "http://127.0.0.1:9", 100_000, 5);
         let permissions = runtime.permissions.clone();
@@ -2684,6 +2699,37 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(dir.path().join("used.txt")).unwrap(), value);
         let allowed = execute_tool(&ctx, "Read", &json!({"file_path": ".env.example"})).await;
         assert!(!allowed.is_error, "{}", allowed.output);
+    }
+
+    /// Checks written as objects, as models recorded here sent them: what
+    /// holds a command counts, and of the rest it is said that it does not.
+    #[tokio::test]
+    async fn checks_of_a_charter_written_as_objects_are_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let send = |oracles: Value| json!({"goal": "Build the car", "criteria": [{"text": "It loads"}], "charter": {"estimate": "~5h", "oracles": oracles}});
+        let kept = || ctx.state.mission.lock().unwrap().as_ref().unwrap().ext.charter.clone().unwrap().oracles;
+        for (sent, command) in [
+            (json!([{"kind": "command", "command": "npx --yes gltf-validator dist/car.glb"}]), "npx --yes gltf-validator dist/car.glb"),
+            (json!([{"kind": "command", "check": "node tools/replay.mjs"}]), "node tools/replay.mjs"),
+            (json!(["cargo test"]), "cargo test"),
+        ] {
+            let out = execute_tool(&ctx, "GoalUpdate", &send(sent)).await;
+            assert!(!out.is_error && !out.output.contains("left out"), "{}", out.output);
+            assert_eq!(kept(), [command]);
+        }
+        let out = execute_tool(&ctx, "GoalUpdate", &send(json!([
+            {"kind": "command", "command": "blender -b car.blend"},
+            {"kind": "golden", "golden": "renders/front.png"},
+        ]))).await;
+        assert_eq!(kept(), ["blender -b car.blend"]);
+        assert!(out.output.contains("charter.oracles[1] was left out") && !out.output.contains("oracles[0]"), "{}", out.output);
+        // Nothing in it can be run: the checks there are stay.
+        let out = execute_tool(&ctx, "GoalUpdate", &send(json!([{"kind": "golden", "golden": "screenshots compared by critic subagent"}]))).await;
+        assert!(out.output.contains("charter.oracles[0] was left out"), "{}", out.output);
+        assert_eq!(kept(), ["blender -b car.blend"]);
+        execute_tool(&ctx, "GoalUpdate", &send(json!([]))).await;
+        assert!(kept().is_empty());
     }
 
     #[tokio::test]

@@ -111,20 +111,59 @@ async fn compaction_shares_the_cached_prefix_of_normal_turns() {
     assert_eq!(summary["system"], before["system"]);
     assert_eq!(summary["tools"], before["tools"]);
     assert_eq!(summary["model"], before["model"]);
-    // Its messages are the previous request's, byte for byte, up to the
-    // point it summarizes; only the appended instruction differs.
+    // Its messages are the previous request's, byte for byte, and what came
+    // since; only the instruction is added.
     let sent = summary["messages"].as_array().unwrap();
     let earlier = before["messages"].as_array().unwrap();
-    assert!(sent.len() <= earlier.len(), "{} vs {}", sent.len(), earlier.len());
-    for i in 0..sent.len() - 1 {
+    assert!(sent.len() > earlier.len(), "{} vs {}", sent.len(), earlier.len());
+    for i in 0..earlier.len() {
         assert_eq!(sent[i], earlier[i], "message {i} differs");
     }
-    let last = sent.len() - 1;
-    assert_eq!(strip_tail_blocks(&sent[last]), strip_tail_blocks(&earlier[last]));
-    let instruction = sent[last].to_string();
+    let instruction = sent[sent.len() - 1].to_string();
     assert!(instruction.contains("Do not continue the task and do not call any tools"), "{instruction}");
+    assert!(instruction.contains("stay in the conversation word for word"), "{instruction}");
     // The run went on from the summary.
     assert!(agent.messages[0].text().contains("(compaction "));
+}
+
+/// Which older pictures a request leaves out depends on the later ones. The
+/// summary request must not bring back what the talk has dropped, or the
+/// server reads all of it again: minutes, on a computer at home.
+#[tokio::test]
+async fn a_summary_request_goes_on_from_the_last_one_to_the_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![Reply::Text("done".into())]).await;
+    *server.summary.lock().unwrap() = Reply::Text("## Goal\nThe summary.".into());
+    let mut agent = session_agent(dir.path(), &server.url, 100_000);
+    agent.messages.push(Message::user_text("Look at the shots."));
+    for i in 0..22 {
+        let id = format!("t{i}");
+        agent.messages.push(Message::assistant_blocks(vec![Block::ToolUse { id: id.clone(), name: "Read".into(), input: json!({"file_path": format!("/w/{i}.jpg")}) }]));
+        agent.messages.push(Message::user_blocks(vec![
+            Block::ToolResult { tool_use_id: id, content: format!("shot {i} {}", "x ".repeat(3_000)), is_error: false },
+            Block::Image { media_type: "image/jpeg".into(), data: "A".repeat(4_000), source: format!("/w/{i}.jpg"), width: 1_500, height: 1_000 },
+        ]));
+    }
+    agent.messages.push(Message::assistant_text("Seen."));
+    // The server's cache is warm: nothing is cleared before the turn.
+    agent.state.memory.note_request();
+    agent.run_turn("And now?", &None).await;
+    agent.compact_now(&None).await.unwrap();
+    let bodies = server.bodies.lock().unwrap().clone();
+    let at = bodies.iter().position(is_compaction_body).expect("a summary request");
+    let (mut summary, mut before) = (bodies[at].clone(), bodies[at - 1].clone());
+    let (sent, earlier) = (summary["messages"].take(), before["messages"].take());
+    let (sent, earlier) = (sent.as_array().unwrap(), earlier.as_array().unwrap());
+    let pictures = |all: &[Value]| all.iter().map(|m| m.to_string().matches("AAAAAAAA\"").count()).sum::<usize>();
+    assert!((3..22).contains(&pictures(earlier)), "some were dropped: {}", pictures(earlier));
+    let differs = earlier.iter().zip(sent).position(|(a, b)| a != b);
+    assert_eq!((differs, sent.len() > earlier.len()), (None, true), "{} sent, {} before", sent.len(), earlier.len());
+    // How long the answer may be is no part of what the server has read.
+    for body in [&mut summary, &mut before] {
+        body.as_object_mut().unwrap().remove("max_tokens");
+    }
+    assert_eq!(summary, before);
+    assert!(agent.messages[0].text().contains("The summary.") && agent.messages.len() > 5, "the end stays word for word");
 }
 
 #[tokio::test]

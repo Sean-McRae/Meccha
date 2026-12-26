@@ -129,7 +129,9 @@ impl LedgerEntry {
     }
 
     pub fn record_line(&mut self, rate: f64) {
-        self.line = ema(self.line, Some(rate));
+        // Many requests are in it already. Behind a relay on this machine the
+        // first of them seem to go out at the pace of memory.
+        self.line = Some(rate);
         self.line_at = chrono::Utc::now().timestamp();
     }
 
