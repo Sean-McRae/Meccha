@@ -245,7 +245,7 @@ impl Watch {
                     }
                 }
             }
-            "Runtime.exceptionThrown" => {
+            "Runtime.exceptionThrown" if !crate::browser::extensions::from_ours(p) => {
                 let d = s(p, "/exceptionDetails/exception/description");
                 let text = if d.is_empty() { s(p, "/exceptionDetails/text") } else { d };
                 let first = text.lines().next().unwrap_or("").to_string();

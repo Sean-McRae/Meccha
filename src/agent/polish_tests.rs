@@ -1,5 +1,5 @@
 //! Prompt polish end to end against the mock model server: the agent gets
-//! the polished prompt and the original verbatim, and a steer goes in as typed
+//! what was typed with its rewording beside it, and a steer goes in at once
 //! with its rewording joining when it is there.
 
 use super::*;
@@ -46,18 +46,19 @@ fn agent_user_texts(server: &MockServer) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn a_polished_prompt_reaches_the_agent_with_the_original_verbatim() {
+async fn a_prompt_reaches_the_agent_as_typed_with_its_rewording_beside_it() {
     let dir = tempfile::tempdir().unwrap();
     let server = MockServer::start(vec![Reply::Text("Done.".into())]).await;
     let mut agent = agent_on(dir.path(), &server.url, json!("on"));
     agent.polish_original = Some("fix teh parser its broke on empty str".into());
     agent.run_turn("Fix the parser: it fails on an empty string.", &None).await;
     let first = &agent.messages[0];
-    // Titles and rewind read the polished text; the original rides along.
-    assert_eq!(first.prompt_text(), "Fix the parser: it fails on an empty string.");
+    // Titles, rewind and a resumed session have the words as typed.
+    assert_eq!(first.prompt_shown().as_deref(), Some("fix teh parser its broke on empty str"));
+    assert_eq!(first.prompt_text(), "fix teh parser its broke on empty str");
     let sent = agent_user_texts(&server).join("\n");
-    assert!(sent.contains("Fix the parser: it fails on an empty string."), "{sent}");
-    assert!(sent.contains("<original_message>\\nfix teh parser its broke on empty str\\n</original_message>"), "{sent}");
+    assert!(sent.contains("fix teh parser its broke on empty str"), "{sent}");
+    assert!(sent.contains("<reworded_message>\\nFix the parser: it fails on an empty string.\\n</reworded_message>"), "{sent}");
     assert!(agent.polish_original.is_none());
 }
 

@@ -25,6 +25,7 @@ pub mod page;
 pub mod steps;
 pub mod watch;
 
+use crate::browser::capture::hold;
 use crate::browser::control::Daemon;
 use crate::browser::daemon_state::DaemonState;
 use crate::browser::dispatch::{Body, Request};
@@ -255,8 +256,15 @@ impl Drive<'_> {
         // taken again here rather than by the agent.
         let mut tries = 0;
         let (resp, body) = loop {
-            // Asked again, a page that keeps itself busy drawing stands still for it.
-            let held = if tries > 0 { crate::browser::capture::hold::hold(&page).await } else { None };
+            // A page that keeps itself busy drawing stands still for it; asked
+            // again, with a frame drawn before.
+            let held = match tries {
+                0 => Some(hold::hush(&page).await),
+                _ => match hold::hold(&page).await {
+                    hold::Drawing::Held(h) => Some(h),
+                    _ => None,
+                },
+            };
             let resp = self.daemon.call(Request::get("/state").with_client(self.who)).await;
             if let Some(h) = held {
                 h.release().await;

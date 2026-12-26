@@ -257,6 +257,7 @@ pub fn activity_phrase(tool: &str, target: &str) -> String {
         // `Click "Save"` says it already.
         "Browser" => target,
         "Agent" | "Task" => with("Delegating", target),
+        "AgentWait" => with("Waiting for", target),
         "TodoWrite" => "Planning".to_string(),
         "MemorySearch" => with("Recalling", target),
         "History" => "Reading the session history".to_string(),
@@ -267,6 +268,7 @@ pub fn activity_phrase(tool: &str, target: &str) -> String {
         "Watch" => with("Watching", target),
         "Generate" => with("Generating", target),
         "Paint" => with("Painting", target),
+        crate::swarm::MEASURING => crate::swarm::MEASURING.to_string(),
         "Skill" => with("Using skill", target),
         "Talk" if target.starts_with("wait") => "Waiting for a mention on Talk".to_string(),
         "Talk" => with("Talk", target),
@@ -1114,7 +1116,10 @@ pub fn peek_lines(item: Option<&crate::attention::Item>, record: Option<&Subagen
                 })
                 .unwrap_or_default();
             if recent.is_empty() {
-                out.push(text("No activity yet", theme::MUTED));
+                // Before its first call: what it is saying or thinking.
+                let now = record.and_then(|r| r.entries.iter().rev().find(|e| matches!(e.kind.as_str(), "text" | "thinking")));
+                let line = now.map(|e| if e.kind == "text" { e.text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("Writing").trim().to_string() } else { "Thinking".to_string() });
+                out.push(text(&line.map_or("No activity yet".to_string(), |l| crate::theme::reveal_controls(&l)), theme::MUTED));
             }
             for line in recent {
                 out.push(text(&format!("⎿ {line}"), theme::MUTED));

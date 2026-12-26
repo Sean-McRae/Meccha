@@ -704,3 +704,87 @@ async fn playing_shows_what_happens_over_time() {
     assert!(still.contains("Nothing on the page moved"), "{still}");
     a.stop().await;
 }
+
+// The picture of a held moment is taken from a copy: the page being played
+// keeps its keys, its state and its frames, and what was run on it shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_moment_leaves_the_page_in_play_alone() {
+    let game = "<style>body{margin:0;background:#111}</style><canvas id=c width=600 height=300></canvas><script>\
+        window.s={frames:0,down:{},ups:0,blurs:0,ink:'#c33'};const x=c.getContext('2d');localStorage.runs=1+(+localStorage.runs||0);\
+        addEventListener('keydown',e=>s.down[e.key]=true);addEventListener('keyup',e=>{s.down[e.key]=false;s.ups++});addEventListener('blur',()=>s.blurs++);\
+        (function f(){s.frames++;x.fillStyle='#111';x.fillRect(0,0,600,300);x.fillStyle=s.ink;x.fillRect(s.frames%500,100,60,60);requestAnimationFrame(f)})()</script>";
+    let Some(a) = Agent::on(&[("/", game)]).await else { return };
+    a.go("/").await;
+    let ink = |out: &str| {
+        let path = out.split("\"path\":\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or_else(|| panic!("{out}"));
+        let img = image::open(path).unwrap().into_rgb8();
+        let has = |want: [u8; 3]| img.pixels().any(|p| (0..3).all(|c| p[c].abs_diff(want[c]) < 24));
+        (has([0xcc, 0x33, 0x33]), has([0x33, 0xcc, 0x33]))
+    };
+    let out = a.ok("shot", json!({})).await;
+    assert!(out.contains("clock held") && ink(&out) == (true, false), "{out}");
+    // What was run on the page is run on the copy.
+    a.ok("evaluate", json!({"code": "s.ink = '#3c3'"})).await;
+    let out = a.ok("shot", json!({})).await;
+    assert!(out.contains("clock held") && ink(&out) == (false, true), "{out}");
+    let own = a.js("JSON.stringify([s.ups, s.blurs, localStorage.runs, document.hidden])").await;
+    assert!(own.contains("[0,0,\\\"1\\\",false]"), "{own}");
+    assert_eq!(a.ok("tabs", json!({})).await.matches("tab_id").count(), 1);
+    // In play: the page itself, its key still down, and on it goes.
+    a.ok("key_down", json!({"key": "w"})).await;
+    let out = a.ok("shot", json!({})).await;
+    assert!(!out.contains("clock held") && out.contains("by itself"), "{out}");
+    let frames = async || a.js("s.frames").await.chars().filter(char::is_ascii_digit).collect::<String>().parse::<u64>().unwrap();
+    let before = frames().await;
+    a.ok("wait", json!({"seconds": 1})).await;
+    assert!(frames().await > before + 3, "it runs on");
+    let own = a.js("JSON.stringify([s.down.w, s.ups, s.blurs])").await;
+    assert!(own.contains("[true,0,0]"), "{own}");
+    a.ok("key_up", json!({"key": "w"})).await;
+    a.stop().await;
+}
+
+// Nobody looks at the page while the model thinks: its drawing and its clock
+// stand, nothing else does, and what it goes on from is where it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_rests_between_two_calls() {
+    let game = "<canvas id=c></canvas><script>window.s={frames:0,longest:0,ticks:0,down:false,ups:0};let last=performance.now();\
+        addEventListener('keydown',()=>s.down=true);addEventListener('keyup',()=>{s.down=false;s.ups++});setInterval(()=>s.ticks++,50);\
+        requestAnimationFrame(function f(t){s.frames++;s.longest=Math.max(s.longest,performance.now()-last,t-last);last=performance.now();requestAnimationFrame(f)})</script>";
+    let Some(a) = Agent::on(&[("/", game), ("/quiet", "<p>Quiet</p>")]).await else { return };
+    a.go("/").await;
+    let read = async || -> (f64, f64, f64, bool, f64, String) {
+        let out = a.js("[s.frames,s.longest,s.ticks,s.down,s.ups]").await;
+        let list = out.split("\"result\":").nth(1).and_then(|r| r.split(']').next()).unwrap_or_else(|| panic!("{out}"));
+        let v: Vec<Value> = serde_json::from_str(&format!("{list}]")).unwrap();
+        (v[0].as_f64().unwrap(), v[1].as_f64().unwrap(), v[2].as_f64().unwrap(), v[3] == true, v[4].as_f64().unwrap(), out)
+    };
+    a.ok("wait", json!({"seconds": 1})).await;
+    let before = read().await;
+    a.ok("key_down", json!({"key": "w"})).await;
+    let mut said = Vec::new();
+    for _ in 0..2 {
+        tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
+        said.push(read().await.5);
+    }
+    let after = read().await;
+    let ran = 6.0 * before.0;
+    assert!(after.0 - before.0 < ran / 3.0, "{before:?} {after:?}");
+    assert!(after.2 - before.2 > 60.0, "its timers went on: {before:?} {after:?}");
+    assert!(after.1 < 2500.0, "its clock does not jump: {after:?}");
+    assert!(after.3 && after.4 == 0.0, "the key is still down: {after:?}");
+    let told = |s: &String| s.contains("stood still") && s.contains("`wait` lets it run");
+    assert!(said.iter().filter(|s| told(s)).count() <= 1 && said.iter().chain([&before.5]).any(told), "said once: {said:?} {}", before.5);
+    // It runs while it is waited for.
+    a.ok("wait", json!({"seconds": 2})).await;
+    assert!(read().await.0 - after.0 > before.0, "{before:?} {after:?}");
+    // Someone watches: it goes on.
+    let viewer = meccha_browser::stream::stream_state(a.hub.state()).cast.add_viewer();
+    let from = read().await.0;
+    tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+    assert!(read().await.0 - from > before.0 / 2.0);
+    drop(viewer);
+    a.go("/quiet").await;
+    assert!(!a.js("document.title").await.contains("stood still"));
+    a.stop().await;
+}
