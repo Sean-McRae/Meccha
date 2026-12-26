@@ -146,6 +146,17 @@ pub fn unopened(skill: &Skill) -> String {
     }).collect()
 }
 
+/// The same with where its files are, for a skill put back or given along.
+pub fn kept(rt: &crate::runtime::Runtime, skill: &Skill) -> String {
+    let base = if skill.builtin { String::new() } else { whereabouts(&skill.base_dir, skill.plugin.as_ref()) + &crate::skill_names::beside(rt, skill) + "\n" };
+    base + unopened(skill).trim()
+}
+
+/// The skills whose text as the Skill tool gives it stands in `text`.
+pub fn opened_in(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter_map(|l| l.strip_prefix("<skill_content name=\"")?.strip_suffix("\">"))
+}
+
 /// Where the files are that its text names.
 fn whereabouts(base: &Path, plugin: Option<&PluginPart>) -> String {
     let other = plugin.filter(|p| p.root != base).map(|p| match p.home {
@@ -159,8 +170,11 @@ fn whereabouts(base: &Path, plugin: Option<&PluginPart>) -> String {
 /// The `Skill` tool's answer, and what `/name` sends.
 pub async fn skill(ctx: &ToolContext, skill: &Skill, args: &str) -> String {
     let mut out = format!("<skill_content name=\"{}\">\n", skill.name);
+    let (rt, one) = (ctx.runtime.clone(), skill.clone());
+    let beside = tokio::task::spawn_blocking(move || crate::skill_names::beside(&rt, &one)).await.unwrap_or_default();
     if !skill.builtin {
         out.push_str(&whereabouts(&skill.base_dir, skill.plugin.as_ref()));
+        out.push_str(&beside);
     }
     if !args.trim().is_empty() {
         out.push_str(&format!("Arguments: {}\n", args.trim()));
@@ -226,7 +240,7 @@ mod tests {
     }
 
     fn made(body: &str, dir: &Path, plugin: bool) -> Skill {
-        Skill { name: "s".into(), description: String::new(), body: body.into(), path: dir.join("SKILL.md"), base_dir: dir.to_path_buf(), allowed_tools: None, model: None, user_invocable: true, builtin: false, listed: true, arguments: vec![], plugin: plugin.then(|| PluginPart { name: "p".into(), root: dir.parent().unwrap().to_path_buf(), home: None }) }
+        Skill { name: "s".into(), description: String::new(), body: body.into(), path: dir.join("SKILL.md"), base_dir: dir.to_path_buf(), allowed_tools: None, model: None, user_invocable: true, builtin: false, listed: true, arguments: vec![], plugin: plugin.then(|| PluginPart { name: "p".into(), root: dir.parent().unwrap().to_path_buf(), home: None }), needs: String::new(), torn: false }
     }
 
     #[tokio::test]

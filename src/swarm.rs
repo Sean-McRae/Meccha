@@ -54,7 +54,7 @@ const POSITION_WINDOW: usize = 32;
 /// The shortest and the longest an agent keeps its slot while its tools run
 /// (see [`Pool::patience`]).
 const LEND_AFTER: Duration = Duration::from_millis(500);
-const LEND_AFTER_MOST: Duration = Duration::from_secs(30);
+const LEND_AFTER_MOST: Duration = Duration::from_secs(300);
 /// The longest it does before the first switch on a server was seen.
 const LEND_FIRST: Duration = Duration::from_secs(2);
 /// While others wait, an agent keeps its slot so many times as long as the
@@ -357,23 +357,27 @@ impl Pool {
     /// How long an agent with a prompt of `prompt` tokens keeps its slot while
     /// its tools run, before others may use the model meanwhile. Handing it
     /// over is only worth it when the wait is longer than reading again what
-    /// the server forgets (at `tokens_per_second`), and a wait that has lasted
-    /// that long is likely to go on. What it forgets is not known before the
+    /// the server forgets (at `tokens_per_second`), its own prompt and later
+    /// that of whoever took the slot, and a wait that has lasted that long is
+    /// likely to go on. What it forgets is not known before the
     /// first switch, so that one is tried soon.
     pub fn patience(&self, prompt: u64, tokens_per_second: Option<f64>) -> Duration {
         let (reread, most) = match self.inner.lock().unwrap().after_switch {
             AfterSwitch::Unknown => (prompt, LEND_FIRST),
             known => (known.reread(prompt), LEND_AFTER_MOST),
         };
-        reading(reread, tokens_per_second).unwrap_or(most).clamp(LEND_AFTER, most)
+        reading(reread.saturating_mul(2), tokens_per_second).unwrap_or(most).clamp(LEND_AFTER, most)
     }
 
     /// Whether an agent that has held its slot for `held` hands it on now.
-    /// `keeps`: only if nobody else has one to hand on.
+    /// `keeps`: only if nobody else has one to hand on. Where the server
+    /// forgets a prompt, one that has not begun waits until a slot is free:
+    /// more talks than slots push each other out, and none is done sooner.
     fn others_turn(&self, held: Duration, keeps: bool, prompt: u64, tokens_per_second: Option<f64>) -> bool {
         let inner = self.inner.lock().unwrap();
         let worth = reading(inner.after_switch.reread(prompt), tokens_per_second).map_or(Duration::MAX, |once| once.saturating_mul(WORTH_A_SWITCH));
-        inner.queued() > 0 && !(keeps && inner.in_use > 1) && held >= worth
+        let waiting = if worth <= LEND_AFTER { inner.queued() } else { inner.priority.len() };
+        waiting > 0 && !(keeps && inner.in_use > 1) && held >= worth
     }
 
     pub fn set_capacity(&self, capacity: usize) {
@@ -403,6 +407,41 @@ fn reading(tokens: u64, tokens_per_second: Option<f64>) -> Option<Duration> {
 pub fn pool() -> &'static Arc<Pool> {
     static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
     POOL.get_or_init(|| Pool::new(1))
+}
+
+/// Requests on their way to a local server. It takes them first come first
+/// served, so a side call sent a moment earlier holds up the work itself;
+/// here the work goes first, and side calls take what it leaves.
+fn line() -> &'static Arc<Pool> {
+    static LINE: OnceLock<Arc<Pool>> = OnceLock::new();
+    LINE.get_or_init(|| Pool::new(UNMEASURED))
+}
+
+/// While the server is being measured, everything goes out at once.
+static PROBING: AtomicBool = AtomicBool::new(false);
+
+/// Before a request to `base_url`: its place in the line, held while the
+/// answer comes. A hosted service has no line.
+pub async fn in_line(base_url: &str, work: bool) -> Option<Permit> {
+    let ours = {
+        let control = control().lock().unwrap();
+        !control.remote && control.key.as_deref().is_some_and(|k| k.starts_with(&cache_key(base_url, "")))
+    };
+    if !ours || PROBING.load(Ordering::SeqCst) {
+        return None;
+    }
+    line().set_capacity(pool().stats().capacity.max(UNMEASURED));
+    Some(next_in_line(line(), work).await)
+}
+
+/// The work never waits here, it is only counted; a side call goes out when
+/// a place is left.
+async fn next_in_line(line: &Arc<Pool>, work: bool) -> Permit {
+    if work {
+        line.inner.lock().unwrap().in_use += 1;
+        return Permit { pool: line.clone(), since: Instant::now() };
+    }
+    line.acquire(false, &Notifier::default()).await
 }
 
 // ─────────────────────────────── Per-agent slot ───────────────────────────────
@@ -888,7 +927,10 @@ async fn measure_streams(client: &ProviderClient, model: &str, k: usize) -> Opti
 /// Measure this endpoint now. `on_step(k)` reports progress.
 pub async fn probe_provider<S: FnMut(usize)>(config: &ProviderConfig, model: &str, on_step: S) -> Option<ProbeResult> {
     let client = ProviderClient::new(config.clone()).ok()?;
-    run_probe(MAX_SLOTS, |k| measure_streams(&client, model, k), on_step).await
+    PROBING.store(true, Ordering::SeqCst);
+    let result = run_probe(MAX_SLOTS, |k| measure_streams(&client, model, k), on_step).await;
+    PROBING.store(false, Ordering::SeqCst);
+    result
 }
 
 // ─────────────────────────────── Controller ───────────────────────────────
@@ -1397,6 +1439,20 @@ mod tests {
         assert!(turn(ms(0), false) && !turn(ms(60_000), true));
         pool.inner.lock().unwrap().after_switch = AfterSwitch::KeptUpTo(4_000);
         assert!(!turn(ms(23_000), false) && turn(ms(24_000), false), "six seconds of reading, four times");
+        {
+            let mut inner = pool.inner.lock().unwrap();
+            let waits = inner.priority.pop_front().unwrap();
+            inner.fresh.push_back(waits);
+        }
+        assert!(!turn(ms(600_000), false), "one that has not begun pushes nobody out");
+        pool.inner.lock().unwrap().after_switch = AfterSwitch::Lost(0);
+        assert!(turn(ms(1), false), "a server that keeps every prompt takes turns");
+        {
+            let mut inner = pool.inner.lock().unwrap();
+            inner.after_switch = AfterSwitch::KeptUpTo(4_000);
+            let waits = inner.fresh.pop_front().unwrap();
+            inner.priority.push_back(waits);
+        }
         pool.inner.lock().unwrap().in_use = 1;
         assert!(turn(ms(24_000), true), "nobody else has one");
     }
@@ -1441,11 +1497,11 @@ mod tests {
         assert_eq!(reply(false, 0, 10_000), LEND_FIRST, "not known yet: try it soon");
         assert_eq!(slot.patience(None), LEND_AFTER, "nor how fast it reads");
         assert_eq!(reply(true, 9_900, 11_000), LEND_AFTER, "it was all there");
-        assert_eq!(reply(true, 5_000, 12_000), Duration::from_secs(7), "only the shared start was");
-        assert_eq!(reply(false, 11_900, 15_000), Duration::from_secs(10), "no switch: nothing new about that");
+        assert_eq!(reply(true, 5_000, 12_000), Duration::from_secs(14), "only the shared start was, and whoever took it reads too");
+        assert_eq!(reply(false, 11_900, 15_000), Duration::from_secs(20), "no switch: nothing new about that");
         slot.rewritten.store(true, Ordering::SeqCst);
-        assert_eq!(reply(true, 0, 15_000), Duration::from_secs(10), "it was rewritten: nothing new either");
-        assert_eq!(reply(true, 0, 14_500), Duration::from_millis(9_500), "older pictures were left out: the same");
+        assert_eq!(reply(true, 0, 15_000), Duration::from_secs(20), "it was rewritten: nothing new either");
+        assert_eq!(reply(true, 0, 14_500), Duration::from_millis(19_000), "older pictures were left out: the same");
         assert_eq!(reply(true, 0, 900_000), LEND_AFTER_MOST);
     }
 
@@ -1506,6 +1562,29 @@ mod tests {
         }
         // Linear in the number of agents, not quadratic.
         assert!(events < 1000 * (POSITION_WINDOW + 4), "{events} events");
+    }
+
+    #[tokio::test]
+    async fn side_calls_take_what_the_work_leaves_and_never_hold_it_up() {
+        let line = Pool::new(2);
+        let soon = |line: &Arc<Pool>, work| {
+            let line = line.clone();
+            async move { tokio::time::timeout(Duration::from_millis(50), next_in_line(&line, work)).await.ok() }
+        };
+        let first = soon(&line, false).await.unwrap();
+        let second = soon(&line, false).await.unwrap();
+        // Both places are taken by side calls: the work goes out all the same.
+        let work = soon(&line, true).await.unwrap();
+        assert!(soon(&line, false).await.is_none());
+        drop(first);
+        assert!(soon(&line, false).await.is_none(), "the work and a side call fill it");
+        drop(second);
+        assert!(soon(&line, false).await.is_some());
+        let helper = soon(&line, true).await.unwrap();
+        assert!(soon(&line, false).await.is_none(), "two that work leave nothing");
+        drop((work, helper));
+        assert!(soon(&line, false).await.is_some());
+        assert_eq!((line.stats().in_use, line.stats().queued), (0, 0));
     }
 
     #[tokio::test]
