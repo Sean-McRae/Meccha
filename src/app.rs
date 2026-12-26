@@ -364,7 +364,6 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         model: &model,
         base_system_prompt: cli.system_prompt.as_deref(),
         append_system_prompt: cli.append_system_prompt.as_deref(),
-        auto_verify,
         memory_extra: hook_context.as_deref(),
     });
     let agents = loaded.agents.clone();

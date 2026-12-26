@@ -1513,7 +1513,6 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
         model: &model,
         base_system_prompt: None,
         append_system_prompt: None,
-        auto_verify,
         memory_extra: None,
     });
     let permissions = Arc::new(crate::permissions::PermissionEngine::new(

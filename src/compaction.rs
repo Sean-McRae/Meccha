@@ -11,6 +11,7 @@
 //! stays the source of truth for open work.
 
 use crate::provider::{Block, Message};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const SUMMARY_OPEN: &str = "<conversation_summary>";
@@ -271,10 +272,6 @@ pub fn said_budget(context_window: usize) -> usize {
     (context_window * 4 / 10).clamp(3_000, 100_000)
 }
 
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 fn words_of(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
 }
@@ -320,7 +317,7 @@ pub fn summary_message(number: usize, requests: &[String], files: &[String], sum
 /// the section of what the person wants kept to (`crate::rules`).
 pub fn summary_message_with(number: usize, said: &Said, rules: &str, files: &[String], history: &[String], summary: &str) -> Message {
     let mut text = format!(
-        "{SUMMARY_OPEN}\nThis summary replaces earlier messages (compaction {number}) of this same conversation: what it says was done, you did, and the person saw it. Treat it as accurate context. The persisted mission, todos and tasks in the <turn_context> blocks are the source of truth for open work; the most recent messages follow verbatim.\n\n"
+        "{SUMMARY_OPEN}\nThis summary replaces earlier messages (compaction {number}) of this same conversation, all of it one session: what it says was done, you did, and the person saw it. Treat it as accurate context. The persisted mission, todos and tasks in the <turn_context> blocks are the source of truth for open work; the most recent messages follow verbatim.\n\n"
     );
     text.push_str(&said.sections());
     if !rules.is_empty() {
@@ -357,10 +354,13 @@ pub fn summary_message_with(number: usize, said: &Said, rules: &str, files: &[St
     Message::from_meccha(text)
 }
 
-/// Transcript of the part being compacted, with an earlier summary reduced
-/// to its model-written body (the verbatim sections are carried separately).
-pub fn transcript(prefix: &[Message], max_chars: usize) -> String {
-    let messages: Vec<Message> = prefix
+/// Transcript of the part being compacted, `messages[..end]`, with an
+/// earlier summary reduced to its model-written body (the verbatim sections
+/// are carried separately). Tool results are cut only as far as the room
+/// asks for: what nobody has noted yet is lost with them.
+pub fn transcript(messages: &[Message], end: usize, max_chars: usize) -> String {
+    let used = matching_lines(messages, end);
+    let messages: Vec<Message> = messages[..end]
         .iter()
         .map(|m| {
             if is_summary(m) {
@@ -370,7 +370,8 @@ pub fn transcript(prefix: &[Message], max_chars: usize) -> String {
             }
         })
         .collect();
-    let text = crate::sessions::transcript_for_summary(&messages);
+    let text = [6_000, 3_000, 1_200].iter().map(|each| crate::sessions::transcript_with(&messages, *each, &used)).find(|text| text.chars().count() <= max_chars.min(120_000));
+    let text = text.unwrap_or_else(|| crate::sessions::transcript_with(&messages, 1_200, &used));
     if text.chars().count() > max_chars {
         crate::tools::truncate_text(&text, max_chars)
     } else {
@@ -408,7 +409,7 @@ pub fn fallback_summary(prefix: &[Message], reason: &str) -> String {
 }
 
 /// Opens a tool result whose body was cleared by [`mask_old_observations`].
-pub const MASKED_PREFIX: &str = "[Output cleared to save context:";
+pub const MASKED_PREFIX: &str = "[Meccha: output cleared to save context:";
 /// Tool results shorter than this are kept: the stub would save little.
 pub const MASK_MIN_CHARS: usize = 600;
 
@@ -469,19 +470,71 @@ fn saved_output_path(content: &str) -> Option<String> {
     None
 }
 
+/// Lines a stub or a shortened copy keeps of one output, and their length.
+const MATCHING_LINES: usize = 3;
+const MATCHING_LINE_CHARS: usize = 200;
+
+/// For each long tool result in `messages[..end]`, by its call, the lines
+/// that hold what the assistant said or wrote after it. They are proof for
+/// that once the rest is gone; without them it doubts its own work, reads
+/// everything again and reports it as unchecked. A word tells the more the
+/// fewer lines of the output have it, in any language and kind of file.
+pub fn matching_lines(messages: &[Message], end: usize) -> HashMap<String, Vec<String>> {
+    let mut written: HashSet<String> = HashSet::new();
+    let mut found = HashMap::new();
+    for (index, message) in messages.iter().enumerate().rev() {
+        for block in &message.content {
+            match block {
+                Block::ToolResult { tool_use_id, content, .. } if index < end && content.chars().count() >= MASK_MIN_CHARS && !content.starts_with(MASKED_PREFIX) => {
+                    let lines = lines_with(content, &written);
+                    if !lines.is_empty() {
+                        found.insert(tool_use_id.clone(), lines);
+                    }
+                }
+                Block::Text { text } if message.role == "assistant" => written.extend(words_of(text)),
+                Block::ToolUse { input, .. } => written.extend(words_of(&input.to_string().replace("\\n", " "))),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+/// The lines of `output` that share its rarest words with `written`.
+fn lines_with(output: &str, written: &HashSet<String>) -> Vec<String> {
+    if written.is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<(&str, HashSet<String>)> = output.lines().map(|l| (l, words_of(l).into_iter().filter(|w| w.len() > 2).collect())).collect();
+    let mut lines_of: HashMap<&str, usize> = HashMap::new();
+    for word in lines.iter().flat_map(|(_, words)| words) {
+        *lines_of.entry(word).or_default() += 1;
+    }
+    let mut best: Vec<(f64, usize)> = lines
+        .iter()
+        .enumerate()
+        .map(|(at, (_, words))| (words.iter().filter(|w| written.contains(*w)).map(|w| 1.0 / lines_of[w.as_str()] as f64).sum::<f64>(), at))
+        .filter(|(score, _)| *score >= 1.0)
+        .collect();
+    best.sort_by(|a, b| b.0.total_cmp(&a.0));
+    best.truncate(MATCHING_LINES);
+    best.sort_by_key(|(_, at)| *at);
+    best.into_iter().map(|(_, at)| clip(lines[at].0.trim(), MATCHING_LINE_CHARS)).collect()
+}
+
 /// The stub left in place of a cleared tool result. With `history` the
 /// exact bytes stay citable in the session log (`call:<id>`), so the stub
 /// points there instead of asking for a re-run that may not reproduce it.
-fn mask_stub(id: &str, tool: &str, input: &serde_json::Value, content: &str, is_error: bool, history: bool) -> String {
+fn mask_stub(id: &str, tool: &str, input: &serde_json::Value, content: &str, is_error: bool, history: bool, lines: &[String]) -> String {
     let file_tool = matches!(tool, "Read" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit");
     let rerun = match (history, file_tool) {
         (false, true) => "Read the file again to see its current text".to_string(),
         (false, false) => "Run the call again (or Read the saved file) to see it".to_string(),
-        (true, true) => format!("Read the file again for its current text, or History(action=\"show\", id=\"call:{id}\") for exactly what it showed then"),
+        (true, true) => format!("History(action=\"show\", id=\"call:{id}\") shows it once more, the file itself what it holds now"),
         (true, false) => format!("History(action=\"show\", id=\"call:{id}\") shows exactly what it returned; run it again only for the current state"),
     };
     let mut stub = format!(
-        "{MASKED_PREFIX} {} {} {} chars over {} lines. {rerun}.",
+        "{MASKED_PREFIX} {} {} {} chars over {} lines. You saw all of it when it came, and what you said or wrote from it stands. {rerun}.",
         call_brief(tool, input),
         if is_error { "failed with" } else { "returned" },
         crate::tools::thousands(content.chars().count()),
@@ -489,6 +542,9 @@ fn mask_stub(id: &str, tool: &str, input: &serde_json::Value, content: &str, is_
     );
     if let Some(path) = saved_output_path(content) {
         stub.push_str(&format!(" Full output: {path}"));
+    }
+    if !lines.is_empty() {
+        stub.push_str(&format!(" The lines that hold what you wrote:\n{}\n", lines.join("\n")));
     }
     stub.push(']');
     stub
@@ -522,6 +578,7 @@ pub fn mask_old_observations_with(messages: &mut [Message], keep_from: usize, hi
         .collect();
     let (mut masked, mut freed) = (0, 0);
     let end = keep_from.min(messages.len());
+    let lines = matching_lines(messages, end);
     for message in messages[..end].iter_mut() {
         for block in message.content.iter_mut() {
             let Block::ToolResult { tool_use_id, content, is_error } = block else { continue };
@@ -532,7 +589,7 @@ pub fn mask_old_observations_with(messages: &mut [Message], keep_from: usize, hi
             if !is_reproducible(tool) || is_running_task_report(tool, content) {
                 continue;
             }
-            let stub = mask_stub(tool_use_id, tool, input, content, *is_error, history);
+            let stub = mask_stub(tool_use_id, tool, input, content, *is_error, history, lines.get(tool_use_id.as_str()).map(Vec::as_slice).unwrap_or_default());
             if stub.len() >= content.len() {
                 continue;
             }
@@ -611,7 +668,7 @@ pub fn spill_tool_output(session_dir: &Path, tool: &str, output: &str, limit: us
     let shown = crate::tools::line_preview(output, limit.saturating_sub(400).max(1_000));
     let n = crate::tools::thousands;
     let preview = format!(
-        "{}\n\n[output too large for context: showing lines 1–{} and {}–{} of {} ({} chars). The full output is saved to {}: Read(file_path=\"{}\", offset={}) shows the omitted lines, or Grep it]",
+        "{}\n\n[Meccha: output too large for context: showing lines 1–{} and {}–{} of {} ({} chars). The full output is saved to {}: Read(file_path=\"{}\", offset={}) shows the omitted lines, or Grep it]",
         shown.text,
         n(shown.head_lines),
         n(shown.tail_from + 1),
@@ -651,6 +708,22 @@ pub enum Tier {
 /// summary over half its input is not compressing anything.
 pub fn summary_char_budget(prefix_chars: usize) -> usize {
     (prefix_chars / 2).clamp(1_500, 24_000)
+}
+
+/// How long the reply with a summary may be: what the model thinks first
+/// counts too, so it gets the room the request of `input` tokens leaves in
+/// the window, not just what the summary itself needs.
+pub fn summary_reply_tokens(window: usize, input: usize, most: u32) -> u32 {
+    most.min(window.saturating_sub(input + 512).clamp(4_096, 16_384) as u32)
+}
+
+const SUMMARY_CUT: &str = "[summary cut to fit; the full history is in the session log]";
+
+/// A summary whose reply ended at the output limit: without its half line,
+/// and saying so. What came after it is missing, not undone.
+pub fn cut_summary(text: &str) -> String {
+    let whole = text.trim_end().rsplit_once('\n').map_or(text, |(whole, _)| whole);
+    format!("{}\n{SUMMARY_CUT}", whole.trim_end())
 }
 
 /// The instruction appended (as the final user text) to the unchanged
@@ -712,7 +785,7 @@ pub fn clip_summary(text: &str, budget_chars: usize) -> String {
         out = text.chars().take(budget_chars.saturating_sub(80)).collect();
         out.push('\n');
     }
-    out.push_str("[summary cut to fit; the full history is in the session log]");
+    out.push_str(SUMMARY_CUT);
     out
 }
 
@@ -848,7 +921,7 @@ pub fn rehydration(prefix: &[Message], tail: &[Message], r: &Rehydrate<'_>) -> O
         }
         if shown < total {
             body.push_str(&format!(
-                "[showing lines 1–{shown} of {}; Read(file_path=\"{shown_path}\", offset={}) for the rest]\n",
+                "[Meccha: showing lines 1–{shown} of {}; Read(file_path=\"{shown_path}\", offset={}) for the rest]\n",
                 crate::tools::thousands(total),
                 shown + 1
             ));
@@ -983,7 +1056,7 @@ mod tests {
         assert!(text.contains("src/case12.rs") && text.contains("src/parser.rs"));
         assert!(previous_summary_body(&history[0]).starts_with("Summary body 12"));
         // The model never sees the verbatim sections, only the earlier body.
-        let t = transcript(&history, 100_000);
+        let t = transcript(&history, history.len(), 100_000);
         assert!(t.contains("Summary body 12") && !t.contains("Port the parser"), "{t}");
     }
 
@@ -1006,7 +1079,7 @@ mod tests {
         let (preview, path) = spill_tool_output(dir.path(), "mcp__db__query", &output, 8_000).unwrap();
         assert!(preview.chars().count() < 9_000);
         assert!(preview.starts_with("line 0\n"));
-        assert!(preview.contains("\nline 19999\n\n[output too large for context: showing lines 1–"), "{preview}");
+        assert!(preview.contains("\nline 19999\n\n[Meccha: output too large for context: showing lines 1–"), "{preview}");
         // The footer names the omitted range and the exact offset to read next.
         let head = preview.lines().take_while(|l| l.starts_with("line ")).count();
         assert!(preview.contains(&format!("[… lines {}–", crate::tools::thousands(head + 1))), "{preview}");
@@ -1016,6 +1089,32 @@ mod tests {
         assert!(spill_tool_output(dir.path(), "Bash", "small", 8_000).is_none());
         assert_eq!(inline_output_limit(8_000), 4_000);
         assert_eq!(inline_output_limit(524_288), 50_000);
+    }
+
+    #[test]
+    fn a_cleared_output_keeps_the_lines_that_were_used() {
+        let filler: String = (0..60).map(|n| format!("{n}\tThe baker met the river by the mill on day {}.\n", n * 3)).collect();
+        let letter = format!("{filler}60\tI must confess: the ring was hidden in the cellar.\n{filler}");
+        let mut messages = vec![
+            Message::assistant_blocks(vec![Block::ToolUse { id: "r".into(), name: "Read".into(), input: json!({"file_path": "/w/letter.txt"}) }]),
+            Message::user_blocks(vec![Block::ToolResult { tool_use_id: "r".into(), content: letter.clone(), is_error: false }]),
+            Message::assistant_blocks(vec![Block::ToolUse { id: "w".into(), name: "Write".into(), input: json!({"file_path": "/w/found.md", "content": "- letter: M. hid the ring in the cellar\n"}) }]),
+            Message::user_text("go on"),
+        ];
+        let copy = crate::sessions::transcript_for_summary(&messages);
+        assert!(copy.contains("ring was hidden in the cellar") && copy.contains("left out of this copy only"), "{copy}");
+        assert!(copy.contains("Tool result (r of Read(file_path=\"/w/letter.txt\"), error=false): 0\tThe baker"), "a result names its file: {copy}");
+        assert_eq!(mask_old_observations(&mut messages, 3).0, 1);
+        let Block::ToolResult { content, .. } = &messages[1].content[0] else { panic!() };
+        assert!(content.contains("that hold what you wrote:\n60\tI must confess: the ring was hidden in the cellar.\n") && content.len() < 600, "{content}");
+        // What stays after the part that is summed up tells what mattered in
+        // it, and with room for it a result is not cut at all.
+        let long = vec![messages[0].clone(), Message::user_blocks(vec![Block::ToolResult { tool_use_id: "r".into(), content: format!("{}{letter}", filler.repeat(3)), is_error: false }]), messages[2].clone()];
+        assert!(transcript(&long, 2, 9_000).contains("but for these lines") && transcript(&long, 2, 9_000).contains("ring was hidden in the cellar"));
+        let short = [long[0].clone(), Message::user_blocks(vec![Block::ToolResult { tool_use_id: "r".into(), content: letter[..5_000].into(), is_error: false }])];
+        assert!(transcript(&short, 2, 20_000).contains(letter[..5_000].trim_end()));
+        // Nothing was written from it: nothing is claimed.
+        assert!(lines_with(&letter, &words_of("on to the next one").into_iter().collect()).is_empty());
     }
 
     #[test]
@@ -1049,9 +1148,9 @@ mod tests {
         };
         assert_eq!(
             text(2),
-            "[Output cleared to save context: Read(file_path=\"/w/src/main.rs\", offset=1) returned 1,600 chars over 400 lines. Read the file again to see its current text.]"
+            "[Meccha: output cleared to save context: Read(file_path=\"/w/src/main.rs\", offset=1) returned 1,600 chars over 400 lines. You saw all of it when it came, and what you said or wrote from it stands. Read the file again to see its current text.]"
         );
-        assert!(text(4).starts_with("[Output cleared to save context: Bash(command=\"cargo test --lib\") failed with"), "{}", text(4));
+        assert!(text(4).starts_with("[Meccha: output cleared to save context: Bash(command=\"cargo test --lib\") failed with"), "{}", text(4));
         assert!(text(4).ends_with("Full output: /s/tool-output/abc.txt]"), "{}", text(4));
         assert_eq!(text(6), big, "a subagent's report cannot be re-run cheaply");
         assert_eq!(text(8), "Updated 1 todos");

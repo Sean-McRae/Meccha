@@ -314,6 +314,9 @@ pub struct LaunchConfig {
     pub stealth_all_tabs: bool,
     /// The cursor drawn over a visible window (see [`super::cursor`]).
     pub cursor: super::cursor::Show,
+    /// For work Meccha does by itself: pages see that a program drives this
+    /// browser, and the person's kept logins stay out of it.
+    pub plain: bool,
     /// One beside the browser the work is done in: opened only where the
     /// machine has memory for it.
     pub further: bool,
@@ -338,6 +341,7 @@ impl Default for LaunchConfig {
             extension_cache: super::extensions::cache_dir(),
             stealth_all_tabs: false,
             cursor: super::cursor::Show::Visible,
+            plain: false,
             further: false,
         }
     }
@@ -785,13 +789,18 @@ pub fn build_args(
         pre.push(format!("--user-agent={ua}"));
     }
 
+    if cfg.plain {
+        pre.retain(|a| !a.contains("blink-features=AutomationControlled") && a != "--ignore-certificate-errors");
+        pre.push("--enable-automation".into());
+    }
+
     let mut features: Vec<String> = Vec::new();
     let mut rest: Vec<String> = Vec::new();
     for arg in pre {
         match arg.strip_prefix("--disable-features=") {
             Some(list) => {
                 for f in list.split(',').map(str::trim).filter(|f| !f.is_empty()) {
-                    if !features.iter().any(|x| x == f) {
+                    if !features.iter().any(|x| x == f) && !(cfg.plain && f == "AutomationControlled") {
                         features.push(f.to_string());
                     }
                 }
@@ -839,7 +848,7 @@ pub struct ProfileDir {
 }
 
 /// Create (or reuse) the profile directory for one launch.
-pub fn prepare_profile(mode: &ProfileMode) -> Result<ProfileDir> {
+pub fn prepare_profile(mode: &ProfileMode, plain: bool) -> Result<ProfileDir> {
     match mode {
         ProfileMode::Persistent(path) => {
             std::fs::create_dir_all(path)?;
@@ -852,7 +861,7 @@ pub fn prepare_profile(mode: &ProfileMode) -> Result<ProfileDir> {
         ProfileMode::Temporary | ProfileMode::Fresh => {
             sweep_orphan_profiles(&std::env::temp_dir());
             sweep_old_data(&std::env::temp_dir(), DATA_KEPT);
-            if let Some(path) = super::kept::profile().filter(|_| *mode != ProfileMode::Fresh) {
+            if let Some(path) = super::kept::profile().filter(|_| !plain && *mode != ProfileMode::Fresh) {
                 return Ok(ProfileDir { path, owned: false });
             }
             // mkdtemp-style: 8 characters of [a-z0-9_], mode 0700.
@@ -1381,6 +1390,8 @@ mod tests {
         assert!(args.contains(&"--simulate-outdated-no-au=\"Tue, 31 Dec 2099 23:59:59 GMT\"".to_string()));
         let dirs = vec![PathBuf::from("/e1"), PathBuf::from("/e2")];
         let headful = build_args(&cfg, false, Path::new("/u"), None, false, Some(&dirs));
+        let plain = build_args(&LaunchConfig { plain: true, ..LaunchConfig::default() }, true, Path::new("/u"), None, false, None);
+        assert!(!plain.iter().any(|a| a.contains("AutomationControlled") || a.contains("user-agent") || a.contains("ignore-certificate")), "{plain:?}");
         assert!(!headful.iter().any(|a| a.starts_with("--headless")));
         let pos = |a: &str| headful.iter().position(|x| x == a).unwrap();
         assert!(pos("--profile-directory=Default") < pos("--window-size=1280,887"));

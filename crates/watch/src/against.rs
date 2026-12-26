@@ -124,7 +124,7 @@ pub fn compare(reference: &Path, result: &Path, options: &Options) -> Result<Rep
             _ => "\n\nAttached: the sound of each, on one scale: waveform, then spectrum (low pitches at the bottom, bright is loud), blue ticks where a sound starts.",
         };
     }
-    Ok(Report { text, picture, same, likeness })
+    Ok(Report { text, picture, same, likeness, sound: None })
 }
 
 /// How much later the result runs, when lining it up helps clearly.

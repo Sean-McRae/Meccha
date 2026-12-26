@@ -185,6 +185,20 @@ pub fn search_usable(entry: &SearchEntry, now: chrono::DateTime<chrono::Utc>, de
     fresh && entry.dep_versions == dep_versions
 }
 
+/// Pages opened here before, whatever their age, that have most of the
+/// query's words: known without asking anybody.
+pub fn known_pages(root: &Path, terms: &[String]) -> Vec<PageEntry> {
+    let files = std::fs::read_dir(root.join("pages")).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "json"));
+    let mut found: Vec<(f64, PageEntry)> = files
+        .take(400)
+        .filter_map(|p| read_json::<PageEntry>(&p))
+        .map(|e| (super::rank::coverage(&format!("{}\n{}\n{}", e.title.as_deref().unwrap_or(""), e.url, e.text).to_lowercase(), terms), e))
+        .filter(|(covered, _)| *covered > 0.6)
+        .collect();
+    found.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.fetched_at.cmp(&a.1.fetched_at)));
+    found.into_iter().take(4).map(|(_, e)| e).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

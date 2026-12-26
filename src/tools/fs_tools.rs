@@ -578,7 +578,7 @@ fn show_lines(ctx: &ToolContext, path: &Path, bytes: &[u8], before: usize, total
             false => "",
         };
         notes.push(format!(
-            "[showing lines {}–{} of {}{why}; use offset={} to continue]",
+            "[Meccha: showing lines {}–{} of {}{why}; use offset={} to continue]",
             thousands(start + 1),
             thousands(end),
             thousands(total),
@@ -621,7 +621,7 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     if path.exists() && !ctx.state.read_files.lock().unwrap().contains(&path) {
         return ToolOutcome::err(format!(
-            "File '{}' already exists and has not been read in this session. Read it first, then Write.",
+            "File '{}' already exists and you have not read it since Meccha was started. Read it first, then Write.",
             rel_display(&ctx.cwd, &path)
         ));
     }
@@ -1065,7 +1065,7 @@ pub fn glob_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let mut out = out.trim_end().to_string();
     if end < total || capped {
         out.push_str(&format!(
-            "\n\n[showing paths {}–{} of {}{} (sorted); ",
+            "\n\n[Meccha: showing paths {}–{} of {}{} (sorted); ",
             thousands(offset + 1),
             thousands(end),
             thousands(total),
@@ -1271,7 +1271,7 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     if end < total_entries || capped {
         out.push_str(&format!(
-            "\n\n[showing {unit} {}–{} of {}{}; ",
+            "\n\n[Meccha: showing {unit} {}–{} of {}{}; ",
             thousands(offset + 1),
             thousands(end),
             thousands(total_entries),
@@ -1691,17 +1691,17 @@ mod tests {
         std::fs::write(&file, (1..=2310).map(|i| format!("row {i}\n")).collect::<String>()).unwrap();
         let path = file.display().to_string();
         let read = execute_tool(&ctx, "Read", &json!({"file_path": path, "limit": 400})).await;
-        assert!(read.output.ends_with("[showing lines 1–400 of 2,310; use offset=401 to continue]"), "{}", read.output);
+        assert!(read.output.ends_with("[Meccha: showing lines 1–400 of 2,310; use offset=401 to continue]"), "{}", read.output);
         let next = execute_tool(&ctx, "Read", &json!({"file_path": path, "offset": 401, "limit": 400})).await;
         assert!(next.output.starts_with("   401\trow 401\n"), "{}", &next.output[..40]);
         let tail = execute_tool(&ctx, "Read", &json!({"file_path": path, "offset": 2300})).await;
-        assert!(!tail.output.contains("[showing"), "the end needs no footer");
+        assert!(!tail.output.contains("[Meccha: showing"), "the end needs no footer");
         // Over the output budget: whole lines only, and the exact offset to go on.
         let wide = dir.path().join("wide.txt");
         std::fs::write(&wide, (1..=2000).map(|i| format!("{i:04} {}\n", "w".repeat(100))).collect::<String>()).unwrap();
         let budgeted = execute_tool(&ctx, "Read", &json!({"file_path": wide.display().to_string()})).await;
         let footer = budgeted.output.lines().last().unwrap();
-        assert!(footer.starts_with("[showing lines 1–") && footer.contains("of 2,000, the most one call returns; use offset="), "{footer}");
+        assert!(footer.starts_with("[Meccha: showing lines 1–") && footer.contains("of 2,000, the most one call returns; use offset="), "{footer}");
         let shown = budgeted.output.lines().filter(|l| l.contains('\t')).count();
         assert!(footer.ends_with(&format!("use offset={} to continue]", shown + 1)), "{footer}");
         assert!(budgeted.output.len() < crate::compaction::inline_output_limit(ctx.runtime.context_window));
@@ -1717,7 +1717,7 @@ mod tests {
 
         // Grep pages with offset and names the next one.
         let grep = execute_tool(&ctx, "Grep", &json!({"pattern": "row", "output_mode": "content", "head_limit": 50})).await;
-        assert!(grep.output.ends_with("[showing matching lines 1–50 of 2,310; use offset=50 for the next page, or narrow it with path, glob or type]"), "{}", grep.output);
+        assert!(grep.output.ends_with("[Meccha: showing matching lines 1–50 of 2,310; use offset=50 for the next page, or narrow it with path, glob or type]"), "{}", grep.output);
         let page = execute_tool(&ctx, "Grep", &json!({"pattern": "^row", "output_mode": "content", "head_limit": 50, "offset": 50})).await;
         assert!(page.output.starts_with("big.txt:51: row 51"), "{}", &page.output[..60]);
 
@@ -1726,7 +1726,7 @@ mod tests {
             std::fs::write(dir.path().join(format!("f{i:03}.log")), "").unwrap();
         }
         let glob = execute_tool(&ctx, "Glob", &json!({"pattern": "*.log"})).await;
-        assert!(glob.output.ends_with("[showing paths 1–500 of 620 (sorted); use offset=500 for the next page, or narrow the pattern or path]"), "{}", &glob.output[glob.output.len() - 200..]);
+        assert!(glob.output.ends_with("[Meccha: showing paths 1–500 of 620 (sorted); use offset=500 for the next page, or narrow the pattern or path]"), "{}", &glob.output[glob.output.len() - 200..]);
         let rest = execute_tool(&ctx, "Glob", &json!({"pattern": "*.log", "offset": 500})).await;
         assert!(rest.output.starts_with("f500.log") && rest.output.ends_with("f619.log"), "{}", rest.output);
     }

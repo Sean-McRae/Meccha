@@ -66,6 +66,51 @@ pub fn coverage(text: &str, terms: &[String]) -> f64 {
     terms.iter().filter(|t| has_term(text, t)).count() as f64 / terms.len() as f64
 }
 
+/// Whether two words are one word but for its ending: measure, measured.
+fn same_word(a: &str, b: &str) -> bool {
+    const ENDINGS: &[&str] = &["", "s", "es", "e", "ed", "d", "ing", "er", "ers", "r", "rs", "ion", "ions", "al", "ly", "y", "ies", "ive", "ment", "n", "en"];
+    let shared: usize = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).map(|(x, _)| x.len_utf8()).sum();
+    let (left, right) = (&a[shared..], &b[shared..]);
+    let long = a[..shared].chars().count();
+    left == right || long >= if left.is_empty() || right.is_empty() { 3 } else { 5 } && ENDINGS.contains(&left) && ENDINGS.contains(&right)
+}
+
+/// How much of `terms` a text has as words of its own; half for one that a
+/// longer word begins or ends with (Handhobel for Hobel). Letters that only
+/// happen to stand in another word (iron in environment) are nothing.
+fn words_of(text: &str, terms: &[String]) -> f64 {
+    if terms.is_empty() {
+        return 1.0;
+    }
+    let text = text.to_lowercase();
+    let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let part = |part: &str| {
+        // Written without spaces, a word stands anywhere.
+        if part.chars().any(|c| matches!(c as u32, 0x0E00..=0x0EFF | 0x3040..=0x30FF | 0x3400..=0x9FFF)) {
+            return if text.contains(part) { 1.0 } else { 0.0 };
+        }
+        let within = |w: &&str| part.chars().count() >= 4 && (w.starts_with(part) || w.ends_with(part));
+        if words.iter().any(|w| same_word(w, part)) { 1.0 } else if words.iter().any(within) { 0.5 } else { 0.0 }
+    };
+    let one = |term: &String| term.split(|c: char| !c.is_alphanumeric()).filter(|p| !p.is_empty()).map(part).fold(1.0, f64::min);
+    terms.iter().map(one).sum::<f64>() / terms.len() as f64
+}
+
+/// How well a result fits a question, from 0 to 1, whatever place it is
+/// from: what its title says, and its title with the best passage of its
+/// text. A long text has most words somewhere; one passage must have them.
+pub fn fit(hit: &SearchHit, terms: &[String]) -> f64 {
+    let passage = best_passage(&hit.snippet, terms, SNIPPET);
+    (words_of(&hit.title, terms) + words_of(&format!("{}\n{passage}", hit.title), terms)) / 2.0
+}
+
+/// Whether a query names what a title says: "Water rocket" in a question
+/// of ten words about its nozzle. One word alone is not enough of a name.
+pub fn is_named_in(title: &str, query: &str) -> bool {
+    let words = content_terms(title);
+    words.len() > 1 && coverage(&query.to_lowercase(), &words) > 0.6
+}
+
 /// A site's front page (possibly per language), not a page about something.
 pub fn is_home(url: &str) -> bool {
     let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
@@ -212,6 +257,10 @@ pub fn source_weight(url: &str, query: &str, cfg: &ResearchConfig) -> f64 {
 /// Chars of a result's text the model sees.
 const SNIPPET: usize = 320;
 
+/// The position of a result that does not fit: behind every one that does,
+/// whatever its site is worth.
+pub const LAST: usize = 1_000;
+
 /// Merge per-backend lists into one ranked, deduplicated list.
 pub fn merge_rank(lists: &[Vec<SearchHit>], query: &str, cfg: &ResearchConfig) -> Vec<Ranked> {
     const K: f64 = 10.0;
@@ -261,7 +310,8 @@ pub fn merge_rank(lists: &[Vec<SearchHit>], query: &str, cfg: &ResearchConfig) -
             // A result that covers little of the query is likely an engine's
             // loose match (a namesake, a home page, a misspelling).
             let relevance = 0.4 + 0.6 * (covered / 0.6).min(1.0);
-            let score = fused * source_weight(&item.url, query, cfg) * relevance + 0.02 * if terms.is_empty() { 0.0 } else { in_title };
+            let last = fused * (K + LAST as f64) < 5.0;
+            let score = if last { fused * relevance } else { fused * source_weight(&item.url, query, cfg) * relevance + 0.02 * if terms.is_empty() { 0.0 } else { in_title } };
             item.score = (score * 1e6).round() / 1e6;
             item.snippet = best_passage(&item.snippet, &terms, SNIPPET);
             item
@@ -280,6 +330,30 @@ pub fn admits(url: &str, allowed: &[String], blocked: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_result_fits_by_its_own_words_in_any_field_and_language() {
+        let result = |title: &str, snippet: &str| SearchHit { title: title.into(), snippet: snippet.into(), ..hit("https://a.example/x", "place", 1) };
+        let best = |query: &str, good: SearchHit, bad: SearchHit| {
+            let terms = content_terms(query);
+            let (good, bad) = (fit(&good, &terms), fit(&bad, &terms));
+            assert!(good > bad + 0.2, "{query}: {good} {bad}");
+        };
+        best("how to sharpen a hand plane iron", result("Sharpening and Setting the Bench Plane", "How he sharpens the iron of a hand plane."), result("someone/ApexPlanet_Task", "Sharpening my skills through hands-on tasks in this environment."));
+        best("roman aqueduct slope how measured", result("The Engineering of Roman Aqueducts", "How the slope was measured."), result("Star Cluster Science with the Roman Space Telescope", "We measure clusters."));
+        best("Hobel schärfen Winkel", result("Handhobel richtig schärfen", "Der Winkel der Schneide."), result("Winkelmesser", "Eine App."));
+        best("豆腐の作り方", result("豆腐の作り方", ""), result("料理", "写真"));
+        // Every word of the question, but pages apart.
+        let far = format!("sourdough. {} starter. {} acetone.", "Other talk. ".repeat(60), "Other talk. ".repeat(60));
+        assert!(fit(&result("A film script", &far), &content_terms("sourdough starter acetone")) <= 0.25);
+    }
+
+    #[test]
+    fn a_short_title_counts_when_the_query_names_it() {
+        let query = "water rocket nozzle diameter smaller than bottle neck thrust effect";
+        assert!(is_named_in("Water rocket", query) && is_named_in("Rocket engine nozzle", query));
+        assert!(!is_named_in("Bottle", query) && !is_named_in("Launch vehicle design process", query));
+    }
 
     fn hit(url: &str, backend: &str, position: usize) -> SearchHit {
         SearchHit {

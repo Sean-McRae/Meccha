@@ -87,7 +87,7 @@ mod tests {
         let dir = root.path().join("browser");
 
         // Nobody asked for it: a profile of its own, gone afterwards.
-        let own = prepare_profile(&ProfileMode::Temporary).unwrap();
+        let own = prepare_profile(&ProfileMode::Temporary, false).unwrap();
         assert!(own.owned && !dir.exists());
         std::fs::remove_dir_all(own.path).unwrap();
 
@@ -95,7 +95,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o755)).unwrap();
         keep_logins_in(Some(dir.clone()));
-        let kept = prepare_profile(&ProfileMode::Temporary).unwrap();
+        let kept = prepare_profile(&ProfileMode::Temporary, false).unwrap();
         assert!(!kept.owned && kept.path == dir.join("profile"));
         for d in [&dir, &kept.path] {
             assert_eq!(std::fs::metadata(d).unwrap().permissions().mode() & 0o777, 0o700, "{}", d.display());
@@ -103,12 +103,12 @@ mod tests {
         std::fs::write(kept.path.join("Cookies"), "session").unwrap();
 
         // A browser that is to be signed in nowhere does not get it.
-        let fresh = prepare_profile(&ProfileMode::Fresh).unwrap();
+        let fresh = prepare_profile(&ProfileMode::Fresh, false).unwrap();
         assert!(fresh.owned && !fresh.path.join("Cookies").exists());
         std::fs::remove_dir_all(fresh.path).unwrap();
 
         // The next browser of this session finds it again.
-        let again = prepare_profile(&ProfileMode::Temporary).unwrap();
+        let again = prepare_profile(&ProfileMode::Temporary, false).unwrap();
         assert_eq!(std::fs::read_to_string(again.path.join("Cookies")).unwrap(), "session");
 
         // Another session has it: this one gets a temporary profile, and
@@ -118,7 +118,7 @@ mod tests {
         let lock = File::create(theirs.join("in-use")).unwrap();
         lock.try_lock().unwrap();
         keep_logins_in(Some(theirs.clone()));
-        let second = prepare_profile(&ProfileMode::Temporary).unwrap();
+        let second = prepare_profile(&ProfileMode::Temporary, false).unwrap();
         assert!(second.owned && !second.path.starts_with(&theirs));
         std::fs::remove_dir_all(second.path).unwrap();
         assert!(forget_logins(&theirs).unwrap_err().contains("another Meccha"));
@@ -127,7 +127,7 @@ mod tests {
 
         // A throw-away profile on request, with the kept one left alone.
         keep_logins_in(None);
-        let private = prepare_profile(&ProfileMode::Temporary).unwrap();
+        let private = prepare_profile(&ProfileMode::Temporary, false).unwrap();
         assert!(private.owned && kept.path.join("Cookies").exists());
         std::fs::remove_dir_all(private.path).unwrap();
 

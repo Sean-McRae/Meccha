@@ -266,10 +266,10 @@ pub enum Block {
 /// all but the newest go at once (see [`attached_images`]). A dropped image
 /// becomes a line of text naming it, so the model can Read it again.
 pub const MAX_ATTACHED_IMAGES: usize = 3;
-/// How much the older ones may add. Every request uploads them again, which
-/// soon costs more than one re-read of the prompt after dropping them.
-const OLDER_IMAGE_TOKENS: usize = 6_000;
-const OLDER_IMAGE_BYTES: usize = 1024 * 1024;
+/// How much the older ones may add at most: a sixteenth of the window, and
+/// this much in a request. On a slow line the agent lets them go sooner, when
+/// that pays (see [`ProviderClient::older_pictures`]).
+const OLDER_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const OLDER_IMAGES: usize = 12;
 /// The pictures the work started with (the person's own, or the real thing
 /// it is held against) stay in sight to the end. Dropping one would also
@@ -358,8 +358,9 @@ fn attached_images(messages: &[Message], render: &shape::Render) -> Vec<bool> {
 }
 
 /// Drop the pixels of all but the newest images for good: for when the
-/// server reads the history again anyway.
-pub fn drop_older_images(messages: &mut [Message]) {
+/// server reads the history again anyway. Of those, only the last keeps its
+/// full size where the line has no room for more (`small` characters each).
+pub fn drop_older_images(messages: &mut [Message], small: usize) {
     let mut left = messages.iter().flat_map(|m| &m.content).filter(|b| matches!(b, Block::Image { .. })).count();
     for message in messages {
         let mut kept: Vec<Block> = Vec::with_capacity(message.content.len());
@@ -368,10 +369,15 @@ pub fn drop_older_images(messages: &mut [Message]) {
                 left -= 1;
                 if left >= MAX_ATTACHED_IMAGES {
                     if let Some(Block::ToolResult { content, .. }) = kept.last_mut() {
+                        // It said that the picture follows.
+                        *content = content.replace(crate::tools::fs_tools::IMAGE_ATTACHED, "");
                         content.push('\n');
                         content.push_str(&image_placeholder(source, true));
                         continue;
                     }
+                } else if left > 0 && matches!(kept.last(), Some(Block::ToolResult { .. })) {
+                    kept.push(crate::tools::picture::within(block, small));
+                    continue;
                 }
             }
             kept.push(block);
@@ -382,7 +388,7 @@ pub fn drop_older_images(messages: &mut [Message]) {
 
 fn image_placeholder(source: &str, images: bool) -> String {
     if images {
-        format!("[image {source} is no longer attached; Read it again to look at it]")
+        format!("[You saw the image {source} here when it was new; it is not sent along any more. Read it again if you need another look.]")
     } else {
         format!("[image {source} not shown: the model server does not accept images]")
     }
@@ -1213,6 +1219,23 @@ impl ProviderClient {
             let prompt = usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens;
             self.models.cache_after(&req.model, usage.cache_read_input_tokens as usize, prompt as usize);
         }
+        // What the server had to read, whether it kept it or not.
+        let read = response.usage.input_tokens + response.usage.cache_creation_input_tokens;
+        // The wait for a short new part is mostly the way there: it says how
+        // fast the server reads at least, not how fast.
+        let known = self.models.pending(&req.model).and_then(|seen| seen.prefill_tps);
+        let short = read < 4096;
+        // An answer that came in one piece hides how long it took to write;
+        // only a short one still says something of the way.
+        let told = total - wait >= Duration::from_millis(300) || response.usage.output_tokens <= 512;
+        if short && told && matches!(opts.lane, Lane::Main | Lane::Agent) {
+            let reading = known.map_or(0.0, |known| read as f64 / known);
+            let server = &self.config.base_url;
+            crate::tools::picture::waited(server, self.sent_bytes(req, resolved), (wait.as_secs_f64() - reading).max(0.0));
+            if let Some(rate) = crate::tools::picture::pace(server) {
+                self.models.observe(&req.model, |e| e.record_line(rate));
+            }
+        }
         if response.timings.is_none() {
             let end = std::time::Instant::now();
             let generation = first_token.and_then(|first| {
@@ -1221,7 +1244,7 @@ impl ProviderClient {
             });
             let prefill = first_token.and_then(|first| {
                 let secs = first.duration_since(started).as_secs_f64();
-                (response.usage.input_tokens >= 256 && secs >= 0.05).then(|| response.usage.input_tokens as f64 / secs)
+                (read >= 256 && secs >= 0.05).then(|| read as f64 / secs)
             });
             if generation.is_some() || prefill.is_some() {
                 response.timings = Some(Timings { generation_tps: generation, prefill_tps: prefill, from_server: false });
@@ -1229,11 +1252,40 @@ impl ProviderClient {
         }
         if let Some(t) = &response.timings {
             if matches!(opts.lane, Lane::Main | Lane::Agent) {
-                let (g, p) = (t.generation_tps, t.prefill_tps);
+                let (g, p) = (t.generation_tps, t.prefill_tps.filter(|p| t.from_server || !short || known.is_none_or(|known| *p > known)));
                 self.models.observe(&req.model, |e| e.record_rate(g, p));
             }
         }
         response
+    }
+
+    /// About how many bytes this request took.
+    fn sent_bytes(&self, req: &ChatRequest, resolved: &crate::models::Resolved) -> usize {
+        let render = shape::Render::from_profile(resolved, &self.models, self.images_allowed());
+        let sent = attached_images(&req.messages, &render).into_iter().zip(pictures(&req.messages)).filter(|(sent, _)| *sent);
+        sent_tokens(&req.system, &req.messages, &render, self.config.protocol) * 4 + sent.map(|(_, data)| data.len()).sum::<usize>()
+    }
+
+    /// Characters of the pictures every request carries that would go if the
+    /// history were rewritten now (see [`drop_older_images`]).
+    pub fn older_pictures(&self, model: &str, messages: &[Message]) -> usize {
+        let render = shape::Render::from_profile(&self.models.resolve(model), &self.models, self.images_allowed());
+        let mut sent = attached_images(messages, &render).into_iter();
+        let mut left = pictures(messages).count();
+        let mut saved = 0;
+        for message in messages {
+            let mut before: Option<&Block> = None;
+            for block in &message.content {
+                if let Block::Image { data, .. } = block {
+                    left -= 1;
+                    if sent.next().unwrap_or(false) && left >= MAX_ATTACHED_IMAGES && matches!(before, Some(Block::ToolResult { .. })) {
+                        saved += data.len();
+                    }
+                }
+                before = Some(block);
+            }
+        }
+        saved
     }
 
     /// The pictures that go out with this request as things stand.
@@ -1382,6 +1434,7 @@ impl ProviderClient {
             let response = post(headers.clone()).body(measured).send().await.map_err(failed)?;
             if let Some(rate) = pace.get() {
                 crate::tools::picture::line(&self.config.base_url, rate);
+                let rate = crate::tools::picture::pace(&self.config.base_url).unwrap_or(rate);
                 self.models.observe(model, |e| e.record_line(rate));
             }
             response
@@ -2012,7 +2065,7 @@ fn sent_tokens(system: &str, messages: &[Message], render: &shape::Render, proto
                 }
                 Block::Thinking { .. } if !keep => 0,
                 Block::Thinking { thinking, signature, field, raw } => match protocol {
-                    Protocol::Anthropic if signature.as_ref().map_or(render.replay_unsigned, |sig| !stays_out(sig, render, &shared)) => thinking.len(),
+                    Protocol::Anthropic if !stays_out(signature.as_deref(), render, &shared) => thinking.len(),
                     Protocol::Anthropic => 0,
                     Protocol::Openai => match field.as_deref().or(render.default_field.as_deref()).unwrap_or("reasoning_content") {
                         f if render.blocked_fields.iter().any(|b| b == f) => 0,
@@ -2055,8 +2108,12 @@ fn shared_signatures(messages: &[Message]) -> std::collections::HashSet<&str> {
 /// now. One the server refused is remembered as it is.
 const MOVED: &str = "moved ";
 
+/// Remembered of a server that refused a thought without a signature.
+const UNSIGNED: &str = "";
+
 /// Whether the thought with this signature stays out of the request.
-fn stays_out(signature: &str, render: &shape::Render, shared: &std::collections::HashSet<&str>) -> bool {
+fn stays_out(signature: Option<&str>, render: &shape::Render, shared: &std::collections::HashSet<&str>) -> bool {
+    let Some(signature) = signature else { return !render.replay_unsigned || render.stale_thinking.contains(UNSIGNED) };
     render.stale_thinking.contains(signature) || !shared.contains(signature) && render.stale_thinking.contains(&format!("{MOVED}{signature}"))
 }
 
@@ -2107,7 +2164,7 @@ impl ProviderClient {
                 _ => false,
             }
         });
-        points_at_thinking && self.models.drop_thinking(req.messages.iter().flat_map(|m| signatures(&m.content)).map(str::to_string).collect())
+        points_at_thinking && self.models.drop_thinking(req.messages.iter().flat_map(|m| signatures(&m.content)).chain([UNSIGNED]).map(str::to_string).collect())
     }
 
     /// A signature holds for exactly what came before it: the system
@@ -2246,11 +2303,11 @@ fn anthropic_messages_with(messages: &[Message], render: &shape::Render, _fields
                 Block::Thinking { field: Some(field), raw: Some(Value::String(raw)), .. } if field == think::INLINE_FIELD => {
                     inline.push_str(raw);
                 }
-                Block::Thinking { signature: Some(sig), thinking, .. } if keep_thinking && !stays_out(sig, render, &shared) => {
+                Block::Thinking { signature: Some(sig), thinking, .. } if keep_thinking && !stays_out(Some(sig.as_str()), render, &shared) => {
                     flush(&mut inline, &mut content);
                     content.push(json!({"type": "thinking", "thinking": thinking, "signature": sig}));
                 }
-                Block::Thinking { signature: None, thinking, .. } if keep_thinking && render.replay_unsigned => {
+                Block::Thinking { signature: None, thinking, .. } if keep_thinking && !stays_out(None, render, &shared) => {
                     flush(&mut inline, &mut content);
                     content.push(json!({"type": "thinking", "thinking": thinking}));
                 }
@@ -2948,16 +3005,16 @@ mod tests {
         }
         // The history is read again anyway: only the newest stay.
         let mut rewritten = read(6);
-        drop_older_images(&mut rewritten);
+        drop_older_images(&mut rewritten, usize::MAX);
         assert_eq!(pictures(&rewritten).count(), MAX_ATTACHED_IMAGES);
-        assert!(matches!(&rewritten[1].content[..], [Block::ToolResult { content, .. }] if content.contains("r0.png is no longer attached")));
+        assert!(matches!(&rewritten[1].content[..], [Block::ToolResult { content, .. }] if content.contains("r0.png here when it was new")));
 
         let messages = read(MAX_ATTACHED_IMAGES + OLDER_IMAGES + 1);
         let converted = anthropic_messages(&messages, false, true);
         let oldest = &converted[1]["content"][0];
         assert_eq!(oldest["type"], "tool_result");
         assert_eq!(oldest["content"][0]["text"], "r0.png: PNG image");
-        assert!(oldest["content"][1]["text"].as_str().unwrap().contains("r0.png is no longer attached"), "{oldest}");
+        assert!(oldest["content"][1]["text"].as_str().unwrap().contains("r0.png here when it was new"), "{oldest}");
         let newest = &converted[converted.len() - 1]["content"][0];
         assert_eq!(newest["content"][1]["type"], "image");
         assert_eq!(newest["content"][1]["source"]["data"], "AAAA");
@@ -3113,6 +3170,36 @@ mod tests {
     }
 
     #[test]
+    fn when_the_history_is_rewritten_the_newest_picture_stays_full_and_the_far_ones_leave_their_path() {
+        let grain = image::RgbImage::from_fn(640, 400, |x, y| {
+            let n = (x + 640 * y).wrapping_mul(0x85eb_ca6b) >> 11;
+            image::Rgb([(n % 200) as u8, (n / 7 % 200) as u8, (x / 4) as u8])
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        grain.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::tools::fs_tools::base64(&png.into_inner());
+        let mut messages: Vec<Message> = (0..6).flat_map(|i| read_with_image(&format!("t{i}"), &format!("/w/r{i}.png"))).collect();
+        messages.insert(0, Message::user_blocks(vec![Block::Text { text: "like this".into() }, image("goal.png")]));
+        for block in messages.iter_mut().flat_map(|m| &mut m.content) {
+            if let Block::Image { data: d, width, height, .. } = block {
+                (*d, *width, *height) = (data.clone(), 640, 400);
+            }
+        }
+        let small = 40 * 1024;
+        let client = mock_client("http://127.0.0.1:9");
+        let saved = client.older_pictures("m", &messages);
+        let length = |messages: &[Message]| pictures(messages).map(str::len).sum::<usize>();
+        let before = length(&messages);
+        drop_older_images(&mut messages, small);
+        let sizes: Vec<usize> = pictures(&messages).map(str::len).collect();
+        assert_eq!((sizes.len(), sizes[0], sizes[3]), (4, data.len(), data.len()), "the opening one and the newest as they were");
+        assert!(sizes[1] <= small && sizes[2] <= small, "{sizes:?}");
+        assert!(matches!(&messages[2].content[..], [Block::ToolResult { content, .. }] if content.contains("/w/r0.png here when it was new")));
+        assert!(before - length(&messages) >= saved && saved >= 3 * data.len(), "{saved}");
+        assert_eq!(client.older_pictures("m", &messages), 0, "nothing left to gain");
+    }
+
+    #[test]
     fn a_failed_result_with_a_picture_says_so_in_words() {
         let mut messages = with_pictures(&["a"]).messages;
         for block in messages.iter_mut().flat_map(|m| &mut m.content) {
@@ -3243,9 +3330,10 @@ mod tests {
 
     #[tokio::test]
     async fn every_thought_goes_back_whatever_the_server_signs_it_with() {
-        for how in ["the same on every thought", "its own"] {
+        for how in ["the same on every thought", "none", "its own"] {
             let own: Vec<String> = (0..12).map(|i| format!("signature-{i}")).collect();
             let signature = |i: usize| match how {
+                "none" => None,
                 "its own" => Some(own[i].as_str()),
                 _ => Some("house"),
             };
@@ -3266,6 +3354,17 @@ mod tests {
     #[tokio::test]
     async fn a_signature_shared_by_thoughts_says_nothing_of_where_they_stood_but_a_refusal_counts() {
         let refused = Reply::Status { code: 400, headers: vec![], body: json!({"type": "error", "error": {"type": "invalid_request_error", "message": "messages.1.content.0: Invalid `signature` in `thinking` block"}}).to_string() };
+        // What was sent so far goes, also what bears no signature.
+        let plain = MockServer::start(vec![thinks("thought-0;", None), refused.clone(), thinks("thought-1;", None)]).await;
+        let client = mock_client(&plain.url);
+        let mut request = req();
+        request.messages = vec![Message::user_text("hi")];
+        for _ in 0..2 {
+            let reply = client.complete(&request).await.unwrap();
+            request.messages.extend([Message::assistant_blocks(reply.content), Message::user_text("next")]);
+        }
+        assert_eq!(plain.bodies.lock().unwrap().iter().map(|b| b.to_string().contains("thought-0;")).collect::<Vec<_>>(), [false, true, false]);
+
         let mut replies: Vec<Reply> = (0..3).map(|i| thinks(&format!("thought-{i};"), Some("house"))).collect();
         replies.extend([refused, thinks("thought-3;", Some("house"))]);
         let server = MockServer::start(replies).await;

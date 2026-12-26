@@ -2040,7 +2040,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "WebSearch",
-            "Search the public web: results from several engines, merged and ranked (first-party docs, registries, project repos, papers and public bodies first), with title, URL, snippet, engine and date. Package questions also get the registry's facts (latest version, docs, repo, the version this project locks). Recent identical searches are answered from the research cache. Use short, broad queries first, then narrow, in the words a page on the subject would use. Follow up with WebFetch to read a result. Use allowed_domains or blocked_domains to scope results (not both). With pictures, you also see what the pages show: when how something looks matters, look.",
+            "Search the whole web: ordinary search pages in a browser of its own, search services and open archives; the first usable list, with title, URL, snippet and date. A site named in allowed_domains (youtube.com, github.com, any other) is searched itself. Package questions also get the registry's facts (latest version, docs, repo, the version this project locks). Recent identical searches are answered from the research cache. Use short, broad queries first, then narrow, in the words a page on the subject would use. Follow up with WebFetch to read a result. Use allowed_domains or blocked_domains to scope results (not both). With pictures, you also see what the pages show: when how something looks matters, look.",
             json!({
                 "type": "object",
                 "properties": {

@@ -18,6 +18,8 @@ pub enum Reply {
     Tool { name: String, input: Value },
     /// A tool call whose arguments stop partway: the output limit was hit.
     CutOffTool { name: String, partial_json: String },
+    /// A text that stops partway: the output limit was hit.
+    CutOffText(String),
     /// Nothing but signed thought, its text not shown, up to the output limit.
     Thought { signature: String },
     /// An HTTP error status with extra headers and a body.
@@ -341,6 +343,7 @@ impl MockServer {
                     let out = match reply {
                         Reply::Text(text) => format!("{sse_head}{}", text_events(&text, true)),
                         Reply::Tool { name, input } => format!("{sse_head}{}", tool_events(&name, &input, n)),
+                        Reply::CutOffText(text) => format!("{sse_head}{}", text_events(&text, true).replace("end_turn", "max_tokens")),
                         Reply::Thought { signature } => format!("{sse_head}{}", thought_events(&signature)),
                         Reply::CutOffTool { name, partial_json } => {
                             format!("{sse_head}{}", partial_tool_events(&name, &partial_json, "max_tokens", n))

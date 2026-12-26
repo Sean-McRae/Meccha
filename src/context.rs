@@ -1692,7 +1692,6 @@ pub struct PromptContext<'a> {
     pub model: &'a str,
     pub base_system_prompt: Option<&'a str>,
     pub append_system_prompt: Option<&'a str>,
-    pub auto_verify: bool,
     pub memory_extra: Option<&'a str>,
 }
 
@@ -1843,9 +1842,6 @@ For work that spans sessions, keep concise notes and decisions in files (docs/ o
     // <environment> snapshot attached to the first prompt.
     out.push_str("- The current date and the live mission/task state arrive in <turn_context> blocks when they change (the latest counts); a one-time <environment> snapshot (git status, project manifests, likely build and test commands) is attached to the first prompt.\n");
 
-    if ctx.auto_verify {
-        out.push_str("\n# Automatic review\nIn a git repository, when you finish a turn that changed two or more files, Meccha runs a read-only code-reviewer subagent on the changes and adds its findings to your context. Fix the real findings; skip mistaken ones.\n");
-    }
 
     if !ctx.loaded.agents.is_empty() {
         out.push_str("\n# Available subagents (Agent tool)\n");
@@ -2098,7 +2094,6 @@ mod tests {
             model: "test",
             base_system_prompt: None,
             append_system_prompt: None,
-            auto_verify: true,
             memory_extra: None,
         });
         assert!(prompt.contains("# Intent\n"));
@@ -2125,7 +2120,6 @@ mod tests {
             model: "m",
             base_system_prompt: None,
             append_system_prompt: None,
-            auto_verify: false,
             memory_extra: None,
         });
         (loaded, prompt)
@@ -2352,7 +2346,6 @@ mod tests {
                 model: "m",
                 base_system_prompt: None,
                 append_system_prompt: None,
-                auto_verify: false,
                 memory_extra: None,
             })
         };
@@ -2441,7 +2434,7 @@ mod tests {
             trust: Some(true),
         });
         let list = move |loaded: &LoadedContext, title: &str| {
-            let prompt = build_system_prompt(&PromptContext { loaded, cwd: dir, model: "m", base_system_prompt: None, append_system_prompt: None, auto_verify: false, memory_extra: None });
+            let prompt = build_system_prompt(&PromptContext { loaded, cwd: dir, model: "m", base_system_prompt: None, append_system_prompt: None, memory_extra: None });
             prompt.split(title).nth(1).unwrap_or("").split("\n# ").next().unwrap_or("").to_string()
         };
         (loaded, list)

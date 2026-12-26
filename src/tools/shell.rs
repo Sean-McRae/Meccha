@@ -354,7 +354,7 @@ fn format_process_output(
             // Too big to hold: the raw streams stay on disk.
             for stream in kept {
                 text.push_str(&format!(
-                    "\n\n[{} was {}, too large to read back whole; the middle is not shown. The full {} is saved to {}: Grep it, Read it with offset/limit, or `tail -n 200` it]",
+                    "\n\n[Meccha: {} was {}, too large to read back whole; the middle is not shown. The full {} is saved to {}: Grep it, Read it with offset/limit, or `tail -n 200` it]",
                     stream.name,
                     human_bytes(stream.bytes),
                     stream.name,
@@ -363,7 +363,7 @@ fn format_process_output(
             }
         } else if let Some(path) = save_full_output(ctx, &joined) {
             text.push_str(&format!(
-                "\n\n[output cut: showing lines 1–{} and {}–{} of {} ({} chars). The full output is saved to {}: Read(file_path=\"{}\", offset={}) shows the omitted lines, or Grep it]",
+                "\n\n[Meccha: output cut: showing lines 1–{} and {}–{} of {} ({} chars). The full output is saved to {}: Read(file_path=\"{}\", offset={}) shows the omitted lines, or Grep it]",
                 thousands(preview.head_lines),
                 thousands(preview.tail_from + 1),
                 thousands(preview.total_lines),
@@ -375,7 +375,7 @@ fn format_process_output(
             ));
         } else {
             text.push_str(&format!(
-                "\n\n[output cut: showing lines 1–{} and {}–{} of {}; re-run the command with its output narrowed (| grep PATTERN, | head -n N, | tail -n N) to see the rest]",
+                "\n\n[Meccha: output cut: showing lines 1–{} and {}–{} of {}; re-run the command with its output narrowed (| grep PATTERN, | head -n N, | tail -n N) to see the rest]",
                 thousands(preview.head_lines),
                 thousands(preview.tail_from + 1),
                 thousands(preview.total_lines),
@@ -1151,15 +1151,15 @@ mod tests {
         assert!(out.output.contains("[… lines "), "{}", out.output);
         assert!(out.output.contains("\n1000000\n"), "the tail is kept");
         // stdout was too large to read back whole: the raw file is kept and named.
-        let footer = out.output.lines().find(|l| l.starts_with("[stdout was ")).expect("footer");
+        let footer = out.output.lines().find(|l| l.starts_with("[Meccha: stdout was ")).expect("footer");
         assert!(footer.contains("too large to read back whole") && footer.contains("Grep it, Read it with offset/limit"), "{footer}");
         let kept = footer.split("saved to ").nth(1).unwrap().split(':').next().unwrap();
         assert_eq!(std::fs::metadata(kept).unwrap().len(), 6_888_896);
         assert!(out.output.trim_end().ends_with("Exit code: 0"));
         // Large but readable output: a line-exact footer with the next offset.
         let mid = execute_tool(&ctx, "Bash", &json!({"command": "seq 1 20000"})).await;
-        let footer = mid.output.lines().find(|l| l.starts_with("[output cut: showing lines 1–")).expect("footer");
-        let head: usize = footer["[output cut: showing lines 1–".len()..].split(' ').next().unwrap().replace(',', "").parse().unwrap();
+        let footer = mid.output.lines().find(|l| l.starts_with("[Meccha: output cut: showing lines 1–")).expect("footer");
+        let head: usize = footer["[Meccha: output cut: showing lines 1–".len()..].split(' ').next().unwrap().replace(',', "").parse().unwrap();
         assert!(footer.contains(&format!("offset={})", head + 1)) && footer.contains("of 20,001"), "{footer}");
         let saved = footer.split("saved to ").nth(1).unwrap().split(':').next().unwrap();
         let text = std::fs::read_to_string(saved).unwrap();

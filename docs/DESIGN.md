@@ -1414,15 +1414,15 @@ Just in time: rules with a `paths:` frontmatter no longer load at
 startup; they, and `MECCHA.md`/`AGENTS.md` in subdirectories below the
 working directory, are appended to the first tool result that touches a
 matching file (Read/Write/Edit paths, Grep/Glob paths, existing paths in a
-Bash command) as `[Instructions for src/db/ (src/db/MECCHA.md) — loaded
+Bash command) as `[Meccha: Instructions for src/db/ (src/db/MECCHA.md), loaded
 because you touched src/db/pool.rs]`, once per agent session, and are
 re-attached after compaction. Opening a file a note lists in `sources:`
-adds `memory: notes/auth.md covers this file (Read it if it matters
-here)` with its flags, once. A failed command whose error signature (last
+adds `[Meccha: notes/auth.md covers this file; Read it if it matters
+here]` with its flags, once. A failed command whose error signature (last
 error lines, paths cut to file names, numbers and hex masked) matches an
 earlier failure that was resolved adds one factual line, once per error
-per session: `Seen before: ep:a1b2c3d4-7 failed the same way (2026-11-02);
-it passed after ep:a1b2c3d4-9: $ cargo build --release`, or the dead end
+per session: `[Meccha: seen before: ep:a1b2c3d4-7 failed the same way (2026-11-02);
+it passed after ep:a1b2c3d4-9: $ cargo build --release]`, or the dead end
 that cites it. Near matches use shingle similarity at
 `memory.recallSimilarity` (0.8). It states what the log shows and never
 advises.
@@ -1610,12 +1610,19 @@ tool result tells the model exactly how to get more.
   web and MCP calls; never subagent reports, answers, skills or a running
   task's report) older than both the verbatim tail (a fifth of the window)
   and the newest `memory.maskKeepToolUses` (3) calls, and at least 600
-  characters long, become `[Output cleared to save context:
-  Bash(command="cargo test") returned 12,345 chars over 310 lines.
+  characters long, become `[Meccha: output cleared to save context:
+  Bash(command="cargo test") returned 12,345 chars over 310 lines. …
   History(action="show", id="call:toolu_…") shows exactly what it
-  returned; run it again only for the current state]` (file tools: Read
-  the file again for its current text, or History for what it showed
-  then). A pass must free at least `memory.maskMinFreeTokens` (default
+  returned; run it again only for the current state]`. Every note Meccha puts
+  into a result opens with `[Meccha:`. Nothing in the prompt vouches for
+  that opening: a page, a file or a command can print it too, and it stays
+  part of that result. The note says that what was
+  written from the output stands, and
+  keeps up to three lines as proof: those that share their rarest words
+  with what the model said or wrote afterwards. Without them a small window
+  read every file two or three times and called its own work unchecked. The
+  text for whoever writes a summary is cut the same way, only as far as the
+  room asks for, and says so where it is cut. A pass must free at least `memory.maskMinFreeTokens` (default
   max(5% of the window, min(4,000, 10%))) or it is not made, so the cache
   is not broken for a little room. If it brings the request under 60% of
   the window, nothing is summarized (`Context trimmed · cleared N old tool
@@ -1632,7 +1639,8 @@ tool result tells the model exactly how to get more.
   it is used when it fits the window with room for the reply, otherwise
   the transcript is flattened as before. Tiers terminate: a reply that
   calls tools or a rejected request falls back to the flattened request,
-  an empty or over-budget summary is retried once as terse bullets
+  an empty, over-budget or cut-off summary (thinking counts as output, so
+  the reply gets the room the window has left) is retried once as terse bullets
   (budget half the summarized characters, 1,500–24,000), and a still-long
   one is cut with `[summary cut to fit; the full history is in the session
   log]`. The summary starts with a harness-written `## History` section
@@ -1643,11 +1651,11 @@ tool result tells the model exactly how to get more.
   invoked, instructions loaded on demand and a small code map are attached
   once in `<rehydrated_context>`, within 40% of the window.
 - **Truncation footers.** Cut-off output always ends with what was shown
-  and the exact next call: `[showing lines 1–400 of 2,310; use offset=401
-  to continue]` (Read), `[showing matching lines 1–200 of 3,140; use
+  and the exact next call: `[Meccha: showing lines 1–400 of 2,310; use offset=401
+  to continue]` (Read), `[Meccha: showing matching lines 1–200 of 3,140; use
   offset=200 for the next page, or narrow it with path, glob or type]`
-  (Grep), `[showing paths 1–500 of 620 (sorted); use offset=500 …]`
-  (Glob, which now takes `offset`), `[output cut: showing lines 1–290 and
+  (Grep), `[Meccha: showing paths 1–500 of 620 (sorted); use offset=500 …]`
+  (Glob, which now takes `offset`), `[Meccha: output cut: showing lines 1–290 and
   19,901–20,001 of 20,001 … Read(file_path="…", offset=291) shows the
   omitted lines, or Grep it]` (Bash and spilled outputs). Read, Grep and
   Glob stop at whole lines within the window's inline limit, so their

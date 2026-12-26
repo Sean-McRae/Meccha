@@ -297,6 +297,9 @@ const MASK_TARGET_PERCENT: usize = 60;
 /// Said once, when the window is filling up: what is written down stays.
 const OUTPUTS_GO_SOON: &str = "\n\nRoom: this conversation is close to full, and the older tool outputs in it are cleared next. Whatever you found in them and still need stays only if you write it down now: finished parts into their file, the rest as notes.";
 
+/// In place of a file that no longer fits beside the others of its batch.
+const NO_ROOM_LEFT: &str = "[Meccha: not shown, and not read yet: the other results of this reply take the room there is. Write down what you need from those first, then read this one.]";
+
 pub struct Agent {
     pub runtime: Arc<Runtime>,
     pub state: Arc<AppState>,
@@ -354,8 +357,13 @@ pub struct Agent {
     finished_results: std::sync::Mutex<Vec<Block>>,
     /// Characters the results of the running batch may still add.
     room: std::sync::atomic::AtomicUsize,
+    /// A result of this batch has been shown.
+    shown: std::sync::atomic::AtomicBool,
     /// The next trimming is near and old tool outputs go with it.
     outputs_go_soon: bool,
+    /// Seconds the older pictures have taken on the line since the history
+    /// was last rewritten.
+    carried: f64,
     /// The visible text of the reply being streamed. An interrupt stores it,
     /// so "continue" and "the second one" refer to something.
     streamed_reply: Arc<std::sync::Mutex<String>>,
@@ -961,7 +969,9 @@ impl Agent {
             readings: Default::default(),
             finished_results: std::sync::Mutex::new(Vec::new()),
             room: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            shown: Default::default(),
             outputs_go_soon: false,
+            carried: 0.0,
             streamed_reply: Default::default(),
             last_word: None,
             state_notice: None,
@@ -1143,10 +1153,35 @@ impl Agent {
     fn history_rewritten(&mut self) {
         self.live.forget();
         self.outputs_go_soon = false;
-        crate::provider::drop_older_images(&mut self.messages);
+        self.carried = 0.0;
+        crate::provider::drop_older_images(&mut self.messages, Self::small_picture());
         self.runtime.provider.drop_older_reasoning(&self.model, &mut self.messages);
         self.listed_tools = self.state.loaded_tools.lock().unwrap().clone();
         self.late_listed = None;
+    }
+
+    /// Room for a picture that is no longer the newest.
+    fn small_picture() -> usize {
+        crate::tools::picture::room() / 2
+    }
+
+    /// Every request carries the pictures of the whole history again. Once
+    /// the older ones have taken as long on the way as it costs to let them
+    /// go, they go, all in one step: the server reads the prompt anew, and
+    /// each of them may be wanted once more.
+    fn weigh_older_pictures(&mut self) {
+        if let (Some(line), Some(reading)) = (crate::tools::picture::pace(&self.runtime.provider.config.base_url), self.reading_speed()) {
+            self.weigh_pictures_at(line, reading);
+        }
+    }
+
+    fn weigh_pictures_at(&mut self, line: f64, reading: f64) {
+        let older = self.runtime.provider.older_pictures(&self.model, &self.messages) as f64 / line;
+        self.carried += older;
+        if older > 0.0 && self.carried >= older + self.estimate_request_tokens() as f64 / reading {
+            self.history_rewritten();
+            self.save_rewritten_history();
+        }
     }
 
     pub fn persist_harness_state(&self) -> Result<()> {
@@ -1733,6 +1768,7 @@ impl Agent {
     async fn maybe_compact(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> Result<()> {
         let mut context_window = self.window().max(8_000);
         self.mask_if_cache_cold(tx, context_window);
+        self.weigh_older_pictures();
         let estimated = self.estimate_request_tokens();
         // About to give up context: ask the server first whether its window
         // is still the one planned for.
@@ -1927,8 +1963,10 @@ impl Agent {
         let log = self.history_log();
         let coverage = log.as_ref().and_then(|log| crate::memory::history::coverage_of(log, &prefix));
         let session8 = crate::memory::history::session8(&self.session_id);
-        let max_chars = (context_window * 3).min(600_000);
-        let transcript = cmp::transcript(&prefix, max_chars);
+        // As much as one request takes beside its instruction and the answer.
+        let room = (context_window * 9 / 10).saturating_sub(6_500) as f64 * 4.0 / self.runtime.provider.models.token_ratio(&self.model).max(0.5);
+        let max_chars = (room as usize).clamp(6_000, 600_000);
+        let transcript = cmp::transcript(&self.messages, split, max_chars);
         // Keep what is about to be summarized in the episode log first: a
         // pointer and a digest when the log holds the bytes, else the text.
         match &coverage {
@@ -2067,9 +2105,10 @@ impl Agent {
     /// the server reads the prefix from its prompt cache; when that reply
     /// calls a tool or the request fails, the flattened `transcript`
     /// instead, on a side slot (to the small model when one is configured,
-    /// which then takes every summary). A reply that is empty or longer
-    /// than `budget` characters is retried once as terse bullets at half
-    /// the length; if that is still too long it is cut deterministically.
+    /// which then takes every summary). A reply that is empty, longer
+    /// than `budget` characters or stopped by the output limit is retried
+    /// once as terse bullets at half the length; if that is still too long
+    /// it is cut deterministically, and says so.
     /// After an overflow the oversized history is not sent again. `Err`
     /// only when no model text came back at all.
     /// With `rules` (the question of `crate::rules`) the model also names what
@@ -2094,7 +2133,7 @@ impl Agent {
         let mut too_long: Option<String> = None;
         for tier in [cmp::Tier::Detailed, cmp::Tier::Bullets] {
             loop {
-                let request = if shared {
+                let mut request = if shared {
                     let tools = self.tool_definitions();
                     let mut messages = self.live.replay(&self.messages[..split.min(self.messages.len())]);
                     self.wrap_loaded(&mut messages, &tools);
@@ -2132,6 +2171,8 @@ impl Agent {
                         temperature: None,
                     }
                 };
+                let input = if shared { size } else { (provider.estimate_sent(&request.model, &request.system, &request.messages) as f64 * provider.models.token_ratio(&request.model)) as usize };
+                request.max_tokens = cmp::summary_reply_tokens(window, input, self.runtime.max_tokens);
                 let options = if shared { crate::models::side::shared_options() } else { crate::models::side::separate_options(None) };
                 match self.runtime.provider.stream_with_options(&request, options, &|_| {}, &|_| {}).await {
                     Ok(response) => {
@@ -2156,6 +2197,9 @@ impl Agent {
                         };
                         if text.is_empty() {
                             reason = "the summary came back empty".to_string();
+                        } else if response.stop_reason == "max_tokens" {
+                            reason = "the summary was cut off at the output limit".to_string();
+                            too_long = Some(cmp::cut_summary(&text));
                         } else if text.chars().count() > budget {
                             reason = "the summary was longer than its budget".to_string();
                             too_long = Some(text);
@@ -2968,7 +3012,12 @@ impl Agent {
         let asked = prepared.name == "Read" && prepared.input.get("limit").is_some();
         let most = if asked { self.runtime.asked_output_limit() } else { self.runtime.inline_output_limit() };
         let limit = most.min(room.max(2_000));
-        if outcome.output.len() > limit {
+        // Half a file takes room and is read a second time all the same: it
+        // waits until there is room for it. One result always comes.
+        let waits = prepared.name == "Read" && !outcome.is_error && room < most && outcome.output.len() > limit;
+        if waits && self.shown.load(Ordering::SeqCst) {
+            outcome.output = NO_ROOM_LEFT.to_string();
+        } else if outcome.output.len() > limit {
             match crate::compaction::spill_tool_output(&self.session_dir, &prepared.name, &outcome.output, limit) {
                 Some((preview, _)) => outcome.output = preview,
                 None if outcome.output.chars().count() > limit => {
@@ -2977,6 +3026,7 @@ impl Agent {
                 None => {}
             }
         }
+        self.shown.store(true, Ordering::SeqCst);
         self.room.store(room.saturating_sub(outcome.output.len()), Ordering::SeqCst);
         self.emit_tx(
             tx,
@@ -3277,6 +3327,7 @@ impl Agent {
         self.finished_results.lock().unwrap().clear();
         let room = if tool_uses.len() > 1 { (self.window().max(8_000) * 4 / 5).saturating_sub(self.estimate_request_tokens()) * 3 } else { usize::MAX };
         self.room.store(room, Ordering::SeqCst);
+        self.shown.store(false, Ordering::SeqCst);
         let mut result_blocks = Vec::with_capacity(tool_uses.len());
         let mut rest = tool_uses;
         while !rest.is_empty() {
@@ -6961,6 +7012,35 @@ pub(crate) mod tests {
         }
     }
 
+    /// Bytes a second and tokens a second decide when the older pictures go:
+    /// never where they cost nothing, in few steps where they cost much.
+    #[tokio::test]
+    async fn older_pictures_go_once_they_cost_as_much_as_a_new_reading() {
+        let rewrites = |line: f64| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut agent = mock_agent(dir.path(), "http://127.0.0.1:9", 500_000);
+            agent.messages.push(Message::user_text("x".repeat(40_000)));
+            let (mut rewrites, mut sent) = (0, 0);
+            for i in 0..12 {
+                let id = format!("t{i}");
+                agent.messages.push(Message::assistant_blocks(vec![Block::ToolUse { id: id.clone(), name: "Read".into(), input: json!({}) }]));
+                agent.messages.push(Message::user_blocks(vec![
+                    Block::ToolResult { tool_use_id: id, content: "shot".into(), is_error: false },
+                    Block::Image { media_type: "image/jpeg".into(), data: "A".repeat(150_000), source: format!("/w/{i}.jpg"), width: 100, height: 100 },
+                ]));
+                let before = agent.messages.len();
+                agent.weigh_pictures_at(line, 2_000.0);
+                assert_eq!(agent.messages.len(), before);
+                let now = serde_json::to_string(&agent.messages).unwrap().len();
+                rewrites += usize::from(now < sent);
+                sent = now;
+            }
+            rewrites
+        };
+        let slow = rewrites(60e3);
+        assert!(rewrites(50e6) == 0 && (1..=4).contains(&slow), "{slow} in twelve steps");
+    }
+
     #[test]
     fn the_reviewer_sees_the_commands_that_worked() {
         let call = |id: &str, command: &str| Block::ToolUse {
@@ -7165,13 +7245,12 @@ pub(crate) mod tests {
             model: "test",
             base_system_prompt: None,
             append_system_prompt: None,
-            auto_verify: true,
             memory_extra: None,
         });
         let (plan, prompt) = crate::models::session::fit(agent.runtime.plan.profile.clone(), 8_000, 1.0, &real, &crate::tools::builtin_tool_defs(), &crate::tools::registry::ToolSettings::default().resolve("test"));
         assert_eq!(plan.tier.name(), "minimal");
         assert!(plan.tier.prefix_tokens <= 8_000 / 4, "{:?}", plan.tier.measured);
-        assert!(prompt.contains("# How to work") && !prompt.contains("# Durable memory") && !prompt.contains("# Automatic review"));
+        assert!(prompt.contains("# How to work") && !prompt.contains("# Durable memory"));
     }
 
     /// The Browser is heavy: the tiers a small window gets leave it to
@@ -8400,7 +8479,11 @@ pub(crate) mod tests {
     async fn reasoning_that_is_not_sent_neither_fills_nor_shrinks_the_window() {
         let dir = tempfile::tempdir().unwrap();
         let server = MockServer::start(vec![Reply::Text("fine".into())]).await;
-        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        let mut agent = agent_with(dir.path(), &server.url, 100_000, |rt| {
+            let mut config = rt.provider.config.clone();
+            config.profile = Some(json!({"reasoning": {"replay_unsigned": false}}));
+            rt.provider = ProviderClient::new(config).unwrap();
+        });
         agent.messages = (0..12)
             .flat_map(|i| {
                 let thinking = Block::Thinking { thinking: "weighing it up ".repeat(4_000), signature: None, field: None, raw: None };

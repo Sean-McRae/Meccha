@@ -22,6 +22,14 @@ const SMOOTH: usize = 32 * 1024;
 
 /// Bytes a second to each model server, as large requests went out.
 static LINES: Mutex<Vec<(String, f64)>> = Mutex::new(Vec::new());
+/// How long the first word took for so many bytes, per model server.
+static WAITS: Mutex<Vec<(String, Vec<(f64, f64)>)>> = Mutex::new(Vec::new());
+/// Bytes a second as those waits, or an earlier session, tell them.
+static SLOW: Mutex<Vec<(String, f64)>> = Mutex::new(Vec::new());
+/// Requests looked at for that, and how far apart in size they must lie.
+const LOOKED_AT: usize = 24;
+const APART: f64 = 256.0 * 1024.0;
+
 /// Characters of base64 text a picture has room for on the slowest and on
 /// the fastest line.
 const LEAST: usize = 96 * 1024;
@@ -40,18 +48,70 @@ pub fn line(server: &str, rate: f64) {
     }
 }
 
+/// The first word of an answer took `seconds` after `bytes` had been sent.
+/// Behind a relay or a gateway on this machine an upload seems to be gone at
+/// once: how much longer larger requests wait tells the pace of the whole way.
+pub fn waited(server: &str, bytes: usize, seconds: f64) {
+    if cfg!(test) {
+        return;
+    }
+    let seen = {
+        let mut all = WAITS.lock().unwrap();
+        let at = all.iter().position(|(s, _)| s == server).unwrap_or_else(|| {
+            all.push((server.to_string(), Vec::new()));
+            all.len() - 1
+        });
+        let waits = &mut all[at].1;
+        if waits.len() == LOOKED_AT {
+            waits.remove(0);
+        }
+        waits.push((bytes as f64, seconds));
+        pace_of(waits)
+    };
+    if let Some(pace) = seen {
+        let mut slow = SLOW.lock().unwrap();
+        slow.retain(|(s, _)| s != server);
+        slow.extend(pace.map(|rate| (server.to_string(), rate)));
+    }
+}
+
+/// Bytes a second from (bytes, seconds): the slope of a line through them,
+/// when it stands out clearly from how much the waits differ anyway. `None`
+/// while there is too little to tell by.
+fn pace_of(waits: &[(f64, f64)]) -> Option<Option<f64>> {
+    let n = waits.len() as f64;
+    let (least, most) = waits.iter().fold((f64::MAX, 0.0_f64), |(a, b), w| (a.min(w.0), b.max(w.0)));
+    if waits.len() < 5 || most - least < APART {
+        return None;
+    }
+    let (x, y) = waits.iter().fold((0.0, 0.0), |sum, w| (sum.0 + w.0 / n, sum.1 + w.1 / n));
+    let spread: f64 = waits.iter().map(|w| (w.0 - x).powi(2)).sum();
+    let slope = waits.iter().map(|w| (w.0 - x) * (w.1 - y)).sum::<f64>() / spread;
+    let off: f64 = waits.iter().map(|w| (w.1 - y - slope * (w.0 - x)).powi(2)).sum();
+    Some((slope > 3.0 * (off / (n - 2.0) / spread).sqrt()).then(|| 1.0 / slope))
+}
+
 /// The pace an earlier session saw, until this one has its own.
 pub fn line_was(server: &str, rate: f64) {
-    let mut lines = LINES.lock().unwrap();
-    if !cfg!(test) && !lines.iter().any(|(s, _)| s == server) {
-        lines.push((server.to_string(), rate));
+    let mut slow = SLOW.lock().unwrap();
+    if !cfg!(test) && !slow.iter().any(|(s, _)| s == server) {
+        slow.push((server.to_string(), rate));
     }
+}
+
+/// Bytes a second to `server`, once large requests have shown it.
+pub fn pace(server: &str) -> Option<f64> {
+    slowest(|s| s == server)
+}
+
+fn slowest(of: impl Fn(&str) -> bool) -> Option<f64> {
+    [&LINES, &SLOW].iter().flat_map(|seen| seen.lock().unwrap().clone()).filter(|(s, _)| of(s)).map(|(_, rate)| rate).reduce(f64::min)
 }
 
 /// Characters of base64 text one picture has room for now. It may be sent to
 /// any of the servers in use, so the slowest counts.
 pub fn room() -> usize {
-    room_on(LINES.lock().unwrap().iter().map(|(_, rate)| *rate).reduce(f64::min))
+    room_on(slowest(|_| true))
 }
 
 /// With half a dozen pictures in the talk a request is on its way for a
@@ -97,6 +157,28 @@ fn whole_in(bytes: &[u8], media_type: &str, source: String, size: (u32, u32), ro
     if let Some((larger, width, height)) = enlarged(bytes, media_type, size) {
         return Block::Image { media_type: "image/png".into(), data: super::fs_tools::base64(&larger), source, width, height };
     }
+    lighter(bytes, media_type, source, size, room)
+}
+
+/// The block for what a screen or a page shows, whose points one may click:
+/// only a photograph or a rendered scene too heavy for the line is smaller,
+/// and then the result says by how much.
+pub fn shot(bytes: &[u8], media_type: &str, source: String, width: u32, height: u32) -> (Block, String) {
+    shot_in(bytes, media_type, source, (width, height), room())
+}
+
+fn shot_in(bytes: &[u8], media_type: &str, source: String, (width, height): (u32, u32), room: usize) -> (Block, String) {
+    let block = lighter(bytes, media_type, source, (width, height), room);
+    let note = match &block {
+        Block::Image { width: w, height: h, .. } if *w > 0 && *w != width => {
+            format!(" (Shown at {w}x{h}, the file has {width}x{height}: a point seen here times {:.2} is the point there.)", f64::from(width) / f64::from(*w))
+        }
+        _ => String::new(),
+    };
+    (block, note)
+}
+
+fn lighter(bytes: &[u8], media_type: &str, source: String, size: (u32, u32), room: usize) -> Block {
     let full = sized(bytes, media_type, source.clone(), size, room);
     let still = matches!(media_type, "image/png" | "image/jpeg" | "image/webp") && !moves(bytes, media_type);
     match &full {
@@ -448,6 +530,11 @@ mod tests {
         }
         // Where coordinates are given in the picture it is never scaled.
         assert_eq!(sent(&sized(&photo, "image/jpeg", "p.jpg".into(), (800, 600), LEAST)).2, 800);
+        // One whose points may be clicked says how to get from one to the other.
+        let (block, note) = shot_in(&photo, "image/jpeg", "p.jpg".into(), (800, 600), LEAST);
+        let (_, len, w, _) = sent(&block);
+        assert!(len <= LEAST && w < 800 && note.contains(&format!("times {:.2}", 800.0 / f64::from(w))), "{len} {w} {note}");
+        assert_eq!(shot_in(&photo, "image/jpeg", "p.jpg".into(), (800, 600), MOST).1, "");
         // A page: lines of small marks on an even ground.
         let page = image::RgbaImage::from_fn(700, 500, |x, y| {
             let mark = y % 20 < 9 && (x / 2 * 7 + y / 20 * 13) % 11 < 3;
@@ -492,6 +579,18 @@ mod tests {
         turned.extend(&plain[2..]);
         let (_, _, w, h) = sent(&whole_in(&turned, "image/jpeg", "t.jpg".into(), (900, 600), 200_000));
         assert!(h > w, "{w}x{h}");
+    }
+
+    #[test]
+    fn a_slow_way_shows_in_the_waits() {
+        let kb = 1024.0;
+        // Waits of a real session over a line of some 60 KB/s, behind a relay.
+        let slow = [(170.0, 1.1), (186.0, 1.3), (198.0, 1.9), (201.0, 1.2), (521.0, 3.4), (524.0, 3.2), (1055.0, 11.5), (1058.0, 17.5), (1235.0, 16.1)].map(|(b, s)| (b * kb, s));
+        let pace = pace_of(&slow).flatten().unwrap();
+        assert!((50e3..160e3).contains(&pace), "{pace}");
+        assert_eq!(pace_of(&slow[..4]), None, "too few, too much alike");
+        let fast = [(170.0, 1.9), (420.0, 1.1), (640.0, 2.4), (900.0, 1.2), (1100.0, 2.0), (1500.0, 1.4)].map(|(b, s)| (b * kb, s));
+        assert_eq!(pace_of(&fast), Some(None), "waits that differ without a reason");
     }
 
     #[test]

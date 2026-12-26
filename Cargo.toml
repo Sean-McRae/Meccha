@@ -5,7 +5,7 @@ default-members = [".", "crates/browser", "crates/compare", "crates/instrument",
 exclude = [".claude", ".meccha"]
 
 [workspace.package]
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/Sean-McRae/Meccha"
@@ -50,6 +50,8 @@ ast-grep-language = { version = "=0.36.3", optional = true }
 base64 = "=0.22.1"
 bytes = "=1.10.0"
 http-body = "=1.1.0"
+# Web pages in the older encodings of their languages. Already in the tree.
+encoding_rs = "=0.8.35"
 chrono = { version = "=0.4.39", features = ["serde"] }
 clap = { version = "=4.5.23", features = ["derive", "env", "wrap_help"] }
 dirs = "=5.0.1"

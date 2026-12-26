@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/single-native-binary-2dd4bf?style=for-the-badge" alt="Single native binary" />
   <img src="https://img.shields.io/badge/local--first-no_telemetry-38bdf8?style=for-the-badge" alt="Local-first, no telemetry" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=for-the-badge" alt="Apache-2.0 license" />
-  <img src="https://img.shields.io/badge/version-v0.16.0-a78bfa?style=for-the-badge" alt="Version 0.16.0" />
+  <img src="https://img.shields.io/badge/version-v0.17.0-a78bfa?style=for-the-badge" alt="Version 0.17.0" />
 </p>
 
 <h1 align="center">Meccha</h1>
@@ -103,8 +103,8 @@ If there is no build for the platform, the machine is offline, or the rate limit
 Release binaries come from `.github/workflows/release.yml`, which runs on every pushed `v*` tag (and when a release is published, or by hand for an existing tag). It builds for x86_64 and aarch64 Linux (glibc 2.35+, plus a static x86_64 musl build), and x86_64 and aarch64 macOS (on Windows, run the Linux build under WSL), then uploads each archive and its `.sha256` file to the tag's release. It creates the release if it is missing and never changes existing release notes. To give a release cut from this machine a binary for it before CI finishes:
 
 ```bash
-git checkout v0.16.0 && cargo build --release
-scripts/upload-release-asset.sh v0.16.0    # needs gh, logged in; the release must exist
+git checkout v0.17.0 && cargo build --release
+scripts/upload-release-asset.sh v0.17.0    # needs gh, logged in; the release must exist
 ```
 
 Run the unit tests:
@@ -593,7 +593,7 @@ Meccha's built-in tools are listed below. The core set is always offered; the he
 | `Bash` | Run shell commands; one that takes long goes on in the background by itself and its end is told. A short `timeout` stops it, overflow is saved, `run_in_background` starts it there at once |
 | `BashOutput` | Status, elapsed time, and new output of a background Bash task since the last check; `wait` blocks until new output or exit |
 | `WebFetch` | Fetch an HTTP(S) URL and convert HTML to readable text; `pictures` saves the page's pictures at full size and shows them on one numbered sheet, as it does for `WebSearch` |
-| `WebSearch` | Search the web without a key or setup: several independent engines at once, merged and ranked, with a fallback for each. Queries go to those services (Exa, Parallel, Firecrawl, Mwmbl, Marginalia, DuckDuckGo, arXiv); `research.backends` in the config picks which |
+| `WebSearch` | Search the web without a key or setup: ordinary search pages in a browser of its own, search services beside them, and open archives when those have nothing, merged and ranked. Queries go to the search pages (Bing, DuckDuckGo, Brave, Google, Mojeek, YouTube, GitHub), the services (Exa, Parallel, Firecrawl, Mwmbl, Marginalia) and the archives (Wikipedia, arXiv, Crossref, Stack Exchange and others); `research.backends` in the config picks which |
 | `Compare` | Hold a picture, 3D file, sound, text, data file or folder against the real thing, or against several real examples: how close, where it differs, what to fix first |
 | `Paint` | Paint a picture at its exact final size from layers (a sprite, icon, texture or illustration): each shape lit and shaded, or painted the way a real piece is painted; `trace` opens a real picture as such a scene, to study it or to change one of your own |
 | `Agent` | Run an isolated subagent and receive only its final report; `run_in_background` returns an id at once and delivers the report later |

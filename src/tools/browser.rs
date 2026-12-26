@@ -1052,10 +1052,11 @@ impl Reply {
             image: None,
         };
         if let Some(p) = self.image_path {
-            match image_block(&p) {
-                Ok(block) => {
+            match read_image(&p).map(|(bytes, kind, w, h)| super::picture::shot(&bytes, kind, p.display().to_string(), w, h)) {
+                Ok((block, note)) => {
                     out.output.push_str("\n\n");
                     out.output.push_str(IMAGE_ATTACHED);
+                    out.output.push_str(&note);
                     out.image = Some(block);
                 }
                 Err(why) => out.output.push_str(&format!("\n\n({why})")),
@@ -1131,6 +1132,10 @@ pub fn image_path_in(v: &Value) -> Option<PathBuf> {
 
 /// The picture block for `path`, or why it was not attached.
 pub fn image_block(path: &Path) -> Result<crate::provider::Block, String> {
+    read_image(path).map(|(bytes, media_type, width, height)| super::picture::block(&bytes, media_type, path.display().to_string(), width, height))
+}
+
+fn read_image(path: &Path) -> Result<(Vec<u8>, &'static str, u32, u32), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
     let (media_type, width, height) = crate::tools::fs_tools::image_info(&bytes)
         .ok_or_else(|| format!("{} is not a PNG/JPEG/GIF/WebP image", path.display()))?;
@@ -1141,7 +1146,7 @@ pub fn image_block(path: &Path) -> Result<crate::provider::Block, String> {
             bytes.len()
         ));
     }
-    Ok(super::picture::block(&bytes, media_type, path.display().to_string(), width, height))
+    Ok((bytes, media_type, width, height))
 }
 
 // ---------------------------------------------------------------------------
@@ -1234,7 +1239,7 @@ fn sig((name, params): &(String, String)) -> String {
 /// stays small; `help` has the rest.
 pub fn description(reg: &dyn ActionRegistry) -> String {
     let mut d = String::from(
-        "Drive a real Chrome. navigate{url} shows the page as it now is, in text: [index] per control, grids as rows. That is all you \
+        "Drive a real Chrome on any site. navigate{url} shows the page as it now is, in text: [index] per control, grids as rows. That is all you \
          need to decide; its source is for debugging it. Act by index, or target: a description: click{target:\"Save\"}, \
          input{target,text}, fill{fields:{Email:\"a@b.c\",Country:\"Peru\",Terms:true},submit}. send_keys{keys:\"Enter\"} is the \
          keyboard: Tab, ArrowDown, Control+a, several apart by spaces. Each action, a key too, replies with how what changed now \

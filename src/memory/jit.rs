@@ -155,7 +155,7 @@ fn instructions(ctx: &ToolContext, paths: &[PathBuf]) -> Vec<String> {
                 }
                 let label = format!("Instructions for {}/ ({})", rel(&cwd, dir), rel(&cwd, &file));
                 mem.remember_instructions(&ctx.session_id, &label, &text);
-                out.push(format!("[{label} — loaded because you touched {}]\n{}", rel(&cwd, path), clip(&text)));
+                out.push(format!("[Meccha: {label}, loaded because you touched {}]\n{}", rel(&cwd, path), clip(&text)));
             }
         }
     }
@@ -169,7 +169,7 @@ fn instructions(ctx: &ToolContext, paths: &[PathBuf]) -> Vec<String> {
         let shown = if rule.file.starts_with(&cwd) { rel(&cwd, &rule.file) } else { rule.file.display().to_string() };
         let label = format!("Rule {shown} (paths: {})", rule.patterns.join(", "));
         mem.remember_instructions(&ctx.session_id, &label, &rule.body);
-        out.push(format!("[{label} — loaded because you touched {}]\n{}", rel(&cwd, hit), clip(&rule.body)));
+        out.push(format!("[Meccha: {label}, loaded because you touched {}]\n{}", rel(&cwd, hit), clip(&rule.body)));
     }
     out
 }
@@ -229,7 +229,7 @@ fn note_pointers(ctx: &ToolContext, name: &str, paths: &[PathBuf]) -> Vec<String
             continue;
         }
         let verb = if covering.len() == 1 { "covers" } else { "cover" };
-        out.push(format!("memory: {} {verb} this file (Read it if it matters here)", covering.join(", ")));
+        out.push(format!("[Meccha: {} {verb} this file; Read it if it matters here]", covering.join(", ")));
     }
     out
 }
@@ -271,19 +271,19 @@ mod tests {
         std::fs::write(cwd.join("README.md"), "hi\n").unwrap();
         let ctx = crate::tools::tests::test_context(cwd);
         let other = execute_tool(&ctx, "Read", &json!({"file_path": "README.md"})).await;
-        assert!(!other.output.contains("[Rule") && !other.output.contains("[Instructions"), "{}", other.output);
+        assert!(!other.output.contains("[Meccha: Rule") && !other.output.contains("[Meccha: Instructions"), "{}", other.output);
         let first = execute_tool(&ctx, "Read", &json!({"file_path": "src/db/pool.rs"})).await;
-        assert!(first.output.contains("[Instructions for src/db/ (src/db/MECCHA.md) — loaded because you touched src/db/pool.rs]\nMigrations live"), "{}", first.output);
-        assert!(first.output.contains("[Rule .meccha/rules/rust.md (paths: src/**/*.rs) — loaded because you touched src/db/pool.rs]\nUse thiserror"), "{}", first.output);
+        assert!(first.output.contains("[Meccha: Instructions for src/db/ (src/db/MECCHA.md), loaded because you touched src/db/pool.rs]\nMigrations live"), "{}", first.output);
+        assert!(first.output.contains("[Meccha: Rule .meccha/rules/rust.md (paths: src/**/*.rs), loaded because you touched src/db/pool.rs]\nUse thiserror"), "{}", first.output);
         // Once per session.
         let again = execute_tool(&ctx, "Read", &json!({"file_path": "src/db/pool.rs"})).await;
-        assert!(!again.output.contains("[Rule") && !again.output.contains("[Instructions"), "{}", again.output);
+        assert!(!again.output.contains("[Meccha: Rule") && !again.output.contains("[Meccha: Instructions"), "{}", again.output);
         assert_eq!(ctx.state.memory.loaded_instructions(&ctx.session_id).len(), 2);
         // Another agent (session) gets its own copy.
         let mut sub = ctx.clone();
         sub.session_id = "sub-1".into();
         let theirs = execute_tool(&sub, "Bash", &json!({"command": "wc -l src/db/pool.rs"})).await;
-        assert!(theirs.output.contains("[Rule .meccha/rules/rust.md"), "{}", theirs.output);
+        assert!(theirs.output.contains("[Meccha: Rule .meccha/rules/rust.md"), "{}", theirs.output);
     }
 
     #[tokio::test]
@@ -297,12 +297,12 @@ mod tests {
         std::fs::write(root.join("notes/auth.md"), note).unwrap();
         let ctx = crate::tools::tests::test_context(cwd);
         let read = execute_tool(&ctx, "Read", &json!({"file_path": "auth.rs"})).await;
-        assert!(read.output.ends_with("memory: notes/auth.md covers this file (Read it if it matters here)"), "{}", read.output);
+        assert!(read.output.ends_with("[Meccha: notes/auth.md covers this file; Read it if it matters here]"), "{}", read.output);
         std::fs::write(cwd.join("auth.rs"), "fn login() { changed() }\n").unwrap();
         let mut fresh = ctx.clone();
         fresh.session_id = "later".into();
         let edited = execute_tool(&fresh, "Read", &json!({"file_path": "auth.rs"})).await;
-        assert!(edited.output.contains("memory: notes/auth.md (stale?) covers this file"), "{}", edited.output);
+        assert!(edited.output.contains("[Meccha: notes/auth.md (stale?) covers this file"), "{}", edited.output);
         let twice = execute_tool(&fresh, "Read", &json!({"file_path": "auth.rs"})).await;
         assert!(!twice.output.contains("memory:"), "{}", twice.output);
     }

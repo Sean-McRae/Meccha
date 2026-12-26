@@ -537,6 +537,8 @@ impl BrowserInstance {
         launch::create_private_dir(&config.downloads_dir())?;
         let user_agent = match (&config.user_agent, headless) {
             (Some(ua), _) => Some(ua.clone()),
+            // It says that it is headless.
+            (None, true) if config.plain => None,
             (None, true) => launch::chrome_major_version(&chrome)
                 .await
                 .map(launch::headless_user_agent),
@@ -553,7 +555,7 @@ impl BrowserInstance {
         if config.further {
             launch::room_for_another()?;
         }
-        let profile = launch::prepare_profile(&config.profile)?;
+        let profile = launch::prepare_profile(&config.profile, config.plain)?;
         let args = launch::build_args(
             config,
             headless,

@@ -243,8 +243,7 @@
         "Autonomy and computer use",
         "Durable memory",
         "Collaboration and delegation",
-        "Available subagents (Agent tool)",
-        "Automatic review"
+        "Available subagents (Agent tool)"
       ],
       "condense_sections": [
         "You are the capability", "Look first, then make"
@@ -280,7 +279,6 @@
         "Durable memory",
         "Collaboration and delegation",
         "Available subagents (Agent tool)",
-        "Automatic review",
         "Available skills",
         "Project commands"
       ],
@@ -299,6 +297,9 @@
         "protocol": "anthropic"
       },
       "profile": {
+        "reasoning": {
+          "replay_unsigned": true
+        },
         "effort": {
           "steps": "medium",
           "levels": {
@@ -336,6 +337,7 @@
           "context_window": 200000
         },
         "reasoning": {
+          "replay_unsigned": false,
           "replay": "all"
         },
         "sampling": {
