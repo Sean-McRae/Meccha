@@ -17,7 +17,7 @@ const PAGE_STEPS: &[&str] = &[
     "scroll", "find_text", "mouse_click", "mouse_drag", "drag_native", "resolve_dialog",
 ];
 /// Half gestures and timed input: run back to back, as the engine's batch does.
-const RAW_STEPS: &[&str] = &[
+pub(super) const RAW_STEPS: &[&str] = &[
     "mouse_move", "mouse_click", "mouse_down", "mouse_up", "mouse_hold", "mouse_drag", "drag_native", "mouse_wheel", "touch_swipe", "touch_tap",
     "key_press", "key_hold", "key_down", "key_up", "type_paced", "wait_for_visual_change", "wait",
 ];

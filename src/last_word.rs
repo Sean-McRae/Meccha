@@ -6,14 +6,87 @@
 //! somebody writes: that belongs to the work, and what comes after it is the
 //! answer. What else comes after an answer (a review or a hook the person
 //! asked for) is said behind it, never in its place.
-//!
-//! Work that goes on after an answer has no clock of its own: what the model
-//! began may come to its end. That a turn ends all the same is seen to where
-//! things are said: each kind of news after an answer comes once.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
+
+/// The time work may go on after an answer that is there, measured by the
+/// time the work before it took: a job of a minute must not wait ten.
+#[derive(Clone, Copy, Debug)]
+pub struct Checking {
+    began: Instant,
+    /// A quarter of the work; of a short job up to all of it, but not more
+    /// than `least`, and always a third of that.
+    share: Duration,
+    /// Model calls since the maker was told that time is up.
+    closing: Option<u8>,
+    least: Duration,
+}
+
+/// Up to this much a short job may wait as long as it took.
+pub const LEAST: Duration = Duration::from_secs(45);
+/// Model calls to bring what was begun to an end.
+const LAST_CALLS: u8 = 3;
+
+/// What to do about an answer that waits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Wait {
+    GoesOn,
+    /// Time is up: the maker is told, once.
+    Told,
+    /// And it did not come to an end: the answer goes out.
+    Over,
+}
+
+impl Checking {
+    pub fn new(work: Duration, least: Duration) -> Self {
+        Checking { began: Instant::now(), share: (work / 4).max(work.min(least)).max(least / 3), closing: None, least }
+    }
+
+    /// Whether something more may begin.
+    pub fn open(&self) -> bool {
+        self.closing.is_none() && self.began.elapsed() < self.share
+    }
+
+    /// What is left for what goes on now. A command may always run a little,
+    /// so that something begun can be brought to an end.
+    pub fn left(&self) -> Duration {
+        self.share.saturating_sub(self.began.elapsed()).max(self.least / 3)
+    }
+
+    /// Asked before each model call while an answer waits.
+    pub fn wait(&mut self) -> Wait {
+        let over = self.began.elapsed() >= self.share;
+        match &mut self.closing {
+            Some(calls) if *calls >= LAST_CALLS => Wait::Over,
+            Some(calls) => {
+                *calls += 1;
+                Wait::GoesOn
+            }
+            None if !over => Wait::GoesOn,
+            None => {
+                self.closing = Some(1);
+                Wait::Told
+            }
+        }
+    }
+
+}
+
+/// Said when that time is over.
+pub fn time_is_up() -> String {
+    format!("{}\nThe time for this is over and the person is waiting. Start nothing new. If a file is half changed, bring it into a state that works. The person has your answer, and what you write now comes after it: say in a sentence or two what changed and what stays open. If you changed nothing, reply with only OK.\n</report_after_answer>", crate::agent::REPORT_OPEN)
+}
+
+/// The answer, when what came after it did not come to an end.
+pub fn with_open_points(answer: &str, raised: &[String]) -> String {
+    let mut out = answer.trim_end().to_string();
+    if !raised.is_empty() {
+        out.push_str(&format!("\n\nStill open: this was looked over once more, and there was no time to settle what came up. Files may have been changed a little for it.\n{}", raised.iter().take(3).map(|r| format!("- {r}")).collect::<Vec<_>>().join("\n")));
+    }
+    out
+}
 
 /// The reply that adds nothing to what was said.
 pub fn stands(reply: &str) -> bool {
@@ -74,7 +147,7 @@ fn again(before: &str, after: &str) -> bool {
 }
 
 /// Up to here a reply is a word in between: it runs, you will hear.
-pub(crate) const A_WORD: usize = 160;
+const A_WORD: usize = 160;
 
 /// What the person was told while the work was not over yet.
 #[derive(Clone, Debug)]
@@ -100,8 +173,7 @@ impl Said {
         Said::new(text, true)
     }
 
-    /// Whether it is handed over with what comes after it.
-    pub fn stays(&self) -> bool {
+    fn stays(&self) -> bool {
         self.whole || self.text.chars().count() > A_WORD
     }
 
@@ -135,17 +207,15 @@ impl Said {
 
     /// The files that are newer than what was said about them.
     pub fn changed(&self, cwd: &Path) -> String {
-        files_since(cwd, self.at).map(|files| format!("Changed since, so what is said above may not fit any more: {files}. ")).unwrap_or_default()
+        const NAMED: usize = 6;
+        let files = changed(cwd, self.at);
+        if files.is_empty() {
+            return String::new();
+        }
+        let names: Vec<String> = files.iter().take(NAMED).map(|p| p.strip_prefix(cwd).unwrap_or(p).display().to_string()).collect();
+        let more = files.len().saturating_sub(NAMED);
+        format!("Changed since, so what is said above may not fit any more: {}{}. ", names.join(", "), if more > 0 { format!(" and {more} more") } else { String::new() })
     }
-}
-
-/// The names of the files made or changed since then.
-pub(crate) fn files_since(cwd: &Path, since: SystemTime) -> Option<String> {
-    const NAMED: usize = 6;
-    let files = changed(cwd, since);
-    let names: Vec<String> = files.iter().take(NAMED).map(|p| p.strip_prefix(cwd).unwrap_or(p).display().to_string()).collect();
-    let more = files.len().saturating_sub(NAMED);
-    (!names.is_empty()).then(|| format!("{}{}", names.join(", "), if more > 0 { format!(" and {more} more") } else { String::new() }))
 }
 
 /// Said when a reply holds a call of a tool between its sentences: the model
@@ -157,7 +227,6 @@ pub fn call_not_run(tool: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn a_result_left_in_the_scratch_folder_is_told() {
@@ -203,5 +272,21 @@ mod tests {
         std::fs::write(dir.path().join("song.wav"), "2").unwrap();
         let text = said.broken_off(dir.path(), "");
         assert!(text.ends_with("may not fit any more: song.wav.]"), "{text}");
+    }
+
+    #[test]
+    fn what_comes_after_an_answer_is_measured_by_the_time_the_work_took() {
+        let ago = |secs: u64| Instant::now().checked_sub(Duration::from_secs(secs)).unwrap();
+        let secs = Duration::from_secs;
+        let mut short = Checking::new(secs(81), LEAST);
+        assert!(short.open() && short.left() <= LEAST && short.wait() == Wait::GoesOn);
+        short.began = ago(45);
+        // Told once, a few calls to end it, then the answer goes out.
+        assert!(!short.open());
+        assert_eq!([short.wait(), short.wait(), short.wait(), short.wait()], [Wait::Told, Wait::GoesOn, Wait::GoesOn, Wait::Over]);
+        let long = Checking::new(secs(7_200), LEAST);
+        assert!(long.left() > secs(29 * 60) && long.left() <= secs(30 * 60));
+        assert_eq!(with_open_points("Done.\n", &[]), "Done.");
+        assert!(with_open_points("Done.", &["Two servers can still collide.".into()]).ends_with("- Two servers can still collide."));
     }
 }
