@@ -513,6 +513,14 @@ impl Hub {
     /// [`Hub::call`] for an agent that may open the local files `files` lets
     /// it.
     pub(crate) async fn call_with(self: &Arc<Self>, client: &Client, input: &Value, files: Option<net::files::MayOpen>) -> Reply {
+        let mut reply = self.call_read(client, input, files).await;
+        for guess in guesses(input) {
+            reply.output.push_str(&format!("\n{guess}"));
+        }
+        reply
+    }
+
+    async fn call_read(self: &Arc<Self>, client: &Client, input: &Value, files: Option<net::files::MayOpen>) -> Reply {
         let mut call = match parse_call(input) {
             Ok(c) => c,
             Err(e) => return Reply::error(e),
@@ -565,9 +573,7 @@ impl Hub {
             told.extend(crate::pilot::watch::answered_dialogs(self.state(), &inst));
         }
         if let Some(seconds) = stood.filter(|s| *s >= 1.0) {
-            if self.told_of_rest.lock().unwrap().insert(client.id.clone()) {
-                told.push(format!("(this page draws by itself; between two calls it rests, and stood still for {seconds:.0} s until now: `wait` lets it run)"));
-            }
+            told.extend(self.of_rest(client, &call, seconds, &reply.output).await);
         }
         if call.action != "stop" {
             // Who asked for the console has them.
@@ -584,6 +590,26 @@ impl Hub {
         reply
     }
 
+    /// What there is to know, once, of a page that stands still between two
+    /// calls. What lets it run depends on how often it draws on this machine.
+    async fn of_rest(&self, client: &Client, call: &Call, seconds: f64, said: &str) -> Option<String> {
+        let page = format!("{} {}", client.id, self.address(&client.id).unwrap_or_default());
+        let first = |of: &str| self.told_of_rest.lock().unwrap().insert(of.to_string());
+        // One that was just played by its own clock has said so.
+        if call.action == "stop" || !first(&page) || said.contains("own clock") {
+            return None;
+        }
+        let stood = format!("(this page draws by itself; between two calls it rests, and stood still for {seconds:.0} s until now");
+        match meccha_browser::capture::drive::rate(self.state()).await.filter(|r| *r < meccha_browser::capture::drive::SLOW) {
+            Some(rate) => {
+                first(&client.id);
+                let rate = if rate < 0.5 { "less than once in two seconds".to_string() } else { format!("{rate:.1} times a second") };
+                Some(format!("{stood}. Measured just now it draws {rate} here, too slowly for real time, so `wait` shows little of it: `play` with steps goes by the page's own clock, 2 s in it are 2 s for the page however long that takes here, with timed pictures on the way)"))
+            }
+            None => first(&client.id).then(|| format!("{stood}: `wait` lets it run)")),
+        }
+    }
+
     /// Run the call in the live session.
     async fn answer(self: &Arc<Self>, client: &Client, call: &Call, had_session: bool) -> Reply {
         // With no session the tree's owner starts it; with one, the caller
@@ -594,7 +620,9 @@ impl Hub {
             self.keep_tab(&client.id);
             return reply;
         }
+        let how_long = crate::pilot::passes(self.state(), call);
         let resp = self.send(call.request(&speaker)).await;
+        let how_long = how_long();
         if call.action == "start" && resp.status == 200 {
             self.after_start();
             if let (Some(t), Some(inst)) = (self.tab_of(&client.id), self.state().instance()) {
@@ -609,7 +637,11 @@ impl Hub {
         } else {
             self.keep_tab(&client.id);
         }
-        Reply::from_response(&resp)
+        let mut reply = Reply::from_response(&resp);
+        if let Some(said) = how_long {
+            reply.output.push_str(&format!("\n{said}"));
+        }
+        reply
     }
 
     /// The address this client's tab is on.
@@ -906,6 +938,58 @@ pub struct Call {
 /// `{action, params?, timeout?}`; keys beside those are params too (a
 /// flattened call), and `params` may arrive as JSON text.
 pub fn parse_call(input: &Value) -> Result<Call, String> {
+    read_call(input).map(|(call, _)| call)
+}
+
+/// The lengths of `input` and its steps whose unit was guessed, as they were
+/// read: a wrong guess must be seen.
+fn guesses(input: &Value) -> Vec<String> {
+    let Ok((call, mut said)) = read_call(input) else { return Vec::new() };
+    for step in call.params.get("steps").and_then(Value::as_array).into_iter().flatten() {
+        for guess in guesses(step) {
+            if !said.contains(&guess) {
+                said.push(guess);
+            }
+        }
+    }
+    said
+}
+
+/// How long `action` is to last by the names others give it, in seconds:
+/// `ms` says its unit. `duration` does not, and is read as milliseconds only
+/// where seconds make no sense: then what was guessed is told.
+fn length(action: &str, params: &mut Map<String, Value>) -> Option<String> {
+    if params.contains_key("seconds") {
+        return None;
+    }
+    let number = |v: &Value| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok());
+    for name in ["ms", "milliseconds", "duration_ms", "time_ms"] {
+        if let Some(ms) = params.get(name).and_then(number) {
+            params.shift_remove(name);
+            params.insert("seconds".into(), json!(ms / 1000.0));
+            return None;
+        }
+    }
+    for name in ["secs", "sec"] {
+        if let Some(n) = params.get(name).and_then(number) {
+            params.shift_remove(name);
+            params.insert("seconds".into(), json!(n));
+            return None;
+        }
+    }
+    let far = if action == "wait" { 1000.0 } else { 100.0 };
+    for name in ["duration", "time", "timeout"] {
+        if let Some(n) = params.get(name).and_then(number) {
+            let given = params.shift_remove(name);
+            let s = if n >= far { n / 1000.0 } else { n };
+            params.insert("seconds".into(), given.filter(|g| s == n && g.is_number()).unwrap_or_else(|| json!(s)));
+            return Some(format!("({action}: {name} {n} was read as {s} s; seconds: {s} says it plainly)"));
+        }
+    }
+    None
+}
+
+fn read_call(input: &Value) -> Result<(Call, Vec<String>), String> {
     let obj = input.as_object().cloned().unwrap_or_default();
     let action = match obj.get("action") {
         Some(Value::String(a)) if !a.trim().is_empty() => a.trim().to_string(),
@@ -931,11 +1015,16 @@ pub fn parse_call(input: &Value) -> Result<Call, String> {
         }
     }
     let action = usual_name(&action, &mut params);
-    Ok(Call {
-        action,
-        params,
-        timeout: input.get("timeout").filter(|v| !v.is_null()).cloned(),
-    })
+    // A wait is not cut off by a time limit: it is as long as that.
+    if let (true, Some(limit)) = (action == "wait", input.get("timeout").filter(|v| !v.is_null())) {
+        params.entry("timeout").or_insert_with(|| limit.clone());
+    }
+    let guess = if matches!(action.as_str(), "wait" | "key_hold" | "mouse_hold") { length(&action, &mut params) } else { None };
+    if action == "wait" {
+        params.shift_remove("timeout");
+    }
+    let timeout = input.get("timeout").filter(|v| !v.is_null()).cloned();
+    Ok((Call { action, params, timeout }, guess.into_iter().collect()))
 }
 
 /// Names other browser tools use for the same action, so a model that knows
@@ -980,16 +1069,22 @@ fn usual_name(action: &str, params: &mut Map<String, Value>) -> String {
             rename(params, "option", "text");
             rename(params, "value", "text");
         }
-        "wait" => {
-            rename(params, "text", "for");
-            rename(params, "time", "seconds");
-        }
+        "wait" => rename(params, "text", "for"),
         "js" | "evaluate" => {
+            rename(params, "text", "code");
             rename(params, "script", "code");
             rename(params, "js", "code");
             rename(params, "expression", "code");
         }
         _ => {}
+    }
+    // One key, whichever way it is written; several are not one.
+    if matches!(known, "key_hold" | "key_down" | "key_up") {
+        if let Some(Value::Array(one)) = params.get("keys").filter(|k| k.as_array().is_some_and(|k| k.len() == 1)) {
+            let one = one[0].clone();
+            params.insert("keys".into(), one);
+        }
+        rename(params, "keys", "key");
     }
     if matches!(known, "click" | "input" | "select_dropdown" | "upload_file" | "mouse_move") && !params.contains_key("index") {
         rename(params, "element", "target");
@@ -1239,7 +1334,8 @@ async fn browser_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             crate::browser::control::link_packages(hub.state());
         }
     }
-    let reply = hub.call_with(&Client::for_session(&ctx.session_id), input, Some(openable(ctx))).await;
+    let client = Client::for_session(&ctx.session_id);
+    let reply = super::so_far::watched(ctx, hub.call_with(&client, input, Some(openable(ctx)))).await;
     note_provenance(ctx, input, &reply);
     reply.into_outcome()
 }
