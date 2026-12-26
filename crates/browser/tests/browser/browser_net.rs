@@ -907,9 +907,7 @@ async fn dead_browser_is_reported_with_recovery() {
 
     // Kill the Chrome we spawned (only it, by pid).
     let pid = s.inst.pid();
-    unsafe {
-        libc::kill(pid as i32, libc::SIGKILL);
-    }
+    meccha_sys::proc::kill(pid as i32);
     tokio::time::timeout(Duration::from_secs(10), s.inst.wait_exit())
         .await
         .expect("exit noticed");

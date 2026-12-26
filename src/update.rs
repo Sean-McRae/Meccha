@@ -643,7 +643,7 @@ fn zip_find(data: &[u8], want: &str) -> Result<Vec<u8>> {
 /// the real file and keeps the link.
 pub fn installed_binary() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("locating the running Meccha binary")?;
-    Ok(std::fs::canonicalize(&exe).unwrap_or(exe))
+    Ok(meccha_sys::path::canonicalize(&exe).unwrap_or(exe))
 }
 
 /// Where a new binary is staged: beside the installed one (same filesystem,
@@ -660,13 +660,9 @@ pub fn write_staged(installed: &Path, bytes: &[u8]) -> Result<PathBuf> {
     let staged = staging_path(installed)?;
     let dir = staged.parent().unwrap_or(Path::new("."));
     std::fs::write(&staged, bytes).with_context(|| format!("cannot write to {}", dir.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if let Err(err) = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)) {
-            let _ = std::fs::remove_file(&staged);
-            return Err(err).with_context(|| format!("making {} executable", staged.display()));
-        }
+    if let Err(err) = meccha_sys::fs::make_executable(&staged) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(err).with_context(|| format!("making {} executable", staged.display()));
     }
     Ok(staged)
 }
@@ -721,6 +717,7 @@ pub fn swap_in(staged: &Path, installed: &Path) -> std::io::Result<()> {
 /// Runs `path --version` (bounded by a timeout) and returns the version it
 /// reports, proving the binary starts on this system.
 pub async fn probe_version(path: &Path) -> Result<String> {
+    #[cfg(unix)]
     let mut attempt = 0;
     let out = loop {
         let run = tokio::process::Command::new(path)

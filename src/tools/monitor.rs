@@ -9,6 +9,7 @@
 //! timeout), so "start the server, tell me when it listens" takes no
 //! polling turns at all.
 
+use meccha_sys::proc::SpawnGroup as _;
 use super::registry::{self, Access};
 use super::{ToolContext, ToolOutcome};
 use crate::provider::ToolDef;
@@ -145,9 +146,8 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
-                .process_group(0)
                 .kill_on_drop(true);
-            let mut child = match cmd.spawn() {
+            let mut child = match cmd.spawn_group() {
                 Ok(c) => c,
                 Err(err) => return ToolOutcome::err(format!("Could not start the command: {err}")),
             };

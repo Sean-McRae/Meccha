@@ -12,7 +12,7 @@ pub use meccha_things::reads;
 /// made it, so each is held to the rules for a Read of it.
 fn guarded(ctx: &ToolContext) -> Options {
     let permissions = ctx.permissions.clone();
-    let (cwd, real) = (ctx.cwd.clone(), ctx.cwd.canonicalize().unwrap_or_else(|_| ctx.cwd.clone()));
+    let (cwd, real) = (ctx.cwd.clone(), meccha_sys::path::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone()));
     let may_open = move |path: &Path| {
         // Rules are written from the working folder, which may itself be reached through a link.
         let inside = path.strip_prefix(&real).ok().filter(|_| real != cwd);
@@ -84,7 +84,7 @@ pub async fn open(ctx: &ToolContext, file: &Path, input: &Value) -> ToolOutcome 
     if let (true, Some(picture)) = (whole, &report.picture) {
         let sheet = kept(ctx, file);
         if keep(&sheet, picture, file).is_ok() {
-            source = sheet.display().to_string();
+            source = meccha_sys::path::shown(&sheet);
         }
     }
     let mut output = report.text;
@@ -188,7 +188,7 @@ mod tests {
     #[tokio::test]
     async fn files_a_3d_file_names_are_held_to_the_rules_for_reading_them() {
         let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().canonicalize().unwrap().join("work");
+        let cwd = meccha_sys::path::canonicalize(dir.path()).unwrap().join("work");
         std::fs::create_dir_all(cwd.join("private")).unwrap();
         // The working folder may itself be reached through a link.
         #[cfg(unix)]
@@ -204,7 +204,7 @@ mod tests {
         }
         #[cfg(unix)]
         std::os::unix::fs::symlink(cwd.join("private/a.mtl"), cwd.join("link.mtl")).unwrap();
-        let outside = dir.path().join("secret.mtl").canonicalize().unwrap().display().to_string();
+        let outside = meccha_sys::path::canonicalize(dir.path().join("secret.mtl")).unwrap().display().to_string();
         let mut cases = vec![("fine.mtl", None), ("private/a.mtl", Some("not allowed")), ("./x/../private/a.mtl", Some("not allowed")), ("asked.mtl", Some("not allowed")), (".env", Some("not allowed")), ("../secret.mtl", Some("lies outside")), (&outside, Some("lies outside"))];
         if cfg!(unix) {
             cases.push(("link.mtl", Some("not allowed")));

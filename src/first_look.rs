@@ -405,7 +405,7 @@ fn at_hand(run: &str, get: &str) -> String {
         return String::new();
     }
     match crate::tools::sandbox::which(program) {
-        Some(path) => format!("\n  Here: {}", path.display()),
+        Some(path) => format!("\n  Here: {}", meccha_sys::path::shown(path)),
         None if get.is_empty() => format!("\n  The command {program} was not found here. If it can be had for nothing in a folder of the person's, get it before the first draft."),
         None => format!("\n  The command {program} was not found here. Before the first draft, not after it: {get}"),
     }
@@ -545,7 +545,7 @@ fn sights(output: &str) -> String {
     let all = shown(output);
     let Some(dir) = all.first().and_then(|s| s.path.parent()) else { return results(output, 5, 300) };
     let list: Vec<String> = all.iter().enumerate().map(|(i, s)| format!("{}. {} · {}×{}{}", i + 1, s.path.file_name().unwrap_or_default().to_string_lossy(), s.size.0, s.size.1, if s.about.is_empty() { String::new() } else { format!(" · {}", clip(&s.about, 60)) })).collect();
-    format!("Pictures, numbered as on the sheet, in {}:\n{}", dir.display(), list.join("\n"))
+    format!("Pictures, numbered as on the sheet, in {}:\n{}", meccha_sys::path::shown(dir), list.join("\n"))
 }
 
 /// The request as both questions are asked about it.
@@ -839,7 +839,7 @@ async fn examples(ctx: &ToolContext, board: &Board, prompt: &str, look: &Look, n
     let lists: Vec<Vec<Shown>> = found.iter().map(|f| shown(&f.output)).collect();
     let groups: Vec<Vec<Shown>> = aside(move || lists.iter().map(|l| family(l)).collect()).await;
     if let Some((i, group)) = groups.iter().filter(|_| !kept).enumerate().max_by_key(|(_, g)| g.len()).filter(|(_, g)| !g.is_empty()) {
-        keep(&format!("One kind of thing, from {} (perhaps the real ones; the attached sheet tells):\n{}\n\n{}", group[0].page, group.iter().map(|s| format!("- {}", s.path.display())).collect::<Vec<_>>().join("\n"), sights(&found[i].output)), found[i].image.clone());
+        keep(&format!("One kind of thing, from {} (perhaps the real ones; the attached sheet tells):\n{}\n\n{}", group[0].page, group.iter().map(|s| format!("- {}", meccha_sys::path::shown(&s.path))).collect::<Vec<_>>().join("\n"), sights(&found[i].output)), found[i].image.clone());
     }
     // The sheets most likely to hold a collection come first.
     let mut order: Vec<usize> = (0..found.len()).collect();
@@ -924,9 +924,9 @@ async fn examples(ctx: &ToolContext, board: &Board, prompt: &str, look: &Look, n
     let mut set: Vec<Shown> = aside(move || leading(&all)).await;
     let Some(first) = set.first().cloned() else { return false };
     let listed = |set: &[Shown]| {
-        let mut text = format!("Real examples, saved as they are (for Compare as reference, for Generate as a picture to start from):\n{}\n", set.iter().map(|s| format!("- {}", s.path.display())).collect::<Vec<_>>().join("\n"));
+        let mut text = format!("Real examples, saved as they are (for Compare as reference, for Generate as a picture to start from):\n{}\n", set.iter().map(|s| format!("- {}", meccha_sys::path::shown(&s.path))).collect::<Vec<_>>().join("\n"));
         if let Some(sheet) = first.path.parent().map(|d| d.join("sheet.png")) {
-            text.push_str(&format!("Everything the search showed is on {}; the examples come from {}.\n", sheet.display(), first.page));
+            text.push_str(&format!("Everything the search showed is on {}; the examples come from {}.\n", meccha_sys::path::shown(&sheet), first.page));
         }
         text
     };
@@ -946,7 +946,7 @@ async fn examples(ctx: &ToolContext, board: &Board, prompt: &str, look: &Look, n
             set.truncate(12);
         }
     }
-    let paths: Vec<String> = set.iter().map(|s| s.path.display().to_string()).collect();
+    let paths: Vec<String> = set.iter().map(|s| meccha_sys::path::shown(&s.path)).collect();
     let measured = match paths.len() {
         1 => call(ctx, "Compare", json!({"reference": paths[0]})).await,
         _ => call(ctx, "Compare", json!({"reference": paths})).await,
@@ -1793,7 +1793,7 @@ pub(crate) mod tests {
         assert!(first.0 == "lamps" && first.1 < answered, "{first:?}: the answer took {answered:?}");
         assert!(text.contains("Looked for: the lamp") && text.contains("Looked for: the hall"), "{text}");
         for piece in ["lamps/01-p1.png", "halls/01-p5.png"] {
-            assert!(text.contains(&format!("- {}", dir.path().join("found").join(piece).display())), "{piece}: {text}");
+            assert!(text.contains(&format!("- {}", meccha_sys::path::shown(dir.path().join("found").join(piece)))), "{piece}: {text}");
         }
         // Held are the examples of what people look at hardest.
         let held = ctx.state.held.lock().unwrap().clone().unwrap();
@@ -1834,7 +1834,7 @@ pub(crate) mod tests {
     fn a_means_that_is_missing_is_said_with_the_way_to_get_it() {
         let all = supplies(r#"{"supplies": [{"what": "a shell", "search": "s", "run": "sh -c x", "get": "y"}, {"what": "none"}, {"what": "a kiln", "run": "no-such-kiln-7", "get": "unpack it in ~/kiln"}, {"what": "photographs", "search": "p", "run": ""}, {"what": "odd", "run": "../x;y"}]}"#);
         let of = |name: &str| all.iter().find(|(m, _)| m.name == name).unwrap().1.clone();
-        assert!(of("a shell").contains("Here: /"), "{all:?}");
+        assert!(of("a shell").contains("Here: ") && of("a shell").contains('/'), "{all:?}");
         assert!(of("a kiln").contains("no-such-kiln-7 was not found here") && of("a kiln").ends_with("unpack it in ~/kiln"), "{all:?}");
         assert_eq!((of("photographs"), of("odd"), all.len()), (String::new(), String::new(), 4));
     }

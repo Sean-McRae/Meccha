@@ -429,7 +429,7 @@ fn counts(added: usize, removed: usize) -> String {
 /// How to pick this run's conversation up again from the same shell.
 fn continue_command(agent: &Agent) -> Option<String> {
     let session = agent.session.as_ref()?;
-    let here = std::env::current_dir().ok().and_then(|d| std::fs::canonicalize(d).ok());
+    let here = std::env::current_dir().ok().and_then(|d| meccha_sys::path::canonicalize(d).ok());
     Some(if here.as_deref() == Some(agent.runtime.cwd.as_path()) {
         "meccha -c".to_string()
     } else {

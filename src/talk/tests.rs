@@ -596,7 +596,6 @@ fn a_clean_run_end_settles_replies_to_its_own_asks_but_not_asks_addressed_to_it(
 
 #[test]
 fn the_store_is_private_and_keeps_secrets_as_stand_ins() {
-    use std::os::unix::fs::PermissionsExt as _;
     let (_d, s) = store();
     agent(&s, "w-T1", "steward");
     let token = crate::security::secrets::unique("ghp_talkstore");
@@ -607,10 +606,8 @@ fn the_store_is_private_and_keeps_secrets_as_stand_ins() {
     // The writer's own view folds again from disk: the stand-in, not the value.
     let seen = s.message(m.id).unwrap();
     assert!(!seen.text.contains(&token) && seen.text.contains(&standin), "{}", seen.text);
-    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode(&s.dir), 0o700);
-    assert_eq!(mode(&s.dir.join("talk.jsonl")), 0o600);
-    assert_eq!(mode(&s.dir.join("talk.lock")), 0o600);
+    assert!(meccha_sys::fs::is_private(&s.dir) && meccha_sys::fs::is_private(&s.dir.join("talk.jsonl")));
+    assert!(meccha_sys::fs::is_private(&s.dir.join("talk.lock")));
     // What /inbox shows comes through the same redaction.
     let o = inbox::overview(&s, "steward", &[]);
     let shown = format!("{:?}", inbox::overview_lines(&o));
@@ -798,11 +795,10 @@ fn a_store_from_before_signing_is_shown_and_adopted_explicitly() {
 
 #[test]
 fn the_key_is_private_and_sealed() {
-    use std::os::unix::fs::PermissionsExt as _;
     let (_d, s) = store();
     agent(&s, "w-T1", STEWARD);
     let path = auth::key_path();
-    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(meccha_sys::fs::is_private(&path));
     let key = std::fs::read_to_string(&path).unwrap();
     let shown = crate::security::secrets::redact(&key).into_owned();
     assert!(!shown.contains(key.trim()) && shown.contains("MECCHA_TALK_KEY"), "{shown}");
