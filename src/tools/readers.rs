@@ -307,7 +307,7 @@ pub fn view_image(ctx: &ToolContext, path: &Path, bytes: &[u8], (media_type, wid
 /// Decode, crop to `region`, scale by `zoom`, fit within the size limits,
 /// and attach as PNG (JPEG when PNG is too large).
 fn image_outcome(ctx: &ToolContext, path: &Path, bytes: &[u8], about: &str, region: Option<&Value>, zoom: Option<f64>) -> Option<ToolOutcome> {
-    let mut img = image::load_from_memory(bytes).ok()?;
+    let mut img = super::picture::upright(bytes)?;
     let (w0, h0) = (img.width(), img.height());
     let mut notes: Vec<String> = Vec::new();
     if let Some(r) = region {
@@ -331,6 +331,8 @@ fn image_outcome(ctx: &ToolContext, path: &Path, bytes: &[u8], about: &str, regi
     if longest * scale > max {
         scale = max / longest;
     }
+    // Nothing asked for but the picture: as large as the line carries.
+    let whole = region.is_none() && zoom.is_none();
     if (scale - 1.0).abs() > 1e-3 {
         let nw = ((img.width() as f64 * scale).round() as u32).max(1);
         let nh = ((img.height() as f64 * scale).round() as u32).max(1);
@@ -353,11 +355,18 @@ fn image_outcome(ctx: &ToolContext, path: &Path, bytes: &[u8], about: &str, regi
         return None;
     }
     ctx.state.read_files.lock().unwrap().insert(path.to_path_buf());
+    let show = if whole { super::picture::whole } else { super::picture::block };
+    let picture = show(&data, media, rel(ctx, path), img.width(), img.height());
+    if let crate::provider::Block::Image { width, height, .. } = &picture {
+        if *width != img.width() {
+            notes = vec![format!("scaled ×{:.3} to {width}x{height}", *width as f64 / w0 as f64)];
+        }
+    }
     let shown_note = if notes.is_empty() { String::new() } else { format!(" Shown: {} (coordinates above refer to the original; divide shown pixels by the scale to map back).", notes.join(", ")) };
     Some(ToolOutcome {
         output: format!("{about}.{shown_note} {}", super::fs_tools::IMAGE_ATTACHED),
         is_error: false,
-        image: Some(super::picture::block(&data, media, rel(ctx, path), img.width(), img.height())),
+        image: Some(picture),
     })
 }
 

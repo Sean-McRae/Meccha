@@ -66,6 +66,13 @@ pub fn coverage(text: &str, terms: &[String]) -> f64 {
     terms.iter().filter(|t| has_term(text, t)).count() as f64 / terms.len() as f64
 }
 
+/// Whether a query names what a title says: "Water rocket" in a question
+/// of ten words about its nozzle. One word alone is not enough of a name.
+pub fn is_named_in(title: &str, query: &str) -> bool {
+    let words = content_terms(title);
+    words.len() > 1 && coverage(&query.to_lowercase(), &words) > 0.6
+}
+
 /// A site's front page (possibly per language), not a page about something.
 pub fn is_home(url: &str) -> bool {
     let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
@@ -280,6 +287,13 @@ pub fn admits(url: &str, allowed: &[String], blocked: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_title_counts_when_the_query_names_it() {
+        let query = "water rocket nozzle diameter smaller than bottle neck thrust effect";
+        assert!(is_named_in("Water rocket", query) && is_named_in("Rocket engine nozzle", query));
+        assert!(!is_named_in("Bottle", query) && !is_named_in("Launch vehicle design process", query));
+    }
 
     fn hit(url: &str, backend: &str, position: usize) -> SearchHit {
         SearchHit {
