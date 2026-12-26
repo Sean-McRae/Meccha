@@ -214,7 +214,7 @@ pub fn originals(files: &[PathBuf]) -> Vec<usize> {
                 continue;
             }
             let same = a.bytes == b.bytes || if a.drawn && b.drawn {
-                let follows = |x: &Seen, y: &Seen| picture::follows(&x.bytes, &y.bytes).unwrap_or(0.0) >= crate::set::TAKEN;
+                let follows = |x: &Seen, y: &Seen| picture::small(&x.bytes).and_then(|x| picture::follows(&x, &y.bytes)).unwrap_or(0.0) >= crate::set::TAKEN;
                 follows(a, b) && follows(b, a)
             } else {
                 shown_in(&a.grey, &b.grey) || shown_in(&b.grey, &a.grey)
