@@ -167,10 +167,7 @@ fn perf_render_long_line_breakdown() {
 }
 
 fn cpu_secs() -> f64 {
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
-    let t = |tv: libc::timeval| tv.tv_sec as f64 + tv.tv_usec as f64 / 1e6;
-    t(usage.ru_utime) + t(usage.ru_stime)
+    meccha_sys::clock::process_cpu().map_or(0.0, |t| t.as_secs_f64())
 }
 
 /// Serve one streamed reply of `tokens` text deltas, `gap` apart.

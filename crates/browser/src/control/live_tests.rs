@@ -368,6 +368,11 @@ async fn persistent_profile_survives_stop_start_and_boot_sweep_kills_its_orphans
     assert_eq!(page.evaluate("localStorage.getItem('meccha_persist')").await.unwrap(), json!("yes"));
     assert_eq!(post(&d, "/stop", None, json!({})).await.0, 200);
 
+    // Elsewhere a Chrome is not looked for by its profile; on Windows none
+    // outlives the Meccha that started it.
+    if cfg!(not(target_os = "linux")) {
+        return;
+    }
     // test_boot_sweep_kills_chrome_left_on_the_persistent_profile: the debris
     // a killed daemon leaves is a Chrome still running on the profile.
     let needle = format!("--user-data-dir={}", persistent.display());
@@ -448,9 +453,7 @@ async fn resilience_bounds_tab_loss_and_dead_browser() {
     assert_eq!(get(&d, "/state", None, &[]).await.1["browser_dead"], false);
     let pid = d.state.instance().unwrap().pid();
     // Our own Chrome, by pid.
-    unsafe {
-        libc::kill(pid as i32, libc::SIGKILL);
-    }
+    meccha_sys::proc::kill(pid as i32);
     tokio::time::sleep(Duration::from_secs(1)).await;
     let (_, b) = act(&d, None, "key_press", json!({"key": "a"})).await;
     assert_eq!((b["ok"].clone(), b["browser_dead"].clone()), (json!(false), json!(true)), "{b}");

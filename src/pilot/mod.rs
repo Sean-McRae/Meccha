@@ -87,6 +87,9 @@ pub struct Pilot {
     tabs: Mutex<HashMap<String, Tab>>,
 }
 
+/// Of a step that failed and told nothing.
+const NO_REASON: &str = "it failed and gave no reason";
+
 /// Whether the tool answers this call through this layer.
 pub fn handles(call: &Call) -> bool {
     let a = call.action.as_str();
@@ -96,6 +99,11 @@ pub fn handles(call: &Call) -> bool {
         || a == "batch"
         || (a == "act" && call.params.get("action").is_some_and(Value::is_string))
         || (call.params.contains_key("target") && a != "stream")
+}
+
+/// A call this layer does not answer: what it holds down is remembered.
+pub fn passes(state: &DaemonState, call: &Call) {
+    film::plays(state, call);
 }
 
 fn on(v: &Value) -> bool {
@@ -167,9 +175,10 @@ impl Outcome {
         Outcome { ok: !failed, status, body }
     }
 
+    /// What it says; one that failed always says that it did.
     pub fn text(&self) -> String {
         let get = |k: &str| self.body.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-        get("error").or_else(|| get("extracted_content")).unwrap_or_else(|| if self.ok { "done".into() } else { "failed".into() })
+        get("error").or_else(|| get("extracted_content")).unwrap_or_else(|| if self.ok { "done".into() } else { NO_REASON.into() })
     }
 }
 
@@ -404,6 +413,7 @@ impl Drive<'_> {
         self.state.ext::<Watched>().0.store(true, Ordering::Relaxed);
         let mut notes = Vec::new();
         let _brisk = matches!(call.action.as_str(), "fill" | "batch").then(|| self.inst.cursor().map(|c| c.brisk()));
+        let plays = film::plays(self.state, &call);
         let mut outcome = match call.action.as_str() {
             "fill" => self.fill(&call, &mut watch, &mut notes).await,
             "batch" if call.params.get("film").is_some_and(on) => self.filmed(&call, &mut watch, &mut notes).await,
@@ -415,6 +425,7 @@ impl Drive<'_> {
                 play.params = [("steps".to_string(), json!([{"action": "key_hold", "params": call.params}]))].into_iter().collect();
                 self.filmed(&play, &mut watch, &mut notes).await
             }
+            "batch" | "wait" if plays && !fast => self.held(&call, &mut watch, &mut notes).await,
             "batch" => self.batch(&call, &mut watch, &mut notes).await,
             _ => self.step(call.clone(), &mut notes).await,
         };

@@ -13,21 +13,21 @@
 
 use super::mission::MissionSpec;
 use anyhow::{anyhow, Context as _, Result};
+use meccha_sys::ipc;
 use serde_json::{json, Value};
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// One request, one response, over the control socket.
 pub fn request(state_dir: &Path, body: &Value) -> Result<Value> {
     let socket = super::socket_path(state_dir);
-    let stream = UnixStream::connect(&socket).with_context(|| format!("connecting to {}", socket.display()))?;
+    let stream = ipc::connect_blocking(&socket).with_context(|| format!("connecting to {}", socket.display()))?;
     exchange(stream, body)
 }
 
 /// Send `body` on a connected socket and read the one-line answer.
-fn exchange(mut stream: UnixStream, body: &Value) -> Result<Value> {
+fn exchange(mut stream: ipc::BlockingStream, body: &Value) -> Result<Value> {
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     stream.write_all(format!("{body}\n").as_bytes())?;
@@ -140,18 +140,8 @@ pub fn start(state_dir: &Path) -> Result<(i32, bool)> {
         .stdin(std::process::Stdio::null())
         .stdout(log)
         .stderr(err);
-    {
-        use std::os::unix::process::CommandExt as _;
-        // SAFETY: setsid is async-signal-safe; it detaches the child from
-        // this terminal so closing it sends no SIGHUP.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-    }
-    let mut child = cmd.spawn().context("starting the daemon")?;
+    // Detached from this terminal: closing it does not stop the daemon.
+    let mut child = meccha_sys::proc::spawn_session(&mut cmd).context("starting the daemon")?;
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while std::time::Instant::now() < deadline {
         if running(state_dir) {
@@ -194,7 +184,7 @@ pub fn stop(state_dir: &Path) -> Result<bool> {
     // reported a daemon that did stop as never having run, whenever its
     // watchdog exited before the check (a busy machine).
     let socket = super::socket_path(state_dir);
-    let reached = UnixStream::connect(&socket).ok().map(|stream| exchange(stream, &json!({"op": "shutdown"})));
+    let reached = ipc::connect_blocking(&socket).ok().map(|stream| exchange(stream, &json!({"op": "shutdown"})));
     // It answered no: that is not for this caller to override.
     if let Some(Err(err)) = &reached {
         if err.is::<Refused>() {
@@ -204,8 +194,8 @@ pub fn stop(state_dir: &Path) -> Result<bool> {
     if !matches!(reached, Some(Ok(_))) {
         match &pidfile {
             Some(p) if watchdog_alive() => {
-                // SAFETY: SIGTERM to the watchdog we recorded.
-                unsafe { libc::kill(p.pid, libc::SIGTERM) };
+                // The watchdog we recorded.
+                meccha_sys::proc::terminate(p.pid);
             }
             _ if reached.is_none() => return Ok(false),
             _ => {}
@@ -228,10 +218,8 @@ fn lock_held_elsewhere(path: &Path) -> bool {
 }
 
 fn flock(path: &Path) -> Result<std::fs::File> {
-    use std::os::unix::io::AsRawFd as _;
     let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
-    // SAFETY: flock on a file we own.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    if meccha_sys::fs::try_lock(&file).is_err() {
         return Err(anyhow!("another daemon holds {}", path.display()));
     }
     Ok(file)
@@ -253,7 +241,7 @@ pub async fn supervise() -> Result<i32> {
     let exe = std::env::current_exe()?;
     let mut restarts: Vec<std::time::Instant> = Vec::new();
     let mut backoff = Duration::from_secs(1);
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut term = meccha_sys::proc::StopRequests::listen()?;
     let code = loop {
         let mut child = tokio::process::Command::new(&exe)
             .args(["daemon", "serve"])
@@ -266,8 +254,7 @@ pub async fn supervise() -> Result<i32> {
             status = child.wait() => status?,
             _ = term.recv() => {
                 if let Some(pid) = child.id() {
-                    // SAFETY: SIGTERM to our own child.
-                    unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+                    meccha_sys::proc::terminate(pid as i32);
                 }
                 let _ = tokio::time::timeout(Duration::from_secs(15), child.wait()).await;
                 break 0;
@@ -369,11 +356,11 @@ fn merge(state: &crate::tools::AppState, records: Vec<crate::tools::SubagentReco
 
 async fn attach_loop(state_dir: PathBuf, state: std::sync::Arc<crate::tools::AppState>) {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
-    let Ok(mut stream) = tokio::net::UnixStream::connect(super::socket_path(&state_dir)).await else { return };
-    if stream.write_all(b"{\"op\":\"subscribe\"}\n").await.is_err() {
+    let Ok(stream) = ipc::Stream::connect(&super::socket_path(&state_dir)).await else { return };
+    let (read, mut write) = stream.into_split();
+    if write.write_all(b"{\"op\":\"subscribe\"}\n").await.is_err() {
         return;
     }
-    let (read, mut write) = stream.into_split();
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     *OUTBOX.lock().unwrap_or_else(|p| p.into_inner()) = Some(out_tx);
     let writer = tokio::spawn(async move {
@@ -455,21 +442,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().to_path_buf();
         let socket = super::super::socket_path(&state);
-        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let mut listener = runtime.block_on(async { ipc::Listener::bind(&socket) }).unwrap();
         // Its watchdog has already exited (the pid file names no live
         // watchdog), as happens when the daemon's exit wins the race.
         std::fs::write(super::super::pid_path(&state), r#"{"pid":2147483000,"start_time":1,"started_at":""}"#).unwrap();
-        let daemon = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
+        let daemon = runtime.spawn(async move {
+            use tokio::io::AsyncBufReadExt as _;
+            let (read, write) = listener.accept().await.unwrap().into_split();
+            let mut read = tokio::io::BufReader::new(read);
             let mut line = String::new();
-            BufReader::new(&stream).read_line(&mut line).unwrap();
+            read.read_line(&mut line).await.unwrap();
             // It shuts down and exits before its answer is written.
             let _ = std::fs::remove_file(&socket);
-            drop((stream, listener));
+            drop((read, write, listener));
             line
         });
         assert!(stop(&state).unwrap(), "a daemon that received the request was running");
-        assert!(daemon.join().unwrap().contains("shutdown"));
+        assert!(runtime.block_on(daemon).unwrap().contains("shutdown"));
         // Nothing listening and no watchdog: not running.
         assert!(!stop(&state).unwrap());
     }

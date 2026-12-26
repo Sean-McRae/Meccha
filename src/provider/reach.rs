@@ -128,6 +128,17 @@ impl Trouble {
     }
 }
 
+/// For a client whose server may work for minutes before it answers or even
+/// reads: silence is its right, but its machine answers when asked whether
+/// the connection stands. One that stays away for three minutes is gone.
+pub fn lasting(client: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    // Else the client gives up on a server that is there and has not read
+    // for 30 s, and on every line that is away for a moment longer.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let client = client.tcp_user_timeout(None);
+    client.tcp_keepalive(Duration::from_secs(60)).tcp_keepalive_interval(Duration::from_secs(30)).tcp_keepalive_retries(4)
+}
+
 /// Put around the client's connector: see [`FIRST`].
 #[derive(Clone)]
 pub struct Patience(pub Arc<Reach>);

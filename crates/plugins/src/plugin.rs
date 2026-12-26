@@ -144,7 +144,7 @@ pub fn inside(root: &Path, path: &str) -> Option<PathBuf> {
     }
     // Without the `./` in it: these paths are shown and handed on.
     let full = clean.components().filter(|c| matches!(c, Component::Normal(_))).fold(root.to_path_buf(), |at, c| at.join(c));
-    let (real, home) = (full.canonicalize().ok()?, root.canonicalize().ok()?);
+    let (real, home) = (meccha_sys::path::canonicalize(&full).ok()?, meccha_sys::path::canonicalize(&root).ok()?);
     real.starts_with(home).then_some(full)
 }
 
@@ -193,7 +193,7 @@ fn paths(value: &Value) -> Vec<String> {
 
 fn places(text: &str, root: &Path, data: &Path) -> String {
     ["CLAUDE", "MECCHA", "CODEX"].iter().fold(text.to_string(), |s, name| {
-        s.replace(&format!("${{{name}_PLUGIN_ROOT}}"), &root.to_string_lossy()).replace(&format!("${{{name}_PLUGIN_DATA}}"), &data.to_string_lossy())
+        s.replace(&format!("${{{name}_PLUGIN_ROOT}}"), &meccha_sys::path::shown(root)).replace(&format!("${{{name}_PLUGIN_DATA}}"), &meccha_sys::path::shown(data))
     })
 }
 
@@ -364,8 +364,8 @@ pub fn read(root: &Path, entry: Option<&Value>, data: &Path) -> Plugin {
         }
     }
     let mut environment = Map::new();
-    environment.insert("CLAUDE_PLUGIN_ROOT".into(), json!(root.to_string_lossy()));
-    environment.insert("CLAUDE_PLUGIN_DATA".into(), json!(data.to_string_lossy()));
+    environment.insert("CLAUDE_PLUGIN_ROOT".into(), json!(meccha_sys::path::shown(root)));
+    environment.insert("CLAUDE_PLUGIN_DATA".into(), json!(meccha_sys::path::shown(data)));
     environment.insert("CLAUDE_PROJECT_DIR".into(), json!("${CLAUDE_PROJECT_DIR}"));
     for (name, server) in servers.iter().filter_map(Value::as_object).flatten() {
         let mut server = filled(server, root, data, &out.settings);
@@ -413,7 +413,7 @@ pub fn read(root: &Path, entry: Option<&Value>, data: &Path) -> Plugin {
         out.skills = skills_in(root, 2);
     }
     let mut seen = std::collections::BTreeSet::new();
-    out.skills.retain(|p| seen.insert(p.canonicalize().unwrap_or_else(|_| p.clone())));
+    out.skills.retain(|p| seen.insert(meccha_sys::path::canonicalize(&p).unwrap_or_else(|_| p.clone())));
     notes.dedup();
     out.notes.extend(notes);
     for (key, folder, what) in [("outputStyles", "output-styles", "output styles"), ("workflows", "workflows", "workflows"), ("channels", "", "channels"), ("monitors", "monitors/monitors.json", "monitors"), ("themes", "themes", "themes")] {
