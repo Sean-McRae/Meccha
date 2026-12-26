@@ -376,5 +376,34 @@
   }
 
   const pages = [...document.querySelectorAll('.page')].map(p => { const r = p.getBoundingClientRect(); return { x: r.left + scrollX, y: r.top + scrollY, w: r.width, h: r.height, n: Number(p.dataset.n), name: p.dataset.name }; });
-  return { pages, count, fonts };
+  return { pages, count, fonts, wrong: doc ? [] : misplaced() };
+
+  // Text that leaves its slide, and text on text: by its lines, not its boxes.
+  function misplaced() {
+    const out = [];
+    for (const page of document.querySelectorAll('.page')) {
+      const edge = page.getBoundingClientRect(), n = page.dataset.n;
+      const texts = [...page.querySelectorAll('.x')].map(x => {
+        // Lines with letters in them: an empty one is in nobody's way.
+        const lines = [], walk = document.createTreeWalker(x, NodeFilter.SHOW_TEXT);
+        while (walk.nextNode()) {
+          if (!/[^\s\u200b]/.test(walk.currentNode.data)) continue;
+          const r = document.createRange();
+          r.selectNodeContents(walk.currentNode);
+          lines.push(...[...r.getClientRects()].filter(c => c.width > 2 && c.height > 2));
+        }
+        const said = x.textContent.replace(/[\s\u200b]+/g, ' ').trim();
+        return { said: said.length > 40 ? said.slice(0, 40) + '…' : said, lines, turned: !!x.closest('[style*=rotate]') };
+      }).filter(t => t.said && t.lines.length);
+      texts.forEach((t, i) => {
+        const off = Math.max(...t.lines.map(c => Math.max(c.bottom - edge.bottom, edge.top - c.top, c.right - edge.right, edge.left - c.left)));
+        if (off > 6) out.push(`slide ${n}: "${t.said}" goes off the slide`);
+        if (t.turned) return;
+        // A line is taller than its letters: only clearly into each other.
+        const other = texts.slice(i + 1).find(o => !o.turned && o.said !== t.said && o.lines.some(a => t.lines.some(b => Math.min(a.right, b.right) - Math.max(a.left, b.left) > 8 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > Math.min(a.height, b.height) * 0.45)));
+        if (other) out.push(`slide ${n}: "${t.said}" and "${other.said}" lie on each other`);
+      });
+    }
+    return out;
+  }
 }

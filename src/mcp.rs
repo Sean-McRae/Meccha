@@ -533,16 +533,16 @@ impl McpManager {
 }
 
 /// What a server answered, on its way to the model. Files are saved, so they
-/// can be opened, changed and used, and the first picture is also shown.
+/// can be opened, changed and used, and pictures are also shown.
 struct Answer<'a> {
     keep: &'a Path,
     parts: Vec<String>,
-    image: Option<Block>,
+    images: Vec<Block>,
 }
 
 impl<'a> Answer<'a> {
     fn new(keep: &'a Path) -> Self {
-        Self { keep, parts: Vec::new(), image: None }
+        Self { keep, parts: Vec::new(), images: Vec::new() }
     }
 
     /// One picture, sound or other file, given as base64 under `field`.
@@ -572,24 +572,24 @@ impl<'a> Answer<'a> {
         let mut line = format!("[{about}, {size}{} bytes, saved to {}", bytes.len(), path.display());
         if info.is_some() {
             match crate::tools::browser::image_block(&path) {
-                Ok(block) if self.image.is_none() => {
-                    self.image = Some(block);
+                Ok(block) => {
+                    self.images.push(block);
                     line.push_str("; shown below");
                 }
-                _ => line.push_str("; Read it to look at it"),
+                Err(_) => line.push_str("; Read it to look at it"),
             }
         }
         line.push(']');
         self.parts.push(line);
     }
 
-    fn outcome(self, result: &Value, is_error: bool) -> ToolOutcome {
+    fn outcome(mut self, result: &Value, is_error: bool) -> ToolOutcome {
         let mut output = self.parts.join("\n");
         if output.is_empty() {
             let rest = result.get("structuredContent").unwrap_or(result);
             output = serde_json::to_string_pretty(rest).unwrap_or_default();
         }
-        ToolOutcome { output, is_error, image: self.image }
+        ToolOutcome { output, is_error, image: self.images.pop(), further: self.images }
     }
 }
 
@@ -841,7 +841,7 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn pictures_and_sounds_a_server_sends_are_kept_and_the_first_picture_is_shown() {
+    fn pictures_and_sounds_a_server_sends_are_kept_and_every_picture_is_shown() {
         use base64::Engine as _;
         let dir = tempdir().unwrap();
         let keep = dir.path().join("tool-output");
@@ -858,9 +858,9 @@ for line in sys.stdin:
             ]}),
             &keep,
         );
-        assert!(out.image.is_some());
-        assert_eq!(out.output.matches("shown below").count(), 1, "{}", out.output);
-        assert_eq!(out.output.matches("Read it to look at it").count(), 1, "{}", out.output);
+        assert!(out.image.is_some() && out.further.len() == 1);
+        assert_eq!(out.output.matches("shown below").count(), 2, "{}", out.output);
+        assert!(!out.output.contains("Read it to look at it"), "{}", out.output);
         assert!(!out.output.contains(&b64(png.get_ref())));
         let mut kinds: Vec<String> = std::fs::read_dir(&keep)
             .unwrap()

@@ -21,7 +21,8 @@ pub use sheets::{Book, Sheet};
 pub use zip::Zip;
 
 /// Run in the page as `LAYOUT(wanted)`; answers `{pages: [{x, y, w, h, n,
-/// name}], count, fonts}`, with `fonts` those this machine does not have.
+/// name}], count, fonts, wrong}`, with `fonts` those this machine does not have
+/// and `wrong` what stands where it cannot be read.
 pub const LAYOUT: &str = include_str!("layout.js");
 
 pub struct Drawing {

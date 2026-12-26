@@ -12,6 +12,9 @@ use serde_json::{json, Value};
 /// A capture's region, viewport CSS px: `(x, y, w, h)`.
 pub type Clip = [f64; 4];
 
+/// Chrome draws no side longer than this.
+const LONGEST: f64 = 16_000.0;
+
 /// What `_capture_region` returns: the capture, or a 400 for a bad param.
 #[derive(Debug)]
 pub enum Region {
@@ -110,6 +113,7 @@ pub async fn capture_region(page: &Page, links: &CaptureLinks, req: &Request) ->
         None
     };
     let zoom = super::shot::parse_scale(req.query_get("scale"));
+    let whole = clip.is_none() && super::shot::query_flag(req, "full");
     let mut quality = None;
     if let Some(q) = req.query_get("quality").filter(|q| !q.is_empty()) {
         match py_int_parse(q) {
@@ -126,6 +130,21 @@ pub async fn capture_region(page: &Page, links: &CaptureLinks, req: &Request) ->
         Some(q) => json!({"format": "jpeg", "quality": q}),
         None => json!({"format": "png"}),
     };
+    if whole {
+        let sizes = page.send("Page.getLayoutMetrics", Value::Null).await.map_err(browser_exc)?;
+        let side = |of: &str, k: &str| sizes[of][k].as_f64().unwrap_or(0.0).max(1.0);
+        let (w, h) = (side("cssContentSize", "width"), side("cssContentSize", "height"));
+        let (sx, sy) = scroll_offset(page).await?;
+        fmt["clip"] = json!({"x": 0, "y": 0, "width": w, "height": h, "scale": zoom.min(LONGEST / w.max(h))});
+        fmt["captureBeyondViewport"] = json!(true);
+        let data = capture(page, fmt).await?;
+        let more = if h > side("cssLayoutViewport", "clientHeight") + 1.0 {
+            "what comes in only when it is scrolled to may be missing"
+        } else {
+            "no longer than the window; a part that scrolls by itself is not unrolled"
+        };
+        return Ok(Region::Captured { blank: blank::is_blank(&data), data, clip_desc: Some(format!("the whole page, {w}x{h}: {more}")), clip: Some([-sx, -sy, w, h]) });
+    }
     let data = if let Some([x, y, w, h]) = clip {
         // The clip is viewport space; Page.captureScreenshot's is
         // document-absolute (silently wrong captures on a scrolled page,

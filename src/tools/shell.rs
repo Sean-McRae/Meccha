@@ -321,6 +321,7 @@ fn format_process_output(
         output,
         is_error,
         image: None,
+        further: Vec::new(),
     }
 }
 

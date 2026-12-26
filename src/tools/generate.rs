@@ -244,7 +244,7 @@ async fn finish_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     match done {
         Ok((size, (said, image))) => {
             ctx.state.read_files.lock().unwrap().insert(to.clone());
-            ToolOutcome { output: format!("{}{size}. {said}", super::fs_tools::rel_display(&ctx.cwd, &to)), is_error: false, image }
+            ToolOutcome { output: format!("{}{size}. {said}", super::fs_tools::rel_display(&ctx.cwd, &to)), is_error: false, image, further: Vec::new() }
         }
         Err(why) => ToolOutcome::err(format!("Not finished: {why}")),
     }
@@ -520,7 +520,7 @@ async fn make(ctx: &ToolContext, input: &Value, card: &Card, machine: &Machine) 
     if let Some(trouble) = trouble {
         output.push_str(&format!("\n{trouble}"));
     }
-    ToolOutcome { output, is_error: false, image }
+    ToolOutcome { output, is_error: false, image, further: Vec::new() }
 }
 
 pub fn has_card(config_dir: &Path, name: &str) -> bool {

@@ -1689,7 +1689,7 @@ pub(crate) mod tests {
             format!("{}. {} · {}×{} · Piece {seed} · on {page}", i + 1, s.path.file_name().unwrap().to_string_lossy(), s.size.0, s.size.1)
         }).collect();
         let image = Block::Image { media_type: "image/png".into(), data: "AAAA".into(), source: dir.join("sheet.png").display().to_string(), width: 8, height: 8 };
-        ToolOutcome { output: format!("Results\n1. All pieces\n   {page}\n   text\n\n{} pictures, numbered as on the attached sheet and saved as they are on the web in {}:\n{}\nmore", seeds.len(), dir.display(), list.join("\n")), is_error: false, image: Some(image) }
+        ToolOutcome { output: format!("Results\n1. All pieces\n   {page}\n   text\n\n{} pictures, numbered as on the attached sheet and saved as they are on the web in {}:\n{}\nmore", seeds.len(), dir.display(), list.join("\n")), is_error: false, image: Some(image), further: Vec::new() }
     }
 
     /// Which of the side questions a request asks.
@@ -1930,7 +1930,7 @@ pub(crate) mod tests {
                 "WebFetch" => format!("URL: {of}\nPrompt: steps\n\nOutline (offsets are char positions):\n  - Menu (offset 0)\n\nSections that best match the prompt (1 of 9):\n\n[chars 1–2 · under \"Ribs\"]\nBend the ribs first, at {of}."),
                 _ => return None,
             };
-            Some(Box::pin(async move { ToolOutcome { output, is_error: false, image: None } }))
+            Some(Box::pin(async move { ToolOutcome { output, is_error: false, image: None, further: Vec::new() } }))
         }));
         let ctx = ctx_at(dir, &server.url);
         let look = start(&ctx, "test", "a paper lamp for a hall", &[], 200_000).unwrap();

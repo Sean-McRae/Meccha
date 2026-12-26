@@ -47,9 +47,6 @@ const PAGE: &str = "@page";
 /// The site of the local files the browser may open.
 const LOCAL: &str = "file://";
 
-/// Largest picture sent to the model (as for Read).
-const MAX_IMAGE_BYTES: usize = 3_750_000;
-const MAX_IMAGE_SIDE: u32 = 2_048;
 /// A string field longer than this with line breaks is printed below the
 /// JSON instead of escaped inside it.
 const RAW_FIELD_MIN: usize = 300;
@@ -83,7 +80,7 @@ pub const BROWSER_ACTIONS: &[(&str, &str)] = &[
     ("write_file", "file_name,content"),
     ("replace_file", "file_name,old_str,new_str"),
     ("element_bounds", "index"),
-    ("viewport_size", "width?,height?"),
+    ("viewport_size", "width?,height?,phone?"),
     ("mouse_move", "x,y"),
     ("mouse_click", "x,y,button,clicks"),
     ("mouse_down", "x,y,button"),
@@ -108,7 +105,7 @@ pub const BROWSER_ACTIONS: &[(&str, &str)] = &[
 /// Each endpoint in tool wording: (tool action, its params, what it does).
 pub const ENDPOINTS: &[(&str, &str, &str)] = &[
     ("state", "lite?", "url/title/indexed DOM ([index] targets for click/input, cross-origin frames included), memory_keys, loop + visual signals; lite:1 = fast visible-element boxes of the main frame"),
-    ("shot", "clip?,clip_index?,scale?,marks?,fresh?,quality?,at?", "screenshot (shown to you) -> {path, visual, frame}; marks:1 draws [index] labels; at: the moment of a moving page, seconds after opening, or now"),
+    ("shot", "views?,clip?,clip_index?,full?,scale?,marks?,fresh?,quality?,at?,file_name?", "screenshot (shown to you) -> {path, visual, frame}; views:[{width,height},{js:CODE},{click:\"Menu\"},{url}] sets each in turn and shows a picture of each, clip or full may go with it; full:1 the whole page in one picture; marks:1 draws [index] labels; at: the moment of a moving page, seconds after opening, or now"),
     ("decode", "clip?,clip_index?", "QR/barcode/datamatrix decode of the viewport or a region"),
     ("diff", "shot_a,shot_b,threshold?,min_area?", "changed regions between two screenshots + a heatmap image"),
     ("align", "img_a,img_b,y0?,x_min?,x_max?", "x offset where image B best matches inside image A (slider/jigsaw)"),
@@ -513,14 +510,22 @@ impl Hub {
     /// [`Hub::call`] for an agent that may open the local files `files` lets
     /// it.
     pub(crate) async fn call_with(self: &Arc<Self>, client: &Client, input: &Value, files: Option<net::files::MayOpen>) -> Reply {
+        let mut reply = self.call_read(client, input, files).await;
+        for guess in guesses(input) {
+            reply.output.push_str(&format!("\n{guess}"));
+        }
+        reply
+    }
+
+    async fn call_read(self: &Arc<Self>, client: &Client, input: &Value, files: Option<net::files::MayOpen>) -> Reply {
         let mut call = match parse_call(input) {
             Ok(c) => c,
             Err(e) => return Reply::error(e),
         };
         // The same wish by its other name: all that `shot` knows of a page
-        // is told whoever asks for a picture. (With a file name it is saved
-        // there; between timed steps nothing may come in between.)
-        if call.action == "screenshot" && call.params.get("file_name").is_none_or(Value::is_null) {
+        // is told whoever asks for a picture. (Between timed steps nothing
+        // may come in between.)
+        if call.action == "screenshot" {
             call.action = "shot".into();
         }
         if call.action == "help" {
@@ -594,6 +599,7 @@ impl Hub {
             self.keep_tab(&client.id);
             return reply;
         }
+        crate::pilot::passes(self.state(), call);
         let resp = self.send(call.request(&speaker)).await;
         if call.action == "start" && resp.status == 200 {
             self.after_start();
@@ -906,6 +912,59 @@ pub struct Call {
 /// `{action, params?, timeout?}`; keys beside those are params too (a
 /// flattened call), and `params` may arrive as JSON text.
 pub fn parse_call(input: &Value) -> Result<Call, String> {
+    read_call(input).map(|(call, _)| call)
+}
+
+/// The lengths of `input` and its steps whose unit was guessed, as they were
+/// read: a wrong guess must be seen.
+fn guesses(input: &Value) -> Vec<String> {
+    let Ok((call, mut said)) = read_call(input) else { return Vec::new() };
+    for step in call.params.get("steps").and_then(Value::as_array).into_iter().flatten() {
+        for guess in guesses(step) {
+            if !said.contains(&guess) {
+                said.push(guess);
+            }
+        }
+    }
+    said
+}
+
+/// How long `action` is to last by the names others give it, in seconds:
+/// `ms` says its unit. `duration` does not, and is read as milliseconds only
+/// where seconds make no sense: then what was guessed is told.
+fn length(action: &str, params: &mut Map<String, Value>) -> Option<String> {
+    if params.contains_key("seconds") {
+        return None;
+    }
+    let number = |v: &Value| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok());
+    for name in ["ms", "milliseconds", "duration_ms", "time_ms"] {
+        if let Some(ms) = params.get(name).and_then(number) {
+            params.shift_remove(name);
+            params.insert("seconds".into(), json!(ms / 1000.0));
+            return None;
+        }
+    }
+    for name in ["secs", "sec"] {
+        if let Some(n) = params.get(name).and_then(number) {
+            params.shift_remove(name);
+            params.insert("seconds".into(), json!(n));
+            return None;
+        }
+    }
+    let far = if action == "wait" { 1000.0 } else { 100.0 };
+    for name in ["duration", "time", "timeout"] {
+        if let Some(n) = params.get(name).and_then(number) {
+            let given = params.shift_remove(name);
+            let s = if n >= far { n / 1000.0 } else { n };
+            params.insert("seconds".into(), given.filter(|g| s == n && g.is_number()).unwrap_or_else(|| json!(s)));
+            return Some(format!("({action}: {name} {n} was read as {s} s; seconds: {s} says it plainly)"));
+        }
+    }
+    None
+}
+
+/// The action and what it was given, under the names it was given by.
+pub(crate) fn as_given(input: &Value) -> Result<(String, Map<String, Value>), String> {
     let obj = input.as_object().cloned().unwrap_or_default();
     let action = match obj.get("action") {
         Some(Value::String(a)) if !a.trim().is_empty() => a.trim().to_string(),
@@ -930,12 +989,35 @@ pub fn parse_call(input: &Value) -> Result<Call, String> {
             params.entry(k).or_insert(v);
         }
     }
+    Ok((action, params))
+}
+
+fn read_call(input: &Value) -> Result<(Call, Vec<String>), String> {
+    let (action, mut params) = as_given(input)?;
     let action = usual_name(&action, &mut params);
-    Ok(Call {
-        action,
-        params,
-        timeout: input.get("timeout").filter(|v| !v.is_null()).cloned(),
-    })
+    if let Some(Value::String(why)) = params.shift_remove(crate::pilot::views::WRONG) {
+        return Err(why);
+    }
+    // A wait is not cut off by a time limit: it is as long as that.
+    if let (true, Some(limit)) = (action == "wait", input.get("timeout").filter(|v| !v.is_null())) {
+        params.entry("timeout").or_insert_with(|| limit.clone());
+    }
+    let guess = if matches!(action.as_str(), "wait" | "key_hold" | "mouse_hold") { length(&action, &mut params) } else { None };
+    let timeout = input.get("timeout").filter(|v| !v.is_null()).cloned();
+    Ok((Call { action, params, timeout }, guess.into_iter().collect()))
+}
+
+/// The views a step of `steps` names take its place.
+fn flat(params: &mut Map<String, Value>) {
+    let Some(steps) = params.get_mut("steps").and_then(Value::as_array_mut) else { return };
+    let views = |s: &Value| {
+        let shot = s.get("action").and_then(Value::as_str).is_some_and(|a| matches!(a.trim(), "shot" | "screenshot"));
+        parse_call(s).ok().filter(|c| shot && c.action == "batch").and_then(|mut c| c.params.shift_remove("steps"))
+    };
+    *steps = std::mem::take(steps).into_iter().flat_map(|s| match views(&s) {
+        Some(Value::Array(all)) => all,
+        _ => vec![s],
+    }).collect();
 }
 
 /// Names other browser tools use for the same action, so a model that knows
@@ -967,8 +1049,24 @@ fn usual_name(action: &str, params: &mut Map<String, Value>) -> String {
         // Several steps, filmed: looked at everywhere as the steps they are.
         "play" => {
             params.insert("film".into(), json!(true));
+            flat(params);
             "batch"
         }
+        "batch" => {
+            if let Some(steps) = crate::pilot::views::from_file(params, "steps") {
+                params.insert("steps".into(), json!(steps));
+            }
+            flat(params);
+            "batch"
+        }
+        // Several views of a page: the steps they are.
+        "shot" | "screenshot" => match crate::pilot::views::steps(params) {
+            Some(steps) => {
+                params.insert("steps".into(), json!(steps));
+                "batch"
+            }
+            None => action,
+        },
         other => other,
     };
     match known {
@@ -980,16 +1078,22 @@ fn usual_name(action: &str, params: &mut Map<String, Value>) -> String {
             rename(params, "option", "text");
             rename(params, "value", "text");
         }
-        "wait" => {
-            rename(params, "text", "for");
-            rename(params, "time", "seconds");
-        }
+        "wait" => rename(params, "text", "for"),
         "js" | "evaluate" => {
+            rename(params, "text", "code");
             rename(params, "script", "code");
             rename(params, "js", "code");
             rename(params, "expression", "code");
         }
         _ => {}
+    }
+    // One key, whichever way it is written; several are not one.
+    if matches!(known, "key_hold" | "key_down" | "key_up") {
+        if let Some(Value::Array(one)) = params.get("keys").filter(|k| k.as_array().is_some_and(|k| k.len() == 1)) {
+            let one = one[0].clone();
+            params.insert("keys".into(), one);
+        }
+        rename(params, "keys", "key");
     }
     if matches!(known, "click" | "input" | "select_dropdown" | "upload_file" | "mouse_move") && !params.contains_key("index") {
         rename(params, "element", "target");
@@ -1070,8 +1174,9 @@ impl Call {
 pub struct Reply {
     pub output: String,
     pub is_error: bool,
-    /// An image file the reply names (a screenshot, a diff heatmap).
-    pub image_path: Option<PathBuf>,
+    /// The image files the reply names (screenshots, a diff heatmap), in the
+    /// order they were made: what each is of, and where.
+    pub pictures: Vec<(String, PathBuf)>,
     /// Web-derived content the call returned, as the packages reported it
     /// (the net package's provenance hook): for Meccha's untrusted-content tracking.
     pub provenance: Vec<Provenance>,
@@ -1100,7 +1205,7 @@ impl Reply {
             Body::Json(v) => Reply {
                 output: format!("{status}{}", render_json(v)),
                 is_error: resp.status >= 400 || v.get("ok") == Some(&Value::Bool(false)),
-                image_path: image_path_in(v),
+                pictures: pictures_in(v),
                 ..Default::default()
             },
             Body::Text(t) | Body::Html(t) => Reply {
@@ -1121,18 +1226,24 @@ impl Reply {
             output: self.output,
             is_error: self.is_error,
             image: None,
+            further: Vec::new(),
         };
-        if let Some(p) = self.image_path {
-            match read_image(&p).map(|(bytes, kind, w, h)| super::picture::shot(&bytes, kind, p.display().to_string(), w, h)) {
-                Ok((block, note)) => {
-                    out.output.push_str("\n\n");
-                    out.output.push_str(IMAGE_ATTACHED);
-                    out.output.push_str(&note);
-                    out.image = Some(block);
-                }
-                Err(why) => out.output.push_str(&format!("\n\n({why})")),
-            }
+        let several = self.pictures.len() > 1;
+        if several {
+            out.output.push_str("\n\nPictures, in the order they were taken:");
         }
+        for (of, path) in self.pictures {
+            let shown = path.display().to_string();
+            let read = read_image(&path);
+            out.output.push_str(&match &read {
+                Ok(((w, h), (_, note))) if several => format!("\n{of}: {w}x{h}, {shown}{note}"),
+                Err(why) if several => format!("\n{of}: not shown: {why}"),
+                Ok((_, (_, note))) => format!("\n\n{IMAGE_ATTACHED}{note}"),
+                Err(why) => format!("\n\n({why})"),
+            });
+            out.further.extend(read.ok().map(|(_, (block, _))| block));
+        }
+        out.image = out.further.pop();
         out
     }
 }
@@ -1189,35 +1300,39 @@ pub(crate) fn image_names(v: &Value) -> Vec<String> {
     names
 }
 
-/// The image file a response names (`path`, `heatmap_path`,
-/// `attachments`, a saved screenshot's path), else the last one a `batch`
-/// step saved.
-pub fn image_path_in(v: &Value) -> Option<PathBuf> {
-    let found = |names: Vec<String>| names.into_iter().map(PathBuf::from).find(|p| p.is_file());
-    if let Some(p) = found(image_names(v)) {
-        return Some(p);
-    }
-    let steps = v.get("steps").and_then(Value::as_array)?;
-    steps.iter().rev().find_map(|s| found(image_names(s)))
+/// The image files a response names (`path`, `heatmap_path`, `attachments`,
+/// a saved screenshot's path): what the steps of a `batch` or `play` took,
+/// then its own.
+pub fn pictures_in(v: &Value) -> Vec<(String, PathBuf)> {
+    let found = |v: &Value| image_names(v).into_iter().map(PathBuf::from).find(|p| p.is_file());
+    let steps = v.get("steps").and_then(Value::as_array).into_iter().flatten();
+    let mut all: Vec<(String, PathBuf)> = steps.enumerate().filter_map(|(i, s)| Some((s["view"].as_str().map_or_else(|| format!("step {}", i + 1), str::to_string), found(s)?))).collect();
+    let own = if v.get("steps").is_some() || v.get(SHOTS).is_some() { "the film" } else { "the picture" };
+    all.extend(v.get(SHOTS).and_then(Value::as_array).into_iter().flatten().filter_map(|s| Some((format!("step {}", s["step"]), found(s)?))));
+    all.extend(found(v).map(|p| (own.to_string(), p)));
+    // Saved twice under one name, it is the later one.
+    let last: Vec<bool> = (0..all.len()).map(|i| all[i + 1..].iter().all(|(_, p)| *p != all[i].1)).collect();
+    all.into_iter().zip(last).filter_map(|(p, last)| last.then_some(p)).collect()
 }
+
+/// Of a `play`: the pictures its steps took, beside the film.
+pub(crate) const SHOTS: &str = "shots";
 
 /// The picture block for `path`, or why it was not attached.
 pub fn image_block(path: &Path) -> Result<crate::provider::Block, String> {
-    read_image(path).map(|(bytes, media_type, width, height)| super::picture::block(&bytes, media_type, path.display().to_string(), width, height))
+    read_image(path).map(|(_, (block, _))| block)
 }
 
-fn read_image(path: &Path) -> Result<(Vec<u8>, &'static str, u32, u32), String> {
+/// The picture's size, its block, and what is to be said if that is smaller.
+type Shown = ((u32, u32), (crate::provider::Block, String));
+
+fn read_image(path: &Path) -> Result<Shown, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
     let (media_type, width, height) = crate::tools::fs_tools::image_info(&bytes)
         .ok_or_else(|| format!("{} is not a PNG/JPEG/GIF/WebP image", path.display()))?;
-    if width.max(height) > MAX_IMAGE_SIDE || bytes.len() > MAX_IMAGE_BYTES {
-        return Err(format!(
-            "{} is {width}x{height} ({} bytes): too large to show (limit {MAX_IMAGE_SIDE}px, {MAX_IMAGE_BYTES} bytes); take a clip or a smaller scale",
-            path.display(),
-            bytes.len()
-        ));
-    }
-    Ok((bytes, media_type, width, height))
+    let block = super::picture::shot(&bytes, media_type, path.display().to_string(), width, height)
+        .ok_or_else(|| format!("{} is {width}x{height} ({} bytes) and could not be made smaller; take a clip", path.display(), bytes.len()))?;
+    Ok(((width, height), block))
 }
 
 // ---------------------------------------------------------------------------
@@ -1239,7 +1354,8 @@ async fn browser_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             crate::browser::control::link_packages(hub.state());
         }
     }
-    let reply = hub.call_with(&Client::for_session(&ctx.session_id), input, Some(openable(ctx))).await;
+    let client = Client::for_session(&ctx.session_id);
+    let reply = super::so_far::watched(ctx, hub.call_with(&client, input, Some(openable(ctx)))).await;
     note_provenance(ctx, input, &reply);
     reply.into_outcome()
 }
@@ -1314,7 +1430,7 @@ pub fn description(reg: &dyn ActionRegistry) -> String {
          need to decide; its source is for debugging it. Act by index, or target: a description: click{target:\"Save\"}, \
          input{target,text}, fill{fields:{Email:\"a@b.c\",Country:\"Peru\",Terms:true},submit}. send_keys{keys:\"Enter\"} is the \
          keyboard: Tab, ArrowDown, Control+a, several apart by spaces. Each action, a key too, replies with how what changed now \
-         looks: decide the next from that. A step takes a second; hundreds are fine. shot for pictures; play{steps} for what moves: input over time, answered with a strip of timed pictures. help{about:NAME} \
+         looks: decide the next from that. A step takes a second; hundreds are fine. shot for pictures, several sizes or states in one call: shot{views:[{width:390,height:844},{js:\"openMenu()\"}]}; play{steps} for what moves: input over time, answered with a strip of timed pictures. help{about:NAME} \
          explains any name below.\n\nEndpoints: ",
     );
     let eps: Vec<&str> = ENDPOINTS.iter().map(|(name, _, _)| *name).collect();
@@ -1363,6 +1479,12 @@ fn help_about(reg: &dyn ActionRegistry, about: &str) -> Option<String> {
     if let Some(doc) = action_docs(reg).get(about) {
         let params: Vec<&str> = doc["params"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
         out.push_str(&format!("{about}{{{}}}: {}\n", params.join(","), doc["description"].as_str().unwrap_or("")));
+    }
+    // The guide tells of it with an example.
+    if about == "batch" {
+        let at = GUIDE.find("- Several steps at once").unwrap_or(0);
+        out.push_str(&GUIDE[at..at + GUIDE[at..].find("\n- See it move").unwrap_or(0)]);
+        out.push('\n');
     }
     // A section named like an endpoint (`memory`) follows its signature.
     if let Some((_, text)) = sections().into_iter().find(|(n, _)| n == about) {
@@ -1893,7 +2015,7 @@ mod tests {
 
         // The capture package's /shot through the tool: the PNG goes to the model.
         let r = hub.call(&sub, &json!({"action": "shot"})).await;
-        assert!(!r.is_error && r.image_path.is_some(), "{}", r.output);
+        assert!(!r.is_error && !r.pictures.is_empty(), "{}", r.output);
         assert!(out_json(&r)["visual"]["changed_since_last_shot"].is_boolean(), "{}", r.output);
         let out = r.clone().into_outcome();
         assert!(out.image.is_some() && out.output.contains(IMAGE_ATTACHED), "{}", out.output);

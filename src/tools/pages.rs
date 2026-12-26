@@ -5,7 +5,7 @@
 
 use super::office::{self, Drawn, Folder, Kind};
 use super::{readers, ToolContext, ToolOutcome};
-use crate::browser::{BrowserInstance, EvalOptions, Page};
+use crate::browser::{BrowserInstance, EvalOptions, EventFilter, Page};
 use image::RgbImage;
 use meccha_office::{docs, slides, Book, Drawing, Zip};
 use serde_json::{json, Value};
@@ -33,6 +33,8 @@ struct Ask {
     named: bool,
     sharp: f64,
     part: Option<Part>,
+    /// Drawn by Meccha itself: an office program takes many seconds.
+    quick: bool,
 }
 
 struct Look {
@@ -67,20 +69,120 @@ pub fn reads(path: &Path) -> bool {
 pub async fn open(ctx: &ToolContext, path: &Path, input: &Value) -> ToolOutcome {
     let asked = input["look"].as_bool() == Some(true) || input["region"].is_object() || input["zoom"].is_number();
     if asked {
-        return look(ctx, path, input).await.unwrap_or_else(ToolOutcome::err);
+        return look(ctx, path, input, false).await.unwrap_or_else(ToolOutcome::err);
     }
     let text = super::fs_tools::read_file(ctx, input);
     let blank = text.image.is_none() && ext(path) == "pdf" && std::fs::read(path).is_ok_and(|b| readers::one_page_without_text(path, &b, input));
     if !blank {
         return text;
     }
-    match look(ctx, path, input).await {
+    match look(ctx, path, input, false).await {
         Ok(seen) => ToolOutcome { output: format!("This page has no text layer (a scan?), so it is shown. {}", seen.output), ..seen },
         Err(why) => ToolOutcome { output: format!("{}\n(Its picture could not be made: {why})", text.output), ..text },
     }
 }
 
-async fn look(ctx: &ToolContext, path: &Path, input: &Value) -> Result<ToolOutcome, String> {
+/// A file the work just made, as fast as it can be shown.
+pub async fn made(ctx: &ToolContext, path: &Path, web: bool) -> Result<ToolOutcome, String> {
+    if !web {
+        return look(ctx, path, &json!({}), true).await;
+    }
+    let (picture, about) = drawing(|inst, place| async move {
+        let page = inst.new_page_in(place.as_deref(), None).await.map_err(|e| e.to_string())?;
+        let done = web_page(&page, path).await;
+        let _ = page.close().await;
+        done
+    })
+    .await?;
+    let shown = super::fs_tools::rel_display(&ctx.cwd, path);
+    readers::image_outcome(ctx, path, &picture, &format!("{shown}, opened in a browser {WIDE} pixels wide{about}"), None, None).ok_or_else(|| "its picture could not be packed".into())
+}
+
+/// The window a page is opened in, and how much of a long one is shown.
+const WIDE: u32 = 1280;
+const HIGH: u32 = 800;
+const LONG: f64 = 2400.0;
+
+/// A page of the web from the disk: its picture, and what can be said for
+/// certain about it.
+async fn web_page(page: &Page, path: &Path) -> Result<(Vec<u8>, String), String> {
+    let err = |e: crate::browser::BrowserError| e.to_string();
+    let url = url::Url::from_file_path(path.canonicalize().map_err(|e| e.to_string())?).map_err(|_| "its path has no address")?;
+    screen(page, WIDE, HIGH, 1.0).await?;
+    // One in the background would stand still.
+    page.send("Emulation.setFocusEmulationEnabled", json!({"enabled": true})).await.map_err(err)?;
+    let mut events = page.subscribe(EventFilter::methods(["Runtime.exceptionThrown", "Network.requestWillBeSent", "Network.loadingFailed"]));
+    page.send("Runtime.enable", json!({})).await.map_err(err)?;
+    page.send("Network.enable", json!({})).await.map_err(err)?;
+    page.send_timeout("Page.navigate", json!({"url": url.as_str()}), Duration::from_secs(20)).await.map_err(err)?;
+    let long = || EvalOptions { timeout: Some(Duration::from_secs(20)), ..EvalOptions::default() };
+    let ready = "new Promise(done => { const go = () => Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 3000))]).then(() => setTimeout(done, 400, 1)); document.readyState === 'complete' ? go() : addEventListener('load', go); setTimeout(done, 12000, 0); })";
+    let loaded = page.evaluate_with(ready, long()).await.map_err(err)? == json!(1);
+    let size = page.evaluate_with("({w: document.documentElement.scrollWidth, h: Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0), empty: !document.body || !document.body.innerText.trim() && !document.body.querySelector('img,svg,canvas,video,iframe,input,button')})", long()).await.map_err(err)?;
+    let (w, h) = (size["w"].as_f64().unwrap_or(0.0), size["h"].as_f64().unwrap_or(0.0));
+    let tall = h.clamp(f64::from(HIGH), LONG);
+    let clip = json!({"x": 0, "y": 0, "width": WIDE, "height": tall, "scale": 1});
+    let (mut last, began) = (Vec::new(), Instant::now());
+    loop {
+        let now = picture(page, json!({"format": "png", "captureBeyondViewport": tall > f64::from(HIGH), "clip": clip})).await?;
+        // One that moves never stays the same.
+        let rests = now == last || began.elapsed() > Duration::from_secs(3);
+        last = now;
+        if rests {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let (mut wrong, mut away, mut asked, mut gone) = (Vec::<String>::new(), Vec::<String>::new(), std::collections::HashMap::<String, String>::new(), Vec::<String>::new());
+    let add = |list: &mut Vec<String>, what: String| if !list.contains(&what) { list.push(what) };
+    while let Some(e) = events.try_recv() {
+        match e.method.as_str() {
+            "Runtime.exceptionThrown" => {
+                let d = &e.params["exceptionDetails"];
+                let text = d["exception"]["description"].as_str().or(d["text"].as_str()).unwrap_or("an error").lines().next().unwrap_or("").chars().take(200).collect::<String>();
+                let file = d["url"].as_str().and_then(|u| u.rsplit('/').next()).unwrap_or("");
+                add(&mut wrong, format!("{text} ({file}:{})", d["lineNumber"].as_u64().unwrap_or(0) + 1));
+            }
+            "Network.requestWillBeSent" => {
+                let to = e.params["request"]["url"].as_str().unwrap_or("");
+                asked.insert(e.params["requestId"].as_str().unwrap_or("").into(), to.into());
+                if let Some(host) = url::Url::parse(to).ok().filter(|u| matches!(u.scheme(), "http" | "https" | "ws" | "wss")).and_then(|u| u.host_str().map(str::to_string)) {
+                    add(&mut away, host);
+                }
+            }
+            _ => {
+                if let Some(to) = e.params["requestId"].as_str().and_then(|id| asked.get(id)).filter(|_| e.params["canceled"] != true) {
+                    let short = if let Some(p) = to.strip_prefix("file://") { p.rsplit('/').next().unwrap_or(p).to_string() } else { to.chars().take(120).collect() };
+                    add(&mut gone, short);
+                }
+            }
+        }
+    }
+    let some = |list: &[String]| format!("{}{}", list.iter().take(5).cloned().collect::<Vec<_>>().join("; "), if list.len() > 5 { format!("; and {} more", list.len() - 5) } else { String::new() });
+    let mut about = if h > tall { format!(": the first {tall:.0} of {h:.0} pixels") } else { String::new() };
+    let mut say = |what: String| about.push_str(&format!(". {what}"));
+    if !loaded {
+        say("It had not finished loading after 12 s".into());
+    }
+    if size["empty"] == true {
+        say("Nothing is on it".into());
+    }
+    if w > f64::from(WIDE) + 1.0 {
+        say(format!("Its content is {w:.0} pixels wide, so it scrolls sideways"));
+    }
+    if !wrong.is_empty() {
+        say(format!("Errors nothing catches: {}", some(&wrong)));
+    }
+    if !gone.is_empty() {
+        say(format!("Could not be loaded: {}", some(&gone)));
+    }
+    if !away.is_empty() {
+        say(format!("It needs the internet for: {}", some(&away)));
+    }
+    Ok((last, about))
+}
+
+async fn look(ctx: &ToolContext, path: &Path, input: &Value, quick: bool) -> Result<ToolOutcome, String> {
     let shown = super::fs_tools::rel_display(&ctx.cwd, path);
     let bytes = std::fs::read(path).map_err(|e| format!("{shown}: {e}"))?;
     let kind = office_kind(&ext(path)).filter(|_| !bytes.starts_with(b"%PDF-"));
@@ -98,7 +200,7 @@ async fn look(ctx: &ToolContext, path: &Path, input: &Value) -> Result<ToolOutco
         (Some(_), Some(z)) => z,
         _ => 1.0,
     };
-    let mut ask = Ask { pages: Vec::new(), named: spec.is_some(), sharp: sharp.clamp(1.0, SHARPEST), part };
+    let mut ask = Ask { pages: Vec::new(), named: spec.is_some(), sharp: sharp.clamp(1.0, SHARPEST), part, quick };
     let found = match kind {
         None if !bytes.starts_with(b"%PDF-") => return Err(format!("{shown} is not a PDF inside")),
         None => {
@@ -202,6 +304,7 @@ async fn from_office(ctx: &ToolContext, bytes: &[u8], ext: &str, kind: Kind, she
     let mut notes = Vec::new();
     let drawn = match known {
         Some((by, pdf)) => Some((by, Err(pdf))),
+        None if ask.quick => None,
         None => match office::draw(bytes, ext, kind, sheet, &ask.pages, (f64::from(SIDE) * ask.sharp) as u32, &ctx.session_dir).await {
             Ok(Some(office::True { by, drawn: Drawn::Slides(pages) })) => Some((by, Ok(pages))),
             Ok(Some(office::True { by, drawn: Drawn::Pdf(pdf) })) => {
@@ -244,18 +347,22 @@ async fn from_office(ctx: &ToolContext, bytes: &[u8], ext: &str, kind: Kind, she
         None => {}
     }
     let (drawing, count, names) = own(&zip, kind, sheet, spec, count, ask)?;
-    let (pages, all, fonts) = html(&drawing.html, ask).await?;
+    let (pages, all, [fonts, wrong]) = html(&drawing.html, ask).await?;
     let pages: Vec<(usize, String, RgbImage)> = pages.into_iter().map(|(n, name, p)| names.get(n.wrapping_sub(1)).map(|real| (*real, name.clone(), p.clone())).unwrap_or((n, name, p))).collect();
     let program = match kind {
         Kind::Words => "Word",
         Kind::Slides => "PowerPoint",
         Kind::Sheets => "Excel",
     };
+    let why = if ask.quick { format!("not drawn by {program}") } else { format!("no {program} here") };
     notes.push(match kind {
-        Kind::Words => format!("no {program} here: this is close to it, but lines and pages can end elsewhere"),
-        Kind::Slides => format!("no {program} here: this is close to it, but lines can end elsewhere"),
+        Kind::Words => format!("{why}: this is close to it, but lines and pages can end elsewhere"),
+        Kind::Slides => format!("{why}: this is close to it, but lines can end elsewhere"),
         Kind::Sheets => "this is the sheet as on a screen, not as printed".into(),
     });
+    if !wrong.is_empty() {
+        notes.push(format!("look at: {}{}", wrong.iter().take(8).cloned().collect::<Vec<_>>().join("; "), if wrong.len() > 8 { format!("; and {} more", wrong.len() - 8) } else { String::new() }));
+    }
     if !drawing.missing.is_empty() {
         notes.push(format!("not shown as it is: {}", drawing.missing.join(", ")));
     }
@@ -366,9 +473,9 @@ async fn picture(page: &Page, params: Value) -> Result<Vec<u8>, String> {
 }
 
 /// Pages of a drawing: number, name and picture; how many there are, and the
-/// fonts this machine lacks.
+/// fonts this machine lacks and what stands where it cannot be read.
 #[allow(clippy::type_complexity)]
-async fn html(html: &str, ask: &Ask) -> Result<(Vec<(usize, String, RgbImage)>, usize, Vec<String>), String> {
+async fn html(html: &str, ask: &Ask) -> Result<(Vec<(usize, String, RgbImage)>, usize, [Vec<String>; 2]), String> {
     drawing(|inst, place| async move {
         let page = inst.new_page_in(place.as_deref(), None).await.map_err(|e| e.to_string())?;
         let done = on_page(&page, html, ask).await;
@@ -379,7 +486,7 @@ async fn html(html: &str, ask: &Ask) -> Result<(Vec<(usize, String, RgbImage)>, 
 }
 
 #[allow(clippy::type_complexity)]
-async fn on_page(page: &Page, html: &str, ask: &Ask) -> Result<(Vec<(usize, String, RgbImage)>, usize, Vec<String>), String> {
+async fn on_page(page: &Page, html: &str, ask: &Ask) -> Result<(Vec<(usize, String, RgbImage)>, usize, [Vec<String>; 2]), String> {
     let err = |e: crate::browser::BrowserError| e.to_string();
     screen(page, 1400, 1000, 1.0).await?;
     let tree = page.send("Page.getFrameTree", json!({})).await.map_err(err)?;
@@ -405,8 +512,8 @@ async fn on_page(page: &Page, html: &str, ask: &Ask) -> Result<(Vec<(usize, Stri
         let taken = picture(page, json!({"format": "png", "captureBeyondViewport": true, "clip": clip})).await?;
         out.push((at("n") as usize, p["name"].as_str().unwrap_or("").to_string(), open_picture(&taken)?));
     }
-    let fonts = laid["fonts"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(str::to_string)).collect();
-    Ok((out, laid["count"].as_u64().unwrap_or(0) as usize, fonts))
+    let list = |k: &str| laid[k].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(str::to_string)).collect::<Vec<_>>();
+    Ok((out, laid["count"].as_u64().unwrap_or(0) as usize, [list("fonts"), list("wrong")]))
 }
 
 /// Pages of a PDF, how many it has where the one who drew them told, and who
@@ -576,6 +683,17 @@ fn side_by_side(pages: &[(usize, String, RgbImage)]) -> RgbImage {
     out
 }
 
+/// The drawing browser goes with the test that opened it: one at a time.
+#[cfg(test)]
+pub(crate) static DRAWS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+pub(crate) async fn close() {
+    if let Some((inst, _)) = OPEN.lock().await.take() {
+        let _ = inst.shutdown().await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -688,6 +806,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pages_are_shown_as_they_look() {
+        let _turn = DRAWS.lock().await;
         if crate::browser::find_chrome(None).is_err() {
             eprintln!("SKIP: no Chrome");
             return;
@@ -741,6 +860,7 @@ mod tests {
         }
         let (_, seen) = read(dir.path(), "scan.pdf", &scan(), json!({"region": {"x": 0, "y": 0, "width": 100, "height": 100}})).await;
         assert!(seen.width() == 400 && near(&seen, 0.5, 0.5, [255, 255, 255]), "{:?}", seen.dimensions());
+        close().await;
     }
 
     /// Draws the first pages of every file in the folder `MECCHA_TEST_OFFICE`

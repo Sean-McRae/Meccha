@@ -66,7 +66,8 @@ pub fn waited(server: &str, bytes: usize, seconds: f64) {
             waits.remove(0);
         }
         waits.push((bytes as f64, seconds));
-        pace_of(waits)
+        let known = SLOW.lock().unwrap().iter().find(|(s, _)| s == server).map(|(_, rate)| *rate);
+        pace_of(waits, known)
     };
     if let Some(pace) = seen {
         let mut slow = SLOW.lock().unwrap();
@@ -75,20 +76,45 @@ pub fn waited(server: &str, bytes: usize, seconds: f64) {
     }
 }
 
-/// Bytes a second from (bytes, seconds): the slope of a line through them,
-/// when it stands out clearly from how much the waits differ anyway. `None`
-/// while there is too little to tell by.
-fn pace_of(waits: &[(f64, f64)]) -> Option<Option<f64>> {
+/// The straight line through (bytes, seconds): its slope, where it starts,
+/// what is left over in squares, and how far apart the bytes lie in squares.
+fn line_through(waits: &[(f64, f64)]) -> (f64, f64, f64, f64) {
     let n = waits.len() as f64;
-    let (least, most) = waits.iter().fold((f64::MAX, 0.0_f64), |(a, b), w| (a.min(w.0), b.max(w.0)));
-    if waits.len() < 5 || most - least < APART {
-        return None;
-    }
     let (x, y) = waits.iter().fold((0.0, 0.0), |sum, w| (sum.0 + w.0 / n, sum.1 + w.1 / n));
     let spread: f64 = waits.iter().map(|w| (w.0 - x).powi(2)).sum();
     let slope = waits.iter().map(|w| (w.0 - x) * (w.1 - y)).sum::<f64>() / spread;
-    let off: f64 = waits.iter().map(|w| (w.1 - y - slope * (w.0 - x)).powi(2)).sum();
-    Some((slope > 3.0 * (off / (n - 2.0) / spread).sqrt()).then(|| 1.0 / slope))
+    let off = waits.iter().map(|w| (w.1 - y - slope * (w.0 - x)).powi(2)).sum();
+    (slope, y - slope * x, off, spread)
+}
+
+/// Bytes a second from (bytes, seconds): the slope of a line through them,
+/// when it stands out clearly from how much the waits differ anyway; else
+/// what was `known`, unless they speak against it. `None` while there is too
+/// little to tell by.
+fn pace_of(waits: &[(f64, f64)], known: Option<f64>) -> Option<Option<f64>> {
+    let far_apart = |waits: &[(f64, f64)]| {
+        let (least, most) = waits.iter().fold((f64::MAX, 0.0_f64), |(a, b), w| (a.min(w.0), b.max(w.0)));
+        waits.len() >= 5 && most - least >= APART
+    };
+    let mut waits = waits.to_vec();
+    if !far_apart(&waits) {
+        return None;
+    }
+    // A wait is now and then much longer for reasons of the server's own, and
+    // never much shorter: the worst in eight have no say.
+    for _ in 0..waits.len() / 8 {
+        let (slope, at, ..) = line_through(&waits);
+        let over = |w: &(f64, f64)| w.1 - at - slope * w.0;
+        let worst = (0..waits.len()).max_by(|a, b| over(&waits[*a]).total_cmp(&over(&waits[*b])))?;
+        waits.remove(worst);
+    }
+    if !far_apart(&waits) {
+        return None;
+    }
+    let (slope, _, off, spread) = line_through(&waits);
+    let n = waits.len() as f64;
+    let doubt = 3.0 * (off / (n - 2.0) / spread).sqrt();
+    Some(if slope > doubt { Some(1.0 / slope) } else { known.filter(|rate| 1.0 / rate <= slope + doubt) })
 }
 
 /// The pace an earlier session saw, until this one has its own.
@@ -116,7 +142,7 @@ pub fn room() -> usize {
 
 /// With half a dozen pictures in the talk a request is on its way for a
 /// second or two.
-fn room_on(rate: Option<f64>) -> usize {
+pub fn room_on(rate: Option<f64>) -> usize {
     rate.map_or(STAYS, |rate| ((rate / 4.0) as usize).clamp(LEAST, MOST))
 }
 
@@ -161,21 +187,40 @@ fn whole_in(bytes: &[u8], media_type: &str, source: String, size: (u32, u32), ro
 }
 
 /// The block for what a screen or a page shows, whose points one may click:
-/// only a photograph or a rendered scene too heavy for the line is smaller,
-/// and then the result says by how much.
-pub fn shot(bytes: &[u8], media_type: &str, source: String, width: u32, height: u32) -> (Block, String) {
-    shot_in(bytes, media_type, source, (width, height), room())
+/// only one larger than a request takes, or a photograph or a rendered scene
+/// too heavy for the line, is smaller, and then the result says by how much.
+/// `None` if it is too large and cannot be read.
+pub fn shot(bytes: &[u8], media_type: &str, source: String, width: u32, height: u32) -> Option<(Block, String)> {
+    use super::fs_tools::{MAX_IMAGE_BYTES, MAX_IMAGE_SIDE};
+    if width.max(height) <= MAX_IMAGE_SIDE && bytes.len() <= MAX_IMAGE_BYTES {
+        return Some(shot_in(bytes, media_type, source, (width, height), room()));
+    }
+    let picture = upright(bytes)?;
+    let fits = if width.max(height) > MAX_IMAGE_SIDE { picture.resize(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE, image::imageops::FilterType::Triangle) } else { picture };
+    let encoded = |p: &image::DynamicImage, format| {
+        let mut out = std::io::Cursor::new(Vec::new());
+        p.write_to(&mut out, format).ok().map(|_| out.into_inner())
+    };
+    let png = encoded(&fits, image::ImageFormat::Png).filter(|b| b.len() <= MAX_IMAGE_BYTES).map(|b| (b, "image/png"));
+    let (small, kind) = png.or_else(|| Some((encoded(&image::DynamicImage::ImageRgb8(fits.to_rgb8()), image::ImageFormat::Jpeg)?, "image/jpeg"))).filter(|(b, _)| b.len() <= MAX_IMAGE_BYTES)?;
+    let block = lighter(&small, kind, source, (fits.width(), fits.height()), room());
+    let note = shown_smaller(&block, (width, height));
+    Some((block, note))
 }
 
 fn shot_in(bytes: &[u8], media_type: &str, source: String, (width, height): (u32, u32), room: usize) -> (Block, String) {
     let block = lighter(bytes, media_type, source, (width, height), room);
-    let note = match &block {
+    let note = shown_smaller(&block, (width, height));
+    (block, note)
+}
+
+fn shown_smaller(block: &Block, (width, height): (u32, u32)) -> String {
+    match block {
         Block::Image { width: w, height: h, .. } if *w > 0 && *w != width => {
             format!(" (Shown at {w}x{h}, the file has {width}x{height}: a point seen here times {:.2} is the point there.)", f64::from(width) / f64::from(*w))
         }
         _ => String::new(),
-    };
-    (block, note)
+    }
 }
 
 fn lighter(bytes: &[u8], media_type: &str, source: String, size: (u32, u32), room: usize) -> Block {
@@ -204,10 +249,17 @@ pub const OPENING: usize = 1024 * 1024;
 /// then a smaller one. The file it was made from is still there to look at
 /// closely. What cannot be read or is small enough stays as it is.
 pub fn within(picture: Block, most: usize) -> Block {
-    let Block::Image { data, source, .. } = &picture else { return picture };
-    if data.len() <= most {
+    smaller(picture, most, usize::MAX)
+}
+
+/// The same, and it costs the model at most about so many tokens.
+pub fn smaller(picture: Block, most: usize, cost: usize) -> Block {
+    let Block::Image { data, source, width, height, .. } = &picture else { return picture };
+    let now = tokens(*width, *height);
+    if data.len() <= most && now <= cost {
         return picture;
     }
+    let less = if now > cost { (cost as f32 / now as f32).sqrt() } else { 1.0 };
     let Some(pixels) = decoded(data).and_then(|bytes| upright(&bytes)) else { return picture };
     // See-through parts show the grey a sheet has.
     let mut flat = image::RgbImage::new(pixels.width(), pixels.height());
@@ -219,6 +271,7 @@ pub fn within(picture: Block, most: usize) -> Block {
     // Fine writing keeps its size longest, a photograph its smoothness.
     let steps = if hard_edges(&pixels) { [(80, 1.0), (70, 1.0), (60, 1.0), (70, 0.75), (70, 0.55), (60, 0.4), (60, 0.25)] } else { [(80, 1.0), (70, 1.0), (75, 0.75), (75, 0.6), (70, 0.5), (60, 0.4), (60, 0.25)] };
     for (quality, scale) in steps {
+        let scale = scale * less;
         let (w, h) = (((flat.width() as f32 * scale) as u32).max(1), ((flat.height() as f32 * scale) as u32).max(1));
         let mut out = Vec::new();
         let sized = if scale < 1.0 { image::imageops::thumbnail(&flat, w, h) } else { flat.clone() };
@@ -227,7 +280,7 @@ pub fn within(picture: Block, most: usize) -> Block {
         }
         let text = super::fs_tools::base64(&out);
         let fits = text.len() <= most;
-        if text.len() < best.as_ref().map_or(data.len(), |b| b.0.len()) {
+        if text.len() < best.as_ref().map_or(if less < 1.0 { usize::MAX } else { data.len() }, |b| b.0.len()) {
             best = Some((text, w, h));
         }
         if fits {
@@ -586,11 +639,16 @@ mod tests {
         let kb = 1024.0;
         // Waits of a real session over a line of some 60 KB/s, behind a relay.
         let slow = [(170.0, 1.1), (186.0, 1.3), (198.0, 1.9), (201.0, 1.2), (521.0, 3.4), (524.0, 3.2), (1055.0, 11.5), (1058.0, 17.5), (1235.0, 16.1)].map(|(b, s)| (b * kb, s));
-        let pace = pace_of(&slow).flatten().unwrap();
+        let pace = pace_of(&slow, None).flatten().unwrap();
         assert!((50e3..160e3).contains(&pace), "{pace}");
-        assert_eq!(pace_of(&slow[..4]), None, "too few, too much alike");
+        assert_eq!(pace_of(&slow[..4], None), None, "too few, too much alike");
+        // As recorded: one request of 258 KB waited 25 seconds.
+        let spike = [(57.0, 1.1), (60.0, 1.5), (258.0, 24.8), (755.0, 4.3), (1005.0, 6.2), (1256.0, 5.5), (1507.0, 6.6), (1761.0, 8.2), (2017.0, 9.4), (2276.0, 12.0)].map(|(b, s)| (b * kb, s));
+        assert!((180e3..260e3).contains(&pace_of(&spike, None).flatten().unwrap()));
         let fast = [(170.0, 1.9), (420.0, 1.1), (640.0, 2.4), (900.0, 1.2), (1100.0, 2.0), (1500.0, 1.4)].map(|(b, s)| (b * kb, s));
-        assert_eq!(pace_of(&fast), Some(None), "waits that differ without a reason");
+        assert_eq!(pace_of(&fast, None), Some(None), "waits that differ without a reason");
+        assert_eq!(pace_of(&fast, Some(900e3)), Some(Some(900e3)), "nothing speaks against what was known");
+        assert_eq!(pace_of(&fast, Some(60e3)), Some(None), "it is faster than it was");
     }
 
     #[test]

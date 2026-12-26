@@ -125,7 +125,7 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
             } else if set { "\nAttached: up to five of the real examples, then yours at the right end, at one scale." } else if result.is_some() { "\nAttached, left to right: the reference, the result, and in red where they differ." } else { "\nAttached: the picture enlarged, nothing blurred." });
             Some(super::picture::block(&png, "image/png", if blind { "the row".to_string() } else { about(result.as_deref().unwrap_or(&reference)) }, width, height))
         });
-        ToolOutcome { output: text, is_error: false, image }
+        ToolOutcome { output: text, is_error: false, image, further: Vec::new() }
     })
 }
 

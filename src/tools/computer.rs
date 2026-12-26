@@ -218,6 +218,7 @@ async fn screenshot(backend: Backend, display: &str, key: &str, label: &str) -> 
         output: format!("{label} ({size_note}; {backend:?}). Give coordinates in this image's pixels. {}", super::fs_tools::IMAGE_ATTACHED),
         is_error: false,
         image: Some(super::picture::block(&data, "image/png", "screen".into(), shown.width(), shown.height())),
+        further: Vec::new(),
     }
 }
 

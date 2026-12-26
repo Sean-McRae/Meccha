@@ -28,7 +28,7 @@ pub fn state_substep_timeout() -> Duration {
 }
 
 /// `req.query.get(k, '').lower() in ('1', 'true', 'yes')`.
-fn query_flag(req: &Request, k: &str) -> bool {
+pub(super) fn query_flag(req: &Request, k: &str) -> bool {
     matches!(
         req.query_get(k).unwrap_or("").to_lowercase().as_str(),
         "1" | "true" | "yes"
@@ -248,7 +248,8 @@ pub fn tab_lost_note(state: &DaemonState, active: &str) -> Option<String> {
 /// Query: `fresh` (1/true/yes), `clip=x,y,w,h` (viewport CSS px),
 /// `clip_index=N`, `scale=F` (1-8, nearest-neighbour), `quality=N` (1-100,
 /// JPEG for direct captures), `marks` (1/true/yes), `timeout` (bounded_read),
-/// `at` (seconds after opening, or `now`: the page itself; see [`still`]).
+/// `at` (seconds after opening, or `now`: the page itself; see [`still`]),
+/// `full` (1/true/yes: the whole page, not only the window).
 pub async fn shot(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Response, ActionError> {
     if state.instance().is_none() {
         return Ok(Response::json(400, json!({"error": "no session"})));
@@ -376,10 +377,20 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
         Some(None) => "-moving".into(),
         Some(Some(at)) => format!("-at{at:.0}"),
     };
-    let path = keep_picture(&state, &data, &kind).map_err(|e| ActionError::new("OSError", e.to_string()))?;
+    let os = |e: std::io::Error| ActionError::new("OSError", e.to_string());
+    let path = keep_picture(&state, &data, &kind).map_err(os)?;
     let mut out = Map::new();
     out.insert("ok".into(), Value::Bool(true));
     out.insert("path".into(), Value::String(path.to_string_lossy().into_owned()));
+    if let Some(name) = req.query_get("file_name").filter(|n| !n.is_empty()) {
+        let name = named(name.to_string(), if img::is_jpeg(&data) { "jpg" } else { "png" });
+        let dir = state.paths.file_system_data_dir();
+        std::fs::create_dir_all(&dir).map_err(os)?;
+        let loss = img::is_jpeg(&data) && name.ends_with(".png");
+        let whole = loss.then(|| img::open(&data).ok()).flatten().map(|o| img::encode_png(&o.rgb(), PngLevel::Default));
+        std::fs::write(dir.join(&name), whole.as_ref().unwrap_or(&data)).map_err(os)?;
+        out.insert("saved".into(), json!(dir.join(&name).to_string_lossy()));
+    }
     out.insert("bytes".into(), json!(data.len()));
     out.insert("blank_suspected".into(), Value::Bool(blank));
     if let Some(at) = moves {
@@ -476,6 +487,15 @@ pub fn sanitize_filename(file_name: &str) -> String {
     format!("{name}.{}", ext.to_lowercase())
 }
 
+/// The file a picture is saved as when it is given a name.
+fn named(mut name: String, ext: &str) -> String {
+    let lower = name.to_lowercase();
+    if ![".png", ".jpg", ".jpeg"].iter().any(|e| lower.ends_with(e)) {
+        name = format!("{name}.{ext}");
+    }
+    sanitize_filename(&name)
+}
+
 /// the `screenshot` action: always persisted under the FileSystem dir, with
 /// a unique auto name (monotonic ns + a call counter) when none is given.
 pub async fn screenshot_action(ctx: &ActionCtx, file_name: Option<String>) -> Result<ActionResult, ActionError> {
@@ -492,18 +512,14 @@ async fn screenshot_of(ctx: &ActionCtx, file_name: Option<String>) -> Result<Act
         }
     }
     let ext = if img::is_jpeg(&bytes) { "jpg" } else { "png" };
-    let mut name = match file_name.filter(|n| !n.is_empty()) {
+    let name = match file_name.filter(|n| !n.is_empty()) {
         Some(n) => n,
         None => {
             let n = ctx.state.ext::<CaptureState>().shot_seq.fetch_add(1, Ordering::SeqCst) + 1;
             format!("screenshot_{}_{}.{}", monotonic_ns(), n, ext)
         }
     };
-    let lower = name.to_lowercase();
-    if !(lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg")) {
-        name = format!("{name}.{ext}");
-    }
-    let name = sanitize_filename(&name);
+    let name = named(name, ext);
     let path = ctx.file_system_dir.join(&name);
     let _ = std::fs::create_dir_all(&ctx.file_system_dir);
     std::fs::write(&path, &bytes).map_err(|e| ActionError::new("OSError", e.to_string()))?;

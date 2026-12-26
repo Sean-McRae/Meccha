@@ -78,7 +78,7 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
                 output.push_str(&format!("\n\n{said}"));
             }
         }
-        ToolOutcome { output, is_error: false, image }
+        ToolOutcome { output, is_error: false, image, further: Vec::new() }
     })
 }
 
@@ -124,7 +124,7 @@ mod tests {
         let hear = async |notes| {
             std::thread::sleep(std::time::Duration::from_millis(20));
             std::fs::write(ctx.cwd.join("tune.wav"), tune(notes)).unwrap();
-            let mut made = ToolOutcome { output: String::new(), is_error: false, image: None };
+            let mut made = ToolOutcome { output: String::new(), is_error: false, image: None, further: Vec::new() };
             crate::look::after(&ctx, "Write", &json!({"file_path": "tune.py"}), &mut made).await;
             crate::tools::execute_tool(&ctx, "Read", &json!({"file_path": "tune.wav"})).await.output
         };

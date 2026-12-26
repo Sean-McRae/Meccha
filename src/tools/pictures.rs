@@ -199,5 +199,5 @@ pub async fn gather(ctx: &ToolContext, query: &str, pages: &[String]) -> ToolOut
         let _ = std::fs::write(&path, &png);
         super::paint::attach(png, meccha_sys::path::shown(&path))
     });
-    ToolOutcome { output: out, is_error: false, image }
+    ToolOutcome { output: out, is_error: false, image, further: Vec::new() }
 }

@@ -307,6 +307,13 @@ fn series(root: &Path, files: &[(PathBuf, u64)]) -> Option<Made> {
     kinds.into_iter().max_by_key(|(_, n)| *n).filter(|(_, n)| *n > 1).map(|(kind, count)| Made { kind, count })
 }
 
+/// The files written since `since`, where the work is and in the scratch folder.
+pub fn touched(cwd: &Path, since: SystemTime) -> Vec<PathBuf> {
+    let scratch = crate::permissions::scratch_dir();
+    let dirs: Vec<&Path> = std::iter::once(cwd).chain(scratch.filter(|s| !s.starts_with(cwd))).collect();
+    new_files(&dirs, since).into_iter().map(|f| f.0).collect()
+}
+
 /// What a command made since `since`, where it works and in the scratch
 /// folder; not the pictures a look-up beside it fetched meanwhile.
 pub fn made(cwd: &Path, since: SystemTime) -> Option<Made> {

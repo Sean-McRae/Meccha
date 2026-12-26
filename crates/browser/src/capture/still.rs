@@ -228,7 +228,7 @@ pub(super) async fn look(state: &Arc<DaemonState>, page: &Page, links: &CaptureL
     if stills.stage.lock().await.as_ref().is_none_or(|s| !s.inst.is_alive()) && super::super::launch::room_for_another().is_err() {
         return not("this machine has too little memory left for the copy it is taken in");
     }
-    match tokio::time::timeout(PATIENCE.min(left), taken(state, &stills, links, req, &probe, &codes, &mut moment)).await {
+    match tokio::time::timeout(PATIENCE.min(left), taken(state, &stills, links, req, &probe, &codes, &mut moment, crate::stream::screencast::is_sized(state, page))).await {
         Ok(Ok((region, coarse))) => {
             let at = moment.at;
             let mut moments = stills.moments.lock().unwrap();
@@ -256,8 +256,10 @@ pub(super) async fn look(state: &Arc<DaemonState>, page: &Page, links: &CaptureL
     }
 }
 
-/// The picture, taken in a new copy that is gone afterwards.
-async fn taken(state: &Arc<DaemonState>, stills: &Stills, links: &CaptureLinks, req: &Request, probe: &Probe, codes: &[(f64, String, bool)], moment: &mut Moment) -> Result<(Region, Option<String>), String> {
+/// The picture, taken in a new copy that is gone afterwards; `bare` without
+/// scroll bars.
+#[allow(clippy::too_many_arguments)]
+async fn taken(state: &Arc<DaemonState>, stills: &Stills, links: &CaptureLinks, req: &Request, probe: &Probe, codes: &[(f64, String, bool)], moment: &mut Moment, bare: bool) -> Result<(Region, Option<String>), String> {
     let mut stage = stills.stage.lock().await;
     if stage.as_ref().is_none_or(|s| !s.inst.is_alive()) {
         *stage = Some(open(state).await?);
@@ -270,7 +272,13 @@ async fn taken(state: &Arc<DaemonState>, stills: &Stills, links: &CaptureLinks, 
     let place = Place(inst.clone(), text(&place, "browserContextId")?);
     let tab = inst.cdp().send("Target.createTarget", json!({"url": "about:blank", "browserContextId": place.1}), None).await.map_err(|e| e.to_string())?;
     let page = inst.page(&text(&tab, "targetId")?).await.map_err(|e| e.to_string())?;
-    let region = drawn(&page, links, req, probe, codes, moment).await;
+    let region = async {
+        if bare {
+            page.send("Emulation.setScrollbarsHidden", json!({"hidden": true})).await.map_err(|e| e.to_string())?;
+        }
+        drawn(&page, links, req, probe, codes, moment).await
+    }
+    .await;
     drop(place);
     tokio::spawn(idle(Arc::downgrade(state)));
     region

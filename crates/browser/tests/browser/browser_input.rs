@@ -445,11 +445,28 @@ async fn mouse_bounds_touch_and_modifiers() {
     let set = rig.act("viewport_size", json!({"width": 390, "height": 844})).await.unwrap();
     assert_eq!(set, format!("viewport 390x844, set for this tab (it was {cw}x{ch})"));
     assert_eq!(rig.js("[innerWidth, innerHeight, matchMedia('(max-width: 500px)').matches].join()").await, json!("390,844,true"));
+    // All of it is the page's, also of one that scrolls.
+    let room = "(document.body.style.minHeight = '3000px', [document.documentElement.clientWidth, document.documentElement.clientHeight].join())";
+    assert_eq!(rig.js(room).await, json!("390,844"));
+    assert_eq!(rig.act("viewport_size", json!({})).await.unwrap(), "viewport 390x844");
     assert!(rig.act("viewport_size", json!({"width": 960})).await.unwrap().starts_with("viewport 960x"));
     assert_eq!(rig.js("innerWidth").await, json!(960));
     assert!(rig.act("viewport_size", json!({"width": 0, "height": 5})).await.unwrap_err().to_string().contains("1 or more"));
+    // As a phone: touch, and a page that says nothing of phones laid out
+    // wide and shrunk. A size without it is a computer again.
+    let device = "[matchMedia('(pointer: coarse)').matches, matchMedia('(hover: hover)').matches, navigator.maxTouchPoints].join()";
+    let computer = rig.js(device).await;
+    let set = rig.act("viewport_size", json!({"phone": true})).await.unwrap();
+    assert!(set.starts_with("viewport 390x844 as a phone"), "{set}");
+    assert_eq!(rig.js(device).await, json!("true,false,5"));
+    let tagged = rig.js("!!document.querySelector('meta[name=viewport]')").await == json!(true);
+    assert_eq!(set.contains("% of its size"), !tagged, "{set}");
     rig.act("viewport_size", json!({"width": 1280, "height": 800})).await.unwrap();
-    assert_eq!(rig.act("viewport_size", json!({})).await.unwrap(), vp);
+    // Whatever pointer this machine has.
+    let mice = |said: Value| said.as_str().unwrap().rsplit_once(',').unwrap().0.to_string();
+    assert_eq!(mice(rig.js(device).await), mice(computer));
+    assert_eq!(rig.act("viewport_size", json!({})).await.unwrap(), "viewport 1280x800");
+    rig.js("document.body.style.minHeight = ''").await;
 
     // -- element_bounds (test_element_bounds)
 

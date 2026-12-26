@@ -259,7 +259,7 @@ fn read_image(ctx: &ToolContext, path: &Path, bytes: &[u8], (media_type, width, 
         crate::provider::Block::Image { width: w, height: h, .. } if w.max(h) < &width.max(height) => format!(" Shown at {w}x{h}; Read it with a region (in the pixels of the file) to see a part in full."),
         _ => String::new(),
     };
-    ToolOutcome { output: format!("{about}. {IMAGE_ATTACHED}{scaled}"), is_error: false, image: Some(picture) }
+    ToolOutcome { output: format!("{about}. {IMAGE_ATTACHED}{scaled}"), is_error: false, image: Some(picture), further: Vec::new() }
 }
 
 fn looks_binary(bytes: &[u8]) -> bool {

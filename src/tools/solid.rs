@@ -91,7 +91,7 @@ pub async fn open(ctx: &ToolContext, file: &Path, input: &Value) -> ToolOutcome 
     if whole {
         output.push_str(" Read with part=\"name\" or from=\"x, y, z\" looks closer.");
     }
-    ToolOutcome { output, is_error: false, image: report.picture.and_then(|p| super::paint::attach(p, source)) }
+    ToolOutcome { output, is_error: false, image: report.picture.and_then(|p| super::paint::attach(p, source)), further: Vec::new() }
 }
 
 /// Compare with two 3D files.
@@ -108,7 +108,7 @@ pub async fn compare(ctx: &ToolContext, reference: &Path, result: &Path) -> Tool
     }
     let image = report.picture.and_then(|p| super::paint::attach(p, about(result)));
     let shown = if image.is_some() && !report.same { "\nAttached: the reference above, the result below, in red where they differ." } else { "" };
-    ToolOutcome { output: report.text + shown, is_error: false, image }
+    ToolOutcome { output: report.text + shown, is_error: false, image, further: Vec::new() }
 }
 
 #[cfg(test)]

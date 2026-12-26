@@ -295,6 +295,11 @@ pub fn tab_sized(state: &DaemonState, page: &Page, w: u32, h: u32) {
     }
 }
 
+/// Whether this tab was given a size, and with it no scroll bars.
+pub fn is_sized(state: &DaemonState, page: &Page) -> bool {
+    stream_state(state).cast.sizes.lock().unwrap().contains_key(page.session_id())
+}
+
 /// Start the shared cast for the first consumer; a no-op while one runs.
 pub async fn screencast_acquire(state: &DaemonState) -> Result<(), ActionError> {
     let ss = stream_state(state);

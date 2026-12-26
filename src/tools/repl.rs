@@ -518,22 +518,22 @@ async fn exec(session: &Arc<Session>, code: &str, timeout: Duration, fresh: bool
         parts.push("[the session ended]".into());
     }
     let images: Vec<String> = reply.get("images").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|i| i.as_str().map(str::to_string)).collect()).unwrap_or_default();
-    let mut image = None;
-    if let Some(first) = images.first() {
-        let raw_len = first.len() / 4 * 3;
-        let info = super::picture::info(first);
-        match info {
-            Some((media, w, h)) if raw_len <= super::fs_tools::MAX_IMAGE_BYTES && w.max(h) <= super::fs_tools::MAX_IMAGE_SIDE => {
-                parts.push(format!("[figure {w}x{h} attached below{}]", if images.len() > 1 { format!("; {} more not shown — show one figure per call", images.len() - 1) } else { String::new() }));
-                image = super::picture::decoded(first).map(|bytes| super::picture::block(&bytes, media, format!("{} figure", session.name), w, h));
+    let mut figures = Vec::new();
+    for (i, data) in images.iter().enumerate() {
+        let nth = if images.len() > 1 { format!(" {}", i + 1) } else { String::new() };
+        let fits = |(_, w, h): &(&str, u32, u32)| data.len() / 4 * 3 <= super::fs_tools::MAX_IMAGE_BYTES && (*w).max(*h) <= super::fs_tools::MAX_IMAGE_SIDE;
+        match super::picture::info(data).filter(fits).and_then(|info| Some((info, super::picture::decoded(data)?))) {
+            Some(((media, w, h), bytes)) => {
+                parts.push(format!("[figure{nth} {w}x{h} attached below]"));
+                figures.push(super::picture::block(&bytes, media, format!("{} figure{nth}", session.name), w, h));
             }
-            _ => parts.push(format!("[{} figure(s) produced but too large to attach; save with savefig and Read the file]", images.len())),
+            None => parts.push(format!("[figure{nth} is too large to attach; save it with savefig and Read the file]")),
         }
     }
     if parts.is_empty() {
         parts.push("(no output)".into());
     }
-    ToolOutcome { output: parts.join("\n"), is_error: !error.is_empty(), image }
+    ToolOutcome { output: parts.join("\n"), is_error: !error.is_empty(), image: figures.pop(), further: figures }
 }
 
 #[cfg(test)]

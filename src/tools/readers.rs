@@ -390,6 +390,7 @@ pub fn image_outcome(ctx: &ToolContext, path: &Path, bytes: &[u8], about: &str, 
         output: format!("{about}.{shown_note} {}", super::fs_tools::IMAGE_ATTACHED),
         is_error: false,
         image: Some(picture),
+        further: Vec::new(),
     })
 }
 

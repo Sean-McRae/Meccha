@@ -17,8 +17,10 @@ waited for up to 2.5 s. If several match, nothing is done and you get the list.
 
 - Go: navigate {url, new_tab?} (a web address, or `file://` for a file in the working or scratch folder), go_back, tabs, switch {tab_id}, search {query} (the web).
 - Look: state (the page), read {query?, offset?} (its text, for articles and long pages), find {query}
-  (controls and text anywhere on the page, with their index), shot {clip?: "x,y,w,h", scale?, marks?}
-  (a picture: for canvas, charts, images, layout; clip + scale zooms in). Coordinates in a full shot are
+  (controls and text anywhere on the page, with their index), shot {clip?: "x,y,w,h", scale?, full?, marks?}
+  (a picture: for canvas, charts, images, layout; clip + scale zooms in, full: true is the whole page),
+  shot {views: [{width: 390, height: 844}, {width: 1280, height: 800}, {js: "openMenu()"}, {click: "Close"}]}
+  (several sizes or states in one call, a picture of each; the page stays as the last one left it). Coordinates in a full shot are
   the ones mouse_click {x, y} takes.
 - Act: click, input {text, clear?}, fill {fields: {"Email": "a@b.c", "Country": "Canada", "I agree": true},
   submit?: "Create account"} (any kind of field, in one call), select_dropdown {text} (native or custom),
@@ -26,11 +28,12 @@ waited for up to 2.5 s. If several match, nothing is done and you get the list.
   next click), mouse_drag / drag_native {target, to} (sliders and canvas / draggable cards),
   scroll {down?, pages?, index?}, find_text {text} (scrolls to it).
 - Several steps at once: batch {steps: [{action, params}, ...]}. It stops at the first step that fails.
+  Every picture taken among them is shown. steps, as views of shot, may be the path of a JSON file that holds them.
 - See it move (a game, an animation, a drag): play {steps: [{action: "key_hold", key: "ArrowUp", seconds: 2},
   {action: "key_press", key: "space"}], seconds?}. Same steps as batch, answered with a strip of timed pictures,
   script errors, how often the page drew, and what an evaluate or shot among the steps said. key_down … key_up hold several keys at once.
-  A page that draws too slowly for this machine is played on its own clock, and the answer says so (clock:
-  "own", "real", or "whole", which draws every step, asks for one way). Sound, workers and timers set
+  A page that draws too slowly for this machine is played on its own clock, also in a batch with a key held
+  down, and the answer says so (clock: "own", "real", or "whole", which draws every step, asks play for one way). Sound, workers and timers set
   before go by real time.
 - Wait: wait {for: "Payment received"}, wait {gone: "Loading"}, or {seconds}. Actions already wait for the
   page to come to rest, and say when a request is still open.

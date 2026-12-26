@@ -67,6 +67,8 @@ struct View {
     who: String,
     at: Spot,
     picture: Vec<u8>,
+    /// Of the picture as it was taken.
+    size: (u32, u32),
     /// Of `Eyes::worked` and `Eyes::loads`.
     worked: usize,
     loads: usize,
@@ -124,12 +126,22 @@ struct Eyes {
     local: bool,
     page: String,
     steps: Vec<String>,
+    /// Its address as it was opened, the same steps as calls, and the sets of
+    /// views kept to be taken again.
+    url: String,
+    did: Vec<Value>,
+    sets: Vec<Value>,
     loads: usize,
     looks: usize,
     /// `worked` and `looks` when the real ones were last shown.
     shown: Option<(usize, usize)>,
     /// Where the pictures of rows go.
     folder: Option<PathBuf>,
+}
+
+/// The agent has a page of this computer open in the Browser.
+pub(crate) fn has_page_open(ctx: &ToolContext) -> bool {
+    ctx.state.looks.kept.lock().unwrap().eyes.get(&ctx.session_id).is_some_and(|e| e.local)
 }
 
 /// Calls that make or change things.
@@ -154,44 +166,77 @@ fn page_of(url: &str) -> (String, bool) {
 }
 
 impl Eyes {
-    /// Follow a browser call; where its last picture was taken, if it took one.
-    fn browse(&mut self, input: &Value) -> Option<Spot> {
-        let call = crate::tools::browser::parse_call(input).ok()?;
+    /// Follow a browser call; where its pictures were taken, each with its
+    /// step.
+    fn browse(&mut self, input: &Value) -> Vec<(String, Spot)> {
+        let Ok(call) = crate::tools::browser::parse_call(input) else { return Vec::new() };
         let text = |key: &str| call.params.get(key).and_then(Value::as_str).unwrap_or("");
         match call.action.as_str() {
             "batch" => {
-                let steps = call.params.get("steps").and_then(Value::as_array)?;
-                let seen = steps.iter().filter_map(|s| self.browse(s)).last();
+                let steps = call.params.get("steps").and_then(Value::as_array);
+                let mut seen = Vec::new();
+                for (i, step) in steps.into_iter().flatten().enumerate() {
+                    seen.extend(self.browse(step).into_iter().map(|(_, spot)| (step.pointer("/params/view").and_then(Value::as_str).map_or_else(|| format!("Step {}", i + 1), |v| v.replacen('v', "V", 1)), spot)));
+                }
                 // A film is many pictures, each of another moment.
-                return seen.filter(|_| !call.params.get("film").is_some_and(|f| f != false));
+                seen.retain(|_| !call.params.get("film").is_some_and(|f| f != false));
+                return seen;
             }
-            "act" => return crate::tools::browser::inner(&call).filter(|c| c.action != "act").and_then(|_| {
-                let mut step = call.params.get("params").cloned().unwrap_or_else(|| serde_json::json!({}));
-                step.as_object_mut()?.insert("action".into(), call.params.get("action")?.clone());
-                self.browse(&step)
-            }),
+            "act" => {
+                let inner = crate::tools::browser::inner(&call).filter(|c| c.action != "act").and_then(|_| {
+                    let mut step = call.params.get("params").cloned().unwrap_or_else(|| serde_json::json!({}));
+                    step.as_object_mut()?.insert("action".into(), call.params.get("action")?.clone());
+                    Some(step)
+                });
+                return inner.map(|step| self.browse(&step)).unwrap_or_default();
+            }
             "shot" | "screenshot" => {
-                let part: Vec<String> = call.params.iter().filter(|(k, _)| !matches!(k.as_str(), "file_name" | "quality" | "fresh")).map(|(k, v)| format!("{k}={v}")).collect();
+                let part: Vec<String> = call.params.iter().filter(|(k, _)| !matches!(k.as_str(), "file_name" | "quality" | "fresh" | "view")).map(|(k, v)| format!("{k}={v}")).collect();
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 self.steps.hash(&mut hasher);
-                return Some(Spot { place: self.page.clone(), part: part.join(" "), steps: hasher.finish() });
+                return vec![(String::new(), Spot { place: self.page.clone(), part: part.join(" "), steps: hasher.finish() })];
             }
             "fetch" => {}
             "search" => (self.page, self.local) = (String::new(), false),
             "js" | "evaluate" if text("code").contains("location.reload") => {
                 self.steps.clear();
+                self.did.clear();
                 self.loads += 1;
             }
             _ if !text("url").is_empty() => {
                 (self.page, self.local) = page_of(text("url"));
+                self.url = text("url").to_string();
                 self.steps.clear();
+                self.did.clear();
                 self.loads += 1;
             }
-            "scroll" | "mouse_wheel" | "mouse_move" | "switch" | "find_text" => self.steps.push(format!("{}{:?}", call.action, call.params)),
+            "scroll" | "mouse_wheel" | "mouse_move" | "switch" | "find_text" => self.step(&call),
             _ if crate::tools::browser::looks_only(&call) => {}
-            _ => self.steps.push(format!("{}{:?}", call.action, call.params)),
+            _ => self.step(&call),
         }
-        None
+        Vec::new()
+    }
+
+    fn step(&mut self, call: &crate::tools::browser::Call) {
+        self.steps.push(format!("{}{:?}", call.action, call.params));
+        self.did.push(serde_json::json!({"action": call.action, "params": call.params}));
+    }
+
+    /// Several views taken in one call are kept as a file, to be taken again
+    /// after a change; how is said once.
+    fn again(&mut self, ctx: &ToolContext, input: &Value, before: &[Value], size: Option<(u32, u32)>) -> Option<String> {
+        let (key, set) = crate::pilot::views::to_keep(input, &self.url, before, size)?;
+        if self.sets.contains(&set) {
+            return None;
+        }
+        if self.folder.is_none() {
+            self.folder = crate::tools::pictures::folder(ctx, "looks").ok();
+        }
+        let to = self.folder.as_ref()?.join(format!("views-{}.json", self.sets.len() + 1));
+        std::fs::write(&to, serde_json::to_string_pretty(&set).ok()?).ok()?;
+        self.sets.push(set);
+        let action = if key == "views" { "shot" } else { "batch" };
+        Some(format!("The same views again after a change, from loading the page on, each with what is different: {action} {{{key}: \"{}\"}}", to.display()))
     }
 
     /// A picture put together here, as a file.
@@ -249,14 +294,15 @@ struct Seen {
     instead: Option<Block>,
 }
 
-/// Follow a finished call. For a picture of the agent's own work, what is
+/// Follow a finished call. For each picture of the agent's own work, what is
 /// to be said about it goes to the result, and what to see beside it, if
 /// anything, comes back.
 pub async fn after(ctx: &ToolContext, name: &str, input: &Value, outcome: &mut ToolOutcome) -> Option<Block> {
     if outcome.is_error && name != "Bash" {
         return None;
     }
-    let spot = {
+    let mut before = Vec::new();
+    let spots = {
         let mut kept = ctx.state.looks.kept.lock().unwrap();
         if works(name) {
             if name != "Bash" || !crate::agent::only_reads(name, input, &ctx.cwd) {
@@ -272,28 +318,60 @@ pub async fn after(ctx: &ToolContext, name: &str, input: &Value, outcome: &mut T
         match name {
             "Browser" => {
                 let eyes = kept.eyes.entry(ctx.session_id.clone()).or_default();
-                eyes.browse(input).filter(|_| eyes.local)
+                before.clone_from(&eyes.did);
+                let spots = eyes.browse(input);
+                if eyes.local { spots } else { Vec::new() }
             }
-            "Read" => Some(Spot { part: ["region", "zoom", "pages", "cells", "part", "from"].iter().filter(|k| !input[**k].is_null()).map(|k| format!("{k}={}", input[*k])).collect(), ..Spot::default() }),
-            _ => None,
+            "Read" => vec![(String::new(), Spot { part: ["region", "zoom", "pages", "cells", "part", "from"].iter().filter(|k| !input[**k].is_null()).map(|k| format!("{k}={}", input[*k])).collect(), ..Spot::default() })],
+            _ => Vec::new(),
         }
-    }?;
-    let Some(Block::Image { data, source, width, height, .. }) = &outcome.image else { return None };
+    };
+    let mut pictures = std::mem::take(&mut outcome.further);
+    pictures.extend(outcome.image.take());
+    let mut row = None;
+    let several = spots.len() > 1;
+    let plain = spots.first().is_some_and(|(_, spot)| spot.part.is_empty());
+    // One that could not be shown leaves open which is which.
+    if spots.len() == pictures.len() {
+        for ((of, spot), picture) in spots.into_iter().zip(&mut pictures) {
+            let Some(seen) = one(ctx, name, input, &outcome.output, spot, picture).await else { continue };
+            if !seen.said.is_empty() {
+                let of = if of.is_empty() { of } else { format!("{of}: ") };
+                outcome.output.push_str(&format!("\n\n{of}{}", seen.said.join("\n")));
+            }
+            if let Some(instead) = seen.instead {
+                *picture = instead;
+            }
+            row = row.or(seen.row);
+        }
+    }
+    if name == "Browser" && several {
+        let size = pictures.first().and_then(|p| match p {
+            Block::Image { source, .. } => crate::tools::fs_tools::image_info(&std::fs::read(source).ok()?).map(|(_, w, h)| (w, h)),
+            _ => None,
+        });
+        let mut kept = ctx.state.looks.kept.lock().unwrap();
+        let said = kept.eyes.entry(ctx.session_id.clone()).or_default().again(ctx, input, &before, size.filter(|_| plain));
+        if let Some(said) = said {
+            outcome.output.push_str(&format!("\n\n{said}"));
+        }
+    }
+    outcome.image = pictures.pop();
+    outcome.further = pictures;
+    row
+}
+
+/// One picture of a result.
+async fn one(ctx: &ToolContext, name: &str, input: &Value, output: &str, spot: Spot, picture: &Block) -> Option<Seen> {
+    let Block::Image { data, source, width, height, .. } = picture else { return None };
     let file = if name == "Read" { input["file_path"].as_str().unwrap_or(source) } else { source };
     let file = crate::config::resolve_user_path(file, &ctx.cwd);
     let solid = name == "Read" && crate::tools::solid::reads(&file);
     let (ctx, data, sheet, size, web) = (ctx.clone(), data.clone(), PathBuf::from(source), (*width, *height), name == "Browser");
     // One taken between timed steps, or under a name of its own, says it in words.
-    let moving = web && outcome.output.contains(meccha_browser::capture::shot::MOVING);
+    let moving = web && output.contains(meccha_browser::capture::shot::MOVING);
     let web = web.then(|| if moving { Moment::Unknown } else { moment_of(&file) });
-    let seen = tokio::task::spawn_blocking(move || look(&ctx, spot, &file, bytes_of(&data, if solid { &sheet } else { &file })?, size, web, solid)).await.ok().flatten()?;
-    if !seen.said.is_empty() {
-        outcome.output.push_str(&format!("\n\n{}", seen.said.join("\n")));
-    }
-    if seen.instead.is_some() {
-        outcome.image = seen.instead;
-    }
-    seen.row
+    tokio::task::spawn_blocking(move || look(&ctx, spot, &file, bytes_of(&data, if solid { &sheet } else { &file })?, size, web, solid)).await.ok().flatten()
 }
 
 /// A sound of the agent's own was heard: what is different since the last time.
@@ -335,7 +413,7 @@ fn look(ctx: &ToolContext, mut at: Spot, file: &Path, now: Vec<u8>, size: (u32, 
             let mut kept = looks.kept.lock().unwrap();
             let Eyes { worked, loads, .. } = *kept.eyes.entry(ctx.session_id.clone()).or_default();
             kept.views.retain(|v| v.who != ctx.session_id || v.at != at);
-            kept.views.push(View { who: ctx.session_id.clone(), at, picture: now, worked, loads, written, run: None, drift: 0.0, moment });
+            kept.views.push(View { who: ctx.session_id.clone(), at, picture: now, size, worked, loads, written, run: None, drift: 0.0, moment });
             trim(&mut kept.views);
             return None;
         }
@@ -359,7 +437,11 @@ fn look(ctx: &ToolContext, mut at: Spot, file: &Path, now: Vec<u8>, size: (u32, 
     let eyes = eyes.entry(ctx.session_id.clone()).or_default();
     eyes.looks += 1;
     let run = written.filter(|_| !web).and_then(|w| eyes.made_by(w));
-    let mine = |v: &View| v.who == ctx.session_id && v.at.part == at.part;
+    // A page at the size of a phone is another view of it than a wide one.
+    let taken = if web { std::fs::read(file).ok().and_then(|b| crate::tools::fs_tools::image_info(&b)).map_or(size, |(_, w, h)| (w, h)) } else { size };
+    // The whole of it grows with the work.
+    let alike = |v: &View| at.part.contains("full=") && v.size.0 == taken.0 || !at.part.is_empty() && !at.part.contains("full=") || v.size == taken;
+    let mine = |v: &View| v.who == ctx.session_id && v.at.part == at.part && (!web || alike(v));
     // The same thing: reached the same way, or by the same command again.
     let again = |v: &View| mine(v) && (v.at == at || (run.is_some() && no_digits(&v.at.place) == no_digits(&at.place) && v.run.as_ref().zip(run.as_ref()).is_some_and(|(a, b)| a.0 == b.0 && a.1 != b.1)));
     let mut before = views.iter().rposition(again);
@@ -416,7 +498,7 @@ fn look(ctx: &ToolContext, mut at: Spot, file: &Path, now: Vec<u8>, size: (u32, 
         }
     }
     let (worked, loads) = (eyes.worked, eyes.loads);
-    views.push(View { who: ctx.session_id.clone(), at, picture: now, worked, loads, written, run, drift, moment });
+    views.push(View { who: ctx.session_id.clone(), at, picture: now, size: taken, worked, loads, written, run, drift, moment });
     trim(views);
     Some(Seen { said, row: row.map(|(block, _)| block), instead })
 }
@@ -501,7 +583,7 @@ mod tests {
         /// the result, and the row.
         async fn call(&self, name: &str, input: Value, picture: Option<(&Path, &[u8])>) -> (String, Option<Block>) {
             let image = picture.map(|(at, bytes)| crate::tools::picture::block(bytes, "image/png", at.display().to_string(), 480, 320));
-            let mut outcome = ToolOutcome { output: String::new(), is_error: false, image };
+            let mut outcome = ToolOutcome { output: String::new(), is_error: false, image, further: Vec::new() };
             let row = after(&self.ctx, name, &input, &mut outcome).await;
             (outcome.output.trim().to_string(), row)
         }
@@ -576,6 +658,33 @@ mod tests {
         assert!(said.contains("% of the picture changed, within x 9") && said.contains("only colour and light differ"), "{said}");
     }
 
+    // A batch looks at one page in two sizes; after a change each is held
+    // against the one of its own size.
+    #[tokio::test]
+    async fn each_picture_of_a_batch_is_compared_with_its_own_last_look() {
+        let desk = Desk::new(false);
+        let small = |ink: u8| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbImage::from_fn(200, 400, |x, y| image::Rgb(if (40..120).contains(&x) && x / 8 % 2 == 0 { [ink, 60, 70] } else { [200, (y / 2) as u8, 180] })).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let views = json!({"action": "batch", "steps": [{"action": "navigate", "url": "http://localhost:8000/"}, {"action": "shot"}, {"action": "viewport_size", "width": 200, "height": 400}, {"action": "shot"}]});
+        let mut said = Vec::new();
+        for (n, ink) in [(0, 90), (1, 20)] {
+            let files = [desk.put(&format!("wide{n}.png"), &room(90, 100)), desk.put(&format!("phone{n}.png"), &small(ink))];
+            let mut blocks: Vec<Block> = files.iter().map(|f| crate::tools::browser::image_block(f).unwrap()).collect();
+            let mut outcome = ToolOutcome { output: String::new(), is_error: false, image: blocks.pop(), further: blocks };
+            after(&desk.ctx, "Browser", &views, &mut outcome).await;
+            assert!(outcome.image.is_some() && outcome.further.len() == 1);
+            let (told, file) = outcome.output.split_once("The same views again").map_or((outcome.output.as_str(), None), |(told, how)| (told.trim_end(), Some(how)));
+            assert_eq!(file.is_some(), n == 0, "said once");
+            said.push(told.to_string());
+            desk.work().await;
+        }
+        assert_eq!(said[0], "");
+        assert!(said[1].contains("Step 2: Nothing you can see here changed") && said[1].contains("Step 4: Since the last look at this, ") && !said[1].contains("this picture was"), "{}", said[1]);
+    }
+
     #[tokio::test]
     async fn the_same_view_of_a_page_is_known_by_the_way_there() {
         let desk = Desk::new(false);
@@ -614,7 +723,7 @@ mod tests {
         async fn seen(&self, file: &str, input: Value, picture: &[u8]) -> (String, u32, u32, usize) {
             let at = self.put(file, picture);
             let image = crate::tools::picture::block(picture, "image/png", at.display().to_string(), 480, 320);
-            let mut outcome = ToolOutcome { output: String::new(), is_error: false, image: Some(image) };
+            let mut outcome = ToolOutcome { output: String::new(), is_error: false, image: Some(image), further: Vec::new() };
             after(&self.ctx, "Browser", &input, &mut outcome).await;
             let Some(Block::Image { width, height, data, .. }) = outcome.image else { panic!("a picture") };
             (outcome.output.trim().to_string(), width, height, data.len())
@@ -675,7 +784,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 let at = desk.put(&name, picture);
                 let image = crate::tools::picture::block(picture, "image/png", at.display().to_string(), 480, 320);
-                let mut outcome = ToolOutcome { output: String::new(), is_error: false, image: Some(image) };
+                let mut outcome = ToolOutcome { output: String::new(), is_error: false, image: Some(image), further: Vec::new() };
                 after(&desk.ctx, "Read", &input, &mut outcome).await;
                 let Some(Block::Image { width, .. }) = outcome.image else { panic!("a picture") };
                 (outcome.output.trim().to_string(), width)

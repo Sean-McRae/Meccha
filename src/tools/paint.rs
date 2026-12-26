@@ -181,7 +181,7 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
                 out.push('\n');
                 out.push_str(&text);
             }
-            return ToolOutcome { output: out, is_error: false, image: picture.and_then(|p| attach(p, shown(&path))) };
+            return ToolOutcome { output: out, is_error: false, image: picture.and_then(|p| attach(p, shown(&path))), further: Vec::new() };
         }
         let to = if to.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) { to } else { to.with_extension("png") };
         let kept = to.with_extension("scene.json");
@@ -278,7 +278,7 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
             picture = Some(both);
             out.push_str(" With it, enlarged: rulers in the scene's own pixels, and each form outlined with its number in the list.");
         }
-        ToolOutcome { output: out, is_error: false, image: picture.and_then(|p| attach(p, shown(&to))) }
+        ToolOutcome { output: out, is_error: false, image: picture.and_then(|p| attach(p, shown(&to))), further: Vec::new() }
     })
 }
 

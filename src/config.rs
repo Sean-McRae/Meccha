@@ -473,6 +473,10 @@ pub struct AppConfigFile {
     /// (`crate::first_look`); on unless set to false.
     #[serde(rename = "lookFirst", default, skip_serializing_if = "Option::is_none")]
     pub look_first: Option<bool>,
+    /// Show the model what its steps made (documents, slides, tables, pages)
+    /// with their results (`crate::made`); on unless set to false.
+    #[serde(rename = "lookAtMade", default, skip_serializing_if = "Option::is_none")]
+    pub look_at_made: Option<bool>,
     /// Have the model pick out what the person wants kept to for as long as
     /// the work goes on (`crate::rules`); on unless set to false.
     #[serde(rename = "standingRules", default, skip_serializing_if = "Option::is_none")]

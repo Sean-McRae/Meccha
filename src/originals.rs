@@ -140,7 +140,7 @@ pub fn offer(ctx: &ToolContext, words: &str, chosen: Option<&Path>) -> Option<To
     std::fs::write(to.join("sheet.png"), &sheet).ok()?;
     ctx.state.read_files.lock().unwrap().extend(read);
     let image = crate::tools::paint::attach(sheet, to.join("sheet.png").display().to_string());
-    Some(ToolOutcome { output: format!("Found in an earlier look, for: {}\n\n{} pictures, numbered as on the attached sheet and saved as they are on the web in {}:\n{out}", find.words, images.len(), to.display()), is_error: false, image })
+    Some(ToolOutcome { output: format!("Found in an earlier look, for: {}\n\n{} pictures, numbered as on the attached sheet and saved as they are on the web in {}:\n{out}", find.words, images.len(), to.display()), is_error: false, image, further: Vec::new() })
 }
 
 #[cfg(test)]

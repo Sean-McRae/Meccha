@@ -21,6 +21,7 @@ pub mod running;
 pub mod sandbox;
 pub mod script;
 pub mod shell;
+pub mod so_far;
 pub mod solid;
 pub mod stops;
 pub mod terminal;
@@ -54,6 +55,8 @@ pub struct ToolOutcome {
     pub is_error: bool,
     /// A picture for the model to look at, sent after the result.
     pub image: Option<crate::provider::Block>,
+    /// Those taken before it in the same call, which go in front of it.
+    pub further: Vec<crate::provider::Block>,
 }
 
 impl ToolOutcome {
@@ -62,6 +65,7 @@ impl ToolOutcome {
             output: output.into(),
             is_error: false,
             image: None,
+            further: Vec::new(),
         }
     }
 
@@ -70,6 +74,7 @@ impl ToolOutcome {
             output: output.into(),
             is_error: true,
             image: None,
+            further: Vec::new(),
         }
     }
 }
@@ -341,6 +346,10 @@ pub struct AppState {
     pub own: Mutex<Option<crate::discreet::Own>>,
     /// How the work looked the last time each part of it was looked at.
     pub looks: crate::look::Looks,
+    /// What the call that runs now would hand back if it were stopped.
+    pub so_far: so_far::SoFar,
+    /// What was shown of the files the work made.
+    pub shown: crate::made::Shown,
     /// How long the work has gone on, and when it has to be over.
     pub clock: crate::clock::Clock,
     /// How earlier runs of a command went.
@@ -390,6 +399,8 @@ impl Default for AppState {
             held: Mutex::new(None),
             own: Mutex::new(None),
             looks: Default::default(),
+            so_far: Default::default(),
+            shown: Default::default(),
             clock: Default::default(),
             runs: Default::default(),
             making: Default::default(),
