@@ -46,11 +46,9 @@ fn stage() -> MutexGuard<'static, Stage> {
 
 // ── The window ──────────────────────────────────────────────────────────────
 
-fn window() -> Option<libc::winsize> {
-    [libc::STDOUT_FILENO, libc::STDERR_FILENO, libc::STDIN_FILENO].into_iter().find_map(|fd| {
-        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-        (unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 && ws.ws_row > 0).then_some(ws)
-    })
+fn window() -> Option<(usize, usize)> {
+    use meccha_sys::term::{size, Stream};
+    [Stream::Out, Stream::Err, Stream::In].into_iter().find_map(|stream| size(stream).filter(|(_, rows)| *rows > 0))
 }
 
 /// A terminal that only takes lines (`TERM=dumb`), or none at all: nothing
@@ -62,14 +60,14 @@ pub(crate) fn plain() -> bool {
 
 /// Terminal height in rows (24 when unknown).
 pub fn terminal_height() -> usize {
-    window().map_or(24, |ws| ws.ws_row as usize)
+    window().map_or(24, |(_, rows)| rows)
 }
 
 /// Terminal width in columns, asked of the kernel on every call: right after
 /// a resize, a remembered width would move the cursor by the wrong number of
 /// rows and strand old frames in scrollback.
 pub fn screen_cols() -> usize {
-    window().map_or_else(crate::theme::terminal_width, |ws| ws.ws_col as usize)
+    window().map_or_else(crate::theme::terminal_width, |(cols, _)| cols)
 }
 
 pub(crate) fn size() -> Size {

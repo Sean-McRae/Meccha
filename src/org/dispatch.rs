@@ -121,7 +121,7 @@ fn worker_prompt(task: &board::Task, org: &OrgState, handoff: &Path, cwd: &Path,
     if task.kind == "control" {
         out.push_str("\nThis is the control arm: attempt the goal directly, the plain way, in one attempt. Do not look for or build on other lines of work.\n");
     }
-    out.push_str(&format!("\nWorking directory: {}\n", cwd.display()));
+    out.push_str(&format!("\nWorking directory: {}\n", meccha_sys::path::shown(&cwd)));
     if writes_in_worktree {
         out.push_str(&format!(
             "It is your own git worktree on branch meccha/org/{}/{} (from the mission branch {}); no one else writes here. Commit your work. Before you finish, run `git rebase {}` and resolve any conflicts yourself. Meccha merges your branch only if the charter's checks pass in this worktree.\n",
@@ -138,11 +138,11 @@ fn worker_prompt(task: &board::Task, org: &OrgState, handoff: &Path, cwd: &Path,
     match talk {
         Some((me, steward, thread)) => out.push_str(&format!(
             "\nYou are @{me} on Talk; your task thread is t{thread}. If the task needs an answer you cannot find yourself (search first), ask @{steward} or the worker who owns it there with one concrete question (Talk post) and keep working on what it does not block; replies arrive in your inbox. Facts about files other workers touch go out as Talk finding (paths, proof). Finish with Talk post reply_to={thread} handoff={{did, concerns, deviations (from the task as posted), findings, proof (tool call ids, commands, files), commits}}. Meccha writes it to {} and closes the thread; point to your commits and files instead of pasting them, and keep your final reply to a short summary. Findings others should rely on: Talk post proposal={{kind, text, proof}} for @{steward} to promote.",
-            handoff.display()
+            meccha_sys::path::shown(&handoff)
         )),
         None => out.push_str(&format!(
             "\nFinish with a handoff in your final reply: did, concerns, deviations and findings, citing evidence. Meccha writes it to {}.",
-            handoff.display()
+            meccha_sys::path::shown(&handoff)
         )),
     }
     out
@@ -415,7 +415,7 @@ async fn run_task(ctx: &ToolContext, org: &OrgState, task: board::Task, settings
             o.maintenance.insert(name, o.cycle);
         });
     }
-    line.push_str(&format!("{thread_note} · handoff {}", handoff.display()));
+    line.push_str(&format!("{thread_note} · handoff {}", meccha_sys::path::shown(&handoff)));
     if !summary.is_empty() {
         line.push_str(&format!(" · {summary}"));
     }

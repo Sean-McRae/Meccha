@@ -2,6 +2,30 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+### A line that breaks
+- A server that shows signs of life while it works (pings, empty comments) and then goes silent is asked again after about 2 minutes, not after 30. A server that never shows any keeps the 30 minutes, because it may still be thinking. What a server does is learned from its replies and kept for a day.
+- A connection that vanished without a goodbye is noticed after about 3 minutes, also with a silent server: its machine is asked whether the connection still stands.
+- What had arrived of a reply when the line broke is no longer thrown away. Whole calls run, a long text goes on where it stopped, and the lines of a long file are kept beside the session.
+- With more agents than may talk to the model at once, a finished command no longer lies unread while the others work on. An agent that had handed on its place during a command got it back only when another had to wait itself; in one session that took 37 minutes. Now agents take turns between two requests, more seldom where the server would have to read a long prompt again. Without a person at the prompt the main agent hands on its place during long commands too.
+
+### Looking at a page that moves
+- A `wait` between other steps lasts as long as asked. Before, parts of a second were rounded away: a key pressed, held for half a second and let go was let go at once, in `batch` and in `play`, and a game seemed not to answer. A wait for a text to come or go also works in a `fast` batch.
+- A picture of a moving page shows the page as it stands, after everything done on it. Before, a moving page on this computer that nobody had clicked was shown as a copy, in which Meccha ran its own changes again; making it could take many seconds. A copy is now used only when a certain moment is asked for, and the picture says so. If that moment cannot be had, for example because the page was clicked, Meccha shows the page as it stands and says why.
+- With a picture of a moving page Meccha is told what could mislead it: that it is one moment of a moving page; that a page draws coarser than the screen, which pages often do by themselves on a slow machine, so blur need not be a fault of the work; and, where Meccha could see it, when a canvas (a drawing area) is empty because its size was set after the last drawing.
+
+### Windows
+- Meccha builds and runs natively on Windows 10 and 11 (x86_64), without WSL: the terminal, the agent and its tools, the browser, the daemon with its jobs, updates.
+- Commands run in Git Bash where Git for Windows is installed, else in PowerShell, and the model is told which. `MECCHA_SHELL` chooses another. A stopped command takes everything it started with it.
+- Permissions know drive letters, backslashes, short names, capitals and PowerShell. A path on another computer is not looked at by itself, because Windows would log in there. A protected file is known under a second name (a hard link) too. With PowerShell more commands ask.
+- On Windows Chrome decides itself whether the graphics card draws, as your own Chrome does. A card it distrusts is used only with `MECCHA_BROWSER_GRAPHICS=card`. Forced to it on a machine without a real card, it took up to a second for a picture of a page at rest.
+- Not there yet: `sandbox` mode (it is left out, and commands ask) and voice input.
+
+### Waiting for work in the background
+- Meccha can wait for everything that goes on in the background. `Wait` refused a command that Meccha itself had moved there because it took long, and outside of missions every other one too, so the model had to find another way.
+- A mission asleep on such a command wakes when it ends, and also when nothing is known of it after a restart.
+
 ## v0.17.1 (2026-12-26)
 
 ### Web pages that move

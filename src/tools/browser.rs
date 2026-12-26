@@ -325,6 +325,11 @@ impl Hub {
         if old.as_ref().is_some_and(|i| i.is_alive()) {
             return Ok(None);
         }
+        // One that is closing says how it ended a moment after it stops
+        // answering (Windows takes a second); the new start would kill it.
+        if let Some(old) = old.as_ref().filter(|i| i.exit_status().is_none()) {
+            let _ = tokio::time::timeout(Duration::from_secs(3), old.wait_exit()).await;
+        }
         // The new one is as visible as the old, and belongs to whom it did.
         let body = old.as_ref().map_or_else(|| json!({}), |i| json!({"force": true, "headless": i.headless()}));
         let owner = self.state().owner.lock().unwrap().owner.clone().filter(|o| old.is_some() && o.starts_with("meccha-"));
@@ -336,7 +341,7 @@ impl Hub {
         self.after_start();
         Ok(old.map(|i| {
             // Chrome ends well when its last window is closed.
-            let closed = i.exit_status().is_none_or(|s| s.ends_with("exit status: 0"));
+            let closed = i.exit_status().is_none_or(|s| s.ends_with("exit status: 0") || s.ends_with("exit code: 0"));
             let why = if closed { "the window was closed" } else { "the browser stopped by itself" };
             let lost = if i.profile_is_temporary() { "; its pages and logins are gone" } else { "; its pages are gone" };
             format!("{REOPENED}{why} · opened a new one{lost}")
@@ -443,10 +448,16 @@ impl Hub {
     /// [`Hub::call`] for an agent that may open the local files `files` lets
     /// it.
     pub(crate) async fn call_with(self: &Arc<Self>, client: &Client, input: &Value, files: Option<net::files::MayOpen>) -> Reply {
-        let call = match parse_call(input) {
+        let mut call = match parse_call(input) {
             Ok(c) => c,
             Err(e) => return Reply::error(e),
         };
+        // The same wish by its other name: all that `shot` knows of a page
+        // is told whoever asks for a picture. (With a file name it is saved
+        // there; between timed steps nothing may come in between.)
+        if call.action == "screenshot" && call.params.get("file_name").is_none_or(Value::is_null) {
+            call.action = "shot".into();
+        }
         if call.action == "help" {
             let about = ["about", "topic", "name", "action"].iter().find_map(|k| call.params.get(*k).and_then(Value::as_str)).unwrap_or("");
             return Reply::text(help(registry(self.state()).as_ref(), about));
@@ -1097,7 +1108,7 @@ fn is_image_name(p: &str) -> bool {
 /// /abs/screenshot_1.png`).
 fn paths_in_text(text: &str) -> Vec<String> {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| regex::Regex::new(r#"(?i)(/[^\s'"]+\.(?:png|jpe?g|webp|gif))\b"#).unwrap());
+    let re = RE.get_or_init(|| regex::Regex::new(if cfg!(windows) { r#"(?i)\b([a-z]:[\\/][^:'"\n]+?\.(?:png|jpe?g|webp|gif))\b"# } else { r#"(?i)(/[^\s'"]+\.(?:png|jpe?g|webp|gif))\b"# }).unwrap());
     re.captures_iter(text).map(|c| c[1].to_string()).collect()
 }
 
@@ -1176,7 +1187,7 @@ async fn browser_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
 /// The local files the browser opens for this agent: those in its working
 /// folder and in the scratch folder that it may read without asking.
 fn openable(ctx: &ToolContext) -> net::files::MayOpen {
-    let roots: Vec<PathBuf> = [Some(ctx.cwd.as_path()), crate::permissions::scratch_dir()].into_iter().flatten().filter_map(|d| d.canonicalize().ok()).collect();
+    let roots: Vec<PathBuf> = [Some(ctx.cwd.as_path()), crate::permissions::scratch_dir()].into_iter().flatten().filter_map(|d| meccha_sys::path::canonicalize(&d).ok()).collect();
     let permissions = ctx.permissions.clone();
     Arc::new(move |path| {
         roots.iter().any(|r| path.starts_with(r)) && matches!(permissions.check("Read", &json!({"file_path": path})), crate::permissions::Decision::Allow)
