@@ -408,6 +408,8 @@ async fn prepare_target(
                 )
                 .await;
             }
+            let ours = json!({"source": super::capture::canvas::CANVAS_JS, "worldName": super::capture::canvas::WORLD, "runImmediately": true});
+            step(&cdp, &sid, "Page.addScriptToEvaluateOnNewDocument", ours).await;
         }
         "iframe" => {
             step(&cdp, &sid, "Target.setAutoAttach", auto_attach).await;
@@ -494,35 +496,6 @@ impl std::fmt::Debug for BrowserInstance {
     }
 }
 
-/// Held by the start under way.
-#[cfg(unix)]
-static STARTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// Chrome's answer to the first command. On a busy machine it may take
-/// minutes, and it comes: a browser that lives and works is waited for. Its
-/// end closes the connection, which ends the wait at once. One that lives
-/// but has not worked for ten times `patience` is stuck.
-#[cfg(unix)]
-async fn first_answer(cdp: &CdpClient, pid: u32, patience: Duration) -> std::result::Result<Value, String> {
-    const LONG: Duration = Duration::from_secs(7 * 24 * 3600);
-    let answer = cdp.send_timeout("Browser.getVersion", Value::Null, None, LONG);
-    tokio::pin!(answer);
-    let (mut worked, mut since) = (launch::work_of(pid), Instant::now());
-    loop {
-        match tokio::time::timeout(patience.min(Duration::from_secs(5)), &mut answer).await {
-            Ok(r) => return r.map_err(|e| e.to_string()),
-            Err(_) => {
-                let now = launch::work_of(pid);
-                if now != worked {
-                    (worked, since) = (now, Instant::now());
-                } else if since.elapsed() >= patience * 10 {
-                    return Err(format!("it runs, but has done nothing for {} s", since.elapsed().as_secs()));
-                }
-            }
-        }
-    }
-}
-
 impl BrowserInstance {
     /// Find Chrome, start it, connect, and set up target tracking.
     #[cfg(unix)]
@@ -537,8 +510,6 @@ impl BrowserInstance {
         launch::create_private_dir(&config.downloads_dir())?;
         let user_agent = match (&config.user_agent, headless) {
             (Some(ua), _) => Some(ua.clone()),
-            // It says that it is headless.
-            (None, true) if config.plain => None,
             (None, true) => launch::chrome_major_version(&chrome)
                 .await
                 .map(launch::headless_user_agent),
@@ -549,13 +520,7 @@ impl BrowserInstance {
         } else {
             Vec::new()
         };
-        // One start at a time: several at once are all slow, and each sees
-        // what the ones before it left of the memory.
-        let _turn = STARTS.lock().await;
-        if config.further {
-            launch::room_for_another()?;
-        }
-        let profile = launch::prepare_profile(&config.profile, config.plain)?;
+        let profile = launch::prepare_profile(&config.profile)?;
         let args = launch::build_args(
             config,
             headless,
@@ -641,7 +606,10 @@ impl BrowserInstance {
         });
         // From here, dropping `instance` on error kills Chrome and removes
         // the profile.
-        let version = match first_answer(&cdp, pid, config.launch_timeout).await {
+        let version = match cdp
+            .send_timeout("Browser.getVersion", Value::Null, None, config.launch_timeout)
+            .await
+        {
             Ok(v) => v,
             Err(e) => {
                 // Let the waiter record the exit, if that is what happened.
