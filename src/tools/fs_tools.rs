@@ -277,17 +277,7 @@ fn not_regular(ctx: &ToolContext, path: &Path, meta: &fs::Metadata) -> Option<To
     if meta.is_file() {
         return None;
     }
-    use std::os::unix::fs::FileTypeExt as _;
-    let kind = meta.file_type();
-    let what = if kind.is_fifo() {
-        "a named pipe"
-    } else if kind.is_char_device() || kind.is_block_device() {
-        "a device"
-    } else if kind.is_socket() {
-        "a socket"
-    } else {
-        "not a regular file"
-    };
+    let what = meccha_sys::fs::special_kind(meta);
     Some(ToolOutcome::err(format!(
         "{} is {what}, not a regular file: reading or writing it could block or never end. Use Bash with a bound (`head -c 4096 FILE`, `timeout 5 cat FILE`) if you need its data.",
         rel_display(&ctx.cwd, path)
@@ -301,20 +291,17 @@ fn not_regular(ctx: &ToolContext, path: &Path, meta: &fs::Metadata) -> Option<To
 /// place (a rename would split the links or change the owner), as is a
 /// file whose directory does not let us create the temporary file.
 fn replace_contents(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::MetadataExt as _;
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) && fs::canonicalize(path).is_err() {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) && meccha_sys::path::canonicalize(path).is_err() {
         // A dangling link: create its target, as a plain write would.
         return fs::write(path, bytes);
     }
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    // SAFETY: geteuid has no failure mode.
-    let me = unsafe { libc::geteuid() };
-    match fs::metadata(&target) {
-        Ok(meta) if meta.nlink() > 1 || meta.uid() != me => fs::write(&target, bytes),
-        _ => match crate::durable::write_atomic(&target, bytes, None) {
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => fs::write(&target, bytes),
-            other => other,
-        },
+    let target = meccha_sys::path::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if meccha_sys::fs::write_in_place(&target) {
+        return fs::write(&target, bytes);
+    }
+    match crate::durable::write_atomic(&target, bytes, None) {
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => fs::write(&target, bytes),
+        other => other,
     }
 }
 
@@ -420,13 +407,13 @@ pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     if path.is_dir() {
         return ToolOutcome::err(format!(
             "'{}' is a directory, not a file. List it with Glob(pattern=\"*\", path=\"{}\") or Bash `ls`, then Read a file in it.",
-            path.display(),
-            path.display()
+            meccha_sys::path::shown(&path),
+            meccha_sys::path::shown(&path)
         ));
     }
     let metadata = match fs::metadata(&path) {
         Ok(m) => m,
-        Err(err) => return ToolOutcome::err(format!("Cannot stat {}: {err}", path.display())),
+        Err(err) => return ToolOutcome::err(format!("Cannot stat {}: {err}", meccha_sys::path::shown(&path))),
     };
     if let Some(outcome) = not_regular(ctx, &path, &metadata) {
         return outcome;
@@ -459,7 +446,7 @@ pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         let mut bytes = Vec::new();
         match fs::File::open(&path).and_then(|f| f.take(most + 1).read_to_end(&mut bytes)) {
             Ok(_) => bytes,
-            Err(err) => return ToolOutcome::err(format!("Cannot read {}: {err}", path.display())),
+            Err(err) => return ToolOutcome::err(format!("Cannot read {}: {err}", meccha_sys::path::shown(&path))),
         }
     };
     if bytes.len() as u64 > most {
@@ -590,7 +577,7 @@ fn show_lines(ctx: &ToolContext, path: &Path, bytes: &[u8], before: usize, total
             "[{cut_lines} line{} longer than {} characters cut; see one in full with Grep(pattern=..., path=\"{}\", output_mode=\"content\") or Bash `sed -n 'Np' FILE | fold -w 2000`]",
             if cut_lines == 1 { "" } else { "s" },
             thousands(MAX_READ_LINE_CHARS),
-            path.display()
+            meccha_sys::path::shown(&path)
         ));
     }
     if std::str::from_utf8(bytes).is_err() {
@@ -614,7 +601,7 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         return ToolOutcome::err("Write requires 'content' as a string.");
     };
     if path.is_dir() {
-        return ToolOutcome::err(format!("'{}' is a directory, not a file.", path.display()));
+        return ToolOutcome::err(format!("'{}' is a directory, not a file.", meccha_sys::path::shown(&path)));
     }
     if let Some(outcome) = fs::metadata(&path).ok().and_then(|meta| not_regular(ctx, &path, &meta)) {
         return outcome;
@@ -627,7 +614,7 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     if let Some(parent) = path.parent() {
         if let Err(err) = fs::create_dir_all(parent) {
-            return ToolOutcome::err(format!("Cannot create directory {}: {err}", parent.display()));
+            return ToolOutcome::err(format!("Cannot create directory {}: {err}", meccha_sys::path::shown(&parent)));
         }
     }
     // Overwrites report a unified diff (like Edit) so the change is visible.
@@ -638,10 +625,10 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     };
     let content = content.as_str();
     if let Err(err) = checkpoint_file(ctx, &path) {
-        return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", path.display()));
+        return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", meccha_sys::path::shown(&path)));
     }
     if let Err(err) = replace_contents(&path, content.as_bytes()) {
-        return ToolOutcome::err(format!("Cannot write {}: {err}. The file was left as it was.", path.display()));
+        return ToolOutcome::err(format!("Cannot write {}: {err}. The file was left as it was.", meccha_sys::path::shown(&path)));
     }
     ctx.state.read_files.lock().unwrap().insert(path.clone());
     ctx.state.mark_edited(&path);
@@ -663,7 +650,7 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
 /// may be replaced, its checkpoint, its place in what was edited.
 pub(super) fn save_made(ctx: &ToolContext, path: &Path, bytes: &[u8]) -> Result<(), String> {
     if path.is_dir() {
-        return Err(format!("'{}' is a directory, not a file.", path.display()));
+        return Err(format!("'{}' is a directory, not a file.", meccha_sys::path::shown(&path)));
     }
     if let Some(outcome) = fs::metadata(path).ok().and_then(|meta| not_regular(ctx, path, &meta)) {
         return Err(outcome.output);
@@ -672,10 +659,10 @@ pub(super) fn save_made(ctx: &ToolContext, path: &Path, bytes: &[u8]) -> Result<
         return Err(format!("'{}' already exists and was not opened in this session. Read it first, or give another name.", rel_display(&ctx.cwd, path)));
     }
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Cannot create directory {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| format!("Cannot create directory {}: {e}", meccha_sys::path::shown(&parent)))?;
     }
-    checkpoint_file(ctx, path).map_err(|e| format!("Cannot create checkpoint for {}: {e}", path.display()))?;
-    replace_contents(path, bytes).map_err(|e| format!("Cannot write {}: {e}. The file was left as it was.", path.display()))?;
+    checkpoint_file(ctx, path).map_err(|e| format!("Cannot create checkpoint for {}: {e}", meccha_sys::path::shown(&path)))?;
+    replace_contents(path, bytes).map_err(|e| format!("Cannot write {}: {e}. The file was left as it was.", meccha_sys::path::shown(&path)))?;
     ctx.state.read_files.lock().unwrap().insert(path.to_path_buf());
     ctx.state.mark_edited(&path.to_path_buf());
     Ok(())
@@ -752,7 +739,7 @@ pub fn edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     // match below and says so.
     let old_bytes = match fs::read(&path) {
         Ok(b) => b,
-        Err(err) => return ToolOutcome::err(format!("Cannot read {}: {err}", path.display())),
+        Err(err) => return ToolOutcome::err(format!("Cannot read {}: {err}", meccha_sys::path::shown(&path))),
     };
     let utf8 = std::str::from_utf8(&old_bytes).is_ok();
     let old_content = String::from_utf8_lossy(&old_bytes).into_owned();
@@ -787,10 +774,10 @@ pub fn edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         return ToolOutcome::err(format!("Cannot edit {}: it is not valid UTF-8 and this file must be text.", rel_display(&ctx.cwd, &path)));
     };
     if let Err(err) = checkpoint_file(ctx, &path) {
-        return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", path.display()));
+        return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", meccha_sys::path::shown(&path)));
     }
     if let Err(err) = replace_contents(&path, &final_bytes) {
-        return ToolOutcome::err(format!("Cannot write {}: {err}. The file was left as it was.", path.display()));
+        return ToolOutcome::err(format!("Cannot write {}: {err}. The file was left as it was.", meccha_sys::path::shown(&path)));
     }
     ctx.state.mark_edited(&path);
     let diff = TextDiff::from_lines(&old_content, &new_content);
@@ -823,7 +810,7 @@ pub fn multi_edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     // match below and says so.
     let old_bytes = match fs::read(&path) {
         Ok(b) => b,
-        Err(err) => return ToolOutcome::err(format!("Cannot read {}: {err}", path.display())),
+        Err(err) => return ToolOutcome::err(format!("Cannot read {}: {err}", meccha_sys::path::shown(&path))),
     };
     let utf8 = std::str::from_utf8(&old_bytes).is_ok();
     let old_content = String::from_utf8_lossy(&old_bytes).into_owned();
@@ -875,10 +862,10 @@ pub fn multi_edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         return ToolOutcome::err(format!("Cannot edit {}: it is not valid UTF-8 and this file must be text. No changes were written.", rel_display(&ctx.cwd, &path)));
     };
     if let Err(err) = checkpoint_file(ctx, &path) {
-        return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", path.display()));
+        return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", meccha_sys::path::shown(&path)));
     }
     if let Err(err) = replace_contents(&path, &final_bytes) {
-        return ToolOutcome::err(format!("Cannot write {}: {err}. The file was left as it was.", path.display()));
+        return ToolOutcome::err(format!("Cannot write {}: {err}. The file was left as it was.", meccha_sys::path::shown(&path)));
     }
     ctx.state.mark_edited(&path);
     let diff = TextDiff::from_lines(&old_content, &content);
@@ -1739,7 +1726,9 @@ mod tests {
         std::fs::create_dir(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join("src/Main.rs"), "fn main() {\n        let x = 1;\n}\n").unwrap();
         let typo = execute_tool(&ctx, "Read", &json!({"file_path": "src/main.rs"})).await;
-        assert!(typo.is_error && typo.output.contains("Similar names in that directory: src/Main.rs"), "{}", typo.output);
+        // Where capitals do not matter, that name is the file.
+        let any_case = dir.path().join("src/main.rs").exists();
+        assert!(any_case || typo.is_error && typo.output.contains("Similar names in that directory: src/Main.rs"), "{}", typo.output);
         let gone = execute_tool(&ctx, "Read", &json!({"file_path": "lib/deep/x.rs"})).await;
         assert!(gone.output.contains("(directory lib does not exist)") && gone.output.contains("Glob(pattern=\"**/x.rs\")"), "{}", gone.output);
         let dir_read = execute_tool(&ctx, "Read", &json!({"file_path": "src"})).await;

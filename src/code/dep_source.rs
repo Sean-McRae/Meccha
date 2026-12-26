@@ -153,7 +153,7 @@ fn locate_npm(cwd: &Path, name: &str) -> Result<Option<Located>, String> {
                 note = "matches package-lock.json".into();
             }
         }
-        let dir = package.canonicalize().unwrap_or(package);
+        let dir = meccha_sys::path::canonicalize(&package).unwrap_or(package);
         return Ok(Some(Located { ecosystem: "npm", name: name.to_string(), version, dir, note }));
     }
     Ok(None)
@@ -358,7 +358,7 @@ fn walk_dep(root: &Path, limit: usize) -> Vec<PathBuf> {
 }
 
 fn shown(found: &Located, path: &Path) -> String {
-    path.strip_prefix(&found.dir).map(|p| p.display().to_string()).unwrap_or_else(|_| path.display().to_string())
+    meccha_sys::path::shown(path.strip_prefix(&found.dir).unwrap_or(path))
 }
 
 pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
@@ -470,7 +470,7 @@ mod tests {
     #[tokio::test]
     async fn finds_npm_packages_and_their_definitions() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = meccha_sys::path::canonicalize(&dir.path()).unwrap();
         let pkg = root.join("node_modules/tiny-lib");
         std::fs::create_dir_all(pkg.join("src")).unwrap();
         std::fs::write(pkg.join("package.json"), r#"{"name": "tiny-lib", "version": "2.3.4", "main": "src/index.js"}"#).unwrap();

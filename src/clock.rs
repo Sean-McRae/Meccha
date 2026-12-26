@@ -216,6 +216,13 @@ fn of_this_run() -> Option<Limit> {
 }
 
 /// The nearest end among the `timeout` commands above this process.
+#[cfg(not(unix))]
+fn under_timeout() -> Option<Limit> {
+    None
+}
+
+/// The nearest end among the `timeout` commands above this process.
+#[cfg(unix)]
 fn under_timeout() -> Option<Limit> {
     let up: f64 = std::fs::read_to_string("/proc/uptime").ok()?.split_whitespace().next()?.parse().ok()?;
     // SAFETY: asks the system for a constant.
@@ -242,6 +249,7 @@ fn under_timeout() -> Option<Limit> {
 }
 
 /// The time in `timeout [options] TIME command…`.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn timeout_of(words: &[String]) -> Option<Duration> {
     let program = words.first()?.rsplit('/').next()?;
     if !matches!(program, "timeout" | "gtimeout") {

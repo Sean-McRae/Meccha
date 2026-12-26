@@ -581,7 +581,6 @@ pub fn update_app_config_at(path: &Path, change: impl FnOnce(&mut AppConfigFile)
 
 /// An exclusive lock for changing the file at `path`, held until it drops.
 pub(crate) fn lock_beside(path: &Path) -> Result<std::fs::File> {
-    use std::os::unix::io::AsRawFd as _;
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config.json");
@@ -591,10 +590,8 @@ pub(crate) fn lock_beside(path: &Path) -> Result<std::fs::File> {
         .write(true)
         .open(dir.join(format!(".{name}.lock")))
         .with_context(|| format!("locking {}", path.display()))?;
-    // SAFETY: flock on a descriptor we own; released when `lock` drops.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(std::io::Error::last_os_error()).with_context(|| format!("locking {}", path.display()));
-    }
+    // Released when `lock` drops.
+    meccha_sys::fs::lock(&lock).with_context(|| format!("locking {}", path.display()))?;
     Ok(lock)
 }
 
@@ -626,7 +623,7 @@ pub fn set_json_key(root: &mut serde_json::Value, path: &[&str], value: Option<s
 pub fn update_user_settings(config_dir: &Path, key: &[&str], value: Option<serde_json::Value>) -> Result<()> {
     let path = config_dir.join("settings.json");
     // A link (into a folder of dotfiles) stays one.
-    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    let path = meccha_sys::path::canonicalize(&path).unwrap_or(path);
     let _lock = lock_beside(&path)?;
     let mut settings = match std::fs::read_to_string(&path) {
         Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text).with_context(|| format!("{} is not valid JSON, so it was left unchanged", path.display()))?,
@@ -819,10 +816,10 @@ pub fn normalize_path(path: &Path) -> PathBuf {
 pub fn resolve_user_path(raw: &str, cwd: &Path) -> PathBuf {
     let expanded = if raw == "~" {
         home_dir()
-    } else if let Some(rest) = raw.strip_prefix("~/") {
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\").filter(|_| cfg!(windows))) {
         home_dir().join(rest)
     } else {
-        let p = PathBuf::from(raw);
+        let p = meccha_sys::path::native(raw);
         if p.is_absolute() {
             p
         } else {
@@ -834,7 +831,7 @@ pub fn resolve_user_path(raw: &str, cwd: &Path) -> PathBuf {
     // checks. A new file is resolved the same way, through every symlink on
     // its way, dangling ones included (V5: `link/new_file` with `link ->
     // ../outside` is a write outside the workspace).
-    std::fs::canonicalize(&normalized).unwrap_or_else(|_| crate::security::paths::resolve_real(&normalized))
+    meccha_sys::path::canonicalize(&normalized).unwrap_or_else(|_| crate::security::paths::resolve_real(&normalized))
 }
 
 #[cfg(test)]
