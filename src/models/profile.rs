@@ -332,7 +332,8 @@ pub struct SpeedProfile {
     pub slow: Option<bool>,
     pub generation_tps: Option<f64>,
     pub prefill_tps: Option<f64>,
-    /// A slow model's effort when none is configured.
+    /// A slow model's effort when none is configured. Unset: it thinks as
+    /// much as any other.
     pub slow_effort: Option<Effort>,
     /// A slow model's largest prompt tier.
     pub slow_max_tier: Option<String>,
