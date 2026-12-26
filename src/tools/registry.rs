@@ -838,6 +838,31 @@ pub fn next_id(prefix: &str) -> String {
 /// permission dialog), then the PostToolUse hook. For tools that call
 /// other tools (Script, BestOf).
 pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolOutcome {
+    match guard(ctx, name, input).await {
+        Ok(allowed) => {
+            let note = allowed.note.clone();
+            let mut done = guarded(ctx, name, allowed).await;
+            if let Some(note) = note {
+                done.output.push_str(&format!("\nThe user allowed this and said: {note}"));
+            }
+            done
+        }
+        Err(refused) => refused,
+    }
+}
+
+/// A call that may be made: the input the hooks left, and its id.
+pub struct Allowed {
+    pub input: Value,
+    id: String,
+    /// The person was asked for this very call and said yes.
+    pub by_person: bool,
+    /// What they said with it.
+    pub note: Option<String>,
+}
+
+/// The first half of [`guarded_call`]: whether it may be made.
+pub async fn guard(ctx: &ToolContext, name: &str, input: &Value) -> Result<Allowed, ToolOutcome> {
     use crate::permissions::Decision;
     use crate::ui::PermissionChoice;
     let mode = ctx.permissions.current_mode().to_string();
@@ -849,13 +874,13 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
         .run("PreToolUse", &ctx.session_id, &mode, &crate::hooks::tool_payload(name, &input, &id), Some(name))
         .await;
     if pre.denied() {
-        return ToolOutcome::err(format!("Blocked by PreToolUse hook: {}", pre.denial_reason()));
+        return Err(ToolOutcome::err(format!("Blocked by PreToolUse hook: {}", pre.denial_reason())));
     }
     if let Some(updated) = &pre.updated_input {
         input = updated.clone();
     }
     if let Some(why) = crate::scope::not_a_lookers(ctx, name, &input).await {
-        return ToolOutcome::err(why);
+        return Err(ToolOutcome::err(why));
     }
     let mut decision = ctx.permissions.check(name, &crate::tools::browser::placed(&ctx.session_id, name, &input));
     if pre.permission_decision.as_deref() == Some("allow") && matches!(decision, Decision::Ask(_)) {
@@ -863,15 +888,16 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
     }
     if !matches!(decision, Decision::Deny(_)) {
         if let Some(text) = crate::scope::gate(ctx, name, &input).await {
-            return ToolOutcome::err(text);
+            return Err(ToolOutcome::err(text));
         }
     }
+    let (mut by_person, mut said) = (false, None);
     match decision {
         Decision::Allow => {}
-        Decision::Deny(reason) => return ToolOutcome::err(crate::ui::rule_denial_message(&reason)),
+        Decision::Deny(reason) => return Err(ToolOutcome::err(crate::ui::rule_denial_message(&reason))),
         Decision::Ask(reason) => {
             if !ctx.interactive {
-                return ToolOutcome::err(crate::ui::unattended_denial_message(name, &reason, ""));
+                return Err(ToolOutcome::err(crate::ui::unattended_denial_message(name, &reason, "")));
             }
             if let Some(tx) = &ctx.event_tx {
                 crate::dictate::wait_until_finished();
@@ -885,11 +911,24 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
             match choice {
                 PermissionChoice::Allow => {}
                 PermissionChoice::AllowAlways => ctx.permissions.remember_session(name, &shown),
-                PermissionChoice::DenyWithFeedback(feedback) => return ToolOutcome::err(crate::ui::denial_message(name, Some(&feedback))),
-                _ => return ToolOutcome::err(crate::ui::denial_message(name, None)),
+                PermissionChoice::AllowWithNote { note, always } => {
+                    if always {
+                        ctx.permissions.remember_session(name, &shown);
+                    }
+                    said = Some(note);
+                }
+                PermissionChoice::DenyWithFeedback(feedback) => return Err(ToolOutcome::err(crate::ui::denial_message(name, Some(&feedback)))),
+                _ => return Err(ToolOutcome::err(crate::ui::denial_message(name, None))),
             }
+            by_person = true;
         }
     }
+    Ok(Allowed { input, id, by_person, note: said })
+}
+
+/// The second half: the call itself, with the hooks that hear of it.
+pub async fn guarded(ctx: &ToolContext, name: &str, Allowed { input, id, .. }: Allowed) -> ToolOutcome {
+    let mode = ctx.permissions.current_mode().to_string();
     // Whoever called needs the result, however long it takes.
     let outcome = super::execute_tool(&ToolContext { long_goes_on: false, ..ctx.clone() }, name, &input).await;
     let event = if outcome.is_error { "PostToolUseFailure" } else { "PostToolUse" };

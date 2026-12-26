@@ -804,19 +804,30 @@ fn snippet(text: &str, terms: &[String], width: usize) -> String {
     let lower = if lower.len() == chars.len() { lower } else { chars.clone() };
     let lower_text: String = lower.iter().collect();
     let mut positions: Vec<usize> = Vec::new();
-    for term in terms {
-        let mut from = 0;
-        while let Some(found) = lower_text[from..].find(term.as_str()) {
-            let byte = from + found;
-            positions.push(lower_text[..byte].chars().count());
-            from = byte + term.len().max(1);
+    // A word the request repeats is one term: a long request has hundreds.
+    let distinct: std::collections::BTreeSet<&str> = terms.iter().map(String::as_str).filter(|t| !t.is_empty()).collect();
+    for term in distinct {
+        let (mut from, mut at) = (0, 0);
+        while let Some(found) = lower_text[from..].find(term) {
+            at += lower_text[from..from + found].chars().count();
+            positions.push(at);
+            from += found + term.len();
+            at += term.chars().count();
         }
     }
     positions.sort_unstable();
     let mut best = (0usize, 0usize);
+    // Both ends of the window only move forward.
+    let (mut first, mut past) = (0, 0);
     for &start in &positions {
         let begin = start.saturating_sub(width / 4);
-        let count = positions.iter().filter(|&&p| p >= begin && p < begin + width).count();
+        while positions[first] < begin {
+            first += 1;
+        }
+        while past < positions.len() && positions[past] < begin + width {
+            past += 1;
+        }
+        let count = past - first;
         if count > best.1 {
             best = (begin, count);
         }
@@ -925,6 +936,45 @@ mod tests {
         let text = format!("{} needle here {}", "a ".repeat(400), "b ".repeat(400));
         let s = snippet(&text, &["needle".to_string()], 80);
         assert!(s.contains("needle") && s.starts_with('…') && s.ends_with('…'), "{s}");
+    }
+
+    /// A long request that was made before in the same project: the search
+    /// for it ran for minutes, and nothing was sent to the model meanwhile.
+    #[test]
+    fn a_long_request_is_looked_up_in_a_moment() {
+        let text = "a plan of the é parts and what each of them is made for ".repeat(400);
+        let began = std::time::Instant::now();
+        let s = snippet(&text, &tokenize(&text), 320);
+        assert!(s.contains("plan of the é parts"), "{s}");
+        assert!(began.elapsed().as_secs() < 5, "{:?}", began.elapsed());
+        // The window is counted in characters, after wide ones too.
+        let s = snippet(&format!("{} needle {}", "é ".repeat(400), "b ".repeat(400)), &["needle".to_string()], 80);
+        assert!(s.contains("needle"), "{s}");
+    }
+
+    /// Requests of both lengths, of the same words over and over and of ever
+    /// new ones, against fifty like them.
+    #[test]
+    fn a_long_request_is_quick_against_fifty_earlier_ones() {
+        let request = |n: usize, chars: usize, words: usize| {
+            let mut text = String::from("user ");
+            let mut at = n;
+            while text.len() < chars {
+                at = (at * 7_919 + 104_729) % 1_000_003;
+                text.push_str(&format!("w{:x} a the ", at % words));
+            }
+            text
+        };
+        for chars in [3_000, 30_000] {
+            for words in [40, 1_000_000] {
+                let docs: Vec<Doc> = (0..50).map(|n| doc(&format!("d{n}"), &request(if words == 40 { n } else { 1 + n % 2 }, chars, words))).collect();
+                let began = std::time::Instant::now();
+                let hits = rank(&docs, &request(1, chars, words), 12);
+                let took = began.elapsed();
+                println!("{chars} characters, {words} words: {took:?}");
+                assert!(!hits.is_empty() && took.as_secs() < 5, "{chars} characters, {words} words: {took:?}");
+            }
+        }
     }
 
     #[test]

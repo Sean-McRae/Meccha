@@ -314,6 +314,21 @@ pub fn graphics(deadline: Instant) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
+/// Whether the system shows a card, whoever made it and whether or not it
+/// said its name in time.
+fn has_card(root: &Path) -> bool {
+    // Linux on Windows reaches it through the host's library.
+    if root.join("dev/nvidia0").exists() || (root.join("dev/dxg").exists() && root.join("usr/lib/wsl/lib/libd3d12.so").exists()) {
+        return true;
+    }
+    // A virtual one draws on the processor.
+    const MADE_UP: &[&str] = &["virtio", "vmwgfx", "vgem", "vkms", "faux", "hyperv", "bochs", "qxl", "cirrus", "simple"];
+    std::fs::read_dir(root.join("sys/class/drm")).is_ok_and(|d| d.flatten().any(|e| {
+        e.file_name().to_string_lossy().starts_with("renderD")
+            && std::fs::read_to_string(e.path().join("device/uevent")).is_ok_and(|u| u.lines().any(|l| l.strip_prefix("DRIVER=").is_some_and(|d| !MADE_UP.iter().any(|m| d.starts_with(m)))))
+    }))
+}
+
 /// Processor count and memory, as numbers a choice of model or renderer
 /// rests on.
 fn machine() -> String {
@@ -370,6 +385,7 @@ pub fn snapshot_at(cwd: &Path, budget: Duration, stamp: &str) -> String {
         (status.join().ok().flatten(), last.join().ok().flatten(), versions, gpu.join().ok().flatten())
     });
 
+    let gpu = gpu.or_else(|| has_card(Path::new("/")).then(|| "there is one".to_string()));
     let mut out = format!(
         "{ENV_OPEN}\nSnapshot of the workspace when this session started ({stamp}). It is not refreshed: re-check anything that may have changed since.\n"
     );
@@ -397,13 +413,14 @@ pub fn snapshot_at(cwd: &Path, budget: Duration, stamp: &str) -> String {
     let mut machine = machine();
     if !machine.is_empty() {
         // Found out by a program that failed, each of these costs a step.
-        if gpu.is_none() && cfg!(target_os = "linux") && ["DISPLAY", "WAYLAND_DISPLAY"].iter().all(|v| std::env::var_os(v).is_none_or(|v| v.is_empty())) {
-            machine.push_str(", no graphics card, and no window can be opened from here");
+        if cfg!(target_os = "linux") && ["DISPLAY", "WAYLAND_DISPLAY"].iter().all(|v| std::env::var_os(v).is_none_or(|v| v.is_empty())) {
+            machine.push_str(if gpu.is_none() { ", no graphics card, and no window can be opened from here" } else { ", and no window can be opened from here" });
         }
         out.push_str(&format!("Machine: {machine}\n"));
     }
     if let Some(gpu) = gpu {
-        out.push_str(&format!("Graphics card: {}\n", gpu.replace('\n', " · ")));
+        // Unsaid, models leave it idle or ask first.
+        out.push_str(&format!("Graphics card: {}. It is there to be used, by whatever program can draw or compute on it; nobody needs to be asked.\n", gpu.replace('\n', " · ")));
     }
     let instruments = on_path(INSTRUMENTS, &std::env::var_os("PATH").unwrap_or_default(), deadline);
     if !instruments.is_empty() {
@@ -419,6 +436,27 @@ pub fn snapshot_at(cwd: &Path, budget: Duration, stamp: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_card_is_known_by_its_device_and_a_made_up_one_is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let put = |path: &str, text: &str| {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        assert!(!has_card(root.path()));
+        put("sys/class/drm/card0/device/uevent", "DRIVER=amdgpu\n");
+        put("sys/class/drm/renderD128/device/uevent", "DRIVER=virtio-pci\n");
+        assert!(!has_card(root.path()));
+        put("sys/class/drm/renderD129/device/uevent", "DRIVER=amdgpu\nPCI_ID=1002:73BF\n");
+        assert!(has_card(root.path()));
+        std::fs::remove_dir_all(root.path().join("sys")).unwrap();
+        put("dev/dxg", "");
+        assert!(!has_card(root.path()));
+        put("usr/lib/wsl/lib/libd3d12.so", "");
+        assert!(has_card(root.path()));
+    }
 
     #[test]
     fn git_status_is_summarized_with_counts_and_paths() {

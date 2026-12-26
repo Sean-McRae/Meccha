@@ -200,6 +200,15 @@ impl Runtime {
         self.loaded.skills.get(name)
     }
 
+    /// The skill `name` means: its own name, `plugin:skill`, a part of a
+    /// name that fits only one, also of what was installed since the start.
+    pub fn find_skill(&self, name: &str) -> Option<Skill> {
+        match crate::skill_names::find(self, name) {
+            crate::skill_names::Hit::Skill(skill) => Some(*skill),
+            _ => None,
+        }
+    }
+
     pub fn provider_summary(&self, config: &ProviderConfig) -> serde_json::Value {
         let mut summary = config.public_summary();
         summary["source"] = serde_json::json!(self.provider_source);
