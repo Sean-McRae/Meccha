@@ -203,19 +203,38 @@ pub fn program(pid: i32) -> Option<std::path::PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/exe")).ok()
 }
 
+/// The process is between its start and its program. Whoever started it goes on
+/// a moment before it has a memory of its own: until then it shares that of its
+/// parent, and shows its variables. Then it has one in which nothing is laid
+/// out yet: the place where its environment ends (field 51 of its stat) is 0.
+/// An ended process has no memory at all (field 23).
+#[cfg(target_os = "linux")]
+fn starting(pid: i32) -> bool {
+    const KCMP_VM: libc::c_int = 1;
+    if stat_field(pid, 20).is_none_or(|size| size == "0") {
+        return false;
+    }
+    // SAFETY: kcmp only compares two processes; where it is not allowed or not
+    // known it says so, and they count as separate.
+    let shares = parent(pid).is_some_and(|parent| unsafe { libc::syscall(libc::SYS_kcmp, pid, parent, KCMP_VM, 0, 0) } == 0);
+    shares || stat_field(pid, 48).as_deref() == Some("0")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn starting(_: i32) -> bool {
+    false
+}
+
 /// A variable in the environment a process was started with, where the
 /// system tells.
 pub fn variable(pid: i32, name: &str) -> Option<String> {
-    let read = || std::fs::read(format!("/proc/{pid}/environ")).ok();
-    let mut environ = read()?;
-    // It reads as empty for the moment in which a program is just starting.
-    for _ in 0..10 {
-        if !environ.is_empty() {
-            break;
-        }
+    // Its start can take a while on a busy machine; one that is stuck in it is
+    // not waited for longer.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while starting(pid) && std::time::Instant::now() < until {
         std::thread::sleep(std::time::Duration::from_millis(2));
-        environ = read()?;
     }
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
     environ.split(|b| *b == 0).find_map(|var| String::from_utf8_lossy(var).strip_prefix(name)?.strip_prefix('=').map(str::to_string))
 }
 
