@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "meccha"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "anyhow",
  "ast-grep-core",
@@ -1239,6 +1239,7 @@ dependencies = [
  "meccha-instrument",
  "meccha-office",
  "meccha-paint",
+ "meccha-pixels",
  "meccha-plugins",
  "meccha-stage",
  "meccha-sys",
@@ -1269,7 +1270,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-browser"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "ab_glyph",
  "base64 0.22.1",
@@ -1306,7 +1307,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-compare"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "image",
  "serde_json",
@@ -1315,7 +1316,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-instrument"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -1330,22 +1331,32 @@ dependencies = [
 
 [[package]]
 name = "meccha-office"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "miniz_oxide 0.9.1",
 ]
 
 [[package]]
 name = "meccha-paint"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "image",
  "serde_json",
 ]
 
 [[package]]
+name = "meccha-pixels"
+version = "0.19.1"
+dependencies = [
+ "flate2",
+ "image",
+ "meccha-sys",
+ "png",
+]
+
+[[package]]
 name = "meccha-plugins"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "meccha-sys",
  "serde",
@@ -1355,7 +1366,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-stage"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "rand",
  "unicode-segmentation",
@@ -1365,7 +1376,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-sys"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "libc",
  "tempfile",
@@ -1375,7 +1386,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-things"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "image",
  "meccha-sys",
@@ -1384,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-voice"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "libc",
  "meccha-sys",
@@ -1402,7 +1413,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-watch"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "image",
  "libc",

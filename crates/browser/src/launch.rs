@@ -1090,6 +1090,18 @@ pub fn room_for_another() -> Result<()> {
     }
 }
 
+/// `start` again and again for as long as it fails for want of memory, at most
+/// for `patience`: often another browser is just closing.
+pub async fn once_there_is_room<T, F: std::future::Future<Output = Result<T>>>(patience: Duration, mut start: impl FnMut() -> F) -> Result<T> {
+    let began = std::time::Instant::now();
+    loop {
+        match start().await {
+            Err(BrowserError::NoRoom(_)) if began.elapsed() < patience => tokio::time::sleep(Duration::from_millis(500)).await,
+            done => return done,
+        }
+    }
+}
+
 /// What a browser with a page or two takes, and some room beside it.
 const ONE_BROWSER: u64 = 700 << 20;
 
@@ -1099,21 +1111,35 @@ fn no_room(open: usize, left: Option<u64>) -> Option<String> {
 }
 
 #[cfg(any(test, feature = "testkit"))]
-static PRETENDED: Mutex<Option<u64>> = Mutex::new(None);
+thread_local!(static PRETENDED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) });
 
-/// For tests: so many bytes are free; `None` asks the system again.
+/// For tests: so many bytes are free, until this is dropped. Only on this
+/// thread: the tests beside it go by the memory there is.
 #[cfg(any(test, feature = "testkit"))]
-pub fn pretend_memory(left: Option<u64>) {
-    *PRETENDED.lock().unwrap() = left;
+#[must_use]
+pub fn pretend_memory(left: u64) -> Pretended {
+    PRETENDED.set(Some(left));
+    Pretended(std::marker::PhantomData)
+}
+
+/// See [`pretend_memory`]. It stays on its thread.
+#[cfg(any(test, feature = "testkit"))]
+pub struct Pretended(std::marker::PhantomData<*const ()>);
+
+#[cfg(any(test, feature = "testkit"))]
+impl Drop for Pretended {
+    fn drop(&mut self) {
+        PRETENDED.set(None);
+    }
 }
 
 /// Bytes of memory free on this machine, where the system says it.
 fn memory_left() -> Option<u64> {
     #[cfg(any(test, feature = "testkit"))]
-    if let Some(left) = *PRETENDED.lock().unwrap() {
+    if let Some(left) = PRETENDED.get() {
         return Some(left);
     }
-    meccha_sys::machine::memory().map(|m| m.free)
+    meccha_sys::machine::own_memory().map(|m| m.free)
 }
 
 pub(crate) fn unregister_spawned(pid: u32) {
@@ -1181,6 +1207,32 @@ mod tests {
         assert_eq!(no_room(2, None), None);
         let why = no_room(1, Some(300 << 20)).unwrap();
         assert!(why.contains("300 MB") && why.contains("1 browser is open"), "{why}");
+    }
+
+    #[test]
+    fn memory_is_pretended_for_one_test_only() {
+        let little = pretend_memory(1);
+        assert_eq!(memory_left(), Some(1));
+        assert_ne!(std::thread::spawn(memory_left).join().unwrap(), Some(1));
+        drop(little);
+        assert_ne!(memory_left(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_start_waits_for_room_and_for_nothing_else() {
+        let tried = std::cell::Cell::new(0);
+        let start = |fails: usize, with: fn() -> BrowserError| {
+            tried.set(0);
+            let tried = &tried;
+            move || async move {
+                tried.set(tried.get() + 1);
+                if tried.get() <= fails { Err(with()) } else { Ok(()) }
+            }
+        };
+        let little = || BrowserError::NoRoom("little".into());
+        assert!(once_there_is_room(Duration::from_secs(60), start(2, little)).await.is_ok() && tried.get() == 3);
+        assert!(matches!(once_there_is_room(Duration::ZERO, start(2, little)).await, Err(BrowserError::NoRoom(_))) && tried.get() == 1);
+        assert!(once_there_is_room(Duration::from_secs(60), start(2, || BrowserError::Io("no".into()))).await.is_err() && tried.get() == 1);
     }
 
     #[cfg(any(target_os = "linux", windows))]

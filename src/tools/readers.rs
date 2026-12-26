@@ -328,9 +328,9 @@ pub fn view_image(ctx: &ToolContext, path: &Path, bytes: &[u8], (media_type, wid
 }
 
 /// Decode, crop to `region`, scale by `zoom`, fit within the size limits,
-/// and attach as PNG (JPEG when PNG is too large).
+/// and attach.
 pub fn image_outcome(ctx: &ToolContext, path: &Path, bytes: &[u8], about: &str, region: Option<&Value>, zoom: Option<f64>) -> Option<ToolOutcome> {
-    let mut img = super::picture::upright(bytes)?;
+    let (mut img, held) = super::picture::upright(bytes)?;
     let (w0, h0) = (img.width(), img.height());
     let mut notes: Vec<String> = Vec::new();
     if let Some(r) = region {
@@ -359,29 +359,16 @@ pub fn image_outcome(ctx: &ToolContext, path: &Path, bytes: &[u8], about: &str, 
     if (scale - 1.0).abs() > 1e-3 {
         let nw = ((img.width() as f64 * scale).round() as u32).max(1);
         let nh = ((img.height() as f64 * scale).round() as u32).max(1);
-        let filter = if scale > 1.0 { image::imageops::FilterType::Nearest } else { image::imageops::FilterType::Triangle };
-        img = img.resize_exact(nw, nh, filter);
+        img = if scale > 1.0 { img.resize_exact(nw, nh, image::imageops::FilterType::Nearest) } else { meccha_pixels::fitted(&img, nw, nh) };
         notes.push(format!("scaled ×{scale:.3} to {nw}x{nh}"));
     }
-    let encode = |img: &image::DynamicImage, format: image::ImageFormat| -> Option<Vec<u8>> {
-        let mut buf = std::io::Cursor::new(Vec::new());
-        img.write_to(&mut buf, format).ok()?;
-        Some(buf.into_inner())
-    };
-    let (mut data, mut media) = (encode(&img, image::ImageFormat::Png)?, "image/png");
-    if data.len() > super::fs_tools::MAX_IMAGE_BYTES {
-        let rgb = image::DynamicImage::ImageRgb8(img.to_rgb8());
-        data = encode(&rgb, image::ImageFormat::Jpeg)?;
-        media = "image/jpeg";
-    }
-    if data.len() > super::fs_tools::MAX_IMAGE_BYTES {
-        return None;
-    }
+    // What is left is small.
+    drop(held);
+    let cut = img.width();
+    let picture = super::picture::pixels(img, rel(ctx, path), whole)?;
     ctx.state.read_files.lock().unwrap().insert(path.to_path_buf());
-    let show = if whole { super::picture::whole } else { super::picture::block };
-    let picture = show(&data, media, rel(ctx, path), img.width(), img.height());
     if let crate::provider::Block::Image { width, height, .. } = &picture {
-        if *width != img.width() {
+        if *width != cut {
             notes = vec![format!("scaled ×{:.3} to {width}x{height}", *width as f64 / w0 as f64)];
         }
     }

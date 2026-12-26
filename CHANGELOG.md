@@ -2,6 +2,27 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.19.1 (2026-12-26)
+
+### Safety
+- A damaged or malicious picture file could end Meccha when it was opened with Read, by claiming to be far larger than it is. This is in 0.19.0 and earlier versions too; an update is advised. Such a file is now answered with its size and a note that it is too large to view, and the session goes on.
+- Several large pictures looked at together wait for one another when memory is short.
+- Where Meccha may only use a part of the machine's memory, as in a container, it goes by that part, also before it opens a further browser.
+
+### Speed
+- Looking at a picture costs less time. Its pixels are read once, the ways to send it are tried side by side, and the best PNG is only finished where it can still win. What the model sees is the same.
+- Several files looked at or searched in one answer are looked at side by side; before, each waited for the one before it.
+- When older pictures of a long talk are made smaller, that is done for all of them at once. A picture looked at a second time is not worked out again.
+
+### Browser
+- When memory is short for a moment, a page or document that is to be seen as a picture waits up to 30 seconds for it, or takes a place in a browser that has opened meanwhile. Before, it failed at once.
+
+### Secrets
+- A public address such as `www.example.org` is no longer hidden as a secret because it stands beside a name such as `COOKIE_DOMAIN` or in the `Domain` of a cookie. What is called a password, a secret or a token stays hidden, whatever it looks like.
+
+### Processes
+- On a busy Linux machine the variables of a process that had only just started could be read as none, or as those of the process that started it. Meccha now waits until the start is done, not for a fixed 20 milliseconds.
+
 ## v0.19.0 (2026-12-26)
 
 ### Skills

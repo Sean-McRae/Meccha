@@ -2113,10 +2113,10 @@ pub(crate) mod tests {
                 ("what", true) => second,
                 _ => "{}",
             }.into()))));
-            let before = server.bodies.lock().unwrap().len();
-            let mut look = start(&ctx, "test", "a paper lamp for a hall", &[], 200_000).unwrap();
+            // In words of its own: a request of the look before may still come in.
+            let mut look = start(&ctx, "test", "a paper lamp for the stairs", &[], 200_000).unwrap();
             assert_eq!(told(&look.opening(&None).await).contains("skill_content"), open, "{first}");
-            let bodies: Vec<Value> = server.bodies.lock().unwrap()[before..].iter().filter(|b| asks(b) == "what").cloned().collect();
+            let bodies: Vec<Value> = server.bodies.lock().unwrap().iter().filter(|b| asks(b) == "what" && b["messages"].to_string().contains("for the stairs")).cloned().collect();
             assert_eq!(bodies.len(), asked, "{first}");
             assert!(bodies[0]["system"].to_string().contains(r#"\"hard\": false, \"skills\": [{\"skill\": \"its name\""#), "{}", bodies[0]["system"]);
         }
