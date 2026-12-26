@@ -462,6 +462,11 @@ impl Daemon {
             let store = SessionStore::create(&record.cwd, &runtime.model, None, Some(title), None)?;
             let mut agent = create_main_agent(runtime, Some(store), Vec::new(), prompter, None, None, Vec::new(), true)?;
             *agent.state.daemon.mission_id.lock().unwrap() = Some(record.id.clone());
+            // What the person wants kept to goes over to the new session.
+            agent.state.rules.open(&agent.session_dir);
+            if let Some(old) = record.session_dir.as_deref() {
+                agent.state.rules.carry_from(old);
+            }
             if record.ledger {
                 agent.set_mission_goal(&record.goal)?;
                 self.carry_grants(record, &agent);
@@ -555,6 +560,13 @@ impl Daemon {
         let store = crate::talk::store_for(&record.cwd);
         let name = crate::talk::keep_steward(&store, &session_id, record.talk_name.as_deref());
         self.update(&id, |r| r.talk_name = Some(name));
+        // What of the prompt below is the person's.
+        agent.typed = Some(match &activation {
+            Activation::Wake(_) => steers.iter().map(|s| crate::mission::answered_need(s).unwrap_or(s)).collect::<Vec<_>>().join("\n\n"),
+            Activation::Start | Activation::Restart { .. } if fresh => record.goal.clone(),
+            Activation::Restart { cold: true } => record.goal.clone(),
+            _ => String::new(),
+        });
         let mut prompt = match &activation {
             Activation::Start if fresh => mission::start_prompt(&record.goal),
             Activation::Start => mission::restart_prompt(&record.goal, false, &recovered),

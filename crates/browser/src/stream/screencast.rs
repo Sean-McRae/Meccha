@@ -219,7 +219,7 @@ impl Cast {
     pub fn viewer_count(&self) -> usize {
         self.viewers.lock().unwrap().len()
     }
-    fn no_consumers(&self) -> bool {
+    pub(crate) fn no_consumers(&self) -> bool {
         self.viewers.lock().unwrap().is_empty() && self.clients.lock().unwrap().is_empty()
     }
     /// `_SCREENCAST_CLIENTS.add(ws)`: register a viewer.

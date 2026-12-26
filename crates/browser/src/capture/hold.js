@@ -10,5 +10,5 @@
     step: (n) => new Promise((done) => { const go = () => real((t) => { if (n-- > 0) { run(t); go(); } else done(q.length); }); go(); }),
     release: () => { Object.defineProperty(w, 'requestAnimationFrame', own.requestAnimationFrame); Object.defineProperty(w, 'cancelAnimationFrame', own.cancelAnimationFrame);
       delete w[K]; const l = q; q = []; for (const [, f] of l) real(f); } } });
-  setTimeout(() => w[K] && w[K].release(), 10000); // whoever asked may be gone
+  setTimeout(() => w[K] && !w[K].resting && w[K].release(), 10000); // whoever asked may be gone
   return 1; })()
