@@ -14,7 +14,8 @@
 
 use super::builtin;
 use super::model::ParamModel;
-use crate::traits::{wrong_params, Action, ActionCtx, ActionError, ActionResult};
+use crate::pyfmt::py_repr;
+use crate::traits::{Action, ActionCtx, ActionError, ActionResult};
 use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
@@ -182,8 +183,13 @@ impl Registry {
         let validated = match action.param_model.validate(&params) {
             Ok(v) => v,
             Err(e) => {
-                let takes: Vec<(&str, bool)> = action.param_model.fields.iter().map(|f| (f.name, f.is_required())).collect();
-                return Err(ActionError::runtime(wrong_params(action_name, &e.lines(), &takes)));
+                let inner = format!(
+                    "Invalid parameters {} for action {}: <class 'pydantic_core._pydantic_core.ValidationError'>: {}",
+                    py_repr(&Value::Object(params)),
+                    action_name,
+                    e
+                );
+                return Err(wrap_error(action_name, ActionError::value(inner)));
             }
         };
         match action.action.run(ctx, validated).await {

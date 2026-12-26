@@ -95,6 +95,7 @@ pub fn read_document(ctx: &ToolContext, path: &Path, bytes: &[u8], input: &Value
         return Some(match out {
             Ok(text) => {
                 ctx.state.read_files.lock().unwrap().insert(path.to_path_buf());
+                let text = super::truncate_text(&text, budget(ctx));
                 ToolOutcome::ok(format!("{} ({kind}, as text):\n{text}", rel(ctx, path)))
             }
             Err(err) => ToolOutcome::err(format!("Cannot read {}: {err}", rel(ctx, path))),
@@ -123,15 +124,6 @@ fn render_page(path: &Path, page: usize) -> Option<Vec<u8>> {
     (out.status.success() && out.stdout.starts_with(b"\x89PNG")).then_some(out.stdout)
 }
 
-/// What a cell printed: all of it when the cell is read alone, else the
-/// start and the end, and how to see the rest.
-fn cell_output(text: &str, cell: usize, alone: bool) -> String {
-    if alone || text.chars().count() <= 4_000 {
-        return text.to_string();
-    }
-    format!("{}\n[cells=\"{cell}\" alone shows all of it]", super::truncate_text(text, 4_000))
-}
-
 fn read_pdf(ctx: &ToolContext, path: &Path, bytes: &[u8], input: &Value) -> ToolOutcome {
     let shown = rel(ctx, path);
     let poppler = super::sandbox::which("pdftotext").is_some();
@@ -139,7 +131,7 @@ fn read_pdf(ctx: &ToolContext, path: &Path, bytes: &[u8], input: &Value) -> Tool
     let count = pdf_page_count(path).or_else(|| own.as_ref().map(|p| p.len()));
     let Some(count) = count else {
         return match crate::research::pdf::extract_text(bytes) {
-            Some(text) => ToolOutcome::ok(format!("PDF {shown} (page boundaries not found; whole text):\n{}", text)),
+            Some(text) => ToolOutcome::ok(format!("PDF {shown} (page boundaries not found; whole text):\n{}", super::truncate_text(&text, budget(ctx)))),
             None => ToolOutcome::err(format!("No text could be read from PDF {shown}. It may be scanned or use custom font encodings; installing poppler-utils (pdftotext, pdftoppm) lets Read handle it.")),
         };
     };
@@ -225,7 +217,7 @@ fn read_notebook(ctx: &ToolContext, path: &Path, bytes: &[u8], input: &Value) ->
             match otype {
                 "stream" => {
                     let name = output.get("name").and_then(|v| v.as_str()).unwrap_or("stdout");
-                    chunk.push_str(&format!("[{name}]\n{}\n", cell_output(joined(output.get("text").unwrap_or(&Value::Null)).trim_end(), n, single)));
+                    chunk.push_str(&format!("[{name}]\n{}\n", super::truncate_text(joined(output.get("text").unwrap_or(&Value::Null)).trim_end(), 4_000)));
                 }
                 "error" => {
                     let name = output.get("ename").and_then(|v| v.as_str()).unwrap_or("Error");
@@ -245,7 +237,7 @@ fn read_notebook(ctx: &ToolContext, path: &Path, bytes: &[u8], input: &Value) ->
                         }
                     }
                     if let Some(text) = data.get("text/plain") {
-                        chunk.push_str(&format!("[result]\n{}\n", cell_output(joined(text).trim_end(), n, single)));
+                        chunk.push_str(&format!("[result]\n{}\n", super::truncate_text(joined(text).trim_end(), 4_000)));
                     } else if let Some(html) = data.get("text/html") {
                         chunk.push_str(&format!("[html output, {} chars]\n", joined(html).len()));
                     }
