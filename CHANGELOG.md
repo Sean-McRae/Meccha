@@ -2,6 +2,25 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+### Skills
+- The model sees the name of every installed skill, each with a few words, however many packs there are. Before, a large set-up showed three packs as one line each: in one real case 74 of 86 names were missing. How much is said about each follows from how much the model can hold.
+- Skills are offered for a part of the work, not only for the task as a whole, together with how many tokens opening one takes, measured from the files. Where Meccha says where to look first, the installed skills now stand before the web.
+- Subagents that may open skills see the same list. A skill that was asked for and is not there is named without the advice to go on without it.
+- After a long talk was summed up, the skills in use come back first, with the folder their files are in, also after the second time.
+- When a session is taken up again, one line says which skills came and went since. Sessions from earlier versions say so from their next time on.
+- Which installed skill fits is now chosen before the work begins, and that skill is open when it starts; you see a line saying which one and for what. A model that has begun to work hardly ever stops to fetch one. Tried with Claude Haiku on ten tasks, twice each: a fitting skill was handed over in 14 of 20 runs, in 0.18.1 in none; a less fitting one in 1. In nine runs where none fits, none was.
+- Skills for later parts of the work wait until the model says the work has got there. They are kept with the session, so that they are still waiting after "go on" or `-c`. Without a waiting skill this asks nothing. How well models tell which part they are at is not measured yet.
+- Skills of plugins open by their own name, by `plugin:skill`, or by a part of the name that fits only one. A wrong name is answered with the nearest. A plugin whose folder is gone is named instead of being silently absent.
+- What a plugin cannot do on this computer, because a program or a screen is missing, is said when it is offered, found, installed and opened, not only when it fails.
+
+### Long requests
+- A long request that resembled an earlier one in the same project could keep Meccha busy for minutes before the model was asked at all; in one case more than five. The search through earlier sessions no longer does that.
+
+### Trying out programs
+- What programs such as Blender or ffmpeg can do on this machine is tried by one session at a time, one program after the other, and only with enough memory free. The others go on without and read the result. It is kept in `~/.cache/meccha` for every configuration. Before, several sessions started together each tried Blender, at about 1 GB apiece. `MECCHA_MACHINE_DIR` names another folder for it.
+
 ## v0.18.1 (2026-12-26)
 
 ### Playing a page
