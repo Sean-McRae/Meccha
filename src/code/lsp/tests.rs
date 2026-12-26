@@ -292,7 +292,7 @@ fn write(dir: &Path, rel: &str, text: &str) {
 #[tokio::test]
 async fn edits_report_only_the_errors_they_introduce_via_the_server() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = meccha_sys::path::canonicalize(&dir.path()).unwrap();
     let ctx = fake_context(&root);
     write(&root, "src/lib.rs", "fn a() {\n    let x = ERROR_HERE;\n}\n\nfn b() {\n    one();\n}\n");
     // The existing error is not reported; the new one is.
@@ -315,7 +315,7 @@ async fn edits_report_only_the_errors_they_introduce_via_the_server() {
 #[tokio::test]
 async fn lsp_tool_navigates_renames_and_reports() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = meccha_sys::path::canonicalize(&dir.path()).unwrap();
     let ctx = fake_context(&root);
     write(&root, "src/lib.rs", "fn helper(x: u32) -> u32 {\n    x + 1\n}\n\nfn main_loop() {\n    let y = helper(2);\n}\n");
     write(&root, "src/other.rs", "fn other() {\n    helper(3);\n}\n");
@@ -357,7 +357,7 @@ async fn lsp_tool_navigates_renames_and_reports() {
 #[tokio::test]
 async fn without_a_server_lsp_answers_from_text_search_and_says_so() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = meccha_sys::path::canonicalize(&dir.path()).unwrap();
     // No Python server, whatever this machine has installed.
     let mut ctx = crate::tools::tests::test_context(&root);
     std::sync::Arc::get_mut(&mut ctx.runtime).unwrap().loaded.settings.code =
@@ -385,7 +385,7 @@ async fn without_a_server_lsp_answers_from_text_search_and_says_so() {
 #[tokio::test]
 async fn servers_start_only_when_their_command_may_run() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = meccha_sys::path::canonicalize(&dir.path()).unwrap();
     let mut ctx = fake_context(&root);
     ctx.permissions = std::sync::Arc::new(crate::permissions::PermissionEngine::new(root.clone(), vec![], crate::config::PermissionMode::AcceptEdits, false, &Default::default(), &[], &[]));
     write(&root, "src/lib.rs", "fn helper(x: u32) -> u32 {\n    x + 1\n}\n");
@@ -417,7 +417,7 @@ async fn real_rust_analyzer_when_installed() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = meccha_sys::path::canonicalize(&dir.path()).unwrap();
     let mut ctx = crate::tools::tests::test_context(&root);
     std::sync::Arc::get_mut(&mut ctx.runtime).unwrap().loaded.settings.code = serde_json::from_value(json!({"startServers": true})).unwrap();
     write(&root, "Cargo.toml", "[package]\nname = \"ra_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");

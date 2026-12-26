@@ -99,9 +99,18 @@ fn keys_of(input: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// What a terminal without a command runs, as [`SHELLS`] names it.
+fn default_shell() -> &'static str {
+    match meccha_sys::shell::language() {
+        meccha_sys::shell::Language::Bash => "bash",
+        meccha_sys::shell::Language::PowerShell => "powershell",
+    }
+}
+
 fn program_of(command: &str) -> String {
     let first = command.split_whitespace().find(|w| !w.contains('=')).unwrap_or("bash");
-    first.rsplit(['/', '\\']).next().unwrap_or(first).to_ascii_lowercase()
+    let name = first.rsplit(['/', '\\']).next().unwrap_or(first).to_ascii_lowercase();
+    name.strip_suffix(".exe").map(str::to_string).unwrap_or(name)
 }
 
 fn is_enter(key: &str) -> bool {
@@ -113,7 +122,7 @@ pub fn access(input: &Value) -> Access {
     match str_of(input, "action") {
         "start" => {
             let command = str_of(input, "command").trim();
-            let command = if command.is_empty() { "bash" } else { command };
+            let command = if command.is_empty() { default_shell() } else { command };
             let mut probe = json!({ "command": command });
             if let Some(flag) = input.get("sandbox") {
                 probe["sandbox"] = flag.clone();
@@ -172,11 +181,8 @@ pub fn stop(id: &str) -> Option<String> {
 }
 
 fn kill_session(session: &Arc<Session>) {
-    #[cfg(unix)]
     if let Some(pid) = session.pid {
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGHUP);
-        }
+        meccha_sys::proc::hang_up(pid as i32);
     }
     let _ = session.child.lock().unwrap().kill();
     SESSIONS.lock().unwrap().retain(|s| s.id != session.id);
@@ -286,13 +292,7 @@ async fn start(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         "" => ctx.cwd.clone(),
         raw => super::resolve(ctx, raw),
     };
-    let argv: Vec<String> = if cfg!(windows) {
-        if command.is_empty() { vec!["cmd.exe".into()] } else { vec!["cmd.exe".into(), "/C".into(), command.clone()] }
-    } else if command.is_empty() {
-        vec!["bash".into(), "-l".into()]
-    } else {
-        vec!["bash".into(), "-lc".into(), command.clone()]
-    };
+    let argv = if command.is_empty() { meccha_sys::shell::interactive() } else { meccha_sys::shell::run(&command) };
     let (wrapped, before) = super::sandbox::wrap_for(ctx, &argv, input, super::sandbox::Tty::Yes);
     let system = portable_pty::native_pty_system();
     let pair = match system.openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }) {
@@ -313,10 +313,14 @@ async fn start(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     let child = match pair.slave.spawn_command(builder) {
         Ok(c) => c,
-        Err(err) => return ToolOutcome::err(format!("Could not start `{}` in a terminal: {err:#}", if command.is_empty() { "bash" } else { &command })),
+        Err(err) => return ToolOutcome::err(format!("Could not start `{}` in a terminal: {err:#}", if command.is_empty() { default_shell() } else { &command })),
     };
     drop(pair.slave);
     let pid = child.process_id();
+    #[cfg(windows)]
+    if let Some(pid) = pid {
+        meccha_sys::proc::group_from(pid as i32);
+    }
     let reader = match pair.master.try_clone_reader() {
         Ok(r) => r,
         Err(err) => return ToolOutcome::err(format!("Could not read the terminal: {err:#}")),
@@ -328,12 +332,12 @@ async fn start(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let (Some(r), Some(c)) = (std::num::NonZeroU16::new(rows), std::num::NonZeroU16::new(cols)) else {
         return ToolOutcome::err("bad terminal size");
     };
-    let shown = if command.is_empty() { "bash".to_string() } else { command.clone() };
+    let shown = if command.is_empty() { default_shell().to_string() } else { command.clone() };
     let session = Arc::new(Session {
         id: super::registry::next_id("term"),
         owner: ctx.session_id.clone(),
         command: shown.clone(),
-        program: if command.is_empty() { "bash".into() } else { program_of(&command) },
+        program: if command.is_empty() { default_shell().into() } else { program_of(&command) },
         master: Mutex::new(pair.master),
         writer: Arc::new(Mutex::new(writer)),
         child: Mutex::new(child),
@@ -739,14 +743,8 @@ async fn handover(ctx: &ToolContext, session: Arc<Session>) -> ToolOutcome {
 }
 
 fn terminal_size() -> (u16, u16) {
-    #[cfg(unix)]
-    {
-        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-        if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
-            return (ws.ws_row, ws.ws_col);
-        }
-    }
-    (24, 80)
+    use meccha_sys::term::{size, Stream};
+    size(Stream::Out).filter(|(_, rows)| *rows > 0).map_or((24, 80), |(cols, rows)| (rows as u16, cols as u16))
 }
 
 fn resize(session: &Session, rows: u16, cols: u16) {
@@ -919,7 +917,8 @@ mod tests {
         assert!(log.output.contains("print(x)") && !log.output.contains('\x1b'), "{}", log.output);
         let listed = run(&ctx, &json!({"action": "list"})).await;
         assert!(listed.output.contains(&id) && listed.output.contains("running"), "{}", listed.output);
-        let mut exited = run(&ctx, &json!({"action": "write", "id": id, "keys": ["ctrl+d"], "wait_seconds": 10})).await;
+        let leave = if cfg!(windows) { json!({"action": "write", "id": id, "text": "exit()\n", "wait_seconds": 10}) } else { json!({"action": "write", "id": id, "keys": ["ctrl+d"], "wait_seconds": 10}) };
+        let mut exited = run(&ctx, &leave).await;
         // The screen can come to rest before the program is gone.
         for _ in 0..40 {
             if exited.output.contains("exited") {

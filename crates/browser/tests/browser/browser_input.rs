@@ -1355,7 +1355,7 @@ async fn visual_change_screenshot_and_batch() {
     let r2 = rig.act("screenshot", json!({})).await.unwrap();
     assert!(r2.ends_with("_2.png") && r2 != text, "{r2}");
     let r3 = rig.act("screenshot", json!({"file_name": "My Shot"})).await.unwrap();
-    assert!(r3.ends_with("/My-Shot.png"), "{r3}");
+    assert!(r3.replace('\\', "/").ends_with("/My-Shot.png"), "{r3}");
     // A live frame (JPEG) is saved as is, with its age; an explicit .png
     // name gets it re-encoded as a real PNG (the capture package's action fills the slot).
     let jpeg = {
@@ -1376,7 +1376,7 @@ async fn visual_change_screenshot_and_batch() {
     let p4 = r4.strip_prefix("Screenshot saved to ").unwrap().trim_end_matches(" (live frame, 12ms old)");
     assert_eq!(std::fs::read(p4).unwrap(), jpeg);
     let r5 = rig.act("screenshot", json!({"file_name": "frame.png"})).await.unwrap();
-    assert!(r5.ends_with("/frame.png (live frame, 12ms old)"), "{r5}");
+    assert!(r5.replace('\\', "/").ends_with("/frame.png (live frame, 12ms old)"), "{r5}");
     let p5 = r5.strip_prefix("Screenshot saved to ").unwrap().trim_end_matches(" (live frame, 12ms old)");
     let png5 = std::fs::read(p5).unwrap();
     assert!(png5.starts_with(b"\x89PNG"));

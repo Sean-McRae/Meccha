@@ -12,8 +12,13 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 fn alive(pid: i32) -> bool {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-    !stat.is_empty() && stat.rsplit(')').next().map(|r| !r.trim_start().starts_with('Z')).unwrap_or(false)
+    #[cfg(windows)]
+    return meccha_sys::proc::alive(pid);
+    #[cfg(not(windows))]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        !stat.is_empty() && stat.rsplit(')').next().map(|r| !r.trim_start().starts_with('Z')).unwrap_or(false)
+    }
 }
 
 fn read_pid(path: &Path) -> i32 {
@@ -25,6 +30,13 @@ fn read_pid(path: &Path) -> i32 {
         assert!(Instant::now() < deadline, "no pid in {}", path.display());
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Writes a process's number to a file. (Git Bash counts its processes its
+/// own way and tells Windows' number too.)
+pub(crate) fn says_pid(of: &str, file: &Path) -> String {
+    let file = meccha_sys::path::shown(file);
+    if cfg!(windows) { format!("cat /proc/{of}/winpid > {file}") } else { format!("echo {of} > {file}") }
 }
 
 /// Run `call` until its command has written a pid to `path`, then drop it, as
@@ -53,7 +65,7 @@ pub(crate) fn gone_within(pid: i32, secs: u64) {
     while alive(pid) {
         if Instant::now() > deadline {
             // Do not leave it behind for the rest of the suite.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+            meccha_sys::proc::kill(pid);
             panic!("process {pid} survived");
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -92,9 +104,11 @@ async fn a_timed_out_command_is_stopped_even_when_it_ignores_sigterm() {
     let pidfile = dir.path().join("child.pid");
     let escaped = dir.path().join("escaped.pid");
     let command = format!(
-        "trap '' TERM; sleep 600 & echo $! > {}; setsid bash -c 'trap \"\" TERM HUP; echo $$ > {}; sleep 600' & wait",
-        pidfile.display(),
-        escaped.display()
+        "trap '' TERM; sleep 600 & {}; {} bash -c 'trap \"\" TERM HUP; {}; sleep 600' & wait",
+        says_pid("$!", &pidfile),
+        // Git Bash has none; `nohup` is the nearest to it.
+        if cfg!(windows) { "nohup" } else { "setsid" },
+        says_pid("$$", &escaped)
     );
     let started = Instant::now();
     let out = execute_tool(&ctx, "Bash", &json!({"command": command, "timeout": 1500})).await;
@@ -113,7 +127,7 @@ async fn an_interrupted_command_takes_its_sigterm_ignoring_children_along() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = test_context(dir.path());
     let pidfile = dir.path().join("child.pid");
-    let command = format!("trap '' TERM INT HUP; sleep 600 & echo $! > {}; wait", pidfile.display());
+    let command = format!("trap '' TERM INT HUP; sleep 600 & {}; wait", says_pid("$!", &pidfile));
     let input = json!({"command": command});
     // The user presses Esc while it runs: the call's future is dropped.
     let pid = abandon_once_running(execute_tool(&ctx, "Bash", &input), &pidfile).await;
@@ -135,23 +149,25 @@ async fn a_working_directory_that_vanished_still_runs_commands_and_says_so() {
     let out = execute_tool(&ctx, "Bash", &json!({"command": "rm -f keep.txt; touch made-here; echo ran"})).await;
     assert!(!out.is_error && out.output.contains("ran") && out.output.contains("no longer exists"), "{}", out.output);
     assert!(dir.path().join("keep.txt").exists() && !dir.path().join("made-here").exists());
-    let out = execute_tool(&ctx, "Bash", &json!({"command": format!("mkdir -p {} && echo recovered", work.display())})).await;
+    let out = execute_tool(&ctx, "Bash", &json!({"command": format!("mkdir -p {} && echo recovered", meccha_sys::path::shown(&work))})).await;
     assert!(!out.is_error && out.output.contains("recovered"), "{}", out.output);
     // Recreated: back to normal.
-    let out = execute_tool(&ctx, "Bash", &json!({"command": "pwd"})).await;
-    assert!(out.output.contains(&work.display().to_string()) && !out.output.contains("no longer exists"), "{}", out.output);
+    let out = execute_tool(&ctx, "Bash", &json!({"command": if cfg!(windows) { "pwd -W" } else { "pwd" }})).await;
+    assert!(out.output.contains(&meccha_sys::path::shown(&work)) && !out.output.contains("no longer exists"), "{}", out.output);
 }
 
 // ── File tools ─────────────────────────────────────────────────────────────
 
 /// Run a file tool on a blocking thread with a deadline, so a tool that
 /// hangs fails the test instead of the suite.
+#[cfg(unix)]
 async fn bounded(ctx: &crate::tools::ToolContext, name: &str, input: serde_json::Value) -> crate::tools::ToolOutcome {
     let (ctx, name) = (ctx.clone(), name.to_string());
     let task = tokio::spawn(async move { execute_tool(&ctx, &name, &input).await });
     tokio::time::timeout(Duration::from_secs(20), task).await.expect("the tool hung").unwrap()
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn devices_and_pipes_are_refused_instead_of_hanging_or_exhausting_memory() {
     let dir = tempfile::tempdir().unwrap();
@@ -171,6 +187,7 @@ async fn devices_and_pipes_are_refused_instead_of_hanging_or_exhausting_memory()
     assert!(!out.is_error && out.output.contains("Name:"), "{}", out.output);
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn symlink_loops_and_unreadable_entries_never_stop_a_search() {
     let dir = tempfile::tempdir().unwrap();
@@ -279,6 +296,7 @@ async fn a_disk_that_fills_during_a_write_leaves_the_file_as_it_was() {
     assert_eq!(names.len(), 1, "no temporary files left: {names:?}");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn edits_keep_permissions_symlinks_and_hard_links() {
     let dir = tempfile::tempdir().unwrap();

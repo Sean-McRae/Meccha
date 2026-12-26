@@ -14,7 +14,7 @@
     put('requestAnimationFrame', (f) => { const early = !w[T]; x.frames.push([++x.n, (t) => { x.early = early && w[T]; f(t); x.early = false; }]); return x.n; });
     put('cancelAnimationFrame', (i) => { x.frames = x.frames.filter((q) => q[0] !== i); });
     x.native = [w.requestAnimationFrame, w.cancelAnimationFrame];
-    x.args = [w, { get hidden() { return x.hidden; }, querySelectorAll: () => x.video ? [{ paused: false, ended: false }] : [] }, w.performance,
+    x.args = [w, { get hidden() { return x.hidden; }, timeline: { get currentTime() { return now; } }, querySelectorAll: () => x.video ? [{ paused: false, ended: false }] : [] }, w.performance,
       (f, ms) => { x.timers.push([now + ms, f]); return x.timers.length; }, (i) => { if (x.timers[i - 1]) x.timers[i - 1][1] = null; }];
     x.page = (t) => {
       const p = w.performance.now(), [lt, lp] = x.last; x.drawn++;

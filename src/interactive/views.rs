@@ -173,8 +173,8 @@ const PROJECT_MARKERS: &[&str] = &[
 
 pub(crate) fn workspace_kind(cwd: &Path, files: &[String]) -> Workspace {
     let same = |a: &Path, b: &Path| {
-        let a = a.canonicalize().unwrap_or_else(|_| a.to_path_buf());
-        let b = b.canonicalize().unwrap_or_else(|_| b.to_path_buf());
+        let a = meccha_sys::path::canonicalize(&a).unwrap_or_else(|_| a.to_path_buf());
+        let b = meccha_sys::path::canonicalize(&b).unwrap_or_else(|_| b.to_path_buf());
         a == b
     };
     if dirs::home_dir().map(|home| same(&home, cwd)).unwrap_or(false) {

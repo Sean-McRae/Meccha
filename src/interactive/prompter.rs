@@ -987,7 +987,7 @@ mod tests {
         let cwd = cwd();
         let command = format!(
             "cd {} && python3 - <<'PY'\nimport sys\n\ndef f():\n    return  1\nPY",
-            cwd.display()
+            meccha_sys::path::shown(&cwd)
         );
         let rows = permission_body("Bash", &json!({"command": command, "description": "Probe"}), "", 60, false);
         assert_eq!(rows, vec!["python3 - <<'PY'", "import sys", "", "def f():", "    return  1", "PY", "", "Meccha says: Probe"]);

@@ -7,6 +7,7 @@ pub mod ollama;
 pub mod probe;
 pub mod reach;
 pub mod shape;
+pub mod silence;
 pub mod think;
 mod upload;
 
@@ -322,12 +323,12 @@ fn attached_images(messages: &[Message], render: &shape::Render) -> Vec<bool> {
     // The real thing may be found while the work goes on; it stays as well.
     let started = messages.iter().take_while(|m| m.role != "assistant").count();
     let found = |m: &Message| matches!(m.content.first(), Some(Block::Text { text }) if text.starts_with(crate::first_look::OPEN));
-    let sizes: Vec<(usize, usize, bool)> = messages
+    let sizes: Vec<(usize, usize, bool, usize)> = messages
         .iter()
         .enumerate()
-        .flat_map(|(i, m)| m.content.iter().map(move |b| (i < started || found(m), b)))
-        .filter_map(|(opening, b)| match b {
-            Block::Image { data, width, height, .. } => Some((data.len(), crate::tools::picture::tokens(*width, *height), opening)),
+        .flat_map(|(i, m)| m.content.iter().map(move |b| (i < started || found(m), i, b)))
+        .filter_map(|(opening, i, b)| match b {
+            Block::Image { data, width, height, .. } => Some((data.len(), crate::tools::picture::tokens(*width, *height), opening, i)),
             _ => None,
         })
         .collect();
@@ -337,10 +338,20 @@ fn attached_images(messages: &[Message], render: &shape::Render) -> Vec<bool> {
     // A server that refused many images gets the newest ones only.
     let mut room = if render.older_image_tokens == 0 { 0 } else { OPENING_IMAGES };
     let stays: Vec<bool> = sizes.iter().map(|s| { let stays = s.2 && room > 0; room -= usize::from(stays); stays }).collect();
-    let sizes: Vec<(usize, usize)> = sizes.iter().zip(&stays).filter(|(_, stays)| !**stays).map(|(s, _)| (s.0, s.1)).collect();
+    let sizes: Vec<(usize, usize, usize)> = sizes.iter().zip(&stays).filter(|(_, stays)| !**stays).map(|(s, _)| (s.0, s.1, s.3)).collect();
     let mut first = 0;
     for end in 1..=sizes.len() {
-        let newest = end.saturating_sub(MAX_ATTACHED_IMAGES);
+        let mut newest = end.saturating_sub(MAX_ATTACHED_IMAGES);
+        // What came in one message is seen together, before any of it goes.
+        let (mut bytes, mut tokens) = (0, 0);
+        while newest > 0 && sizes[newest - 1].2 == sizes[end - 1].2 {
+            bytes += sizes[newest - 1].0;
+            tokens += sizes[newest - 1].1;
+            if bytes > 4 * OLDER_IMAGE_BYTES || tokens / 4 > render.older_image_tokens {
+                break;
+            }
+            newest -= 1;
+        }
         let older = &sizes[first.min(newest)..newest];
         let (bytes, tokens) = older.iter().fold((0, 0), |sum, size| (sum.0 + size.0, sum.1 + size.1));
         if bytes > OLDER_IMAGE_BYTES || tokens > render.older_image_tokens || older.len() > OLDER_IMAGES {
@@ -460,6 +471,16 @@ pub struct LlmResponse {
     pub timings: Option<Timings>,
 }
 
+/// The stop reason of a reply whose line broke, when what had arrived is kept.
+pub const LINE_BROKE: &str = "connection_lost";
+
+impl LlmResponse {
+    /// It stops in the middle: at the output limit, or where its line broke.
+    pub fn cut_off(&self) -> bool {
+        matches!(self.stop_reason.as_str(), "max_tokens" | LINE_BROKE)
+    }
+}
+
 /// Tokens a second for one reply.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Timings {
@@ -570,13 +591,27 @@ fn network_error_text(err: &reqwest::Error) -> String {
     let mut root = None;
     let mut source = std::error::Error::source(err);
     while let Some(inner) = source {
-        root = Some(inner.to_string());
+        root = Some(plain_os_error(inner));
         source = inner.source();
     }
     match root {
         Some(root) if !text.contains(&root) => format!("{text}: {root}"),
         _ => text,
     }
+}
+
+/// The few failures people meet, in the words other systems use: Windows
+/// says each in a sentence of its own.
+fn plain_os_error(err: &(dyn std::error::Error + 'static)) -> String {
+    let code = err.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error);
+    let plain = match code.filter(|_| cfg!(windows)) {
+        Some(10061) => "Connection refused",
+        Some(10054) => "Connection reset by peer",
+        Some(10060) => "Connection timed out",
+        Some(10065) => "No route to host",
+        _ => return err.to_string(),
+    };
+    format!("{plain} (os error {})", code.unwrap_or(0))
 }
 
 /// How a failed request is retried.
@@ -699,6 +734,9 @@ pub struct RetryPolicy {
     /// How long a reply may go without progress (no bytes at all, or only
     /// keep-alives) before it counts as a dropped connection.
     pub stall: Duration,
+    /// The least time without a byte before a server that is known to give
+    /// signs of life counts as gone (see [`silence`]).
+    pub quiet: Duration,
 }
 
 impl Default for RetryPolicy {
@@ -711,6 +749,7 @@ impl Default for RetryPolicy {
             max_resamples: 2,
             unreached_grace: Duration::from_secs(300),
             stall: Duration::from_secs(STALL_TIMEOUT_SECS),
+            quiet: Duration::from_secs(120),
         }
     }
 }
@@ -824,6 +863,44 @@ fn stall_timeout() -> Duration {
     Duration::from_secs(secs)
 }
 
+/// One try of a request, and what became known on the way.
+#[derive(Default)]
+struct Attempt {
+    /// The fields Meccha added to the body.
+    added: std::sync::Mutex<Vec<String>>,
+    /// How often this request was given up on for the server's silence, and
+    /// whether this try was too.
+    gone: u32,
+    silent: AtomicBool,
+    /// Milliseconds until the server began to answer.
+    waited: std::sync::atomic::AtomicU64,
+    /// What had arrived of the reply when the line broke.
+    left: std::sync::Mutex<Option<LlmResponse>>,
+}
+
+/// What is kept of a reply whose line broke, ready to go on from: its calls
+/// when the last is whole, else the long text or call it broke off in. `None`
+/// for so little that asking again is simpler.
+fn worth_keeping(mut left: LlmResponse, inline_tags: &[(String, String)]) -> Option<LlmResponse> {
+    if !inline_tags.is_empty() {
+        left.content = think::split_inline(left.content, inline_tags);
+    }
+    loop {
+        let calls = left.content.iter().filter(|b| matches!(b, Block::ToolUse { .. })).count();
+        let ends = match left.content.last()? {
+            Block::ToolUse { input, .. } if input.get(PARTIAL_ARGS_KEY).is_some() => LINE_BROKE,
+            Block::ToolUse { input, .. } if input.get(INCOMPLETE_ARGS_KEY).is_none() && input.as_object().is_some_and(|i| !i.is_empty()) => "tool_use",
+            Block::Text { text } if calls == 0 && text.trim().len() > WORTH_KEEPING => LINE_BROKE,
+            _ => {
+                left.content.pop();
+                continue;
+            }
+        };
+        left.stop_reason = ends.to_string();
+        return Some(left);
+    }
+}
+
 pub struct ProviderClient {
     pub config: ProviderConfig,
     pub retry: RetryPolicy,
@@ -840,7 +917,7 @@ pub struct ProviderClient {
 impl ProviderClient {
     pub fn new(config: ProviderConfig) -> Result<Self> {
         let reach = std::sync::Arc::new(reach::Reach::default());
-        let client = Client::builder()
+        let client = reach::lasting(Client::builder())
             .connector_layer(reach::Patience(reach.clone()))
             // No total timeout: a slow local model may stream one long reply
             // for many minutes. A server that goes silent mid-request (no
@@ -984,6 +1061,8 @@ impl ProviderClient {
         let mut unreached_since: Option<std::time::Instant> = None;
         // When this request first failed in a way that is retried.
         let mut failing_since: Option<std::time::Instant> = None;
+        // How often its server was silent for too long.
+        let mut gone = 0;
         let resolved = self.profile(&req.model);
         self.reach.begin();
         loop {
@@ -1003,11 +1082,11 @@ impl ProviderClient {
                     other => on_delta(other),
                 }
             };
-            let added: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let attempt = Attempt { gone, ..Attempt::default() };
             let started = std::time::Instant::now();
             let result = match self.config.protocol {
-                Protocol::Anthropic => self.stream_anthropic(req, opts, &added, &wrapped).await,
-                Protocol::Openai => self.stream_openai(req, opts, &added, &wrapped).await,
+                Protocol::Anthropic => self.stream_anthropic(req, opts, &attempt, &wrapped).await,
+                Protocol::Openai => self.stream_openai(req, opts, &attempt, &wrapped).await,
             };
             for part in inline.lock().unwrap().finish() {
                 on_delta(part);
@@ -1031,6 +1110,13 @@ impl ProviderClient {
                 return Err(err);
             };
             crate::daemon::breaker::record(&self.config.base_url, Err(perr));
+            gone += u32::from(attempt.silent.load(Ordering::SeqCst));
+            // What had arrived is not asked for a second time.
+            if opts.goes_on && perr.retry_class() == RetryClass::Transient {
+                if let Some(kept) = attempt.left.lock().unwrap().take().and_then(|left| worth_keeping(left, &resolved.profile.reasoning.inline_tags)) {
+                    return Ok(kept);
+                }
+            }
             if matches!(perr, ProviderError::Http { status: 429 | 529, .. }) {
                 crate::swarm::answered(&self.config.base_url, true);
             }
@@ -1054,7 +1140,7 @@ impl ProviderClient {
                 // A field Meccha added that this server does not take: drop
                 // it for the rest of the session and send again.
                 if matches!(status, 400 | 422) && refusals < 8 {
-                    let candidates = added.lock().unwrap().clone();
+                    let candidates = attempt.added.lock().unwrap().clone();
                     // Not the wish, only this way to say it: the other way
                     // is next, and nothing is given up without a word.
                     if self.config.protocol == Protocol::Anthropic && shape::refused_thinking(body, &candidates) {
@@ -1418,6 +1504,7 @@ impl ProviderClient {
         url: &str,
         body: &Value,
         model: &str,
+        attempt: &Attempt,
     ) -> Result<reqwest::Response> {
         let headers = self.headers()?;
         let bytes = serde_json::to_vec(body)?;
@@ -1431,7 +1518,7 @@ impl ProviderClient {
         let post = |headers| self.client.post(url).headers(headers);
         let mut response = if bytes.len() >= upload::LARGE {
             let (measured, pace) = upload::measured(bytes);
-            let response = post(headers.clone()).body(measured).send().await.map_err(failed)?;
+            let response = self.answered(post(headers.clone()).body(measured), attempt, || pace.last()).await?.map_err(failed)?;
             if let Some(rate) = pace.get() {
                 crate::tools::picture::line(&self.config.base_url, rate);
                 let rate = crate::tools::picture::pace(&self.config.base_url).unwrap_or(rate);
@@ -1439,11 +1526,11 @@ impl ProviderClient {
             }
             response
         } else {
-            post(headers.clone()).body(bytes).send().await.map_err(failed)?
+            self.answered(post(headers.clone()).body(bytes), attempt, || None).await?.map_err(failed)?
         };
         // A measured body cannot be sent on to another address by itself.
         if matches!(response.status().as_u16(), 307 | 308) {
-            response = post(headers).json(body).send().await.map_err(failed)?;
+            response = self.answered(post(headers).json(body), attempt, || None).await?.map_err(failed)?;
         }
         mark_reached(&self.config.base_url);
         let status = response.status();
@@ -1463,43 +1550,69 @@ impl ProviderClient {
         Ok(response)
     }
 
+    /// Send, and wait for the server to begin its answer: as long as it
+    /// takes, unless this server is known to begin soon. `moved` is when the
+    /// last of the request went out.
+    async fn answered(&self, request: reqwest::RequestBuilder, attempt: &Attempt, moved: impl Fn() -> Option<std::time::Instant>) -> Result<reqwest::Result<reqwest::Response>> {
+        let began = std::time::Instant::now();
+        let since = || moved().unwrap_or(began);
+        let patience = self.models.signs().patience(silence::At::Before, self.retry.quiet, attempt.gone).unwrap_or(self.retry.stall);
+        let sending = request.send();
+        tokio::pin!(sending);
+        loop {
+            tokio::select! {
+                biased;
+                answer = &mut sending => {
+                    attempt.waited.store(since().elapsed().as_millis() as u64, Ordering::SeqCst);
+                    return Ok(answer);
+                }
+                _ = tokio::time::sleep_until((since() + patience).into()) => if since().elapsed() >= patience {
+                    attempt.silent.store(true, Ordering::SeqCst);
+                    return Err(silence::gone(patience).into());
+                }
+            }
+        }
+    }
+
     async fn stream_anthropic(
         &self,
         req: &ChatRequest,
         opts: CallOptions,
-        added: &std::sync::Mutex<Vec<String>>,
+        attempt: &Attempt,
         on_delta: DeltaCallback<'_>,
     ) -> Result<LlmResponse> {
         let resolved = self.profile(&req.model);
         let (mut body, fields) = self.anthropic_body(req, opts, &resolved);
         let before = self.leave_out_moved_thinking(&mut body, &req.messages);
-        *added.lock().unwrap() = fields;
+        *attempt.added.lock().unwrap() = fields;
         self.before_send(&req.model, opts, &body);
         let url = self.endpoint();
-        let response = self.send_stream_request(&url, &body, &req.model).await?;
-        let mut reply = self.read_reply(response, AnthropicReply::new(&req.model, resolved.profile.calls.repair), None, on_delta).await?;
-        note_what_it_followed(&mut reply.content, before);
-        Ok(reply)
+        let response = self.send_stream_request(&url, &body, &req.model, attempt).await?;
+        let mut reply = self.read_reply(response, AnthropicReply::new(&req.model, resolved.profile.calls.repair), None, &req.model, attempt, on_delta).await;
+        if let Some(reply) = attempt.left.lock().unwrap().as_mut().or(reply.as_mut().ok()) {
+            note_what_it_followed(&mut reply.content, before);
+        }
+        reply
     }
 
     async fn stream_openai(
         &self,
         req: &ChatRequest,
         opts: CallOptions,
-        added: &std::sync::Mutex<Vec<String>>,
+        attempt: &Attempt,
         on_delta: DeltaCallback<'_>,
     ) -> Result<LlmResponse> {
         let resolved = self.profile(&req.model);
         let (body, fields) = self.openai_body(req, opts, &resolved);
-        *added.lock().unwrap() = fields;
+        *attempt.added.lock().unwrap() = fields;
         let grammar = OpenAiReply::new(&req.model, resolved.profile.calls.repair);
         if resolved.profile.server.as_deref() == Some("ollama") && !self.models.is_rejected(ollama::NATIVE) {
             let root = probe::server_root(&self.config.base_url);
             let room = ollama::room(&format!("{root} {}", req.model), ollama::need(&body), resolved.profile.limits.window());
             let body = ollama::body(&body, room);
             self.before_send(&req.model, opts, &body);
-            match self.send_stream_request(&format!("{root}/api/chat"), &body, &req.model).await {
-                Ok(response) => return self.read_reply(response, grammar, Some(ollama::Lines::default()), on_delta).await,
+            match self.send_stream_request(&format!("{root}/api/chat"), &body, &req.model, attempt).await {
+                Ok(response) => return self.read_reply(response, grammar, Some(ollama::Lines::default()), &req.model, attempt, on_delta).await,
                 // Also its answer for a model it does not have: the other
                 // address says that then.
                 Err(e) if matches!(e.downcast_ref::<ProviderError>(), Some(ProviderError::Http { status: 404 | 405, body, .. }) if !body.contains("model")) => {
@@ -1511,8 +1624,8 @@ impl ProviderClient {
         }
         self.before_send(&req.model, opts, &body);
         let url = self.endpoint();
-        let response = self.send_stream_request(&url, &body, &req.model).await?;
-        self.read_reply(response, grammar, None, on_delta).await
+        let response = self.send_stream_request(&url, &body, &req.model, attempt).await?;
+        self.read_reply(response, grammar, None, &req.model, attempt, on_delta).await
     }
 
     /// Read a reply: to its protocol's last event, or to the end of the
@@ -1520,12 +1633,15 @@ impl ProviderClient {
     /// (keep-alive comments or pings only, or bytes trickling in that never
     /// complete an event) for the stall timeout is treated like a dropped
     /// connection and retried: an agent left running for days must not hang
-    /// on one wedged request.
+    /// on one wedged request. One that is known to give signs of life and
+    /// gives none any more is gone much sooner (see [`silence`]).
     async fn read_reply<G: ReplyGrammar>(
         &self,
         response: reqwest::Response,
         grammar: G,
         mut lines: Option<ollama::Lines>,
+        model: &str,
+        attempt: &Attempt,
         on_delta: DeltaCallback<'_>,
     ) -> Result<LlmResponse> {
         let content_type = response
@@ -1538,25 +1654,41 @@ impl ProviderClient {
         let mut stream = response.bytes_stream();
         let stall = self.retry.stall;
         let mut deadline = tokio::time::Instant::now() + stall;
-        loop {
-            let next = match tokio::time::timeout_at(deadline, stream.next()).await {
+        let mut watch = silence::Watch::new(self.models.signs(), self.retry.quiet);
+        watch.signs.longest_ms = watch.signs.longest_ms.max(attempt.waited.load(Ordering::SeqCst));
+        let wrote = AtomicBool::new(false);
+        let on_delta = &|delta: Delta| {
+            wrote.store(true, Ordering::SeqCst);
+            on_delta(delta)
+        };
+        let broke = loop {
+            let patience = watch.signs.patience(watch.at, self.retry.quiet, attempt.gone);
+            let gone = patience.map(|p| (watch.last + p, p)).filter(|(at, _)| *at < deadline);
+            let next = match tokio::time::timeout_at(gone.map_or(deadline, |(at, _)| at), stream.next()).await {
                 Ok(next) => next,
                 Err(_) => {
-                    return Err(ProviderError::Network(format!(
-                        "the server made no progress for {} (timed out)",
-                        whole_duration(stall)
-                    ))
-                    .into())
+                    attempt.silent.store(gone.is_some(), Ordering::SeqCst);
+                    let made_none = || ProviderError::Network(format!("the server made no progress for {} (timed out)", whole_duration(stall)));
+                    break Some(gone.map_or_else(made_none, |(_, p)| silence::gone(p)).into());
                 }
             };
-            let Some(chunk) = next else { break };
-            let chunk = chunk.map_err(|e| ProviderError::Stream(network_error_text(&e)))?;
+            let Some(chunk) = next else { break None };
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(e) => break Some(ProviderError::Stream(network_error_text(&e)).into()),
+            };
             let chunk = match &mut lines {
                 Some(lines) => lines.feed(&chunk).into(),
                 None => chunk,
             };
-            if reader.feed(&chunk, on_delta)? {
+            let progress = match reader.feed(&chunk, on_delta) {
+                Ok(progress) => progress,
+                Err(err) => break Some(err),
+            };
+            watch.heard(tokio::time::Instant::now(), !progress && chunk.ends_with(b"\n"));
+            if progress {
                 deadline = tokio::time::Instant::now() + stall;
+                watch.at = if wrote.load(Ordering::SeqCst) { silence::At::Within } else { silence::At::Begun };
             }
             if reader.ended() {
                 // The turn goes on now: some servers close late or never,
@@ -1564,11 +1696,21 @@ impl ProviderClient {
                 // Reading on to the end of the body, off to the side, lets
                 // the next request reuse the connection.
                 tokio::spawn(tokio::time::timeout(BODY_END_GRACE, async move { while let Some(Ok(_)) = stream.next().await {} }));
-                break;
+                break None;
             }
+        };
+        self.models.note_signs(model, watch.signs);
+        let lost = |err: &anyhow::Error| matches!(err.downcast_ref::<ProviderError>(), Some(ProviderError::Network(_) | ProviderError::Stream(_)));
+        if let Some(err) = broke.filter(|err| !(reader.complete() && lost(err))) {
+            *attempt.left.lock().unwrap() = reader.broken_off();
+            return Err(err);
         }
         if let Some(lines) = &mut lines {
             reader.feed(&lines.finish(), on_delta)?;
+        }
+        if let Err(err) = reader.close(on_delta) {
+            *attempt.left.lock().unwrap() = reader.broken_off();
+            return Err(err);
         }
         reader.finish(on_delta)
     }
@@ -1886,6 +2028,9 @@ pub const INCOMPLETE_ARGS_KEY: &str = "__meccha_incomplete_arguments";
 /// which takes it out again.
 /// Asks for a call's arguments as they are written.
 const AS_WRITTEN: &str = "eager_input_streaming";
+/// More than this many bytes of a broken-off text or call are kept.
+const WORTH_KEEPING: usize = 400;
+
 pub const PARTIAL_ARGS_KEY: &str = "__meccha_partial_arguments";
 
 /// A tool call's arguments: parsed as sent; else repaired from the common
@@ -1895,7 +2040,7 @@ pub const PARTIAL_ARGS_KEY: &str = "__meccha_partial_arguments";
 /// limit ended it).
 fn tool_arguments(raw: &str, cut_off: bool, repair: bool) -> Value {
     let mut value = crate::models::repair::parse_arguments(raw, cut_off, repair, INCOMPLETE_ARGS_KEY);
-    if cut_off && raw.len() > 400 && value.get(INCOMPLETE_ARGS_KEY).is_some() {
+    if cut_off && raw.len() > WORTH_KEEPING && value.get(INCOMPLETE_ARGS_KEY).is_some() {
         value[PARTIAL_ARGS_KEY] = json!(raw);
     }
     value
@@ -2783,7 +2928,7 @@ mod tests {
     /// the body is read aside, and a later request finds it in the pool.
     #[tokio::test]
     async fn the_connection_is_reused_after_a_reply_whose_body_ended_later() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = crate::mock_server::listener();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let reused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seen = reused.clone();
@@ -2996,6 +3141,12 @@ mod tests {
             }
         }
         assert_eq!(cuts, [16, 29]);
+        // Many at once are all seen, also after others.
+        let mut many = read(10);
+        many.push(Message::assistant_blocks((0..9).map(|i| Block::ToolUse { id: format!("m{i}"), name: "Read".into(), input: json!({}) }).collect()));
+        many.push(Message::user_blocks((0..9).flat_map(|i| [Block::ToolResult { tool_use_id: format!("m{i}"), content: "PNG image".into(), is_error: false }, image(&format!("m{i}.png"))]).collect()));
+        let converted = anthropic_messages(&many, false, true);
+        assert_eq!(converted[converted.len() - 1].to_string().matches("AAAA").count(), 9);
         // The picture the work started with stays through every cut.
         for count in [5, 16, 39] {
             let mut messages = vec![Message::user_blocks(vec![Block::Text { text: "like this".into() }, image("goal.png")])];
