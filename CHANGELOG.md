@@ -2,6 +2,31 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.18.1 (2026-12-26)
+
+### Playing a page
+- A page that takes very long to answer no longer stands still while it is played. In 0.18.0 that could happen when a page did not answer for 10 seconds while keys were held: a game that worked then looked broken. Now `play` waits up to 90 seconds for such a page and plays it by the page's own clock; if it gives up, the page goes on.
+- Something small that moved is now told, and where in the picture. In 0.18.0 `play` could say "nothing changed" after a key that had moved something small.
+- When a page is played in real time, the reason given is the true one. In 0.18.0 it could name a video or sound that was not there.
+- A long `play` now shows how far it is, and when it is stopped, by Esc or by a time limit, it hands back what it has: the time played, the values and the pictures. Keys it held down are let go.
+- In a `play` on a page too slow for this machine, a key pressed and let go in two separate steps (`key_down`, `key_up`) is now held exactly as long as asked, like `key_hold`. `batch`, and `wait` with a key held, go by the page's own clock there too, where the page draws by itself.
+- A length counts by the other names models give it (`ms`, `secs`, `duration`, `timeout`). Before, `wait` then took 3 seconds without a word, and `key_hold` refused. A step that fails always says why, is no longer measured as if it had worked, and what was held down before it is let go.
+- Known limits: `duration` and `timeout` do not name their unit; they are read as seconds, large numbers as milliseconds, and the answer says how. A single `wait` is 30 seconds at most. A key held from one call to the next moves a little longer than asked, up to 0.4 seconds in a test; within one `play` or `batch` it is exact. A `wait` without a held key goes by real time. The pictures of a stopped `play` come at even distances, so the last one can be some seconds older than the stop; before the play itself begins nothing is handed back.
+
+### Pictures in a long talk
+- Pictures a model has looked at stay with it as long as they fit into about a quarter of what it can hold. Before, only the newest few reached it, and it was told of the others that they "did not reach" it, also when it had seen them.
+- When they no longer fit, or a slow connection makes sending them again cost more than it helps, the older ones are made smaller, all at once and seldom. Only then does the oldest go. In its place stands that the model saw it and how to look again; beside a smaller one stands by how much, so that places read off it are right.
+- Tried with Claude Haiku and twelve pictures to look at one after another: where the model can hold 64,000 tokens it named all twelve in three runs of three (83 to 122 seconds); before, in none of three.
+- Six runs each of a detail task with Claude Haiku gave more even answers: 4 or 5 of 6 missing parts found every time; before, 2 to 6, and one run of the six was stopped after 15 minutes without an answer. The speed was about the same.
+- Known limit: where the model can hold only about 40,000 tokens and the line is slow, it left three of four questions open in the one run tried.
+
+### Several agents at work
+- An agent with a long talk no longer keeps its place for minutes because a server had lost the last piece of a short prompt. Meccha took that for a server that forgets all the rest.
+
+### Long work
+- When a model asks to wait for a command in the background without saying how long, Meccha now waits until the command says something new or ends, for ten minutes at most. Before, it answered at once and was asked again and again.
+- The checks a model sets for a long piece of work also count when it writes them as entries with a command in them. One that is left out is named, with the reason; before, it was dropped without a word.
+
 ## v0.18.0 (2026-12-26)
 
 ### A line that breaks
@@ -35,6 +60,9 @@ All notable changes to Meccha, newest first.
 - Permissions know drive letters, backslashes, short names, capitals and PowerShell. A path on another computer is not looked at by itself, because Windows would log in there. A protected file is known under a second name (a hard link) too. With PowerShell more commands ask.
 - On Windows Chrome decides itself whether the graphics card draws, as your own Chrome does. A card it distrusts is used only with `MECCHA_BROWSER_GRAPHICS=card`. Forced to it on a machine without a real card, it took up to a second for a picture of a page at rest.
 - Not there yet: `sandbox` mode (it is left out, and commands ask) and voice input.
+
+### Long talks
+- Summing up a long talk no longer makes a model server at home read the talk again. The request now goes on from the last one to the byte and only adds the task; before, it left out the end and could bring back pictures the talk had dropped. In one session that took 140 seconds before the first word.
 
 ### Several agents at work
 - With more agents than may talk to the model at once, a finished command no longer lies unread while the others work on. An agent that had handed on its place during a command got it back only when another had to wait itself; in one session that took 37 minutes. Now agents take turns between two requests, more seldom where the server would have to read a long prompt again. Without a person at the prompt the main agent hands on its place during long commands too.

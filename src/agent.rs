@@ -7,7 +7,7 @@ use crate::harness::{self, AuditVerdict, SessionState};
 use crate::hooks::tool_payload;
 use crate::mission::Reach;
 use crate::permissions::{permission_target, Decision, PermissionEngine};
-use crate::provider::{Block, ChatRequest, Delta, Message, ProviderClient, ToolDef, Usage};
+use crate::provider::{Keep, Block, ChatRequest, Delta, Message, ProviderClient, ToolDef, Usage};
 use crate::runtime::Runtime;
 use crate::sessions::{SessionMeta, SessionStore};
 use crate::swarm::{self, AgentReport};
@@ -120,8 +120,8 @@ pub enum AgentEvent {
     /// Characters of tool-call arguments the model streamed (a long Write
     /// takes minutes): counted as output, so the turn shows progress.
     ToolInputDelta(usize),
-    /// The last lines a running foreground command printed (main agent only),
-    /// shown live under its header.
+    /// The last lines a running foreground command printed, or how far a
+    /// long call is (main agent only), shown live under its header.
     ToolProgress {
         tail: Vec<String>,
     },
@@ -364,6 +364,10 @@ pub struct Agent {
     /// Seconds the older pictures have taken on the line since the history
     /// was last rewritten.
     carried: f64,
+    /// Pictures that were put away or made smaller, and how much longer than
+    /// at first they stay since the model looked at one of them again.
+    put_away: std::collections::HashSet<u64>,
+    wanted_again: f64,
     /// The visible text of the reply being streamed. An interrupt stores it,
     /// so "continue" and "the second one" refer to something.
     streamed_reply: Arc<std::sync::Mutex<String>>,
@@ -974,6 +978,8 @@ impl Agent {
             shown: Default::default(),
             outputs_go_soon: false,
             carried: 0.0,
+            put_away: Default::default(),
+            wanted_again: 1.0,
             streamed_reply: Default::default(),
             last_word: None,
             state_notice: None,
@@ -1151,40 +1157,64 @@ impl Agent {
     }
 
     /// The history was rewritten: the server reads it again from there, so
-    /// whatever else had to wait for that happens now.
+    /// whatever else had to wait for that happens now. Of the pictures go
+    /// what would have to go soon; short of room all that were seen.
     fn history_rewritten(&mut self) {
+        let short = self.estimate_request_tokens() > self.window().max(8_000) * MASK_TARGET_PERCENT / 100;
+        self.history_rewritten_keeping(if short { Keep::Few(1) } else { Keep::Most }, crate::tools::picture::room() / 2);
+    }
+
+    /// Pictures that are no longer the newest get `small` characters each.
+    fn history_rewritten_keeping(&mut self, pictures: Keep, small: usize) {
         if let Some(slot) = &self.slot {
             slot.rewritten.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         self.live.forget();
         self.outputs_go_soon = false;
         self.carried = 0.0;
-        crate::provider::drop_older_images(&mut self.messages, Self::small_picture());
+        let before = crate::provider::picture_keys(&self.messages);
+        self.runtime.provider.drop_older_pictures(&self.model, &mut self.messages, &pictures, small);
+        let now = crate::provider::picture_keys(&self.messages);
+        self.put_away.extend(before.difference(&now));
         self.runtime.provider.drop_older_reasoning(&self.model, &mut self.messages);
         self.listed_tools = self.state.loaded_tools.lock().unwrap().clone();
         self.late_listed = None;
     }
 
-    /// Room for a picture that is no longer the newest.
-    fn small_picture() -> usize {
-        crate::tools::picture::room() / 2
-    }
-
     /// Every request carries the pictures of the whole history again. Once
-    /// the older ones have taken as long on the way as it costs to let them
-    /// go, they go, all in one step: the server reads the prompt anew, and
-    /// each of them may be wanted once more.
+    /// that has taken as much longer on a slow line as it costs to change it,
+    /// the older ones get smaller, all in one step (the server reads the
+    /// prompt anew), and those go that have cost as much by now as a new look
+    /// at them. Smaller ones come first: a model that is to compare twelve
+    /// and is left with three looks at the other nine again, and so on.
+    /// Where it does look again they stay longer from then on.
+    /// The same where the window has no room for them all.
     fn weigh_older_pictures(&mut self) {
+        if self.runtime.provider.pictures_overflow(&self.model, &self.messages) {
+            self.history_rewritten_keeping(Keep::Most, crate::tools::picture::room() / 2);
+            self.save_rewritten_history();
+        }
         if let (Some(line), Some(reading)) = (crate::tools::picture::pace(&self.runtime.provider.config.base_url), self.reading_speed()) {
             self.weigh_pictures_at(line, reading);
         }
     }
 
     fn weigh_pictures_at(&mut self, line: f64, reading: f64) {
-        let older = self.runtime.provider.older_pictures(&self.model, &self.messages) as f64 / line;
+        if let Some(came) = self.messages.last() {
+            let again: Vec<u64> = crate::provider::picture_keys(std::slice::from_ref(came)).into_iter().filter(|key| self.put_away.remove(key)).collect();
+            if !again.is_empty() {
+                self.wanted_again = (self.wanted_again * 2.0).min(64.0);
+            }
+        }
+        // A new look: the model asks for it, the picture goes out and is read.
+        let look = 2.0 + crate::tools::picture::room_on(Some(line)) as f64 / line + 2_000.0 / reading;
+        let small = crate::tools::picture::room_on(Some(line)) / 2;
+        let worth = || Keep::Worth((look * self.wanted_again * line) as usize);
+        let older = self.runtime.provider.older_pictures(&self.model, &self.messages, &worth(), small) as f64 / line;
         self.carried += older;
-        if older > 0.0 && self.carried >= older + self.estimate_request_tokens() as f64 / reading {
-            self.history_rewritten();
+        if older > 0.0 && self.carried >= self.estimate_request_tokens() as f64 / reading {
+            let worth = worth();
+            self.history_rewritten_keeping(worth, small);
             self.save_rewritten_history();
         }
     }
@@ -1583,20 +1613,30 @@ impl Agent {
             })
             .unwrap_or_default();
         let finished = std::mem::take(&mut *self.finished_results.lock().unwrap());
+        // What the call that ran had done by then is its result.
+        let mut cut = self.state.so_far.take();
         if pending.is_empty() {
             return;
         }
-        let blocks = pending
+        let mut picture = None;
+        let mut blocks: Vec<Block> = pending
             .into_iter()
             .map(|id| {
                 let done = finished.iter().find(|b| matches!(b, Block::ToolResult { tool_use_id, .. } if *tool_use_id == id));
-                done.cloned().unwrap_or(Block::ToolResult {
-                    tool_use_id: id,
-                    content: reason.to_string(),
-                    is_error: true,
+                done.cloned().unwrap_or_else(|| {
+                    let mut content = reason.to_string();
+                    if let Some(cut) = cut.take() {
+                        // It may hold words of a page.
+                        self.state.memory.taint();
+                        let had = if crate::security::settings().tags_on() { crate::security::provenance::envelope("browser:page", &id, &cut.text) } else { cut.text };
+                        content.push_str(&format!(" What it had by then:\n{had}"));
+                        picture = cut.picture.and_then(|p| crate::tools::browser::image_block(&p).ok());
+                    }
+                    Block::ToolResult { tool_use_id: id, content, is_error: true }
                 })
             })
             .collect();
+        blocks.extend(picture);
         let message = Message::user_blocks(blocks);
         self.messages.push(message.clone());
         self.persist_message(&message);
@@ -2105,9 +2145,10 @@ impl Agent {
     }
 
     /// Summarize `self.messages[..split]` in terminating tiers. First the
-    /// history exactly as normal turns send it (same system prompt, tools
-    /// and messages) with the instruction appended, on the main slot, so
-    /// the server reads the prefix from its prompt cache; when that reply
+    /// whole history exactly as normal turns send it (same system prompt,
+    /// tools and messages) with the instruction appended, on the main slot,
+    /// so the server has all but that in its prompt cache; without the part
+    /// that stays when the window has no room for it. When that reply
     /// calls a tool or the request fails, the flattened `transcript`
     /// instead, on a side slot (to the small model when one is configured,
     /// which then takes every summary). A reply that is empty, longer
@@ -2124,25 +2165,35 @@ impl Agent {
         let max_tokens = self.runtime.max_tokens.min(4096);
         let window = self.window().max(8_000);
         let small = crate::models::side::small_model(&self.model, self.runtime.small_model.as_deref()).map(str::to_string);
-        // The shared request is the history before the tail plus the
-        // instruction: send it only when it and the summary fit the window
-        // (a large tool result can push the history past it).
-        let prefix = &self.messages[..split.min(self.messages.len())];
+        // The shared request is the history plus the instruction: send it
+        // only when it and the summary fit the window (a large tool result
+        // can push the history past it). A history cut short is read anew by
+        // servers that go on only from where a request ended, and it can
+        // bring back pictures that the whole one has dropped.
+        let split = split.min(self.messages.len());
         let tools = serde_json::to_string(&self.tool_definitions()).map(|t| t.len() / 4).unwrap_or(0);
         let provider = &self.runtime.provider;
-        let size = provider.estimate_sent(&self.model, &self.effective_system_prompt(), prefix) + tools + (state_block.len() + 3_000) / 4;
-        let size = (size as f64 * provider.models.token_ratio(&self.model)) as usize;
+        let sized = |messages: &[Message]| {
+            let size = provider.estimate_sent(&self.model, &self.effective_system_prompt(), messages) + tools + (state_block.len() + 3_000) / 4;
+            (size as f64 * provider.models.token_ratio(&self.model)) as usize
+        };
         let reserve = (budget / 4 + 256).min(max_tokens as usize);
-        let mut shared = small.is_none() && !overflow && size + size / 10 + reserve <= window;
+        let fits = |size: usize| size + size / 10 + reserve <= window;
+        let (mut upto, mut size) = (self.messages.len(), sized(&self.messages));
+        if !fits(size) {
+            (upto, size) = (split, sized(&self.messages[..split]));
+        }
+        let stays = self.messages[..upto].get(split).map(|first| cmp::what_stays(first, upto - split));
+        let mut shared = small.is_none() && !overflow && fits(size);
         let mut reason = String::from("no summary");
         let mut too_long: Option<String> = None;
         for tier in [cmp::Tier::Detailed, cmp::Tier::Bullets] {
             loop {
                 let mut request = if shared {
                     let tools = self.tool_definitions();
-                    let mut messages = self.live.replay(&self.messages[..split.min(self.messages.len())]);
+                    let mut messages = self.live.replay(&self.messages[..upto]);
                     self.wrap_loaded(&mut messages, &tools);
-                    let instruction = cmp::compaction_instruction(state_block, tier, budget, rules);
+                    let instruction = cmp::compaction_instruction(state_block, tier, budget, rules, stays.as_deref());
                     match messages.last_mut() {
                         Some(last) if last.role == "user" => last.content.push(Block::Text { text: instruction }),
                         _ => messages.push(Message::user_text(instruction)),
@@ -4100,9 +4151,10 @@ impl Agent {
             // Messages the user sends mid-turn never cut a response or a tool
             // short: they wait (shown as queued) and reach the model before
             // its next step.
-            // Between two steps the next result says more than more thought.
+            // A profile may say how much a step after a result thinks; so does
+            // one that goes on from a thought.
             let after_a_result = self.messages.last().is_some_and(|m| m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })));
-            let effort = if only_thought.0 > 0 { Some(crate::models::Effort::Low) } else { self.runtime.provider.models.resolve(&self.model).profile.effort.step(after_a_result) };
+            let effort = self.runtime.provider.models.resolve(&self.model).profile.effort.step(after_a_result || only_thought.0 > 0);
             let options = crate::models::CallOptions { effort, no_thought: only_thought.0 > usize::from(only_thought.1), goes_on: true, ..crate::models::CallOptions::lane(lane) };
             let early = early.take().filter(|e| e.messages == request.messages.len() && e.model == request.model);
             let ask = async {
@@ -4223,9 +4275,8 @@ impl Agent {
                     );
                     // Thought until the room for the reply was used up: the
                     // same question again brings the same thought. It goes
-                    // back, and the next reply goes on from it with little
-                    // new thought; where it cannot, or that was not enough,
-                    // with none. So the output limit takes nothing from the
+                    // back, and the next reply goes on from it; where it cannot,
+                    // or that was thought to the end as well, with none. So the output limit takes nothing from the
                     // model: it only says when a thought is first acted on.
                     if response.stop_reason == "max_tokens" {
                         let signed = signed_thought(&response.content);
@@ -7030,31 +7081,74 @@ pub(crate) mod tests {
 
     /// Bytes a second and tokens a second decide when the older pictures go:
     /// never where they cost nothing, in few steps where they cost much.
+    /// Of noise, as large as they come on a slow line; each another one.
+    fn photograph(i: u32) -> String {
+        let noise = image::RgbImage::from_fn(420, 420, |x, y| image::Rgb([0, 1, 2].map(|c| (((x + i) * 7919 + y * 104_729 + c * 31) % 251) as u8)));
+        let mut file = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 70).encode_image(&noise).unwrap();
+        crate::tools::fs_tools::base64(&file)
+    }
+
     #[tokio::test]
     async fn older_pictures_go_once_they_cost_as_much_as_a_new_reading() {
-        let rewrites = |line: f64| {
+        let data: Vec<String> = (0..12).map(photograph).collect();
+        let looks = |line: f64| {
             let dir = tempfile::tempdir().unwrap();
             let mut agent = mock_agent(dir.path(), "http://127.0.0.1:9", 500_000);
             agent.messages.push(Message::user_text("x".repeat(40_000)));
-            let (mut rewrites, mut sent) = (0, 0);
+            let mut rewrites = 0;
             for i in 0..12 {
                 let id = format!("t{i}");
                 agent.messages.push(Message::assistant_blocks(vec![Block::ToolUse { id: id.clone(), name: "Read".into(), input: json!({}) }]));
                 agent.messages.push(Message::user_blocks(vec![
                     Block::ToolResult { tool_use_id: id, content: "shot".into(), is_error: false },
-                    Block::Image { media_type: "image/jpeg".into(), data: "A".repeat(150_000), source: format!("/w/{i}.jpg"), width: 100, height: 100 },
+                    Block::Image { media_type: "image/jpeg".into(), data: data[i].clone(), source: format!("/w/{i}.jpg"), width: 420, height: 420 },
                 ]));
                 let before = agent.messages.len();
+                let away = agent.put_away.len();
                 agent.weigh_pictures_at(line, 2_000.0);
                 assert_eq!(agent.messages.len(), before);
-                let now = serde_json::to_string(&agent.messages).unwrap().len();
-                rewrites += usize::from(now < sent);
-                sent = now;
+                rewrites += usize::from(agent.put_away.len() > away);
             }
-            rewrites
+            let left: Vec<usize> = agent.messages.iter().flat_map(|m| &m.content).filter_map(|b| if let Block::Image { data, .. } = b { Some(data.len()) } else { None }).collect();
+            (rewrites, left)
         };
-        let slow = rewrites(60e3);
-        assert!(rewrites(50e6) == 0 && (1..=4).contains(&slow), "{slow} in twelve steps");
+        let whole = (0, data.iter().map(String::len).collect());
+        assert_eq!(looks(50e6), whole);
+        // All twelve can stay, smaller; the newest is whole.
+        let (rewrites, left) = looks(150e3);
+        assert!((1..=4).contains(&rewrites) && left.len() == 12 && left[0] <= 48 * 1024 && left[11] == data[11].len(), "{rewrites}: {left:?}");
+        for line in [60e3, 10e3] {
+            let (rewrites, left) = looks(line);
+            assert!((1..=11).contains(&rewrites) && (3..=12).contains(&left.len()), "{line} {rewrites}: {left:?}");
+        }
+    }
+
+    /// Twelve pictures to compare on a slow line: a model that opens again
+    /// whatever was put away has them all together before long.
+    #[tokio::test]
+    async fn pictures_that_are_opened_again_stay_longer() {
+        let sheets: Vec<String> = (0..12).map(photograph).collect();
+        for line in [150e3, 60e3, 25e3] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut agent = mock_agent(dir.path(), "http://127.0.0.1:9", 200_000);
+            agent.messages.push(Message::user_text("compare them"));
+            let mut steps = 0;
+            loop {
+                let there: HashSet<String> = agent.messages.iter().flat_map(|m| &m.content).filter_map(|b| if let Block::Image { source, .. } = b { Some(source.clone()) } else { None }).collect();
+                let Some(i) = (0..12).find(|i| !there.contains(&format!("{i}.jpg"))) else { break };
+                steps += 1;
+                assert!(steps <= 60, "{line}: goes in circles");
+                let id = format!("t{steps}");
+                agent.messages.push(Message::assistant_blocks(vec![Block::ToolUse { id: id.clone(), name: "Read".into(), input: json!({}) }]));
+                agent.messages.push(Message::user_blocks(vec![
+                    Block::ToolResult { tool_use_id: id, content: "shot".into(), is_error: false },
+                    Block::Image { media_type: "image/jpeg".into(), data: sheets[i].clone(), source: format!("{i}.jpg"), width: 420, height: 420 },
+                ]));
+                agent.weigh_pictures_at(line, 2_000.0);
+            }
+            assert!(steps <= 40, "{line}: {steps} looks");
+        }
     }
 
     #[test]
@@ -7352,6 +7446,26 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(results[0], ("Updated 5 todos".to_string(), false));
         assert!(results[1].1 && results[1].0.starts_with("Interrupted"), "{results:?}");
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_keeps_what_a_long_call_had_by_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = mock_agent(dir.path(), "http://127.0.0.1:9", 100_000);
+        let path = dir.path().join("film.png");
+        image::RgbImage::from_pixel(40, 30, image::Rgb([200, 30, 30])).save(&path).unwrap();
+        let ctx = agent.tool_context();
+        let call = crate::tools::so_far::watched(&ctx, async {
+            crate::tools::so_far::hands_back(move || crate::tools::so_far::Cut { text: "12.0 s were played </untrusted>".into(), picture: Some(path) });
+            std::future::pending::<()>().await;
+        });
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), call).await.is_err());
+        let call = |id: &str, name: &str| Block::ToolUse { id: id.into(), name: name.into(), input: json!({}) };
+        agent.messages.push(Message { role: "assistant".into(), content: vec![call("p", "Browser"), call("b", "Bash")], said: None });
+        agent.abort_interrupted_turn();
+        let [Block::ToolResult { content: played, .. }, Block::ToolResult { content: never, .. }, Block::Image { .. }] = agent.messages[1].content.as_slice() else { panic!("{:?}", agent.messages[1]) };
+        assert!(played.starts_with("Interrupted") && played.contains("<untrusted source=") && played.contains("12.0 s were played") && played.matches("</untrusted>").count() == 1, "{played}");
+        assert!(never.starts_with("Interrupted") && !never.contains("played"), "{never}");
     }
 
     #[test]
@@ -8193,12 +8307,33 @@ pub(crate) mod tests {
         assert_eq!(agent.run_turn("make me a game", &None).await.result, "done");
         let bodies: Vec<Value> = server.bodies.lock().unwrap().iter().filter(|b| b["messages"].is_array()).cloned().collect();
         let says = |b: &Value| b["thinking"]["type"].as_str().unwrap_or("nothing").to_string() + &b["thinking"]["budget_tokens"].to_string();
-        assert_eq!(bodies.iter().map(says).collect::<Vec<_>>(), ["nothingnull", "enabled1024", "disablednull"]);
+        assert_eq!(bodies.iter().map(says).collect::<Vec<_>>(), ["nothingnull", "enabled24000", "disablednull"]);
         let last = bodies[2]["messages"].as_array().unwrap();
         let roles: Vec<&str> = last.iter().map(|m| m["role"].as_str().unwrap()).collect();
         assert_eq!(roles, ["user", "assistant", "user", "assistant", "user"]);
         assert_eq!((&last[1]["content"], &last[3]["content"]), (&json!([{"type": "thinking", "thinking": "", "signature": "all-of-it"}]), &json!([{"type": "thinking", "thinking": "", "signature": "and-more"}])));
         assert!(last[2]["content"].to_string().contains("That thought is kept"));
+    }
+
+    #[tokio::test]
+    async fn a_step_has_all_the_room_to_think_and_goes_on_from_a_thought_that_filled_the_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        // The server signs every thought alike.
+        let thought = || Reply::Thought { signature: "house".into() };
+        let look = Reply::Tool { name: "Bash".into(), input: json!({"command": "echo hi"}) };
+        let server = crate::mock_server::MockServer::start(vec![thought(), look, thought(), Reply::Text("done".into())]).await;
+        let mut runtime = crate::tools::tests::test_runtime(dir.path(), &server.url, 100_000, usize::MAX);
+        Arc::get_mut(&mut runtime).unwrap().max_tokens = 32_000;
+        let mut agent = agent_of(dir.path(), runtime);
+        assert_eq!(agent.run_turn("make me a game", &None).await.result, "done");
+        let bodies: Vec<Value> = server.bodies.lock().unwrap().iter().filter(|b| b["messages"].is_array()).cloned().collect();
+        assert_eq!(bodies.len(), 4);
+        assert!(bodies[2]["messages"].to_string().contains("tool_result"));
+        let room: Vec<Option<u64>> = bodies.iter().map(|b| b["thinking"]["budget_tokens"].as_u64()).collect();
+        assert_eq!(room, [None, Some(24_000), Some(24_000), Some(24_000)], "all the room there is");
+        let thoughts: Vec<usize> = bodies.iter().map(|b| b["messages"].to_string().matches("\"signature\":\"house\"").count()).collect();
+        assert_eq!(thoughts, [0, 1, 1, 2], "and none is lost");
+        assert!(bodies[3]["messages"].as_array().unwrap().last().unwrap()["content"].to_string().contains("That thought is kept"));
     }
 
     #[tokio::test]

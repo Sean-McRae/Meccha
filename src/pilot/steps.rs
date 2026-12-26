@@ -366,8 +366,16 @@ impl Drive<'_> {
             }
             let mut o = self.send(&c).await;
             // Its report is JSON text.
-            if let Some(Ok(Value::Object(inner))) = o.body.get("extracted_content").and_then(Value::as_str).map(serde_json::from_str) {
+            if let Some(Ok(Value::Object(mut inner))) = o.body.get("extracted_content").and_then(Value::as_str).map(serde_json::from_str) {
                 let ok = inner.get("ok") == Some(&json!(true));
+                // Which step it was and why stands in front, as below.
+                if let (false, false, Some(ran)) = (ok, inner.contains_key("error"), inner.get("steps").and_then(Value::as_array).cloned()) {
+                    let why = ran.last().and_then(|s| s.get("error")).and_then(Value::as_str).filter(|w| !w.is_empty()).unwrap_or(super::NO_REASON);
+                    inner.insert("error".into(), json!(format!("step {}: {why}", ran.len())));
+                    if ran.len() < steps.len() {
+                        inner.insert("not_run".into(), json!(steps.len() - ran.len()));
+                    }
+                }
                 o = Outcome { ok, status: o.status, body: inner };
             }
             return o;
@@ -418,7 +426,7 @@ impl Drive<'_> {
             body.insert("not_run".into(), json!(parsed.len() - done.len()));
         }
         if let Some(Value::Object(l)) = done.last().filter(|_| !ok) {
-            body.insert("error".into(), json!(format!("step {}: {}", done.len(), l.get("error").and_then(Value::as_str).unwrap_or("failed"))));
+            body.insert("error".into(), json!(format!("step {}: {}", done.len(), l.get("error").and_then(Value::as_str).filter(|w| !w.is_empty()).unwrap_or(super::NO_REASON))));
         }
         body.insert("steps".into(), json!(done));
         Outcome { ok, status: 200, body }

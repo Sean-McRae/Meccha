@@ -729,10 +729,23 @@ pub fn cut_summary(text: &str) -> String {
     format!("{}\n{SUMMARY_CUT}", whole.trim_end())
 }
 
+/// Where the part begins that stays as it is, for a model that sees it all:
+/// told only to be short about that part it retells it, and the words are
+/// missing for what goes.
+pub fn what_stays(first: &Message, messages: usize) -> String {
+    let start = first.content.iter().find_map(|b| match b {
+        Block::Text { text } => Some(format!("your words \"{}\"", text.trim().chars().take(120).collect::<String>())),
+        Block::ToolUse { name, input, .. } => Some(format!("your call {name} {}", input.to_string().chars().take(120).collect::<String>())),
+        _ => None,
+    });
+    let start = start.unwrap_or_else(|| format!("the last {messages} messages"));
+    format!("The summary ends before {start}: that and all after it, {messages} messages, stay in the conversation word for word, right behind the summary. So write it as of that point, as if nothing had come after: none of what was found, made or decided later, and as next steps those that were due then.")
+}
+
 /// The instruction appended (as the final user text) to the unchanged
 /// history for a summary request that shares the prompt cache with normal
 /// turns: same system prompt, same tools, same messages, plus this.
-pub fn compaction_instruction(state_block: &str, tier: Tier, budget_chars: usize, rules: Option<&str>) -> String {
+pub fn compaction_instruction(state_block: &str, tier: Tier, budget_chars: usize, rules: Option<&str>, stays: Option<&str>) -> String {
     let words = (budget_chars / 6).max(150);
     let mut out = format!("{COMPACTION_OPEN}\nThe conversation above is about to be compacted. Do not continue the task and do not call any tools: write the handoff summary now.\n\n{SUMMARIZER_SYSTEM}\n\n{}", crate::shift::HANDOFF_RULES);
     if !state_block.trim().is_empty() {
@@ -748,6 +761,9 @@ pub fn compaction_instruction(state_block: &str, tier: Tier, budget_chars: usize
     }
     if let Some(rules) = rules {
         out.push_str(&format!("\n\n{rules}\n"));
+    }
+    if let Some(stays) = stays {
+        out.push_str(&format!("\n{stays}\n"));
     }
     out.push_str("\nReply with the summary only, as plain Markdown.\n");
     out.push_str(COMPACTION_CLOSE);
