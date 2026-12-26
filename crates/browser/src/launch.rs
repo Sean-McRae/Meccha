@@ -234,8 +234,6 @@ pub enum ProfileMode {
     /// ([`super::kept`]); else a fresh directory per launch, removed at
     /// shutdown.
     Temporary,
-    /// A fresh directory per launch whatever is kept: signed in nowhere.
-    Fresh,
 }
 
 /// An upstream proxy (`--proxy-server`). Credentials are carried for the
@@ -293,8 +291,7 @@ pub struct LaunchConfig {
     /// Scripts run in every page before its own scripts (after the built-in
     /// window-geometry patch).
     pub init_scripts: Vec<String>,
-    /// A Chrome that does nothing for ten times this long, before its first
-    /// answer, is stuck. One that works is waited for.
+    /// How long Chrome may take to answer its first command.
     pub launch_timeout: Duration,
     /// Default deadline of each CDP command.
     pub command_timeout: Duration,
@@ -314,12 +311,6 @@ pub struct LaunchConfig {
     pub stealth_all_tabs: bool,
     /// The cursor drawn over a visible window (see [`super::cursor`]).
     pub cursor: super::cursor::Show,
-    /// For work Meccha does by itself: pages see that a program drives this
-    /// browser, and the person's kept logins stay out of it.
-    pub plain: bool,
-    /// One beside the browser the work is done in: opened only where the
-    /// machine has memory for it.
-    pub further: bool,
 }
 
 impl Default for LaunchConfig {
@@ -341,8 +332,6 @@ impl Default for LaunchConfig {
             extension_cache: super::extensions::cache_dir(),
             stealth_all_tabs: false,
             cursor: super::cursor::Show::Visible,
-            plain: false,
-            further: false,
         }
     }
 }
@@ -789,18 +778,13 @@ pub fn build_args(
         pre.push(format!("--user-agent={ua}"));
     }
 
-    if cfg.plain {
-        pre.retain(|a| !a.contains("blink-features=AutomationControlled") && a != "--ignore-certificate-errors");
-        pre.push("--enable-automation".into());
-    }
-
     let mut features: Vec<String> = Vec::new();
     let mut rest: Vec<String> = Vec::new();
     for arg in pre {
         match arg.strip_prefix("--disable-features=") {
             Some(list) => {
                 for f in list.split(',').map(str::trim).filter(|f| !f.is_empty()) {
-                    if !features.iter().any(|x| x == f) && !(cfg.plain && f == "AutomationControlled") {
+                    if !features.iter().any(|x| x == f) {
                         features.push(f.to_string());
                     }
                 }
@@ -848,7 +832,7 @@ pub struct ProfileDir {
 }
 
 /// Create (or reuse) the profile directory for one launch.
-pub fn prepare_profile(mode: &ProfileMode, plain: bool) -> Result<ProfileDir> {
+pub fn prepare_profile(mode: &ProfileMode) -> Result<ProfileDir> {
     match mode {
         ProfileMode::Persistent(path) => {
             std::fs::create_dir_all(path)?;
@@ -858,10 +842,10 @@ pub fn prepare_profile(mode: &ProfileMode, plain: bool) -> Result<ProfileDir> {
                 owned: false,
             })
         }
-        ProfileMode::Temporary | ProfileMode::Fresh => {
+        ProfileMode::Temporary => {
             sweep_orphan_profiles(&std::env::temp_dir());
             sweep_old_data(&std::env::temp_dir(), DATA_KEPT);
-            if let Some(path) = super::kept::profile().filter(|_| !plain && *mode != ProfileMode::Fresh) {
+            if let Some(path) = super::kept::profile() {
                 return Ok(ProfileDir { path, owned: false });
             }
             // mkdtemp-style: 8 characters of [a-z0-9_], mode 0700.
@@ -1157,40 +1141,6 @@ pub(crate) fn register_spawned(pid: u32, owned_profile: Option<PathBuf>) {
     }
 }
 
-/// Whether this machine has memory for one more browser beside those open.
-pub fn room_for_another() -> Result<()> {
-    let open = SPAWNED.lock().map(|v| v.len()).unwrap_or(0);
-    match no_room(open, memory_left()) {
-        Some(why) => Err(BrowserError::NoRoom(why)),
-        None => Ok(()),
-    }
-}
-
-/// What a browser with a page or two takes, and some room beside it.
-const ONE_BROWSER: u64 = 700 << 20;
-
-fn no_room(open: usize, left: Option<u64>) -> Option<String> {
-    let left = left.filter(|left| open > 0 && *left < ONE_BROWSER)?;
-    Some(format!("this machine has {} MB of memory left and {open} browser{} open, so a further one is not opened now. It can be tried again later; WebFetch reads pages without a browser", left >> 20, if open == 1 { " is" } else { "s are" }))
-}
-
-/// Bytes of memory free on this machine, where the system says it.
-fn memory_left() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kb: u64 = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse().ok()?;
-    Some(kb * 1024)
-}
-
-/// The processor time a process has used, in the system's ticks; `None`
-/// where the system does not say.
-#[cfg(unix)]
-pub(crate) fn work_of(pid: u32) -> Option<u64> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The name before the bracket may hold blanks.
-    let mut after = text.rsplit_once(')')?.1.split_whitespace().skip(11);
-    Some(after.next()?.parse::<u64>().ok()? + after.next()?.parse::<u64>().ok()?)
-}
-
 pub(crate) fn unregister_spawned(pid: u32) {
     if let Ok(mut v) = SPAWNED.lock() {
         v.retain(|(p, _)| *p != pid);
@@ -1240,27 +1190,6 @@ pub fn kill_spawned_browsers() {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn a_further_browser_needs_room_and_the_first_is_always_tried() {
-        assert_eq!(no_room(0, Some(1 << 20)), None);
-        assert_eq!(no_room(2, Some(4 << 30)), None);
-        assert_eq!(no_room(2, None), None);
-        let why = no_room(1, Some(300 << 20)).unwrap();
-        assert!(why.contains("300 MB") && why.contains("1 browser is open"), "{why}");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_process_that_works_is_told_from_one_that_does_not() {
-        let before = work_of(std::process::id()).unwrap();
-        let until = std::time::Instant::now() + Duration::from_millis(200);
-        while std::time::Instant::now() < until {
-            std::hint::black_box((0..1000u64).sum::<u64>());
-        }
-        assert!(work_of(std::process::id()).unwrap() > before);
-        assert_eq!(work_of(u32::MAX), None);
-    }
 
     #[test]
     fn env_beats_config_file_and_defaults_hold() {
@@ -1390,8 +1319,6 @@ mod tests {
         assert!(args.contains(&"--simulate-outdated-no-au=\"Tue, 31 Dec 2099 23:59:59 GMT\"".to_string()));
         let dirs = vec![PathBuf::from("/e1"), PathBuf::from("/e2")];
         let headful = build_args(&cfg, false, Path::new("/u"), None, false, Some(&dirs));
-        let plain = build_args(&LaunchConfig { plain: true, ..LaunchConfig::default() }, true, Path::new("/u"), None, false, None);
-        assert!(!plain.iter().any(|a| a.contains("AutomationControlled") || a.contains("user-agent") || a.contains("ignore-certificate")), "{plain:?}");
         assert!(!headful.iter().any(|a| a.starts_with("--headless")));
         let pos = |a: &str| headful.iter().position(|x| x == a).unwrap();
         assert!(pos("--profile-directory=Default") < pos("--window-size=1280,887"));

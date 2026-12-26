@@ -52,11 +52,6 @@ pub enum BackendKind {
     Crossref,
     Archive,
     HackerNews,
-    Npm,
-    /// An open index of small, hand-made pages.
-    Wiby,
-    /// Videos on open video sites.
-    SepiaSearch,
 }
 
 /// Best measured first.
@@ -70,7 +65,7 @@ pub const KEYLESS: [BackendKind; 6] = [
 ];
 
 /// Places with a search of their own, open to programs without a key.
-pub const PLACES: [BackendKind; 11] = [
+pub const PLACES: [BackendKind; 8] = [
     BackendKind::Wikipedia,
     BackendKind::StackExchange,
     BackendKind::Github,
@@ -79,14 +74,7 @@ pub const PLACES: [BackendKind; 11] = [
     BackendKind::Wikibooks,
     BackendKind::Archive,
     BackendKind::HackerNews,
-    BackendKind::Npm,
-    BackendKind::Wiby,
-    BackendKind::SepiaSearch,
 ];
-
-/// Places that want every word they are given, or take any: they are asked
-/// for the subject alone.
-pub const BY_SUBJECT: [BackendKind; 5] = [BackendKind::Github, BackendKind::Archive, BackendKind::Npm, BackendKind::Wiby, BackendKind::SepiaSearch];
 
 impl BackendKind {
     /// The sites a place holds; none for an engine.
@@ -101,9 +89,6 @@ impl BackendKind {
             BackendKind::Crossref => &["doi.org"],
             BackendKind::Archive => &["archive.org"],
             BackendKind::HackerNews => &["news.ycombinator.com"],
-            BackendKind::Npm => &["npmjs.com"],
-            BackendKind::Wiby => &["wiby.me"],
-            BackendKind::SepiaSearch => &["sepiasearch.org"],
             _ => &[],
         }
     }
@@ -139,9 +124,6 @@ impl BackendKind {
             BackendKind::Crossref => "crossref",
             BackendKind::Archive => "archive",
             BackendKind::HackerNews => "hackernews",
-            BackendKind::Npm => "npm",
-            BackendKind::Wiby => "wiby",
-            BackendKind::SepiaSearch => "sepiasearch",
         }
     }
 
@@ -346,9 +328,6 @@ pub fn build_request(kind: BackendKind, search: &SearchQuery, cfg: &ResearchConf
             encode_component(&format!("title:({0}) OR subject:({0})", first_words(search)), true)
         )),
         BackendKind::HackerNews => get(format!("https://hn.algolia.com/api/v1/search?tags=story&hitsPerPage=8&query={0}&optionalWords={0}", encode_component(&search.text, true))),
-        BackendKind::Npm => get(format!("https://registry.npmjs.org/-/v1/search?size=8&text={}", encode_component(&shorten(&first_words(search), 60), true))),
-        BackendKind::Wiby => get(format!("https://wiby.me/json/?q={}", encode_component(&first_words(search), true))),
-        BackendKind::SepiaSearch => get(format!("https://sepiasearch.org/api/v1/search/videos?count=8&nsfw=false&search={}", encode_component(&first_words(search), true))),
         BackendKind::Searxng => get(format!(
             "{}/search?q={q}&format=json",
             cfg.searxng_url.as_deref().unwrap_or("").trim_end_matches('/')
@@ -526,17 +505,6 @@ fn place_outcome(kind: BackendKind, status: u16, body: &str) -> Outcome {
             let year = w["issued"]["date-parts"][0][0].as_i64().map(|y| y.to_string());
             hit(&clean(&text(&w["title"])), &w["DOI"].as_str().map(|d| format!("https://doi.org/{d}")).unwrap_or_default(), &clean(&text(&w["abstract"])), year)
         }).collect(),
-        BackendKind::Npm => list(&data["objects"]).iter().map(|o| {
-            let p = &o["package"];
-            // Its own pages are closed to programs; the project's is not.
-            let home = p["links"]["repository"].as_str().and_then(web_address).or_else(|| p["links"]["homepage"].as_str().map(str::to_string));
-            hit(&text(&p["name"]), home.as_deref().or(p["links"]["npm"].as_str()).unwrap_or(""), &format!("npm package {}: {}", text(&p["name"]), text(&p["description"])), p["date"].as_str().and_then(normalize_date))
-        }).collect(),
-        BackendKind::Wiby => list(&data).iter().map(|p| hit(&clean(&text(&p["Title"])), p["URL"].as_str().unwrap_or(""), &clean(&text(&p["Snippet"])), None)).collect(),
-        BackendKind::SepiaSearch => list(&data["data"]).iter().map(|v| {
-            let minutes = v["duration"].as_u64().unwrap_or(0).div_ceil(60);
-            hit(&text(&v["name"]), v["url"].as_str().unwrap_or(""), &format!("A video of {minutes} min. {}", clean(&text(&v["description"]))), v["publishedAt"].as_str().and_then(normalize_date))
-        }).collect(),
         BackendKind::Archive => list(&data["response"]["docs"]).iter().map(|d| {
             hit(&text(&d["title"]), &d["identifier"].as_str().map(|i| format!("https://archive.org/details/{i}")).unwrap_or_default(), &clean(&text(&d["description"])), d["date"].as_str().and_then(normalize_date))
         }).collect(),
@@ -546,13 +514,6 @@ fn place_outcome(kind: BackendKind, status: u16, body: &str) -> Outcome {
         }).collect(),
     };
     results(kind, hits.into_iter().filter(|h| h.url.starts_with("http") && !h.title.is_empty()).collect())
-}
-
-/// The page of a repository named by the address its tool uses.
-fn web_address(repository: &str) -> Option<String> {
-    let (_, rest) = repository.split_once("://")?;
-    let rest = rest.rsplit_once('@').map_or(rest, |(_, r)| r);
-    Some(format!("https://{}", rest.split('#').next()?.trim_end_matches(".git")))
 }
 
 /// How long a service asked to be left alone inside its answer.
@@ -904,9 +865,6 @@ struct State {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Health {
     states: HashMap<BackendKind, State>,
-    /// Search pages left alone until then, and why (see `super::lookup`).
-    #[serde(default)]
-    pages: HashMap<String, (SystemTime, String)>,
 }
 
 /// A request that would have to wait longer than this for its turn goes to
@@ -938,17 +896,6 @@ fn left(until: SystemTime, now: SystemTime) -> Duration {
 }
 
 impl Health {
-    /// How long a search page is still left alone, and why.
-    pub fn page_rest(&self, name: &str, now: SystemTime) -> Option<(Duration, String)> {
-        let (until, why) = self.pages.get(name)?;
-        let rest = left(*until, now);
-        (!rest.is_zero() && rest <= LONGEST_REST).then(|| (rest, why.clone()))
-    }
-
-    pub fn rest_page(&mut self, name: &str, why: &str, until: SystemTime) {
-        self.pages.insert(name.into(), (until, why.into()));
-    }
-
     /// `Err((remaining, reason))` while the backend is cooling down.
     pub fn available(&self, kind: BackendKind, now: SystemTime) -> Result<(), (Duration, String)> {
         match self.states.get(&kind.service()).and_then(|s| s.cooldown_until.map(|u| (left(u, now), s.reason.clone()))) {
@@ -1397,12 +1344,6 @@ Evaluation</title><summary>We test long context models.</summary></entry></feed>
         let talk = read(BackendKind::HackerNews, r#"{"hits":[{"objectID":"5","title":"T","url":"https://a.example","num_comments":3}]}"#);
         assert!(talk.url.ends_with("item?id=5") && talk.snippet.contains("https://a.example"));
         assert_eq!(read(BackendKind::Github, r#"{"items":[{"full_name":"a/b","html_url":"https://github.com/a/b","description":null,"stargazers_count":4}]}"#).snippet, " (4 stars)".trim());
-        let package = read(BackendKind::Npm, r#"{"objects":[{"package":{"name":"tides","description":"Predicts tides","links":{"npm":"https://www.npmjs.com/package/tides","repository":"git+https://github.com/a/tides.git"}}}]}"#);
-        assert_eq!((package.url.as_str(), package.snippet.as_str()), ("https://github.com/a/tides", "npm package tides: Predicts tides"));
-        assert_eq!(web_address("ssh://git@github.com/a/b.git").as_deref(), Some("https://github.com/a/b"));
-        assert_eq!(read(BackendKind::Wiby, r#"[{"URL":"http://a.example/lime","Title":" Lime ","Snippet":"burned"},{"NextOffset":12}]"#).title, "Lime");
-        let video = read(BackendKind::SepiaSearch, r#"{"data":[{"name":"Truing a wheel","url":"https://v.example/w/1","description":"How to.","duration":118}]}"#);
-        assert_eq!((video.url.as_str(), video.snippet.as_str()), ("https://v.example/w/1", "A video of 2 min. How to."));
         for (kind, status, body) in [
             (BackendKind::Wikipedia, 200, r#"{"error":{"code":"cirrussearch-too-busy-error","info":"Search is currently too busy."}}"#),
             (BackendKind::Wikipedia, 429, "You are making too many requests"),

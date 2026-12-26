@@ -423,7 +423,7 @@ pub fn show(log: &Log, n: u64, only_call: Option<&str>, offset: usize, limit: us
     }
     if offset + limit < total {
         out.push_str(&format!(
-            "\n\n[Meccha: showing chars {}–{} of {}; use offset={} for more. To read long stretches, delegate to a subagent with History so only findings come back]",
+            "\n\n[showing chars {}–{} of {}; use offset={} for more. To read long stretches, delegate to a subagent with History so only findings come back]",
             crate::tools::thousands(offset + 1),
             crate::tools::thousands(offset + shown.chars().count()),
             crate::tools::thousands(total),
@@ -551,7 +551,7 @@ pub fn grep(logs: &[Log], coverage: &[Coverage], opts: &GrepOptions<'_>) -> Stri
     }
     if opts.offset + page.len() < total {
         out.push_str(&format!(
-            "\n[Meccha: showing matches {}–{} of {total}; use offset={} for more, or narrow it with since or a tighter pattern]",
+            "\n[showing matches {}–{} of {total}; use offset={} for more, or narrow it with since or a tighter pattern]",
             opts.offset + 1,
             opts.offset + page.len(),
             opts.offset + page.len()
