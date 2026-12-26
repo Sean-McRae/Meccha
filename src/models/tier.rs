@@ -81,7 +81,7 @@ pub fn tool_tokens(def: &ToolDef) -> usize {
 
 /// A JSON schema without its `description`, `title` and `examples`
 /// keywords. Property names are kept even when one is called
-/// `description`.
+/// `description`; a field nobody knows the use of without its words goes.
 pub fn bare_schema(schema: &Value) -> Value {
     let Value::Object(map) = schema else { return schema.clone() };
     let mut out = Map::new();
@@ -91,7 +91,7 @@ pub fn bare_schema(schema: &Value) -> Value {
             "examples" => {}
             "properties" | "patternProperties" | "$defs" | "definitions" => {
                 let inner = match value {
-                    Value::Object(props) => Value::Object(props.iter().map(|(name, s)| (name.clone(), bare_schema(s))).collect()),
+                    Value::Object(props) => Value::Object(props.iter().filter(|(_, s)| s["description"] != crate::tools::then::ABOUT).map(|(name, s)| (name.clone(), bare_schema(s))).collect()),
                     other => other.clone(),
                 };
                 out.insert(key.clone(), inner);

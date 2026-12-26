@@ -70,7 +70,19 @@ pub const REPLY_CUT: &str = "[The reply stops here: the session ended while it w
 impl Unfinished {
     fn note(&mut self, record: SessionRecord) {
         match record {
-            SessionRecord::Result { blocks } => self.results.extend(blocks),
+            SessionRecord::Result { blocks } => {
+                // One that comes again takes the place of the first, with the
+                // pictures that belong to it.
+                let again: Vec<&str> = blocks.iter().filter_map(|b| if let Block::ToolResult { tool_use_id, .. } = b { Some(tool_use_id.as_str()) } else { None }).collect();
+                let mut stays = true;
+                self.results.retain(|b| {
+                    if let Block::ToolResult { tool_use_id, .. } = b {
+                        stays = !again.contains(&tool_use_id.as_str());
+                    }
+                    stays
+                });
+                self.results.extend(blocks);
+            }
             SessionRecord::Piece { text, over } => {
                 if over {
                     self.reply.clear();
@@ -1022,14 +1034,21 @@ fn tell_commands(messages: &mut [Message], dir: &Path) {
         let (a, b) = pair.split_at_mut(1);
         [&mut a[0], &mut b[0]]
     }) else { return };
-    let commands: std::collections::HashMap<&str, &str> = asked.content.iter().filter_map(|b| match b {
-        Block::ToolUse { id, name, input } if name == "Bash" => Some((id.as_str(), input.get("command")?.as_str()?)),
-        _ => None,
-    }).collect();
-    for block in answered.content.iter_mut() {
-        let Block::ToolResult { tool_use_id, content, .. } = block else { continue };
-        if let (true, Some(command)) = (content == DANGLING_RESULT, commands.get(tool_use_id.as_str())) {
-            content.push_str(&crate::tools::running::what_became_of(dir, command));
+    use crate::tools::then;
+    for (id, name, input) in then::calls(&asked.content) {
+        let Some(command) = input["command"].as_str().filter(|_| name == "Bash") else { continue };
+        let became = || crate::tools::running::what_became_of(dir, command);
+        let of = then::after(&id).unwrap_or(&id);
+        let Some(at) = answered.content.iter().position(|b| matches!(b, Block::ToolResult { tool_use_id, .. } if tool_use_id == of)) else { continue };
+        if then::after(&id).is_some() {
+            // The change is done and logged; the command after it was cut off.
+            if then::open(&answered.content[at]) {
+                then::join(&mut answered.content, Block::ToolResult { tool_use_id: id.clone(), content: format!("{DANGLING_RESULT}{}", became()), is_error: true });
+            }
+        } else if let Block::ToolResult { content, .. } = &mut answered.content[at] {
+            if content == DANGLING_RESULT {
+                content.push_str(&became());
+            }
         }
     }
 }

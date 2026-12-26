@@ -109,7 +109,7 @@
       "slow": null,
       "generation_tps": null,
       "prefill_tps": null,
-      "slow_effort": "low",
+      "slow_effort": null,
       "slow_max_tier": "compact",
       "slow_inline_output_factor": 0.6
     },
