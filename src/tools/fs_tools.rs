@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use similar::TextDiff;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const SKIP_DIRS: &[&str] = &[
     ".git", "node_modules", "target", "dist", "build", ".next", ".venv", "venv",
@@ -252,11 +253,13 @@ fn read_image(ctx: &ToolContext, path: &Path, bytes: &[u8], (media_type, width, 
         ));
     }
     ctx.state.read_files.lock().unwrap().insert(path.to_path_buf());
-    ToolOutcome {
-        output: format!("{about}. {IMAGE_ATTACHED}"),
-        is_error: false,
-        image: Some(super::picture::block(bytes, media_type, shown, width, height)),
-    }
+    let picture = super::picture::whole(bytes, media_type, shown, width, height);
+    let scaled = match &picture {
+        crate::provider::Block::Image { width: w, height: h, .. } if w.max(h) > &width.max(height) => format!(" Shown {} times as large, every pixel as a square; a region is given in the pixels of the file.", w.max(h) / width.max(height)),
+        crate::provider::Block::Image { width: w, height: h, .. } if w.max(h) < &width.max(height) => format!(" Shown at {w}x{h}; Read it with a region (in the pixels of the file) to see a part in full."),
+        _ => String::new(),
+    };
+    ToolOutcome { output: format!("{about}. {IMAGE_ATTACHED}{scaled}"), is_error: false, image: Some(picture) }
 }
 
 fn looks_binary(bytes: &[u8]) -> bool {
@@ -515,7 +518,7 @@ pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     if end < total {
         let why = if end < wanted_end { ", the most one call returns" } else { "" };
         notes.push(format!(
-            "[showing lines {}–{} of {}{why}; use offset={} to continue]",
+            "[Meccha: showing lines {}–{} of {}{why}; use offset={} to continue]",
             thousands(start + 1),
             thousands(end),
             thousands(total),
@@ -558,7 +561,7 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     if path.exists() && !ctx.state.read_files.lock().unwrap().contains(&path) {
         return ToolOutcome::err(format!(
-            "File '{}' already exists and has not been read in this session. Read it first, then Write.",
+            "File '{}' already exists and you have not read it since Meccha was started. Read it first, then Write.",
             rel_display(&ctx.cwd, &path)
         ));
     }
@@ -914,6 +917,11 @@ fn rel_to(base: &Path, path: &Path, file_name: &str) -> String {
         .unwrap_or_else(|_| file_name.to_string())
 }
 
+/// Said when a search came across files a permission rule keeps closed.
+fn left_out_note(any: &AtomicBool) -> &'static str {
+    if any.load(Ordering::Relaxed) { "\n[some files are left out: a permission rule does not let you read them]" } else { "" }
+}
+
 pub fn glob_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let pattern = match required_str(input, "pattern") {
         Ok(p) if !p.trim().is_empty() => p.trim(),
@@ -932,6 +940,8 @@ pub fn glob_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Err(outcome) => return outcome,
     };
     let mut results: Vec<String> = Vec::new();
+    let unread = ctx.permissions.unread();
+    let left_out = AtomicBool::new(false);
     if base.is_file() {
         let name = base.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let rel = rel_display(&base.parent().unwrap_or(&ctx.cwd), &base);
@@ -949,6 +959,10 @@ pub fn glob_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             if !glob.matches(&rel, name) {
                 return true;
             }
+            if unread.leaves_out(path) {
+                left_out.store(true, Ordering::Relaxed);
+                return true;
+            }
             let shown = rel_display(&ctx.cwd, path);
             let mut found = found.lock().unwrap();
             if found.len() < GLOB_SCAN_CAP {
@@ -958,13 +972,14 @@ pub fn glob_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         });
         results = found.into_inner().unwrap();
     }
+    let left_out = left_out_note(&left_out);
     if results.is_empty() {
         let hint = if pattern.contains('/') || pattern.starts_with("**") {
             ""
         } else {
             " A pattern without a directory matches file names at any depth; use src/**/*.rs to search one tree."
         };
-        return ToolOutcome::ok(format!("No files matched '{pattern}' under {}.{hint}", rel_display(&ctx.cwd, &base)));
+        return ToolOutcome::ok(format!("No files matched '{pattern}' under {}.{hint}{left_out}", rel_display(&ctx.cwd, &base)));
     }
     results.sort();
     let capped = results.len() >= GLOB_SCAN_CAP;
@@ -990,7 +1005,7 @@ pub fn glob_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let mut out = out.trim_end().to_string();
     if end < total || capped {
         out.push_str(&format!(
-            "\n\n[showing paths {}–{} of {}{} (sorted); ",
+            "\n\n[Meccha: showing paths {}–{} of {}{} (sorted); ",
             thousands(offset + 1),
             thousands(end),
             thousands(total),
@@ -1002,6 +1017,7 @@ pub fn glob_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             out.push_str("narrow the pattern or path to see the rest]");
         }
     }
+    out.push_str(left_out);
     ToolOutcome::ok(out)
 }
 
@@ -1095,6 +1111,8 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         _ => None,
     };
 
+    let unread = ctx.permissions.unread();
+    let left_out = AtomicBool::new(false);
     // Files to search, in path order, after the glob and type filters.
     let wanted = |path: &Path| {
         let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -1108,6 +1126,10 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             if !exts.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
                 return false;
             }
+        }
+        if unread.leaves_out(path) {
+            left_out.store(true, Ordering::Relaxed);
+            return false;
         }
         true
     };
@@ -1156,7 +1178,7 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let total_entries = entries.len();
     let capped = total_entries >= GREP_SCAN_CAP;
     if total_entries == 0 {
-        return ToolOutcome::ok(format!("No matches found under {}.", rel_display(&ctx.cwd, &base)));
+        return ToolOutcome::ok(format!("No matches found under {}.{}", rel_display(&ctx.cwd, &base), left_out_note(&left_out)));
     }
     if offset >= total_entries {
         return ToolOutcome::ok(format!(
@@ -1189,7 +1211,7 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     if end < total_entries || capped {
         out.push_str(&format!(
-            "\n\n[showing {unit} {}–{} of {}{}; ",
+            "\n\n[Meccha: showing {unit} {}–{} of {}{}; ",
             thousands(offset + 1),
             thousands(end),
             thousands(total_entries),
@@ -1201,6 +1223,7 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             out.push_str("narrow it with path, glob or type to see the rest]");
         }
     }
+    out.push_str(left_out_note(&left_out));
     ToolOutcome::ok(out)
 }
 
@@ -1567,17 +1590,17 @@ mod tests {
         std::fs::write(&file, (1..=2310).map(|i| format!("row {i}\n")).collect::<String>()).unwrap();
         let path = file.display().to_string();
         let read = execute_tool(&ctx, "Read", &json!({"file_path": path, "limit": 400})).await;
-        assert!(read.output.ends_with("[showing lines 1–400 of 2,310; use offset=401 to continue]"), "{}", read.output);
+        assert!(read.output.ends_with("[Meccha: showing lines 1–400 of 2,310; use offset=401 to continue]"), "{}", read.output);
         let next = execute_tool(&ctx, "Read", &json!({"file_path": path, "offset": 401, "limit": 400})).await;
         assert!(next.output.starts_with("   401\trow 401\n"), "{}", &next.output[..40]);
         let tail = execute_tool(&ctx, "Read", &json!({"file_path": path, "offset": 2300})).await;
-        assert!(!tail.output.contains("[showing"), "the end needs no footer");
+        assert!(!tail.output.contains("[Meccha: showing"), "the end needs no footer");
         // Over the output budget: whole lines only, and the exact offset to go on.
         let wide = dir.path().join("wide.txt");
         std::fs::write(&wide, (1..=2000).map(|i| format!("{i:04} {}\n", "w".repeat(100))).collect::<String>()).unwrap();
         let budgeted = execute_tool(&ctx, "Read", &json!({"file_path": wide.display().to_string()})).await;
         let footer = budgeted.output.lines().last().unwrap();
-        assert!(footer.starts_with("[showing lines 1–") && footer.contains("of 2,000, the most one call returns; use offset="), "{footer}");
+        assert!(footer.starts_with("[Meccha: showing lines 1–") && footer.contains("of 2,000, the most one call returns; use offset="), "{footer}");
         let shown = budgeted.output.lines().filter(|l| l.contains('\t')).count();
         assert!(footer.ends_with(&format!("use offset={} to continue]", shown + 1)), "{footer}");
         assert!(budgeted.output.len() < crate::compaction::inline_output_limit(ctx.runtime.context_window));
@@ -1593,7 +1616,7 @@ mod tests {
 
         // Grep pages with offset and names the next one.
         let grep = execute_tool(&ctx, "Grep", &json!({"pattern": "row", "output_mode": "content", "head_limit": 50})).await;
-        assert!(grep.output.ends_with("[showing matching lines 1–50 of 2,310; use offset=50 for the next page, or narrow it with path, glob or type]"), "{}", grep.output);
+        assert!(grep.output.ends_with("[Meccha: showing matching lines 1–50 of 2,310; use offset=50 for the next page, or narrow it with path, glob or type]"), "{}", grep.output);
         let page = execute_tool(&ctx, "Grep", &json!({"pattern": "^row", "output_mode": "content", "head_limit": 50, "offset": 50})).await;
         assert!(page.output.starts_with("big.txt:51: row 51"), "{}", &page.output[..60]);
 
@@ -1602,7 +1625,7 @@ mod tests {
             std::fs::write(dir.path().join(format!("f{i:03}.log")), "").unwrap();
         }
         let glob = execute_tool(&ctx, "Glob", &json!({"pattern": "*.log"})).await;
-        assert!(glob.output.ends_with("[showing paths 1–500 of 620 (sorted); use offset=500 for the next page, or narrow the pattern or path]"), "{}", &glob.output[glob.output.len() - 200..]);
+        assert!(glob.output.ends_with("[Meccha: showing paths 1–500 of 620 (sorted); use offset=500 for the next page, or narrow the pattern or path]"), "{}", &glob.output[glob.output.len() - 200..]);
         let rest = execute_tool(&ctx, "Glob", &json!({"pattern": "*.log", "offset": 500})).await;
         assert!(rest.output.starts_with("f500.log") && rest.output.ends_with("f619.log"), "{}", rest.output);
     }

@@ -163,7 +163,7 @@ pub fn tags(path: &Path, text: &str) -> (Vec<Def>, BTreeMap<String, u32>) {
 }
 
 fn cache_path(cwd: &Path) -> PathBuf {
-    cwd.join(".meccha/cache/codemap.json")
+    super::own::dir(cwd).join("cache/codemap.json")
 }
 
 static MEMO: Mutex<Option<HashMap<PathBuf, Cache>>> = Mutex::new(None);
@@ -174,7 +174,7 @@ fn mtime_secs(meta: &std::fs::Metadata) -> u64 {
 
 /// Tags of every source file under `cwd` (respecting .gitignore),
 /// re-reading only files whose size or mtime changed. Writes the cache
-/// back only when something changed and `.meccha/` exists.
+/// back only when something changed and Meccha keeps notes on `cwd`.
 pub fn scan(cwd: &Path) -> BTreeMap<String, FileTags> {
     let mut guard = MEMO.lock().unwrap();
     let memo = guard.get_or_insert_with(HashMap::new);
@@ -212,7 +212,7 @@ pub fn scan(cwd: &Path) -> BTreeMap<String, FileTags> {
     let before = cache.files.len();
     cache.files.retain(|rel, _| seen.contains(rel));
     changed |= cache.files.len() != before;
-    if changed && cwd.join(".meccha").is_dir() {
+    if changed && super::own::dir(cwd).is_dir() {
         if let Ok(text) = serde_json::to_string(&*cache) {
             let _ = crate::memory::write_atomic(&cache_path(cwd), &text);
         }
@@ -449,7 +449,9 @@ pub fn tool_def() -> crate::provider::ToolDef {
 
 pub fn codemap_tool(ctx: &crate::tools::ToolContext, input: &serde_json::Value) -> crate::tools::ToolOutcome {
     let tokens = input.get("tokens").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(DEFAULT_TOKENS).clamp(128, 8192);
-    let files = scan(&ctx.cwd);
+    let mut files = scan(&ctx.cwd);
+    let unread = ctx.permissions.unread();
+    files.retain(|rel, _| !unread.leaves_out(&ctx.cwd.join(rel)));
     let mut focus = Focus::default();
     let items = crate::memory::registers::list_of(input, "focus");
     for item in items {

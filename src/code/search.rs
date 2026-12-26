@@ -206,8 +206,8 @@ fn chunk_file(rel_path: &str, path: &Path, text: &str) -> Vec<Chunk> {
 
 /// Bring the index for `root` up to date with the files under `scope`;
 /// returns (path, chunks) for each.
-fn refresh(root: &Path, scope: &Path) -> Vec<(PathBuf, Arc<Vec<Chunk>>)> {
-    let files = super::walk_files(scope, 30_000, indexable);
+fn refresh(root: &Path, scope: &Path, unread: &crate::permissions::Unread) -> Vec<(PathBuf, Arc<Vec<Chunk>>)> {
+    let files = super::walk_files(scope, 30_000, |p| indexable(p) && !unread.leaves_out(p));
     let mut all = indexes().lock().unwrap();
     let index = all.entry(root.to_path_buf()).or_default();
     let mut out = Vec::with_capacity(files.len());
@@ -313,8 +313,9 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     let edited: HashSet<PathBuf> = ctx.state.edited_files.lock().unwrap().clone();
     let query_owned = query.to_string();
+    let unread = ctx.permissions.unread();
     let (files, hits) = match tokio::task::spawn_blocking(move || {
-        let files = refresh(&root, &scope);
+        let files = refresh(&root, &scope, &unread);
         let hits = rank(&files, &query_owned, &edited);
         (files.len(), hits)
     })

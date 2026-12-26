@@ -89,6 +89,13 @@ pub fn render(root: &Path, scope: Scope, limits: &Limits, now: DateTime<Utc>) ->
         out.push(shown.trim_end().to_string());
     }
 
+    // What the person said, from Meccha's own store: one that came with its
+    // folder does not speak for them.
+    let told = told_lines(root);
+    if !told.is_empty() {
+        out.push(format!("### What the user told you to keep in mind\nIt holds for your work here. What they say now wins over it, and of two that disagree the newer one counts. Memory forget (key) drops one.\n{}", told.join("\n")));
+    }
+
     // Pinned: open items always show (up to the per-kind limit).
     let cap = limits.view_pinned;
     let mut pinned: Vec<String> = Vec::new();
@@ -175,6 +182,37 @@ pub fn render(root: &Path, scope: Scope, limits: &Limits, now: DateTime<Utc>) ->
     Some(format!("{}\n{}", header(root, scope), out.join("\n\n")))
 }
 
+/// Room for what the person said, in bytes.
+const TOLD: usize = 1_500;
+
+/// What the person said, newest first, one line each.
+pub fn told_lines(root: &Path) -> Vec<String> {
+    if super::own::books(root) != root {
+        return Vec::new();
+    }
+    let (mut out, mut used, all) = (Vec::<String>::new(), 0, registers::told(root));
+    for (at, (claim, since)) in all.iter().enumerate() {
+        let day = claim.ts.get(..10).unwrap_or("");
+        // Written while a page was in sight, only their own words count.
+        let text = match &claim.said {
+            Some(said) if claim.trust == Trust::Untrusted => format!("they said \"{said}\""),
+            _ => format!("{}: {}", claim.key, claim.value),
+        };
+        let since = since.as_ref().map(|c| format!(" · recorded since from elsewhere: {} ({})", c.value, c.ts.get(..10).unwrap_or(""))).unwrap_or_default();
+        let line = format!("- {} ({day}){since}", text.split_whitespace().collect::<Vec<_>>().join(" "));
+        if out.contains(&line) {
+            continue;
+        }
+        used += line.len() + 1;
+        if used > TOLD {
+            out.push(format!("- … {} more (MemorySearch)", all.len() - at));
+            break;
+        }
+        out.push(line);
+    }
+    out
+}
+
 /// Lesson rows (`- …` lines) of the store's feedback notes, newest last in
 /// each file; all load that fit the index byte cap, the newest first.
 fn feedback_section(root: &Path, states: &std::collections::BTreeMap<String, notes::NoteInfo>, limits: &Limits) -> Option<String> {
@@ -221,12 +259,8 @@ pub fn lessons_that_load(newest_first: impl Iterator<Item = usize>, limits: &Lim
 /// Every store's view in load order: global, project, local. Where they
 /// disagree, the project (and the code) wins, and the global header says so.
 pub fn layered(config_dir: &Path, cwd: &Path, limits: &Limits, now: DateTime<Utc>) -> Vec<String> {
-    [
-        (super::global_root(config_dir), Scope::Global),
-        (super::project_root(cwd), Scope::Project),
-        (super::local_root(cwd), Scope::Local),
-    ]
-    .into_iter()
+    std::iter::once((super::global_root(config_dir), Scope::Global))
+    .chain(super::roots(cwd))
     .filter_map(|(root, scope)| render(&root, scope, limits, now))
     .collect()
 }

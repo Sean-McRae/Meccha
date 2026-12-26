@@ -402,8 +402,9 @@ static EPISODES: Mutex<Option<EpisodeCache>> = Mutex::new(None);
 /// Event id → text for a store, cached until its episode files change.
 fn episode_text(root: &Path) -> Arc<EpisodeText> {
     let print: Vec<(PathBuf, u64)> = {
-        let mut files: Vec<(PathBuf, u64)> = walkdir::WalkDir::new(episodes::episodes_dir(root))
+        let mut files: Vec<(PathBuf, u64)> = episodes::episodes_dirs(root)
             .into_iter()
+            .flat_map(walkdir::WalkDir::new)
             .flatten()
             .filter(|e| e.file_type().is_file())
             .map(|e| (e.path().to_path_buf(), e.metadata().map(|m| m.len()).unwrap_or(0)))
@@ -434,15 +435,11 @@ pub struct Corpus {
 }
 
 impl Corpus {
-    /// Global, project and local stores plus `<cwd>/.meccha/research`.
+    /// Global, project and local stores plus the research cache.
     pub fn for_project(cwd: &Path, config_dir: &Path) -> Self {
         Self {
-            stores: vec![
-                (super::global_root(config_dir), Scope::Global),
-                (super::project_root(cwd), Scope::Project),
-                (super::local_root(cwd), Scope::Local),
-            ],
-            research: vec![cwd.join(".meccha/research")],
+            stores: std::iter::once((super::global_root(config_dir), Scope::Global)).chain(super::roots(cwd)).collect(),
+            research: vec![super::own::dir(cwd).join("research"), cwd.join(".meccha/research")],
             history: Vec::new(),
         }
     }

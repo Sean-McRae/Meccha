@@ -18,6 +18,8 @@ pub enum Reply {
     Tool { name: String, input: Value },
     /// A tool call whose arguments stop partway: the output limit was hit.
     CutOffTool { name: String, partial_json: String },
+    /// A text that stops partway: the output limit was hit.
+    CutOffText(String),
     /// An HTTP error status with extra headers and a body.
     Status { code: u16, headers: Vec<(String, String)>, body: String },
     /// Start streaming this text, then close the connection mid-response.
@@ -327,6 +329,7 @@ impl MockServer {
                     let out = match reply {
                         Reply::Text(text) => format!("{sse_head}{}", text_events(&text, true)),
                         Reply::Tool { name, input } => format!("{sse_head}{}", tool_events(&name, &input, n)),
+                        Reply::CutOffText(text) => format!("{sse_head}{}", text_events(&text, true).replace("end_turn", "max_tokens")),
                         Reply::CutOffTool { name, partial_json } => {
                             format!("{sse_head}{}", partial_tool_events(&name, &partial_json, "max_tokens", n))
                         }

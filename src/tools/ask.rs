@@ -51,8 +51,12 @@ pub(super) async fn ask_user(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let about = asked_for(ctx);
     let total = questions.as_array().map_or(0, Vec::len);
     match put(ctx, questions) {
-        Ok((answers, answered)) if answered >= total => ToolOutcome::ok(format!("User answers:\n{answers}")),
+        Ok((answers, answered)) if answered >= total => {
+            heard(ctx, questions, &answers);
+            ToolOutcome::ok(format!("User answers:\n{answers}"))
+        }
         Ok((answers, answered)) => {
+            heard(ctx, questions, &answers);
             let rest = &questions.as_array().map(Vec::as_slice).unwrap_or_default()[answered..];
             let mut out = without_the_person(ctx, rest, &about).await;
             if answered > 0 {
@@ -61,6 +65,21 @@ pub(super) async fn ask_user(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             ToolOutcome::ok(out)
         }
         Err(err) => ToolOutcome::err(format!("Could not get user answers: {err}")),
+    }
+}
+
+/// Their answers are their words, as a prompt is; not the questions the
+/// agent wrote. (Not in [`ask_person`]: a key is pasted there.)
+fn heard(ctx: &ToolContext, questions: &Value, answers: &str) {
+    let mut said = answers.to_string();
+    for question in questions.as_array().into_iter().flatten() {
+        for asked in ["question", "header"].iter().filter_map(|key| question[*key].as_str()).filter(|asked| !asked.is_empty()) {
+            said = said.replace(asked, "\n");
+        }
+    }
+    if !said.trim().is_empty() {
+        ctx.state.security.note_user(&said);
+        ctx.state.rules.hear(&said);
     }
 }
 

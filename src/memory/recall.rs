@@ -56,11 +56,15 @@ pub fn normalize_line(line: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
+/// The lines that say what went wrong.
+pub fn error_lines(output: &str) -> Vec<String> {
+    output.lines().filter(|l| !l.trim_start().starts_with("Exit code:") && error_line().is_match(l)).map(str::to_string).collect()
+}
+
 /// The signature of a failed command's output, if it has error lines.
 pub fn signature(output: &str) -> Option<Signature> {
-    let lines: Vec<String> = output
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("Exit code:") && error_line().is_match(l))
+    let lines: Vec<String> = error_lines(output)
+        .iter()
         .map(|l| normalize_line(&crate::tools::truncate_text(l, 400)))
         .filter(|l| l.len() >= 6)
         .collect();
@@ -100,8 +104,9 @@ struct Index {
 static INDEX: Mutex<Option<HashMap<PathBuf, Index>>> = Mutex::new(None);
 
 fn fingerprint(root: &Path) -> Vec<(PathBuf, u64)> {
-    let mut out: Vec<(PathBuf, u64)> = walkdir::WalkDir::new(episodes::episodes_dir(root))
+    let mut out: Vec<(PathBuf, u64)> = episodes::episodes_dirs(root)
         .into_iter()
+        .flat_map(walkdir::WalkDir::new)
         .flatten()
         .filter(|e| e.file_type().is_file())
         .map(|e| (e.path().to_path_buf(), e.metadata().map(|m| m.len()).unwrap_or(0)))
@@ -158,7 +163,7 @@ pub fn recall_line(root: &Path, sig: &Signature, threshold: f64) -> Option<Strin
         let date = failure.ts.get(..10).unwrap_or("");
         if let Some((_, passed, command)) = index.fixed.get(&failure.id) {
             return Some(format!(
-                "Seen before: ep:{} failed the same way ({date}); it passed after ep:{passed}: $ {}",
+                "[Meccha: seen before: ep:{} failed the same way ({date}); it passed after ep:{passed}: $ {}]",
                 failure.id,
                 crate::tools::truncate_text(command, 200)
             ));
@@ -166,7 +171,7 @@ pub fn recall_line(root: &Path, sig: &Signature, threshold: f64) -> Option<Strin
         let cite = format!("ep:{}", failure.id);
         if let Some(dead) = dead_ends.iter().rev().find(|d| d.evidence.iter().any(|e| e == &cite)) {
             return Some(format!(
-                "Seen before: ep:{} failed the same way ({date}); dead end {} cites it: tried {}; failed because {}",
+                "[Meccha: seen before: ep:{} failed the same way ({date}); dead end {} cites it: tried {}; failed because {}]",
                 failure.id,
                 dead.id,
                 crate::tools::truncate_text(&dead.tried, 160),
@@ -236,14 +241,14 @@ mod tests {
         let mut later = crate::tools::tests::test_context(dir.path());
         later.session_id = "second-session".into();
         let out = execute_tool(&later, "Bash", &json!({"command": "printf 'error: linker `cc` not found at /opt/tools/cc-wrap\\n'; exit 1"})).await;
-        let line = out.output.lines().find(|l| l.starts_with("Seen before:")).unwrap_or_else(|| panic!("{}", out.output)).to_string();
-        assert!(line.contains("failed the same way") && line.contains("it passed after ep:") && line.ends_with("$ cargo build --release"), "{line}");
+        let line = out.output.lines().find(|l| l.starts_with("[Meccha: seen before:")).unwrap_or_else(|| panic!("{}", out.output)).to_string();
+        assert!(line.contains("failed the same way") && line.contains("it passed after ep:") && line.ends_with("$ cargo build --release]"), "{line}");
         assert!(!line.to_lowercase().contains("try") && !line.to_lowercase().contains("should"), "{line}");
         let again = execute_tool(&later, "Bash", &json!({"command": "printf 'error: linker `cc` not found at /srv/cc-wrap\\n'; exit 1"})).await;
-        assert!(!again.output.contains("Seen before:"), "once per session: {}", again.output);
+        assert!(!again.output.contains("[Meccha: seen before:"), "once per session: {}", again.output);
         // An unrelated failure recalls nothing.
         let other = execute_tool(&later, "Bash", &json!({"command": "printf 'error: disk quota exceeded\\n'; exit 1"})).await;
-        assert!(!other.output.contains("Seen before:"));
+        assert!(!other.output.contains("[Meccha: seen before:"));
     }
 
     #[test]

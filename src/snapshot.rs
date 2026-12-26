@@ -59,7 +59,7 @@ fn ensure(session_dir: &Path, cwd: &Path) -> Result<()> {
             bail!("git init failed: {}", String::from_utf8_lossy(&out.stderr).trim());
         }
         std::fs::create_dir_all(dir.join("info"))?;
-        std::fs::write(dir.join("info").join("exclude"), ".meccha/\n.git\n")?;
+        std::fs::write(dir.join("info").join("exclude"), if cfg!(test) { ".meccha/\n.meccha-test/\n.git\n" } else { ".meccha/\n.git\n" })?;
         git(session_dir, cwd, &["config", "core.autocrlf", "false"])?;
     }
     Ok(())
