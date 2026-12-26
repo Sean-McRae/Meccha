@@ -415,13 +415,8 @@ pub const SCREENSHOT_DESCRIPTION: &str = "Take a screenshot of the current viewp
 
 /// `time.monotonic_ns()` (CLOCK_MONOTONIC on Linux, as CPython).
 pub fn monotonic_ns() -> u128 {
-    #[cfg(unix)]
-    {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        // SAFETY: clock_gettime writes into the timespec we own.
-        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
-            return ts.tv_sec as u128 * 1_000_000_000 + ts.tv_nsec as u128;
-        }
+    if let Some(now) = meccha_sys::clock::monotonic() {
+        return now.as_nanos();
     }
     use std::sync::OnceLock;
     static START: OnceLock<std::time::Instant> = OnceLock::new();

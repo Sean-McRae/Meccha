@@ -2,41 +2,31 @@
 
 All notable changes to Meccha, newest first.
 
-## v0.17.0 (2026-12-25)
+## Unreleased
 
-### Searching the web
-- When one search page refuses, Meccha asks the next one, and it tells you when nobody answered instead of saying that there is nothing.
-- `WebSearch` opens ordinary search pages in a browser of its own, asks the search services beside them, and open archives (Wikipedia, arXiv, Crossref, Stack Exchange, GitHub, npm, the Internet Archive and others) when those have nothing. The first list that is about the question counts. A site named in `allowed_domains`, such as youtube.com or github.com, is searched itself.
-- The browser it uses for this says that a program drives it. A page that asks for a proof or a sign-in is left alone for the day, and the next one is asked; a pause a service names is kept, by every session on the machine.
-- A search answers after 90 seconds at the latest, with what it has by then.
-- `WebFetch` gives program files and pages with listings whole, piece by piece from the start with the place to go on, names the code it left out, and reads pages in older encodings.
-- What the archives bring is ordered by how well title and text fit the question, by whole words; what does not fit comes last.
-
-### Pictures on a slow line
-- With many pictures in one talk, you wait less on a slow line: older pictures are no longer sent again with every step.
-- They go all in one step, once they have cost as much time as a new reading of the prompt and one more sending of them: the newest stays in full, two before it stay small, the others leave a line that says they were seen, and where they can be opened again. On a fast line they stay longer than before.
-- In a task with nine pictures on a line of 62 KB/s this halved the waiting: about 200 to 250 seconds instead of 400 and more, three runs each.
-- A screenshot of a photograph or a rendered scene that is too heavy for the line is shown smaller and says by how much. Pages and drawings keep every pixel.
-
-### Long work with a small memory
-- When earlier work is summed up to make room, the summary is no longer cut off in the middle without anybody noticing.
-- One that reaches the output limit gets the room the window has left; if it still breaks off it is asked for again, shorter, and says where it ends.
+### Small windows
+- A summary of earlier work that broke off at the output limit was taken for a whole one, and what came after the break was lost. It now gets the room the window has left, and one that still breaks off is asked for again, shorter, and says where it ends.
 - The summary is written from results that are as whole as the room allows, each with the file or command it came from, and it plans no further than was asked.
 - Of several files read together each comes whole or waits its turn, and an output cleared to make room leaves the lines behind that the work used.
 - What Meccha adds to a result opens with `[Meccha: …]`. The prompt does not vouch for that opening, because a page or a file can print it too.
 
-### What a change did
-- When Meccha changes a picture or a sound and looks or listens again, it is shown what is different, not only the new one.
-- Of a picture file the changed part comes close up, before and now side by side, as it already does for web pages. The same is there for pages of a PDF, so far tried only with test pictures in place of real pages.
-- Of a sound it is said which stretch changed, to about a tenth of a second, and which tones were there before and are there now.
+### A slow line to the model
+- Every request carries the pictures of the whole talk again. On a slow line the older ones now go once they have cost as much time as a new reading of the prompt and one more sending of them, all in one step: the newest stays in full, two before it stay small, the others leave a line that says they were seen, and where they can be opened again. On a fast line they stay longer than before. In a task with nine pictures on a line of 62 KB/s this halved the waiting: about 200 to 250 seconds instead of 400 and more, three runs each.
+- A screenshot of a photograph or a rendered scene that is too heavy for the line is shown smaller and says by how much. Pages and drawings keep every pixel.
 
-### Slow web pages
-- A page that needs long to answer is no longer taken for one that has gone away.
-- A page that draws slowly stands still while it is read, and goes on afterwards.
+### The whole web, searched
+- `WebSearch` opens ordinary search pages in a browser of its own, asks the search services beside them, and open archives (Wikipedia, arXiv, Crossref, Stack Exchange, GitHub, npm, the Internet Archive and others) when those have nothing. The first list that is about the question counts. A site named in `allowed_domains`, such as youtube.com or github.com, is searched itself.
+- The browser it uses for this says that a program drives it. A page that asks for a proof or a sign-in is left alone for the day, and the next one is asked; a pause a service names is kept, by every session on the machine.
+- When everything refused, the answer says so and what can be tried, not that there were no results. No search takes longer than 90 seconds.
+- `WebFetch` gives program files and pages with listings whole, piece by piece from the start with the place to go on, names the code it left out, and reads pages in older encodings.
+- What the archives bring is ordered by how well title and text fit the question, by whole words; what does not fit comes last.
 
-### Models on servers of your own
-- Some servers hand over what a model thought without a signature, and such thoughts were never given back to it. Now they are, so it can go on from them.
-- A server that refuses them is not sent them again. Anthropic's own service gets only signed ones, as before.
+### Windows
+- Meccha builds and runs natively on Windows 10 and 11 (x86_64), without WSL: the terminal, the agent and its tools, the browser, the daemon with its jobs, updates.
+- Commands run in Git Bash where Git for Windows is installed, else in PowerShell, and the model is told which. `MECCHA_SHELL` chooses another. A stopped command takes everything it started with it.
+- Permissions know drive letters, backslashes, short names, capitals and PowerShell. A path on another computer is not looked at by itself, because Windows would log in there. A protected file is known under a second name (a hard link) too. With PowerShell more commands ask.
+- On Windows Chrome decides itself whether the graphics card draws, as your own Chrome does. A card it distrusts is used only with `MECCHA_BROWSER_GRAPHICS=card`. Forced to it on a machine without a real card, it took up to a second for a picture of a page at rest.
+- Not there yet: `sandbox` mode (it is left out, and commands ask) and voice input.
 
 ## v0.16.0 (2026-12-25)
 

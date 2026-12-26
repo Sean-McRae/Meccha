@@ -83,8 +83,7 @@ jobs:
           # it cannot be started there before upload.
           - { target: x86_64-apple-darwin, os: macos-26-intel, smoke: true, optional: false }
           - { target: aarch64-apple-darwin, os: macos-26-intel, smoke: false, optional: false }
-          # No native Windows build: the terminal, signal and socket code is Unix
-          # only. Windows runs the Linux binary under WSL.
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, smoke: true, optional: false }
     uses: ./.github/workflows/release-platform.yml
     with:
       target: ${{ matrix.target }}

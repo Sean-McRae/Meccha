@@ -24,6 +24,7 @@ image = { version = "=0.25.10", default-features = false, features = ["png", "jp
 indexmap = { version = "=2.7.0", features = ["serde"] }
 libc = "=0.2.192"
 log = "=0.4.35"
+meccha-sys = { path = "../sys" }
 miniz_oxide = "=0.9.1"
 png = "=0.18.1"
 rand = "=0.10.5"

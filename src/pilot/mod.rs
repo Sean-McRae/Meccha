@@ -345,17 +345,11 @@ impl Drive<'_> {
 
     /// `state`: the page, whole.
     async fn state_reply(&self) -> Reply {
-        let mut held = None;
         if let Ok(page) = self.focused().await {
-            held = hold::calm(self.state, &page).await;
             // A page still loading is waited for as after an action.
             Watch::open(self.state, &self.inst, &page).brief().settle(self.state).await;
         }
-        let looked = self.look().await;
-        if let Some(h) = held {
-            h.ease().await;
-        }
-        let (v, body) = match looked {
+        let (v, body) = match self.look().await {
             Ok(x) => x,
             // A dialog in the way, or a page too busy to answer.
             Err(e) => return self.reply(Outcome::failed(e), String::new()),
@@ -458,15 +452,6 @@ impl Drive<'_> {
 
     /// Wait for the page to come to rest and say what is different.
     async fn after(&self, page: &Page, before: Option<Arc<View>>, watch: &mut Watch, outcome: &Outcome, notes: Vec<String>) -> String {
-        let held = hold::calm(self.state, page).await;
-        let out = self.settled(page, before, watch, outcome, notes).await;
-        if let Some(h) = held {
-            h.ease().await;
-        }
-        out
-    }
-
-    async fn settled(&self, page: &Page, before: Option<Arc<View>>, watch: &mut Watch, outcome: &Outcome, notes: Vec<String>) -> String {
         watch.settle(self.state).await;
         let mut same_tab = true;
         if let Ok(now) = self.focused().await {

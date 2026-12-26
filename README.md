@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/single-native-binary-2dd4bf?style=for-the-badge" alt="Single native binary" />
   <img src="https://img.shields.io/badge/local--first-no_telemetry-38bdf8?style=for-the-badge" alt="Local-first, no telemetry" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=for-the-badge" alt="Apache-2.0 license" />
-  <img src="https://img.shields.io/badge/version-v0.17.0-a78bfa?style=for-the-badge" alt="Version 0.17.0" />
+  <img src="https://img.shields.io/badge/version-v0.16.0-a78bfa?style=for-the-badge" alt="Version 0.16.0" />
 </p>
 
 <h1 align="center">Meccha</h1>
@@ -87,6 +87,14 @@ Add a short `mech` shortcut (optional):
 ln -s ~/.cargo/bin/meccha ~/.cargo/bin/mech
 ```
 
+### Windows
+
+Meccha runs natively on Windows 10 and 11 (x86_64); WSL is not needed. To build it, install Rust from [rustup.rs](https://rustup.rs) and the C++ part of the Visual Studio Build Tools, then use the same `cargo` commands; the program is `target\release\meccha.exe`. Or unpack `meccha-<version>-x86_64-pc-windows-msvc.zip` from a release into a folder on your `PATH`.
+
+- Commands run in Git Bash when [Git for Windows](https://git-scm.com/download/win) is installed, else in PowerShell 7 or the Windows PowerShell every machine has. The model is told which. Set `MECCHA_SHELL` to the full path of a `bash.exe`, `pwsh.exe` or `powershell.exe` to choose. With PowerShell, only the plainest commands can be covered by "don't ask again"; the rest ask each time.
+- Settings are in `%APPDATA%\meccha`. Files that hold secrets are readable by you alone.
+- Use Windows Terminal or any terminal that knows ANSI colors.
+
 Update the installed binary:
 
 ```bash
@@ -94,17 +102,17 @@ meccha update            # download and install the latest release (seconds)
 meccha update --source   # build the local checkout instead
 ```
 
-`meccha update` reads the latest GitHub release, downloads the prebuilt archive for this binary's target triple (`meccha-<version>-<target>.tar.gz`), checks its SHA-256 against the published `.sha256` file and GitHub's own asset digest, makes sure the new binary runs (`--version`), and swaps it in atomically, through a `mech` symlink too. If Meccha is already current, it says so after one request. On glibc Linux, the static musl build is the fallback when the glibc build is missing or will not run on an older system.
+`meccha update` reads the latest GitHub release, downloads the prebuilt archive for this binary's target triple (`meccha-<version>-<target>.tar.gz`, `.zip` on Windows), checks its SHA-256 against the published `.sha256` file and GitHub's own asset digest, makes sure the new binary runs (`--version`), and swaps it in atomically, through a `mech` symlink too. If Meccha is already current, it says so after one request. On glibc Linux, the static musl build is the fallback when the glibc build is missing or will not run on an older system.
 
 Unauthenticated GitHub API calls are limited to 60 an hour per IP address. Set `GITHUB_TOKEN` (or `GH_TOKEN`) to raise the limit. The token is only ever sent to `api.github.com` over HTTPS and is never printed. `MECCHA_UPDATE_URL` points the update at another endpoint that answers like GitHub's `releases/latest` API, such as a mirror or a fork.
 
 If there is no build for the platform, the machine is offline, or the rate limit is used up, `meccha update` explains why in one line and suggests `meccha update --source`. That runs `cargo build --release` in the checkout the binary was built from (or in `--source DIR`, or `MECCHA_SOURCE`) and installs the result. It builds the checkout as it is, and prints the branch and commit first, so check out a release tag (`git checkout v0.10.0`) to build a release.
 
-Release binaries come from `.github/workflows/release.yml`, which runs on every pushed `v*` tag (and when a release is published, or by hand for an existing tag). It builds for x86_64 and aarch64 Linux (glibc 2.35+, plus a static x86_64 musl build), and x86_64 and aarch64 macOS (on Windows, run the Linux build under WSL), then uploads each archive and its `.sha256` file to the tag's release. It creates the release if it is missing and never changes existing release notes. To give a release cut from this machine a binary for it before CI finishes:
+Release binaries come from `.github/workflows/release.yml`, which runs on every pushed `v*` tag (and when a release is published, or by hand for an existing tag). It builds for x86_64 and aarch64 Linux (glibc 2.35+, plus a static x86_64 musl build), x86_64 and aarch64 macOS, and x86_64 Windows, then uploads each archive and its `.sha256` file to the tag's release. It creates the release if it is missing and never changes existing release notes. To give a release cut from this machine a binary for it before CI finishes:
 
 ```bash
-git checkout v0.17.0 && cargo build --release
-scripts/upload-release-asset.sh v0.17.0    # needs gh, logged in; the release must exist
+git checkout v0.16.0 && cargo build --release
+scripts/upload-release-asset.sh v0.16.0    # needs gh, logged in; the release must exist
 ```
 
 Run the unit tests:
@@ -1025,7 +1033,7 @@ or `/evolve my-workflow` in the REPL. Meccha sends a compact transcript to the m
 - How many tools load up front depends on the context window: `meccha doctor --model` shows the chosen tier. The rest are listed in `ToolSearch` and load in one step.
 - A plugin installed in a running session gives its skills at once; its tool servers, hooks, commands, agents and language servers are there from the next start. Plugins that come as an npm package or an archive are not fetched yet, and output styles, workflows, themes, channels and monitors of a plugin are not used, nor hooks that are a prompt or an agent, or for events Meccha does not have. What is left out is named when you install. A skill's `allowed-tools` does not spare you a question here, and `context: fork`, `paths` and hooks written into a skill are not followed.
 - Fallback model switching happens once per turn after the primary model's retries fail. SDK-style programmatic custom tool callbacks are not exposed.
-- There is no native Windows build; on Windows, run the Linux binary under WSL. The macOS builds have had no hands-on testing: CI starts the Intel one, and cross-compiles the Apple Silicon one without starting it.
+- On Windows there is no sandbox yet: `sandbox` mode is not offered, and commands ask as in the other modes. Voice input does not work there yet either. The macOS builds have had no hands-on testing: CI starts the Intel one, and cross-compiles the Apple Silicon one without starting it.
 - Subagent transcripts are appended to `transcript.jsonl` under the session directory as they run, so a crashed subagent can be resumed; its in-memory activity trace (the live view) keeps only the recent part.
 
 ## Testing and changes

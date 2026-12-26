@@ -628,14 +628,16 @@ async fn a_closed_browser_is_opened_anew() {
 async fn only_the_folders_own_files_open() {
     let Some(a) = Agent::on(&[("/", "<h1>Web</h1>")]).await else { return };
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = meccha_sys::path::canonicalize(&dir.path()).unwrap();
     let (work, private) = (root.join("work"), root.join("private"));
     std::fs::create_dir_all(&work).unwrap();
     std::fs::create_dir_all(&private).unwrap();
     std::fs::write(private.join("key.html"), "<h1>TOPSECRET</h1>").unwrap();
     std::fs::write(work.join("app.js"), "document.getElementById('o').textContent = 'script ran'").unwrap();
     std::fs::write(work.join("two.html"), "<h1>Second file</h1>").unwrap();
-    std::os::unix::fs::symlink(private.join("key.html"), work.join("link.html")).unwrap();
+    // (Windows lets only some people make links.)
+    let linked = meccha_sys::fs::symlink(&private.join("key.html"), &work.join("link.html"));
+    assert!(linked.is_ok() || cfg!(windows));
     let key = private.join("key.html").display().to_string();
     let page = format!(
         "<h1>My page</h1><p id=o></p><script src=app.js></script><a href=two.html>Two</a><a href='file://{key}'>Outside</a>\
@@ -681,7 +683,8 @@ async fn only_the_folders_own_files_open() {
 // time it happened, and what it did wrong.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn playing_shows_what_happens_over_time() {
-    let game = "<canvas id=c width=600 height=300></canvas><script>let x=40,k=0;onkeydown=e=>{if(e.code=='ArrowRight')k=1;if(e.code=='KeyQ')k=2;if(e.key=='x')throw new Error('no such level')};onkeyup=()=>k=0;const g=c.getContext('2d');(function f(){x+=k*4;g.fillStyle='#fff';g.fillRect(0,0,600,300);g.fillStyle='#c00';g.fillRect(x,100,40,40);requestAnimationFrame(f)})()</script>";
+    // As far in a second on a screen of 60 pictures a second as on one of 144.
+    let game = "<canvas id=c width=600 height=300></canvas><script>let x=40,k=0,p;onkeydown=e=>{if(e.code=='ArrowRight')k=1;if(e.code=='KeyQ')k=2;if(e.key=='x')throw new Error('no such level')};onkeyup=()=>k=0;const g=c.getContext('2d');(function f(t){x+=k*.24*(t-(p??t)||0);p=t;g.fillStyle='#fff';g.fillRect(0,0,600,300);g.fillStyle='#c00';g.fillRect(x,100,40,40);requestAnimationFrame(f)})()</script>";
     let Some(a) = Agent::on(&[("/", game), ("/still", "<p>Nothing here</p>")]).await else { return };
     a.go("/").await;
     let r = a.call("play", json!({"steps": [{"action": "wait", "seconds": 0.3}, {"action": "key_hold", "key": "ArrowRight", "seconds": 0.8}, {"action": "key_press", "key": "x"}]})).await;
@@ -840,26 +843,5 @@ async fn code_that_waits_for_the_clock_does_not_hang_a_page_at_rest() {
     }
     let out = a.js("[n > 20, back]").await;
     assert!(out.contains("[true,0]") || out.contains("[true, 0]"), "timers went on and the clock never went back: {out}");
-    a.stop().await;
-}
-
-// A page whose every frame takes long is not read between its frames: it
-// draws one, stands still until it is read, and goes on.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_page_that_draws_slowly_is_read_between_few_frames() {
-    let slow = "<button>Dive 0</button><script>let n=0;requestAnimationFrame(function f(){const e=performance.now()+400;while(performance.now()<e);document.querySelector('button').textContent='Dive '+ ++n;requestAnimationFrame(f)})</script>";
-    let Some(a) = Agent::on(&[("/", slow)]).await else { return };
-    a.go("/").await;
-    let read = async || -> i64 {
-        let out = a.ok("state", json!({})).await;
-        out.split("Dive ").nth(1).and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next()).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{out}"))
-    };
-    let mut seen = vec![read().await];
-    for _ in 0..3 {
-        seen.push(read().await);
-    }
-    assert!(seen[3] - seen[0] <= 9, "frames at each reading: {seen:?}");
-    a.ok("wait", json!({"seconds": 4})).await;
-    assert!(read().await - seen[3] >= 5, "it goes on");
     a.stop().await;
 }

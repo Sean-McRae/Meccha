@@ -1032,8 +1032,8 @@ async fn a_moving_page_looked_at_again_shows_the_same_moment() {
     let d = Daemon::start(&chrome, BTreeMap::new()).await;
     let work = tempfile::tempdir().unwrap();
     let file = work.path().join("index.html");
-    let url = format!("file://{}", file.display());
-    let root = std::fs::canonicalize(work.path()).unwrap();
+    let url = format!("file://{}{}", if cfg!(windows) { "/" } else { "" }, meccha_sys::path::shown(&file));
+    let root = meccha_sys::path::canonicalize(work.path()).unwrap();
     meccha_browser::net::files::allow(&d.state, Arc::new(move |p| p.starts_with(&root)));
     let look = async |page: String, wait: u64, q: &[(&str, &str)]| {
         std::fs::write(&file, page).unwrap();
@@ -1059,6 +1059,14 @@ async fn a_moving_page_looked_at_again_shows_the_same_moment() {
     let own = "const k=new Worker(URL.createObjectURL(new Blob(['setInterval(()=>postMessage(1),20)'])));k.onmessage=()=>{};";
     let own = look(restless("#3c3", own), 300, &[]).await;
     assert!(own.get("at").is_none() && own["moves"].as_str().is_some_and(|s| s.contains("by itself")) && path_in(&own).contains("-moving"), "{own}");
+    // Nor when it needs longer to start than the way to the moment takes.
+    let late = "const k=new Worker(URL.createObjectURL(new Blob(['const e=performance.now()+200;while(performance.now()<e);setInterval(()=>postMessage(1),20)'])));k.onmessage=()=>{};";
+    let late = look(restless("#3c3", late), 300, &[("at", "0.3")]).await;
+    assert!(late.get("at").is_none() && late.get("moves").is_some(), "{late}");
+    // A worker that says nothing by itself keeps no time.
+    let silent = "const k=new Worker(URL.createObjectURL(new Blob(['onmessage=()=>postMessage(1)'])));";
+    let silent = look(restless("#3c3", silent), 300, &[("at", "0.3")]).await;
+    assert!(silent["at"].as_str().is_some_and(|s| s.contains("clock held")), "{silent}");
     // Neither is one that is too slow to say what it does: no moment, no number.
     let slow = "(function g(){const e=performance.now()+5000;while(performance.now()<e);requestAnimationFrame(g)})()";
     let slow = look(restless("#3c3", slow), 0, &[]).await;

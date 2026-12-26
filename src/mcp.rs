@@ -680,7 +680,7 @@ async fn connect_server_unboxed(
             .command
             .as_deref()
             .ok_or_else(|| anyhow!("no command configured for stdio MCP server"))?;
-        let mut process = Command::new(command);
+        let mut process = Command::new(meccha_sys::path::to_start(command));
         // A clean environment: the basics, the server's own `env`, and
         // what `passEnv` names; never the user's tokens by default (V8).
         process

@@ -132,7 +132,7 @@ async fn find_file_input_near_element(ctx: &ActionCtx, node: &EnhancedNode) -> O
 /// browser-use: Tools.upload_file
 async fn upload_file(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let index = p["index"].as_i64().unwrap_or(0);
-    let mut path = p["path"].as_str().unwrap_or_default().to_string();
+    let mut path = meccha_sys::path::spelled(p["path"].as_str().unwrap_or_default());
     if !net::downloads::upload_path_available(&path, &ctx.available_file_paths, &downloaded_files(ctx)) {
         // browser_session.is_local and a FileSystem with a dir.
         let resolved = with_fs(ctx, |fs| {
@@ -141,8 +141,8 @@ async fn upload_file(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionR
         });
         match resolved {
             Some((file_path, dir)) => {
-                let real = std::fs::canonicalize(&file_path).unwrap_or_else(|_| file_path.clone());
-                let real_dir = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+                let real = meccha_sys::path::canonicalize(&file_path).unwrap_or_else(|_| file_path.clone());
+                let real_dir = meccha_sys::path::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
                 if !(real == real_dir || real.starts_with(&real_dir)) {
                     return Ok(ActionResult {
                         error: Some(format!(

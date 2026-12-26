@@ -64,6 +64,8 @@ pub fn checkout_clean(repo: &Path, commit: &str, dest: &Path) -> Result<String> 
     }
     std::fs::create_dir_all(dest)?;
     let archive = Command::new("git")
+        // Git for Windows would write other line endings than were committed.
+        .args(if cfg!(windows) { &["-c", "core.autocrlf=false"][..] } else { &[] })
         .args(["archive", "--format=tar", commit])
         .current_dir(repo)
         .stdin(Stdio::null())
@@ -85,6 +87,9 @@ pub fn checkout_clean(repo: &Path, commit: &str, dest: &Path) -> Result<String> 
         bail!("unpacking {commit}: {}", String::from_utf8_lossy(&done.stderr).trim());
     }
     git(dest, &["init", "-q"])?;
+    if cfg!(windows) {
+        git(dest, &["config", "core.autocrlf", "false"])?;
+    }
     commit_all(dest, "bench: task base")
 }
 
@@ -122,6 +127,15 @@ pub(crate) fn short_id() -> String {
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::path::Path;
+
+    /// Whether to skip a test whose project is checked with `make`.
+    pub fn no_make() -> bool {
+        let none = meccha_sys::path::find_program("make").is_none();
+        if none {
+            eprintln!("skipping: no make");
+        }
+        none
+    }
 
     /// A git repository with `files`, committed.
     pub fn repo(dir: &Path, files: &[(&str, &str)]) -> String {

@@ -297,9 +297,6 @@
         "protocol": "anthropic"
       },
       "profile": {
-        "reasoning": {
-          "replay_unsigned": true
-        },
         "effort": {
           "steps": "medium",
           "levels": {
@@ -337,7 +334,6 @@
           "context_window": 200000
         },
         "reasoning": {
-          "replay_unsigned": false,
           "replay": "all"
         },
         "sampling": {

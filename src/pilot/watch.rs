@@ -572,15 +572,6 @@ const OBSERVE_JS: &str = r#"((quiet, max, first) => new Promise((done) => {
 }))"#;
 
 async fn observe(page: &Page, quiet_ms: u64, max: Duration, first: bool) -> Option<bool> {
-    match observed(page, quiet_ms, max, first).await {
-        // Too busy to say so, with drawing most likely: it is still there,
-        // and the time to wait for it is over.
-        Err(e) if e.is_timeout() => Some(true),
-        r => r.ok().flatten(),
-    }
-}
-
-async fn observed(page: &Page, quiet_ms: u64, max: Duration, first: bool) -> crate::browser::error::Result<Option<bool>> {
     let expr = format!("{OBSERVE_JS}({quiet_ms},{},{first})", max.as_millis());
     let world = page
         .send_timeout(
@@ -588,13 +579,14 @@ async fn observed(page: &Page, quiet_ms: u64, max: Duration, first: bool) -> cra
             json!({"frameId": page.target_id(), "worldName": "meccha"}),
             Duration::from_secs(2),
         )
-        .await?;
+        .await
+        .ok()?;
     let opts = EvalOptions {
         context_id: world.get("executionContextId").and_then(Value::as_i64),
         timeout: Some(max + Duration::from_secs(1)),
         ..EvalOptions::default()
     };
-    Ok(page.evaluate_with(&expr, opts).await?.as_bool())
+    page.evaluate_with(&expr, opts).await.ok().and_then(|v| v.as_bool())
 }
 
 /// Until nothing has changed the document for `quiet_ms` (at most `max`).

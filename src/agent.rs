@@ -248,7 +248,7 @@ fn edited_file(name: &str, input: &Value, cwd: &Path, mission: &harness::Mission
     let raw = input.get("file_path").or_else(|| input.get("notebook_path")).and_then(Value::as_str)?;
     let path = crate::evidence::resolve_path(cwd, raw);
     let shown = crate::theme::display_path(&path.to_string_lossy(), cwd);
-    let relative = path.strip_prefix(cwd).unwrap_or(&path).to_string_lossy().to_string();
+    let relative = meccha_sys::path::shown(path.strip_prefix(cwd).unwrap_or(&path));
     let named_by_check = !relative.is_empty()
         && mission.criteria.iter().filter_map(|c| c.check.as_deref()).any(|check| check.contains(relative.as_str()));
     let kind = if named_by_check { Some("criteria") } else { crate::evidence::protected_kind(Path::new(&relative)) };
@@ -598,7 +598,7 @@ fn kept_part(dir: &std::path::Path, tool: &str, raw: &str) -> Option<String> {
         None => "take them from that file with Bash".to_string(),
     };
     let not = path.map_or_else(|| "were NOT run".to_string(), |p| format!("were NOT written to {p}"));
-    Some(format!(" The {lines} whole lines of `{argument}` that had arrived {not}; they are kept in {}, and the last are:\n{}\nTo use them, {place} and add the rest with Edit, instead of writing it all again.", to.display(), last.into_iter().rev().collect::<Vec<_>>().join("\n")))
+    Some(format!(" The {lines} whole lines of `{argument}` that had arrived {not}; they are kept in {}, and the last are:\n{}\nTo use them, {place} and add the rest with Edit, instead of writing it all again.", meccha_sys::path::shown(&to), last.into_iter().rev().collect::<Vec<_>>().join("\n")))
 }
 
 /// The result for a tool call that was not run because its arguments were
@@ -5824,7 +5824,7 @@ fn subagent_system_prompt(
     }
     prompt.push_str("\n\n# Subagent context\n");
     prompt.push_str(&format!("- Assigned task: {description}\n"));
-    prompt.push_str(&format!("- Working directory: {}\n", runtime.cwd.display()));
+    prompt.push_str(&format!("- Working directory: {}\n", meccha_sys::path::shown(&runtime.cwd)));
     prompt.push_str("- You have a fresh context. You cannot ask the user questions; make reasonable assumptions and state them in your report.\n");
     prompt.push_str("- Return a distilled final report: what you found or changed, exact file paths, commands/tests run and their results, and unresolved issues.\n");
     prompt.push_str("- Match effort to the assignment: a lookup takes a few calls; a large audit or implementation takes as long as it needs. Work through big assignments completely and do not stop early or return a partial report because the work is large; context is compacted automatically.\n");
@@ -5853,7 +5853,7 @@ fn subagent_system_prompt(
                 prompt.push_str(&format!(
                     "\n\n# Preloaded skill: {}\nBase directory: {}\n\n{}\n",
                     skill.name,
-                    skill.base_dir.display(),
+                    meccha_sys::path::shown(&skill.base_dir),
                     crate::skill_text::unopened(skill).trim()
                 ));
             }
@@ -5872,7 +5872,7 @@ fn subagent_system_prompt(
         let memory_path = agent_memory_path(&runtime.cwd, &def.name);
         prompt.push_str(&format!(
             "\n\n# Persistent memory for this agent type\nMemory file: {}\n",
-            memory_path.display()
+            meccha_sys::path::shown(&memory_path)
         ));
         if let Ok(text) = std::fs::read_to_string(&memory_path) {
             if !text.trim().is_empty() {
@@ -7043,6 +7043,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_reviewer_sees_the_commands_that_worked() {
+        let (cwd, here) = if cfg!(windows) { ("C:\\w", "C:/w") } else { ("/w", "/w") };
         let call = |id: &str, command: &str| Block::ToolUse {
             id: id.into(),
             name: "Bash".into(),
@@ -7052,10 +7053,10 @@ pub(crate) mod tests {
         let messages = vec![
             Message { role: "assistant".into(), content: vec![call("a", "python -c 'x'"), call("b", "PYTHONPATH=src python3 -m pytest -q")], said: None },
             Message { role: "user".into(), content: vec![result("a", true), result("b", false)], said: None },
-            Message { role: "assistant".into(), content: vec![call("c", "git diff"), call("d", "cd /w && PYTHONPATH=src python3 -m pytest -q")], said: None },
+            Message { role: "assistant".into(), content: vec![call("c", "git diff"), call("d", &format!("cd {here} && PYTHONPATH=src python3 -m pytest -q"))], said: None },
             Message { role: "user".into(), content: vec![result("c", false), result("d", false)], said: None },
         ];
-        assert_eq!(succeeded_commands(&messages, Path::new("/w")), vec!["git diff", "PYTHONPATH=src python3 -m pytest -q"]);
+        assert_eq!(succeeded_commands(&messages, Path::new(cwd)), vec!["git diff", "PYTHONPATH=src python3 -m pytest -q"]);
     }
 
     /// A main agent talking to a mock model server.
@@ -7249,7 +7250,9 @@ pub(crate) mod tests {
         });
         let (plan, prompt) = crate::models::session::fit(agent.runtime.plan.profile.clone(), 8_000, 1.0, &real, &crate::tools::builtin_tool_defs(), &crate::tools::registry::ToolSettings::default().resolve("test"));
         assert_eq!(plan.tier.name(), "minimal");
-        assert!(plan.tier.prefix_tokens <= 8_000 / 4, "{:?}", plan.tier.measured);
+        // A temporary folder has a longer name on Windows, twice in the text.
+        let longer = if cfg!(windows) { 40 } else { 0 };
+        assert!(plan.tier.prefix_tokens <= 8_000 / 4 + longer, "{:?}", plan.tier.measured);
         assert!(prompt.contains("# How to work") && !prompt.contains("# Durable memory"));
     }
 
@@ -7933,10 +7936,10 @@ pub(crate) mod tests {
         std::fs::write(&file, "x = 1\n").unwrap();
         let markup = format!(
             "Fixing it.\n<tool_call>\n<function=Edit>\n<parameter=file_path>\n{}\n</parameter>\n<parameter=old_string>\nx = 1\n</parameter>\n<parameter=new_string>\nwith p:\n    x = 2\n</parameter>\n</function>\n</tool_call>",
-            file.display()
+            meccha_sys::path::shown(&file)
         );
         let server = MockServer::start(vec![
-            Reply::Tool { name: "Read".into(), input: json!({"file_path": file.display().to_string()}) },
+            Reply::Tool { name: "Read".into(), input: json!({"file_path": meccha_sys::path::shown(&file)}) },
             Reply::Text(markup),
             Reply::Text("done".into()),
         ])
@@ -8043,7 +8046,7 @@ pub(crate) mod tests {
     async fn a_call_cut_off_by_the_output_limit_is_never_run() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("big.py");
-        let partial = format!("{{\"file_path\": \"{}\", \"content\": \"{}class TestBasics(", target.display(), "class A:\\n    pass\\n".repeat(30));
+        let partial = format!("{{\"file_path\": \"{}\", \"content\": \"{}class TestBasics(", meccha_sys::path::shown(&target), "class A:\\n    pass\\n".repeat(30));
         let server = MockServer::start(vec![
             Reply::CutOffTool { name: "Write".into(), partial_json: partial },
             Reply::Text("ok, writing it in parts".into()),
@@ -8479,11 +8482,7 @@ pub(crate) mod tests {
     async fn reasoning_that_is_not_sent_neither_fills_nor_shrinks_the_window() {
         let dir = tempfile::tempdir().unwrap();
         let server = MockServer::start(vec![Reply::Text("fine".into())]).await;
-        let mut agent = agent_with(dir.path(), &server.url, 100_000, |rt| {
-            let mut config = rt.provider.config.clone();
-            config.profile = Some(json!({"reasoning": {"replay_unsigned": false}}));
-            rt.provider = ProviderClient::new(config).unwrap();
-        });
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
         agent.messages = (0..12)
             .flat_map(|i| {
                 let thinking = Block::Thinking { thinking: "weighing it up ".repeat(4_000), signature: None, field: None, raw: None };

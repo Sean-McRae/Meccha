@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 libc = "=0.2.192"
+meccha-sys = { path = "../sys" }
 reqwest = { version = "=0.12.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 ring = { version = "=0.17.14", default-features = false }
 # Runs the speech model's ONNX files on the CPU, in plain Rust.

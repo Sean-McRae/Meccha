@@ -495,24 +495,22 @@ impl std::fmt::Debug for BrowserInstance {
 }
 
 /// Held by the start under way.
-#[cfg(unix)]
 static STARTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Chrome's answer to the first command. On a busy machine it may take
 /// minutes, and it comes: a browser that lives and works is waited for. Its
 /// end closes the connection, which ends the wait at once. One that lives
 /// but has not worked for ten times `patience` is stuck.
-#[cfg(unix)]
 async fn first_answer(cdp: &CdpClient, pid: u32, patience: Duration) -> std::result::Result<Value, String> {
     const LONG: Duration = Duration::from_secs(7 * 24 * 3600);
     let answer = cdp.send_timeout("Browser.getVersion", Value::Null, None, LONG);
     tokio::pin!(answer);
-    let (mut worked, mut since) = (launch::work_of(pid), Instant::now());
+    let (mut worked, mut since) = (meccha_sys::clock::cpu_of(pid as i32), Instant::now());
     loop {
         match tokio::time::timeout(patience.min(Duration::from_secs(5)), &mut answer).await {
             Ok(r) => return r.map_err(|e| e.to_string()),
             Err(_) => {
-                let now = launch::work_of(pid);
+                let now = meccha_sys::clock::cpu_of(pid as i32);
                 if now != worked {
                     (worked, since) = (now, Instant::now());
                 } else if since.elapsed() >= patience * 10 {
@@ -525,12 +523,10 @@ async fn first_answer(cdp: &CdpClient, pid: u32, patience: Duration) -> std::res
 
 impl BrowserInstance {
     /// Find Chrome, start it, connect, and set up target tracking.
-    #[cfg(unix)]
     pub async fn launch(config: &LaunchConfig, hooks_: Vec<AttachHook>) -> Result<Arc<Self>> {
         Self::launch_with_hooks(config, Arc::new(Mutex::new(hooks_))).await
     }
 
-    #[cfg(unix)]
     async fn launch_with_hooks(config: &LaunchConfig, hooks: Hooks) -> Result<Arc<Self>> {
         let chrome = launch::find_chrome(config.chrome_path.as_deref())?;
         let headless = launch::resolve_headless(config.headless, |k| std::env::var(k).ok());
@@ -568,7 +564,7 @@ impl BrowserInstance {
             Ok(s) => s,
             Err(e) => {
                 if profile.owned {
-                    let _ = std::fs::remove_dir_all(&profile.path);
+                    let _ = meccha_sys::fs::remove_dir_all(&profile.path);
                 }
                 return Err(e);
             }
@@ -812,18 +808,6 @@ impl BrowserInstance {
         Ok(first)
     }
 
-    #[cfg(not(unix))]
-    pub async fn launch(_config: &LaunchConfig, _hooks: Vec<AttachHook>) -> Result<Arc<Self>> {
-        Err(BrowserError::Launch(
-            "the native browser needs a Unix-like system (pipe transport)".into(),
-        ))
-    }
-
-    #[cfg(not(unix))]
-    async fn launch_with_hooks(config: &LaunchConfig, _hooks: Hooks) -> Result<Arc<Self>> {
-        Self::launch(config, Vec::new()).await
-    }
-
     /// The connection, for anything this module does not wrap.
     pub fn cdp(&self) -> &CdpClient {
         &self.cdp
@@ -1050,7 +1034,7 @@ impl BrowserInstance {
         });
         launch::unregister_spawned(self.pid);
         if self.profile.owned {
-            let _ = std::fs::remove_dir_all(&self.profile.path);
+            let _ = meccha_sys::fs::remove_dir_all(&self.profile.path);
         }
         Ok(())
     }
@@ -1089,7 +1073,7 @@ impl Drop for BrowserInstance {
         self.cdp.close("the browser was dropped");
         launch::unregister_spawned(self.pid);
         if self.profile.owned {
-            let _ = std::fs::remove_dir_all(&self.profile.path);
+            let _ = meccha_sys::fs::remove_dir_all(&self.profile.path);
         }
     }
 }

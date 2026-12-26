@@ -108,7 +108,7 @@ pub fn read_document(ctx: &ToolContext, path: &Path, bytes: &[u8], input: &Value
 fn pdftotext(path: &Path, page: usize) -> Option<String> {
     let exe = super::sandbox::which("pdftotext")?;
     let out = std::process::Command::new(exe).args(["-layout", "-q", "-f", &page.to_string(), "-l", &page.to_string()]).arg(path).arg("-").output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string()).filter(|text| !text.is_empty())
 }
 
 fn pdf_page_count(path: &Path) -> Option<usize> {
@@ -140,7 +140,7 @@ fn read_pdf(ctx: &ToolContext, path: &Path, bytes: &[u8], input: &Value) -> Tool
     let Some(count) = count else {
         return match crate::research::pdf::extract_text(bytes) {
             Some(text) => ToolOutcome::ok(format!("PDF {shown} (page boundaries not found; whole text):\n{}", text)),
-            None => ToolOutcome::err(format!("No text could be read from PDF {shown}. It may be scanned or use custom font encodings; installing poppler-utils (pdftotext, pdftoppm) lets Read handle it.")),
+            None => ToolOutcome::err(format!("No text could be read from PDF {shown}. It may be scanned or use custom font encodings; installing Poppler (pdftotext, pdftoppm) lets Read handle it.")),
         };
     };
     let wanted = match input.get("pages").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {

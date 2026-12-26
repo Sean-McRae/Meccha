@@ -76,7 +76,6 @@ pub async fn wake(state: &Arc<DaemonState>) -> Option<f64> {
     };
     let _ = going.await;
     let (gone, waiting) = serde_json::from_value::<(f64, f64)>(say(&page, 0).await?).ok()?;
-    super::hold::draws(state, &target, waiting > 0.0);
     let mut been = rests.been.lock().unwrap();
     been.push((target, still::epoch_ms(), gone));
     if been.len() > 1000 {

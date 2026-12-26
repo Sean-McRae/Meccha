@@ -92,39 +92,8 @@ pub struct BootDeadline {
 /// the machine sleeps, when the system can tell. Without one, timed waits use
 /// the wall clock alone.
 pub fn boot_clock() -> Option<(String, u64)> {
-    let id = boot_id().filter(|id| !id.is_empty())?;
-    // Linux's CLOCK_MONOTONIC stops during suspend, macOS's does not.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: clock_gettime writes into the timespec we own.
-    if unsafe { libc::clock_gettime(CLOCK, &mut ts) } != 0 {
-        return None;
-    }
-    Some((id, ts.tv_sec.max(0) as u64))
-}
-
-#[cfg(target_os = "macos")]
-fn boot_id() -> Option<String> {
-    let mut buf = [0u8; 64];
-    let mut len = buf.len();
-    // SAFETY: the name is NUL-terminated, and sysctlbyname writes at most
-    // `len` bytes into the buffer we own.
-    let rc = unsafe {
-        libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0)
-    };
-    if rc != 0 {
-        return None;
-    }
-    let text = buf[..len.min(buf.len())].split(|b| *b == 0).next()?;
-    Some(String::from_utf8_lossy(text).trim().to_string())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn boot_id() -> Option<String> {
-    Some(std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?.trim().to_string())
+    let id = meccha_sys::clock::boot_id().filter(|id| !id.is_empty())?;
+    Some((id, meccha_sys::clock::since_boot()?.as_secs()))
 }
 
 impl BootDeadline {
@@ -459,7 +428,7 @@ pub fn check(wait: &mut Wait, env: &CheckEnv) -> Option<String> {
                 state => Some(format!(
                     "Job {job} {} · log {}\nLast lines:\n{}",
                     state.label(),
-                    record.log.display(),
+                    meccha_sys::path::shown(&record.log),
                     log_tail(&record.log, 20)
                 )),
             }
@@ -536,16 +505,16 @@ fn tail_bytes(path: &Path, max: u64) -> Vec<u8> {
 /// Run a check command with a time limit; its own process group, stopped
 /// when it overruns.
 pub fn run_check_command(command: &str, cwd: &Path) -> (Option<i32>, String) {
-    use std::os::unix::process::CommandExt as _;
+    use meccha_sys::proc::SpawnGroup as _;
     let out_path = std::env::temp_dir().join(format!("meccha-check-{}.out", uuid::Uuid::new_v4().simple()));
     let Ok(out) = std::fs::File::create(&out_path) else { return (None, String::new()) };
     let err = out.try_clone().ok();
-    let mut cmd = std::process::Command::new("bash");
-    cmd.arg("-lc").arg(command).current_dir(cwd).stdin(std::process::Stdio::null()).stdout(out).process_group(0);
+    let mut cmd = meccha_sys::shell::command(&meccha_sys::shell::run(command));
+    cmd.current_dir(cwd).stdin(std::process::Stdio::null()).stdout(out);
     if let Some(err) = err {
         cmd.stderr(err);
     }
-    let Ok(mut child) = cmd.spawn() else {
+    let Ok(mut child) = cmd.spawn_group() else {
         let _ = std::fs::remove_file(&out_path);
         return (None, String::new());
     };
@@ -780,7 +749,7 @@ mod tests {
     fn command_conditions_poll_with_success_or_change() {
         let dir = tempfile::tempdir().unwrap();
         let flag = dir.path().join("ci");
-        let cmd = format!("test -f {}", flag.display());
+        let cmd = format!("test -f {}", meccha_sys::path::shown(&flag));
         let mut wait = wait_on(Condition::Command { command: cmd, until: Until::Success, every_secs: 10, baseline: None });
         assert!(check(&mut wait, &env(dir.path(), Utc::now())).is_none());
         assert!(!due(&wait, Utc::now().timestamp()));
@@ -789,7 +758,7 @@ mod tests {
         let status = dir.path().join("status");
         std::fs::write(&status, "queued").unwrap();
         let mut change = wait_on(Condition::Command {
-            command: format!("cat {}", status.display()),
+            command: format!("cat {}", meccha_sys::path::shown(&status)),
             until: Until::Change,
             every_secs: 10,
             baseline: None,

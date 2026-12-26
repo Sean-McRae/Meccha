@@ -190,22 +190,22 @@ impl std::fmt::Display for Undone {
         let mut lines: Vec<String> = Vec::new();
         for step in &self.steps {
             lines.push(match step {
-                Reverted::Restored(p) => format!("Restored {}", p.display()),
-                Reverted::Removed(p) => format!("Removed newly created file {}", p.display()),
-                Reverted::Gone(p) => format!("Nothing to restore for {}", p.display()),
+                Reverted::Restored(p) => format!("Restored {}", meccha_sys::path::shown(p)),
+                Reverted::Removed(p) => format!("Removed newly created file {}", meccha_sys::path::shown(p)),
+                Reverted::Gone(p) => format!("Nothing to restore for {}", meccha_sys::path::shown(p)),
                 Reverted::Kept(_) | Reverted::Lost(..) => continue,
             });
         }
         for path in self.kept() {
-            lines.push(format!("Left alone {}: it changed after Meccha's edit (by the user or another program), so undoing would lose that change", path.display()));
+            lines.push(format!("Left alone {}: it changed after Meccha's edit (by the user or another program), so undoing would lose that change", meccha_sys::path::shown(&path)));
         }
         for (path, why) in self.lost() {
             lines.push(format!("Not brought back: {}: {why}", path.display()));
         }
         match self.copies.as_slice() {
             [] => {}
-            [(path, copy)] => lines.push(format!("The replaced contents of {} are kept in {}", path.display(), copy.display())),
-            many => lines.push(format!("The replaced contents of {} files are kept in {}", many.len(), self.copies_dir().display())),
+            [(path, copy)] => lines.push(format!("The replaced contents of {} are kept in {}", meccha_sys::path::shown(&path), meccha_sys::path::shown(&copy))),
+            many => lines.push(format!("The replaced contents of {} files are kept in {}", many.len(), meccha_sys::path::shown(&self.copies_dir()))),
         }
         match lines.len() {
             0 => write!(f, "No file checkpoints to undo."),
@@ -1026,7 +1026,7 @@ fn revert_checkpoints(ctx: &ToolContext, count: usize, force: bool) -> anyhow::R
                     done.steps.push(step);
                 }
                 Err(err) => {
-                    failed = Some(err.context(format!("cannot restore {}", list[index].path.display())));
+                    failed = Some(err.context(format!("cannot restore {}", meccha_sys::path::shown(&list[index].path))));
                     break;
                 }
             }
@@ -1061,7 +1061,7 @@ pub fn list_checkpoints(ctx: &ToolContext) -> String {
         lines.push(format!(
             "- #{} {} ({})",
             index + 1,
-            checkpoint.path.display(),
+            meccha_sys::path::shown(&checkpoint.path),
             if checkpoint.lost.is_some() { "cannot be brought back" } else if checkpoint.existed { "restore previous" } else { "remove created" }
         ));
     }
@@ -1145,7 +1145,7 @@ pub fn list_background_tasks(state: &AppState) -> String {
             task.id,
             status,
             task.command,
-            task.output_path.display()
+            meccha_sys::path::shown(&task.output_path)
         ));
     }
     lines.join("\n")
@@ -1793,7 +1793,7 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             "[… {} of new output skipped; showing the last {}. The whole log is {}: Grep it, Read it with offset/limit, or `tail -n 200` it …]\n{new_text}",
             human_bytes(skipped),
             human_bytes(total - offset.min(total) - skipped),
-            task.output_path.display()
+            meccha_sys::path::shown(&task.output_path)
         )
     } else {
         new_text
@@ -1809,7 +1809,7 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         "Task {id} [{status} · {elapsed} elapsed · {} output]\nCommand: {}\nOutput file: {}\n\nNew output:\n{body}{hint}",
         human_bytes(total),
         task.command,
-        task.output_path.display()
+        meccha_sys::path::shown(&task.output_path)
     ))
 }
 
@@ -1974,7 +1974,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "Bash",
-            "Execute a shell command with bash in the working directory. Returns stdout, stderr, and exit code. Use for builds, tests, git, and other terminal work. A command that takes long goes on in the background by itself and you are told when it ends; meanwhile work on, or wait with BashOutput. For what never ends (servers) or is known to be long set run_in_background=true. TaskStop stops either.",
+            &format!("{} Returns stdout, stderr, and exit code. Use for builds, tests, git, and other terminal work. A command that takes long goes on in the background by itself and you are told when it ends; meanwhile work on, or wait with BashOutput. For what never ends (servers) or is known to be long set run_in_background=true. TaskStop stops either.", meccha_sys::shell::tool_text()),
             json!({
                 "type": "object",
                 "properties": {

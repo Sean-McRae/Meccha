@@ -13,6 +13,7 @@
 //! is, no segment writes a file through a redirection, and no segment sets
 //! environment variables.
 
+use meccha_sys::shell as sys;
 use std::path::Path;
 
 pub(crate) mod reach;
@@ -139,6 +140,7 @@ pub fn bind_variables(segments: &[Segment]) -> Vec<Segment> {
 /// starts, read even when later parts use constructs [`parse`] refuses
 /// (a here-doc after `cd x &&`). `None` when the command is one segment.
 fn leading_segment(command: &str) -> Option<(Segment, usize)> {
+    sys::readable(command)?;
     let mut parser = Parser::new(command);
     parser.first_only = true;
     let mut segments = parser.run();
@@ -154,9 +156,11 @@ fn leading_segment(command: &str) -> Option<(Segment, usize)> {
 /// still read as well as it can be: a guard that looks for harm must see
 /// `{ rm -rf x; }`, one that lets a command run must not trust it.
 pub(crate) fn read_all(command: &str) -> (Vec<Segment>, bool) {
-    let mut parser = Parser::new(command);
-    let segments = parser.run();
-    (segments, parser.followed)
+    let known = sys::readable(command);
+    let mut parser = Parser::new(known.as_deref().unwrap_or(command));
+    let mut segments = parser.run();
+    segments.iter_mut().for_each(|segment| sys::as_known(&mut segment.words));
+    (segments, known.is_some() && parser.followed)
 }
 
 /// A piece of a word, as the shell reads it.
@@ -1791,6 +1795,11 @@ pub fn loose_words(command: &str) -> Vec<String> {
         .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`' | '{' | '}' | '<' | '>'))
         .map(|w| w.trim_matches(|c| matches!(c, '"' | '\'' | '$' | '\\')).to_string())
         .filter(|w| !w.is_empty())
+        .map(|mut w| {
+            // Any of them may be the program.
+            sys::as_known(std::slice::from_mut(&mut w));
+            w
+        })
         .collect()
 }
 
@@ -1828,7 +1837,7 @@ fn same_dir(raw: &str, cwd: &Path) -> bool {
     if a == b {
         return true;
     }
-    match (std::fs::canonicalize(&a), std::fs::canonicalize(&b)) {
+    match (meccha_sys::path::canonicalize(&a), meccha_sys::path::canonicalize(&b)) {
         (Ok(x), Ok(y)) => x == y,
         _ => false,
     }
@@ -1838,7 +1847,7 @@ fn same_dir(raw: &str, cwd: &Path) -> bool {
 /// `src/a.rs`, `/repo` → `.`) wherever they appear as a whole path in
 /// `text`, quoted or not.
 pub fn relativize_paths(text: &str, cwd: &Path) -> String {
-    let root = cwd.to_string_lossy().trim_end_matches('/').to_string();
+    let root = meccha_sys::path::shown(cwd).trim_end_matches('/').to_string();
     if root.len() < 2 {
         return text.to_string();
     }
