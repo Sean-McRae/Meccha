@@ -644,7 +644,8 @@ pub fn settings(ctx: &ToolContext) -> &ToolSettings {
     &ctx.runtime.loaded.settings.tools
 }
 
-fn catalog_line(def: &ToolDef) -> String {
+/// What a tool is for, in a line.
+pub(crate) fn catalog_line(def: &ToolDef) -> String {
     if let Some(tool) = find(&def.name) {
         return tool.summary.to_string();
     }

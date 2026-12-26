@@ -29,7 +29,7 @@
 use crate::agent::AgentEvent;
 use crate::originals::{self, Shown};
 use crate::models::{CallOptions, Effort};
-use crate::provider::{Block, ChatRequest, Delta, Message};
+use crate::provider::{Block, ChatRequest, Delta, Message, ToolDef};
 use crate::tools::{ToolContext, ToolOutcome};
 use futures_util::future::{join_all, BoxFuture};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -87,8 +87,8 @@ Reply with only JSON, in this order:
 const CRAFT: &str = "Somebody is about to do the request below. You are the expert in its field. Before the work starts, you say what the best at it do that an ordinary attempt does not. You know this: answer right away, the work itself comes later.
 
 Reply with only JSON:
-{\"supplies\": [{\"what\": \"what it is\", \"search\": \"where it is\", \"run\": \"\", \"get\": \"\"}], \"methods\": [{\"gives\": \"what the person will notice\", \"method\": \"its name in the field\", \"search\": \"a few search words for how it is done\"}]}
-- \"supplies\": what whoever does this best has open in front of them before starting. For something made: the program or instrument it is really made with (one that people of the trade use, that costs nothing and that the maker can drive without a screen), never a finished piece to put in: the work is made from nothing, by the maker. It is the maker's tool and says nothing about what the person receives. \"run\": the command that starts it, if it is a program, else \"\"; \"get\": how to have it for nothing in a folder of one's own, without rights over the machine. And what they keep looking at while making it: drawings with measures, photographs of the real thing from every side, recordings to listen to. For something found out, decided, solved or repaired: the records, standards, measurements and test cases nobody serious works without. Each with a search for the place that has it, for whatever will be looked at closest first. Only what this very request needs; [] where a pen would do. At most 4.
+{\"supplies\": [{\"what\": \"what it is\", \"search\": \"where it is\", \"have\": \"\", \"run\": \"\", \"get\": \"\"}], \"methods\": [{\"gives\": \"what the person will notice\", \"method\": \"its name in the field\", \"search\": \"a few search words for how it is done\"}]}
+- \"supplies\": what whoever does this best has open in front of them before starting. For something made: the program or instrument it is really made with (one that people of the trade use, that costs nothing and that the maker can drive without a screen), never a finished piece to put in: the work is made from nothing, by the maker. It is the maker's tool and says nothing about what the person receives. \"have\": where one of the maker's own tools in <at_hand> is such an instrument and does this as well, its name there, else \"\"; one that only writes or runs what the maker thinks up (files, code, commands) is none. With one of their own nothing is fetched, and \"what\" only says what it is needed for. \"run\": the command that starts it, if it is a program, else \"\"; \"get\": how to have it for nothing in a folder of one's own, without rights over the machine. And what they keep looking at while making it: drawings with measures, photographs of the real thing from every side, recordings to listen to. For something found out, decided, solved or repaired: the records, standards, measurements and test cases nobody serious works without. Each with a search for the place that has it, for whatever will be looked at closest first. Only what this very request needs; [] where a pen would do. At most 4.
 - \"methods\": when something is to be made, solved or found out that an ordinary attempt would do only passably: what sets the best results of this kind apart, the most telling first: as many as make a difference that shows, a few for something small, a dozen for something large. The person says what they want to get or feel, and mostly does not know what brings it about; you do. \"gives\": the difference it makes, in plain words. \"method\": the exact name that people who do this for a living use for what produces it: something that can be carried out, never a quality (professional, clean, stunning, thorough name nothing anybody can do). \"search\": how it is done with the means this work will use. Begin with whoever will use the result: who they are, on what device, when and how they open it, what they do with it first. Unless they said otherwise, what they get opens with a click where they are, with nothing to install, type or know. Then cover each part of it: what an ordinary attempt would leave out, fake or get wrong there, and what cures that. Do not forget the hardest part, and how the result is proved right. Else [].
 - Keep each entry to one line. {\"methods\": [], \"supplies\": []} for questions with a plain answer, fixes, renames, small edits and talk. Never private details in a search: no paths, keys, personal names of private people, or the person's own data.";
 
@@ -270,11 +270,43 @@ fn way(value: &Value) -> Option<String> {
     (search.chars().count() > 5).then_some(search)
 }
 
+/// A reply without what was thought on the way to it.
+fn after_thought(reply: &str) -> &str {
+    reply.rsplit_once("</think>").map_or(reply, |(_, r)| r)
+}
+
+/// Every entry of a reply that has something under `key`, wherever it stands.
+/// Models slip with the brackets around a list (one too many, the form begun
+/// anew in the middle of it), or in one entry: the others are as good as ever.
+fn entries(reply: &str, key: &str) -> Vec<Value> {
+    let (mut rest, mut out) = (after_thought(reply), Vec::new());
+    while let Some(at) = rest.find('{') {
+        rest = &rest[at..];
+        let mut read = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+        match read.next() {
+            Some(Ok(value)) if value[key].is_string() => {
+                rest = &rest[read.byte_offset()..];
+                out.push(value);
+            }
+            // Something around the entries, or one that is broken.
+            _ => rest = &rest[1..],
+        }
+    }
+    out
+}
+
 /// The JSON object in a reply, without what was thought on the way to it.
 pub(crate) fn object(reply: &str) -> Option<Value> {
-    let after = reply.rsplit_once("</think>").map_or(reply, |(_, r)| r);
+    let after = after_thought(reply);
     let (start, end) = after.find('{').zip(after.rfind('}')).filter(|(s, e)| s < e)?;
-    serde_json::from_str::<Value>(&after[start..=end]).ok().or_else(|| Some(unfinished(&after[start..])?.0)).filter(Value::is_object)
+    serde_json::from_str::<Value>(&after[start..=end]).ok().or_else(|| Some(unfinished(&after[start..])?.0)).or_else(|| one_of(&after[start..])).filter(Value::is_object)
+}
+
+/// An answer given in several objects, one after the other, as one.
+fn one_of(text: &str) -> Option<Value> {
+    let parts: Vec<Value> = serde_json::Deserializer::from_str(text).into_iter::<Value>().map_while(Result::ok).collect();
+    let parts: Vec<_> = parts.into_iter().filter_map(|p| match p { Value::Object(o) => Some(o), _ => None }).collect();
+    (!parts.is_empty()).then(|| Value::Object(parts.into_iter().flatten().collect()))
 }
 
 /// What an answer still being written already says to look at: an entry
@@ -363,6 +395,8 @@ async fn asked(ctx: &ToolContext, mut request: ChatRequest, heard: Option<&Unbou
             if object(&text).is_some() {
                 return Ok(Some(text));
             }
+            // Still broken the second time, it may hold good entries.
+            last = Ok(Some(text).filter(|t| !t.trim().is_empty()));
         }
         request.max_tokens *= 2;
         options = CallOptions::default();
@@ -382,17 +416,42 @@ struct Method {
 /// A person describes what they want; what brings it about has a name they
 /// need not know. The model mostly does, once it is asked.
 fn methods(reply: &str) -> Vec<Method> {
-    named(reply, "methods", "method", 24)
+    named(&entries(reply, "method"), "method", 24)
+}
+
+/// Characters for the list of the maker's own tools.
+const HANDS: usize = 8_000;
+
+/// The tools this session really has, each in a line, for a question that
+/// asks what is still missing. With very many each says less, and none is
+/// left out.
+fn own_tools(tools: &[ToolDef]) -> String {
+    let lines: Vec<(&str, String)> = tools.iter().map(|t| (t.name.as_str(), crate::tools::registry::catalog_line(t).split_whitespace().collect::<Vec<_>>().join(" "))).collect();
+    let names: usize = lines.iter().map(|(name, _)| name.chars().count() + 6).sum();
+    let whole = names + lines.iter().map(|(_, says)| says.chars().count()).sum::<usize>();
+    let each = if whole <= HANDS { usize::MAX } else { HANDS.saturating_sub(names) / lines.len().max(1) };
+    let list: String = lines.iter().map(|(name, says)| match says.chars().count() {
+        _ if each < 12 => format!("- {name}\n"),
+        n if n <= each => format!("- {name} — {says}\n"),
+        _ => format!("- {name} — {}…\n", says.chars().take(each - 1).collect::<String>().trim_end()),
+    }).collect();
+    format!("<at_hand>\nThe maker's own tools, ready now:\n{list}</at_hand>\n")
 }
 
 /// What the best take ready instead of making it from nothing, and what is
-/// known about having it here.
-fn supplies(reply: &str) -> Vec<(Method, String)> {
-    let all = object(reply).unwrap_or_default();
+/// known about having it here. What a tool of the session does is not looked
+/// for elsewhere.
+fn supplies(reply: &str, tools: &[ToolDef]) -> Vec<(Method, String)> {
+    let all = entries(reply, "what");
     let text = |item: &Value, k: &str| item[k].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>();
-    named(reply, "supplies", "what", 6).into_iter().map(|m| {
-        let item = all["supplies"].as_array().into_iter().flatten().find(|i| text(i, "what").eq_ignore_ascii_case(&m.name)).cloned().unwrap_or_default();
-        let here = at_hand(&text(&item, "run"), &text(&item, "get"));
+    named(&all, "what", 6).into_iter().map(|mut m| {
+        let item = all.iter().find(|i| text(i, "what").eq_ignore_ascii_case(&m.name)).cloned().unwrap_or_default();
+        let (have, run) = (text(&item, "have"), text(&item, "run"));
+        if let Some(own) = tools.iter().find(|t| t.name.eq_ignore_ascii_case(&have) || t.name == run) {
+            m.search.clear();
+            return (m, format!("\n  You have it: your tool {}", own.name));
+        }
+        let here = at_hand(&run, &text(&item, "get"));
         (m, here)
     }).collect()
 }
@@ -405,15 +464,16 @@ fn at_hand(run: &str, get: &str) -> String {
         return String::new();
     }
     match crate::tools::sandbox::which(program) {
-        Some(path) => format!("\n  Here: {}", meccha_sys::path::shown(path)),
-        None if get.is_empty() => format!("\n  The command {program} was not found here. If it can be had for nothing in a folder of the person's, get it before the first draft."),
-        None => format!("\n  The command {program} was not found here. Before the first draft, not after it: {get}"),
+        // Of a program that starts others it says nothing about those.
+        Some(path) => format!("\n  The command {program} is here: {}", meccha_sys::path::shown(path)),
+        None if get.is_empty() => format!("\n  The command {program} was not found here. If it can be had for nothing in a folder of the person's, get it before the first draft; if not, go on without it."),
+        None => format!("\n  The command {program} was not found here. Before the first draft, not after it: {get}. Where that does not work, go on without it."),
     }
 }
 
-fn named(reply: &str, list: &str, called: &str, most: usize) -> Vec<Method> {
+fn named(entries: &[Value], called: &str, most: usize) -> Vec<Method> {
     let mut out: Vec<Method> = Vec::new();
-    for item in object(reply).unwrap_or_default()[list].as_array().into_iter().flatten() {
+    for item in entries {
         let text = |k: &str| item[k].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>();
         let (gives, name, search) = (text("gives"), text(called), text("search"));
         if name.is_empty() || matches!(name.to_lowercase().as_str(), "its name in the field" | "none" | "n/a") || name == "what it is" || out.iter().any(|m| m.name.eq_ignore_ascii_case(&name)) {
@@ -432,7 +492,7 @@ const METHOD_TEXT: usize = 900;
 const IN_HAND: usize = 2;
 
 const APART: &str = "What sets the best of this kind apart, by the names the field uses. Worked out for this request, which need not have named any of it. Take what serves it, leave what does not, add what is missing; read up on one before you build on it, and see that the result really has it. This list was made before there was a result. Once there is one, go on the same way: look at it as the expert who sees it for the first time, say what is wrong with it first, name the method that cures that, do it, look again.\n";
-const TAKEN: &str = "What the best at this work with and look at, with where a search says it is. Use the real instrument for the parts people look at closest: a shape, a surface or a sound made in the program the trade makes it with has a finish that code written by hand, out of plain shapes, does not reach. See what is on this machine first; Plugins finds what drives a program well. What is missing and free belongs into a folder of the person's before the first draft: with a lesser means the whole work stays lesser. These are your tools; what the person gets is something else, and opens for them with a click. Look at the real thing from every side and measure it while making yours. Unless the person asked for ready-made parts, what is delivered is made here, from nothing.\n";
+const TAKEN: &str = "What the best at this work with and look at, with where a search says it is. Use the real instrument for the parts people look at closest: a shape, a surface or a sound made in the program the trade makes it with has a finish that code written by hand, out of plain shapes, does not reach. Your own tools come first, then what is on this machine; Plugins finds what drives a program well. What is missing, free and does more than these belongs into a folder of the person's before the first draft: with a lesser means the whole work stays lesser. These are your tools; what the person gets is something else, and opens for them with a click. Look at the real thing from every side and measure it while making yours. Unless the person asked for ready-made parts, what is delivered is made here, from nothing.\n";
 
 fn by_name(list: &[Method], found: impl Fn(usize) -> String) -> String {
     let line = |(i, m): (usize, &Method)| format!("- {}{}{}", m.name, if m.gives.is_empty() { String::new() } else { format!(": {}", m.gives) }, found(i));
@@ -571,7 +631,7 @@ fn own(ctx: &ToolContext, prompt: &str, recent: &[Message]) -> crate::discreet::
 /// What sets the best apart, and what they take ready.
 async fn expert(ctx: &ToolContext, request: ChatRequest, board: &Board, [apart, taken]: [Best<'_>; 2]) {
     let Some(reply) = answered(ctx, request.clone(), None).await else { return };
-    let (methods, supplies) = (methods(&reply), supplies(&reply));
+    let (methods, supplies) = (methods(&reply), supplies(&reply, &board.tools));
     let more = lacking(ctx, request, methods.clone(), board);
     tokio::join!(craft(ctx, methods, board, apart), supplied(ctx, supplies, taken), more);
 }
@@ -1063,6 +1123,8 @@ struct Board {
     whole: usize,
     /// What earlier looks found, in the order the side question lists it.
     kept: Vec<PathBuf>,
+    /// What the maker has in this session.
+    tools: Vec<ToolDef>,
     began: Instant,
     since: SystemTime,
 }
@@ -1237,6 +1299,14 @@ struct Begun {
 
 type Work<'a> = FuturesUnordered<BoxFuture<'a, ()>>;
 
+/// The request was found hard: told so, nobody takes it for a small repair
+/// again, for which nothing is named.
+fn settled(request: &mut ChatRequest) {
+    if let Some(Block::Text { text }) = request.messages.last_mut().and_then(|m| m.content.last_mut()) {
+        *text = text.replacen("</context>\n<request>", "Settled already: an ordinary attempt at this would come out only passable.\n</context>\n<request>", 1);
+    }
+}
+
 /// Begin what the answer names and nobody has begun. `whole`: it is finished.
 fn begin<'a>(ctx: &'a ToolContext, board: &'a Board, prompt: &'a str, value: &Value, whole: bool, begun: &mut Begun, work: &Work<'a>) {
     // Whose it is comes first: nothing is looked for before that is known.
@@ -1273,7 +1343,8 @@ fn begin<'a>(ctx: &'a ToolContext, board: &'a Board, prompt: &'a str, value: &Va
         }
     }
     if wanted {
-        if let Some(request) = begun.method.take() {
+        if let Some(mut request) = begun.method.take() {
+            settled(&mut request);
             work.push(Box::pin(expert(ctx, request, board, board.names())));
         }
     }
@@ -1335,7 +1406,8 @@ impl Drop for Looking {
 
 /// Begin to look at what `prompt` rests on; `None` where there is nothing to
 /// ask about.
-pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], window: usize) -> Option<Looking> {
+/// `tools` are those the maker has in this session.
+pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], window: usize, tools: Vec<ToolDef>) -> Option<Looking> {
     use crate::polish::{skip_reason, PolishKind, Skip};
     if matches!(skip_reason(prompt, PolishKind::Prompt), Some(Skip::Empty | Skip::Command | Skip::Reply)) {
         return None;
@@ -1343,7 +1415,10 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], w
     // Where a search would have to ask, the model asks when it needs one.
     let web = matches!(ctx.permissions.check("WebSearch", &json!({"query": "x"})), crate::permissions::Decision::Allow);
     *ctx.state.own.lock().unwrap() = Some(own(ctx, prompt, recent));
-    let (mut what, method) = (question(ctx, model, SYSTEM, prompt, recent), question(ctx, model, CRAFT, prompt, recent));
+    let (mut what, mut method) = (question(ctx, model, SYSTEM, prompt, recent), question(ctx, model, CRAFT, prompt, recent));
+    if let Some(Block::Text { text }) = method.messages.last_mut().and_then(|m| m.content.last_mut()) {
+        text.insert_str(0, &own_tools(&tools));
+    }
     let (kept, names): (Vec<PathBuf>, Vec<String>) = originals::kept(&ctx.config_dir).into_iter().unzip();
     if !kept.is_empty() {
         let list: Vec<String> = names.iter().enumerate().map(|(i, n)| format!("{}. {n}", i + 1)).collect();
@@ -1361,6 +1436,7 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], w
         // more than is read before starting: three thousand tokens.
         whole: (window * 4 / 10).clamp(3_000, 12_000),
         kept,
+        tools,
         began: Instant::now(),
         since: SystemTime::now(),
     });
@@ -1562,9 +1638,28 @@ pub(crate) mod tests {
     #[test]
     fn an_answer_cut_off_keeps_its_whole_entries() {
         let cut = r#"{"supplies": [{"what": "a \"real\" {thing}", "search": "where"}], "methods": [{"gives": "x", "method": "one", "search": "how"}, {"gives": "y", "method": "tw"#;
-        assert_eq!(supplies(cut)[0].0.name, "a \"real\" {thing}");
+        assert_eq!(supplies(cut, &[])[0].0.name, "a \"real\" {thing}");
         assert_eq!(methods(cut).iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["one"]);
         assert!(object("{\"supplies\": [{\"what\"").is_none());
+    }
+
+    /// Slips of the brackets as models made them, in 7 of 171 recorded
+    /// answers: the methods, or all of it, were lost.
+    #[test]
+    fn a_slip_of_the_brackets_loses_no_good_entry() {
+        let [a, b] = [r#"{"what": "a kiln", "search": "k"}"#, r#"{"what": "photographs", "search": "p"}"#];
+        let how = r#"{"gives": "x", "method": "one", "search": "h"}, {"gives": "y", "method": "two", "search": "h"}"#;
+        for reply in [
+            format!(r#"{{"supplies": [{a}, {{"supplies": [{b}], "methods": [{how}]}}"#),
+            format!(r#"{{"supplies": [{a}, {b}]}}\n\n{{"methods": [{how}]}}"#),
+            format!(r#"{{"supplies": [{a}, {b}]], "methods": [{how}]}}"#),
+            format!(r#"{{"supplies": [{a}, {b}, {{"what": "a "bent" thing"}}], "methods": [{{"gives": "z", "method": }}, {how}]}}"#),
+        ] {
+            let taken: Vec<String> = supplies(&reply, &[]).into_iter().map(|(m, _)| m.name).collect();
+            assert_eq!((taken.join(" "), methods(&reply).iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(" ")), ("a kiln photographs".to_string(), "one two".to_string()), "{reply}");
+            // Only one that is broken inside an entry is asked for again.
+            assert_eq!(object(&reply).is_some(), !reply.contains("bent"), "{reply}");
+        }
     }
 
     #[test]
@@ -1572,7 +1667,7 @@ pub(crate) mod tests {
         let got = methods(r#"{"look": [], "methods": [{"gives": "counts without listing", "method": "transfer matrix", "search": "transfer matrix tilings"}, {"method": "Transfer Matrix"}, {"gives": "x"}, {"gives": "what the person will notice", "method": "its name in the field"}, {"method": "Burnside's lemma"}]}"#);
         assert_eq!(got.len(), 2, "{got:?}");
         assert_eq!((got[0].gives.as_str(), got[0].search.as_str(), got[1].name.as_str()), ("counts without listing", "transfer matrix tilings", "Burnside's lemma"));
-        let taken = supplies(r#"{"supplies": [{"what": "scanned stone", "search": "stone scans free"}, {"what": "what it is", "search": "where it is"}]}"#);
+        let taken = supplies(r#"{"supplies": [{"what": "scanned stone", "search": "stone scans free"}, {"what": "what it is", "search": "where it is"}]}"#, &[]);
         assert!(taken.len() == 1 && taken[0].0.name == "scanned stone" && taken[0].0.search == "stone scans free");
         assert!(methods("{\"look\": []}").is_empty() && methods("no").is_empty() && methods("{\"methods\": \"x\"}").is_empty());
     }
@@ -1632,7 +1727,7 @@ pub(crate) mod tests {
         // The test runtime has no server: a question would fail, slowly.
         let ctx = crate::tools::tests::test_context(dir.path());
         for prompt in ["yes", "/help", ""] {
-            assert!(start(&ctx, "m", prompt, &[], 200_000).is_none());
+            assert!(start(&ctx, "m", prompt, &[], 200_000, Vec::new()).is_none());
         }
     }
 
@@ -1781,7 +1876,7 @@ pub(crate) mod tests {
             }
         }));
         let ctx = ctx_at(dir.path(), &server.url);
-        let mut look = start(&ctx, "test", "a paper lamp in a hall", &[], 200_000).unwrap();
+        let mut look = start(&ctx, "test", "a paper lamp in a hall", &[], 200_000, Vec::new()).unwrap();
         look.board.until(|s| s.named).await;
         let answered = began.elapsed();
         let mut text = told(&look.opening(&None).await);
@@ -1832,11 +1927,39 @@ pub(crate) mod tests {
 
     #[test]
     fn a_means_that_is_missing_is_said_with_the_way_to_get_it() {
-        let all = supplies(r#"{"supplies": [{"what": "a shell", "search": "s", "run": "sh -c x", "get": "y"}, {"what": "none"}, {"what": "a kiln", "run": "no-such-kiln-7", "get": "unpack it in ~/kiln"}, {"what": "photographs", "search": "p", "run": ""}, {"what": "odd", "run": "../x;y"}]}"#);
+        let all = supplies(r#"{"supplies": [{"what": "a shell", "search": "s", "run": "sh -c x", "get": "y"}, {"what": "none"}, {"what": "a kiln", "run": "no-such-kiln-7", "get": "unpack it in ~/kiln"}, {"what": "photographs", "search": "p", "run": ""}, {"what": "odd", "run": "../x;y"}]}"#, &[]);
         let of = |name: &str| all.iter().find(|(m, _)| m.name == name).unwrap().1.clone();
-        assert!(of("a shell").contains("Here: ") && of("a shell").contains('/'), "{all:?}");
-        assert!(of("a kiln").contains("no-such-kiln-7 was not found here") && of("a kiln").ends_with("unpack it in ~/kiln"), "{all:?}");
+        assert!(of("a shell").contains("sh is here: ") && of("a shell").contains('/'), "{all:?}");
+        assert!(of("a kiln").contains("no-such-kiln-7 was not found here") && of("a kiln").contains("unpack it in ~/kiln"), "{all:?}");
         assert_eq!((of("photographs"), of("odd"), all.len()), (String::new(), String::new(), 4));
+    }
+
+    fn tool(name: &str, says: &str) -> ToolDef {
+        ToolDef::new(name, says, json!({"type": "object"}))
+    }
+
+    /// The question once named a browser to fetch, beside the browser the
+    /// maker had: it did not know of it.
+    #[test]
+    fn what_a_tool_of_the_session_does_is_not_fetched() {
+        let tools = [tool("mcp__shop__Kiln", "Fires clay."), tool("Loom", "Weaves.")];
+        let all = supplies(r#"{"supplies": [{"what": "a kiln", "search": "kilns", "have": "MCP__shop__kiln", "run": "no-such-kiln-7", "get": "build one"}, {"what": "a loom", "search": "looms", "run": "Loom"}, {"what": "a wheel", "search": "wheels", "have": "Wheel", "run": "no-such-wheel-7"}]}"#, &tools);
+        assert_eq!((all[0].1.as_str(), all[0].0.search.as_str()), ("\n  You have it: your tool mcp__shop__Kiln", ""));
+        assert_eq!((all[1].1.as_str(), all[1].0.search.as_str()), ("\n  You have it: your tool Loom", ""));
+        // One it only believes to have is looked for as before.
+        assert!(all[2].1.contains("no-such-wheel-7 was not found here") && all[2].0.search == "wheels", "{all:?}");
+    }
+
+    #[test]
+    fn every_tool_is_in_the_list_however_many_there_are() {
+        let few = own_tools(&[tool("Loom", "Weaves\n  cloth. And more.")]);
+        assert!(few.contains("- Loom — Weaves cloth.\n"), "{few}");
+        for count in [150, 900] {
+            let many: Vec<ToolDef> = (0..count).map(|n| tool(&format!("mcp__shop__t{n}"), &"cloth ".repeat(40))).collect();
+            let list = own_tools(&many);
+            assert!((0..count).all(|n| list.contains(&format!("- mcp__shop__t{n}{}", if count == 150 { " — cloth" } else { "\n" }))), "{list}");
+            assert!(list.chars().count() < HANDS.max(count * 24) + 100, "{}", list.chars().count());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1865,7 +1988,7 @@ pub(crate) mod tests {
         let ctx = ctx_at(dir.path(), &server.url);
         let set: Vec<Shown> = (1..5).map(|n| put(&dir.path().join("then"), &format!("0{n}-lamp{n}.png"), &scene(300 + n, 200, n), "https://a.example/lamps")).collect();
         originals::keep(&ctx.config_dir, "all paper lamps of a museum", &set).unwrap();
-        let mut look = start(&ctx, "test", "a glowing thing of paper for my table", &[], 200_000).unwrap();
+        let mut look = start(&ctx, "test", "a glowing thing of paper for my table", &[], 200_000, Vec::new()).unwrap();
         look.board.until(State::settled).await;
         let mut text = told(&look.opening(&None).await);
         while let Some(more) = look.news(&None, "") {
@@ -1897,7 +2020,7 @@ pub(crate) mod tests {
             let seen = left.clone();
             set_web(dir.path(), Arc::new(move |_, input| { seen.lock().unwrap().push(input.to_string().to_lowercase()); Some(Box::pin(async { ToolOutcome::err("nothing") })) }));
             let ctx = ctx_at(dir.path(), &server.url);
-            let look = start(&ctx, "test", "what do i answer mr okafor and them", &[], 200_000).unwrap();
+            let look = start(&ctx, "test", "what do i answer mr okafor and them", &[], 200_000, Vec::new()).unwrap();
             tokio::time::timeout(Duration::from_secs(20), look.board.until(|s| s.over)).await.unwrap();
             let left = left.lock().unwrap().clone();
             assert_eq!(!left.is_empty(), general, "{left:?}");
@@ -1933,7 +2056,7 @@ pub(crate) mod tests {
             Some(Box::pin(async move { ToolOutcome { output, is_error: false, image: None } }))
         }));
         let ctx = ctx_at(dir, &server.url);
-        let look = start(&ctx, "test", "a paper lamp for a hall", &[], 200_000).unwrap();
+        let look = start(&ctx, "test", "a paper lamp for a hall", &[], 200_000, vec![tool("mcp__shop__Kiln", "Fires clay.")]).unwrap();
         (server, ctx, look)
     }
 
@@ -1956,6 +2079,9 @@ pub(crate) mod tests {
         assert!(at("- lamination work: it glows") < at("- scarf joint: no seam shows") && !text.contains("- Ribbing"), "{text}");
         let asked = asked_more(&server);
         assert_eq!(asked.len(), 1);
+        let first = server.bodies.lock().unwrap().iter().find(|b| asks(b) == "method").unwrap()["messages"].to_string();
+        assert!(first.contains("mcp__shop__Kiln — Fires clay."), "it is told what the maker has: {first}");
+        assert!(first.contains("only passable.\\n</context>"), "and what is settled: {first}");
         let user = asked[0]["messages"].to_string();
         assert!(user.contains("a paper lamp for a hall") && user.contains("- papercut work"), "{user}");
 

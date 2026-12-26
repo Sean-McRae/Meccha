@@ -3782,7 +3782,7 @@ impl Agent {
                 if let Some(files) = crate::first_look::handed(&self.tool_context(), prompt).await {
                     user_message.content.push(Block::Text { text: files });
                 }
-                if let Some(mut look) = crate::first_look::start(&self.tool_context(), &self.model, prompt, &self.messages, self.window()) {
+                if let Some(mut look) = crate::first_look::start(&self.tool_context(), &self.model, prompt, &self.messages, self.window(), self.definitions(false)) {
                     look.asked_as(request);
                     early = self.begin_early(&user_message);
                     let (reach, standing) = (self.runtime.provider.reach.clone(), Standing::default());
