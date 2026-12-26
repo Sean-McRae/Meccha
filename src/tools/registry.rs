@@ -191,6 +191,16 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         },
     },
     ExtTool {
+        name: "Parts",
+        summary: "make the parts of a larger piece of work at the same time, each judged by somebody who did not make it",
+        def: crate::parts::tool_def,
+        run: crate::parts::tool,
+        access: |_| Access::Like("Agent".into(), json!({"subagent_type": "general-purpose", "description": "make parts"})),
+        parallel: false,
+        opt_in: false,
+        label: |i| ("Parts".into(), i["parts"].as_array().into_iter().flatten().filter_map(|p| p["name"].as_str()).collect::<Vec<_>>().join(", ")),
+    },
+    ExtTool {
         name: "Worktree",
         summary: "list, diff, merge or discard the git worktrees of isolated subagents (Agent isolation=worktree)",
         def: super::worktree::worktree_tool_def,
@@ -569,8 +579,9 @@ fn tier_name(raw: &str) -> Option<String> {
 /// Never deferred: without them nothing else can be found or used.
 const ALWAYS: &[&str] = &["ToolSearch", "Read", "Bash"];
 /// Extension tools every model has at hand from the start, whatever its
-/// window: they are how it sees and measures its work.
-const AT_HAND: &[&str] = &["Compare"];
+/// window: they are how it sees and measures its work, and how a large one
+/// is shared out.
+const AT_HAND: &[&str] = &["Compare", "Parts"];
 
 /// A resolved profile: answers "is this tool offered", what the user or a
 /// model table chose, and (with the session's tier) "is it deferred".

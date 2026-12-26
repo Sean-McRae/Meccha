@@ -1278,10 +1278,12 @@ impl ProviderClient {
             };
             let attempt = Attempt { gone, ..Attempt::default() };
             let started = std::time::Instant::now();
+            let in_line = crate::swarm::in_line(&self.config.base_url, matches!(opts.lane, Lane::Main | Lane::Agent)).await;
             let result = match self.config.protocol {
                 Protocol::Anthropic => self.stream_anthropic(req, opts, &attempt, &wrapped).await,
                 Protocol::Openai => self.stream_openai(req, opts, &attempt, &wrapped).await,
             };
+            drop(in_line);
             for part in inline.lock().unwrap().finish() {
                 on_delta(part);
             }
