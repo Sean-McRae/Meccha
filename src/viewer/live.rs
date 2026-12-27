@@ -231,10 +231,13 @@ impl LiveView {
             let budget = room.min((rows * 2 / 5).max(3)).max(2);
             let selected = if self.focus { self.selected.clone() } else { Some(Target::Agent(self.id.clone())) };
             let layout = panel::layout(&agents, finished, budget, width, selected.as_ref(), self.focus, color);
+            self.targets = layout.all;
             panel_rows.push(String::new());
             panel_targets.push(None);
             panel_rows.extend(layout.rows);
             panel_targets.extend(layout.targets);
+        } else {
+            self.targets.clear();
         }
         // Live rows give way first, keeping their bottom (the status line).
         let fixed = composer.len() + panel_rows.len();
@@ -270,7 +273,6 @@ impl LiveView {
             .enumerate()
             .filter_map(|(i, t)| t.clone().map(|t| (panel_top + i, t)))
             .collect();
-        self.targets = panel_targets.into_iter().flatten().collect();
         if self.focus && self.targets.len() <= 1 {
             self.focus = false;
         }
@@ -330,7 +332,7 @@ impl LiveView {
     /// The composer footer's left side, in the main composer's words.
     fn hint(&self, running: bool, queued: usize, has_panel: bool, ending: Option<&Ending>, width: usize) -> String {
         let parts: Vec<&str> = if self.focus {
-            vec!["↑↓ select", "enter to view", "esc to go back"]
+            vec!["arrows select", "enter to view", "esc to go back"]
         } else if self.armed() {
             vec!["Press ctrl+c again to stop this agent"]
         } else if self.stop_requested && running {
@@ -424,6 +426,9 @@ impl LiveView {
                     self.focus_panel();
                 }
             }
+            // On the last line of a draft, ↓ has no line to move to: it
+            // opens the agent panel and keeps the draft for later.
+            Key::Down if self.editor.at_last_line() => self.focus_panel(),
             Key::PageUp => self.scroll += self.page.saturating_sub(1).max(1),
             Key::PageDown => self.scroll = self.scroll.saturating_sub(self.page.saturating_sub(1).max(1)),
             Key::Home if empty => self.scroll = usize::MAX,
@@ -497,14 +502,14 @@ impl LiveView {
 
     fn panel_key(&mut self, key: Key) -> Action {
         match key {
-            Key::Up => self.step(-1),
-            Key::Down => self.step(1),
-            Key::Enter | Key::Right => {
+            Key::Up | Key::Left => self.step(-1),
+            Key::Down | Key::Right => self.step(1),
+            Key::Enter => {
                 if let Some(target) = self.selected.clone() {
                     return self.open(target);
                 }
             }
-            Key::Esc | Key::Left => self.focus = false,
+            Key::Esc => self.focus = false,
             Key::Mouse { button, row, press, .. } => return self.mouse(button, row, press),
             Key::CursorPos { .. } | Key::Unknown => {}
             other => {
@@ -645,6 +650,28 @@ mod tests {
         view.save_draft();
         let again = LiveView::new(&rec, false, std::path::Path::new("/"));
         assert_eq!(again.editor.text, "half a thought");
+    }
+
+    #[test]
+    fn panel_arrows_select_and_enter_opens_the_other_agent() {
+        crate::panel::publish_agents(None);
+        let a = record("panel-nav-a", "running");
+        let b = record("panel-nav-b", "running");
+        let records = vec![a.clone(), b.clone()];
+        let mut view = LiveView::new(&a, false, std::path::Path::new("/"));
+        view.frame(&records, 80, 30, false);
+        view.handle(Key::Down);
+        assert!(view.focus, "down from the composer enters the panel");
+        assert_eq!(view.selected, Some(Target::Agent(a.id.clone())));
+        // Both horizontal and vertical arrows move the selection.
+        view.handle(Key::Right);
+        assert_eq!(view.selected, Some(Target::Agent(b.id.clone())));
+        view.handle(Key::Left);
+        assert_eq!(view.selected, Some(Target::Agent(a.id.clone())));
+        view.handle(Key::Down);
+        assert_eq!(view.handle(Key::Enter), Action::Open(b.id.clone()));
+        view.handle(Key::Esc);
+        assert!(!view.focus);
     }
 
     #[test]

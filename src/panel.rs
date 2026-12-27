@@ -91,6 +91,9 @@ pub enum Target {
 pub struct Layout {
     pub rows: Vec<String>,
     pub targets: Vec<Option<Target>>,
+    /// Every selectable target, including agents hidden behind the summary
+    /// row: the keyboard can select one and bring it on screen.
+    pub all: Vec<Target>,
 }
 
 // ── Names and activity ──────────────────────────────────────────────────────
@@ -385,11 +388,13 @@ pub fn layout_with_peek(
     if agents.is_empty() {
         return out;
     }
+    let order = tree_order(agents);
+    out.all.push(Target::Main);
+    out.all.extend(order.iter().map(|(i, _)| Target::Agent(agents[*i].id.clone())));
     let peek_len = peek.map(|(_, rows)| rows.len()).unwrap_or(0);
     let budget = budget.max(2);
     let peek_len = peek_len.min(budget.saturating_sub(2));
     let budget = budget - peek_len;
-    let order = tree_order(agents);
     // Rows for agents: everything but `main`; one more goes to the summary
     // when not everyone fits.
     let room = budget - 1;
@@ -644,7 +649,8 @@ struct Nav {
     /// Focus is in the panel (not the composer).
     focused: bool,
     selected: Option<Target>,
-    /// Selectable targets in display order, as last drawn.
+    /// Every selectable target in display order, including agents hidden
+    /// behind the summary row.
     targets: Vec<Target>,
     /// (index in the rows below the prompt, target) of the drawn panel rows.
     lines: Vec<(usize, Target)>,
@@ -672,8 +678,15 @@ fn with_nav<R>(f: impl FnOnce(&mut Nav) -> R) -> R {
 /// region's rows). An empty list means no panel is shown: focus returns to
 /// the composer.
 pub fn publish(lines: Vec<(usize, Target)>) {
+    publish_with(lines, Vec::new());
+}
+
+/// [`publish`] with the full list of selectable targets (`Layout::all`), so
+/// arrow keys can reach an agent the panel had hidden behind its summary
+/// row; the layout then brings the selected agent on screen.
+pub fn publish_with(lines: Vec<(usize, Target)>, all: Vec<Target>) {
     let unfocus = with_nav(|nav| {
-        nav.targets = lines.iter().map(|(_, t)| t.clone()).collect();
+        nav.targets = if all.is_empty() { lines.iter().map(|(_, t)| t.clone()).collect() } else { all };
         nav.lines = lines;
         // Only `main` left: nothing to browse.
         if nav.targets.len() <= 1 {
@@ -1420,6 +1433,26 @@ mod tests {
         assert_eq!(cursor_report(30), Some(Target::Agent("a".into())));
         publish(Vec::new());
         assert!(!has_agents());
+    }
+
+    #[test]
+    fn hidden_agents_can_be_selected_and_come_into_view() {
+        let mut agents = Vec::new();
+        for i in 0..20 {
+            agents.push(agent(&format!("hid{i}"), &format!("Task number {i}"), Phase::Queued(i + 1)));
+        }
+        let l = layout(&agents, 0, 5, 80, None, false, false);
+        assert_eq!(l.all.len(), 21, "main plus every agent, shown or hidden");
+        assert!(l.targets.iter().flatten().count() < l.all.len(), "some agents are behind the summary");
+        let lines = l.targets.into_iter().enumerate().filter_map(|(i, t)| Some((i, t?))).collect();
+        publish_with(lines, l.all.clone());
+        assert!(focus());
+        assert!(step(19));
+        assert_eq!(selected(), Some(Target::Agent("hid19".into())));
+        let l = layout(&agents, 0, 5, 80, selected().as_ref(), true, false);
+        let plain = plain(&l);
+        assert!(plain.iter().any(|r| r.starts_with("❯") && r.contains("19")), "{plain:#?}");
+        publish(Vec::new());
     }
 
     #[test]

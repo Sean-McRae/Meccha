@@ -2,6 +2,15 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.19.6 (2026-12-27)
+
+### Agents
+- The agent panel is fully usable from the keyboard. ↓ on the last line of a draft opens the panel and keeps the draft, all four arrow keys move the selection, Enter (or a click) opens the selected agent's live session, and Esc returns to the composer. Agents hidden behind the panel's summary row can now be selected too, and the panel scrolls them into view. Before, ← and → left or opened the panel instead of moving, and hidden agents could not be reached.
+
+### Swarms
+- No ceiling of 2 parallel agents on a local server: the measured throughput curve decides how many agents talk to the model at once, and any measured gain keeps one more agent (the 10% margin is gone). Old measurements are retired so each model is measured again under this rule.
+- A session can spawn as many subagents as the work needs, hundreds or thousands at once, and any number can wait in the queue. Only the number that talk to the model at once is limited by measured throughput; the rest start in order as slots free up.
+
 ## v0.19.5 (2026-12-27)
 
 ### Mastery

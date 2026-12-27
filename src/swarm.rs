@@ -749,13 +749,13 @@ impl ProbeResult {
     }
 }
 
-/// Minimum gain for one more parallel agent to be worth it.
-pub const PROBE_MIN_GAIN: f64 = 1.10;
+/// Any measured gain in aggregate throughput keeps one more parallel agent:
+/// 1.0 means a level must beat the best so far, not clear an arbitrary margin.
+pub const PROBE_MIN_GAIN: f64 = 1.0;
 
 /// Walk k = 1, 2, 3, 4, 6, 8, 12… while each step improves aggregate throughput
-/// by at least 10% over the best so far; stop at the first step that does not
-/// (or fails). The steps widen, or one more agent beside ten could never show
-/// such a gain.
+/// over the best so far; stop at the first step that does not (or fails). The
+/// steps widen, or one more agent beside ten could never show such a gain.
 /// Returns None when even k = 1 failed.
 pub async fn run_probe<M, Fut, S>(max_k: usize, mut measure: M, mut on_step: S) -> Option<ProbeResult>
 where
@@ -773,7 +773,7 @@ where
         };
         samples.push((k, tok_s));
         match best {
-            Some((_, best_t)) if tok_s < best_t * PROBE_MIN_GAIN => break,
+            Some((_, best_t)) if tok_s <= best_t * PROBE_MIN_GAIN => break,
             _ => best = Some((k, tok_s)),
         }
     }
@@ -929,7 +929,8 @@ pub fn is_local_endpoint(base_url: &str) -> bool {
 }
 
 fn cache_key(base_url: &str, model: &str) -> String {
-    format!("{}|{}", base_url.trim_end_matches('/'), model)
+    // The version retires measurements made under an older probe policy.
+    format!("v2|{}|{}", base_url.trim_end_matches('/'), model)
 }
 
 fn cache_path() -> PathBuf {
@@ -1564,16 +1565,17 @@ mod tests {
 
     #[tokio::test]
     async fn probe_picks_the_knee_of_the_curve() {
-        // Plateau: 4 is not 10% better than 3.
-        let r = probe_with(&[(1, Some(18.0)), (2, Some(31.0)), (3, Some(41.0)), (4, Some(40.0)), (5, Some(60.0))])
+        // Plateau: 4 is not better than 3, so the walk stops there.
+        let r = probe_with(&[(1, Some(18.0)), (2, Some(31.0)), (3, Some(41.0)), (4, Some(41.0)), (5, Some(60.0))])
             .await
             .unwrap();
         assert_eq!(r.k, 3);
         assert_eq!(r.samples.len(), 4);
-        assert_eq!(r.summary(), "3 (41 tok/s total; 1→18, 2→31, 3→41, 4→40)");
-        // A marginal gain (< 10%) does not justify another agent.
-        let r = probe_with(&[(1, Some(20.0)), (2, Some(21.0))]).await.unwrap();
-        assert_eq!(r.k, 1);
+        assert_eq!(r.summary(), "3 (41 tok/s total; 1→18, 2→31, 3→41, 4→41)");
+        // Any measured gain keeps one more agent: maximize real throughput.
+        let r = probe_with(&[(1, Some(20.0)), (2, Some(21.0)), (3, Some(21.0))]).await.unwrap();
+        assert_eq!(r.k, 2);
+        assert_eq!(r.samples.len(), 3);
         // Errors stop the walk and keep the best so far.
         let r = probe_with(&[(1, Some(10.0)), (2, Some(19.0)), (3, None)]).await.unwrap();
         assert_eq!(r.k, 2);

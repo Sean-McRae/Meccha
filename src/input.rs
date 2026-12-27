@@ -930,22 +930,23 @@ impl SessionState {
     }
 
     /// Keys for the agent panel. ↓ on an empty composer moves focus into
-    /// the panel; there ↑/↓ select, Enter (or a click) opens the agent's
-    /// session in the viewer, Esc returns to the composer. Typing returns
-    /// to the composer too. Returns true when the key was used.
+    /// the panel; there every arrow key moves the selection, Enter (or a
+    /// click) opens the agent's session in the viewer, and Esc returns to
+    /// the composer. Typing returns to the composer too. Returns true when
+    /// the key was used.
     fn panel_key(&self, key: &Key) -> bool {
         if !crate::panel::focused() {
-            if *key == Key::Down && self.composer().editor.text.is_empty() && crate::panel::has_agents() {
+            if *key == Key::Down && crate::panel::has_agents() && self.composer().editor.at_last_line() {
                 return crate::panel::focus();
             }
             return false;
         }
         let color = crate::panel::color();
         match key {
-            Key::Up => {
+            Key::Up | Key::Left => {
                 crate::panel::step(-1);
             }
-            Key::Down => {
+            Key::Down | Key::Right => {
                 crate::panel::step(1);
             }
             // Peek at the selected row; in a question's peek digits answer,
@@ -965,12 +966,12 @@ impl SessionState {
                 crate::panel::stop_key();
             }
             Key::Ctrl('g') => crate::interactive::supervise_attend_live(color),
-            Key::Enter | Key::Right => {
+            Key::Enter => {
                 if let Some(target) = crate::panel::selected() {
                     crate::panel::open(&target);
                 }
             }
-            Key::Esc | Key::Left => crate::panel::unfocus(),
+            Key::Esc => crate::panel::unfocus(),
             Key::Mouse { button, row, press, .. } => match (*button, *press) {
                 (0, true) => crate::panel::click(*row),
                 (64, _) => {

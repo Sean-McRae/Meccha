@@ -4894,12 +4894,12 @@ impl InteractiveUi {
         let (focused, _) = crate::panel::focus_state();
         let hint = if focused {
             let armed = crate::panel::stop_armed().map(|id| format!("Press ctrl+x again to stop {}", crate::panel::name_of(&id)));
-            armed.or(Some("↑↓ select · space to peek · enter to view · esc to go back".to_string()))
+            armed.or(Some("arrows select · space to peek · enter to view · esc to go back".to_string()))
         } else {
             (panel.rows.len() > 2).then(|| "↓ to view agents".to_string())
         };
         let targets = panel.targets.into_iter().enumerate().filter_map(|(index, target)| Some((index, target?))).collect();
-        crate::panel::publish(targets);
+        crate::panel::publish_with(targets, panel.all);
         crate::bottom::set_live_region(rows);
         crate::bottom::set_below(panel.rows);
         crate::composer::turn(hint, focused);

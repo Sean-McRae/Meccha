@@ -258,26 +258,23 @@ pub struct DaemonConfig {
     pub local: bool,
 }
 
-/// Agents generating at once on a local server: one or two share its
-/// throughput (more only split the same tokens per second).
-pub const LOCAL_MAX_AGENTS: usize = 2;
-
 impl DaemonConfig {
-    /// Defaults tuned for a slow shared local server (1–2 generating agents,
+    /// Defaults tuned for a slow shared local server (measured concurrency,
     /// budgets in agent-hours) and wider for hosted providers (the swarm's
     /// hosted fan-out, dollar budgets when pricing is configured).
     pub fn resolve(settings: &DaemonSettings, provider: &crate::config::ProviderConfig) -> Self {
         let local = crate::swarm::is_local_endpoint(&provider.base_url);
         let priced = provider.pricing.as_ref().map(|p| p.configured()).unwrap_or(false);
         let default_agents = if local {
-            // A measured throughput curve can only lower it.
-            crate::swarm::snapshot().measured.map(|m| m.k.clamp(1, LOCAL_MAX_AGENTS)).unwrap_or(LOCAL_MAX_AGENTS)
+            // The measured throughput curve decides, with no ceiling of ours.
+            crate::swarm::snapshot().measured.map(|m| m.k).unwrap_or(crate::swarm::UNMEASURED)
         } else {
             crate::swarm::REMOTE_DEFAULT
         };
         Self {
             max_agents: settings.max_agents.unwrap_or(default_agents).max(1),
-            agents_open: settings.max_agents.is_none() && !local,
+            // Unless the person fixed a number, the pool measures and adapts.
+            agents_open: settings.max_agents.is_none(),
             crash_window_secs: settings.crash_window_secs.unwrap_or(supervisor::DEFAULT_WINDOW_SECS),
             stall_pause_secs: settings.stall_pause_secs.unwrap_or(60).max(1),
             breaker_threshold: settings.breaker_threshold.unwrap_or(breaker::DEFAULT_THRESHOLD).max(1),

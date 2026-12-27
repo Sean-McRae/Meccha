@@ -205,6 +205,12 @@ impl LineEditor {
     /// Move the cursor to the previous (`up`) or next line of a multi-line
     /// draft, keeping its column where the line is long enough. False on
     /// the first (last) line, so the caller can give ↑/↓ their other use.
+    /// True when the cursor sits on the last line: ↓ there has no line to
+    /// move to, so it can open the agent panel instead.
+    pub(crate) fn at_last_line(&self) -> bool {
+        !self.text.get(self.cursor..).unwrap_or("").contains('\n')
+    }
+
     pub(crate) fn move_line(&mut self, up: bool) -> bool {
         if !self.multiline {
             return false;
