@@ -691,6 +691,29 @@ window.report = () => JSON.stringify({seen,
         img.pixels().filter(|p| near(p[0], LIGHT.0) && near(p[1], LIGHT.1) && near(p[2], LIGHT.2)).count()
     }
 
+    /// The page filmed as a person sees it: a word for each frame that shows
+    /// the cursor.
+    async fn live_view(d: &Daemon) -> tokio::sync::mpsc::UnboundedReceiver<()> {
+        let film = crate::stream::stream_state(&d.state);
+        film.cast.add_client(film.cast.new_token());
+        let (seen, shows) = tokio::sync::mpsc::unbounded_channel();
+        crate::stream::screencast_acquire_watched(&d.state).await.unwrap();
+        tokio::spawn(async move {
+            let mut last = 0;
+            while !seen.is_closed() {
+                if !film.frames.wait_frame_after(last, Duration::from_millis(500)).await {
+                    continue;
+                }
+                let frame = film.frames.frame().unwrap();
+                last = frame.id;
+                if teal(&frame.data) > 30 && seen.send(()).is_err() {
+                    return;
+                }
+            }
+        });
+        shows
+    }
+
     /// The tab as the person sees it: a capture the cursor is not told of.
     async fn window(page: &Page) -> usize {
         let sent = page.cdp().begin("Page.captureScreenshot", json!({"format": "png"}), Some(page.session_id())).unwrap();
@@ -712,6 +735,13 @@ window.report = () => JSON.stringify({seen,
     async fn picture(page: &Page) -> usize {
         let r = page.send("Page.captureScreenshot", json!({"format": "png"})).await.unwrap();
         teal(r["data"].as_str().unwrap())
+    }
+
+    /// What `/shot` shows of it.
+    async fn shot(d: &Daemon) -> usize {
+        let (st, r) = tokio::time::timeout(Duration::from_secs(20), get(d, "/shot", None, &[])).await.expect("an answer");
+        assert_eq!(st, 200, "{r}");
+        teal(&base64::engine::general_purpose::STANDARD.encode(std::fs::read(r["path"].as_str().unwrap()).unwrap()))
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -770,25 +800,14 @@ window.report = () => JSON.stringify({seen,
         }
         assert!(appears(&page).await);
 
-        // A person's live view shows it; the agent's shot from the same cast
-        // does not.
-        let mut viewer = crate::stream::stream_state(&d.state).cast.add_viewer();
-        let (seen, mut shows) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            while let Some(crate::stream::screencast::ViewerMsg::Frame(f)) = viewer.frames.recv().await {
-                if teal(&f) > 30 && seen.send(()).is_err() {
-                    return;
-                }
-            }
-        });
-        crate::stream::screencast_acquire_watched(&d.state).await.unwrap();
+        // A person's live view shows it; the agent's shot does not.
+        let mut shows = live_view(&d).await;
         for i in 0..6 {
             while shows.try_recv().is_ok() {}
             act(&d, None, "mouse_click", json!({"x": 100 + 90 * i, "y": 400})).await;
             let shown = tokio::time::timeout(Duration::from_secs(20), shows.recv()).await;
             assert_eq!(shown, Ok(Some(())), "the live view");
-            let (shot, _) = crate::stream::frame_capture(&d.state).await.unwrap();
-            assert_eq!(teal(&base64::engine::general_purpose::STANDARD.encode(shot)), 0, "shot {i}");
+            assert_eq!(shot(&d).await, 0, "shot {i}");
         }
         stop::kill_session_bounded(&d.state, 10.0).await;
     }
@@ -823,16 +842,7 @@ window.report = () => JSON.stringify({seen,
         go(&d, PAGE).await;
         act(&d, None, "mouse_move", json!({"x": 700, "y": 500})).await;
         assert!(appears(&page).await);
-        let mut viewer = crate::stream::stream_state(&d.state).cast.add_viewer();
-        let (seen, mut shows) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            while let Some(crate::stream::screencast::ViewerMsg::Frame(f)) = viewer.frames.recv().await {
-                if teal(&f) > 30 && seen.send(()).is_err() {
-                    return;
-                }
-            }
-        });
-        crate::stream::screencast_acquire_watched(&d.state).await.unwrap();
+        let mut shows = live_view(&d).await;
         let shown = tokio::time::timeout(Duration::from_secs(20), shows.recv()).await;
         assert_eq!(shown, Ok(Some(())), "the live view");
         let look = async {
@@ -843,9 +853,9 @@ window.report = () => JSON.stringify({seen,
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             for i in 0..3 {
-                let shot = tokio::time::timeout(Duration::from_secs(10), crate::stream::frame_capture(&d.state)).await;
-                if let Some((shot, _)) = shot.expect("an answer") {
-                    assert_eq!(teal(&base64::engine::general_purpose::STANDARD.encode(shot)), 0, "shot {i}");
+                // Chrome may take none until the dialog is closed.
+                if let Ok(seen) = tokio::time::timeout(Duration::from_secs(3), picture(&page)).await {
+                    assert_eq!(seen, 0, "picture {i}");
                 }
             }
             page.send("Page.handleJavaScriptDialog", json!({"accept": true})).await.unwrap();

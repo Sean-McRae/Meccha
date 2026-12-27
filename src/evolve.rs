@@ -82,7 +82,7 @@ fn append_rows_to(path: &Path, rows: &str) -> Result<()> {
 }
 
 /// Move lessons from the legacy `.meccha/lessons.jsonl` into the feedback
-/// note, once: the old file is renamed `lessons.jsonl.migrated`. Returns
+/// note, once: the old file is kept with Meccha's notes. Returns
 /// how many moved.
 pub fn migrate_lessons(cwd: &Path) -> Result<usize> {
     let legacy = lessons_path(cwd);
@@ -108,7 +108,8 @@ pub fn migrate_lessons(cwd: &Path) -> Result<usize> {
     if moved > 0 {
         append_rows(cwd, &rows)?;
     }
-    fs::rename(&legacy, legacy.with_extension("jsonl.migrated"))?;
+    crate::memory::own::bring(&legacy, &crate::memory::own::dir(cwd).join("lessons.jsonl.migrated"))?;
+    let _ = fs::remove_dir(cwd.join(".meccha"));
     Ok(moved)
 }
 
@@ -327,7 +328,7 @@ mod tests {
         let rows: String = (0..40).map(|i| format!("{{\"lesson\":\"lesson number {i}\",\"created_at\":\"2026-11-{:02}T10:00:00Z\"}}\n", i % 28 + 1)).collect();
         fs::write(lessons_path(cwd), rows).unwrap();
         assert_eq!(migrate_lessons(cwd).unwrap(), 40);
-        assert!(!lessons_path(cwd).exists() && cwd.join(".meccha/lessons.jsonl.migrated").exists());
+        assert!(!lessons_path(cwd).exists() && crate::memory::own::dir(cwd).join("lessons.jsonl.migrated").exists());
         assert_eq!(migrate_lessons(cwd).unwrap(), 0, "once");
         let lessons = load_lessons(cwd);
         assert_eq!(lessons.len(), 40);

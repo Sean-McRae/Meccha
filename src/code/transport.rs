@@ -147,11 +147,7 @@ impl Framed {
     pub fn kill(&self) {
         self.alive.store(false, Ordering::SeqCst);
         if let Some(mut child) = self.child.lock().unwrap().take() {
-            #[cfg(unix)]
-            unsafe {
-                // SAFETY: plain syscall on the child's own process group.
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
+            meccha_sys::proc::kill_group(child.id() as i32);
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -169,11 +165,6 @@ fn command(spawn: &Spawn) -> Command {
     cmd.args(&spawn.args).current_dir(&spawn.cwd);
     for (key, value) in &spawn.env {
         cmd.env(key, value);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
     }
     cmd
 }

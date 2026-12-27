@@ -69,13 +69,17 @@ pub fn parse_results(output: &str) -> Vec<(String, bool)> {
             (Regex::new(r"^\s*not ok \d+ - (.+?)(?: #.*)?$").unwrap(), false),
             (Regex::new(r"^(\w+) \(([\w.]+)\)(?: \.\.\.)? ok$").unwrap(), true),
             (Regex::new(r"^(\w+) \(([\w.]+)\)(?: \.\.\.)? (?:FAIL|ERROR)$").unwrap(), false),
-            (Regex::new(r"^\s*(?:✓|√) (.+?)(?: \(\d+\s*m?s\))?$").unwrap(), true),
-            (Regex::new(r"^\s*(?:✗|×|✕) (.+?)(?: \(\d+\s*m?s\))?$").unwrap(), false),
+            (Regex::new(r"^\s*(?:✓|√|✔) (.+?)(?: \([\d.]+\s*m?s\))?$").unwrap(), true),
+            (Regex::new(r"^\s*(?:✗|×|✕|✖) (.+?)(?: \([\d.]+\s*m?s\))?$").unwrap(), false),
         ]
     });
     let mut out: Vec<(String, bool)> = Vec::new();
     for line in output.lines() {
         let line = line.trim_end();
+        // Node lists the failures again under this line.
+        if line == "✖ failing tests:" {
+            break;
+        }
         for (re, passed) in patterns {
             if let Some(c) = re.captures(line) {
                 let name = match c.get(2) {
@@ -239,7 +243,7 @@ async fn changed_lines(state: &AppState, cwd: &Path, path: &Path) -> Option<Vec<
         Some(text) => text,
         None => {
             let git = super::find_executable("git")?;
-            let relative = path.strip_prefix(cwd).ok()?.to_string_lossy().into_owned();
+            let relative = meccha_sys::path::shown(path.strip_prefix(cwd).ok()?);
             let (code, out, _) = super::run_program(&git, &["show".into(), format!("HEAD:{relative}")], cwd, None, Duration::from_secs(10)).await?;
             if code != 0 {
                 String::new()
@@ -443,7 +447,7 @@ pub async fn select(cwd: &Path, state: &AppState, session: &str, changed: &[Path
         let indirect: Vec<(String, String, Regex)> = callers(cwd, &tags, source, &symbols).into_iter().filter_map(|(caller, via)| Regex::new(&format!(r"\b{}\b", regex::escape(&caller))).ok().map(|r| (caller, via, r))).collect();
         let imports = import_names(cwd, source);
         let source_commits = co.get(source);
-        let shown_source = source.strip_prefix(cwd).unwrap_or(source).display().to_string();
+        let shown_source = meccha_sys::path::shown(source.strip_prefix(cwd).unwrap_or(source));
         for (test, lang, text) in &candidates {
             if !super::same_family(source_lang, lang) {
                 continue;
@@ -556,7 +560,7 @@ impl TestCommand {
         if self.cwd == root {
             joined
         } else {
-            format!("cd {} && {joined}", shell_quote(&self.cwd.strip_prefix(root).unwrap_or(&self.cwd).display().to_string()))
+            format!("cd {} && {joined}", shell_quote(&meccha_sys::path::shown(self.cwd.strip_prefix(root).unwrap_or(&self.cwd))))
         }
     }
 }
@@ -644,7 +648,7 @@ pub fn commands(root: &Path, selected: &[Selected]) -> Vec<TestCommand> {
             }
             "python" => {
                 let dir = nearest(&s.file, root, "pyproject.toml").or_else(|| nearest(&s.file, root, "setup.cfg")).or_else(|| nearest(&s.file, root, "pytest.ini")).unwrap_or_else(|| root.to_path_buf());
-                let relative = s.file.strip_prefix(&dir).unwrap_or(&s.file).display().to_string();
+                let relative = meccha_sys::path::shown(s.file.strip_prefix(&dir).unwrap_or(&s.file));
                 let entry = pytest.entry(dir).or_default();
                 entry.1.push(s.file.clone());
                 entry.0.push(relative);
@@ -653,7 +657,7 @@ pub fn commands(root: &Path, selected: &[Selected]) -> Vec<TestCommand> {
                 let Some(module) = nearest(&s.file, root, "go.mod") else { continue };
                 let entry = go.entry(module.clone()).or_default();
                 let dir = s.file.parent().unwrap_or(&module);
-                let pkg = dir.strip_prefix(&module).map(|p| if p.as_os_str().is_empty() { "./".to_string() } else { format!("./{}", p.display()) }).unwrap_or_else(|_| "./...".into());
+                let pkg = dir.strip_prefix(&module).map(|p| if p.as_os_str().is_empty() { "./".to_string() } else { format!("./{}", meccha_sys::path::shown(p)) }).unwrap_or_else(|_| "./...".into());
                 entry.0.insert(pkg);
                 entry.1.extend(s.names.iter().cloned());
                 entry.2.push(s.file.clone());
@@ -708,7 +712,7 @@ pub fn commands(root: &Path, selected: &[Selected]) -> Vec<TestCommand> {
         out.push(TestCommand { program: "go".into(), args, cwd: module, files });
     }
     for ((dir, runner), files) in js {
-        let relative: Vec<String> = files.iter().map(|f| f.strip_prefix(&dir).unwrap_or(f).display().to_string()).collect();
+        let relative: Vec<String> = files.iter().map(|f| meccha_sys::path::shown(f.strip_prefix(&dir).unwrap_or(f))).collect();
         let (program, mut args): (&str, Vec<String>) = match runner {
             "vitest" => ("npx", vec!["vitest".into(), "run".into()]),
             "jest" => ("npx", vec!["jest".into()]),
@@ -982,7 +986,7 @@ mod tests {
     #[tokio::test]
     async fn selects_by_name_use_and_same_file_and_builds_commands() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = meccha_sys::path::canonicalize(&dir.path()).unwrap();
         let ctx = test_context(&root);
         let w = |p: &str, t: &str| {
             let path = root.join(p);
@@ -1002,7 +1006,7 @@ mod tests {
         w("app/tests/test_orders.py", "from app.orders import place_order\n\ndef test_place():\n    assert place_order([2]) == 2\n");
         let changed = vec![root.join("src/pricing.rs"), root.join("app/cart.py")];
         let selected = select(&root, &ctx.state, "s1", &changed, 30).await;
-        let files: Vec<String> = selected.iter().map(|s| s.file.strip_prefix(&root).unwrap().display().to_string()).collect();
+        let files: Vec<String> = selected.iter().map(|s| meccha_sys::path::shown(s.file.strip_prefix(&root).unwrap())).collect();
         assert!(files.contains(&"src/pricing.rs".to_string()) && files.contains(&"tests/pricing.rs".to_string()) && files.contains(&"app/tests/test_cart.py".to_string()), "{files:?}");
         assert!(!files.contains(&"tests/cli.rs".to_string()) && !files.contains(&"src/other.rs".to_string()), "{files:?}");
         assert_eq!(files[0], "src/pricing.rs", "{selected:?}");
@@ -1020,7 +1024,7 @@ mod tests {
     #[tokio::test]
     async fn runs_tests_and_flags_regressions() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = meccha_sys::path::canonicalize(&dir.path()).unwrap();
         let ctx = test_context(&root);
         // node --test needs no install and prints per-test TAP lines.
         let Some(_) = crate::code::find_executable("node") else {

@@ -555,7 +555,7 @@ pub(crate) async fn continue_with_decisions(agent: &mut Agent, verbose: bool, co
         }
         _ => return false,
     }
-    run_one_interactive_turn(agent, "<mission_resume>\nThe user answered what waited for them, from another terminal; it is delivered with this message. Continue the mission with it.\n</mission_resume>", verbose, color).await;
+    run_command_turn(agent, "", "<mission_resume>\nThe user answered what waited for them, from another terminal; it is delivered with this message. Continue the mission with it.\n</mission_resume>", verbose, color).await;
     true
 }
 
@@ -726,7 +726,7 @@ pub(crate) async fn all_missions(agent: &mut Agent, pause: bool, verbose: bool, 
         out_ok(&format!("Resumed {count} {}", noun(count)), color);
     }
     if resumed_local {
-        run_one_interactive_turn(agent, "<mission_resume>\nThe user resumed the mission. Continue from the ledger: re-read it, check the workspace, then take the next step.\n</mission_resume>", verbose, color).await;
+        run_command_turn(agent, "", "<mission_resume>\nThe user resumed the mission. Continue from the ledger: re-read it, check the workspace, then take the next step.\n</mission_resume>", verbose, color).await;
     }
     Ok(())
 }

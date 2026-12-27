@@ -25,7 +25,7 @@ struct Marker {
 }
 
 fn load_marker(root: &Path) -> Marker {
-    super::read(&root.join(MARKER)).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    super::read(&super::own::books(&root).join(MARKER)).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
 #[derive(Debug, Default)]
@@ -194,7 +194,7 @@ where
     }
     let mut marker = load_marker(&root);
     marker.done.extend(ids);
-    super::write_atomic(&root.join(MARKER), &serde_json::to_string_pretty(&marker)?)?;
+    super::write_atomic(&super::own::books(&root).join(MARKER), &serde_json::to_string_pretty(&marker)?)?;
     episodes::append(ctx, Event::new("consolidation", report.summary()));
     Ok(report)
 }

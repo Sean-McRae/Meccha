@@ -27,6 +27,8 @@ pub struct Shown {
 
 const FINDS: usize = 200;
 const MOST: usize = 30;
+/// How many are named to whoever decides what to look for.
+const NAMED: usize = 40;
 /// Of one picture, and of all of a find.
 const PICTURE_BYTES: u64 = 8 << 20;
 const FIND_BYTES: u64 = 40 << 20;
@@ -98,14 +100,28 @@ pub fn keep(config_dir: &Path, words: &str, set: &[Shown]) -> std::io::Result<()
     crate::durable::write_atomic(&dir.join("find.json"), &serde_json::to_vec_pretty(&Find { words: words.to_string(), pictures })?, Some(0o600))
 }
 
-/// The nearest find for these words, as a search would have brought it.
-pub fn offer(ctx: &ToolContext, words: &str) -> Option<ToolOutcome> {
-    let new = terms(words);
+/// The finds that may still be shown, newest first.
+fn fresh(config_dir: &Path) -> Vec<(PathBuf, Find, SystemTime)> {
     let now = SystemTime::now();
-    let (dir, find, _) = finds(&ctx.config_dir.join("originals"))
+    let mut all = finds(&config_dir.join("originals"));
+    all.retain(|(_, f, when)| now.duration_since(*when).is_ok_and(|age| age < FRESH) && !f.pictures.is_empty());
+    all.sort_by_key(|(_, _, when)| std::cmp::Reverse(*when));
+    all
+}
+
+/// What is kept, for whoever can tell by its meaning whether it is the thing
+/// asked for: the same thing is rarely looked for in the same words.
+pub fn kept(config_dir: &Path) -> Vec<(PathBuf, String)> {
+    fresh(config_dir).into_iter().take(NAMED).map(|(dir, f, _)| (dir, format!("{} ({} pictures)", crate::first_look::clip(&f.words, 160), f.pictures.len()))).collect()
+}
+
+/// The find in `chosen`, or else the nearest for these words, as a search
+/// would have brought it.
+pub fn offer(ctx: &ToolContext, words: &str, chosen: Option<&Path>) -> Option<ToolOutcome> {
+    let new = terms(words);
+    let (dir, find, _) = fresh(&ctx.config_dir)
         .into_iter()
-        .filter(|(_, f, when)| now.duration_since(*when).is_ok_and(|age| age < FRESH) && !f.pictures.is_empty())
-        .map(|(d, f, _)| { let o = overlap(&new, &terms(&f.words)); (d, f, o) })
+        .map(|(d, f, _)| { let o = if chosen == Some(d.as_path()) { 2.0 } else { overlap(&new, &terms(&f.words)) }; (d, f, o) })
         .filter(|(_, _, o)| *o >= 0.6)
         .max_by(|a, b| a.2.total_cmp(&b.2))?;
     let to = crate::tools::pictures::folder(ctx, words).ok()?;
@@ -143,8 +159,12 @@ mod tests {
         keep(&ctx.config_dir, "Akari paper lamps, museum archive of all lamps", &set).unwrap();
         keep(&ctx.config_dir, "all lamps: museum archive of Akari paper lamps", &set).unwrap();
         assert_eq!(finds(&ctx.config_dir.join("originals")).len(), 1, "the same words are one find");
-        assert!(offer(&ctx, "Kyoto train timetable").is_none());
-        let found = offer(&ctx, "Akari lamps").unwrap();
+        assert!(offer(&ctx, "Kyoto train timetable", None).is_none());
+        // By its name in the list it is found in any words.
+        let named = kept(&ctx.config_dir);
+        assert!(named.len() == 1 && named[0].1.ends_with("(4 pictures)"), "{named:?}");
+        assert!(offer(&ctx, "japanese light sculptures", Some(&named[0].0)).is_some());
+        let found = offer(&ctx, "Akari lamps", None).unwrap();
         assert!(found.image.is_some() && !found.is_error);
         let again = crate::first_look::shown(&found.output);
         assert_eq!(again.len(), 4, "{}", found.output);

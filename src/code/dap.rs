@@ -75,7 +75,7 @@ pub fn tool_def() -> ToolDef {
                 "expression": {"type": "string", "description": "eval: expression to evaluate in the current frame."},
                 "frame": {"type": "integer", "minimum": 0, "description": "vars/eval: stack frame index (0 = top)."},
                 "name": {"type": "string", "description": "vars: a variable to expand (dotted path, e.g. self.items)."},
-                "timeout": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Seconds to wait for the program to stop (default 30)."}
+                "timeout": {"type": "integer", "minimum": 1, "description": "Seconds to wait for the program to stop (default 30)."}
             },
             "required": ["action"]
         }),
@@ -586,7 +586,7 @@ fn parse_breakpoint(ctx: &ToolContext, spec: &str) -> Result<(PathBuf, usize, Op
     if !path.exists() {
         return Err(format!("Breakpoint file {} does not exist.", rel(ctx, &path)));
     }
-    Ok((path.canonicalize().unwrap_or(path), line, condition))
+    Ok((meccha_sys::path::canonicalize(&path).unwrap_or(path), line, condition))
 }
 
 fn add_breakpoint(session: &Session, path: PathBuf, line: usize, condition: Option<String>) {
@@ -621,7 +621,7 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
 
 async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(action) = str_arg(input, "action") else { return ToolOutcome::err("Debug requires 'action'.") };
-    let timeout = Duration::from_secs(int_arg(input, "timeout", 30, 1, 600));
+    let timeout = Duration::from_secs(int_arg(input, "timeout", 30, 1, crate::tools::LONGEST_WAIT));
     match action {
         "launch" | "attach" => start(ctx, input, action == "attach", timeout).await,
         "status" => match current(ctx) {
@@ -665,7 +665,7 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                 }
                 "output" => {
                     let output = session.inbox.state.lock().unwrap().output.clone();
-                    ToolOutcome::ok(if output.is_empty() { "No program output yet.".to_string() } else { crate::tools::truncate_text(&output, 12_000) })
+                    ToolOutcome::ok(if output.is_empty() { "No program output yet.".to_string() } else { output })
                 }
                 other => ToolOutcome::err(format!("Unknown Debug action '{other}'.")),
             }
@@ -804,7 +804,7 @@ async fn breakpoints(ctx: &ToolContext, session: &Session, input: &Value, clear:
         match str_arg(input, "file") {
             Some(file) => {
                 let path = crate::config::resolve_user_path(file, &ctx.cwd);
-                let path = path.canonicalize().unwrap_or(path);
+                let path = meccha_sys::path::canonicalize(&path).unwrap_or(path);
                 let line = input.get("line").and_then(Value::as_u64).map(|l| l as usize);
                 let mut all = session.breakpoints.lock().unwrap();
                 if let Some(list) = all.get_mut(&path) {
@@ -1052,7 +1052,7 @@ mod tests {
     #[tokio::test]
     async fn launches_stops_steps_inspects_and_ends() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = meccha_sys::path::canonicalize(&dir.path()).unwrap();
         let ctx = fake_context(&root);
         std::fs::write(root.join("prog.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
         let out = run(&ctx, &json!({"action": "launch", "program": "prog.txt", "breakpoints": ["prog.txt:2", "prog.txt:9"]})).await;

@@ -66,7 +66,7 @@ pub fn get_tabs(instance: &BrowserInstance, order: Option<&TabOrder>) -> Vec<Tab
     let mut pages: Vec<_> = instance
         .targets()
         .into_iter()
-        .filter(|t| t.is_page())
+        .filter(|t| t.is_page() && instance.at_hand(t))
         .collect();
     if let Some(order) = order {
         let ids = order.ids();

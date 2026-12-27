@@ -138,7 +138,7 @@ impl Source {
         if meta.len() == 0 {
             return Err(format!("{} is empty (0 bytes): whatever wrote it has not finished, or failed.", path.display()));
         }
-        let path = std::fs::canonicalize(path).map_err(|e| format!("Cannot open {}: {e}.", path.display()))?;
+        let path = meccha_sys::path::canonicalize(path).map_err(|e| format!("Cannot open {}: {e}.", path.display()))?;
         let mut file = std::fs::File::open(&path).map_err(|e| format!("Cannot read {}: {e}.", path.display()))?;
         let mut head = Vec::new();
         file.by_ref().take(64).read_to_end(&mut head).map_err(|e| format!("Cannot read {}: {e}.", path.display()))?;

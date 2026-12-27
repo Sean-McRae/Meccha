@@ -82,6 +82,7 @@ pub fn open(_: Option<&str>, _: Env) -> Result<Box<dyn Source>, VoiceError> {
 }
 
 /// The person asked for a microphone that is not there.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn gone(id: &str, others: &[Microphone]) -> VoiceError {
     let fix = if others.is_empty() {
         "Connect it and try again".to_string()
@@ -91,6 +92,7 @@ fn gone(id: &str, others: &[Microphone]) -> VoiceError {
     VoiceError::new(ErrorKind::MicrophoneGone, format!("The microphone {id} is not connected"), fix)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn none_found() -> VoiceError {
     VoiceError::new(ErrorKind::NoMicrophone, "No microphone was found", "Connect one, then try again")
 }

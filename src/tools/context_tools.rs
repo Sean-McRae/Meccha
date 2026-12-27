@@ -32,7 +32,7 @@ struct Requests {
 static SNAPSHOTS: Mutex<Option<HashMap<String, Snapshot>>> = Mutex::new(None);
 static REQUESTS: Mutex<Option<HashMap<String, Requests>>> = Mutex::new(None);
 
-const CLEARED_PREFIX: &str = "[Output cleared by the agent to save context:";
+const CLEARED_PREFIX: &str = "[Meccha: output cleared by the agent to save context:";
 
 /// Record the window's state for `session` (called by the agent loop).
 pub fn publish(session: &str, messages: &[Message], used: usize, window: usize, turns: usize) {

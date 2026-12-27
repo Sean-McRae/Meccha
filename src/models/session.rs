@@ -58,6 +58,7 @@ pub fn measure(system_prompt: &str, tools: &[ToolDef], profile: &Profile, spec: 
 /// the system prompt at that tier.
 pub fn fit(resolved: Arc<super::Resolved>, window: usize, ratio: f64, system_prompt: &str, tools: &[ToolDef], profile: &Profile) -> (SessionPlan, String) {
     let parallel = resolved.profile.request.parallel_tool_calls != Some(false);
+    let system_prompt = &crate::skill_list::fit(system_prompt, window);
     let mut plan = SessionPlan::build(resolved, window, profile.set.as_deref(), |spec| measure(system_prompt, tools, profile, spec, parallel, ratio));
     plan.tier.deferred = deferred(tools, profile, &plan.tier.spec);
     let prompt = tier_prompt(system_prompt, &plan.tier.spec, parallel);
@@ -69,6 +70,62 @@ pub fn fit(resolved: Arc<super::Resolved>, window: usize, ratio: f64, system_pro
 pub async fn probe(provider: &ProviderClient, model: &str) -> Option<String> {
     let report = provider.start_session(model, false).await?;
     report.server_version.clone()
+}
+
+/// A session whose prompt is open while the server is still being asked about
+/// itself: what its plan is made from once the answer is there, before the
+/// first call.
+pub struct Opening {
+    /// True when the server has answered, or will not.
+    asked: tokio::sync::watch::Receiver<bool>,
+    /// The output budget the command line sets.
+    max_tokens: Option<u32>,
+    /// Before a tier took anything out of it.
+    system_prompt: String,
+    tools: Vec<ToolDef>,
+}
+
+/// Ask the server about itself in the background; false when what it said a
+/// short while ago is used.
+pub fn ask(provider: &ProviderClient, model: &str) -> Option<tokio::sync::watch::Receiver<bool>> {
+    let mode = std::env::var("MECCHA_MODEL_PROBE").unwrap_or_default();
+    let (done, asked) = tokio::sync::watch::channel(false);
+    let (provider, model) = (provider.duplicate(), model.to_string());
+    if !mode.eq_ignore_ascii_case("refresh") {
+        if let Some(mut report) = provider.remembered(&model) {
+            report.server_kind = provider.models.kind_for(Some(&report));
+            provider.models.set_probe(report);
+            return None;
+        }
+    }
+    tokio::spawn(async move {
+        provider.start_session(&model, false).await;
+        let _ = done.send(true);
+    });
+    Some(asked)
+}
+
+impl Opening {
+    pub fn new(asked: tokio::sync::watch::Receiver<bool>, max_tokens: Option<u32>, system_prompt: String, tools: Vec<ToolDef>) -> Opening {
+        Opening { asked, max_tokens, system_prompt, tools }
+    }
+
+    /// Resolves when nothing more is to be waited for.
+    pub fn answered(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut asked = self.asked.clone();
+        async move {
+            let _ = asked.wait_for(|done| *done).await;
+        }
+    }
+
+    pub fn is_answered(&self) -> bool {
+        *self.asked.borrow()
+    }
+
+    pub fn plan(&self, provider: &ProviderClient, model: &str, tools: &ToolSettings) -> SessionStart {
+        let budget = self.max_tokens.or(Some(provider.config.max_tokens)).filter(|m| *m > 0);
+        plan(provider, model, budget, &self.system_prompt, &self.tools, tools)
+    }
 }
 
 /// Fix the session's plan. `explicit_max_tokens` is the CLI's or the
@@ -129,7 +186,9 @@ mod tests {
         assert!(start.system_prompt.contains("# Durable memory"));
         assert!(start.system_prompt.contains("make them in the same reply"));
         assert_eq!(start.plan.window, 1_000_000);
-        assert!(start.plan.tier.deferred.is_empty());
+        // Only what is rarely used waits in ToolSearch.
+        assert!(start.plan.defers("NotebookEdit") && start.plan.defers("TaskCreate"));
+        assert!(["Read", "Bash", "WebFetch", "Agent"].iter().all(|n| !start.plan.defers(n)), "{:?}", start.plan.tier.deferred);
     }
 
     #[test]

@@ -118,6 +118,21 @@ pub struct MissionAuto {
     /// An attempt closed at the gate: the next one starts as a shift.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retry_pending: bool,
+    /// Fresh attempts begun this turn because the work stood still.
+    #[serde(default, skip_serializing_if = "is_none")]
+    pub fresh_starts: usize,
+    /// News, commands run and tool calls at the last stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_stop: Option<(u64, u64, u64)>,
+    /// Tool calls when the gate first said to go on.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub at_first_nudge: u64,
+    /// The attempt that closed last had stood still.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stalled: bool,
+    /// The version with the most goals proven so far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best: Option<attempts::Best>,
     /// The one slack-driven verification round ran.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strengthened: bool,
@@ -131,6 +146,10 @@ pub struct MissionAuto {
     /// when the mission started (data, not a rule).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub calibration_note: String,
+}
+
+fn is_none(n: &usize) -> bool {
+    *n == 0
 }
 
 fn is_zero(n: &u64) -> bool {

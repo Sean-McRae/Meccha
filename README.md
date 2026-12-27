@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/single-native-binary-2dd4bf?style=for-the-badge" alt="Single native binary" />
   <img src="https://img.shields.io/badge/local--first-no_telemetry-38bdf8?style=for-the-badge" alt="Local-first, no telemetry" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=for-the-badge" alt="Apache-2.0 license" />
-  <img src="https://img.shields.io/badge/version-v0.13.0-a78bfa?style=for-the-badge" alt="Version 0.13.0" />
+  <img src="https://img.shields.io/badge/version-v0.19.3-a78bfa?style=for-the-badge" alt="Version 0.19.3" />
 </p>
 
 <h1 align="center">Meccha</h1>
@@ -51,7 +51,7 @@ Meccha is its own project. It contains no advertising, telemetry, tracking, acco
 - **One native binary.** No runtime and no package manager at run time; the background daemon for unattended missions is the same binary and entirely optional. `cargo build --release` produces a self-contained executable.
 - **Bring your own model.** Anthropic Messages and OpenAI Chat Completions protocols, with streaming, tool-call assembly, retries, and non-stream fallback. Keyless local servers work out of the box.
 - **Real coding tools.** Read, edit, multi-edit, write, search, shell, web, notebooks, tasks, background processes, and undo checkpoints, plus heavier tools (PTY terminals, monitors, a JavaScript tool runner, Python/Node REPLs, worktree isolation, best-of-N, desktop control) that wait behind `ToolSearch` until the model needs them, and MCP tools with the same deferred loading.
-- **A whole browser, natively.** The `Browser` tool drives a real Chrome/Chromium over CDP: navigate, search, read the page as a short list of controls and text, act on an element by number or by describing it ("Save", "Delete Invoice 47"), fill a whole form in one call, scroll, drag, upload, download, handle dialogs and popups, work across frames and tabs, take screenshots the model sees, record network traffic (HAR), stream the live page, and run a reflex loop that reacts to it. Every action answers with what it changed on the page, and says plainly when a click was blocked, a button was disabled or nothing happened. Logins last until Meccha exits; set `MECCHA_BROWSER_PROFILE_DIR` to a folder to keep them between runs. It has no site or login restrictions, finds an installed Chrome (including a Playwright cache) by itself and shows a window when there is a display. Pages you just wrote open too, as `file://`, from the working folder and the scratch folder only. What is typed into a password field shows as dots everywhere. If the window is closed or Chrome crashes, the next call opens a new one and says so. The window opens on Meccha's own start screen, and in it Meccha's own cursor glides to what the agent uses and shows presses, drags, typing and scrolling; pages, the agent and its screenshots never see it (`MECCHA_BROWSER_CURSOR=0`, or `"browser": {"cursor": false}` in `config.json`, turns it off). `help` returns a one-page guide, `help {about}` any part of the full contract.
+- **A whole browser, natively.** The `Browser` tool drives a real Chrome/Chromium over CDP: navigate, search, read the page as a short list of controls and text, act on an element by number or by describing it ("Save", "Delete Invoice 47"), fill a whole form in one call, scroll, drag, upload, download, handle dialogs and popups, work across frames and tabs, take screenshots the model sees, record network traffic (HAR), and play a game or test an animation with timed input, seen as a strip of pictures. Every action answers with what it changed on the page, and says plainly when a click was blocked, a button was disabled or nothing happened. Logins last until Meccha exits; set `MECCHA_BROWSER_PROFILE_DIR` to a folder to keep them between runs. It has no site or login restrictions, finds an installed Chrome (including a Playwright cache) by itself and shows a window when there is a display. Pages you just wrote open too, as `file://`, from the working folder and the scratch folder only. What is typed into a password field shows as dots everywhere. If the window is closed or Chrome crashes, the next call opens a new one and says so. The window opens on Meccha's own start screen, and in it Meccha's own cursor glides to what the agent uses and shows presses, drags, typing and scrolling; pages, the agent and its screenshots never see it (`MECCHA_BROWSER_CURSOR=0`, or `"browser": {"cursor": false}` in `config.json`, turns it off). `help` returns a one-page guide, `help {about}` any part of the full contract.
 - **Interactive terminal UX.** A calm inline UI: one consistent `● Tool(target)` / `⎿ result` grammar, numbered colored diffs, one living line above the prompt that shows what is going on, arrow-key permission and question dialogs, `Shift+Tab` mode cycling, a live `/` command menu and `@` file completion, a full-screen `Ctrl+O` transcript viewer, and a `/subagents` browser that opens any subagent's entire session. See [Interactive mode](#interactive-mode).
 - **Prompt polish.** Type however you like: before your message reaches the agent, Meccha restates it in the precise, field-expert terms of what you are asking, resolves "it" and "better" from the conversation, keeps every concrete detail, and turns anything it cannot resolve into an open question instead of a guess. Small asks stay small; your original goes along word for word. `/polish on|preview|off`; Esc sends as typed. See [Prompt polish](#prompt-polish).
 - **Voice.** `/voice`, then `Ctrl+T` whenever you would rather speak: your words appear in the prompt as you say them, and land there as text you can edit before sending. Works while Meccha is busy and in answers and notes too. Speech is recognized on your machine. See [Voice](#voice).
@@ -87,6 +87,14 @@ Add a short `mech` shortcut (optional):
 ln -s ~/.cargo/bin/meccha ~/.cargo/bin/mech
 ```
 
+### Windows
+
+Meccha runs natively on Windows 10 and 11 (x86_64); WSL is not needed. To build it, install Rust from [rustup.rs](https://rustup.rs) and the C++ part of the Visual Studio Build Tools, then use the same `cargo` commands; the program is `target\release\meccha.exe`. Or unpack `meccha-<version>-x86_64-pc-windows-msvc.zip` from a release into a folder on your `PATH`.
+
+- Commands run in Git Bash when [Git for Windows](https://git-scm.com/download/win) is installed, else in PowerShell 7 or the Windows PowerShell every machine has. The model is told which. Set `MECCHA_SHELL` to the full path of a `bash.exe`, `pwsh.exe` or `powershell.exe` to choose. With PowerShell, only the plainest commands can be covered by "don't ask again"; the rest ask each time.
+- Settings are in `%APPDATA%\meccha`. Files that hold secrets are readable by you alone.
+- Use Windows Terminal or any terminal that knows ANSI colors.
+
 Update the installed binary:
 
 ```bash
@@ -94,17 +102,17 @@ meccha update            # download and install the latest release (seconds)
 meccha update --source   # build the local checkout instead
 ```
 
-`meccha update` reads the latest GitHub release, downloads the prebuilt archive for this binary's target triple (`meccha-<version>-<target>.tar.gz`), checks its SHA-256 against the published `.sha256` file and GitHub's own asset digest, makes sure the new binary runs (`--version`), and swaps it in atomically, through a `mech` symlink too. If Meccha is already current, it says so after one request. On glibc Linux, the static musl build is the fallback when the glibc build is missing or will not run on an older system.
+`meccha update` reads the latest GitHub release, downloads the prebuilt archive for this binary's target triple (`meccha-<version>-<target>.tar.gz`, `.zip` on Windows), checks its SHA-256 against the published `.sha256` file and GitHub's own asset digest, makes sure the new binary runs (`--version`), and swaps it in atomically, through a `mech` symlink too. If Meccha is already current, it says so after one request. On glibc Linux, the static musl build is the fallback when the glibc build is missing or will not run on an older system.
 
 Unauthenticated GitHub API calls are limited to 60 an hour per IP address. Set `GITHUB_TOKEN` (or `GH_TOKEN`) to raise the limit. The token is only ever sent to `api.github.com` over HTTPS and is never printed. `MECCHA_UPDATE_URL` points the update at another endpoint that answers like GitHub's `releases/latest` API, such as a mirror or a fork.
 
 If there is no build for the platform, the machine is offline, or the rate limit is used up, `meccha update` explains why in one line and suggests `meccha update --source`. That runs `cargo build --release` in the checkout the binary was built from (or in `--source DIR`, or `MECCHA_SOURCE`) and installs the result. It builds the checkout as it is, and prints the branch and commit first, so check out a release tag (`git checkout v0.10.0`) to build a release.
 
-Release binaries come from `.github/workflows/release.yml`, which runs on every pushed `v*` tag (and when a release is published, or by hand for an existing tag). It builds for x86_64 and aarch64 Linux (glibc 2.35+, plus a static x86_64 musl build), and x86_64 and aarch64 macOS (on Windows, run the Linux build under WSL), then uploads each archive and its `.sha256` file to the tag's release. It creates the release if it is missing and never changes existing release notes. To give a release cut from this machine a binary for it before CI finishes:
+Release binaries come from `.github/workflows/release.yml`, which runs on every pushed `v*` tag (and when a release is published, or by hand for an existing tag). It builds for x86_64 and aarch64 Linux (glibc 2.35+, plus a static x86_64 musl build), x86_64 and aarch64 macOS, and x86_64 Windows, then uploads each archive and its `.sha256` file to the tag's release. It creates the release if it is missing and never changes existing release notes. To give a release cut from this machine a binary for it before CI finishes:
 
 ```bash
-git checkout v0.13.0 && cargo build --release
-scripts/upload-release-asset.sh v0.13.0    # needs gh, logged in; the release must exist
+git checkout v0.19.3 && cargo build --release
+scripts/upload-release-asset.sh v0.19.3    # needs gh, logged in; the release must exist
 ```
 
 Run the unit tests:
@@ -258,6 +266,7 @@ Shared options are global: they work before or after a subcommand.
 | `--input-format text\|stream-json` | Input format (default `text`) |
 | `--include-partial-messages` | Emit `stream_event` deltas in `stream-json` output |
 | `--verbose` | Show tool activity and diagnostics (on stderr with `-p`) |
+| `--time-limit TIME` | How long the run may take, such as `90s`, `12m` or `1h`. The model sees what is left, and shortly before the end it stops working and tells you what is there. A run started through `timeout 12m mech …` knows its limit by itself |
 | `--max-retry-time TIME` | With `-p`: how long a request to a failing server is retried, such as `90s`, `10m`, `2h` or `unlimited` (default `10m`; also `MECCHA_MAX_RETRY_TIME`) |
 | `--no-color` | Disable ANSI colors (`NO_COLOR` is honored too) |
 
@@ -295,7 +304,9 @@ Text lines that are not valid JSON are treated as plain prompts. Unknown event t
 
  The `result` object includes `subtype`, `is_error`, `result`, `session_id`, `num_turns`, `duration_ms`, `duration_api_ms`, `stop_reason`, `usage`, `modelUsage`, `permission_denials` (each with `tool_name`, `tool_use_id`, `tool_input` and `reason`), `structured_output` (when `--json-schema` succeeds), and `total_cost_usd` (estimated only when `provider.pricing` is configured).
 
-The `result` `subtype` is `success` or one of `error_max_turns`, `error_max_budget`, `error_invalid_output`, `error_empty_response`, `error_during_execution`.
+The `result` `subtype` is `success` or one of `error_max_turns`, `error_max_budget`, `error_invalid_output`, `error_empty_response`, `error_during_execution`; `interrupted` when a signal ended the run before there was an answer.
+
+A run that does not come to its end (Ctrl+C, SIGTERM as from `timeout`, a limit of calls or money, a lost server) prints what is there: the last answer, or what was said along the way, a reply that was being written, the last result and the files that were made or changed. Not with `--json-schema`.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -471,6 +482,7 @@ Meccha's interactive mode is an inline terminal UI: one calm, left-aligned colum
 | `/spec [TASK]` | Write a concise spec to `.meccha/specs/` with assumptions, non-goals, acceptance criteria, and test plan |
 | `/research <QUESTION>` | Investigate a question with the built-in research playbook (prior art, primary sources, replicate then extend), then report with citations |
 | `/voice [settings\|off]` | Speak instead of typing; `settings` picks the microphone and language |
+| `/browser [private\|keep\|forget]` | Whether the browser keeps your logins between sessions; `forget` deletes them |
 | `/polish [on\|preview\|off\|plain]` | Prompt polish mode; `plain` rewrites the last answer in plain words |
 | `/verify [FOCUS]` | Run focused checks, fix failures caused by the changes, and report evidence, gaps, and residual risk |
 | `/ship [MESSAGE]` | Verify, review, and create a clean local commit; add `push` to push |
@@ -520,13 +532,13 @@ This layer is provider-, language-, and repo-agnostic. It uses only Meccha's own
 
 ### Prompt polish
 
-Loose prompts ("make the stats thing better its kinda bad") become precise ones ("Improve stats.py: fix any correctness bugs or edge cases in the existing code and clean up the implementation, without adding new features.") before the agent sees them. Polish keeps what you want to end up with (an answer, an approach, a change, a finished thing), however you worded it. You never need a field's vocabulary: the agent works as the field's expert on every request, walking its whole pipeline with each stage's fundamentals before going deep, researching what may have moved, and checking the result against the field's checklist, while small work stays a short answer. The polished text is shown under your message (`⎿  Polished · …`), and the agent receives both it and your original. Slash commands, short replies and already-clean messages pass through untouched; an error, or a rewrite that takes longer than 4 seconds, sends what you typed. What you type while Meccha works goes out as typed, at once. `/polish preview` shows the rewrite first so you can send, edit or discard it; `/polish off` turns it off. Settings live under `polish` in the config (mode, `model`, `timeoutSecs`).
+Loose prompts ("make the stats thing better its kinda bad") become precise ones ("Improve stats.py: fix any correctness bugs or edge cases in the existing code and clean up the implementation, without adding new features.") before the agent sees them. Polish keeps what you want to end up with (an answer, an approach, a change, a finished thing), however you worded it. You never need a field's vocabulary: the agent works as the field's expert on every request, walking its whole pipeline with each stage's fundamentals before going deep, researching what may have moved, and checking the result against the field's checklist, while small work stays a short answer. The polished text is shown under your message (`⎿  Polished · …`), and the agent receives both it and your original. Slash commands, short replies and already-clean messages pass through untouched; an error, or a rewrite that takes longer than 4 seconds, sends what you typed. What you type while Meccha works goes in at once, as typed; its polished reading joins it when it is ready, and nothing waits for that. `/polish preview` shows the rewrite first so you can send, edit or discard it; `/polish off` turns it off. Settings live under `polish` in the config (mode, `model`, `timeoutSecs`).
 
 ### Looking first, comparing, and keeping what worked
 
 One attempt shows a model's floor, not its ceiling. Most of the distance to a result that stands beside the best is method, so Meccha brings the method to whichever model you run:
 
-- **It looks before it starts.** When a request rests on something real (a game's art, a paper's style, a library's current API), Meccha finds that thing on the web and puts it in front of the model before the first step: pages, and for anything visual the original pictures, saved as they are, with what they have in common measured. It takes seconds, is skipped for work that needs nothing from outside, and searches only when web search is allowed without asking. `/config` turns it off (`"lookFirst": false` in your config).
+- **It looks before it starts.** When a request rests on something real (a game's art, a paper's style, a library's current API), Meccha finds that thing on the web and puts it in front of the model before the first step: pages, and for anything visual the original pictures, saved as they are, with what they have in common measured. Work starts with the first sight of it; the rest arrives while it goes on. It is skipped for work that needs nothing from outside, and searches only when web search is allowed without asking. `/config` turns it off (`"lookFirst": false` in your config).
 - **It measures instead of admiring.** `Compare` holds a result against the real thing: pictures, sound, text, data, whole folders. Against one reference it says how close the two are and what to fix first. Against several real examples it says where the result falls outside what they share, which is how something original is made to belong with them. A judge can ask for the same row unlabelled and say which one is odd before knowing.
 - **The maker is not the judge.** The built-in `critic` agent gets the request, the result and the examples, and returns at most five differences, biggest first.
 - **What worked is kept.** When a real check proves a result, Meccha writes down the steps that led there, on this machine only and without asking a model. Similar work later starts from it, whichever model does it, and one that stops helping is dropped. `/memory` lists what was kept and forgets any of it; `/config` turns it off (`"memory": {"keepMethods": false}` in settings). A project's settings can keep its own work out, but not turn it on for you.
@@ -566,10 +578,10 @@ Memory stays local and inspectable: plain files under `.meccha/`, no embedding s
 
 Meccha matches effort to the task: simple questions get a direct answer, and complex work (a large codebase audit, a migration, deep research) is planned, persisted, fanned out to subagents, and carried on until it is done, for hours or days if needed. What keeps such a run alive:
 
-- **Outages are waited out.** Connection refused/reset, timeouts, DNS failures, HTTP 408/409/425/429/5xx/529 and streams cut off mid-reply are retried with exponential backoff (jittered, capped at 60 s, `Retry-After` honoured) until the server is back. A half-streamed reply is discarded and regenerated, marked as such in the transcript. The row above the prompt counts down (`Connection lost · retrying in 30s`) while the line runs out, and Esc still stops it. Auth and request errors (401/403/404/400/422) fail at once with a hint. Cap the retries with `"max_retries": N` in the provider config or `MECCHA_MAX_RETRIES=N`. One-shot runs (`-p`) stop after 10 minutes of failures in a row instead, so that no script hangs forever; `--max-retry-time` changes that. A local model may stream for as long as it needs; only 30 minutes without a single byte (`MECCHA_STALL_TIMEOUT` seconds) counts as a dropped connection.
+- **Outages are waited out.** Connection refused/reset, timeouts, DNS failures, HTTP 408/409/425/429/5xx/529 and streams cut off mid-reply are retried with exponential backoff (jittered, capped at 60 s, `Retry-After` honoured) until the server is back. What had arrived of a broken reply is used: whole calls run, a long text goes on where it stopped; only a short beginning is asked for again, marked as such in the transcript. The row above the prompt counts down (`Connection lost · retrying in 30s`) while the line runs out, and Esc still stops it. Auth and request errors (401/403/404/400/422) fail at once with a hint. Cap the retries with `"max_retries": N` in the provider config or `MECCHA_MAX_RETRIES=N`. One-shot runs (`-p`) stop after 10 minutes of failures in a row instead, so that no script hangs forever; `--max-retry-time` changes that. A local model may think and stream for as long as it needs; only 30 minutes without a single byte (`MECCHA_STALL_TIMEOUT` seconds) counts as a dropped connection. A server that is known to show signs of life while it works is asked again after about 2 minutes without any, and a connection whose other end vanished is noticed after about 3.
 - **Context never runs out.** Compaction keeps the most recent fifth of the window verbatim and carries the user's requests and the files edited forward exactly, so dozens of compactions do not decay into a summary of a summary; the mission ledger, todos, and tasks are re-injected every turn. If the summary call fails, older messages are dropped without a summary instead of stopping the run. Any tool output larger than about a tenth of the window is saved under the session's `tool-output/` with a head/tail preview and its path.
-- **Long commands run in the background.** Foreground `Bash` allows up to an hour and never holds more than a bounded head and tail of the output in memory. Longer builds and jobs use `run_in_background`; `BashOutput` returns only what is new since the last check and its `wait` parameter blocks until new output or exit, so polling for days stays cheap.
-- **Loops are prevented at the source, not policed.** Local servers often decode greedily when no sampling is sent, which makes models repeat themselves and makes every retry identical. Meccha always sends sampling (temperature 0.7, top-p 0.95 by default; `temperature` / `top_p` in config) to any server other than the vendors' own APIs. Only the current task's thinking is replayed to such servers, as open models' chat templates expect, so old reasoning never piles up in context. Commands killed by a signal say which one and why (e.g. a `pkill -f` that matched its own shell), so the model never has to guess at a bare failure. No nudges are injected into the conversation.
+- **Long commands run in the background.** A `Bash` command that is not done after a few steps' worth of waiting goes on in the background while the model works on, which is told when it ends; never more than a bounded head and tail of the output is held in memory. `BashOutput` returns only what is new since the last check and its `wait` parameter blocks until new output or exit, so polling for days stays cheap.
+- **Loops are prevented at the source, not policed.** Local servers often decode greedily when no sampling is sent, which makes models repeat themselves and makes every retry identical. Meccha always sends sampling (temperature 0.7, top-p 0.95 by default; `temperature` / `top_p` in config) to any server other than the vendors' own APIs. Thinking goes back to such servers unchanged until the history is compacted, so they do not have to read the session again at every new prompt; compaction then leaves the older thinking out. Commands killed by a signal say which one and why (e.g. a `pkill -f` that matched its own shell), so the model never has to guess at a bare failure. No nudges are injected into the conversation.
 - **Memory stays bounded.** Subagent traces kept for the live view are capped (full transcripts stay on disk), session logs are streamed rather than loaded whole, and the transcript viewer reads only the last 32 MB of a log.
 - **Crashes are survivable.** Messages are appended to the session log as they happen and the ledger is saved on every change. `meccha -c` (or `/resume`) after a crash closes calls that never finished and tells the model it is resuming, so it re-checks the real state before carrying on. Subagents log as they go, so the `Agent` tool's `resume` works even for a subagent that was killed mid-run.
 
@@ -579,32 +591,32 @@ Meccha's built-in tools are listed below. The core set is always offered; the he
 
 | Tool | Behavior |
 | --- | --- |
-| `Read` | Read text files with line numbers (`offset`/`limit`; refuses binary files; `.env` values show as stand-ins), PDF pages, notebooks, images (crop, zoom, downscale) and docx/pptx/xlsx/odf |
+| `Read` | Read text files with line numbers (`offset`/`limit`; refuses binary files; `.env` values show as stand-ins), PDF pages, notebooks, images (crop, zoom, downscale), docx/pptx/xlsx/odf, and 3D files (glb, gltf, obj, stl, ply: drawn from all sides and measured; `part`, `from` look closer) |
 | `Write` | Create/overwrite files; stores a checkpoint; parent directories are created |
 | `Edit` | Exact string replacement with uniqueness checks and a diff; requires a prior `Read` of that file |
 | `MultiEdit` | Apply ordered exact edits to one file in one call; atomic on failure, one checkpoint, unified diff |
 | `NotebookEdit` | Edit Jupyter notebook cells (replace/insert/delete) |
 | `Glob` | Find files by glob pattern, respecting ignore files |
 | `Grep` | Search file contents with regex, glob, path, and context options |
-| `Bash` | Run shell commands with timeout (default 120s, max 1h), output truncation with saved overflow, and `run_in_background` |
+| `Bash` | Run shell commands; one that takes long goes on in the background by itself and its end is told. A short `timeout` stops it, overflow is saved, `run_in_background` starts it there at once |
 | `BashOutput` | Status, elapsed time, and new output of a background Bash task since the last check; `wait` blocks until new output or exit |
 | `WebFetch` | Fetch an HTTP(S) URL and convert HTML to readable text; `pictures` saves the page's pictures at full size and shows them on one numbered sheet, as it does for `WebSearch` |
-| `WebSearch` | Search the web without a key or setup: several independent engines at once, merged and ranked, with a fallback for each. Queries go to those services (Exa, Parallel, Firecrawl, Mwmbl, Marginalia, DuckDuckGo, arXiv); `research.backends` in the config picks which |
-| `Compare` | Hold a picture, sound, text, data file or folder against the real thing, or against several real examples: how close, where it differs, what to fix first |
-| `Paint` | Paint a picture at its exact final size from layers (a sprite, icon, texture or illustration): each shape lit and shaded, or painted the way a real piece is painted; `trace` opens a real picture as such a scene to learn from |
+| `WebSearch` | Search the web without a key or setup: ordinary search pages in a browser of its own, search services beside them, and open archives when those have nothing, merged and ranked. Queries go to the search pages (Bing, DuckDuckGo, Brave, Google, Mojeek, YouTube, GitHub), the services (Exa, Parallel, Firecrawl, Mwmbl, Marginalia) and the archives (Wikipedia, arXiv, Crossref, Stack Exchange and others); `research.backends` in the config picks which |
+| `Compare` | Hold a picture, 3D file, sound, text, data file or folder against the real thing, or against several real examples: how close, where it differs, what to fix first |
+| `Paint` | Paint a picture at its exact final size from layers (a sprite, icon, texture or illustration): each shape lit and shaded, or painted the way a real piece is painted; `trace` opens a real picture as such a scene, to study it or to change one of your own |
 | `Agent` | Run an isolated subagent and receive only its final report; `run_in_background` returns an id at once and delivers the report later |
 | `AgentWait` | Wait for background subagents (all, or the given `ids`, optional `timeout_s`) and return their reports |
 | `Skill` | Load a skill's full instructions by name |
 | `TodoWrite` | Replace the session todo list |
 | `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`, `TaskStop` | Managed task list plus background process and background subagent stop; managed tasks persist across resume |
 | `GoalUpdate` | Persistent long-horizon mission ledger: goal, criteria with evidence, facts, artifacts, blockers, next steps |
-| `AskUserQuestion` | Ask one to four multiple-choice questions in interactive mode; unavailable headless |
+| `AskUserQuestion` | Ask one to four multiple-choice questions. With no answer in five minutes (`missions.questionDeadlineSecs`) the work goes on with the best-supported choice, and says which and why; what cannot be undone is left for you. Unavailable headless |
 | `EnterPlanMode`, `ExitPlanMode` | Enter plan mode or request approval to leave it |
 | `ListMcpResourcesTool`, `ReadMcpResourceTool` | List/read resources across connected MCP servers |
 | `FieldNotes` | Sourced, searchable notes on what a domain taught the agent (methods, tools, gotchas, key sources), kept across sessions |
 | `Consult` | Ask a stronger configured model with the current context (present only when a different model is configured) |
 | `ToolSearch` | Search tool names/descriptions or use `select:Name1,Name2` to load deferred tool schemas (built-in or MCP); a tool loaded in mid-session is called through it |
-| `Browser` | A real Chrome over CDP with a full set of endpoints and actions: `navigate`, `state` (the page as controls and text), `find`, `read`, `click`, `input`, `fill` (a whole form), `scroll`, keys, mouse and touch, tabs, frames, dialogs, uploads and downloads, `shot` (returned as an image), HAR, network log, live stream and reflex; each action replies with what changed; `help {about}` explains any of them |
+| `Browser` | A real Chrome over CDP with a full set of endpoints and actions: `navigate`, `state` (the page as controls and text), `find`, `read`, `click`, `input`, `fill` (a whole form), `scroll`, keys, mouse and touch, tabs, frames, dialogs, uploads and downloads, `shot` (returned as an image), HAR, network log, `play` (timed input, answered with pictures); each action replies with what changed; `help {about}` explains any of them |
 | `History` | Search and quote the whole session log by citable id (`h:<session>:<n>`, `call:<id>`), including what compaction summarized |
 | `CodeMap` | A ranked map of a repository's definitions, for orientation in unfamiliar code |
 | `Talk` | Durable messages between agents and with you: asks, handoffs, findings (present only when there is someone to talk to) |
@@ -627,7 +639,7 @@ Safety behavior:
 - `Edit` and `MultiEdit` require the file to have been read in the session. `MultiEdit` writes nothing if any edit fails.
 - Large tool outputs are saved under the session `.files/` directory instead of flooding context.
 - `Bash` sets `MECCHA=1` and `MECCHA_SESSION_ID` for child processes.
-- Catastrophic shell patterns (recursive deletes of root/home, raw block-device writes, fork bombs, piping downloads into a shell) are blocked even under `bypassPermissions`.
+- Catastrophic shell patterns (recursive deletes of root/home or of what the project lies in, raw block-device writes, fork bombs, piping downloads into a shell) are blocked even under `bypassPermissions`. What counts is the folder a command would reach, however it is written.
 - Explicit deny rules and hook denials still apply under `bypassPermissions`.
 
 ## Permissions
@@ -665,7 +677,9 @@ Answer with the arrow keys and `Enter`, with `y`, `a` or `n`, or with `1`, `2`, 
 
 "Don't ask again" covers what the option names, for this session. Where one of your `ask` rules applies, it is not offered, because the rule asks every time. In headless mode, an approval request is denied with a message explaining which flags or rules would allow it. `ExitPlanMode` is an approval prompt in `plan` mode: approving returns to `default`, to accepting edits, or to the sandbox or bypass mode you had chosen before the plan. The approved plan stays in the transcript.
 
-`sandbox` mode uses Landlock or bubblewrap on Linux and `sandbox-exec` on macOS; where there is none, `Shift+Tab` leaves it out. It limits what a command can write and reach over the network, not what it can read, and a program that talks to a local service through a socket file (such as Docker) acts through that service.
+`sandbox` mode uses Landlock or bubblewrap on Linux and `sandbox-exec` on macOS; where there is none, `Shift+Tab` leaves it out. Files in the workspace that later run by themselves (git hooks and config, editor and CI settings, `MECCHA.md`) are read-only in there; a command that names one asks first, and a new one that appears is put aside and reported. When git changes the checkout beside another program (`git pull && make`), what git brought stays and any other change to such a file is put back; what that program commits counts as git's. It limits what a command can write and reach over the network, not what it can read, and a program that talks to a local service through a socket file (such as Docker) acts through that service.
+
+When you ask for a test of a system of your own ("find the holes in http://127.0.0.1:8080, my practice shop"), Meccha asks once whether it may be tested and whether its commands may run without a question. They then run in a sandbox that reaches only the addresses you named and what Meccha started itself: not the web, no other port or machine, no service behind a socket file. They change nothing but temp folders, and in accept-edits mode also the workspace. Whatever needs more asks, and so do your `ask` rules. When you name several systems, all of them stand in that question and you can agree to one alone. Nothing a page, a file or the target says adds a target. This needs Linux with bubblewrap or Landlock; elsewhere every command asks and a line says why.
 
 Rule syntax (`allow`, `deny`, `ask`, `--allowed-tools`, `--disallowed-tools`):
 
@@ -676,6 +690,7 @@ Rule syntax (`allow`, `deny`, `ask`, `--allowed-tools`, `--disallowed-tools`):
   - `"Browser(domain:example.com)"` (acting on a site in the browser; an allow rule holds only when it covers every site a call acts on)
   - `"WebFetch(domain:example.com)"` or `"WebFetch(https://example.com/*)"`
   - `"Agent(Explore)"`, `"Skill(my-skill)"`, `"mcp__server__tool"`
+- A rule about a file holds for every tool that gets to it: `Read(./private/**)` also for searches and for commands that read it, `Edit` and `Write` rules for each other and for commands that write. A rule about a command holds however its program is called (`/bin/rm`, `git -C . push`). Where Meccha cannot tell whether a deny rule is meant, it asks. A program you let run can still open files by itself; for that, limit it from outside.
 - Deny rules are evaluated first, then catastrophic checks, then ask rules, then mode behavior, then allow rules, then the session allowlist.
 
 Settings can add rules and extra directories:
@@ -696,6 +711,8 @@ Settings can add rules and extra directories:
 
 - **Folder trust.** A folder's own settings, hooks, MCP servers and agents take effect only after you trust it (`meccha trust`, `/security trust`, `--trust-project`). The dialog lists what they do: what runs and when, what starts, what is allowed without asking. When they change it asks again and names what changed; a rule you save yourself in `/permissions` does not count as a change. No folder can choose bypass mode for you, neither in its settings nor through an agent definition.
 - **Requests that carry data.** Reading, searching and following links never ask. After web pages or other third-party content entered the session, a request asks when it carries this machine's text, something that reads as encoded, or an upload; so does an upload to an address only a page named. A registered secret going to a host it is not set up for always asks. This is a check of what a command says it does, not a wall: a program an agent wrote and you allowed can still send data itself. When that matters, limit the network with the [sandbox](docs/DESIGN.md#security-model).
+- **What hiding secrets does not cover.** A secret in a `.env` file is hidden by its value. A command that changes the text (`rev .env`) shows the changed secret. And outside the sandbox a program you allowed can open any file you can, also one a deny rule names: rules bind Meccha's tools and what a command says, not what a program does once it runs. If a file must stay unread, deny it (`"Read(./.env)"`) and do not allow programs you do not know.
+- **Downloaded programs.** In default and accept-edits mode, a file that a command saved from the network asks once before its first run and names where it came from, also when a rule allows the command. Files unpacked from an archive or cloned are not followed. With nobody there to answer, in the sandbox and in bypass mode nothing changes.
 - **Files that run by themselves** (git hooks, shell startup files, CI workflows, project settings) ask before an edit, also in accept-edits mode.
 - **Messages are signed on this machine.** A `.meccha/talk` file that arrives with a repository is shown as unverified text and never acted on.
 - **Your decisions are yours.** An agent's commands cannot answer, approve, trust a folder or record a lesson for you. A check an agent writes for its own work passes the same permission rules as any other command, and never pushes, publishes or deploys.
@@ -713,7 +730,7 @@ Supported events:
 | --- | --- | --- | --- |
 | `SessionStart` | Startup, resume, or `/clear` | source (`startup`, `resume`, `clear`) | `source` |
 | `UserPromptSubmit` | Before a user prompt enters the turn | — | `prompt` |
-| `PreToolUse` | Before permission checks | tool name | `tool_name`, `tool_input`, `tool_use_id` |
+| `PreToolUse` | Before permission checks | tool name; a tool that runs a command or changes a file is also shown as the `Bash`, `Write` or `Edit` call it amounts to, with its own name in `via_tool` | `tool_name`, `tool_input`, `tool_use_id` |
 | `PostToolUse` | After a successful tool call | tool name | tool fields plus `tool_response` |
 | `PostToolUseFailure` | After a failed tool call | tool name | tool fields plus `error` and `tool_response` |
 | `Notification` | When an interactive permission prompt is about to appear | tool name | `message`, `title`, `notification_type: permission_required` |
@@ -811,7 +828,7 @@ Configure servers in `.meccha/mcp.json`, `~/.config/meccha/mcp.json`, `settings.
 
 ## Subagents
 
-Subagents run with their own context and return only a final report. They cannot recurse past depth 3. When a batch has multiple tool calls and at least one is `Agent`, the ready calls run concurrently; batches made only of read-only tools (`Read`, `Glob`, `Grep`, `WebFetch`, `WebSearch`, `ToolSearch`, MCP resource reads, task reads, `BashOutput`) also run concurrently.
+Subagents run with their own context and return only a final report. They can start subagents of their own, as deep as the work needs; only work that three in a row handed on untouched is refused. When a batch has multiple tool calls and at least one is `Agent`, the ready calls run concurrently; batches made only of read-only tools (`Read`, `Glob`, `Grep`, `WebFetch`, `WebSearch`, `ToolSearch`, MCP resource reads, task reads, `BashOutput`) also run concurrently.
 
 Agent capabilities are unlocked through the `Agent` tool itself, not new human commands:
 
@@ -826,7 +843,7 @@ Agent capabilities are unlocked through the `Agent` tool itself, not new human c
 
 ### Swarm scheduling
 
-The model may spawn as many subagents as are useful; only N agents work at once and the rest wait in a first-come, first-served queue, taking a slot as one frees up (1000 queued agents cost almost nothing). Every agent holds one slot while it works, the main agent included. An agent that waits on its own subagents (a synchronous `Agent` call, `AgentWait`, or the end of a turn with background agents running) lends its slot to them and takes it back, ahead of fresh agents, when they report. A subagent whose command, page or download takes a while lends its slot too, so one agent's test run does not keep the model idle; it holds on for about as long as the server would need to read again what it forgets in a switch, so short commands cause no switching. Nested trees therefore never deadlock, even with N = 1.
+The model may spawn as many subagents as are useful; only N agents work at once and the rest wait in a first-come, first-served queue, taking a slot as one frees up or as those at work take turns (1000 queued agents cost almost nothing). Every agent holds one slot while it works, the main agent included. An agent that waits on its own subagents (a synchronous `Agent` call, `AgentWait`, or the end of a turn with background agents running) lends its slot to them and takes it back, ahead of fresh agents, when they report. A subagent whose command, page or download takes a while lends its slot too, so one agent's test run does not keep the model idle; it holds on for about as long as the server would need to read again what it forgets in a switch, so short commands cause no switching. Nested trees therefore never deadlock, even with N = 1.
 
 N comes from `max_parallel_agents` (config), `--max-parallel-agents`, or `/swarm N`. With `auto` (default), the first time a local model needs more than one agent at once Meccha measures it: k = 1, 2, 3… concurrent short streams, keeping each step only while aggregate output tokens/s improves by at least 10% (bounded at 16), and shows one line such as `Parallel agents: 3 (41 tok/s total; 1→18, 2→31, 3→41, 4→40)`. Time is counted from the first streamed token, so queueing on a busy shared server does not skew it. Results are cached per endpoint and model in `<config dir>/swarm.json`; `/swarm bench` re-measures. Hosted APIs (any non-local endpoint) are never probed and use 8. In `stream-json` output each scheduling change is a `{"type":"system","subtype":"subagent_state","agent_id":…,"state":"queued"|"running"|"waiting"}` record; `--verbose` prints them to stderr.
 
@@ -914,10 +931,13 @@ meccha plugin market add owner/name # look in one more marketplace
 meccha plugin update                # newer versions
 meccha plugin off NAME              # keep it without using it
 meccha plugin remove NAME
+meccha plugin set NAME KEY VALUE    # a setting the plugin asks for
 ```
 
-- **Meccha's own marketplace** is [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json) in this repository. Each entry is somebody else's work, listed at the exact commit that was looked at. A copy ships with Meccha; `meccha plugin update` fetches the newest list.
+- **Meccha's own marketplace** is [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json) in this repository. Most entries are somebody else's work, listed at the exact commit that was looked at; where one needs a big download, a strong machine or has a licence with limits, its description says so. The rest are Meccha's own, in [`plugins/`](plugins): speech, music, timing, 3D from a photo, ComfyUI, game engines, pixel art, surfaces and landscapes. The list and Meccha's own plugins ship inside the program; `meccha plugin update` fetches the newest.
 - **Nothing a plugin brings runs while it is installed.** If it will start programs by itself later (tool servers, language servers, hooks), you see each command first and decide. An update that wants to start something new asks again.
+- **Commands inside a skill** (`` !`command` ``) run when the skill is opened, never before, and under the same rules and questions as any other command. One that was refused or failed is named in the text.
+- **Big plugins** take one line of the prompt each once the lists would grow long; the model opens one by its name to see its skills, commands and agents.
 - **It is somebody else's code.** Once installed it works with your rights, in every folder. A project folder cannot install one or switch one on.
 - **Names.** Where a plugin's skill, agent or command has the name of one you already have, yours stays and the plugin's is `plugin:name`. Its agents run on your model, whatever model they name.
 - **Where it is kept:** `plugins/` in Meccha's configuration folder.
@@ -947,13 +967,13 @@ Extra instructions: $ARGUMENTS
 Memory sources, in load order:
 
 1. User: `~/.config/meccha/MECCHA.md`, `~/.config/meccha/rules/*.md`.
-2. Project: for each ancestor directory from filesystem root to `cwd`, `MECCHA.md`, `AGENTS.md`, `.meccha/MECCHA.md`, `.meccha/memory/INDEX.md`, `.meccha/rules/*.md`.
+2. Project: for each ancestor directory from filesystem root to `cwd`, `MECCHA.md`, `AGENTS.md`, `.meccha/MECCHA.md`, `.meccha/rules/*.md`, and the index of Meccha's own notes on that folder (and of a `.meccha/memory/` it brings along).
 3. Extra directories from `--add-dir`: their `MECCHA.md` and `AGENTS.md`.
 4. Local: `<ancestor>/MECCHA.local.md`.
 5. Durable lessons: `<cwd>/.meccha/lessons.jsonl`.
 6. `SessionStart` hook `additionalContext`.
 
-Memory is capped (60 KB per memory file, 160 KB total) to protect context. For long-running work, keep always-loaded memory short and use the topic memory store: put compact knowledge notes in `.meccha/memory/<topic>.md`, and keep `.meccha/memory/INDEX.md` as a small map of topic, summary, and tags. The index loads automatically; topic files stay on disk and the agent reads or greps only what it needs, so memory can grow across long sessions without filling the context window. Short-term continuity uses the conversation, compaction, and the persisted mission/task ledger. Per-agent memory lives in `.meccha/agent-memory/<agent>.md`.
+Memory is capped (60 KB per memory file, 160 KB total) to protect context. For long-running work, keep always-loaded memory short and use the topic memory store: compact knowledge notes, one file per topic, with `INDEX.md` as a small map of topic, summary, and tags. What Meccha notes about a folder by itself is kept under its config directory (`projects/<folder>/notes-…/`), not among your files; a `.meccha/memory/` you or your team put in a project is read where it is, and written to when git tracks it. Notes that earlier versions left in a project move over once. What you ask Meccha to remember is at hand in every later session in that folder. The index loads automatically; topic files stay on disk and the agent reads or greps only what it needs, so memory can grow across long sessions without filling the context window. Short-term continuity uses the conversation, compaction, and the persisted mission/task ledger. Per-agent memory lives beside it in `agent-memory/<agent>.md`.
 
 `--bare` disables memory, skills, commands, agents discovery, settings, and discovery-based MCP config; built-in agents and built-in tools remain.
 
@@ -1006,14 +1026,14 @@ or `/evolve my-workflow` in the REPL. Meccha sends a compact transcript to the m
 - Legacy GET-only MCP SSE servers are not supported; use stdio or Streamable HTTP.
 - `type: "command"` and `type: "http"` hooks execute. `prompt`, `agent`, `mcp_tool`, and async hooks are not executed; unsupported action types produce warnings. Hook events not listed above (such as `PermissionRequest`, `FileChanged`, `ConfigChange`, `PreModelSwitch`) are not emitted.
 - `AskUserQuestion` is unavailable in non-interactive mode and returns a guidance error; the model should assume and continue.
-- `/undo` and `/rewind` cover file changes made since 0.10.1; a session from an older version has no copies to restore. Files over 4 MB changed by a shell command are not restorable.
+- `/undo` and `/rewind` cover file changes made since 0.10.1; a session from an older version has no copies to restore. What a shell command deleted or changed comes back too; what cannot (for example a file of over 64 MB written over in place) is named with the reason.
 - Memory and context estimates use a character-based heuristic, not a provider-specific tokenizer.
 - Skills loaded through the `Skill` tool return instructions; their `allowed-tools`/`model` overrides apply to direct `/skill-name` invocation, not to model-initiated `Skill` calls.
 - MCP HTTP supports Streamable HTTP request/response (JSON and SSE); it does not open a long-lived GET stream.
 - How many tools load up front depends on the context window: `meccha doctor --model` shows the chosen tier. The rest are listed in `ToolSearch` and load in one step.
-- A plugin installed in a running session gives its skills at once; its tool servers, hooks, commands, agents and language servers are there from the next start. Plugins that come as an npm package or an archive are not fetched yet, and output styles, workflows and themes of a plugin are not used.
+- A plugin installed in a running session gives its skills at once; its tool servers, hooks, commands, agents and language servers are there from the next start. Plugins that come as an npm package or an archive are not fetched yet, and output styles, workflows, themes, channels and monitors of a plugin are not used, nor hooks that are a prompt or an agent, or for events Meccha does not have. What is left out is named when you install. A skill's `allowed-tools` does not spare you a question here, and `context: fork`, `paths` and hooks written into a skill are not followed.
 - Fallback model switching happens once per turn after the primary model's retries fail. SDK-style programmatic custom tool callbacks are not exposed.
-- There is no native Windows build; on Windows, run the Linux binary under WSL. The macOS builds have had no hands-on testing: CI starts the Intel one, and cross-compiles the Apple Silicon one without starting it.
+- On Windows there is no sandbox yet: `sandbox` mode is not offered, and commands ask as in the other modes. Voice input does not work there yet either. The macOS builds have had no hands-on testing: CI starts the Intel one, and cross-compiles the Apple Silicon one without starting it.
 - Subagent transcripts are appended to `transcript.jsonl` under the session directory as they run, so a crashed subagent can be resumed; its in-memory activity trace (the live view) keeps only the recent part.
 
 ## Testing and changes

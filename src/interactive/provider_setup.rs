@@ -8,6 +8,7 @@
 use super::*;
 use crate::config::{config_file, ProviderConfig, Protocol};
 use crate::provider::{ModelList, ProviderClient};
+use crate::input::{Key, LineEditor};
 use crate::select::{Choice, Dialog, SelectOutcome, SelectSpec};
 use std::time::Duration;
 
@@ -56,14 +57,86 @@ pub(crate) fn url_host(url: &str) -> String {
         .to_string()
 }
 
-/// A URL as typed: `localhost:11434` becomes `http://localhost:11434`.
-fn normalize_url(raw: &str) -> String {
-    let url = raw.trim().trim_end_matches('/');
-    if url.contains("://") {
-        url.to_string()
-    } else {
-        format!("http://{url}")
+/// An address as typed, made whole: `localhost:11434` becomes
+/// `http://localhost:11434`. The error says what is wrong with one that
+/// cannot be an address, for the person who typed it.
+fn address(raw: &str) -> std::result::Result<String, String> {
+    let typed = raw.trim();
+    if typed.is_empty() {
+        return Err("Nothing is written yet".to_string());
     }
+    if typed.contains(char::is_whitespace) {
+        return Err("An address has no spaces in it".to_string());
+    }
+    let (scheme, rest) = typed.split_once("://").unwrap_or(("http", typed));
+    let rest = rest.trim_end_matches('/');
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+        return Err(format!("An address starts with http:// or https://, not {scheme}://"));
+    }
+    let place = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let place = place.rsplit_once('@').map_or(place, |(_, place)| place);
+    // An IPv6 address has colons of its own, inside brackets.
+    let after = place.rfind(']').map_or(0, |end| end + 1);
+    let (host, port) = match place[after..].split_once(':') {
+        Some((host, port)) => (&place[..after + host.len()], Some(port)),
+        None => (place, None),
+    };
+    if host.is_empty() {
+        return Err(format!("The name of the server is missing after {scheme}://"));
+    }
+    if let Some(port) = port.filter(|port| port.parse::<u16>().map_or(true, |port| port == 0)) {
+        return Err(match port {
+            "" => "The number after the : is missing".to_string(),
+            port => format!("The port after the : is a number from 1 to 65535, not {port}"),
+        });
+    }
+    let url = format!("{scheme}://{rest}");
+    let known = reqwest::Url::parse(&url).ok().and_then(|url| url.host_str().map(str::to_string));
+    match known {
+        // Such a part is never more than 63 letters, and never empty.
+        Some(name) if name.starts_with('[') || name.trim_end_matches('.').split('.').all(|part| !part.is_empty() && part.len() < 64) => Ok(url),
+        _ => Err(format!("{host} cannot be the name of a server")),
+    }
+}
+
+/// Ask for an address in a field of its own until it is one; `typed` is what
+/// was written elsewhere already.
+fn ask_address(dialog: &mut Dialog, typed: &str, placeholder: &str, color: bool) -> Option<String> {
+    let mut field = LineEditor::default();
+    let mut wrong = None;
+    if !typed.is_empty() {
+        let _ = field.apply(&Key::Paste(typed.to_string()));
+        match address(typed) {
+            Ok(url) => return Some(url),
+            Err(why) => wrong = Some(why),
+        }
+    }
+    loop {
+        dialog.draw(|width, _| address_frame(&field, wrong.as_deref(), placeholder, width, color));
+        match dialog.read_key(Duration::from_millis(100)) {
+            Ok(None) => {}
+            Ok(Some(Key::Enter)) => match address(&field.text) {
+                Ok(url) => return Some(url),
+                Err(why) => wrong = Some(why),
+            },
+            Ok(Some(Key::Esc | Key::Ctrl('c' | 'd'))) | Err(()) => return None,
+            Ok(Some(key)) => {
+                let _ = field.apply(&key);
+                wrong = None;
+            }
+        }
+    }
+}
+
+fn address_frame(field: &LineEditor, wrong: Option<&str>, placeholder: &str, width: usize, color: bool) -> Vec<String> {
+    let room = crate::select::body_width(width);
+    let mut rows = vec![theme::paint_bold(theme::TEXT, "Server address", color)];
+    rows.extend(crate::select::input_lines(&field.text, field.cursor, true, placeholder, room, color, &[]));
+    if let Some(wrong) = wrong {
+        rows.push(String::new());
+        rows.extend(theme::wrap_plain(wrong, room).iter().map(|line| theme::paint_hex(theme::WARNING, line, color)));
+    }
+    crate::select::framed("Connect a provider", &rows, &[("enter", "to go on"), ("esc", "to cancel")], width, color)
 }
 
 fn env_set(name: &str) -> bool {
@@ -327,21 +400,17 @@ pub(crate) async fn connect_provider(agent: &mut Agent, reason: Option<&str>, co
             };
             let url = match order.get(index) {
                 Some(&i) => LOCAL_SERVERS[i].1.to_string(),
-                None if text.is_empty() => return false,
-                None => normalize_url(&text),
+                None => match ask_address(&mut dialog, &text, "http://host:port/v1", color) {
+                    Some(url) => url,
+                    None => return false,
+                },
             };
             config = keyless(&url);
         }
         _ => {
             local.abort();
-            let choices = vec![Choice::new("Server URL").editable("https://host/v1")];
-            let url = loop {
-                let Some((_, text)) = step(&mut dialog, &[], "Server address", choices.clone(), 0, color) else {
-                    return false;
-                };
-                if !text.is_empty() {
-                    break normalize_url(&text);
-                }
+            let Some(url) = ask_address(&mut dialog, "", "https://host/v1", color) else {
+                return false;
             };
             let protocols = vec![
                 Choice::new("OpenAI-compatible").describe("POST /chat/completions · most servers"),
@@ -441,6 +510,8 @@ async fn finish(agent: &mut Agent, mut config: ProviderConfig, color: bool) -> b
     runtime.provider.start_session(&config.model, true).await;
     agent.runtime = Arc::new(runtime.at_probed_window());
     agent.model = config.model.clone();
+    // Nothing was asked of the old server yet: the plan is made for this one.
+    agent.settle();
     if let Some(session) = &mut agent.session {
         session.meta.model = agent.model.clone();
     }
@@ -489,10 +560,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn urls_are_normalized() {
-        assert_eq!(normalize_url("localhost:11434/v1/"), "http://localhost:11434/v1");
-        assert_eq!(normalize_url("https://h/v1"), "https://h/v1");
+    fn an_address_is_made_whole_or_refused_in_plain_words() {
+        for (typed, whole) in [
+            ("localhost:11434/v1/", "http://localhost:11434/v1"),
+            (" https://h/v1 ", "https://h/v1"),
+            ("192.168.0.7:8080", "http://192.168.0.7:8080"),
+            ("[::1]:8080/v1", "http://[::1]:8080/v1"),
+            ("gpu_box.lan", "http://gpu_box.lan"),
+            ("https://b\u{fc}cher.example/v1", "https://b\u{fc}cher.example/v1"),
+        ] {
+            assert_eq!(address(typed).as_deref(), Ok(whole), "{typed}");
+        }
+        for (typed, why) in [
+            ("", "Nothing is written"),
+            ("nonsense host", "no spaces"),
+            ("ftp://h", "not ftp://"),
+            ("http://", "name of the server is missing"),
+            ("http:///v1", "name of the server is missing"),
+            ("h:80x", "not 80x"),
+            ("h:99999", "not 99999"),
+            ("h:", "after the : is missing"),
+            ("http://http://h", "after the : is missing"),
+            ("999.1.1.1", "999.1.1.1 cannot be the name"),
+            ("a..b", "a..b cannot be the name"),
+            ("[::zz]", "cannot be the name"),
+            ("ho|st", "cannot be the name"),
+        ] {
+            let said = address(typed).unwrap_err();
+            assert!(said.contains(why), "{typed}: {said}");
+        }
         assert_eq!(url_host("http://localhost:11434/v1"), "localhost:11434");
+    }
+
+    #[test]
+    fn the_address_is_a_field_that_says_what_is_wrong() {
+        let mut field = LineEditor::default();
+        let _ = field.apply(&Key::Paste("nonsense host".into()));
+        let shown = address_frame(&field, Some("An address has no spaces in it"), "https://host/v1", 80, false).join("\n");
+        assert!(shown.contains("nonsense host") && shown.contains("no spaces") && shown.contains("enter to go on"), "{shown}");
+        assert!(!shown.contains("1.") && !shown.contains("select"), "{shown}");
     }
 
     #[test]

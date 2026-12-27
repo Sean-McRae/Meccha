@@ -236,7 +236,9 @@ pub fn of_wiki(json: &str, query: &str) -> Vec<Picture> {
                 return None;
             }
             let url = info["url"].as_str()?;
-            let mut picture = scored(full_size(url), url.to_string(), title.trim_start_matches("File:").replace('_', " "), &terms, 8);
+            // The originals of a photo archive can be huge: its large copy.
+            let shown = info["thumburl"].as_str().filter(|_| info["size"].as_u64().unwrap_or(0) > 4 << 20).map(str::to_string);
+            let mut picture = scored(shown.unwrap_or_else(|| full_size(url)), url.to_string(), title.trim_start_matches("File:").replace('_', " "), &terms, 8);
             // Half-octave steps of size: 100×100 and 104×96 are one kind.
             let step = |n: u64| ((n as f64).log2() * 2.0).round() as u32;
             picture.kind = format!("{mime} {} {}", step(w), step(h));

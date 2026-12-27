@@ -123,11 +123,17 @@ pub struct CallOptions {
     pub lane: Lane,
     /// Overrides the session effort (side calls run at `side_calls`).
     pub effort: Option<Effort>,
+    /// This one reply without any thought, where the server allows it; else
+    /// at `effort`.
+    pub no_thought: bool,
+    /// The caller goes on from a reply that broke off (see
+    /// [`crate::provider::LlmResponse::cut_off`]) instead of asking anew.
+    pub goes_on: bool,
 }
 
 impl CallOptions {
     pub fn lane(lane: Lane) -> CallOptions {
-        CallOptions { lane, effort: None }
+        CallOptions { lane, ..CallOptions::default() }
     }
 }
 
@@ -147,11 +153,27 @@ pub struct CacheMonitor {
     prev_prompt: usize,
 }
 
+/// What the server made of one picture.
+#[derive(Default)]
+struct Picture {
+    taken: bool,
+    /// Requests refused with it in them since it was last taken.
+    refusals: u32,
+    /// Not sent.
+    out: bool,
+}
+
+/// This often refused, a picture stays out.
+const REFUSED: u32 = 2;
+
 #[derive(Default)]
 struct Learned {
     rejected: BTreeSet<String>,
+    /// The same by model.
+    refused: BTreeSet<(String, String)>,
     /// Signatures of thinking the server no longer takes back.
     stale_thinking: BTreeSet<String>,
+    pictures: HashMap<u64, Picture>,
     windows: HashMap<String, usize>,
     /// The window the server stated when it was asked again.
     stated: HashMap<String, usize>,
@@ -167,6 +189,8 @@ struct Learned {
     said: BTreeSet<String>,
     ledger: HashMap<String, ledger::LedgerEntry>,
     calls: calls::Log,
+    /// How the server is silent, known from earlier or seen by now.
+    signs: Option<crate::provider::silence::Signs>,
 }
 
 /// One per provider endpoint, shared by every copy of its client.
@@ -274,7 +298,7 @@ impl Registry {
             .filter(|(_, _, server)| *server)
             .map(|(_, e, _)| e)
             .chain(table::builtin().servers.iter())
-            .find(|e| e.detect.matches(&facts))
+            .find(|e| !e.detect.is_empty() && e.detect.matches(&facts))
             .map(|e| e.name.clone())
     }
 
@@ -301,8 +325,21 @@ impl Registry {
         }
         let probe = self.probe_report();
         let ledger = if cfg!(test) { None } else { ledger::load(&self.base_url, model) };
+        if let Some(rate) = ledger.as_ref().and_then(|l| l.line_now()) {
+            crate::tools::picture::line_was(&self.base_url, rate);
+        }
+        if let Some(signs) = ledger.as_ref().and_then(|l| l.signs_now()) {
+            self.learned.lock().unwrap().signs.get_or_insert(signs);
+        }
         let resolved = Arc::new(self.build(model, probe.as_deref(), ledger.as_ref()));
         self.resolved.lock().unwrap().entry(model.to_string()).or_insert(resolved).clone()
+    }
+
+    /// As a later session finds it, with what an earlier one wrote down.
+    #[cfg(test)]
+    pub fn after(&self, model: &str, earlier: &ledger::LedgerEntry) {
+        let resolved = Arc::new(self.build(model, self.probe_report().as_deref(), Some(earlier)));
+        self.resolved.lock().unwrap().insert(model.to_string(), resolved);
     }
 
     /// Resolution itself, with every input explicit (tests call it).
@@ -334,7 +371,9 @@ impl Registry {
         let builtin_servers = table.servers.iter().map(|e| (format!("server:{}", e.name), e));
         for (label, entry) in builtin_servers.chain(user_servers) {
             if entry.detect.matches(&facts) {
-                server.get_or_insert_with(|| entry.name.clone());
+                if !entry.detect.is_empty() {
+                    server.get_or_insert_with(|| entry.name.clone());
+                }
                 matched.push(entry.name.clone());
                 apply(&mut merged, &entry.profile, &label);
             }
@@ -533,10 +572,29 @@ impl Registry {
 
     /// A body field Meccha added on its own that the server refused.
     pub fn reject(&self, field: &str, model: &str) {
-        self.learned.lock().unwrap().rejected.insert(field.to_string());
+        {
+            let mut learned = self.learned.lock().unwrap();
+            learned.rejected.insert(field.to_string());
+            learned.refused.insert((model.to_string(), field.to_string()));
+        }
+        // Whether pictures are taken is found out anew in every session.
+        if field.starts_with("images") {
+            return;
+        }
         let field = field.to_string();
         self.observe(model, move |e| {
             e.rejected_fields.insert(field.clone());
+        });
+        // At once: a session that is stopped has learned it too.
+        self.flush_ledger();
+    }
+
+    /// Send again what was refused for a reason that may have been another.
+    pub fn allow(&self, field: &str, model: &str) {
+        self.learned.lock().unwrap().rejected.remove(field);
+        let field = field.to_string();
+        self.observe(model, move |e| {
+            e.rejected_fields.remove(&field);
         });
     }
 
@@ -551,6 +609,61 @@ impl Registry {
 
     pub fn stale_thinking(&self) -> BTreeSet<String> {
         self.learned.lock().unwrap().stale_thinking.clone()
+    }
+
+    pub fn refused_pictures(&self) -> BTreeSet<u64> {
+        self.learned.lock().unwrap().pictures.iter().filter(|(_, p)| p.out).map(|(key, _)| *key).collect()
+    }
+
+    pub fn took_pictures(&self) -> bool {
+        self.learned.lock().unwrap().pictures.values().any(|p| p.taken)
+    }
+
+    /// A request with these was refused: those the server never took are
+    /// left out, or all where it took each before. Returns which.
+    pub fn refuse_pictures(&self, sent: &[u64], named: bool) -> Vec<u64> {
+        let pictures = &mut self.learned.lock().unwrap().pictures;
+        let new: Vec<u64> = sent.iter().filter(|k| !pictures.get(k).is_some_and(|p| p.taken)).copied().collect();
+        let blamed = if new.is_empty() { sent.to_vec() } else { new };
+        for key in &blamed {
+            let picture = pictures.entry(*key).or_default();
+            picture.refusals = if named { REFUSED } else { picture.refusals + 1 };
+            picture.out = true;
+        }
+        blamed
+    }
+
+    /// A request went through with `sent`, and without `left_out`: of these
+    /// only what was refused for good stays out.
+    pub fn settle_pictures(&self, sent: &[u64], left_out: &[u64]) {
+        let pictures = &mut self.learned.lock().unwrap().pictures;
+        for key in sent {
+            pictures.insert(*key, Picture { taken: true, ..Picture::default() });
+        }
+        for key in left_out {
+            if let Some(picture) = pictures.get_mut(key) {
+                picture.out = picture.refusals >= REFUSED;
+            }
+        }
+    }
+
+    /// Leaving these out did not help: it was not them.
+    pub fn clear_pictures(&self, keys: &[u64]) {
+        let pictures = &mut self.learned.lock().unwrap().pictures;
+        for key in keys {
+            if let Some(picture) = pictures.get_mut(key) {
+                (picture.refusals, picture.out) = (0, false);
+            }
+        }
+    }
+
+    /// What was refused for this model, now or in an earlier session, and
+    /// what the server says it would refuse.
+    pub fn refused(&self, model: &str, resolved: &Resolved) -> BTreeSet<String> {
+        let learned = self.learned.lock().unwrap();
+        let now = learned.refused.iter().filter(|(m, _)| m == model).map(|(_, f)| f.clone());
+        let stated = self.probe_report().and_then(|p| Some(p.model_entry(model)?.refuses.clone())).unwrap_or_default();
+        now.chain(resolved.profile.request.drop_fields.iter().cloned()).chain(stated).collect()
     }
 
     pub fn is_rejected(&self, field: &str) -> bool {
@@ -570,6 +683,23 @@ impl Registry {
             ..Default::default()
         });
         f(entry);
+    }
+
+    pub fn signs(&self) -> crate::provider::silence::Signs {
+        self.learned.lock().unwrap().signs.unwrap_or_default()
+    }
+
+    /// What one more reply showed of the server's silences. Several run
+    /// side by side: none takes back what another saw.
+    pub fn note_signs(&self, model: &str, seen: crate::provider::silence::Signs) {
+        let known = self.signs();
+        let signs = known.with(seen);
+        if signs != known {
+            self.learned.lock().unwrap().signs = Some(signs);
+            if signs.any() {
+                self.observe(model, |e| (e.signs, e.signs_at) = (Some(signs), chrono::Utc::now().timestamp()));
+            }
+        }
     }
 
     /// Write this session's observations (called at the end of each turn).
@@ -855,7 +985,7 @@ mod tests {
         assert_eq!(anthropic.profile.limits.window(), 200_000);
         let local = registry("http://192.168.1.20:8731", Protocol::Anthropic).build("my-model", None, None);
         assert_eq!(local.profile.server, None);
-        assert!(local.profile.matched.is_empty());
+        assert_eq!(local.profile.matched, ["anthropic_compatible"], "how to speak to it is known, not what it is");
         assert_eq!(local.profile.sampling.temperature, Some(0.7));
         assert_eq!(local.profile.limits.window(), 32_768, "unknown and unprobed: the fallback, not 200k");
         // A Claude model behind a gateway keeps the server's sampling.

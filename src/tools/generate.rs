@@ -38,7 +38,7 @@ pub fn tool_def() -> ToolDef {
 
 fn machine() -> Machine {
     let wsl = cfg!(target_os = "linux") && std::fs::read_to_string("/proc/version").is_ok_and(|v| v.to_lowercase().contains("microsoft")) && Path::new("/mnt/c/Windows/System32/cmd.exe").exists();
-    let memory_gb = std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| Some(t.lines().find(|l| l.starts_with("MemTotal:"))?.split_whitespace().nth(1)?.parse::<f64>().ok()? / 1_048_576.0));
+    let memory_gb = meccha_sys::machine::memory().map(|m| m.total as f64 / 1_073_741_824.0);
     let graphics_gb = crate::envsnap::graphics(Instant::now() + std::time::Duration::from_secs(5)).and_then(|all| all.lines().filter_map(|l| l.rsplit(',').next()?.trim().split(' ').next()?.parse::<f64>().ok()).collect::<Vec<_>>().into_iter().reduce(f64::max)).map(|mb| mb / 1024.0);
     // On Apple's processors the graphics part uses the machine's memory.
     Machine { system: if wsl { "wsl" } else { std::env::consts::OS }.into(), processor: std::env::consts::ARCH.into(), memory_gb, graphics_gb }
@@ -64,6 +64,10 @@ fn home(machine: &Machine, name: &str) -> PathBuf {
         if let Some(folder) = folder {
             return Path::new(&folder).join("meccha/instruments").join(name);
         }
+    }
+    if cfg!(windows) {
+        // The same folder: what Linux on Windows fetched is here already.
+        return dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("meccha/instruments").join(name);
     }
     let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"));
     data.join("meccha/instruments").join(name)
@@ -128,9 +132,9 @@ fn state(card: &Card, machine: &Machine, home: &Path, choices: &Choices) -> (boo
     let short = machine.short_of(&card.need);
     let but = if short.is_empty() { String::new() } else { format!("; {}", short.join("; ")) };
     if !missing.is_empty() {
-        return (false, format!("not here yet: {} to fetch{but}", instrument::size_text(missing.iter().map(|f| f.bytes).sum())));
+        return (false, format!("not here yet: {} to fetch{but}", instrument::size_text(left_to_fetch(home, &files))));
     }
-    if !program.contains('/') && !std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).filter(|d| !d.starts_with("/mnt")).any(|d| d.join(&program).is_file())) {
+    if !program.contains(meccha_sys::path::is_separator) && !std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).filter(|d| !d.starts_with("/mnt")).any(|d| meccha_sys::path::find_program(&d.join(&program).to_string_lossy()).is_some())) {
         return (false, format!("its program {program} is not installed"));
     }
     (true, format!("ready{but}"))
@@ -320,6 +324,12 @@ impl Drop for Placed {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+/// A run that takes long goes on in the background.
+async fn make_behind(ctx: &ToolContext, input: &Value, card: &Card, machine: &Machine) -> ToolOutcome {
+    let (on, given, of, machine) = (ToolContext { long_goes_on: false, ..ctx.clone() }, input.clone(), card.clone(), machine.clone());
+    super::behind::unless_long(ctx, &format!("{} at work", card.name), |_| async move { make(&on, &given, &of, &machine).await }).await
 }
 
 async fn make(ctx: &ToolContext, input: &Value, card: &Card, machine: &Machine) -> ToolOutcome {
@@ -513,6 +523,10 @@ async fn make(ctx: &ToolContext, input: &Value, card: &Card, machine: &Machine) 
     ToolOutcome { output, is_error: false, image }
 }
 
+pub fn has_card(config_dir: &Path, name: &str) -> bool {
+    all_cards(config_dir).0.iter().any(|c| c.request.is_none() && c.name.eq_ignore_ascii_case(name))
+}
+
 /// Whether an instrument's files are on this machine.
 pub async fn is_here(config_dir: &Path, name: &str) -> bool {
     let (cards, name) = (all_cards(config_dir).0, name.to_string());
@@ -530,7 +544,7 @@ pub async fn install(config_dir: &Path, name: &str) -> Result<String, String> {
     if !card.fits(&machine) {
         return Err(format!("{name} does not run on this machine: {}", if card.part(&machine).is_none() { "there is no program for this system".into() } else { machine.short_of(&card.need).join("; ") }));
     }
-    Ok(match fetch_card(card, &machine).await? {
+    Ok(match fetch_card(card, &machine, config_dir, &Default::default(), &Default::default()).await? {
         Some(said) => format!("{said} Ask for what you want in your own words."),
         None => "Everything it needs is here already.".into(),
     })
@@ -554,14 +568,37 @@ async fn get(ctx: &ToolContext, card: &Card, machine: &Machine) -> ToolOutcome {
     if card.request.is_some() {
         return ToolOutcome::ok(after());
     }
-    match fetch_card(card, machine).await {
-        Ok(said) => ToolOutcome::ok(said.map_or_else(after, |said| format!("{said}\n{}", after()))),
-        Err(why) => ToolOutcome::err(why),
+    if let Some(why) = too_long(ctx, card, machine) {
+        return ToolOutcome::err(why);
     }
+    let (on, of, machine) = (ctx.clone(), card.clone(), machine.clone());
+    super::behind::unless_long(ctx, &format!("Fetching {}", card.name), |going| async move {
+        let (config, clock) = (on.config_dir.clone(), on.state.clone());
+        let after = || about(&of, &state(&of, &machine, &home(&machine, &of.name), &Choices::load(&on)).1, true);
+        match fetch_card(&of, &machine, &config, &clock, &going).await {
+            Ok(said) => ToolOutcome::ok(said.map_or_else(after, |said| format!("{said}\n{}", after()))),
+            Err(why) => ToolOutcome::err(why),
+        }
+    }).await
+}
+
+/// Whether what is missing cannot be here before the work has to be done,
+/// even at twice the speed measured on this machine: another server may be
+/// faster, and what is started stops by itself when it proves too slow.
+fn too_long(ctx: &ToolContext, card: &Card, machine: &Machine) -> Option<String> {
+    let size = left_to_fetch(&home(machine, &card.name), &card.all_files(machine));
+    let needs = std::time::Duration::from_secs_f64(size as f64 / crate::here::speed(&ctx.config_dir)?.max(1.0));
+    let left = crate::clock::limit(&ctx.state)?.left();
+    (needs > left * 2).then(|| format!("Not started: {} are still to fetch, about {} at the speed measured on this machine, and {} are left. Make it another way.", instrument::size_text(size), crate::clock::say(needs), crate::clock::say(left)))
+}
+
+/// The bytes still missing; what an earlier try brought is kept.
+fn left_to_fetch(home: &Path, files: &[&instrument::File]) -> u64 {
+    instrument::missing(home, files).iter().map(|f| f.bytes.saturating_sub(instrument::begun(home, f))).sum()
 }
 
 /// Fetch what is missing of it; `None` when nothing is.
-async fn fetch_card(card: &Card, machine: &Machine) -> Result<Option<String>, String> {
+async fn fetch_card(card: &Card, machine: &Machine, config: &Path, state: &super::AppState, going: &super::behind::Going) -> Result<Option<String>, String> {
     let home = home(machine, &card.name);
     let files = card.all_files(machine);
     let size: u64 = instrument::missing(&home, &files).iter().map(|f| f.bytes).sum();
@@ -575,10 +612,52 @@ async fn fetch_card(card: &Card, machine: &Machine) -> Result<Option<String>, St
     }
     let client = meccha_voice::web_client().map_err(|e| format!("No connection could be set up: {e}"))?;
     let started = Instant::now();
-    instrument::fetch(&client, &home, &files, &|_, _| {}).await.map_err(|why| why.to_string())?;
-    for program in card.program(machine, &home).iter().filter(|p| p.contains('/')) {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755));
+    let before = size - left_to_fetch(&home, &files);
+    // A line that breaks is taken up again, for as long as that brings more.
+    let all = async {
+        let (mut tries, mut had) = (0u32, before);
+        loop {
+            let why = match instrument::fetch(&client, &home, &files, &|_, _| {}).await {
+                Ok(()) => return Ok(()),
+                Err(why) => why.to_string(),
+            };
+            let have = size - left_to_fetch(&home, &files);
+            tries = if have > had { 1 } else { tries + 1 };
+            had = have;
+            if tries > 5 {
+                return Err(why);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1 << tries)).await;
+        }
+    };
+    // Held against the fastest the line was seen to be: a slow start and a
+    // pause between two files say nothing about it.
+    let fastest = std::sync::Mutex::new(0f64);
+    let too_late = async {
+        let (mut had, mut looks) = (before, 0);
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            let have = size - left_to_fetch(&home, &files);
+            let now = have.saturating_sub(had) as f64 / 5.0;
+            had = have;
+            looks += u32::from(have > before);
+            let speed = { let mut fastest = fastest.lock().unwrap(); *fastest = fastest.max(now); *fastest };
+            going.progress.lock().unwrap().count(have as f64 * 100.0 / size as f64, 100.0);
+            let left = crate::clock::limit(state).map(|l| l.left());
+            if let Some(left) = left.filter(|l| looks >= 6 && (size - have) as f64 / speed > l.as_secs_f64()) {
+                let needs = std::time::Duration::from_secs_f64((size - have) as f64 / speed);
+                crate::here::note_speed(config, speed);
+                return format!("Stopped: {} of {} are here, the rest takes about {} at the fastest it was ({} a second), and {} are left. What came is kept for another time. Make it another way.", instrument::size_text(have), instrument::size_text(size), crate::clock::say(needs), instrument::size_text(speed as u64), crate::clock::say(left));
+            }
+        }
+    };
+    tokio::select! {
+        done = all => done?,
+        why = too_late => return Err(why),
+    }
+    crate::here::note_speed(config, fastest.into_inner().unwrap());
+    for program in card.program(machine, &home).iter().filter(|p| p.contains(meccha_sys::path::is_separator)) {
+        let _ = meccha_sys::fs::make_executable(Path::new(program));
     }
     Ok(Some(format!("Fetched {} in {:.0} s into {}, checksums right.", instrument::size_text(size), started.elapsed().as_secs_f32(), home.display())))
 }
@@ -595,14 +674,14 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
             ("finish", _) => finish_file(ctx, input).await,
             ("set_up", _) => set_up(ctx, &cards, &machine).await,
             ("get", Some(card)) => get(ctx, card, &machine).await,
-            ("run", Some(card)) => make(ctx, input, card, &machine).await,
+            ("run", Some(card)) => make_behind(ctx, input, card, &machine).await,
             ("run", None) if name.is_empty() => {
                 // Unnamed: the one that is ready, the person's own machine first.
                 let choices = Choices::load(ctx);
                 let mut ready: Vec<&Card> = cards.iter().filter(|c| c.fits(&machine) && state(c, &machine, &home(&machine, &c.name), &choices).0).collect();
                 ready.sort_by_key(|c| c.request.is_some());
                 match ready.first() {
-                    Some(card) => make(ctx, input, card, &machine).await,
+                    Some(card) => make_behind(ctx, input, card, &machine).await,
                     None => ToolOutcome::err(format!("None of them is ready: {}. Action set_up asks the person how they want it.", names())),
                 }
             }
@@ -665,8 +744,7 @@ mod tests {
         assert_eq!(choices.key(&card("https://far.example/v1")).as_deref(), Some("k-1"));
         assert_eq!(choices.key(&card("https://mine.example/v1")).as_deref(), Some("p-1"));
         assert_eq!(choices.key(&card("https://far.example.evil.example/v1")), None);
-        use std::os::unix::fs::PermissionsExt as _;
-        assert_eq!(std::fs::metadata(choices_file(&ctx)).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(meccha_sys::fs::is_private(&choices_file(&ctx)));
         assert_eq!(Choices::load(&ctx).keys.len(), 1);
         assert!(!std::fs::read_to_string(choices_file(&ctx)).unwrap().contains("p-1"), "the provider's key stays where it is");
         let asked = run(&ctx, &json!({"action": "set_up"})).await;

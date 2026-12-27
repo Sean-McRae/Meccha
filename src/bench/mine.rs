@@ -167,7 +167,7 @@ pub fn task_from_commit(repo: &Path, commit: &str, check: Option<&str>, timeout_
 
 /// Tasks from the repository's history (not yet validated).
 pub fn mine(opts: &MineOptions) -> Result<(Vec<BenchTask>, Vec<String>)> {
-    let repo = std::fs::canonicalize(&opts.repo).unwrap_or_else(|_| opts.repo.clone());
+    let repo = meccha_sys::path::canonicalize(&opts.repo).unwrap_or_else(|_| opts.repo.clone());
     git(&repo, &["rev-parse", "--is-inside-work-tree"])?;
     let list = git(&repo, &["rev-list", "--no-merges", &format!("--max-count={}", opts.scan.max(1)), &opts.rev])?;
     let mut tasks = Vec::new();
@@ -251,6 +251,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_fix_with_tests_becomes_a_validated_task_with_sealed_tests() {
+        if crate::bench::test_support::no_make() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let r = dir.path().join("repo");
         let (base, fix) = history_repo(&r);

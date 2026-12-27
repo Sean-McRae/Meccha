@@ -231,7 +231,7 @@ pub async fn run(action: BenchAction, cwd: &Path, model: Option<String>, color: 
     match action {
         BenchAction::Mine { repo, suite, check, scan, max_tasks, no_validate } => {
             let repo = repo.map(|r| if r.is_absolute() { r } else { cwd.join(r) }).unwrap_or_else(|| cwd.to_path_buf());
-            let repo = std::fs::canonicalize(&repo).unwrap_or(repo);
+            let repo = meccha_sys::path::canonicalize(&repo).unwrap_or(repo);
             let suite = suite.unwrap_or_else(|| crate::autonomy::profile::model_slug(&repo.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "history".into())));
             let mut opts = super::mine::MineOptions::new(&repo);
             opts.check = check;

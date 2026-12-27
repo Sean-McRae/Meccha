@@ -13,7 +13,8 @@
     },
     {
       "role": "assistant",
-      "content": "done"
+      "content": "done",
+      "reasoning_content": "old reasoning"
     },
     {
       "role": "user",

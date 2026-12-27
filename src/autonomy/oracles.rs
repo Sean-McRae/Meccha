@@ -15,6 +15,7 @@
 //! the valid ones itself at every audit, as checks. To make one sealed, the
 //! user adds it with `/mission seal <command>`.
 
+use meccha_sys::proc::SpawnGroup as _;
 use super::{clip, now_iso};
 use crate::harness::{CheckRun, Mission};
 use anyhow::{anyhow, bail, Result};
@@ -151,16 +152,14 @@ pub fn normalize(text: &str, roots: &[&Path]) -> String {
 /// (stdout then stderr, capped at 1 MiB).
 pub async fn capture(dir: &Path, command: &str, timeout_secs: u64) -> (Option<i32>, String) {
     use std::process::Stdio;
-    let mut cmd = tokio::process::Command::new("bash");
-    cmd.arg("-lc").arg(command).current_dir(dir).env("MECCHA", "1").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    let Ok(child) = cmd.spawn() else { return (None, "could not start".into()) };
+    let mut cmd = tokio::process::Command::from(meccha_sys::shell::command(&meccha_sys::shell::run(command)));
+    cmd.current_dir(dir).env("MECCHA", "1").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    let Ok(child) = cmd.spawn_group() else { return (None, "could not start".into()) };
     let pid = child.id();
     match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), child.wait_with_output()).await {
         Ok(Ok(out)) => {
-            let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-            text.push_str(&String::from_utf8_lossy(&out.stderr));
+            let mut text = meccha_sys::term::decode(&out.stdout);
+            text.push_str(&meccha_sys::term::decode(&out.stderr));
             if text.len() > 1 << 20 {
                 let mut cut = 1 << 20;
                 while !text.is_char_boundary(cut) {
@@ -172,12 +171,8 @@ pub async fn capture(dir: &Path, command: &str, timeout_secs: u64) -> (Option<i3
         }
         Ok(Err(err)) => (None, format!("failed while running: {err}")),
         Err(_) => {
-            #[cfg(unix)]
             if let Some(pid) = pid {
-                // SAFETY: signals the process group this call created.
-                unsafe {
-                    libc::killpg(pid as i32, libc::SIGKILL);
-                }
+                meccha_sys::proc::kill_group(pid as i32);
             }
             (None, format!("timed out after {timeout_secs}s"))
         }

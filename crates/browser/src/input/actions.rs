@@ -8,18 +8,19 @@
 //! (defaults filled from the declaration, pydantic-style lax coercion) and
 //! calls the named function.
 
-use super::super::pyfmt::{py_float, py_float_str, py_json, py_repr, py_round_int, py_str, truthy};
+use super::super::pyfmt::{py_float, py_float_str, py_json, py_round_int, py_str, truthy};
 use super::frames::py_type as py_type_name;
 use super::super::traits::{
-    ActDispatch, Action, ActionCtx, ActionError, ActionResult, ParamKind, ParamSpec,
+    wrong_params, ActDispatch, Action, ActionCtx, ActionError, ActionResult, ParamKind, ParamSpec,
 };
-use super::super::capture::{img, shot::ScreenshotAction};
+use super::super::capture::change::{change, mean, Lookout};
+use super::super::capture::shot::ScreenshotAction;
 use super::dialogs::{note_dismissed_by_stop_loading, dialog_mode, resolve_dialog};
 use super::frames::synthetic_entry;
 use super::keys::{key_down, key_hold, key_press, key_up, type_paced};
 use super::mouse::{drag_native, mouse_click, mouse_down, mouse_drag, mouse_hold, mouse_move, mouse_up, mouse_wheel, TargetArgs};
 use super::num::PyNum;
-use super::targeting::{main_viewport, node_for_index, resolve_target_ctx, scroll_offset, send};
+use super::targeting::{main_viewport, node_for_index, resolve_target_ctx, send};
 use super::touch::{touch_swipe, touch_tap};
 use futures_util::future::BoxFuture;
 use regex::Regex;
@@ -76,11 +77,9 @@ pub struct Args {
     provided: HashSet<String>,
 }
 
-fn invalid(action: &str, params: &Map<String, Value>, field: &str, why: &str) -> ActionError {
-    ActionError::value(format!(
-        "Invalid parameters {} for action {action}: {field}: {why}",
-        py_repr(&Value::Object(params.clone()))
-    ))
+fn invalid(action: &str, spec: &[ParamSpec], field: &str, why: &str) -> ActionError {
+    let takes: Vec<(&str, bool)> = spec.iter().map(|s| (s.name, s.default.is_none() && !s.optional)).collect();
+    ActionError::value(wrong_params(action, &[format!("{field}: {why}")], &takes))
 }
 
 fn coerce(kind: ParamKind, name: &str, v: &Value) -> Result<Value, &'static str> {
@@ -157,9 +156,9 @@ impl Args {
                     map.insert(p.name.into(), Value::Null);
                     provided.insert(p.name.to_string());
                 }
-                Some(Value::Null) => return Err(invalid(action, &params, p.name, "Input should not be None")),
+                Some(Value::Null) => return Err(invalid(action, spec, p.name, "Input should not be None")),
                 Some(v) => {
-                    let c = coerce(p.kind, p.name, v).map_err(|why| invalid(action, &params, p.name, why))?;
+                    let c = coerce(p.kind, p.name, v).map_err(|why| invalid(action, spec, p.name, why))?;
                     map.insert(p.name.into(), c);
                     provided.insert(p.name.to_string());
                 }
@@ -167,7 +166,7 @@ impl Args {
                     Some(d) => {
                         map.insert(p.name.into(), d);
                     }
-                    None => return Err(invalid(action, &params, p.name, "Field required")),
+                    None => return Err(invalid(action, spec, p.name, "Field required")),
                 },
             }
         }
@@ -236,8 +235,10 @@ const fn p(name: &'static str, kind: ParamKind, optional: bool, default: Option<
 // ---------------------------------------------------------------------------
 // Descriptions and params (generated from the input package, verbatim)
 
-pub const VIEWPORT_SIZE_DESCRIPTION: &str = "Report viewport size in pixels (the coordinate space for all mouse actions).";
+pub const VIEWPORT_SIZE_DESCRIPTION: &str = "The size of this tab's page area in pixels (the coordinate space for all mouse actions). With width and height it sets it, for this tab and until set again: a phone (390x844), a tablet (820x1180), a wide screen (1920x1080), or a small one, which draws faster.";
 pub const VIEWPORT_SIZE_PARAMS: &[ParamSpec] = &[
+    p("width", ParamKind::Int, true, Some("null")),
+    p("height", ParamKind::Int, true, Some("null")),
 ];
 
 pub const STOP_LOADING_DESCRIPTION: &str = "Recover a wedged session WITHOUT restarting it: abort any in-flight navigation (CDP Page.stopLoading), interrupt a currently-running script that is hogging the page's JS thread (CDP Runtime.terminateExecution), and dismiss a blocking JS dialog (alert/confirm/beforeunload). Use when /state or other reads time out because an unresponsive page is jamming the browser event bus -- either an ad-redirect loop that never settles (a stuck navigation) OR a heavy/hostile page whose own script (ad auctions, trackers, consent scripts) is pegging its JS thread so hard that nothing needing that thread (DOM reads, screenshots) can get a turn, even though nothing is still loading. This issues DIRECT CDP calls, which bypass the event bus, so it works even while the bus is stuck.";
@@ -246,7 +247,7 @@ pub const STOP_LOADING_PARAMS: &[ParamSpec] = &[
 
 /// `screenshot`'s description, verbatim (the slot is served by the capture package's
 /// action; `registry_order_and_flags` checks it still matches).
-pub const SCREENSHOT_DESCRIPTION: &str = "Take a screenshot of the current viewport and save it to a file, returning the path. Served from the live frame store (a JPEG, ~0.1s) when one is running; GET /shot?fresh=1 forces a lossless PNG capture. If file_name is omitted, a unique name is auto-generated every call (safe to call repeatedly in a fast batch to catch a transient animation/spinner — each call always gets its OWN file, never overwriting a previous one).";
+pub const SCREENSHOT_DESCRIPTION: &str = "Take a screenshot of the current viewport and save it to a file, returning the path. If file_name is omitted, a unique name is auto-generated every call (safe to call repeatedly in a fast batch to catch a transient animation/spinner — each call always gets its OWN file, never overwriting a previous one).";
 pub const SCREENSHOT_PARAMS: &[ParamSpec] = &[
     p("file_name", ParamKind::Str, true, Some("null")),
 ];
@@ -284,13 +285,13 @@ pub const MOUSE_CLICK_PARAMS: &[ParamSpec] = &[
     p("modifiers", ParamKind::List, true, Some("null")),
 ];
 
-pub const WAIT_FOR_VISUAL_CHANGE_DESCRIPTION: &str = "Wait for a VISUAL change at a point/region, returning the moment it happens instead of needing a poll-and-decide round-trip per check. For ANY \"react to a visible cue\" situation on any site -- a reaction-time test turning green, a loading spinner disappearing, a button becoming enabled, a countdown finishing -- since this samples raw rendered pixels server-side on a tight internal loop, not DOM state, so it works regardless of how the site implements the change (CSS class, inline style, canvas redraw, video). Target an indexed element (index) or a viewport point (x,y, optionally w,h for a region average instead of one pixel). threshold (0-255, default 30) is how much average color difference counts as \"changed\" -- raise it on a site with visual noise (ads, animations) to avoid a false positive, lower it to catch a subtle change. timeout_seconds (default 10, capped at 30, matching mouse_hold/key_hold's cap) bounds the wait. Returns changed (bool), elapsed_ms, and the sampled color before/after -- combine with mouse_click/key_press in one `batch` call to react at the moment of change, not a model-reasoning-loop later.";
+pub const WAIT_FOR_VISUAL_CHANGE_DESCRIPTION: &str = "Wait until something visibly changes in a part of the page, returning the moment it happens instead of needing a look-and-decide round-trip per check. For ANY \"react to a visible cue\" situation on any site -- a reaction-time test turning green, a loading spinner disappearing, a button becoming enabled, something starting to move -- since this compares rendered pictures, not DOM state, so it works however the site makes the change (CSS class, inline style, canvas redraw, video). Watches an element (index) whole, a region round a viewport point (x,y is its middle; w,h), or that one point (x,y alone). Compared point by point with the picture at the start, so it also sees what moves without changing the average colour; edges smoothed another way and faint noise do not count. threshold (0-255, default 30) is how far a point's colour must be off -- raise it on a site with visual noise, lower it to catch a subtle change. timeout_seconds (default 10, capped at 30) bounds the wait. Returns changed, elapsed_ms and, of a change, percent (how much of the region), where (left, top, width, height in the viewport) and the average colour of the changed points alone, before and after (changed_points_before, changed_points_after) -- combine with mouse_click/key_press in one `batch` call to react at the moment of change. For the opposite, until nothing moves any more: wait with still.";
 pub const WAIT_FOR_VISUAL_CHANGE_PARAMS: &[ParamSpec] = &[
     p("index", ParamKind::Int, true, Some("null")),
     p("x", ParamKind::Float, true, Some("null")),
     p("y", ParamKind::Float, true, Some("null")),
-    p("w", ParamKind::Float, false, Some("1")),
-    p("h", ParamKind::Float, false, Some("1")),
+    p("w", ParamKind::Float, true, Some("null")),
+    p("h", ParamKind::Float, true, Some("null")),
     p("timeout_seconds", ParamKind::Float, false, Some("10")),
     p("threshold", ParamKind::Int, false, Some("30")),
     p("poll_ms", ParamKind::Int, false, Some("80")),
@@ -451,10 +452,24 @@ pub const BATCH_PARAMS: &[ParamSpec] = &[
 // ---------------------------------------------------------------------------
 // viewport_size, stop_loading
 
-/// `viewport {w}x{h}` (the layout viewport).
-pub async fn viewport_size(ctx: &ActionCtx) -> Result<ActionResult, ActionError> {
+/// `viewport {w}x{h}` (the layout viewport). With a size, this tab gets it
+/// first; one side alone keeps the other.
+pub async fn viewport_size(ctx: &ActionCtx, width: Option<i64>, height: Option<i64>) -> Result<ActionResult, ActionError> {
     let (vw, vh) = main_viewport(&ctx.page).await?;
-    Ok(ActionResult::content(format!("viewport {vw}x{vh}")))
+    if width.is_none() && height.is_none() {
+        return Ok(ActionResult::content(format!("viewport {vw}x{vh}")));
+    }
+    let (w, h) = (width.unwrap_or(vw), height.unwrap_or(vh));
+    let (Some(pw), Some(ph)) = (u32::try_from(w).ok().filter(|v| *v > 0), u32::try_from(h).ok().filter(|v| *v > 0)) else {
+        return Err(ActionError::value(format!("a page cannot be {w}x{h}: width and height are pixels, 1 or more")));
+    };
+    let size = json!({"width": w, "height": h, "deviceScaleFactor": 1.0, "mobile": false});
+    crate::stream::screencast::tab_sized(&ctx.state, &ctx.page, pw, ph);
+    if let Err(e) = send(ctx.page.cdp(), "Emulation.setDeviceMetricsOverride", size, Some(ctx.page.session_id())).await {
+        crate::stream::screencast::tab_sized(&ctx.state, &ctx.page, vw as u32, vh as u32);
+        return Err(e);
+    }
+    Ok(ActionResult::content(format!("viewport {w}x{h}, set for this tab (it was {vw}x{vh})")))
 }
 
 /// How long `stop_loading` waits for `Runtime.terminateExecution`.
@@ -720,35 +735,20 @@ pub async fn element_bounds(ctx: &ActionCtx, index: i64) -> Result<ActionResult,
     Ok(ActionResult::content(py_json(&payload)))
 }
 
-/// The contract's `_sample()` reduction: the capture decoded (the capture package's Pillow-exact
-/// decoder) and converted to RGB, then each channel's mean over all pixels.
-fn mean_rgb(data: &[u8]) -> Result<[f64; 3], ActionError> {
-    let o = img::open(data).map_err(|e| ActionError::new(e.type_name, e.message))?;
-    let px = o.rgb();
-    let mut sum = [0f64; 3];
-    for p in px.data.chunks_exact(px.channels.max(1)) {
-        for (c, v) in sum.iter_mut().zip(p.iter()) {
-            *c += f64::from(*v);
-        }
-    }
-    let n = (u64::from(px.width) * u64::from(px.height)).max(1) as f64;
-    Ok(sum.map(|c| c / n))
-}
-
-/// Block until the average color at a
-/// point/region changes by `threshold` (0-255) or `timeout_seconds`
-/// (clamped to [0.1, 30]) passes. Fast path: the pushed-frame store
-/// (`FrameSource::frame_wait_change`); otherwise a clipped PNG capture loop
-/// every `max(20, poll_ms)` ms (the clip is document-absolute, so the scroll
-/// offset is added). `{changed, elapsed_ms, before, after}`.
+/// Block until something changes in a region, by `threshold` (0-255) or more,
+/// or `timeout_seconds` (clamped to [0.1, 30]) pass; a picture every
+/// `max(20, poll_ms)` ms, compared point by point with the first
+/// ([`change`]). An element is watched whole unless `w` or `h` says
+/// otherwise, a point alone. `{changed, elapsed_ms}`, and of a change
+/// `percent`, `where` and the changed points' average colour, before and after.
 #[allow(clippy::too_many_arguments)]
 pub async fn wait_for_visual_change(
     ctx: &ActionCtx,
     index: Option<i64>,
     x: Option<PyNum>,
     y: Option<PyNum>,
-    w: PyNum,
-    h: PyNum,
+    w: Option<PyNum>,
+    h: Option<PyNum>,
     timeout_seconds: PyNum,
     threshold: i64,
     poll_ms: i64,
@@ -759,54 +759,37 @@ pub async fn wait_for_visual_change(
         ));
     }
     let t = resolve_target_ctx(ctx, index, x, y, None, None).await?;
-    let (cx, cy) = (t.cx, t.cy);
-    let (w, h) = (PyNum::py_max(PyNum::Int(1), w), PyNum::py_max(PyNum::Int(1), h));
-    let timeout_s = PyNum::py_min(PyNum::py_max(PyNum::Float(0.1), timeout_seconds), PyNum::Int(30)).f();
-    let poll_ms = poll_ms.max(20);
-    if let Some(fs) = &ctx.frames {
-        if let Some(fast) = fs
-            .frame_wait_change(cx.f(), cy.f(), w.f(), h.f(), timeout_s, threshold as f64)
-            .await
-        {
-            return Ok(ActionResult::content(py_json(&fast)));
+    let region = match &t.box_ {
+        Some(b) if w.is_none() && h.is_none() => [b.x.f(), b.y.f(), b.w.f(), b.h.f()],
+        _ => {
+            let (w, h) = (w.map_or(1.0, |v| v.f()).max(1.0), h.map_or(1.0, |v| v.f()).max(1.0));
+            [t.cx.f() - w / 2.0, t.cy.f() - h / 2.0, w, h]
         }
-    }
-    let (cdp, sid) = (ctx.page.cdp(), ctx.page.session_id());
-    let (sx, sy) = scroll_offset(cdp, sid).await?;
-    let clip = json!({
-        "x": PyNum::py_max(PyNum::Int(0), cx.py_sub(w.half())).py_add(sx).to_json(),
-        "y": PyNum::py_max(PyNum::Int(0), cy.py_sub(h.half())).py_add(sy).to_json(),
-        "width": w.to_json(),
-        "height": h.to_json(),
-        "scale": 1,
-    });
-    let sample = || async {
-        let r = send(cdp, "Page.captureScreenshot", json!({"format": "png", "clip": clip}), Some(sid)).await?;
-        let png = super::super::cdp::decode_base64_field(&r, "data").map_err(|e| ActionError::new("KeyError", e))?;
-        mean_rgb(&png)
     };
-    let baseline = sample().await?;
+    let timeout = Duration::from_secs_f64(timeout_seconds.f().clamp(0.1, 30.0));
+    let on = Lookout::new(&ctx.page, Some(region)).await?;
+    let first = on.look().await?;
     let start = Instant::now();
-    let deadline = start + Duration::from_secs_f64(timeout_s.max(0.0));
-    let mut current = baseline;
-    let rounded = |c: [f64; 3]| c.iter().map(|v| py_round_int(*v)).collect::<Vec<i64>>();
-    let mut changed = false;
-    while Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(poll_ms as u64)).await;
-        current = sample().await?;
-        let dist = baseline.iter().zip(current.iter()).map(|(a, b)| (a - b).abs()).sum::<f64>() / 3.0;
-        if dist >= threshold as f64 {
-            changed = true;
-            break;
-        }
+    let mut seen = None;
+    while seen.is_none() && start.elapsed() < timeout {
+        tokio::time::sleep(Duration::from_millis(poll_ms.max(20) as u64)).await;
+        seen = change(&first, &on.look().await?, on.region, threshold.clamp(1, 255) as u8);
     }
     let elapsed_ms = py_round_int(start.elapsed().as_secs_f64() * 1000.0);
-    Ok(ActionResult::content(py_json(&json!({
-        "changed": changed,
-        "elapsed_ms": elapsed_ms,
-        "before": rounded(baseline),
-        "after": rounded(current),
-    }))))
+    let rounded = |c: [f64; 3]| c.map(py_round_int);
+    Ok(ActionResult::content(py_json(&match seen {
+        Some(c) => json!({
+            "changed": true,
+            "elapsed_ms": elapsed_ms,
+            "percent": c.percent,
+            "where": c.place(),
+            "changed_points_before": rounded(c.before),
+            "changed_points_after": rounded(c.after),
+        }),
+        None => {
+            json!({"changed": false, "elapsed_ms": elapsed_ms, "average_colour": rounded(mean(&first, |_| true))})
+        }
+    })))
 }
 
 // ---------------------------------------------------------------------------
@@ -884,7 +867,7 @@ macro_rules! run_fn {
     };
 }
 
-run_fn!(run_viewport_size, |ctx, _a| viewport_size(ctx).await);
+run_fn!(run_viewport_size, |ctx, a| viewport_size(ctx, a.int("width"), a.int("height")).await);
 run_fn!(run_stop_loading, |ctx, _a| stop_loading(ctx).await);
 run_fn!(run_evaluate, |ctx, a| evaluate(ctx, a.required_str("code")).await);
 run_fn!(run_element_bounds, |ctx, a| element_bounds(ctx, a.int("index").unwrap_or(0)).await);
@@ -908,8 +891,8 @@ run_fn!(run_wait_for_visual_change, |ctx, a| {
         a.int("index"),
         a.float_num("x"),
         a.float_num("y"),
-        a.float_num("w").unwrap_or(PyNum::Int(1)),
-        a.float_num("h").unwrap_or(PyNum::Int(1)),
+        a.float_num("w"),
+        a.float_num("h"),
         a.float_num("timeout_seconds").unwrap_or(PyNum::Int(10)),
         a.int("threshold").unwrap_or(30),
         a.int("poll_ms").unwrap_or(80),
@@ -1131,7 +1114,7 @@ mod tests {
         assert_eq!(a.len(), 24);
         let term: Vec<&str> = a.iter().filter(|x| x.terminates_sequence()).map(|x| x.name()).collect();
         assert_eq!(term, vec!["evaluate"]);
-        assert!(VIEWPORT_SIZE_DESCRIPTION.starts_with("Report viewport size in pixels"));
+        assert!(VIEWPORT_SIZE_DESCRIPTION.contains("With width and height it sets it"));
         assert!(EVALUATE_DESCRIPTION.contains("not just \"Uncaught\""));
         let shot = a.iter().find(|x| x.name() == "screenshot").unwrap();
         assert_eq!(shot.description(), SCREENSHOT_DESCRIPTION);
@@ -1150,12 +1133,12 @@ mod tests {
         let a = Args::new("key_hold", KEY_HOLD_PARAMS, m(json!({"key": "a", "seconds": 2}))).unwrap();
         assert_eq!(a.float_num("seconds"), Some(PyNum::Float(2.0)));
         let a = Args::new("wait_for_visual_change", WAIT_FOR_VISUAL_CHANGE_PARAMS, m(json!({"x": 1, "y": 2}))).unwrap();
-        assert_eq!(a.float_num("w"), Some(PyNum::Int(1)), "defaults stay as declared");
+        assert_eq!((a.float_num("timeout_seconds"), a.float_num("w")), (Some(PyNum::Int(10)), None), "defaults stay as declared");
         assert_eq!(a.float_num("x"), Some(PyNum::Float(1.0)));
         let a = Args::new("mouse_click", MOUSE_CLICK_PARAMS, m(json!({"x": 5.0, "y": "7", "straight": "yes"}))).unwrap();
         assert_eq!((a.int("x"), a.int("y"), a.bool("straight")), (Some(5), Some(7), true));
         let e = Args::new("mouse_click", MOUSE_CLICK_PARAMS, m(json!({"x": 5.5}))).err().unwrap();
-        assert!(e.message.starts_with("Invalid parameters {'x': 5.5} for action mouse_click:"), "{e}");
+        assert!(e.message.starts_with("Invalid parameters for mouse_click: x: Input should be a valid integer") && e.message.contains("mouse_click takes: "), "{e}");
         assert!(Args::new("key_press", KEY_PRESS_PARAMS, Map::new()).is_err());
     }
 

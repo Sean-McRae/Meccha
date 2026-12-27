@@ -357,7 +357,37 @@ reason is cut, never the countdown.
 A reply is over at its last event (`message_stop`, `[DONE]`), not when the
 server closes the connection: a server that keeps it open delays nothing.
 What is left of the body is read in the background for at most 5 s, so the
-connection can be used again.
+connection can be used again. A line that breaks after the stop reason costs
+nothing either: the reply is whole.
+
+**A silent server** (`provider/silence.rs`). A server of one's own may think
+for many minutes without a word, and its silence looks like a dead line. So
+silence alone is dead only after 30 minutes (`MECCHA_STALL_TIMEOUT` seconds).
+What a server shows makes that shorter, never its name:
+
+- Signs of life (pings, empty comments) count when one interrupted a silence
+  and the silence went on after it. A ping that comes together with other
+  events, as the first one of a reply does, proves nothing. From then on, no
+  byte for four times the longest silence the server ever came back from, at
+  least 2 minutes, is a dead line.
+- Where they were seen matters. Signs only before the reply begins say nothing
+  about its middle. Signs after it has begun and before its first word mean
+  that this server begins at once, so they hold for the wait before it too.
+- A wrong guess doubles the time for the same request, and a silence it came
+  back from is known from then on. The ledger keeps the signs for a day.
+- The connection is asked too (TCP keep-alive: first after 60 s, then every
+  30 s, gone after four without an answer). The other machine's system answers
+  while its server is silent, so that finds a vanished line behind any server,
+  unless a proxy stands between. MCP servers over HTTP and services that make
+  pictures or sound get the same connection (`reach::lasting`). A request that never got through is given up
+  on by the system itself, after about 15 minutes on Linux.
+
+**What had arrived of a broken reply** is not asked for again in the agent's
+own turns. Whole calls run. A text or call of more than 400 bytes is
+kept as at the output limit (stop reason `connection_lost`): the text goes on
+where it stops, the call is not run and its whole lines are in `cut-off/`.
+Anything shorter is thrown away and asked for again, as is every broken reply
+of a side call.
 
 The composer never disappears, and it is the same one: idle, during a turn and
 while a command or the prompt polish runs, with the same keys, history, menus
@@ -454,7 +484,10 @@ the agent panel.
   reporting is on: a click on a row opens it, the wheel moves the selection.
   The click row is mapped through a cursor position report (the cursor rests
   on the region's last row). Reporting is turned off when focus leaves, when
-  the viewer opens, when the turn ends, and on every exit path.
+  the viewer opens, when the turn ends, and on every exit path. A click
+  without the ↓ first cannot be had beside those two: terminals report
+  clicks and the wheel together or not at all, and with reporting on a plain
+  drag no longer selects text.
 - After the turn, agents still running in the background turn the idle
   footer into `2 agents running · ↓ to view`; ↓ on the empty composer opens
   the `/subagents` browser, which updates live.
@@ -748,11 +781,14 @@ never a guess.
   `⎿  Polished · Improve the error messages in src/cli.rs: …` (at most six
   rows, then `… +N lines (ctrl+o to expand)`). Skips and `UNCHANGED`
   answers print nothing.
-- The agent receives the polished text and, as a second block, the original
-  verbatim in `<original_message>`, with a note that the original is what
-  the person meant. Titles and `/rewind` read the polished text
-  (`Message::prompt_text` skips the tagged block); ↑ history keeps what was
-  typed. The transcript viewer shows both.
+- What was typed is what is sent, stored, shown, resumed, named in the title
+  and rewound to. The rewording goes along as a second block for the agent,
+  `<reworded_message>`, with a note that the person's own words count where
+  the two differ. (Up to 0.15 it was the other way round; such logs are read
+  the same way, `Message::typed_in_old_log`.)
+- An answer that is no rewording is dropped (`accept_reply`): one that argues
+  about the message or asks back (`talks_back`), brings in numbers nobody
+  wrote (`invented_number`), or makes a paragraph of a word.
 - Fenced code is held out of the translation (`[[code N]]`) and put back
   verbatim; paste chips stay collapsed while it runs and are expanded
   after. A code block or paste the reply dropped is put back after it, in
@@ -761,8 +797,16 @@ never a guess.
   as `Exact details from the original: …`.
 - Whatever is typed while an agent works (steers, queued messages, `/quick`
   requests, messages to a sleeping daemon mission) is delivered as typed,
-  with no model call in between: the work it steers is waiting, and on a
-  server with one cached prompt the call would cost a full re-read.
+  at the next step, with no model call in between. A loosely worded steer is
+  also put in precise terms (`agent/steer_reading.rs`), beside the work: the
+  rewording starts when Enter is pressed, goes along if it is there at
+  delivery, joins before a later model call of the turn if it comes later,
+  and is dropped when the turn ends first. The typed words always stand and
+  win where the two differ; `⎿  Polished · …` shows the rewording. On a local
+  server that holds one prompt a second call would push the agent's out and
+  cost a full re-read, so there two lines beside the steer have the agent
+  settle its precise meaning itself; `polish.model` names another model to
+  reword with instead.
 - The translation is a side call (`Lane::Side`): its own slot, and no
   reasoning where the model's profile can turn it off.
 - Failure never blocks a message. Errors, timeouts (4s by default),
@@ -780,9 +824,8 @@ never a guess.
   `small_model`, or give a model id. The translation goes through the same
   provider client as everything else, so it works with any provider.
 - Headless runs (`-p`, `--input-format`) are sent as given: scripts need
-  the bytes they wrote. Agent-to-agent asks call
-  `polish::polish_message(runtime, model, PolishKind::AgentAsk, text,
-  messages)` and send `polish::for_agent(polished, text)`.
+  the bytes they wrote. Agents word what they ask each other themselves;
+  Talk's conduct lines say to make it stand on its own.
 
 ### Voice (`src/dictate/`, `src/interactive/voice_ui.rs`)
 
@@ -1174,8 +1217,10 @@ the network, files). The second kind is not lent at once: on a server with
 one cached prompt a switch costs a re-read when the agent returns, so it
 first waits about as long as that takes (0.5 to 30 s), which costs at most
 about twice the best choice. How much is read again comes from the first reply
-after a switch: nothing when the server keeps several prompts, all beyond the
-start the agents share when it keeps one. Before the first switch an agent
+after a switch: when most of the prompt was still there, the server keeps
+several, and the next switch costs as many tokens as were missing, however
+long the prompt; when less than half was, all beyond the start the agents
+share. Before the first switch an agent
 waits 2 s at most, to find out. A returning agent never takes the slot from one that is
 working; it gets it when that one lends or ends. The main agent keeps its
 slot during its own tools: a subagent could hold on to it while the person
@@ -1281,8 +1326,8 @@ Two places, one list:
   `~/.config/meccha/MECCHA.md`) holds instructions people write: `/init`
   creates the project one, it is meant to be committed.
 - `.meccha/` is Meccha's private per-project state: `#` lessons
-  (`.meccha/memory/notes/feedback.md`), topic notes the model keeps
-  (`.meccha/memory/INDEX.md` loads; topics load on demand), skills, and
+  (`notes/feedback.md` in the memory store), topic notes the model keeps
+  (its `INDEX.md` loads; topics load on demand), skills, and
   subagent memory. When `.meccha/` exists inside a git work tree and
   nothing ignores it, Meccha adds `.meccha/` to the repository's
   `info/exclude` (found with `git rev-parse --git-path`, so subdirectories,
@@ -1299,8 +1344,8 @@ project (and the code) wins:
 - global `<config dir>/memory/` (`MECCHA_CONFIG_DIR` honoured): user
   preferences and machine facts only, plus `fieldnotes/` (domain knowledge
   from research, written by the FieldNotes tool; see Research);
-- project `.meccha/memory/`;
-- local `.meccha/memory.local/` (personal).
+- project: Meccha's own place for the folder, `<config dir>/projects/<folder>/notes-<hash>/memory/` (`memory::own`), and a `.meccha/memory/` the project brings along (written to only where git tracks it);
+- local: `memory.local/` beside it (personal).
 
 Inside a store:
 
@@ -1319,7 +1364,7 @@ Inside a store:
   `path@hash`), `derived_from`, `trust`, `status`. A note is `(stale?)` when
   a source changed or vanished since; notes `derived_from: [note:x]` a
   doubtful note are `(suspect)`. Trust only degrades: while web or MCP
-  content (WebFetch, WebSearch, MCP tools, `.meccha/research/`, curl/wget)
+  content (WebFetch, WebSearch, MCP tools, the research cache, curl/wget)
   is in the session, memory writes are `untrusted`; untrusted text is shown
   as quoted data.
 - registers: `questions.jsonl` (open, under_test, supported, refuted,
@@ -1369,7 +1414,7 @@ feedback are not listed). Falling out of the view never deletes anything.
 
 Tools: `MemorySearch` (read-only, parallel-safe, given to the read-only
 built-in agents) runs BM25 (k1 1.2, b 0.75) over episodes, notes,
-registers, inbox and `.meccha/research/`, plus the project's session logs
+registers, inbox and the research cache, plus the project's session logs
 with `scope: history`. Each file's documents and postings are cached by
 size and mtime (session logs are extended incrementally) and scoring walks
 the postings without copying the corpus. Long events and notes are indexed
@@ -1401,15 +1446,15 @@ Just in time: rules with a `paths:` frontmatter no longer load at
 startup; they, and `MECCHA.md`/`AGENTS.md` in subdirectories below the
 working directory, are appended to the first tool result that touches a
 matching file (Read/Write/Edit paths, Grep/Glob paths, existing paths in a
-Bash command) as `[Instructions for src/db/ (src/db/MECCHA.md) — loaded
+Bash command) as `[Meccha: Instructions for src/db/ (src/db/MECCHA.md), loaded
 because you touched src/db/pool.rs]`, once per agent session, and are
 re-attached after compaction. Opening a file a note lists in `sources:`
-adds `memory: notes/auth.md covers this file (Read it if it matters
-here)` with its flags, once. A failed command whose error signature (last
+adds `[Meccha: notes/auth.md covers this file; Read it if it matters
+here]` with its flags, once. A failed command whose error signature (last
 error lines, paths cut to file names, numbers and hex masked) matches an
 earlier failure that was resolved adds one factual line, once per error
-per session: `Seen before: ep:a1b2c3d4-7 failed the same way (2026-11-02);
-it passed after ep:a1b2c3d4-9: $ cargo build --release`, or the dead end
+per session: `[Meccha: seen before: ep:a1b2c3d4-7 failed the same way (2026-11-02);
+it passed after ep:a1b2c3d4-9: $ cargo build --release]`, or the dead end
 that cites it. Near matches use shingle similarity at
 `memory.recallSimilarity` (0.8). It states what the log shows and never
 advises.
@@ -1547,7 +1592,10 @@ tool result tells the model exactly how to get more.
   git status or ledger; the Agent tool's concurrency note is fixed the
   first time it is sent). History is append-only; only compaction and
   observation masking rewrite older messages. Thinking is replayed exactly
-  as received within the current tool loop (Anthropic's own API: always).
+  as received until the history is rewritten (Anthropic's own API: always).
+  A tool that comes with something begun in mid-session (`Talk`, `Board`)
+  is told of at the end of the history and called through ToolSearch; it
+  joins the list when the history is rewritten.
 - **Turn context.** Volatile state (today's date, the mission ledger, todos,
   tasks) goes out with the newest message when it changed, in a
   `<turn_context>` block, and is replayed there ever after
@@ -1561,21 +1609,37 @@ tool result tells the model exactly how to get more.
   text; after tool results it is inside the last one (chat templates would
   otherwise read trailing text as a new user query and drop the loop's
   reasoning). Requests with cache breakpoints keep it a separate block.
-- **Pictures.** The newest three are always attached; older ones stay until
-  together they pass 512 KB, 6,000 tokens (a sixteenth of a small window) or
-  12 pictures, then all but the newest three go at once. A server that
-  refuses that many gets the newest three from then on. A picture goes out as
-  the smallest PNG with the same pixels (`tools/picture.rs`).
+- **Pictures.** They stay while they fit into a quarter of the model's
+  window (and 16 MB, 96 pictures, 16 beside the opening ones where one is
+  over 2,000 pixels: servers take no more then). When they no longer do, the
+  older ones get smaller (about 600 pixels each way, 500 tokens), all in one
+  step, because what changes makes the server read the prompt anew from
+  there; the oldest go where that is not enough, down to three quarters.
+  What came last stays whole, and what came in one message stays together.
+  The text beside a picture says that it was larger when it came; in place of
+  one that went stands that the model saw it, that not all fit at once and how
+  to look again; or that it did not fit and was never seen.
+  Smaller before fewer: left with three (or four) of twelve pictures, a model
+  opened the others again and again and gave no answer in sixty requests.
+  A slow line (62 to 170 KB/s were measured; 2 MB of pictures take 12 to 30
+  seconds there before the first word) is treated alike: once sending the
+  older ones whole has cost as much time as a new reading, all but the last
+  get smaller, and one goes that has cost as much by then as a new look at
+  it (`weigh_older_pictures`); where the model does look again they stay twice
+  as long from then on. Twelve small ones wait no longer than three whole
+  ones (5.7 and 6.9 seconds; all twelve whole 13.4). A server that refuses
+  many gets the newest three from then on. A picture goes out as the smallest
+  PNG with the same pixels (`tools/picture.rs`).
 - **Loaded tools.** A tool ToolSearch loads stays off the tool list, which
   opens the prompt: the model calls it as `ToolSearch {tool, input}`
   (`agent/loaded_tools.rs`). It is unwrapped as it arrives, so permissions,
   hooks, the transcript and the screen see the tool itself. It joins the list
   when the history is rewritten.
 - **Cache breakpoints.** Anthropic-protocol requests carry `cache_control`
-  on the last tool, the system prompt and the newest message's last block
-  when `provider.prompt_cache` is on (default: on
-  for api.anthropic.com only; other servers reuse common prefixes on their
-  own and some reject unknown fields).
+  on the last tool, the system prompt, the newest message and the message
+  the request before ended with (default: on for every server that speaks
+  the protocol, gateways included; a server that refuses the field gets
+  none from then on; `provider.prompt_cache: false` leaves them out).
 - **Cache metrics.** Usage is stored Anthropic-style (`input_tokens`
   excludes cache reads): OpenAI `prompt_tokens_details.cached_tokens` and
   llama.cpp `timings.cache_n` are both read. `--verbose` prints a muted
@@ -1594,12 +1658,19 @@ tool result tells the model exactly how to get more.
   web and MCP calls; never subagent reports, answers, skills or a running
   task's report) older than both the verbatim tail (a fifth of the window)
   and the newest `memory.maskKeepToolUses` (3) calls, and at least 600
-  characters long, become `[Output cleared to save context:
-  Bash(command="cargo test") returned 12,345 chars over 310 lines.
+  characters long, become `[Meccha: output cleared to save context:
+  Bash(command="cargo test") returned 12,345 chars over 310 lines. …
   History(action="show", id="call:toolu_…") shows exactly what it
-  returned; run it again only for the current state]` (file tools: Read
-  the file again for its current text, or History for what it showed
-  then). A pass must free at least `memory.maskMinFreeTokens` (default
+  returned; run it again only for the current state]`. Every note Meccha puts
+  into a result opens with `[Meccha:`. Nothing in the prompt vouches for
+  that opening: a page, a file or a command can print it too, and it stays
+  part of that result. The note says that what was
+  written from the output stands, and
+  keeps up to three lines as proof: those that share their rarest words
+  with what the model said or wrote afterwards. Without them a small window
+  read every file two or three times and called its own work unchecked. The
+  text for whoever writes a summary is cut the same way, only as far as the
+  room asks for, and says so where it is cut. A pass must free at least `memory.maskMinFreeTokens` (default
   max(5% of the window, min(4,000, 10%))) or it is not made, so the cache
   is not broken for a little room. If it brings the request under 60% of
   the window, nothing is summarized (`Context trimmed · cleared N old tool
@@ -1616,7 +1687,8 @@ tool result tells the model exactly how to get more.
   it is used when it fits the window with room for the reply, otherwise
   the transcript is flattened as before. Tiers terminate: a reply that
   calls tools or a rejected request falls back to the flattened request,
-  an empty or over-budget summary is retried once as terse bullets
+  an empty, over-budget or cut-off summary (thinking counts as output, so
+  the reply gets the room the window has left) is retried once as terse bullets
   (budget half the summarized characters, 1,500–24,000), and a still-long
   one is cut with `[summary cut to fit; the full history is in the session
   log]`. The summary starts with a harness-written `## History` section
@@ -1627,11 +1699,11 @@ tool result tells the model exactly how to get more.
   invoked, instructions loaded on demand and a small code map are attached
   once in `<rehydrated_context>`, within 40% of the window.
 - **Truncation footers.** Cut-off output always ends with what was shown
-  and the exact next call: `[showing lines 1–400 of 2,310; use offset=401
-  to continue]` (Read), `[showing matching lines 1–200 of 3,140; use
+  and the exact next call: `[Meccha: showing lines 1–400 of 2,310; use offset=401
+  to continue]` (Read), `[Meccha: showing matching lines 1–200 of 3,140; use
   offset=200 for the next page, or narrow it with path, glob or type]`
-  (Grep), `[showing paths 1–500 of 620 (sorted); use offset=500 …]`
-  (Glob, which now takes `offset`), `[output cut: showing lines 1–290 and
+  (Grep), `[Meccha: showing paths 1–500 of 620 (sorted); use offset=500 …]`
+  (Glob, which now takes `offset`), `[Meccha: output cut: showing lines 1–290 and
   19,901–20,001 of 20,001 … Read(file_path="…", offset=291) shows the
   omitted lines, or Grep it]` (Bash and spilled outputs). Read, Grep and
   Glob stop at whole lines within the window's inline limit, so their
@@ -1682,17 +1754,79 @@ every model gets, whatever the work:
 look: measured on the same loose request, a model told to look first still
 drew from memory. So the harness does the first look, for every model alike.
 Before the first step of a typed request (not a reply, a command or a
-subagent) one short side question returns up to two things to look at, or
-none; no phrase, field or model is keyed on. Meccha then runs the searches
-through the same permission check and hooks as any call of the model's
-(`guarded_call`), only when WebSearch is allowed without asking, and adds the
-result to the request as untrusted data.
+subagent) one short side question returns what to look at (none, usually
+one, at most four) and whether an ordinary attempt would come out only
+passable; no phrase, field or model is keyed on. Only then a second question
+asks what sets the best of its kind apart; when that names a long list, a
+third shows the model its own list and asks what is missing from it, part by
+part, because what comes to mind first is not all it knows. It runs beside
+the searches for the first list, nobody waits for it, and what it adds goes
+to the work. Meccha runs the searches through
+the same permission check and hooks as any call of the model's
+(`guarded_call`), only when they are allowed without asking, and adds what
+they bring as untrusted data.
 
+- Nobody waits for more than the first sight of the real thing, and for that
+  30 s at most. An entry of the answer is searched for as soon as it is
+  closed, while the rest is still being written. Telling the real ones from
+  the rest, the names of the field and further subjects go on beside the work
+  (`Looking`) and arrive as messages between its steps.
+- What is told is what a model uses, not all that was found: three thousand
+  tokens at the start instead of eleven. The names of the methods come at
+  once, each in a line; how one is done waits (`State::how`) until a step of
+  the work is at it, that is, until what the model just said or did has the
+  words of its name, and then two at most come between two steps. Of a page
+  the passages come that answer the question, without its menus; of a search,
+  titles and addresses. What was found and not opened is named as such,
+  because a first look is a start and not the research.
+- Both questions are shown the person's short files (those the request names,
+  or all of a folder with up to eight things in it; 6,000 characters in all,
+  only what Read may open without asking, nothing named like a secret):
+  asked without them, "our oldest customers" became old people, and a list
+  of tablets was looked up in general.
+- No search the person did not ask for says anything of theirs
+  (`src/discreet.rs`). The side question says first whether the request is
+  about somebody's own life and lists the names, numbers and addresses that
+  are theirs; no search starts before that is known. But a promise of a model
+  is not the guard: every query of the look and of the methods goes out
+  through one function (`first_look::call`), and there
+  names (told by their shape, in any language that writes them with a
+  capital), figures, codes, passwords and whole sentences that stand in the
+  person's files, or in a request about their own life, are taken out of it;
+  what is left without a general meaning does not go. Where the model does
+  not say, the strict reading holds. For a personal request
+  only the searches it cannot do without go out, not those for how such a
+  thing is done well; mostly that is none. A name typed in small letters has no shape
+  and rests on the list alone.
+- What an earlier look found is offered first (`src/originals.rs`): the finds
+  are named in the side question, which picks one by its meaning, and it is
+  shown at once and without a search. Matching words found the same thing
+  only when it was asked for in the same words.
+- What the maker works with and what the person gets are two things, and the
+  question keeps them apart: a request for something to write expenses in
+  once became a command-line program because its tools were asked for in the
+  same breath. The first methods are about who opens the result, on what and
+  how. A named program that is not on the machine is said to be missing, with
+  the way to have it in the person's own folder, before the first draft.
+- Pictures that stay in sight to the end go along with every request, so each
+  gets at most 336 KB and an opening message at most 1 MB
+  (`tools::picture::{within, fit}`): a coarser JPEG first, then a smaller one,
+  and none is left out. The files on disk stay as they are. The picture of
+  any other tool gets a coarser JPEG in the same way (`picture::block`), but
+  keeps its size in pixels, because positions are read off it.
+- A model that feels sure still sees the real thing before it settles: work
+  that began without it is held before its second step, for 120 s from the
+  start of the look at most. An answer ends the work: what the look finds
+  after it is dropped.
 - For pictures the model points at the real ones on a numbered sheet, one
   better search is allowed when too few are, more of the same are taken from
-  the page that had the best one, and `Compare` measures what they share.
-- Time is bounded (10 s for the question, 60 s for the looks); whatever is
-  missing at the end is left out and the work starts.
+  the page that had the best one, and `Compare` measures what they share. A
+  whole scene is an original when a scene is what will be made. One picture
+  printed on ten things is one picture (`meccha_compare::originals`), shown by
+  the copy with the most detail; sizes are judged against each other, never by
+  a number, because a sprite is rightly small.
+- Held beside the maker's own pictures (`src/look.rs`) are the examples of
+  the first subject: what people look at hardest.
 - `lookFirst: false` in the config turns it off.
 
 **Pictures (`src/research/pictures.rs`, `src/tools/pictures.rs`).** `pictures:
@@ -1716,8 +1850,9 @@ proportions and colors of a thing and still draws flat boxes, because flat
 shapes are all it can place. A scene here is a list of forms: an outline, a
 material (its tones from dark to light), how round it is, folds, lights and
 strands. The painter lights them, paints at the final size and limits the
-colors the way the real ones do. `trace` turns a real picture into such a
-scene, `like` puts the result beside real examples. `as` paints a new
+colors the way the real ones do. What is painted is the model's own drawing.
+`trace` turns a real picture into such a scene to study it, or to change one
+of the user's own; it is not where new work starts. `like` puts the result beside real examples. `as` paints a new
 outline after a real piece: each new pixel finds the place in the real one
 with the same position in its shape and the same surroundings
 (`finish.rs`), so shape and colors are new and the brushwork is real. A
@@ -1730,18 +1865,22 @@ layer's inner detail is measured against the pieces of the real pictures,
 and the flat ones are named. The definition loads on
 demand (ToolSearch).
 
-**The blind judge (`src/judge.rs`).** The maker is a poor judge of a match:
-it knows what it meant. When a turn made something and the first look has at
-least three real examples of it, a fresh question goes out before the turn
-ends: a row of real ones with the result among them, unlabelled. A page or
-scene is opened in the browser and photographed first. If the odd one is
-found, the reasons go back as the next piece of work. Each new version is
-held against the best one so far, in both orders, and the best is kept as a
-copy; the work goes on for as long as it gets closer and ends after three
-versions in a row that do not. A version nobody picks out twice has passed,
-and that outcome is what lets its method be kept. The same small model that drew a flat figure picked
-it out three times of three and named what was flat, so the eye was there
-and only the way back was missing.
+**The first complete answer ends the work (`src/last_word.rs`).** Up to 0.15
+an answer was held against what Meccha had seen happen, a blind judge and a
+list of what the best have, and the model was asked once more. Laid side by
+side without names, the first answer was better in 17 of 18 pairs, and the
+checks took about as long again as the work. They are gone. A turn ends with an answer, and only with one: a
+reply given while a helper, a command or a monitor is awaited does not end it,
+nor does a call written down as text, nor a reply cut off at the output limit.
+What was said meanwhile gives way to the answer when it was only a word in
+between; a report stays, and what is said later comes behind it. The same
+holds for the two things that may come after an answer because the person
+asked for them, a Stop hook and the automatic review of a one-shot run. Work
+after an answer has no time limit of its own: each kind of news that can follow
+an answer comes once, so a turn ends without one, and an answer that is there
+is handed over also when the run is stopped. When
+the work breaks off after something was said, that is handed over with the
+names of the files changed since.
 
 **Methods (`src/memory/methods.rs`).** When a turn's checks settle and all
 pass, the harness writes down what it saw: the request, the steps in order,
@@ -1934,7 +2073,7 @@ contract (sources required, condensed rewrites).
   Documentation pages are probed once for `llms.txt` (site root, then the
   first path segment) and the note lists the index entries that best match
   the prompt.
-- **Cache.** `.meccha/research/` in a project (a directory with `.git` or
+- **Cache.** `research/` in Meccha's own place for a project (a directory with `.git` or
   `.meccha`), else `<session>/research/`. One pretty-printed JSON file per
   key, named `<readable-slug>-<fnv1a64>.json`, written atomically; a damaged
   file is a miss. `pages/` hold `url`, `final_url`, `fetched_at`,
@@ -2222,7 +2361,8 @@ killing one requires a reason.
 | `/mission config` | Question deadlines and the collective |
 | `/answer [Q1 answer]` | Answer waiting questions (a dialog, or inline); mid-turn too |
 | `/inbox` | Everything waiting for you, by mission and by what you do (see [`/inbox`](#inbox)) |
-| `/quick <request>` · `/btw <request>` | A side request: handled now, then the mission resumes |
+| `/quick <request>` · `/btw <request>` | A side request: handled now, then the work goes on |
+| `/rules [remove <number>]` | What you want kept to, in your own words, for every agent and after every compaction (`src/rules.rs`; config `standingRules`) |
 
 The workflow strip under the composer adds one line while anything waits
 is there to look at: `2 decided without you · /mission decisions`, or `2 to read ·
@@ -2255,6 +2395,44 @@ during a mission goes to that agent as a new `#mission` thread instead. The mode
 decides whether a message changes the mission or is a separate quick
 request (answer it briefly, then resume); `/quick` or `/btw` forces a
 quick request, delivered as `<quick_request>` and logged `quick`.
+
+**Standing still (`agent/autonomy.rs`, `try_afresh`).** A mission that gets no
+further is no question for the user. The gate says "go on" three times; that
+count starts over only when the open work changed and something new was seen
+(a run that said something no earlier run had, times and durations left out,
+or work without any run), so new words for the same failure do not count. Then
+the attempt closes with what was tried and what the last failure said, the
+workspace with the most goals proven is kept as a snapshot (`best-A1`), and
+the next attempt starts as a fresh shift from the ledger, told to take a way
+none of the others took. The same failure twelve times in a row does this too
+where the agent never stops by itself. After two such starts without a goal or
+test more it hands over: what works, what does not, what was tried, and the
+best version put back if the workspace is worse. One that did nothing at all
+between the three is not asked further. `meccha daemon status` shows the same
+failure with its count, fresh starts, goals proven and the last progress. None
+of this runs outside a mission.
+
+**What a mission needs from an absent user.** An approval is for what a call
+does: the same command under another description or time limit is the same
+call (`held::same_act`), anything else is held anew. A mission that says it is
+blocked and on what, without asking a question, has that listed in the inbox
+as a question (Q0) and takes the answer; if another try leaves it blocked it
+needs them, with those words. A question decided without them is listed below
+the inbox and `meccha answer Q1 …` still replaces the decision. A held action
+that leaves the project says what its mission has not settled (what it is
+blocked on, open questions, defaults nobody confirmed), and the inbox suggests
+the answer before the approval.
+
+**Questions outside a mission (`tools/ask.rs`).** The dialog waits five
+minutes (`missions.questionDeadlineSecs`), and longer while keys are being
+pressed or were in the last two minutes (`presence::nobody_answers`). Then it
+closes and the work goes on: answers already given stand, a benign question
+takes its default, one that cannot be undone is left for the person, and the
+rest goes to the collective below, whose advisers are given what the person
+asked for. The result names each choice and why, and asks for them to be told
+at the end. What was half typed moves to the composer. A message sent
+meanwhile stops the advisers and counts as the answer. Consent never comes
+from silence: permission prompts, keys and installs treat no answer as no.
 
 **Questions.** `AskUserQuestion` during a live mission never waits. One
 decision per question (a compound question is refused: split it), 2+
@@ -2321,7 +2499,7 @@ record (question, options, the probe matrix, each adviser's model, lens,
 choice, reasoning and checked claims, the audit's findings, decision,
 checkpoint, each rejected option with why, `one-way` or `two-way` door,
 blast radius) is in the ledger, in the decision register
-(`.meccha/memory/decisions/`, by `collective`, with `Door`, `Blast radius`
+(`decisions/` in the memory store, by `collective`, with `Door`, `Blast radius`
 and `## Rejected`), and in the question's thread with a `[Keep]` action and
 one `[Overrule → option]` per other option, for the user only. An answer
 from the user
@@ -2735,7 +2913,10 @@ A new digest prints one muted line under the welcome:
   `<wakeup>` delta (why, how long, git HEAD/commits, working-tree changes,
   jobs that ended, model change, messages from the human) followed by
   `shift::rebuild` ground truth (every wake-up is a shift). Subagents and
-  headless runs block in place on a Wait with their slot lent.
+  headless runs block in place on a Wait with their slot lent. A `job` is
+  any task id a tool handed out: a managed job by its record, another command
+  by what this process knows of it, a background helper by its report. One
+  nothing is known of after a restart wakes the mission, which is told so.
 - Long jobs: in the daemon `Bash(run_in_background)` is a managed job: own
   process group, not stopped when Meccha exits, a wrapper records the exit
   code, `<session>/jobs/<id>.json` records PID, PGID, start time, command,
@@ -2743,7 +2924,20 @@ A new digest prints one muted line under the welcome:
 - Supervisor (`daemon.crashWindowSecs`, default 3600): a crash (panic, or a
   turn that failed for a reason other than an outage) restarts from the
   journal; the second within the window restarts from the brief in a fresh
-  session; the third escalates (needs you + notification). Subagents in the
+  session; the third escalates (needs you + notification). A mission that
+  merely stops short (goal open, an audit gap, no more turns, a server that
+  is up but fails every request) does not call the user: it parks and tries
+  another way after 1, 4, 16, 64 minutes and so on up to six hours
+  (`daemon.stallPauseSecs` sets the first), so a goal that cannot be met
+  costs a few turns a day. Each try is told how the last one ended; from the
+  second on independent advisers say what they would try. A newly proven goal
+  or a word from the user starts the count again. After four in a row the
+  user is told once, without being asked for anything; after eight it ends as
+  stopped with its goal not reached, listing what was tried, and a word from
+  the user sets it going again (a server that is down never counts to
+  eight). It needs them only for
+  what is theirs: a held action, a decision that cannot be undone, a budget.
+  Subagents in the
   daemon run under the same policy and escalate to their parent as the tool
   result.
 - Circuit breaker (per endpoint): 5 consecutive connection/network/5xx
@@ -2821,9 +3015,12 @@ prompt bytes and no extra calls (`agent::org_tests::ordinary_turns_and_missions_
 
 ### When it starts
 
-- The charter's `mode` is `organized` or `discovery` (GoalUpdate `charter.mode`,
-  `/mission edit mode …`, or `/org start [mode]`), or the charter's estimate is
-  at least `org.autoOrganizeMinutes` (default 480, one working day). The
+- Only the person starts one: `/org start [organized|discovery]`,
+  `/mission edit mode …`, or `org.autoOrganizeMinutes` (off by default), from
+  which length on a mission becomes one by itself. A model may start one
+  in GoalUpdate (`charter.mode`) only with the words the person asked for it
+  with (`askedFor`), which Meccha looks up in what they wrote; else it is told
+  so and works on, with subagents as it likes. The
   notice reads `Running this mission as an organization (organized) · /org to
   see the board`, once.
 - The charter also gains `oracles` (check commands that gate merges and a
@@ -3715,10 +3912,51 @@ harness's own records is never auto-allowed. One approval, a per-file
 user's bypass mode allows them as before. Writes are judged on the real
 path, through every symlink (dangling ones included).
 
-**Commands that only read.** The read-only classifier refuses what it
-cannot follow (brace expansion, nested shells through substitutions),
-denies options that run programs (`rg --pre/--hostname-bin`, `git
-ls-remote --upload-pack`, `sort -o`), and keeps git in the workspace's own
+Folders of this kind further down in the workspace count too, and so do
+`.husky`, the folder `core.hooksPath` names, and other agents' settings. In
+the sandbox the ones that exist are read-only for the command itself
+(`tools::sandbox::held`: mounts of its own on Linux, a rule in the macOS
+profile). Files that were not there cannot be held: one that names a program
+to run is renamed to `….set-aside` when the command ended, and an entry new
+in `.git/config` that is more than a note git keeps for itself (a remote, a
+branch) puts the old config back. A command whose every write is known
+(`echo`, `mkdir`, `rm`, redirections) holds nothing and costs nothing. Where the system gives no user
+namespaces, changed files are put back the same way. Git commands that
+change the checkout or the config may write what they are about. With
+another program in the same command (`git pull && make`) either may have
+written such a file, so tracked ones are compared when the command ended:
+one that says what the commit, the index or a stash of before holds stays, a
+merge under way too, and so does what an edit tool wrote meanwhile. Anything
+else is set aside, and what the checked-out commit has (or the user's own
+uncommitted text) stands there again. Untracked ones stay read-only. A
+program that commits its change passes. A git command alone is not compared
+and costs nothing more. Terminal and Monitor commands are looked at when
+they end, as Bash is.
+
+**Files from the network (`permissions::fetched`).** An allow rule for
+`bash` was given before the script was there. So the engine notes which files
+a command saves from the network (`curl -o`, `wget`, a redirection, `tee`)
+and follows them through `cp` and `mv`. The first command that starts one, by
+path, name or interpreter, asks and names the address; once it ran it is not
+new any more, until it is fetched again. Only in default and acceptEdits,
+only where somebody can answer, and not where the sandbox lets the command
+run. Unpacked archives, clones and package managers are not followed: that is
+everyday installing. Of 286 everyday commands and 27 ways to install
+something, for a user who allowed all of Bash, three ask: those that save an
+installer and run it.
+
+**What a command reaches (`shell::reach`).** One place works out what a
+command reads, writes, deletes and runs, and in which folder, through `cd`
+in any form, variables, loops, globs, substitutions and nested shells. What
+it cannot follow stays unknown, and unknown asks. The read-only check,
+acceptEdits, protected paths, rules and the check for catastrophic deletes
+all ask it (`permissions::reached`), so they judge resolved paths, not
+spellings. It reads the command, not the programs: what a script does once
+it runs is for the sandbox.
+
+**Commands that only read.** Each program has a list of the options known
+to only read; any other, an abbreviation included, asks. The classifier
+refuses what it cannot follow, and keeps git in the workspace's own
 repository (`-C`, `--git-dir`, `--work-tree`, `cd elsewhere && git`).
 Auto-allowed runs get environment overrides so a repository's config cannot
 turn them into running a program: `core.fsmonitor`, `core.hooksPath`,
@@ -3749,11 +3987,22 @@ shell environment as `MECCHA_CANARY_TOKEN`; nothing legitimate sends it, so
 the gate seeing it means injected content is collecting secrets.
 
 **Recovery (`security::rewind`).** Before a shell command that may change
-files, the workspace's files (ignored ones skipped; at most 5,000 files,
-4 MB each, 64 MB new content per snapshot, incremental and deduplicated)
-are snapshotted into the session directory; afterwards each file it
-changed, created or deleted is an ordinary checkpoint, so `/rewind` and
-`/undo` undo shell changes like edits. `meccha daemon freeze` (the same as
+files, what the workspace's files hold (at most 5,000, and 2,000 that git
+ignores) is kept in the session directory: small ones as copies, stored once
+and 64 MB new per snapshot, bigger ones as copies while that lasts and else as
+a second name for the same file (a hard link, dropped after the command).
+Afterwards each file the command changed, created or deleted is an ordinary
+checkpoint, so `/rewind` and `/undo` undo shell changes like edits, folders it
+made and permissions included. Of an ignored folder what was deleted comes
+back; what a command wrote over in it stays, and is named. A file that was
+ignored or not looked at before never counts as new, so undoing never deletes
+it. What cannot be brought back
+(a file of over 64 MB written over in place, a link, a crowded ignored folder,
+what a background command did) is an entry with `lost` set, and undoing names
+it with the reason, to the person and to the model. Entries marked `aside` are
+only such news: `/undo` does not count them. A session keeps at most 1 GB of
+big files and at most a tenth of the free disk, so deleting them still frees the disk.
+`meccha daemon freeze` (the same as
 `daemon pause`) stops every mission at once; `daemon resume all` brings
 back what it paused (never one cancelled since), and both are audited.
 
@@ -3787,6 +4036,20 @@ results, MCP answers and shell fetches reach the model inside
 `<untrusted source="web:docs.rs" call="toolu_12" note="…">…</untrusted>`;
 content cannot close the tag early. The tag is advisory; enforcement does
 not depend on the model heeding it.
+
+**What the browser keeps (`crates/browser/src/kept.rs`).** In a session at the
+terminal Chrome's profile stays in `browser/profile` in Meccha's config
+folder: cookies, logins, site data, history and cache, for every site. A
+login its site ends with the browser is gone, as in any browser.
+The folder is readable by the user alone (0700); its contents are as readable
+to the user's own programs as any browser's. Saved passwords are never made.
+One process has it at a time (a lock file beside it): a second session, and
+every run without a person (`-p`, the daemon, tests), gets a temporary
+profile that is deleted. Local pages keep their storage and service workers
+too, so `/browser private` (this session) or `"keep_logins": false` under
+`browser` (always; `MECCHA_BROWSER_KEEP_LOGINS=0`) is the way to a clean one.
+`/browser forget` deletes everything kept. Chrome is asked to end and given
+two seconds before it is killed, because it writes the last logins then.
 
 **The browser.** Its capabilities (logins, profiles, origins) are
 unchanged, and in the user's own bypass mode nothing about it prompts.
@@ -3880,7 +4143,10 @@ the profile's `default_output` (≤ `max_output`, ≤ half the window) unless
   (`reasoning.replay`: `current_loop`, `all`, `until_compaction`). With
   `current_loop` a new prompt takes the last loop's reasoning out of what
   the server has read, so it reads that loop again; the other two avoid it
-  where the server's template takes old reasoning back. Signed thinking the
+  where the server's template takes old reasoning back, and
+  `until_compaction` is the default for servers nothing is known of
+  (measured on a local Qwen: 749 instead of 5,453 tokens to read at the next
+  prompt). Signed thinking the
   server points at in a 400 (it can be bound to all that came before it) is
   left out from then on, and later thinking still goes back. Inline
   `<think>` (or Harmony analysis) text is shown as thinking while it
@@ -3892,6 +4158,12 @@ the profile's `default_output` (≤ `max_output`, ≤ half the window) unless
 - **Effort**: one session setting (off/low/medium/high/max) mapped by the
   profile to a merge patch (`reasoning_effort`, `thinking`,
   `chat_template_kwargs.enable_thinking`…). Unmapped levels send nothing.
+  `steps` is the effort of a call that follows a tool result, where the
+  profile sets it and the person chose none: over 533 recorded calls of a
+  local model an eighth of them held 64% of all thinking, and half of those
+  ended in an action of a line or two. A step thinks briefly, acts and sees;
+  the number of steps has no limit, and a first answer thinks as long as it
+  likes.
 - **Request fields**: `parallel_tool_calls`, `stream_options.include_usage`,
   `max_completion_tokens`, `extra_body` (llama.cpp `cache_prompt`),
   `drop_fields`, `tool_choice`. A 400/422 naming a field Meccha added on
@@ -4209,7 +4481,7 @@ prompt bytes or requests until it is used.
   their last state), `handover`, `take`, `kill`, `list`.
 - Every call waits for output to settle (`settle_ms`, default 300) or for
   `wait_for` (a regex over the screen and new output), up to `wait_seconds`
-  (default 10, max 300), and returns `[term_1 · running · 40x120 · cursor
+  (default 10), and returns `[term_1 · running · 40x120 · cursor
   3:5 · wait_for matched />>> ?$/]` then the screen. After the first look
   only the changed rows are shown (`  7│text`) when that is shorter.
 - The reader thread answers cursor-position and device-attribute queries,
@@ -4219,7 +4491,8 @@ prompt bytes or requests until it is used.
   submits (what was typed since the last Enter) is checked as a Bash
   command. Text or Enter sent to any other program needs the terminal's
   approval as itself; navigation and control keys alone are free.
-- At most four sessions per agent; idle ones end after 30 minutes.
+- Any number of sessions. One stays open as long as its agent is there;
+  those of a helper that is done end after 30 minutes without use.
   TaskStop takes a terminal id.
 
 #### Handover
@@ -4296,8 +4569,21 @@ command to run; never ask for secrets in chat.
   / `"2,7-9"`, cut at the output budget with the range to continue from.
   `pdftotext` is used when installed; otherwise the page tree is followed in
   process (`research::pdf::page_texts`, object streams included). A single
-  selected page without a text layer comes back as an image when `pdftoppm`
-  is installed.
+  selected page without a text layer comes back as an image.
+- `look: true` shows the pages of a PDF, a document, slides or a sheet as
+  they look (`src/tools/pages.rs`): one large, several on one sheet with
+  their numbers; `region` draws a part of a page larger. Word, PowerPoint,
+  Excel or LibreOffice draw their files where they are installed
+  (`src/tools/office.rs`; from WSL those of Windows). Without them
+  `crates/office` turns the file into a page (`docs`, `slides`, `sheets`),
+  which a browser of Meccha's own lays out (`layout.js`: line breaks, page
+  breaks, columns, what stands beside text) and draws; the result says that
+  it is close, which fonts are missing and what is not shown (SmartArt).
+- A PDF page is drawn by `pdftoppm` where it is installed, otherwise by the
+  browser's own viewer, asked through `viewer.js`. The viewer paints only in
+  the tab in front, so one file at a time is drawn in one tab that turns the
+  pages. A picture counts once two in a row are the same, differ from the
+  page before and are not one plain color.
 - Notebooks come back as cells with their outputs: `[cell 2 · code · In
   [3]]`, the source, `[stdout]`, `[result]`, `[error] Name: value` with a
   trimmed traceback; image outputs are named, and attached when one cell is
@@ -4399,6 +4685,53 @@ command to run; never ask for secrets in chat.
   sandboxed command ends with `[sandbox: …]`, and a failure that looks like
   a sandbox refusal names the setting to change.
 
+### Time (`src/clock.rs`, `src/tools/behind.rs`, `src/again.rs`, `src/here.rs`)
+
+- A result that took five seconds or more ends with what it cost, and with
+  the cost of one piece when it made several numbered files: `[took 1m 00s:
+  3 files frames/f_#.png, 20 s each; 6m 10s of 12m 00s left, room for about
+  17 more like these]`. Quicker results carry nothing, and without pieces to
+  reckon with the time left is not repeated: behind every step it read as a
+  countdown, and models handed in at half time.
+- Limits: `--time-limit`, a `timeout` command above the process (read from
+  `/proc`), the mission's minutes, or the person's own words (first look
+  quotes them, and a quote that is not in the request is dropped). The live
+  state tells the limit at the start and at a half, a quarter and an eighth
+  left, with what is new in the folder.
+- Only `--time-limit` and `timeout` end the process, so only they stop the
+  work early: about three model steps before the end everything running is
+  stopped and the model is asked for its last message, without calls. A
+  signal before that prints what lies in the folder.
+- A foreground command the model called itself is waited for as long as four
+  of the model's own steps take (20 to 120 s), then goes on in the background
+  as a task; the rest of that batch is not run, and its end comes as a
+  `<background-task>` notice. A command whose earlier run took far longer is
+  not waited for; one that differs from an earlier run in a single number is
+  taken to grow with it. A `timeout` says how long to wait for a
+  command and stops none: stopped, it would be started again from the
+  beginning. Calls from Script
+  and other tools wait for the end, as they need the result.
+- An answer given while such a command still runs does not end the work: that
+  is said once, before the turn is over. A one-shot run says it of every
+  command in the background that would end with it. An answer that names a result lying
+  only in the scratch folder stands, and where the result is now comes after it.
+- `Generate` downloads and runs do the same. A download that breaks is taken
+  up again while that brings more, is not started when the measured line is
+  too slow for the time left, and is stopped (what came is kept) when it
+  turns out so.
+- The same command on the same program files with nothing changed in between
+  and another outcome is said once to hang on chance or timing. Times, speeds
+  and shares in the output are not an outcome.
+- When something is to be made, `machine.json` in the config folder gets what
+  runs here, tried in the background at the lowest priority: Blender's
+  renderers with their times, encoders, compilers, Python packages, fonts,
+  sound, installed models. Each is tried again when its program changes, the
+  cheap ones once a day; what was only too slow at that moment is not known
+  and tried again another day. What the programs can do stands in the
+  environment of every later session, the lists only where something is made.
+  Failures that name none of the person's files are
+  kept by program and recognised in later sessions.
+
 ## Browser
 
 The engine (`crates/browser/src`) is every endpoint and action, over CDP, with
@@ -4455,6 +4788,15 @@ Looking and moving the view are read-only. The lasting answer is for the
 sites of the call; a call on no site is remembered as exactly that call. The
 box and the transcript name an element as the page names it, not as the model
 does.
+
+**Helpers** (`tools::browser::aside`). Subagents that only look share one
+browser apart from the person's, signed in nowhere, opened for the first of
+them and closed two minutes after the last. Each has its own place in it (a
+browser context, with the usual extensions; a Chrome too old for that gives
+its own place to the first helper): none sees the cookies or tabs of another.
+A further browser opens only with 700 MB of memory left (`room_for_another`).
+Without, the call waits half a minute for one to close, then says so and that
+WebFetch works meanwhile; called again, it waits on.
 
 **Local files** (`crates/browser/src/net/files.rs`). `file://` opens what the
 agent may read without asking, in the working folder and the scratch folder.

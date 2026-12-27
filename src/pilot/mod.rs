@@ -25,6 +25,7 @@ pub mod page;
 pub mod steps;
 pub mod watch;
 
+use crate::browser::capture::{change, hold};
 use crate::browser::control::Daemon;
 use crate::browser::daemon_state::DaemonState;
 use crate::browser::dispatch::{Body, Request};
@@ -86,6 +87,9 @@ pub struct Pilot {
     tabs: Mutex<HashMap<String, Tab>>,
 }
 
+/// Of a step that failed and told nothing.
+const NO_REASON: &str = "it failed and gave no reason";
+
 /// Whether the tool answers this call through this layer.
 pub fn handles(call: &Call) -> bool {
     let a = call.action.as_str();
@@ -94,7 +98,12 @@ pub fn handles(call: &Call) -> bool {
         || (a == "state" && !call.params.get("lite").is_some_and(on) && !call.params.get("raw").is_some_and(on))
         || a == "batch"
         || (a == "act" && call.params.get("action").is_some_and(Value::is_string))
-        || (call.params.contains_key("target") && a != "stream")
+        || call.params.contains_key("target")
+}
+
+/// A call this layer does not answer: what it holds down is remembered.
+pub fn passes(state: &DaemonState, call: &Call) {
+    film::plays(state, call);
 }
 
 fn on(v: &Value) -> bool {
@@ -166,9 +175,10 @@ impl Outcome {
         Outcome { ok: !failed, status, body }
     }
 
+    /// What it says; one that failed always says that it did.
     pub fn text(&self) -> String {
         let get = |k: &str| self.body.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-        get("error").or_else(|| get("extracted_content")).unwrap_or_else(|| if self.ok { "done".into() } else { "failed".into() })
+        get("error").or_else(|| get("extracted_content")).unwrap_or_else(|| if self.ok { "done".into() } else { NO_REASON.into() })
     }
 }
 
@@ -216,29 +226,12 @@ impl Drive<'_> {
         self.state.ext::<DomState>()
     }
 
-    /// What the engine's report of invalid parameters comes to, in a line.
-    fn wrong_params(&self, action: &str, o: &Outcome) -> Option<String> {
-        let (_, report) = o.body.get("error").and_then(Value::as_str)?.split_once(" validation error")?;
-        let mut lines = report.lines().skip(1).filter(|l| !l.starts_with("    "));
-        let mut wrong = Vec::new();
-        while let (Some(name), Some(why)) = (lines.next(), lines.next()) {
-            wrong.push(format!("{name}: {}", why.trim().split(" [type=").next().unwrap_or("")));
-        }
-        let reg = crate::browser::control::act::registry(self.state);
-        let takes: Vec<&str> = reg.params(action).unwrap_or(&[]).iter().map(|p| p.name).collect();
-        (!wrong.is_empty()).then(|| format!("{action} takes {}; {}", takes.join(", "), wrong.join("; ")))
-    }
-
     /// Run one call as it is.
     async fn send(&self, call: &Call) -> Outcome {
         let resp = self.daemon.call(call.request(self.who)).await;
         match resp.body {
             Body::Json(v) => {
-                let o = Outcome::from(resp.status, v);
-                match self.wrong_params(&call.action, &o) {
-                    Some(why) => Outcome::failed(why),
-                    None => o,
-                }
+                Outcome::from(resp.status, v)
             }
             Body::Text(t) | Body::Html(t) => {
                 if resp.status >= 400 { Outcome { status: resp.status, ..Outcome::failed(t) } } else { Outcome::done(t) }
@@ -255,8 +248,15 @@ impl Drive<'_> {
         // taken again here rather than by the agent.
         let mut tries = 0;
         let (resp, body) = loop {
-            // Asked again, a page that keeps itself busy drawing stands still for it.
-            let held = if tries > 0 { crate::browser::capture::hold::hold(&page).await } else { None };
+            // A page that keeps itself busy drawing stands still for it; asked
+            // again, with a frame drawn before.
+            let held = match tries {
+                0 => Some(hold::hush(&page).await),
+                _ => match hold::hold(&page).await {
+                    hold::Drawing::Held(h) => Some(h),
+                    _ => None,
+                },
+            };
             let resp = self.daemon.call(Request::get("/state").with_client(self.who)).await;
             if let Some(h) = held {
                 h.release().await;
@@ -354,11 +354,17 @@ impl Drive<'_> {
 
     /// `state`: the page, whole.
     async fn state_reply(&self) -> Reply {
+        let mut held = None;
         if let Ok(page) = self.focused().await {
+            held = hold::calm(self.state, &page).await;
             // A page still loading is waited for as after an action.
             Watch::open(self.state, &self.inst, &page).brief().settle(self.state).await;
         }
-        let (v, body) = match self.look().await {
+        let looked = self.look().await;
+        if let Some(h) = held {
+            h.ease().await;
+        }
+        let (v, body) = match looked {
             Ok(x) => x,
             // A dialog in the way, or a page too busy to answer.
             Err(e) => return self.reply(Outcome::failed(e), String::new()),
@@ -407,6 +413,7 @@ impl Drive<'_> {
         self.state.ext::<Watched>().0.store(true, Ordering::Relaxed);
         let mut notes = Vec::new();
         let _brisk = matches!(call.action.as_str(), "fill" | "batch").then(|| self.inst.cursor().map(|c| c.brisk()));
+        let plays = film::plays(self.state, &call);
         let mut outcome = match call.action.as_str() {
             "fill" => self.fill(&call, &mut watch, &mut notes).await,
             "batch" if call.params.get("film").is_some_and(on) => self.filmed(&call, &mut watch, &mut notes).await,
@@ -418,6 +425,7 @@ impl Drive<'_> {
                 play.params = [("steps".to_string(), json!([{"action": "key_hold", "params": call.params}]))].into_iter().collect();
                 self.filmed(&play, &mut watch, &mut notes).await
             }
+            "batch" | "wait" if plays && !fast => self.held(&call, &mut watch, &mut notes).await,
             "batch" => self.batch(&call, &mut watch, &mut notes).await,
             _ => self.step(call.clone(), &mut notes).await,
         };
@@ -461,6 +469,15 @@ impl Drive<'_> {
 
     /// Wait for the page to come to rest and say what is different.
     async fn after(&self, page: &Page, before: Option<Arc<View>>, watch: &mut Watch, outcome: &Outcome, notes: Vec<String>) -> String {
+        let held = hold::calm(self.state, page).await;
+        let out = self.settled(page, before, watch, outcome, notes).await;
+        if let Some(h) = held {
+            h.ease().await;
+        }
+        out
+    }
+
+    async fn settled(&self, page: &Page, before: Option<Arc<View>>, watch: &mut Watch, outcome: &Outcome, notes: Vec<String>) -> String {
         watch.settle(self.state).await;
         let mut same_tab = true;
         if let Ok(now) = self.focused().await {
@@ -511,17 +528,25 @@ impl Drive<'_> {
         out.join("\n")
     }
 
-    /// `wait`: for something to appear or go, or just for a while.
+    /// `wait`: for something to appear or go, for the page or a part of it to
+    /// be at rest, or just for a while.
     async fn wait(&self, call: &Call) -> Outcome {
         let seconds = call.params.get("seconds").and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
         let text = |k: &str| call.params.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        // All agents share the browser, one call at a time: a longer wait is
+        // several, and the answer says so.
+        let more = if seconds.is_some_and(|s| s > 30.0) { ", the longest at once so that other agents get their turn; call wait again to go on" } else { "" };
+        if let Some(still) = call.params.get("still").filter(|v| on(v)) {
+            let rest = still.as_f64().or_else(|| still.as_str()?.parse().ok()).filter(|s| *s > 0.0).unwrap_or(0.5);
+            return self.at_rest(call, rest.min(30.0), seconds.unwrap_or(10.0).clamp(0.1, 30.0), more).await;
+        }
         let (want, gone) = match (text("for"), text("gone")) {
             (Some(t), _) => (t, false),
             (None, Some(t)) => (t, true),
             _ => {
                 let s = seconds.unwrap_or(3.0).clamp(0.0, 30.0);
                 tokio::time::sleep(Duration::from_secs_f64(s)).await;
-                return Outcome::done(format!("Waited {s} s"));
+                return Outcome::done(format!("Waited {s} s{more}"));
             }
         };
         let limit = seconds.unwrap_or(10.0).clamp(0.0, 30.0);
@@ -533,7 +558,7 @@ impl Drive<'_> {
                 return Outcome::done(format!("\"{want}\" {} after {s:.1} s", if gone { "went" } else { "appeared" }));
             }
             if s >= limit {
-                return Outcome::failed(format!("\"{want}\" {} within {limit} s", if gone { "did not go" } else { "did not appear" }));
+                return Outcome::failed(format!("\"{want}\" {} within {limit} s{more}", if gone { "did not go" } else { "did not appear" }));
             }
             let Ok(page) = self.focused().await else {
                 return Outcome::failed("the tab is gone");
@@ -542,6 +567,47 @@ impl Drive<'_> {
             if watch::change_within(&page, slice).await.is_none() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
+        }
+    }
+
+    /// `wait {still}`: until nothing moves, in the page, an element or a
+    /// region (x,y its middle, w,h).
+    async fn at_rest(&self, call: &Call, rest: f64, limit: f64, more: &str) -> Outcome {
+        let page = match self.focused().await {
+            Ok(p) => p,
+            Err(e) => return Outcome::failed(e),
+        };
+        let num = |k: &str| call.params.get(k).and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
+        let mut region = None;
+        if let Some(i) = call.params.get("index").and_then(aim::as_index) {
+            let Some(boxes) = crate::browser::capture::links(self.state).resolver() else {
+                return Outcome::failed("the element cannot be found on the page");
+            };
+            match boxes.resolve_index(&page, i as i64).await {
+                Ok(b) => region = Some(b),
+                Err(e) => return Outcome::failed(e.message),
+            }
+        } else if let (Some(x), Some(y)) = (num("x"), num("y")) {
+            let (w, h) = (num("w").unwrap_or(1.0).max(1.0), num("h").unwrap_or(1.0).max(1.0));
+            region = Some([x - w / 2.0, y - h / 2.0, w, h]);
+        }
+        let what = if region.is_some() { "The region" } else { "The page" };
+        match change::still(&page, region, Duration::from_secs_f64(rest), Duration::from_secs_f64(limit)).await {
+            Ok(change::Rest::Still { after, rest }) => {
+                Outcome::done(format!("{what} was at rest for {:.1} s, from {:.1} s after the start", rest.as_secs_f64(), after.as_secs_f64()))
+            }
+            // A machine too busy to look often enough: not known, and said so.
+            Ok(change::Rest::Moves(_, ago, looks)) if ago.as_secs_f64() >= rest.min(limit) => {
+                Outcome::failed(format!("{what} may be at rest: nothing changed in the last {:.1} s, but only {looks} pictures could be taken in that time, too few to be sure{more}", ago.as_secs_f64()))
+            }
+            Ok(change::Rest::Moves(last, ago, _)) => {
+                let last = last.map(|c| {
+                    let [x, y, w, h] = c.area.map(|v| v.round() as i64);
+                    format!("; the last change was {:.1} s before the end, {}% of it, at left {x}, top {y}, {w} wide, {h} high", ago.as_secs_f64(), c.percent)
+                });
+                Outcome::failed(format!("{what} was not at rest for {rest} s within {limit} s{}{more}", last.unwrap_or_default()))
+            }
+            Err(e) => Outcome::failed(e.message),
         }
     }
 

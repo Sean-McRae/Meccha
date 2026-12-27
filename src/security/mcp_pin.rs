@@ -217,8 +217,14 @@ pub fn external_effect(full_name: &str) -> Option<String> {
 /// `passEnv`.
 pub fn server_env(config: &crate::context::McpServerConfig) -> Vec<(String, String)> {
     const BASICS: &[&str] = &["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "TZ", "XDG_RUNTIME_DIR", "SYSTEMROOT"];
+    // What programs on Windows cannot start or find their files without.
+    const WINDOWS: &[&str] = &[
+        "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "USERNAME", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
+        "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
+    ];
+    let basics = BASICS.iter().chain(if cfg!(windows) { WINDOWS } else { &[] });
     let mut out: Vec<(String, String)> = Vec::new();
-    for name in BASICS.iter().map(|s| s.to_string()).chain(config.pass_env.iter().cloned()) {
+    for name in basics.map(|s| s.to_string()).chain(config.pass_env.iter().cloned()) {
         if let Ok(value) = std::env::var(&name) {
             if !out.iter().any(|(n, _)| *n == name) {
                 out.push((name, value));

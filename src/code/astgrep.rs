@@ -505,7 +505,11 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     if !scope.exists() {
         return ToolOutcome::err(format!("{} does not exist.", rel(ctx, &scope)));
     }
+    let unread = ctx.permissions.unread();
     let lang_matches = |path: &Path| -> bool {
+        if unread.leaves_out(path) {
+            return false;
+        }
         let Some(lang) = language_of(path) else { return false };
         if !super::is_source_language(lang) {
             return false;
@@ -541,7 +545,7 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
         if let Some(program) = cli() {
             match cli_matches(&program, &ctx.cwd, &scope, pattern, rewrite, lang_filter.as_deref()).await {
-                Ok(found) => break 'engine (found.into_iter().filter(|(p, _)| p.starts_with(&ctx.cwd) || p.starts_with(&scope)).collect(), "ast-grep CLI".to_string()),
+                Ok(found) => break 'engine (found.into_iter().filter(|(p, _)| (p.starts_with(&ctx.cwd) || p.starts_with(&scope)) && !unread.leaves_out(p)).collect(), "ast-grep CLI".to_string()),
                 Err(err) if err.to_ascii_lowercase().contains("pattern") => return ToolOutcome::err(format!("ast-grep rejected the pattern: {err}")),
                 Err(_) => {}
             }

@@ -79,7 +79,7 @@ fn save(config_dir: &Path, store: &TrustStore) -> std::io::Result<()> {
 }
 
 fn key(dir: &Path) -> String {
-    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| crate::config::normalize_path(dir));
+    let dir = meccha_sys::path::canonicalize(dir).unwrap_or_else(|_| crate::config::normalize_path(dir));
     dir.display().to_string()
 }
 
@@ -102,7 +102,7 @@ pub fn control_files(cwd: &Path) -> Vec<(String, String)> {
         let root = cwd.join(".meccha").join(sub);
         if root.is_dir() {
             for entry in walkdir::WalkDir::new(&root).follow_links(false).into_iter().filter_map(Result::ok).filter(|e| e.file_type().is_file()) {
-                let rel = entry.path().strip_prefix(cwd).unwrap_or(entry.path()).display().to_string();
+                let rel = meccha_sys::path::shown(entry.path().strip_prefix(cwd).unwrap_or(entry.path()));
                 add(entry.path(), rel);
             }
         }

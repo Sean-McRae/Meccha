@@ -461,7 +461,7 @@ pub fn page_targets(ctx: &ActionCtx) -> Vec<TargetInfo> {
         .registry()
         .snapshot_in_order()
         .into_iter()
-        .filter(|t| t.kind == "page" || t.kind == "tab")
+        .filter(|t| (t.kind == "page" || t.kind == "tab") && ctx.instance.at_hand(t))
         .collect();
     // The session's engine order (the net package `TabOrder`, the one `/tabs` lists);
     // a tab it has not seen yet is the newest.

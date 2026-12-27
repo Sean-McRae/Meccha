@@ -15,7 +15,7 @@ const DECAY: f64 = 0.5;
 pub type Usage = BTreeMap<String, Vec<String>>;
 
 pub fn load(root: &Path) -> Usage {
-    super::read(&root.join(FILE))
+    super::read(&super::own::books(root).join(FILE))
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
 }
@@ -32,7 +32,7 @@ pub fn record_read_at(root: &Path, rel: &str, now: DateTime<Utc>) {
         reads.drain(0..excess);
     }
     if let Ok(text) = serde_json::to_string_pretty(&usage) {
-        let _ = super::write_atomic(&root.join(FILE), &text);
+        let _ = super::write_atomic(&super::own::books(root).join(FILE), &text);
     }
 }
 

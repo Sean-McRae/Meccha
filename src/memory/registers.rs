@@ -241,9 +241,16 @@ pub struct Claim {
     /// The value this line replaced and when that one was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<String>,
-    /// The key was withdrawn (a reversed merge): no current value.
+    /// The key was withdrawn (forgotten, or a reversed merge): no current
+    /// value.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retracted: bool,
+    /// The person said it: it is at hand in every later session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_user: bool,
+    /// Their own words for it, where they were found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 /// One line of the claims register with the line that replaced it, if any.
@@ -310,6 +317,32 @@ pub fn claims(root: &Path) -> BTreeMap<String, Claim> {
     out
 }
 
+/// What the person said about each key, newest first, with what was
+/// recorded since from another source where that differs.
+pub fn told(root: &Path) -> Vec<(Claim, Option<Claim>)> {
+    let mut out: BTreeMap<String, (Claim, Option<Claim>)> = BTreeMap::new();
+    for claim in read_jsonl::<Claim>(&root.join(CLAIMS)) {
+        if claim.retracted {
+            out.remove(&claim.key);
+        } else if claim.from_user {
+            out.insert(claim.key.clone(), (claim, None));
+        } else if let Some((said, since)) = out.get_mut(&claim.key) {
+            *since = Some(claim).filter(|c| c.trust == Trust::Trusted && normalize(&c.value) != normalize(&said.value));
+        }
+    }
+    let mut out: Vec<_> = out.into_values().collect();
+    out.sort_by(|a, b| b.0.ts.cmp(&a.0.ts).then_with(|| a.0.key.cmp(&b.0.key)));
+    out
+}
+
+/// Withdraw `key`; its values stay in the history. False when it has none.
+pub fn forget(root: &Path, key: &str, by: &str) -> Result<bool> {
+    let Some(current) = claims(root).remove(key.trim()) else { return Ok(false) };
+    let gone = Claim { key: current.key, by: by.to_string(), ts: now(), retracted: true, supersedes: Some(format!("{} ({})", current.value, current.ts)), ..Default::default() };
+    append_json(&root.join(CLAIMS), &gone)?;
+    Ok(true)
+}
+
 pub fn conflicts(root: &Path) -> Vec<ConflictEvent> {
     let mut folded: BTreeMap<String, ConflictEvent> = BTreeMap::new();
     let mut order = Vec::new();
@@ -360,7 +393,11 @@ pub fn claim(root: &Path, mut new: Claim, contest: bool) -> Result<ClaimOutcome>
     let open_conflict = conflicts(root).into_iter().find(|c| c.key == new.key && c.state == "open");
     let outcome = match current {
         None => ClaimOutcome::Recorded,
-        Some(existing) if normalize(&existing.value) == normalize(&new.value) => ClaimOutcome::Corroborated,
+        Some(existing) if normalize(&existing.value) == normalize(&new.value) => {
+            new.from_user |= existing.from_user;
+            new.said = new.said.or(existing.said);
+            ClaimOutcome::Corroborated
+        }
         Some(existing) if contest || open_conflict.is_some() => {
             // Disagreement is kept, never settled by the last writer.
             let id = match &open_conflict {

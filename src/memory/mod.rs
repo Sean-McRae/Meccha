@@ -1,9 +1,9 @@
 //! Layer 3 memory: durable memory that loses nothing and stays small in
 //! the prompt.
 //!
-//! Layout (project scope under `<cwd>/.meccha/memory/`, a gitignored local
-//! scope under `<cwd>/.meccha/memory.local/`, global scope under
-//! `<config dir>/memory/`):
+//! Layout (project and local scope in Meccha's own place for the folder,
+//! see [`own`], and in a `.meccha/memory/` the project brings along; global
+//! scope under `<config dir>/memory/`):
 //!
 //! - `episodes/YYYY-MM/<session>.jsonl`: append-only, harness-written event
 //!   log (commands and exit codes, fail→pass transitions, edits, the user's
@@ -34,6 +34,7 @@ pub mod jit;
 pub mod maintain;
 pub mod methods;
 pub mod notes;
+pub mod own;
 pub mod pointers;
 pub mod recall;
 pub mod registers;
@@ -73,12 +74,21 @@ impl Scope {
     }
 }
 
+/// Where a project's memory is written.
 pub fn project_root(cwd: &Path) -> PathBuf {
-    cwd.join(PROJECT_DIR)
+    own::memory(cwd)
 }
 
 pub fn local_root(cwd: &Path) -> PathBuf {
-    cwd.join(LOCAL_DIR)
+    own::dir(cwd).join("memory.local")
+}
+
+/// Every store of a project to read, with its scope.
+pub fn roots(cwd: &Path) -> Vec<(PathBuf, Scope)> {
+    let mut out: Vec<(PathBuf, Scope)> = own::stores(cwd).into_iter().map(|root| (root, Scope::Project)).collect();
+    out.push((local_root(cwd), Scope::Local));
+    out.extend(Some((cwd.join(LOCAL_DIR), Scope::Local)).filter(|(root, _)| root.is_dir()));
+    out
 }
 
 /// Global memory: user preferences and machine facts only. `config_dir`
@@ -386,7 +396,8 @@ pub struct MemPath {
 }
 
 /// Classify a path as a memory file. Recognizes any `.meccha/memory/`
-/// (or `.meccha/memory.local/`) store, and the global store.
+/// (or `.meccha/memory.local/`) store, those in Meccha's own places for
+/// folders, and the global store.
 pub fn classify(path: &Path, config_dir: &Path) -> Option<MemPath> {
     let path = crate::config::normalize_path(path);
     let global = crate::config::normalize_path(&global_root(config_dir));
@@ -394,9 +405,10 @@ pub fn classify(path: &Path, config_dir: &Path) -> Option<MemPath> {
         (global.clone(), Scope::Global, rest.to_path_buf())
     } else {
         let parts: Vec<Component> = path.components().collect();
+        let own = path.starts_with(crate::config::normalize_path(config_dir).join("projects")) || cfg!(test) && path.components().any(|c| c.as_os_str() == ".meccha-test");
         let mut found = None;
         for i in 0..parts.len().saturating_sub(1) {
-            if parts[i].as_os_str() == ".meccha" {
+            if parts[i].as_os_str() == ".meccha" || own && parts[i].as_os_str().to_string_lossy().starts_with("notes-") {
                 let next = parts[i + 1].as_os_str();
                 if next == "memory" || next == "memory.local" {
                     let scope = if next == "memory" { Scope::Project } else { Scope::Local };
@@ -438,12 +450,12 @@ pub fn kind_of_rel(rel: &str) -> Kind {
     }
 }
 
-/// The project directory a store belongs to (`<project>/.meccha/memory`
-/// → `<project>`). Sources in notes resolve against it.
+/// The project directory a store belongs to. Sources in notes resolve
+/// against it.
 pub fn store_base(root: &Path, scope: Scope) -> PathBuf {
     match scope {
         Scope::Global => root.to_path_buf(),
-        _ => root.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_else(|| root.to_path_buf()),
+        _ => own::about(root).unwrap_or_else(|| root.to_path_buf()),
     }
 }
 
@@ -616,7 +628,7 @@ pub fn observe_tool(ctx: &crate::tools::ToolContext, name: &str, input: &serde_j
                 }
             }
             if path.components().any(|c| c.as_os_str() == "research")
-                && path.components().any(|c| c.as_os_str() == ".meccha")
+                && (path.components().any(|c| c.as_os_str() == ".meccha") || path.starts_with(own::dir(&ctx.cwd)))
             {
                 mem.taint();
             }

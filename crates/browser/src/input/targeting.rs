@@ -402,7 +402,7 @@ async fn index_target(page: &Page, index_src: &dyn IndexSource, index: i64) -> R
         )));
     }
     // A node in a site-isolated OOPIF was measured on ITS session: the box
-    // is frame-local. Add the frame owner's box from the main session.
+    // is frame-local. Add the frame owner's content box from the main session.
     let main_sid = page.session_id();
     if sid != main_sid {
         let fid = node
@@ -415,7 +415,7 @@ async fn index_target(page: &Page, index_src: &dyn IndexSource, index: i64) -> R
                 let owner = send(cdp, "DOM.getFrameOwner", json!({"frameId": fid}), Some(main_sid)).await?;
                 let backend = owner.get("backendNodeId").cloned().unwrap_or(Value::Null);
                 let model = send(cdp, "DOM.getBoxModel", json!({"backendNodeId": backend}), Some(main_sid)).await?;
-                let fq = quad(model.pointer("/model/border"));
+                let fq = quad(model.pointer("/model/content"));
                 let xs: Vec<PyNum> = fq.iter().step_by(2).copied().collect();
                 let ys: Vec<PyNum> = fq.iter().skip(1).step_by(2).copied().collect();
                 match (PyNum::min_of(&xs), PyNum::min_of(&ys)) {

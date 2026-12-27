@@ -14,14 +14,13 @@ const MACHINE: &[&str] = &[
     "umount", "useradd", "usermod", "userdel", "groupadd", "passwd", "visudo", "chsh", "iptables", "nft", "ufw", "sysctl", "modprobe", "insmod", "mkfs", "fdisk",
     "parted", "pkill", "killall", "apt", "apt-get", "aptitude", "dpkg", "dnf", "yum", "rpm", "zypper", "pacman", "apk", "snap", "flatpak", "brew", "port",
     "winget", "choco", "scoop", "defaults", "security", "keyctl", "gpg", "ssh-keygen", "ssh-add",
+    // Windows; the shells and `start` because what they run is not looked into.
+    "cmd", "powershell", "pwsh", "wsl", "start", "reg", "regedit", "schtasks", "sc", "net", "netsh", "taskkill", "setx", "msiexec", "bcdedit", "diskpart", "format",
+    "icacls", "takeown", "wmic", "dism", "vssadmin", "cmdkey", "rundll32", "regsvr32", "mshta", "wscript", "cscript", "certutil", "bitsadmin", "explorer",
 ];
 
-/// Programs that write the files they name, and whether only the last one is
-/// written (a copy reads the others).
-const WRITERS: &[(&str, bool)] = &[
-    ("cp", true), ("install", true), ("ln", true), ("mv", false), ("tee", false), ("touch", false), ("mkdir", false), ("chmod", false), ("chown", false),
-    ("chgrp", false), ("truncate", false), ("sed", false), ("perl", false), ("patch", false), ("unlink", false),
-];
+/// Programs that write the files they name.
+const WRITERS: &[&str] = &["cp", "install", "ln", "mv", "tee", "touch", "mkdir", "chmod", "chown", "chgrp", "truncate", "sed", "perl", "patch", "unlink"];
 
 impl PermissionEngine {
     /// Does this call run a command that works inside the project?
@@ -33,6 +32,10 @@ impl PermissionEngine {
             return false;
         }
         let command = input.get("command").and_then(Value::as_str).unwrap_or("");
+        // PowerShell that the checks below cannot read is asked about.
+        if meccha_sys::shell::readable(command).is_none() {
+            return false;
+        }
         if command.trim().is_empty() || external_effect(tool, input, &self.cwd, &|p: &Path| self.within_workspace(p)).is_some() {
             return false;
         }
@@ -60,17 +63,23 @@ impl PermissionEngine {
 
     fn may_write_here(&self, path: &Path) -> bool {
         let path = crate::config::normalize_path(path);
-        path == Path::new("/dev/null") || in_temp(&path) || self.in_scratch(&path) || (self.within_workspace(&path) && self.shell_may_write(&path))
+        path == crate::config::normalize_path(&meccha_sys::path::native("/dev/null")) || in_temp(&path) || self.in_scratch(&path) || (self.within_workspace(&path) && self.shell_may_write(&path))
     }
 
     fn stays_inside(&self, command: &str, depth: usize) -> bool {
         if depth > 4 {
             return false;
         }
+        // Wherever it goes and whatever it writes there, as far as that shows.
+        let near = |path: &PathBuf| self.within_workspace(path) || in_temp(path) || self.in_scratch(path);
+        let reach = crate::shell::reach::reach(command, &self.cwd);
+        if !reach.steps.iter().all(|step| step.dirs.known && step.dirs.paths.iter().all(near)) || !reached::writes(&reach).iter().all(|(_, path)| self.may_write_here(path)) {
+            return false;
+        }
         let inside = match crate::shell::parse(command).map(|s| crate::shell::bind_variables(&s)) {
             Some(segments) => {
-                let dirs = segment_dirs(&segments, &self.cwd);
-                segments.iter().zip(&dirs).all(|(segment, dir)| self.segment_stays_inside(segment, dir))
+                let places = segment_places(command, &self.cwd, segments.len());
+                segments.iter().zip(&places).all(|(segment, (_, targets))| self.segment_stays_inside(segment, targets))
             }
             // Not followed word by word (a loop, a here-document): no program
             // that acts on the machine, and no path outside the project.
@@ -86,20 +95,16 @@ impl PermissionEngine {
     /// system file that commands only read.
     fn leads_outside(&self, word: &str, dir: &Path) -> bool {
         let word = word.trim_start_matches(|c: char| matches!(c, '>' | '<' | '&' | '"' | '\'') || c.is_ascii_digit());
-        if !(word.starts_with(['/', '~']) || word.starts_with("$HOME") || word.starts_with("${HOME}") || word.split('/').any(|part| part == "..")) {
+        if !(meccha_sys::path::is_rooted(word) || word.starts_with('~') || word.starts_with("$HOME") || word.starts_with("${HOME}") || word.split('/').any(|part| part == "..")) {
             return false;
         }
         let path = crate::config::normalize_path(&resolve_user_path(&word.replace("${HOME}", "~").replace("$HOME", "~"), dir));
-        let system = ["/usr", "/bin", "/opt", "/lib", "/dev", "/proc"].iter().any(|d| path.starts_with(d));
+        let system = meccha_sys::path::program_dirs().iter().any(|d| path.starts_with(d));
         !(system || in_temp(&path) || self.in_scratch(&path) || self.within_workspace(&path))
     }
 
-    fn segment_stays_inside(&self, segment: &crate::shell::Segment, dir: &Path) -> bool {
-        if !(self.within_workspace(dir) || in_temp(dir) || self.in_scratch(dir)) {
-            return false;
-        }
-        let written = without_writes_where(segment, dir, &|path| self.may_write_here(path));
-        if written.writes_file() {
+    fn segment_stays_inside(&self, segment: &crate::shell::Segment, targets: &[Place]) -> bool {
+        if without_writes_where(segment, targets, &|path| self.may_write_here(path)).writes_file() {
             return false;
         }
         let words = unwrapped(&segment.words);
@@ -113,15 +118,8 @@ impl PermissionEngine {
         if args.iter().any(|a| global_flag(a) || a == "-g" && matches!(program, "npm" | "pnpm" | "yarn" | "bun")) || (program == "cargo" && args.first().is_some_and(|a| a == "install")) {
             return false;
         }
-        let Some((_, last_only)) = WRITERS.iter().find(|(name, _)| *name == program) else { return true };
-        // `sed` and `perl` take a script first, and write only with `-i`.
-        let script = matches!(program, "sed" | "perl");
-        if script && !args.iter().any(|a| a.starts_with("-") && !a.starts_with("--") && a.contains('i') || a.starts_with("--in-place")) {
-            return true;
-        }
-        let named: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).skip(script as usize).collect();
-        let named = if *last_only { named.last().map(|n| vec![*n]).unwrap_or_default() } else { named };
-        named.iter().all(|word| !word.contains('$') && self.may_write_here(&resolve_user_path(word, dir)))
+        // One of these may write what shows only when it runs.
+        !WRITERS.contains(&program) || !args.iter().any(|a| a.contains('$')) || matches!(program, "sed" | "perl") && !args.iter().any(|a| a.starts_with("-i") || a.starts_with("--in-place"))
     }
 }
 
@@ -129,8 +127,8 @@ fn global_flag(word: &str) -> bool {
     matches!(word, "--global" | "--system")
 }
 
-fn in_temp(path: &Path) -> bool {
-    path.starts_with("/tmp") || path.starts_with(std::env::temp_dir())
+pub(super) fn in_temp(path: &Path) -> bool {
+    meccha_sys::path::temp_dirs().iter().any(|dir| path.starts_with(dir))
 }
 
 #[cfg(test)]
@@ -148,7 +146,7 @@ mod tests {
         let here = |c: &str| e.project_command("Bash", &json!({"command": c}));
         for command in [
             "cargo test", "npm test", "python3 -m unittest", "make -j4 && ./run.sh > out.log 2>&1", "cd api && npm install", "cp /usr/share/dict/words data/words.txt", "mkdir -p build",
-            "for f in *.py; do python3 $f; done", "curl -s https://example.com/data.json", "sed -i 's/a/b/' src/x.py", "timeout 60 pytest -q", "git commit -am wip", "rm -rf build",
+            "for f in *.py; do python3 $f; done", "for f in *.py; do timeout 60 python3 $f; done", "curl -s https://example.com/data.json", "sed -i 's/a/b/' src/x.py", "timeout 60 pytest -q", "git commit -am wip", "rm -rf build",
         ] {
             assert!(here(command), "{command}");
         }

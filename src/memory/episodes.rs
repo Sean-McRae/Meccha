@@ -67,8 +67,16 @@ impl Event {
     }
 }
 
+/// Where events of the store at `root` are written.
 pub fn episodes_dir(root: &Path) -> PathBuf {
-    root.join("episodes")
+    super::own::books(root).join("episodes")
+}
+
+/// Every place they are read from: a store that came with its folder may
+/// have brought a log of its own.
+pub fn episodes_dirs(root: &Path) -> Vec<PathBuf> {
+    let (own, there) = (episodes_dir(root), root.join("episodes"));
+    if own == there { vec![own] } else { vec![there, own] }
 }
 
 pub(crate) fn short_session(session: &str) -> String {
@@ -128,9 +136,6 @@ pub fn append_at(root: &Path, session: &str, mem: &SessionMemory, mut event: Eve
         .join(format!("{}.jsonl", safe_file_name(session)));
     let line = serde_json::to_string(&event).ok()?;
     append_line(&path, &line).ok()?;
-    if let Some(project) = root.parent().and_then(Path::parent) {
-        crate::context::exclude_private_dir_from_git(project);
-    }
     Some(event.id)
 }
 
@@ -184,13 +189,14 @@ pub fn session_clean(root: &Path, session: &str) -> bool {
 
 /// Every event in a store, oldest month first, in file order.
 pub fn read_all(root: &Path) -> Vec<Event> {
-    let mut files: Vec<PathBuf> = walkdir::WalkDir::new(episodes_dir(root))
+    let mut files: Vec<PathBuf> = episodes_dirs(root)
         .into_iter()
+        .flat_map(walkdir::WalkDir::new)
         .flatten()
         .filter(|e| e.file_type().is_file() && e.path().extension().map(|x| x == "jsonl").unwrap_or(false))
         .map(|e| e.path().to_path_buf())
         .collect();
-    files.sort();
+    files.sort_by(|a, b| a.iter().rev().nth(1).cmp(&b.iter().rev().nth(1)).then_with(|| a.cmp(b)));
     let mut out = Vec::new();
     for file in files {
         if let Ok(text) = std::fs::read_to_string(&file) {

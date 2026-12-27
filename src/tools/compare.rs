@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 pub fn tool_def() -> ToolDef {
     ToolDef::new(
         "Compare",
-        "Measures instead of guessing. With reference alone: exactly what is in it (a picture at its true size, every color, every pixel as text; a sound's levels by time and pitch; text, data, a folder). With result too: exactly how it differs from the reference, biggest difference first, with the fix, until it says Identical. Pictures also come back side by side. For an original of a kind, give several real examples as reference (paths, or a folder of them): alone they are measured for what the real ones share (also the parts their makers use again); with your result it says where yours falls outside them, with the fix. Save anything you can to a file to compare it: a screenshot, a program's output, a recording.",
+        "Measures instead of guessing. With reference alone: exactly what is in it (a picture at its true size, every color, every pixel as text; a sound's levels by time and pitch; text, data, a folder). With result too: exactly how it differs from the reference (3D files too), biggest difference first, with the fix, until it says Identical. Pictures also come back side by side. For an original of a kind, give several real examples as reference (paths, or a folder of them): alone they are measured for what the real ones share (also the parts their makers use again); with your result it says where yours falls outside them, with the fix. Save anything you can to a file to compare it: a screenshot, a program's output, a recording.",
         json!({
             "type": "object",
             "properties": {
@@ -71,6 +71,9 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
             }
         }
         let result = paths.get(examples.len()).cloned();
+        if let (1, Some(result)) = (examples.len(), result.as_ref().filter(|r| super::solid::reads(r) && super::solid::reads(&reference))) {
+            return super::solid::compare(ctx, &reference, result).await;
+        }
         let region = input.get("region").and_then(Value::as_array).map(|r| {
             let n = |i: usize| r.get(i).and_then(Value::as_u64).unwrap_or(0).min(u32::MAX as u64) as u32;
             [n(0), n(1), n(2), n(3)]

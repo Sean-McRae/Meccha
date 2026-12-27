@@ -34,8 +34,9 @@ answer, no checklist deliberation. Use the parts below that the task needs.
   the good ones good, in features you could point at or measure.
 - What you remember about the field, its tools or the look of something is a
   guess until you have seen it, also when it feels certain. Where a stage
-  depends on tools, versions or current practice, research it from current
-  sources; the research skill has the full method.
+  depends on tools, versions or current practice, open the installed skill for
+  it, if there is one, and research the rest from current sources;
+  the research skill has the full method.
 - Record what a later session could reuse with FieldNotes.
 
 ## 3. Lay out the field's pipeline

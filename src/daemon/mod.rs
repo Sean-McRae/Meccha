@@ -54,9 +54,14 @@ pub fn state_dir() -> PathBuf {
 /// client of the same state directory finds the same socket.
 pub fn socket_path(state: &Path) -> PathBuf {
     let preferred = state.join("daemon.sock");
-    if preferred.as_os_str().len() < 100 {
+    if preferred.as_os_str().len() <= meccha_sys::ipc::LONGEST_PATH {
         return preferred;
     }
+    short_socket_path(state).unwrap_or(preferred)
+}
+
+#[cfg(unix)]
+fn short_socket_path(state: &Path) -> Option<PathBuf> {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|d| d.is_dir() && d.as_os_str().len() < 60)
@@ -75,10 +80,16 @@ pub fn socket_path(state: &Path) -> PathBuf {
         // SAFETY: getuid has no failure mode.
         let uid = unsafe { libc::getuid() };
         if std::fs::metadata(&base).map(|m| m.uid() != uid).unwrap_or(true) {
-            return preferred;
+            return None;
         }
     }
-    base.join(format!("meccha-{}.sock", journal::args_hash(&serde_json::json!(state.display().to_string()))))
+    Some(base.join(format!("meccha-{}.sock", journal::args_hash(&serde_json::json!(state.display().to_string())))))
+}
+
+/// Windows sets no such limit.
+#[cfg(not(unix))]
+fn short_socket_path(_state: &Path) -> Option<PathBuf> {
+    None
 }
 
 pub fn pid_path(state: &Path) -> PathBuf {
@@ -161,8 +172,8 @@ pub fn append_jsonl_synced(path: &Path, value: &impl Serialize) -> Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let _ = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path);
+        let _ = meccha_sys::fs::private(std::fs::OpenOptions::new().create(true).append(true)).open(path);
+        crate::security::paths::make_private(path);
     }
     crate::durable::append_line(path, &line, true)?;
     Ok(())
@@ -176,33 +187,7 @@ pub fn read_jsonl<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
 
 // ── Processes ───────────────────────────────────────────────────────────────
 
-/// When the process started, in clock ticks since boot (`/proc/<pid>/stat`
-/// field 22). Together with the PID it names one process: a PID reused by
-/// another program has a different start time.
-pub fn process_start_time(pid: i32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = stat.get(stat.rfind(')')? + 1..)?;
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    // fields[0] is the state (field 3), so field 22 is index 19.
-    fields.get(19)?.parse().ok()
-}
-
-fn process_state(pid: i32) -> Option<char> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = stat.get(stat.rfind(')')? + 1..)?;
-    rest.split_whitespace().next()?.chars().next()
-}
-
-/// The process exists and is not a zombie.
-pub fn pid_alive(pid: i32) -> bool {
-    if pid <= 0 {
-        return false;
-    }
-    // SAFETY: signal 0 only checks that the process exists.
-    let exists = unsafe { libc::kill(pid, 0) } == 0
-        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-    exists && process_state(pid) != Some('Z')
-}
+pub use meccha_sys::proc::{alive as pid_alive, start_time as process_start_time};
 
 /// `pid` is still the very process that was recorded (alive, and started at
 /// `start_time` when one was recorded and `/proc` can tell).
@@ -227,6 +212,9 @@ pub struct DaemonSettings {
     pub max_agents: Option<usize>,
     /// Supervisor window for counting crashes, in seconds.
     pub crash_window_secs: Option<u64>,
+    /// First pause before a mission that stopped short of its goal tries
+    /// another way; each further one is four times as long (default 60).
+    pub stall_pause_secs: Option<u64>,
     /// Consecutive provider failures that open the circuit.
     pub breaker_threshold: Option<u32>,
     /// First wait before a half-open probe, in seconds (doubles, capped).
@@ -251,7 +239,11 @@ pub struct DaemonSettings {
 #[derive(Clone, Debug)]
 pub struct DaemonConfig {
     pub max_agents: usize,
+    /// Nobody set a number and the service is hosted: it gets as many as it
+    /// answers, beginning with `max_agents`.
+    pub agents_open: bool,
     pub crash_window_secs: u64,
+    pub stall_pause_secs: u64,
     pub breaker_threshold: u32,
     pub breaker_cooldown_secs: u64,
     pub provider_retries: u32,
@@ -284,8 +276,10 @@ impl DaemonConfig {
             crate::swarm::REMOTE_DEFAULT
         };
         Self {
-            max_agents: settings.max_agents.unwrap_or(default_agents).clamp(1, crate::swarm::MAX_SLOTS),
+            max_agents: settings.max_agents.unwrap_or(default_agents).max(1),
+            agents_open: settings.max_agents.is_none() && !local,
             crash_window_secs: settings.crash_window_secs.unwrap_or(supervisor::DEFAULT_WINDOW_SECS),
+            stall_pause_secs: settings.stall_pause_secs.unwrap_or(60).max(1),
             breaker_threshold: settings.breaker_threshold.unwrap_or(breaker::DEFAULT_THRESHOLD).max(1),
             breaker_cooldown_secs: settings.breaker_cooldown_secs.unwrap_or(breaker::DEFAULT_COOLDOWN_SECS).max(1),
             provider_retries: settings.provider_retries.unwrap_or(3),

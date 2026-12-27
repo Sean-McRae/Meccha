@@ -133,7 +133,7 @@ fn clip(text: &str, max: usize) -> String {
 fn desktop(title: &str, body: &str) {
     let title = clip(title, 120);
     let body = clip(body, 400);
-    let mut cmd = if is_wsl() {
+    let mut cmd = if cfg!(windows) || is_wsl() {
         let mut c = std::process::Command::new("powershell.exe");
         c.args(["-NoProfile", "-NonInteractive", "-Command", TOAST_SCRIPT]);
         let wslenv = std::env::var("WSLENV").unwrap_or_default();
@@ -213,8 +213,7 @@ pub fn hook_env(payload: &Payload) -> Vec<(&'static str, String)> {
 
 fn run_hook(command: &str, payload: &Payload) {
     use std::io::Write as _;
-    let mut cmd = std::process::Command::new("sh");
-    cmd.arg("-c").arg(command);
+    let mut cmd = meccha_sys::shell::command(&meccha_sys::shell::run_plain(command, None));
     for (key, value) in hook_env(payload) {
         cmd.env(key, value);
     }

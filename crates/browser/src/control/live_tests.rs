@@ -156,7 +156,7 @@ async fn start_contract_and_idempotent_restart() {
     let keys: Vec<&str> = first.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(
         keys,
-        ["ok", "har", "proxy", "actions", "action_docs", "stream_ops", "stream_op_docs", "endpoints", "stream_client", "keys", "client_id", "warning"]
+        ["ok", "har", "proxy", "actions", "action_docs", "endpoints", "keys", "client_id", "warning"]
     );
     assert_eq!(first["har"], json!(d.state.paths.default_har.to_string_lossy()));
     assert_eq!(first["proxy"], false);
@@ -181,8 +181,6 @@ async fn start_contract_and_idempotent_restart() {
     let got: Vec<String> = first["endpoints"].as_object().unwrap().keys().cloned().collect();
     assert_eq!(got, endpoints);
     assert!(first["endpoints"].as_object().unwrap().values().all(|v| !s(v).is_empty()));
-    assert_eq!(first["stream_ops"], json!(super::docs::STREAM_OPS));
-    assert!(s(&first["stream_client"]).contains("\"stream\""), "{}", first["stream_client"]);
     assert!(first["keys"].as_array().is_some_and(|k| k.contains(&json!("enter"))));
 
     // test_repeat_start_keeps_the_live_page
@@ -368,6 +366,11 @@ async fn persistent_profile_survives_stop_start_and_boot_sweep_kills_its_orphans
     assert_eq!(page.evaluate("localStorage.getItem('meccha_persist')").await.unwrap(), json!("yes"));
     assert_eq!(post(&d, "/stop", None, json!({})).await.0, 200);
 
+    // Elsewhere a Chrome is not looked for by its profile; on Windows none
+    // outlives the Meccha that started it.
+    if cfg!(not(target_os = "linux")) {
+        return;
+    }
     // test_boot_sweep_kills_chrome_left_on_the_persistent_profile: the debris
     // a killed daemon leaves is a Chrome still running on the profile.
     let needle = format!("--user-data-dir={}", persistent.display());
@@ -448,9 +451,7 @@ async fn resilience_bounds_tab_loss_and_dead_browser() {
     assert_eq!(get(&d, "/state", None, &[]).await.1["browser_dead"], false);
     let pid = d.state.instance().unwrap().pid();
     // Our own Chrome, by pid.
-    unsafe {
-        libc::kill(pid as i32, libc::SIGKILL);
-    }
+    meccha_sys::proc::kill(pid as i32);
     tokio::time::sleep(Duration::from_secs(1)).await;
     let (_, b) = act(&d, None, "key_press", json!({"key": "a"})).await;
     assert_eq!((b["ok"].clone(), b["browser_dead"].clone()), (json!(false), json!(true)), "{b}");
@@ -525,13 +526,81 @@ async fn loopback_listener_speaks_meccha_http() {
     assert_eq!(st, 404);
     let (st, b) = exchange(&mut sock, "POST /act HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n[1,2]").await;
     assert_eq!(st, 400, "{b}");
-    // No session: /act and the net package's /tabs refuse with the contract's text; a package
-    // not merged yet (the stream package's /stream) is a 501 stub.
+    // No session: /act and the net package's /tabs refuse with the contract's text.
     let (st, b) = exchange(&mut sock, "POST /act HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}").await;
     assert_eq!((st, b.as_str()), (400, r#"{"error": "no session; POST /start first"}"#));
     let (st, b) = exchange(&mut sock, "GET /tabs HTTP/1.1\r\nHost: x\r\n\r\n").await;
     assert_eq!((st, b.as_str()), (400, r#"{"error": "no session"}"#));
-    let (st, _) = exchange(&mut sock, "GET /stream HTTP/1.1\r\nHost: x\r\n\r\n").await;
-    assert_eq!(st, 501);
-    assert_eq!(d.state.ext::<super::ControlState>().listen_host.lock().unwrap().clone(), Some(format!("127.0.0.1:{port}")));
+}
+
+// The film of the page goes along to the tab the agent goes to, and ends
+// with the last who needs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_film_follows_the_focused_tab() {
+    use crate::stream::{frames::decode_frame, screencast::ConsumerGuard, stream_state};
+    let Some(chrome) = chrome() else { return };
+    let data = tempfile::tempdir().unwrap();
+    let fx = fixture_server().await;
+    let d = daemon(config(&chrome, data.path()), ProfileNaming::Process);
+    assert_eq!(post(&d, "/start", None, json!({})).await.0, 200);
+    let film = stream_state(&d.state);
+    // The film shows a page of this colour (0 red, 1 green, 2 blue).
+    let shows = |main: usize| {
+        let film = film.clone();
+        async move {
+            let end = Instant::now() + Duration::from_secs(30);
+            loop {
+                let last = film.frames.frame();
+                let px = last.as_ref().map(|f| decode_frame(&f.data).unwrap().get_pixel(5, 5).0);
+                if px.is_some_and(|p| (0..3).all(|c| c == main || p[main] > p[c])) {
+                    return;
+                }
+                assert!(Instant::now() < end, "{px:?} instead of {main}");
+                film.frames.wait_frame_after(last.map_or(0, |f| f.id), Duration::from_millis(300)).await;
+            }
+        }
+    };
+    let go = |url: String, new_tab: bool| {
+        let d = d.clone();
+        async move {
+            let (st, b) = act(&d, None, "navigate", json!({"url": url, "new_tab": new_tab})).await;
+            assert_eq!(st, 200, "{b}");
+        }
+    };
+    go("data:text/html,<body style='background:red'></body>".into(), false).await;
+    let first = d.state.instance().unwrap().focused_target().unwrap();
+    go("data:text/html,<body style='background:blue'></body>".into(), true).await;
+    let guard = ConsumerGuard::new(&d.state).await;
+    guard.acquire().await.unwrap();
+    shows(2).await;
+    let (st, b) = act(&d, None, "switch", json!({"tab_id": &first[first.len() - 4..]})).await;
+    assert_eq!(st, 200, "{b}");
+    shows(0).await;
+    go(format!("{fx}/screencast_tab3_green.html"), true).await;
+    shows(1).await;
+    assert!(film.cast.target().is_some() && film.cast.client_count() == 1);
+    guard.release().await;
+    assert!(film.cast.target().is_none() && film.cast.client_count() == 0);
+    assert_eq!(post(&d, "/stop", None, json!({})).await.0, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_can_draw_in_3d() {
+    let Some(chrome) = chrome() else { return };
+    let data = tempfile::tempdir().unwrap();
+    let fx = fixture_server().await;
+    let d = daemon(config(&chrome, data.path()), ProfileNaming::Process);
+    assert_eq!(post(&d, "/start", None, json!({})).await.0, 200);
+    assert_eq!(act(&d, None, "navigate", json!({"url": format!("{fx}/white.html")})).await.0, 200);
+    let page = d.state.instance().unwrap().focused_page().await.unwrap();
+    let got = page
+        .evaluate(
+            "(() => { const g = document.createElement('canvas').getContext('webgl2'); if (!g) return 'no 3D'; \
+             g.clearColor(1, 0, 0, 1); g.clear(g.COLOR_BUFFER_BIT); const p = new Uint8Array(4); \
+             g.readPixels(0, 0, 1, 1, g.RGBA, g.UNSIGNED_BYTE, p); return [...p].join() })()",
+        )
+        .await
+        .unwrap();
+    assert_eq!(got, json!("255,0,0,255"));
+    assert_eq!(post(&d, "/stop", None, json!({})).await.0, 200);
 }

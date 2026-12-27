@@ -21,10 +21,12 @@ pub struct Render {
     /// Tool calls and results as text (text tool-call mode).
     pub text_calls: bool,
     pub images: bool,
-    /// How many tokens images older than the newest may add.
-    pub older_image_tokens: usize,
+    /// How many tokens of the window images may take; none: only the newest few.
+    pub image_tokens: usize,
     /// Signatures of thinking the server no longer takes back.
     pub stale_thinking: std::collections::BTreeSet<String>,
+    /// Pictures the server refused.
+    pub refused_images: std::collections::BTreeSet<u64>,
     /// Message-level fields the server refused (`reasoning_content`…).
     pub blocked_fields: Vec<String>,
 }
@@ -42,8 +44,9 @@ impl Render {
             merge_user_turns: false,
             text_calls: false,
             images,
-            older_image_tokens: super::OLDER_IMAGE_TOKENS,
+            image_tokens: usize::MAX,
             stale_thinking: Default::default(),
+            refused_images: Default::default(),
             blocked_fields: Vec::new(),
         }
     }
@@ -64,8 +67,9 @@ impl Render {
             merge_user_turns: p.messages.merge_user_turns,
             text_calls: p.calls.mode == crate::models::CallMode::Text,
             images,
-            older_image_tokens: if registry.is_rejected(super::MANY_IMAGES) { 0 } else { (p.limits.window() / 16).min(super::OLDER_IMAGE_TOKENS) },
+            image_tokens: if registry.is_rejected(super::MANY_IMAGES) { 0 } else { p.limits.window() / 4 },
             stale_thinking: registry.stale_thinking(),
+            refused_images: registry.refused_pictures(),
             blocked_fields: blocked,
         }
     }
@@ -144,38 +148,27 @@ pub fn system_and_tools(req: &crate::provider::ChatRequest, render: &Render) -> 
 /// system and tools first, then each message, as (hash, chars). A picture
 /// counts by its size in pixels, not by the length of its base64 text.
 pub fn prefix_units(body: &Value) -> Vec<(u64, usize)> {
-    // Hash each unit as it is serialized: the same FNV-1a over the same
-    // JSON text as before, without allocating a String per message.
-    struct Hashed {
-        fnv: crate::models::probe::Fnv1a,
-        len: usize,
-    }
-    impl std::io::Write for Hashed {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.fnv.update(buf);
-            self.len += buf.len();
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut head = Hashed { fnv: crate::models::probe::Fnv1a::new(), len: 0 };
-    for field in ["system", "tools"] {
-        if let Some(value) = body.get(field) {
-            let _ = serde_json::to_writer(&mut head, value);
-        }
-    }
-    let mut units = vec![(head.fnv.finish(), head.len)];
+    let hash = |text: &str| u64::from_str_radix(&crate::models::probe::fnv1a(text), 16).unwrap_or(0);
+    let unit = |v: &Value| {
+        let text = unmarked(v);
+        let (written, cost) = pictures(v);
+        (hash(&text), text.len() - written + cost)
+    };
+    let mut head = String::new();
+    head.push_str(&body.get("system").map(unmarked).unwrap_or_default());
+    head.push_str(&body.get("tools").map(unmarked).unwrap_or_default());
+    let mut units = vec![(hash(&head), head.len())];
     if let Some(messages) = body.get("messages").and_then(Value::as_array) {
-        units.extend(messages.iter().map(|v| {
-            let mut out = Hashed { fnv: crate::models::probe::Fnv1a::new(), len: 0 };
-            let _ = serde_json::to_writer(&mut out, v);
-            let (written, cost) = pictures(v);
-            (out.fnv.finish(), out.len - written + cost)
-        }));
+        units.extend(messages.iter().map(unit));
     }
     units
+}
+
+/// `v` as text without its cache marks: they move on with every request and
+/// change nothing of what the server has read.
+fn unmarked(v: &Value) -> String {
+    const MARK: &str = r#""cache_control":{"type":"ephemeral"}"#;
+    v.to_string().replace(&format!("{MARK},"), "").replace(&format!(",{MARK}"), "")
 }
 
 /// The characters of base64 text in `v`, and what those pictures cost in the
@@ -273,12 +266,29 @@ pub fn shape_body(
         Lane::Side => opts.effort.or(p.effort.side_calls).or(session_effort),
         _ => opts.effort.or(session_effort),
     };
-    if let Some(patch) = effort.and_then(|e| p.effort.patch(e)) {
+    let patch = effort.and_then(|e| {
+        let refused = registry.refused(model, resolved);
+        if opts.no_thought && protocol == Protocol::Anthropic && !refused.contains(ALWAYS_THINKS) {
+            return Some(json!({"thinking": {"type": "disabled"}}));
+        }
+        let patch = p.effort.patch(e)?;
+        Some(if protocol == Protocol::Anthropic { thinking_words(patch, e, &refused) } else { patch.clone() })
+    });
+    if let Some(patch) = &patch {
         merge_patch(body, patch);
+        // Thinking may not have more room than the whole reply.
+        let room = body["max_tokens"].as_u64().unwrap_or(u64::MAX);
+        if body["thinking"]["budget_tokens"].as_u64().is_some_and(|b| b >= room) {
+            body.as_object_mut().map(|m| m.remove("thinking"));
+        }
         for key in patch.as_object().map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default() {
             if !resolved.user_set(&format!("effort.levels.{}", effort.map(|e| e.as_str()).unwrap_or(""))) {
                 added.push(&key);
             }
+        }
+        // So that a refusal is remembered of the form that was sent.
+        if protocol == Protocol::Anthropic {
+            forms_of(body).into_iter().for_each(|form| added.push(form));
         }
     }
     match protocol {
@@ -329,6 +339,11 @@ pub fn shape_body(
     let protected = ["model", "messages", "stream", "system", "tools", "max_tokens", "max_completion_tokens"];
     let mut drop: Vec<String> = p.request.drop_fields.clone();
     drop.extend(registry.rejected().into_iter().filter(|f| !f.contains('.') && f != "images"));
+    // How much to think has its own memory, by model: refused in one way, it
+    // is said in the other.
+    if protocol == Protocol::Anthropic && patch.is_some() && !resolved.user_set("request.drop_fields") {
+        drop.retain(|f| !THINKING_FIELDS.contains(&f.as_str()));
+    }
     if let Some(map) = body.as_object_mut() {
         for field in drop {
             if !protected.contains(&field.as_str()) {
@@ -353,6 +368,78 @@ pub fn one_type(schema: &Value) -> Value {
         Value::Array(a) => Value::Array(a.iter().map(one_type).collect()),
         v => v.clone(),
     }
+}
+
+/// The fields that say how much to think, on the Anthropic protocol.
+pub const THINKING_FIELDS: [&str; 2] = ["thinking", "output_config"];
+/// Remembered of a model whose server does not let it answer without thought.
+pub const ALWAYS_THINKS: &str = "no thought";
+/// The forms of the wish to think so much, as they are remembered of a model
+/// whose server refused them.
+pub const FORMS: [&str; 3] = [EFFORT, TOKENS, ADAPTIVE];
+const EFFORT: &str = "an effort";
+const TOKENS: &str = "a number of tokens";
+const ADAPTIVE: &str = "adaptive thinking";
+
+/// The forms a request says it in: one, or an effort beside another.
+fn forms_of(says: &Value) -> Vec<&'static str> {
+    let kind = match says["thinking"]["type"].as_str() {
+        Some("enabled") => Some(TOKENS),
+        Some("adaptive") => Some(ADAPTIVE),
+        Some("disabled") => Some(ALWAYS_THINKS),
+        _ => None,
+    };
+    kind.into_iter().chain(says.get("output_config").map(|_| EFFORT)).collect()
+}
+
+/// Which of the forms that were sent a refusal is about.
+pub fn refused_form(error_body: &str, sent: &[String]) -> Option<&'static str> {
+    let mut forms = [ALWAYS_THINKS, TOKENS, ADAPTIVE, EFFORT].into_iter().filter(|f| sent.iter().any(|s| s == f));
+    let first = forms.next()?;
+    // Only the effort is named: then it is not what stands beside it.
+    Some(if error_body.contains("thinking") { first } else { forms.next().unwrap_or(first) })
+}
+
+/// What a model list says about them (`capabilities` of an entry).
+pub fn stated_refusals(capabilities: &Value) -> Vec<String> {
+    [(EFFORT, "/effort/supported"), (TOKENS, "/thinking/types/enabled/supported"), (ADAPTIVE, "/thinking/types/adaptive/supported"), (ALWAYS_THINKS, "/thinking/types/disabled/supported")]
+        .iter().filter(|(_, at)| capabilities.pointer(at) == Some(&Value::Bool(false))).map(|(form, _)| form.to_string()).collect()
+}
+
+/// How much to think can be said in several forms, and which of them a
+/// server takes changes from model to model. `patch` is the profile's; where
+/// that is refused the same wish is said in the first form that is not, and
+/// with none left the model decides itself.
+fn thinking_words(patch: &Value, effort: crate::models::Effort, refused: &std::collections::BTreeSet<String>) -> Value {
+    use crate::models::Effort;
+    if !forms_of(patch).iter().any(|own| refused.contains(*own)) {
+        return patch.clone();
+    }
+    let mut other = patch.clone();
+    if let Some(map) = other.as_object_mut() {
+        map.retain(|k, _| !THINKING_FIELDS.contains(&k.as_str()));
+    }
+    let word = if effort == Effort::Off { Effort::Low } else { effort };
+    let tokens = match effort {
+        Effort::Off | Effort::Low => 1_024,
+        Effort::Medium => 4_096,
+        Effort::High => 16_384,
+        Effort::Max => 32_768,
+    };
+    match [EFFORT, TOKENS].into_iter().find(|form| !refused.contains(*form)) {
+        Some(EFFORT) => other["output_config"] = json!({"effort": word.as_str()}),
+        Some(_) => other["thinking"] = json!({"type": "enabled", "budget_tokens": tokens}),
+        None => {}
+    }
+    other
+}
+
+/// The refusal of what says how much to think: servers name the field, or
+/// only the effort in it.
+pub fn refused_thinking(error_body: &str, added: &[String]) -> bool {
+    let ours = |f: &str| added.iter().any(|a| a == f);
+    let named: Vec<String> = THINKING_FIELDS.iter().filter(|f| ours(f)).map(|f| f.to_string()).collect();
+    refused_field(error_body, &named).is_some() || (ours("output_config") && refused_field(error_body, &["effort".to_string()]).is_some())
 }
 
 /// The field a refusal names, among those Meccha added on its own: the
@@ -455,6 +542,59 @@ mod tests {
         let mut body = json!({});
         shape_body(&mut body, Protocol::Anthropic, &resolved, &reg, "claude-sonnet-4-5", CallOptions::default(), None, true, None);
         assert_eq!(body, json!({"temperature": 0.2}));
+    }
+
+    #[test]
+    fn a_refused_way_to_say_how_much_to_think_leaves_the_other() {
+        use crate::models::{ledger::LedgerEntry, Effort};
+        let body = |url: &str, refused: &[&str], effort| {
+            let reg = Registry::with_user(&ProviderConfig { base_url: url.into(), protocol: Protocol::Anthropic, ..ProviderConfig::default() }, vec![], vec![]);
+            // As an earlier session wrote it down.
+            let ledger = LedgerEntry { rejected_fields: refused.iter().map(|f| f.to_string()).collect(), ..Default::default() };
+            let resolved = reg.build("m", None, Some(&ledger));
+            let mut body = json!({"max_tokens": 32_000});
+            shape_body(&mut body, Protocol::Anthropic, &resolved, &reg, "m", CallOptions { lane: Lane::Main, effort: Some(effort), ..CallOptions::default() }, None, false, None);
+            body.as_object_mut().unwrap().retain(|k, _| THINKING_FIELDS.contains(&k.as_str()));
+            body
+        };
+        let (house, first) = ("http://10.0.0.9:8731", "https://api.anthropic.com");
+        assert_eq!(body(house, &[TOKENS], Effort::Medium), json!({"output_config": {"effort": "medium"}}));
+        assert_eq!(body(house, &[TOKENS], Effort::Off), json!({"output_config": {"effort": "low"}}));
+        assert_eq!(body(house, &[EFFORT], Effort::Low), json!({"thinking": {"type": "enabled", "budget_tokens": 1024}}), "what it does not use may be refused");
+        assert_eq!(body(first, &[ADAPTIVE], Effort::Low), json!({"output_config": {"effort": "low"}}));
+        assert_eq!(body(first, &[ADAPTIVE, EFFORT], Effort::Low), json!({"thinking": {"type": "enabled", "budget_tokens": 1024}}));
+        assert_eq!(body(first, &[EFFORT], Effort::High), json!({"thinking": {"type": "enabled", "budget_tokens": 16384}}));
+        assert_eq!(body(house, &[TOKENS, EFFORT], Effort::Low), json!({}));
+        assert!(refused_thinking("This model does not support the effort parameter.", &["output_config".into()]));
+        let both = [EFFORT.to_string(), ADAPTIVE.to_string()];
+        assert_eq!([refused_form("This model does not support the effort parameter.", &both), refused_form("adaptive thinking is not supported", &both), refused_form("output_config: no", &both[..1])], [Some(EFFORT), Some(ADAPTIVE), Some(EFFORT)]);
+        assert!(!refused_thinking("max_tokens is too large", &["output_config".into(), "thinking".into()]));
+    }
+
+    #[test]
+    fn a_side_call_thinks_briefly_on_any_server_of_the_protocol() {
+        let side = |url: &str, protocol: Protocol, max_tokens: u64, effort| {
+            let reg = Registry::with_user(&ProviderConfig { base_url: url.into(), protocol, ..ProviderConfig::default() }, vec![], vec![]);
+            let resolved = reg.build("m", None, None);
+            let mut body = json!({"max_tokens": max_tokens});
+            shape_body(&mut body, protocol, &resolved, &reg, "m", CallOptions { lane: Lane::Side, effort, ..CallOptions::default() }, None, false, None);
+            body
+        };
+        use crate::models::Effort;
+        let house = "http://10.0.0.9:8731";
+        assert_eq!(side(house, Protocol::Anthropic, 4_000, Some(Effort::Low))["thinking"], json!({"type": "enabled", "budget_tokens": 1024}));
+        assert!(side(house, Protocol::Anthropic, 1_000, Some(Effort::Low)).get("thinking").is_none(), "less room than the thinking would take");
+        assert!(side(house, Protocol::Anthropic, 4_000, Some(Effort::High)).get("thinking").is_none(), "only where little is asked for");
+        assert!(side(house, Protocol::Openai, 4_000, Some(Effort::Low)).get("thinking").is_none());
+        assert_eq!(side("https://api.anthropic.com", Protocol::Anthropic, 4_000, Some(Effort::Low))["thinking"], json!({"type": "adaptive"}));
+        assert!(side("https://api.anthropic.com", Protocol::Anthropic, 4_000, None).get("thinking").is_none());
+        // A step after a result; a first answer and a chosen effort are left alone.
+        let effort = |url: &str, chosen: Option<&str>| {
+            let config = ProviderConfig { base_url: url.into(), effort: chosen.map(str::to_string), ..ProviderConfig::default() };
+            Registry::with_user(&config, vec![], vec![]).build("m", None, None).profile.effort
+        };
+        assert_eq!(effort(house, None).step(true), Some(Effort::Medium));
+        assert_eq!((effort(house, None).step(false), effort(house, Some("high")).step(true), effort("https://api.anthropic.com", None).step(true)), (None, None, None));
     }
 
     #[test]

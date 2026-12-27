@@ -208,7 +208,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         access: |_| Access::Ask,
         parallel: false,
         opt_in: false,
-        label: |i| (format!("Best of {}", i.get("n").and_then(|n| n.as_u64()).unwrap_or(2).clamp(2, 4)), described(i, "prompt")),
+        label: |i| (format!("Best of {}", i.get("n").and_then(|n| n.as_u64()).unwrap_or(2).max(2)), described(i, "prompt")),
     },
     ExtTool {
         name: "ContextStatus",
@@ -602,6 +602,18 @@ impl Profile {
         }
     }
 
+    /// The tools in `at_hand` are loaded from the start and all others wait,
+    /// except where the person or a model table chose otherwise.
+    pub fn starts_with(&mut self, at_hand: &[String], all: &[ToolDef]) {
+        for def in all {
+            if Self::listed(&self.load, &def.name) || Self::listed(&self.defer, &def.name) {
+                continue;
+            }
+            let list = if Self::listed(at_hand, &def.name) { &mut self.load } else { &mut self.defer };
+            list.push(def.name.clone());
+        }
+    }
+
     /// Whether `def` waits behind ToolSearch: the one deferral rule. What
     /// the user or a model table lists wins (`load`, `defer`, code mode);
     /// otherwise the session's tier decides (extension tools, a large MCP
@@ -842,9 +854,17 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
     if let Some(updated) = &pre.updated_input {
         input = updated.clone();
     }
+    if let Some(why) = crate::scope::not_a_lookers(ctx, name, &input).await {
+        return ToolOutcome::err(why);
+    }
     let mut decision = ctx.permissions.check(name, &crate::tools::browser::placed(&ctx.session_id, name, &input));
     if pre.permission_decision.as_deref() == Some("allow") && matches!(decision, Decision::Ask(_)) {
         decision = Decision::Allow;
+    }
+    if !matches!(decision, Decision::Deny(_)) {
+        if let Some(text) = crate::scope::gate(ctx, name, &input).await {
+            return ToolOutcome::err(text);
+        }
     }
     match decision {
         Decision::Allow => {}
@@ -870,7 +890,8 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
             }
         }
     }
-    let outcome = super::execute_tool(ctx, name, &input).await;
+    // Whoever called needs the result, however long it takes.
+    let outcome = super::execute_tool(&ToolContext { long_goes_on: false, ..ctx.clone() }, name, &input).await;
     let event = if outcome.is_error { "PostToolUseFailure" } else { "PostToolUse" };
     let payload = json!({
         "tool_name": name,
@@ -922,14 +943,14 @@ mod tests {
         let settings = ToolSettings::default();
         let offered = offer(defs(), &settings, "any-model", &HashSet::new());
         let names: Vec<&str> = offered.iter().map(|d| d.name.as_str()).collect();
-        for core in ["Read", "Edit", "Bash", "MultiEdit", "NotebookEdit", "TaskCreate", "ToolSearch"] {
+        for core in ["Read", "Edit", "Bash", "MultiEdit", "TodoWrite", "FieldNotes", "Wait", "ToolSearch"] {
             assert!(names.contains(&core), "{core} missing from {names:?}");
         }
-        for ext in ["Terminal", "Monitor", "Script", "Repl", "ContextStatus", "Computer"] {
+        for ext in ["Terminal", "Monitor", "Script", "Repl", "ContextStatus", "Computer", "NotebookEdit", "TaskCreate", "CodeMap"] {
             assert!(!names.contains(&ext), "{ext} should be deferred");
         }
         let search = offered.iter().find(|d| d.name == "ToolSearch").unwrap();
-        assert!(search.description.contains("Terminal — interactive PTY"), "{}", search.description);
+        assert!(search.description.contains("Terminal — interactive PTY") && search.description.contains("NotebookEdit — "), "{}", search.description);
         // Opt-in tools are not even listed until turned on.
         assert!(!search.description.contains("Computer"), "{}", search.description);
         // Without ToolSearch nothing can be loaded, so nothing is deferred.
@@ -1074,7 +1095,7 @@ mod tests {
         let (roomy_tier, roomy) = names(&default, 400_000);
         let (tiny_tier, tiny) = names(&default, 8_000);
         assert_eq!((roomy_tier.as_str(), tiny_tier.as_str()), ("standard", "minimal"));
-        assert!(roomy.iter().any(|n| n == "TaskCreate") && !tiny.iter().any(|n| n == "TaskCreate"), "{tiny:?}");
+        assert!(roomy.iter().any(|n| n == "MultiEdit") && !tiny.iter().any(|n| n == "MultiEdit"), "{tiny:?}");
         assert!(["Read", "Bash", "Edit", "ToolSearch"].iter().all(|n| tiny.iter().any(|t| t == n)), "{tiny:?}");
         let chosen = ToolSettings { base: ToolProfile { default_set: Some("standard".into()), ..ToolProfile::default() }, ..ToolSettings::default() };
         assert_eq!(names(&chosen, 8_000), ("standard".to_string(), roomy));

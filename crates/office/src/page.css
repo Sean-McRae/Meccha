@@ -1,0 +1,29 @@
+*{box-sizing:border-box}
+body{margin:0;background:#888}
+.page{position:relative;overflow:hidden;margin:0 0 16px;background:#fff}
+.s{position:absolute}
+.an>.s,.in{color:#000;font-weight:400;font-style:normal;font-variant:normal;text-transform:none;text-align:left;letter-spacing:normal;white-space:normal}
+.g{position:absolute;left:0;top:0;width:100%;height:100%}
+svg.g{overflow:visible}
+.gone{background:#e4e4e4;border:1px dashed #888;color:#444;font:12px sans-serif;padding:4px;overflow:hidden}
+.x{position:relative;width:100%;height:100%;display:flex;flex-direction:column;overflow-wrap:break-word}
+.p{white-space:pre-wrap;tab-size:0}
+.t{display:inline-block;height:1px;min-width:1px;text-indent:0}
+.tb{border-collapse:collapse;table-layout:fixed}
+.flow{position:absolute;left:0;top:0}
+.flow>.p{position:relative}
+.flow table,.hd table{border-collapse:collapse}
+.flow td,.hd td{vertical-align:top}
+.slice{position:absolute}
+.bare .an>.s{display:none}
+.an,.pb{display:block;height:0;width:0}
+.an{display:inline;position:absolute}
+.in{position:relative;display:inline-block;vertical-align:baseline;text-indent:0;line-height:normal}
+.grid{position:absolute;border-collapse:separate;border-spacing:0;table-layout:fixed}
+.c{position:absolute;display:flex;overflow:hidden;white-space:pre}
+.c>span{flex:none}
+.hx{position:absolute;background:#f0f0f0;color:#555;border-right:1px solid #ccc;border-bottom:1px solid #ccc;font:11px sans-serif;display:flex;align-items:center;justify-content:center}
+.new span{color:#0a7d28!important;text-decoration:underline!important}
+.old span{color:#c0262d!important;text-decoration:line-through!important}
+#doc{position:absolute;left:0;top:0;visibility:hidden}
+.sec{position:absolute;left:0;top:0}

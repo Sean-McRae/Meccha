@@ -354,7 +354,7 @@ async fn cycle(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<Strin
     for t in tasks.iter().filter(|t| t.cycle == n || t.updated_at >= since) {
         // Handoffs relative to the organization's directory, which the
         // journal lives in.
-        let handoff = Path::new(&t.handoff).strip_prefix(&dir).map(|p| p.display().to_string()).unwrap_or_else(|_| t.handoff.clone());
+        let handoff = Path::new(&t.handoff).strip_prefix(&dir).map(meccha_sys::path::shown).unwrap_or_else(|_| t.handoff.clone());
         j.push_str(&format!("- {} [{}] {}{}{}\n", t.id, t.status, t.title, if t.summary.is_empty() { String::new() } else { format!(" — {}", t.summary) }, if handoff.is_empty() { String::new() } else { format!(" (handoff {handoff})") }));
         if !t.note.is_empty() {
             j.push_str(&format!("  - {}\n", t.note));

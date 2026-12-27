@@ -12,7 +12,7 @@ pub mod picture;
 pub mod request;
 
 pub use card::{builtin, load, parse, quote, Card, Field, File, Need, Part, Problem, FORMAT};
-pub use fetch::{fetch, missing, size_text, Progress};
+pub use fetch::{begun, fetch, missing, size_text, Progress};
 
 /// What the machine offers, as far as a card asks for it.
 #[derive(Clone, Debug, Default, PartialEq)]

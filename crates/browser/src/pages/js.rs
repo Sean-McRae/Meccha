@@ -203,6 +203,7 @@ pub async fn js(state: Arc<DaemonState>, req: Request) -> ReadResult {
             json!({"ok": false, "error": "code (string) is required"}),
         ));
     };
+    super::super::capture::still::did(&state, "js", &body);
     let page = focused_session(&inst).await?;
     let client = page.cdp().clone();
     let mut sid = page.session_id().to_string();
@@ -258,6 +259,7 @@ pub async fn js(state: Arc<DaemonState>, req: Request) -> ReadResult {
     }
     report_provenance(&state, "POST /js", vec![source]);
     if let Some(details) = r.get("exceptionDetails") {
+        super::super::capture::still::refused(&state);
         return Ok(Response::ok(json!({
             "ok": false,
             "error": pyfmt::py_trunc_chars(&pyfmt::py_repr(details), 300),

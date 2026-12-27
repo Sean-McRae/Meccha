@@ -10,8 +10,6 @@ use super::paste;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use std::os::fd::AsRawFd as _;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -63,16 +61,14 @@ fn unescape(line: &str) -> String {
 
 /// An advisory lock on the file, held until it is closed.
 fn locked(file: File) -> std::io::Result<File> {
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+    meccha_sys::fs::lock(&file)?;
     Ok(file)
 }
 
 fn open(path: &Path) -> std::io::Result<File> {
-    let file = locked(OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(path)?)?;
+    let file = locked(meccha_sys::fs::private(OpenOptions::new().read(true).write(true).create(true).truncate(false)).open(path)?)?;
     // One made by another program, or restored from a backup.
-    let _ = file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600));
+    meccha_sys::fs::make_private(path);
     Ok(file)
 }
 
@@ -288,8 +284,7 @@ mod tests {
         one.add("again");
         one.add("again");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "#V2\nfirst\nC:\\\\dir\\nline two\nfrom one\nfrom\\ntwo \\\\n\nagain\n");
-        use std::os::unix::fs::PermissionsExt as _;
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(meccha_sys::fs::is_private(&path));
         // Written before there was a version.
         std::fs::write(&path, "old\\n\nstyle\n").unwrap();
         assert_eq!(History::load(&path).text(0), Some("old\\n"));
@@ -305,9 +300,7 @@ mod tests {
         let later = History::load(&path);
         assert!(later.text(0).unwrap().starts_with("explain [Pasted text #"));
         assert_eq!(paste::expand(&later.draft(0).unwrap()), format!("explain {}", text.trim_end()));
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(dir.path().join("history-pastes.jsonl")).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        assert!(meccha_sys::fs::is_private(&dir.path().join("history-pastes.jsonl")));
     }
 
     #[test]

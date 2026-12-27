@@ -35,6 +35,7 @@ const BODY_CAP: usize = 200;
 
 struct Request {
     line: String,
+    url: String,
     kind: String,
     session: Option<String>,
     failed: Option<String>,
@@ -212,7 +213,7 @@ impl Watch {
                 if main && kind == "Document" && s(p, "/frameId") == self.page.target_id() {
                     self.leaving = true;
                 }
-                if self.requests.insert(id.clone(), Request { line, kind, session: ev.session_id.clone(), failed: None, answered: None, done: false }).is_none() {
+                if self.requests.insert(id.clone(), Request { line, url: url.to_string(), kind, session: ev.session_id.clone(), failed: None, answered: None, done: false }).is_none() {
                     self.order.push(id);
                 }
             }
@@ -245,7 +246,7 @@ impl Watch {
                     }
                 }
             }
-            "Runtime.exceptionThrown" => {
+            "Runtime.exceptionThrown" if !crate::browser::extensions::from_ours(p) => {
                 let d = s(p, "/exceptionDetails/exception/description");
                 let text = if d.is_empty() { s(p, "/exceptionDetails/text") } else { d };
                 let first = text.lines().next().unwrap_or("").to_string();
@@ -485,17 +486,21 @@ impl Watch {
             out.push(format!("download of {d} still running (see downloads)"));
         }
         out.extend(self.errors.iter().cloned());
-        let failed: Vec<(String, String, String, Option<String>)> = self
+        let failed: Vec<(String, String, String, Option<String>, String)> = self
             .order
             .iter()
             .filter_map(|id| self.requests.get(id).map(|r| (id, r)))
             // A missing picture or font explains nothing.
             .filter(|(_, r)| matches!(r.kind.as_str(), "XHR" | "Fetch" | "Document" | "Script"))
-            .filter_map(|(id, r)| r.failed.clone().map(|f| (id.clone(), r.line.clone(), f, r.session.clone())))
+            .filter_map(|(id, r)| r.failed.clone().map(|f| (id.clone(), r.line.clone(), f, r.session.clone(), r.url.clone())))
             .collect();
-        for (id, line, why, session) in failed.iter().take(5) {
+        // What Chrome refused by itself it explains in its log.
+        let log = if failed.iter().any(|(_, _, why, ..)| why.starts_with("failed: ")) { net::refused::log(&self.page).await } else { Vec::new() };
+        let mut told = HashSet::new();
+        for (id, line, why, session, url) in failed.iter().take(5) {
             let body = if why.starts_with("answered") { self.body(id, session.as_deref()).await } else { String::new() };
-            out.push(format!("{line} {why}{body}"));
+            let reason = net::refused::why(&log, url).filter(|r| told.insert(r.clone())).map(|r| format!(" ({})", super::page::cap(&r, 400))).unwrap_or_default();
+            out.push(format!("{line} {why}{reason}{body}"));
         }
         if failed.len() > 5 {
             out.push(format!("and {} more failed requests (see apis)", failed.len() - 5));
@@ -572,6 +577,15 @@ const OBSERVE_JS: &str = r#"((quiet, max, first) => new Promise((done) => {
 }))"#;
 
 async fn observe(page: &Page, quiet_ms: u64, max: Duration, first: bool) -> Option<bool> {
+    match observed(page, quiet_ms, max, first).await {
+        // Too busy to say so, with drawing most likely: it is still there,
+        // and the time to wait for it is over.
+        Err(e) if e.is_timeout() => Some(true),
+        r => r.ok().flatten(),
+    }
+}
+
+async fn observed(page: &Page, quiet_ms: u64, max: Duration, first: bool) -> crate::browser::error::Result<Option<bool>> {
     let expr = format!("{OBSERVE_JS}({quiet_ms},{},{first})", max.as_millis());
     let world = page
         .send_timeout(
@@ -579,14 +593,13 @@ async fn observe(page: &Page, quiet_ms: u64, max: Duration, first: bool) -> Opti
             json!({"frameId": page.target_id(), "worldName": "meccha"}),
             Duration::from_secs(2),
         )
-        .await
-        .ok()?;
+        .await?;
     let opts = EvalOptions {
         context_id: world.get("executionContextId").and_then(Value::as_i64),
         timeout: Some(max + Duration::from_secs(1)),
         ..EvalOptions::default()
     };
-    page.evaluate_with(&expr, opts).await.ok().and_then(|v| v.as_bool())
+    Ok(page.evaluate_with(&expr, opts).await?.as_bool())
 }
 
 /// Until nothing has changed the document for `quiet_ms` (at most `max`).

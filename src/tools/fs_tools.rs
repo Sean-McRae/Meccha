@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use similar::TextDiff;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const SKIP_DIRS: &[&str] = &[
     ".git", "node_modules", "target", "dist", "build", ".next", ".venv", "venv",
@@ -252,11 +253,13 @@ fn read_image(ctx: &ToolContext, path: &Path, bytes: &[u8], (media_type, width, 
         ));
     }
     ctx.state.read_files.lock().unwrap().insert(path.to_path_buf());
-    ToolOutcome {
-        output: format!("{about}. {IMAGE_ATTACHED}"),
-        is_error: false,
-        image: Some(super::picture::block(bytes, media_type, shown, width, height)),
-    }
+    let picture = super::picture::whole(bytes, media_type, shown, width, height);
+    let scaled = match &picture {
+        crate::provider::Block::Image { width: w, height: h, .. } if w.max(h) > &width.max(height) => format!(" Shown {} times as large, every pixel as a square; a region is given in the pixels of the file.", w.max(h) / width.max(height)),
+        crate::provider::Block::Image { width: w, height: h, .. } if w.max(h) < &width.max(height) => format!(" Shown at {w}x{h}; Read it with a region (in the pixels of the file) to see a part in full."),
+        _ => String::new(),
+    };
+    ToolOutcome { output: format!("{about}. {IMAGE_ATTACHED}{scaled}"), is_error: false, image: Some(picture) }
 }
 
 fn looks_binary(bytes: &[u8]) -> bool {
@@ -264,7 +267,8 @@ fn looks_binary(bytes: &[u8]) -> bool {
     probe.contains(&0)
 }
 
-/// Largest file Read loads.
+/// Largest file Read holds in memory whole; of a larger text it reads the
+/// lines asked for.
 const MAX_READ_BYTES: u64 = 32 * 1024 * 1024;
 
 /// A device, pipe or socket: reading it may never end (`/dev/zero`) or
@@ -273,17 +277,7 @@ fn not_regular(ctx: &ToolContext, path: &Path, meta: &fs::Metadata) -> Option<To
     if meta.is_file() {
         return None;
     }
-    use std::os::unix::fs::FileTypeExt as _;
-    let kind = meta.file_type();
-    let what = if kind.is_fifo() {
-        "a named pipe"
-    } else if kind.is_char_device() || kind.is_block_device() {
-        "a device"
-    } else if kind.is_socket() {
-        "a socket"
-    } else {
-        "not a regular file"
-    };
+    let what = meccha_sys::fs::special_kind(meta);
     Some(ToolOutcome::err(format!(
         "{} is {what}, not a regular file: reading or writing it could block or never end. Use Bash with a bound (`head -c 4096 FILE`, `timeout 5 cat FILE`) if you need its data.",
         rel_display(&ctx.cwd, path)
@@ -297,20 +291,17 @@ fn not_regular(ctx: &ToolContext, path: &Path, meta: &fs::Metadata) -> Option<To
 /// place (a rename would split the links or change the owner), as is a
 /// file whose directory does not let us create the temporary file.
 fn replace_contents(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::MetadataExt as _;
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) && fs::canonicalize(path).is_err() {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) && meccha_sys::path::canonicalize(path).is_err() {
         // A dangling link: create its target, as a plain write would.
         return fs::write(path, bytes);
     }
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    // SAFETY: geteuid has no failure mode.
-    let me = unsafe { libc::geteuid() };
-    match fs::metadata(&target) {
-        Ok(meta) if meta.nlink() > 1 || meta.uid() != me => fs::write(&target, bytes),
-        _ => match crate::durable::write_atomic(&target, bytes, None) {
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => fs::write(&target, bytes),
-            other => other,
-        },
+    let target = meccha_sys::path::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if meccha_sys::fs::write_in_place(&target) {
+        return fs::write(&target, bytes);
+    }
+    match crate::durable::write_atomic(&target, bytes, None) {
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => fs::write(&target, bytes),
+        other => other,
     }
 }
 
@@ -416,40 +407,50 @@ pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     if path.is_dir() {
         return ToolOutcome::err(format!(
             "'{}' is a directory, not a file. List it with Glob(pattern=\"*\", path=\"{}\") or Bash `ls`, then Read a file in it.",
-            path.display(),
-            path.display()
+            meccha_sys::path::shown(&path),
+            meccha_sys::path::shown(&path)
         ));
     }
     let metadata = match fs::metadata(&path) {
         Ok(m) => m,
-        Err(err) => return ToolOutcome::err(format!("Cannot stat {}: {err}", path.display())),
+        Err(err) => return ToolOutcome::err(format!("Cannot stat {}: {err}", meccha_sys::path::shown(&path))),
     };
     if let Some(outcome) = not_regular(ctx, &path, &metadata) {
         return outcome;
     }
-    if metadata.len() > MAX_READ_BYTES {
-        return ToolOutcome::err(format!(
-            "{} is too large to Read ({}; the limit is 32 MB). Search it with Grep(pattern=..., path=\"{}\", output_mode=\"content\"), or view part of it with Bash: `sed -n '1000,1200p' FILE`, `head -n 200 FILE` or `tail -n 200 FILE`.",
+    let big = metadata.len() > MAX_READ_BYTES;
+    let first = if big { head(&path) } else { Vec::new() };
+    if big && !looks_binary(&first) && !first.starts_with(b"%PDF") {
+        return match big_lines(&path, input) {
+            Ok((bytes, first, total)) => show_lines(ctx, &path, &bytes, first, total, input),
+            Err(err) => ToolOutcome::err(format!("Cannot read {}: {err}", path.display())),
+        };
+    }
+    // A picture or a document is held in memory whole: as large as fits.
+    let most = if big { super::free_memory().map_or(MAX_READ_BYTES, |free| (free / 4).max(MAX_READ_BYTES)) } else { MAX_READ_BYTES };
+    let too_much = |size: u64| {
+        ToolOutcome::err(format!(
+            "{} is {} of data that is not text, more than this machine has memory for now ({}). Open it with a program that reads it in parts.",
             rel_display(&ctx.cwd, &path),
-            super::human_bytes(metadata.len()),
-            path.display()
-        ));
+            super::human_bytes(size),
+            super::human_bytes(most)
+        ))
+    };
+    if metadata.len() > most {
+        return too_much(metadata.len());
     }
     // Bounded even when the size said otherwise: /proc files report 0, and
     // a file may grow while it is read.
     let bytes = {
         use std::io::Read as _;
         let mut bytes = Vec::new();
-        match fs::File::open(&path).and_then(|f| f.take(MAX_READ_BYTES + 1).read_to_end(&mut bytes)) {
+        match fs::File::open(&path).and_then(|f| f.take(most + 1).read_to_end(&mut bytes)) {
             Ok(_) => bytes,
-            Err(err) => return ToolOutcome::err(format!("Cannot read {}: {err}", path.display())),
+            Err(err) => return ToolOutcome::err(format!("Cannot read {}: {err}", meccha_sys::path::shown(&path))),
         }
     };
-    if bytes.len() as u64 > MAX_READ_BYTES {
-        return ToolOutcome::err(format!(
-            "{} grew past the 32 MB Read limit while it was read. Search it with Grep, or view part of it with Bash (`tail -n 200 FILE`).",
-            rel_display(&ctx.cwd, &path)
-        ));
+    if bytes.len() as u64 > most {
+        return too_much(bytes.len() as u64);
     }
     if let Some(info) = image_info(&bytes) {
         if let Some(viewed) = super::readers::view_image(ctx, &path, &bytes, info, input) {
@@ -468,40 +469,85 @@ pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             bytes.len()
         ));
     }
-    let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.is_empty() {
-        ctx.state.read_files.lock().unwrap().insert(path.clone());
-        return ToolOutcome::ok(format!("{} (empty file)", rel_display(&ctx.cwd, &path)));
+    let total = String::from_utf8_lossy(&bytes).lines().count();
+    show_lines(ctx, &path, &bytes, 0, total, input)
+}
+
+/// The first bytes of a file, enough to tell text from anything else.
+fn head(path: &Path) -> Vec<u8> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    let _ = fs::File::open(path).and_then(|f| f.take(8_192).read_to_end(&mut bytes));
+    bytes
+}
+
+/// The first line asked for and how many.
+fn asked_lines(input: &Value) -> (usize, usize) {
+    let number = |key: &str| input.get(key).and_then(|v| v.as_u64()).map(|v| v.max(1) as usize);
+    (number("offset").unwrap_or(1), number("limit").unwrap_or(2000))
+}
+
+/// The lines asked for of a file too large to hold: their bytes, how many
+/// lines come before them, and how many the file has.
+fn big_lines(path: &Path, input: &Value) -> std::io::Result<(Vec<u8>, usize, usize)> {
+    use std::io::Read as _;
+    let (offset, limit) = asked_lines(input);
+    let wanted = offset - 1..(offset - 1).saturating_add(limit);
+    let mut file = fs::File::open(path)?;
+    let mut chunk = vec![0u8; 1 << 20];
+    let (mut kept, mut ended, mut open) = (Vec::new(), 0usize, false);
+    loop {
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        let part = &chunk[..n];
+        open = part[n - 1] != b'\n';
+        // Far more than is ever shown at once.
+        if ended < wanted.end && kept.len() < 8 << 20 {
+            for line in part.split_inclusive(|b| *b == b'\n') {
+                if wanted.contains(&ended) {
+                    kept.extend_from_slice(line);
+                }
+                ended += usize::from(line.ends_with(b"\n"));
+            }
+        } else {
+            ended += part.iter().filter(|b| **b == b'\n').count();
+        }
     }
-    let offset = input
-        .get("offset")
-        .and_then(|v| v.as_u64())
-        .map(|v| v.max(1) as usize)
-        .unwrap_or(1);
-    let limit = input
-        .get("limit")
-        .and_then(|v| v.as_u64())
-        .map(|v| v.clamp(1, 20_000) as usize)
-        .unwrap_or(2000);
-    let total = lines.len();
+    Ok((kept, wanted.start, ended + usize::from(open)))
+}
+
+/// The lines asked for, numbered. `bytes` begin after `before` lines of the
+/// file, which has `total`.
+fn show_lines(ctx: &ToolContext, path: &Path, bytes: &[u8], before: usize, total: usize, input: &Value) -> ToolOutcome {
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    if total == 0 {
+        ctx.state.read_files.lock().unwrap().insert(path.to_path_buf());
+        return ToolOutcome::ok(format!("{} (empty file)", rel_display(&ctx.cwd, path)));
+    }
+    let (offset, limit) = asked_lines(input);
     if offset > total {
         return ToolOutcome::err(format!(
             "offset {offset} is past the end of {} ({} lines). Use an offset from 1 to {total}; offset={} shows the last 100 lines.",
-            rel_display(&ctx.cwd, &path),
+            rel_display(&ctx.cwd, path),
             thousands(total),
             total.saturating_sub(99).max(1)
         ));
     }
     // Whole lines up to the output budget, so the footer's offset is exact
     // (never a cut in the middle of the text).
-    let budget = output_budget(ctx, 60_000);
+    let asked = input.get("limit").is_some();
+    let most = ctx.runtime.asked_output_limit().saturating_sub(400);
+    let budget = if asked { most.max(1_000) } else { output_budget(ctx, 60_000) };
     let start = offset - 1;
-    let wanted_end = (start + limit).min(total);
+    let wanted_end = start.saturating_add(limit).min(total);
+    let here = start - before..(wanted_end - before).min(lines.len());
     let mut out = String::new();
     let mut end = start;
     let mut cut_lines = 0usize;
-    for (i, line) in lines[start..wanted_end].iter().enumerate() {
+    for (i, line) in lines[here].iter().enumerate() {
         let (line, cut) = clip_line(line, MAX_READ_LINE_CHARS);
         let row = format!("{:>6}\t{}\n", start + i + 1, line);
         if end > start && out.len() + row.len() > budget {
@@ -513,9 +559,13 @@ pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     let mut notes = Vec::new();
     if end < total {
-        let why = if end < wanted_end { ", the most one call returns" } else { "" };
+        let why = match end < wanted_end {
+            true if !asked && most > budget * 5 / 4 => ", as much as is shown unasked; a `limit` shows more at once",
+            true => ", the most one call returns",
+            false => "",
+        };
         notes.push(format!(
-            "[showing lines {}–{} of {}{why}; use offset={} to continue]",
+            "[Meccha: showing lines {}–{} of {}{why}; use offset={} to continue]",
             thousands(start + 1),
             thousands(end),
             thousands(total),
@@ -527,10 +577,10 @@ pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             "[{cut_lines} line{} longer than {} characters cut; see one in full with Grep(pattern=..., path=\"{}\", output_mode=\"content\") or Bash `sed -n 'Np' FILE | fold -w 2000`]",
             if cut_lines == 1 { "" } else { "s" },
             thousands(MAX_READ_LINE_CHARS),
-            path.display()
+            meccha_sys::path::shown(&path)
         ));
     }
-    if std::str::from_utf8(&bytes).is_err() {
+    if std::str::from_utf8(bytes).is_err() {
         notes.push("[not valid UTF-8: invalid bytes are shown as \u{FFFD}. Edit keeps them byte for byte; a Write of this text would replace them]".to_string());
     }
     let mut out = out.trim_end().to_string();
@@ -538,7 +588,7 @@ pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         out.push_str("\n\n");
         out.push_str(&notes.join("\n"));
     }
-    ctx.state.read_files.lock().unwrap().insert(path.clone());
+    ctx.state.read_files.lock().unwrap().insert(path.to_path_buf());
     ToolOutcome::ok(out)
 }
 
@@ -551,20 +601,20 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         return ToolOutcome::err("Write requires 'content' as a string.");
     };
     if path.is_dir() {
-        return ToolOutcome::err(format!("'{}' is a directory, not a file.", path.display()));
+        return ToolOutcome::err(format!("'{}' is a directory, not a file.", meccha_sys::path::shown(&path)));
     }
     if let Some(outcome) = fs::metadata(&path).ok().and_then(|meta| not_regular(ctx, &path, &meta)) {
         return outcome;
     }
     if path.exists() && !ctx.state.read_files.lock().unwrap().contains(&path) {
         return ToolOutcome::err(format!(
-            "File '{}' already exists and has not been read in this session. Read it first, then Write.",
+            "File '{}' already exists and you have not read it since Meccha was started. Read it first, then Write.",
             rel_display(&ctx.cwd, &path)
         ));
     }
     if let Some(parent) = path.parent() {
         if let Err(err) = fs::create_dir_all(parent) {
-            return ToolOutcome::err(format!("Cannot create directory {}: {err}", parent.display()));
+            return ToolOutcome::err(format!("Cannot create directory {}: {err}", meccha_sys::path::shown(&parent)));
         }
     }
     // Overwrites report a unified diff (like Edit) so the change is visible.
@@ -575,10 +625,10 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     };
     let content = content.as_str();
     if let Err(err) = checkpoint_file(ctx, &path) {
-        return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", path.display()));
+        return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", meccha_sys::path::shown(&path)));
     }
     if let Err(err) = replace_contents(&path, content.as_bytes()) {
-        return ToolOutcome::err(format!("Cannot write {}: {err}. The file was left as it was.", path.display()));
+        return ToolOutcome::err(format!("Cannot write {}: {err}. The file was left as it was.", meccha_sys::path::shown(&path)));
     }
     ctx.state.read_files.lock().unwrap().insert(path.clone());
     ctx.state.mark_edited(&path);
@@ -600,7 +650,7 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
 /// may be replaced, its checkpoint, its place in what was edited.
 pub(super) fn save_made(ctx: &ToolContext, path: &Path, bytes: &[u8]) -> Result<(), String> {
     if path.is_dir() {
-        return Err(format!("'{}' is a directory, not a file.", path.display()));
+        return Err(format!("'{}' is a directory, not a file.", meccha_sys::path::shown(&path)));
     }
     if let Some(outcome) = fs::metadata(path).ok().and_then(|meta| not_regular(ctx, path, &meta)) {
         return Err(outcome.output);
@@ -609,10 +659,10 @@ pub(super) fn save_made(ctx: &ToolContext, path: &Path, bytes: &[u8]) -> Result<
         return Err(format!("'{}' already exists and was not opened in this session. Read it first, or give another name.", rel_display(&ctx.cwd, path)));
     }
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Cannot create directory {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| format!("Cannot create directory {}: {e}", meccha_sys::path::shown(&parent)))?;
     }
-    checkpoint_file(ctx, path).map_err(|e| format!("Cannot create checkpoint for {}: {e}", path.display()))?;
-    replace_contents(path, bytes).map_err(|e| format!("Cannot write {}: {e}. The file was left as it was.", path.display()))?;
+    checkpoint_file(ctx, path).map_err(|e| format!("Cannot create checkpoint for {}: {e}", meccha_sys::path::shown(&path)))?;
+    replace_contents(path, bytes).map_err(|e| format!("Cannot write {}: {e}. The file was left as it was.", meccha_sys::path::shown(&path)))?;
     ctx.state.read_files.lock().unwrap().insert(path.to_path_buf());
     ctx.state.mark_edited(&path.to_path_buf());
     Ok(())
@@ -689,7 +739,7 @@ pub fn edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     // match below and says so.
     let old_bytes = match fs::read(&path) {
         Ok(b) => b,
-        Err(err) => return ToolOutcome::err(format!("Cannot read {}: {err}", path.display())),
+        Err(err) => return ToolOutcome::err(format!("Cannot read {}: {err}", meccha_sys::path::shown(&path))),
     };
     let utf8 = std::str::from_utf8(&old_bytes).is_ok();
     let old_content = String::from_utf8_lossy(&old_bytes).into_owned();
@@ -724,10 +774,10 @@ pub fn edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         return ToolOutcome::err(format!("Cannot edit {}: it is not valid UTF-8 and this file must be text.", rel_display(&ctx.cwd, &path)));
     };
     if let Err(err) = checkpoint_file(ctx, &path) {
-        return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", path.display()));
+        return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", meccha_sys::path::shown(&path)));
     }
     if let Err(err) = replace_contents(&path, &final_bytes) {
-        return ToolOutcome::err(format!("Cannot write {}: {err}. The file was left as it was.", path.display()));
+        return ToolOutcome::err(format!("Cannot write {}: {err}. The file was left as it was.", meccha_sys::path::shown(&path)));
     }
     ctx.state.mark_edited(&path);
     let diff = TextDiff::from_lines(&old_content, &new_content);
@@ -760,7 +810,7 @@ pub fn multi_edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     // match below and says so.
     let old_bytes = match fs::read(&path) {
         Ok(b) => b,
-        Err(err) => return ToolOutcome::err(format!("Cannot read {}: {err}", path.display())),
+        Err(err) => return ToolOutcome::err(format!("Cannot read {}: {err}", meccha_sys::path::shown(&path))),
     };
     let utf8 = std::str::from_utf8(&old_bytes).is_ok();
     let old_content = String::from_utf8_lossy(&old_bytes).into_owned();
@@ -812,10 +862,10 @@ pub fn multi_edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         return ToolOutcome::err(format!("Cannot edit {}: it is not valid UTF-8 and this file must be text. No changes were written.", rel_display(&ctx.cwd, &path)));
     };
     if let Err(err) = checkpoint_file(ctx, &path) {
-        return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", path.display()));
+        return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", meccha_sys::path::shown(&path)));
     }
     if let Err(err) = replace_contents(&path, &final_bytes) {
-        return ToolOutcome::err(format!("Cannot write {}: {err}. The file was left as it was.", path.display()));
+        return ToolOutcome::err(format!("Cannot write {}: {err}. The file was left as it was.", meccha_sys::path::shown(&path)));
     }
     ctx.state.mark_edited(&path);
     let diff = TextDiff::from_lines(&old_content, &content);
@@ -914,6 +964,11 @@ fn rel_to(base: &Path, path: &Path, file_name: &str) -> String {
         .unwrap_or_else(|_| file_name.to_string())
 }
 
+/// Said when a search came across files a permission rule keeps closed.
+fn left_out_note(any: &AtomicBool) -> &'static str {
+    if any.load(Ordering::Relaxed) { "\n[some files are left out: a permission rule does not let you read them]" } else { "" }
+}
+
 pub fn glob_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let pattern = match required_str(input, "pattern") {
         Ok(p) if !p.trim().is_empty() => p.trim(),
@@ -932,6 +987,8 @@ pub fn glob_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Err(outcome) => return outcome,
     };
     let mut results: Vec<String> = Vec::new();
+    let unread = ctx.permissions.unread();
+    let left_out = AtomicBool::new(false);
     if base.is_file() {
         let name = base.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let rel = rel_display(&base.parent().unwrap_or(&ctx.cwd), &base);
@@ -949,6 +1006,10 @@ pub fn glob_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             if !glob.matches(&rel, name) {
                 return true;
             }
+            if unread.leaves_out(path) {
+                left_out.store(true, Ordering::Relaxed);
+                return true;
+            }
             let shown = rel_display(&ctx.cwd, path);
             let mut found = found.lock().unwrap();
             if found.len() < GLOB_SCAN_CAP {
@@ -958,13 +1019,14 @@ pub fn glob_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         });
         results = found.into_inner().unwrap();
     }
+    let left_out = left_out_note(&left_out);
     if results.is_empty() {
         let hint = if pattern.contains('/') || pattern.starts_with("**") {
             ""
         } else {
             " A pattern without a directory matches file names at any depth; use src/**/*.rs to search one tree."
         };
-        return ToolOutcome::ok(format!("No files matched '{pattern}' under {}.{hint}", rel_display(&ctx.cwd, &base)));
+        return ToolOutcome::ok(format!("No files matched '{pattern}' under {}.{hint}{left_out}", rel_display(&ctx.cwd, &base)));
     }
     results.sort();
     let capped = results.len() >= GLOB_SCAN_CAP;
@@ -990,7 +1052,7 @@ pub fn glob_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let mut out = out.trim_end().to_string();
     if end < total || capped {
         out.push_str(&format!(
-            "\n\n[showing paths {}–{} of {}{} (sorted); ",
+            "\n\n[Meccha: showing paths {}–{} of {}{} (sorted); ",
             thousands(offset + 1),
             thousands(end),
             thousands(total),
@@ -1002,6 +1064,7 @@ pub fn glob_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             out.push_str("narrow the pattern or path to see the rest]");
         }
     }
+    out.push_str(left_out);
     ToolOutcome::ok(out)
 }
 
@@ -1095,6 +1158,8 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         _ => None,
     };
 
+    let unread = ctx.permissions.unread();
+    let left_out = AtomicBool::new(false);
     // Files to search, in path order, after the glob and type filters.
     let wanted = |path: &Path| {
         let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -1108,6 +1173,10 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             if !exts.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
                 return false;
             }
+        }
+        if unread.leaves_out(path) {
+            left_out.store(true, Ordering::Relaxed);
+            return false;
         }
         true
     };
@@ -1156,7 +1225,7 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let total_entries = entries.len();
     let capped = total_entries >= GREP_SCAN_CAP;
     if total_entries == 0 {
-        return ToolOutcome::ok(format!("No matches found under {}.", rel_display(&ctx.cwd, &base)));
+        return ToolOutcome::ok(format!("No matches found under {}.{}", rel_display(&ctx.cwd, &base), left_out_note(&left_out)));
     }
     if offset >= total_entries {
         return ToolOutcome::ok(format!(
@@ -1189,7 +1258,7 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     if end < total_entries || capped {
         out.push_str(&format!(
-            "\n\n[showing {unit} {}–{} of {}{}; ",
+            "\n\n[Meccha: showing {unit} {}–{} of {}{}; ",
             thousands(offset + 1),
             thousands(end),
             thousands(total_entries),
@@ -1201,6 +1270,7 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             out.push_str("narrow it with path, glob or type to see the rest]");
         }
     }
+    out.push_str(left_out_note(&left_out));
     ToolOutcome::ok(out)
 }
 
@@ -1559,6 +1629,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_large_window_sees_as_much_of_a_file_as_was_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("wide.txt"), (1..=3000).map(|i| format!("{i:04} {}\n", "w".repeat(100))).collect::<String>()).unwrap();
+        let mut ctx = crate::tools::tests::test_context(dir.path());
+        ctx.runtime = crate::tools::tests::test_runtime(dir.path(), "http://127.0.0.1:9", 1_000_000, 5);
+        let usual = crate::tools::execute_tool(&ctx, "Read", &json!({"file_path": "wide.txt"})).await;
+        assert!(usual.output.len() < 50_000 && usual.output.contains("a `limit` shows more at once"), "{}", usual.output.len());
+        let asked = crate::tools::execute_tool(&ctx, "Read", &json!({"file_path": "wide.txt", "limit": 3000})).await;
+        assert!(asked.output.contains("  3000\t3000 www") && !asked.output.contains("[showing"), "{}", asked.output.len());
+        // And the agent leaves it whole.
+        assert!(asked.output.len() < ctx.runtime.asked_output_limit());
+    }
+
+    #[tokio::test]
+    async fn any_part_of_a_file_of_any_size_can_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::tools::tests::test_context(dir.path());
+        let mut text = String::new();
+        let mut n = 0;
+        while text.len() as u64 <= MAX_READ_BYTES {
+            n += 1;
+            text.push_str(&format!("{n} {}\n", "m".repeat(90)));
+        }
+        text.push_str("the end, without a line break");
+        std::fs::write(dir.path().join("big.log"), &text).unwrap();
+        let read = |input: Value| {
+            let ctx = ctx.clone();
+            async move { crate::tools::execute_tool(&ctx, "Read", &input).await }
+        };
+        let middle = read(json!({"file_path": "big.log", "offset": 200_000, "limit": 2})).await;
+        assert!(!middle.is_error && middle.output.starts_with("200000\t200000 mmm"), "{}", middle.output);
+        assert!(middle.output.contains("200001\t200001 mmm") && !middle.output.contains("200002\t"), "{}", middle.output);
+        assert!(middle.output.contains(&format!("showing lines 200,000–200,001 of {}", thousands(n + 1))), "{}", middle.output);
+        let last = read(json!({"file_path": "big.log", "offset": n + 1})).await;
+        assert!(last.output.trim().ends_with("the end, without a line break"), "{}", last.output);
+        let past = read(json!({"file_path": "big.log", "offset": n + 2})).await;
+        assert!(past.is_error && past.output.contains("past the end"), "{}", past.output);
+        assert!(read(json!({"file_path": "big.log"})).await.output.trim_start().starts_with("1\t1 mmm"));
+    }
+
+    #[tokio::test]
     async fn cut_off_reads_and_searches_say_what_was_shown_and_how_to_get_more() {
         use crate::tools::execute_tool;
         let dir = tempfile::tempdir().unwrap();
@@ -1567,17 +1678,17 @@ mod tests {
         std::fs::write(&file, (1..=2310).map(|i| format!("row {i}\n")).collect::<String>()).unwrap();
         let path = file.display().to_string();
         let read = execute_tool(&ctx, "Read", &json!({"file_path": path, "limit": 400})).await;
-        assert!(read.output.ends_with("[showing lines 1–400 of 2,310; use offset=401 to continue]"), "{}", read.output);
+        assert!(read.output.ends_with("[Meccha: showing lines 1–400 of 2,310; use offset=401 to continue]"), "{}", read.output);
         let next = execute_tool(&ctx, "Read", &json!({"file_path": path, "offset": 401, "limit": 400})).await;
         assert!(next.output.starts_with("   401\trow 401\n"), "{}", &next.output[..40]);
         let tail = execute_tool(&ctx, "Read", &json!({"file_path": path, "offset": 2300})).await;
-        assert!(!tail.output.contains("[showing"), "the end needs no footer");
+        assert!(!tail.output.contains("[Meccha: showing"), "the end needs no footer");
         // Over the output budget: whole lines only, and the exact offset to go on.
         let wide = dir.path().join("wide.txt");
         std::fs::write(&wide, (1..=2000).map(|i| format!("{i:04} {}\n", "w".repeat(100))).collect::<String>()).unwrap();
         let budgeted = execute_tool(&ctx, "Read", &json!({"file_path": wide.display().to_string()})).await;
         let footer = budgeted.output.lines().last().unwrap();
-        assert!(footer.starts_with("[showing lines 1–") && footer.contains("of 2,000, the most one call returns; use offset="), "{footer}");
+        assert!(footer.starts_with("[Meccha: showing lines 1–") && footer.contains("of 2,000, the most one call returns; use offset="), "{footer}");
         let shown = budgeted.output.lines().filter(|l| l.contains('\t')).count();
         assert!(footer.ends_with(&format!("use offset={} to continue]", shown + 1)), "{footer}");
         assert!(budgeted.output.len() < crate::compaction::inline_output_limit(ctx.runtime.context_window));
@@ -1593,7 +1704,7 @@ mod tests {
 
         // Grep pages with offset and names the next one.
         let grep = execute_tool(&ctx, "Grep", &json!({"pattern": "row", "output_mode": "content", "head_limit": 50})).await;
-        assert!(grep.output.ends_with("[showing matching lines 1–50 of 2,310; use offset=50 for the next page, or narrow it with path, glob or type]"), "{}", grep.output);
+        assert!(grep.output.ends_with("[Meccha: showing matching lines 1–50 of 2,310; use offset=50 for the next page, or narrow it with path, glob or type]"), "{}", grep.output);
         let page = execute_tool(&ctx, "Grep", &json!({"pattern": "^row", "output_mode": "content", "head_limit": 50, "offset": 50})).await;
         assert!(page.output.starts_with("big.txt:51: row 51"), "{}", &page.output[..60]);
 
@@ -1602,7 +1713,7 @@ mod tests {
             std::fs::write(dir.path().join(format!("f{i:03}.log")), "").unwrap();
         }
         let glob = execute_tool(&ctx, "Glob", &json!({"pattern": "*.log"})).await;
-        assert!(glob.output.ends_with("[showing paths 1–500 of 620 (sorted); use offset=500 for the next page, or narrow the pattern or path]"), "{}", &glob.output[glob.output.len() - 200..]);
+        assert!(glob.output.ends_with("[Meccha: showing paths 1–500 of 620 (sorted); use offset=500 for the next page, or narrow the pattern or path]"), "{}", &glob.output[glob.output.len() - 200..]);
         let rest = execute_tool(&ctx, "Glob", &json!({"pattern": "*.log", "offset": 500})).await;
         assert!(rest.output.starts_with("f500.log") && rest.output.ends_with("f619.log"), "{}", rest.output);
     }
@@ -1615,7 +1726,9 @@ mod tests {
         std::fs::create_dir(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join("src/Main.rs"), "fn main() {\n        let x = 1;\n}\n").unwrap();
         let typo = execute_tool(&ctx, "Read", &json!({"file_path": "src/main.rs"})).await;
-        assert!(typo.is_error && typo.output.contains("Similar names in that directory: src/Main.rs"), "{}", typo.output);
+        // Where capitals do not matter, that name is the file.
+        let any_case = dir.path().join("src/main.rs").exists();
+        assert!(any_case || typo.is_error && typo.output.contains("Similar names in that directory: src/Main.rs"), "{}", typo.output);
         let gone = execute_tool(&ctx, "Read", &json!({"file_path": "lib/deep/x.rs"})).await;
         assert!(gone.output.contains("(directory lib does not exist)") && gone.output.contains("Glob(pattern=\"**/x.rs\")"), "{}", gone.output);
         let dir_read = execute_tool(&ctx, "Read", &json!({"file_path": "src"})).await;

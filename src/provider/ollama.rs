@@ -46,9 +46,7 @@ pub fn free_memory(base_url: &str) -> Option<usize> {
     if !matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
         return None;
     }
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kb: usize = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse().ok()?;
-    Some(kb * 1024)
+    Some(meccha_sys::machine::memory()?.free as usize)
 }
 
 /// About how many tokens a request needs, its answer included. Pictures do

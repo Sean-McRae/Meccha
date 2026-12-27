@@ -228,9 +228,13 @@ fn png(img: RgbaImage) -> Option<Vec<u8>> {
 
 /// Panels in one row, the same size, enlarged without blurring.
 fn panels(imgs: &[RgbaImage]) -> Option<Vec<u8>> {
+    png(panels_in(imgs, 1_500.0, 900.0)?)
+}
+
+fn panels_in(imgs: &[RgbaImage], width: f64, height: f64) -> Option<RgbaImage> {
     let (w, h) = imgs.first()?.dimensions();
-    let room = 1_500.0 / imgs.len() as f64;
-    let scale = (room / w as f64).min(900.0 / h as f64);
+    let room = width / imgs.len() as f64;
+    let scale = (room / w as f64).min(height / h as f64);
     let (pw, ph) = if scale >= 1.0 { (w * scale as u32, h * scale as u32) } else { (((w as f64 * scale) as u32).max(1), ((h as f64 * scale) as u32).max(1)) };
     let filter = if scale >= 1.0 { imageops::FilterType::Nearest } else { imageops::FilterType::Triangle };
     let mut sheet = RgbaImage::from_pixel((pw + 12) * imgs.len() as u32 - 12, ph, Rgba([255, 255, 255, 255]));
@@ -240,7 +244,7 @@ fn panels(imgs: &[RgbaImage]) -> Option<Vec<u8>> {
         imageops::overlay(&mut panel, &imageops::resize(img, pw, ph, filter), 0, 0);
         imageops::replace(&mut sheet, &panel, x as i64, 0);
     }
-    png(sheet)
+    Some(sheet)
 }
 
 fn crop(img: &RgbaImage, [x, y, w, h]: Rect) -> RgbaImage {
@@ -586,26 +590,208 @@ pub fn is_large(bytes: &[u8]) -> bool {
 
 /// Several pictures in a row at one scale, standing on one line.
 pub fn line_up(files: &[&[u8]]) -> Option<Vec<u8>> {
-    let drawn: Vec<RgbaImage> = files
-        .iter()
-        .filter_map(|bytes| {
-            let mut pic = open(bytes).ok()?;
+    panels(&stood(files.iter().filter_map(|bytes| open(bytes).ok()).collect())?)
+}
+
+/// What is drawn in each, in cells of one size.
+fn stood(pictures: Vec<Picture>) -> Option<Vec<RgbaImage>> {
+    let drawn: Vec<RgbaImage> = pictures
+        .into_iter()
+        .map(|mut pic| {
             if !pic.has_clear() {
                 pic.drop_background();
             }
-            Some(crop(&pic.img, pic.content()))
+            crop(&pic.img, pic.content())
         })
         .collect();
     let (w, h) = (drawn.iter().map(|i| i.width()).max()?, drawn.iter().map(|i| i.height()).max()?);
-    let even: Vec<RgbaImage> = drawn
+    Some(drawn
         .iter()
         .map(|img| {
             let mut cell = RgbaImage::from_pixel(w + 4, h + 4, CLEAR);
             imageops::replace(&mut cell, img, ((w - img.width()) / 2 + 2) as i64, (h - img.height() + 2) as i64);
             cell
         })
-        .collect();
-    panels(&even)
+        .collect())
+}
+
+/// The most pixels of a [`glimpse`]: about 530 tokens.
+const GLIMPSE: f64 = 400_000.0;
+
+/// Pictures beside each other as small as they can be and still tell: the
+/// file, its type and size. The shape of the last one decides the cells, so
+/// wide ones stand two by two and tall ones in a row.
+pub fn glimpse(files: &[&[u8]]) -> Option<(Vec<u8>, &'static str, u32, u32)> {
+    let pictures: Vec<Picture> = files.iter().filter_map(|b| open(b).ok()).collect();
+    let small = |p: &Picture| p.img.width().max(p.img.height()) <= 320;
+    if pictures.len() != files.len() {
+        return None;
+    }
+    if pictures.iter().all(small) {
+        let sheet = panels_in(&stood(pictures)?, 1_000.0, 400.0)?;
+        let (w, h) = sheet.dimensions();
+        return Some((png(sheet)?, "image/png", w, h));
+    }
+    let n = pictures.len() as u32;
+    let mine = &pictures.last()?.img;
+    let shape = (mine.width() as f64 / mine.height() as f64).clamp(0.4, 2.5);
+    let side = (GLIMPSE / n as f64 / shape).sqrt();
+    let cell = ((side * shape) as u32, side as u32);
+    let across = (1..=n).filter(|c| n % c == 0).find(|c| c * cell.0 >= n / c * cell.1).unwrap_or(n);
+    let mut out = image::RgbImage::from_pixel(across * cell.0, n / across * cell.1, image::Rgb([120, 120, 128]));
+    for (i, pic) in pictures.iter().enumerate() {
+        let img = &pic.img;
+        let scale = ((cell.0 - 8) as f64 / img.width() as f64).min((cell.1 - 8) as f64 / img.height() as f64);
+        let (w, h) = (((img.width() as f64 * scale) as u32).max(1), ((img.height() as f64 * scale) as u32).max(1));
+        let fitted = if scale > 1.0 { imageops::resize(img, w, h, imageops::FilterType::Nearest) } else { imageops::thumbnail(img, w, h) };
+        let (x, y) = (i as u32 % across * cell.0 + (cell.0 - w) / 2, i as u32 / across * cell.1 + (cell.1 - h) / 2);
+        for (px, py, p) in fitted.enumerate_pixels() {
+            let under = out.get_pixel_mut(x + px, y + py);
+            (0..3).for_each(|c| under[c] = ((p[c] as u32 * p[3] as u32 + under[c] as u32 * (255 - p[3] as u32)) / 255) as u8);
+        }
+    }
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 82).encode_image(&out).ok()?;
+    Some((jpeg, "image/jpeg", out.width(), out.height()))
+}
+
+/// What a person can see differ between two looks at one thing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Change {
+    /// How much of the picture looks different, 0 to 1; 0 is none of it.
+    pub share: f64,
+    /// Where: x, y, width, height.
+    pub area: [u32; 4],
+    /// The lines in it are where they were: only colour and light differ.
+    pub tones: bool,
+    /// The size it had, where that changed; nothing else is measured then.
+    pub was: Option<(u32, u32)>,
+}
+
+pub fn change(before: &[u8], now: &[u8]) -> Option<Change> {
+    let pixels = |bytes: &[u8]| {
+        let mut img = image::load_from_memory(bytes).ok()?.into_rgba8();
+        // As seen: what is see-through counts for as little as it shows.
+        img.pixels_mut().filter(|p| p[3] < 255).for_each(|p| (0..3).for_each(|c| p[c] = (p[c] as u32 * p[3] as u32 / 255) as u8));
+        Some(img)
+    };
+    let (a, b) = (pixels(before)?, pixels(now)?);
+    let (w, h) = b.dimensions();
+    if a.dimensions() != (w, h) {
+        return Some(Change { share: 1.0, area: [0, 0, w, h], tones: false, was: Some(a.dimensions()) });
+    }
+    // Small tiles: grain and rounding even out in one, a moved line does not.
+    let tile = (w.max(h) as f64 / 160.0).round().max(1.0) as u32;
+    let (across, down) = (w.div_ceil(tile), h.div_ceil(tile));
+    let mut sums = vec![([0i32; 4], [0i32; 4]); (across * down) as usize];
+    for ((x, y, p), q) in a.enumerate_pixels().zip(b.pixels()) {
+        let sum = &mut sums[(y / tile * across + x / tile) as usize];
+        for c in 0..4 {
+            let d = q[c] as i32 - p[c] as i32;
+            sum.0[c] += d;
+            sum.1[c] += d.abs();
+        }
+    }
+    let differs = |i: u32| {
+        let (x, y) = (i % across, i / across);
+        let n = ((w - x * tile).min(tile) * (h - y * tile).min(tile)) as i32;
+        let (even, all) = &sums[i as usize];
+        even.iter().any(|d| d.abs() > 3 * n) || all.iter().any(|d| *d > 10 * n)
+    };
+    let changed: Vec<bool> = (0..across * down).map(differs).collect();
+    let (mut n, mut x0, mut y0, mut x1, mut y1) = (0usize, u32::MAX, u32::MAX, 0, 0);
+    for i in (0..across * down).filter(|i| changed[*i as usize]) {
+        let (x, y) = (i % across * tile, i / across * tile);
+        n += 1;
+        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max((x + tile).min(w)), y1.max((y + tile).min(h)));
+    }
+    if n == 0 {
+        return Some(Change { share: 0.0, area: [0; 4], tones: false, was: None });
+    }
+    // Lines: where a pixel and the next differ clearly, in any colour.
+    let line = |img: &RgbaImage, x: u32, y: u32| {
+        let p = img.get_pixel(x, y);
+        [(x + 1, y), (x, y + 1)].iter().any(|(nx, ny)| *nx < w && *ny < h && { let q = img.get_pixel(*nx, *ny); (0..4).any(|c| p[c].abs_diff(q[c]) > 20) })
+    };
+    let near = |img: &RgbaImage, x: u32, y: u32| (y.saturating_sub(1)..=(y + 1).min(h - 1)).any(|ny| (x.saturating_sub(1)..=(x + 1).min(w - 1)).any(|nx| line(img, nx, ny)));
+    let (mut lines, mut kept) = (0usize, 0usize);
+    for (x, y) in cells([x0, y0, x1 - x0, y1 - y0]).filter(|(x, y)| changed[(y / tile * across + x / tile) as usize]) {
+        for (one, other) in [(&a, &b), (&b, &a)] {
+            if line(one, x, y) {
+                lines += 1;
+                kept += usize::from(near(other, x, y));
+            }
+        }
+    }
+    Some(Change { share: n as f64 / changed.len() as f64, area: [x0, y0, x1 - x0, y1 - y0], tones: lines >= 60 && kept * 100 >= lines * 94, was: None })
+}
+
+/// The part of a picture that changed, as it was and as it is, beside each
+/// other and enlarged.
+pub struct Part {
+    pub data: Vec<u8>,
+    pub media_type: &'static str,
+    pub size: (u32, u32),
+    /// Of the picture: x, y, width, height.
+    pub area: Rect,
+    pub enlarged: u32,
+    /// Before above now, not left of it.
+    pub stacked: bool,
+}
+
+/// `area` of `before` and `now` with a little around it, in no more pixels
+/// and no more than `most` bytes, so that both together cost no more than
+/// the one picture. With `whole` a change in much of the picture brings all
+/// of both, made smaller; without it, nothing.
+pub fn part(before: &[u8], now: &[u8], area: Rect, most: usize, whole: bool) -> Option<Part> {
+    let (a, b) = (image::load_from_memory(before).ok()?.into_rgb8(), image::load_from_memory(now).ok()?.into_rgb8());
+    let (w, h) = b.dimensions();
+    if a.dimensions() != (w, h) {
+        return None;
+    }
+    const GAP: u32 = 8;
+    let around = |at: u32, long: u32, of: u32| {
+        let more = (long / 2).max(of / 40).max(8);
+        let from = at.saturating_sub(more);
+        (from, (at + long + more).min(of) - from)
+    };
+    let ((x, pw), (y, ph)) = (around(area[0], area[2], w), around(area[1], area[3], h));
+    let all = pw as u64 * ph as u64 * 5 > w as u64 * h as u64 * 2;
+    if all && !whole {
+        return None;
+    }
+    let [x, y, pw, ph] = if all { [0, 0, w, h] } else { [x, y, pw, ph] };
+    let stacked = pw > ph * 2;
+    let room = (w as f64 * h as f64).min(2.0 * GLIMPSE);
+    let mut scale = (room / (2.0 * pw as f64 * ph as f64)).sqrt().min(8.0);
+    if scale >= 1.0 {
+        scale = scale.floor();
+    }
+    for quality in [90, 80, 70, 60, 60, 60] {
+        let (cw, ch) = (((pw as f64 * scale) as u32).max(1), ((ph as f64 * scale) as u32).max(1));
+        let size = if stacked { (cw, 2 * ch + GAP) } else { (2 * cw + GAP, ch) };
+        let mut out = image::RgbImage::from_pixel(size.0, size.1, image::Rgb([120, 120, 128]));
+        for (i, img) in [&a, &b].into_iter().enumerate() {
+            let cut = imageops::crop_imm(img, x, y, pw, ph).to_image();
+            let cell = if scale >= 1.0 { imageops::resize(&cut, cw, ch, imageops::FilterType::Nearest) } else { imageops::thumbnail(&cut, cw, ch) };
+            let at = i as i64 * if stacked { ch + GAP } else { cw + GAP } as i64;
+            imageops::replace(&mut out, &cell, if stacked { 0 } else { at }, if stacked { at } else { 0 });
+        }
+        let mut data = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, quality).encode_image(&out).ok()?;
+        let mut media_type = "image/jpeg";
+        let drawn = png(image::DynamicImage::ImageRgb8(out).into_rgba8())?;
+        if drawn.len() <= data.len() {
+            (data, media_type) = (drawn, "image/png");
+        }
+        if data.len() <= most {
+            return Some(Part { data, media_type, size, area: [x, y, pw, ph], enlarged: scale as u32, stacked });
+        }
+        if quality <= 70 {
+            scale = if scale > 2.0 { (scale * 0.7).floor() } else { scale * 0.7 };
+        }
+    }
+    None
 }
 
 /// How many pieces a picture falls into: drawn areas that do not touch.

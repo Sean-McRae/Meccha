@@ -170,7 +170,7 @@ impl Package {
         let _lock = lock(&folder)?;
         let total = self.files.iter().map(|f| f.bytes).sum::<u64>();
         let missing = total - self.done(&folder);
-        if let Some(free) = free_space(&folder).filter(|free| *free < missing + (64 << 20)) {
+        if let Some(free) = meccha_sys::fs::free_bytes(&folder).filter(|free| *free < missing + (64 << 20)) {
             let need = size_text(missing);
             return Err(VoiceError::new(
                 ErrorKind::NoRoom,
@@ -227,7 +227,7 @@ fn host(url: &str) -> &str {
 }
 
 fn disk(path: &Path, err: &std::io::Error) -> VoiceError {
-    let full = err.raw_os_error() == Some(libc::ENOSPC);
+    let full = err.raw_os_error() == Some(meccha_sys::fs::DISK_FULL);
     let kind = if full { ErrorKind::NoRoom } else { ErrorKind::Download };
     VoiceError::new(kind, format!("Could not write {} ({err})", path.display()), "Check the free space and the folder's permissions, then try again")
 }
@@ -245,7 +245,16 @@ pub fn client_builder() -> reqwest::ClientBuilder {
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .user_agent(concat!("meccha/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15));
+        .connect_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Duration::from_secs(60))
+        .tcp_keepalive_interval(Duration::from_secs(30))
+        .tcp_keepalive_retries(4);
+    // Else a busy service that has not read a large request for 30 s is
+    // given up on (as `lasting` in Meccha's provider/reach.rs).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        builder = builder.tcp_user_timeout(None);
+    }
     let excluded = ["NO_PROXY", "no_proxy"].iter().find_map(|n| env::var(n)).and_then(|list| reqwest::NoProxy::from_string(&list));
     type Make = fn(String) -> reqwest::Result<reqwest::Proxy>;
     let kinds: [(&[&str], Make); 2] = [
@@ -348,23 +357,11 @@ async fn get(client: &reqwest::Client, file: &ModelFile, path: &Path, report: &m
 }
 
 fn lock(folder: &Path) -> Result<std::fs::File, VoiceError> {
-    use std::os::fd::AsRawFd as _;
     let file = std::fs::File::create(folder.join(".lock")).map_err(|e| disk(folder, &e))?;
-    // SAFETY: flock on a descriptor we own; released when the file is dropped.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    if meccha_sys::fs::try_lock(&file).is_err() {
         return Err(VoiceError::new(ErrorKind::Download, "Another Meccha session is downloading the speech model", "Wait for it to finish"));
     }
     Ok(file)
-}
-
-fn free_space(folder: &Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt as _;
-    let path = std::ffi::CString::new(folder.as_os_str().as_bytes()).ok()?;
-    // SAFETY: a valid C string, and a struct the call fills in.
-    unsafe {
-        let mut info: libc::statvfs = std::mem::zeroed();
-        (libc::statvfs(path.as_ptr(), &mut info) == 0).then(|| info.f_bavail as u64 * info.f_frsize as u64)
-    }
 }
 
 #[cfg(test)]

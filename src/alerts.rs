@@ -259,18 +259,7 @@ pub fn write_terminal(bytes: &str) {
     if bytes.is_empty() || !std::io::stdout().is_terminal() || SILENT.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    let data = bytes.as_bytes();
-    let mut done = 0;
-    while done < data.len() {
-        let n = unsafe { libc::write(libc::STDOUT_FILENO, data[done..].as_ptr().cast(), data.len() - done) };
-        if n < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return;
-        }
-        done += n as usize;
-    }
+    meccha_sys::term::write(bytes.as_bytes());
 }
 
 static SILENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

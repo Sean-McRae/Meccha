@@ -88,6 +88,10 @@ async fn fixture_server() -> String {
 
 /// Processes whose command line contains `needle` (Linux /proc scan).
 fn processes_with(needle: &str) -> Vec<u32> {
+    #[cfg(windows)]
+    return meccha_sys::proc::started_as(needle).into_iter().map(|pid| pid as u32).collect();
+    #[cfg(not(windows))]
+    {
     let mut out = Vec::new();
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return out;
@@ -108,6 +112,7 @@ fn processes_with(needle: &str) -> Vec<u32> {
         }
     }
     out
+    }
 }
 
 async fn wait_no_processes(needle: &str) -> Vec<u32> {
@@ -347,9 +352,7 @@ async fn killed_browser_surfaces_errors_and_restarts() {
     let profile = inst.user_data_dir().to_path_buf();
 
     // Kill the Chrome we spawned (and only it), the way a crash would.
-    unsafe {
-        libc::kill(pid as i32, libc::SIGKILL);
-    }
+    meccha_sys::proc::kill(pid as i32);
     tokio::time::timeout(Duration::from_secs(10), inst.wait_exit())
         .await
         .expect("exit noticed");
@@ -424,6 +427,87 @@ async fn concurrent_starts_share_one_browser() {
     let b2 = Arc::clone(&browser);
     let (x, y) = tokio::join!(browser.start(), b2.start());
     assert_eq!(x.unwrap().pid(), y.unwrap().pid());
+    browser.shutdown().await.unwrap();
+}
+
+/// A program that does `first` and then is Chrome.
+#[cfg(unix)]
+fn stand_in(dir: &Path, name: &str, first: &str, chrome: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{first}\nexec '{}' \"$@\"\n", chrome.display())).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_slow_start_is_waited_for_and_an_ended_one_said_at_once() {
+    let Some(chrome) = chrome() else { return };
+    let data = tempfile::tempdir().unwrap();
+    let mut cfg = config(&stand_in(data.path(), "slow", "sleep 2", &chrome), data.path());
+    // Far shorter than the start takes.
+    cfg.launch_timeout = Duration::from_millis(600);
+    let slow = Browser::new(cfg);
+    slow.start().await.expect("waited for");
+    slow.shutdown().await.unwrap();
+
+    let began = std::time::Instant::now();
+    let ended = Browser::new(config(&stand_in(data.path(), "ends", "exit 3", &chrome), data.path())).start().await.err().unwrap().to_string();
+    assert!(ended.contains("exited") && began.elapsed() < Duration::from_secs(20), "{ended} after {:?}", began.elapsed());
+
+    let mut cfg = config(&stand_in(data.path(), "stuck", "case \"$*\" in *--version*) exit 0;; esac; exec sleep 600", &chrome), data.path());
+    cfg.launch_timeout = Duration::from_millis(200);
+    let stuck = Browser::new(cfg).start().await.err().unwrap().to_string();
+    assert!(stuck.contains("has done nothing"), "{stuck}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn browsers_start_one_after_another() {
+    let Some(chrome) = chrome() else { return };
+    let data = tempfile::tempdir().unwrap();
+    let log = data.path().join("starts");
+    let noted = stand_in(data.path(), "noted", &format!("case \"$*\" in *--remote-debugging*) date +%s%N >> '{}';; esac", log.display()), &chrome);
+    let (a, b) = (Browser::new(config(&noted, data.path())), Browser::new(config(&noted, data.path())));
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let start = |browser: Arc<Browser>| async move {
+        browser.start().await.unwrap();
+        now()
+    };
+    let (x, y) = tokio::join!(start(a.clone()), start(b.clone()));
+    let begun: Vec<u128> = std::fs::read_to_string(&log).unwrap().lines().filter_map(|l| l.trim().parse().ok()).collect();
+    if let [_, second] = begun[..] {
+        assert!(second + 100_000_000 > x.min(y), "the second began {} ms before the first was there", (x.min(y) - second) / 1_000_000);
+    }
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn extensions_run_in_a_place_of_its_own_too() {
+    let Some(chrome) = chrome() else { return };
+    let data = tempfile::tempdir().unwrap();
+    let base = fixture_server().await;
+    let mut cfg = config(&chrome, data.path());
+    // Small ones where the usual three are kept: nothing is fetched.
+    cfg.extensions = true;
+    cfg.extension_cache = data.path().join("extensions");
+    for ext in meccha_browser::extensions::DEFAULT_EXTENSIONS {
+        let dir = cfg.extension_cache.join(ext.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manifest.json"), r#"{"manifest_version":3,"name":"t","version":"1","content_scripts":[{"matches":["<all_urls>"],"js":["c.js"]}]}"#).unwrap();
+        std::fs::write(dir.join("c.js"), "document.documentElement.dataset.seen = 'yes'").unwrap();
+    }
+    let browser = Browser::new(cfg);
+    let inst = browser.start().await.unwrap();
+    let everywhere = inst.extensions_everywhere().await;
+    let place = inst.new_place().await.unwrap();
+    let page = inst.new_page_in(Some(&place), None).await.unwrap();
+    page.navigate(&format!("{base}/")).await.unwrap();
+    let seen = page.evaluate("document.documentElement.dataset.seen || ''").await.unwrap();
+    eprintln!("{}: in every place: {everywhere}", inst.version()["product"]);
+    assert_eq!(seen == json!("yes"), everywhere, "{seen}");
     browser.shutdown().await.unwrap();
 }
 

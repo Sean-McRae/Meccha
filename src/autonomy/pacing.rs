@@ -29,7 +29,7 @@ fn elapsed_secs(mission: &Mission) -> i64 {
 }
 
 fn budget_secs(mission: &Mission) -> Option<i64> {
-    mission.ext.charter.as_ref()?.budget_minutes.map(|m| m as i64 * 60)
+    mission.ext.charter.as_ref()?.person_budget().map(|m| m as i64 * 60)
 }
 
 /// The reserve in seconds for this mission (0 without a time budget):
@@ -143,7 +143,7 @@ mod tests {
 
     fn mission(budget_minutes: u64, elapsed_secs: i64) -> Mission {
         let mut m = Mission::new("g");
-        m.ext.charter = Some(crate::mission::Charter { budget_minutes: Some(budget_minutes), ..Default::default() });
+        m.ext.charter = Some(crate::mission::Charter { budget_minutes: Some(budget_minutes), budget_source: "person".into(), ..Default::default() });
         m.created_at = (chrono::Utc::now() - chrono::Duration::seconds(elapsed_secs)).to_rfc3339();
         m
     }

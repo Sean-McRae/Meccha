@@ -58,14 +58,63 @@ enum Outcome {
     ProviderDown(String),
     Done(String),
     NeedsHuman(String),
+    /// The turn ended with the goal open and nothing only the user can
+    /// settle: it tries another way after a pause.
+    Stalled(String),
     Crash(String),
     /// A budget ran out during the turn.
     OverBudget,
 }
 
-/// Failed activations in a row, with nothing answered, before the user hears
-/// that the server is up but does not work.
+/// Failed activations in a row, with nothing answered, before the server
+/// counts as one that is up but does not work: the pauses grow from there.
 const MAX_OUTAGES: u32 = 12;
+
+/// Stalls in a row before the user hears of it, and again every
+/// [`TELL_EVERY`] after that. The mission goes on trying until it is done,
+/// they stop it, or a budget is used up.
+const TELL_AFTER_STALLS: u32 = 4;
+const TELL_EVERY: u32 = 8;
+/// The longest pause between two tries.
+const MAX_STALL_PAUSE_SECS: u64 = 6 * 3600;
+
+/// How long a mission pauses after its `n`th stall in a row with no new goal
+/// proven: a minute, then four times as long each time, up to six hours. A
+/// goal that cannot be met so costs a few turns a day.
+fn stall_pause(base: u64, n: u32) -> u64 {
+    base.saturating_mul(4u64.saturating_pow(n.saturating_sub(1).min(12))).min(MAX_STALL_PAUSE_SECS)
+}
+
+/// What only the user can settle in this ledger: decisions that cannot be
+/// undone and actions held for their permission.
+fn only_theirs(ledger: &crate::harness::Mission) -> Vec<String> {
+    let asked = ledger.ext.questions.iter().filter(|q| q.status == "awaiting_human").map(|q| format!("{} {}", q.id, q.question));
+    asked.chain(ledger.ext.pending_held().into_iter().map(|h| format!("{} {}", h.id, h.summary))).collect()
+}
+
+/// A turn that ended with the goal still open. The user is needed only when
+/// what is left is theirs to settle: the ledger says everything waits on it,
+/// or another try with it pending got no further.
+fn open_ended(record: &MissionRecord, ledger: Option<&crate::harness::Mission>, why: String) -> Outcome {
+    let Some(ledger) = ledger else { return Outcome::Stalled(why) };
+    // Ended by their word, by its own budget or by an audit that found the
+    // goal cannot be met as it stands: only they can change that.
+    if matches!(ledger.status.as_str(), "stopped" | "paused" | "impossible") {
+        let said = ledger.outcome.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
+        return Outcome::NeedsHuman(if ledger.status == "impossible" { format!("the audit found the goal cannot be met as it stands: {said}") } else { why });
+    }
+    let theirs = only_theirs(ledger);
+    let no_further = record.stalls > 0 && ledger.done_criteria() <= record.proven;
+    if !theirs.is_empty() && (no_further || crate::mission::blocked_on_human(ledger)) {
+        return Outcome::NeedsHuman(format!("only you can settle what is left: {}", theirs.join("; ")));
+    }
+    // It was sent on once and still says it needs this from them.
+    let needs = crate::attention::in_the_way(ledger);
+    if !needs.is_empty() && no_further {
+        return Outcome::NeedsHuman(format!("it cannot go on without this: {needs}"));
+    }
+    Outcome::Stalled(why)
+}
 
 struct Live {
     abort: tokio::task::AbortHandle,
@@ -413,6 +462,11 @@ impl Daemon {
             let store = SessionStore::create(&record.cwd, &runtime.model, None, Some(title), None)?;
             let mut agent = create_main_agent(runtime, Some(store), Vec::new(), prompter, None, None, Vec::new(), true)?;
             *agent.state.daemon.mission_id.lock().unwrap() = Some(record.id.clone());
+            // What the person wants kept to goes over to the new session.
+            agent.state.rules.open(&agent.session_dir);
+            if let Some(old) = record.session_dir.as_deref() {
+                agent.state.rules.carry_from(old);
+            }
             if record.ledger {
                 agent.set_mission_goal(&record.goal)?;
                 self.carry_grants(record, &agent);
@@ -506,7 +560,14 @@ impl Daemon {
         let store = crate::talk::store_for(&record.cwd);
         let name = crate::talk::keep_steward(&store, &session_id, record.talk_name.as_deref());
         self.update(&id, |r| r.talk_name = Some(name));
-        let prompt = match &activation {
+        // What of the prompt below is the person's.
+        agent.typed = Some(match &activation {
+            Activation::Wake(_) => steers.iter().map(|s| crate::mission::answered_need(s).unwrap_or(s)).collect::<Vec<_>>().join("\n\n"),
+            Activation::Start | Activation::Restart { .. } if fresh => record.goal.clone(),
+            Activation::Restart { cold: true } => record.goal.clone(),
+            _ => String::new(),
+        });
+        let mut prompt = match &activation {
             Activation::Start if fresh => mission::start_prompt(&record.goal),
             Activation::Start => mission::restart_prompt(&record.goal, false, &recovered),
             Activation::Restart { cold } if fresh || *cold => mission::restart_prompt(&record.goal, true, &recovered),
@@ -547,6 +608,9 @@ impl Daemon {
                 !matches!(me.verdict(&record, &spent()), Verdict::Within)
             })
         });
+        if let Some(more) = self.another_way(&record, &agent).await {
+            prompt.push_str(&format!("\n\n{more}"));
+        }
         let result = agent.run_turn(&prompt, &Some(tx)).await;
         self.turn_started.lock().unwrap().remove(&id);
         let _ = forward.await;
@@ -577,27 +641,61 @@ impl Daemon {
             // Up when asked, down for every request: waiting will not help.
             let outages = self.update(&id, |r| r.outages += 1).map(|r| r.outages).unwrap_or(0);
             if outages > MAX_OUTAGES {
-                self.update(&id, |r| r.outages = 0);
-                return Outcome::NeedsHuman(format!("the model server failed {outages} times in a row: {}", result.result.lines().next().unwrap_or("no answer")));
+                return Outcome::Stalled(format!("the model server failed {outages} times in a row: {}", result.result.lines().next().unwrap_or("no answer")));
             }
             return Outcome::ProviderDown(base_url);
         }
+        let ledger = agent.harness_state().mission;
         match result.subtype.as_str() {
             "success" => {
-                let done = !record.ledger || agent.harness_state().mission.map(|m| m.status == "done").unwrap_or(false);
+                let done = !record.ledger || ledger.as_ref().is_some_and(|m| m.status == "done");
                 if done {
                     Outcome::Done(result.result)
                 } else if over_budget {
                     Outcome::OverBudget
                 } else if let Some(gap) = first_gap(&result.result) {
-                    Outcome::NeedsHuman(format!("the audit still finds something missing: {gap}"))
+                    open_ended(&record, ledger.as_ref(), format!("the audit still finds something missing: {gap}"))
                 } else {
-                    Outcome::NeedsHuman("It stopped before finishing. Tell it what to do next, or resume".to_string())
+                    // What it said last is why, in its own words.
+                    let said = result.result.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| crate::tools::truncate_text(l, 160));
+                    open_ended(&record, ledger.as_ref(), said.map_or("it stopped before finishing".to_string(), |s| format!("it stopped before finishing and said: {s}")))
                 }
             }
             "error_during_execution" => Outcome::Crash(result.result),
+            // The turn ended, not the work.
+            "error_max_turns" | "error_empty_response" | "error_invalid_output" if !over_budget => {
+                open_ended(&record, ledger.as_ref(), result.result.lines().next().unwrap_or("the turn ended").to_string())
+            }
             _ => Outcome::NeedsHuman(result.result.lines().next().unwrap_or("stopped").to_string()),
         }
+    }
+
+    /// What a mission that stalled is told as it starts again: how the last
+    /// try ended, not to repeat it, and from the second stall on what
+    /// independent advisers would try instead.
+    async fn another_way(&self, record: &MissionRecord, agent: &Agent) -> Option<String> {
+        if record.stalls == 0 {
+            return None;
+        }
+        // It called itself blocked with nothing only the user can settle.
+        if let Some(m) = agent.state.mission.lock().unwrap().as_mut().filter(|m| m.status == "blocked" && only_theirs(m).is_empty()) {
+            m.status = "active".into();
+            m.touch();
+        }
+        let why = record.stalled_on.as_str();
+        if record.outages > 0 {
+            return Some(format!("<stalled>\nThe last try ended because {why}. Go on from the ledger.\n</stalled>"));
+        }
+        let open = agent.harness_state().open_work_lines();
+        let mut out = format!("<stalled>\nThis mission stopped short of its goal {} in a row, the last time because {why}. Do not repeat what was tried: read the ledger and the workspace, find out what really stands in the way, and take another way.\n", if record.stalls == 1 { "once".to_string() } else { format!("{} times", record.stalls) });
+        if record.stalls > 1 {
+            let ways = crate::mission::collective::other_ways(&agent.tool_context(), &record.goal, &open, why).await;
+            if !ways.is_empty() {
+                out.push_str(&format!("Advisers who looked at it on their own, none seeing the others' answers, would try this. Weigh it against what you see:\n{}\n", ways.join("\n")));
+            }
+        }
+        out.push_str("If something left truly takes the user (permission, credentials, money, a decision that cannot be undone), ask exactly that with AskUserQuestion, impact critical, reversible false, naming the criteria it blocks. Nothing else waits for them.\n</stalled>");
+        Some(out)
     }
 
     fn pace(&self, id: &str) -> Option<String> {
@@ -686,6 +784,34 @@ impl Daemon {
                     r.set_status(Status::NeedsHuman, &why);
                 }) {
                     super::notify::notify(super::notify::Kind::Escalation, "Meccha mission needs you", &format!("{}: {why}", r.goal));
+                }
+            }
+            Outcome::Stalled(why) => {
+                let proven = self.mission(id).and_then(|r| self.ledger(&r)).map_or(0, |m| m.done_criteria());
+                let base = self.config.stall_pause_secs;
+                let stalled = self.update(id, |r| {
+                    r.stalls = if proven > r.proven { 1 } else { r.stalls + 1 };
+                    r.proven = r.proven.max(proven);
+                    r.stalled_on = why.clone();
+                    let secs = stall_pause(base, r.stalls);
+                    let at = (chrono::Utc::now() + chrono::Duration::seconds(secs as i64)).to_rfc3339();
+                    r.waits = vec![Wait {
+                        id: "another-try".into(),
+                        condition: Condition::Time { at, boot: wake::BootDeadline::after(secs) },
+                        reason: why.clone(),
+                        then: Then::Park,
+                        registered_at: super::now_iso(),
+                        last_checked: 0,
+                    }];
+                    r.parked = Some(mission::snapshot(&r.cwd, r.session_dir.as_deref(), &r.model));
+                    r.set_status(Status::Parked, &format!("{why} · tries another way in {}", crate::mission::short_duration(secs as i64)));
+                });
+                if let Some(r) = stalled.filter(|r| r.stalls % TELL_EVERY == TELL_AFTER_STALLS) {
+                    super::notify::notify(
+                        super::notify::Kind::Warning,
+                        "A Meccha mission is not getting further",
+                        &format!("{}: {why}. It keeps trying other ways, less and less often, until you stop it; a word from you may help.", r.goal),
+                    );
                 }
             }
             Outcome::OverBudget => {
@@ -975,6 +1101,7 @@ impl Daemon {
                 return Ok(());
             }
             self.update(id, |r| {
+                r.stalls = 0;
                 r.event("steer", text.to_string());
                 if r.status == Status::NeedsHuman || r.status == Status::Done {
                     r.status = Status::Parked;
@@ -1024,6 +1151,7 @@ impl Daemon {
         }
         self.update(id, |r| {
             r.crashes.clear();
+            r.stalls = 0;
             r.status = Status::Parked;
         });
         self.activate(id, Activation::Wake(vec!["The human resumed the mission".to_string()]));
@@ -1044,6 +1172,11 @@ impl Daemon {
                     .map(|t| t.elapsed().as_millis() as u64)
                     .unwrap_or(0);
                 let hours = (m.spend.wall_ms + in_turn_ms) as f64 / 3_600_000.0;
+                let now = match m.status {
+                    Status::Running => self.ledger(&m).map(|l| l.now_line()).unwrap_or_default(),
+                    Status::Parked if m.stalls > 0 => format!("no further after {} tr{}, another way next: {}", m.stalls, if m.stalls == 1 { "y" } else { "ies" }, m.stalled_on),
+                    _ => String::new(),
+                };
                 json!({
                     "id": m.id,
                     "goal": m.goal,
@@ -1054,6 +1187,7 @@ impl Daemon {
                     "updated_at": m.updated_at,
                     "waits": m.waits.iter().map(|w| w.condition.describe()).collect::<Vec<_>>(),
                     "attention": m.attention,
+                    "now": now,
                     "spend": {"tokens": m.spend.tokens, "hours": hours, "usd": m.spend.usd},
                     "restarts": m.restarts,
                     "held": held.len(),
@@ -1174,11 +1308,11 @@ impl Daemon {
         }
     }
 
-    async fn serve_connection(self: Arc<Self>, stream: tokio::net::UnixStream) {
+    async fn serve_connection(self: Arc<Self>, stream: meccha_sys::ipc::Stream) {
         // Only this user's processes may talk to the daemon (V9, U13).
         let peer = crate::security::daemon_guard::Peer::of(&stream);
         if !peer.same_user() {
-            crate::security::audit::record("daemon-refused", "connect", &format!("uid {:?}", peer.uid), "another user's process");
+            crate::security::audit::record("daemon-refused", "connect", &peer.uid.map_or_else(|| peer.describe(), |uid| format!("uid {uid}")), "another user's process");
             return;
         }
         let limit = crate::security::daemon_guard::RateLimit::new(120, Duration::from_secs(10));
@@ -1273,11 +1407,7 @@ impl Daemon {
         // serving (one whose watchdog was killed, or a second `serve`).
         let _serving = serve_lock(socket).await?;
         let _ = std::fs::remove_file(socket);
-        let listener = tokio::net::UnixListener::bind(socket)?;
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600));
-        }
+        let mut listener = meccha_sys::ipc::Listener::bind(socket)?;
         let me = self.clone();
         super::notify::set_listener(Box::new(move |n| {
             me.broadcast(json!({"type": "notify", "kind": n.kind, "title": n.title, "body": n.body, "bell": n.bell}).to_string());
@@ -1296,7 +1426,7 @@ impl Daemon {
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
-                    if let Ok((stream, _)) = accepted {
+                    if let Ok(stream) = accepted {
                         tokio::spawn(self.clone().serve_connection(stream));
                     }
                 }
@@ -1323,22 +1453,16 @@ impl Daemon {
 /// agents working each mission, both writing its records. The second one
 /// waits (its watchdog sees it running) and takes over when the first exits.
 async fn serve_lock(socket: &Path) -> Result<std::fs::File> {
-    use std::os::unix::io::AsRawFd as _;
     let name = socket.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let path = socket.with_file_name(format!("{name}.lock"));
     let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
-    // SAFETY: flock on a file we own.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+    if meccha_sys::fs::try_lock(&file).is_ok() {
         return Ok(file);
     }
     eprintln!("[{}] another daemon is serving {}; waiting for it to exit", super::now_iso(), socket.display());
-    tokio::task::spawn_blocking(move || {
-        // SAFETY: as above; blocks until the lock is free.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            Ok(file)
-        } else {
-            Err(anyhow::anyhow!("locking {}: {}", path.display(), std::io::Error::last_os_error()))
-        }
+    tokio::task::spawn_blocking(move || match meccha_sys::fs::lock(&file) {
+        Ok(()) => Ok(file),
+        Err(err) => Err(anyhow::anyhow!("locking {}: {err}", path.display())),
     })
     .await?
 }
@@ -1379,7 +1503,6 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
         model: &model,
         base_system_prompt: None,
         append_system_prompt: None,
-        auto_verify,
         memory_extra: None,
     });
     let permissions = Arc::new(crate::permissions::PermissionEngine::new(
@@ -1457,7 +1580,10 @@ pub async fn serve() -> Result<i32> {
     let resolved = crate::config::resolve_provider(&crate::config::ProviderOverrides::default())?;
     crate::swarm::prepare(&resolved.config, &resolved.config.model);
     let config = DaemonConfig::from_app(&app, &resolved.config);
-    crate::swarm::set_limit(crate::swarm::Limit::Fixed(config.max_agents));
+    crate::swarm::set_limit(match config.agents_open {
+        true => crate::swarm::Limit::Auto,
+        false => crate::swarm::Limit::Fixed(config.max_agents),
+    });
     super::breaker::enforce(&resolved.config.base_url, config.breaker_threshold, config.breaker_cooldown_secs);
     super::notify::configure(config.notify.clone(), Some(state_dir.join("notifications.jsonl")));
     let _ = std::fs::write(state_dir.join("serve.pid"), std::process::id().to_string());
@@ -1655,7 +1781,7 @@ mod tests {
         assert_eq!(pool.stats().in_use, 0);
         let hits_parked = server.hits.load(Ordering::SeqCst);
         let done = until(&daemon, &record.id, Status::Done, 30).await;
-        assert!(done.last_result.contains("finished"), "{}", done.last_result);
+        assert_eq!(done.last_result, "finished: trained", "what is said after the wake-up");
         assert_eq!(server.hits.load(Ordering::SeqCst), hits_parked + 1, "no model calls while asleep");
         let bodies = server.bodies.lock().unwrap().clone();
         let woke = bodies.last().unwrap().to_string();
@@ -1794,7 +1920,7 @@ mod tests {
         assert!(held.title.contains("git push origin main"), "{held:?}");
         assert!(held.reply_command().unwrap().starts_with(&format!("meccha approve {}", &record.id[..8])));
         // The agent's own shell cannot approve what is held for the human.
-        let me = crate::security::daemon_guard::Peer { uid: None, pid: None, agent_session: None };
+        let me = crate::security::daemon_guard::Peer { same_user: true, ..Default::default() };
         let agent = crate::security::daemon_guard::Peer { agent_session: Some("s1".into()), ..me.clone() };
         let approve = json!({"op": "held", "id": record.id, "h": held.local_id, "decision": "approve"});
         let refused = daemon.handle(approve.clone(), &agent).await;
@@ -1828,12 +1954,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_answer_reaches_a_mission_after_the_default_was_taken_and_where_it_only_said_what_it_needs() {
+        super::super::notify::silence_for_tests();
+        let (work, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let server = MockServer::start(vec![
+            Reply::Tool { name: "GoalUpdate".into(), input: json!({"goal": "Make the flyer", "status": "blocked", "blockers": ["The opening date"]}) },
+            Reply::Text("I need the opening date.".into()),
+        ])
+        .await;
+        let daemon = Daemon::new(state.path().into(), test_config(), factory(server.url.clone()), crate::swarm::Pool::new(1));
+        let mut wanted = spec(work.path());
+        wanted.ledger = true;
+        let id = daemon.submit(wanted).unwrap().id;
+        let parked = until(&daemon, &id, Status::Parked, 60).await;
+        assert!(parked.stalled_on.contains("I need the opening date."), "{}", parked.stalled_on);
+        // What it needs is there to be answered, by the short id or none.
+        let item = daemon.attention().into_iter().find(|i| i.local_id == crate::attention::IN_THE_WAY).expect("asked in the inbox");
+        assert_eq!(item.detail, "The opening date");
+        let answered = daemon.handle_attend("answer", "", &json!({"q": "Q0", "text": "3 May 2027"})).unwrap();
+        assert_eq!((answered["ok"].clone(), answered["question"].clone()), (json!(true), json!("The opening date")), "{answered}");
+        until(&daemon, &id, Status::Parked, 60).await;
+        assert!(server.bodies.lock().unwrap().iter().any(|b| b["messages"].to_string().contains("Answer: 3 May 2027")), "it heard the answer");
+        let ledger = daemon.ledger(&daemon.mission(&id).unwrap()).unwrap();
+        assert!(ledger.status == "active" && ledger.blockers.is_empty(), "settled: {} {:?}", ledger.status, ledger.blockers);
+        assert!(!daemon.attention().iter().any(|i| i.local_id == crate::attention::IN_THE_WAY));
+        // A question whose default was taken meanwhile still takes one.
+        let dir = daemon.mission(&id).unwrap().session_dir.unwrap();
+        let mut saved = crate::harness::SessionState::load(&dir);
+        saved.mission.as_mut().unwrap().ext.questions.push(crate::mission::PendingQuestion { id: "Q1".into(), question: "When does it open?".into(), status: "decided".into(), answer: "Placeholder".into(), ..Default::default() });
+        saved.save(&dir).unwrap();
+        assert!(daemon.handle_attend("attention", "", &json!({})).unwrap()["decided"][0].as_str().unwrap().contains("When does it open? Placeholder"));
+        assert_eq!(daemon.asked_in(&id[..6], "q1").unwrap(), (id.clone(), "When does it open?".to_string()));
+        assert!(daemon.asked_in("", "Q7").is_err());
+        daemon.stop(&id).unwrap();
+        let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
+    }
+
+    #[tokio::test]
     async fn unknown_ids_are_errors_and_an_agent_allows_nothing_for_the_user() {
         super::super::notify::silence_for_tests();
         let (work, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let server = MockServer::start(vec![Reply::Text("done".into())]).await;
         let daemon = Daemon::new(state.path().into(), test_config(), factory(server.url.clone()), crate::swarm::Pool::new(1));
-        let me = crate::security::daemon_guard::Peer { uid: None, pid: None, agent_session: None };
+        let me = crate::security::daemon_guard::Peer { same_user: true, ..Default::default() };
         for op in ["stop", "steer", "resume", "pause"] {
             let answer = daemon.handle(json!({"op": op, "id": "zzzz", "text": "hello"}), &me).await;
             assert!(answer["ok"] == json!(false) && answer["error"].as_str().unwrap().contains("zzzz"), "{op}: {answer}");
@@ -1854,6 +2017,86 @@ mod tests {
         let report = "Long-horizon note: …\n\nAUDIT: NOT MET\nGaps:\n- `cargo test` fails in parser::tests\n- no docs";
         assert_eq!(first_gap(report).as_deref(), Some("`cargo test` fails in parser::tests"));
         assert!(first_gap("AUDIT: MET\n- all good").is_none() && first_gap("done").is_none());
+    }
+
+    #[test]
+    fn pauses_grow_and_only_what_is_the_users_waits_for_them() {
+        assert_eq!([1, 2, 3, 4, 5, 6, 40].map(|n| stall_pause(60, n)), [60, 240, 960, 3840, 15360, 21600, 21600]);
+        let mut record = MissionRecord::new(&spec(Path::new("/w")));
+        let mut ledger = crate::harness::Mission::new("Ship it");
+        let stalls = |o: Outcome| matches!(o, Outcome::Stalled(_));
+        assert!(stalls(open_ended(&record, None, "x".into())));
+        assert!(stalls(open_ended(&record, Some(&ledger), "x".into())));
+        // Blocked in its own words, with nothing that is the user's.
+        ledger.status = "blocked".into();
+        assert!(stalls(open_ended(&record, Some(&ledger), "x".into())));
+        // A push held for them: one more try, then it is theirs.
+        ledger.status = "active".into();
+        crate::mission::hold(&mut ledger, "h1", "Bash", &json!({"command": "git push"}), "pushes to a remote", Default::default());
+        assert!(stalls(open_ended(&record, Some(&ledger), "x".into())));
+        record.stalls = 1;
+        match open_ended(&record, Some(&ledger), "x".into()) {
+            Outcome::NeedsHuman(why) => assert!(why.contains("only you can settle") && why.contains("git push"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        ledger.ext.held.clear();
+        assert!(stalls(open_ended(&record, Some(&ledger), "x".into())));
+        // What it says it needs from them, after another try, is theirs.
+        ledger.status = "blocked".into();
+        ledger.blockers = vec!["The opening date".into()];
+        match open_ended(&record, Some(&ledger), "x".into()) {
+            Outcome::NeedsHuman(why) => assert!(why.contains("cannot go on without this: The opening date"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        ledger.status = "impossible".into();
+        assert!(matches!(open_ended(&record, Some(&ledger), "x".into()), Outcome::NeedsHuman(_)));
+    }
+
+    #[tokio::test]
+    async fn a_mission_that_stops_short_tries_another_way_with_advice_instead_of_calling_the_user() {
+        super::super::notify::silence_for_tests();
+        let (work, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let server = MockServer::start(Vec::new()).await;
+        // It gives up at once, every time; its advisers have an idea.
+        *server.router.lock().unwrap() = Some(Box::new(|body: &Value| {
+            let first = body["messages"].to_string();
+            Some(Reply::Text(if first.contains("You are adviser") { "Use the prebuilt weights: they need no training.".into() } else { "I stop here.".into() }))
+        }));
+        let mut config = test_config();
+        config.stall_pause_secs = 1;
+        let daemon = Daemon::new(state.path().into(), config, factory(server.url.clone()), crate::swarm::Pool::new(1));
+        let mut wanted = spec(work.path());
+        wanted.ledger = true;
+        let id = daemon.submit(wanted).unwrap().id;
+        let first = until(&daemon, &id, Status::Parked, 60).await;
+        assert_eq!((first.stalls, first.attention.is_none()), (1, true), "{:?}", first.events);
+        assert!(matches!(first.waits[0].condition, Condition::Time { .. }));
+        assert!(first.events.iter().any(|e| e.text.contains("tries another way")), "{:?}", first.events);
+        assert!(!daemon.attention().iter().any(|i| i.needs_you()), "nothing is asked of the user");
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while daemon.mission(&id).unwrap().stalls < 3 {
+            assert!(Instant::now() < deadline, "{:?}", daemon.mission(&id).unwrap().events);
+            daemon.tick().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let bodies: Vec<String> = server.bodies.lock().unwrap().iter().map(|b| b["messages"].to_string()).collect();
+        assert!(bodies.iter().any(|b| b.contains("stopped short of its goal once in a row") && b.contains("take another way")), "the second try hears why");
+        assert!(bodies.iter().any(|b| b.contains("<stalled>") && b.contains("Use the prebuilt weights")), "the third hears its advisers");
+        // It does not give up by itself, however often: it waits longer.
+        daemon.update(&id, |r| r.stalls = 40);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while daemon.mission(&id).unwrap().stalls < 41 {
+            assert!(Instant::now() < deadline, "{:?}", daemon.mission(&id).unwrap().events);
+            daemon.tick().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let waits = until(&daemon, &id, Status::Parked, 60).await;
+        assert!(waits.attention.is_none() && matches!(waits.waits[0].condition, Condition::Time { .. }), "{waits:?}");
+        assert!(waits.events.last().unwrap().text.contains("tries another way in 6h"), "{:?}", waits.events.last());
+        daemon.steer(&id, "Try the other library.").unwrap();
+        assert_eq!(daemon.mission(&id).unwrap().stalls, 0);
+        daemon.stop(&id).unwrap();
+        let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
     }
 
     #[tokio::test]

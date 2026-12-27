@@ -50,7 +50,7 @@ fn run(cwd: &Path, program: &str, args: &[&str], deadline: Instant) -> Option<St
     }
     let mut command = match program {
         "git" => crate::security::gitcfg::command(cwd),
-        _ => Command::new(program),
+        _ => Command::new(meccha_sys::path::to_start(program)),
     };
     let mut child = command
         .args(args)
@@ -301,7 +301,7 @@ const INSTRUMENTS: &[&str] = &[
 /// none has a program by its Linux name.
 fn on_path(names: &[&str], path: &std::ffi::OsStr, deadline: Instant) -> Vec<String> {
     let dirs: Vec<std::path::PathBuf> = std::env::split_paths(path).filter(|d| !d.starts_with("/mnt")).collect();
-    names.iter().filter(|n| dirs.iter().any(|d| Instant::now() < deadline && d.join(n).is_file())).map(|n| n.to_string()).collect()
+    names.iter().filter(|n| dirs.iter().any(|d| Instant::now() < deadline && meccha_sys::path::find_program(&d.join(n).to_string_lossy()).is_some())).map(|n| n.to_string()).collect()
 }
 
 /// The graphics cards, one a line: name, memory.
@@ -314,14 +314,26 @@ pub fn graphics(deadline: Instant) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
+/// Whether the system shows a card, whoever made it and whether or not it
+/// said its name in time.
+fn has_card(root: &Path) -> bool {
+    // Linux on Windows reaches it through the host's library.
+    if root.join("dev/nvidia0").exists() || (root.join("dev/dxg").exists() && root.join("usr/lib/wsl/lib/libd3d12.so").exists()) {
+        return true;
+    }
+    // A virtual one draws on the processor.
+    const MADE_UP: &[&str] = &["virtio", "vmwgfx", "vgem", "vkms", "faux", "hyperv", "bochs", "qxl", "cirrus", "simple"];
+    std::fs::read_dir(root.join("sys/class/drm")).is_ok_and(|d| d.flatten().any(|e| {
+        e.file_name().to_string_lossy().starts_with("renderD")
+            && std::fs::read_to_string(e.path().join("device/uevent")).is_ok_and(|u| u.lines().any(|l| l.strip_prefix("DRIVER=").is_some_and(|d| !MADE_UP.iter().any(|m| d.starts_with(m)))))
+    }))
+}
+
 /// Processor count and memory, as numbers a choice of model or renderer
 /// rests on.
 fn machine() -> String {
     let cores = std::thread::available_parallelism().map(|n| format!("{n} processor threads")).unwrap_or_default();
-    let memory = std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| {
-        let kb: f64 = t.lines().find(|l| l.starts_with("MemTotal:"))?.split_whitespace().nth(1)?.parse().ok()?;
-        Some(format!("{:.0} GB memory", kb / 1_048_576.0))
-    });
+    let memory = meccha_sys::machine::memory().map(|m| format!("{:.0} GB memory", m.total as f64 / 1_073_741_824.0));
     [Some(cores).filter(|c| !c.is_empty()), memory].into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
@@ -373,10 +385,11 @@ pub fn snapshot_at(cwd: &Path, budget: Duration, stamp: &str) -> String {
         (status.join().ok().flatten(), last.join().ok().flatten(), versions, gpu.join().ok().flatten())
     });
 
+    let gpu = gpu.or_else(|| has_card(Path::new("/")).then(|| "there is one".to_string()));
     let mut out = format!(
         "{ENV_OPEN}\nSnapshot of the workspace when this session started ({stamp}). It is not refreshed: re-check anything that may have changed since.\n"
     );
-    out.push_str(&format!("Working directory: {}\n", cwd.display()));
+    out.push_str(&format!("Working directory: {}\n", meccha_sys::path::shown(cwd)));
     if let Some(status) = status {
         let mut line = summarize_git_status(&status);
         if let Some(commit) = last_commit.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
@@ -394,12 +407,20 @@ pub fn snapshot_at(cwd: &Path, budget: Duration, stamp: &str) -> String {
     if !versions.is_empty() {
         out.push_str(&format!("Toolchains: {}\n", versions.join(" · ")));
     }
-    let machine = machine();
+    // Meccha often runs in WSL or on a server for a person at a normal
+    // desktop, so this says what cannot be done from here, not that there is
+    // no screen.
+    let mut machine = machine();
     if !machine.is_empty() {
+        // Found out by a program that failed, each of these costs a step.
+        if cfg!(target_os = "linux") && ["DISPLAY", "WAYLAND_DISPLAY"].iter().all(|v| std::env::var_os(v).is_none_or(|v| v.is_empty())) {
+            machine.push_str(if gpu.is_none() { ", no graphics card, and no window can be opened from here" } else { ", and no window can be opened from here" });
+        }
         out.push_str(&format!("Machine: {machine}\n"));
     }
     if let Some(gpu) = gpu {
-        out.push_str(&format!("Graphics card: {}\n", gpu.replace('\n', " · ")));
+        // Unsaid, models leave it idle or ask first.
+        out.push_str(&format!("Graphics card: {}. It is there to be used, by whatever program can draw or compute on it; nobody needs to be asked.\n", gpu.replace('\n', " · ")));
     }
     let instruments = on_path(INSTRUMENTS, &std::env::var_os("PATH").unwrap_or_default(), deadline);
     if !instruments.is_empty() {
@@ -415,6 +436,27 @@ pub fn snapshot_at(cwd: &Path, budget: Duration, stamp: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_card_is_known_by_its_device_and_a_made_up_one_is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let put = |path: &str, text: &str| {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        assert!(!has_card(root.path()));
+        put("sys/class/drm/card0/device/uevent", "DRIVER=amdgpu\n");
+        put("sys/class/drm/renderD128/device/uevent", "DRIVER=virtio-pci\n");
+        assert!(!has_card(root.path()));
+        put("sys/class/drm/renderD129/device/uevent", "DRIVER=amdgpu\nPCI_ID=1002:73BF\n");
+        assert!(has_card(root.path()));
+        std::fs::remove_dir_all(root.path().join("sys")).unwrap();
+        put("dev/dxg", "");
+        assert!(!has_card(root.path()));
+        put("usr/lib/wsl/lib/libd3d12.so", "");
+        assert!(has_card(root.path()));
+    }
 
     #[test]
     fn git_status_is_summarized_with_counts_and_paths() {
@@ -472,10 +514,11 @@ mod tests {
         let unhurried = Duration::from_secs(120);
         let first = snapshot_at(root, unhurried, "T");
         assert!(first.starts_with(ENV_OPEN) && first.ends_with(ENV_CLOSE), "{first}");
-        assert!(first.contains(&format!("Working directory: {}", root.display())), "{first}");
+        assert!(first.contains(&format!("Working directory: {}", meccha_sys::path::shown(root))), "{first}");
         assert!(first.contains("Project: Go (go.mod)"), "{first}");
         assert!(first.contains("Likely build/test commands: go build ./... · go test ./..."), "{first}");
         assert!(first.contains("Top level: go.mod, src/"), "{first}");
+        assert!(!first.contains("no screen"), "{first}");
         if has_git {
             assert!(first.contains("Git: branch trunk (no commits yet) · 1 untracked (go.mod)"), "{first}");
         }
@@ -494,7 +537,9 @@ mod tests {
     #[test]
     fn programs_for_making_things_are_found_on_the_path() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("ffmpeg"), "").unwrap();
+        let program = dir.path().join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+        std::fs::write(&program, "").unwrap();
+        meccha_sys::fs::make_executable(&program).unwrap();
         std::fs::create_dir(dir.path().join("sox")).unwrap();
         let later = Instant::now() + Duration::from_secs(60);
         assert_eq!(on_path(&["blender", "ffmpeg", "sox"], dir.path().as_os_str(), later), ["ffmpeg"]);

@@ -1,0 +1,13 @@
+[package]
+name = "meccha-pixels"
+version.workspace = true
+edition.workspace = true
+description = "A picture's pixels read once and written small, on all the cores there are"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+flate2 = "=1.1.11"
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+meccha-sys = { path = "../sys" }
+png = "=0.18.1"

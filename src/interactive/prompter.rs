@@ -194,7 +194,8 @@ fn warnings(tool: &str, input: &Value, reason: &str) -> Vec<String> {
     };
     let effects = crate::permissions::external_effects(tool, input, &cwd, &inside).into_iter().map(|effect| sentence(&effect));
     let unconfined = (tool == "Bash" && crate::tools::sandbox::leaves(input)).then(|| "Runs outside the sandbox: it can change any file and use the network".to_string());
-    effects.chain(unconfined).chain(informative_reason(reason)).map(|text| theme::reveal_controls(&text)).collect()
+    let stays = (tool == "Bash" && crate::tools::shell::stays(input)).then(|| "Goes on running after Meccha exits".to_string());
+    effects.chain(unconfined).chain(stays).chain(informative_reason(reason)).map(|text| theme::reveal_controls(&text)).collect()
 }
 
 /// Reasons worth showing: the title already says "approval needed", so the
@@ -692,7 +693,7 @@ impl InteractivePrompter {
         spec.body = Some(Box::new(move |width| permission_body(&tool_owned, &input_owned, &reason_owned, width, color)));
 
         if while_there {
-            spec.give_up = Some(|| !crate::presence::local().attended());
+            spec.give_up = Some(&|| !crate::presence::local().attended());
         }
 
         let outcome = dialog.select(&spec);
@@ -769,6 +770,18 @@ impl Prompter for InteractivePrompter {
     }
 
     fn ask_question(&self, questions: &Value) -> Result<String, String> {
+        self.question_dialog(questions, None).map(|(answers, _)| answers)
+    }
+
+    fn ask_question_unless(&self, questions: &Value, gone: &dyn Fn() -> bool) -> Result<(String, usize), String> {
+        self.question_dialog(questions, Some(gone))
+    }
+}
+
+impl InteractivePrompter {
+    /// The answers, and how many questions they cover: fewer than were asked
+    /// when `gone` said nobody is there.
+    fn question_dialog(&self, questions: &Value, gone: Option<&dyn Fn() -> bool>) -> Result<(String, usize), String> {
         let Some(items) = questions.as_array() else {
             return Err("questions must be an array".to_string());
         };
@@ -778,8 +791,10 @@ impl Prompter for InteractivePrompter {
         }
         let color = self.color;
         let Some(mut dialog) = Dialog::open(color) else {
-            return fallback_questions(&parsed, color);
+            return fallback_questions(&parsed, color, gone);
         };
+        // While it is open it needs the user, like a permission dialog.
+        let _waiting = crate::attention::question_waiting(&parsed[0].question);
         let total = parsed.len();
         let mut answers: Vec<(String, String, String)> = Vec::new();
         for (qi, q) in parsed.iter().enumerate() {
@@ -795,6 +810,7 @@ impl Prompter for InteractivePrompter {
             spec.title_right = (total > 1).then(|| format!("{} of {total}", qi + 1));
             spec.question = Some(q.question.clone());
             spec.multi = q.multi;
+            spec.give_up = gone;
             // Least important first: narrow screens drop from the front.
             spec.hints = if q.multi {
                 vec![("↑↓", "to navigate"), ("space", "to toggle"), ("enter", "to submit"), ("esc", "to cancel")]
@@ -815,7 +831,9 @@ impl Prompter for InteractivePrompter {
                     .filter(|s| !s.trim().is_empty())
                     .collect::<Vec<_>>()
                     .join(", "),
-                SelectOutcome::Cancelled | SelectOutcome::GaveUp => {
+                // The work goes on; the answers so far are kept (`tools::ask`).
+                SelectOutcome::GaveUp => return Ok((format_answers(&answers), answers.len())),
+                SelectOutcome::Cancelled => {
                     // Under the agent's question, this records the answer;
                     // a dialog the person opened themselves just closes.
                     if crate::input::turn_running() {
@@ -845,7 +863,7 @@ impl Prompter for InteractivePrompter {
             }
         }
         dialog.print(&summary);
-        Ok(format_answers(&answers))
+        Ok((format_answers(&answers), answers.len()))
     }
 }
 
@@ -895,7 +913,7 @@ fn format_answers(answers: &[(String, String, String)]) -> String {
 }
 
 /// Numbered prompt for terminals without the arrow-key menu.
-fn fallback_questions(questions: &[Question], color: bool) -> Result<String, String> {
+fn fallback_questions(questions: &[Question], color: bool, gone: Option<&dyn Fn() -> bool>) -> Result<(String, usize), String> {
     let mut answers = Vec::new();
     let total = questions.len();
     for (qi, q) in questions.iter().enumerate() {
@@ -911,10 +929,11 @@ fn fallback_questions(questions: &[Question], color: bool) -> Result<String, Str
         write_out(&out);
         let hint = if q.multi { "Numbers, comma separated, or type an answer › " } else { "Number, or type an answer › " };
         write_out(&format!("  {hint}"));
-        let raw = match crate::input::read_line_prompt() {
-            crate::input::LineOutcome::Line(line) => line,
-            crate::input::LineOutcome::Cancelled => return Err("The user dismissed the question without answering.".to_string()),
-            crate::input::LineOutcome::Interrupted => return Err("Interrupted by user.".to_string()),
+        let raw = match crate::input::read_line_prompt_unless(gone) {
+            Some(crate::input::LineOutcome::Line(line)) => line,
+            None => return Ok((format_answers(&answers), answers.len())),
+            Some(crate::input::LineOutcome::Cancelled) => return Err("The user dismissed the question without answering.".to_string()),
+            Some(crate::input::LineOutcome::Interrupted) => return Err("Interrupted by user.".to_string()),
         };
         let picks: Option<Vec<String>> = raw
             .split(',')
@@ -929,7 +948,7 @@ fn fallback_questions(questions: &[Question], color: bool) -> Result<String, Str
         };
         answers.push((q.header.clone(), q.question.clone(), answer));
     }
-    Ok(format_answers(&answers))
+    Ok((format_answers(&answers), answers.len()))
 }
 
 #[cfg(test)]
@@ -968,7 +987,7 @@ mod tests {
         let cwd = cwd();
         let command = format!(
             "cd {} && python3 - <<'PY'\nimport sys\n\ndef f():\n    return  1\nPY",
-            cwd.display()
+            meccha_sys::path::shown(&cwd)
         );
         let rows = permission_body("Bash", &json!({"command": command, "description": "Probe"}), "", 60, false);
         assert_eq!(rows, vec!["python3 - <<'PY'", "import sys", "", "def f():", "    return  1", "PY", "", "Meccha says: Probe"]);

@@ -167,14 +167,7 @@ fn rotate_log(path: &Path, report: &mut Report) {
 
 /// Free space on the filesystem holding `dir`, in MiB.
 pub fn free_mib(dir: &Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt as _;
-    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
-    // SAFETY: statvfs fills the zeroed struct for a valid C path.
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(c.as_ptr(), &mut stat) } != 0 {
-        return None;
-    }
-    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64) / (1024 * 1024))
+    Some(meccha_sys::fs::free_bytes(dir)? / (1024 * 1024))
 }
 
 fn disk_warning(state_dir: &Path, warn_mib: u64) -> Option<String> {

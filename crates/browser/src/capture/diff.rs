@@ -43,7 +43,9 @@ fn join_realpath(mut path: PathBuf, rest: &Path, seen: &mut HashSet<PathBuf>) ->
     let mut comps = rest.components().peekable();
     while let Some(c) = comps.next() {
         match c {
-            Component::RootDir | Component::Prefix(_) => path = PathBuf::from("/"),
+            // A drive, then its root (on Unix the root alone).
+            Component::Prefix(drive) => path = PathBuf::from(drive.as_os_str()),
+            Component::RootDir => path.push(c.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
                 path.pop();
@@ -80,14 +82,7 @@ fn join_realpath(mut path: PathBuf, rest: &Path, seen: &mut HashSet<PathBuf>) ->
 /// /diff and /align from reading arbitrary files.
 pub fn safe_shot_path(raw: &str, roots: &[&Path]) -> Option<PathBuf> {
     let resolved = realpath(&expanduser(raw));
-    let r = resolved.to_string_lossy().into_owned();
-    for root in roots {
-        let root = realpath(root).to_string_lossy().into_owned();
-        if r == root || r.starts_with(&format!("{root}/")) {
-            return Some(resolved);
-        }
-    }
-    None
+    roots.iter().any(|root| resolved.starts_with(realpath(root))).then_some(resolved)
 }
 
 /// One changed region: `{x, y, w, h, area}`.

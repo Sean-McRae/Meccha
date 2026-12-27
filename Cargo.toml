@@ -1,11 +1,11 @@
 [workspace]
-members = ["crates/browser", "crates/compare", "crates/instrument", "crates/paint", "crates/plugins", "crates/stage", "crates/voice", "crates/watch"]
-default-members = [".", "crates/browser", "crates/compare", "crates/instrument", "crates/paint", "crates/plugins", "crates/stage", "crates/voice", "crates/watch"]
+members = ["crates/browser", "crates/compare", "crates/instrument", "crates/office", "crates/paint", "crates/pixels", "crates/plugins", "crates/stage", "crates/sys", "crates/things", "crates/voice", "crates/watch"]
+default-members = [".", "crates/browser", "crates/compare", "crates/instrument", "crates/office", "crates/paint", "crates/pixels", "crates/plugins", "crates/stage", "crates/sys", "crates/things", "crates/voice", "crates/watch"]
 # Worktrees kept inside the checkout are checkouts of their own.
 exclude = [".claude", ".meccha"]
 
 [workspace.package]
-version = "0.13.0"
+version = "0.19.3"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/Sean-McRae/Meccha"
@@ -38,9 +38,13 @@ embeddings = []
 meccha-browser = { path = "crates/browser" }
 meccha-compare = { path = "crates/compare" }
 meccha-instrument = { path = "crates/instrument" }
+meccha-office = { path = "crates/office" }
 meccha-paint = { path = "crates/paint" }
+meccha-pixels = { path = "crates/pixels" }
 meccha-plugins = { path = "crates/plugins" }
 meccha-stage = { path = "crates/stage" }
+meccha-sys = { path = "crates/sys" }
+meccha-things = { path = "crates/things" }
 meccha-voice = { path = "crates/voice" }
 meccha-watch = { path = "crates/watch" }
 anyhow = "=1.0.95"
@@ -48,6 +52,9 @@ ast-grep-core = { version = "=0.36.3", optional = true }
 ast-grep-language = { version = "=0.36.3", optional = true }
 base64 = "=0.22.1"
 bytes = "=1.10.0"
+http-body = "=1.1.0"
+# Web pages in the older encodings of their languages. Already in the tree.
+encoding_rs = "=0.8.35"
 chrono = { version = "=0.4.39", features = ["serde"] }
 clap = { version = "=4.5.23", features = ["derive", "env", "wrap_help"] }
 dirs = "=5.0.1"
@@ -72,7 +79,7 @@ regex = "=1.11.1"
 # `meccha update`: SHA-256 of downloaded release archives. Already in the
 # tree via rustls.
 ring = { version = "=0.17.14", default-features = false }
-reqwest = { version = "=0.12.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls", "stream"] }
 # Script: sandboxed JavaScript (QuickJS) calling Meccha tools.
 rquickjs = { version = "=0.15.0", features = ["std"] }
 # `buffer-redux`: keys read ahead survive leaving and re-entering the prompt
@@ -81,6 +88,9 @@ serde = { version = "=1.0.217", features = ["derive"] }
 serde_json = { version = "=1.0.134", features = ["preserve_order", "unbounded_depth"] }
 url = "=2.5.9"
 similar = "=2.6.0"
+# The connector of the HTTP client is wrapped (src/provider/reach.rs);
+# already in the tree via reqwest.
+tower = { version = "=0.5.3", default-features = false }
 thiserror = "=2.0.9"
 unicode-width = "=0.1.14"
 tokio = { version = "=1.43.0", features = ["rt-multi-thread", "macros", "process", "fs", "io-util", "io-std", "signal", "time", "sync", "net"] }
@@ -105,6 +115,25 @@ meccha-browser = { path = "crates/browser", features = ["testkit"] }
 opt-level = 2
 
 [profile.dev.package.meccha-paint]
+opt-level = 2
+
+[profile.dev.package.meccha-pixels]
+opt-level = 2
+
+# What reads and packs PNG and JPEG files under it.
+[profile.dev.package.png]
+opt-level = 2
+
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+
+[profile.dev.package.fdeflate]
+opt-level = 2
+
+[profile.dev.package.zune-jpeg]
+opt-level = 2
+
+[profile.dev.package.meccha-things]
 opt-level = 2
 
 [profile.dev.package.meccha-watch]

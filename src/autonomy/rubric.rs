@@ -146,11 +146,7 @@ fn unhex(text: &str) -> Option<String> {
 pub fn save(session_dir: &Path, items: &[RubricItem]) -> Result<()> {
     let dir = crate::harness::sealed_dir(session_dir);
     std::fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    }
+    meccha_sys::fs::make_private(&dir);
     let body = hex(&serde_json::to_string(items)?);
     let temp = dir.join(format!("{FILE}.tmp"));
     std::fs::write(&temp, body)?;

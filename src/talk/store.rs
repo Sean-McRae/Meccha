@@ -22,12 +22,7 @@ const LOCK: &str = "talk.lock";
 /// tighten one that was created before.
 fn private_options() -> std::fs::OpenOptions {
     let mut options = std::fs::OpenOptions::new();
-    options.create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
+    meccha_sys::fs::private(options.create(true));
     options
 }
 /// Runs an item is delivered in, unacked, before it is undelivered.
@@ -644,10 +639,8 @@ impl Store {
         // 0700, the log and lock 0600.
         crate::security::paths::make_private(&self.dir);
         let lock = private_options().truncate(false).write(true).open(self.dir.join(LOCK))?;
-        let fd = std::os::unix::io::AsRawFd::as_raw_fd(&lock);
-        // SAFETY: flock on a file descriptor we own; released when `lock`
-        // is closed at the end of this scope.
-        if unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
+        // Released when `lock` is closed at the end of this scope.
+        if meccha_sys::fs::lock(&lock).is_err() {
             bail!("could not lock {}", self.dir.join(LOCK).display());
         }
         let mut guard = CACHE.lock().unwrap_or_else(|p| p.into_inner());

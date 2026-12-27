@@ -287,7 +287,7 @@ mod tests {
     fn said(text: &str, calls: Vec<Block>) -> Message {
         let mut content = vec![Block::Text { text: text.into() }];
         content.extend(calls);
-        Message { role: "assistant".into(), content }
+        Message { role: "assistant".into(), content, said: None }
     }
     fn result(id: &str, content: &str, is_error: bool) -> Message {
         Message::user_blocks(vec![Block::ToolResult { tool_use_id: id.into(), content: content.into(), is_error }])

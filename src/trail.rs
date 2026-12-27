@@ -244,7 +244,7 @@ impl Face {
             goals,
             started_at: mission.created_at.clone(),
             ended_at: matches!(stage, Stage::Done | Stage::Stopped).then(|| mission.updated_at.clone()),
-            budget_secs: mission.ext.charter.as_ref().and_then(|c| c.budget_minutes).map(|m| m as i64 * 60),
+            budget_secs: mission.ext.charter.as_ref().and_then(|c| c.person_budget()).map(|m| m as i64 * 60),
             ribbon: mission.ext.ribbon.clone(),
             cwd: cwd.to_string(),
         }

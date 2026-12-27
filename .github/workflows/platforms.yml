@@ -1,10 +1,11 @@
-# Compiles Meccha on macOS for every push, so a Linux-only call is caught here
-# and not while a release is being built. Linux is covered by the test suite.
+# Compiles Meccha on macOS and Windows for every push, so a call only Linux has
+# is caught here and not while a release is being built. Linux is covered by the
+# test suite.
 name: Platforms
 
 on:
   push:
-    branches: [main, ux-overhaul]
+    branches: [main, ux-overhaul, "try/win**"]
   pull_request:
 
 permissions:
@@ -40,3 +41,50 @@ jobs:
       - run: |
           rustup target add aarch64-apple-darwin
           cargo check --locked --target aarch64-apple-darwin
+
+  windows:
+    name: Check on Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - run: cargo check --locked --workspace --all-targets
+      # What differs most from Unix, against the real system: files, processes,
+      # pipes and the shell, then the binary with its daemon and one prompt.
+      - run: cargo test --locked -p meccha-sys
+      - run: cargo test --locked -p meccha --test print_cli --test daemon_cli
+
+  windows-browser:
+    name: Browser on Windows
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      # Pictures of a page are read as fast as in the program people run: a
+      # build without optimization takes half a minute for one here.
+      CARGO_PROFILE_DEV_OPT_LEVEL: "2"
+      CARGO_PROFILE_TEST_OPT_LEVEL: "2"
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # Without a Chrome the tests pass over themselves, and prove nothing.
+      - name: A real Chrome is here
+        shell: pwsh
+        run: (Get-Item "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" -ErrorAction Stop).VersionInfo.ProductVersion
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: windows-browser
+      - run: cargo test --locked -p meccha-browser --no-fail-fast -- --test-threads=1

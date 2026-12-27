@@ -133,7 +133,7 @@ pub fn read_memory(result: &str) -> String {
 /// browser-use: Tools.read_file
 async fn read_file(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let file_name = s(&p, "file_name").to_string();
-    let external = ctx.available_file_paths.contains(&file_name);
+    let external = crate::net::downloads::upload_path_available(&file_name, &ctx.available_file_paths, &[]);
     let (result, images) = with_fs(ctx, |fs| fs.read_file_structured(&file_name, external));
     let memory = if images.as_ref().is_some_and(crate::pyfmt::truthy) {
         format!("Read image file {file_name}")

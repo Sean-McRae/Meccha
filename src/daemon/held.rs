@@ -157,11 +157,27 @@ pub fn pending(session_dir: &Path) -> Vec<HeldAction> {
     list(session_dir).into_iter().filter(|a| a.status == "held").collect()
 }
 
-/// The human allowed this exact call once from another terminal (`meccha
+/// Whether two calls do the same thing: how a command is described, how long
+/// it may take and whether its output is waited for are no part of what the
+/// user approves (they are shown the command). Everything else is compared.
+pub fn same_act(tool: &str, a: &Value, b: &Value) -> bool {
+    let act = |input: &Value| {
+        let mut input = input.clone();
+        if let Some(fields) = input.as_object_mut().filter(|_| tool == "Bash") {
+            for beside in ["description", "timeout", "run_in_background"] {
+                fields.remove(beside);
+            }
+        }
+        input
+    };
+    a == b || act(a) == act(b)
+}
+
+/// The human allowed this call once from another terminal (`meccha
 /// approve`, the panel's peek, `ctrl+g`): the allowance, not yet used. The
 /// caller runs [`recheck`] and records `approved` or `rejected`.
 pub fn find_allowed(session_dir: &Path, tool: &str, input: &serde_json::Value) -> Option<HeldAction> {
-    list(session_dir).into_iter().find(|a| a.status == ALLOWED && a.tool == tool && a.input == *input)
+    list(session_dir).into_iter().find(|a| a.status == ALLOWED && a.tool == tool && same_act(tool, &a.input, input))
 }
 
 /// Before an approved action runs (V10): the approval answers the question
@@ -243,6 +259,24 @@ mod tests {
         assert!(resolve(dir.path(), &forged.id, "approved"));
         super::super::append_jsonl_synced(&held_path(dir.path()), &real).unwrap();
         assert!(find_allowed(dir.path(), "Bash", &input).is_none(), "a copy of the approval runs nothing");
+    }
+
+    #[test]
+    fn an_approval_is_for_what_the_call_does_not_for_its_wording() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        super::super::notify::silence_for_tests();
+        hold(dir.path(), "s1", None, "Bash", &json!({"command": "git push origin main", "description": "Push the flyer"}), "pushes to a remote");
+        let id = pending(dir.path())[0].id.clone();
+        assert!(resolve(dir.path(), &id, "allowed"));
+        let found = |tool: &str, input: Value| find_allowed(dir.path(), tool, &input).is_some();
+        assert!(found("Bash", json!({"command": "git push origin main", "description": "Push flyer to origin", "timeout": 60000})));
+        assert!(found("Bash", json!({"command": "git push origin main"})));
+        for other in [json!({"command": "git push origin main --force"}), json!({"command": "git push origin main", "unsandboxed": true})] {
+            assert!(!found("Bash", other.clone()), "{other}");
+        }
+        // Elsewhere a description may be the act itself.
+        assert!(!same_act("mcp__tracker__create", &json!({"description": "a"}), &json!({"description": "b"})));
     }
 
     #[tokio::test]

@@ -448,6 +448,123 @@ async fn a_server_that_only_sends_keepalives_is_given_up_on_and_retried() {
     }
 }
 
+const MS: Duration = Duration::from_millis(1);
+
+fn paced(open: u32, pieces: &[(u32, String)]) -> Reply {
+    Reply::Paced { open: Some(MS * open), pieces: pieces.iter().map(|(ms, piece)| (MS * *ms, piece.clone())).collect() }
+}
+
+fn start() -> String {
+    sse(&json!({"type": "message_start", "message": {"model": "m", "usage": {"input_tokens": 10}}}))
+}
+
+/// The rest of a reply, without the event that ends the stream.
+fn rest(text: &str) -> String {
+    sse(&json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}))
+        + &sse(&json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}}))
+}
+
+fn end() -> String {
+    sse(&json!({"type": "message_stop"}))
+}
+
+/// A reply that is thought about for a while, with a ping now and then.
+fn with_signs(text: &str) -> Reply {
+    let ping = || sse(&json!({"type": "ping"}));
+    paced(0, &[(0, start()), (60, ping()), (60, ping()), (60, ping()), (60, rest(text) + &end())])
+}
+
+/// The three ways a server falls silent, once it is known to give signs of
+/// life while it works: given up on soon after the last of them.
+#[tokio::test]
+async fn a_server_known_for_its_signs_of_life_is_soon_given_up_on_without_them() {
+    let server = MockServer::start(vec![
+        with_signs("known"),
+        // It begins, and then nothing.
+        paced(0, &[(0, start())]),
+        Reply::Text("one".into()),
+        // It takes the request and never answers.
+        Reply::Paced { open: None, pieces: Vec::new() },
+        Reply::Text("two".into()),
+    ])
+    .await;
+    let mut c = client(&server.url, Protocol::Anthropic);
+    (c.retry.stall, c.retry.quiet) = (Duration::from_secs(600), MS * 1000);
+    let (first, retries) = run(&c).await;
+    assert_eq!((first.unwrap().text().as_str(), retries.len()), ("known", 0));
+    for text in ["one", "two"] {
+        let started = Instant::now();
+        let (reply, retries) = run(&c).await;
+        assert_eq!(reply.unwrap().text(), text);
+        assert_eq!(retries.iter().map(|r| r.reason.as_str()).collect::<Vec<_>>(), ["Request timed out"]);
+        assert!(started.elapsed() < Duration::from_secs(120));
+    }
+}
+
+/// A server of one's own that thinks without a word, before it answers and in
+/// the middle, is never cut off, however short the silence allowed to others.
+#[tokio::test]
+async fn a_silent_server_that_lives_is_never_cut_off() {
+    let slow = |text: &str| paced(500, &[(500, start()), (500, rest(text)), (500, end())]);
+    let server = MockServer::start(vec![slow("one"), slow("two"), slow("three")]).await;
+    let mut c = client(&server.url, Protocol::Anthropic);
+    c.retry.quiet = MS * 20;
+    for text in ["one", "two", "three"] {
+        let (reply, retries) = run(&c).await;
+        assert_eq!((reply.unwrap().text().as_str(), retries.len()), (text, 0));
+    }
+}
+
+/// Taken for gone wrongly, a server gets twice as long each time, and what
+/// it then took is known.
+#[tokio::test]
+async fn a_wrong_guess_about_a_silent_server_does_not_repeat_itself() {
+    let slow = |text: &str| paced(0, &[(0, start()), (1500, rest(text) + &end())]);
+    let server = MockServer::start(vec![with_signs("known"), slow("a"), slow("b"), slow("c"), slow("d"), slow("e"), slow("f")]).await;
+    let mut c = client(&server.url, Protocol::Anthropic);
+    c.retry.quiet = MS * 400;
+    run(&c).await.0.unwrap();
+    let (reply, retries) = run(&c).await;
+    assert!(!reply.unwrap().text().is_empty());
+    assert!((1..4).contains(&retries.len()), "{retries:?}");
+    let (reply, retries) = run(&c).await;
+    assert!(!reply.unwrap().text().is_empty());
+    assert_eq!(retries.len(), 0, "it was seen to come back from that");
+}
+
+#[tokio::test]
+async fn a_whole_reply_is_kept_when_only_its_last_event_is_missing() {
+    let server = MockServer::start(vec![paced(0, &[(0, start() + &rest("whole"))])]).await;
+    let mut c = client(&server.url, Protocol::Anthropic);
+    c.retry.stall = MS * 500;
+    let (reply, retries) = run(&c).await;
+    assert_eq!((reply.unwrap().text().as_str(), retries.len()), ("whole", 0));
+}
+
+/// A line that vanished without a goodbye looks like a server that thinks:
+/// the system asks the other machine whether the connection still stands.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_connection_itself_is_asked_while_a_server_is_silent() {
+    let server = MockServer::start(vec![Reply::Paced { open: None, pieces: Vec::new() }]).await;
+    let c = client(&server.url, Protocol::Anthropic);
+    let port: u16 = server.url.rsplit(':').next().unwrap().trim_end_matches('/').parse().unwrap();
+    let asked = async {
+        loop {
+            let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+            // sl, local, remote, state, queues, timer: 02 is the keep-alive.
+            if table.lines().map(|l| l.split_whitespace().collect::<Vec<_>>()).any(|f| f.len() > 5 && f[2].ends_with(&format!(":{port:04X}")) && f[3] == "01" && f[5].starts_with("02:")) {
+                return;
+            }
+            tokio::time::sleep(MS * 20).await;
+        }
+    };
+    tokio::select! {
+        _ = run(&c) => panic!("nothing answers"),
+        found = tokio::time::timeout(Duration::from_secs(30), asked) => found.expect("no keep-alive timer on the connection"),
+    }
+}
+
 #[tokio::test]
 async fn retry_after_zero_never_turns_into_a_tight_loop() {
     let server = MockServer::start(vec![

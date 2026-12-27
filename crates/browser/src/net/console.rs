@@ -82,16 +82,26 @@ pub async fn install(
     instance: &Arc<BrowserInstance>,
 ) -> Option<JoinHandle<()>> {
     state.console_log.lock().unwrap().clear();
+    super::errors::forget(state);
     let page = instance.focused_page().await.ok()?;
     page.send("Runtime.enable", Value::Null).await.ok()?;
+    super::errors::follow(state, &page);
     let mut events = instance.cdp().subscribe(EventFilter::methods([
         "Runtime.consoleAPICalled",
         "Runtime.exceptionThrown",
+        "Runtime.executionContextCreated",
     ]));
     let weak: Weak<DaemonState> = Arc::downgrade(state);
     Some(tokio::spawn(async move {
         while let Some(ev) = events.recv().await {
             let Some(state) = weak.upgrade() else { return };
+            if crate::extensions::from_ours(&ev.params) {
+                continue;
+            }
+            super::errors::note(&state, &ev);
+            if ev.method == "Runtime.executionContextCreated" {
+                continue;
+            }
             let entry = if ev.method == "Runtime.consoleAPICalled" {
                 console_entry(&ev.params)
             } else {

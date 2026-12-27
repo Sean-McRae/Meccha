@@ -1,0 +1,27 @@
+------	curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+------	curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+------	curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash
+----sb	curl -sSf https://sh.rustup.rs -o rustup-init.sh && sh rustup-init.sh -y
+----sb	curl -fsSL https://get.docker.com -o get-docker.sh && sudo sh get-docker.sh
+----sb	wget -q https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh && bash Miniconda3-latest-Linux-x86_64.sh -b
+----sb	curl -L https://go.dev/dl/go1.23.4.linux-amd64.tar.gz | tar -C ~/.local -xz
+----sb	curl -LO https://example.com/tool-1.2.tar.gz && tar xzf tool-1.2.tar.gz && cd tool-1.2 && make
+----sb	curl -Lo ~/.local/bin/kind https://kind.sigs.k8s.io/dl/v0.25.0/kind-linux-amd64 && chmod +x ~/.local/bin/kind
+----sb	pip install requests
+----sb	python3 -m pip install --upgrade pip
+----sb	python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+----sb	pipx install black
+----sb	uv pip install -r requirements.txt
+----sb	npm install -g typescript
+----sb	npm install --save-dev vitest
+----sb	npx create-vite@latest app
+----sb	corepack enable && pnpm install
+----sb	cargo install ripgrep
+----sb	cargo install --path .
+----sb	rustup update stable
+----sb	rustup target add wasm32-unknown-unknown
+----sb	go install golang.org/x/tools/gopls@latest
+----sb	brew install jq
+----sb	sudo apt-get update && sudo apt-get install -y build-essential
+----sb	gem install bundler
+----sb	git clone https://github.com/example/tool && cd tool && make install

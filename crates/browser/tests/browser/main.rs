@@ -7,7 +7,6 @@ mod browser_dom;
 mod browser_actions;
 mod browser_input;
 mod browser_capture;
-mod browser_stream;
 mod browser_net;
 mod chrome_slot;
 

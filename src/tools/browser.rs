@@ -2,7 +2,8 @@
 //! endpoint or action name with its params, answered through the same
 //! [`Daemon`] router the optional loopback listener serves.
 //!
-//! - One browser per Meccha process ([`Browser::global`]), launched on the
+//! - One browser per Meccha process ([`Browser::global`]), and a second one, signed
+//!   in nowhere, for the helpers that only look (see [`aside`]); launched on the
 //!   first call that needs it and killed at process exit by the core.
 //! - Client identity: every agent is a contract client id (`meccha-<session
 //!   id>`). The root agent of a session tree owns the browser; a subagent is
@@ -12,8 +13,8 @@
 //!   fields (the indexed DOM) printed raw below it; a screenshot, diff
 //!   heatmap or saved image goes to the model as a picture.
 
-use crate::browser::control::docs::{stream_op_doc, BROWSE_CONTRACT, GUIDE, STREAM_OPS};
-use crate::browser::control::lock::{heartbeat_interval_s, owner_lock_middleware};
+use crate::browser::control::docs::{BROWSE_CONTRACT, GUIDE};
+use crate::browser::control::lock::heartbeat_interval_s;
 use crate::browser::control::act::{action_docs, registry};
 use crate::browser::control::{ActionRegistry, ControlState, Daemon, Wiring};
 use crate::browser::daemon_state::DaemonState;
@@ -62,7 +63,7 @@ pub const BROWSER_ACTIONS: &[(&str, &str)] = &[
     ("go_back", ""),
     ("switch", "tab_id"),
     ("close", "tab_id"),
-    ("wait", "seconds"),
+    ("wait", "seconds,for,gone,still"),
     ("scroll", "down,pages"),
     ("screenshot", "file_name"),
     ("save_as_pdf", ""),
@@ -82,7 +83,7 @@ pub const BROWSER_ACTIONS: &[(&str, &str)] = &[
     ("write_file", "file_name,content"),
     ("replace_file", "file_name,old_str,new_str"),
     ("element_bounds", "index"),
-    ("viewport_size", ""),
+    ("viewport_size", "width?,height?"),
     ("mouse_move", "x,y"),
     ("mouse_click", "x,y,button,clicks"),
     ("mouse_down", "x,y,button"),
@@ -107,7 +108,7 @@ pub const BROWSER_ACTIONS: &[(&str, &str)] = &[
 /// Each endpoint in tool wording: (tool action, its params, what it does).
 pub const ENDPOINTS: &[(&str, &str, &str)] = &[
     ("state", "lite?", "url/title/indexed DOM ([index] targets for click/input, cross-origin frames included), memory_keys, loop + visual signals; lite:1 = fast visible-element boxes of the main frame"),
-    ("shot", "clip?,clip_index?,scale?,marks?,fresh?,quality?", "screenshot (shown to you) -> {path, visual, frame}; marks:1 draws [index] labels"),
+    ("shot", "clip?,clip_index?,scale?,marks?,fresh?,quality?,at?", "screenshot (shown to you) -> {path, visual, frame}; marks:1 draws [index] labels; at: the moment of a moving page, seconds after opening, or now"),
     ("decode", "clip?,clip_index?", "QR/barcode/datamatrix decode of the viewport or a region"),
     ("diff", "shot_a,shot_b,threshold?,min_area?", "changed regions between two screenshots + a heatmap image"),
     ("align", "img_a,img_b,y0?,x_min?,x_max?", "x offset where image B best matches inside image A (slider/jigsaw)"),
@@ -119,8 +120,6 @@ pub const ENDPOINTS: &[(&str, &str, &str)] = &[
     ("downloads", "", "files the browser downloaded, with paths"),
     ("console", "", "console output and uncaught exceptions from the page"),
     ("fetch", "url", "GET a URL with the session cookies; the tab never moves"),
-    ("stream", "op,...", "low-latency ops on the live frame (see stream ops)"),
-    ("screencast", "", "WebSocket-only live view for a dashboard (not for agents)"),
     ("memory", "key?, value|append|delete", "persisted JSON store that survives restarts; reads without value/append/delete"),
     ("history", "n?", "your last actions + the repetition (loop) signal"),
     ("handoff", "to,co?,remove?", "transfer ownership, or admit/revoke a co-driver"),
@@ -173,6 +172,18 @@ pub struct Hub {
     beat: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// What the net package's provenance hook reported during the current call.
     provenance: Arc<Mutex<Vec<Provenance>>>,
+    /// Clients that know their page rests between two calls.
+    told_of_rest: Mutex<std::collections::HashSet<String>>,
+    /// Where every client has cookies of its own.
+    apart: Option<Mutex<Places>>,
+}
+
+/// Client id -> (browser pid, its place there; `None` for the browser's own).
+#[derive(Default)]
+struct Places {
+    of: HashMap<String, (u32, Option<String>)>,
+    /// The browser whose own place was given away.
+    given: Option<u32>,
 }
 
 static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
@@ -192,6 +203,89 @@ pub fn hub() -> Arc<Hub> {
         Hub::new(state)
     })
     .clone()
+}
+
+/// The browser of the helpers that only look: apart from the main one, with
+/// a profile of its own that is signed in nowhere. Whatever they click or
+/// type there is not in the person's name. Opened when the first of them
+/// needs it, closed when the last is done.
+static ASIDE: OnceLock<Arc<Hub>> = OnceLock::new();
+
+fn aside() -> Arc<Hub> {
+    ASIDE
+        .get_or_init(|| {
+            crate::browser::host::on_capture(crate::security::browser_capture);
+            let state = DaemonState::new(Browser::new(signed_out(crate::browser::LaunchConfig::from_env())));
+            wire(&state.ext::<Wiring>());
+            Hub::apart(Daemon::new(state))
+        })
+        .clone()
+}
+
+/// `config` for a browser that shares nothing with the person's.
+fn signed_out(config: crate::browser::LaunchConfig) -> crate::browser::LaunchConfig {
+    let mut own = crate::browser::LaunchConfig {
+        profile: crate::browser::ProfileMode::Fresh,
+        headless: config.headless.or(Some(true)),
+        further: true,
+        data_dir: config.data_dir.join("helpers"),
+        ..config
+    };
+    own.extra_args.retain(|a| !a.starts_with("--user-data-dir") && !a.starts_with("--profile-directory"));
+    own
+}
+
+/// A browser that only draws files for Read.
+pub(crate) fn for_drawing() -> crate::browser::LaunchConfig {
+    let config = crate::browser::LaunchConfig::from_env();
+    let data_dir = config.data_dir.join("pages");
+    crate::browser::LaunchConfig { headless: Some(true), extensions: false, data_dir, further: true, ..signed_out(config) }
+}
+
+/// A browser that is open already, the helpers' first.
+pub(crate) fn one_open() -> Option<Arc<crate::browser::BrowserInstance>> {
+    [ASIDE.get(), HUB.get()].into_iter().flatten().filter_map(|h| h.state().instance()).find(|i| i.is_alive())
+}
+
+/// The hub this session's calls go to.
+fn hub_of(session_id: &str) -> Arc<Hub> {
+    if crate::permissions::is_looker(session_id) { aside() } else { hub() }
+}
+
+/// [`hub_of`], where it is there already.
+fn open_hub(session_id: &str) -> Option<&'static Arc<Hub>> {
+    if crate::permissions::is_looker(session_id) { ASIDE.get() } else { HUB.get() }
+}
+
+/// The folder the browser's logins are kept in.
+pub fn logins_dir() -> PathBuf {
+    crate::browser::host::config_dir().join("browser")
+}
+
+/// With a person at the terminal the browser keeps its logins from one
+/// session to the next, unless they turned that off.
+pub fn keep_logins(config: Option<&Value>) {
+    let asked = std::env::var("MECCHA_BROWSER_KEEP_LOGINS").ok().filter(|v| !v.trim().is_empty());
+    if logins_wanted(asked.as_deref(), config) {
+        crate::browser::kept::keep_logins_in(Some(logins_dir()));
+    }
+}
+
+fn logins_wanted(env: Option<&str>, config: Option<&Value>) -> bool {
+    match env {
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
+        None => config.and_then(|c| c["keep_logins"].as_bool()).unwrap_or(true),
+    }
+}
+
+/// Close the browser if one is open; the next call opens a new one.
+pub async fn close() {
+    if HUB.get().is_some() {
+        let _ = Browser::global().shutdown().await;
+    }
+    if let Some(hub) = ASIDE.get() {
+        let _ = hub.state().browser.shutdown().await;
+    }
 }
 
 /// Use `hub` as the process-wide hub (before the first Browser call);
@@ -218,7 +312,44 @@ impl Hub {
             turn: tokio::sync::Mutex::new(()),
             beat: Mutex::new(None),
             provenance,
+            told_of_rest: Mutex::default(),
+            apart: None,
         })
+    }
+
+    /// [`Hub::with_daemon`] whose clients know nothing of each other.
+    fn apart(daemon: Daemon) -> Arc<Hub> {
+        let mut hub = Self::with_daemon(daemon);
+        if let Some(hub) = Arc::get_mut(&mut hub) {
+            hub.apart = Some(Mutex::default());
+        }
+        hub
+    }
+
+    /// The place of this client in the browser, made when there is none.
+    async fn place_of(&self, inst: &crate::browser::BrowserInstance, client: &str) -> crate::browser::Result<Option<String>> {
+        let Some(places) = &self.apart else { return Ok(None) };
+        let known = places.lock().unwrap().of.get(client).filter(|(pid, _)| *pid == inst.pid()).map(|(_, p)| p.clone());
+        if let Some(place) = known {
+            return Ok(place);
+        }
+        // Where an older Chrome runs its extensions only in its own place, the
+        // first client has that one, and nobody after it.
+        let own = !inst.extensions_everywhere().await && places.lock().unwrap().given.replace(inst.pid()) != Some(inst.pid());
+        let place = if own { None } else { Some(inst.new_place().await?) };
+        places.lock().unwrap().of.insert(client.to_string(), (inst.pid(), place.clone()));
+        Ok(place)
+    }
+
+    /// Until this machine has room for the helpers' browser, where none is
+    /// open; after a while, why there is still none.
+    async fn room(&self) -> Result<(), String> {
+        crate::browser::launch::once_there_is_room(ROOM_WAIT, || async {
+            let open = self.apart.is_none() || self.state().instance().is_some_and(|i| i.is_alive());
+            if open { Ok(()) } else { crate::browser::launch::room_for_another() }
+        })
+        .await
+        .map_err(|why| format!("Waiting for room for a browser: {why}. There is room once another one closes: call Browser again to go on waiting. Meanwhile WebFetch reads pages without a browser."))
     }
 
     pub fn state(&self) -> &Arc<DaemonState> {
@@ -250,6 +381,11 @@ impl Hub {
         if old.as_ref().is_some_and(|i| i.is_alive()) {
             return Ok(None);
         }
+        // One that is closing says how it ended a moment after it stops
+        // answering (Windows takes a second); the new start would kill it.
+        if let Some(old) = old.as_ref().filter(|i| i.exit_status().is_none()) {
+            let _ = tokio::time::timeout(Duration::from_secs(3), old.wait_exit()).await;
+        }
         // The new one is as visible as the old, and belongs to whom it did.
         let body = old.as_ref().map_or_else(|| json!({}), |i| json!({"force": true, "headless": i.headless()}));
         let owner = self.state().owner.lock().unwrap().owner.clone().filter(|o| old.is_some() && o.starts_with("meccha-"));
@@ -261,7 +397,7 @@ impl Hub {
         self.after_start();
         Ok(old.map(|i| {
             // Chrome ends well when its last window is closed.
-            let closed = i.exit_status().is_none_or(|s| s.ends_with("exit status: 0"));
+            let closed = i.exit_status().is_none_or(|s| s.ends_with("exit status: 0") || s.ends_with("exit code: 0"));
             let why = if closed { "the window was closed" } else { "the browser stopped by itself" };
             let lost = if i.profile_is_temporary() { "; its pages and logins are gone" } else { "; its pages are gone" };
             format!("{REOPENED}{why} · opened a new one{lost}")
@@ -347,7 +483,11 @@ impl Hub {
             self.set_tab(&client.id, t);
             return Ok(());
         }
-        match inst.new_page(None).await {
+        let opened = match self.place_of(&inst, &client.id).await {
+            Ok(place) => inst.new_page_in(place.as_deref(), None).await,
+            Err(e) => Err(e),
+        };
+        match opened {
             Ok(page) => {
                 let t = page.target_id().to_string();
                 // A tab the engine opened: browser-use's TabCreatedEvent.
@@ -368,13 +508,32 @@ impl Hub {
     /// [`Hub::call`] for an agent that may open the local files `files` lets
     /// it.
     pub(crate) async fn call_with(self: &Arc<Self>, client: &Client, input: &Value, files: Option<net::files::MayOpen>) -> Reply {
-        let call = match parse_call(input) {
+        let mut reply = self.call_read(client, input, files).await;
+        for guess in guesses(input) {
+            reply.output.push_str(&format!("\n{guess}"));
+        }
+        reply
+    }
+
+    async fn call_read(self: &Arc<Self>, client: &Client, input: &Value, files: Option<net::files::MayOpen>) -> Reply {
+        let mut call = match parse_call(input) {
             Ok(c) => c,
             Err(e) => return Reply::error(e),
         };
+        // The same wish by its other name: all that `shot` knows of a page
+        // is told whoever asks for a picture. (With a file name it is saved
+        // there; between timed steps nothing may come in between.)
+        if call.action == "screenshot" && call.params.get("file_name").is_none_or(Value::is_null) {
+            call.action = "shot".into();
+        }
         if call.action == "help" {
             let about = ["about", "topic", "name", "action"].iter().find_map(|k| call.params.get(*k).and_then(Value::as_str)).unwrap_or("");
             return Reply::text(help(registry(self.state()).as_ref(), about));
+        }
+        if !NO_SESSION_NEEDED.contains(&call.action.as_str()) {
+            if let Err(waiting) = self.room().await {
+                return Reply::error(waiting);
+            }
         }
         let _turn = self.turn.lock().await;
         if let Some(may) = files {
@@ -397,6 +556,7 @@ impl Hub {
                 return Reply::from_response(&r);
             }
         }
+        let stood = if leaves_asleep(&call) { None } else { meccha_browser::capture::rest::wake(self.state()).await };
         let mut reply = if reopened.is_some() && !starts_afresh(&call) {
             Reply { is_error: true, ..Reply::text(json!({"ok": false, "error": "the page this was for is gone; nothing done"}).to_string()) }
         } else {
@@ -407,6 +567,15 @@ impl Hub {
         if let Some(inst) = self.state().instance() {
             told.extend(crate::pilot::watch::answered_dialogs(self.state(), &inst));
         }
+        if let Some(seconds) = stood.filter(|s| *s >= 1.0) {
+            if self.told_of_rest.lock().unwrap().insert(client.id.clone()) {
+                told.push(format!("(this page draws by itself; between two calls it rests, and stood still for {seconds:.0} s until now: `wait` lets it run)"));
+            }
+        }
+        if call.action != "stop" {
+            // Who asked for the console has them.
+            told.extend(net::errors::since(self.state()).await.filter(|_| call.action != "console"));
+        }
         if !told.is_empty() {
             // After the line that answers, before what the page says.
             let answer = if reply.output.starts_with("HTTP ") { reply.output.find('\n').map_or(0, |i| i + 1) } else { 0 };
@@ -414,6 +583,7 @@ impl Hub {
             reply.output.insert_str(at, &format!("\n{}", told.join("\n")));
         }
         reply.provenance = std::mem::take(&mut *self.provenance.lock().unwrap());
+        meccha_browser::capture::rest::rest(self.state()).await;
         reply
     }
 
@@ -427,10 +597,8 @@ impl Hub {
             self.keep_tab(&client.id);
             return reply;
         }
-        let resp = match call.action.as_str() {
-            "stream" => self.stream_op(&speaker, call).await,
-            _ => self.send(call.request(&speaker)).await,
-        };
+        crate::pilot::passes(self.state(), call);
+        let resp = self.send(call.request(&speaker)).await;
         if call.action == "start" && resp.status == 200 {
             self.after_start();
             if let (Some(t), Some(inst)) = (self.tab_of(&client.id), self.state().instance()) {
@@ -509,22 +677,6 @@ impl Hub {
         }
     }
 
-    /// `stream` in-process: the stream package's op handler behind the
-    /// owner lock, else whatever GET /stream answers.
-    async fn stream_op(&self, client: &str, call: &Call) -> Response {
-        let probe = Request::get("/stream").with_client(client);
-        if let Some(refused) = owner_lock_middleware(self.state(), &probe) {
-            return refused;
-        }
-        match self.state().ext::<Wiring>().stream_op() {
-            Some(op) => {
-                let reply = op(self.state().clone(), client.to_string(), Value::Object(call.params.clone())).await;
-                Response::ok(reply)
-            }
-            None => self.send(call.request(client)).await,
-        }
-    }
-
     /// A subagent finished: close its tab and revoke its co-driver seat.
     pub async fn release(&self, client_id: &str) {
         let _turn = self.turn.lock().await;
@@ -542,11 +694,28 @@ impl Hub {
                 }
             }
         }
+        let place = self.apart.as_ref().and_then(|p| p.lock().unwrap().of.remove(client_id));
+        if let (Some((pid, Some(place))), Some(inst)) = (place, self.state().instance()) {
+            if inst.pid() == pid && inst.is_alive() {
+                inst.close_place(&place).await;
+            }
+        }
         let is_co = self.state().owner.lock().unwrap().co_drivers.contains(client_id);
         if let (true, Some(owner)) = (is_co, owner) {
             let _ = self
                 .send(Request::post("/handoff", json!({"to": client_id, "co": true, "remove": true})).with_client(&owner))
                 .await;
+        }
+    }
+
+    /// Close the browser when no helper has a seat in it any more.
+    async fn close_if_unused(self: &Arc<Self>) {
+        let owner = {
+            let o = self.state().owner.lock().unwrap();
+            o.owner.clone().filter(|_| o.co_drivers.is_empty())
+        };
+        if let (Some(owner), Some(_)) = (owner, self.state().instance()) {
+            let _ = self.call(&Client { id: owner.clone(), owner }, &json!({"action": "stop"})).await;
         }
     }
 
@@ -556,10 +725,16 @@ impl Hub {
     }
 }
 
+/// How long one call waits for memory before it says so.
+pub(super) const ROOM_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+
+/// How long the helpers' browser waits for the next of them.
+const STAYS_OPEN: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// An agent session ended (finished, stopped or interrupted): release its
 /// tab. A no-op for agents that never used the browser.
 pub fn release_client(session_id: &str) {
-    let Some(hub) = HUB.get().cloned() else {
+    let Some(hub) = open_hub(session_id).cloned() else {
         return;
     };
     let id = client_id_for(session_id);
@@ -567,7 +742,14 @@ pub fn release_client(session_id: &str) {
         return;
     }
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
-        rt.spawn(async move { hub.release(&id).await });
+        let looker = crate::permissions::is_looker(session_id);
+        rt.spawn(async move {
+            hub.release(&id).await;
+            if looker {
+                tokio::time::sleep(STAYS_OPEN).await;
+                hub.close_if_unused().await;
+            }
+        });
     }
 }
 
@@ -631,7 +813,7 @@ pub fn placed(session_id: &str, tool: &str, input: &Value) -> Value {
     let (true, Some(o)) = (tool == TOOL_NAME, out.as_object_mut()) else { return out };
     o.shift_remove(PAGE);
     if let Ok(call) = parse_call(input) {
-        let here = HUB.get().and_then(|h| h.address(&client_id_for(session_id)));
+        let here = open_hub(session_id).and_then(|h| h.address(&client_id_for(session_id)));
         let sites = sites_of(&call, here.as_deref().and_then(site_of));
         if !sites.is_empty() {
             o.insert(PAGE.into(), json!({"sites": sites}));
@@ -683,9 +865,20 @@ pub fn on_page(batch: &Value, step: &Value) -> Value {
 /// is typed into secret fields as dots: the call as people may see it.
 pub async fn shown(session_id: &str, tool: &str, input: &Value) -> Value {
     let out = placed(session_id, tool, input);
-    match HUB.get().filter(|_| tool == TOOL_NAME) {
+    match open_hub(session_id).filter(|_| tool == TOOL_NAME) {
         Some(hub) => hub.shown(&Client::for_session(session_id), out).await,
         None => out,
+    }
+}
+
+/// Whether a page at rest may stay so: it is left, only looked at, or not
+/// asked at all.
+fn leaves_asleep(call: &Call) -> bool {
+    match call.action.as_str() {
+        "shot" | "navigate" | "tabs" | "apis" | "downloads" | "console" | "history" | "memory" | "fetch" | "stop" => true,
+        "batch" => !call.params.get("film").is_some_and(|f| f != false)
+            && call.params.get("steps").and_then(Value::as_array).is_some_and(|s| s.iter().all(|s| parse_call(s).is_ok_and(|c| c.action != "batch" && leaves_asleep(&c)))),
+        _ => false,
     }
 }
 
@@ -717,6 +910,58 @@ pub struct Call {
 /// `{action, params?, timeout?}`; keys beside those are params too (a
 /// flattened call), and `params` may arrive as JSON text.
 pub fn parse_call(input: &Value) -> Result<Call, String> {
+    read_call(input).map(|(call, _)| call)
+}
+
+/// The lengths of `input` and its steps whose unit was guessed, as they were
+/// read: a wrong guess must be seen.
+fn guesses(input: &Value) -> Vec<String> {
+    let Ok((call, mut said)) = read_call(input) else { return Vec::new() };
+    for step in call.params.get("steps").and_then(Value::as_array).into_iter().flatten() {
+        for guess in guesses(step) {
+            if !said.contains(&guess) {
+                said.push(guess);
+            }
+        }
+    }
+    said
+}
+
+/// How long `action` is to last by the names others give it, in seconds:
+/// `ms` says its unit. `duration` does not, and is read as milliseconds only
+/// where seconds make no sense: then what was guessed is told.
+fn length(action: &str, params: &mut Map<String, Value>) -> Option<String> {
+    if params.contains_key("seconds") {
+        return None;
+    }
+    let number = |v: &Value| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok());
+    for name in ["ms", "milliseconds", "duration_ms", "time_ms"] {
+        if let Some(ms) = params.get(name).and_then(number) {
+            params.shift_remove(name);
+            params.insert("seconds".into(), json!(ms / 1000.0));
+            return None;
+        }
+    }
+    for name in ["secs", "sec"] {
+        if let Some(n) = params.get(name).and_then(number) {
+            params.shift_remove(name);
+            params.insert("seconds".into(), json!(n));
+            return None;
+        }
+    }
+    let far = if action == "wait" { 1000.0 } else { 100.0 };
+    for name in ["duration", "time", "timeout"] {
+        if let Some(n) = params.get(name).and_then(number) {
+            let given = params.shift_remove(name);
+            let s = if n >= far { n / 1000.0 } else { n };
+            params.insert("seconds".into(), given.filter(|g| s == n && g.is_number()).unwrap_or_else(|| json!(s)));
+            return Some(format!("({action}: {name} {n} was read as {s} s; seconds: {s} says it plainly)"));
+        }
+    }
+    None
+}
+
+fn read_call(input: &Value) -> Result<(Call, Vec<String>), String> {
     let obj = input.as_object().cloned().unwrap_or_default();
     let action = match obj.get("action") {
         Some(Value::String(a)) if !a.trim().is_empty() => a.trim().to_string(),
@@ -742,11 +987,16 @@ pub fn parse_call(input: &Value) -> Result<Call, String> {
         }
     }
     let action = usual_name(&action, &mut params);
-    Ok(Call {
-        action,
-        params,
-        timeout: input.get("timeout").filter(|v| !v.is_null()).cloned(),
-    })
+    // A wait is not cut off by a time limit: it is as long as that.
+    if let (true, Some(limit)) = (action == "wait", input.get("timeout").filter(|v| !v.is_null())) {
+        params.entry("timeout").or_insert_with(|| limit.clone());
+    }
+    let guess = if matches!(action.as_str(), "wait" | "key_hold" | "mouse_hold") { length(&action, &mut params) } else { None };
+    if action == "wait" {
+        params.shift_remove("timeout");
+    }
+    let timeout = input.get("timeout").filter(|v| !v.is_null()).cloned();
+    Ok((Call { action, params, timeout }, guess.into_iter().collect()))
 }
 
 /// Names other browser tools use for the same action, so a model that knows
@@ -791,16 +1041,22 @@ fn usual_name(action: &str, params: &mut Map<String, Value>) -> String {
             rename(params, "option", "text");
             rename(params, "value", "text");
         }
-        "wait" => {
-            rename(params, "text", "for");
-            rename(params, "time", "seconds");
-        }
+        "wait" => rename(params, "text", "for"),
         "js" | "evaluate" => {
+            rename(params, "text", "code");
             rename(params, "script", "code");
             rename(params, "js", "code");
             rename(params, "expression", "code");
         }
         _ => {}
+    }
+    // One key, whichever way it is written; several are not one.
+    if matches!(known, "key_hold" | "key_down" | "key_up") {
+        if let Some(Value::Array(one)) = params.get("keys").filter(|k| k.as_array().is_some_and(|k| k.len() == 1)) {
+            let one = one[0].clone();
+            params.insert("keys".into(), one);
+        }
+        rename(params, "keys", "key");
     }
     if matches!(known, "click" | "input" | "select_dropdown" | "upload_file" | "mouse_move") && !params.contains_key("index") {
         rename(params, "element", "target");
@@ -934,10 +1190,11 @@ impl Reply {
             image: None,
         };
         if let Some(p) = self.image_path {
-            match image_block(&p) {
-                Ok(block) => {
+            match read_image(&p).map(|(bytes, kind, w, h)| super::picture::shot(&bytes, kind, p.display().to_string(), w, h)) {
+                Ok((block, note)) => {
                     out.output.push_str("\n\n");
                     out.output.push_str(IMAGE_ATTACHED);
+                    out.output.push_str(&note);
                     out.image = Some(block);
                 }
                 Err(why) => out.output.push_str(&format!("\n\n({why})")),
@@ -978,7 +1235,7 @@ fn is_image_name(p: &str) -> bool {
 /// /abs/screenshot_1.png`).
 fn paths_in_text(text: &str) -> Vec<String> {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| regex::Regex::new(r#"(?i)(/[^\s'"]+\.(?:png|jpe?g|webp|gif))\b"#).unwrap());
+    let re = RE.get_or_init(|| regex::Regex::new(if cfg!(windows) { r#"(?i)\b([a-z]:[\\/][^:'"\n]+?\.(?:png|jpe?g|webp|gif))\b"# } else { r#"(?i)(/[^\s'"]+\.(?:png|jpe?g|webp|gif))\b"# }).unwrap());
     re.captures_iter(text).map(|c| c[1].to_string()).collect()
 }
 
@@ -1013,6 +1270,10 @@ pub fn image_path_in(v: &Value) -> Option<PathBuf> {
 
 /// The picture block for `path`, or why it was not attached.
 pub fn image_block(path: &Path) -> Result<crate::provider::Block, String> {
+    read_image(path).map(|(bytes, media_type, width, height)| super::picture::block(&bytes, media_type, path.display().to_string(), width, height))
+}
+
+fn read_image(path: &Path) -> Result<(Vec<u8>, &'static str, u32, u32), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
     let (media_type, width, height) = crate::tools::fs_tools::image_info(&bytes)
         .ok_or_else(|| format!("{} is not a PNG/JPEG/GIF/WebP image", path.display()))?;
@@ -1023,7 +1284,7 @@ pub fn image_block(path: &Path) -> Result<crate::provider::Block, String> {
             bytes.len()
         ));
     }
-    Ok(super::picture::block(&bytes, media_type, path.display().to_string(), width, height))
+    Ok((bytes, media_type, width, height))
 }
 
 // ---------------------------------------------------------------------------
@@ -1035,7 +1296,7 @@ pub fn browser_tool<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a,
 }
 
 async fn browser_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
-    let hub = hub();
+    let hub = hub_of(&ctx.session_id);
     {
         let ctl = hub.state().ext::<ControlState>();
         let mut dir = ctl.project_dir.lock().unwrap();
@@ -1045,7 +1306,8 @@ async fn browser_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             crate::browser::control::link_packages(hub.state());
         }
     }
-    let reply = hub.call_with(&Client::for_session(&ctx.session_id), input, Some(openable(ctx))).await;
+    let client = Client::for_session(&ctx.session_id);
+    let reply = super::so_far::watched(ctx, hub.call_with(&client, input, Some(openable(ctx)))).await;
     note_provenance(ctx, input, &reply);
     reply.into_outcome()
 }
@@ -1053,7 +1315,7 @@ async fn browser_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
 /// The local files the browser opens for this agent: those in its working
 /// folder and in the scratch folder that it may read without asking.
 fn openable(ctx: &ToolContext) -> net::files::MayOpen {
-    let roots: Vec<PathBuf> = [Some(ctx.cwd.as_path()), crate::permissions::scratch_dir()].into_iter().flatten().filter_map(|d| d.canonicalize().ok()).collect();
+    let roots: Vec<PathBuf> = [Some(ctx.cwd.as_path()), crate::permissions::scratch_dir()].into_iter().flatten().filter_map(|d| meccha_sys::path::canonicalize(&d).ok()).collect();
     let permissions = ctx.permissions.clone();
     Arc::new(move |path| {
         roots.iter().any(|r| path.starts_with(r)) && matches!(permissions.check("Read", &json!({"file_path": path})), crate::permissions::Decision::Allow)
@@ -1112,11 +1374,11 @@ fn sig((name, params): &(String, String)) -> String {
 }
 
 /// The tool description: how to use it in a few lines, then every endpoint,
-/// action and stream op by name. It goes out with every request, so it
+/// and action by name. It goes out with every request, so it
 /// stays small; `help` has the rest.
 pub fn description(reg: &dyn ActionRegistry) -> String {
     let mut d = String::from(
-        "Drive a real Chrome. navigate{url} shows the page as it now is, in text: [index] per control, grids as rows. That is all you \
+        "Drive a real Chrome on any site. navigate{url} shows the page as it now is, in text: [index] per control, grids as rows. That is all you \
          need to decide; its source is for debugging it. Act by index, or target: a description: click{target:\"Save\"}, \
          input{target,text}, fill{fields:{Email:\"a@b.c\",Country:\"Peru\",Terms:true},submit}. send_keys{keys:\"Enter\"} is the \
          keyboard: Tab, ArrowDown, Control+a, several apart by spaces. Each action, a key too, replies with how what changed now \
@@ -1128,7 +1390,6 @@ pub fn description(reg: &dyn ActionRegistry) -> String {
     let mut names: Vec<String> = OWN.iter().map(|(name, _, _)| name.to_string()).collect();
     names.extend(action_signatures(reg).into_iter().map(|(name, _)| name));
     d.push_str(&format!("\nActions: {}", names.join(" ")));
-    d.push_str(&format!("\nstream ops: {}", STREAM_OPS.join(" ")));
     d
 }
 
@@ -1139,7 +1400,7 @@ pub fn help(reg: &dyn ActionRegistry, about: &str) -> String {
         "" => GUIDE.trim_end().to_string(),
         "all" => help_text(reg),
         _ => help_about(reg, &about).unwrap_or_else(|| {
-            format!("no action, endpoint, stream op or section is called {about:?}.\n\n{}", GUIDE.trim_end())
+            format!("no action, endpoint or section is called {about:?}.\n\n{}", GUIDE.trim_end())
         }),
     }
 }
@@ -1170,9 +1431,6 @@ fn help_about(reg: &dyn ActionRegistry, about: &str) -> Option<String> {
     if let Some(doc) = action_docs(reg).get(about) {
         let params: Vec<&str> = doc["params"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
         out.push_str(&format!("{about}{{{}}}: {}\n", params.join(","), doc["description"].as_str().unwrap_or("")));
-    }
-    if STREAM_OPS.contains(&about) {
-        out.push_str(&format!("stream{{op:\"{about}\"}}: {}\n", stream_op_doc(about)));
     }
     // A section named like an endpoint (`memory`) follows its signature.
     if let Some((_, text)) = sections().into_iter().find(|(n, _)| n == about) {
@@ -1226,10 +1484,6 @@ pub fn help_text(reg: &dyn ActionRegistry) -> String {
     for (name, params, what) in ENDPOINTS {
         let (method, path) = endpoint_of(name).unwrap_or(("POST", "/act"));
         out.push_str(&format!("- {name} ({method} {path}) {{{params}}}: {what}\n"));
-    }
-    out.push_str("\n# Stream ops\n");
-    for op in STREAM_OPS {
-        out.push_str(&format!("- {op}: {}\n", stream_op_doc(op)));
     }
     out
 }
@@ -1326,10 +1580,6 @@ pub(crate) fn looks_only(call: &Call) -> bool {
         | "find_elements" | "search_page" | "dropdown_options" | "wait" | "wait_for_visual_change" | "find" | "read"
         | "scroll" | "mouse_wheel" | "mouse_move" | "switch" => true,
         "memory" => !["value", "append", "delete"].iter().any(|k| call.params.contains_key(*k)),
-        "stream" => matches!(
-            call.params.get("op").and_then(Value::as_str),
-            Some("ping" | "frame" | "sample" | "region" | "motion" | "wait_change" | "wait_stable" | "probe_read")
-        ),
         // As good as what they run.
         "act" => call.params.get("action").is_some_and(Value::is_string) && inner(call).is_some_and(|c| c.action != "act" && looks_only(&c)),
         "batch" => match call.params.get("steps").and_then(Value::as_array) {
@@ -1342,8 +1592,20 @@ pub(crate) fn looks_only(call: &Call) -> bool {
     }
 }
 
+/// Whether the call, or a step of it, gives a file of the person's to a page.
+pub fn hands_over_a_file(input: &Value) -> bool {
+    fn gives(call: &Call) -> bool {
+        match call.action.as_str() {
+            "act" => inner(call).is_some_and(|c| c.action != "act" && gives(&c)),
+            "batch" | "play" => call.params.get("steps").and_then(Value::as_array).is_some_and(|steps| steps.iter().any(|s| parse_call(s).is_ok_and(|c| c.action != "batch" && gives(&c)))),
+            action => action == "upload_file",
+        }
+    }
+    parse_call(input).is_ok_and(|c| gives(&c))
+}
+
 /// The action `act {action, params}` runs.
-fn inner(call: &Call) -> Option<Call> {
+pub(crate) fn inner(call: &Call) -> Option<Call> {
     let params = call.params.get("params").cloned().unwrap_or_else(|| json!({}));
     parse_call(&json!({"action": call.params.get("action")?, "params": params})).ok()
 }
@@ -1353,6 +1615,13 @@ mod tests {
     use super::*;
     use crate::browser::control::SimpleRegistry;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn logins_are_kept_unless_the_person_turned_it_off() {
+        assert!(logins_wanted(None, None) && logins_wanted(None, Some(&json!({"headless": true}))));
+        assert!(!logins_wanted(None, Some(&json!({"keep_logins": false}))));
+        assert!(!logins_wanted(Some("0"), None) && logins_wanted(Some("1"), Some(&json!({"keep_logins": false}))));
+    }
 
     #[test]
     fn identity_follows_the_session_tree() {
@@ -1427,9 +1696,6 @@ mod tests {
         for (e, _, _) in ENDPOINTS {
             assert!(word(&d, e), "description misses {e}");
         }
-        for op in STREAM_OPS {
-            assert!(word(&d, op) && word(&h, op), "{op}");
-        }
         assert!(d.len() < 1500, "description is {} chars", d.len());
     }
 
@@ -1447,9 +1713,9 @@ mod tests {
         }
         let all = help(reg.as_ref(), "all");
         assert!(all.contains(BROWSE_CONTRACT.trim_end()) && all.contains("# Action docs") && all.contains("# Endpoints"));
-        for n in reg.names().iter().map(String::as_str).chain(ENDPOINTS.iter().map(|e| e.0)).chain(OWN.iter().map(|o| o.0)).chain(STREAM_OPS.iter().copied()) {
+        for n in reg.names().iter().map(String::as_str).chain(ENDPOINTS.iter().map(|e| e.0)).chain(OWN.iter().map(|o| o.0)) {
             let one = help(reg.as_ref(), n);
-            assert!(one.starts_with(n) || one.starts_with("stream{op"), "{n}: {one}");
+            assert!(one.starts_with(n), "{n}: {one}");
             assert!(one.len() < all.len() / 2, "{n} takes {} chars", one.len());
         }
         // Every section by name, and each line of the contract in one of them.
@@ -1458,7 +1724,7 @@ mod tests {
         for l in BROWSE_CONTRACT.lines().filter(|l| !l.trim().is_empty()) {
             assert!(parts.iter().any(|p| p.contains(l.trim())), "{l}");
         }
-        assert!(help(reg.as_ref(), "frobnicate").contains("no action, endpoint, stream op or section"));
+        assert!(help(reg.as_ref(), "frobnicate").contains("no action, endpoint or section"));
         assert!(description(reg.as_ref()).len() < 1500);
     }
 
@@ -1638,8 +1904,6 @@ mod tests {
         assert!(is_read_only(&json!({"action": "memory", "params": {"key": "k"}})));
         assert!(!is_read_only(&json!({"action": "memory", "params": {"key": "k", "value": 1}})));
         assert!(!is_read_only(&json!({"action": "click", "index": 1})));
-        assert!(is_read_only(&json!({"action": "stream", "params": {"op": "frame"}})));
-        assert!(!is_read_only(&json!({"action": "stream", "params": {"op": "act"}})));
         // Several looks are a look; one act among them is not.
         assert!(is_read_only(&json!({"action": "batch", "steps": [{"action": "scroll"}, {"action": "act", "params": {"action": "find_text", "params": {"text": "x"}}}]})));
         assert!(!is_read_only(&json!({"action": "batch", "steps": [{"action": "scroll"}, {"action": "click", "index": 1}]})));
@@ -1729,6 +1993,103 @@ mod tests {
         // The net package wrote the default HAR inside the kill.
         let har = out_json(&r)["har"].as_str().unwrap_or_default().to_string();
         assert!(!har.is_empty() && Path::new(&har).exists(), "HAR {har:?}: {}", r.output);
+    }
+
+    // A helper that only looks has a browser of its own: what the main
+    // session is signed in to, it is not, and it may click where it likes.
+    // On one thread, so that the memory it pretends is no other test's.
+    #[tokio::test]
+    async fn a_helper_that_only_looks_is_signed_in_nowhere() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Some(chrome) = chrome() else { return };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let site = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16_384];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let asked = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let known = asked.to_lowercase().contains("cookie: who=ann");
+                    let cookie = if asked.starts_with("GET /login") { "Set-Cookie: who=ann; Max-Age=9999; Path=/\r\n" } else { "" };
+                    let drawing = "<canvas></canvas><script>let n = 0; (function draw() { n++; requestAnimationFrame(draw) })(); setTimeout(() => { throw new Error('only on this page') }, 50)</script>";
+                    let body = format!(
+                        "{}<h1>{}</h1><button onclick=\"this.textContent='Shown'\">Show more</button>",
+                        if asked.starts_with("GET /draws") { drawing } else { "" },
+                        if known { "Signed in as Ann" } else { "Please sign in" }
+                    );
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = sock.write_all(format!("{head}{body}").as_bytes()).await;
+                });
+            }
+        });
+        let data = tempfile::tempdir().unwrap();
+        // The person's browser keeps its logins.
+        let mut theirs = config(&chrome, data.path());
+        theirs.profile = crate::browser::ProfileMode::Persistent(data.path().join("logins"));
+        let own = signed_out(theirs.clone());
+        assert!(own.data_dir != theirs.data_dir && own.profile == crate::browser::ProfileMode::Fresh);
+        let main_hub = Hub::with_daemon(testkit::daemon(theirs, ProfileNaming::Process));
+        assert!(ASIDE.set(Hub::apart(testkit::daemon(own, ProfileNaming::Process))).is_ok());
+        let main = Client::for_session("signedin");
+        let go = |path: &str| json!({"action": "navigate", "params": {"url": format!("{site}{path}")}});
+        main_hub.call(&main, &go("/login")).await;
+        let r = main_hub.call(&main, &go("/")).await;
+        assert!(r.output.contains("Signed in as Ann"), "{}", r.output);
+
+        let mut ctx = crate::tools::tests::test_context(data.path());
+        ctx.session_id = "signedin-sub-1-look".into();
+        crate::permissions::note_looker(&ctx.session_id);
+        let r = browser_tool(&ctx, &go("/")).await;
+        assert!(!r.is_error && r.output.contains("Please sign in") && !r.output.contains("Ann"), "{}", r.output);
+        let r = browser_tool(&ctx, &json!({"action": "click", "params": {"target": "Show more"}})).await;
+        assert!(!r.is_error && r.output.contains("Shown"), "{}", r.output);
+        // With no memory left a second one gets a page all the same, and
+        // neither knows what the other is signed in to.
+        let little = crate::browser::launch::pretend_memory(100 << 20);
+        let mut other = crate::tools::tests::test_context(data.path());
+        other.session_id = "signedin-sub-2-look".into();
+        crate::permissions::note_looker(&other.session_id);
+        let r = browser_tool(&other, &go("/login")).await;
+        assert!(!r.is_error, "{}", r.output);
+        for (who, sees) in [(&other, "Signed in as Ann"), (&ctx, "Please sign in"), (&other, "Signed in as Ann")] {
+            let r = browser_tool(who, &go("/")).await;
+            assert!(!r.is_error && r.output.contains(sees), "{sees}: {}", r.output);
+        }
+        // A tab it opens itself stays with it, and it sees no other's.
+        let r = browser_tool(&other, &json!({"action": "navigate", "params": {"url": format!("{site}/"), "new_tab": true}})).await;
+        assert!(!r.is_error && r.output.contains("Signed in as Ann"), "{}", r.output);
+        let r = browser_tool(&ctx, &json!({"action": "tabs"})).await;
+        assert!(!r.is_error && r.output.matches(&site).count() == 1, "{}", r.output);
+        // A page that draws by itself goes on from where it stood when the
+        // other has had a turn, and its errors are told to the one it is of.
+        let count = json!({"action": "evaluate", "params": {"code": "n"}});
+        let number = |r: &str| r.split(|c: char| !c.is_ascii_digit()).find_map(|n| n.parse::<u64>().ok()).unwrap_or(0);
+        browser_tool(&ctx, &go("/draws")).await;
+        let first = browser_tool(&ctx, &count).await.output;
+        let theirs = browser_tool(&other, &go("/")).await.output + &browser_tool(&other, &json!({"action": "wait", "params": {"seconds": 1}})).await.output;
+        assert!(!theirs.contains("only on this page"), "{theirs}");
+        let then = browser_tool(&ctx, &count).await.output;
+        assert!(number(&first) > 0 && number(&then) >= number(&first), "{first} / {then}");
+        ASIDE.get().unwrap().release(&client_id_for(&other.session_id)).await;
+        // The person's stays as it was, and the helpers' closes with the last.
+        let r = main_hub.call(&main, &go("/")).await;
+        assert!(r.output.contains("Signed in as Ann"), "{}", r.output);
+        let aside = ASIDE.get().unwrap();
+        aside.close_if_unused().await;
+        assert!(aside.state().instance().is_some(), "one still looks");
+        aside.release(&client_id_for(&ctx.session_id)).await;
+        aside.close_if_unused().await;
+        assert!(aside.state().instance().is_none());
+        // With none open it waits for room, and says so.
+        let r = browser_tool(&other, &go("/")).await;
+        assert!(r.is_error && r.output.contains("Waiting for room") && r.output.contains("WebFetch"), "{}", r.output);
+        drop(little);
+        let r = browser_tool(&other, &go("/")).await;
+        assert!(!r.is_error && r.output.contains("Please sign in"), "{}", r.output);
+        aside.release(&client_id_for(&other.session_id)).await;
+        aside.close_if_unused().await;
+        main_hub.call(&main, &json!({"action": "stop"})).await;
     }
 
     // The mock-provider integration: a model calls Browser navigate, state

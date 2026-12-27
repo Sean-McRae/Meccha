@@ -14,6 +14,8 @@ pub mod cache;
 pub mod chain;
 pub mod chunks;
 pub mod citations;
+pub mod exchange;
+pub mod lookup;
 pub mod html;
 #[cfg(test)]
 mod live_bench;
@@ -22,6 +24,7 @@ pub mod pictures;
 pub mod rank;
 pub mod registry;
 pub mod shell_fetch;
+pub mod sites;
 
 use serde_json::Value;
 
@@ -142,12 +145,6 @@ impl ResearchConfig {
         }
         cfg
     }
-}
-
-/// True for agent types meant for research (`researcher`, or any custom
-/// agent whose name says research). Such agents never sit queued.
-pub fn is_research_agent(name: &str) -> bool {
-    name.to_ascii_lowercase().contains("research")
 }
 
 /// The root session id of a (sub)agent session: subagent ids are
@@ -521,7 +518,6 @@ mod tests {
         let stem = key_file_stem("https://docs.rs/tokio");
         assert!(stem.starts_with("https-docs-rs-tokio-"), "{stem}");
         assert_eq!(session_root("s1-sub-3-abc123-sub-4-def"), "s1");
-        assert!(is_research_agent("researcher") && is_research_agent("deep-Research") && !is_research_agent("Explore"));
         assert_eq!(group_digits(1234567), "1,234,567");
     }
 }

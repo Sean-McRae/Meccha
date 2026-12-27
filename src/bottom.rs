@@ -46,11 +46,9 @@ fn stage() -> MutexGuard<'static, Stage> {
 
 // ── The window ──────────────────────────────────────────────────────────────
 
-fn window() -> Option<libc::winsize> {
-    [libc::STDOUT_FILENO, libc::STDERR_FILENO, libc::STDIN_FILENO].into_iter().find_map(|fd| {
-        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-        (unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 && ws.ws_row > 0).then_some(ws)
-    })
+fn window() -> Option<(usize, usize)> {
+    use meccha_sys::term::{size, Stream};
+    [Stream::Out, Stream::Err, Stream::In].into_iter().find_map(|stream| size(stream).filter(|(_, rows)| *rows > 0))
 }
 
 /// A terminal that only takes lines (`TERM=dumb`), or none at all: nothing
@@ -62,14 +60,14 @@ pub(crate) fn plain() -> bool {
 
 /// Terminal height in rows (24 when unknown).
 pub fn terminal_height() -> usize {
-    window().map_or(24, |ws| ws.ws_row as usize)
+    window().map_or(24, |(_, rows)| rows)
 }
 
 /// Terminal width in columns, asked of the kernel on every call: right after
 /// a resize, a remembered width would move the cursor by the wrong number of
 /// rows and strand old frames in scrollback.
 pub fn screen_cols() -> usize {
-    window().map_or_else(crate::theme::terminal_width, |ws| ws.ws_col as usize)
+    window().map_or_else(crate::theme::terminal_width, |(cols, _)| cols)
 }
 
 pub(crate) fn size() -> Size {
@@ -77,8 +75,12 @@ pub(crate) fn size() -> Size {
 }
 
 /// Quiet to wait for after the window changed, so that dragging its edge
-/// repaints once and not at every step.
-const RESIZE_QUIET: Duration = Duration::from_millis(80);
+/// repaints once and not at every step. A terminal that wraps the region's
+/// rows pushes the first of them into scrollback, where nothing can be taken
+/// back, and undoes that by itself when the window grows again: as long as
+/// nothing is written in between. Every repaint on the way leaves a copy
+/// behind, so this outlasts the pauses of a hand.
+const RESIZE_QUIET: Duration = Duration::from_millis(400);
 static RESIZED: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// The window has a new size (`SIGWINCH`).
@@ -90,6 +92,19 @@ pub fn resized() {
 
 fn resizing() -> Option<Instant> {
     *RESIZED.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The window changed a moment ago and may go on changing.
+pub(crate) fn unsettled() -> bool {
+    resizing().is_some_and(|at| at > Instant::now())
+}
+
+/// Write what waited for the window now: a dialog or the end of the program
+/// comes next.
+pub(crate) fn settle() {
+    if RESIZED.lock().unwrap_or_else(|p| p.into_inner()).take().is_some() && !dialog_active() && !DEFERRED.lock().unwrap().is_empty() {
+        flush_deferred_output();
+    }
 }
 
 // ── Who has the screen ──────────────────────────────────────────────────────
@@ -213,7 +228,7 @@ pub fn set_bottom_line(line: Option<String>) -> bool {
 
 /// Draw what changed in the region.
 pub fn draw() {
-    if plain() || dialog_active() || resizing().is_some_and(|at| at > Instant::now()) {
+    if plain() || dialog_active() || unsettled() {
         return;
     }
     let mut out = std::io::stdout().lock();
@@ -243,6 +258,9 @@ fn tick(now: Instant) -> Option<Instant> {
         *RESIZED.lock().unwrap_or_else(|p| p.into_inner()) = None;
         // Rows are laid out for a width: who made them makes them again.
         crate::composer::redraw();
+        if !dialog_active() {
+            flush_deferred_output();
+        }
     }
     draw();
     // `draw` has set the clock for the next frame.
@@ -250,12 +268,13 @@ fn tick(now: Instant) -> Option<Instant> {
 }
 
 /// Write text to stdout above the region, keeping the region intact. While
-/// a dialog is open the text is queued instead.
+/// a dialog is open or the window is being resized the text is queued
+/// instead.
 pub fn write_stdout(text: &str) {
     if text.is_empty() {
         return;
     }
-    if dialog_active() {
+    if dialog_active() || (!plain() && unsettled()) {
         DEFERRED.lock().unwrap().push_str(text);
         return;
     }
@@ -323,6 +342,7 @@ pub fn retract_rows(rows: usize) -> bool {
 /// Erase the region and forget what stood around the prompt. Dialogs call
 /// this before they draw; the prompt comes back when they are done.
 pub fn clear_bottom_line() {
+    settle();
     {
         let mut parts = PARTS.lock().unwrap_or_else(|p| p.into_inner());
         parts.above.clear();

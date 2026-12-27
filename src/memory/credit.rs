@@ -155,6 +155,8 @@ pub fn in_context(runtime: &Runtime, system_prompt: &str, messages: &[Message]) 
                 }
                 None => {}
             },
+            // Handed over at the start of its part of the work.
+            Block::Text { text } => skills.extend(crate::skill_text::opened_in(text).map(str::to_string)),
             _ => {}
         }
     }
@@ -209,12 +211,12 @@ pub fn settle(state: &crate::tools::AppState, runtime: &Runtime, session: &str, 
 
 pub(super) fn append(root: &Path, turn: &Turn) {
     if let Ok(line) = serde_json::to_string(turn) {
-        let _ = super::append_line(&root.join(FILE), &line);
+        let _ = super::append_line(&super::own::books(root).join(FILE), &line);
     }
 }
 
 pub fn turns(root: &Path) -> Vec<Turn> {
-    super::read(&root.join(FILE)).map(|t| t.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()).unwrap_or_default()
+    super::read(&super::own::books(root).join(FILE)).map(|t| t.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()).unwrap_or_default()
 }
 
 /// What followed an entry, and the project's other turns to compare with.
@@ -412,6 +414,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_turn_whose_checks_settle_is_credited_to_what_was_in_context_and_the_prompt_stays_the_same() {
+        if crate::bench::test_support::no_make() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path();
         std::fs::write(cwd.join("Makefile"), "test:\n\t@test -f ok\n").unwrap();

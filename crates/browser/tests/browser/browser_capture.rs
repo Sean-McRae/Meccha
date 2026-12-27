@@ -10,17 +10,15 @@
 use crate::chrome;
 use meccha_browser::capture::img::{self, Pixels, PngLevel};
 use meccha_browser::capture::{self, shot::ScreenshotAction, CaptureLinks};
-use meccha_browser::stream;
 use meccha_browser::traits::FakeIndex;
 use meccha_browser::{
-    Action, ActionCtx, Browser, DaemonState, EnhancedNode, FrameSource, IndexSource, LaunchConfig, Page,
+    Action, ActionCtx, Browser, DaemonState, EnhancedNode, IndexSource, LaunchConfig, Page,
     Request, Response, Router,
 };
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -154,12 +152,11 @@ impl Daemon {
         body
     }
 
-    fn link(&self, index: Option<Arc<dyn IndexSource>>, frames: Option<Arc<dyn FrameSource>>) {
+    fn link(&self, index: Option<Arc<dyn IndexSource>>) {
         capture::link(
             &self.state,
             CaptureLinks {
                 index,
-                frames,
                 resolver: None,
                 project_dir: None,
             },
@@ -311,61 +308,20 @@ async fn shot_reports_visual_stagnation() {
 }
 
 // ---------------------------------------------------------------------------
-// test_shot_frame_fed (and the screenshot action)
+// The screenshot action
 
 #[tokio::test]
-async fn shot_rides_the_live_frame_store() {
+async fn the_screenshot_action_writes_a_file_of_its_own_each_time() {
     let Some(chrome) = chrome() else { return };
     let d = Daemon::start(&chrome, BTreeMap::new()).await;
-    // The daemon's own frame store, over a real screencast.
-    let frames = stream::frame_source(&d.state);
-    d.link(None, Some(frames.clone()));
-
-    d.goto("animate.html").await;
-    let first = d.shot(&[]).await;
-    assert_eq!(first["frame"]["source"], "screencast", "{first}");
-    assert!(first["path"].as_str().unwrap().ends_with(".jpg"), "{first}");
-    let o = open(first["path"].as_str().unwrap());
-    assert_eq!((o.width, o.height), (1280, 800));
-    let asked = Instant::now();
-    let second = d.shot(&[]).await;
-    assert!(
-        second["frame"]["id"].as_u64() > first["frame"]["id"].as_u64(),
-        "{first} {second}"
-    );
-    assert_eq!(second["visual"]["changed_since_last_shot"], true);
-    // Pushed after the request (the age includes decoding it, however slow).
-    let age = second["frame"]["age_ms"].as_f64().unwrap();
-    assert!(age <= asked.elapsed().as_secs_f64() * 1000.0, "{second}");
-
-    // A change made just before the shot is in the picture.
-    d.goto("white.html").await;
-    d.shot(&[]).await;
-    d.js("document.body.style.background = '#ff0000'; 'ok'").await;
-    let s = d.shot(&[]).await;
-    let px = rgb_at(&open(s["path"].as_str().unwrap()).rgb(), 640, 400);
-    assert!(px[0] > 200 && px[1] < 60 && px[2] < 60, "{px:?}");
-    assert_eq!(s["visual"]["changed_since_last_shot"], true);
-
-    // fresh=1: a lossless direct capture; clips capture directly too.
+    // fresh=1 and a clip are without loss.
     d.goto("normal.html").await;
-    let s = d.shot(&[("fresh", "1")]).await;
-    assert!(
-        s["path"].as_str().unwrap().ends_with(".png") && s.get("frame").is_none(),
-        "{s}"
-    );
-    let o = open(s["path"].as_str().unwrap());
-    assert_eq!((o.width, o.height), (1280, 800));
-    d.goto("animate.html").await;
-    let s = d.shot(&[("clip", "0,0,50,50")]).await;
-    assert!(
-        s["path"].as_str().unwrap().ends_with(".png") && s.get("frame").is_none(),
-        "{s}"
-    );
-    let o = open(s["path"].as_str().unwrap());
-    assert_eq!((o.width, o.height), (50, 50));
-
-    // The screenshot action uses the frame store; a named .png is a real PNG.
+    for (q, size) in [(("fresh", "1"), (1280, 800)), (("clip", "0,0,50,50"), (50, 50))] {
+        let s = d.shot(&[q]).await;
+        assert!(s["path"].as_str().unwrap().ends_with(".png"), "{s}");
+        let o = open(s["path"].as_str().unwrap());
+        assert_eq!((o.width, o.height), size);
+    }
     d.goto("animate.html").await;
     let fs_dir = d.state.paths.file_system_data_dir();
     let ctx = ActionCtx {
@@ -373,14 +329,12 @@ async fn shot_rides_the_live_frame_store() {
         page: d.page.clone(),
         state: d.state.clone(),
         index: Arc::new(FakeIndex::default()),
-        frames: Some(frames.clone()),
         dispatch: None,
         available_file_paths: Vec::new(),
         file_system_dir: fs_dir.clone(),
     };
     let r = ScreenshotAction.run(&ctx, Map::new()).await.unwrap();
     let text = r.extracted_content.clone().unwrap();
-    assert!(text.contains("live frame"), "{text}");
     let path = text
         .split("Screenshot saved to ")
         .nth(1)
@@ -389,7 +343,7 @@ async fn shot_rides_the_live_frame_store() {
         .next()
         .unwrap();
     assert!(
-        Path::new(path).is_absolute() && path.ends_with(".jpg") && Path::new(path).exists(),
+        Path::new(path).is_absolute() && path.ends_with(".png") && Path::new(path).exists(),
         "{path}"
     );
     assert!(path.starts_with(d.state.paths.data_dir.to_str().unwrap()));
@@ -411,11 +365,6 @@ async fn shot_rides_the_live_frame_store() {
         open(fs_dir.join("before.png").to_str().unwrap()).format,
         img::Format::Png
     );
-    // No frame store: a direct PNG capture, no live note.
-    let ctx = ActionCtx { frames: None, ..ctx };
-    let r = ScreenshotAction.run(&ctx, Map::new()).await.unwrap();
-    let text = r.extracted_content.unwrap();
-    assert!(!text.contains("live frame") && text.ends_with(".png"), "{text}");
     d.stop().await;
 }
 
@@ -474,7 +423,7 @@ async fn shot_marks_match_cdp_boxes_and_offset_into_clips() {
     // would move everything after the capture.
     let ids = ["plain-btn", "target-btn", "disabled-btn", "aria-disabled-btn"];
     let (fake, boxes) = index_for(&d.page, &ids).await;
-    d.link(Some(Arc::new(fake)), None);
+    d.link(Some(Arc::new(fake)));
 
     let plain = d.shot(&[]).await;
     let plain_bytes = std::fs::read(plain["path"].as_str().unwrap()).unwrap();
@@ -989,4 +938,284 @@ async fn align_finds_known_offsets() {
         (body["y0"].clone(), body["x"].clone(), body["score"].clone()),
         (json!(0), json!(183), json!(65.29))
     );
+}
+
+// ---------------------------------------------------------------------------
+// The same moment of a page that moves by itself
+
+/// A page that never stands still: chance, a clock, a style that moves.
+fn restless(ink: &str, more: &str) -> String {
+    format!(
+        "<!doctype html><style>body{{margin:0;background:#123}}#m{{position:absolute;top:500px;width:60px;height:60px;background:#0af;animation:go 2s linear infinite}}\
+         @keyframes go{{to{{transform:translateX(900px)}}}}#lamp{{position:absolute;left:1000px;top:600px;width:40px;height:40px;background:{ink}}}</style>\
+         <canvas id=c width=1200 height=480></canvas><div id=m></div><div id=lamp></div><script>\
+         const x=c.getContext('2d'),p=[...Array(80)].map(()=>[Math.random()*1200,Math.random()*480,30+Math.random()*200]);let last=performance.now();\
+         function f(t){{const d=(t-last)/1000;last=t;x.fillStyle='#123';x.fillRect(0,0,1200,480);x.fillStyle='#fff';for(const q of p){{q[0]=(q[0]+q[2]*d)%1200;x.fillRect(q[0],q[1],9,9)}}\
+         x.font='30px sans-serif';x.fillText(new Date().toISOString(),20,40);requestAnimationFrame(f)}}requestAnimationFrame(f);{more}</script>"
+    )
+}
+
+/// The box of what differs between two pictures.
+fn apart(a: &str, b: &str) -> Option<[u32; 4]> {
+    let (a, b) = (open(a).rgb(), open(b).rgb());
+    assert_eq!((a.width, a.height), (b.width, b.height));
+    let mut found: Option<[u32; 4]> = None;
+    for y in 0..a.height {
+        for x in 0..a.width {
+            if rgb_at(&a, x, y).iter().zip(rgb_at(&b, x, y)).any(|(p, q)| p.abs_diff(q) > 12) {
+                let [x0, y0, x1, y1] = found.unwrap_or([x, y, x, y]);
+                found = Some([x0.min(x), y0.min(y), x1.max(x), y1.max(y)]);
+            }
+        }
+    }
+    found
+}
+
+fn path_in(body: &Value) -> &str {
+    body["path"].as_str().unwrap_or_else(|| panic!("{body}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moving_page_looked_at_again_shows_the_same_moment() {
+    let Some(chrome) = chrome() else { return };
+    let d = Daemon::start(&chrome, BTreeMap::new()).await;
+    let work = tempfile::tempdir().unwrap();
+    let file = work.path().join("index.html");
+    let url = format!("file://{}{}", if cfg!(windows) { "/" } else { "" }, meccha_sys::path::shown(&file));
+    let root = meccha_sys::path::canonicalize(work.path()).unwrap();
+    meccha_browser::net::files::allow(&d.state, Arc::new(move |p| p.starts_with(&root)));
+    let look = async |page: String, wait: u64, q: &[(&str, &str)]| {
+        std::fs::write(&file, page).unwrap();
+        d.page.navigate(&url).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+        d.shot(q).await
+    };
+    // The page itself, as it stands: nobody asked for a moment.
+    let now = look(restless("#c33", ""), 300, &[]).await;
+    assert!(now.get("at").is_none() && now["moves"].as_str().is_some_and(|s| s.contains("as it stands now")) && path_in(&now).contains("-moving"), "{now}");
+    assert!(now.get("canvas").is_none(), "{now}");
+    let coarse = look(restless("#c33", "c.style.width=c.width+'px';c.style.height=c.height+'px';c.width=600;"), 300, &[]).await;
+    assert!(coarse["canvas"].as_str().is_some_and(|s| s.contains("600×480 pixels, enlarged to 1200×480")), "{coarse}");
+    let first = look(restless("#c33", ""), 300, &[("at", "1.5")]).await;
+    assert!(first["at"].as_str().is_some_and(|s| s.contains("clock held")) && path_in(&first).contains("-at"), "{first}");
+    // Nothing was changed: nothing differs, however long the page ran.
+    let again = look(restless("#c33", ""), 900, &[("at", "1.5")]).await;
+    assert_eq!((apart(path_in(&first), path_in(&again)), &again["at"]), (None, &first["at"]));
+    // One thing was changed: that and nothing else differs.
+    let lamp = look(restless("#3c3", ""), 0, &[("at", "1.5")]).await;
+    let [x0, y0, x1, y1] = apart(path_in(&first), path_in(&lamp)).expect("a lamp of another colour");
+    assert!(x0 >= 998 && y0 >= 598 && x1 <= 1041 && y1 <= 641, "{x0} {y0} {x1} {y1}");
+    // Another moment for who asks for one, and the page itself.
+    let later = look(restless("#3c3", ""), 0, &[("at", "3")]).await;
+    assert!(later["at"].as_str().is_some_and(|s| s.starts_with("3 s")) && apart(path_in(&lamp), path_in(&later)).is_some(), "{later}");
+    let real = look(restless("#3c3", ""), 0, &[("at", "now")]).await;
+    assert!(real.get("at").is_none() && path_in(&real).contains("-moving"), "{real}");
+    // What keeps a time of its own cannot be held, and that is said.
+    let own = "const k=new Worker(URL.createObjectURL(new Blob(['setInterval(()=>postMessage(1),20)'])));k.onmessage=()=>{};";
+    let own = look(restless("#3c3", own), 300, &[("at", "1")]).await;
+    assert!(own.get("at").is_none() && own["moves"].as_str().is_some_and(|s| s.contains("by itself")) && own["not_at"].as_str().is_some_and(|s| s.contains("time of its own")) && path_in(&own).contains("-moving"), "{own}");
+    // Nor when it needs longer to start than the way to the moment takes.
+    let late = "const k=new Worker(URL.createObjectURL(new Blob(['const e=performance.now()+200;while(performance.now()<e);setInterval(()=>postMessage(1),20)'])));k.onmessage=()=>{};";
+    let late = look(restless("#3c3", late), 300, &[("at", "0.3")]).await;
+    assert!(late.get("at").is_none() && late.get("moves").is_some(), "{late}");
+    // A worker that says nothing by itself keeps no time.
+    let silent = "const k=new Worker(URL.createObjectURL(new Blob(['onmessage=()=>postMessage(1)'])));";
+    let silent = look(restless("#3c3", silent), 300, &[("at", "0.3")]).await;
+    assert!(silent["at"].as_str().is_some_and(|s| s.contains("clock held")), "{silent}");
+    // Neither is one that is too slow to say what it does: no moment, no number.
+    let slow = "(function g(){const e=performance.now()+5000;while(performance.now()<e);requestAnimationFrame(g)})()";
+    let slow = look(restless("#3c3", slow), 0, &[]).await;
+    assert!(slow.get("at").is_some() || slow.get("moves").is_some(), "{slow}");
+    // One that works until so much time has gone by does not wait for ever.
+    let slices = "(function g(){const e=performance.now()+8,d=Date.now()+8;while(performance.now()<e||Date.now()<d);requestAnimationFrame(g)})()";
+    let one = look(restless("#3c3", slices), 0, &[("at", "2")]).await;
+    let two = look(restless("#3c3", slices), 300, &[("at", "2")]).await;
+    assert!(one["at"].as_str().is_some_and(|s| s.starts_with("2 s")), "{one}");
+    assert_eq!(apart(path_in(&one), path_in(&two)), None);
+    // A page that stands still is taken as it always was.
+    std::fs::write(work.path().join("quiet.html"), "<!doctype html><h1>Quiet</h1>").unwrap();
+    d.page.navigate(&url.replace("index", "quiet")).await.unwrap();
+    let still = d.shot(&[]).await;
+    assert!(still.get("at").is_none() && still.get("moves").is_none(), "{still}");
+    d.stop().await;
+}
+
+// Read twice in a row a page that draws slowly stands still for both, and
+// then goes on by itself, also where nothing puts it to rest in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_page_read_twice_in_a_row_goes_on() {
+    use meccha_browser::capture::hold;
+    let Some(chrome) = chrome() else { return };
+    let slow = "<!doctype html><script>window.n=0;requestAnimationFrame(function f(){const e=performance.now()+400;while(performance.now()<e);n++;requestAnimationFrame(f)})</script>";
+    let d = Daemon::start(&chrome, BTreeMap::from([("slow.html".to_string(), slow.to_string())])).await;
+    d.page.navigate(&format!("{}/slow.html", d.base)).await.unwrap();
+    let mut first = None;
+    for _ in 0..20 {
+        first = hold::calm(&d.state, &d.page).await;
+        if first.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(130)).await;
+    }
+    first.expect("held for the first reading").ease().await;
+    hold::calm(&d.state, &d.page).await.expect("and for the second").ease().await;
+    let frames = async || d.page.evaluate("n").await.unwrap().as_i64().unwrap();
+    let before = frames().await;
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    let after = frames().await;
+    assert!(after - before >= 3, "{before} {after}");
+    d.stop().await;
+}
+
+// One held while it was read and then put to rest: however long that lasts,
+// for the page it did not happen, by either of its clocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_page_put_to_rest_keeps_its_time() {
+    use meccha_browser::capture::{hold, rest};
+    let Some(chrome) = chrome() else { return };
+    let slow = "<!doctype html><script>window.s=[0,0,0];let a=performance.now(),b=a;requestAnimationFrame(function f(t){\
+        s[0]++;s[1]=Math.max(s[1],t-a);a=t;const e=performance.now()+400;s[2]=Math.max(s[2],e-400-b);b=e;while(performance.now()<e);requestAnimationFrame(f)})</script>";
+    let d = Daemon::start(&chrome, BTreeMap::from([("slow.html".to_string(), slow.to_string())])).await;
+    d.page.navigate(&format!("{}/slow.html", d.base)).await.unwrap();
+    let mut held = None;
+    for _ in 0..20 {
+        held = hold::calm(&d.state, &d.page).await;
+        if held.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(130)).await;
+    }
+    held.expect("held while it is read").ease().await;
+    rest::rest(&d.state).await;
+    tokio::time::sleep(std::time::Duration::from_secs(9)).await;
+    let stood = rest::wake(&d.state).await.expect("it stood still");
+    assert!(stood > 7.0, "{stood}");
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let s = d.page.evaluate("s").await.unwrap();
+    assert!(s[0].as_i64() > Some(3) && s[1].as_f64() < Some(6000.0) && s[2].as_f64() < Some(6000.0), "{s}");
+    d.stop().await;
+}
+
+// Everything that is done to a page when it is held, put to rest, woken and
+// let go, in every order of four: it draws once a frame, by one clock, and
+// nothing stays (`held_pages.js`, on a page of the model's own).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whatever_was_done_to_a_page_it_draws_once_by_one_clock() {
+    use meccha_browser::capture::hold;
+    let Some(chrome) = chrome() else { return };
+    // Its loop taken back and started anew with the number it got while held.
+    let game = "<!doctype html><script>window.s={n:0,twice:0};let h,last=0;function f(t){s.n++;if(t===last)s.twice++;last=t;h=requestAnimationFrame(f)}h=requestAnimationFrame(f);\
+        window.again=()=>{cancelAnimationFrame(h);h=requestAnimationFrame(f)}</script>";
+    let d = Daemon::start(&chrome, BTreeMap::from([("game.html".to_string(), game.to_string())])).await;
+    d.page.navigate(&format!("{}/game.html", d.base)).await.unwrap();
+    let hold::Drawing::Held(held) = hold::hold(&d.page).await else { panic!("it draws") };
+    d.page.evaluate("(() => { window[Symbol.for('meccha.hold')].release(); again(); })()").await.unwrap();
+    held.release().await;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let s = d.page.evaluate("[s.n, s.twice, cancelAnimationFrame.toString().includes('native code')]").await.unwrap();
+    assert!(s[0].as_i64() > Some(5) && s[1] == 0 && s[2] == true, "{s}");
+    let model = include_str!("held_pages.js");
+    let model = &model[model.find("(async").unwrap()..];
+    let (hold, rest) = (include_str!("../../src/capture/hold.js"), include_str!("../../src/capture/rest.js"));
+    let r = d.page.evaluate(&format!("{model}({}, {}, 4)", json!(hold), json!(rest))).await.unwrap();
+    assert!(r["orders"].as_i64() > Some(16_000) && r["faults"] == json!([]), "{r}");
+    d.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// A canvas emptied by setting its size
+
+/// Draws all over its canvases in every frame, and does `mode` with their size.
+fn sized(gl: bool, more: &str) -> String {
+    let (get, draw) = match gl {
+        true => ("c.getContext('webgl')", "g.viewport(0,0,c.width,c.height);g.clearColor(1,.5,0,1);g.clear(g.COLOR_BUFFER_BIT)"),
+        false => ("c.getContext('2d')", "g.fillStyle='#f80';g.fillRect(0,0,c.width,c.height)"),
+    };
+    format!(
+        "<!doctype html><style>body{{margin:0;background:#123}}canvas{{display:block;width:600px;height:300px}}</style><canvas id=c width=600 height=300></canvas>{more}<p id=n></p>\
+         <script>let mode='',k=0;const g={get};const size=()=>c.width=600+(++k%2);\
+         (function f(){{if(mode=='before')size();if(g){{{draw}}}if(mode=='after')size();n.textContent=k;requestAnimationFrame(f)}})()</script>"
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_canvas_emptied_by_its_size_is_told_of_the_picture_it_is_in() {
+    let Some(chrome) = chrome() else { return };
+    let d = Daemon::start(&chrome, BTreeMap::new()).await;
+    let work = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(work.path()).unwrap();
+    meccha_browser::net::files::allow(&d.state, Arc::new(move |p| p.starts_with(&root)));
+    let open_page = async |html: String| {
+        let file = work.path().join("index.html");
+        std::fs::write(&file, html).unwrap();
+        d.page.navigate(&format!("file://{}", file.display())).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    };
+    let mode = async |m: &str| {
+        d.page.evaluate(&format!("mode='{m}'")).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    };
+    // At rest, as between two calls, until there may be a copy again.
+    let look = async || {
+        capture::rest::rest(&d.state).await;
+        tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+        let seen = d.shot(&[]).await;
+        capture::rest::wake(&d.state).await;
+        seen
+    };
+    let told = |body: &Value| body["canvas_empty"].as_str().map(str::to_string);
+    let filled = |body: &Value| rgb_at(&open(path_in(body)).rgb(), 300, 150)[0] > 200;
+    for gl in [false, true] {
+        open_page(sized(gl, "")).await;
+        if d.page.evaluate("!g").await.unwrap() == true {
+            continue;
+        }
+        let quiet = d.shot(&[]).await;
+        assert!(told(&quiet).is_none() && filled(&quiet), "{quiet}");
+        // The size set first and drawn on then is no fault.
+        mode("before").await;
+        let before = d.shot(&[]).await;
+        assert!(told(&before).is_none() && filled(&before), "{before}");
+        mode("after").await;
+        // Watched in every frame it would run slower: copies stop, and that is what is said.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let mut often = Value::Null;
+        for _ in 0..20 {
+            often = d.shot(&[]).await["canvas_sized"].clone();
+            if often.is_string() {
+                break;
+            }
+        }
+        assert!(often.as_str().is_some_and(|s| s.contains("canvas #c (60") && s.contains("over and over")), "{often}");
+        let after = look().await;
+        let said = told(&after).unwrap_or_else(|| panic!("{after}"));
+        assert!(!filled(&after) && said.contains("canvas #c (60") && said.contains("after the last drawing") && said.contains("since the last look"), "{said}");
+        // Whichever it does: what is said is what is in the picture.
+        for m in ["before", "after", "", "after", "before"] {
+            d.page.evaluate(&format!("mode='{m}'")).await.unwrap();
+            let now = look().await;
+            assert_eq!((told(&now).is_none(), filled(&now)), (m != "after", m != "after"), "gl {gl} {m}: {now}");
+        }
+        // The page sees nothing of it.
+        let own = d.page.evaluate("[typeof mecchaCanvas, /native code/.test(Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype,'width').set), /native code/.test(c.getContext), document.querySelectorAll('canvas').length].join()").await.unwrap();
+        assert_eq!(own, "undefined,true,true,1");
+    }
+    // Of several, the one it is true of; one nobody ever drew on is empty on purpose.
+    let more = "<canvas id=spare width=600 height=300></canvas><canvas id=never width=9 height=9></canvas><script>const y=spare.getContext('2d');let m=0;\
+        (function f(){y.fillRect(0,0,50,50);if(mode=='after')spare.width=600;never.width=9;requestAnimationFrame(f)})()</script>";
+    open_page(sized(false, "") + more).await;
+    mode("").await;
+    assert!(told(&d.shot(&[]).await).is_none());
+    mode("after").await;
+    let both = told(&look().await).expect("two are empty");
+    assert!(both.contains("#c ") && both.contains("#spare") && !both.contains("#never"), "{both}");
+    // Wiped by the page itself, long after its size was set.
+    open_page(sized(false, "").replace("n.textContent=k", "if(mode=='wipe')g.clearRect(0,0,999,999);n.textContent=k")).await;
+    mode("after").await;
+    mode("wipe").await;
+    let wiped = d.shot(&[]).await;
+    assert!(told(&wiped).is_none() && !filled(&wiped), "{wiped}");
+    open_page("<!doctype html><p id=n></p><script>let k=0;(function f(){n.textContent=k++;requestAnimationFrame(f)})()</script>".into()).await;
+    assert!(told(&d.shot(&[]).await).is_none());
+    d.stop().await;
 }

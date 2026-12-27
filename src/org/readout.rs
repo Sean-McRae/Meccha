@@ -497,7 +497,7 @@ pub fn distinguisher_prompt(question: &str, cands: &[Candidate], n: usize, total
     );
     for c in cands {
         if let Some(dir) = &c.workdir {
-            out.push_str(&format!("- {}: {}\n", c.label, dir.display()));
+            out.push_str(&format!("- {}: {}\n", c.label, meccha_sys::path::shown(&dir)));
         }
     }
     out.push_str(
@@ -634,7 +634,7 @@ fn files_digest(dir: &Path) -> String {
             if p.is_dir() {
                 stack.push(p);
             } else if rows.len() < 5000 {
-                let rel = p.strip_prefix(dir).unwrap_or(&p).to_string_lossy().to_string();
+                let rel = meccha_sys::path::shown(p.strip_prefix(dir).unwrap_or(&p));
                 rows.push(format!("{rel} {}", crate::evidence::sha256_hex(&std::fs::read(&p).unwrap_or_default())));
             }
         }

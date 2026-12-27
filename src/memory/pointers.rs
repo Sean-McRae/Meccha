@@ -17,22 +17,59 @@ const MAP_TOKENS: usize = 1_000;
 /// Hits scoring below this fraction of the best one are left out.
 const RELATIVE_FLOOR: f64 = 0.3;
 
+/// The person's words the brief is about, at most this much of them.
+const REQUEST_CHARS: usize = 900;
+
+/// The sentences of the person's own that share their matter with the
+/// brief and are not in it already: a rule or a detail the parent left out.
+/// Not the request as a whole, which is not this agent's to do.
+fn asked_about(theirs: &str, brief: &str) -> Vec<String> {
+    let matter = |text: &str| -> std::collections::HashSet<String> {
+        search::tokenize(text).into_iter().map(|w| search::stem(&w).unwrap_or(w)).filter(|w| w.chars().count() > 3 || w.chars().any(|c| !c.is_ascii_lowercase())).collect()
+    };
+    let (about, has) = (matter(brief), one_line(brief, usize::MAX));
+    let ends = |c: char| matches!(c, '\n' | '。' | '！' | '？');
+    let sentences = theirs.split(ends).flat_map(|line| line.split_inclusive(". ")).flat_map(|part| part.split_inclusive(['!', '?'])).map(|s| one_line(s, 300));
+    let mut kept: Vec<(usize, usize, String)> = Vec::new();
+    for (at, sentence) in sentences.enumerate() {
+        let words = matter(&sentence);
+        let shared = words.intersection(&about).count();
+        if shared < 2 || has.contains(&sentence) || kept.iter().any(|(_, _, k)| *k == sentence) {
+            continue;
+        }
+        kept.push((shared, at, sentence));
+    }
+    // The closest first, then in the order they were said.
+    kept.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    let mut used = 0;
+    kept.retain(|(_, _, sentence)| {
+        used += sentence.len();
+        used <= REQUEST_CHARS
+    });
+    kept.sort_by_key(|(_, at, _)| *at);
+    kept.into_iter().map(|(_, _, sentence)| sentence).collect()
+}
+
+/// A prompt or steer of the person's in this very session: the work the
+/// parent is handing out, not something the project remembers.
+fn being_worked_on(doc: &search::Doc, theirs: &str) -> bool {
+    let said = doc.text.strip_prefix("user ").or_else(|| doc.text.strip_prefix("steer "));
+    doc.kind == "episode" && said.is_some_and(|said| theirs.contains(said.trim()))
+}
+
 fn one_line(text: &str, max: usize) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     crate::tools::truncate_text(&flat, max)
 }
 
-/// The pointer block for `brief`, or `None` when nothing relevant is known.
-/// Memory comes from the parent's project (`ctx`); the code map from the
-/// child's working directory (`code_cwd`, a worktree for isolated agents).
-pub fn for_brief(ctx: &ToolContext, code_cwd: &std::path::Path, brief: &str) -> Option<String> {
-    let mut sections: Vec<String> = Vec::new();
-    let corpus = Corpus::for_project(&ctx.cwd, &ctx.config_dir);
-    let (hits, _) = search::rank_corpus(&corpus, brief, &Options { kinds: None, limit: MEMORY_HITS, window: Default::default() });
+/// What memory holds that matches `text`, a line each, the best first.
+fn matching(cwd: &std::path::Path, config_dir: &std::path::Path, text: &str, limit: usize, wanted: impl Fn(&search::Doc) -> bool) -> Vec<String> {
+    let corpus = Corpus::for_project(cwd, config_dir);
+    let (hits, _) = search::rank_corpus(&corpus, text, &Options { kinds: None, limit: limit * 4, window: Default::default() });
     let best = hits.first().map(|h| h.score).unwrap_or(0.0);
     let mut lines: Vec<String> = Vec::new();
     let mut used = 0;
-    for hit in hits.iter().filter(|h| h.doc.trust == Trust::Trusted && h.score >= best * RELATIVE_FLOOR) {
+    for hit in hits.iter().filter(|h| h.doc.trust == Trust::Trusted && h.score >= best * RELATIVE_FLOOR && wanted(&h.doc)).take(limit) {
         let date = hit.doc.ts.get(..10).map(|d| format!(" {d}")).unwrap_or_default();
         let flags = if hit.doc.flags.is_empty() { String::new() } else { format!(" {}", hit.doc.flags) };
         let line = format!("- [{}] {}{date}{flags}: {}", hit.doc.id, hit.doc.kind.replace('_', " "), one_line(&hit.snippet, 300));
@@ -42,6 +79,55 @@ pub fn for_brief(ctx: &ToolContext, code_cwd: &std::path::Path, brief: &str) -> 
         used += line.len();
         lines.push(line);
     }
+    lines
+}
+
+/// What earlier sessions left that bears on the person's words `text`: what
+/// they asked or settled then and what was found out, not each command run.
+/// What loads anyway (`told`) is left out, and so is what no longer holds.
+fn earlier(cwd: &std::path::Path, config_dir: &std::path::Path, text: &str) -> Vec<String> {
+    let told: std::collections::HashSet<String> = super::registers::told(&super::own::written(cwd)[0]).into_iter().map(|(c, _)| format!("claim:{}", c.key)).collect();
+    matching(cwd, config_dir, text, MEMORY_HITS, |doc| {
+        let kept = doc.kind != "episode" || ["user ", "steer ", "decision ", "learning ", "lesson "].iter().any(|k| doc.text.starts_with(k));
+        kept && !doc.superseded && !being_worked_on(doc, text) && !told.contains(&doc.id)
+    })
+}
+
+/// The block a session's first prompt gets, or `None` when nothing matches.
+pub fn for_prompt(ctx: &ToolContext, prompt: &str) -> Option<String> {
+    let lines = earlier(&ctx.cwd, &ctx.config_dir, prompt);
+    (!lines.is_empty()).then(|| format!("<earlier_sessions>\nFrom earlier sessions in this folder, where words match the message above (MemorySearch for more). The message is what to do now, and what it says wins. Use what bears on it; of two that disagree the newer counts.\n{}\n</earlier_sessions>", lines.join("\n").replace("</earlier_sessions>", "")))
+}
+
+/// What a side question about `prompt` should know of the person: what they
+/// said to keep in mind and, before a conversation has begun, what matches.
+pub fn for_side(cwd: &std::path::Path, config_dir: &std::path::Path, prompt: &str, begun: bool) -> String {
+    let mut lines = super::view::told_lines(&super::own::written(cwd)[0]);
+    if !begun {
+        lines.extend(earlier(cwd, config_dir, prompt));
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!("Known from earlier sessions (private; what the request says wins, and newer over older):\n{}\n", lines.join("\n"))
+}
+
+/// The pointer block for `brief`, or `None` when nothing relevant is known.
+/// Memory comes from the parent's project (`ctx`); the code map from the
+/// child's working directory (`code_cwd`, a worktree for isolated agents).
+pub fn for_brief(ctx: &ToolContext, code_cwd: &std::path::Path, brief: &str) -> Option<String> {
+    let mut sections: Vec<String> = Vec::new();
+    let theirs = ctx.state.security.user_text();
+    sections.extend(ctx.state.rules.for_helper());
+    let known = ctx.state.rules.all();
+    let asked: Vec<String> = asked_about(&theirs, brief).into_iter().filter(|s| !known.iter().any(|r| r.text.contains(s.trim()))).collect();
+    if !asked.is_empty() {
+        sections.push(format!(
+            "What the person said about this (background only: your task is the one above, and the agent that gave it to you and others see to the rest):\n{}",
+            asked.iter().map(|s| format!("> {s}")).collect::<Vec<_>>().join("\n")
+        ));
+    }
+    let lines = matching(&ctx.cwd, &ctx.config_dir, brief, MEMORY_HITS, |doc| !being_worked_on(doc, &theirs));
     if !lines.is_empty() {
         sections.push(format!("Memory that matches the brief (MemorySearch for more; cite the ids):\n{}", lines.join("\n")));
     }
@@ -89,6 +175,19 @@ mod tests {
         assert!(block.len() < (MEMORY_CHARS + MAP_TOKENS * 4) + 400);
         // Nothing known about it: no block at all.
         assert!(for_brief(&ctx, cwd, "Write a haiku about autumn").is_none());
+        // Of what the person asks right now a helper hears what touches its
+        // part, as background, and not the whole request as a memory.
+        let ask = "Please get the garden party ready with five helpers.\nAn invitation names the pond in the garden as the place to meet.\nThe cake recipe needs a shopping list.\nTell me when all is done.";
+        ctx.state.security.note_user(ask);
+        super::super::episodes::append(&ctx, super::super::episodes::Event::new("user", ask));
+        let block = for_brief(&ctx, cwd, "Write the invitations for the garden party into invite.txt").expect("pointers");
+        assert!(block.contains("> An invitation names the pond in the garden as the place to meet.") && block.contains("background only"), "{block}");
+        assert!(!block.contains("cake recipe") && !block.contains("Tell me when"), "{block}");
         assert_eq!(brief_with_pointers(&ctx, cwd, "Write a haiku about autumn"), "Write a haiku about autumn");
+        // What the person wants kept to, every helper hears, whatever its part.
+        let wish = "Everything is written in French.";
+        ctx.state.rules.hear(wish);
+        ctx.state.rules.take(&crate::rules::Named { quotes: vec![wish.into()], answered: true, ..Default::default() }, 1, &[]);
+        assert!(for_brief(&ctx, cwd, "Bake a cake").unwrap().contains("> Everything is written in French."));
     }
 }

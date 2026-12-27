@@ -114,10 +114,10 @@ impl Outcome {
     }
 }
 
-/// The project's track file (the main worktree's `.meccha`).
+/// The project's track file (one for all its worktrees).
 pub fn path(cwd: &Path) -> PathBuf {
     let base = super::worktree::main_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
-    base.join(".meccha").join(TRACK)
+    crate::memory::own::place(&base, TRACK)
 }
 
 pub fn record(cwd: &Path, outcome: Outcome) {
@@ -139,7 +139,7 @@ pub fn load(cwd: &Path) -> Vec<Outcome> {
 
 /// The track file of a known project root (no git call).
 pub fn load_root(root: &Path) -> Vec<Outcome> {
-    crate::daemon::read_jsonl(&root.join(".meccha").join(TRACK))
+    crate::daemon::read_jsonl(&crate::memory::own::place(root, TRACK))
 }
 
 /// A Beta posterior over a model's success rate in a role.

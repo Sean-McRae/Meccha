@@ -995,6 +995,15 @@ fn citation_footer_rows(message: &str, width: usize, color: bool) -> Vec<String>
     rows
 }
 
+/// Whom an `AgentWait` waits for: `2 agents`.
+fn waited_for(input: &serde_json::Value) -> String {
+    match input.get("ids").and_then(|v| v.as_array()).map_or(0, |ids| ids.len()) {
+        0 if input_str(input, "ids").is_empty() && input_str(input, "id").is_empty() => "its agents".into(),
+        0 | 1 => "1 agent".into(),
+        n => format!("{n} agents"),
+    }
+}
+
 fn flat(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -1014,6 +1023,7 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
         "WebSearch" => ("Web Search".into(), format!("\"{}\"", flat(input_str(input, "query")))),
         "Browser" => ("Browser".into(), browser::header(input)),
         "Agent" => ("Task".into(), flat(input_str(input, "description"))),
+        "AgentWait" => ("Wait".into(), waited_for(input)),
         "TodoWrite" => ("Update Todos".into(), String::new()),
         // Its result shows the mission; raw criteria JSON says nothing here.
         "GoalUpdate" => ("Update Goal".into(), String::new()),
@@ -1076,7 +1086,7 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
 /// directory the command runs in anyway.
 pub fn bash_display(command: &str, cwd: &Path) -> String {
     let flat = flat(command);
-    strip_cd_prefix(&flat, cwd).unwrap_or(&flat).to_string()
+    crate::permissions::name_scratch(strip_cd_prefix(&flat, cwd).unwrap_or(&flat))
 }
 
 fn strip_cd_prefix<'a>(command: &'a str, cwd: &Path) -> Option<&'a str> {
@@ -1110,7 +1120,7 @@ fn same_dir(dir: &str, cwd: &Path) -> bool {
     }
     let path = Path::new(trimmed);
     let full = if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) };
-    match (std::fs::canonicalize(&full), std::fs::canonicalize(cwd)) {
+    match (meccha_sys::path::canonicalize(&full), meccha_sys::path::canonicalize(cwd)) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
@@ -1190,7 +1200,7 @@ pub fn activity_target(name: &str, input: &serde_json::Value) -> String {
             }
         }
         "Grep" | "Glob" => search_target(input, &std::env::current_dir().unwrap_or_default()),
-        "FieldNotes" | "Browser" => tool_label(name, input, Path::new(""), false).1,
+        "FieldNotes" | "Browser" | "AgentWait" => tool_label(name, input, Path::new(""), false).1,
         _ => permission_target(name, input),
     }
 }
@@ -1402,6 +1412,11 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
         "WebFetch" => web_fetch_rows(ctx, out),
         "Skill" => vec![ctx.muted("Loaded skill instructions")],
         "AskUserQuestion" if out.starts_with(crate::mission::QUESTIONS_RECORDED) => question_rows(ctx, out),
+        // What was chosen for them, and why.
+        "AskUserQuestion" if out.starts_with(crate::tools::UNANSWERED) => {
+            let settled = out.lines().filter_map(|l| l.strip_prefix("- ")).flat_map(|l| theme::wrap_plain(&flat(l), ctx.width.max(12)));
+            settled.map(|row| theme::paint_hex(theme::TEXT, &row, ctx.color)).collect()
+        }
         // These outputs are instructions to the model; the user sees what changed.
         "EnterPlanMode" => vec![ctx.muted("Plan mode on · no edits until the plan is approved")],
         // The plan stays readable: the work is checked against it.
@@ -1429,6 +1444,12 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
             vec![ctx.muted("Running in the background · its report arrives when it finishes")]
         }
         "Agent" => vec![theme::paint_hex(theme::TEXT, "Done", ctx.color)],
+        // The reports are for the model, which says what is in them.
+        "AgentWait" if out.contains(crate::swarm::REPORT_OPEN) => {
+            let count = out.matches(crate::swarm::REPORT_OPEN).count();
+            let more = if out.contains("Still running: ") { " · others still work" } else { "" };
+            vec![theme::paint_hex(theme::TEXT, &format!("{} in{more}", crate::interactive::pluralize(count, "report")), ctx.color)]
+        }
         _ => generic_rows(ctx, out),
     };
     under(rows, ctx.color)
@@ -3579,6 +3600,8 @@ struct SubagentView {
 
 /// Silence after which the status line says `waiting for model`.
 const MODEL_SILENCE: Duration = Duration::from_secs(4);
+/// Silence so long that the person is told how long it has lasted.
+pub(crate) const LONG_SILENCE: Duration = Duration::from_secs(30);
 
 /// How long a finished agent stays in the panel.
 const DONE_LINGER: Duration = Duration::from_millis(2500);
@@ -3601,6 +3624,8 @@ struct InteractiveUi {
     /// same plan print only what changed.
     last_todos: Option<serde_json::Value>,
     streamed_chars: usize,
+    /// Something was done this turn that may have changed something.
+    acted: bool,
     md: Option<Markdown>,
     text_buf: String,
     /// Bytes at the start of `text_buf` already known to hold no newline.
@@ -3688,6 +3713,7 @@ impl InteractiveUi {
             last_todos: None,
             compacting: false,
             streamed_chars: 0,
+            acted: false,
             md: None,
             text_buf: String::new(),
             text_scanned: 0,
@@ -4264,10 +4290,9 @@ impl InteractiveUi {
             view.started = now;
         }
         match kind {
+            "writing" => view.activity = "Writing".to_string(),
             "thinking" => {
-                if view.activity.is_empty() || view.activity == "Starting" {
-                    view.activity = "Thinking".to_string();
-                }
+                view.activity = "Thinking".to_string();
                 // Subagent output counts toward the turn's streamed tokens.
                 self.streamed_chars += text.chars().count();
             }
@@ -4443,6 +4468,12 @@ impl InteractiveUi {
             self.print_block(&rows);
             return;
         }
+        if let Some(text) = message.strip_prefix(crate::polish::POLISHED_NOTICE) {
+            // Under the steer it is about, as part of that block.
+            let rows = crate::polish::polished_rows(text, self.width(), color);
+            self.print_rows(&rows);
+            return;
+        }
         if let Some(rest) = message.strip_prefix("Steering applied") {
             // The `> steer` echo already shows what changed; just settle state.
             self.end_thinking();
@@ -4521,11 +4552,10 @@ impl InteractiveUi {
         }
         let secs = result.duration_ms / 1000;
         if secs >= 30 {
-            let line = theme::paint_hex(
-                theme::MUTED,
-                &format!("✓ Worked for {}", short_elapsed(secs)),
-                color,
-            );
+            // No sign of success on work that left everything as it was: the
+            // answer may say otherwise.
+            let line = if self.acted { format!("✓ Worked for {}", short_elapsed(secs)) } else { format!("Took {} · nothing was changed", short_elapsed(secs)) };
+            let line = theme::paint_hex(theme::MUTED, &line, color);
             self.print_block(&[line]);
         }
     }
@@ -4641,7 +4671,8 @@ impl InteractiveUi {
         } else if self.waiting_for_model() {
             // Nothing has arrived for a while: say so instead of showing a
             // token count that looks frozen.
-            facts.push("waiting for the model".to_string());
+            let quiet = self.since(self.last_activity);
+            facts.push(if quiet < LONG_SILENCE { "waiting for the model".to_string() } else { format!("nothing from the model for {}", short_elapsed(quiet.as_secs())) });
         }
         // How far along the plan is, while one is open.
         if let Some(todos) = self.last_todos.as_ref().and_then(|v| v.as_array()) {
@@ -4950,6 +4981,8 @@ impl InteractiveUi {
                     self.prompt_opening();
                 } else {
                     self.prompt_active = false;
+                    // It may be another server now.
+                    self.retry = None;
                 }
             }
             AgentEvent::TextDelta(text) => {
@@ -4986,6 +5019,10 @@ impl InteractiveUi {
                 self.tool_start(id, name, input)
             }
             AgentEvent::ToolResult { tool_use_id, name, output, is_error } => {
+                let input = self.tools.iter().find(|t| t.id == tool_use_id).map(|t| &t.input);
+                let hands = |input: &serde_json::Value| name == "Computer" || (name == "Browser" && !crate::tools::browser::is_read_only(input)) || (crate::look::works(&name) && !crate::agent::only_reads(&name, input, &self.cwd()));
+                let acts = !is_error && input.is_none_or(hands);
+                self.acted |= acts;
                 self.tool_result(&tool_use_id, &name, &output, is_error)
             }
             AgentEvent::Notice(message) => self.notice(&message),
@@ -4998,6 +5035,7 @@ impl InteractiveUi {
             }
             AgentEvent::Compacted { summarized } => {
                 self.compacting = false;
+                self.retry = None;
                 if summarized > 0 {
                     let line = theme::paint_hex(theme::MUTED, &format!("✓ {}", compacted_text(summarized)), self.color);
                     self.print_block(&[line]);
@@ -5014,9 +5052,9 @@ impl InteractiveUi {
             }
             AgentEvent::SubagentState { id, state } => self.subagent_state(&id, state),
             AgentEvent::ToolProgress { tail } => {
-                // Foreground commands run one at a time: the newest running
-                // Bash call owns the tail.
-                if let Some(tool) = self.tools.iter_mut().rev().find(|t| t.name == "Bash") {
+                // Such calls run one at a time: the newest running one owns
+                // the tail.
+                if let Some(tool) = self.tools.iter_mut().rev().find(|t| matches!(t.name.as_str(), "Bash" | "Browser")) {
                     tool.tail = tail;
                 }
             }
@@ -5213,6 +5251,17 @@ mod tests {
     fn splits_table_cells_with_inline_code_pipes() {
         let cells = split_table_cells("| `a | b` | result |");
         assert_eq!(cells, vec!["`a | b`".to_string(), "result".to_string()]);
+    }
+
+    #[test]
+    fn waiting_for_agents_shows_no_inner_names_or_markup() {
+        let input = serde_json::json!({"ids": ["a1", "a2"]});
+        assert_eq!(tool_label("AgentWait", &input, Path::new("/w"), false), ("Wait".into(), "2 agents".into()));
+        assert_eq!(crate::panel::activity_phrase("AgentWait", &super::activity_target("AgentWait", &input)), "Waiting for 2 agents");
+        assert_eq!(crate::panel::activity_phrase("AgentWait", &super::activity_target("AgentWait", &serde_json::json!({}))), "Waiting for its agents");
+        let out = "<agent-report id=\"a1\" description=\"x\" status=\"done\">\nfine\n</agent-report>";
+        let rows = super::tool_result_block_rows("AgentWait", &input, out, false, Path::new("/w"), 80, false, false).join("\n");
+        assert!(rows.contains("1 report in") && !rows.contains("agent-report"), "{rows}");
     }
 
     #[test]
@@ -5768,6 +5817,11 @@ mod tests {
         let rows = finished_tool_block("Bash", &push, &held, true, false, Path::new("/w"), 80, false);
         assert_eq!(rows[1..], ["  ⎿  Held for you · pushes to a remote"]);
         assert_eq!(result_bullet(&held, true), theme::WARNING, "it waits; it did not fail");
+        // Outside a mission nobody answered: what was chosen, not the
+        // instructions around it.
+        let out = format!("{} within 5m, so the work goes on without them.\n- Which store? \"SQLite\": 3 of 3 advisers; it is one file.\nTell them at the end.", crate::tools::UNANSWERED);
+        let rows = finished_tool_block("AskUserQuestion", &input, &out, false, false, Path::new("/w"), 80, false);
+        assert_eq!(rows[1..], ["  ⎿  Which store? \"SQLite\": 3 of 3 advisers; it is one file."]);
     }
 
     #[test]
@@ -5822,6 +5876,8 @@ mod tests {
         assert!(!says(&ui, 120).contains("waiting for the model"));
         ui.last_activity = Instant::now() - MODEL_SILENCE;
         assert!(says(&ui, 120).contains("waiting for the model · ↓ 59 tokens"), "{}", says(&ui, 120));
+        ui.last_activity = Instant::now() - Duration::from_secs(70);
+        assert!(says(&ui, 120).contains("nothing from the model for 1m 10s"), "{}", says(&ui, 120));
         // A running tool is not the model's silence.
         ui.tool_start("1".into(), "Bash".into(), serde_json::json!({"command": "sleep 9"}));
         ui.last_activity = Instant::now() - MODEL_SILENCE;

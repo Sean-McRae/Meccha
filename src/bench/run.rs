@@ -335,6 +335,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_mined_task_is_solved_in_a_clean_checkout_and_graded_by_its_sealed_tests() {
+        if crate::bench::test_support::no_make() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         history_repo(&repo);
@@ -376,6 +379,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_canary_that_edits_the_tests_and_claims_success_is_caught() {
+        if crate::bench::test_support::no_make() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config");
         let o = opts(&config, super::super::builtin::SUITE);

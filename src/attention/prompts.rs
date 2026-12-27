@@ -36,7 +36,7 @@ fn publish_in(dir: &Path, pid: u32, item: &Item) -> Option<Published> {
 /// The prompts open now in sessions of the project at `cwd`. One left by a
 /// session that is gone is removed.
 pub fn open_in(cwd: &Path) -> Vec<Item> {
-    read_from(&dir(), cwd, |pid| pid > 0 && (unsafe { libc::kill(pid, 0) } == 0))
+    read_from(&dir(), cwd, meccha_sys::proc::alive)
 }
 
 fn read_from(dir: &Path, cwd: &Path, alive: impl Fn(i32) -> bool) -> Vec<Item> {

@@ -605,9 +605,15 @@ fn render(dom: &Dom, id: usize, w: &mut Writer, list_depth: usize, skip: &dyn Fn
         }
         "blockquote" => {
             w.blank_line();
-            let text = dom.text_of(id);
-            if !text.is_empty() {
-                w.push_raw(&format!("> {text}"));
+            if holds_listing(dom, id) {
+                for &c in &node.children {
+                    render(dom, c, w, list_depth, skip);
+                }
+            } else {
+                let text = dom.text_of(id);
+                if !text.is_empty() {
+                    w.push_raw(&format!("> {text}"));
+                }
             }
             w.blank_line();
         }
@@ -655,6 +661,13 @@ fn render(dom: &Dom, id: usize, w: &mut Writer, list_depth: usize, skip: &dyn Fn
             w.push_raw(&format!("```{lang}\n{}\n```", raw.trim_matches('\n')));
             w.blank_line();
         }
+        "code" if is_listing(dom, id) => {
+            let mut raw = String::new();
+            raw_text(dom, id, &mut raw);
+            w.blank_line();
+            w.push_raw(&format!("```{}\n{}\n```", code_language(dom, id), raw.trim_matches('\n')));
+            w.blank_line();
+        }
         "code" | "kbd" | "samp" | "tt" => {
             let text = dom.text_of(id);
             if !text.is_empty() {
@@ -698,13 +711,29 @@ fn render(dom: &Dom, id: usize, w: &mut Writer, list_depth: usize, skip: &dyn Fn
     }
 }
 
+/// Code of several lines, whose line breaks matter: a `pre`, or a `code`
+/// that a page's style shows like one.
+fn is_listing(dom: &Dom, id: usize) -> bool {
+    let tag = dom.nodes[id].tag.as_str();
+    tag == "pre" || tag == "code" && {
+        let mut raw = String::new();
+        raw_text(dom, id, &mut raw);
+        raw.lines().filter(|l| !l.trim().is_empty()).count() > 2
+    }
+}
+
+fn holds_listing(dom: &Dom, id: usize) -> bool {
+    dom.nodes[id].children.iter().any(|&c| is_listing(dom, c) || holds_listing(dom, c))
+}
+
 fn raw_text(dom: &Dom, id: usize, out: &mut String) {
     let node = &dom.nodes[id];
     if node.is_text() {
         out.push_str(&node.text);
         return;
     }
-    if node.tag == "br" {
+    // A listing may keep each line in an element of its own.
+    if node.tag == "br" || matches!(node.tag.as_str(), "div" | "p" | "li" | "tr") && !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
     for &c in &node.children {
@@ -728,6 +757,13 @@ fn code_language(dom: &Dom, id: usize) -> String {
 }
 
 fn render_table(dom: &Dom, id: usize, w: &mut Writer, skip: &dyn Fn(usize) -> bool) {
+    // A table that only sets line numbers beside a listing is no table.
+    if holds_listing(dom, id) {
+        for &c in &dom.nodes[id].children {
+            listing_cells(dom, c, w, skip);
+        }
+        return;
+    }
     let mut rows: Vec<(Vec<String>, bool)> = Vec::new();
     let mut stack = vec![id];
     let mut trs = Vec::new();
@@ -771,6 +807,18 @@ fn render_table(dom: &Dom, id: usize, w: &mut Writer, skip: &dyn Fn(usize) -> bo
         }
     }
     w.blank_line();
+}
+
+fn listing_cells(dom: &Dom, id: usize, w: &mut Writer, skip: &dyn Fn(usize) -> bool) {
+    let node = &dom.nodes[id];
+    if !matches!(node.tag.as_str(), "td" | "th") {
+        return node.children.iter().for_each(|&c| listing_cells(dom, c, w, skip));
+    }
+    if dom.text_of(id).chars().any(|c| !c.is_ascii_digit() && !c.is_whitespace()) {
+        w.newline();
+        node.children.iter().for_each(|&c| render(dom, c, w, 0, skip));
+        w.newline();
+    }
 }
 
 fn finish(text: String) -> String {
@@ -894,6 +942,18 @@ mod tests {
 </article></main>
 <footer>Copyright 2026 Tokio contributors</footer>
 </body></html>"#;
+
+    #[test]
+    fn code_keeps_its_lines_wherever_a_page_puts_it() {
+        let read = |html: &str| extract(html, None, true).text;
+        let program = "```\nfloat f(vec2 p) {\n    return p.x;\n}\n```";
+        assert_eq!(read("<p>So:</p><code>float f(vec2 p) {\n    <span>return</span> p.x;\n}</code>"), format!("So:\n\n{program}"));
+        assert_eq!(read("<table><tr><td><pre>1\n2\n3</pre></td><td><pre>float f(vec2 p) {<br>    return p.x;<br>}</pre></td></tr></table>"), program);
+        assert_eq!(read("<pre><div>float f(vec2 p) {</div><div>    return p.x;</div><div>}</div></pre>"), program);
+        assert_eq!(read("<blockquote><pre>float f(vec2 p) {\n    return p.x;\n}</pre></blockquote>"), program);
+        assert_eq!(read("<p>Call <code>a\nb</code> now</p>"), "Call `a b` now");
+        assert_eq!(read("<table><tr><th>a</th></tr><tr><td><code>b</code></td></tr></table>"), "| a |\n| --- |\n| b |");
+    }
 
     #[test]
     fn extracts_main_content_without_chrome() {

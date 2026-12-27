@@ -15,7 +15,7 @@
       "tool_budget_pct": 12
     },
     "reasoning": {
-      "replay": "current_loop",
+      "replay": "until_compaction",
       "inline_tags": [
         [
           "<think>",
@@ -36,6 +36,7 @@
     "effort": {
       "default": null,
       "side_calls": "off",
+      "steps": null,
       "levels": {}
     },
     "sampling": {
@@ -158,7 +159,7 @@
       "mcp_catalog_over": 12,
       "keep_tools": [],
       "keep_only": false,
-      "defer_tools": [],
+      "defer_tools": ["NotebookEdit", "ListMcpResourcesTool", "ReadMcpResourceTool", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "History", "CodeMap"],
       "defer_over_tokens": null,
       "drop_sections": [],
       "condense_sections": [],
@@ -242,8 +243,7 @@
         "Autonomy and computer use",
         "Durable memory",
         "Collaboration and delegation",
-        "Available subagents (Agent tool)",
-        "Automatic review"
+        "Available subagents (Agent tool)"
       ],
       "condense_sections": [
         "You are the capability", "Look first, then make"
@@ -279,8 +279,6 @@
         "Durable memory",
         "Collaboration and delegation",
         "Available subagents (Agent tool)",
-        "Automatic review",
-        "Available skills",
         "Project commands"
       ],
       "condense_sections": [
@@ -293,6 +291,40 @@
   ],
   "servers": [
     {
+      "name": "anthropic_compatible",
+      "detect": {
+        "protocol": "anthropic"
+      },
+      "profile": {
+        "reasoning": {
+          "replay_unsigned": true
+        },
+        "effort": {
+          "steps": "medium",
+          "levels": {
+            "off": {
+              "thinking": {
+                "type": "enabled",
+                "budget_tokens": 1024
+              }
+            },
+            "low": {
+              "thinking": {
+                "type": "enabled",
+                "budget_tokens": 1024
+              }
+            },
+            "medium": {
+              "thinking": {
+                "type": "enabled",
+                "budget_tokens": 4096
+              }
+            }
+          }
+        }
+      }
+    },
+    {
       "name": "anthropic_api",
       "detect": {
         "hosts": [
@@ -304,6 +336,7 @@
           "context_window": 200000
         },
         "reasoning": {
+          "replay_unsigned": false,
           "replay": "all"
         },
         "sampling": {
@@ -312,10 +345,13 @@
         },
         "effort": {
           "side_calls": null,
+          "steps": null,
           "levels": {
+            "off": null,
             "low": {
               "thinking": {
-                "type": "adaptive"
+                "type": "adaptive",
+                "budget_tokens": null
               },
               "output_config": {
                 "effort": "low"
@@ -323,7 +359,8 @@
             },
             "medium": {
               "thinking": {
-                "type": "adaptive"
+                "type": "adaptive",
+                "budget_tokens": null
               },
               "output_config": {
                 "effort": "medium"

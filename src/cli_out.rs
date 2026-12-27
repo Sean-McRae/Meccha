@@ -118,7 +118,7 @@ fn put_plain_err(text: &str) {
 fn write_or_leave(out: &mut dyn Write, text: &str) {
     let written = out.write_all(text.as_bytes()).and_then(|()| out.flush());
     if written.is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) {
-        crate::tools::shell::stop_all_commands();
+        crate::tools::shell::leave_for_good();
         std::process::exit(128 + 13);
     }
 }

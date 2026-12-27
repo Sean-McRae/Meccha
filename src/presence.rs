@@ -83,6 +83,13 @@ pub fn classify(focused: Option<bool>, idle: Duration, away_after: Duration) -> 
     }
 }
 
+/// Whether a question open for `waited` will get no answer: it had its
+/// `patience`, and no key came for as long as "just active" lasts. Someone
+/// who is typing, or was a moment ago, is never cut off.
+pub fn nobody_answers(waited: Duration, idle: Duration, patience: Duration) -> bool {
+    waited >= patience && idle >= RECENT_KEY.min(patience)
+}
+
 // ── This process's terminal ─────────────────────────────────────────────
 
 /// 0 unknown, 1 focused, 2 unfocused.
@@ -389,6 +396,17 @@ mod tests {
         // A test override of away_after.
         assert_eq!(classify(Some(true), s(2), s(1)), Presence::Away);
         assert!(Presence::Idle.attended() && !Presence::Away.attended());
+    }
+
+    #[test]
+    fn a_question_is_given_up_only_when_its_time_is_over_and_the_keys_are_quiet() {
+        let s = Duration::from_secs;
+        assert!(!nobody_answers(s(299), s(299), s(300)), "it still has time");
+        assert!(!nobody_answers(s(900), s(5), s(300)), "they are typing");
+        assert!(!nobody_answers(s(900), s(119), s(300)), "they just were");
+        assert!(nobody_answers(s(300), s(300), s(300)));
+        // A short limit does not wait longer than itself.
+        assert!(nobody_answers(s(3), s(3), s(3)) && !nobody_answers(s(3), s(1), s(3)));
     }
 
     #[test]

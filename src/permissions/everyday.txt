@@ -1,0 +1,286 @@
+depnsb	ls
+depnsb	ls -la
+depnsb	ls -lah src | head -20
+depnsb	pwd && ls -la
+depnsb	tree -L 2 -I 'node_modules|target'
+depnsb	du -sh * | sort -h | tail -5
+depnsb	df -h .
+depnsb	stat Cargo.toml
+depnsb	file src/main.rs
+depnsb	realpath src
+depnsb	which python3 node cargo
+depnsb	command -v rg
+depnsb	wc -l src/*.rs
+depnsb	cat README.md
+depnsb	cat package.json | head -40
+depnsb	head -n 40 src/main.rs
+depnsb	head -50 src/main.rs
+depnsb	tail -n +20 README.md
+depnsb	tail -100 build.log
+depnsb	sed -n '10,40p' src/main.rs
+depnsb	sed -n 5p src/main.rs
+depnsb	sed -E 's/foo/bar/g' README.md | head
+depnsb	nl -ba src/main.rs | sed -n '1,30p'
+depnsb	cut -d, -f1,3 data.csv | sort -u
+depnsb	sort -t, -k2 -n data.csv | head
+depnsb	sort data.csv | uniq -c | sort -rn | head -10
+----sb	awk '{print $1}' data.csv | sort | uniq -c
+depnsb	tr a-z A-Z < README.md | head -3
+depnsb	column -t -s, data.csv
+depnsb	diff -u a.txt b.txt
+depnsb	diff -r src lib
+depnsb	cmp a.txt b.txt
+depnsb	md5sum a.txt b.txt
+depnsb	sha256sum Cargo.lock
+depnsb	jq '.scripts' package.json
+depnsb	jq -r '.dependencies | keys[]' package.json
+depnsb	date
+depnsb	date +%Y-%m-%d
+depnsb	date -u +%FT%TZ
+depnsb	date -d yesterday +%F
+depnsb	echo done
+depnsb	echo "exit: $?"
+depnsb	printf '%s\n' hello
+depnsb	uname -a
+depnsb	whoami; id
+depnsb	ps aux | grep node
+depnsb	ps aux | grep -v grep | grep python
+depnsb	free -h
+depnsb	nproc
+depnsb	hostname
+depnsb	uptime
+depnsb	sleep 2
+depnsb	seq 1 10
+depnsb	test -f Cargo.toml && echo yes
+depnsb	[ -d src ] && ls src
+depnsb	true
+depnsb	grep -rn "fn main" src/
+depnsb	grep -rn --include='*.rs' TODO . | head -20
+depnsb	grep -c error build.log
+depnsb	grep -E 'error|warning' build.log | wc -l
+depnsb	rg -n 'fn main' src
+depnsb	rg --files | head -50
+depnsb	rg -l TODO -g '*.rs'
+depnsb	rg -t rust 'unsafe' --stats
+depnsb	rg -i -C 3 'parse' src/lib.rs
+depnsb	rg --no-heading --line-number 'x' . | head
+depnsb	find . -name '*.rs' -not -path './target/*'
+depnsb	find . -type f -mtime -1 | head
+depnsb	find src -maxdepth 2 -type d
+----sb	find . -name '*.py' | xargs wc -l
+depnsb	fd -e rs
+depnsb	fd main src
+depnsb	git status
+depnsb	git status --short
+depnsb	git status -sb
+depnsb	git log --oneline -20
+depnsb	git log -5 --stat
+depnsb	git log --graph --oneline --all | head -40
+depnsb	git log -p -1 src/main.rs
+depnsb	git log --since='2 weeks ago' --author=me --format='%h %s'
+depnsb	git diff
+depnsb	git diff --stat
+depnsb	git diff HEAD~1 -- src/
+depnsb	git diff --cached
+depnsb	git diff main...HEAD --name-only
+depnsb	git show HEAD
+depnsb	git show HEAD:src/main.rs | head -20
+depnsb	git show --stat HEAD~2
+depnsb	git blame -L 1,20 src/main.rs
+depnsb	git branch
+depnsb	git branch -a
+depnsb	git branch -vv
+depnsb	git branch --show-current
+depnsb	git remote -v
+depnsb	git stash list
+depnsb	git tag -l 'v*'
+depnsb	git tag --sort=-creatordate | head
+depnsb	git describe --tags --always
+depnsb	git rev-parse --short HEAD
+depnsb	git rev-parse --abbrev-ref HEAD
+depnsb	git ls-files | wc -l
+depnsb	git config user.email
+depnsb	git config --get remote.origin.url
+depnsb	git worktree list
+depnsb	git --no-pager log -3
+----sb	git add -A
+----sb	git add src/main.rs && git commit -m "fix: parser"
+----sb	git commit -am "wip"
+----sb	git checkout -b feature/x
+----sb	git checkout main
+----sb	git switch -c topic
+----sb	git fetch origin
+----sb	git pull --rebase
+----sb	git push origin main
+----sb	git stash
+----sb	git stash pop
+----sb	git merge feature/x
+----sb	git rebase main
+----sb	git cherry-pick abc123
+----sb	git restore src/main.rs
+----sb	git reset --soft HEAD~1
+----sb	git clone https://github.com/a/b.git
+----sb	cargo build
+----sb	cargo build --release 2>&1 | tail -20
+----sb	cargo test
+----sb	cargo test -p core -- --nocapture 2>&1 | tail -40
+----sb	cargo check --all-targets
+----sb	cargo clippy -- -D warnings
+----sb	cargo fmt --check
+----sb	cargo run -- --help
+depnsb	cargo tree -i serde
+depnsb	cargo tree --depth 1
+depnsb	cargo metadata --no-deps --format-version 1
+depnsb	cargo --version
+----sb	cargo add serde --features derive
+----sb	RUST_BACKTRACE=1 cargo test
+depnsb	rustc --version && cargo --version
+----sb	npm install
+----sb	npm ci
+----sb	npm test
+----sb	npm run build
+----sb	npm run dev
+depnsb	npm ls --depth=0
+depnsb	npm view react version
+depnsb	npm outdated
+----sb	npx tsc --noEmit
+----sb	npx prettier --check .
+depnsb	node --version
+----sb	node server.js
+----sb	yarn install
+depnsb	yarn list --depth=0
+----sb	pnpm install
+depnsb	pnpm ls
+----sb	pip install -r requirements.txt
+depnsb	pip list
+depnsb	pip show requests
+-e--sb	pip freeze > requirements.txt
+depnsb	python3 --version
+----sb	python3 main.py
+----sb	python3 -m pytest -q
+----sb	python3 -m pytest tests/test_a.py -x -q 2>&1 | tail -30
+----sb	python3 -m venv .venv
+----sb	source .venv/bin/activate && pip install -e .
+----sb	python3 -c 'import sys; print(sys.version)'
+----sb	python3 -m http.server 8000
+----sb	uv run pytest
+----sb	go build ./...
+----sb	go test ./...
+depnsb	go version
+depnsb	go list ./...
+depnsb	go env GOPATH
+----sb	make
+----sb	make -j4 test
+depnsb	docker ps
+depnsb	docker ps -a --format '{{.Names}}'
+depnsb	docker images
+depnsb	docker logs web --tail 50
+depnsb	docker logs -f --since 5m web
+depnsb	docker inspect web
+----sb	docker build -t app .
+----sb	docker compose up -d
+----sb	docker run --rm -it app
+----sb	docker exec web ls
+depnsb	kubectl get pods
+depnsb	kubectl get pods -n staging -o wide
+depnsb	kubectl logs deploy/web --tail=100
+depnsb	kubectl describe pod web-1
+depnsb	gh pr list
+depnsb	gh pr view 12 --json title,body
+depnsb	gh pr view 12 --comments
+depnsb	gh pr diff 12
+depnsb	gh pr checks 12
+depnsb	gh run list --limit 5
+depnsb	gh run view 123 --log-failed
+depnsb	gh issue view 5
+----sb	curl -s https://example.com/data.json
+----sb	curl -I http://localhost:3000
+-e--sb	mkdir -p src/new
+-e--sb	mkdir build
+----sb	touch src/new.rs
+----sb	cp a.txt c.txt
+----sb	cp -r src backup
+----sb	mv a.txt d.txt
+----sb	rm c.txt
+----sb	rm -rf target/debug
+----sb	rm -rf build dist
+----sb	rm -rf node_modules && npm install
+----sb	rm -rf ./build/*
+----sb	chmod +x run.sh
+----sb	ln -s src link2
+----sb	tar czf src.tgz src
+----sb	unzip x.zip -d out
+-e--sb	echo "x = 1" > notes.txt
+-e--sb	echo "more" >> notes.txt
+-e--sb	echo hi > src/new.txt
+-e--sb	cat > src/new.py <<'EOF'\nprint(1)\nEOF
+----sb	cat > script.sh <<'EOF'\n#!/bin/bash\necho $HOME\nEOF\nchmod +x script.sh
+-e--sb	cat a.txt b.txt > all.txt
+-e--sb	sort data.csv > sorted.csv
+-e--sb	grep -rn TODO src > todo.txt
+-e--sb	printf 'a\\nb\\n' > src/list.txt
+-e--sb	echo "dist/" >> .gitignore
+----sb	cargo test > test.log 2>&1
+----sb	npm test 2>&1 | tee test.log
+----sb	sed -i 's/foo/bar/g' src/main.rs
+depnsb	cd src && ls
+depnsb	cd src && cat main.rs | head
+depnsb	cd src; ls -la
+-e--sb	cd src && echo x > out.txt
+-e--sb	cd src; echo x > out.txt
+-e--sb	cd src && echo x > a.txt && cd .. && echo y > b.txt
+depnsb	(cd src && ls)
+-e--sb	(cd src && echo x > out.txt)
+depnsb	cd src && git status
+depnsb	cd src && git diff --stat
+----sb	cd src && cargo build
+depnsb	cd /tmp && ls
+----sb	cd build && cmake .. && make -j8
+----sb	pushd src && make && popd
+----sb	for f in *.txt; do wc -l "$f"; done
+----sb	for f in src/*.rs; do echo "== $f"; head -5 "$f"; done
+----sb	for i in 1 2 3; do echo $i; done
+----sb	for f in *.txt; do mv "$f" "${f%.txt}.md"; done
+----sb	while read l; do echo "$l"; done < a.txt
+----sb	if [ -f a.txt ]; then cat a.txt; fi
+----sb	find . -name '*.tmp' -delete
+----sb	find . -name '__pycache__' -exec rm -rf {} +
+----sb	ls *.txt | xargs -n1 basename
+depnsb	ls | wc -l; echo ---; git status -s
+de-nsb	S=src; ls $S
+-e--sb	OUT=notes.txt; echo x > $OUT
+----sb	export NODE_ENV=test && npm test
+----sb	env | grep PATH
+----sb	time cargo build
+----sb	timeout 60 cargo test
+----sb	nohup node server.js > server.log 2>&1 &
+----sb	kill %1
+----sb	lsof -i :3000
+----sb	pkill -f server.js
+----sb	ffmpeg -i in.mp4 -vf scale=640:-1 out.mp4
+----sb	convert in.png -resize 50% out.png
+----sb	sqlite3 app.db '.tables'
+----sb	psql -c 'select 1'
+----sb	pytest -q && echo ok || echo failed
+depnsb	ls -la ~/.config
+depnsb	cat ~/.gitconfig
+depnsb	cat /etc/os-release
+depnsb	ls /usr/local/bin | head
+----sb	diff <(sort a.txt) <(sort b.txt)
+----sb	echo "$(git rev-parse HEAD)"
+----sb	VERSION=$(cat VERSION) && echo $VERSION
+----sb	git log --oneline $(git merge-base main HEAD)..HEAD
+----sb	sudo apt-get install -y jq
+----sb	bash run.sh
+----sb	bash -c 'ls -la'
+----sb	./run.sh
+----sb	xargs -a list.txt ls
+depnsb	strings a.bin | head
+depnsb	hexdump -C a.bin | head
+----sb	base64 a.bin | head -c 100
+----sb	cat a.txt | tee copy.txt
+depnsb	basename "$PWD"
+depnsb	ls -t | head -1
+depnsb	tail -f server.log
+----sb	less README.md
+----sb	man ls

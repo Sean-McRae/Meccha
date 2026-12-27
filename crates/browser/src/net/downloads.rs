@@ -1144,6 +1144,9 @@ pub fn glob_recursive(dir: &Path) -> Vec<String> {
 
 /// `os.path.abspath(os.path.expanduser(str(path)))`.
 pub fn abspath_expanduser(raw: &str) -> String {
+    if cfg!(windows) && meccha_sys::path::is_rooted(raw) {
+        return meccha_sys::path::spelled(raw);
+    }
     let expanded = if raw == "~" || raw.starts_with("~/") {
         match dirs::home_dir() {
             Some(h) => format!("{}{}", h.to_string_lossy().trim_end_matches('/'), &raw[1..]),
@@ -1206,15 +1209,24 @@ pub fn upload_allowlist(
 /// `available_file_paths` or in the session's `downloaded_files`. (The
 /// FileSystem fallback belongs to the action itself.)
 pub fn upload_path_available(path: &str, available: &[String], downloaded: &[String]) -> bool {
-    available.iter().any(|a| a == path) || downloaded.iter().any(|d| d == path)
+    if available.iter().chain(downloaded).any(|a| a == path) {
+        return true;
+    }
+    if !cfg!(windows) {
+        return false;
+    }
+    // Windows has several spellings of one file: short names (RUNNER~1),
+    // either slash, any case.
+    let asked = meccha_sys::path::spelled(path);
+    let name = meccha_sys::path::last_part(&asked).to_lowercase();
+    available.iter().chain(downloaded).any(|a| meccha_sys::path::last_part(a).to_lowercase() == name && meccha_sys::path::spelled(a) == asked)
 }
 
-/// browser-use's refusal text for a path that is not available.
+/// The refusal of a path that is not available.
 pub fn upload_not_available_message(path: &str) -> String {
     format!(
-        "File path {path} is not available. To fix: The user must add this file path to the \
-         available_file_paths parameter when creating the Agent. Example: Agent(task=\"...\", llm=llm, \
-         browser=browser, available_file_paths=[\"{path}\"])"
+        "File path {path} is not available. To fix: name a file that exists, by its path from the working \
+         folder or by its whole path."
     )
 }
 
@@ -1243,7 +1255,7 @@ mod tests {
             .collect();
         assert_eq!(unique_name("r.pdf", &existing), "r (2).pdf");
         assert_eq!(unique_name("q.pdf", &existing), "q.pdf");
-        assert_eq!(py_path_str(Path::new("/a//b/./c/")), "/a/b/c");
+        assert_eq!(meccha_sys::path::shown(py_path_str(Path::new("/a//b/./c/"))), "/a/b/c");
     }
 
     #[test]
@@ -1322,7 +1334,7 @@ mod tests {
         let allowed = upload_allowlist(data.path(), project.path(), "upload_file", &params);
         let sub = data.path().join("sub").to_string_lossy().into_owned();
         assert!(allowed.contains(&sub));
-        assert!(allowed.contains(&data.path().join("sub/a.txt").to_string_lossy().into_owned()));
+        assert!(allowed.contains(&data.path().join("sub").join("a.txt").to_string_lossy().into_owned()));
         assert!(!allowed
             .iter()
             .any(|a| a.contains(".hidden") || a.ends_with(".dot")));
@@ -1337,6 +1349,6 @@ mod tests {
         ));
         assert!(upload_not_available_message("/x")
             .starts_with("File path /x is not available. To fix:"));
-        assert_eq!(abspath_expanduser("/a/./b/../c"), "/a/c");
+        assert!(cfg!(windows) || abspath_expanduser("/a/./b/../c") == "/a/c");
     }
 }

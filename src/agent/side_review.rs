@@ -90,7 +90,6 @@ pub(super) fn findings(report: &str) -> Option<String> {
 
 /// Opens the findings' block; transcripts show it as a system note.
 const FINDINGS_TAG: &str = "<auto_verify>";
-
 /// How a review ended, for the one line at the prompt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReviewNote {

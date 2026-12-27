@@ -483,7 +483,7 @@ async fn hover(client: &LspClient, t: &Target) -> ToolOutcome {
     if text.trim().is_empty() {
         return ToolOutcome::ok(format!("No hover information for `{}` via {}{}.", t.name, client.name, indexing_note(client)));
     }
-    ToolOutcome::ok(format!("`{}` via {}:\n{}", t.name, client.name, crate::tools::truncate_text(text.trim(), 4_000)))
+    ToolOutcome::ok(format!("`{}` via {}:\n{}", t.name, client.name, text.trim()))
 }
 
 async fn calls(ctx: &ToolContext, client: &LspClient, t: &Target, incoming: bool, max: usize) -> ToolOutcome {

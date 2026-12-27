@@ -245,6 +245,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_cycle_mines_the_project_runs_a_task_and_records_it() {
+        if crate::bench::test_support::no_make() {
+            return;
+        }
         crate::daemon::notify::silence_for_tests();
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");

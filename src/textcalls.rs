@@ -4,7 +4,8 @@
 //! call: the markup arrives as plain text, is printed as prose, and the call
 //! never runs. Dialects vary widely (`<tool_call>{json}`, `<function=X>`,
 //! `<invoke name="X">`, `[TOOL_CALLS][…]`, special tokens, a bare JSON
-//! object, a tool name followed by JSON…), so recognition is structural
+//! object, a tool name followed by JSON, `to=functions.X`, `Action:` with its
+//! `Action Input:`, `X(key="v")`…), so recognition is structural
 //! rather than per model:
 //!
 //! - a call must name one of the *available* tools, so prose that merely
@@ -35,6 +36,10 @@ fn marker_at(text: &str) -> Option<usize> {
         if c != '<' && c != '[' {
             continue;
         }
+        // `<|channel|>commentary to=functions.X`: only with its bars.
+        if ["<|channel|>", "<|start|>assistant"].iter().any(|token| text[i..].starts_with(token)) {
+            return Some(i);
+        }
         let word: String = text[i + 1..]
             .trim_start_matches(BARS)
             .chars()
@@ -53,14 +58,21 @@ fn marker_at(text: &str) -> Option<usize> {
 /// markup describes. `None` when the text holds no call to a known tool (the
 /// text is then left as it is).
 pub fn extract(text: &str, tools: &[ToolDef]) -> Option<(String, Vec<TextCall>)> {
-    if let Some(start) = marker_at(text) {
+    if let Some(start) = marker_at(text).or_else(|| text.find("to=functions.")) {
         let markup = &text[start..];
-        let mut calls = parse_xml(markup, tools);
+        let mut calls = parse_addressed(markup, tools);
+        if calls.is_empty() {
+            calls = parse_xml(markup, tools);
+        }
         if calls.is_empty() {
             calls = parse_json_values(markup, tools);
         }
         if calls.is_empty() {
             calls = parse_name_then_json(markup, tools);
+        }
+        if calls.is_empty() {
+            let code = markup.split_once(['>', ']']).map_or("", |(_, code)| code);
+            calls = python_calls(code, tools).unwrap_or_default();
         }
         if !calls.is_empty() {
             return Some((text[..start].trim_end().to_string(), calls));
@@ -74,25 +86,52 @@ pub fn extract(text: &str, tools: &[ToolDef]) -> Option<(String, Vec<TextCall>)>
             return Some((String::new(), calls));
         }
     }
-    // Between sentences it may also be an example, so only calls of the
-    // reading tools are taken, never a command.
-    let (prose, mut calls) = amid_prose(text, tools)?;
+    if let Some(found) = parse_steps(text, tools).or_else(|| python_at_end(text, tools)) {
+        return Some(found);
+    }
+    // As the last thing in a reply it waits for its result. Between sentences
+    // it may also be an example, so only calls of the reading tools are
+    // taken, never a command.
+    let (prose, mut calls, last) = amid_prose(text, tools)?;
+    if last {
+        return Some((prose, calls));
+    }
     let reads = calls.iter().take_while(|c| c.name != "Bash" && crate::agent::only_reads(&c.name, &c.input, std::path::Path::new("."))).count();
     calls.truncate(reads);
     (reads > 0).then_some((prose, calls))
 }
 
-/// The tool of a call that stands between sentences and was left alone.
+/// The tool of a call that stands between sentences, or in a code fence at
+/// the end, and was left alone.
 pub fn left_alone(text: &str, tools: &[ToolDef]) -> Option<String> {
-    amid_prose(text, tools).and_then(|(_, c)| Some(c.first()?.name.clone()))
+    insisted(text, tools).and_then(|(_, calls)| Some(calls.first()?.name.clone()))
+}
+
+/// The call [`left_alone`] found, for a model that was told how to make one
+/// and wrote it the same way again: then it is no example. Only the first:
+/// what follows was written without its result.
+pub fn insisted(text: &str, tools: &[ToolDef]) -> Option<(String, Vec<TextCall>)> {
+    let (prose, mut calls) = amid_prose(text, tools).map(|(prose, calls, _)| (prose, calls)).or_else(|| fenced_at_end(text, tools))?;
+    calls.truncate(1);
+    Some((prose, calls))
+}
+
+/// A call in the code fence a reply ends with.
+fn fenced_at_end(text: &str, tools: &[ToolDef]) -> Option<(String, Vec<TextCall>)> {
+    let body = text.trim_end().strip_suffix("```")?;
+    let open = body.rfind("```")?;
+    let inside = body[open..].split_once('\n')?.1.trim();
+    let (call, len) = written_call(inside, tools)?;
+    (len == inside.len()).then(|| (text[..open].trim_end().to_string(), vec![call]))
 }
 
 /// Calls written out between sentences: a JSON object at the start of a line
 /// (or of a list item) that names a tool, holds its arguments and nothing
 /// else. Only the first counts, with those that follow it directly: what comes
 /// after a sentence about their results was written without the results, so it
-/// can only be made up. In a code fence it is an example.
-fn amid_prose(text: &str, tools: &[ToolDef]) -> Option<(String, Vec<TextCall>)> {
+/// can only be made up. In a code fence it is an example. True when nothing
+/// follows them.
+fn amid_prose(text: &str, tools: &[ToolDef]) -> Option<(String, Vec<TextCall>, bool)> {
     let (mut at, mut fenced, mut until) = (0, false, 0);
     let mut prose = "";
     let mut calls: Vec<TextCall> = Vec::new();
@@ -123,7 +162,8 @@ fn amid_prose(text: &str, tools: &[ToolDef]) -> Option<(String, Vec<TextCall>)> 
             None => break,
         }
     }
-    (!calls.is_empty()).then(|| (prose.to_string(), calls))
+    let last = text[until..].trim_matches(|c: char| c.is_whitespace() || c == '`').is_empty();
+    (!calls.is_empty()).then(|| (prose.to_string(), calls, last))
 }
 
 /// A line without its indent and list mark (`-`, `*`, `•`, `3.`, `3)`).
@@ -145,13 +185,19 @@ fn written_call(text: &str, tools: &[ToolDef]) -> Option<(TextCall, usize)> {
     let mut stream = serde_json::Deserializer::from_str(text).into_iter::<Value>();
     let Some(Ok(Value::Object(object))) = stream.next() else { return None };
     let len = stream.byte_offset();
-    if !object.keys().all(|k| matches!(k.as_str(), "name" | "tool" | "function" | "type" | "id" | "arguments" | "parameters" | "input" | "args")) {
+    if !object.keys().all(|k| matches!(k.as_str(), "name" | "tool" | "tool_name" | "function" | "type" | "id" | "arguments" | "parameters" | "input" | "args" | "params")) {
         return None;
     }
     let call = calls_in_json(&Value::Object(object), tools).into_iter().next()?;
-    let schema = &tools.iter().find(|t| t.name == call.name)?.input_schema;
-    let complete = schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).all(|k| call.input.get(k).is_some());
-    complete.then_some((call, len))
+    is_complete(&call, tools).then_some((call, len))
+}
+
+fn required(tool: &ToolDef) -> Vec<&str> {
+    tool.input_schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+}
+
+fn is_complete(call: &TextCall, tools: &[ToolDef]) -> bool {
+    tools.iter().find(|t| t.name == call.name).is_some_and(|tool| required(tool).iter().all(|k| call.input.get(*k).is_some()))
 }
 
 fn strip_fence(text: &str) -> &str {
@@ -292,7 +338,19 @@ fn parse_xml(markup: &str, tools: &[ToolDef]) -> Vec<TextCall> {
                 calls.push(TextCall { name: tool.name.clone(), input: Value::Object(xml_args(body, tool)) });
                 rest = next;
             }
-            None => rest = &here[tag.len..],
+            None => {
+                // `<tool_call>Bash` with the arguments in tags after it.
+                let inside = &here[tag.len..];
+                let word = inside.trim_start().split(|c: char| c.is_whitespace() || c == '<').next().unwrap_or("");
+                match find_tool(tools, word).filter(|_| tag.name.contains("call") && inside.contains("<arg_key>")) {
+                    Some(tool) => {
+                        let (body, next) = element(inside, &tag.name, Some(&format!("<{}", tag.name)));
+                        calls.push(TextCall { name: tool.name.clone(), input: Value::Object(xml_args(body, tool)) });
+                        rest = next;
+                    }
+                    None => rest = inside,
+                }
+            }
         }
     }
     calls
@@ -310,6 +368,18 @@ fn xml_args(body: &str, tool: &ToolDef) -> Map<String, Value> {
             rest = &here[1..];
             continue;
         };
+        // `<arg_key>k</arg_key><arg_value>v</arg_value>`
+        if tag.name == "arg_key" {
+            let (key, next) = element(&here[tag.len..], &tag.name, Some("<arg_value"));
+            let value = next.find("<arg_value>").map(|at| element(&next[at + "<arg_value>".len()..], "arg_value", Some("<arg_key")));
+            let key = property_name(tool, key.trim()).unwrap_or_else(|| key.trim().to_string());
+            if let Some((raw, _)) = value {
+                let kind = param_type(tool, &key);
+                args.insert(key, typed_value(raw, kind));
+            }
+            rest = value.map_or(next, |(_, after)| after);
+            continue;
+        }
         let key = tag
             .eq_value
             .clone()
@@ -439,6 +509,8 @@ fn parse_name_then_json(markup: &str, tools: &[ToolDef]) -> Vec<TextCall> {
         let before = markup[..at].trim_end();
         let before = before.strip_suffix("```json").or_else(|| before.strip_suffix("```")).unwrap_or(before);
         let before = before.trim_end().trim_end_matches([':', '=', '(']).trim_end();
+        // `[TOOL_CALLS]Bash[CALL_ID]x1[ARGS]{…}`
+        let before = before.strip_suffix("[ARGS]").map_or(before, |b| b.split_at(b.rfind("[CALL_ID]").unwrap_or(b.len())).0);
         let word: String = before
             .chars()
             .rev()
@@ -457,6 +529,201 @@ fn parse_name_then_json(markup: &str, tools: &[ToolDef]) -> Vec<TextCall> {
         }
     }
     calls
+}
+
+/// `to=functions.Bash <|constrain|>json<|message|>{…}`: the call is addressed
+/// to the tool, and only special tokens stand before its JSON.
+fn parse_addressed(markup: &str, tools: &[ToolDef]) -> Vec<TextCall> {
+    let mut calls = Vec::new();
+    for (at, to) in markup.match_indices("to=") {
+        let rest = &markup[at + to.len()..];
+        let end = rest.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))).unwrap_or(rest.len());
+        let (Some(tool), Some(open)) = (find_tool(tools, &rest[..end]), rest.find('{')) else { continue };
+        let between = rest[end..open.max(end)].replace("<|constrain|>", "").replace("<|message|>", "").replace("<|channel|>", "").replace("commentary", "").replace("json", "").replace("code", "");
+        if !between.trim().is_empty() {
+            continue;
+        }
+        if let Some(Ok(Value::Object(args))) = serde_json::Deserializer::from_str(&rest[open..]).into_iter::<Value>().next() {
+            calls.push(TextCall { name: tool.name.clone(), input: Value::Object(args) });
+        }
+    }
+    calls
+}
+
+/// `Action: Bash` with `Action Input: …` on the next line. Only the first:
+/// the observation after it is made up. An input that is no JSON is the one
+/// argument the tool needs.
+fn parse_steps(text: &str, tools: &[ToolDef]) -> Option<(String, Vec<TextCall>)> {
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let begin = at;
+        at += line.len();
+        let Some(name) = labelled(line, "action:") else { continue };
+        let Some(tool) = tools.iter().find(|t| t.name.eq_ignore_ascii_case(name.trim().trim_matches(['*', '`', ' ']))) else { continue };
+        let Some(input) = labelled(text[at..].trim_start(), "action input:") else { continue };
+        let end = ["\nObservation", "\nThought", "\n**Observation"].iter().filter_map(|stop| input.find(stop)).min().unwrap_or(input.len());
+        let input = strip_fence(input[..end].trim_start_matches('*').trim());
+        let args = match serde_json::Deserializer::from_str(input).into_iter::<Value>().next() {
+            Some(Ok(Value::Object(args))) => args,
+            _ => match required(tool)[..] {
+                [only] if !input.is_empty() => Map::from_iter([(only.to_string(), typed_value(input.trim_matches(['`', '"']), param_type(tool, only)))]),
+                _ => continue,
+            },
+        };
+        let call = TextCall { name: tool.name.clone(), input: Value::Object(args) };
+        if is_complete(&call, tools) {
+            return Some((text[..begin].trim_end().to_string(), vec![call]));
+        }
+    }
+    None
+}
+
+/// What follows `label` (lowercase) at the start of `text`, which may be bold.
+fn labelled<'a>(text: &'a str, label: &str) -> Option<&'a str> {
+    let text = text.trim_start().trim_start_matches('*');
+    text.get(..label.len()).filter(|start| start.eq_ignore_ascii_case(label)).map(|_| &text[label.len()..])
+}
+
+// ---------- calls as code ----------
+
+/// `[Bash(command="ls")]` or `Bash(command="ls")` as the last thing in a
+/// reply: from the start of a line to the end nothing but calls.
+fn python_at_end(text: &str, tools: &[ToolDef]) -> Option<(String, Vec<TextCall>)> {
+    let whole = strip_fence(text.trim());
+    if let Some(calls) = python_calls(whole, tools) {
+        return Some((String::new(), calls));
+    }
+    let (mut at, mut fenced) = (0, false);
+    for line in text.split_inclusive('\n') {
+        let begin = at;
+        at += line.len();
+        fenced ^= line.trim_start().starts_with("```");
+        let name = line.trim_start().trim_start_matches('[').split('(').next().unwrap_or("");
+        if fenced || name.len() == line.len() || find_tool(tools, name).is_none() {
+            continue;
+        }
+        if let Some(calls) = python_calls(&text[begin..], tools) {
+            return Some((text[..begin].trim_end().to_string(), calls));
+        }
+    }
+    None
+}
+
+/// `text` as calls of known tools with their own parameters, and nothing else.
+fn python_calls(text: &str, tools: &[ToolDef]) -> Option<Vec<TextCall>> {
+    let mut code = Code(text.trim());
+    let listed = code.eat("[");
+    let mut calls = Vec::new();
+    while !code.0.is_empty() && !(listed && code.eat("]")) {
+        let tool = find_tool(tools, code.word()?.trim_end_matches(".call"))?;
+        if !code.eat("(") {
+            return None;
+        }
+        let mut args = Map::new();
+        while !code.eat(")") {
+            let before = code.0;
+            let key = code.word().map(str::to_string).filter(|_| code.eat("="));
+            let key = match (key, &required(tool)[..]) {
+                (Some(key), _) => property_name(tool, &key)?,
+                (None, [only]) if args.is_empty() => {
+                    code.0 = before;
+                    only.to_string()
+                }
+                _ => return None,
+            };
+            args.insert(key, code.value(0)?);
+            code.eat(",");
+        }
+        let call = TextCall { name: tool.name.clone(), input: Value::Object(args) };
+        if call.input.as_object().is_none_or(Map::is_empty) || !is_complete(&call, tools) {
+            return None;
+        }
+        calls.push(call);
+        let _ = code.eat(",") || code.eat(";");
+    }
+    (code.0.is_empty() && !calls.is_empty()).then_some(calls)
+}
+
+/// What is left to read of a piece of code.
+struct Code<'a>(&'a str);
+
+impl<'a> Code<'a> {
+    fn eat(&mut self, token: &str) -> bool {
+        let rest = self.0.trim_start().strip_prefix(token);
+        self.0 = rest.map_or(self.0, str::trim_start);
+        rest.is_some()
+    }
+
+    fn word(&mut self) -> Option<&'a str> {
+        let end = self.0.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '-' | '+'))).unwrap_or(self.0.len());
+        let (word, rest) = self.0.split_at(end);
+        self.0 = rest.trim_start();
+        (!word.is_empty()).then_some(word)
+    }
+
+    /// A literal: text, a number, a constant, a list or a dictionary.
+    fn value(&mut self, depth: usize) -> Option<Value> {
+        if depth > 32 {
+            return None;
+        }
+        if self.0.starts_with(['"', '\'']) {
+            return self.text().map(Value::String);
+        }
+        if self.eat("[") {
+            let mut items = Vec::new();
+            while !self.eat("]") {
+                items.push(self.value(depth + 1)?);
+                self.eat(",");
+            }
+            return Some(Value::Array(items));
+        }
+        if self.eat("{") {
+            let mut map = Map::new();
+            while !self.eat("}") {
+                let key = self.text()?;
+                if !self.eat(":") {
+                    return None;
+                }
+                map.insert(key, self.value(depth + 1)?);
+                self.eat(",");
+            }
+            return Some(Value::Object(map));
+        }
+        match self.word()? {
+            "True" | "true" => Some(Value::Bool(true)),
+            "False" | "false" => Some(Value::Bool(false)),
+            "None" | "null" => Some(Value::Null),
+            number => serde_json::from_str::<serde_json::Number>(number).ok().map(Value::Number),
+        }
+    }
+
+    fn text(&mut self) -> Option<String> {
+        let quote = ["\"\"\"", "'''", "\"", "'"].into_iter().find(|q| self.0.starts_with(q))?;
+        let body = &self.0[quote.len()..];
+        let (mut out, mut at) = (String::new(), 0);
+        while !body[at..].starts_with(quote) {
+            let mut chars = body[at..].chars();
+            let c = chars.next()?;
+            at += c.len_utf8();
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            let escaped = chars.next()?;
+            at += escaped.len_utf8();
+            match escaped {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                '\n' => {}
+                '\\' | '"' | '\'' => out.push(escaped),
+                // As the language has it: unknown ones stay as written.
+                other => out.extend(['\\', other]),
+            }
+        }
+        self.0 = body[at + quote.len()..].trim_start();
+        Some(out)
+    }
 }
 
 // ---------- shared ----------
@@ -513,14 +780,47 @@ pub struct StreamFilter {
     pending: String,
     holding: bool,
     started: bool,
+    /// What was shown last ended its line.
+    line_ended: bool,
 }
 
 /// Longest unfinished tag held while undecided (`<tool_ca` …).
 const MAX_PARTIAL: usize = 32;
 
+/// Where a line begins with an object whose first key is one a call begins
+/// with: true once that is certain, false while its beginning is still coming.
+/// `text` itself starts a line where `fresh`.
+fn object_at_line_start(text: &str, fresh: bool) -> Option<(usize, bool)> {
+    let first = (fresh && text.starts_with('{')).then_some(0);
+    for at in first.into_iter().chain(text.match_indices("\n{").map(|(at, _)| at + 1)) {
+        let rest = text[at + 1..].trim_start();
+        let Some(key) = rest.strip_prefix('"') else {
+            if rest.is_empty() {
+                return Some((at, false));
+            }
+            continue;
+        };
+        match key.split_once('"') {
+            Some((key, _)) if matches!(key, "name" | "tool" | "tool_name" | "function" | "tool_calls" | "recipient_name") => return Some((at, true)),
+            Some(_) => {}
+            None if key.len() < MAX_PARTIAL => return Some((at, false)),
+            None => {}
+        }
+    }
+    None
+}
+
 impl StreamFilter {
     /// Feed a text delta; returns the part that is safe to show now.
     pub fn push(&mut self, delta: &str) -> String {
+        let shown = self.release(delta);
+        if !shown.is_empty() {
+            self.line_ended = shown.ends_with('\n');
+        }
+        shown
+    }
+
+    fn release(&mut self, delta: &str) -> String {
         self.pending.push_str(delta);
         if self.holding {
             return String::new();
@@ -546,6 +846,15 @@ impl StreamFilter {
         if let Some(at) = marker_at(&self.pending) {
             self.holding = true;
             return self.pending.drain(..at).collect();
+        }
+        // An object at the start of a line that opens as a call does.
+        match object_at_line_start(&self.pending, self.line_ended) {
+            Some((at, true)) => {
+                self.holding = true;
+                return self.pending.drain(..at).collect();
+            }
+            Some((at, false)) => return self.pending.drain(..at).collect(),
+            None => {}
         }
         let hold = match self.pending.rfind(['<', '[']) {
             Some(at) if self.pending.len() - at <= MAX_PARTIAL && !self.pending[at..].contains(['>', ']', ' ', '\n']) => {
@@ -617,6 +926,16 @@ mod tests {
         let text = "I run it.\n{\"name\": \"Bash\", \"arguments\": {\"command\": \"rm a\"}}\nDone.";
         assert!(extract(text, &bash).is_none());
         assert_eq!(left_alone(text, &bash).as_deref(), Some("Bash"));
+        assert_eq!(insisted(text, &bash).unwrap(), ("I run it.".to_string(), vec![TextCall { name: "Bash".into(), input: json!({"command": "rm a"}) }]));
+        // As the last thing it waits for its result, whatever the tool.
+        let (prose, calls) = extract("I look at it first.\n\n{\"name\": \"Bash\", \"parameters\": {\"command\": \"curl -v http://127.0.0.1:1\"}}\n", &bash).unwrap();
+        assert_eq!((prose.as_str(), calls.len(), calls[0].input["command"].as_str()), ("I look at it first.", 1, Some("curl -v http://127.0.0.1:1")));
+        // In a fence it may be an example: said, and taken when it comes again.
+        let fenced = "I run it.\n```json\n{\"name\": \"Bash\", \"arguments\": {\"command\": \"ls\"}}\n```\n";
+        assert!(extract(fenced, &bash).is_none());
+        assert_eq!(left_alone(fenced, &bash).as_deref(), Some("Bash"));
+        assert_eq!(insisted(fenced, &bash).unwrap().1[0].input["command"], "ls");
+        assert!(left_alone("I run it.\n```sh\nls\n```", &bash).is_none());
         for prose in ["Send this:\n```json\n{\"name\": \"Read\", \"parameters\": {\"file_path\": \"a\"}}\n```\nDone.", "The user is\n{\"name\": \"Read\", \"age\": 5}\nin the file.", "As in\n{\"name\": \"Read\", \"parameters\": {}}\nwithout a file."] {
             assert!(extract(prose, &tools).is_none(), "{prose}");
         }
@@ -655,6 +974,19 @@ mod tests {
             // Name, then JSON arguments
             "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>Bash\n```json\n{\"command\": \"ls\"}\n```<｜tool▁call▁end｜>",
             "<tool_call>functions.Bash:{\"command\": \"ls\"}</tool_call>",
+            "[TOOL_CALLS]Bash[ARGS]{\"command\": \"ls\"}",
+            "[TOOL_CALLS]Bash[CALL_ID]a1b2[ARGS]{\"command\": \"ls\"}",
+            "<tool_call>Bash\n<arg_key>command</arg_key>\n<arg_value>ls</arg_value>\n</tool_call>",
+            "<|channel|>commentary to=functions.Bash <|constrain|>json<|message|>{\"command\": \"ls\"}<|call|>",
+            "<|start|>assistant<|channel|>commentary to=functions.Bash json<|message|>{\"command\": \"ls\"}",
+            // Steps
+            "Thought: I look.\nAction: Bash\nAction Input: {\"command\": \"ls\"}\nObservation: a.txt\nFinal Answer: one file",
+            "**Action:** Bash\n**Action Input:** {\"command\": \"ls\"}",
+            // Code
+            "[Bash(command=\"ls\")]",
+            "I look.\nBash(command='ls')",
+            "<|python_tag|>Bash.call(command=\"ls\")",
+            "```tool_code\nBash(command=\"\"\"ls\"\"\")\n```",
         ];
         for text in cases {
             let (_, call) = one(text);
@@ -681,6 +1013,12 @@ mod tests {
             "{\"name\": \"my-package\", \"version\": \"1.0.0\"}",
             "In HTML, <function> isn't a tag and a < b.",
             "Call the function Bash {\"colour\": \"red\"} later.",
+            "Use Bash(command=\"ls\") for that.",
+            "Bash(command=\"ls\")\nshows the files.",
+            "It ends with\nBash(colour=\"red\")",
+            "Action: Bash\nis what I would take.",
+            "Send it to=nobody {\"command\": \"ls\"}",
+            "print(\"Bash\")",
         ] {
             assert!(extract(text, &tools()).is_none(), "{text}");
         }
@@ -710,6 +1048,19 @@ mod tests {
         assert_eq!((shown.as_str(), held.as_str()), ("Hello world", ""));
         let (shown, _) = stream(&["[", "1] first", " point"]);
         assert_eq!(shown, "[1] first point");
+        let (shown, held) = stream(&["As JSON:\n{", "\"a", "ge\": 5}", "\nand\n{ x }"]);
+        assert_eq!((shown.as_str(), held.as_str()), ("As JSON:\n{\"age\": 5}\nand\n{ x }", ""));
+        let (shown, held) = stream(&["I run it.\n", "{\"na", "me\": \"Bash\"", ", \"arguments\": {}}"]);
+        assert_eq!((shown.as_str(), held.as_str()), ("I run it.\n", "{\"name\": \"Bash\", \"arguments\": {}}"));
+    }
+
+    #[test]
+    fn code_values_keep_their_types() {
+        let (calls, tools) = ("Edit(file_path=\"a.py\", old_string='it\\'s\\n', new_string=\"\"\"a \"b\"\n  c\"\"\", replace_all=True)\nBash(command=\"grep '\\d' é\", timeout=5)", tools());
+        let calls = python_calls(calls, &tools).unwrap();
+        assert_eq!(calls[0].input, json!({"file_path": "a.py", "old_string": "it's\n", "new_string": "a \"b\"\n  c", "replace_all": true}));
+        assert_eq!(calls[1].input, json!({"command": "grep '\\d' é", "timeout": 5}));
+        assert!(python_calls("Bash(command=\"ls", &tools).is_none());
     }
 
     #[test]

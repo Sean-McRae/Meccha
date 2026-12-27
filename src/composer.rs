@@ -496,7 +496,7 @@ impl Composer {
         const MOST: usize = 4;
         let next = if self.busy { "at the next step" } else { "with your next message" };
         let messages = self.messages.iter().map(|text| (text, next));
-        let all: Vec<(&String, &str)> = messages.chain(commands.iter().map(|text| (text, "after the turn"))).collect();
+        let all: Vec<(&String, &str)> = messages.chain(commands.iter().map(|text| (text, if crate::interactive::sets_up(text) { next } else { "after the turn" }))).collect();
         let shown = if all.len() > MOST { MOST - 1 } else { all.len() };
         let mut rows: Vec<String> = all[..shown]
             .iter()
@@ -936,7 +936,9 @@ pub(crate) fn editor_program() -> Option<String> {
 
 /// Run the person's editor on `path` and wait for it.
 pub(crate) fn run_editor(program: &str, path: &std::path::Path) -> std::io::Result<std::process::ExitStatus> {
-    crate::input::QuietTypeahead::echoing(|| std::process::Command::new("sh").arg("-c").arg(format!("{program} \"$1\"")).arg("sh").arg(path).status())
+    use meccha_sys::shell;
+    let argv = shell::run_plain(&shell::with_file(program), Some(path));
+    crate::input::QuietTypeahead::echoing(|| shell::command(&argv).status())
 }
 
 /// Ctrl+X Ctrl+E: the draft in the person's own editor, and back. Pastes
@@ -950,8 +952,7 @@ pub(crate) fn edit_draft(composer: &Mutex<Composer>) {
     let path = std::env::temp_dir().join(format!("meccha-prompt-{}.md", uuid::Uuid::new_v4().simple()));
     let edited = crate::input::with_screen(|| -> std::io::Result<String> {
         use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+        let mut file = meccha_sys::fs::private(std::fs::OpenOptions::new().write(true).create_new(true)).open(&path)?;
         file.write_all(paste::shown(&draft).as_bytes())?;
         drop(file);
         if !run_editor(&program, &path)?.success() {

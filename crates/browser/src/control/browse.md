@@ -17,9 +17,7 @@ lock keys on that id; a caller outside the lock gets `{error: 'locked'}` with th
 described under `heartbeat` below.
 
 `start` (POST /start) answers with the whole surface: `actions` (names), `action_docs` (each
-action's description and parameter names), `stream_ops` + `stream_op_docs` (what the `stream`
-action answers and what each op does), `stream_client` (how to drive those ops), `endpoints`
-(every endpoint with a one-line description), `keys`, `client_id`. Trust those over any prose here;
+action's description and parameter names), `endpoints` (every endpoint with a one-line description), `keys`, `client_id`. Trust those over any prose here;
 `help` returns this contract plus that live list.
 
 Setup (idempotent):
@@ -67,10 +65,9 @@ Eyes:
   [index]; `read` `{query?, offset?, limit?, all?}` — the page's text as Markdown, or the sections
   about `query`. Both are cheaper than scrolling through `state`.
 - `shot` (GET /shot) — screenshot; the image comes back to you with the JSON (which also names
-  its path, plus `blank_suspected`). A full-viewport shot is served from the live frame store in
-  ~60-120ms, showing everything the page did before the call (a JPEG; the JSON's `frame` gives `age_ms`) — a direct capture costs ~200ms per call.
-  `fresh: 1` forces a lossless PNG capture when exact pixels matter; add `quality` (1-100) to any
-  direct capture (`fresh`, `clip`, `clip_index`) for a JPEG at that quality instead — several
+  its path, plus `blank_suspected`). It shows everything the page did before the call.
+  `fresh: 1` forces a lossless PNG capture when exact pixels matter; add `quality` (1-100)
+  for a JPEG at that quality instead — several
   times cheaper than PNG when you need a current frame but not lossless bytes (tile colours,
   sprites). A full-viewport shot also returns `visual`: `changed_since_last_shot`,
   `unchanged_shots` (consecutive near-identical shots) and `actions_since_visual_change` (actions
@@ -133,37 +130,6 @@ Eyes:
   captured passively the whole session (not an on-demand query) — `js` can evaluate anything but
   can't show you what the page itself already logged. A second tab's output starts with the first
   `console` call there (which also returns what it had logged so far).
-- GET /screencast (WebSocket) — a live push-based view of the page for a dashboard viewer over
-  the optional loopback listener; not something you call as an action.
-- `stream` (GET /stream) — the low-latency perceive/act channel (games, reaction/typing tasks,
-  anything you'd otherwise poll): the latest pushed frame is kept in memory and JSON ops are
-  answered without files. Call it with `{"action": "stream", "params": {"op": ..., ...}}`; over
-  the loopback WebSocket, send `{"id":n,"op":...}` and every reply echoes your `id`. Ops: `ping`
-  → {ts,frame,age_ms} (round trip + the latest pushed frame's own stamp — the cheapest possible
-  liveness/latency check, no frame payload); `frame` → {frame,ts,w,h};
-  `sample` {points:[[x,y],...]} → RGB of those viewport-px points on the latest frame;
-  `region` {x,y,w,h,crop?} → {hash,mean,crop (b64 PNG when crop:true)};
-  `motion` {x?,y?,w?,h?,threshold?,min_area?,window_ms?} → {regions:[{x,y,w,h,area}]
-  largest-first, changed_fraction, scrolling, dt_ms}: what moved between the previous frame (or
-  the oldest frame within window_ms, for slow movers) and this one — the player, a falling piece,
-  an enemy, a cursor — with no per-game pixel calibration (`scrolling` true means most of the area
-  changed: a camera pan, not objects);
-  `wait_change` {x,y,w,h,timeout?,hash?} → blocks until that region's hash differs from
-  `hash` (default: current) or timeout → {changed,hash,frame,elapsed_ms};
-  `wait_stable` {x,y,w,h,quiet_ms?=80,timeout?} → blocks until the region has stopped
-  changing for quiet_ms (an animation finished) → {stable,hash,frames,elapsed_ms} — read a
-  board after this, and baseline a region with it before arming wait_change;
-  `act` {action,params} → identical to an action call (same actions, same owner lock);
-  `probe_install` {code, max?} installs YOUR sampler — a JS function `(t, n) => value` — to run
-  on every animation frame in an isolated world the page's scripts cannot see (read a canvas
-  via getImageData/readPixels, a DOM counter, anything), buffering up to max (600) results;
-  `probe_read` {drain?=true} → {frames, elapsed_ms, samples:[[t_ms, value],...], err};
-  `probe_stop`. Display-rate sampling (~60/s) without JPEG; a navigation clears it (reinstall).
-  Every frame-based reply carries `frame` (id) and `age_ms`; a read older than ~500ms re-arms
-  the screencast first, so a feed that went quiet after a navigation heals itself. A tick of
-  wait_change → sample → act runs in ~20ms vs ~85ms for screenshot+decode+act, and wait_change
-  replaces blind sleeps. Only reach for it when timing genuinely matters (a canvas game,
-  anything frame-rate sensitive); actions, `state` and `shot` stay the right default otherwise.
 - `fetch` (GET /fetch) `{url: ...}` — background HTTP GET with the browser's cookie jar
   (httpOnly included), server-side so CORS never applies: returns {status, url (after
   redirects), content_type, body (truncated at 200 KB), truncated}. The tab NEVER moves — poll
@@ -194,7 +160,8 @@ result content.) The full action space:
   `submit` names the button to click after, or true for Enter. Stops at the first field it cannot
   set and says which were set and which not reached.
 - Page: navigate{url,new_tab}, go_back, switch{tab_id}, close{tab_id}, wait{seconds} or
-  wait{for: "text"} / wait{gone: "text"}, scroll{down,pages,index}, screenshot{file_name?} (always persists a PNG and returns its path — the
+  wait{for: "text"} / wait{gone: "text"} / wait{still: true} (until nothing moves for 0.5 s, or still: seconds; of the page, a
+  target, or x,y,w,h), scroll{down,pages,index}, screenshot{file_name?} (always persists a PNG and returns its path — the
   image comes back to you too — auto-names it uniquely if file_name is omitted, so firing
   several `screenshot` steps back to back inside one `batch` call, e.g. to catch a fast transient
   like a spinner or flash, gets one distinct file per call, never a collision), save_as_pdf, done
@@ -279,11 +246,11 @@ result content.) The full action space:
   believed-current node leaves a stale/hidden element with the same id behind, and the next call
   that reuses the id becomes ambiguous (0 or 2+ matches) instead of cleanly resolving to the new
   element.
-- wait_for_visual_change{index, or x,y+optional w,h; timeout_seconds, threshold} — react to a
+- wait_for_visual_change{index, or x,y (the middle)+optional w,h; timeout_seconds, threshold} — react to a
   visual cue (a reaction-time test turning green, a spinner disappearing, a button becoming
-  enabled) in ONE call via a pixel-polling loop, not a poll-and-decide round-trip per check.
-  Works on any site since it samples rendered pixels, not DOM state. Returns
-  changed/elapsed_ms/before/after; combine with mouse_click/key_press in one `batch` call to
+  enabled, something starting to move) in ONE call, not a poll-and-decide round-trip per check.
+  Works on any site since it compares rendered pictures point by point, not DOM state. Returns
+  changed/elapsed_ms, how much of the region changed (percent) and where; combine with mouse_click/key_press in one `batch` call to
   react at the moment of change rather than a model-reasoning-loop later.
 - Recovery: stop_loading — abort a stuck/in-flight navigation, interrupt a currently-running
   script that's hogging the page's JS thread, and dismiss a blocking JS dialog
@@ -312,9 +279,7 @@ Memory & history (yours to use; the browser layer stores, never interprets):
   `delete`.
 - `history` (GET /history) `{n: 50}` — your last n actions (action, params digest, ok, page url,
   ms) with a `loop` signal: `longest_identical_run` and `repeating_cycle` (shortest period, 2–6,
-  that the tail repeats ≥3 times) over your model-issued action calls; scripted `stream`
-  repetition is deliberate and reported separately as `loop_stream`. `state` carries the same
-  `loop` signal for your last 30 action calls. Both are readable by the observer identity too.
+  that the tail repeats ≥3 times) over your action calls. `state` carries the same `loop` signal for your last 30 action calls. Both are readable by the observer identity too.
 
 Collaboration (a second, read-only observer process watching the same session):
 - `observer_note` (POST /observer_note) `{"text":"..."}` — write-only mailbox a lock-exempt

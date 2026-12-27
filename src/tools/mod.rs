@@ -1,5 +1,7 @@
 //! Built-in tool definitions, shared tool state, checkpoints, and dispatch.
 
+mod ask;
+pub mod behind;
 pub mod browser;
 pub mod compare;
 pub mod paint;
@@ -9,17 +11,25 @@ pub mod context_tools;
 pub mod fs_tools;
 pub mod generate;
 pub mod monitor;
+mod office;
+pub mod pages;
 pub mod picture;
 pub mod readers;
 pub mod registry;
 pub mod repl;
+pub mod running;
 pub mod sandbox;
 pub mod script;
 pub mod shell;
+pub mod so_far;
+pub mod solid;
+pub mod stops;
 pub mod terminal;
 pub mod watch;
 pub mod web;
 pub mod worktree;
+
+pub(crate) use ask::{ask_person, UNANSWERED};
 
 use crate::agent::{self, AgentEvent};
 use crate::config::{resolve_user_path, PermissionMode};
@@ -27,6 +37,7 @@ use crate::harness::{self, Mission, SessionState};
 use crate::permissions::PermissionEngine;
 use crate::provider::{ToolDef, Usage};
 use crate::runtime::Runtime;
+use crate::skill_names::Hit;
 use crate::ui::Prompter;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -65,7 +76,7 @@ impl ToolOutcome {
     }
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Checkpoint {
     pub path: PathBuf,
     pub backup: Option<PathBuf>,
@@ -80,6 +91,25 @@ pub struct Checkpoint {
     /// changed it, so undoing keeps a copy.
     #[serde(default)]
     pub during_command: bool,
+    /// The file's permissions before, where its backup has others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+    /// The topmost folder that was made for the file: it goes with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_dir: Option<PathBuf>,
+    /// Undoing does not bring this back, and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<String>,
+    /// Not a change to undo, only something to know when undoing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aside: bool,
+}
+
+/// How many of the newest entries hold the last `count` changes, with what
+/// there is to know beside them.
+pub fn newest_changes(list: &[Checkpoint], count: usize) -> usize {
+    let mut changes = list.iter().rev().enumerate().filter(|(_, c)| !c.aside).map(|(n, _)| n + 1);
+    changes.nth(count.saturating_sub(1)).unwrap_or(list.len())
 }
 
 /// What undoing one change came to.
@@ -92,6 +122,8 @@ pub enum Reverted {
     Gone(PathBuf),
     /// Left alone: it changed after Meccha's edit.
     Kept(PathBuf),
+    /// Not brought back, and why.
+    Lost(PathBuf, String),
 }
 
 /// The result of `/undo`, `/rewind` and the Checkpoint tool.
@@ -103,9 +135,22 @@ pub struct Undone {
 }
 
 impl Undone {
-    /// Changes undone (not those left alone).
+    /// Changes undone (not those left alone or lost).
     pub fn count(&self) -> usize {
-        self.steps.iter().filter(|s| !matches!(s, Reverted::Kept(_))).count()
+        self.steps.iter().filter(|s| !matches!(s, Reverted::Kept(_) | Reverted::Lost(..))).count()
+    }
+
+    /// What was not brought back, each once, and why.
+    pub fn lost(&self) -> Vec<(PathBuf, String)> {
+        let mut out: Vec<(PathBuf, String)> = Vec::new();
+        for step in &self.steps {
+            if let Reverted::Lost(path, why) = step {
+                if !out.iter().any(|(p, w)| p == path && w == why) {
+                    out.push((path.clone(), why.clone()));
+                }
+            }
+        }
+        out
     }
 
     /// Each file put back, once, and whether it was deleted.
@@ -120,6 +165,8 @@ impl Undone {
             out.retain(|(p, _)| p != path);
             out.push((path.clone(), removed));
         }
+        // Back to a later state than the one asked for is not back.
+        out.retain(|(p, _)| !self.steps.iter().any(|s| matches!(s, Reverted::Lost(l, _) if l == p)));
         out
     }
 
@@ -147,22 +194,26 @@ impl std::fmt::Display for Undone {
         let mut lines: Vec<String> = Vec::new();
         for step in &self.steps {
             lines.push(match step {
-                Reverted::Restored(p) => format!("Restored {}", p.display()),
-                Reverted::Removed(p) => format!("Removed newly created file {}", p.display()),
-                Reverted::Gone(p) => format!("Nothing to restore for {}", p.display()),
-                Reverted::Kept(_) => continue,
+                Reverted::Restored(p) => format!("Restored {}", meccha_sys::path::shown(p)),
+                Reverted::Removed(p) => format!("Removed newly created file {}", meccha_sys::path::shown(p)),
+                Reverted::Gone(p) => format!("Nothing to restore for {}", meccha_sys::path::shown(p)),
+                Reverted::Kept(_) | Reverted::Lost(..) => continue,
             });
         }
         for path in self.kept() {
-            lines.push(format!("Left alone {}: it changed after Meccha's edit (by the user or another program), so undoing would lose that change", path.display()));
+            lines.push(format!("Left alone {}: it changed after Meccha's edit (by the user or another program), so undoing would lose that change", meccha_sys::path::shown(&path)));
+        }
+        for (path, why) in self.lost() {
+            lines.push(format!("Not brought back: {}: {why}", path.display()));
         }
         match self.copies.as_slice() {
             [] => {}
-            [(path, copy)] => lines.push(format!("The replaced contents of {} are kept in {}", path.display(), copy.display())),
-            many => lines.push(format!("The replaced contents of {} files are kept in {}", many.len(), self.copies_dir().display())),
+            [(path, copy)] => lines.push(format!("The replaced contents of {} are kept in {}", meccha_sys::path::shown(&path), meccha_sys::path::shown(&copy))),
+            many => lines.push(format!("The replaced contents of {} files are kept in {}", many.len(), meccha_sys::path::shown(&self.copies_dir()))),
         }
         match lines.len() {
             0 => write!(f, "No file checkpoints to undo."),
+            _ if self.count() == 0 => write!(f, "Nothing was undone:\n- {}", lines.join("\n- ")),
             _ => write!(f, "Rewound {} checkpoint(s):\n- {}", self.count(), lines.join("\n- ")),
         }
     }
@@ -180,6 +231,7 @@ pub struct BackgroundTask {
     /// Bytes of the log already returned by BashOutput (each poll returns
     /// only what is new).
     pub read_offset: Arc<AtomicU64>,
+    pub going: Arc<behind::Going>,
 }
 
 impl Clone for BackgroundTask {
@@ -193,6 +245,7 @@ impl Clone for BackgroundTask {
             status: self.status.clone(),
             started_at: self.started_at.clone(),
             read_offset: self.read_offset.clone(),
+            going: self.going.clone(),
         }
     }
 }
@@ -227,7 +280,7 @@ impl SubagentEntry {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SubagentRecord {
     pub id: String,
     pub agent_type: String,
@@ -286,6 +339,20 @@ pub struct AppState {
     pub loaded_tools: Mutex<HashSet<String>>,
     /// The real examples this session's work is held against (`crate::judge`).
     pub held: Mutex<Option<crate::judge::Held>>,
+    /// What a search the person did not ask for must not say.
+    pub own: Mutex<Option<crate::discreet::Own>>,
+    /// Installed skills that wait for their part of the work.
+    pub skills_due: Mutex<Vec<crate::skill_due::Due>>,
+    /// How the work looked the last time each part of it was looked at.
+    pub looks: crate::look::Looks,
+    /// What the call that runs now would hand back if it were stopped.
+    pub so_far: so_far::SoFar,
+    /// How long the work has gone on, and when it has to be over.
+    pub clock: crate::clock::Clock,
+    /// How earlier runs of a command went.
+    pub runs: crate::again::Runs,
+    /// Something is to be made: what works on this machine is worth telling.
+    pub making: std::sync::atomic::AtomicBool,
     /// Subagents started with `run_in_background` and their unread reports.
     pub background_agents: crate::swarm::BackgroundAgents,
     /// The automatic review that runs beside the prompt (attended sessions).
@@ -301,6 +368,10 @@ pub struct AppState {
     pub org: crate::org::OrgHooks,
     /// What the session saw, by origin, for the egress gate (`security`).
     pub security: crate::security::SessionSecurity,
+    /// What the person wants kept to, for every agent of the session.
+    pub rules: crate::rules::Register,
+    /// What may be attacked in this session (`crate::scope`).
+    pub scope: crate::scope::Scopes,
 }
 
 impl Default for AppState {
@@ -323,6 +394,13 @@ impl Default for AppState {
             usage: Mutex::new(Usage::default()),
             loaded_tools: Mutex::new(HashSet::new()),
             held: Mutex::new(None),
+            own: Mutex::new(None),
+            skills_due: Mutex::default(),
+            looks: Default::default(),
+            so_far: Default::default(),
+            clock: Default::default(),
+            runs: Default::default(),
+            making: Default::default(),
             background_agents: crate::swarm::BackgroundAgents::default(),
             review: Default::default(),
             observations: Mutex::new(crate::evidence::ObservationLog::default()),
@@ -330,6 +408,8 @@ impl Default for AppState {
             daemon: crate::daemon::AgentHooks::default(),
             org: crate::org::OrgHooks::default(),
             security: crate::security::SessionSecurity::default(),
+            rules: Default::default(),
+            scope: Default::default(),
         }
     }
 }
@@ -338,6 +418,7 @@ impl AppState {
     pub fn mark_edited(&self, path: &PathBuf) {
         self.edited_files.lock().unwrap().insert(path.clone());
         self.edited_this_turn.lock().unwrap().insert(path.clone());
+        sandbox::held::edited(path);
         self.seal_checkpoint(path);
     }
 
@@ -435,6 +516,17 @@ impl AppState {
 
     pub fn start_subagent(&self, record: SubagentRecord) {
         self.subagents.lock().unwrap().push(record);
+    }
+
+    /// Who hears what `session` was to hear: a helper that is done hears
+    /// nothing any more, but the one who sent it does.
+    pub fn hears(&self, session: &str) -> String {
+        let all = self.subagents.lock().unwrap();
+        let mut who = session;
+        while let Some(done) = all.iter().find(|r| r.id == who && r.status != "running") {
+            who = &done.parent_id;
+        }
+        who.to_string()
     }
 
     fn with_subagent<F: FnOnce(&mut SubagentRecord)>(&self, id: &str, update: F) {
@@ -634,6 +726,9 @@ pub struct ToolContext {
     pub prompter: Arc<dyn Prompter>,
     pub interactive: bool,
     pub event_tx: Option<UnboundedSender<AgentEvent>>,
+    /// The model itself made this call: one that takes long may go on in the
+    /// background. A program or another tool that called needs the result.
+    pub long_goes_on: bool,
 }
 
 impl ToolContext {
@@ -646,7 +741,8 @@ impl ToolContext {
 
 /// Bring a tool call's arguments in line with the tool's JSON Schema where
 /// the intent is unambiguous: `"true"`/`"False"` for a boolean, `"30"` for a
-/// number, a JSON-encoded string for an object or array. Models (and
+/// number, a number for a text (what is to be typed is `25`), a JSON-encoded
+/// string for an object or array. Models (and
 /// servers' tool parsers) often send such strings; reading them as missing
 /// silently changes what the call does. Anything that doesn't convert
 /// cleanly is left as it was, for the tool to report.
@@ -674,9 +770,17 @@ pub fn coerce_to_schema(value: &mut Value, schema: &Value) {
             *value = converted;
         }
     }
+    if value.is_number() && schema["type"] == "string" {
+        *value = Value::String(value.to_string());
+    }
     match value {
         Value::Object(map) => {
             if let Some(Value::Object(props)) = schema.get("properties") {
+                if let Some((sent, meant)) = misnamed(map, props, &schema["required"]) {
+                    if let Some(child) = map.remove(&sent) {
+                        map.insert(meant, child);
+                    }
+                }
                 for (key, child) in map.iter_mut() {
                     if let Some(child_schema) = props.get(key) {
                         coerce_to_schema(child, child_schema);
@@ -693,6 +797,24 @@ pub fn coerce_to_schema(value: &mut Value, schema: &Value) {
         }
         _ => {}
     }
+}
+
+/// The one argument sent under a name the tool does not know, and the one
+/// required argument that is missing, where they can only be the same: both
+/// alone, of one kind, and with a word in common (`new_text`, `new_string`).
+fn misnamed(map: &serde_json::Map<String, Value>, props: &serde_json::Map<String, Value>, required: &Value) -> Option<(String, String)> {
+    let mut missing = required.as_array()?.iter().filter_map(Value::as_str).filter(|k| !map.contains_key(*k));
+    let mut unknown = map.iter().filter(|(k, _)| !props.contains_key(*k));
+    let (Some(meant), None, Some((sent, value)), None) = (missing.next(), missing.next(), unknown.next(), unknown.next()) else { return None };
+    let kind = match value {
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+        _ => return None,
+    };
+    let words = |name: &str| name.to_lowercase().split('_').filter(|w| !w.is_empty()).map(String::from).collect::<Vec<_>>();
+    let shared = words(sent).iter().any(|w| words(meant).contains(w));
+    (shared && props.get(meant)?["type"] == kind).then(|| (sent.clone(), meant.to_string()))
 }
 
 /// `2310` → `2,310`.
@@ -722,6 +844,28 @@ impl LinePreview {
     pub fn omitted(&self) -> bool {
         self.tail_from > self.head_lines
     }
+}
+
+/// The longest wait a call may ask for, in seconds: a month, so that adding
+/// it to a clock never overflows. How long to wait is the model's to say; a
+/// wait ends at once when the person writes.
+pub const LONGEST_WAIT: u64 = 30 * 24 * 3600;
+
+/// `Err` says why this machine cannot keep one more program open beside the
+/// `open` ones: what it holds in memory decides, not a number.
+pub fn room_for_one_more(open: usize) -> Result<(), String> {
+    match free_memory() {
+        Some(free) if free < 512 << 20 => Err(format!("This machine has only {} of memory left", human_bytes(free))),
+        None if open >= 64 => Err(format!("{open} are open")),
+        _ => Ok(()),
+    }
+}
+
+/// Bytes of memory free on this machine, where the system says it.
+pub fn free_memory() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: u64 = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse().ok()?;
+    Some(kb * 1024)
 }
 
 /// About `max_chars` of `text`: whole lines from the start (three
@@ -794,6 +938,7 @@ pub fn truncate_text(text: &str, max_chars: usize) -> String {
 }
 
 pub fn checkpoint_file(ctx: &ToolContext, path: &std::path::Path) -> anyhow::Result<()> {
+    let made_dir = path.ancestors().skip(1).take_while(|d| !d.as_os_str().is_empty() && !d.exists()).last().map(PathBuf::from);
     let existed = path.is_file();
     let backup = if existed {
         let dir = ctx.session_dir.join("checkpoints");
@@ -811,8 +956,8 @@ pub fn checkpoint_file(ctx: &ToolContext, path: &std::path::Path) -> anyhow::Res
         backup,
         existed,
         created_at: chrono::Utc::now().to_rfc3339(),
-        after: None,
-        during_command: false,
+        made_dir,
+        ..Default::default()
     });
     save_checkpoints(&ctx.state);
     Ok(())
@@ -851,24 +996,31 @@ pub fn save_checkpoints(state: &AppState) {
 }
 
 /// Make `session_dir` the session whose file changes this state tracks,
-/// with those an earlier run of it made (their backups still there).
+/// with those an earlier run of it made.
 pub fn open_checkpoints(state: &AppState, session_dir: &std::path::Path) {
     let index = session_dir.join("checkpoints").join("index.json");
     let list: Vec<Checkpoint> = fs::read(&index).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    *state.checkpoints.lock().unwrap() = list.into_iter().filter(|c| c.backup.as_ref().is_none_or(|b| b.exists())).collect();
+    *state.checkpoints.lock().unwrap() = list;
     *state.checkpoint_index.lock().unwrap() = Some(index);
 }
 
 /// Undo the newest file change. `force` also undoes one whose file changed
 /// since, keeping a copy of what it replaces.
 pub fn undo_last_checkpoint(ctx: &ToolContext, force: bool) -> anyhow::Result<Undone> {
-    revert_checkpoints(ctx, 1, force)
+    let newest = newest_changes(&ctx.state.checkpoints.lock().unwrap(), 1);
+    revert_checkpoints(ctx, newest, force)
 }
 
 /// Roll back the last `count` file mutations, newest first. A file that
 /// changed after Meccha's edit is left alone.
 pub fn rewind_checkpoints(ctx: &ToolContext, count: usize) -> anyhow::Result<Undone> {
-    revert_checkpoints(ctx, count.max(1), false)
+    let newest = newest_changes(&ctx.state.checkpoints.lock().unwrap(), count.max(1));
+    revert_checkpoints(ctx, newest, false)
+}
+
+/// Roll back the newest `entries` of the list, whatever they are.
+pub fn rewind_entries(ctx: &ToolContext, entries: usize) -> anyhow::Result<Undone> {
+    revert_checkpoints(ctx, entries, false)
 }
 
 /// A change leaves the list only once it is undone: one left alone, or that
@@ -876,28 +1028,50 @@ pub fn rewind_checkpoints(ctx: &ToolContext, count: usize) -> anyhow::Result<Und
 fn revert_checkpoints(ctx: &ToolContext, count: usize, force: bool) -> anyhow::Result<Undone> {
     let mut done = Undone::default();
     let mut failed = None;
+    // Files as a command left them, whose content before it is lost: an
+    // older copy is still better, and nobody else's change is in the way.
+    let mut as_left: HashSet<PathBuf> = HashSet::new();
     {
         let mut list = ctx.state.checkpoints.lock().unwrap();
         let start = list.len().saturating_sub(count);
         for index in (start..list.len()).rev() {
-            match restore_checkpoint(&list[index], &ctx.session_dir, force, &mut done.copies) {
+            let path = list[index].path.clone();
+            match restore_checkpoint(&list[index], &ctx.session_dir, force || as_left.contains(&path), &mut done.copies) {
                 Ok(step) => {
+                    match step {
+                        Reverted::Lost(..) if !list[index].aside && list[index].after.as_ref() == Some(&fingerprint(&path)) => {
+                            as_left.insert(path);
+                        }
+                        Reverted::Restored(_) | Reverted::Removed(_) => done.steps.retain(|s| !matches!(s, Reverted::Lost(p, _) if *p == path)),
+                        _ => {}
+                    }
                     if !matches!(step, Reverted::Kept(_)) {
                         list.remove(index);
                     }
                     done.steps.push(step);
                 }
                 Err(err) => {
-                    failed = Some(err.context(format!("cannot restore {}", list[index].path.display())));
+                    failed = Some(err.context(format!("cannot restore {}", meccha_sys::path::shown(&list[index].path))));
                     break;
                 }
             }
         }
     }
     save_checkpoints(&ctx.state);
+    // Old files beside newer ones: a build folder like that misleads the next
+    // build.
+    let back: Vec<PathBuf> = done.steps.iter().filter_map(|s| if let Reverted::Restored(p) = s { Some(p.clone()) } else { None }).collect();
+    for step in &mut done.steps {
+        if let Reverted::Lost(folder, why) = step {
+            let mixed = back.iter().filter(|p| **p != *folder && p.starts_with(&*folder)).count();
+            if mixed > 0 && *folder != ctx.cwd {
+                why.push_str(&format!("; {mixed} deleted file{} came back beside that: if something is built there, build it again from clean", if mixed == 1 { "" } else { "s" }));
+            }
+        }
+    }
     match failed {
         None => Ok(done),
-        Some(err) if done.count() == 0 => Err(err),
+        Some(err) if done.steps.is_empty() => Err(err),
         Some(err) => Err(err.context(format!("{done}\nThen stopped"))),
     }
 }
@@ -912,8 +1086,8 @@ pub fn list_checkpoints(ctx: &ToolContext) -> String {
         lines.push(format!(
             "- #{} {} ({})",
             index + 1,
-            checkpoint.path.display(),
-            if checkpoint.existed { "restore previous" } else { "remove created" }
+            meccha_sys::path::shown(&checkpoint.path),
+            if checkpoint.lost.is_some() { "cannot be brought back" } else if checkpoint.existed { "restore previous" } else { "remove created" }
         ));
     }
     lines.join("\n")
@@ -921,11 +1095,22 @@ pub fn list_checkpoints(ctx: &ToolContext) -> String {
 
 fn restore_checkpoint(checkpoint: &Checkpoint, session_dir: &std::path::Path, force: bool, copies: &mut Vec<(PathBuf, PathBuf)>) -> anyhow::Result<Reverted> {
     let path = &checkpoint.path;
+    if let Some(why) = &checkpoint.lost {
+        return Ok(Reverted::Lost(path.clone(), why.clone()));
+    }
+    // A folder a command made and left empty: it goes if it still is.
+    if checkpoint.during_command && !checkpoint.existed && path.is_dir() {
+        if fs::remove_dir(path).is_err() {
+            return Ok(Reverted::Kept(path.clone()));
+        }
+        remove_made_dirs(checkpoint);
+        return Ok(Reverted::Removed(path.clone()));
+    }
     let now = fingerprint(path);
-    let backup = match (checkpoint.existed, &checkpoint.backup) {
-        (true, None) => anyhow::bail!("checkpoint has no backup file"),
-        (true, Some(backup)) => Some(backup),
-        (false, _) => None,
+    let backup = match &checkpoint.backup {
+        Some(backup) if crate::security::rewind::holds(backup) => Some(backup),
+        _ if checkpoint.existed => return Ok(Reverted::Lost(path.clone(), "the copy from before is gone".into())),
+        _ => None,
     };
     let target = backup.map_or_else(|| "absent".to_string(), |b| fingerprint(b));
     let ours = checkpoint.after.as_ref() == Some(&now);
@@ -944,17 +1129,30 @@ fn restore_checkpoint(checkpoint: &Checkpoint, session_dir: &std::path::Path, fo
     }
     match backup {
         Some(backup) => {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
+            crate::security::rewind::put_back(backup, path)?;
+            #[cfg(unix)]
+            if let Some(mode) = checkpoint.mode {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
             }
-            fs::copy(backup, path)?;
             Ok(Reverted::Restored(path.clone()))
         }
         None if path.exists() => {
             fs::remove_file(path)?;
+            remove_made_dirs(checkpoint);
             Ok(Reverted::Removed(path.clone()))
         }
         None => Ok(Reverted::Gone(path.clone())),
+    }
+}
+
+/// The folders made for a file go with it, those with nothing else in them.
+fn remove_made_dirs(checkpoint: &Checkpoint) {
+    let Some(top) = &checkpoint.made_dir else { return };
+    for dir in checkpoint.path.ancestors().skip(1).take_while(|d| d.starts_with(top)) {
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
     }
 }
 
@@ -972,7 +1170,7 @@ pub fn list_background_tasks(state: &AppState) -> String {
             task.id,
             status,
             task.command,
-            task.output_path.display()
+            meccha_sys::path::shown(&task.output_path)
         ));
     }
     lines.join("\n")
@@ -1017,6 +1215,13 @@ async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> T
     outcome
 }
 
+/// A look at files, on a thread of its own: those of one answer go side by
+/// side, and the screen goes on meanwhile.
+async fn aside(ctx: &ToolContext, value: Value, look: fn(&ToolContext, &Value) -> ToolOutcome) -> ToolOutcome {
+    let ctx = ctx.clone();
+    tokio::task::spawn_blocking(move || look(&ctx, &value)).await.unwrap_or_else(|why| ToolOutcome::err(format!("The look at it broke off: {why}")))
+}
+
 async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutcome {
     let value = value.clone();
     // A specialist's or task's file scope (organizations only; a map lookup
@@ -1029,9 +1234,12 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         }
     }
     match name {
-        "Read" => match value["file_path"].as_str().map(|p| crate::config::resolve_user_path(p, &ctx.cwd)).filter(|p| watch::unfolds(p) && p.is_file()) {
-            Some(path) => watch::open(ctx, &path).await,
-            None => fs_tools::read_file(ctx, &value),
+        "Read" => match value["file_path"].as_str().map(|p| crate::config::resolve_user_path(p, &ctx.cwd)).filter(|p| p.is_file()) {
+            Some(path) if watch::unfolds(&path) => watch::open(ctx, &path).await,
+            Some(path) if pages::reads(&path) => pages::open(ctx, &path, &value).await,
+            // Asked for by line, one that is text is read as text.
+            Some(path) if solid::reads(&path) && value["offset"].is_null() && value["limit"].is_null() => solid::open(ctx, &path, &value).await,
+            _ => aside(ctx, value, fs_tools::read_file).await,
         },
         "MemorySearch" => crate::memory::tool::memory_search(ctx, &value),
         "Memory" => crate::memory::tool::memory_tool(ctx, &value),
@@ -1040,8 +1248,8 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "FieldNotes" => crate::fieldnotes::run(ctx, &value),
         // With post-edit checks (placeholders, whitespace, format, diagnostics).
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => crate::code::checks::edit_tool(ctx, name, &value).await,
-        "Glob" => fs_tools::glob_files(ctx, &value),
-        "Grep" => fs_tools::grep_files(ctx, &value),
+        "Glob" => aside(ctx, value, fs_tools::glob_files).await,
+        "Grep" => aside(ctx, value, fs_tools::grep_files).await,
         // `apply_patch <<'EOF'` from models trained on the shell form.
         "Bash" if value.get("command").and_then(|v| v.as_str()).and_then(crate::code::patch::from_shell_command).is_some() => {
             crate::code::patch::apply(ctx, value["command"].as_str().unwrap_or("")).await
@@ -1073,8 +1281,8 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "AgentWait" => ToolOutcome::ok(agent::agent_wait(ctx, &value).await),
         "GoalUpdate" => handle_goal_update(ctx, &value).await,
         "BashOutput" => handle_bash_output(ctx, &value).await,
-        "Skill" => handle_skill(ctx, &value),
-        "AskUserQuestion" => handle_ask_user(ctx, &value),
+        "Skill" => handle_skill(ctx, &value).await,
+        "AskUserQuestion" => ask::ask_user(ctx, &value).await,
         "Wait" => crate::daemon::wake::wait_tool(ctx, &value).await,
         "Board" => crate::org::board_tool(ctx, &value).await,
         "Talk" => crate::talk::tool::talk_tool(ctx, &value).await,
@@ -1153,6 +1361,12 @@ fn handle_todo_write(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
     }
     *ctx.state.todos.lock().unwrap() = todos.clone();
+    // A mission's next steps are this same list.
+    if ctx.depth == 0 {
+        if let Some(mission) = ctx.state.mission.lock().unwrap().as_mut().filter(|m| m.is_live()) {
+            mission.next_steps = todos.iter().filter(|t| t["status"] != "completed").filter_map(|t| t["content"].as_str().map(str::to_string)).collect();
+        }
+    }
     let _ = persist_state(ctx);
     let mut lines = vec![format!("Updated {} todos:", todos.len())];
     for todo in todos {
@@ -1209,14 +1423,15 @@ fn handle_tool_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         .get("max_results")
         .and_then(|v| v.as_u64())
         .unwrap_or(5)
-        .clamp(1, 20) as usize;
+        .max(1) as usize;
     if query.is_empty() {
         if let Some(tool) = input.get("tool").and_then(Value::as_str) {
             return ToolOutcome::err(format!("'{tool}' is not a tool you can use. Search with 'query' to see what there is."));
         }
         return ToolOutcome::err("ToolSearch requires a non-empty 'query' (or 'tool' and 'input' to call a loaded tool).");
     }
-    let found = registry::search(registry::catalog(ctx), &query, max_results);
+    let mut found = registry::search(registry::catalog(ctx), &query, usize::MAX);
+    let further: Vec<String> = found.split_off(found.len().min(max_results)).into_iter().map(|def| def.name).collect();
     if found.is_empty() {
         return ToolOutcome::ok(format!("No tools matched '{query}'."));
     }
@@ -1231,6 +1446,9 @@ fn handle_tool_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             def.description,
             serde_json::to_string_pretty(&def.input_schema).unwrap_or_default()
         ));
+    }
+    if !further.is_empty() && !query.starts_with("select:") {
+        out.push_str(&format!("Matched as well, less closely, and not loaded: {}", further.join(", ")));
     }
     ToolOutcome::ok(format!(
         "Loaded {}.\nCall one that is not in your tool list as ToolSearch {{\"tool\": NAME, \"input\": {{…}}}}.\n\n{out}",
@@ -1249,7 +1467,7 @@ fn known_task_ids(tasks: &[Value]) -> String {
 }
 
 /// `Background commands: bg_1 (running), bg_2 (exited 0).`, for errors.
-fn known_background_ids(state: &AppState) -> String {
+pub(crate) fn known_background_ids(state: &AppState) -> String {
     let mut tasks: Vec<(String, String)> = state
         .background
         .lock()
@@ -1363,7 +1581,32 @@ pub(crate) fn persist_state(ctx: &ToolContext) -> anyhow::Result<()> {
 /// Apply a GoalUpdate. Before a criterion is marked done, the harness runs
 /// its `check` command itself when the permission mode lets it run without
 /// asking; the result decides the criterion either way.
+/// Whether the words a model quotes stand in what the person wrote.
+fn person_wrote(said: &str, quote: &str) -> bool {
+    let plain = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let quote = plain(quote);
+    quote.chars().count() >= 8 && plain(said).contains(&quote)
+}
+
 async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let mut input = input.clone();
+    if let Some(charter) = input.get_mut("charter").and_then(Value::as_object_mut) {
+        if charter.contains_key("mode") {
+            let asked = charter.get("askedFor").and_then(Value::as_str).is_some_and(|quote| person_wrote(&ctx.state.security.user_text(), quote));
+            charter.insert("askedFor".into(), Value::Bool(asked));
+        }
+        // Only a time the person gave becomes a mission budget. A model
+        // cannot know how long work takes, so its guess never limits work.
+        if let Some(minutes) = ctx.state.clock.person_minutes() {
+            charter.insert("budgetMinutes".into(), json!(minutes));
+            charter.insert("budgetSource".into(), json!("person"));
+        } else {
+            charter.remove("budgetMinutes");
+            charter.remove("budget_minutes");
+            charter.remove("budgetSource");
+        }
+    }
+    let input = &input;
     let wanted = {
         let mission = ctx.state.mission.lock().unwrap();
         harness::checks_to_run(&mission, input)
@@ -1560,24 +1803,35 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(task) = task else {
         return ToolOutcome::err(format!("No background task with id '{id}'. {}", known_background_ids(&ctx.state)));
     };
-    let wait_secs = input.get("wait").and_then(|v| v.as_u64()).unwrap_or(0).min(600);
+    let wait_secs = match input.get("wait") {
+        // Until there is something. A command that never says a word (a
+        // server) does not hold the talk for ever: the answer is then that
+        // it still runs.
+        Some(Value::Bool(true)) => 600,
+        length => length.and_then(Value::as_u64).unwrap_or(0).min(LONGEST_WAIT),
+    };
     let size = |path: &std::path::Path| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let offset = task.read_offset.load(Ordering::SeqCst);
+    let watched = behind::Watched::begin(&task.going);
     // Wait (cheaply, without the model polling) for new output or the end.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
     while std::time::Instant::now() < deadline
-        && size(&task.output_path) <= offset
+        // The end of what was only waited for is wanted, not its next line.
+        && (size(&task.output_path) <= offset || task.going.moved.load(Ordering::SeqCst))
         && task.status.lock().unwrap().as_str() == "running"
+        // What the person writes goes before what is waited for.
+        && !agent::person_waits(ctx)
     {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
-    let status = task.status.lock().unwrap().clone();
+    let status = watched.end(&task);
     let total = size(&task.output_path);
     let (new_text, skipped) = read_log_range(&task.output_path, offset.min(total), total, BASH_OUTPUT_MAX_BYTES);
     task.read_offset.store(total, Ordering::SeqCst);
     let elapsed = chrono::DateTime::parse_from_rfc3339(&task.started_at)
         .map(|start| (chrono::Utc::now() - start.with_timezone(&chrono::Utc)).num_seconds().max(0) as u64)
         .unwrap_or(0);
+    let elapsed_time = std::time::Duration::from_secs(elapsed);
     let elapsed = if elapsed >= 3600 {
         format!("{}h {:02}m", elapsed / 3600, elapsed % 3600 / 60)
     } else {
@@ -1590,167 +1844,59 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             "[… {} of new output skipped; showing the last {}. The whole log is {}: Grep it, Read it with offset/limit, or `tail -n 200` it …]\n{new_text}",
             human_bytes(skipped),
             human_bytes(total - offset.min(total) - skipped),
-            task.output_path.display()
+            meccha_sys::path::shown(&task.output_path)
         )
     } else {
         new_text
     };
     let hint = if status == "running" {
-        "\n\nStill running. Check again with a wait value to block until new output or exit, instead of polling rapidly."
+        let since = std::time::SystemTime::now() - elapsed_time;
+        let known = behind::outlook(ctx, &task.going, &ctx.cwd, since, None);
+        format!("\n\nStill running. {known}Check again with wait, in seconds (wait: 600), to block until {} exit, instead of polling rapidly.", if task.going.moved.load(Ordering::SeqCst) { "its" } else { "new output or" })
     } else {
-        ""
+        String::new()
     };
     ToolOutcome::ok(format!(
         "Task {id} [{status} · {elapsed} elapsed · {} output]\nCommand: {}\nOutput file: {}\n\nNew output:\n{body}{hint}",
         human_bytes(total),
         task.command,
-        task.output_path.display()
+        meccha_sys::path::shown(&task.output_path)
     ))
 }
 
-fn handle_skill(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+async fn handle_skill(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(name) = input.get("skill").and_then(|v| v.as_str()) else {
         return ToolOutcome::err("Skill requires 'skill'.");
     };
-    let later = if ctx.runtime.skill(name).is_none() { crate::plugins::skill(&ctx.config_dir, name) } else { None };
-    let Some(skill) = ctx.runtime.skill(name).or(later.as_ref()) else {
-        let available: String = if ctx.runtime.loaded.skills.is_empty() {
-            "(none)".to_string()
-        } else {
-            ctx.runtime
-                .loaded
-                .skills
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        return ToolOutcome::err(format!(
-            "Skill '{name}' not found. Available skills: {available}"
-        ));
-    };
+    let name = name.trim().trim_start_matches('/');
     let args = input.get("args").and_then(|v| v.as_str()).unwrap_or("");
-    let mut out = String::new();
-    out.push_str(&format!("<skill_content name=\"{}\">\n", skill.name));
-    if !skill.builtin {
-        out.push_str(&format!("Base directory: {}\n", skill.base_dir.display()));
+    let loaded = &ctx.runtime.loaded;
+    let hit = crate::skill_names::find(&ctx.runtime, name);
+    if !matches!(&hit, Hit::Skill(s) if s.name == name) {
+        // A plugin's own name shows what it brings; its commands open as skills do.
+        if let Some(command) = loaded.commands.get(name).filter(|c| c.plugin.is_some()) {
+            return ToolOutcome::ok(crate::skill_text::command(ctx, command, args).await);
+        }
+        let contents = loaded.plugins.iter().find(|p| p.name == name && p.pack.root.is_dir()).and_then(|_| crate::context::plugin_contents(loaded, name));
+        if let Some(mut text) = contents.or_else(|| crate::skill_names::contents(&ctx.runtime, name)) {
+            if let Some(pack) = crate::skill_names::packs(&ctx.runtime).iter().rev().find(|p| p.name == name) {
+                text.extend(crate::plugins::lacks(&ctx.config_dir, pack).await.into_iter().map(|l| format!("\n{l}")));
+            }
+            return ToolOutcome::ok(text);
+        }
     }
-    if !args.trim().is_empty() {
-        out.push_str(&format!("Arguments: {}\n", args.trim()));
-    }
-    if let Some(tools) = &skill.allowed_tools {
-        out.push_str(&format!("Allowed tools: {}\n", tools.join(", ")));
-    }
-    out.push_str("\n");
-    out.push_str(&skill.body);
-    if skill.builtin {
-        out.push_str("\n</skill_content>");
-    } else {
-        out.push_str("\n\nPaths inside this skill (scripts/, references/, assets/) resolve from the base directory above.\n</skill_content>");
+    let skill = match hit {
+        Hit::Skill(skill) => skill,
+        Hit::Several(names) => return ToolOutcome::err(format!("'{name}' fits several skills: {}. Open the one you mean by that name.", names.join(", "))),
+        Hit::None => return ToolOutcome::err(crate::skill_names::unknown(&ctx.runtime, name)),
+    };
+    let mut out = crate::skill_text::skill(ctx, &skill, args).await;
+    // The skill a plugin is named after stands for all of it.
+    let others: Vec<String> = crate::skill_names::of(&ctx.runtime, &skill.name).into_iter().map(|s| s.name).filter(|n| *n != skill.name).collect();
+    if !others.is_empty() {
+        out.push_str(&format!("\nThis plugin also has the skills {}.", others.join(", ")));
     }
     ToolOutcome::ok(out)
-}
-
-fn handle_ask_user(ctx: &ToolContext, input: &Value) -> ToolOutcome {
-    let live = ctx.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live());
-    if live {
-        return ask_during_mission(ctx, input);
-    }
-    if !ctx.interactive {
-        if ctx.runtime.unattended && ctx.depth == 0 {
-            // Nobody will answer: each question's default applies now.
-            return match crate::mission::parse_questions(input) {
-                Ok(questions) => {
-                    let lines: Vec<String> = questions.iter().map(|q| format!("- {}: \"{}\"", q.header, q.default)).collect();
-                    ToolOutcome::ok(format!(
-                        "No one can answer now (unattended run), so each question's default applies:\n{}\nContinue with these and list them as assumptions in your final answer.",
-                        lines.join("\n")
-                    ))
-                }
-                Err(err) => ToolOutcome::err(format!("{err:#}")),
-            };
-        }
-        return ToolOutcome::err(
-            "AskUserQuestion is unavailable in non-interactive mode. Make a reasonable assumption, state it, and continue.",
-        );
-    }
-    let Some(questions) = input.get("questions") else {
-        return ToolOutcome::err("AskUserQuestion requires 'questions'.");
-    };
-    match ask_person(ctx, questions) {
-        Ok(answer) => ToolOutcome::ok(format!("User answers:\n{answer}")),
-        Err(err) => ToolOutcome::err(format!("Could not get user answers: {err}")),
-    }
-}
-
-/// Put questions to the person and wait.
-pub(crate) fn ask_person(ctx: &ToolContext, questions: &Value) -> Result<String, String> {
-    if let Some(tx) = &ctx.event_tx {
-        crate::dictate::wait_until_finished();
-        let _ = tx.send(AgentEvent::PromptActive(true));
-    }
-    let answer = ctx.prompter.ask_question(questions);
-    if let Some(tx) = &ctx.event_tx {
-        let _ = tx.send(AgentEvent::PromptActive(false));
-    }
-    answer
-}
-
-/// AskUserQuestion during a mission: recorded with a deadline, never
-/// waited on (see `mission::ask`).
-fn ask_during_mission(ctx: &ToolContext, input: &Value) -> ToolOutcome {
-    let questions = match crate::mission::parse_questions(input) {
-        Ok(questions) => questions,
-        Err(err) => return ToolOutcome::err(format!("{err:#}")),
-    };
-    let settings = &ctx.runtime.loaded.settings.missions;
-    let (text, shown, asked) = {
-        let mut guard = ctx.state.mission.lock().unwrap();
-        let Some(mission) = guard.as_mut() else {
-            return ToolOutcome::err("The mission ended; make a reasonable assumption and continue.");
-        };
-        // Attended means present: focused or typing, or an attached client
-        // that is, for daemon missions.
-        let unattended = !crate::presence::attended_for_question(ctx.runtime.unattended, mission.ext.unattended, ctx.state.daemon.in_daemon());
-        let before = mission.ext.questions.len();
-        let text = crate::mission::ask(mission, questions, settings.deadline_secs(unattended), unattended);
-        let shown: Vec<String> = mission.ext.questions[before..]
-            .iter()
-            .filter(|q| q.is_pending())
-            .map(|q| {
-                let when = if q.status == "awaiting_human" {
-                    "needs you".to_string()
-                } else {
-                    let left = q.remaining_secs();
-                    if left > 0 { format!("default {} in {}", q.default, crate::mission::short_duration(left)) } else { format!("deciding now · default {}", q.default) }
-                };
-                format!("{} {}: {} · {when}", q.id, q.header, q.question)
-            })
-            .collect();
-        let asked: Vec<crate::mission::PendingQuestion> = mission.ext.questions[before..].iter().filter(|q| q.is_pending()).cloned().collect();
-        (text, shown, asked)
-    };
-    let _ = persist_state(ctx);
-    // Each question is a #mission thread waiting on the user (the answer is
-    // a reply in it).
-    if !asked.is_empty() {
-        if let Some(me) = crate::talk::tool::me(ctx).or_else(|| crate::talk::speaker(&ctx.session_id)) {
-            for q in &asked {
-                let _ = crate::talk::post_question(&me.store, &me.name, q);
-            }
-        }
-    }
-    if !shown.is_empty() {
-        crate::daemon::notify::notify(crate::daemon::notify::Kind::Question, "Meccha has a question", &shown.join("\n"));
-        // The root's own question is on screen as its tool call; a
-        // subagent's is not, so it gets a line.
-        if let Some(tx) = ctx.event_tx.as_ref().filter(|_| ctx.depth > 0) {
-            for line in &shown {
-                let _ = tx.send(AgentEvent::Notice(format!("{line} · ctrl+g to answer")));
-            }
-        }
-    }
-    ToolOutcome::ok(text)
 }
 
 /// Built-in tool schemas. Descriptions are intentionally explicit because they
@@ -1790,14 +1936,14 @@ fn core_tool_defs() -> Vec<ToolDef> {
     vec![
         ToolDef::new(
             "Read",
-            &format!("Read a file from the local filesystem. Text comes back as lines with 1-based line numbers; use offset and limit for large files. Read a file before editing it. Images (PNG, JPEG, GIF, WebP) are shown to you, so you can look at a render, plot or screenshot you made. Video and sound are opened as timed frames, measured movement, loudness and pitch, so you can check what moves or sounds.{} Other binary files and secret .env files are refused.", readers::DESCRIPTION_NOTE),
+            &format!("Read a file. Text comes back as lines with 1-based line numbers; use offset and limit for large files. Read a file before editing it. Images (PNG, JPEG, GIF, WebP) are shown to you, so you can look at a render, plot or screenshot you made. Video and sound are opened as timed frames, measured movement, loudness and pitch, so you can check what moves or sounds. 3D files (GLB, glTF, OBJ, STL, PLY) are drawn from all sides and measured: size, parts, holes, what floats or crosses; part or from looks closer.{} Files of any size are read in parts. Secret values in .env files come as stand-ins, which you can use in commands as they are.", readers::DESCRIPTION_NOTE),
             {
                 let mut schema = json!({
                     "type": "object",
                     "properties": {
                         "file_path": {"type": "string", "description": "Absolute or cwd-relative file path. ~ is expanded."},
-                        "offset": {"type": "integer", "minimum": 1, "description": "1-based first line to return."},
-                        "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of lines to return (default 2000)."}
+                        "offset": {"type": "integer", "description": "1-based first line to return."},
+                        "limit": {"type": "integer", "description": "Maximum number of lines to return (default 2000)."}
                     },
                     "required": ["file_path"]
                 });
@@ -1875,21 +2021,22 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "Bash",
-            "Execute a shell command with bash in the working directory. Returns stdout, stderr, and exit code. Use for builds, tests, git, and other terminal work. Default timeout 120000 ms, max 3600000 ms (1 hour). For anything that may run longer than a few minutes (big builds, full test suites, data jobs) or never ends (servers), set run_in_background=true, then check it with BashOutput (use its wait parameter) and stop it with TaskStop.",
+            &format!("{} Returns stdout, stderr, and exit code. Use for builds, tests, git, and other terminal work. A command that takes long goes on in the background by itself and you are told when it ends; meanwhile work on, or wait with BashOutput. For what never ends (servers) or is known to be long set run_in_background=true. TaskStop stops either.", meccha_sys::shell::tool_text()),
             json!({
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "Shell command to execute."},
-                    "timeout": {"type": "integer", "minimum": 1000, "maximum": 3600000, "description": "Timeout in milliseconds (default 120000)."},
+                    "timeout": {"type": "integer", "minimum": 1000, "maximum": 3600000, "description": "How long to wait for it, in milliseconds; then it goes on in the background."},
                     "description": {"type": "string", "description": "Short human-readable description of what the command does."},
-                    "run_in_background": {"type": "boolean", "description": "Start the command in the background and return a task id."}
+                    "run_in_background": {"type": "boolean", "description": "Run it in the background and return a task id."},
+                    "keep": {"type": "boolean", "description": "Outlives Meccha. Background only, for what the person goes on using."}
                 },
                 "required": ["command"]
             }),
         ),
         ToolDef::new(
             "Glob",
-            "Find files matching a glob pattern. Supports **, *, ?, and {a,b}. Respects .gitignore and skips dependency/build folders. Returns paths sorted lexicographically, up to 500 per call; use offset for the next page.",
+            "Find files by glob pattern. Supports **, *, ?, and {a,b}. Respects .gitignore and skips dependency/build folders. Returns paths sorted lexicographically, up to 500 per call; use offset for the next page.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1902,7 +2049,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "Grep",
-            "Search file contents with a Rust regular expression. output_mode: files_with_matches (default), content, or count. Filter with glob or type (rust, ts, js, py, go, java, c, cpp, json, md, yaml, toml, html, css, sh, sql, php, ruby).",
+            "Search files with a Rust regular expression. output_mode: files_with_matches (default), content, or count. Filter with glob or type (rust, ts, js, py, go, java, c, cpp, json, md, yaml, toml, html, css, sh, sql, php, ruby).",
             json!({
                 "type": "object",
                 "properties": {
@@ -1940,7 +2087,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "WebSearch",
-            "Search the public web: results from several engines, merged and ranked (first-party docs, registries, project repos, papers and public bodies first), with title, URL, snippet, engine and date. Package questions also get the registry's facts (latest version, docs, repo, the version this project locks). Recent identical searches are answered from the research cache. Use short, broad queries first, then narrow, in the words a page on the subject would use. Follow up with WebFetch to read a result. Use allowed_domains or blocked_domains to scope results (not both). With pictures, you also see what the pages show: when how something looks matters, look.",
+            "Search the whole web: ordinary search pages in a browser of its own, search services and open archives; the first usable list, with title, URL, snippet and date. A site named in allowed_domains (youtube.com, github.com, any other) is searched itself. Package questions also get the registry's facts (latest version, docs, repo, the version this project locks). Recent identical searches are answered from the research cache. Use short, broad queries first, then narrow, in the words a page on the subject would use. Follow up with WebFetch to read a result. Use allowed_domains or blocked_domains to scope results (not both). With pictures, you also see what the pages show: when how something looks matters, look.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1979,7 +2126,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "ids": {"type": "array", "items": {"type": "string"}, "description": "Agent ids to wait for (default: all of your background agents)."},
-                    "timeout_s": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Optional: return after this many seconds even if some are still running."}
+                    "timeout_s": {"type": "integer", "minimum": 1, "description": "Optional: return after this many seconds even if some are still running."}
                 }
             }),
         ),
@@ -2049,7 +2196,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "GoalUpdate",
-            "Create or update the persistent long-horizon mission ledger. Use for open-ended, long, or multi-step missions. Record the goal, acceptance criteria with evidence, verified facts, artifacts, next steps, and blockers. State survives compaction, resume, and restarts; Meccha uses it to continue autonomously and to audit completion. Start a mission with `goal`; mark a criterion done only with observed evidence in its `proof` (tool call id, command, file, or fetched quote), which Meccha confirms. Set status active, blocked, or done. When you size a request as hours of work or more, promote it to a mission yourself in one call (goal, criteria, charter with your estimate, non-goals and a budget proportional to the request) and keep working without asking; a mission that turns out small just finishes.",
+            "Create or update the persistent long-horizon mission ledger. Use for open-ended, long, or multi-step missions. Record the goal, acceptance criteria with evidence, verified facts, artifacts, and blockers; the steps to get there stay in TodoWrite, which is saved with it. State survives compaction, resume, and restarts; Meccha uses it to continue autonomously and to audit completion. Start a mission with `goal`; mark a criterion done only with observed evidence in its `proof` (tool call id, command, file, or fetched quote), which Meccha confirms. Set status active, blocked, or done. When you size a request as hours of work or more, promote it to a mission yourself in one call (goal, criteria, charter with non-goals and any time limit the person gave) and keep working without asking; a mission that turns out small just finishes. Never estimate how long work will take or invent a time budget.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2080,18 +2227,17 @@ fn core_tool_defs() -> Vec<ToolDef> {
                     "facts": {"type": "array", "description": "Append durable findings (deduplicated): a string (recorded as inferred), or {\"text\": \"…\", \"proof\": [...], \"derivedFrom\": [\"F1\"]} (observed when the proof is confirmed)."},
                     "retract": {"type": "array", "items": {"type": "object"}, "description": "Mark facts wrong: [{\"id\": \"F3\", \"reason\": \"…\", \"proof\": [...]}]. Needs observed evidence; facts derived from it become suspect."},
                     "artifacts": {"type": "array", "items": {"type": "string"}, "description": "Append created or modified files/artifacts (deduplicated)."},
-                    "nextSteps": {"type": "array", "items": {"type": "string"}, "description": "Replace the ordered next actions. Keep this current so work never stops short."},
                     "blockers": {"type": "array", "items": {"type": "string"}, "description": "Replace known blockers or missing user inputs."},
                     "charter": {
                         "type": "object",
                         "description": "Scope and effort, versioned: set when you promote a request to a mission, change only when the scope really changes.",
                         "properties": {
-                            "estimate": {"type": "string", "description": "Your size estimate, e.g. \"~3h\" or \"~2d\"."},
                             "nonGoals": {"type": "array", "items": {"type": "string"}, "description": "Results nobody asked for that this mission leaves out. Never a way of making it: that stays open."},
-                            "budgetMinutes": {"type": "integer", "description": "Wall-clock budget. The time the person gave, when they gave one: less what already went by. Else proportional to the request (generous, not tight)."},
+                            "budgetMinutes": {"type": "integer", "description": "Only when the person gave a time limit in their request: the minutes they gave, less time already gone. Never estimate or invent a wall-clock budget; Meccha reads it from their words."},
                             "budgetTokens": {"type": "integer"},
                             "stopRule": {"type": "string", "description": "For open-ended goals: when to stop (e.g. no gain in 3 tries)."},
-                            "mode": {"type": "string", "enum": ["organized", "discovery"], "description": "Big work only: run as an organization (discovery: open-ended research)."},
+                            "mode": {"type": "string", "enum": ["organized", "discovery"], "description": "Only when the person asked for an organization of many agents (discovery: one for open-ended research). However big the work is, never your own choice."},
+                            "askedFor": {"type": "string", "description": "With mode: the words they asked for it with, copied exactly."},
                             "oracles": {"type": "array", "items": {"type": "string"}, "description": "Check commands gating merges."},
                             "metric": {"type": "string", "description": "Command printing the score."},
                             "metricGoal": {"type": "string", "enum": ["max", "min"]}
@@ -2121,14 +2267,14 @@ fn core_tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "task_id": {"type": "string", "description": "Task id returned by a background Bash call."},
-                    "wait": {"type": "integer", "minimum": 0, "maximum": 600, "description": "Seconds to wait for new output or exit before returning (default 0)."}
+                    "wait": {"type": "integer", "minimum": 0, "description": "Seconds to wait for new output or exit before returning (default 0)."}
                 },
                 "required": ["task_id"]
             }),
         ),
         ToolDef::new(
             "Skill",
-            "Load a skill's full instructions by name. Use when a task matches an available skill. The result includes the skill base directory; resolve scripts/ and references/ relative to it.",
+            "Load a skill's full instructions by name. Use when a part of the work matches an available skill. The result includes the skill base directory; resolve scripts/ and references/ relative to it.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2140,7 +2286,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "AskUserQuestion",
-            "Ask the user one to four multiple-choice questions when requirements are ambiguous and cannot be resolved by investigation (explore first). One decision per question: split compound questions. Give each a default (the option to use if unanswered) and its impact; benign ones are never asked, only logged. During a mission this never blocks: it returns at once, the question waits for the user until its deadline, then independent advisers decide reversible ones (critical irreversible ones stay with the user); keep working on what it does not block.",
+            "Ask the user one to four multiple-choice questions when requirements are ambiguous and cannot be resolved by investigation (explore first). One decision per question: split compound questions. Give each a default (the option to use if unanswered) and its impact; benign ones are never asked, only logged. It waits a few minutes; if nobody answers, independent advisers decide what can be undone and the work goes on (what cannot stays with the user). During a mission it returns at once and they decide at the deadline; keep working on what it does not block.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2199,7 +2345,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Keywords, or select:Name1,Name2."},
-                    "max_results": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Default 5."},
+                    "max_results": {"type": "integer", "minimum": 1, "description": "Default 5."},
                     "tool": {"type": "string", "description": "Call this loaded tool."},
                     "input": {"type": "object", "description": "Its input."}
                 }
@@ -2338,6 +2484,7 @@ pub(crate) mod tests {
             prompter: Arc::new(DenyPrompter),
             interactive: false,
             event_tx: None,
+            long_goes_on: false,
         }
     }
 
@@ -2353,6 +2500,8 @@ pub(crate) mod tests {
             base_url: base_url.to_string(),
             model: "test".to_string(),
             auth: Some("none".to_string()),
+            // Requests are compared word for word; the marks move on.
+            prompt_cache: Some(false),
             ..Default::default()
         };
         let _ = ProviderOverrides::default();
@@ -2370,9 +2519,11 @@ pub(crate) mod tests {
             skills: BTreeMap::new(),
             commands: BTreeMap::new(),
             agents: BTreeMap::new(),
+            plugins: vec![],
             mcp_servers: BTreeMap::new(),
             setting_files: vec![],
             warnings: vec![],
+            gone: vec![],
             restricted: vec![],
         };
         let permissions = Arc::new(PermissionEngine::new(
@@ -2432,6 +2583,27 @@ pub(crate) mod tests {
         for absent in ["background", "worktree"] {
             assert!(!props.contains_key(absent), "unexpected Agent property {absent}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_look_at_a_file_leaves_the_others_of_one_answer_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        // On this one thread: the look ends only once the other has gone on.
+        static WENT_ON: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+        static TOLD: std::sync::Condvar = std::sync::Condvar::new();
+        let look = aside(&ctx, json!({}), |_, _| {
+            let waited = TOLD.wait_timeout_while(WENT_ON.lock().unwrap(), std::time::Duration::from_secs(20), |on| !*on).unwrap();
+            ToolOutcome::ok(if waited.1.timed_out() { "alone" } else { "beside" })
+        });
+        let other = async {
+            *WENT_ON.lock().unwrap() = true;
+            TOLD.notify_all();
+        };
+        assert_eq!(tokio::join!(look, other).0.output, "beside");
+        // One that breaks says so and takes nothing with it.
+        let broken = aside(&ctx, json!({}), |_, _| panic!("a broken file")).await;
+        assert!(broken.is_error && broken.output.contains("broke off"), "{}", broken.output);
     }
 
     #[tokio::test]
@@ -2520,6 +2692,18 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn tool_search_names_what_it_did_not_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let one = execute_tool(&ctx, "ToolSearch", &json!({"query": "file", "max_results": 1})).await;
+        let rest = one.output.split("not loaded: ").nth(1).unwrap_or_else(|| panic!("{}", one.output));
+        assert!(rest.split(", ").count() > 5, "{rest}");
+        assert_eq!(ctx.state.loaded_tools.lock().unwrap().len(), 1);
+        let all = execute_tool(&ctx, "ToolSearch", &json!({"query": "file", "max_results": 100})).await;
+        assert!(!all.output.contains("not loaded: ") && ctx.state.loaded_tools.lock().unwrap().len() > 20, "{}", all.output.len());
+    }
+
+    #[tokio::test]
     async fn tool_search_loads_matching_tool_schemas() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
@@ -2550,6 +2734,37 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(dir.path().join("used.txt")).unwrap(), value);
         let allowed = execute_tool(&ctx, "Read", &json!({"file_path": ".env.example"})).await;
         assert!(!allowed.is_error, "{}", allowed.output);
+    }
+
+    /// Checks written as objects, as models recorded here sent them: what
+    /// holds a command counts, and of the rest it is said that it does not.
+    #[tokio::test]
+    async fn checks_of_a_charter_written_as_objects_are_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let send = |oracles: Value| json!({"goal": "Build the car", "criteria": [{"text": "It loads"}], "charter": {"estimate": "~5h", "oracles": oracles}});
+        let kept = || ctx.state.mission.lock().unwrap().as_ref().unwrap().ext.charter.clone().unwrap().oracles;
+        for (sent, command) in [
+            (json!([{"kind": "command", "command": "npx --yes gltf-validator dist/car.glb"}]), "npx --yes gltf-validator dist/car.glb"),
+            (json!([{"kind": "command", "check": "node tools/replay.mjs"}]), "node tools/replay.mjs"),
+            (json!(["cargo test"]), "cargo test"),
+        ] {
+            let out = execute_tool(&ctx, "GoalUpdate", &send(sent)).await;
+            assert!(!out.is_error && !out.output.contains("left out"), "{}", out.output);
+            assert_eq!(kept(), [command]);
+        }
+        let out = execute_tool(&ctx, "GoalUpdate", &send(json!([
+            {"kind": "command", "command": "blender -b car.blend"},
+            {"kind": "golden", "golden": "renders/front.png"},
+        ]))).await;
+        assert_eq!(kept(), ["blender -b car.blend"]);
+        assert!(out.output.contains("charter.oracles[1] was left out") && !out.output.contains("oracles[0]"), "{}", out.output);
+        // Nothing in it can be run: the checks there are stay.
+        let out = execute_tool(&ctx, "GoalUpdate", &send(json!([{"kind": "golden", "golden": "screenshots compared by critic subagent"}]))).await;
+        assert!(out.output.contains("charter.oracles[0] was left out"), "{}", out.output);
+        assert_eq!(kept(), ["blender -b car.blend"]);
+        execute_tool(&ctx, "GoalUpdate", &send(json!([]))).await;
+        assert!(kept().is_empty());
     }
 
     #[tokio::test]
@@ -2620,6 +2835,53 @@ pub(crate) mod tests {
         assert!(updated.output.contains("completed"));
     }
 
+    // Every action a tool offers is answered by something of its own, never as
+    // one that does not exist. (The browser's are called in `pilot::tests`.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_action_a_tool_offers_is_there() {
+        // These ask for something first, whatever the action.
+        const FIRST: &[(&str, &str)] = &[("Board", "a mission"), ("Talk", "a mission"), ("Computer", "to be turned on"), ("Terminal", "an open terminal"), ("Debug", "a debugged program"), ("Worktree", "a worktree")];
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let (mut wrong, mut judged) = (Vec::new(), 0);
+        for def in builtin_tool_defs() {
+            let props = &def.input_schema["properties"];
+            let Some(actions) = props["action"]["enum"].as_array() else { continue };
+            let answer = |action: String| {
+                // Only what must be there: nothing is clicked, fetched or run.
+                let mut input = json!({});
+                for k in def.input_schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    input[k] = match props[k]["type"].as_str() {
+                        Some("integer" | "number") => json!(1),
+                        Some("boolean") => json!(false),
+                        Some("array") => json!([]),
+                        Some("object") => json!({}),
+                        _ => props[k]["enum"].get(0).cloned().unwrap_or(json!("1")),
+                    };
+                }
+                input["action"] = json!(action);
+                let (ctx, name) = (&ctx, def.name.clone());
+                async move {
+                    // One still at work after this is certainly there.
+                    let out = tokio::time::timeout(std::time::Duration::from_secs(20), execute_tool(ctx, &name, &input)).await;
+                    out.map_or_else(|_| format!("{action} at work"), |o| o.output)
+                }
+            };
+            let nothing = answer("no_such_thing".into()).await;
+            for action in actions.iter().filter_map(Value::as_str) {
+                let said = answer(action.into()).await;
+                println!("{} {action}: {}", def.name, said.chars().take(140).collect::<String>().replace('\n', " / "));
+                let same = said == nothing.replace("no_such_thing", action);
+                judged += usize::from(!same);
+                let asks_first = same && !nothing.contains("no_such_thing") && FIRST.iter().any(|(n, _)| *n == def.name);
+                if said.to_lowercase().contains("not implemented") || (same && !asks_first) {
+                    wrong.push(format!("{} {action}: {said}", def.name));
+                }
+            }
+        }
+        assert!(wrong.is_empty() && judged > 40, "{judged} judged\n{}", wrong.join("\n"));
+    }
+
     #[test]
     fn definitions_are_unique_and_have_object_schemas() {
         let defs = builtin_tool_defs();
@@ -2635,6 +2897,23 @@ pub(crate) mod tests {
     fn _keep_imports(_: LoadOptions, _: SettingSources) {}
 
     #[test]
+    fn an_argument_under_a_name_that_can_only_mean_one_is_taken() {
+        let edit = json!({"type": "object", "properties": {"old_string": {"type": "string"}, "new_string": {"type": "string"}, "all": {"type": "boolean"}}, "required": ["old_string", "new_string"]});
+        let schema = json!({"type": "object", "properties": {"edits": {"type": "array", "items": edit}}, "required": ["edits"]});
+        let through = |edit: Value| {
+            let mut input = json!({"edits": [edit]});
+            coerce_to_schema(&mut input, &schema);
+            input["edits"][0].clone()
+        };
+        assert_eq!(through(json!({"old_string": "a", "new_text": "b"})), json!({"old_string": "a", "new_string": "b"}));
+        // Two that are unknown or missing, another kind, no word in common,
+        // or nothing missing: the tool says what it lacks.
+        for odd in [json!({"old_string": "a", "new_text": "b", "note": "c"}), json!({"new_text": "b"}), json!({"old_string": "a", "new_text": 3}), json!({"old_string": "a", "replacement": "b"}), json!({"old_string": "a", "new_string": "b", "new_text": "c"})] {
+            assert_eq!(through(odd.clone()), odd);
+        }
+    }
+
+    #[test]
     fn tool_arguments_are_coerced_to_the_schema_only_when_unambiguous() {
         let schema = json!({"type": "object", "properties": {
             "run_in_background": {"type": "boolean"},
@@ -2645,6 +2924,9 @@ pub(crate) mod tests {
         let mut input = json!({"run_in_background": "True", "timeout": " 5000 ", "command": "true", "edits": "[{\"replace_all\": \"false\"}]"});
         coerce_to_schema(&mut input, &schema);
         assert_eq!(input, json!({"run_in_background": true, "timeout": 5000, "command": "true", "edits": [{"replace_all": false}]}));
+        let mut typed = json!({"command": 25});
+        coerce_to_schema(&mut typed, &schema);
+        assert_eq!(typed, json!({"command": "25"}));
         let mut odd = json!({"run_in_background": "maybe", "timeout": "soon"});
         coerce_to_schema(&mut odd, &schema);
         assert_eq!(odd, json!({"run_in_background": "maybe", "timeout": "soon"}));

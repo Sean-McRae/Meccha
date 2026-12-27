@@ -29,7 +29,7 @@ pub fn main_root(cwd: &Path) -> Option<PathBuf> {
     let common = git(cwd, &["rev-parse", "--git-common-dir"]).ok()?;
     let common = PathBuf::from(common);
     let common = if common.is_absolute() { common } else { cwd.join(common) };
-    let common = std::fs::canonicalize(&common).unwrap_or(common);
+    let common = meccha_sys::path::canonicalize(&common).unwrap_or(common);
     if common.file_name().is_some_and(|n| n == ".git") {
         common.parent().map(Path::to_path_buf)
     } else {

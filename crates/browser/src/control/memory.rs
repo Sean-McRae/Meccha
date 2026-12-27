@@ -91,14 +91,12 @@ pub fn memory_save(state: &DaemonState) {
     if let Some(dir) = path.parent() {
         let _ = crate::launch::create_private_dir(dir);
         // Made by a version that left it open to others.
-        #[cfg(unix)]
         if dir == crate::launch::shared_data_dir() {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            meccha_sys::fs::make_private(dir);
         }
     }
     if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
+        let _ = meccha_sys::fs::replace(&tmp, path);
     }
 }
 

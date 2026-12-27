@@ -19,9 +19,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const MAX_SESSIONS: usize = 4;
 const IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
-const LOG_CAP: usize = 256 * 1024;
+const LOG_CAP: usize = 8 << 20;
+/// The end of the log `wait_for` looks through.
+const LOOKED_AT: usize = 256 << 10;
 const SHELLS: &[&str] = &["bash", "sh", "zsh", "fish", "dash", "ksh", "mksh", "tcsh", "csh", "nu", "pwsh", "powershell", "cmd", "cmd.exe"];
 
 struct Session {
@@ -74,8 +75,8 @@ pub fn tool_def() -> ToolDef {
                 "text": {"type": "string", "description": "write/paste: text to type. A newline in it presses Enter."},
                 "keys": {"type": "array", "items": {"type": "string"}, "description": "write: named keys pressed after the text, e.g. [\"enter\"] or [\"ctrl+c\"]."},
                 "wait_for": {"type": "string", "description": "A regex: return as soon as it matches the screen or new output (e.g. a prompt like `>>> $`)."},
-                "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 300, "description": "Longest wait for output to settle or wait_for (default 10)."},
-                "settle_ms": {"type": "integer", "minimum": 50, "maximum": 10000, "description": "Return once no output arrived for this long (default 300)."},
+                "wait_seconds": {"type": "integer", "minimum": 0, "description": "Longest wait for output to settle or wait_for (default 10)."},
+                "settle_ms": {"type": "integer", "minimum": 50, "description": "Return once no output arrived for this long (default 300)."},
                 "mode": {"type": "string", "enum": ["screen", "log"], "description": "read: the screen (default) or the output since the last log read."},
                 "rows": {"type": "integer", "minimum": 5, "maximum": 200, "description": "start: screen rows (default 40)."},
                 "cols": {"type": "integer", "minimum": 20, "maximum": 400, "description": "start: screen columns (default 120)."},
@@ -98,9 +99,18 @@ fn keys_of(input: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// What a terminal without a command runs, as [`SHELLS`] names it.
+fn default_shell() -> &'static str {
+    match meccha_sys::shell::language() {
+        meccha_sys::shell::Language::Bash => "bash",
+        meccha_sys::shell::Language::PowerShell => "powershell",
+    }
+}
+
 fn program_of(command: &str) -> String {
     let first = command.split_whitespace().find(|w| !w.contains('=')).unwrap_or("bash");
-    first.rsplit(['/', '\\']).next().unwrap_or(first).to_ascii_lowercase()
+    let name = first.rsplit(['/', '\\']).next().unwrap_or(first).to_ascii_lowercase();
+    name.strip_suffix(".exe").map(str::to_string).unwrap_or(name)
 }
 
 fn is_enter(key: &str) -> bool {
@@ -112,7 +122,7 @@ pub fn access(input: &Value) -> Access {
     match str_of(input, "action") {
         "start" => {
             let command = str_of(input, "command").trim();
-            let command = if command.is_empty() { "bash" } else { command };
+            let command = if command.is_empty() { default_shell() } else { command };
             let mut probe = json!({ "command": command });
             if let Some(flag) = input.get("sandbox") {
                 probe["sandbox"] = flag.clone();
@@ -171,19 +181,18 @@ pub fn stop(id: &str) -> Option<String> {
 }
 
 fn kill_session(session: &Arc<Session>) {
-    #[cfg(unix)]
     if let Some(pid) = session.pid {
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGHUP);
-        }
+        meccha_sys::proc::hang_up(pid as i32);
     }
     let _ = session.child.lock().unwrap().kill();
     SESSIONS.lock().unwrap().retain(|s| s.id != session.id);
 }
 
-/// Sessions of agents that are gone, or idle too long, end.
+/// Sessions of helpers that are done end after a while, in case they are
+/// resumed. While its agent is there a session stays open, however long it
+/// is left alone: a server or a debugger runs on unseen.
 fn reap_idle() {
-    let idle: Vec<Arc<Session>> = SESSIONS.lock().unwrap().iter().filter(|s| s.last_used.lock().unwrap().elapsed() > IDLE_LIMIT).cloned().collect();
+    let idle: Vec<Arc<Session>> = SESSIONS.lock().unwrap().iter().filter(|s| crate::agent::is_done(&s.owner) && s.last_used.lock().unwrap().elapsed() > IDLE_LIMIT).cloned().collect();
     for session in idle {
         kill_session(&session);
     }
@@ -213,13 +222,17 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             if str_of(input, "mode") == "log" {
                 let raw = std::mem::take(&mut *session.log.lock().unwrap());
                 let text = clean_log(&String::from_utf8_lossy(&raw));
-                let text = if text.trim().is_empty() { "(no new output since the last log read)".to_string() } else { super::truncate_text(&text, 20_000) };
+                let text = match text.trim().is_empty() {
+                    true => "(no new output since the last log read)".to_string(),
+                    false if raw.len() >= LOG_CAP => format!("[only the last {} MB: what came before was not kept; read the log more often or write it to a file]\n{text}", LOG_CAP >> 20),
+                    false => text,
+                };
                 ToolOutcome::ok(format!("{}\n{text}", header(&session, None)))
             } else {
                 let wait = input.get("wait_seconds").and_then(|v| v.as_u64()).unwrap_or(0);
                 if wait > 0 || input.get("wait_for").is_some() {
                     let gen = session.generation.load(Ordering::SeqCst);
-                    let note = wait_until(&session, input, gen, wait.min(300)).await;
+                    let note = wait_until(ctx, &session, input, gen, wait).await;
                     return ToolOutcome::ok(view(&session, note.as_deref(), true));
                 }
                 ToolOutcome::ok(view(&session, None, true))
@@ -269,8 +282,8 @@ fn status(session: &Session) -> String {
 
 async fn start(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let open = SESSIONS.lock().unwrap().iter().filter(|s| s.owner == ctx.session_id).count();
-    if open >= MAX_SESSIONS {
-        return ToolOutcome::err(format!("Already {MAX_SESSIONS} terminal sessions open; kill one first. {}", known(ctx)));
+    if let Err(why) = super::room_for_one_more(open) {
+        return ToolOutcome::err(format!("{why}; kill a terminal first. {}", known(ctx)));
     }
     let command = str_of(input, "command").trim().to_string();
     let rows = input.get("rows").and_then(|v| v.as_u64()).unwrap_or(40).clamp(5, 200) as u16;
@@ -279,14 +292,8 @@ async fn start(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         "" => ctx.cwd.clone(),
         raw => super::resolve(ctx, raw),
     };
-    let argv: Vec<String> = if cfg!(windows) {
-        if command.is_empty() { vec!["cmd.exe".into()] } else { vec!["cmd.exe".into(), "/C".into(), command.clone()] }
-    } else if command.is_empty() {
-        vec!["bash".into(), "-l".into()]
-    } else {
-        vec!["bash".into(), "-lc".into(), command.clone()]
-    };
-    let wrapped = super::sandbox::wrap_for(ctx, &argv, input, super::sandbox::Tty::Yes);
+    let argv = if command.is_empty() { meccha_sys::shell::interactive() } else { meccha_sys::shell::run(&command) };
+    let (wrapped, before) = super::sandbox::wrap_for(ctx, &argv, input, super::sandbox::Tty::Yes);
     let system = portable_pty::native_pty_system();
     let pair = match system.openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }) {
         Ok(p) => p,
@@ -298,15 +305,22 @@ async fn start(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     builder.env("TERM", "xterm-256color");
     builder.env("MECCHA", "1");
     builder.env("MECCHA_SESSION_ID", &ctx.session_id);
+    for (k, v) in super::stops::env(ctx, &command) {
+        builder.env(k, v);
+    }
     for (k, v) in &wrapped.env {
         builder.env(k, v);
     }
     let child = match pair.slave.spawn_command(builder) {
         Ok(c) => c,
-        Err(err) => return ToolOutcome::err(format!("Could not start `{}` in a terminal: {err:#}", if command.is_empty() { "bash" } else { &command })),
+        Err(err) => return ToolOutcome::err(format!("Could not start `{}` in a terminal: {err:#}", if command.is_empty() { default_shell() } else { &command })),
     };
     drop(pair.slave);
     let pid = child.process_id();
+    #[cfg(windows)]
+    if let Some(pid) = pid {
+        meccha_sys::proc::group_from(pid as i32);
+    }
     let reader = match pair.master.try_clone_reader() {
         Ok(r) => r,
         Err(err) => return ToolOutcome::err(format!("Could not read the terminal: {err:#}")),
@@ -318,12 +332,12 @@ async fn start(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let (Some(r), Some(c)) = (std::num::NonZeroU16::new(rows), std::num::NonZeroU16::new(cols)) else {
         return ToolOutcome::err("bad terminal size");
     };
-    let shown = if command.is_empty() { "bash".to_string() } else { command.clone() };
+    let shown = if command.is_empty() { default_shell().to_string() } else { command.clone() };
     let session = Arc::new(Session {
         id: super::registry::next_id("term"),
         owner: ctx.session_id.clone(),
         command: shown.clone(),
-        program: if command.is_empty() { "bash".into() } else { program_of(&command) },
+        program: if command.is_empty() { default_shell().into() } else { program_of(&command) },
         master: Mutex::new(pair.master),
         writer: Arc::new(Mutex::new(writer)),
         child: Mutex::new(child),
@@ -340,9 +354,9 @@ async fn start(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         size: Mutex::new((rows, cols)),
         sandboxed: wrapped.label.is_some(),
     });
-    spawn_reader(&session, reader);
+    spawn_reader(&session, reader, before);
     SESSIONS.lock().unwrap().push(session.clone());
-    let note = wait_until(&session, input, 0, input.get("wait_seconds").and_then(|v| v.as_u64()).unwrap_or(10).min(300)).await;
+    let note = wait_until(ctx, &session, input, 0, input.get("wait_seconds").and_then(|v| v.as_u64()).unwrap_or(10)).await;
     let mut out = format!("Started terminal session {} running `{shown}`", session.id);
     if let Some(label) = &wrapped.label {
         out.push_str(&format!(" [sandbox: {label}]"));
@@ -352,7 +366,7 @@ async fn start(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     ToolOutcome::ok(out)
 }
 
-fn spawn_reader(session: &Arc<Session>, mut reader: Box<dyn Read + Send>) {
+fn spawn_reader(session: &Arc<Session>, mut reader: Box<dyn Read + Send>, before: Option<super::sandbox::held::Before>) {
     let parser = session.parser.clone();
     let log = session.log.clone();
     let generation = session.generation.clone();
@@ -389,6 +403,11 @@ fn spawn_reader(session: &Arc<Session>, mut reader: Box<dyn Read + Send>) {
                 }
                 *last_output.lock().unwrap() = Instant::now();
                 generation.fetch_add(1, Ordering::SeqCst);
+            }
+            if let Some(note) = before.and_then(|before| before.after()) {
+                let note = format!("\r\n{note}\r\n");
+                parser.lock().unwrap().process(note.as_bytes());
+                log.lock().unwrap().extend_from_slice(note.as_bytes());
             }
             eof.store(true, Ordering::SeqCst);
             generation.fetch_add(1, Ordering::SeqCst);
@@ -487,7 +506,7 @@ fn send(session: &Session, bytes: &[u8]) -> std::io::Result<()> {
     w.flush()
 }
 
-async fn write(_ctx: &ToolContext, session: &Arc<Session>, input: &Value, paste: bool) -> ToolOutcome {
+async fn write(ctx: &ToolContext, session: &Arc<Session>, input: &Value, paste: bool) -> ToolOutcome {
     if session.eof.load(Ordering::SeqCst) {
         return ToolOutcome::err(format!("{}\nThe program has exited; start a new session.", view(session, None, true)));
     }
@@ -546,14 +565,14 @@ async fn write(_ctx: &ToolContext, session: &Arc<Session>, input: &Value, paste:
     if let Err(err) = send(session, &bytes) {
         return ToolOutcome::err(format!("Could not write to {}: {err}", session.id));
     }
-    let wait = input.get("wait_seconds").and_then(|v| v.as_u64()).unwrap_or(10).min(300);
-    let note = wait_until(session, input, before, wait).await;
+    let wait = input.get("wait_seconds").and_then(|v| v.as_u64()).unwrap_or(10);
+    let note = wait_until(ctx, session, input, before, wait).await;
     ToolOutcome::ok(view(session, note.as_deref(), true))
 }
 
 /// Wait for `wait_for`, for output to settle after `since`, for the program
 /// to exit, or for `wait_secs`. Returns a note about how the wait ended.
-async fn wait_until(session: &Arc<Session>, input: &Value, since: u64, wait_secs: u64) -> Option<String> {
+async fn wait_until(ctx: &ToolContext, session: &Arc<Session>, input: &Value, since: u64, wait_secs: u64) -> Option<String> {
     let pattern = str_of(input, "wait_for");
     let regex = if pattern.is_empty() {
         None
@@ -563,13 +582,16 @@ async fn wait_until(session: &Arc<Session>, input: &Value, since: u64, wait_secs
             Err(err) => return Some(format!("wait_for is not a valid regex ({err}); returned at once")),
         }
     };
-    let settle = Duration::from_millis(input.get("settle_ms").and_then(|v| v.as_u64()).unwrap_or(300).clamp(50, 10_000));
-    let deadline = Instant::now() + Duration::from_secs(wait_secs);
+    let settle = Duration::from_millis(input.get("settle_ms").and_then(|v| v.as_u64()).unwrap_or(300).clamp(50, 600_000));
+    let deadline = Instant::now() + Duration::from_secs(wait_secs.min(super::LONGEST_WAIT));
     let started = Instant::now();
     loop {
         if let Some(re) = &regex {
             let screen = screen_text(session);
-            let log = String::from_utf8_lossy(&session.log.lock().unwrap()).to_string();
+            let log = {
+                let log = session.log.lock().unwrap();
+                String::from_utf8_lossy(&log[log.len().saturating_sub(LOOKED_AT)..]).to_string()
+            };
             if re.is_match(&screen) || re.is_match(&clean_log(&log)) {
                 return Some(format!("wait_for matched /{pattern}/"));
             }
@@ -581,6 +603,9 @@ async fn wait_until(session: &Arc<Session>, input: &Value, since: u64, wait_secs
         let quiet = session.last_output.lock().unwrap().elapsed();
         if regex.is_none() && started.elapsed() >= settle && quiet >= settle && (gen != since || started.elapsed() >= settle * 2) {
             return None;
+        }
+        if crate::agent::person_waits(ctx) {
+            return Some("the person wrote to you; the program goes on".to_string());
         }
         if Instant::now() >= deadline {
             return Some(match &regex {
@@ -718,14 +743,8 @@ async fn handover(ctx: &ToolContext, session: Arc<Session>) -> ToolOutcome {
 }
 
 fn terminal_size() -> (u16, u16) {
-    #[cfg(unix)]
-    {
-        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-        if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
-            return (ws.ws_row, ws.ws_col);
-        }
-    }
-    (24, 80)
+    use meccha_sys::term::{size, Stream};
+    size(Stream::Out).filter(|(_, rows)| *rows > 0).map_or((24, 80), |(cols, rows)| (rows as u16, cols as u16))
 }
 
 fn resize(session: &Session, rows: u16, cols: u16) {
@@ -898,7 +917,16 @@ mod tests {
         assert!(log.output.contains("print(x)") && !log.output.contains('\x1b'), "{}", log.output);
         let listed = run(&ctx, &json!({"action": "list"})).await;
         assert!(listed.output.contains(&id) && listed.output.contains("running"), "{}", listed.output);
-        let exited = run(&ctx, &json!({"action": "write", "id": id, "keys": ["ctrl+d"], "wait_seconds": 10})).await;
+        let leave = if cfg!(windows) { json!({"action": "write", "id": id, "text": "exit()\n", "wait_seconds": 10}) } else { json!({"action": "write", "id": id, "keys": ["ctrl+d"], "wait_seconds": 10}) };
+        let mut exited = run(&ctx, &leave).await;
+        // The screen can come to rest before the program is gone.
+        for _ in 0..40 {
+            if exited.output.contains("exited") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            exited = run(&ctx, &json!({"action": "read", "id": id})).await;
+        }
         assert!(exited.output.contains("exited"), "{}", exited.output);
         assert!(stop(&id).is_some());
         assert!(find(&id).is_none());

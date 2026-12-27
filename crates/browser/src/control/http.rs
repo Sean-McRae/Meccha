@@ -6,33 +6,16 @@
 //! 8811`).
 //!
 //! A small HTTP/1.1 server: keep-alive, `Content-Length` and chunked
-//! bodies, `Expect: 100-continue`, `X-Meccha-Client` as the client id, and
-//! WebSocket upgrades handed (after the owner lock) to the stream package's
-//! [`WsHandler`]. Binds 127.0.0.1 only, like the contract.
+//! bodies, `Expect: 100-continue`, `X-Meccha-Client` as the client id.
+//! Binds 127.0.0.1 only, like the contract.
 
 use super::super::daemon_state::DaemonState;
-use super::super::dispatch::{Request, Response, Router};
+use super::super::dispatch::{Request, Response};
 use super::super::launch::LaunchConfig;
 use super::super::session::Browser;
-use super::lock::owner_lock_middleware;
-use super::{ControlState, Daemon, ProfileNaming, Wiring};
-use futures_util::future::BoxFuture;
-use std::sync::Arc;
+use super::{ControlState, Daemon, ProfileNaming};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-
-/// A WebSocket upgrade, after the owner lock admitted it: the socket, the
-/// request's headers (for `Sec-WebSocket-Key`) and any bytes already read
-/// past the request head.
-pub struct WsUpgrade {
-    pub stream: TcpStream,
-    pub headers: Vec<(String, String)>,
-    pub buffered: Vec<u8>,
-}
-
-/// Serves `/screencast` and `/stream` upgrades: performs the
-/// handshake and runs the socket.
-pub type WsHandler = Arc<dyn Fn(Arc<DaemonState>, Request, WsUpgrade) -> BoxFuture<'static, ()> + Send + Sync>;
 
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_BODY: usize = 64 * 1024 * 1024;
@@ -241,13 +224,9 @@ async fn handle_conn(daemon: Daemon, mut sock: TcpStream) {
             Some((p, q)) => (percent_decode(p, false), parse_query(q)),
             None => (percent_decode(&head.target, false), Vec::new()),
         };
-        let upgrade = head
-            .header("Upgrade")
-            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
         let mut req = Request::new(&head.method, &path);
         req.query = query;
         req.body = body;
-        req.websocket = upgrade;
         req = req.with_client(head.header("X-Meccha-Client").unwrap_or(""));
         let keep_alive = match head.header("Connection").map(str::to_ascii_lowercase) {
             Some(c) if c.contains("close") => false,
@@ -255,22 +234,6 @@ async fn handle_conn(daemon: Daemon, mut sock: TcpStream) {
             _ => head.version != "HTTP/1.0",
         };
 
-        let ws_route = Router::route("GET", &req.path).is_some_and(|r| r.websocket);
-        if upgrade && ws_route && req.method == "GET" {
-            if let Some(resp) = owner_lock_middleware(&daemon.state, &req) {
-                let _ = write_response(&mut sock, &resp, false, true).await;
-                return;
-            }
-            if let Some(ws) = daemon.state.ext::<Wiring>().ws_handler() {
-                let upgrade = WsUpgrade {
-                    stream: sock,
-                    headers: head.headers,
-                    buffered: std::mem::take(&mut buf),
-                };
-                ws(daemon.state.clone(), req, upgrade).await;
-                return;
-            }
-        }
         let head_only = req.method == "HEAD";
         let resp = daemon.call(req).await;
         if write_response(&mut sock, &resp, head_only, !keep_alive).await.is_err() || !keep_alive {
@@ -281,9 +244,6 @@ async fn handle_conn(daemon: Daemon, mut sock: TcpStream) {
 
 /// Serve `daemon` on an already-bound listener until the process ends.
 pub async fn serve(daemon: Daemon, listener: TcpListener) -> std::io::Result<()> {
-    if let Ok(addr) = listener.local_addr() {
-        *daemon.state.ext::<ControlState>().listen_host.lock().unwrap() = Some(format!("127.0.0.1:{}", addr.port()));
-    }
     loop {
         let (sock, _) = listener.accept().await?;
         let _ = sock.set_nodelay(true);
@@ -312,20 +272,12 @@ pub async fn run_daemon(port: u16) -> std::io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     let state = daemon.state.clone();
     tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{signal, SignalKind};
-            let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else {
-                return;
-            };
-            tokio::select! {
-                _ = term.recv() => {}
-                _ = int.recv() => {}
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
+        let Ok(mut stop) = meccha_sys::proc::StopRequests::listen() else {
+            return;
+        };
+        tokio::select! {
+            _ = stop.recv() => {}
+            Ok(()) = tokio::signal::ctrl_c() => {}
         }
         super::super::launch::kill_spawned_browsers();
         super::stop::cleanup_owned_profile_dir(&state);

@@ -46,6 +46,7 @@ struct Prepared {
     tools_patterns: Option<Vec<String>>,
     startup_messages: Vec<String>,
     persist: bool,
+    opening: Option<crate::models::session::Opening>,
 }
 
 fn split_tool_patterns(values: &[String]) -> Vec<String> {
@@ -173,9 +174,11 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         provider.retry.max_retry_time = max_retry_time(cli)?;
     }
     // The passive model probe (model list, server props; cached a few
-    // minutes) runs while MCP servers connect.
+    // minutes) runs while MCP servers connect, and in a session at the
+    // terminal while the person already types.
+    let asked = (probe_model && start_session && interactive).then(|| crate::models::session::ask(&provider, &model)).flatten();
     let (mcp, _) = tokio::join!(McpManager::connect_all(&loaded.mcp_servers, &cwd), async {
-        if probe_model {
+        if probe_model && !(start_session && interactive) {
             crate::models::session::probe(&provider, &model).await;
         }
     });
@@ -257,6 +260,13 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
     ));
     permissions.start_in(mode);
     let sandbox = crate::tools::sandbox::configure(&permissions, &loaded.settings.sandbox, &cwd, &add_dirs);
+    let mode = if mode == PermissionMode::Sandbox && !permissions.sandbox_available() {
+        loaded.warnings.push(crate::tools::sandbox::NOT_HERE.to_string());
+        permissions.start_in(PermissionMode::AcceptEdits);
+        PermissionMode::AcceptEdits
+    } else {
+        mode
+    };
     let hooks = Arc::new(HookEngine::new(
         loaded.settings.hooks.clone(),
         cwd.clone(),
@@ -361,13 +371,13 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         model: &model,
         base_system_prompt: cli.system_prompt.as_deref(),
         append_system_prompt: cli.append_system_prompt.as_deref(),
-        auto_verify,
         memory_extra: hook_context.as_deref(),
     });
     let agents = loaded.agents.clone();
     let mut tool_defs = crate::tools::builtin_tool_defs();
     tool_defs.extend(mcp.tool_defs());
     let start = crate::models::session::plan(&provider, &model, explicit_max_tokens, &system_prompt, &tool_defs, &loaded.settings.tools);
+    let opening = asked.map(|asked| crate::models::session::Opening::new(asked, cli.max_tokens, system_prompt, tool_defs));
     let system_prompt = start.system_prompt;
     let runtime = Arc::new(Runtime {
         provider,
@@ -410,6 +420,7 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         tools_patterns,
         startup_messages,
         persist,
+        opening,
     })
 }
 
@@ -543,7 +554,7 @@ fn resolve_cwd(cli: &Cli) -> Result<PathBuf> {
         Some(path) => process_cwd.join(path),
         None => process_cwd,
     };
-    let cwd = std::fs::canonicalize(&raw).unwrap_or(raw);
+    let cwd = meccha_sys::path::canonicalize(&raw).unwrap_or(raw);
     if !cwd.is_dir() {
         return Err(anyhow!("working directory does not exist: {}", cwd.display()));
     }
@@ -1733,7 +1744,7 @@ async fn run_source_update(source: Option<PathBuf>, color: bool) -> Result<i32> 
     cli_out::put(&theme::status_ok(&format!("Built in {}", theme::format_duration(t.elapsed().as_millis() as u64)), color));
     let installed = crate::update::installed_binary()?;
     let new_version = crate::update::probe_version(&built).await.unwrap_or_else(|_| "?".to_string());
-    if std::fs::canonicalize(&built).unwrap_or_else(|_| built.clone()) == installed {
+    if meccha_sys::path::canonicalize(&built).unwrap_or_else(|_| built.clone()) == installed {
         cli_out::put(&theme::status_ok(&format!("meccha {new_version} is running from the build output {}", cli_out::muted(&theme::short_path(&built), color)), color));
         return Ok(0);
     }
@@ -1810,7 +1821,11 @@ fn daemon_status_text(status: &Value, color: bool) -> String {
                 detail = a.to_string();
             }
             if m["held"].as_u64().unwrap_or(0) > 0 {
-                detail = format!("{} held for you · {detail}", m["held"]);
+                let held = format!("{} held for you", m["held"]);
+                detail = if detail.is_empty() { held } else { format!("{held} · {detail}") };
+            }
+            if let Some(now) = m["now"].as_str().filter(|n| !n.is_empty()) {
+                detail = if detail.is_empty() { now.to_string() } else { format!("{detail} · {now}") };
             }
             vec![
                 m["id"].as_str().unwrap_or("").chars().take(8).collect(),
@@ -1997,9 +2012,11 @@ fn apply_main_agent_option(agent: &mut Agent, cli: &Cli) -> Result<()> {
                     names.join(", ")
                 )
             })?;
-        if let Some(tools) = def.tools {
-            agent.allowed_tools = Some(tools);
+        let (allowed, at_hand) = def.limits();
+        if allowed.is_some() {
+            agent.allowed_tools = allowed;
         }
+        agent.at_hand = at_hand;
         agent.disallowed_tools.extend(def.disallowed_tools.clone());
         if !def.prompt.trim().is_empty() {
             agent.system_prompt = format!("{}\n\n{}", def.prompt.trim(), agent.system_prompt);
@@ -2044,18 +2061,11 @@ const STDIN_WAIT_MS: i32 = 3000;
 /// a prompt argument it is context, read only if it starts within
 /// [`STDIN_WAIT_MS`].
 fn read_piped_stdin(have_argument: bool) -> Result<Option<String>> {
-    #[cfg(unix)]
-    if have_argument {
-        let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
-        // SAFETY: one valid pollfd for stdin, which stays open.
-        let ready = unsafe { libc::poll(&mut fd, 1, STDIN_WAIT_MS) };
-        if ready == 0 {
-            let text = format!("stdin sent nothing in {}s; running without it", STDIN_WAIT_MS / 1000);
-            cli_out::warn_as(&crate::render::capitalize(&text), &format!("meccha: {text}\n"));
-            return Ok(None);
-        }
+    if have_argument && meccha_sys::term::wait(STDIN_WAIT_MS) == meccha_sys::term::Ready::No {
+        let text = format!("stdin sent nothing in {}s; running without it", STDIN_WAIT_MS / 1000);
+        cli_out::warn_as(&crate::render::capitalize(&text), &format!("meccha: {text}\n"));
+        return Ok(None);
     }
-    let _ = have_argument;
     let mut buffer = String::new();
     std::io::stdin().read_to_string(&mut buffer).context("reading the prompt from stdin")?;
     let text = buffer.trim();
@@ -2105,15 +2115,19 @@ fn extract_stream_prompt(value: &Value) -> Option<String> {
 }
 
 
+/// The daemon itself and its supervisor: they write to what missions start
+/// (tools, MCP servers, hooks), and one of those closing early must not end
+/// every mission.
+fn runs_missions(command: Option<&CliCommand>) -> bool {
+    matches!(command, Some(CliCommand::Daemon { action: DaemonAction::Serve | DaemonAction::Supervise }))
+}
+
 /// Restore the default SIGPIPE behavior so `meccha sessions list | head`
 /// exits quietly instead of panicking. Only for commands that never write to
 /// child-process pipes (MCP servers, hooks, tools), where SIG_DFL would kill
 /// the process instead of surfacing EPIPE.
 fn quiet_broken_pipes() {
-    #[cfg(unix)]
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
+    meccha_sys::term::die_on_broken_pipe();
 }
 
 /// `✗ message`, indented causes, and the next step when one is known.
@@ -2167,6 +2181,9 @@ pub fn main() {
     // `meccha __sandbox …` applies the OS sandbox and execs a command; it
     // never starts the runtime.
     crate::tools::sandbox::maybe_run_helper();
+    #[cfg(windows)]
+    meccha_sys::proc::run_helper();
+    meccha_sys::term::prepare_output();
     // Before any project settings change this process's environment.
     crate::voice::env::remember();
     async_main();
@@ -2176,6 +2193,9 @@ pub fn main() {
 async fn async_main() {
     let cli = crate::cli_help::parse();
     hide_arguments();
+    if let Some(crate::cli::RetryTime(Some(whole))) = &cli.time_limit {
+        crate::clock::give_run(*whole);
+    }
     let no_color = cli.no_color;
     let code = match run(cli).await {
         Ok(code) => code,
@@ -2186,9 +2206,12 @@ async fn async_main() {
     };
     cli_out::close();
     // Commands this session started (and what they left running) never
-    // outlive it.
-    crate::tools::shell::stop_all_commands();
-    std::process::exit(code);
+    // outlive it, but for those the person wanted to keep.
+    crate::tools::shell::leave_for_good();
+    if let Some(note) = crate::tools::shell::kept_note() {
+        cli_out::put_err(&format!("{note}\n"));
+    }
+    crate::input::leave(code);
 }
 
 async fn run(mut cli: Cli) -> Result<i32> {
@@ -2220,7 +2243,9 @@ async fn run(mut cli: Cli) -> Result<i32> {
             return crate::bench::cli::run(action.clone(), &resolve_cwd(&cli)?, cli.model.clone(), color).await;
         }
         Some(CliCommand::Daemon { .. }) | Some(CliCommand::Mission { .. }) => {
-            quiet_broken_pipes();
+            if !runs_missions(command.as_ref()) {
+                quiet_broken_pipes();
+            }
             return match command {
                 Some(CliCommand::Daemon { action }) => run_daemon(action, color).await,
                 Some(CliCommand::Mission { goal, mission_model, mission_mode, allow_commands, json }) => {
@@ -2402,6 +2427,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
         tools_patterns,
         startup_messages,
         persist,
+        opening,
     } = prepared;
 
     let mut agent = create_main_agent(
@@ -2414,6 +2440,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
         disallowed_patterns,
         persist,
     )?;
+    agent.opening = opening;
     apply_main_agent_option(&mut agent, &cli)?;
     if let Some(raw) = &cli.json_schema {
         let text = if raw.trim_start().starts_with('{') {
@@ -2535,6 +2562,14 @@ mod tests {
         assert_eq!(join_prompt("", " task from stdin \n"), "task from stdin");
         assert_eq!(join_prompt("just this", "  "), "just this");
         assert_eq!(join_prompt(" ", ""), "");
+    }
+
+    #[test]
+    fn a_closed_pipe_ends_a_listing_but_never_the_daemon() {
+        use clap::Parser;
+        let runs = |args: &[&str]| runs_missions(Cli::parse_from([&["meccha"], args].concat()).command.as_ref());
+        assert!(runs(&["daemon", "serve"]) && runs(&["daemon", "supervise"]));
+        assert!(!runs(&["daemon", "status"]) && !runs(&["mission", "x"]));
     }
 }
 

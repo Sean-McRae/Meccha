@@ -2,7 +2,9 @@
 //! `Input.dispatchTouchEvent`s for touch-only canvases and overlays.
 
 use super::super::traits::{ActionCtx, ActionError, ActionResult};
+use super::mouse::TargetArgs;
 use super::num::PyNum;
+use super::reach::{pressed, reach};
 use super::targeting::{cdp_for, resolve_target_ctx, send};
 use serde_json::{json, Value};
 
@@ -22,6 +24,7 @@ pub async fn touch_swipe(
     steps: i64,
 ) -> Result<ActionResult, ActionError> {
     let (cdp, sid) = cdp_for(ctx).await;
+    let (_, _, ear) = reach(ctx, &cdp, &sid, &TargetArgs::default(), x1, y1, 0, 0).await?;
     touch(
         &cdp,
         &sid,
@@ -39,6 +42,7 @@ pub async fn touch_swipe(
         .await?;
     }
     touch(&cdp, &sid, json!({"type": "touchEnd", "touchPoints": []})).await?;
+    pressed(&ear, x1, y1).await?;
     Ok(ActionResult::content(format!(
         "touch swiped ({x1},{y1})->({x2},{y2})"
     )))
@@ -54,7 +58,8 @@ pub async fn touch_tap(
 ) -> Result<ActionResult, ActionError> {
     let (cdp, sid) = cdp_for(ctx).await;
     let t = resolve_target_ctx(ctx, index, x, y, None, None).await?;
-    let (cx, cy) = (t.cx, t.cy);
+    let to = TargetArgs { x, y, index, ..TargetArgs::default() };
+    let (cx, cy, ear) = reach(ctx, &cdp, &sid, &to, t.cx, t.cy, 0, 0).await?;
     touch(
         &cdp,
         &sid,
@@ -62,5 +67,6 @@ pub async fn touch_tap(
     )
     .await?;
     touch(&cdp, &sid, json!({"type": "touchEnd", "touchPoints": []})).await?;
+    pressed(&ear, cx, cy).await?;
     Ok(ActionResult::content(format!("touch tap at ({cx},{cy})")))
 }

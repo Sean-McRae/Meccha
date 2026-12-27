@@ -52,7 +52,7 @@ fn clip(text: &str, max: usize) -> String {
     format!("{cut}…")
 }
 
-fn parse_time(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+pub(crate) fn parse_time(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     chrono::DateTime::parse_from_rfc3339(text).ok().map(|t| t.with_timezone(&chrono::Utc))
 }
 
@@ -205,6 +205,11 @@ pub struct Charter {
     /// Wall-clock budget in minutes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_minutes: Option<u64>,
+    /// Who set the wall-clock budget: `person` when the person gave the time
+    /// (their words, or `/mission edit budget`). A budget a model made up is
+    /// not a limit, so anything else is ignored.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub budget_source: String,
     /// Token budget (all agents of the mission).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_tokens: Option<u64>,
@@ -236,6 +241,13 @@ pub struct Charter {
     pub metric_goal: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<CharterVersion>,
+}
+
+impl Charter {
+    /// The wall-clock budget when the person set it, never a model's guess.
+    pub fn person_budget(&self) -> Option<u64> {
+        (self.budget_source == "person").then_some(self.budget_minutes).flatten()
+    }
 }
 
 /// One entry of the decision log.
@@ -298,6 +310,10 @@ pub struct PendingQuestion {
     /// `file`, `module`, `project`, `data`, `users`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub blast_radius: String,
+    /// What the person asked for, in an ordinary session: its advisers have
+    /// no charter to read it from.
+    #[serde(skip)]
+    pub about: String,
 }
 
 impl PendingQuestion {
@@ -655,7 +671,7 @@ pub const GOAL_FIELDS: &[&str] = &["charter", "lines", "best"];
 /// Apply the GoalUpdate fields this module owns (`charter`, `lines`, `best`,
 /// `wait`) to `mission`. `created`: this update started the mission.
 pub fn apply_goal_fields(mission: &mut Mission, input: &Value, created: bool) -> Result<Vec<String>> {
-    let notes = Vec::new();
+    let mut notes = Vec::new();
     if let Some(charter) = input.get("charter").filter(|v| !v.is_null()) {
         let object = charter.as_object().ok_or_else(|| anyhow!("'charter' must be an object: {{\"estimate\": \"~3h\", \"nonGoals\": [...], \"budgetMinutes\": 240, \"stopRule\": \"…\"}}"))?;
         let mut next = mission.ext.charter.clone().unwrap_or_default();
@@ -670,7 +686,15 @@ pub fn apply_goal_fields(mission: &mut Mission, input: &Value, created: bool) ->
         }
         let number = |k: &str| object.get(k).and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())));
         if let Some(minutes) = number("budgetMinutes").or_else(|| number("budget_minutes")) {
-            next.budget_minutes = Some(minutes).filter(|m| *m > 0);
+            // A time budget counts only when the person gave the time: the
+            // caller marks its source as `person`. A model cannot know how
+            // long work takes, so a budget it made up is ignored.
+            if text("budgetSource").as_deref() == Some("person") && minutes > 0 {
+                next.budget_minutes = Some(minutes);
+                next.budget_source = "person".to_string();
+            } else {
+                notes.push("charter.budgetMinutes ignored: a wall-clock budget comes only from a time the person gave (or /mission edit budget), never an estimate".to_string());
+            }
         }
         if let Some(tokens) = number("budgetTokens").or_else(|| number("budget_tokens")) {
             next.budget_tokens = Some(tokens).filter(|t| *t > 0);
@@ -681,12 +705,24 @@ pub fn apply_goal_fields(mission: &mut Mission, input: &Value, created: bool) ->
         if let Some(flag) = object.get("unattended").and_then(Value::as_bool) {
             mission.ext.unattended = flag;
         }
-        if let Some(mode) = text("mode") {
-            next.mode = crate::org::parse_mode(&mode)?;
+        // An organization costs many times the work of one agent: whether
+        // this is worth one is the person's to say. `askedFor` is true once
+        // Meccha found the quoted words in what they wrote.
+        if let Some(mode) = text("mode").map(|m| crate::org::parse_mode(&m)).transpose()?.filter(|m| *m != next.mode) {
+            if object.get("askedFor") == Some(&Value::Bool(true)) {
+                next.mode = mode;
+            } else {
+                notes.push("charter.mode left as it is: an organization starts only when the person asked for one (charter.askedFor holds their words, exactly as written) or with /org start. Work on yourself, with helpers (Agent) wherever they save time.".to_string());
+            }
         }
         if let Some(items) = object.get("oracles") {
             let items = items.as_array().ok_or_else(|| anyhow!("charter.oracles must be an array of check commands"))?;
-            next.oracles = items.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+            let (commands, left_out) = check_commands(items);
+            // Nothing in it could be read: the checks there are stay.
+            if !commands.is_empty() || left_out.is_empty() {
+                next.oracles = commands;
+            }
+            notes.extend(left_out);
         }
         if let Some(metric) = text("metric") {
             next.metric = metric;
@@ -754,6 +790,25 @@ pub fn apply_goal_fields(mission: &mut Mission, input: &Value, created: bool) ->
         mission.ext.best = best.to_string();
     }
     Ok(notes)
+}
+
+/// The check commands in `charter.oracles`, and a line for each entry that
+/// holds none. Models also write an entry like one of GoalUpdate's own
+/// `oracles`; its command is meant, unless its result is to be compared.
+fn check_commands(items: &[Value]) -> (Vec<String>, Vec<String>) {
+    use crate::autonomy::oracles::OracleKind;
+    let (mut commands, mut left_out) = (Vec::new(), Vec::new());
+    for (i, item) in items.iter().enumerate() {
+        let field = |k: &str| item.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let compared = matches!(field("kind").and_then(OracleKind::parse), Some(OracleKind::Golden | OracleKind::Differential)) || field("golden").is_some();
+        match item.as_str().map(str::trim).or_else(|| field("command")).or_else(|| field("check")) {
+            Some("") => {}
+            Some(command) if !compared => commands.push(command.to_string()),
+            _ if compared => left_out.push(format!("charter.oracles[{i}] was left out: it holds commands that pass or fail by themselves. A result to compare goes in `oracles` beside `charter`, with the command that makes it.")),
+            _ => left_out.push(format!("charter.oracles[{i}] was left out: there is no command in it.")),
+        }
+    }
+    (commands, left_out)
 }
 
 fn charter_change(before: &Charter, after: &Charter) -> String {
@@ -839,10 +894,12 @@ pub fn edit_charter(mission: &mut Mission, field: &str, value: &str) -> Result<S
         "budget" | "time" => {
             if value.eq_ignore_ascii_case("none") {
                 charter.budget_minutes = None;
+                charter.budget_source = String::new();
                 "no time budget".to_string()
             } else {
                 let secs = parse_span(value).filter(|s| *s > 0).ok_or_else(|| anyhow!("unreadable budget '{value}' (use 90m, 3h, 2d or none)"))?;
                 charter.budget_minutes = Some(secs.div_ceil(60));
+                charter.budget_source = "person".to_string();
                 format!("budget {}", short_duration(secs as i64))
             }
         }
@@ -938,7 +995,7 @@ pub fn charter_changes_since_shift(mission: &mut Mission) -> Vec<String> {
 pub fn pace_line(mission: &Mission) -> Option<String> {
     let charter = mission.ext.charter.as_ref()?;
     let mut parts = Vec::new();
-    if let Some(minutes) = charter.budget_minutes {
+    if let Some(minutes) = charter.person_budget() {
         let elapsed = parse_time(&mission.created_at).map(|t| (chrono::Utc::now() - t).num_seconds()).unwrap_or(0);
         let pct = (elapsed as f64 / (minutes as f64 * 60.0) * 100.0).round() as i64;
         parts.push(format!("{} of {} ({pct}%)", short_duration(elapsed), short_duration(minutes as i64 * 60)));
@@ -953,7 +1010,7 @@ pub fn pace_line(mission: &Mission) -> Option<String> {
 /// The charter's budget is used up (time or tokens).
 pub fn over_budget(mission: &Mission) -> bool {
     let Some(charter) = mission.ext.charter.as_ref() else { return false };
-    let time = charter.budget_minutes.is_some_and(|m| {
+    let time = charter.person_budget().is_some_and(|m| {
         parse_time(&mission.created_at).is_some_and(|t| (chrono::Utc::now() - t).num_seconds() >= m as i64 * 60)
     });
     let tokens = charter.budget_tokens.is_some_and(|t| mission.ext.tokens_used >= t);
@@ -982,7 +1039,7 @@ pub fn prompt_lines(mission: &Mission) -> String {
         }
         if !charter.stop_rule.is_empty() {
             out.push_str(&format!("Stop rule: {}\n", charter.stop_rule));
-        } else if charter.budget_minutes.is_none() && charter.budget_tokens.is_none() && mission.criteria.is_empty() {
+        } else if charter.person_budget().is_none() && charter.budget_tokens.is_none() && mission.criteria.is_empty() {
             out.push_str("No budget or stop rule: an open-ended goal runs until the user stops it. Keep the best result so far current (GoalUpdate best).\n");
         }
     }
@@ -1332,8 +1389,10 @@ pub fn record_answer(mission: &mut Mission, id: &str, answer: &str) -> Result<(S
 /// mainly): never another adviser's answer.
 pub fn adviser_prompt(q: &PendingQuestion, n: usize, total: usize, lens: &str) -> String {
     let mut out = format!(
-        "You are adviser {n} of {total}, deciding one question for an autonomous mission while the user is away. Advisers work independently and never see each other's answers.\n\nRead the real state as far as it helps, briefly. Change nothing.\n{}\nQuestion ({}): {}\nOptions:\n",
+        "You are adviser {n} of {total}, deciding one question for {} while the user is away. Advisers work independently and never see each other's answers.\n\nRead the real state as far as it helps, briefly. Change nothing.\n{}{}\nQuestion ({}): {}\nOptions:\n",
+        if q.about.is_empty() { "an autonomous mission" } else { "an agent at work" },
         if lens.is_empty() { String::new() } else { format!("Your lens: {lens}\n") },
+        if q.about.is_empty() { String::new() } else { format!("\nWhat the user asked for:\n<request>\n{}\n</request>\n", q.about) },
         q.header,
         q.question
     );
@@ -1450,7 +1509,7 @@ pub fn beat(mission: &mut Mission, beat: crate::trail::Beat) {
 /// ledger, so every agent sees it is held. Returns the tool result.
 pub fn hold(mission: &mut Mission, id: &str, tool: &str, input: &Value, reason: &str, reach: Reach) -> String {
     let summary = held_summary(tool, input);
-    if let Some(existing) = mission.ext.held.iter().find(|h| h.status == "pending" && h.tool == tool && h.input == *input) {
+    if let Some(existing) = mission.ext.held.iter().find(|h| h.status == "pending" && h.tool == tool && crate::daemon::held::same_act(tool, &h.input, input)) {
         return format!(
             "{}\nIt is already queued and did not run. Do not retry it or work around it; continue with everything else.",
             held_line(&existing.id, &existing.summary, &existing.reason)
@@ -1603,9 +1662,29 @@ pub fn is_notice(text: &str) -> bool {
     text.starts_with(FROM_AN_AGENT) || (text.starts_with("<held-action ") && text.ends_with("</held-action>"))
 }
 
+const ANSWER_OPEN: &str = "<question-answer by=\"user\">\nYou said you cannot go on without: ";
+const ANSWER_CLOSE: &str = "\n</question-answer>";
+
+/// The person's `answer` to what a blocked mission said it `needs`, as the
+/// mission reads it.
+pub fn answer_to_need(needs: &str, answer: &str) -> String {
+    // One line, so that what follows `Answer:` is theirs alone.
+    let needs = needs.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{ANSWER_OPEN}{needs}\nAnswer: {answer}{ANSWER_CLOSE}")
+}
+
+/// Their own words in an [`answer_to_need`].
+pub fn answered_need(text: &str) -> Option<&str> {
+    let body = text.trim().strip_prefix(ANSWER_OPEN)?.strip_suffix(ANSWER_CLOSE)?;
+    body.split_once("\nAnswer: ").map(|(_, answer)| answer)
+}
+
 /// A delivered message as a person reads it: what Meccha wrote for the
 /// agent about a decision of theirs, in a few words, the rest as it is.
 pub fn said(text: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(answer) = answered_need(text) {
+        return answer.into();
+    }
     let held = text.trim().strip_prefix("<held-action ").and_then(|t| t.strip_suffix("</held-action>")).and_then(|t| t.split_once(">\n"));
     let Some((_, body)) = held else { return text.into() };
     let decided = [". Run that exact", ". It will not run", "; Meccha ran"].iter().filter_map(|end| body.find(end)).min().map_or(body.trim(), |at| &body[..at]);
@@ -1904,13 +1983,21 @@ mod tests {
     fn the_charter_is_versioned_and_announced_once_when_promoted() {
         let mut m = mission();
         let notes = apply_goal_fields(&mut m, &json!({"charter": {"estimate": "3h", "nonGoals": ["no UI"], "budgetMinutes": 240}}), true).unwrap();
-        assert!(notes.is_empty());
+        // A model does not know how long work takes: its time budget is ignored.
+        assert!(notes.iter().any(|n| n.contains("budgetMinutes ignored")), "{notes:?}");
         let c = m.ext.charter.clone().unwrap();
-        assert_eq!((c.version, c.promoted, c.budget_minutes), (1, true, Some(240)));
+        assert_eq!((c.version, c.promoted, c.budget_minutes, c.person_budget()), (1, true, None, None));
         assert_eq!(take_announcement(&mut m).unwrap(), "Running this as a mission (est. ~3h) · /mission tighten to keep it small");
         assert!(take_announcement(&mut m).is_none(), "announced once");
+        // Not every long job is an organization, and no model makes it one.
+        let mut long = m.clone();
+        let notes = apply_goal_fields(&mut long, &json!({"charter": {"mode": "organized", "budgetMinutes": 600}}), false).unwrap();
+        assert!(notes.iter().any(|n| n.contains("only when the person asked")), "{notes:?}");
+        assert_eq!(long.ext.charter.as_ref().unwrap().mode, "");
+        assert!(crate::org::ensure(&mut long, Path::new("/nowhere"), &Default::default()).is_none());
         let change = edit_charter(&mut m, "budget", "90m").unwrap();
         assert_eq!(change, "budget 1h 30m");
+        assert_eq!(m.ext.charter.as_ref().unwrap().person_budget(), Some(90));
         assert_eq!(m.ext.charter.as_ref().unwrap().version, 2);
         assert!(m.ext.log.iter().any(|e| e.kind == "charter" && e.by == "user" && e.text.contains("v2")));
         let changes = charter_changes_since_shift(&mut m);

@@ -154,7 +154,7 @@ pub async fn board_aggregate(ctx: &ToolContext, org: &super::OrgState, input: &s
         file.push_str(&format!("\n## Recombined {}\n{d}\n", i + 1));
     }
     let _ = std::fs::write(&path, file);
-    Ok(format!("Aggregated from {n} independent drafts (one recombination step; same model throughout). Answer:\n{}\nAll versions: {}", answer.trim(), path.display()))
+    Ok(format!("Aggregated from {n} independent drafts (one recombination step; same model throughout). Answer:\n{}\nAll versions: {}", answer.trim(), meccha_sys::path::shown(&path)))
 }
 
 #[cfg(test)]

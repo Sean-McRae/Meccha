@@ -110,7 +110,7 @@ impl Agent {
                             if !crate::mission::acknowledged(&me.store, m.id) {
                                 self.emit_tx(tx, AgentEvent::Notice(format!("Answered {qid} · {}", self.answer_given(&qid, &answer))));
                             }
-                            self.push_harness_message(tx, text);
+                            self.push_message(tx, crate::provider::Message::from_person(text, answer));
                             auto_ack.push(m.id);
                             continue;
                         }
@@ -146,7 +146,8 @@ impl Agent {
             };
             let text = talk::deliver::inbox_block(&me.store, &me.name, &rest);
             self.emit_tx(tx, AgentEvent::Notice(format!("Talk ▸ {} new for @{} from {}", rest.len(), me.name, from.join(", "))));
-            self.push_harness_message(tx, text);
+            let said: Vec<&str> = rest.iter().filter(|i| human(&i.msg.author)).map(|i| i.msg.text.trim()).collect();
+            self.push_message(tx, crate::provider::Message::from_person(text, said.join("\n\n")));
         }
         // In the conversation now (persisted): what needs no reply is done.
         for id in auto_ack {

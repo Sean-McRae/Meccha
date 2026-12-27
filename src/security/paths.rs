@@ -10,6 +10,8 @@
 //! calls it, so the file tools, the permission engine and the dialogs all
 //! see the same real path.
 
+pub use meccha_sys::fs::{is_private_dir, make_private};
+use meccha_sys::fs::mkdir_private;
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -24,6 +26,10 @@ pub fn resolve_real(path: &Path) -> PathBuf {
     if !path.is_absolute() {
         return path.to_path_buf();
     }
+    meccha_sys::path::settled(follow_links(path))
+}
+
+fn follow_links(path: &Path) -> PathBuf {
     let mut pending: VecDeque<OsString> = path
         .components()
         .filter_map(|c| match c {
@@ -32,7 +38,7 @@ pub fn resolve_real(path: &Path) -> PathBuf {
             _ => None,
         })
         .collect();
-    let mut out = PathBuf::from("/");
+    let mut out = root_of(path);
     let mut links = 0usize;
     let mut missing = false;
     while let Some(name) = pending.pop_front() {
@@ -44,7 +50,7 @@ pub fn resolve_real(path: &Path) -> PathBuf {
             continue;
         }
         let next = out.join(&name);
-        if missing {
+        if missing || meccha_sys::path::is_foreign(&next) {
             out = next;
             continue;
         }
@@ -56,7 +62,7 @@ pub fn resolve_real(path: &Path) -> PathBuf {
                     return path.to_path_buf();
                 }
                 if target.is_absolute() {
-                    out = PathBuf::from("/");
+                    out = root_of(&target);
                 }
                 let parts: Vec<OsString> = target
                     .components()
@@ -81,6 +87,11 @@ pub fn resolve_real(path: &Path) -> PathBuf {
     out
 }
 
+/// `/`, or on Windows the drive or share a path starts from.
+fn root_of(path: &Path) -> PathBuf {
+    path.components().take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir)).collect()
+}
+
 /// A directory private to this user at `parent/leaf`, made safely in a
 /// directory other users can write to (`/tmp`): the parent must be a real
 /// directory (not a symlink) this user owns, and is made `0700`; the leaf
@@ -88,7 +99,6 @@ pub fn resolve_real(path: &Path) -> PathBuf {
 /// exists, must also be a real directory this user owns. When `parent` is
 /// unusable (another user made it first), a fresh randomly named sibling is
 /// used instead. `None` only when nothing safe could be made.
-#[cfg(unix)]
 pub fn private_dir(parent: &Path, leaf: &str) -> Option<PathBuf> {
     let parent = match ensure_private(parent) {
         Some(dir) => dir,
@@ -116,22 +126,8 @@ pub fn private_dir(parent: &Path, leaf: &str) -> Option<PathBuf> {
     is_private_dir(&dir).then_some(dir)
 }
 
-#[cfg(not(unix))]
-pub fn private_dir(parent: &Path, leaf: &str) -> Option<PathBuf> {
-    let dir = parent.join(leaf);
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir)
-}
-
-#[cfg(unix)]
-fn mkdir_private(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt as _;
-    std::fs::DirBuilder::new().mode(0o700).create(dir)
-}
-
 /// `dir` exists as a real directory owned by this user (made `0700` if it
 /// was looser), creating it when missing.
-#[cfg(unix)]
 fn ensure_private(dir: &Path) -> Option<PathBuf> {
     match mkdir_private(dir) {
         Ok(()) => {}
@@ -145,47 +141,6 @@ fn ensure_private(dir: &Path) -> Option<PathBuf> {
         Err(_) => return None,
     }
     is_private_dir(dir).then(|| dir.to_path_buf())
-}
-
-/// A real directory (by `lstat`, so never a symlink) owned by this user,
-/// tightened to `0700` when group or others had access.
-#[cfg(unix)]
-pub fn is_private_dir(dir: &Path) -> bool {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-    let Ok(meta) = std::fs::symlink_metadata(dir) else { return false };
-    // SAFETY: getuid has no failure mode.
-    let uid = unsafe { libc::getuid() };
-    if !meta.file_type().is_dir() || meta.uid() != uid {
-        return false;
-    }
-    if meta.mode() & 0o077 != 0 && std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_err() {
-        return false;
-    }
-    true
-}
-
-#[cfg(not(unix))]
-pub fn is_private_dir(dir: &Path) -> bool {
-    dir.is_dir()
-}
-
-/// Make `path` readable by this user only: `0700` for directories, `0600`
-/// for files. Errors are ignored (the caller's write already happened).
-pub fn make_private(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let Ok(meta) = std::fs::symlink_metadata(path) else { return };
-        if meta.file_type().is_symlink() {
-            return;
-        }
-        let mode = if meta.is_dir() { 0o700 } else { 0o600 };
-        if meta.permissions().mode() & 0o777 != mode {
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = path;
 }
 
 /// One-time hygiene for Meccha's own state (V7): the config directory, the
@@ -213,11 +168,10 @@ pub fn migrate_private(config_dir: &Path) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn v5_writes_through_a_symlinked_directory_resolve_to_the_real_place() {
         let root = tempfile::tempdir().unwrap();
@@ -238,7 +192,6 @@ mod tests {
         assert_eq!(resolve_real(&ws.join("loop/x")), ws.join("loop/x"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn v12_a_scratch_parent_owned_by_someone_else_or_a_symlink_is_never_used() {
         use std::os::unix::fs::PermissionsExt as _;

@@ -2,19 +2,329 @@
 
 All notable changes to Meccha, newest first.
 
-## Unreleased
+## v0.19.3 (2026-12-26)
 
-- Plugins: `meccha plugin`, `/plugins`, and a tool the model uses itself. Plugins and marketplaces made for Claude Code work as they are, and any repository with skills can be installed by its name.
-- You need not know a field's terms. Before work starts the model names what sets the best of its kind apart, looks each up, and finds what the best take ready instead of making it from nothing.
-- The browser can play: hold keys, click and drag over time, answered with a strip of timed pictures, script errors and how often the page drew.
-- Before handing over, Meccha notices what was made and never once used.
+### Speed
+- Streaming, request sizing and prefix hashing do less work for every token and every request: no per-line copies in the stream reader, no temporary strings to measure large tool inputs or cache units, incremental line scanning in the screen, and a fast path for plain reasoning text. A release build measured 376.8 µs of CPU per streamed token and 7.6 ms to build and serialize a 201-message request.
+- Context compaction now plans for the model's real window. A server that proves it read a larger prompt raises a fallback window for models with no stated limit (a 500k model is planned for 500k, never a small guess), while a window the server states is never overridden. Compaction leaves room for the reply budget, waits until the request is a real share of the window before clearing a cold cache, and lets large-window summaries keep up to 200k characters of tool output and 120k characters of summary instead of stopping at the old caps.
+
+### Missions
+- Meccha no longer estimates how long work will take or invents a wall-clock budget. A time budget counts only when the person gave one (or with `/mission edit budget`); a budget a model made up is ignored, and old missions show only elapsed time. The progress row no longer shows an invented `... of 2h 50m` total.
+
+### Mastery
+- New built-in skill `visual-3d`: how to make 3D scenes and browser games look real, from lighting and environment reflections through PBR materials, normal and displacement maps, instancing, shadows, atmosphere and bloom to tone mapping, with a screenshot check against real references. Every model can open it with the Skill tool.
+
+## v0.19.2 (2026-12-26)
+
+### Start
+- On Linux, also Linux on Windows, 0.19.1 stood still at the start when it was told to work without permission questions (`--dangerously-skip-permissions`, or set so in the config): 5 seconds for each process of another user above it, on Linux on Windows 15 seconds every time. It looks there whether an agent has started it, and took a process it may not look into for one that is just starting. It no longer waits for those. An update is advised.
+
+## v0.19.1 (2026-12-26)
+
+### Safety
+- A damaged or malicious picture file could end Meccha when it was opened with Read, by claiming to be far larger than it is. This is in 0.19.0 and earlier versions too; an update is advised. Such a file is now answered with its size and a note that it is too large to view, and the session goes on.
+- Several large pictures looked at together wait for one another when memory is short.
+- Where Meccha may only use a part of the machine's memory, as in a container, it goes by that part, also before it opens a further browser.
+
+### Speed
+- Looking at a picture costs less time. Its pixels are read once, the ways to send it are tried side by side, and the best PNG is only finished where it can still win. What the model sees is the same.
+- Several files looked at or searched in one answer are looked at side by side; before, each waited for the one before it.
+- When older pictures of a long talk are made smaller, that is done for all of them at once. A picture looked at a second time is not worked out again.
+
+### Browser
+- When memory is short for a moment, a page or document that is to be seen as a picture waits up to 30 seconds for it, or takes a place in a browser that has opened meanwhile. Before, it failed at once.
+
+### Secrets
+- A public address such as `www.example.org` is no longer hidden as a secret because it stands beside a name such as `COOKIE_DOMAIN` or in the `Domain` of a cookie. What is called a password, a secret or a token stays hidden, whatever it looks like.
+
+### Processes
+- On a busy Linux machine the variables of a process that had only just started could be read as none, or as those of the process that started it. Meccha now waits until the start is done, not for a fixed 20 milliseconds.
+
+## v0.19.0 (2026-12-26)
+
+### Skills
+- The model sees the name of every installed skill, each with a few words, however many packs there are. Before, a large set-up showed three packs as one line each: in one real case 74 of 86 names were missing. How much is said about each follows from how much the model can hold.
+- Skills are offered for a part of the work, not only for the task as a whole, together with how many tokens opening one takes, measured from the files. Where Meccha says where to look first, the installed skills now stand before the web.
+- Subagents that may open skills see the same list. A skill that was asked for and is not there is named without the advice to go on without it.
+- After a long talk was summed up, the skills in use come back first, with the folder their files are in, also after the second time.
+- When a session is taken up again, one line says which skills came and went since. Sessions from earlier versions say so from their next time on.
+- Which installed skills fit which part of a request is now chosen before the work begins, and all of them are open when it starts; a line says which one is for what. A model that has begun to work hardly ever stops to fetch one, and often does several parts at once. Tried with Claude Haiku: on ten kinds of task a fitting one was chosen in 14 of 20 runs, in 0.18.1 in none, and in nine runs where none fits none was. On a game with three parts all three were open before the first step, in both runs. Whether the finished work gets better is not measured yet. After a long talk was summed up they are there again. Where the model can hold little, a long one is named with its size instead.
+- Skills of plugins open by their own name, by `plugin:skill`, or by a part of the name that fits only one. A wrong name is answered with the nearest. A plugin whose folder is gone is named instead of being silently absent.
+- What a plugin cannot do on this computer, because a program or a screen is missing, is said when it is offered, found, installed and opened, not only when it fails.
+
+### Long requests
+- A long request that resembled an earlier one in the same project could keep Meccha busy for minutes before the model was asked at all; in one case more than five. The search through earlier sessions no longer does that.
+
+### Graphics card
+- On Linux the browser now draws on the graphics card by itself where there is one that works, also in Linux on Windows; no setting is needed. The first time a short try shows whether it works; the first page waits for it 3 seconds at most, and the result is kept for this machine. Where it does not work, the processor draws as before. On a laptop with an RTX 2080, in Linux on Windows, a 3D page went from about 6 to more than 50 pictures a second and a 2D page from about 12 to between 35 and 60; pictures of a page at rest took no longer. Other cards are not tried. `MECCHA_BROWSER_GRAPHICS=software` keeps it off the card.
+- The model is told of a graphics card at the start, that it is there to be used and that nobody needs to be asked. Before, it could be told there was none when the card's name came too late, or when it was not from NVIDIA.
+
+### Trying out programs
+- What programs such as Blender or ffmpeg can do on this machine is tried by one session at a time, one program after the other, and only with enough memory free. The others go on without and read the result. It is kept in `~/.cache/meccha` for every configuration. Before, several sessions started together each tried Blender, at about 1 GB apiece. `MECCHA_MACHINE_DIR` names another folder for it.
+
+## v0.18.1 (2026-12-26)
+
+### Playing a page
+- A page that takes very long to answer no longer stands still while it is played. In 0.18.0 that could happen when a page did not answer for 10 seconds while keys were held: a game that worked then looked broken. Now `play` waits up to 90 seconds for such a page and plays it by the page's own clock; if it gives up, the page goes on.
+- Something small that moved is now told, and where in the picture. In 0.18.0 `play` could say "nothing changed" after a key that had moved something small.
+- When a page is played in real time, the reason given is the true one. In 0.18.0 it could name a video or sound that was not there.
+- A long `play` now shows how far it is, and when it is stopped, by Esc or by a time limit, it hands back what it has: the time played, the values and the pictures. Keys it held down are let go.
+- In a `play` on a page too slow for this machine, a key pressed and let go in two separate steps (`key_down`, `key_up`) is now held exactly as long as asked, like `key_hold`. `batch`, and `wait` with a key held, go by the page's own clock there too, where the page draws by itself.
+- A length counts by the other names models give it (`ms`, `secs`, `duration`, `timeout`). Before, `wait` then took 3 seconds without a word, and `key_hold` refused. A step that fails always says why, is no longer measured as if it had worked, and what was held down before it is let go.
+- Known limits: `duration` and `timeout` do not name their unit; they are read as seconds, large numbers as milliseconds, and the answer says how. A single `wait` is 30 seconds at most. A key held from one call to the next moves a little longer than asked, up to 0.4 seconds in a test; within one `play` or `batch` it is exact. A `wait` without a held key goes by real time. The pictures of a stopped `play` come at even distances, so the last one can be some seconds older than the stop; before the play itself begins nothing is handed back.
+
+### Pictures in a long talk
+- Pictures a model has looked at stay with it as long as they fit into about a quarter of what it can hold. Before, only the newest few reached it, and it was told of the others that they "did not reach" it, also when it had seen them.
+- When they no longer fit, or a slow connection makes sending them again cost more than it helps, the older ones are made smaller, all at once and seldom. Only then does the oldest go. In its place stands that the model saw it and how to look again; beside a smaller one stands by how much, so that places read off it are right.
+- Tried with Claude Haiku and twelve pictures to look at one after another: where the model can hold 64,000 tokens it named all twelve in three runs of three (83 to 122 seconds); before, in none of three.
+- Six runs each of a detail task with Claude Haiku gave more even answers: 4 or 5 of 6 missing parts found every time; before, 2 to 6, and one run of the six was stopped after 15 minutes without an answer. The speed was about the same.
+- Known limit: where the model can hold only about 40,000 tokens and the line is slow, it left three of four questions open in the one run tried.
+
+### Several agents at work
+- An agent with a long talk no longer keeps its place for minutes because a server had lost the last piece of a short prompt. Meccha took that for a server that forgets all the rest.
+
+### Long work
+- When a model asks to wait for a command in the background without saying how long, Meccha now waits until the command says something new or ends, for ten minutes at most. Before, it answered at once and was asked again and again.
+- The checks a model sets for a long piece of work also count when it writes them as entries with a command in them. One that is left out is named, with the reason; before, it was dropped without a word.
+
+## v0.18.0 (2026-12-26)
+
+### A line that breaks
+- A server that shows signs of life while it works (pings, empty comments) and then goes silent is asked again after about 2 minutes, not after 30. A server that never shows any keeps the 30 minutes, because it may still be thinking. What a server does is learned from its replies and kept for a day.
+- A connection that vanished without a goodbye is noticed after about 3 minutes, also with a silent server: its machine is asked whether the connection still stands.
+- What had arrived of a reply when the line broke is no longer thrown away. Whole calls run, a long text goes on where it stopped, and the lines of a long file are kept beside the session.
+
+### Looking at a page that moves
+- A `wait` between other steps lasts as long as asked. Before, parts of a second were rounded away: a key pressed, held for half a second and let go was let go at once, in `batch` and in `play`, and a game seemed not to answer. A wait for a text to come or go also works in a `fast` batch.
+- A picture of a moving page shows the page as it stands, after everything done on it. Before, a moving page on this computer that nobody had clicked was shown as a copy, in which Meccha ran its own changes again; making it could take many seconds. A copy is now used only when a certain moment is asked for, and the picture says so. If that moment cannot be had, for example because the page was clicked, Meccha shows the page as it stands and says why.
+- With a picture of a moving page Meccha is told what could mislead it: that it is one moment of a moving page; that a page draws coarser than the screen, which pages often do by themselves on a slow machine, so blur need not be a fault of the work; and, where Meccha could see it, when a canvas (a drawing area) is empty because its size was set after the last drawing.
+- `play` on a page that draws too slowly for this machine now goes by the page's own clock: a key held for two seconds is held for two seconds of the game, however long that takes to draw. The answer says so, gives the time of every key, and shows the pictures and values asked for in between. What nobody looks at is not drawn. Pages that draw quickly are played in real time as before.
+- Known limits of that: sound, workers and timers set before `play` go by real time. A page with a video or sound playing, one that somebody watches, or one that is not of this computer is played in real time, and the answer says why. A page that reads its own picture back in every frame has to be drawn whole, which can take many minutes for a long play. A key pressed and let go in two separate steps (`key_down`, `key_up`) is held a little too long, in one test 1.63 seconds instead of 1.5; `key_hold` and `key_press` are not affected. On a page that takes several seconds for one picture, `play` may go by real time after all; the reason given, a video or sound, can then be wrong.
+- When Meccha changes a picture or a page of a document that was there before the session, it is now shown what changed.
+
+### The browser
+- `wait_for_visual_change` sees what moves. It compared the average colour of a region, so a figure moving across it was reported as "no change". It now compares point by point, says how much of the region changed and where, and watches a named element whole instead of one point in its middle.
+- `wait` with `still: true` waits until nothing moves any more, on the page or in a part of it, and says how long it was at rest. On a page that never rests it ends at its limit and says so.
+- `stream` and `screencast` are gone from the `Browser` tool. They were named in it but never connected, so every call was refused. What they were meant for is done by `play`, `shot`, `diff`, `js` and `wait_for_visual_change`.
+- A file to upload can be named by its path from the working folder, as everywhere else in Meccha. Before, only its whole path worked, and the refusal advised something nobody using Meccha can do.
+- When Chrome refuses a file of a page, Meccha is told why in Chrome's own words, not only ERR_FAILED.
+- A page of this computer that draws in 3D (WebGL) and does not check itself whether that worked now tells its faults: when a shader does not compile, the compiler's words with the source line they mean; when a program does not link, the linker's words; when the browser took away a drawing context because the page has too many, the browser's own sentence. It stands among the errors the page reported, once, until something changes.
+- Known limits of that: a drawing context lost for another reason (for example a graphics crash) is not told. On a page with such a fault, fetching the words holds the page up for about one to two seconds, once per fault.
+
+### Tools
+- `Terminal` called by its name is `Terminal`, also before the model has loaded it. Before, the call ran as a plain shell command, because other tools call theirs `terminal`.
+
+### Windows
+- Meccha builds and runs natively on Windows 10 and 11 (x86_64), without WSL: the terminal, the agent and its tools, the browser, the daemon with its jobs, updates.
+- Commands run in Git Bash where Git for Windows is installed, else in PowerShell, and the model is told which. `MECCHA_SHELL` chooses another. A stopped command takes everything it started with it.
+- Permissions know drive letters, backslashes, short names, capitals and PowerShell. A path on another computer is not looked at by itself, because Windows would log in there. A protected file is known under a second name (a hard link) too. With PowerShell more commands ask.
+- On Windows Chrome decides itself whether the graphics card draws, as your own Chrome does. A card it distrusts is used only with `MECCHA_BROWSER_GRAPHICS=card`. Forced to it on a machine without a real card, it took up to a second for a picture of a page at rest.
+- Not there yet: `sandbox` mode (it is left out, and commands ask) and voice input.
+
+### Several agents at work
+- With more agents than may talk to the model at once, a finished command no longer lies unread while the others work on. An agent that had handed on its place during a command got it back only when another had to wait itself; in one session that took 37 minutes. Now agents take turns between two requests, more seldom where the server would have to read a long prompt again. Without a person at the prompt the main agent hands on its place during long commands too.
+- When a helper ends while a command of its still runs, the one who sent it hears how the command ended. Before, nobody did.
+
+### Waiting for work in the background
+- Meccha can wait for everything that goes on in the background. `Wait` refused a command that Meccha itself had moved there because it took long, and outside of missions every other one too, so the model had to find another way.
+- A mission asleep on such a command wakes when it ends, and also when nothing is known of it after a restart.
+
+### Meccha looks at documents the way you do
+- Ask about a Word, PowerPoint, Excel or PDF file and the model can see its pages as pictures, not only read the words in them. Nothing has to be installed besides the browser Meccha uses.
+- Where Word, PowerPoint or Excel is on the machine, their own drawing is used (15 to 24 seconds a file, one of each tried). Without them Meccha draws the file itself, and the answer says so and names fonts that are missing. 20 files, 15 of them Microsoft's templates, were held against Office's own drawing: close page by page, but lines and pages can end elsewhere.
+- PDF pages no longer need `pdftoppm`; it is still used where it is installed. A part of a page can be shown larger.
+- When a model looks at several files in one step it now gets all the pictures, up to about a quarter of what it can hold. Before, only the newest few reached it.
+- Helpers that only look things up share one browser of their own, apart from yours and signed in nowhere. Each has its own place in it and does not see the cookies of the others. When memory is too short to open that browser, a helper waits for room and is told so, instead of losing the browser.
+- Not there yet: SmartArt is a grey box with its words, 3D charts are drawn flat. Not tried: Windows without WSL, Mac, LibreOffice, password-protected files.
+
+## v0.17.1 (2026-12-26)
+
+### Web pages that move
+- A page that draws slowly no longer stands still for up to ten seconds after Meccha has read it twice in a row. This came with 0.17.0.
+- After such a page has rested between two calls, its clock goes on from where it stood. In 0.17.0 it jumped by the length of the rest, so that a game or an animation made a leap. Not cured yet: the one frame a page asked for before its very first rest can get a time that is off, once.
+- A game could run at double speed after Meccha had looked at it, until it was loaded again. It is rare: the page has to stop its drawing loop and start it anew just when it wakes. This is in 0.16.0 and 0.17.0.
+- Meccha no longer forgets that a page draws slowly when it reads it again at once. In 0.17.0 such readings took longer than they need to; nothing in them was wrong.
+
+## v0.17.0 (2026-12-25)
+
+### Searching the web
+- When one search page refuses, Meccha asks the next one, and it tells you when nobody answered instead of saying that there is nothing.
+- `WebSearch` opens ordinary search pages in a browser of its own, asks the search services beside them, and open archives (Wikipedia, arXiv, Crossref, Stack Exchange, GitHub, npm, the Internet Archive and others) when those have nothing. The first list that is about the question counts. A site named in `allowed_domains`, such as youtube.com or github.com, is searched itself.
+- The browser it uses for this says that a program drives it. A page that asks for a proof or a sign-in is left alone for the day, and the next one is asked; a pause a service names is kept, by every session on the machine.
+- A search answers after 90 seconds at the latest, with what it has by then.
+- `WebFetch` gives program files and pages with listings whole, piece by piece from the start with the place to go on, names the code it left out, and reads pages in older encodings.
+- What the archives bring is ordered by how well title and text fit the question, by whole words; what does not fit comes last.
+
+### Pictures on a slow line
+- With many pictures in one talk, you wait less on a slow line: older pictures are no longer sent again with every step.
+- They go all in one step, once they have cost as much time as a new reading of the prompt and one more sending of them: the newest stays in full, two before it stay small, the others leave a line that says they were seen, and where they can be opened again. On a fast line they stay longer than before.
+- In a task with nine pictures on a line of 62 KB/s this halved the waiting: about 200 to 250 seconds instead of 400 and more, three runs each.
+- A screenshot of a photograph or a rendered scene that is too heavy for the line is shown smaller and says by how much. Pages and drawings keep every pixel.
+
+### Long work with a small memory
+- When earlier work is summed up to make room, the summary is no longer cut off in the middle without anybody noticing.
+- One that reaches the output limit gets the room the window has left; if it still breaks off it is asked for again, shorter, and says where it ends.
+- The summary is written from results that are as whole as the room allows, each with the file or command it came from, and it plans no further than was asked.
+- Of several files read together each comes whole or waits its turn, and an output cleared to make room leaves the lines behind that the work used.
+- What Meccha adds to a result opens with `[Meccha: …]`. The prompt does not vouch for that opening, because a page or a file can print it too.
+
+### What a change did
+- When Meccha changes a picture or a sound and looks or listens again, it is shown what is different, not only the new one.
+- Of a picture file the changed part comes close up, before and now side by side, as it already does for web pages. The same is there for pages of a PDF, so far tried only with test pictures in place of real pages.
+- Of a sound it is said which stretch changed, to about a tenth of a second, and which tones were there before and are there now.
+
+### Slow web pages
+- A page that needs long to answer is no longer taken for one that has gone away.
+- A page that draws slowly stands still while it is read, and goes on afterwards.
+
+### Models on servers of your own
+- Some servers hand over what a model thought without a signature, and such thoughts were never given back to it. Now they are, so it can go on from them.
+- A server that refuses them is not sent them again. Anthropic's own service gets only signed ones, as before.
+
+## v0.16.0 (2026-12-25)
+
+- A deny or ask rule for a command now also holds inside loops and conditions. In 0.15.0 and earlier, `for …; do git push; done` ran despite a deny rule if permissions were skipped or Bash was allowed as a whole.
+- Not caught: a script or build file that itself calls the command. A program name that is only put together when it runs is asked about.
+
+### Nothing found is lost
+- A run with `-p` that is stopped before its answer (Ctrl+C, a time limit, a limit of calls or money, a lost server) prints what is there: what was said along the way, a reply that was being written, the last result and the files that were changed. It used to print nothing, or only why it stopped.
+- A reply that reached the output limit while the model was still thinking is not lost: the thought goes back to it, and the next reply goes on from there instead of thinking it all again.
+- What had arrived of a long file, edit or command when a reply was cut off is kept beside the session, never run and never put into your folder, and the model is told where it is.
+- When a server refuses a way of asking for thought, that is remembered for helpers and later sessions, so the refused request is not sent again.
+
+### Safer without getting in the way
+- A test of your own system no longer asks about every command. You name the target in your request and say once that it may be tested; commands for it then run in a sandbox that reaches only the target and what Meccha started itself, not the web, and changes nothing but temp folders (in accept-edits mode also the project). Anything else still asks. Where a system has no such sandbox every command asks as before, and a line says why. In three trial runs on each side this was about 2 questions instead of 15; 11 against 12 of 15 planted holes were found, too few runs to tell a difference.
+- Before you have agreed to a test, Meccha does not even knock at the target; one you leave out of several is not touched. The question says that testing can slow a system down or stop it.
+- Sending, pushing and publishing are recognised in loops, conditions, groups and functions too (`for r in a b; do git push $r; done`). They used to slip past the hold while you are away, too.
+- In the sandbox, programs that use several processes (Python's `multiprocessing`, for data, pictures and sums) run: a command has shared memory of its own there. They used to stop with "Permission denied".
+- While a system is tested, the sandbox's network proxy reaches of this machine and its network only the target, by address and port and whatever name leads there, and what the work started itself. It used to reach every port of this machine.
+- What a command reads, writes, deletes and runs is worked out in one place, through variables, loops, folders and nested shells. The check for deletes of the home folder, the system or the project goes by the resolved paths, not by the spelling.
+- A program counts as only reading when its options are known to only read. Accepting edits follows the folder a command is in.
+- A deny rule for a file, a program or a website holds for every tool that gets to it. With `.env` denied, `rev .env` and `cat .env | tr` are refused too.
+- Hooks for Bash, Write and Edit also see other tools that amount to one.
+- In the sandbox, files that later run by themselves (Git hooks and config, editor and CI settings) are read-only. Commands that start a program take about 70 ms longer there.
+- A password inside an address is hidden like any other secret.
+- A file that a command saved from the network is asked about once before its first run, with where it came from, also when a rule allows the command (default and accept-edits mode). Unpacked archives and clones are not followed.
+- In the sandbox, a program that runs beside a checkout (`git pull && make`) cannot leave files behind that later run by themselves: what Git brought stays, anything else is put back or put aside, and named.
+- 286 everyday commands are decided exactly as before.
+
+### Time
+- A command that takes longer than one waits for it goes on in the background by itself, from its one start, while the work goes on; its end is told. What a long step cost, and what one piece of it cost, is said with its result.
+- A timeout the model gives with a command no longer kills it: it says how long to wait, then the command goes on in the background.
+- Work that goes on after an answer comes to its end; only a limit of yours stops it, and then the answer that is there is handed over with it. A run with `-p` no longer ends under a command it started in the background without a word: the model is told once and can wait for it.
+- `--time-limit 12m` (or a `timeout` command around Meccha) is known from the start: what is left is said, long downloads that cannot be done in time are not begun, and before the end there is a last message about what is there.
+- What really runs on this machine (renderers, encoders, compilers) is tried once and known in later sessions. A check that comes out differently with nothing changed is named as such.
+
+### The first complete answer ends the work
+- What was left of the checks after an answer is gone, and the "Finish check" setting with them. `finishCheck` in an old configuration file does nothing and is no mistake. Pictures that were fetched, and look-ups that come back late, still count while the work goes on.
+
+### Looking at pages
+- Two looks at a scene that moves by itself show the same moment, so what differs between them is what was changed. This holds for pages of this computer that nobody has played with; of any other moving page it is said that the difference is not certain, and no number is given.
+- What changed on a page comes close up, before and now side by side, instead of the whole picture again.
+- A page of this computer in a window nobody sees stops drawing between two calls, and goes on where it stood. Without a graphics card it is said once that frame rates measured here do not tell those of another machine.
+- Errors a page reports (uncaught exceptions, `console.error`, a shader that does not compile) stand in the next browser result, whatever was asked. Each is told once until the page is loaded again.
+- The model can give a tab the size of a phone, a tablet or a wide screen (`viewport_size` with width and height). A wrong call of a browser action is answered in one line, with what the action takes.
+- When several browsers are wanted at once, they start one after another, and a slow start on a busy machine is waited for as long as Chrome works at it. A further browser beside the first is opened only with 700 MB of memory free; a helper that gets none is told why.
+
+### Fewer fixed limits
+- Helpers can use the browser, the web, the shell and every other tool; those that only look are held back from changing files and from sending, buying or publishing in your name. To a system you agreed to have tested, that address and port, they may send data. They have a browser of their own that is signed in nowhere.
+- Helpers may start helpers as deep as the work needs. Only work that three in a row handed on untouched is refused. A hosted service gets as many of them at once as it answers.
+- Terminals, sessions, attempts and waits go by the machine and by what was asked for, not by fixed numbers. A mission that stands still tries another approach after a growing pause instead of ending, as long as somebody can stop it.
+- Read takes the lines asked for out of a file of any size. A result too long to show is in a file that the answer names.
+
+### Searches that say nothing of yours
+- What Meccha looks up on its own before the work goes out in general words: names, places, sums and dates of yours stay out of it, and a request about somebody's own life searches only what it cannot do without. A search you ask for is made as you ask for it.
+- Originals found for earlier work are offered again by what they mean, not by the same words, and are there at once without a search.
+
+### What you told it stays
+- What you ask Meccha to remember is there in every later session in that folder, in your own words, and so is what earlier sessions found out about the matter.
+- Meccha's notes about a folder no longer lie in the folder. They are kept in its own configuration directory; existing notes move there and nothing is lost. A `.meccha` that you or your team put into a project stays where it is.
+
+### Undo
+- `/rewind` and `/undo` bring back large files and files Git ignores, also files up to 64 MB that a command wrote over in place. What could not be brought back is always named, with the reason, also after a restart.
+- After a rewind that put deleted files back beside newer ones in an ignored folder, Meccha says so, since a mixed build folder can mislead the next build.
+
+### Faster on a slow line and on your own server
+- Meccha measures how fast large requests reach the server and makes photographs and renders as small as that line needs, once, when they are attached. Pages, drawings and screenshots keep their pixels, and coordinates stay true.
+- A small picture such as a sprite or an icon is shown to the model with every pixel enlarged by a whole number, not at its own few points.
+- Beginning a mission or an organization in the middle of a session no longer makes the server read the whole session again.
+- Thinking goes back to every server unchanged until the history is compacted, so that the server need not read the session again at your next prompt.
+
+## v0.15.0 (2026-12-25)
+
+### The answer you were meant to get
+- A reply to one of Meccha's own checks no longer takes the place of the answer. What comes after news from outside (a server is ready, a command has ended, a helper reports) is the answer.
+- The first complete answer ends the work. Meccha used to check it afterwards and hand you what came out of that; laid side by side without names, a judge preferred the first answer in 17 of 18 pairs (on content alone in 7, the checked one in 4, no difference in the rest). The checks after an answer are off now (the finish check in the settings brings them back); only a comparison with real pictures that were fetched, or a look-up that comes back late, can still follow an answer, and five everyday jobs together took 338 instead of 581 seconds, one run each.
+- When a run is stopped in between, the answer also comes out in the JSON form.
+- The second run after the answer is gone: measured, it did harm in six cases and helped in none.
+
+### Faster to begin
+- What is looked up comes in while the work is under way, when the work is at it. The first step waits half a minute at most, and starts with about a quarter of the text.
+- Reference pictures are sent small: 0.4 instead of 2.3 MB. On a home network the first word came after 6 seconds instead of 19.
+- Prompt caching for every server that speaks the Anthropic protocol. Tools that are rarely used wait in ToolSearch.
+
+### Long and unattended work
+- A mission that stands still begins again another way, with what failed in view, and keeps its best version.
+- The question a mission really has reaches you in the inbox and can still be answered after a default was taken. Nothing with a placeholder in it is offered to be sent out.
+- An action you approved goes ahead, however its description is worded the second time.
+- An organization starts only when you ask for one.
+
+### Fixed
+- The first click into a freshly loaded embedded page of another site no longer gets lost.
+- Newer Claude models refused the wish to think briefly, and it was then dropped for the whole session. It is now sent in the form the server takes, and remembered.
+- One refused request no longer keeps all pictures from the model for the rest of the session: only the refused picture stays out. A failed step that comes with a picture reaches Claude models again.
+- A connection that breaks off no longer ends the background service.
+
+## v0.14.0 (2026-12-25)
+
+### Plugins
+- `meccha plugin`, `/plugins`, and a tool the model uses itself. Plugins and marketplaces made for Claude Code work as they are, and any repository with skills can be installed by its name.
+- Meccha's own marketplace: 40 entries for making (3D, games, video, music, sound), documents, security and research, each pinned to the exact commit that was read. What will start programs by itself is shown before it is installed.
+- More of what plugins made for Claude Code rely on works: commands inside a skill (run only when it is opened, under the usual rules and questions), arguments by number and name, a plugin's own settings, programs, dependencies and agents in subfolders, and hooks with `if`, `args` and `async`.
+- A big plugin takes one line of the prompt instead of crowding everything else out, and opens by its name. Small set-ups are unchanged.
+- Eight of the 40 entries are Meccha's own and ship inside the program: speech, music, word and beat timing, 3D from a photo, ComfyUI, game engines, pixel and block art, surfaces and landscapes.
+- `meccha plugin search` understands everyday words, and says so and shows everything when little fits.
+
+### You need not know a field's terms
+- Before work starts the model names what sets the best of its kind apart and looks each up, together with what the best work with and look at. Creative work is made from nothing, with the program the trade uses.
+- It makes the part people will look at hardest by itself first, and holds it against the real thing before the next.
+- The blind judge says where a piece can be told apart from real ones, never how to cure it: that advice was wrong about half the time. Meccha looks at those places itself, side by side. It judges the maker's own last look at the running work instead of a page's opening screen.
+
+### Checked before it reaches you
+- Somebody who did not make it goes through the finished work once: what sets the best of its kind apart and is missing, what fails for a person who follows it to the letter, contradictions, and costly statements without a source. What was left "not checked" although it can be settled here goes back and is settled first. Methods named on the way are looked up.
+- Figures and addresses that appear nowhere in what was read or run are named.
+- A model sees its last look and its new one side by side, with what changed, and is told once when a lot was built and never opened.
+- 3D files (GLB, glTF, OBJ, STL, PLY) can be read: measured, and shown from several sides or from any point.
+
+### It no longer stands still
+- A question nobody answers is decided after a while with the best guess, and said so. A background mission that stalls goes on.
+- What you say while it works is read and tidied beside the work, not before it.
+- Sign-ins in its browser are kept between sessions (`"browser": {"keep_logins": false}` switches that off).
+
+### Playing what was made
+- `play` in the browser: hold keys, click and drag over time, answered with timed pictures, script errors and how often the page drew.
+- It measures what each control did to the scene (which way it went, how far, or nothing at all) and names the keys the page knows that nobody pressed.
+- What was made and never once used is noticed before it is handed over, also in a mission.
+
+### Faster, and nothing lost
+- The work starts at once; what is looked up comes in while it is under way, when it is needed. Reference pictures no longer travel in full size with every step: on a home network that alone cost up to 14 seconds a step.
+- Thinking is paced: long before the first step of something new, short after a result.
+- Pictures reach the model as fine JPEGs where they are large. On a home network one screenshot of a 3D scene held up every reply by eight seconds, now by one. The files themselves are untouched.
+- Pictures the work started with stay in sight to the end.
+- A look at a page that draws all the time is taken with the page held still for a moment: about three seconds instead of eleven.
+- A file cut off by the output limit is kept, up to its last whole line. Models with a large window get more room to write.
+- A mission no longer stands still for its audit rubric before there is anything to audit.
+
+### Fixed
+- A key pressed in a game page is never lost between two of its frames, and filming starts with the first picture.
+- 3D pages were blank in current versions of Chrome on machines without a graphics driver. They are drawn in software there; under WSL the graphics card is used only with `MECCHA_BROWSER_GRAPHICS=card`.
 - A JavaScript module is no longer reported as broken when it is not.
 
 ## v0.13.0 (2026-12-25)
 
 ### Mastery with any model
 - Meccha looks at the real thing before it starts. A request that rests on something real gets its pages and original pictures up front, whichever model you run. It opens the site that keeps the originals, not only what a search shows of it. `"lookFirst": false` turns it off.
-- Finished pictures, pages and scenes are shown to a blind judge among real examples before you get them. If yours can be told apart, the reasons go back and the work goes on for as long as it gets better. The best version is always kept.
+- Finished pictures, pages and scenes are shown to a blind judge among real examples before you get them. If yours can be told apart, the places they pointed at go back and the work goes on for as long as it gets better. The best version is always kept.
 - `Paint` paints sprites, icons, textures and illustrations in layers. A new shape can be painted the way a real piece is painted (its strokes, folds, edges and light) in your own colors, and any real picture opens as layers you can reshape. It names the layers that are flatter than the real thing.
 - `Compare` holds a result against the real thing: pictures, sound, text, data and folders. Give it several real examples and it says where yours falls outside what they share, and whether it is only a recolored copy.
 - `WebSearch` and `WebFetch` take `pictures`: originals at full size, saved untouched, on one numbered sheet.

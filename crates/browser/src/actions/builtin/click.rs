@@ -13,6 +13,7 @@ use crate::actions::common::{
 use crate::actions::js;
 use crate::actions::model::{Field, ParamModel, Ty};
 use crate::cursor;
+use crate::input::{mouse::TargetArgs, num::PyNum, reach::reach};
 use crate::net;
 use crate::net::downloads::{DownloadSignal, FileDownloaded};
 use crate::pyfmt::{py_float_str, py_str, truthy};
@@ -553,6 +554,15 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
             Err(e) => Err(BuError::exception(format!("Failed to click element: {}", e.message()))),
         };
     };
+    // A frame's element is clicked on the frame's own session, which finds it
+    // wherever the frame is drawn. The page's own may just have come up over
+    // a frame of another site, which would get the click in its place.
+    if s.session_id == ctx.page.session_id() {
+        let at = |v: f64| PyNum::Float(v);
+        if let Err(e) = reach(ctx, &s.cdp, &s.session_id, &TargetArgs::default(), at(cx), at(cy), 0, 0).await {
+            return Err(BuError::browser_ltm(e.message.clone(), e.message));
+        }
+    }
     let result: BuResult<Option<Map<String, Value>>> = async {
         s.send("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": cx, "y": cy})).await?;
         sleep(0.05).await;

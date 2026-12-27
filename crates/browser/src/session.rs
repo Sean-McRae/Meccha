@@ -20,12 +20,13 @@
 
 use super::cdp::{CdpClient, CdpError, EventFilter, EventStream, SessionId};
 use super::error::{BrowserError, Result};
+use super::graphics::{self, Way};
 use super::launch::{self, LaunchConfig, ProfileDir, StderrTail};
 use futures_util::future::BoxFuture;
 use super::cursor::Cursor;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -408,6 +409,8 @@ async fn prepare_target(
                 )
                 .await;
             }
+            let ours = json!({"source": super::capture::canvas::CANVAS_JS, "worldName": super::capture::canvas::WORLD, "runImmediately": true});
+            step(&cdp, &sid, "Page.addScriptToEvaluateOnNewDocument", ours).await;
         }
         "iframe" => {
             step(&cdp, &sid, "Target.setAutoAttach", auto_attach).await;
@@ -478,6 +481,10 @@ pub struct BrowserInstance {
     shut_down: Mutex<bool>,
     bus: EventTx,
     focused: Mutex<Option<String>>,
+    /// The places made here, and the one the focused tab is in.
+    places: Mutex<(HashSet<String>, Option<String>)>,
+    /// Whether the extensions run in such places too, once it was tried.
+    everywhere: tokio::sync::OnceCell<bool>,
     extension_dirs: Vec<PathBuf>,
     stealth_all: bool,
     cursor: Option<Arc<Cursor>>,
@@ -494,20 +501,67 @@ impl std::fmt::Debug for BrowserInstance {
     }
 }
 
+/// Held by the start under way.
+static STARTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Chrome's answer to the first command. On a busy machine it may take
+/// minutes, and it comes: a browser that lives and works is waited for. Its
+/// end closes the connection, which ends the wait at once. One that lives
+/// but has not worked for ten times `patience` is stuck.
+async fn first_answer(cdp: &CdpClient, pid: u32, patience: Duration) -> std::result::Result<Value, String> {
+    const LONG: Duration = Duration::from_secs(7 * 24 * 3600);
+    let answer = cdp.send_timeout("Browser.getVersion", Value::Null, None, LONG);
+    tokio::pin!(answer);
+    let (mut worked, mut since) = (meccha_sys::clock::cpu_of(pid as i32), Instant::now());
+    loop {
+        match tokio::time::timeout(patience.min(Duration::from_secs(5)), &mut answer).await {
+            Ok(r) => return r.map_err(|e| e.to_string()),
+            Err(_) => {
+                let now = meccha_sys::clock::cpu_of(pid as i32);
+                if now != worked {
+                    (worked, since) = (now, Instant::now());
+                } else if since.elapsed() >= patience * 10 {
+                    return Err(format!("it runs, but has done nothing for {} s", since.elapsed().as_secs()));
+                }
+            }
+        }
+    }
+}
+
 impl BrowserInstance {
     /// Find Chrome, start it, connect, and set up target tracking.
-    #[cfg(unix)]
     pub async fn launch(config: &LaunchConfig, hooks_: Vec<AttachHook>) -> Result<Arc<Self>> {
         Self::launch_with_hooks(config, Arc::new(Mutex::new(hooks_))).await
     }
 
-    #[cfg(unix)]
     async fn launch_with_hooks(config: &LaunchConfig, hooks: Hooks) -> Result<Arc<Self>> {
+        let chrome = launch::find_chrome(config.chrome_path.as_deref())?;
+        let way = {
+            let _turn = STARTS.lock().await;
+            graphics::settle(&chrome).await
+        };
+        let mut ran = false;
+        match Self::start(config, hooks.clone(), way, &mut ran).await {
+            // The card is never the reason for no browser, unless it was
+            // asked for.
+            Err(_) if ran && way != Way::Processor && graphics::given().is_none() => {
+                let other = Self::start(config, hooks, Way::Processor, &mut ran).await;
+                // Where neither starts, the card is not to blame.
+                if other.is_ok() { graphics::failed(way, &chrome) } else { graphics::works(way, &chrome) }
+                other
+            }
+            done => done,
+        }
+    }
+
+    async fn start(config: &LaunchConfig, hooks: Hooks, way: Way, ran: &mut bool) -> Result<Arc<Self>> {
         let chrome = launch::find_chrome(config.chrome_path.as_deref())?;
         let headless = launch::resolve_headless(config.headless, |k| std::env::var(k).ok());
         launch::create_private_dir(&config.downloads_dir())?;
         let user_agent = match (&config.user_agent, headless) {
             (Some(ua), _) => Some(ua.clone()),
+            // It says that it is headless.
+            (None, true) if config.plain => None,
             (None, true) => launch::chrome_major_version(&chrome)
                 .await
                 .map(launch::headless_user_agent),
@@ -518,7 +572,13 @@ impl BrowserInstance {
         } else {
             Vec::new()
         };
-        let profile = launch::prepare_profile(&config.profile)?;
+        // One start at a time: several at once are all slow, and each sees
+        // what the ones before it left of the memory.
+        let _turn = STARTS.lock().await;
+        if config.further {
+            launch::room_for_another()?;
+        }
+        let profile = launch::prepare_profile(&config.profile, config.plain)?;
         let args = launch::build_args(
             config,
             headless,
@@ -526,12 +586,15 @@ impl BrowserInstance {
             user_agent.as_deref(),
             launch::in_container(),
             config.extensions.then_some(extension_dirs.as_slice()),
+            way,
         );
-        let spawned = match launch::spawn_chrome(&chrome, &args) {
+        graphics::starting(way, &chrome);
+        *ran = true;
+        let spawned = match launch::spawn_chrome(&chrome, &args, way) {
             Ok(s) => s,
             Err(e) => {
                 if profile.owned {
-                    let _ = std::fs::remove_dir_all(&profile.path);
+                    let _ = meccha_sys::fs::remove_dir_all(&profile.path);
                 }
                 return Err(e);
             }
@@ -598,16 +661,15 @@ impl BrowserInstance {
             shut_down: Mutex::new(false),
             bus,
             focused: Mutex::new(None),
+            places: Mutex::default(),
+            everywhere: tokio::sync::OnceCell::new(),
             extension_dirs,
             stealth_all: config.stealth_all_tabs,
             cursor,
         });
         // From here, dropping `instance` on error kills Chrome and removes
         // the profile.
-        let version = match cdp
-            .send_timeout("Browser.getVersion", Value::Null, None, config.launch_timeout)
-            .await
-        {
+        let version = match first_answer(&cdp, pid, config.launch_timeout).await {
             Ok(v) => v,
             Err(e) => {
                 // Let the waiter record the exit, if that is what happened.
@@ -623,6 +685,7 @@ impl BrowserInstance {
                 return Err(BrowserError::Launch(msg));
             }
         };
+        graphics::watch(way, &chrome, &cdp);
         let setup = async {
             cdp.send(
                 "Target.setDiscoverTargets",
@@ -749,6 +812,10 @@ impl BrowserInstance {
     /// Move the agent focus (emits [`BrowserEvent::FocusChanged`]).
     /// Does not foreground the tab in Chrome; [`Page::bring_to_front`] does.
     pub fn set_focus(&self, target_id: &str) {
+        if let Some(tab) = self.registry.get(target_id) {
+            let mut places = self.places.lock().unwrap();
+            places.1 = tab.browser_context_id.filter(|p| places.0.contains(p));
+        }
         let changed = {
             let mut f = self.focused.lock().unwrap();
             let changed = f.as_deref() != Some(target_id);
@@ -770,24 +837,12 @@ impl BrowserInstance {
                 return Ok(p);
             }
         }
-        let first = match self.pages().await?.into_iter().next() {
+        let first = match self.pages().await?.into_iter().find(|p| p.info().is_none_or(|t| self.at_hand(&t))) {
             Some(p) => p,
             None => self.new_page(None).await?,
         };
         self.set_focus(first.target_id());
         Ok(first)
-    }
-
-    #[cfg(not(unix))]
-    pub async fn launch(_config: &LaunchConfig, _hooks: Vec<AttachHook>) -> Result<Arc<Self>> {
-        Err(BrowserError::Launch(
-            "the native browser needs a Unix-like system (pipe transport)".into(),
-        ))
-    }
-
-    #[cfg(not(unix))]
-    async fn launch_with_hooks(config: &LaunchConfig, _hooks: Hooks) -> Result<Arc<Self>> {
-        Self::launch(config, Vec::new()).await
     }
 
     /// The connection, for anything this module does not wrap.
@@ -906,18 +961,75 @@ impl BrowserInstance {
             })
     }
 
-    /// Open a tab (`about:blank` when `url` is `None`) and return it once
-    /// attached and prepared. Does not wait for `url` to load; use
-    /// [`Page::navigate`] for that.
-    pub async fn new_page(self: &Arc<Self>, url: Option<&str>) -> Result<Page> {
+    /// A place of its own in this browser: its tabs share no cookies, storage
+    /// or logins with any other tab. (A browser context.)
+    pub async fn new_place(&self) -> Result<String> {
         self.ensure_alive()?;
-        let r = self
-            .cdp
+        self.extensions_everywhere().await;
+        let made = self.cdp.send("Target.createBrowserContext", Value::Null, None).await?;
+        let place = made.get("browserContextId").and_then(Value::as_str).ok_or_else(|| BrowserError::Launch("createBrowserContext returned no id".into()))?.to_string();
+        self.places.lock().unwrap().0.insert(place.clone());
+        // What the launch sets for the browser's own.
+        self.cdp.send("Browser.grantPermissions", json!({"permissions": ["clipboardReadWrite", "notifications"], "browserContextId": place}), None).await?;
+        self.cdp
             .send(
-                "Target.createTarget",
-                json!({"url": url.unwrap_or("about:blank")}),
+                "Browser.setDownloadBehavior",
+                json!({"behavior": "allow", "downloadPath": self.downloads_dir().to_string_lossy(), "eventsEnabled": true, "browserContextId": place}),
                 None,
             )
+            .await?;
+        Ok(place)
+    }
+
+    /// Whether the extensions run in every place, not only in the browser's
+    /// own. A Chrome of before 2025 cannot.
+    pub async fn extensions_everywhere(&self) -> bool {
+        *self
+            .everywhere
+            .get_or_init(|| async {
+                for dir in &self.extension_dirs {
+                    let load = json!({"path": dir.to_string_lossy(), "enableInIncognito": true});
+                    if let Err(e) = self.cdp.send("Extensions.loadUnpacked", load, None).await {
+                        log::debug!("browser: the extensions stay in the browser's own place: {e}");
+                        return false;
+                    }
+                }
+                true
+            })
+            .await
+    }
+
+    /// Close a place with its tabs and all that was kept in it.
+    pub async fn close_place(&self, place: &str) {
+        let _ = self.cdp.send("Target.disposeBrowserContext", json!({"browserContextId": place}), None).await;
+        self.places.lock().unwrap().0.remove(place);
+    }
+
+    /// Whether a tab is in the same place as the focused one: the others are
+    /// another agent's.
+    pub fn at_hand(&self, tab: &TargetInfo) -> bool {
+        let places = self.places.lock().unwrap();
+        tab.browser_context_id.as_ref().filter(|p| places.0.contains(*p)) == places.1.as_ref()
+    }
+
+    /// Open a tab (`about:blank` when `url` is `None`), in the place the
+    /// focused one is in, and return it once attached and prepared. Does not wait for `url` to load; use
+    /// [`Page::navigate`] for that.
+    pub async fn new_page(self: &Arc<Self>, url: Option<&str>) -> Result<Page> {
+        let place = self.places.lock().unwrap().1.clone();
+        self.new_page_in(place.as_deref(), url).await
+    }
+
+    /// [`BrowserInstance::new_page`] in this place; `None` is the browser's own.
+    pub async fn new_page_in(self: &Arc<Self>, place: Option<&str>, url: Option<&str>) -> Result<Page> {
+        self.ensure_alive()?;
+        let mut tab = json!({"url": url.unwrap_or("about:blank")});
+        if let Some(place) = place {
+            tab["browserContextId"] = json!(place);
+        }
+        let r = self
+            .cdp
+            .send("Target.createTarget", tab, None)
             .await
             .map_err(|e| self.dead_or(e.into()))?;
         let target_id = r
@@ -1016,7 +1128,7 @@ impl BrowserInstance {
         });
         launch::unregister_spawned(self.pid);
         if self.profile.owned {
-            let _ = std::fs::remove_dir_all(&self.profile.path);
+            let _ = meccha_sys::fs::remove_dir_all(&self.profile.path);
         }
         Ok(())
     }
@@ -1055,7 +1167,7 @@ impl Drop for BrowserInstance {
         self.cdp.close("the browser was dropped");
         launch::unregister_spawned(self.pid);
         if self.profile.owned {
-            let _ = std::fs::remove_dir_all(&self.profile.path);
+            let _ = meccha_sys::fs::remove_dir_all(&self.profile.path);
         }
     }
 }

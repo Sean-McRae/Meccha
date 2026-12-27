@@ -12,6 +12,7 @@ mod against;
 mod sheet;
 mod sight;
 mod sound;
+mod trace;
 mod source;
 
 use sheet::{Cell, Strip};
@@ -43,6 +44,8 @@ pub struct Options {
     pub stop: Option<Arc<AtomicBool>>,
 }
 
+pub use trace::{changed, Trace};
+
 #[derive(Clone, Debug, Default)]
 pub struct Report {
     pub text: String,
@@ -52,6 +55,8 @@ pub struct Report {
     pub same: bool,
     /// Two files: 0 to 1.
     pub likeness: f64,
+    /// One file: its sound, to tell the next time what changed.
+    pub sound: Option<Trace>,
 }
 
 /// What was taken in from one file.
@@ -193,7 +198,8 @@ pub fn watch(path: &Path, options: &Options) -> Result<Report, String> {
         };
     }
     text += "\nTo see or hear a moment closely, call again with start and end around it (and fps or crop).";
-    Ok(Report { text, picture, same: false, likeness: 0.0 })
+    let sound = taken.heard.as_ref().map(|h| Trace::of(h, source.from));
+    Ok(Report { text, picture, same: false, likeness: 0.0, sound })
 }
 
 fn trim(v: f64) -> String {

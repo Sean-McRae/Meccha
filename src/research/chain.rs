@@ -12,8 +12,7 @@ use super::SearchQuery;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::VecDeque;
 use std::future::Future;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::time::Instant;
 
 #[derive(Debug, Clone, Copy)]
@@ -25,11 +24,22 @@ pub struct Pace {
     /// Silence after which one more backend is started.
     pub hedge: Duration,
     pub deadline: Duration,
+    /// Keep off-topic lists beside good ones: the caller judges each result.
+    pub keep_all: bool,
 }
 
 impl Default for Pace {
     fn default() -> Self {
-        Pace { want: 2, grace: Duration::from_millis(900), hedge: Duration::from_millis(1500), deadline: Duration::from_secs(12) }
+        Pace { want: 2, grace: Duration::from_millis(900), hedge: Duration::from_millis(1500), deadline: Duration::from_secs(12), keep_all: false }
+    }
+}
+
+impl Pace {
+    /// For the places asked when no engine answers: nothing else is left, so
+    /// a slow line is waited for; with a good answer in, the rest get a
+    /// moment only.
+    pub fn last_resort(places: usize) -> Self {
+        Pace { want: places.max(1), grace: Duration::from_secs(4), hedge: Duration::from_secs(1), deadline: Duration::from_secs(32), keep_all: true }
     }
 }
 
@@ -37,7 +47,7 @@ impl Default for Pace {
 /// query itself is likely the problem.
 const MAX_WEAK: usize = 3;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Report {
     /// Results per backend, in chain order.
     pub lists: Vec<Vec<SearchHit>>,
@@ -94,7 +104,7 @@ impl Run<'_> {
 
 /// Search with `kinds` in order of preference. `fetch` asks one backend and
 /// records its health.
-pub async fn run<F, Fut>(kinds: &[BackendKind], search: &SearchQuery, health: &Mutex<Health>, pace: Pace, fetch: F) -> Report
+pub async fn run<F, Fut>(kinds: &[BackendKind], search: &SearchQuery, health: &Health, pace: Pace, fetch: F) -> Report
 where
     F: Fn(BackendKind) -> Fut,
     Fut: Future<Output = Outcome>,
@@ -104,8 +114,7 @@ where
     let mut extras: Vec<(usize, BackendKind)> = Vec::new();
     let mut resort: Vec<(usize, BackendKind)> = Vec::new();
     for (place, kind) in kinds.iter().copied().enumerate() {
-        let health = health.lock().unwrap_or_else(|p| p.into_inner());
-        match health.available(kind, std::time::Instant::now()) {
+        match health.available(kind, SystemTime::now()) {
             // arXiv holds papers of a few fields: beside the engines, never
             // instead of one.
             Ok(()) if kind == BackendKind::Arxiv => extras.push((place, kind)),
@@ -177,7 +186,7 @@ where
     run.report.problems.extend(asked.iter().map(|k| format!("{} slow, not waited for", k.name())));
     // What an engine that missed the point returned only dilutes answers of
     // one that did not.
-    if run.report.good > 0 {
+    if run.report.good > 0 && !pace.keep_all {
         run.lists.retain(|(_, hits)| rank::on_topic(hits, &run.terms));
     }
     run.lists.sort_by_key(|(place, _)| *place);
@@ -195,13 +204,14 @@ fn missing_distinctive(search: &SearchQuery, lists: &[(usize, Vec<SearchHit>)]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use crate::research::backends::BackendKind::*;
 
     fn hits(kind: BackendKind, title: &str, url: &str) -> Outcome {
         Outcome::Results(vec![SearchHit { title: title.into(), url: url.into(), snippet: String::new(), date: None, backend: kind.name().into(), position: 1 }])
     }
 
-    const PACE: Pace = Pace { want: 2, grace: Duration::from_millis(60), hedge: Duration::from_millis(120), deadline: Duration::from_millis(600) };
+    const PACE: Pace = Pace { want: 2, grace: Duration::from_millis(60), hedge: Duration::from_millis(120), deadline: Duration::from_millis(600), keep_all: false };
 
     /// Run with scripted answers: (backend, delay in ms, outcome).
     async fn scripted(query: &str, script: Vec<(BackendKind, u64, Outcome)>) -> (Report, Vec<BackendKind>, u128) {
@@ -213,7 +223,7 @@ mod tests {
         let asked = Mutex::new(Vec::new());
         let search = SearchQuery::parse(query, &[], &[]);
         let started = Instant::now();
-        let report = super::run(&kinds, &search, &Mutex::new(health), PACE, |kind| {
+        let report = super::run(&kinds, &search, &health, PACE, |kind| {
             asked.lock().unwrap().push(kind);
             let (_, ms, outcome) = script.iter().find(|s| s.0 == kind).cloned().unwrap();
             async move {
@@ -251,7 +261,7 @@ mod tests {
     #[tokio::test]
     async fn after_an_outage_engines_are_asked_again_but_blocked_ones_rest() {
         let mut health = Health::default();
-        let now = std::time::Instant::now();
+        let now = SystemTime::now();
         for kind in [Exa, Parallel] {
             health.record(kind, &Outcome::Failed("timed out".into()), None, now, 0.5);
         }
@@ -308,5 +318,35 @@ mod tests {
         assert_eq!((report.good, report.lists.len()), (2, 3));
         let (_, _, ms) = scripted(Q, vec![(Exa, 1, good(Exa)), (Arxiv, 5_000, good(Arxiv)), (Parallel, 1, good(Parallel))]).await;
         assert!(ms < 400, "{ms}");
+    }
+
+    /// On a busy machine or a slow line every place takes ten seconds or
+    /// more; giving up then left the model with nothing.
+    #[tokio::test]
+    async fn the_last_resort_waits_for_a_slow_line_but_not_beyond_a_good_answer() {
+        let search = SearchQuery::parse("walk cycle", &[], &[]);
+        // A hundred times faster than real.
+        let real = Pace::last_resort(2);
+        let pace = Pace { grace: real.grace / 100, hedge: real.hedge / 100, deadline: real.deadline / 100, ..real };
+        let ask = |slow: u64| {
+            let search = &search;
+            async move {
+                let began = Instant::now();
+                let hit = SearchHit { title: "walk cycle".into(), url: "https://a.example/walk".into(), snippet: "a walk cycle".into(), date: None, backend: "x".into(), position: 1 };
+                let report = super::run(&[Github, HackerNews], search, &Health::default(), pace, |kind| {
+                    let hit = hit.clone();
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(10 * if kind == Github { slow } else { 90 })).await;
+                        Outcome::Results(vec![hit])
+                    }
+                })
+                .await;
+                (report.good, began.elapsed())
+            }
+        };
+        assert_eq!(ask(18).await.0, 1, "eighteen seconds are waited for");
+        let (good, took) = ask(1).await;
+        assert!(good == 1 && took < pace.deadline, "{took:?}");
+        assert_eq!(ask(80).await.0, 0);
     }
 }

@@ -5,8 +5,11 @@
 mod golden;
 pub mod ollama;
 pub mod probe;
+pub mod reach;
 pub mod shape;
+pub mod silence;
 pub mod think;
+mod upload;
 
 use crate::config::{Protocol, ProviderConfig};
 use crate::models::{CallOptions, Lane};
@@ -63,6 +66,12 @@ impl Usage {
 pub struct Message {
     pub role: String,
     pub content: Vec<Block>,
+    /// What the person typed, word for word, when `content` carries it
+    /// (reworded, wrapped, or with context beside it); empty when Meccha
+    /// wrote the message. Never sent. None on tool results, on the model's
+    /// messages, and in logs older than this mark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 impl Message {
@@ -70,13 +79,79 @@ impl Message {
         Self {
             role: "user".to_string(),
             content: vec![Block::Text { text: text.into() }],
+            said: None,
         }
+    }
+
+    /// `text` as the model gets it, for what the person typed as `said`.
+    pub fn from_person(text: impl Into<String>, said: impl Into<String>) -> Self {
+        Self { said: Some(said.into()), ..Self::user_text(text) }
+    }
+
+    /// A message in the person's place that Meccha wrote.
+    pub fn from_meccha(text: impl Into<String>) -> Self {
+        Self::from_person(text, "")
+    }
+
+    /// The person's own words in this message, if it holds any. A log from
+    /// before the mark is read by its tags.
+    pub fn person_said(&self) -> Option<String> {
+        if self.role != "user" {
+            return None;
+        }
+        let words = match &self.said {
+            Some(said) => said.trim().to_string(),
+            None if self.typed_in_old_log().is_some() => self.typed_in_old_log().unwrap_or_default(),
+            None if self.content.iter().any(|b| matches!(b, Block::ToolResult { .. })) => return None,
+            None => {
+                let text = self.prompt_text();
+                let text = text.split("\n\n<session_resumed>").next().unwrap_or("").trim();
+                match text.strip_prefix("<steer>").and_then(|t| t.strip_suffix("</steer>")) {
+                    Some(steer) => steer.trim().to_string(),
+                    None if text.starts_with('<') || UNTAGGED.iter().any(|open| text.starts_with(open)) => return None,
+                    None => text.to_string(),
+                }
+            }
+        };
+        (!words.is_empty()).then_some(words)
+    }
+
+    /// The prompt this message was, as typed. None for what was sent while a
+    /// turn ran and for what Meccha wrote.
+    pub fn prompt_shown(&self) -> Option<String> {
+        self.person_said().filter(|_| !self.is_steer())
+    }
+
+    fn tagged(&self, tag: &str) -> Option<String> {
+        self.content.iter().find_map(|b| match b {
+            Block::Text { text } => Some(text.strip_prefix(&format!("<{tag}>\n"))?.split(&format!("\n</{tag}>")).next()?.trim().to_string()),
+            _ => None,
+        })
+    }
+
+    /// Up to 0.15 a reworded prompt was sent in place of the typed one,
+    /// which stood in a block of its own.
+    pub fn typed_in_old_log(&self) -> Option<String> {
+        self.tagged("original_message")
+    }
+
+    /// The rewording that went along with what was typed (`crate::polish`).
+    pub fn reworded(&self) -> Option<String> {
+        self.tagged("reworded_message").or_else(|| self.typed_in_old_log().map(|_| self.prompt_text().trim().to_string()))
+    }
+
+    /// Whether the person sent it while a turn ran.
+    pub fn is_steer(&self) -> bool {
+        let wrapped = |text: &str| ["<steer>\n", "<quick_request>\n"].iter().any(|open| text.starts_with(open));
+        let opens = matches!(self.content.first(), Some(Block::Text { text }) if wrapped(text.trim_start()));
+        opens && !self.said.as_deref().is_some_and(wrapped)
     }
 
     pub fn assistant_text(text: impl Into<String>) -> Self {
         Self {
             role: "assistant".to_string(),
             content: vec![Block::Text { text: text.into() }],
+            said: None,
         }
     }
 
@@ -84,6 +159,7 @@ impl Message {
         Self {
             role: "user".to_string(),
             content,
+            said: None,
         }
     }
 
@@ -91,6 +167,7 @@ impl Message {
         Self {
             role: "assistant".to_string(),
             content,
+            said: None,
         }
     }
 
@@ -127,6 +204,9 @@ impl Message {
     }
 }
 
+/// How messages Meccha wrote began in logs from before they were marked.
+const UNTAGGED: [&str; 4] = ["Stop hook feedback", "Auto-review findings", "Your final response did not match", "Repeated tool call"];
+
 /// Opens a block of volatile harness state (date, mission ledger, todos).
 /// It goes out with the newest message when the state changed and is
 /// replayed there ever after (see `agent::live_state`), so everything the
@@ -151,6 +231,7 @@ pub enum Block {
         field: Option<String>,
         /// The exact bytes to replay when they are not `thinking` itself:
         /// inline tags with their whitespace, a `reasoning_details` array.
+        /// For signed thinking a hash of what it followed (never sent).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         raw: Option<Value>,
     },
@@ -181,16 +262,23 @@ pub enum Block {
     },
 }
 
-/// The newest images are always sent. Older ones stay too, so the prompt
-/// keeps the bytes the server has read, until they are worth dropping: then
-/// all but the newest go at once (see [`attached_images`]). A dropped image
-/// becomes a line of text naming it, so the model can Read it again.
-pub const MAX_ATTACHED_IMAGES: usize = 3;
-/// How much the older ones may add. Every request uploads them again, which
-/// soon costs more than one re-read of the prompt after dropping them.
-const OLDER_IMAGE_TOKENS: usize = 6_000;
-const OLDER_IMAGE_BYTES: usize = 1024 * 1024;
-const OLDER_IMAGES: usize = 12;
+/// Pictures stay in the request while they fit: a quarter of the model's
+/// window (`shape::Render::image_tokens`), and what one request can carry.
+/// Then the agent makes the older ones smaller, and the oldest go where that
+/// is not enough, down to three quarters of the room, so it happens seldom: each time
+/// the server reads the prompt anew from there. On a slow line it does so
+/// sooner, when that pays (see [`ProviderClient::older_pictures`]).
+const IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const IMAGES: usize = 96;
+/// Servers take more than twenty in one request only if none is larger.
+const IMAGES_WITH_LARGE: usize = 20;
+const LARGE_SIDE: u32 = 2_000;
+/// So many of the newest a server gets that refused more, and stay where
+/// older ones cost too much on the line.
+pub const FEW_IMAGES: usize = 3;
+/// What an older picture costs once room is short: about 600 pixels each way,
+/// where the writing of a page can still be read.
+const SMALL_TOKENS: usize = 500;
 /// The pictures the work started with (the person's own, or the real thing
 /// it is held against) stay in sight to the end. Dropping one would also
 /// make the server read everything after it again: over a minute, measured.
@@ -200,70 +288,352 @@ const MIXED_TYPES: &str = "tool inputs of several types";
 /// Refused by a server that takes images, but not this many.
 const MANY_IMAGES: &str = "images.many";
 
-/// Whether each `Block::Image` in `messages`, in order, is sent with its
-/// pixels. Depends only on the images up to each cut, so one more image
-/// never brings back or drops an earlier one unless a cut is due.
-fn attached_images(messages: &[Message], render: &shape::Render) -> Vec<bool> {
-    let sizes: Vec<(usize, usize)> = messages
-        .iter()
-        .flat_map(|m| &m.content)
-        .filter_map(|b| match b {
-            Block::Image { data, width, height, .. } => Some((data.len(), crate::tools::picture::tokens(*width, *height))),
-            _ => None,
-        })
-        .collect();
-    if !render.images {
-        return vec![false; sizes.len()];
-    }
-    let opening = messages.iter().take_while(|m| m.role != "assistant").flat_map(|m| &m.content).filter(|b| matches!(b, Block::Image { .. })).count();
-    // A server that refused many images gets the newest ones only.
-    let opening = if render.older_image_tokens == 0 { 0 } else { opening.min(OPENING_IMAGES) };
-    let mut first = opening;
-    for end in opening + 1..=sizes.len() {
-        let newest = end.saturating_sub(MAX_ATTACHED_IMAGES).max(opening);
-        let older = &sizes[first.min(newest)..newest];
-        let (bytes, tokens) = older.iter().fold((0, 0), |sum, size| (sum.0 + size.0, sum.1 + size.1));
-        if bytes > OLDER_IMAGE_BYTES || tokens > render.older_image_tokens || older.len() > OLDER_IMAGES {
-            first = newest;
-        }
-    }
-    (0..sizes.len()).map(|i| i < opening || i >= first).collect()
+/// Pictures left out of one request after a refusal that may have been about
+/// them. Whatever ends the request without an answer clears them.
+struct Doubted<'a> {
+    models: &'a crate::models::Registry,
+    keys: Vec<u64>,
 }
 
-/// Drop the pixels of all but the newest images for good: for when the
-/// server reads the history again anyway.
-pub fn drop_older_images(messages: &mut [Message]) {
-    let mut left = messages.iter().flat_map(|m| &m.content).filter(|b| matches!(b, Block::Image { .. })).count();
-    for message in messages {
+impl Drop for Doubted<'_> {
+    fn drop(&mut self) {
+        self.models.clear_pictures(&self.keys);
+    }
+}
+
+fn picture_key(data: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn names_pictures(refusal: &str) -> bool {
+    let said = refusal.to_lowercase();
+    ["image", "picture", "vision", "multimodal", "media"].iter().any(|w| said.contains(w))
+}
+
+/// The server says that it takes no pictures at all. What it says of the
+/// kind or size of one is not that.
+fn takes_no_pictures(refusal: &str) -> bool {
+    let said = refusal.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| said.contains(w));
+    names_pictures(refusal)
+        && has(&["not support", "n't support", "unsupported", "only supported", "that support", "not accept", "n't accept", "not multimodal", "not enabled", "at most 0"])
+        && !has(&["format", "size", "large", "dimension", "exceed", "pixel", "mime", "media type", "media_type", "image/"])
+}
+
+/// A picture in the history, as far as its room goes.
+#[derive(Clone, Copy)]
+struct Taken {
+    bytes: usize,
+    tokens: usize,
+    large: bool,
+    /// The message it came in: what came together is seen together.
+    message: usize,
+}
+
+fn taken(block: &Block, message: usize) -> Option<Taken> {
+    let Block::Image { data, width, height, .. } = block else { return None };
+    Some(Taken { bytes: data.len(), tokens: crate::tools::picture::tokens(*width, *height), large: *width.max(height) > LARGE_SIDE, message })
+}
+
+/// Whether these fit into so many percent of the room.
+fn fit(images: &[Taken], tokens: usize, percent: usize) -> bool {
+    let count = if images.iter().any(|i| i.large) { IMAGES_WITH_LARGE - OPENING_IMAGES } else { IMAGES };
+    images.len() <= count * percent / 100 && images.iter().map(|i| i.bytes).sum::<usize>() <= IMAGE_BYTES / 100 * percent && images.iter().map(|i| i.tokens).sum::<usize>() <= tokens.saturating_mul(percent) / 100
+}
+
+/// The first of the newest that stay: `least` of them, those of the last
+/// message as far as they fit, and older ones that fit into `percent` of it.
+fn first_kept(images: &[Taken], tokens: usize, least: usize, percent: Option<usize>) -> usize {
+    let mut first = images.len().saturating_sub(least);
+    let last = images.last().map(|i| i.message);
+    while first > 0 && (Some(images[first - 1].message) == last && fit(&images[first - 1..], tokens, 100) || percent.is_some_and(|percent| fit(&images[first - 1..], tokens, percent))) {
+        first -= 1;
+    }
+    first
+}
+
+/// What the model has of a picture.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Sight {
+    Sent,
+    /// It was sent when it came.
+    Seen,
+    /// Too many came at once.
+    Never,
+}
+
+/// How things stand after each message in turn. Depends only on what came
+/// before, so one more picture brings back or drops none unless they no
+/// longer fit.
+fn sights(images: &[Taken], tokens: usize) -> Vec<Sight> {
+    let mut sights = vec![Sight::Sent; images.len()];
+    let mut first = 0;
+    for end in 1..=images.len() {
+        let message = images[end - 1].message;
+        if images.get(end).is_some_and(|next| next.message == message) || fit(&images[first..end], tokens, 100) {
+            continue;
+        }
+        // A server that refused many gets the newest few.
+        let (least, percent) = if tokens == 0 { (FEW_IMAGES, None) } else { (1, Some(50)) };
+        let kept = first_kept(&images[..end], tokens, least, percent).max(first);
+        for i in first..kept {
+            sights[i] = if images[i].message == message { Sight::Never } else { Sight::Seen };
+        }
+        first = kept;
+    }
+    sights
+}
+
+/// What is sent of each `Block::Image` in `messages`, in order.
+fn attached_images(messages: &[Message], render: &shape::Render) -> Vec<Sight> {
+    // The real thing may be found while the work goes on; it stays as well.
+    let started = messages.iter().take_while(|m| m.role != "assistant").count();
+    let found = |m: &Message| matches!(m.content.first(), Some(Block::Text { text }) if text.starts_with(crate::first_look::OPEN));
+    let images: Vec<(Taken, bool)> = messages.iter().enumerate().flat_map(|(i, m)| m.content.iter().filter_map(move |b| Some((taken(b, i)?, i < started || found(m))))).collect();
+    if !render.images {
+        return vec![Sight::Never; images.len()];
+    }
+    let mut room = if render.image_tokens == 0 { 0 } else { OPENING_IMAGES };
+    let stays: Vec<bool> = images.iter().map(|(_, opening)| { let stays = *opening && room > 0; room -= usize::from(stays); stays }).collect();
+    let others: Vec<Taken> = images.iter().zip(&stays).filter(|(_, stays)| !**stays).map(|(i, _)| i.0).collect();
+    let mut others = sights(&others, render.image_tokens).into_iter();
+    let mut attached: Vec<Sight> = stays.iter().map(|stays| if *stays { Sight::Sent } else { others.next().unwrap_or(Sight::Sent) }).collect();
+    if !render.refused_images.is_empty() {
+        for (attached, data) in attached.iter_mut().zip(pictures(messages)) {
+            if render.refused_images.contains(&picture_key(data)) {
+                *attached = Sight::Never;
+            }
+        }
+    }
+    attached
+}
+
+/// Which pictures stay when the history is rewritten.
+pub enum Keep {
+    /// What fits into three quarters of the room, so that the next ones find
+    /// some; older ones smaller if they need to be.
+    Most,
+    /// Those just come, and of the older ones so many.
+    Few(usize),
+    /// Those just come, and each older one, made smaller, until it has gone
+    /// along with so many requests that they came to so many bytes.
+    Worth(usize),
+}
+
+/// A key for each picture here.
+pub fn picture_keys(messages: &[Message]) -> std::collections::HashSet<u64> {
+    pictures(messages).map(picture_key).collect()
+}
+
+/// The pictures tools returned take room; the person's own always stay.
+fn all_taken(messages: &[Message]) -> Vec<Taken> {
+    let mut images = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        let mut result = false;
+        for block in &message.content {
+            if let Some(image) = taken(block, index) {
+                images.push(if result { image } else { Taken { bytes: 0, tokens: 0, large: false, message: index } });
+            } else {
+                result = matches!(block, Block::ToolResult { .. });
+            }
+        }
+    }
+    images
+}
+
+fn overflow(messages: &[Message], tokens: usize) -> bool {
+    let images = all_taken(messages);
+    let last = images.last().map(|i| i.message);
+    // Those a server refused to take together are not sent anyway.
+    tokens > 0 && images.iter().any(|i| i.bytes > 0 && Some(i.message) != last) && !fit(&images, tokens, 100)
+}
+
+struct Staying {
+    /// The first picture that stays.
+    first: usize,
+    /// What the model has seen of all.
+    sights: Vec<Sight>,
+    /// What each of the older ones may cost.
+    cost: usize,
+}
+
+/// Which stay. Older ones take at most `small` characters each.
+fn staying(messages: &[Message], tokens: usize, keep: &Keep, small: usize) -> Staying {
+    let mut images = all_taken(messages);
+    let sights = sights(&images, tokens);
+    let cost = if matches!(keep, Keep::Most) && !fit(&images, tokens, 75) { SMALL_TOKENS } else { usize::MAX };
+    if let (SMALL_TOKENS, Some(last)) = (cost, images.last().map(|i| i.message)) {
+        for image in images.iter_mut().filter(|i| i.message != last) {
+            *image = Taken { bytes: image.bytes.min(small), tokens: image.tokens.min(cost), large: false, ..*image };
+        }
+    }
+    let first = match keep {
+        _ if tokens == 0 => first_kept(&images, tokens, FEW_IMAGES, None),
+        Keep::Most => first_kept(&images, tokens, 1, Some(75)),
+        Keep::Few(least) => first_kept(&images, tokens, *least, None),
+        Keep::Worth(bytes) => {
+            let sent = |i: &Taken| messages[i.message..].iter().filter(|m| m.role == "assistant").count();
+            let worn = images.iter().take_while(|i| i.bytes == 0 || i.bytes.min(small).saturating_mul(sent(i)) >= *bytes).count();
+            worn.min(first_kept(&images, tokens, FEW_IMAGES, None))
+        }
+    };
+    Staying { first, sights, cost }
+}
+
+/// Drop the pixels of older images for good: for when the server reads the
+/// history again anyway. Of those that stay, what came last keeps its full
+/// size; the others get smaller where the line has no room for more (`small`
+/// characters each).
+fn drop_older_images(messages: &mut [Message], tokens: usize, keep: &Keep, small: usize) {
+    let Staying { first, sights, cost } = staying(messages, tokens, keep, small);
+    let last = last_with_pictures(messages);
+    let (mut at, newest) = (0, messages.len().saturating_sub(1));
+    // After hours they are dozens: made side by side, then put in place.
+    let mut ready = crate::tools::picture::smaller_all(older_ones(messages, first, last), small, cost).into_iter();
+    for (index, message) in messages.iter_mut().enumerate() {
         let mut kept: Vec<Block> = Vec::with_capacity(message.content.len());
-        for block in std::mem::take(&mut message.content) {
-            if let Block::Image { source, .. } = &block {
-                left -= 1;
-                if left >= MAX_ATTACHED_IMAGES {
-                    if let Some(Block::ToolResult { content, .. }) = kept.last_mut() {
-                        content.push('\n');
-                        content.push_str(&image_placeholder(source, true));
-                        continue;
-                    }
+        // Where the result stands that the next pictures belong to: one may
+        // bring several.
+        let mut result = None;
+        let mut blocks = std::mem::take(&mut message.content).into_iter().peekable();
+        while let Some(mut block) = blocks.next() {
+            if !matches!(block, Block::Image { .. }) {
+                result = matches!(block, Block::ToolResult { .. }).then_some(kept.len());
+                kept.push(block);
+                continue;
+            }
+            at += 1;
+            let Some(place) = result else {
+                kept.push(block);
+                continue;
+            };
+            if at > first && Some(index) == last {
+                kept.push(block);
+                continue;
+            }
+            let before = block_size(&block);
+            if at > first {
+                block = ready.next().unwrap_or(block);
+            }
+            let (Block::Image { source, .. }, Some(Block::ToolResult { content, .. })) = (&block, kept.get_mut(place)) else { continue };
+            if at <= first {
+                let unseen = index == newest || sights[at - 1] == Sight::Never;
+                *content = format!("{}\n{}", without_larger(content, source).0, put_away(source, if unseen { Sight::Never } else { Sight::Seen }));
+            } else if block_size(&block).0 < before.0 {
+                let (text, came) = without_larger(content, source);
+                *content = format!("{text}\n{}", larger(source, came.unwrap_or(before), block_size(&block)));
+            }
+            if at > first {
+                kept.push(block);
+            } else if place + 1 == kept.len() && !matches!(blocks.peek(), Some(Block::Image { .. })) {
+                // None is left of what came with this result.
+                if let Some(Block::ToolResult { content, .. }) = kept.get_mut(place) {
+                    *content = not_below(content);
                 }
             }
-            kept.push(block);
         }
         message.content = kept;
     }
 }
 
-fn image_placeholder(source: &str, images: bool) -> String {
-    if images {
-        format!("[image {source} is no longer attached; Read it again to look at it]")
-    } else {
-        format!("[image {source} not shown: the model server does not accept images]")
+/// The pictures from the `first` that stays on that came with a result, but
+/// for those of the `last` message that has some.
+fn older_ones(messages: &[Message], first: usize, last: Option<usize>) -> Vec<Block> {
+    let (mut at, mut older) = (0, Vec::new());
+    for (index, message) in messages.iter().enumerate() {
+        let mut result = false;
+        for block in &message.content {
+            if !matches!(block, Block::Image { .. }) {
+                result = matches!(block, Block::ToolResult { .. });
+                continue;
+            }
+            at += 1;
+            if result && at > first && Some(index) != last {
+                older.push(block.clone());
+            }
+        }
+    }
+    older
+}
+
+const LOOK_AGAIN: &str = "For its details, look again.]";
+
+fn larger_opens(source: &str) -> String {
+    format!("[When it came you saw this picture ({source}) larger, ")
+}
+
+/// What stands beside a picture that was made smaller. The words that came
+/// with it name its size then, and places read off it are placed by that.
+fn larger(source: &str, came: (u32, u32), now: (u32, u32)) -> String {
+    format!(
+        "{}{}x{}; now it is {}x{}, and a point here times {:.2} is the point there. {LOOK_AGAIN}",
+        larger_opens(source),
+        came.0,
+        came.1,
+        now.0,
+        now.1,
+        f64::from(came.0) / f64::from(now.0.max(1))
+    )
+}
+
+/// A result without that line on this picture, and the size it came in.
+fn without_larger(result: &str, source: &str) -> (String, Option<(u32, u32)>) {
+    let Some((text, line)) = result.rsplit_once(&larger_opens(source)) else { return (result.to_string(), None) };
+    let Some((line, rest)) = line.split_once(LOOK_AGAIN) else { return (result.to_string(), None) };
+    let size = line.split_once(';').and_then(|(size, _)| size.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+    (format!("{}{rest}", text.trim_end()), size)
+}
+
+fn block_size(block: &Block) -> (u32, u32) {
+    if let Block::Image { width, height, .. } = block { (*width, *height) } else { (0, 0) }
+}
+
+fn last_with_pictures(messages: &[Message]) -> Option<usize> {
+    messages.iter().rposition(|m| m.content.iter().any(|b| matches!(b, Block::Image { .. })))
+}
+
+/// A result that said its picture follows, without that.
+fn not_below(result: &str) -> String {
+    result.replace(crate::tools::fs_tools::IMAGE_ATTACHED, "").trim_end().to_string()
+}
+
+/// Whether another picture of the same result comes after this one.
+fn more_follow(message: &Message, place: usize) -> bool {
+    matches!(message.content.get(place + 1), Some(Block::Image { .. }))
+}
+
+fn says_not_below(text: Option<&mut Value>) {
+    if let Some(Value::String(text)) = text {
+        *text = not_below(text);
     }
 }
 
-/// How many images the request holds.
-fn images_in(messages: &[Message]) -> usize {
-    messages.iter().flat_map(|m| &m.content).filter(|b| matches!(b, Block::Image { .. })).count()
+fn put_away(source: &str, sight: Sight) -> String {
+    match sight {
+        Sight::Never => format!("[This picture ({source}) did not fit beside the others that came with it: you have not seen it. Look at it again, with fewer at once.]"),
+        _ => format!("[You saw this picture ({source}) when it came. It was put away to make room: they do not all fit at once, so note in words what you need from each. To see it again, Read the file again or take a new picture of the page.]"),
+    }
+}
+
+/// What stands where a picture is not sent.
+fn left_out(source: &str, data: &str, render: &shape::Render, sight: Sight) -> String {
+    if render.images && !render.refused_images.is_empty() && render.refused_images.contains(&picture_key(data)) {
+        return format!("[image {source} not shown: the model server refused it]");
+    }
+    if !render.images {
+        return format!("[image {source} not shown: the model server does not accept images]");
+    }
+    put_away(source, sight)
+}
+
+fn pictures(messages: &[Message]) -> impl Iterator<Item = &str> {
+    messages.iter().flat_map(|m| &m.content).filter_map(|b| match b {
+        Block::Image { data, .. } => Some(data.as_str()),
+        _ => None,
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -315,6 +685,16 @@ pub struct LlmResponse {
     /// Measured speed of this reply (the server's own timings when it
     /// sends them, else the clock).
     pub timings: Option<Timings>,
+}
+
+/// The stop reason of a reply whose line broke, when what had arrived is kept.
+pub const LINE_BROKE: &str = "connection_lost";
+
+impl LlmResponse {
+    /// It stops in the middle: at the output limit, or where its line broke.
+    pub fn cut_off(&self) -> bool {
+        matches!(self.stop_reason.as_str(), "max_tokens" | LINE_BROKE)
+    }
 }
 
 /// Tokens a second for one reply.
@@ -427,13 +807,27 @@ fn network_error_text(err: &reqwest::Error) -> String {
     let mut root = None;
     let mut source = std::error::Error::source(err);
     while let Some(inner) = source {
-        root = Some(inner.to_string());
+        root = Some(plain_os_error(inner));
         source = inner.source();
     }
     match root {
         Some(root) if !text.contains(&root) => format!("{text}: {root}"),
         _ => text,
     }
+}
+
+/// The few failures people meet, in the words other systems use: Windows
+/// says each in a sentence of its own.
+fn plain_os_error(err: &(dyn std::error::Error + 'static)) -> String {
+    let code = err.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error);
+    let plain = match code.filter(|_| cfg!(windows)) {
+        Some(10061) => "Connection refused",
+        Some(10054) => "Connection reset by peer",
+        Some(10060) => "Connection timed out",
+        Some(10065) => "No route to host",
+        _ => return err.to_string(),
+    };
+    format!("{plain} (os error {})", code.unwrap_or(0))
 }
 
 /// How a failed request is retried.
@@ -556,6 +950,9 @@ pub struct RetryPolicy {
     /// How long a reply may go without progress (no bytes at all, or only
     /// keep-alives) before it counts as a dropped connection.
     pub stall: Duration,
+    /// The least time without a byte before a server that is known to give
+    /// signs of life counts as gone (see [`silence`]).
+    pub quiet: Duration,
 }
 
 impl Default for RetryPolicy {
@@ -568,6 +965,7 @@ impl Default for RetryPolicy {
             max_resamples: 2,
             unreached_grace: Duration::from_secs(300),
             stall: Duration::from_secs(STALL_TIMEOUT_SECS),
+            quiet: Duration::from_secs(120),
         }
     }
 }
@@ -681,6 +1079,44 @@ fn stall_timeout() -> Duration {
     Duration::from_secs(secs)
 }
 
+/// One try of a request, and what became known on the way.
+#[derive(Default)]
+struct Attempt {
+    /// The fields Meccha added to the body.
+    added: std::sync::Mutex<Vec<String>>,
+    /// How often this request was given up on for the server's silence, and
+    /// whether this try was too.
+    gone: u32,
+    silent: AtomicBool,
+    /// Milliseconds until the server began to answer.
+    waited: std::sync::atomic::AtomicU64,
+    /// What had arrived of the reply when the line broke.
+    left: std::sync::Mutex<Option<LlmResponse>>,
+}
+
+/// What is kept of a reply whose line broke, ready to go on from: its calls
+/// when the last is whole, else the long text or call it broke off in. `None`
+/// for so little that asking again is simpler.
+fn worth_keeping(mut left: LlmResponse, inline_tags: &[(String, String)]) -> Option<LlmResponse> {
+    if !inline_tags.is_empty() {
+        left.content = think::split_inline(left.content, inline_tags);
+    }
+    loop {
+        let calls = left.content.iter().filter(|b| matches!(b, Block::ToolUse { .. })).count();
+        let ends = match left.content.last()? {
+            Block::ToolUse { input, .. } if input.get(PARTIAL_ARGS_KEY).is_some() => LINE_BROKE,
+            Block::ToolUse { input, .. } if input.get(INCOMPLETE_ARGS_KEY).is_none() && input.as_object().is_some_and(|i| !i.is_empty()) => "tool_use",
+            Block::Text { text } if calls == 0 && text.trim().len() > WORTH_KEEPING => LINE_BROKE,
+            _ => {
+                left.content.pop();
+                continue;
+            }
+        };
+        left.stop_reason = ends.to_string();
+        return Some(left);
+    }
+}
+
 pub struct ProviderClient {
     pub config: ProviderConfig,
     pub retry: RetryPolicy,
@@ -690,12 +1126,15 @@ pub struct ProviderClient {
     /// are sent as text naming them, so a text-only model keeps working
     /// after a tool showed it a picture). Shared by every copy.
     pub models: std::sync::Arc<crate::models::Registry>,
+    /// Whether the server answers, shared the same way.
+    pub reach: std::sync::Arc<reach::Reach>,
 }
 
 impl ProviderClient {
     pub fn new(config: ProviderConfig) -> Result<Self> {
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(20))
+        let reach = std::sync::Arc::new(reach::Reach::default());
+        let client = reach::lasting(Client::builder())
+            .connector_layer(reach::Patience(reach.clone()))
             // No total timeout: a slow local model may stream one long reply
             // for many minutes. A server that goes silent mid-request (no
             // bytes at all, not even SSE pings or the first token) for this
@@ -706,7 +1145,7 @@ impl ProviderClient {
             .context("building HTTP client")?;
         let retry = RetryPolicy::from_config(&config);
         let models = std::sync::Arc::new(crate::models::Registry::new(&config));
-        Ok(Self { config, retry, client, models })
+        Ok(Self { config, retry, client, models, reach })
     }
 
     pub fn endpoint(&self) -> String {
@@ -721,6 +1160,7 @@ impl ProviderClient {
             retry: self.retry.clone(),
             client: self.client.clone(),
             models: self.models.clone(),
+            reach: self.reach.clone(),
         }
     }
 
@@ -831,11 +1271,16 @@ impl ProviderClient {
         let mut retries = 0u32;
         let mut resamples = 0u32;
         let mut refusals = 0u32;
+        let mut doubted = Doubted { models: &self.models, keys: Vec::new() };
+        let mut fewer = false;
         // When connecting first failed, while this provider has never answered.
         let mut unreached_since: Option<std::time::Instant> = None;
         // When this request first failed in a way that is retried.
         let mut failing_since: Option<std::time::Instant> = None;
+        // How often its server was silent for too long.
+        let mut gone = 0;
         let resolved = self.profile(&req.model);
+        self.reach.begin();
         loop {
             let emitted = AtomicBool::new(false);
             let first_token: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
@@ -860,11 +1305,11 @@ impl ProviderClient {
                     other => on_delta(other),
                 }
             };
-            let added: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let attempt = Attempt { gone, ..Attempt::default() };
             let started = std::time::Instant::now();
             let result = match self.config.protocol {
-                Protocol::Anthropic => self.stream_anthropic(req, opts, &added, &wrapped).await,
-                Protocol::Openai => self.stream_openai(req, opts, &added, &wrapped).await,
+                Protocol::Anthropic => self.stream_anthropic(req, opts, &attempt, &wrapped).await,
+                Protocol::Openai => self.stream_openai(req, opts, &attempt, &wrapped).await,
             };
             if inline_on {
                 for part in inline.lock().unwrap().as_mut().expect("inline reasoning").finish() {
@@ -873,7 +1318,14 @@ impl ProviderClient {
             }
             let err = match result {
                 Ok(response) => {
+                    // It was one of them, not their number.
+                    if fewer && !doubted.keys.is_empty() {
+                        self.models.allow(MANY_IMAGES, &req.model);
+                    }
+                    self.models.settle_pictures(&self.sent_pictures(req, &resolved), &std::mem::take(&mut doubted.keys));
                     crate::daemon::breaker::record(&self.config.base_url, Ok(()));
+                    crate::swarm::answered(&self.config.base_url, false);
+                    self.reach.clear();
                     let first = *first_token.lock().unwrap();
                     return Ok(self.finish_response(req, opts, &resolved, response, started, first));
                 }
@@ -883,26 +1335,22 @@ impl ProviderClient {
                 return Err(err);
             };
             crate::daemon::breaker::record(&self.config.base_url, Err(perr));
+            gone += u32::from(attempt.silent.load(Ordering::SeqCst));
+            // What had arrived is not asked for a second time.
+            if opts.goes_on && perr.retry_class() == RetryClass::Transient {
+                if let Some(kept) = attempt.left.lock().unwrap().take().and_then(|left| worth_keeping(left, &resolved.profile.reasoning.inline_tags)) {
+                    return Ok(kept);
+                }
+            }
+            if matches!(perr, ProviderError::Http { status: 429 | 529, .. }) {
+                crate::swarm::answered(&self.config.base_url, true);
+            }
             // The daemon parks agents on an outage instead of retrying.
             if crate::daemon::breaker::gate_open(&self.config.base_url) {
                 return Err(err.context("the provider circuit is open (repeated outages)"));
             }
             if let ProviderError::Http { status: 400, body, .. } = perr {
                 if self.drops_refused_thinking(body, req, &resolved) {
-                    continue;
-                }
-            }
-            // A server that does not take images rejects the whole request:
-            // resend it with the images as text, and keep doing so. With more
-            // than the newest in it, it may only have been too many.
-            if matches!(perr, ProviderError::Http { status: 400 | 413 | 415 | 422, .. }) && self.images_allowed() {
-                let images = images_in(&req.messages);
-                if images > MAX_ATTACHED_IMAGES && !self.models.is_rejected(MANY_IMAGES) {
-                    self.models.reject(MANY_IMAGES, &req.model);
-                    continue;
-                }
-                if images > 0 {
-                    self.models.reject("images", &req.model);
                     continue;
                 }
             }
@@ -914,17 +1362,27 @@ impl ProviderClient {
                         return Err(anyhow::Error::new(ProviderError::Overflow { limit, used, body: body.clone() }));
                     }
                 }
-                // A server that knows only one type for each tool input
-                // refuses every request with a tool that has more.
-                if matches!(status, 400 | 422) && !self.models.is_rejected(MIXED_TYPES) && body.contains("type") && req.tools.iter().any(|t| shape::one_type(&t.input_schema) != t.input_schema) {
-                    self.models.reject(MIXED_TYPES, &req.model);
-                    continue;
-                }
                 // A field Meccha added that this server does not take: drop
                 // it for the rest of the session and send again.
                 if matches!(status, 400 | 422) && refusals < 8 {
-                    let candidates = added.lock().unwrap().clone();
-                    if let Some(field) = shape::refused_field(body, &candidates) {
+                    let candidates = attempt.added.lock().unwrap().clone();
+                    // Not the wish, only this way to say it: the other way
+                    // is next, and nothing is given up without a word.
+                    if self.config.protocol == Protocol::Anthropic && shape::refused_thinking(body, &candidates) {
+                        refusals += 1;
+                        if let Some(form) = shape::refused_form(body, &candidates) {
+                            self.models.reject(form, &req.model);
+                        }
+                        let refused = self.models.refused(&req.model, &resolved);
+                        if shape::FORMS[..2].iter().all(|f| refused.contains(*f)) {
+                            self.models.notice_once(&format!("refused:thinking:{}", req.model), format!("The server takes neither a number of tokens nor an effort for how much {} thinks: it decides that itself from now on.", req.model));
+                        }
+                        continue;
+                    }
+                    // With marks the system prompt is a list of blocks, which
+                    // is what a server that wants plain text complains of.
+                    let marks = || candidates.iter().find(|f| *f == CACHE_MARK && shape::refused_field(body, &["system".to_string()]).is_some()).cloned();
+                    if let Some(field) = shape::refused_field(body, &candidates).or_else(marks) {
                         refusals += 1;
                         self.models.reject(&field, &req.model);
                         self.models.notice_once(
@@ -934,10 +1392,55 @@ impl ProviderClient {
                         continue;
                     }
                 }
+                // A server that knows only one type for each tool input
+                // refuses every request with a tool that has more.
+                if matches!(status, 400 | 422) && !self.models.is_rejected(MIXED_TYPES) && body.contains("type") && req.tools.iter().any(|t| shape::one_type(&t.input_schema) != t.input_schema) {
+                    self.models.reject(MIXED_TYPES, &req.model);
+                    continue;
+                }
+            }
+            // Nothing it names explains it, or it names the pictures. That is
+            // about those in this request, not about pictures: only a server
+            // that says it takes none, and has taken none, gets none.
+            if let ProviderError::Http { status: status @ (400 | 413 | 415 | 422), body, .. } = perr {
+                let sent = self.sent_pictures(req, &resolved);
+                // With more than the newest in it, it may have been too many.
+                if sent.len() > FEW_IMAGES && !self.models.is_rejected(MANY_IMAGES) {
+                    self.models.reject(MANY_IMAGES, &req.model);
+                    fewer = true;
+                    continue;
+                }
+                if !sent.is_empty() {
+                    let why: String = body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
+                    self.models.notice_once(&format!("refused:images:{status}"), format!("The server refused a request with pictures ({status}: {why}); it was sent again without them."));
+                    if takes_no_pictures(body) && !self.models.took_pictures() {
+                        self.models.reject("images", &req.model);
+                    } else {
+                        doubted.keys.extend(self.models.refuse_pictures(&sent, names_pictures(body)));
+                    }
+                    continue;
+                }
             }
             let class = perr.retry_class();
             if class == RetryClass::Overflow {
                 return Err(err);
+            }
+            let status = match perr {
+                ProviderError::Http { status, .. } => Some(*status),
+                _ => None,
+            };
+            let failed = |attempt: u32, delay: Duration| RetryStatus {
+                attempt,
+                max_retries: policy.max_retries,
+                delay,
+                reason: perr.short_reason(),
+                error: perr.to_string(),
+                status,
+                discarded_partial: emitted.load(Ordering::SeqCst),
+            };
+            let shut = matches!(perr, ProviderError::Connect(_)) || matches!(status, Some(401 | 403 | 404));
+            if shut {
+                self.reach.note(&req.model, failed(retries + 1, Duration::ZERO), true);
             }
             // A provider that has never answered in this process and still
             // cannot be connected to is most likely down or misconfigured:
@@ -995,18 +1498,11 @@ impl ProviderClient {
                 // The last attempt comes at the limit, not a backoff past it.
                 _ => policy.delay(retries, perr.retry_after()).min(left.unwrap_or(Duration::MAX)),
             };
-            on_retry(RetryStatus {
-                attempt,
-                max_retries: policy.max_retries,
-                delay,
-                reason: perr.short_reason(),
-                error: perr.to_string(),
-                status: match perr {
-                    ProviderError::Http { status, .. } => Some(*status),
-                    _ => None,
-                },
-                discarded_partial: emitted.load(Ordering::SeqCst),
-            });
+            let status = failed(attempt, delay);
+            if !shut && class == RetryClass::Transient {
+                self.reach.note(&req.model, status.clone(), false);
+            }
+            on_retry(status);
             tokio::time::sleep(delay).await;
         }
     }
@@ -1034,6 +1530,23 @@ impl ProviderClient {
             let prompt = usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens;
             self.models.cache_after(&req.model, usage.cache_read_input_tokens as usize, prompt as usize);
         }
+        // What the server had to read, whether it kept it or not.
+        let read = response.usage.input_tokens + response.usage.cache_creation_input_tokens;
+        // The wait for a short new part is mostly the way there: it says how
+        // fast the server reads at least, not how fast.
+        let known = self.models.pending(&req.model).and_then(|seen| seen.prefill_tps);
+        let short = read < 4096;
+        // An answer that came in one piece hides how long it took to write;
+        // only a short one still says something of the way.
+        let told = total - wait >= Duration::from_millis(300) || response.usage.output_tokens <= 512;
+        if short && told && matches!(opts.lane, Lane::Main | Lane::Agent) {
+            let reading = known.map_or(0.0, |known| read as f64 / known);
+            let server = &self.config.base_url;
+            crate::tools::picture::waited(server, self.sent_bytes(req, resolved), (wait.as_secs_f64() - reading).max(0.0));
+            if let Some(rate) = crate::tools::picture::pace(server) {
+                self.models.observe(&req.model, |e| e.record_line(rate));
+            }
+        }
         if response.timings.is_none() {
             let end = std::time::Instant::now();
             let generation = first_token.and_then(|first| {
@@ -1042,7 +1555,7 @@ impl ProviderClient {
             });
             let prefill = first_token.and_then(|first| {
                 let secs = first.duration_since(started).as_secs_f64();
-                (response.usage.input_tokens >= 256 && secs >= 0.05).then(|| response.usage.input_tokens as f64 / secs)
+                (read >= 256 && secs >= 0.05).then(|| read as f64 / secs)
             });
             if generation.is_some() || prefill.is_some() {
                 response.timings = Some(Timings { generation_tps: generation, prefill_tps: prefill, from_server: false });
@@ -1050,14 +1563,65 @@ impl ProviderClient {
         }
         if let Some(t) = &response.timings {
             if matches!(opts.lane, Lane::Main | Lane::Agent) {
-                let (g, p) = (t.generation_tps, t.prefill_tps);
+                let (g, p) = (t.generation_tps, t.prefill_tps.filter(|p| t.from_server || !short || known.is_none_or(|known| *p > known)));
                 self.models.observe(&req.model, |e| e.record_rate(g, p));
             }
         }
         response
     }
 
-    fn images_allowed(&self) -> bool {
+    /// About how many bytes this request took.
+    fn sent_bytes(&self, req: &ChatRequest, resolved: &crate::models::Resolved) -> usize {
+        let render = shape::Render::from_profile(resolved, &self.models, self.images_allowed());
+        let sent = attached_images(&req.messages, &render).into_iter().zip(pictures(&req.messages)).filter(|(sent, _)| *sent == Sight::Sent);
+        sent_tokens(&req.system, &req.messages, &render, self.config.protocol) * 4 + sent.map(|(_, data)| data.len()).sum::<usize>()
+    }
+
+    /// Characters of pictures every request carries that it would not after
+    /// `drop_older_pictures`.
+    pub fn older_pictures(&self, model: &str, messages: &[Message], keep: &Keep, small: usize) -> usize {
+        let render = shape::Render::from_profile(&self.models.resolve(model), &self.models, self.images_allowed());
+        let sent = attached_images(messages, &render);
+        let Staying { first, .. } = staying(messages, render.image_tokens, keep, small);
+        let last = last_with_pictures(messages);
+        let (mut at, mut saved) = (0, 0);
+        for (index, message) in messages.iter().enumerate() {
+            let mut before: Option<&Block> = None;
+            for block in &message.content {
+                if let Block::Image { data, .. } = block {
+                    at += 1;
+                    if matches!(before, Some(Block::ToolResult { .. })) {
+                        let left = if at <= first { 0 } else if Some(index) == last { data.len() } else { small };
+                        saved += if sent[at - 1] == Sight::Sent { data.len().saturating_sub(left) } else { 0 };
+                        continue;
+                    }
+                }
+                before = Some(block);
+            }
+        }
+        saved
+    }
+
+    /// Whether the pictures need more room than there is, and older ones can
+    /// give way.
+    pub fn pictures_overflow(&self, model: &str, messages: &[Message]) -> bool {
+        let render = shape::Render::from_profile(&self.models.resolve(model), &self.models, self.images_allowed());
+        render.images && overflow(messages, render.image_tokens)
+    }
+
+    /// Let older pictures go for good, the history being rewritten anyway.
+    pub fn drop_older_pictures(&self, model: &str, messages: &mut [Message], keep: &Keep, small: usize) {
+        let render = shape::Render::from_profile(&self.models.resolve(model), &self.models, self.images_allowed());
+        drop_older_images(messages, render.image_tokens, keep, small);
+    }
+
+    /// The pictures that go out with this request as things stand.
+    fn sent_pictures(&self, req: &ChatRequest, resolved: &crate::models::Resolved) -> Vec<u64> {
+        let render = shape::Render::from_profile(resolved, &self.models, self.images_allowed());
+        attached_images(&req.messages, &render).into_iter().zip(pictures(&req.messages)).filter(|(sent, _)| *sent == Sight::Sent).map(|(_, data)| picture_key(data)).collect()
+    }
+
+    pub(crate) fn images_allowed(&self) -> bool {
         !self.models.is_rejected("images")
     }
 
@@ -1088,7 +1652,7 @@ impl ProviderClient {
     fn anthropic_body(&self, req: &ChatRequest, opts: CallOptions, resolved: &crate::models::Resolved) -> (Value, Vec<String>) {
         let render = shape::Render::from_profile(resolved, &self.models, self.images_allowed());
         let mut message_fields = Vec::new();
-        let messages = if self.config.prompt_cache() {
+        let messages = if self.config.context_stands_apart() {
             anthropic_messages_with(&req.messages, &render, &mut message_fields)
         } else {
             anthropic_messages_with(&fold_turn_context(&req.messages), &render, &mut message_fields)
@@ -1103,26 +1667,36 @@ impl ProviderClient {
         if !system.trim().is_empty() {
             body["system"] = json!(system);
         }
+        // Anthropic's own API holds back each argument until it is whole: of a
+        // file cut off at the output limit nothing would arrive.
+        let as_written = self.models.probe_report().and_then(|p| Some(p.model_entry(&req.model)?.states)).unwrap_or(false) && !self.models.is_rejected(AS_WRITTEN);
         if native_tools {
             body["tools"] = Value::Array(
                 req.tools
                     .iter()
                     .map(|t| {
-                        json!({
+                        let mut tool = json!({
                             "name": t.name,
                             "description": t.description,
                             "input_schema": if self.models.is_rejected(MIXED_TYPES) { shape::one_type(&t.input_schema) } else { t.input_schema.clone() },
-                        })
+                        });
+                        if as_written {
+                            tool[AS_WRITTEN] = json!(true);
+                        }
+                        tool
                     })
                     .collect(),
             );
         }
-        if self.config.prompt_cache() {
+        let marked = self.config.prompt_cache() && !self.models.is_rejected(CACHE_MARK);
+        if marked {
             add_cache_breakpoints(&mut body);
         }
         let effort = resolved.profile.effort.default;
         let mut fields = shape::shape_body(&mut body, Protocol::Anthropic, resolved, &self.models, &req.model, opts, req.temperature, native_tools, effort).fields;
         fields.extend(message_fields);
+        fields.extend(marked.then(|| CACHE_MARK.to_string()));
+        fields.extend((native_tools && as_written).then(|| AS_WRITTEN.to_string()));
         (body, fields)
     }
 
@@ -1170,22 +1744,35 @@ impl ProviderClient {
         &self,
         url: &str,
         body: &Value,
+        model: &str,
+        attempt: &Attempt,
     ) -> Result<reqwest::Response> {
         let headers = self.headers()?;
-        let response = self
-            .client
-            .post(url)
-            .headers(headers)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_connect() {
-                    ProviderError::Connect(network_error_text(&e))
-                } else {
-                    ProviderError::Network(network_error_text(&e))
-                }
-            })?;
+        let bytes = serde_json::to_vec(body)?;
+        let failed = |e: reqwest::Error| {
+            if e.is_connect() {
+                ProviderError::Connect(network_error_text(&e))
+            } else {
+                ProviderError::Network(network_error_text(&e))
+            }
+        };
+        let post = |headers| self.client.post(url).headers(headers);
+        let mut response = if bytes.len() >= upload::LARGE {
+            let (measured, pace) = upload::measured(bytes);
+            let response = self.answered(post(headers.clone()).body(measured), attempt, || pace.last()).await?.map_err(failed)?;
+            if let Some(rate) = pace.get() {
+                crate::tools::picture::line(&self.config.base_url, rate);
+                let rate = crate::tools::picture::pace(&self.config.base_url).unwrap_or(rate);
+                self.models.observe(model, |e| e.record_line(rate));
+            }
+            response
+        } else {
+            self.answered(post(headers.clone()).body(bytes), attempt, || None).await?.map_err(failed)?
+        };
+        // A measured body cannot be sent on to another address by itself.
+        if matches!(response.status().as_u16(), 307 | 308) {
+            response = self.answered(post(headers).json(body), attempt, || None).await?.map_err(failed)?;
+        }
         mark_reached(&self.config.base_url);
         let status = response.status();
         if !status.is_success() {
@@ -1204,40 +1791,69 @@ impl ProviderClient {
         Ok(response)
     }
 
+    /// Send, and wait for the server to begin its answer: as long as it
+    /// takes, unless this server is known to begin soon. `moved` is when the
+    /// last of the request went out.
+    async fn answered(&self, request: reqwest::RequestBuilder, attempt: &Attempt, moved: impl Fn() -> Option<std::time::Instant>) -> Result<reqwest::Result<reqwest::Response>> {
+        let began = std::time::Instant::now();
+        let since = || moved().unwrap_or(began);
+        let patience = self.models.signs().patience(silence::At::Before, self.retry.quiet, attempt.gone).unwrap_or(self.retry.stall);
+        let sending = request.send();
+        tokio::pin!(sending);
+        loop {
+            tokio::select! {
+                biased;
+                answer = &mut sending => {
+                    attempt.waited.store(since().elapsed().as_millis() as u64, Ordering::SeqCst);
+                    return Ok(answer);
+                }
+                _ = tokio::time::sleep_until((since() + patience).into()) => if since().elapsed() >= patience {
+                    attempt.silent.store(true, Ordering::SeqCst);
+                    return Err(silence::gone(patience).into());
+                }
+            }
+        }
+    }
+
     async fn stream_anthropic(
         &self,
         req: &ChatRequest,
         opts: CallOptions,
-        added: &std::sync::Mutex<Vec<String>>,
+        attempt: &Attempt,
         on_delta: DeltaCallback<'_>,
     ) -> Result<LlmResponse> {
         let resolved = self.profile(&req.model);
-        let (body, fields) = self.anthropic_body(req, opts, &resolved);
-        *added.lock().unwrap() = fields;
+        let (mut body, fields) = self.anthropic_body(req, opts, &resolved);
+        let before = self.leave_out_moved_thinking(&mut body, &req.messages);
+        *attempt.added.lock().unwrap() = fields;
         self.before_send(&req.model, opts, &body);
         let url = self.endpoint();
-        let response = self.send_stream_request(&url, &body).await?;
-        self.read_reply(response, AnthropicReply::new(&req.model, resolved.profile.calls.repair), None, on_delta).await
+        let response = self.send_stream_request(&url, &body, &req.model, attempt).await?;
+        let mut reply = self.read_reply(response, AnthropicReply::new(&req.model, resolved.profile.calls.repair), None, &req.model, attempt, on_delta).await;
+        if let Some(reply) = attempt.left.lock().unwrap().as_mut().or(reply.as_mut().ok()) {
+            note_what_it_followed(&mut reply.content, before);
+        }
+        reply
     }
 
     async fn stream_openai(
         &self,
         req: &ChatRequest,
         opts: CallOptions,
-        added: &std::sync::Mutex<Vec<String>>,
+        attempt: &Attempt,
         on_delta: DeltaCallback<'_>,
     ) -> Result<LlmResponse> {
         let resolved = self.profile(&req.model);
         let (body, fields) = self.openai_body(req, opts, &resolved);
-        *added.lock().unwrap() = fields;
+        *attempt.added.lock().unwrap() = fields;
         let grammar = OpenAiReply::new(&req.model, resolved.profile.calls.repair);
         if resolved.profile.server.as_deref() == Some("ollama") && !self.models.is_rejected(ollama::NATIVE) {
             let root = probe::server_root(&self.config.base_url);
             let room = ollama::room(&format!("{root} {}", req.model), ollama::need(&body), resolved.profile.limits.window());
             let body = ollama::body(&body, room);
             self.before_send(&req.model, opts, &body);
-            match self.send_stream_request(&format!("{root}/api/chat"), &body).await {
-                Ok(response) => return self.read_reply(response, grammar, Some(ollama::Lines::default()), on_delta).await,
+            match self.send_stream_request(&format!("{root}/api/chat"), &body, &req.model, attempt).await {
+                Ok(response) => return self.read_reply(response, grammar, Some(ollama::Lines::default()), &req.model, attempt, on_delta).await,
                 // Also its answer for a model it does not have: the other
                 // address says that then.
                 Err(e) if matches!(e.downcast_ref::<ProviderError>(), Some(ProviderError::Http { status: 404 | 405, body, .. }) if !body.contains("model")) => {
@@ -1249,8 +1865,8 @@ impl ProviderClient {
         }
         self.before_send(&req.model, opts, &body);
         let url = self.endpoint();
-        let response = self.send_stream_request(&url, &body).await?;
-        self.read_reply(response, grammar, None, on_delta).await
+        let response = self.send_stream_request(&url, &body, &req.model, attempt).await?;
+        self.read_reply(response, grammar, None, &req.model, attempt, on_delta).await
     }
 
     /// Read a reply: to its protocol's last event, or to the end of the
@@ -1258,12 +1874,15 @@ impl ProviderClient {
     /// (keep-alive comments or pings only, or bytes trickling in that never
     /// complete an event) for the stall timeout is treated like a dropped
     /// connection and retried: an agent left running for days must not hang
-    /// on one wedged request.
+    /// on one wedged request. One that is known to give signs of life and
+    /// gives none any more is gone much sooner (see [`silence`]).
     async fn read_reply<G: ReplyGrammar>(
         &self,
         response: reqwest::Response,
         grammar: G,
         mut lines: Option<ollama::Lines>,
+        model: &str,
+        attempt: &Attempt,
         on_delta: DeltaCallback<'_>,
     ) -> Result<LlmResponse> {
         let content_type = response
@@ -1276,25 +1895,41 @@ impl ProviderClient {
         let mut stream = response.bytes_stream();
         let stall = self.retry.stall;
         let mut deadline = tokio::time::Instant::now() + stall;
-        loop {
-            let next = match tokio::time::timeout_at(deadline, stream.next()).await {
+        let mut watch = silence::Watch::new(self.models.signs(), self.retry.quiet);
+        watch.signs.longest_ms = watch.signs.longest_ms.max(attempt.waited.load(Ordering::SeqCst));
+        let wrote = AtomicBool::new(false);
+        let on_delta = &|delta: Delta| {
+            wrote.store(true, Ordering::SeqCst);
+            on_delta(delta)
+        };
+        let broke = loop {
+            let patience = watch.signs.patience(watch.at, self.retry.quiet, attempt.gone);
+            let gone = patience.map(|p| (watch.last + p, p)).filter(|(at, _)| *at < deadline);
+            let next = match tokio::time::timeout_at(gone.map_or(deadline, |(at, _)| at), stream.next()).await {
                 Ok(next) => next,
                 Err(_) => {
-                    return Err(ProviderError::Network(format!(
-                        "the server made no progress for {} (timed out)",
-                        whole_duration(stall)
-                    ))
-                    .into())
+                    attempt.silent.store(gone.is_some(), Ordering::SeqCst);
+                    let made_none = || ProviderError::Network(format!("the server made no progress for {} (timed out)", whole_duration(stall)));
+                    break Some(gone.map_or_else(made_none, |(_, p)| silence::gone(p)).into());
                 }
             };
-            let Some(chunk) = next else { break };
-            let chunk = chunk.map_err(|e| ProviderError::Stream(network_error_text(&e)))?;
+            let Some(chunk) = next else { break None };
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(e) => break Some(ProviderError::Stream(network_error_text(&e)).into()),
+            };
             let chunk = match &mut lines {
                 Some(lines) => lines.feed(&chunk).into(),
                 None => chunk,
             };
-            if reader.feed(&chunk, on_delta)? {
+            let progress = match reader.feed(&chunk, on_delta) {
+                Ok(progress) => progress,
+                Err(err) => break Some(err),
+            };
+            watch.heard(tokio::time::Instant::now(), !progress && chunk.ends_with(b"\n"));
+            if progress {
                 deadline = tokio::time::Instant::now() + stall;
+                watch.at = if wrote.load(Ordering::SeqCst) { silence::At::Within } else { silence::At::Begun };
             }
             if reader.ended() {
                 // The turn goes on now: some servers close late or never,
@@ -1302,11 +1937,21 @@ impl ProviderClient {
                 // Reading on to the end of the body, off to the side, lets
                 // the next request reuse the connection.
                 tokio::spawn(tokio::time::timeout(BODY_END_GRACE, async move { while let Some(Ok(_)) = stream.next().await {} }));
-                break;
+                break None;
             }
+        };
+        self.models.note_signs(model, watch.signs);
+        let lost = |err: &anyhow::Error| matches!(err.downcast_ref::<ProviderError>(), Some(ProviderError::Network(_) | ProviderError::Stream(_)));
+        if let Some(err) = broke.filter(|err| !(reader.complete() && lost(err))) {
+            *attempt.left.lock().unwrap() = reader.broken_off();
+            return Err(err);
         }
         if let Some(lines) = &mut lines {
             reader.feed(&lines.finish(), on_delta)?;
+        }
+        if let Err(err) = reader.close(on_delta) {
+            *attempt.left.lock().unwrap() = reader.broken_off();
+            return Err(err);
         }
         reader.finish(on_delta)
     }
@@ -1418,32 +2063,36 @@ fn merge_anthropic_usage(target: &mut Usage, value: &Value) {
     }
 }
 
+const CACHE_MARK: &str = "cache_control";
+
 /// Prompt-cache breakpoints on an Anthropic request body: the last tool,
-/// the system prompt, and the newest message's last block before the
-/// per-request turn context. The stable prefix (tools, system, history) is
-/// then cached once and read back on every later request. Three of the
-/// four breakpoints a request may carry.
+/// the system prompt, the end of the newest message, and the end of the
+/// message the request before this one ended with. A server looks back only
+/// some twenty blocks from a breakpoint, and one step with many calls is
+/// longer than that; the older mark is where the cache was written last. So
+/// everything sent before is read back. These are the four breakpoints a
+/// request may carry.
 fn add_cache_breakpoints(body: &mut Value) {
     let mark = json!({"type": "ephemeral"});
     if let Some(last) = body.get_mut("tools").and_then(|t| t.as_array_mut()).and_then(|t| t.last_mut()) {
-        last["cache_control"] = mark.clone();
+        last[CACHE_MARK] = mark.clone();
     }
-    if let Some(system) = body.get("system").and_then(|s| s.as_str()).map(str::to_string) {
+    if let Some(system) = body.get("system").and_then(|s| s.as_str()).filter(|s| !s.trim().is_empty()).map(str::to_string) {
         body["system"] = json!([{"type": "text", "text": system, "cache_control": mark.clone()}]);
     }
-    let Some(last) = body.get_mut("messages").and_then(|m| m.as_array_mut()).and_then(|m| m.last_mut()) else {
-        return;
-    };
-    let Some(blocks) = last.get_mut("content").and_then(|c| c.as_array_mut()) else {
-        return;
-    };
-    let target = blocks.iter_mut().rev().find(|b| {
-        let kind = b.get("type").and_then(|t| t.as_str()).unwrap_or("");
-        // Thinking blocks cannot carry a breakpoint.
-        !matches!(kind, "thinking" | "redacted_thinking")
-    });
-    if let Some(block) = target {
-        block["cache_control"] = mark;
+    let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) else { return };
+    let ends = messages.iter_mut().rev().enumerate().filter(|(i, m)| *i == 0 || m["role"] == "user").map(|(_, m)| m).take(2);
+    for message in ends {
+        let Some(blocks) = message.get_mut("content").and_then(|c| c.as_array_mut()) else { continue };
+        // Thinking and empty text cannot carry a breakpoint.
+        let target = blocks.iter_mut().rev().find(|b| match b["type"].as_str().unwrap_or("") {
+            "thinking" | "redacted_thinking" => false,
+            "text" => b["text"].as_str().is_some_and(|t| !t.trim().is_empty()),
+            _ => true,
+        });
+        if let Some(block) = target {
+            block[CACHE_MARK] = mark.clone();
+        }
     }
 }
 
@@ -1504,7 +2153,7 @@ fn parse_anthropic_message(value: &Value) -> Result<LlmResponse> {
                         .unwrap_or("")
                         .to_string();
                     let signature = block.get("signature").and_then(|v| v.as_str()).map(str::to_string);
-                    if !thinking.is_empty() {
+                    if !thinking.is_empty() || signature.as_ref().is_some_and(|s| !s.is_empty()) {
                         content.push(Block::Thinking { thinking, signature, field: None, raw: None });
                     }
                 }
@@ -1618,6 +2267,11 @@ fn parse_openai_completion_with(value: &Value, repair: bool) -> Result<LlmRespon
 pub const INCOMPLETE_ARGS_KEY: &str = "__meccha_incomplete_arguments";
 /// The text itself of a call the output limit cut off, for the agent loop,
 /// which takes it out again.
+/// Asks for a call's arguments as they are written.
+const AS_WRITTEN: &str = "eager_input_streaming";
+/// More than this many bytes of a broken-off text or call are kept.
+const WORTH_KEEPING: usize = 400;
+
 pub const PARTIAL_ARGS_KEY: &str = "__meccha_partial_arguments";
 
 /// A tool call's arguments: parsed as sent; else repaired from the common
@@ -1627,7 +2281,7 @@ pub const PARTIAL_ARGS_KEY: &str = "__meccha_partial_arguments";
 /// limit ended it).
 fn tool_arguments(raw: &str, cut_off: bool, repair: bool) -> Value {
     let mut value = crate::models::repair::parse_arguments(raw, cut_off, repair, INCOMPLETE_ARGS_KEY);
-    if cut_off && raw.len() > 400 && value.get(INCOMPLETE_ARGS_KEY).is_some() {
+    if cut_off && raw.len() > WORTH_KEEPING && value.get(INCOMPLETE_ARGS_KEY).is_some() {
         value[PARTIAL_ARGS_KEY] = json!(raw);
     }
     value
@@ -1726,11 +2380,15 @@ fn merge_details(details: Vec<Value>) -> Vec<Value> {
     out
 }
 
-/// What the harness says while the work goes on: its turn context, a judge's
-/// findings, a helper's report, a decision about a held action. Nobody asked
+/// Opened what the checks of versions up to 0.15 said; older conversations
+/// still hold them.
+const OLD_CHECKS: [&str; 3] = ["<blind_judge>", "<held_against_the_best>", "<what_happened>"];
+
+/// What the harness says while the work goes on: its turn context, a helper's
+/// report, a decision about a held action. Nobody asked
 /// anything new, so the reasoning so far still counts.
 fn is_turn_context(block: &Block) -> bool {
-    matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN) || text.starts_with(crate::judge::OPEN) || text.starts_with("<agent-report ") || text.starts_with(crate::agent::CUT_OFF_OPEN) || text.starts_with(crate::agent::REPORT_OPEN) || text.starts_with(crate::witness::OPEN) || crate::mission::is_notice(text))
+    matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN) || OLD_CHECKS.iter().any(|open| text.starts_with(open)) || text.starts_with(crate::first_look::OPEN) || text.starts_with("<agent-report ") || text.starts_with(crate::agent::CUT_OFF_OPEN) || text.starts_with(crate::agent::REPORT_OPEN) || text.starts_with(crate::agent::GO_ON_OPEN) || text.starts_with(crate::agent::ONLY_THOUGHT_OPEN) || crate::mission::is_notice(text))
 }
 
 /// A message of its own that holds only what the harness said.
@@ -1782,6 +2440,7 @@ fn fold_turn_context(messages: &[Message]) -> std::borrow::Cow<'_, [Message]> {
 fn sent_tokens(system: &str, messages: &[Message], render: &shape::Render, protocol: Protocol) -> usize {
     let loop_start = current_tool_loop_start(messages);
     let mut attach = attached_images(messages, render).into_iter();
+    let shared = shared_signatures(messages);
     let mut chars = system.len();
     for (index, message) in messages.iter().enumerate() {
         let keep = render.keeps_reasoning(index, loop_start);
@@ -1792,7 +2451,7 @@ fn sent_tokens(system: &str, messages: &[Message], render: &shape::Render, proto
                 }
                 Block::Thinking { .. } if !keep => 0,
                 Block::Thinking { thinking, signature, field, raw } => match protocol {
-                    Protocol::Anthropic if signature.as_ref().map_or(render.replay_unsigned, |sig| !render.stale_thinking.contains(sig)) => thinking.len(),
+                    Protocol::Anthropic if !stays_out(signature.as_deref(), render, &shared) => thinking.len(),
                     Protocol::Anthropic => 0,
                     Protocol::Openai => match field.as_deref().or(render.default_field.as_deref()).unwrap_or("reasoning_content") {
                         f if render.blocked_fields.iter().any(|b| b == f) => 0,
@@ -1800,7 +2459,10 @@ fn sent_tokens(system: &str, messages: &[Message], render: &shape::Render, proto
                         _ => thinking.len(),
                     },
                 },
-                Block::Image { source, .. } if !attach.next().unwrap_or(false) => image_placeholder(source, render.images).len(),
+                Block::Image { source, data, .. } => match attach.next().unwrap_or(Sight::Never) {
+                    Sight::Sent => crate::agent::block_chars(block),
+                    sight => left_out(source, data, render, sight).len(),
+                },
                 other => crate::agent::block_chars(other),
             };
         }
@@ -1815,6 +2477,60 @@ impl ProviderClient {
         let render = shape::Render::from_profile(&self.models.resolve(model), &self.models, self.images_allowed());
         sent_tokens(system, messages, &render, self.config.protocol)
     }
+}
+
+fn signatures(content: &[Block]) -> impl Iterator<Item = &str> {
+    content.iter().filter_map(|b| match b {
+        Block::Thinking { signature, .. } => signature.as_deref(),
+        _ => None,
+    })
+}
+
+/// Signatures that stand on more than one thought: a server that writes the
+/// same on all of them binds none of them to a place.
+fn shared_signatures(messages: &[Message]) -> std::collections::HashSet<&str> {
+    let mut seen = std::collections::HashSet::new();
+    messages.iter().flat_map(|m| signatures(&m.content)).filter(|s| !seen.insert(*s)).collect()
+}
+
+/// How a signature is remembered whose thought has something else before it
+/// now. One the server refused is remembered as it is.
+const MOVED: &str = "moved ";
+
+/// Remembered of a server that refused a thought without a signature.
+const UNSIGNED: &str = "";
+
+/// Whether the thought with this signature stays out of the request.
+fn stays_out(signature: Option<&str>, render: &shape::Render, shared: &std::collections::HashSet<&str>) -> bool {
+    let Some(signature) = signature else { return !render.replay_unsigned || render.stale_thinking.contains(UNSIGNED) };
+    render.stale_thinking.contains(signature) || !shared.contains(signature) && render.stale_thinking.contains(&format!("{MOVED}{signature}"))
+}
+
+/// What signed thinking followed, kept with it in the session.
+const FOLLOWED: &str = "after";
+
+/// Note in a reply's signed thinking what it followed.
+fn note_what_it_followed(content: &mut [Block], before: u64) {
+    for block in content {
+        if let Block::Thinking { signature: Some(signature), raw: raw @ None, .. } = block {
+            if !signature.is_empty() {
+                *raw = Some(json!({FOLLOWED: before}));
+            }
+        }
+    }
+}
+
+/// `before` and `part` of a request after it, cache marks aside.
+fn hash_on(before: u64, part: &Value) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let bare = part.get("cache_control").map(|_| {
+        let mut part = part.clone();
+        part.as_object_mut().map(|p| p.remove("cache_control"));
+        part
+    });
+    (before, bare.as_ref().unwrap_or(part).to_string()).hash(&mut hasher);
+    hasher.finish()
 }
 
 impl ProviderClient {
@@ -1837,11 +2553,51 @@ impl ProviderClient {
                 _ => false,
             }
         });
-        let signatures = req.messages.iter().flat_map(|m| &m.content).filter_map(|b| match b {
-            Block::Thinking { signature, .. } => signature.clone(),
-            _ => None,
-        });
-        points_at_thinking && self.models.drop_thinking(signatures.collect())
+        points_at_thinking && self.models.drop_thinking(req.messages.iter().flat_map(|m| signatures(&m.content)).chain([UNSIGNED]).map(str::to_string).collect())
+    }
+
+    /// A signature holds for exactly what came before it: the system
+    /// prompt, the tools and the messages as they were sent. Thinking that
+    /// has something else before it now (cleared output, a resumed session)
+    /// would be refused, so it is taken out of the request; not where one
+    /// signature stands on several thoughts, which binds nothing. Returns
+    /// what a reply to this request follows.
+    fn leave_out_moved_thinking(&self, body: &mut Value, messages: &[Message]) -> u64 {
+        let shared = shared_signatures(messages);
+        let followed: HashMap<&str, u64> = messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                Block::Thinking { signature: Some(signature), raw: Some(raw), .. } if !shared.contains(signature.as_str()) => Some((signature.as_str(), raw.get(FOLLOWED)?.as_u64()?)),
+                _ => None,
+            })
+            .collect();
+        let head = |part: Option<&Value>, before| part.and_then(Value::as_array).into_iter().flatten().fold(before, hash_on);
+        let mut before = head(body.get("tools"), head(body.get("system"), body.get("system").filter(|s| s.is_string()).map_or(0, |s| hash_on(0, s))));
+        let mut moved: Vec<String> = Vec::new();
+        for message in body["messages"].as_array_mut().into_iter().flatten() {
+            let role = message["role"].clone();
+            let Some(content) = message["content"].as_array_mut() else { continue };
+            content.retain(|block| {
+                if block["type"] != "thinking" {
+                    before = hash_on(hash_on(before, &role), block);
+                    return true;
+                }
+                let signature = block["signature"].as_str().unwrap_or("");
+                let stays = followed.get(signature).is_none_or(|then| *then == before);
+                if !stays {
+                    moved.push(format!("{MOVED}{signature}"));
+                }
+                stays
+            });
+        }
+        if !moved.is_empty() {
+            if let Some(messages) = body["messages"].as_array_mut() {
+                messages.retain(|m| m["content"].as_array().is_none_or(|content| !content.is_empty()));
+            }
+            self.models.drop_thinking(moved);
+        }
+        before
     }
 
     /// The history is read again anyway: where the model's profile keeps
@@ -1884,10 +2640,9 @@ fn current_tool_loop_start(messages: &[Message]) -> usize {
 }
 
 /// Messages in Anthropic form. Thinking is replayed in full to Anthropic's
-/// own API, which uses it (and checks it). Other servers get only the
-/// thinking of the current tool loop, as open models' chat templates expect:
-/// they paste replayed thinking into the context as plain text, so a long
-/// history of old reasoning crowds the window and invites imitation.
+/// own API, which uses it (and checks it), and to other servers until the
+/// history is rewritten, unless their profile says `current_loop`: taking it
+/// out earlier makes them read everything after it again.
 #[cfg(test)]
 fn anthropic_messages(messages: &[Message], replay_all_thinking: bool, images: bool) -> Vec<Value> {
     anthropic_messages_with(messages, &shape::Render::plain(replay_all_thinking, images), &mut Vec::new())
@@ -1912,6 +2667,7 @@ fn anthropic_messages_with(messages: &[Message], render: &shape::Render, _fields
     let loop_start = current_tool_loop_start(messages);
     let mut attach = attached_images(messages, render).into_iter();
     let names = if render.text_calls { call_names(messages) } else { HashMap::new() };
+    let shared = shared_signatures(messages);
     let mut out = Vec::new();
     for (index, message) in messages.iter().enumerate() {
         let keep_thinking = render.keeps_reasoning(index, loop_start);
@@ -1924,7 +2680,8 @@ fn anthropic_messages_with(messages: &[Message], render: &shape::Render, _fields
                 content.push(json!({"type": "text", "text": std::mem::take(inline)}));
             }
         };
-        for block in &message.content {
+        let mut sent = false;
+        for (place, block) in message.content.iter().enumerate() {
             match block {
                 Block::Text { text } => {
                     if !inline.is_empty() {
@@ -1936,11 +2693,11 @@ fn anthropic_messages_with(messages: &[Message], render: &shape::Render, _fields
                 Block::Thinking { field: Some(field), raw: Some(Value::String(raw)), .. } if field == think::INLINE_FIELD => {
                     inline.push_str(raw);
                 }
-                Block::Thinking { signature: Some(sig), thinking, .. } if keep_thinking && !render.stale_thinking.contains(sig) => {
+                Block::Thinking { signature: Some(sig), thinking, .. } if keep_thinking && !stays_out(Some(sig.as_str()), render, &shared) => {
                     flush(&mut inline, &mut content);
                     content.push(json!({"type": "thinking", "thinking": thinking, "signature": sig}));
                 }
-                Block::Thinking { signature: None, thinking, .. } if keep_thinking && render.replay_unsigned => {
+                Block::Thinking { signature: None, thinking, .. } if keep_thinking && !stays_out(None, render, &shared) => {
                     flush(&mut inline, &mut content);
                     content.push(json!({"type": "thinking", "thinking": thinking}));
                 }
@@ -1958,6 +2715,7 @@ fn anthropic_messages_with(messages: &[Message], render: &shape::Render, _fields
                     content: result,
                     is_error,
                 } => {
+                    sent = false;
                     if render.text_calls {
                         let name = names.get(tool_use_id.as_str()).copied();
                         content.push(json!({"type": "text", "text": crate::models::textmode::result_text(name, result, *is_error)}));
@@ -1971,16 +2729,30 @@ fn anthropic_messages_with(messages: &[Message], render: &shape::Render, _fields
                     }));
                 }
                 Block::Image { media_type, data, source, .. } => {
-                    let part = if attach.next().unwrap_or(false) {
+                    let sight = attach.next().unwrap_or(Sight::Never);
+                    sent |= sight == Sight::Sent;
+                    let part = if sight == Sight::Sent {
                         json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})
                     } else {
-                        json!({"type": "text", "text": image_placeholder(source, render.images)})
+                        if let Some(result) = content.last_mut().filter(|last| last["type"] == "tool_result" && !sent && !more_follow(message, place)) {
+                            let text = if result["content"].is_string() { result.pointer_mut("/content") } else { result.pointer_mut("/content/0/text") };
+                            says_not_below(text);
+                        }
+                        json!({"type": "text", "text": left_out(source, data, render, sight)})
                     };
                     // An image shown by a tool goes inside that tool's
                     // result, where every Anthropic-style server takes it.
                     match content.last_mut() {
                         Some(last) if last["type"] == "tool_result" => {
-                            if let Value::String(text) = last["content"].take() {
+                            // Several may follow one result: the first makes the list.
+                            if last["content"].is_string() {
+                                let mut text = last["content"].take();
+                                // Marked as an error it may hold text only:
+                                // with a picture in it the words say it.
+                                if last["is_error"] == true {
+                                    last["is_error"] = json!(false);
+                                    text = json!(format!("ERROR: {}", text.as_str().unwrap_or("")));
+                                }
                                 last["content"] = json!([{"type": "text", "text": text}]);
                             }
                             if let Some(parts) = last["content"].as_array_mut() {
@@ -2093,7 +2865,8 @@ fn openai_messages_with(messages: &[Message], render: &shape::Render, fields: &m
             // Tool messages carry only text: a tool's image follows the
             // results as a user message.
             let mut image_parts: Vec<Value> = Vec::new();
-            for block in &message.content {
+            let mut sent = false;
+            for (place, block) in message.content.iter().enumerate() {
                 match block {
                     Block::Text { text } => {
                         if !text.is_empty() {
@@ -2105,6 +2878,7 @@ fn openai_messages_with(messages: &[Message], render: &shape::Render, fields: &m
                         content,
                         is_error,
                     } => {
+                        sent = false;
                         if render.text_calls {
                             let name = names.get(tool_use_id.as_str()).copied();
                             text_parts.push(crate::models::textmode::result_text(name, content, *is_error));
@@ -2122,14 +2896,19 @@ fn openai_messages_with(messages: &[Message], render: &shape::Render, fields: &m
                         }));
                     }
                     Block::Image { media_type, data, source, .. } => {
-                        if attach.next().unwrap_or(false) {
+                        let sight = attach.next().unwrap_or(Sight::Never);
+                        sent |= sight == Sight::Sent;
+                        if sight == Sight::Sent {
                             image_parts.push(json!({"type": "text", "text": format!("Image {source}:")}));
                             image_parts.push(json!({
                                 "type": "image_url",
                                 "image_url": {"url": format!("data:{media_type};base64,{data}")},
                             }));
                         } else {
-                            image_parts.push(json!({"type": "text", "text": image_placeholder(source, render.images)}));
+                            if !sent && !more_follow(message, place) {
+                                says_not_below(tool_results.last_mut().and_then(|r: &mut Value| r.pointer_mut("/content")));
+                            }
+                            image_parts.push(json!({"type": "text", "text": left_out(source, data, render, sight)}));
                         }
                     }
                     _ => {}
@@ -2224,7 +3003,7 @@ mod tests {
                 let mut blocks = if thinking { vec![think(signature)] } else { vec![] };
                 blocks.push(Block::ToolUse { id: format!("t{i}"), name: "Read".into(), input: json!({"file_path": "a"}) });
                 out.push(Message::assistant_blocks(blocks));
-                out.push(Message { role: "user".into(), content: vec![Block::ToolResult { tool_use_id: format!("t{i}"), content: "seen".into(), is_error: false }] });
+                out.push(Message { role: "user".into(), content: vec![Block::ToolResult { tool_use_id: format!("t{i}"), content: "seen".into(), is_error: false }], said: None });
             }
             out
         };
@@ -2262,7 +3041,7 @@ mod tests {
     #[test]
     fn what_the_harness_says_meanwhile_does_not_end_the_tool_loop() {
         let result = |id: &str| Message::user_blocks(vec![Block::ToolResult { tool_use_id: id.into(), content: "done".into(), is_error: false }]);
-        let messages = vec![Message::user_text("make a lamp"), result("a"), Message::user_text(format!("{}\ntoo dark\n</blind_judge>", crate::judge::OPEN)), result("b")];
+        let messages = vec![Message::user_text("make a lamp"), result("a"), Message::user_text("<blind_judge>\ntoo dark\n</blind_judge>".to_string()), result("b")];
         assert_eq!(current_tool_loop_start(&messages), 1);
         let sent = fold_turn_context(&messages);
         assert_eq!(sent.len(), 3);
@@ -2408,7 +3187,7 @@ mod tests {
     /// the body is read aside, and a later request finds it in the pool.
     #[tokio::test]
     async fn the_connection_is_reused_after_a_reply_whose_body_ended_later() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = crate::mock_server::listener();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let reused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seen = reused.clone();
@@ -2509,6 +3288,8 @@ mod tests {
     async fn a_provider_never_reached_gives_up_after_the_grace_period() {
         let port = crate::mock_server::DeadPort::reserve();
         let addr = port.addr;
+        // Another test's server may have answered on this port before.
+        REACHED.lock().unwrap().retain(|url| !url.contains(&addr.to_string()));
         let mut client = mock_client(&format!("http://{addr}"));
         client.retry.unreached_grace = Duration::from_millis(150);
         let (result, retries, _) = run(&client).await;
@@ -2596,48 +3377,173 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn a_tools_image_rides_in_its_result_and_old_images_are_dropped_together() {
-        let read = |count: usize| -> Vec<Message> {
-            (0..count).flat_map(|i| read_with_image(&format!("t{i}"), &format!("r{i}.png"))).collect()
-        };
-        // Reading picture after picture: each request is the one before it
-        // with new bytes at the end, except where a batch is dropped.
-        let sent = |messages: &[Message]| -> [String; 2] {
-            [json!(anthropic_messages(messages, false, true)).to_string(), json!(openai_messages(messages, true)).to_string()]
-        };
-        let mut cuts = Vec::new();
-        for count in 2..40 {
-            let (before, now) = (sent(&read(count - 1)), sent(&read(count)));
-            let appended = (0..2).all(|i| now[i].starts_with(before[i].trim_end_matches(']')));
-            let attached = now[0].matches("AAAA").count();
-            assert_eq!(attached, now[1].matches("base64,AAAA").count());
-            assert!((MAX_ATTACHED_IMAGES.min(count)..=MAX_ATTACHED_IMAGES + OLDER_IMAGES).contains(&attached), "{count}: {attached}");
-            if !appended {
-                assert_eq!(attached, MAX_ATTACHED_IMAGES);
-                cuts.push(count);
+    /// Pictures of `side` pixels each way, looked at one after the other.
+    fn looks(count: usize, side: u32) -> Vec<Message> {
+        let mut messages: Vec<Message> = (0..count).flat_map(|i| read_with_image(&format!("t{i}"), &format!("r{i}.png"))).collect();
+        for block in messages.iter_mut().flat_map(|m| &mut m.content) {
+            match block {
+                Block::Image { width, height, .. } => (*width, *height) = (side, side),
+                Block::ToolResult { content, .. } => *content = format!("{content}. {}", crate::tools::fs_tools::IMAGE_ATTACHED),
+                _ => {}
             }
         }
-        assert_eq!(cuts, [16, 29]);
-        // The picture the work started with stays through every cut.
-        for count in [5, 16, 39] {
-            let mut messages = vec![Message::user_blocks(vec![Block::Text { text: "like this".into() }, image("goal.png")])];
-            messages.extend(read(count));
-            let converted = anthropic_messages(&messages, false, true);
-            assert_eq!(converted[0]["content"][1]["type"], "image", "{count}: {}", converted[0]);
-        }
-        // The history is read again anyway: only the newest stay.
-        let mut rewritten = read(6);
-        drop_older_images(&mut rewritten);
-        assert_eq!(images_in(&rewritten), MAX_ATTACHED_IMAGES);
-        assert!(matches!(&rewritten[1].content[..], [Block::ToolResult { content, .. }] if content.contains("r0.png is no longer attached")));
+        messages
+    }
 
-        let messages = read(MAX_ATTACHED_IMAGES + OLDER_IMAGES + 1);
-        let converted = anthropic_messages(&messages, false, true);
+    /// As sent to a model with this window, in both forms.
+    fn sent_with(messages: &[Message], window: usize) -> [String; 2] {
+        let render = shape::Render { image_tokens: window / 4, replay: crate::models::Replay::None, ..shape::Render::plain(false, true) };
+        [json!(anthropic_messages_with(messages, &render, &mut Vec::new())).to_string(), json!(openai_messages_with(messages, &render, &mut Vec::new())).to_string()]
+    }
+
+    #[test]
+    fn pictures_stay_while_they_fit_the_window_and_go_several_at_once() {
+        // 1,365 tokens each: how many a window holds, and how often in forty
+        // looks the server has to read again.
+        for (window, most, breaks) in [(200_000, 36, 1), (32_000, 5, 12), (1_000_000, 40, 0)] {
+            let (mut held, mut cuts) = (0, 0);
+            for count in 2..=40 {
+                let (before, now) = (sent_with(&looks(count - 1, 1_012), window), sent_with(&looks(count, 1_012), window));
+                let attached = now[0].matches("\"AAAA\"").count();
+                assert_eq!(attached, now[1].matches("base64,AAAA").count());
+                // The one just come is there, and what is there was not put away.
+                assert!(attached >= 1 && now[0].matches("You saw this picture").count() == count - attached, "{window} {count}: {attached}");
+                // Nothing says "below" where there is nothing below.
+                assert_eq!((0..2).map(|i| now[i].matches("is attached below").count()).collect::<Vec<_>>(), [attached; 2]);
+                held = held.max(attached);
+                if !(0..2).all(|i| now[i].starts_with(before[i].trim_end_matches(']'))) {
+                    assert!(attached <= most / 2 + 1, "{window} {count}: {attached} left");
+                    cuts += 1;
+                }
+            }
+            assert!(held == most && cuts <= breaks, "{window}: {held} held, {cuts} cuts");
+        }
+        // More than twenty go only where none is larger than servers take then.
+        assert_eq!(sent_with(&looks(17, 2_048), 10_000_000)[0].matches("\"AAAA\"").count(), 8);
+        assert_eq!(sent_with(&looks(40, 1_990), 10_000_000)[0].matches("\"AAAA\"").count(), 40);
+    }
+
+    #[test]
+    fn a_picture_made_smaller_says_by_how_much() {
+        let came = "Image a.png. Shown at 768x380.";
+        let once = format!("{came}\n{}", larger("a [1].png", (768, 380), (576, 285)));
+        assert!(once.contains("(a [1].png) larger, 768x380; now it is 576x285, and a point here times 1.33 "), "{once}");
+        // Smaller once more: still by the size it came in, and said once.
+        assert_eq!(without_larger(&once, "a [1].png"), (came.to_string(), Some((768, 380))));
+        // Of another picture it says nothing.
+        assert_eq!(without_larger(&once, "b.png"), (once.clone(), None));
+    }
+
+    /// One result may bring several pictures.
+    #[test]
+    fn several_pictures_of_one_result_get_smaller_and_go_like_single_ones() {
+        use crate::tools::fs_tools::IMAGE_ATTACHED;
+        let sheet = image::RgbImage::from_fn(1_400, 1_050, |x, y| if (x / 9 + y / 14) % 5 == 0 && y % 40 < 24 { image::Rgb([30, 30, 30]) } else { image::Rgb([250, 248, 242]) });
+        let mut png = std::io::Cursor::new(Vec::new());
+        sheet.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::tools::fs_tools::base64(&png.into_inner());
+        let picture = |source: String| Block::Image { media_type: "image/png".into(), data: data.clone(), source, width: 1_400, height: 1_050 };
+        let mut messages = vec![Message::assistant_blocks(vec![Block::ToolUse { id: "b".into(), name: "browser".into(), input: json!({}) }])];
+        let mut content = vec![Block::ToolResult { tool_use_id: "b".into(), content: format!("Six. {IMAGE_ATTACHED}"), is_error: false }];
+        content.extend((0..6).map(|i| picture(format!("b{i}.png"))));
+        messages.push(Message::user_blocks(content));
+        messages.extend(looks(1, 8));
+        let said = |messages: &[Message]| if let Block::ToolResult { content, .. } = &messages[1].content[0] { content.clone() } else { String::new() };
+        drop_older_images(&mut messages, 12_000, &Keep::Most, usize::MAX);
+        let widths: Vec<u32> = messages[1].content.iter().filter_map(|b| if let Block::Image { width, .. } = b { Some(*width) } else { None }).collect();
+        assert!(widths.len() == 6 && widths.iter().all(|w| *w < 1_400), "{widths:?}");
+        assert!((0..6).all(|i| said(&messages).matches(&larger_opens(&format!("b{i}.png"))).count() == 1), "{}", said(&messages));
+        // Some go: the text still says that pictures follow, and of which not.
+        drop_older_images(&mut messages, 3_000, &Keep::Most, usize::MAX);
+        let (left, text) = (pictures(&messages[1..2]).count(), said(&messages));
+        assert!((1..6).contains(&left) && text.contains(IMAGE_ATTACHED), "{left} {text}");
+        assert_eq!((text.matches("It was put away").count(), text.matches("larger, ").count()), (6 - left, left), "{text}");
+        for sent in sent_with(&messages, 200_000) {
+            assert!(sent.contains(IMAGE_ATTACHED), "{sent}");
+        }
+        // All go, and nothing is said to be below.
+        drop_older_images(&mut messages, 50_000, &Keep::Few(1), usize::MAX);
+        drop_older_images(&mut messages, 100, &Keep::Most, usize::MAX);
+        let text = said(&messages);
+        assert_eq!((pictures(&messages[1..2]).count(), text.matches("It was put away").count()), (0, 6), "{text}");
+        assert!(!text.contains(IMAGE_ATTACHED) && !text.contains("larger, "), "{text}");
+    }
+
+    /// What an agent does before each request: older pictures get smaller
+    /// first, so a small window holds many more of them.
+    #[test]
+    fn a_small_window_keeps_older_pictures_smaller_before_any_goes() {
+        let sheet = image::RgbImage::from_fn(1_400, 1_050, |x, y| if (x / 9 + y / 14) % 5 == 0 && y % 40 < 24 { image::Rgb([30, 30, 30]) } else { image::Rgb([250, 248, 242]) });
+        let mut png = std::io::Cursor::new(Vec::new());
+        sheet.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::tools::fs_tools::base64(&png.into_inner());
+        for (window, most_rewrites, whole_run) in [(32_000, 5, 12), (64_000, 2, 12), (200_000, 0, 12)] {
+            let (mut messages, mut rewrites) = (Vec::new(), 0);
+            for i in 0..whole_run {
+                let mut look = looks(1, 8);
+                if let Block::Image { data: d, width, height, source, .. } = &mut look[1].content[1] {
+                    (*d, *width, *height, *source) = (data.clone(), 1_400, 1_050, format!("{i}.png"));
+                }
+                messages.extend(look);
+                if overflow(&messages, window / 4) {
+                    drop_older_images(&mut messages, window / 4, &Keep::Most, usize::MAX);
+                    rewrites += 1;
+                }
+                assert!(!overflow(&messages, window / 4), "{window} {i}");
+                let sizes: Vec<u32> = messages.iter().flat_map(|m| &m.content).filter_map(|b| if let Block::Image { width, .. } = b { Some(*width) } else { None }).collect();
+                assert_eq!(sizes.last(), Some(&1_400), "what just came is whole");
+                assert_eq!(sent_with(&messages, window)[0].matches("\"type\":\"image\"").count(), sizes.len());
+            }
+            let left = pictures(&messages).count();
+            assert!(rewrites <= most_rewrites && left >= [8, 12][usize::from(window > 32_000)], "{window}: {rewrites} rewrites, {left} left");
+        }
+    }
+
+    #[test]
+    fn what_came_together_is_seen_together_and_what_did_not_fit_is_said() {
+        let many = |count: usize| {
+            let mut messages = looks(20, 1_012);
+            messages.push(Message::assistant_blocks((0..count).map(|i| Block::ToolUse { id: format!("m{i}"), name: "Read".into(), input: json!({}) }).collect()));
+            let one = |i: usize| [Block::ToolResult { tool_use_id: format!("m{i}"), content: "PNG image".into(), is_error: false }, Block::Image { media_type: "image/png".into(), data: "BBBB".into(), source: format!("m{i}.png"), width: 1_012, height: 1_012 }];
+            messages.push(Message::user_blocks((0..count).flat_map(one).collect()));
+            messages
+        };
+        let sent = sent_with(&many(30), 200_000)[0].clone();
+        assert_eq!((sent.matches("\"BBBB\"").count(), sent.matches("you have not seen it").count()), (30, 0));
+        let sent = sent_with(&many(50), 200_000)[0].clone();
+        assert_eq!((sent.matches("\"BBBB\"").count(), sent.matches("you have not seen it").count()), (36, 14));
+        assert!(sent.matches("You saw this picture").count() == 20 && sent.contains("(m13.png) did not fit") && !sent.contains("(m14.png) did not fit"));
+        // It stays said when the work goes on.
+        let mut later = many(50);
+        later.extend(read_with_image("z", "z.png"));
+        assert_eq!(sent_with(&later, 200_000)[0].matches("you have not seen it").count(), 14);
+        // A history rewritten before the answer keeps what just came.
+        let mut rewritten = many(9);
+        drop_older_images(&mut rewritten, 50_000, &Keep::Few(1), usize::MAX);
+        assert_eq!(pictures(&rewritten).filter(|d| *d == "BBBB").count(), 9);
+        assert_eq!(pictures(&rewritten).count(), 9);
+    }
+
+    #[test]
+    fn a_tools_image_rides_in_its_result_and_the_opening_one_stays() {
+        for count in [5, 16, 60] {
+            let mut messages = vec![Message::user_blocks(vec![Block::Text { text: "like this".into() }, image("goal.png")])];
+            messages.extend(looks(count, 1_012));
+            assert!(sent_with(&messages, 32_000)[0].starts_with(&json!(anthropic_messages(&messages[..1], false, true)).to_string()[..80]), "{count}");
+        }
+        // The history is read again anyway: there is room for the next ones.
+        let mut rewritten = looks(80, 1_012);
+        drop_older_images(&mut rewritten, 50_000, &Keep::Most, usize::MAX);
+        assert_eq!(pictures(&rewritten).count(), 72);
+        assert!(matches!(&rewritten[1].content[..], [Block::ToolResult { content, .. }] if content.contains("You saw this picture (r0.png)") && !content.contains("below")));
+
+        let messages = looks(6, 1_012);
+        let render = shape::Render { image_tokens: 8_000, ..shape::Render::plain(false, true) };
+        let converted = anthropic_messages_with(&messages, &render, &mut Vec::new());
         let oldest = &converted[1]["content"][0];
         assert_eq!(oldest["type"], "tool_result");
-        assert_eq!(oldest["content"][0]["text"], "r0.png: PNG image");
-        assert!(oldest["content"][1]["text"].as_str().unwrap().contains("r0.png is no longer attached"), "{oldest}");
+        assert_eq!(oldest["content"][0]["text"], "r0.png: PNG image.");
+        assert!(oldest["content"][1]["text"].as_str().unwrap().contains("You saw this picture (r0.png)"), "{oldest}");
         let newest = &converted[converted.len() - 1]["content"][0];
         assert_eq!(newest["content"][1]["type"], "image");
         assert_eq!(newest["content"][1]["source"]["data"], "AAAA");
@@ -2672,12 +3578,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_refusing_images_gets_them_as_text_from_then_on() {
-        let server = MockServer::start(vec![
-            status(400, vec![]),
-            Reply::Text("seen".into()),
-            Reply::Text("again".into()),
-        ])
-        .await;
+        let refused = Reply::Status { code: 400, headers: vec![], body: r#"{"error":{"message":"image input is not supported"}}"#.into() };
+        let server = MockServer::start(vec![refused, Reply::Text("seen".into()), Reply::Text("again".into())]).await;
         let client = mock_client(&server.url);
         let mut request = req();
         request.messages = read_with_image("t1", "shot.png");
@@ -2691,6 +3593,165 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_a_refusal_names_goes_before_the_images_beside_it() {
+        let refused = Reply::Status { code: 400, headers: vec![], body: r#"{"type":"error","error":{"type":"invalid_request_error","message":"\"thinking.type.enabled\" is not supported for this model."}}"#.into() };
+        let server = MockServer::start(vec![refused, Reply::Text("a".into()), Reply::Text("b".into())]).await;
+        let client = mock_client(&server.url);
+        let mut request = req();
+        request.max_tokens = 8_000;
+        request.messages = read_with_image("t1", "shot.png");
+        for _ in 0..2 {
+            let options = CallOptions { effort: Some(crate::models::Effort::Low), ..CallOptions::default() };
+            client.stream_with_options(&request, options, &|_| {}, &|_| {}).await.unwrap();
+        }
+        let sent: Vec<(bool, bool)> = server.bodies.lock().unwrap().iter().map(|b| (b.to_string().contains("AAAA"), b["thinking"].is_object())).collect();
+        assert_eq!(sent, [(true, true), (true, false), (true, false)]);
+        assert!(!client.models.is_rejected(MIXED_TYPES));
+    }
+
+    #[tokio::test]
+    async fn one_refusal_for_another_reason_does_not_blind_the_session() {
+        let server = MockServer::start(vec![status(400, vec![]), Reply::Text("a".into()), Reply::Text("b".into()), status(400, vec![]), Reply::Text("c".into()), Reply::Text("d".into())]).await;
+        let client = mock_client(&server.url);
+        let mut request = req();
+        request.messages = read_with_image("t1", "shot.png");
+        for _ in 0..4 {
+            client.complete(&request).await.unwrap();
+        }
+        let sent: Vec<bool> = server.bodies.lock().unwrap().iter().map(|b| b.to_string().contains("AAAA")).collect();
+        // Refused, left out, sent again and taken: a later refusal is a
+        // new doubt.
+        assert_eq!(sent, [true, false, true, true, false, true]);
+    }
+
+    fn with_pictures(names: &[&str]) -> ChatRequest {
+        let mut request = req();
+        request.messages = names.iter().flat_map(|name| {
+            let mut read = read_with_image(name, "shot.png");
+            for block in read.iter_mut().flat_map(|m| &mut m.content) {
+                if let Block::Image { data, .. } = block {
+                    *data = format!("DATA{name}");
+                }
+            }
+            read
+        }).collect();
+        request
+    }
+
+    fn refusal(why: &str) -> Reply {
+        Reply::Status { code: 400, headers: vec![], body: json!({"error": {"message": why}}).to_string() }
+    }
+
+    fn ok() -> Reply {
+        Reply::Text("ok".into())
+    }
+
+    fn pictures_sent(server: &MockServer) -> Vec<String> {
+        server.bodies.lock().unwrap().iter().map(|b| ["a", "b"].iter().filter(|n| b.to_string().contains(&format!("DATA{n}"))).copied().collect()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_refused_picture_is_left_out_and_the_others_are_not() {
+        for (why, sent) in [
+            // About this one: it stays out, and the next one goes along.
+            ("image exceeds 5 MB maximum", vec!["a", "ab", "a", "a"]),
+            ("unsupported image format", vec!["a", "ab", "a", "a"]),
+            // Not about pictures: tried once more before it stays out.
+            ("something is wrong", vec!["a", "ab", "a", "ab", "a", "a"]),
+        ] {
+            let mut replies = vec![ok()];
+            for _ in 0..sent.iter().filter(|s| **s == "ab").count() {
+                replies.extend([refusal(why), ok()]);
+            }
+            replies.push(ok());
+            let server = MockServer::start(replies).await;
+            let client = mock_client(&server.url);
+            client.complete(&with_pictures(&["a"])).await.unwrap();
+            while server.bodies.lock().unwrap().len() < sent.len() {
+                client.complete(&with_pictures(&["a", "b"])).await.unwrap();
+            }
+            assert_eq!(pictures_sent(&server), sent, "{why}");
+            assert!(client.images_allowed());
+            assert!(server.bodies.lock().unwrap().last().unwrap().to_string().contains("the model server refused it"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_refused_without_its_pictures_too_clears_them() {
+        let server = MockServer::start(vec![refusal("no"), refusal("no"), ok()]).await;
+        let client = mock_client(&server.url);
+        assert!(client.complete(&with_pictures(&["a"])).await.is_err());
+        client.complete(&with_pictures(&["a"])).await.unwrap();
+        assert_eq!(pictures_sent(&server), ["a", "", "a"]);
+    }
+
+    #[tokio::test]
+    async fn a_mark_from_an_earlier_session_does_not_keep_pictures_away() {
+        let server = MockServer::start(vec![ok()]).await;
+        let client = mock_client(&server.url);
+        let ledger = crate::models::ledger::LedgerEntry { rejected_fields: ["images".to_string()].into(), ..Default::default() };
+        let resolved = client.models.build("mock", None, Some(&ledger));
+        let render = shape::Render::from_profile(&resolved, &client.models, client.images_allowed());
+        assert!(json!(anthropic_messages_with(&with_pictures(&["a"]).messages, &render, &mut Vec::new())).to_string().contains("DATAa"));
+        // And none is written down any more.
+        client.models.reject("images", "mock");
+        assert!(client.models.pending("mock").is_none_or(|e| e.rejected_fields.is_empty()));
+    }
+
+    #[test]
+    fn when_the_history_is_rewritten_the_newest_picture_stays_full_and_the_far_ones_leave_their_path() {
+        let grain = image::RgbImage::from_fn(640, 400, |x, y| {
+            let n = (x + 640 * y).wrapping_mul(0x85eb_ca6b) >> 11;
+            image::Rgb([(n % 200) as u8, (n / 7 % 200) as u8, (x / 4) as u8])
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        grain.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::tools::fs_tools::base64(&png.into_inner());
+        let mut messages: Vec<Message> = (0..6).flat_map(|i| read_with_image(&format!("t{i}"), &format!("/w/r{i}.png"))).collect();
+        messages.insert(0, Message::user_blocks(vec![Block::Text { text: "like this".into() }, image("goal.png")]));
+        for block in messages.iter_mut().flat_map(|m| &mut m.content) {
+            if let Block::Image { data: d, width, height, .. } = block {
+                (*d, *width, *height) = (data.clone(), 640, 400);
+            }
+        }
+        let small = 40 * 1024;
+        let client = mock_client("http://127.0.0.1:9");
+        let saved = client.older_pictures("m", &messages, &Keep::Few(FEW_IMAGES), small);
+        let length = |messages: &[Message]| pictures(messages).map(str::len).sum::<usize>();
+        let before = length(&messages);
+        drop_older_images(&mut messages, 50_000, &Keep::Few(FEW_IMAGES), small);
+        let sizes: Vec<usize> = pictures(&messages).map(str::len).collect();
+        assert_eq!((sizes.len(), sizes[0], sizes[3]), (4, data.len(), data.len()), "the opening one and the newest as they were");
+        assert!(sizes[1] <= small && sizes[2] <= small, "{sizes:?}");
+        assert!(matches!(&messages[2].content[..], [Block::ToolResult { content, .. }] if content.contains("You saw this picture (/w/r0.png)")));
+        assert!(before - length(&messages) >= saved && saved >= 3 * data.len(), "{saved}");
+        assert_eq!(client.older_pictures("m", &messages, &Keep::Few(FEW_IMAGES), small), 0, "nothing left to gain");
+    }
+
+    #[test]
+    fn a_failed_result_with_a_picture_says_so_in_words() {
+        let mut messages = with_pictures(&["a"]).messages;
+        for block in messages.iter_mut().flat_map(|m| &mut m.content) {
+            if let Block::ToolResult { is_error, content, .. } = block {
+                (*is_error, *content) = (true, "step 1: failed".into());
+            }
+        }
+        let sent = anthropic_messages(&messages, false, true);
+        let result = &sent.last().unwrap()["content"][0];
+        assert_eq!((&result["is_error"], &result["content"][0]["text"], &result["content"][1]["type"]), (&json!(false), &json!("ERROR: step 1: failed"), &json!("image")));
+    }
+
+    #[test]
+    fn only_words_about_pictures_as_such_say_that_a_server_takes_none() {
+        for none in ["image input is not supported", "No endpoints found that support image input", "This model doesn't support images", "At most 0 image(s) may be provided in one request"] {
+            assert!(takes_no_pictures(none), "{none}");
+        }
+        for one in ["image exceeds 5 MB maximum", "Could not process image", "Unsupported image format: bmp", "image/bmp is not supported", "all content must be type `text` if `is_error` is true", "\"thinking.type.enabled\" is not supported for this model."] {
+            assert!(!takes_no_pictures(one), "{one}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_server_that_takes_only_a_few_images_keeps_getting_those() {
         let server = MockServer::start(vec![status(400, vec![]), Reply::Text("seen".into())]).await;
         let client = mock_client(&server.url);
@@ -2698,7 +3759,7 @@ mod tests {
         request.messages = (0..5).flat_map(|i| read_with_image(&format!("t{i}"), "shot.png")).collect();
         assert_eq!(client.complete(&request).await.unwrap().text(), "seen");
         let sent: Vec<usize> = server.bodies.lock().unwrap().iter().map(|b| b.to_string().matches("AAAA").count()).collect();
-        assert_eq!(sent, [5, MAX_ATTACHED_IMAGES]);
+        assert_eq!(sent, [5, FEW_IMAGES]);
         assert!(client.images_allowed());
     }
 
@@ -2727,6 +3788,129 @@ mod tests {
         let has = |i: usize, sig: &str| bodies[i].to_string().contains(&format!("\"signature\":\"{sig}\""));
         assert!(has(0, "old") && !has(1, "old"));
         assert!(!has(2, "old") && has(2, "new"));
+    }
+
+    #[tokio::test]
+    async fn thinking_goes_back_only_behind_what_it_followed_also_after_a_resume() {
+        let thinks = |signature: &str| {
+            let event = |kind: &str, data: Value| format!("event: {kind}\ndata: {data}\n\n").into_bytes();
+            let pieces = vec![
+                event("message_start", json!({"type": "message_start", "message": {"id": "m", "role": "assistant", "content": [], "usage": {"input_tokens": 1, "output_tokens": 1}}})),
+                event("content_block_start", json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}})),
+                event("content_block_delta", json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": signature}})),
+                event("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
+                event("content_block_start", json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}})),
+                event("content_block_delta", json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "ok"}})),
+                event("content_block_stop", json!({"type": "content_block_stop", "index": 1})),
+                event("message_delta", json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}})),
+                event("message_stop", json!({"type": "message_stop"})),
+            ];
+            Reply::Chunks { content_type: Some("text/event-stream".into()), pieces, gap: std::time::Duration::ZERO }
+        };
+        let server = MockServer::start(["one", "two", "three", "four", "five"].map(thinks).into()).await;
+        let client = || {
+            let mut config = mock_client(&server.url).config;
+            config.profile = Some(json!({"reasoning": {"replay": "all"}}));
+            ProviderClient::new(config).unwrap()
+        };
+        let mut request = req();
+        request.messages = vec![Message::user_text("hi")];
+        let mut now = client();
+        for step in 0..5 {
+            match step {
+                // Another process reads the session from its log.
+                2 => {
+                    now = client();
+                    request.messages = serde_json::from_str(&serde_json::to_string(&request.messages).unwrap()).unwrap();
+                }
+                // Old output is cleared: "two" and "three" stand behind it.
+                3 => request.messages[2] = Message::user_text("cleared"),
+                4 => request.system = "Another system prompt.".into(),
+                _ => {}
+            }
+            let reply = now.complete(&request).await.unwrap();
+            request.messages.extend([Message::assistant_blocks(reply.content), Message::user_text("next")]);
+        }
+        let bodies = server.bodies.lock().unwrap();
+        let sent = |i: usize| ["one", "two", "three", "four"].into_iter().filter(|s| bodies[i].to_string().contains(&format!("\"signature\":\"{s}\""))).collect::<Vec<_>>();
+        assert_eq!(bodies.len(), 5, "nothing was refused");
+        assert_eq!((sent(1), sent(2), sent(3), sent(4)), (vec!["one"], vec!["one", "two"], vec!["one"], vec![]));
+    }
+
+    /// A stream with one thought and one word; `signature` as the server gives it.
+    fn thinks(thought: &str, signature: Option<&str>) -> Reply {
+        let event = |kind: &str, data: Value| format!("event: {kind}\ndata: {data}\n\n").into_bytes();
+        let mut pieces = vec![
+            event("message_start", json!({"type": "message_start", "message": {"id": "m", "role": "assistant", "content": [], "usage": {"input_tokens": 1, "output_tokens": 1}}})),
+            event("content_block_start", json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}})),
+            event("content_block_delta", json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": thought}})),
+        ];
+        pieces.extend(signature.map(|s| event("content_block_delta", json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": s}}))));
+        pieces.extend([
+            event("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
+            event("content_block_start", json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}})),
+            event("content_block_delta", json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "ok"}})),
+            event("content_block_stop", json!({"type": "content_block_stop", "index": 1})),
+            event("message_delta", json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}})),
+            event("message_stop", json!({"type": "message_stop"})),
+        ]);
+        Reply::Chunks { content_type: Some("text/event-stream".into()), pieces, gap: std::time::Duration::ZERO }
+    }
+
+    #[tokio::test]
+    async fn every_thought_goes_back_whatever_the_server_signs_it_with() {
+        for how in ["the same on every thought", "none", "its own"] {
+            let own: Vec<String> = (0..12).map(|i| format!("signature-{i}")).collect();
+            let signature = |i: usize| match how {
+                "none" => None,
+                "its own" => Some(own[i].as_str()),
+                _ => Some("house"),
+            };
+            let server = MockServer::start((0..12).map(|i| thinks(&format!("thought-{i};"), signature(i))).collect()).await;
+            let client = mock_client(&server.url);
+            let mut request = req();
+            request.messages = vec![Message::user_text("hi")];
+            for _ in 0..12 {
+                let reply = client.complete(&request).await.unwrap();
+                request.messages.extend([Message::assistant_blocks(reply.content), Message::user_text("next")]);
+            }
+            let bodies = server.bodies.lock().unwrap();
+            let sent: Vec<usize> = bodies.iter().map(|b| (0..12).filter(|i| b.to_string().contains(&format!("thought-{i};"))).count()).collect();
+            assert_eq!(sent, (0..12).collect::<Vec<_>>(), "signature: {how}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signature_shared_by_thoughts_says_nothing_of_where_they_stood_but_a_refusal_counts() {
+        let refused = Reply::Status { code: 400, headers: vec![], body: json!({"type": "error", "error": {"type": "invalid_request_error", "message": "messages.1.content.0: Invalid `signature` in `thinking` block"}}).to_string() };
+        // What was sent so far goes, also what bears no signature.
+        let plain = MockServer::start(vec![thinks("thought-0;", None), refused.clone(), thinks("thought-1;", None)]).await;
+        let client = mock_client(&plain.url);
+        let mut request = req();
+        request.messages = vec![Message::user_text("hi")];
+        for _ in 0..2 {
+            let reply = client.complete(&request).await.unwrap();
+            request.messages.extend([Message::assistant_blocks(reply.content), Message::user_text("next")]);
+        }
+        assert_eq!(plain.bodies.lock().unwrap().iter().map(|b| b.to_string().contains("thought-0;")).collect::<Vec<_>>(), [false, true, false]);
+
+        let mut replies: Vec<Reply> = (0..3).map(|i| thinks(&format!("thought-{i};"), Some("house"))).collect();
+        replies.extend([refused, thinks("thought-3;", Some("house"))]);
+        let server = MockServer::start(replies).await;
+        let client = mock_client(&server.url);
+        let mut request = req();
+        request.messages = vec![Message::user_text("hi")];
+        for step in 0..4 {
+            // The only thought so far has something else before it now.
+            if step == 1 {
+                request.system = "Another system prompt.".into();
+            }
+            let reply = client.complete(&request).await.unwrap();
+            request.messages.extend([Message::assistant_blocks(reply.content), Message::user_text("next")]);
+        }
+        let bodies = server.bodies.lock().unwrap();
+        let sent: Vec<usize> = bodies.iter().map(|b| (0..4).filter(|i| b.to_string().contains(&format!("thought-{i};"))).count()).collect();
+        assert_eq!(sent, [0, 0, 2, 3, 0], "one alone may be bound, two with one signature are not; refused, all go");
     }
 
     #[test]
@@ -2866,9 +4050,8 @@ mod tests {
             ToolDef::new("Bash", "run", json!({"type": "object"})),
         ];
         let request = ChatRequest::new("mock", "You are Meccha.", messages, tools, 100);
-        // Off by default for servers other than Anthropic's own.
-        let plain = mock_client(&server.url);
-        assert!(!plain.config.prompt_cache());
+        let mut plain = mock_client(&server.url);
+        plain.config.prompt_cache = Some(false);
         plain.complete(&request).await.unwrap();
         let mut cached = mock_client(&server.url);
         cached.config.prompt_cache = Some(true);
@@ -2882,7 +4065,117 @@ mod tests {
         let last = body["messages"].as_array().unwrap().last().unwrap()["content"].as_array().unwrap().clone();
         assert!(last[0].get("cache_control").is_none());
         assert_eq!(last[1]["cache_control"], json!({"type": "ephemeral"}), "at the very end: all of it is sent again as it is");
-        assert_eq!(body.to_string().matches("cache_control").count(), 3);
-        assert!(ProviderConfig { base_url: "https://api.anthropic.com".into(), ..ProviderConfig::default() }.prompt_cache());
+        // And where the request before this one ended.
+        assert_eq!(body["messages"][0]["content"][0]["cache_control"], json!({"type": "ephemeral"}));
+        assert_eq!(body.to_string().matches("cache_control").count(), 4);
+        // Whatever the address: a gateway passes them on.
+        for base_url in ["https://api.anthropic.com", "http://127.0.0.1:8790"] {
+            assert!(ProviderConfig { base_url: base_url.into(), ..ProviderConfig::default() }.prompt_cache());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_without_thinking_budgets_is_told_an_effort_instead() {
+        let refuse = |why: &str| Reply::Status { code: 400, headers: vec![], body: json!({"error": {"message": why}}).to_string() };
+        let server = MockServer::start(vec![
+            refuse("\"thinking.type.enabled\" is not supported for this model. Use \"thinking.type.adaptive\" and \"output_config.effort\" to control thinking behavior."),
+            Reply::Text("ok".into()),
+            Reply::Text("ok".into()),
+            refuse("output_config: Extra inputs are not permitted"),
+            Reply::Text("ok".into()),
+        ]).await;
+        let client = mock_client(&server.url);
+        let request = ChatRequest::new("mock", "You are Meccha.", vec![Message::user_text("hi")], Vec::new(), 8_000);
+        let options = CallOptions { effort: Some(crate::models::Effort::Low), ..CallOptions::default() };
+        for _ in 0..3 {
+            client.stream_with_options(&request, options, &|_| {}, &|_| {}).await.unwrap();
+        }
+        let sent: Vec<(bool, String)> = server.bodies.lock().unwrap().iter().map(|b| (b.get("thinking").is_some(), b["output_config"]["effort"].as_str().unwrap_or("").to_string())).collect();
+        let low = || (false, "low".to_string());
+        assert_eq!(sent, [(true, String::new()), low(), low(), low(), (false, String::new())]);
+        assert!(client.models.take_notices().iter().any(|n| n.contains("neither a number of tokens nor an effort")));
+        // What one model refuses says nothing about another one.
+        let other = ChatRequest { model: "older".into(), ..request.clone() };
+        client.stream_with_options(&other, options, &|_| {}, &|_| {}).await.unwrap();
+        assert_eq!(server.bodies.lock().unwrap().last().unwrap()["thinking"]["budget_tokens"], 1_024);
+    }
+
+    /// The question beside the talk is the first that has a wish at all: it
+    /// is not the one to find out what the server takes.
+    #[tokio::test]
+    async fn a_question_beside_the_talk_meets_no_refusal_the_model_list_announced() {
+        let server = MockServer::start(vec![Reply::Text("ok".into())]).await;
+        let no = json!({"supported": false});
+        let yes = json!({"supported": true});
+        server.route("/v1/models", json!({"data": [
+            {"id": "newer", "capabilities": {"effort": yes, "thinking": {"supported": true, "types": {"enabled": no, "adaptive": yes, "disabled": no}}}},
+            {"id": "older", "capabilities": {"effort": no, "thinking": {"supported": true, "types": {"enabled": yes, "adaptive": no, "disabled": yes}}}},
+        ]}));
+        *server.router.lock().unwrap() = Some(Box::new(|body: &Value| {
+            let refused = if body["model"] == "newer" { body["thinking"]["type"].is_string() } else { body.get("output_config").is_some() || body["thinking"]["type"] == "adaptive" };
+            Some(if refused { Reply::Status { code: 400, headers: vec![], body: json!({"error": {"message": "thinking: not supported for this model"}}).to_string() } } else { Reply::Text("ok".into()) })
+        }));
+        let client = mock_client(&server.url);
+        let report = client.probe_server("newer").await;
+        client.models.set_probe(report);
+        for model in ["newer", "newer", "older"] {
+            for no_thought in [false, true] {
+                let options = CallOptions { effort: Some(crate::models::Effort::Low), no_thought, ..CallOptions::lane(crate::models::Lane::Side) };
+                let request = ChatRequest::new(model, "Which kind of request is this?", vec![Message::user_text("hi")], Vec::new(), 8_000);
+                client.stream_with_options(&request, options, &|_| {}, &|_| {}).await.unwrap();
+            }
+        }
+        let sent: Vec<Value> = server.bodies.lock().unwrap().iter().filter(|b| b["model"].is_string()).map(|b| json!([b["output_config"]["effort"], b["thinking"]["type"]])).collect();
+        let effort = || json!(["low", null]);
+        assert_eq!(sent, [effort(), effort(), effort(), effort(), json!([null, "enabled"]), json!([null, "disabled"])], "each sent once, none refused");
+        assert!(client.models.pending("newer").is_none_or(|e| e.rejected_fields.is_empty()));
+    }
+
+    /// Anthropic's own API sends an argument only when it is whole, unless
+    /// asked; nobody else is asked for it.
+    #[tokio::test]
+    async fn arguments_come_as_they_are_written_where_the_server_can() {
+        let server = MockServer::start(vec![Reply::Text("ok".into())]).await;
+        server.route("/v1/models", json!({"data": [{"id": "own", "capabilities": {"thinking": {"supported": true}}}, {"id": "other"}]}));
+        let client = mock_client(&server.url);
+        let report = client.probe_server("own").await;
+        client.models.set_probe(report);
+        for model in ["own", "other"] {
+            let request = ChatRequest::new(model, "", vec![Message::user_text("hi")], vec![ToolDef::new("Write", "Writes.", json!({"type": "object"}))], 8_000);
+            client.stream_with_options(&request, CallOptions::default(), &|_| {}, &|_| {}).await.unwrap();
+        }
+        let asked: Vec<bool> = server.bodies.lock().unwrap().iter().filter(|b| b["tools"].is_array()).map(|b| b["tools"][0]["eager_input_streaming"] == true).collect();
+        assert_eq!(asked, [true, false]);
+    }
+
+    #[tokio::test]
+    async fn one_reply_without_any_thought_where_the_server_allows_it() {
+        let server = MockServer::start(vec![Reply::Text("ok".into())]).await;
+        *server.router.lock().unwrap() = Some(Box::new(|body: &Value| Some(match body["thinking"]["type"].as_str() {
+            Some("disabled") if body["model"] == "always" => Reply::Status { code: 400, headers: vec![], body: json!({"error": {"message": "\"thinking.type.disabled\" is not supported for this model."}}).to_string() },
+            _ => Reply::Text("ok".into()),
+        })));
+        let client = mock_client(&server.url);
+        let options = CallOptions { effort: Some(crate::models::Effort::Low), no_thought: true, ..CallOptions::default() };
+        for model in ["free", "always", "always"] {
+            let request = ChatRequest::new(model, "You are Meccha.", vec![Message::user_text("hi")], Vec::new(), 8_000);
+            client.stream_with_options(&request, options, &|_| {}, &|_| {}).await.unwrap();
+        }
+        let sent: Vec<String> = server.bodies.lock().unwrap().iter().map(|b| b["thinking"]["type"].as_str().unwrap_or("").to_string()).collect();
+        assert_eq!(sent, ["disabled", "disabled", "enabled", "enabled"]);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_refuses_cache_marks_gets_none_from_then_on() {
+        for why in ["tools.0.cache_control: Extra inputs are not permitted", "system: Input should be a valid string"] {
+            let refused = Reply::Status { code: 400, headers: vec![], body: json!({"error": {"message": why}}).to_string() };
+            let server = MockServer::start(vec![refused, Reply::Text("ok".into()), Reply::Text("ok".into())]).await;
+            let client = mock_client(&server.url);
+            let request = ChatRequest::new("mock", "You are Meccha.", vec![Message::user_text("hi")], Vec::new(), 100);
+            client.complete(&request).await.unwrap();
+            client.complete(&request).await.unwrap();
+            let marked: Vec<bool> = server.bodies.lock().unwrap().iter().map(|b| b.to_string().contains("cache_control")).collect();
+            assert_eq!(marked, [true, false, false], "{why}");
+        }
     }
 }

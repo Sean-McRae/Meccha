@@ -24,8 +24,9 @@ use super::super::session::{BrowserInstance, Page};
 use super::super::traits::{ActionCtx, ActionError, ActionResult, IndexSource, SyntheticEntry};
 use super::focus::key_session_at_caret;
 use super::keys::raw_key;
-use super::mouse::{combined_mods_value, mod_bit};
+use super::mouse::{combined_mods_value, mod_bit, TargetArgs};
 use super::num::PyNum;
+use super::reach::{pressed, reach};
 use super::state::held_mods;
 use super::targeting::{cdp_for, main_viewport, quad, send, BoxRect, Target};
 use serde_json::{json, Map, Value};
@@ -309,7 +310,7 @@ pub fn py_type(v: &Value) -> &'static str {
 /// A CSS
 /// selector inside a (possibly cross-origin) frame to a viewport point. The
 /// element's rect is measured in an isolated world of the frame; the frame's
-/// offset is its owner's border box on the main session (`(0, 0)` when
+/// offset is its owner's content box on the main session (`(0, 0)` when
 /// `frame_id` is the main frame itself).
 pub async fn frame_target(page: &Page, frame_id: &Value, selector: &Value) -> Result<Target, ActionError> {
     let cdp = page.cdp();
@@ -361,7 +362,8 @@ pub async fn frame_target(page: &Page, frame_id: &Value, selector: &Value) -> Re
         let model = send(cdp, "DOM.getBoxModel", json!({"backendNodeId": backend}), Some(sid))
             .await
             .map_err(|_| no_box())?;
-        let q = quad(model.pointer("/model/border"));
+        // The frame's own surface starts inside the border and padding.
+        let q = quad(model.pointer("/model/content"));
         let xs: Vec<PyNum> = q.iter().step_by(2).copied().collect();
         let ys: Vec<PyNum> = q.iter().skip(1).step_by(2).copied().collect();
         match (PyNum::min_of(&xs), PyNum::min_of(&ys)) {
@@ -484,10 +486,12 @@ pub async fn frame_act(ctx: &ActionCtx, name: &str, params: &Map<String, Value>)
     let selector = param(params, "selector")?;
     let t = frame_target(&ctx.page, frame_id, selector).await?;
     let (cdp, sid) = cdp_for(ctx).await;
-    let (cx, cy) = (t.cx, t.cy);
     let mods = combined_mods_value(held_mods(ctx), params.get("modifiers"))?;
+    crate::cursor::approach(ctx, &CdpSession::of_page(&ctx.page), t.cx.f(), t.cy.f(), std::time::Duration::ZERO).await;
+    let text = |v: &Value| v.as_str().map(str::to_string);
+    let to = TargetArgs { frame_id: text(frame_id), selector: text(selector), ..TargetArgs::default() };
+    let (cx, cy, ear) = reach(ctx, &cdp, &sid, &to, t.cx, t.cy, 0, mods).await?;
     let (x, y) = (cx.to_json(), cy.to_json());
-    crate::cursor::approach(ctx, &CdpSession::of_page(&ctx.page), cx.f(), cy.f(), std::time::Duration::ZERO).await;
     send(
         &cdp,
         "Input.dispatchMouseEvent",
@@ -509,6 +513,7 @@ pub async fn frame_act(ctx: &ActionCtx, name: &str, params: &Map<String, Value>)
         Some(&sid),
     )
     .await?;
+    pressed(&ear, cx, cy).await?;
     let mut report = json!({"x": x, "y": y, "frame_id": frame_id, "selector": selector});
     if name == "input" {
         // Deliberate fix (not in the contract): hold the caret in the clicked

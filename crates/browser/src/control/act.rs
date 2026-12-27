@@ -1,5 +1,5 @@
-//! `POST /act` and the single-action path every caller shares (§12, §15-§17): `/act`, each `batch` step and the
-//! `/stream` `act` op all go through [`dispatch_single`], which this
+//! `POST /act` and the single-action path every caller shares (§12, §15-§17): `/act` and each `batch` step
+//! go through [`dispatch_single`], which this
 //! module also exposes as [`ActDispatch`] ([`dispatcher`]).
 //!
 //! The registry is the session's action table (`S['tools']`, built at
@@ -13,7 +13,7 @@ use super::super::dispatch::{Request, Response};
 use super::super::pyfmt::{py_float, py_float_str, py_repr, py_round_int, py_str, truthy};
 use super::super::session::BrowserInstance;
 use super::super::traits::{
-    ActDispatch, ActionCtx, ActionError, ActionResult, IndexSource, ParamKind, ParamSpec,
+    wrong_params, ActDispatch, ActionCtx, ActionError, ActionResult, IndexSource, ParamKind, ParamSpec,
 };
 use super::bounded::{best_effort_stop_loading, bound, raised, run_bounded};
 use super::lock::lenient_json;
@@ -43,10 +43,6 @@ pub const DEAD_BROWSER_SIGNS: &[&str] = &[
     "the browser is not running",
     "browser connection closed",
 ];
-
-/// The 400 hint for a parameter validation failure.
-pub const INVALID_PARAMS_HINT: &str =
-    "check the parameter names/types in action_docs from POST /start; numeric coordinates may be floats (they are rounded)";
 
 /// The 504 hint for a timed-out `navigate`.
 pub const NAVIGATE_TIMEOUT_HINT: &str = "navigation aborted; the session is usable again \u{2014} re-/state and retry";
@@ -226,8 +222,7 @@ fn coerce_kind(kind: ParamKind, v: &Value) -> Result<Value, &'static str> {
 }
 
 /// Validate and complete params against the model (defaults filled in;
-/// unknown keys passed through). `Err` is browser-use's text after
-/// `Invalid parameters ... for action {name}: `.
+/// unknown keys passed through). `Err` is [`wrong_params`]' line.
 fn validate(name: &str, specs: &[ParamSpec], params: Map<String, Value>) -> Result<Map<String, Value>, String> {
     let mut out = Map::new();
     let mut errors: Vec<String> = Vec::new();
@@ -240,7 +235,7 @@ fn validate(name: &str, specs: &[ParamSpec], params: Map<String, Value>) -> Resu
                 None if spec.optional => {
                     out.insert(spec.name.into(), Value::Null);
                 }
-                None => errors.push(format!("{}\n  Field required [type=missing]", spec.name)),
+                None => errors.push(format!("{}: Field required", spec.name)),
             },
             Some(Value::Null) if spec.optional || spec.default == Some("null") => {
                 out.insert(spec.name.into(), Value::Null);
@@ -249,7 +244,7 @@ fn validate(name: &str, specs: &[ParamSpec], params: Map<String, Value>) -> Resu
                 Ok(c) => {
                     out.insert(spec.name.into(), c);
                 }
-                Err(msg) => errors.push(format!("{}\n  {msg} [input_value={}]", spec.name, py_repr(v))),
+                Err(msg) => errors.push(format!("{}: {msg}, got {}", spec.name, py_repr(v))),
             },
         }
     }
@@ -261,12 +256,8 @@ fn validate(name: &str, specs: &[ParamSpec], params: Map<String, Value>) -> Resu
     if errors.is_empty() {
         return Ok(out);
     }
-    let n = errors.len();
-    Err(format!(
-        "<class 'pydantic_core._pydantic_core.ValidationError'>: {n} validation error{} for {name}_Params\n{}",
-        if n == 1 { "" } else { "s" },
-        errors.join("\n")
-    ))
+    let takes: Vec<(&str, bool)> = specs.iter().map(|s| (s.name, s.default.is_none() && !s.optional)).collect();
+    Err(wrong_params(name, &errors, &takes))
 }
 
 impl ActionRegistry for SimpleRegistry {
@@ -289,12 +280,7 @@ impl ActionRegistry for SimpleRegistry {
             let Some(action) = self.actions.get(name) else {
                 return Err(ActionError::value(format!("Action {name} not found")));
             };
-            let shown = py_repr(&Value::Object(params.clone()));
-            let params = validate(name, action.params(), params).map_err(|msg| {
-                ActionError::runtime(format!(
-                    "Error executing action {name}: Invalid parameters {shown} for action {name}: {msg}"
-                ))
-            })?;
+            let params = validate(name, action.params(), params).map_err(ActionError::runtime)?;
             action.run(ctx, params).await.map_err(|e| wrap_action_error(name, e))
         })
     }
@@ -429,7 +415,7 @@ fn abspath(p: &Path) -> PathBuf {
 /// names skipped (and not descended), capped so a huge tree stays cheap.
 fn glob_tree(root: &Path, out: &mut Vec<String>) {
     const CAP: usize = 200_000;
-    let walker = walkdir::WalkDir::new(root)
+    let walker = walkdir::WalkDir::new(meccha_sys::path::spelled(&root.to_string_lossy()))
         .min_depth(1)
         .follow_links(false)
         .into_iter()
@@ -457,10 +443,24 @@ pub fn available_file_paths(state: &DaemonState, name: &str, params: &Map<String
     }
     if name == "upload_file" {
         if let Some(path) = params.get("path").filter(|p| truthy(p)) {
-            allowed.push(abspath(&expand_user(&py_str(path))).to_string_lossy().to_string());
+            allowed.push(meccha_sys::path::spelled(&abspath(&expand_user(&meccha_sys::path::spelled(&py_str(path)))).to_string_lossy()));
         }
     }
     allowed
+}
+
+/// The file an `upload_file` names, by its whole path: one that is not whole
+/// is read from the working folder. If nothing is there it stays as written,
+/// for it may be a file of the browser's own.
+fn whole_path(state: &DaemonState, params: &mut Map<String, Value>) {
+    let Some(asked) = params.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()) else { return };
+    let path = expand_user(&meccha_sys::path::spelled(asked));
+    let folder = state.ext::<ControlState>().project_dir.lock().unwrap().clone();
+    let whole = abspath(&folder.unwrap_or_default().join(&path));
+    if path.is_absolute() || whole.is_file() {
+        let whole = meccha_sys::path::spelled(&whole.to_string_lossy());
+        params.insert("path".into(), json!(whole));
+    }
 }
 
 /// The `str()` of an action name as the contract prints it.
@@ -506,7 +506,6 @@ async fn action_ctx(
         page,
         state: state.clone(),
         index: wiring.index(state),
-        frames: wiring.frames(state),
         dispatch: Some(dispatcher(state)),
         available_file_paths: allowed,
         file_system_dir: state.paths.file_system_data_dir(),
@@ -530,9 +529,13 @@ async fn dispatch_inner(
     name: String,
     params: Value,
 ) -> Result<ActionResult, ActionError> {
-    let Value::Object(params) = params else {
+    let Value::Object(mut params) = params else {
         return Err(params_type_error(&params));
     };
+    if name == "upload_file" {
+        whole_path(&state, &mut params);
+    }
+    super::super::capture::still::did(&state, &name, &params);
     let allowed = available_file_paths(&state, &name, &params);
     if name == "click" || name == "input" {
         if params.get("frame_id").is_some_and(truthy) && params.get("selector").is_some_and(truthy) {
@@ -594,6 +597,9 @@ pub async fn dispatch_single(state: Arc<DaemonState>, name: String, params: Valu
     let mut hush = keyed.is_some() && secret::focused(&state, &inst).await;
     let fut = dispatch_inner(state.clone(), inst.clone(), name.clone(), params.clone());
     let mut outcome = run_bounded(fut, bound(timeout)).await;
+    if name == "evaluate" && !matches!(&outcome, Ok(Ok(r)) if r.error.is_none()) {
+        super::super::capture::still::refused(&state);
+    }
     if let Some(text) = &keyed {
         // A frame named in the call got the focus only on the way.
         hush = hush || params.get("frame_id").is_some_and(truthy) && secret::focused(&state, &inst).await;
@@ -645,13 +651,12 @@ async fn error_reply(state: &DaemonState, name: &str, e: ActionError) -> (u16, V
         out["hint"] = json!(note);
     }
     if error.contains("Invalid parameters") {
-        out["hint"] = json!(INVALID_PARAMS_HINT);
         return (400, out);
     }
     (500, out)
 }
 
-/// `_batch_step_dispatch` / the `/stream` act path: the single path
+/// `_batch_step_dispatch`: the single path
 /// as [`ActDispatch`]. Holds the daemon weakly so it can be stored anywhere.
 pub struct Dispatcher {
     state: Weak<DaemonState>,
@@ -672,7 +677,7 @@ impl ActDispatch for Dispatcher {
     }
 }
 
-/// The single-action path for `batch` and `/stream` `act`.
+/// The single-action path for `batch`.
 pub fn dispatcher(state: &Arc<DaemonState>) -> Arc<dyn ActDispatch> {
     Arc::new(Dispatcher {
         state: Arc::downgrade(state),
@@ -714,9 +719,6 @@ async fn act_locked(state: Arc<DaemonState>, name: String, params: Value, timeou
         out.insert("tab_lost".into(), json!(true));
         out.insert("note".into(), json!(note));
         eprintln!("\u{26a0}\u{fe0f}  tab lost: {note}");
-    }
-    for h in wiring.after_dispatch() {
-        h(state.clone()).await;
     }
     (200, Value::Object(out))
 }
@@ -863,7 +865,7 @@ mod tests {
     fn validation_text_and_errors() {
         let err = validate("mouse_click", IntAction.params_static(), json!({"x": 1}).as_object().unwrap().clone())
             .unwrap_err();
-        assert!(err.contains("1 validation error for mouse_click_Params\ny\n  Field required"));
+        assert_eq!(err, "Invalid parameters for mouse_click: y: Field required. mouse_click takes: x, y; optional: seconds");
         let ok = validate("mouse_click", IntAction.params_static(), json!({"x": "5", "y": 2.0}).as_object().unwrap().clone())
             .unwrap();
         assert_eq!(Value::Object(ok), json!({"x": 5, "y": 2, "seconds": 0.5}));
@@ -957,7 +959,7 @@ mod tests {
 
     #[test]
     fn allowlist_and_paths() {
-        assert_eq!(abspath(Path::new("/a/b/../c/./d")), PathBuf::from("/a/c/d"));
+        assert_eq!(abspath(Path::new("/a/b/../c/./d")), if cfg!(windows) { std::env::current_dir().unwrap().join("/a/c/d") } else { PathBuf::from("/a/c/d") });
         assert_eq!(action_name(&Value::Null), "None");
         assert_eq!(action_name(&json!(5)), "5");
         assert_eq!(params_type_error(&Value::Null).to_string(), "TypeError: 'NoneType' object is not iterable");

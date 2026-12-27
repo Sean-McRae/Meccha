@@ -53,6 +53,8 @@ pub enum Lens {
     History,
     Docs,
     Charter,
+    /// What the user asked for (an ordinary session has no charter).
+    Request,
 }
 
 impl Lens {
@@ -63,6 +65,7 @@ impl Lens {
             Lens::History => "history".into(),
             Lens::Docs => "docs".into(),
             Lens::Charter => "charter".into(),
+            Lens::Request => "request".into(),
         }
     }
     pub fn instructions(&self) -> String {
@@ -72,6 +75,7 @@ impl Lens {
             Lens::History => "the git history of what the question touches. Read mainly `git log`, `git log -p` and `git blame`; cite the commands.".into(),
             Lens::Docs => "the project's documentation (README, docs, comments). Read mainly those; cite path:line with a quote.".into(),
             Lens::Charter => "the mission's charter, criteria and decision log in your turn context, and the files they name. Read mainly those; cite what you checked.".into(),
+            Lens::Request => "what the user asked for, below, and the files it is about. Judge which option serves it best; cite what you checked.".into(),
         }
     }
 }
@@ -117,7 +121,8 @@ fn has_docs(cwd: &Path) -> bool {
 }
 
 /// The lenses this question supports, in assignment order (adviser i gets
-/// lens i modulo their count). The charter is always one.
+/// lens i modulo their count). The charter is always one, or
+/// in an ordinary session the request.
 pub fn lenses(q: &PendingQuestion, cwd: &Path) -> Vec<Lens> {
     let mut out = Vec::new();
     let paths = named_paths(q, cwd);
@@ -133,7 +138,7 @@ pub fn lenses(q: &PendingQuestion, cwd: &Path) -> Vec<Lens> {
     if has_docs(cwd) {
         out.push(Lens::Docs);
     }
-    out.push(Lens::Charter);
+    out.push(if q.about.is_empty() { Lens::Charter } else { Lens::Request });
     out
 }
 
@@ -478,6 +483,28 @@ async fn recombine(ctx: &ToolContext, q: &PendingQuestion, votes: &[Vote], tied:
     let (_, answer) = crate::org::aggregate::pick_consistent(ctx, &task, &population, &model).await?;
     let choice = parse_vote(q, "", &answer).choice;
     tied.contains(&choice).then_some(choice)
+}
+
+/// What independent read-only advisers would try next on a mission that
+/// stopped short of its goal, each reading a different part of the evidence.
+pub async fn other_ways(ctx: &ToolContext, goal: &str, open: &[String], why: &str) -> Vec<String> {
+    let n = ctx.runtime.loaded.settings.missions.collective();
+    let about = PendingQuestion { question: goal.to_string(), ..Default::default() };
+    let lenses = lenses(&about, &ctx.cwd);
+    let models = crate::org::dispatch::models_for(ctx, track::role::ADVISER, n, &[]);
+    let open: String = open.iter().map(|l| format!("\n- {l}")).collect();
+    let prompts = (0..n)
+        .map(|i| {
+            format!(
+                "You are adviser {} of {n} for an autonomous mission that keeps stopping short of its goal. Advisers work independently and never see each other's answers.\n\nThe goal: {goal}\nStill open:{open}\nThe last try ended because {why}.\n\nLook at the real state yourself, briefly. Change nothing.\nYour lens: {}\n\nThen name one way to finish what is open that has not been tried here: what stands in the way, why this gets past it, and its first step. If a simpler reading of the goal already meets it, say that. At most 6 lines.",
+                i + 1,
+                lenses[i % lenses.len()].instructions()
+            )
+        })
+        .collect();
+    let replies = crate::org::dispatch::run_many(ctx, "Adviser", prompts, 12, &models, false).await;
+    let said = replies.iter().map(|r| r.trim()).filter(|r| !r.is_empty() && !r.starts_with("could not run:"));
+    said.enumerate().map(|(i, r)| format!("{}. {}", i + 1, crate::tools::truncate_text(r, 1_500))).collect()
 }
 
 /// The human answered a question the collective had decided: confirm or

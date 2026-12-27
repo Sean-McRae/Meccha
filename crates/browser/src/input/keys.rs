@@ -4,7 +4,7 @@
 
 use super::super::cdp::CdpClient;
 use super::super::traits::{ActionCtx, ActionError, ActionResult};
-use super::focus::{key_landing_report, key_session};
+use super::focus::{key_landing_report, key_session, KeySession};
 use super::mouse::{combined_mods, mod_bit, mod_names, modifiers_sum};
 use super::num::PyNum;
 use super::state::{held_mods, set_held_mods};
@@ -321,15 +321,26 @@ pub async fn space_from_last_release(code: &str, min_gap_s: f64) {
     }
 }
 
-/// One of the page's own frames
-/// plus 6 ms, within [20 ms, 40 ms]; 40 ms when the frame rate is unknown
-/// (`None` or 0).
-pub fn adaptive_hold_s(frame_interval_s: Option<f64>) -> f64 {
-    match frame_interval_s {
-        // f64::max/min skip a NaN operand, as Python's first-wins max/min do here.
-        Some(fi) if fi != 0.0 => KEY_HOLD_DEFAULT_S.min(KEY_HOLD_MIN_S.max(fi + 0.006)),
-        _ => KEY_HOLD_DEFAULT_S,
-    }
+/// Presses closer together than this wait for a frame between them.
+const RECENT: Duration = Duration::from_secs(2);
+
+/// When each key (by DOM code) last went down.
+static KEY_DOWN_AT: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
+
+fn recently(when: &Mutex<HashMap<String, Instant>>, code: &str) -> bool {
+    when.lock().unwrap().get(code).is_some_and(|t| t.elapsed() < RECENT)
+}
+
+/// [`space_from_last_release`], and at least until the page has drawn a frame
+/// with the key up: without one, a page that looks once per frame sees two
+/// quick presses as one.
+async fn apart_from_last_release(ks: &KeySession, code: &str, min_gap_s: f64) {
+    let frame = async {
+        if recently(&KEY_RELEASED_AT, code) {
+            ks.drawn().await;
+        }
+    };
+    tokio::join!(space_from_last_release(code, min_gap_s), frame);
 }
 
 // ---------------------------------------------------------------------------
@@ -359,9 +370,10 @@ async fn key_event_send(cdp: &CdpClient, sid: &str, p: &Map<String, Value>) -> R
 
 /// One key or chord. The landing report is read before
 /// the keyDown (focus at dispatch decides where the key lands); the same key
-/// stays released for `release_ms` since its last release; the key is held
-/// for one page frame plus margin (`adaptive_hold_s`) or `hold_ms`, counted
-/// as stealth delay; the frame is refocused before the keyUp. With
+/// stays released for `release_ms` since its last release and until a frame
+/// was drawn; the key is held for 40 ms and until the page drew a frame, or
+/// for `hold_ms`,
+/// counted as stealth delay; the frame is refocused before the keyUp. With
 /// `MECCHA_BROWSER_KEY_TIMING=1` the report carries per-phase timings.
 #[allow(clippy::too_many_arguments)]
 pub async fn key_press(
@@ -384,7 +396,7 @@ pub async fn key_press(
     let gap = ms_param(release_ms);
     let timing = std::env::var("MECCHA_BROWSER_KEY_TIMING").is_ok_and(|v| v == "1");
     let mut marks: Vec<(&str, Instant)> = vec![("start", Instant::now())];
-    space_from_last_release(&spec.code, gap).await;
+    apart_from_last_release(&ks, &spec.code, gap).await;
     marks.push(("gap", Instant::now()));
     // Deliberate fix (not in the contract, whose rule is "before EVERY down and up"
     // but whose gap wait came after the refocus): a thief that took the
@@ -395,12 +407,19 @@ pub async fn key_press(
     key_event_send(&ks.cdp, &ks.session_id, &params).await?;
     marks.push(("down", Instant::now()));
     let hold = match hold_ms {
-        None => adaptive_hold_s(ctx.frames.as_ref().and_then(|f| f.frame_interval_s())),
+        None => KEY_HOLD_DEFAULT_S,
         Some(h) => ms_param(h),
     };
     if hold != 0.0 {
-        tokio::time::sleep(Duration::from_secs_f64(hold)).await;
-        report_stealth_delay(hold);
+        let went_down = Instant::now();
+        let frame = async {
+            // An asked-for hold is kept as asked.
+            if hold_ms.is_none() {
+                ks.drawn().await;
+            }
+        };
+        tokio::join!(tokio::time::sleep(Duration::from_secs_f64(hold)), frame);
+        report_stealth_delay(went_down.elapsed().as_secs_f64());
     }
     marks.push(("hold", Instant::now()));
     ks.refocus().await?;
@@ -486,13 +505,13 @@ pub async fn key_hold(
     let key_name = dom_key(key, &spec.code, spec.text.as_deref());
     let mods = combined_mods(ctx, None)?;
     let mut params = key_event("keyDown", &key_name, &spec, mods);
-    space_from_last_release(&spec.code, 0.02).await;
+    apart_from_last_release(&ks, &spec.code, 0.02).await;
     ks.refocus().await?;
     let report = key_landing_report(&ks.cdp, &ks.session_id, &ks.where_).await;
     key_event_send(&ks.cdp, &ks.session_id, &params).await?;
     let h = hold.f();
     if h > 0.0 && h.is_finite() {
-        tokio::time::sleep(Duration::from_secs_f64(h)).await;
+        tokio::join!(tokio::time::sleep(Duration::from_secs_f64(h)), ks.drawn());
     }
     report_stealth_delay(h);
     ks.refocus().await?;
@@ -533,6 +552,7 @@ pub async fn key_down(
         params.insert("text".into(), json!(t));
     }
     key_event_send(&ks.cdp, &ks.session_id, &params).await?;
+    KEY_DOWN_AT.lock().unwrap().insert(spec.code.clone(), Instant::now());
     Ok(held_report(key, new_held))
 }
 
@@ -550,6 +570,9 @@ pub async fn key_up(
     let held = held_mods(ctx);
     let own_bit = mod_bit(&key.to_lowercase()).unwrap_or(0);
     let params = key_event("keyUp", &key_name, &spec, held);
+    if recently(&KEY_DOWN_AT, &spec.code) {
+        ks.drawn().await;
+    }
     key_event_send(&ks.cdp, &ks.session_id, &params).await?;
     mark_released(&spec.code);
     let new_held = held & !own_bit;
@@ -621,14 +644,5 @@ mod tests {
         assert_eq!(&v[..3], &["alt", "arrowdown", "arrowleft"]);
         assert_eq!(&v[20..24], &["f1", "f10", "f11", "f12"]);
         assert_eq!(*v.last().unwrap(), "tab");
-    }
-
-    #[test]
-    fn adaptive_hold() {
-        assert_eq!(adaptive_hold_s(None), 0.040);
-        assert_eq!(adaptive_hold_s(Some(0.0)), 0.040);
-        assert!((adaptive_hold_s(Some(1.0 / 60.0)) - (1.0 / 60.0 + 0.006)).abs() < 1e-12);
-        assert_eq!(adaptive_hold_s(Some(0.001)), 0.020);
-        assert_eq!(adaptive_hold_s(Some(0.1)), 0.040);
     }
 }

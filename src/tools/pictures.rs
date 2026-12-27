@@ -23,7 +23,7 @@ const FIND: Duration = Duration::from_secs(6);
 const GET: Duration = Duration::from_secs(7);
 const MAX_PICTURE: usize = 12 << 20;
 
-fn allowed(ctx: &ToolContext, url: &str) -> bool {
+pub(crate) fn allowed(ctx: &ToolContext, url: &str) -> bool {
     crate::security::egress::check_literal(url).is_ok() && matches!(ctx.permissions.check("WebFetch", &json!({"url": url})), Decision::Allow)
 }
 
@@ -75,6 +75,8 @@ async fn offers(client: &reqwest::Client, page: &str, query: &str, with_library:
             Ok(base) => vec![pictures::of_page(&String::from_utf8_lossy(&bytes), &base, query)],
             Err(_) => Vec::new(),
         },
+        // A wiki asked for pictures on a subject answers with their facts.
+        Some((kind, bytes)) if kind.contains("json") => vec![pictures::of_wiki(&String::from_utf8_lossy(&bytes), query)],
         Some((kind, _)) if kind.starts_with("image/") => vec![vec![Picture { url: page.to_string(), shown: page.to_string(), page: page.to_string(), about: String::new(), kind: String::new(), score: 1.0 }]],
         _ => Vec::new(),
     }
@@ -174,7 +176,7 @@ pub async fn gather(ctx: &ToolContext, query: &str, pages: &[String]) -> ToolOut
         Ok(dir) => dir,
         Err(e) => return ToolOutcome::err(format!("Cannot save the pictures: {e}")),
     };
-    let mut out = format!("{} pictures, numbered as on the attached sheet and saved as they are on the web in {}:\n", got.len(), dir.display());
+    let mut out = format!("{} pictures, numbered as on the attached sheet and saved as they are on the web in {}:\n", got.len(), meccha_sys::path::shown(&dir));
     let mut read = Vec::new();
     for (i, g) in got.iter().enumerate() {
         let name = format!("{:02}-{}", i + 1, g.name);
@@ -192,12 +194,10 @@ pub async fn gather(ctx: &ToolContext, query: &str, pages: &[String]) -> ToolOut
     ctx.state.read_files.lock().unwrap().extend(read);
     out.push_str("The ones that show the real thing are your references: Read one closely, Compare measures it exactly, and Compare with several of them as reference tells whether your own piece belongs with them; Paint with trace opens one as a scene you can build from. WebSearch or WebFetch with pictures on a better page finds more of one kind.");
     let sheet = pictures::sheet(&got.iter().map(|g| g.img.clone()).collect::<Vec<_>>());
-    let image = sheet.map(|png| {
-        let side = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap_or_default());
-        let (width, height) = (side(16), side(20));
+    let image = sheet.and_then(|png| {
         let path = dir.join("sheet.png");
         let _ = std::fs::write(&path, &png);
-        crate::provider::Block::Image { media_type: "image/png".into(), data: super::fs_tools::base64(&png), source: path.display().to_string(), width, height }
+        super::paint::attach(png, meccha_sys::path::shown(&path))
     });
     ToolOutcome { output: out, is_error: false, image }
 }

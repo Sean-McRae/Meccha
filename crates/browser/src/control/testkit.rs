@@ -127,6 +127,10 @@ pub async fn act(d: &Daemon, client: Option<&str>, action: &str, params: Value) 
 
 /// Processes whose command line contains `needle` (not zombies).
 pub fn processes_with(needle: &str) -> Vec<u32> {
+    #[cfg(windows)]
+    return meccha_sys::proc::started_as(needle).into_iter().map(|pid| pid as u32).collect();
+    #[cfg(not(windows))]
+    {
     let mut out = Vec::new();
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return out;
@@ -146,4 +150,5 @@ pub fn processes_with(needle: &str) -> Vec<u32> {
         }
     }
     out
+    }
 }

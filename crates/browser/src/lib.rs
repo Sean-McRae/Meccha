@@ -12,7 +12,7 @@
 //!   │
 //! dom · actions · input · capture · stream
 //! net, pages        coupled only through traits.rs:
-//!                         IndexSource, FrameSource, ActDispatch, Action
+//!                         IndexSource, ActDispatch, Action
 //!   │
 //! daemon_state ── `S`, the four locks, per-package state (`ext`)
 //! pyfmt ───────── Python repr/round/json.dumps semantics for wire text
@@ -74,12 +74,14 @@
 // The core.
 pub mod cdp;
 pub mod host;
+pub mod kept;
 pub mod cft;
 pub mod cursor;
 pub mod daemon_state;
 pub mod dispatch;
 pub mod error;
 pub mod extensions;
+pub mod graphics;
 pub mod launch;
 pub mod pyfmt;
 pub mod session;
@@ -106,6 +108,6 @@ pub use session::{
 pub use daemon_state::DaemonState;
 pub use dispatch::{Request, Response, Router};
 pub use traits::{
-    ActDispatch, Action, ActionCtx, ActionError, ActionResult, EnhancedNode, FrameSource, IndexSource,
+    ActDispatch, Action, ActionCtx, ActionError, ActionResult, EnhancedNode, IndexSource,
     ParamKind, ParamSpec, SyntheticEntry,
 };

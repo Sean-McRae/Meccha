@@ -218,9 +218,10 @@ pub struct ProviderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f32>,
     /// Explicit prompt-cache breakpoints (Anthropic `cache_control` on the
-    /// tools, the system prompt and the newest message). Unset: on for
-    /// api.anthropic.com, off for other servers, which reuse the longest
-    /// common prefix on their own and may reject fields they do not know.
+    /// tools, the system prompt and the newest messages). Unset: sent to
+    /// every server that speaks the Anthropic protocol, whatever its address
+    /// (a gateway passes them on, one that caches by itself ignores them),
+    /// and left out where a server refuses the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache: Option<bool>,
     /// Reasoning effort for the session: off | low | medium | high | max,
@@ -304,7 +305,14 @@ impl ProviderConfig {
 
     /// Whether Anthropic-protocol requests carry `cache_control` breakpoints.
     pub fn prompt_cache(&self) -> bool {
-        self.prompt_cache.unwrap_or_else(|| self.protocol == Protocol::Anthropic && self.is_first_party())
+        self.prompt_cache.unwrap_or(self.protocol == Protocol::Anthropic)
+    }
+
+    /// Whether what Meccha adds to a tool result may stand beside it as a
+    /// block of its own. Other servers render messages through a template
+    /// that may take it for a new question.
+    pub fn context_stands_apart(&self) -> bool {
+        self.prompt_cache.unwrap_or_else(|| self.is_first_party())
     }
 
     /// (temperature, top_p) to send when a request doesn't set its own.
@@ -453,8 +461,8 @@ pub struct AppConfigFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon: Option<serde_json::Value>,
     /// Native browser settings (`crate::browser::LaunchConfig::from_sources`:
-    /// chrome_path, headless, profile_dir, data_dir, extra_args, ...), kept as
-    /// raw JSON. The `MECCHA_BROWSER_*` environment variables win over it.
+    /// chrome_path, headless, profile_dir, data_dir, extra_args, ..., and
+    /// keep_logins), kept as raw JSON. The `MECCHA_BROWSER_*` environment variables win over it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<serde_json::Value>,
     /// Prompt polish (`crate::polish::PolishSettings`): a mode string or an
@@ -465,10 +473,14 @@ pub struct AppConfigFile {
     /// (`crate::first_look`); on unless set to false.
     #[serde(rename = "lookFirst", default, skip_serializing_if = "Option::is_none")]
     pub look_first: Option<bool>,
-    /// Hold a finish against what was seen to happen (`crate::witness`); on
-    /// unless set to false.
-    #[serde(rename = "finishCheck", default, skip_serializing_if = "Option::is_none")]
-    pub finish_check: Option<bool>,
+    /// Have the model pick out what the person wants kept to for as long as
+    /// the work goes on (`crate::rules`); on unless set to false.
+    #[serde(rename = "standingRules", default, skip_serializing_if = "Option::is_none")]
+    pub standing_rules: Option<bool>,
+    /// A setting of version 0.15 and before. It does nothing any more, is no
+    /// mistake in the file, and goes with the next change of it.
+    #[serde(rename = "finishCheck", default, skip_serializing)]
+    pub finish_check: Option<serde_json::Value>,
     /// Voice (`crate::dictate::Settings`: on, microphone, language, send,
     /// animation), kept as raw JSON. Only ever read from this file, never
     /// from a project's settings.
@@ -568,8 +580,7 @@ pub fn update_app_config_at(path: &Path, change: impl FnOnce(&mut AppConfigFile)
 }
 
 /// An exclusive lock for changing the file at `path`, held until it drops.
-fn lock_beside(path: &Path) -> Result<std::fs::File> {
-    use std::os::unix::io::AsRawFd as _;
+pub(crate) fn lock_beside(path: &Path) -> Result<std::fs::File> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config.json");
@@ -579,10 +590,8 @@ fn lock_beside(path: &Path) -> Result<std::fs::File> {
         .write(true)
         .open(dir.join(format!(".{name}.lock")))
         .with_context(|| format!("locking {}", path.display()))?;
-    // SAFETY: flock on a descriptor we own; released when `lock` drops.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(std::io::Error::last_os_error()).with_context(|| format!("locking {}", path.display()));
-    }
+    // Released when `lock` drops.
+    meccha_sys::fs::lock(&lock).with_context(|| format!("locking {}", path.display()))?;
     Ok(lock)
 }
 
@@ -614,7 +623,7 @@ pub fn set_json_key(root: &mut serde_json::Value, path: &[&str], value: Option<s
 pub fn update_user_settings(config_dir: &Path, key: &[&str], value: Option<serde_json::Value>) -> Result<()> {
     let path = config_dir.join("settings.json");
     // A link (into a folder of dotfiles) stays one.
-    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    let path = meccha_sys::path::canonicalize(&path).unwrap_or(path);
     let _lock = lock_beside(&path)?;
     let mut settings = match std::fs::read_to_string(&path) {
         Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text).with_context(|| format!("{} is not valid JSON, so it was left unchanged", path.display()))?,
@@ -807,10 +816,10 @@ pub fn normalize_path(path: &Path) -> PathBuf {
 pub fn resolve_user_path(raw: &str, cwd: &Path) -> PathBuf {
     let expanded = if raw == "~" {
         home_dir()
-    } else if let Some(rest) = raw.strip_prefix("~/") {
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\").filter(|_| cfg!(windows))) {
         home_dir().join(rest)
     } else {
-        let p = PathBuf::from(raw);
+        let p = meccha_sys::path::native(raw);
         if p.is_absolute() {
             p
         } else {
@@ -822,7 +831,7 @@ pub fn resolve_user_path(raw: &str, cwd: &Path) -> PathBuf {
     // checks. A new file is resolved the same way, through every symlink on
     // its way, dangling ones included (V5: `link/new_file` with `link ->
     // ../outside` is a write outside the workspace).
-    std::fs::canonicalize(&normalized).unwrap_or_else(|_| crate::security::paths::resolve_real(&normalized))
+    meccha_sys::path::canonicalize(&normalized).unwrap_or_else(|_| crate::security::paths::resolve_real(&normalized))
 }
 
 #[cfg(test)]
@@ -849,7 +858,7 @@ mod tests {
     fn keys_that_do_nothing_are_named_and_kept_when_the_file_is_saved() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        std::fs::write(&path, r#"{"base_url": "http://localhost:1", "api_key_env": "K", "themee": "dark", "theme": "light"}"#).unwrap();
+        std::fs::write(&path, r#"{"base_url": "http://localhost:1", "api_key_env": "K", "themee": "dark", "finishCheck": true, "theme": "light"}"#).unwrap();
         let config = load_app_config_at(&path).unwrap();
         let problems = config.problems();
         assert_eq!(problems.len(), 3, "{problems:?}");

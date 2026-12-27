@@ -159,7 +159,7 @@ pub fn run(cwd: &Path, limits: &Limits, now: DateTime<Utc>) -> Upkeep {
     if !root.is_dir() {
         return out;
     }
-    let mut marker: Marker = super::read(&root.join(MARKER)).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let mut marker: Marker = super::read(&super::own::books(&root).join(MARKER)).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let states = notes::note_states(&root, Scope::Project);
     let index = super::read(&root.join("INDEX.md")).unwrap_or_default();
     let used = usage::load(&root);
@@ -254,7 +254,7 @@ pub fn run(cwd: &Path, limits: &Limits, now: DateTime<Utc>) -> Upkeep {
 
     out.mapped_files = super::codemap::scan(cwd).len();
     if let Ok(text) = serde_json::to_string_pretty(&marker) {
-        let _ = super::write_atomic(&root.join(MARKER), &text);
+        let _ = super::write_atomic(&super::own::books(&root).join(MARKER), &text);
     }
     if !out.is_empty() {
         let mut event = Event::new("maintenance", out.summary());

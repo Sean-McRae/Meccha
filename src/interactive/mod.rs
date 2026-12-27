@@ -44,6 +44,7 @@ mod inbox_page;
 mod mission_page;
 pub(crate) mod overlay;
 pub(crate) mod voice_ui;
+pub(crate) mod browser_ui;
 mod org;
 mod supervise;
 pub(crate) use supervise::{attend_live as supervise_attend_live, peek_answer as supervise_peek_answer, peek_decide as supervise_peek_decide};
@@ -57,6 +58,7 @@ pub(crate) fn diff_since(cwd: &std::path::Path, base: &str) -> std::result::Resu
 mod polish_ui;
 pub use prompter::InteractivePrompter;
 pub(crate) use prompter::markdown_preview;
+pub(crate) use views::{expand_command_body, pluralize};
 use commands::*;
 use look_ui::*;
 use provider_setup::*;
@@ -79,6 +81,7 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
         }
         write_out("\n");
     }
+    settle(agent).await;
     let (tx, rx) = unbounded_channel();
     let opts = RenderOptions {
         format: OutputFormat::Text,
@@ -162,8 +165,18 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
 }
 
 
+/// A turn of instructions that stand for `line`, the command the person
+/// typed (empty when Meccha starts it by itself).
+pub(crate) async fn run_command_turn(agent: &mut Agent, line: &str, prompt: &str, verbose: bool, color: bool) -> bool {
+    agent.typed = Some(line.trim().to_string());
+    let interrupted = run_one_interactive_turn(agent, prompt, verbose, color).await;
+    agent.typed = None;
+    interrupted
+}
+
 pub(crate) async fn run_one_interactive_turn_with(
     agent: &mut Agent,
+    line: &str,
     prompt: &str,
     allowed_tools: Option<Vec<String>>,
     model: Option<String>,
@@ -178,7 +191,7 @@ pub(crate) async fn run_one_interactive_turn_with(
     if let Some(model) = model {
         agent.model = agent.runtime.model_for(Some(&model));
     }
-    let _ = run_one_interactive_turn(agent, prompt, verbose, color).await;
+    run_command_turn(agent, line, prompt, verbose, color).await;
     agent.allowed_tools = previous_tools;
     agent.model = previous_model;
 }
@@ -398,6 +411,76 @@ fn context_note(agent: &Agent) -> Option<(String, &'static str)> {
     Some((format!("Context left until auto-compact: {left}%"), hex))
 }
 
+/// Commands that set Meccha up, or only say how it stands. They need no end
+/// of the turn: a running one makes room for them between two steps, and at
+/// once while it waits for a server that does not answer.
+pub(crate) fn sets_up(line: &str) -> bool {
+    const SETUP: &[&str] = &["provider", "model", "config", "permissions", "appearance", "status", "context", "cost"];
+    crate::input::names_command(line) && SETUP.contains(&own_or_builtin(line).as_str())
+}
+
+/// Of those, the ones that change who answers: a call that has brought
+/// nothing yet is dropped for them.
+pub(crate) fn changes_server(line: &str) -> bool {
+    crate::input::names_command(line) && matches!(own_or_builtin(line).as_str(), "provider" | "model")
+}
+
+/// The command `line` calls, by its own name; empty for one of the user's.
+fn own_or_builtin(line: &str) -> String {
+    let name = line.trim_start_matches('/').split_whitespace().next().unwrap_or("");
+    let command = canonical_command(name);
+    let theirs = complete::published().iter().any(|e| e.command_plain() == name && !complete::command_exists(e.command()));
+    if theirs { String::new() } else { command }
+}
+
+/// Run a line that [`sets_up`] in the middle of a turn, between two calls.
+pub(crate) fn set_up_now(agent: &mut Agent, line: &str) {
+    let color = crate::panel::color();
+    write_out(&format!("\n{}", user_echo(line, theme::glyph::USER, theme::MUTED, color)));
+    let verbose = agent.runtime.verbose;
+    let done = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(handle_slash(agent, line, color, verbose)));
+    if let Err(err) = done {
+        out_failure(&err, color);
+    }
+    publish_mode(agent);
+}
+
+/// The first prompt waits for what the server says about itself: which
+/// window, tools and prompt the session gets. Mostly that is long there.
+async fn settle(agent: &mut Agent) {
+    let Some(opening) = &agent.opening else { return };
+    if !opening.is_answered() {
+        let answered = opening.answered();
+        let host = url_host(&agent.runtime.provider.config.base_url);
+        let changed = async {
+            tokio::select! {
+                _ = answered => {}
+                _ = crate::input::command_waits(changes_server) => {}
+            }
+        };
+        while_working(changed, Working::new(&format!("Asking {host} what it offers"), "esc to go on without"), |_| {}).await;
+    }
+    agent.settle();
+}
+
+/// Say it under the open prompt when the server is not there. A turn that
+/// has begun says it itself.
+fn tell_unreachable(agent: &Agent, color: bool) {
+    let Some(answered) = agent.opening.as_ref().map(|o| o.answered()) else { return };
+    let (reach, model) = (agent.runtime.provider.reach.clone(), agent.model.clone());
+    tokio::spawn(async move {
+        answered.await;
+        let Some(trouble) = reach.shut(&model) else { return };
+        let row = format!("{} {}", theme::paint_hex(theme::WARNING, theme::glyph::WARN, color), theme::paint_hex(theme::MUTED, &format!("{} · start it, or /provider for another", trouble.retry.reason), color));
+        for _ in 0..50 {
+            if crate::input::turn_running() || crate::composer::say(&format!("  {row}")) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    });
+}
+
 /// The interactive session between turns.
 struct Repl {
     agent: Agent,
@@ -451,6 +534,7 @@ pub async fn run_repl(agent: Agent, verbose: bool, color: bool, mut initial: Opt
     let saved = &agent.runtime.app_config;
     theme::open_session(saved);
     crate::dictate::configure(saved);
+    crate::tools::browser::keep_logins(saved.browser.as_ref());
     if color && theme::active_canvas().is_some() {
         theme::clear_screen(color);
     }
@@ -469,6 +553,7 @@ pub async fn run_repl(agent: Agent, verbose: bool, color: bool, mut initial: Opt
         write_out(&text);
         fox.printed(&text);
     }
+    tell_unreachable(&agent, color);
     let mut repl = Repl {
         agent,
         verbose,
@@ -507,6 +592,7 @@ pub async fn run_repl(agent: Agent, verbose: bool, color: bool, mut initial: Opt
             write_out(&format!("Hook warning: {warning}\n"));
         }
     }
+    crate::tools::browser::close().await;
     // Say how to come back: sessions persist, which a new user can't know.
     crate::input::set_exit_note(None);
     agent.save_unsaved();
@@ -750,8 +836,9 @@ impl Repl {
         }
         // Translate it into a clear prompt (`crate::polish`). What was typed
         // while Meccha worked goes out as typed.
+        settle(&mut self.agent).await;
         let decision = if typed {
-            polish_prompt(&self.agent, line, self.polish_edit.take(), color).await
+            polish_prompt(&self.agent, line, self.polish_edit.take().is_some(), color).await
         } else {
             self.agent.state.review.pause().await;
             PolishDecision::Send { prompt: expanded.clone(), original: None }
@@ -844,7 +931,7 @@ fn remember(agent: &mut Agent, lesson: &str, echo: bool, color: bool) {
                 &[format!(
                     "{} {}",
                     theme::paint_hex(theme::TEXT, "Remembered", color),
-                    theme::paint_hex(theme::MUTED, "· saved to .meccha/memory/notes/feedback.md", color)
+                    theme::paint_hex(theme::MUTED, "· kept for this folder · /memory shows it", color)
                 )],
                 color,
             ));
@@ -872,9 +959,7 @@ async fn run_shell(agent: &mut Agent, command: &str, echo: bool, color: bool) {
         return;
     }
     let ctx = agent.tool_context();
-    let child = tokio::process::Command::new("bash")
-        .arg("-lc")
-        .arg(command)
+    let child = tokio::process::Command::from(meccha_sys::shell::command(&meccha_sys::shell::run(command)))
         .current_dir(&ctx.cwd)
         .env("MECCHA", "1")
         .env("MECCHA_SESSION_ID", &ctx.session_id)
@@ -886,7 +971,7 @@ async fn run_shell(agent: &mut Agent, command: &str, echo: bool, color: bool) {
     let child = match child {
         Ok(child) => child,
         Err(err) => {
-            write_out(&result_block(&[theme::paint_hex(theme::ERROR, &format!("Could not start bash: {err}"), color)], color));
+            write_out(&result_block(&[theme::paint_hex(theme::ERROR, &format!("Could not start {}: {err}", meccha_sys::shell::name()), color)], color));
             return;
         }
     };
@@ -903,8 +988,8 @@ async fn run_shell(agent: &mut Agent, command: &str, echo: bool, color: bool) {
             return;
         }
     };
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let stdout = meccha_sys::term::decode(&output.stdout);
+    let stderr = meccha_sys::term::decode(&output.stderr);
     let saved = if stdout.len() + stderr.len() > SHELL_SAVE_CHARS {
         save_shell_output(&ctx.session_dir, &ctx.cwd, command, &stdout, &stderr)
     } else {

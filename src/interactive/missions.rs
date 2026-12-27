@@ -141,14 +141,14 @@ pub(crate) async fn mission_command(agent: &mut Agent, args: &str, verbose: bool
         "resume" => match agent.apply_control(&None, Control::Resume) {
             None if agent.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.status == "active") => {
                 out_ok("Mission resumed", color);
-                run_one_interactive_turn(agent, "<mission_resume>\nThe user resumed the mission. Continue from the ledger: re-read it, check the workspace, then take the next step.\n</mission_resume>", verbose, color).await;
+                run_command_turn(agent, "", "<mission_resume>\nThe user resumed the mission. Continue from the ledger: re-read it, check the workspace, then take the next step.\n</mission_resume>", verbose, color).await;
             }
             _ => out_note("The mission is not paused", color),
         },
         "tighten" => {
             agent.apply_control(&None, Control::Tighten);
             out_ok_hint("Tightening", "Meccha finishes what is in flight, then writes the final report", color);
-            run_one_interactive_turn(agent, "<mission_tighten>\nThe user asked to tighten the mission: finish what is in flight, start nothing new, record the evidence you have, then end your turn. Meccha writes the final report.\n</mission_tighten>", verbose, color).await;
+            run_command_turn(agent, "", "<mission_tighten>\nThe user asked to tighten the mission: finish what is in flight, start nothing new, record the evidence you have, then end your turn. Meccha writes the final report.\n</mission_tighten>", verbose, color).await;
         }
         "stop" => match agent.apply_control(&None, Control::Stop) {
             Some(report) => {

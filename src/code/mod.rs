@@ -34,6 +34,7 @@ pub mod symbol_edit;
 pub mod test_impact;
 pub mod transport;
 
+use meccha_sys::proc::SpawnGroup as _;
 use crate::tools::ToolContext;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -367,33 +368,9 @@ pub fn find_executable(name: &str) -> Option<PathBuf> {
     if direct.components().count() > 1 {
         return direct.is_file().then(|| direct.to_path_buf());
     }
-    let exts: Vec<String> = if cfg!(windows) {
-        std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT".into()).split(';').map(|e| e.to_ascii_lowercase()).collect()
-    } else {
-        vec![String::new()]
-    };
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        for ext in &exts {
-            let candidate = dir.join(format!("{name}{ext}"));
-            if candidate.is_file() && is_executable(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    meccha_sys::path::find_program(name)
 }
 
-#[cfg(unix)]
-fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_executable(_path: &Path) -> bool {
-    true
-}
 
 /// Run a program to completion with a deadline, its stdin fed from
 /// `input`. Returns (exit code, stdout, stderr); `None` when it could not
@@ -421,9 +398,7 @@ pub async fn run_program_env(program: &Path, args: &[String], cwd: &Path, input:
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    let mut child = cmd.spawn().map_err(|e| RunError::NotStarted(e.to_string()))?;
+    let mut child = cmd.spawn_group().map_err(|e| RunError::NotStarted(e.to_string()))?;
     let pid = child.id();
     if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
         let text = text.to_string();
@@ -436,15 +411,9 @@ pub async fn run_program_env(program: &Path, args: &[String], cwd: &Path, input:
         Ok(Ok(out)) => Ok((out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())),
         Ok(Err(err)) => Err(RunError::NotStarted(err.to_string())),
         Err(_) => {
-            #[cfg(unix)]
             if let Some(pid) = pid {
-                // SAFETY: plain syscall on the child's own process group.
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGKILL);
-                }
+                meccha_sys::proc::kill_group(pid as i32);
             }
-            #[cfg(not(unix))]
-            let _ = pid;
             Err(RunError::TimedOut)
         }
     }
@@ -566,7 +535,7 @@ mod tests {
     async fn protected_files_are_checked_before_and_while_code_tools_write() {
         use crate::permissions::{Decision, PermissionEngine};
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = meccha_sys::path::canonicalize(&dir.path()).unwrap();
         let engine = PermissionEngine::new(root.clone(), vec![], crate::config::PermissionMode::AcceptEdits, false, &Default::default(), &[], &[]);
         let decide = |tool: &str, input: Value| engine.check(tool, &input);
         assert!(matches!(decide("SymbolEdit", json!({"file_path": "src/a.rs", "symbol": "f", "action": "delete"})), Decision::Allow));
