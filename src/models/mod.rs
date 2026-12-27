@@ -484,6 +484,18 @@ impl Registry {
         self.learned.lock().unwrap().windows.get(model).copied()
     }
 
+    /// Twice the largest prompt plus reply the server was seen to read, for a
+    /// model whose window is only a fallback guess. The session uses it as a
+    /// floor, never above a window the server states.
+    pub fn proven_capacity(&self, model: &str) -> Option<usize> {
+        let resolved = self.resolve(model);
+        let learned = self.learned.lock().unwrap();
+        if learned.stated.get(model).is_some() || resolved.profile.limits.window_basis() != "fallback" {
+            return None;
+        }
+        learned.proven.get(model).copied()
+    }
+
     /// The server refused a prompt for its size: plan for `window` from now
     /// on. Returns whether that changed anything.
     pub fn learn_window(&self, model: &str, window: usize) -> bool {

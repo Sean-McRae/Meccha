@@ -2,6 +2,12 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.19.4 (2026-12-27)
+
+### Fixes
+- A session with its own smaller context window (for example 8k on a small model) keeps that window. 0.19.3 could replace it with the 32k fallback guess once a server reply counted tokens. The raised window for a proved larger prompt now applies only where the session planned from the fallback guess, never over an explicit window or one the server states.
+- Reading a large file in a large window no longer stops at 50k characters: it uses up to 200k, as 0.19.3 intended, and `limit` can still show the whole file.
+
 ## v0.19.3 (2026-12-26)
 
 ### Speed

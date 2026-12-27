@@ -74,8 +74,9 @@ impl Runtime {
         }
         match models.learned_window(model) {
             Some(learned) => self.context_window.min(learned).max(1_024),
-            // A fallback guess grows when the server proves a larger prompt.
-            None => self.context_window.max(models.window(model)).max(1_024),
+            // A fallback guess grows when the server proves a larger prompt,
+            // never above an explicit smaller session window.
+            None => self.context_window.max(models.proven_capacity(model).unwrap_or(0)).max(1_024),
         }
     }
 

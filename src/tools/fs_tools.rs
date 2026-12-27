@@ -1635,7 +1635,7 @@ mod tests {
         let mut ctx = crate::tools::tests::test_context(dir.path());
         ctx.runtime = crate::tools::tests::test_runtime(dir.path(), "http://127.0.0.1:9", 1_000_000, 5);
         let usual = crate::tools::execute_tool(&ctx, "Read", &json!({"file_path": "wide.txt"})).await;
-        assert!(usual.output.len() < 50_000 && usual.output.contains("a `limit` shows more at once"), "{}", usual.output.len());
+        assert!(usual.output.len() < 220_000 && usual.output.contains("a `limit` shows more at once"), "{}", usual.output.len());
         let asked = crate::tools::execute_tool(&ctx, "Read", &json!({"file_path": "wide.txt", "limit": 3000})).await;
         assert!(asked.output.contains("  3000\t3000 www") && !asked.output.contains("[showing"), "{}", asked.output.len());
         // And the agent leaves it whole.
