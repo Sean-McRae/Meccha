@@ -144,18 +144,36 @@ pub fn system_and_tools(req: &crate::provider::ChatRequest, render: &Render) -> 
 /// system and tools first, then each message, as (hash, chars). A picture
 /// counts by its size in pixels, not by the length of its base64 text.
 pub fn prefix_units(body: &Value) -> Vec<(u64, usize)> {
-    let hash = |text: &str| u64::from_str_radix(&crate::models::probe::fnv1a(text), 16).unwrap_or(0);
-    let unit = |v: &Value| {
-        let text = v.to_string();
-        let (written, cost) = pictures(v);
-        (hash(&text), text.len() - written + cost)
-    };
-    let mut head = String::new();
-    head.push_str(&body.get("system").map(Value::to_string).unwrap_or_default());
-    head.push_str(&body.get("tools").map(Value::to_string).unwrap_or_default());
-    let mut units = vec![(hash(&head), head.len())];
+    // Hash each unit as it is serialized: the same FNV-1a over the same
+    // JSON text as before, without allocating a String per message.
+    struct Hashed {
+        fnv: crate::models::probe::Fnv1a,
+        len: usize,
+    }
+    impl std::io::Write for Hashed {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.fnv.update(buf);
+            self.len += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut head = Hashed { fnv: crate::models::probe::Fnv1a::new(), len: 0 };
+    for field in ["system", "tools"] {
+        if let Some(value) = body.get(field) {
+            let _ = serde_json::to_writer(&mut head, value);
+        }
+    }
+    let mut units = vec![(head.fnv.finish(), head.len)];
     if let Some(messages) = body.get("messages").and_then(Value::as_array) {
-        units.extend(messages.iter().map(unit));
+        units.extend(messages.iter().map(|v| {
+            let mut out = Hashed { fnv: crate::models::probe::Fnv1a::new(), len: 0 };
+            let _ = serde_json::to_writer(&mut out, v);
+            let (written, cost) = pictures(v);
+            (out.fnv.finish(), out.len - written + cost)
+        }));
     }
     units
 }

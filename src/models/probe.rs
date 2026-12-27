@@ -99,6 +99,53 @@ fn first_number(item: &Value, paths: &[&str]) -> Option<usize> {
     })
 }
 
+/// Keys that name a model's context window, wherever a server nests them.
+fn is_window_key(key: &str) -> bool {
+    let k = key.trim_start_matches('_').to_ascii_lowercase().replace(['-', ' '], "_");
+    matches!(
+        k.as_str(),
+        "context_window"
+            | "context_length"
+            | "max_context_length"
+            | "max_input_tokens"
+            | "max_context"
+            | "context_limit"
+            | "n_ctx"
+            | "ctx_size"
+            | "context_size"
+            | "num_ctx"
+            | "max_model_len"
+            | "max_seq_len"
+            | "max_seq_length"
+            | "seq_length"
+    )
+}
+
+/// Find a window-like number at any nesting depth (up to 3). Exclusion of
+/// trained windows and output limits keeps it to what the server enforces.
+fn named_window(item: &Value) -> Option<usize> {
+    fn walk(node: &Value, depth: usize) -> Option<usize> {
+        if depth > 3 {
+            return None;
+        }
+        match node {
+            Value::Object(map) => {
+                for (key, value) in map {
+                    if is_window_key(key) {
+                        if let Some(n) = as_usize(value).filter(|n| *n >= 1024) {
+                            return Some(n);
+                        }
+                    }
+                }
+                map.values().find_map(|v| walk(v, depth + 1))
+            }
+            Value::Array(items) => items.iter().find_map(|v| walk(v, depth + 1)),
+            _ => None,
+        }
+    }
+    walk(item, 0)
+}
+
 /// Fields that carry the window a server enforces, most direct first.
 /// vLLM's `max_model_len` is its launch ceiling, checked last.
 const SERVED_WINDOW_FIELDS: &[&str] = &[
@@ -174,7 +221,7 @@ pub fn parse_model_list(body: &Value, report: &mut ProbeReport) {
         report.models.push(ProbedModel {
             token_bytes: None,
             id: id.to_string(),
-            served_window: first_number(item, SERVED_WINDOW_FIELDS),
+            served_window: first_number(item, SERVED_WINDOW_FIELDS).or_else(|| named_window(item)),
             trained_window: first_number(item, TRAINED_WINDOW_FIELDS),
             max_output: first_number(item, MAX_OUTPUT_FIELDS).map(|n| n.min(u32::MAX as usize) as u32),
             supported_parameters: strings("supported_parameters"),
@@ -185,12 +232,59 @@ pub fn parse_model_list(body: &Value, report: &mut ProbeReport) {
 }
 
 pub fn fnv1a(text: &str) -> String {
+    format!("{:016x}", fnv1a_u64(text.as_bytes()))
+}
+
+pub fn fnv1a_u64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in text.as_bytes() {
+    for byte in bytes {
         hash ^= *byte as u64;
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    format!("{hash:016x}")
+    hash
+}
+
+/// FNV-1a fed incrementally: the same hash as [`fnv1a_u64`] over the
+/// concatenated bytes, without building the bytes in memory first.
+#[derive(Clone, Copy)]
+pub struct Fnv1a {
+    hash: u64,
+}
+
+impl Fnv1a {
+    pub fn new() -> Self {
+        Self { hash: 0xcbf2_9ce4_8422_2325 }
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        let mut hash = self.hash;
+        for byte in bytes {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.hash = hash;
+    }
+
+    pub fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+impl Default for Fnv1a {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::io::Write for Fnv1a {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// llama.cpp's `/props`.
@@ -295,7 +389,10 @@ impl ProbeReport {
             .filter(|_| same && self.model_entry(model).is_none_or(|e| e.served_window.is_none()))
             .or(self.props.as_ref().and_then(|p| p.n_ctx))
             .or(self.model_entry(model).and_then(|e| e.served_window))
-            .or(self.server_window.filter(|_| self.models.len() <= 1))
+            .or(self.server_window.filter(|_| {
+                self.models.len() <= 1
+                    || self.models.iter().any(|m| m.id == model || super::table::normalize_id(&m.id) == super::table::normalize_id(model))
+            }))
     }
 
     /// The probe's layer for `model`: served and trained windows, the

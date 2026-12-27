@@ -155,6 +155,9 @@ struct Learned {
     windows: HashMap<String, usize>,
     /// The window the server stated when it was asked again.
     stated: HashMap<String, usize>,
+    /// Twice the largest prompt plus reply the server actually read, for
+    /// models with no stated window: a floor that rises as prompts grow.
+    proven: HashMap<String, usize>,
     /// The first reply that looked cut, by model: (reported, expected).
     suspects: HashMap<String, (usize, usize)>,
     ratios: HashMap<String, f64>,
@@ -395,15 +398,21 @@ impl Registry {
         Resolved { model: model.to_string(), profile, sources, layers }
     }
 
-    /// The window to plan for now: the profile's, lowered by what this
-    /// session learned (an overflow or a silent truncation).
+    /// The window to plan for now: the profile's, raised by proof when the
+    /// profile only had a fallback guess, lowered by what this session
+    /// learned (an overflow or a silent truncation).
     pub fn window(&self, model: &str) -> usize {
         let resolved = self.resolve(model);
         let learned = self.learned.lock().unwrap();
-        let base = match learned.stated.get(model) {
+        let mut base = match learned.stated.get(model) {
             Some(stated) => profile::Limits { served_window: Some(*stated), ..resolved.profile.limits.clone() }.window(),
             None => resolved.profile.limits.window(),
         };
+        if learned.stated.get(model).is_none() && resolved.profile.limits.window_basis() == "fallback" {
+            if let Some(&proven) = learned.proven.get(model) {
+                base = base.max(proven);
+            }
+        }
         learned.windows.get(model).map_or(base, |w| base.min(*w)).max(1024)
     }
 
@@ -496,6 +505,11 @@ impl Registry {
         let mut learned = self.learned.lock().unwrap();
         if learned.windows.get(model).is_some_and(|w| *w < tokens) {
             learned.windows.remove(model);
+        }
+        let capacity = tokens.saturating_mul(2);
+        if capacity > 0 {
+            let slot = learned.proven.entry(model.to_string()).or_insert(0);
+            *slot = (*slot).max(capacity);
         }
     }
 
@@ -878,6 +892,13 @@ mod tests {
         assert_eq!(reg.window("m"), 8_192);
         reg.prove_window("m", 9_000);
         assert_eq!(reg.window("m"), 32_768);
+        // A prompt past the fallback guess raises the floor it plans for.
+        reg.prove_window("m", 20_000);
+        assert_eq!(reg.window("m"), 40_000);
+        reg.prove_window("m", 50_000);
+        assert_eq!(reg.window("m"), 100_000);
+        reg.prove_window("m", 10_000);
+        assert_eq!(reg.window("m"), 100_000, "a short prompt never lowers it");
         let units = |n: usize| (0..n).map(|i| (i as u64, 4_000)).collect::<Vec<_>>();
         assert_eq!(reg.cache_before("m", units(3)), 0, "nothing to reuse on the first request");
         reg.cache_after("m", 100, 3_000);
@@ -929,6 +950,17 @@ mod tests {
         assert_eq!(reg.window("little"), 65_536);
         assert_eq!(reg.window("huge"), 2_000_000);
         assert_eq!(reg.window("quiet"), 500_000, "nothing else is known about this one");
+    }
+
+    #[test]
+    fn a_proven_prompt_never_overrides_a_window_the_server_states() {
+        let reg = registry("http://10.0.0.5:8080", Protocol::Openai);
+        let mut report = probe::ProbeReport::default();
+        probe::parse_model_list(&json!({"data": [{"id": "m", "context_length": 65_536}]}), &mut report);
+        reg.set_probe(report);
+        assert_eq!(reg.window("m"), 65_536);
+        reg.prove_window("m", 200_000);
+        assert_eq!(reg.window("m"), 65_536, "the server's own number is not overridden");
     }
 
     #[test]

@@ -3603,6 +3603,8 @@ struct InteractiveUi {
     streamed_chars: usize,
     md: Option<Markdown>,
     text_buf: String,
+    /// Bytes at the start of `text_buf` already known to hold no newline.
+    text_scanned: usize,
     thinking: Option<ThinkingState>,
     tools: Vec<ToolCall>,
     subagents: Vec<SubagentView>,
@@ -3688,6 +3690,7 @@ impl InteractiveUi {
             streamed_chars: 0,
             md: None,
             text_buf: String::new(),
+            text_scanned: 0,
             thinking: None,
             tools: Vec::new(),
             subagents: Vec::new(),
@@ -3859,12 +3862,19 @@ impl InteractiveUi {
         if self.md.is_none() {
             self.md = Some(Markdown::new(self.width(), self.color));
         }
-        self.streamed_chars += text.chars().count();
+        self.streamed_chars += if text.is_ascii() { text.len() } else { text.chars().count() };
         self.text_buf.push_str(text);
-        while let Some(pos) = self.text_buf.find('\n') {
+        // Start where the last search stopped: a long partial line is not
+        // scanned again for every delta.
+        let mut search = self.text_scanned.min(self.text_buf.len());
+        while let Some(off) = self.text_buf[search..].find('\n') {
+            let pos = search + off;
             let line: String = self.text_buf.drain(..=pos).collect();
+            self.text_scanned = 0;
+            search = 0;
             self.emit_text_line(line.trim_end_matches('\n'));
         }
+        self.text_scanned = self.text_buf.len();
     }
 
     /// Streamed prose is laid out at the width of the moment, so a resize
@@ -3897,6 +3907,7 @@ impl InteractiveUi {
             return;
         }
         let rest = std::mem::take(&mut self.text_buf);
+        self.text_scanned = 0;
         if !rest.trim().is_empty() {
             self.emit_text_line(&rest);
         }
@@ -3918,7 +3929,7 @@ impl InteractiveUi {
         if self.md.is_some() {
             self.end_text();
         }
-        self.streamed_chars += text.chars().count();
+        self.streamed_chars += if text.is_ascii() { text.len() } else { text.chars().count() };
         let verbose = self.opts.verbose;
         let now = self.now();
         let state = self.thinking.get_or_insert_with(|| ThinkingState {

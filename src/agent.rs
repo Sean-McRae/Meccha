@@ -540,12 +540,29 @@ pub fn estimate_tokens(system: &str, messages: &[Message]) -> usize {
     (system.len() + content) / 4 + 1
 }
 
+/// The JSON text length of a value, counted while it is written: no
+/// String is allocated for a large tool input just to measure it.
+pub(crate) fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).map_or(0, |_| count.0)
+}
+
 /// The size of a block in characters.
 pub(crate) fn block_chars(block: &Block) -> usize {
     match block {
         Block::Text { text } => text.len(),
         Block::Thinking { thinking, .. } => thinking.len(),
-        Block::ToolUse { name, input, .. } => name.len() + input.to_string().len(),
+        Block::ToolUse { name, input, .. } => name.len() + json_len(input),
         Block::ToolResult { content, .. } => content.len(),
         // Vision models charge by area (about 750 pixels a token);
         // counted as the equivalent characters.
@@ -1041,9 +1058,11 @@ impl Agent {
         if lane == crate::models::Lane::Main {
             let usage = &response.usage;
             let reported = (usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens) as usize;
-            let tools = serde_json::to_string(&request.tools).map(|t| t.len() / 4).unwrap_or(0);
+            let tools = json_len(&request.tools) / 4;
             let estimated = self.runtime.provider.estimate_sent(&self.model, &request.system, &request.messages) + tools;
-            models.prove_window(&self.model, reported);
+            if reported > 0 {
+                models.prove_window(&self.model, reported + response.usage.output_tokens as usize);
+            }
             let monitor = models.cache_status(&self.model).unwrap_or_default();
             let profile = models.resolve(&self.model);
             let ratio = models.token_ratio(&self.model);
@@ -1364,18 +1383,21 @@ impl Agent {
         }
     }
 
-    /// The next model request. Its prefix (tools, system prompt, history)
-    /// is exactly what the previous request sent plus what was appended since.
-    pub fn build_request(&self) -> ChatRequest {
-        // After the server showed a smaller window than planned, the reply
-        // budget must leave the prompt room in it.
-        // The same goes for a model with a smaller window than the one the
-        // session started with.
-        let max_tokens = if self.model != self.runtime.model || self.runtime.provider.models.learned_window(&self.model).is_some() {
+    /// The reply budget of the next request: after the server showed a
+    /// smaller window than planned (or the model changed to a smaller one),
+    /// it leaves the prompt room in it.
+    fn request_max_tokens(&self) -> u32 {
+        if self.model != self.runtime.model || self.runtime.provider.models.learned_window(&self.model).is_some() {
             self.runtime.max_tokens.min((self.window() / 2).max(256) as u32)
         } else {
             self.runtime.max_tokens
-        };
+        }
+    }
+
+    /// The next model request. Its prefix (tools, system prompt, history)
+    /// is exactly what the previous request sent plus what was appended since.
+    pub fn build_request(&self) -> ChatRequest {
+        let max_tokens = self.request_max_tokens();
         let tools = self.tool_definitions();
         let mut messages = self.live.send(&self.messages, &self.live_state_text());
         self.wrap_loaded(&mut messages, &tools);
@@ -1404,7 +1426,7 @@ impl Agent {
     /// is sent, turn context, and the tool schemas (several thousand tokens
     /// on their own), in this model's own tokens as the server counts them.
     pub(crate) fn estimate_request_tokens(&self) -> usize {
-        let tools = serde_json::to_string(&self.tool_definitions()).map(|s| s.len() / 4).unwrap_or(0);
+        let tools = json_len(&self.tool_definitions()) / 4;
         let provider = &self.runtime.provider;
         let estimate = provider.estimate_sent(&self.model, &self.effective_system_prompt(), &self.messages) + self.live.chars(&self.messages, &self.live_state_text()) / 4 + tools;
         (estimate as f64 * provider.models.token_ratio(&self.model)) as usize
@@ -1420,7 +1442,10 @@ impl Agent {
             self.runtime.provider.refresh_window(&self.model).await;
             context_window = self.window().max(8_000);
         }
-        let threshold = context_window * 4 / 5;
+        // Leave room for the reply budget inside the window: a large
+        // output budget must not push a full prompt past the server's limit.
+        let prompt_room = context_window.saturating_sub(self.request_max_tokens() as usize);
+        let threshold = (context_window * 4 / 5).min(prompt_room).max(1_024);
         // When the system prompt and tool schemas alone nearly fill the
         // window, compacting a short history frees nothing: only compact
         // once the history itself is a real share of the window.
@@ -1523,6 +1548,12 @@ impl Agent {
         if !cold {
             return;
         }
+        // Dropping context early costs quality: only clear when the request
+        // is a real share of the window (small windows still qualify, since
+        // their tool schemas alone are a large share).
+        if self.estimate_request_tokens() <= context_window * 2 / 5 {
+            return;
+        }
         self.history_rewritten();
         let keep_from = self.mask_keep_from(context_window);
         let history = self.history_log().is_some();
@@ -1603,7 +1634,7 @@ impl Agent {
         let log = self.history_log();
         let coverage = log.as_ref().and_then(|log| crate::memory::history::coverage_of(log, &prefix));
         let session8 = crate::memory::history::session8(&self.session_id);
-        let max_chars = (context_window * 3).min(600_000);
+        let max_chars = (context_window * 3).min(8_000_000);
         let transcript = cmp::transcript(&prefix, max_chars);
         // Keep what is about to be summarized in the episode log first: a
         // pointer and a digest when the log holds the bytes, else the text.
@@ -1738,7 +1769,11 @@ impl Agent {
     /// only when no model text came back at all.
     async fn summarize_prefix(&self, split: usize, transcript: &str, state_block: &str, budget: usize, overflow: bool) -> std::result::Result<String, String> {
         use crate::compaction as cmp;
-        let max_tokens = self.runtime.max_tokens.min(4096);
+        // The summary may use the reply budget the profile allows, but
+        // never more than the window has room for beside the prompt.
+        let output_tokens = self.runtime.max_tokens as usize;
+        let budget = budget.min(output_tokens.saturating_mul(4)).max(1_500);
+        let max_tokens = (budget / 4 + 512).clamp(1_024, output_tokens.max(1_024)) as u32;
         let window = self.window().max(8_000);
         let small = crate::models::side::small_model(&self.model, self.runtime.small_model.as_deref()).map(str::to_string);
         // The shared request is the history before the tail plus the
@@ -1808,8 +1843,14 @@ impl Agent {
                         let text = response.text().trim().to_string();
                         if text.is_empty() {
                             reason = "the summary came back empty".to_string();
-                        } else if text.chars().count() > budget {
-                            reason = "the summary was longer than its budget".to_string();
+                        } else if text.chars().count() > budget || response.stop_reason == "max_tokens" {
+                            // A reply cut at the output limit is an incomplete
+                            // summary: ask again shorter, or clip it at the end.
+                            reason = if response.stop_reason == "max_tokens" {
+                                "the summary reached the reply limit".to_string()
+                            } else {
+                                "the summary was longer than its budget".to_string()
+                            };
                             too_long = Some(text);
                         } else {
                             return Ok(text);
@@ -1836,7 +1877,7 @@ impl Agent {
     /// The harness block re-attached after a compaction (see
     /// `compaction::rehydration`): at most a tenth of the window.
     fn rehydration(&self, prefix: &[Message], tail: &[Message], edited: &[String], context_window: usize) -> Option<String> {
-        let budget_chars = (context_window * 4 / 10).min(100_000);
+        let budget_chars = (context_window * 4 / 10).min(400_000);
         let runtime = self.runtime.clone();
         let skill_body = move |name: &str| runtime.skill(name).map(|s| s.body.clone());
         let mut focus = crate::memory::codemap::Focus { files: crate::compaction::recent_files(prefix), idents: Vec::new() };
@@ -3359,7 +3400,8 @@ impl Agent {
                     let shown = filter_for_delta.lock().unwrap().push(&text);
                     // Tool-call markup held back from the screen is still
                     // output the model is writing.
-                    let held = text.chars().count().saturating_sub(shown.chars().count());
+                    let chars = |s: &str| if s.is_ascii() { s.len() } else { s.chars().count() };
+                    let held = chars(&text).saturating_sub(chars(&shown));
                     if !shown.is_empty() {
                         streamed.lock().unwrap().push_str(&shown);
                         event_tx(&tx_for_delta, AgentEvent::TextDelta(shown));

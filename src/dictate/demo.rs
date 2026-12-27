@@ -37,7 +37,7 @@ pub(super) fn downloaded() -> Option<Voice> {
     Some(Voice::scripted(script))
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 pub(super) fn script(text: &str) -> crate::voice::script::Script {
     use crate::voice::script::{Script, Step};
     use crate::voice::{ErrorKind, LiveText, Notice, NoticeKind, VoiceError, Word};

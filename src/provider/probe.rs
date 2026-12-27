@@ -103,7 +103,7 @@ impl ProviderClient {
         }
         // Still no window, and a server Meccha has no entry for: many state
         // it in their health answer.
-        if report.listed && report.models.len() <= 1 && report.served_window(model).is_none() && self.models.kind_for(Some(&report)).is_none() {
+        if report.listed && report.served_window(model).is_none() && self.models.kind_for(Some(&report)).is_none() {
             if let Ok(body) = self.probe_get(&format!("{root}/health")).await {
                 report.server_window = mp::parse_server_window(&body);
             }

@@ -39,36 +39,78 @@ impl SseDecoder {
 
     /// `push`, failing when one line grows past [`MAX_LINE_BYTES`].
     pub fn try_push(&mut self, chunk: &[u8]) -> Result<Vec<String>, ProviderError> {
-        self.pending.extend_from_slice(chunk);
         let mut events = Vec::new();
-        let mut start = 0;
-        let mut search = self.scanned;
-        while let Some(off) = self.pending[search..].iter().position(|b| *b == b'\n') {
-            let end = search + off;
-            let line = String::from_utf8_lossy(&self.pending[start..end]).into_owned();
-            self.line(line.strip_suffix('\r').unwrap_or(&line), &mut events);
-            start = end + 1;
-            search = start;
-        }
-        self.pending.drain(..start);
-        self.scanned = self.pending.len();
-        if self.pending.len() > MAX_LINE_BYTES {
-            return Err(ProviderError::Invalid(format!("the server sent a line over {} MiB without ending it", MAX_LINE_BYTES >> 20)));
-        }
+        self.try_push_with(chunk, |payload| {
+            events.push(payload.to_string());
+            Ok(())
+        })?;
         Ok(events)
     }
 
-    fn line(&mut self, line: &str, events: &mut Vec<String>) {
+    /// `try_push`, delivering each complete payload as a borrowed str: lines
+    /// are read as slices of the buffer (no String per line, no event Vec),
+    /// and a payload of one `data:` line is handed over without a join copy.
+    pub fn try_push_with<F>(&mut self, chunk: &[u8], mut on_event: F) -> Result<(), ProviderError>
+    where
+        F: FnMut(&str) -> Result<(), ProviderError>,
+    {
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.extend_from_slice(chunk);
+        let mut start = 0usize;
+        let mut search = self.scanned.min(pending.len());
+        let mut failed = None;
+        while let Some(off) = pending[search..].iter().position(|b| *b == b'\n') {
+            let end = search + off;
+            let mut line = &pending[start..end];
+            if let Some(stripped) = line.strip_suffix(b"\r") {
+                line = stripped;
+            }
+            if let Err(err) = self.line_bytes(line, &mut on_event) {
+                failed = Some(err);
+                break;
+            }
+            start = end + 1;
+            search = start;
+        }
+        if failed.is_none() {
+            pending.drain(..start);
+            self.scanned = pending.len();
+            self.pending = pending;
+            if self.pending.len() > MAX_LINE_BYTES {
+                return Err(ProviderError::Invalid(format!("the server sent a line over {} MiB without ending it", MAX_LINE_BYTES >> 20)));
+            }
+            return Ok(());
+        }
+        pending.drain(..start);
+        self.pending = pending;
+        Err(failed.expect("checked above"))
+    }
+
+    fn line_bytes<F>(&mut self, bytes: &[u8], on_event: &mut F) -> Result<(), ProviderError>
+    where
+        F: FnMut(&str) -> Result<(), ProviderError>,
+    {
+        let line = match std::str::from_utf8(bytes) {
+            Ok(text) => std::borrow::Cow::Borrowed(text),
+            Err(_) => std::borrow::Cow::Owned(String::from_utf8_lossy(bytes).into_owned()),
+        };
         // A byte order mark may open the stream.
-        let line = if self.started { line } else { line.trim_start_matches('\u{feff}') };
+        let line: &str = if self.started { line.as_ref() } else { line.trim_start_matches('\u{feff}') };
         self.started = true;
         if line.is_empty() {
-            if !self.data_lines.is_empty() {
-                events.push(self.data_lines.join("\n"));
-                self.data_lines.clear();
-            }
             self.saw_data = false;
-            return;
+            if !self.data_lines.is_empty() {
+                // One data line is the whole payload: no join copy.
+                if self.data_lines.len() == 1 {
+                    if let Some(payload) = self.data_lines.pop() {
+                        return on_event(&payload);
+                    }
+                }
+                let payload = self.data_lines.join("\n");
+                self.data_lines.clear();
+                return on_event(&payload);
+            }
+            return Ok(());
         }
         if let Some(rest) = line.strip_prefix("data:") {
             self.saw_data = true;
@@ -81,8 +123,9 @@ impl SseDecoder {
             // metadata
         } else if line.trim_start().starts_with('{') && !self.saw_data {
             // Tolerate servers that send raw JSON lines without SSE framing.
-            events.push(line.to_string());
+            return on_event(line);
         }
+        Ok(())
     }
 
     pub fn finish(&mut self) -> Vec<String> {
@@ -221,8 +264,21 @@ impl<G: ReplyGrammar> ReplyReader<G> {
         match self.framing {
             Framing::Sse => {
                 let mut progress = false;
-                for payload in self.decoder.try_push(chunk)? {
-                    progress |= self.event(&payload, on_delta)?;
+                let mut failed: Option<anyhow::Error> = None;
+                let Self { grammar, decoder, saw_event, .. } = self;
+                decoder.try_push_with(chunk, |payload| {
+                    if failed.is_some() || payload.trim().is_empty() {
+                        return Ok(());
+                    }
+                    *saw_event = true;
+                    match grammar.event(payload, on_delta) {
+                        Ok(made) => progress |= made,
+                        Err(err) => failed = Some(err),
+                    }
+                    Ok(())
+                })?;
+                if let Some(err) = failed {
+                    return Err(err);
                 }
                 Ok(progress)
             }
@@ -374,17 +430,17 @@ impl ReplyGrammar for AnthropicReply {
             }
             "content_block_start" => {
                 let index = index_of(&value);
-                let block = value.get("content_block").cloned().unwrap_or(Value::Null);
-                let partial = match str_at(&block, "type") {
+                let block = value.get("content_block").unwrap_or(&Value::Null);
+                let partial = match str_at(block, "type") {
                     "text" => {
-                        let text = str_at(&block, "text").to_string();
+                        let text = str_at(block, "text").to_string();
                         if !text.is_empty() {
                             on_delta(Delta::Text(text.clone()));
                         }
                         Partial::Text(text)
                     }
                     "thinking" => {
-                        let thinking = str_at(&block, "thinking").to_string();
+                        let thinking = str_at(block, "thinking").to_string();
                         if !thinking.is_empty() {
                             on_delta(Delta::Thinking(thinking.clone()));
                         }
@@ -395,7 +451,7 @@ impl ReplyGrammar for AnthropicReply {
                         // server that leaves them empty must not make every
                         // turn's first call the same id.
                         id: block.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(crate::models::ids::mint),
-                        name: str_at(&block, "name").to_string(),
+                        name: str_at(block, "name").to_string(),
                         initial: block.get("input").cloned().filter(Value::is_object).unwrap_or_else(|| json!({})),
                         args: String::new(),
                     },
@@ -408,13 +464,13 @@ impl ReplyGrammar for AnthropicReply {
             }
             "content_block_delta" => {
                 let index = index_of(&value);
-                let delta = value.get("delta").cloned().unwrap_or(Value::Null);
+                let delta = value.get("delta").unwrap_or(&Value::Null);
                 if matches!(self.blocks.get(&index), Some(Partial::Skipped)) {
                     return Ok(true);
                 }
-                match str_at(&delta, "type") {
+                match str_at(delta, "type") {
                     "text_delta" => {
-                        let text = str_at(&delta, "text");
+                        let text = str_at(delta, "text");
                         if !text.is_empty() {
                             on_delta(Delta::Text(text.to_string()));
                             match self.blocks.get_mut(&index) {
@@ -426,7 +482,7 @@ impl ReplyGrammar for AnthropicReply {
                         }
                     }
                     "thinking_delta" => {
-                        let thinking = str_at(&delta, "thinking");
+                        let thinking = str_at(delta, "thinking");
                         if !thinking.is_empty() {
                             on_delta(Delta::Thinking(thinking.to_string()));
                             match self.blocks.get_mut(&index) {
@@ -439,11 +495,11 @@ impl ReplyGrammar for AnthropicReply {
                     }
                     "signature_delta" => {
                         if let Some(Partial::Thinking(_, signature)) = self.blocks.get_mut(&index) {
-                            signature.get_or_insert_with(String::new).push_str(str_at(&delta, "signature"));
+                            signature.get_or_insert_with(String::new).push_str(str_at(delta, "signature"));
                         }
                     }
                     "input_json_delta" => {
-                        let part = str_at(&delta, "partial_json");
+                        let part = str_at(delta, "partial_json");
                         if let Some(Partial::ToolUse { args, .. }) = self.blocks.get_mut(&index) {
                             args.push_str(part);
                         }

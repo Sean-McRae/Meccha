@@ -839,14 +839,21 @@ impl ProviderClient {
         loop {
             let emitted = AtomicBool::new(false);
             let first_token: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-            let inline = std::sync::Mutex::new(think::InlineThink::new(&resolved.profile.reasoning.inline_tags));
+            // Most models write no inline reasoning tags: their text deltas
+            // go straight through, with no lock and no Vec per delta.
+            let inline_tags = &resolved.profile.reasoning.inline_tags;
+            let inline_on = inline_tags.iter().any(|(open, close)| !open.is_empty() && !close.is_empty());
+            let inline = std::sync::Mutex::new(if inline_on { Some(think::InlineThink::new(inline_tags)) } else { None });
             let wrapped = |delta: Delta| {
                 emitted.store(true, Ordering::SeqCst);
                 first_token.lock().unwrap().get_or_insert_with(std::time::Instant::now);
+                if !inline_on {
+                    on_delta(delta);
+                    return;
+                }
                 match delta {
                     Delta::Text(text) => {
-                        let parts = inline.lock().unwrap().push(&text);
-                        for part in parts {
+                        for part in inline.lock().unwrap().as_mut().expect("inline reasoning").push(&text) {
                             on_delta(part);
                         }
                     }
@@ -859,8 +866,10 @@ impl ProviderClient {
                 Protocol::Anthropic => self.stream_anthropic(req, opts, &added, &wrapped).await,
                 Protocol::Openai => self.stream_openai(req, opts, &added, &wrapped).await,
             };
-            for part in inline.lock().unwrap().finish() {
-                on_delta(part);
+            if inline_on {
+                for part in inline.lock().unwrap().as_mut().expect("inline reasoning").finish() {
+                    on_delta(part);
+                }
             }
             let err = match result {
                 Ok(response) => {
@@ -1787,7 +1796,7 @@ fn sent_tokens(system: &str, messages: &[Message], render: &shape::Render, proto
                     Protocol::Anthropic => 0,
                     Protocol::Openai => match field.as_deref().or(render.default_field.as_deref()).unwrap_or("reasoning_content") {
                         f if render.blocked_fields.iter().any(|b| b == f) => 0,
-                        "reasoning_details" => raw.as_ref().map_or(0, |r| r.to_string().len()),
+                        "reasoning_details" => raw.as_ref().map_or(0, crate::agent::json_len),
                         _ => thinking.len(),
                     },
                 },

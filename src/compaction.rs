@@ -471,7 +471,7 @@ pub fn trim_tool_results(messages: &mut [Message], max_chars: usize) -> usize {
 /// Largest tool output (in chars) kept inline for a context window of
 /// `context_window` tokens: about a tenth of the window, within bounds.
 pub fn inline_output_limit(context_window: usize) -> usize {
-    (context_window.saturating_mul(4) / 10).clamp(4_000, 50_000)
+    (context_window.saturating_mul(4) / 10).clamp(4_000, 200_000)
 }
 
 /// Spill an oversized tool output to `<session_dir>/tool-output/` and return
@@ -521,9 +521,10 @@ pub enum Tier {
 }
 
 /// The largest summary worth keeping for `prefix_chars` of history: a
-/// summary over half its input is not compressing anything.
+/// summary over half its input is not compressing anything. Larger windows
+/// get more room so long runs keep more of what happened.
 pub fn summary_char_budget(prefix_chars: usize) -> usize {
-    (prefix_chars / 2).clamp(1_500, 24_000)
+    (prefix_chars / 2).clamp(1_500, 120_000)
 }
 
 /// The instruction appended (as the final user text) to the unchanged
@@ -839,7 +840,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), output);
         assert!(spill_tool_output(dir.path(), "Bash", "small", 8_000).is_none());
         assert_eq!(inline_output_limit(8_000), 4_000);
-        assert_eq!(inline_output_limit(524_288), 50_000);
+        assert_eq!(inline_output_limit(524_288), 200_000);
+        assert_eq!(summary_char_budget(1_600_000), 120_000);
+        assert_eq!(summary_char_budget(40_000), 20_000);
     }
 
     #[test]
