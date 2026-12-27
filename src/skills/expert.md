@@ -37,6 +37,7 @@ answer, no checklist deliberation. Use the parts below that the task needs.
   depends on tools, versions or current practice, open the installed skill for
   it, if there is one, and research the rest from current sources;
   the research skill has the full method.
+- Look also for the best real starting material the trade builds on: models, textures, samples, datasets, libraries, reference implementations. Building on them is the method, not a shortcut. Open them, measure them, adapt them and finish them as your own.
 - Record what a later session could reuse with FieldNotes.
 
 ## 3. Lay out the field's pipeline
@@ -66,11 +67,9 @@ answer, no checklist deliberation. Use the parts below that the task needs.
 
 ## 6. Check before presenting
 
-- Put the result beside the real examples and go through the checklist. Fix
-  the biggest difference first; stop when none matters.
-- Let somebody other than the maker judge it when it has to match, convince or
-  please: a critic agent, given the request, the result and the examples but
-  not your opinion of it. Fix what it finds.
+- Put the result beside the real examples and go through the checklist. Fix the biggest difference first; stop when none matters.
+- If your own check says it still falls short of the real examples, it is not ready: fix the biggest gap or change the approach. Never present it as done with its faults listed.
+- Let somebody other than the maker judge it when it has to match, convince or please: a critic agent, given the request, the result and the examples but not your opinion of it. Fix what it finds before handing it over.
 
 ## 7. Present like an expert
 

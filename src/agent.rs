@@ -300,6 +300,10 @@ const OUTPUTS_GO_SOON: &str = "\n\nRoom: this conversation is close to full, and
 /// In place of a file that no longer fits beside the others of its batch.
 const NO_ROOM_LEFT: &str = "[Meccha: not shown, and not read yet: the other results of this reply take the room there is. Write down what you need from those first, then read this one.]";
 
+/// How many times a turn's visual result gets an independent critic before
+/// delivery. One round is the common case; the second checks the fix.
+const VISUAL_CHECKS: usize = 2;
+
 pub struct Agent {
     pub runtime: Arc<Runtime>,
     pub state: Arc<AppState>,
@@ -3680,6 +3684,20 @@ impl Agent {
         })
     }
 
+    /// Check a visual result with a fresh critic before the person sees it;
+    /// its findings, if any.
+    async fn run_visual_check(&self, tx: &Option<UnboundedSender<AgentEvent>>, job: &visual_check::VisualJob) -> Option<String> {
+        let input = job.call(&self.runtime.cwd);
+        let check = Box::pin(run_subagent_from_agent(self, &input));
+        match check.await {
+            Ok(report) => visual_check::findings(&report),
+            Err(err) => {
+                self.emit_tx(tx, AgentEvent::Notice(format!("Result check skipped: {err:#}")));
+                None
+            }
+        }
+    }
+
     /// Review a turn's changes inside the turn; its findings, if any.
     async fn run_auto_review(&self, tx: &Option<UnboundedSender<AgentEvent>>, job: &side_review::ReviewJob) -> Option<String> {
         // The subagent's own Task block shows the review; no extra notice.
@@ -3942,6 +3960,8 @@ impl Agent {
         let mut subtype = "success".to_string();
         let mut stop_reason: Option<String> = None;
         let mut reviewed_this_turn = false;
+        let mut critiqued_this_turn = false;
+        let mut visual_checks = 0usize;
         let turn_began = std::time::SystemTime::now();
         self.asked_at = Some(std::time::Instant::now());
         // The last reply before the run is ended from outside.
@@ -4408,6 +4428,11 @@ impl Agent {
                     _ => None,
                 })
                 .collect();
+            if tool_uses.iter().any(|(_, name, input)| {
+                name == "Agent" && input.get("subagent_type").and_then(Value::as_str) == Some("critic")
+            }) {
+                critiqued_this_turn = true;
+            }
             let assistant_message = Message::assistant_blocks(response.content.clone());
             self.messages.push(assistant_message.clone());
             self.persist_message(&assistant_message);
@@ -4616,6 +4641,48 @@ impl Agent {
                             self.emit_tx(tx, AgentEvent::UserMessage(feedback));
                             heard = crate::last_word::Said::answer(std::mem::take(&mut final_text));
                             continue;
+                        }
+                    }
+                }
+                // A result a person looks at gets an independent critic before
+                // it reaches them: the maker is a poor judge of its own match.
+                // Findings go straight back to the maker, bounded per turn.
+                if self.depth == 0 && self.runtime.auto_verify && !critiqued_this_turn && visual_checks < VISUAL_CHECKS {
+                    let live_mission = self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live());
+                    if !live_mission {
+                        let mut made = self.state.edited_this_turn_snapshot();
+                        if let Some(path) = self.state.held.lock().unwrap().as_ref().and_then(|h| h.made.clone()) {
+                            made.push(path);
+                        }
+                        let mut files = visual_check::deliverables(&made);
+                        if files.is_empty() {
+                            // A result written by a command (a render, a build)
+                            // is not in the edited list; find what changed on disk.
+                            files = visual_check::deliverables(&crate::last_word::changed(&self.runtime.cwd, turn_began));
+                        }
+                        if !files.is_empty() {
+                            let examples = self.state.held.lock().unwrap().as_ref().map(|h| h.examples.clone()).unwrap_or_default();
+                            let job = visual_check::VisualJob::new(prompt, files, examples);
+                            self.emit_tx(
+                                tx,
+                                AgentEvent::Checking(format!(
+                                    "Checking the result before you see it · independent critic (round {} of {})",
+                                    visual_checks + 1,
+                                    VISUAL_CHECKS
+                                )),
+                            );
+                            if let Some(report) = self.run_visual_check(tx, &job).await {
+                                visual_checks += 1;
+                                let feedback = Message::from_meccha(format!(
+                                    "<auto_verify>\nAn independent critic, who did not make this, checked the result against the request and real examples before the person sees it. Its findings, biggest first:\n\n{}\n\nFix what is real and look again; if a finding is wrong, say what you saw that shows it. Do not hand over a result you know falls short: close the gaps or change the way, then give the person the final result.\n</auto_verify>",
+                                    report.trim()
+                                ));
+                                self.messages.push(feedback.clone());
+                                self.persist_message(&feedback);
+                                self.emit_tx(tx, AgentEvent::UserMessage(feedback));
+                                heard = crate::last_word::Said::answer(std::mem::take(&mut final_text));
+                                continue;
+                            }
                         }
                     }
                 }
@@ -7062,6 +7129,7 @@ fn _keep(_: &ProviderClient, _: &ToolDef) {}
 
 mod talk_hook;
 pub mod side_review;
+mod visual_check;
 mod fan_out;
 mod live_state;
 mod loaded_tools;

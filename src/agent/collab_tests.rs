@@ -451,6 +451,34 @@ async fn the_automatic_review_is_given_the_users_request() {
     assert!(reviews[0].contains("<request>\\nadd two files:\\n  c.txt\\n  d.txt\\n</request>"), "{}", reviews[0]);
 }
 
+/// A result a person looks at is checked by a fresh critic before it reaches
+/// them; the findings go back to the maker, and the fixed result is checked
+/// once more before the turn ends.
+#[tokio::test]
+async fn a_visual_result_is_checked_by_a_critic_before_the_person_sees_it() {
+    let dir = repo(&[("a.txt", "one\n")]);
+    let server = MockServer::start(vec![]).await;
+    let seen = route(&server, vec![
+        ("You judge a result somebody else made", vec![
+            text("The hero section overlaps the menu on a small screen; a real page keeps them apart."),
+            text("No difference that matters"),
+        ]),
+        (STEWARD, vec![
+            tool("Write", json!({"file_path": dir.path().join("index.html"), "content": "<!doctype html><title>shop</title>"})),
+            text("Here is your page."),
+            text("Fixed the small-screen overlap and checked it."),
+        ]),
+    ]);
+    let mut agent = steward_with(dir.path(), &server.url, |rt| rt.auto_verify = true);
+    let turn = agent.run_turn("make a landing page for the shop", &None).await;
+    let critics = bodies_for(&seen, "You judge a result somebody else made");
+    assert_eq!(critics.len(), 2, "one check before the fix and one after");
+    assert!(critics[0].contains("index.html") && critics[0].contains("make a landing page for the shop"), "{}", critics[0]);
+    let last = bodies_for(&seen, STEWARD).pop().unwrap();
+    assert!(last.contains("overlaps the menu"), "{last}");
+    assert!(turn.result.ends_with("Fixed the small-screen overlap and checked it."), "{}", turn.result);
+}
+
 /// Asked for approval, it fails the test: nobody is at this dialog.
 struct NoDialogs;
 

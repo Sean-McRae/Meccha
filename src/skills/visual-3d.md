@@ -10,6 +10,27 @@ one missing effect; it is a pipeline of light, material and surface detail
 that was skipped. Build it in this order, then make it earn its keep by
 screenshot checks.
 
+## 0. Start from the best real thing you can get
+
+For anything real (a vehicle, a person, a building, terrain, a product), the
+field standard is a real model plus real materials and environment, then light,
+camera and motion. Hand-coding geometry from primitives has a low ceiling: it
+reads as a blockout or clay no matter how good the shader is. So:
+
+- Look for a suitable open or CC0 asset first: the engine's own example models,
+  public sample-asset libraries, HDRI and PBR texture libraries, 3D asset
+  marketplaces with free licences, the project's own assets. Check the licence
+  and credit it.
+- Use the real asset as the base, then make it yours: refit proportions, paint,
+  trim, damage, scene, lighting and animation. Do not deliver an untouched
+  download; deliver the composed, finished result.
+- If you must build geometry procedurally (the task is to write geometry, or
+  no asset fits), treat it as a blockout: split it into real panels, cut real
+  openings for lights and intakes, and ground contact surfaces with shadows.
+  A smooth loft with flat fan caps and decal lights reads as a clay model.
+- Get real measurements and photographs and compare by overlaying silhouettes
+  at the same framing, not by reading numbers and hoping.
+
 ## 1. Why a 3D game looks fake
 
 - Flat colour on flat shapes: `MeshBasicMaterial` or untextured lambert looks
@@ -108,9 +129,10 @@ screenshot checks.
 1. Capture screenshots at the start, a busy moment and the end, at the real
    camera, not a debug orbit. Read them yourself; zoom into the main object.
 2. Put a screenshot beside a real reference of the same subject (a game or
-   render found during research, not one from memory). List what differs
-   first by first: silhouette, light direction, material response, density,
-   colour, motion.
+   render found during research, not one from memory). Run Compare with the
+   reference as reference and the screenshot as result; blind puts yours
+   among several real ones unlabelled. List what differs first by first:
+   silhouette, light direction, material response, density, colour, motion.
 3. Run a critic agent with the request, the screenshots and the reference.
    Fix the biggest difference, then look again.
 4. Test at two resolutions and with the page at rest, to catch a flat fill,

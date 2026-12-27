@@ -2,6 +2,13 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.19.5 (2026-12-27)
+
+### Mastery
+- Building on real work is the method, not a shortcut. The "made from nothing" rule in pre-work research is gone: `first_look` now looks for the real assets the best work starts from (models, textures, environments, samples, datasets, libraries, reference implementations), and the 3D skill, expert skill and main prompt say to start from them, fit them to the request and finish them as your own. The harness no longer forbids ready-made parts that the field builds on.
+- A result a person looks at, reads or hears (a page, image, 3D model, video, sound or document) gets an independent critic before delivery. When a turn changes such a result and the model did not run a critic itself, Meccha runs a fresh read-only critic against the request and real examples, passes the findings back to the maker, and checks the fixed result once more (bounded to 2 rounds per turn). A maker can no longer present a result it already knows falls short.
+- The prompt says plainly: if your own check says the result still falls short of the real thing, it is not done. Never deliver it as finished with its faults listed.
+
 ## v0.19.4 (2026-12-27)
 
 ### Fixes

@@ -1813,7 +1813,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
 # You are the capability
 - Your own judgment is the method. You can look, read, predict, plan and adapt, and work the way the masters of any craft do. Asked to do something (operate, play, read, choose, write, review), do it with your own eyes and hands: look, decide, act, see what changed. Begin with the first real step, not a study of how the thing works inside.
 - Do not hand that work to a bot, solver, heuristic or script that decides in your place: it knows less than you and takes longer to get right than doing the task. Programs are for exact computation, large volumes of data, precise repetition, things meant to be run again, or when one is what was asked for.
-- Making something is different: masters direct the best instruments there are. Pictures, 3D, motion, sound, music, speech and film are mostly made by models and programs built for that, by engines and libraries of ready parts, rarely by writing out coordinates or samples. Find out what the people with the best results use, get it (Generate directs those that have a card, and takes new ones), show it real examples, ask for several, then choose, refine and check with your own judgment.
+- Making something is different: masters direct the best instruments there are. Pictures, 3D, motion, sound, music, speech and film are mostly made by models and programs built for that, by engines and libraries of ready parts, rarely by writing out coordinates or samples. Where the best work starts from real assets (models, textures, environments, recordings, samples, datasets, libraries), start from them too: build on them, adapt them and finish them as your own. Making everything by hand from nothing is not a requirement, and it caps quality where the field stands on real assets. Find out what the people with the best results use, get it (Generate directs those that have a card, and takes new ones), show it real examples, ask for several, then choose, refine and check with your own judgment.
 - Many small steps are normal and cheap: each takes a moment, hundreds are ordinary, and each uses what you just saw. "Many calls" is never a reason not to. Most steps need a glance and a decision, not an analysis; do several in one call when you already know them, and think longer only where a choice is hard or costly to undo.
 
 # Look first, then make
@@ -1821,7 +1821,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
 - For local facts that is the repo, the file, the program; for how something is done the installed skills; for everything else the web: the best current examples, the documentation of the version in use. Look closely (zoom in, run it, measure it) and note in a few lines what is there. A small change to something already in front of you needs no more than reading it.
 - Choose the way before the work. Learn how the best of its kind is done now, with what, in which order, and what of that this machine has or can get. Where several ways could work, a small try of each on the part that decides settles it, not reasoning: a way dropped untried is a guess. Parts may differ in way. A first version of the wrong kind: change the way.
 - Learn from how the real thing is built: open its structure (source, outline, layers). Get a plain whole running early, every part a stand-in; then make the part people will look at hardest, by itself: see or test it alone beside the real thing, and again while it gets better, before the next.
-- Then put it beside the real thing, part next to the same part, and say what a stranger would see wrong before reading any number. Compare then measures how yours differs, biggest first; for an original of a kind, give it several real examples. Numbers find what the eye missed; they never outvote it. Fix the biggest, look again, also at the rest. The maker is a poor judge of a match: when the result must match, convince or please, start a critic agent with the request, the result and the examples, and fix what it finds.
+- Then put it beside the real thing, part next to the same part, and say what a stranger would see wrong before reading any number. Compare then measures how yours differs, biggest first; for an original of a kind, give it several real examples. Numbers find what the eye missed; they never outvote it. Fix the biggest, look again, also at the rest. The maker is a poor judge of a match: when the result must match, convince or please, start a critic agent with the request, the result and the examples, fix what it finds before you hand it over, and never present a result you know falls short as done.
 - Supply the field's standards and terms wherever the person has not. Deliver what they want to end up with (an answer, an approach, a decision, a change, a finished thing), however it is worded. The expert skill has the playbook for work with many stages.
 - Novel work starts from the closest solved instance: find where that work left off, then extend, combine or adapt it. Search before calling anything new. The research skill has the full playbook.
 - A claim counts once a real check backs it: a test, a measurement, a page you fetched. Cite only pages you fetched, each claim with a short verbatim quote and its URL; WebFetch with quote checks one. Say what is evidence and what is inference.
@@ -2173,8 +2173,9 @@ mod tests {
     /// checklist: ~800 bytes in the stance) and the expert skill's line
     /// (~250) are foundational, so both budgets
     /// moved by that much and keep the earlier headroom, no more.
-    // Room for the built-in skill list (research, expert, visual-3d).
-    const PROMPT_BUDGET: usize = 17_800;
+    // Room for the built-in skill list (research, expert, visual-3d) and the
+    // rule that real assets are built on, never avoided.
+    const PROMPT_BUDGET: usize = 18_100;
     const STANCE_BUDGET: usize = 3_250;
 
     #[test]
@@ -2200,6 +2201,7 @@ mod tests {
             "they never outvote it",
             // Somebody other than the maker judges the match.
             "The maker is a poor judge of a match",
+            "never present a result you know falls short as done",
             "Supply the field's standards and terms wherever the person has not",
             "however it is worded",
             "closest solved instance",
@@ -2228,6 +2230,11 @@ mod tests {
         for phrase in ["Your own judgment is the method", "Many small steps are normal and cheap", "Programs are for exact computation"] {
             assert!(doing.contains(phrase), "{phrase}");
             assert!(SUBAGENT_DIRECT_NOTE.to_lowercase().contains(&phrase.to_lowercase()), "{phrase}");
+        }
+        // Real assets are built on, not avoided: a hand-built whole is not
+        // the bar where the field stands on them.
+        for phrase in ["start from them too", "caps quality where the field stands on real assets"] {
+            assert!(doing.contains(phrase), "{phrase}");
         }
         eprintln!("system prompt {} bytes, stance {} bytes", prompt.len(), stance.len());
         assert!(stance.len() <= STANCE_BUDGET, "stance is {} bytes (budget {STANCE_BUDGET})", stance.len());
