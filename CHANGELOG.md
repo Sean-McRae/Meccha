@@ -2,6 +2,11 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.19.8 (2026-12-27)
+
+### Fixes
+- The system prompt is back under its 18,100-byte budget after 0.19.6 grew it over: the subagent paragraph says the same thing (hundreds or thousands at once, queueing in order) in fewer words.
+
 ## v0.19.7 (2026-12-27)
 
 ### Context
