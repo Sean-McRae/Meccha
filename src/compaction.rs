@@ -20,6 +20,9 @@ const REQUESTS_HEADING: &str = "## User requests (verbatim, oldest first)";
 const FILES_HEADING: &str = "## Files edited this session";
 pub const SUMMARY_HEADING: &str = "## Summary";
 pub const HISTORY_HEADING: &str = "## History (exact messages in the session log; History(action=\"show\", id=…) reads one, History(action=\"grep\", pattern=…) searches them)";
+pub const NOTES_HEADING: &str = "## Your notes to self (written during the work, carried verbatim across compactions)";
+pub const WORK_HEADING: &str = "## What the harness saw this part do (mechanical, from the record; History(action=\"show\", id=\"call:<id>\") returns any exact result)";
+const WORK_ITEM_CHARS: usize = 160;
 const MAX_HISTORY_LINES: usize = 24;
 /// Opens the instruction appended to the history for a cache-sharing
 /// summary request (see [`compaction_instruction`]).
@@ -453,6 +456,114 @@ pub fn call_brief(tool: &str, input: &serde_json::Value) -> String {
         })
         .collect();
     format!("{tool}({})", args.join(", "))
+}
+
+/// The line of a failed tool result that says why: the first one naming an
+/// error, else the last non-empty line (where a shell writes its exit).
+fn failure_line(content: &str) -> Option<&str> {
+    let lines: Vec<&str> = content.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let names = |l: &str| {
+        let lower = l.to_ascii_lowercase();
+        ["error", "failed", "failure", "panic", "fatal", "exception", "not found", "no such"].iter().any(|word| lower.contains(*word))
+    };
+    lines.iter().copied().find(|l| names(l)).or_else(|| lines.last().copied())
+}
+
+/// Tool calls the compacted part made, with whether each failed and the id
+/// that recovers its full result (`History show call:<id>`). Mechanical: no
+/// model, same input gives the same lines. Earlier summaries are skipped
+/// (their calls are their own). Failures keep their first error line; the
+/// rest stay as one line each. Failures win when only some fit; the chosen
+/// items keep their original order.
+pub fn work_done(messages: &[Message], limit: usize) -> Option<String> {
+    struct Call {
+        brief: String,
+        id: String,
+        failure: Option<String>,
+        failed: bool,
+    }
+    let mut calls: Vec<Call> = Vec::new();
+    let mut at: HashMap<&str, usize> = HashMap::new();
+    for message in messages {
+        if is_summary(message) {
+            continue;
+        }
+        for block in &message.content {
+            match block {
+                Block::ToolUse { id, name, input } => {
+                    if matches!(name.as_str(), "ContextStatus" | "Handoff") {
+                        continue;
+                    }
+                    at.insert(id.as_str(), calls.len());
+                    calls.push(Call { brief: clip(&call_brief(name, input), WORK_ITEM_CHARS), id: id.clone(), failure: None, failed: false });
+                }
+                Block::ToolResult { tool_use_id, content, is_error } => {
+                    if let Some(&i) = at.get(tool_use_id.as_str()) {
+                        if *is_error {
+                            calls[i].failed = true;
+                            calls[i].failure = failure_line(content).map(|l| clip(l, WORK_ITEM_CHARS));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if calls.is_empty() || limit == 0 {
+        return None;
+    }
+    let mut keep: Vec<usize> = Vec::new();
+    for i in (0..calls.len()).rev() {
+        if keep.len() >= limit {
+            break;
+        }
+        if calls[i].failed {
+            keep.push(i);
+        }
+    }
+    for i in (0..calls.len()).rev() {
+        if keep.len() >= limit {
+            break;
+        }
+        if !calls[i].failed {
+            keep.push(i);
+        }
+    }
+    keep.sort_unstable();
+    keep.dedup();
+    let mut out = String::from(WORK_HEADING);
+    out.push('\n');
+    for i in keep {
+        let call = &calls[i];
+        match (&call.failure, call.failed) {
+            (Some(line), _) => out.push_str(&format!("- {} → failed: {} · call:{}\n", call.brief, line, call.id)),
+            (None, true) => out.push_str(&format!("- {} → failed · call:{}\n", call.brief, call.id)),
+            (None, false) => out.push_str(&format!("- {} → ok · call:{}\n", call.brief, call.id)),
+        }
+    }
+    Some(out)
+}
+
+/// The notes a model wrote for itself during the work, as they go into the
+/// summary. `None` when there are none.
+pub fn notes_section(notes: &[String]) -> Option<String> {
+    let notes: Vec<&String> = notes.iter().filter(|n| !n.trim().is_empty()).collect();
+    if notes.is_empty() {
+        return None;
+    }
+    let mut out = String::from(NOTES_HEADING);
+    out.push('\n');
+    for note in notes {
+        out.push_str(&item(note));
+    }
+    out.push('\n');
+    Some(out)
+}
+
+/// Notes carried by the earlier summary in `messages`, oldest first.
+pub fn notes_in(messages: &[Message]) -> Vec<String> {
+    let Some(summary) = messages.iter().find(|m| is_summary(m)) else { return Vec::new() };
+    carried(&summary.text(), NOTES_HEADING)
 }
 
 /// A path the output says the full text was saved to, if any.
@@ -973,6 +1084,46 @@ pub fn rehydration(prefix: &[Message], tail: &[Message], r: &Rehydrate<'_>) -> O
         "{REHYDRATED_OPEN}\nRe-attached by the harness after compaction (read just now, not recalled): the skills, files and instructions the summarized part was using.\n\n{}{REHYDRATED_CLOSE}",
         parts.join("\n")
     ))
+}
+
+#[cfg(test)]
+mod work_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn call(id: &str, name: &str, input: serde_json::Value) -> Block {
+        Block::ToolUse { id: id.into(), name: name.into(), input }
+    }
+
+    #[test]
+    fn work_done_lists_calls_failures_and_recovery_ids_without_a_model() {
+        let messages = vec![
+            Message::user_text("fix the failing test"),
+            Message::assistant_blocks(vec![call("c1", "Bash", json!({"command": "cargo test"})), call("c2", "Read", json!({"file_path": "src/a.rs"}))]),
+            Message::user_blocks(vec![
+                Block::ToolResult { tool_use_id: "c1".into(), content: "running 3 tests\nerror: test foo failed\nmore\n".into(), is_error: true },
+                Block::ToolResult { tool_use_id: "c2".into(), content: "fn main() {}".into(), is_error: false },
+            ]),
+            Message::assistant_text("fixing it"),
+        ];
+        let block = work_done(&messages, 16).unwrap();
+        assert!(block.contains("Bash(command=\"cargo test\") → failed: error: test foo failed · call:c1"), "{block}");
+        assert!(block.contains("Read(file_path=\"src/a.rs\") → ok · call:c2"), "{block}");
+        // Failures win when only one item fits.
+        let one = work_done(&messages, 1).unwrap();
+        assert!(one.contains("call:c1") && !one.contains("call:c2"), "{one}");
+        assert!(work_done(&[Message::user_text("hi")], 16).is_none());
+    }
+
+    #[test]
+    fn notes_are_carried_through_compaction() {
+        let notes = vec!["parser state machine is in parse.rs:40".to_string(), "do not touch generated tables".to_string()];
+        let block = notes_section(&notes).unwrap();
+        assert!(block.contains(NOTES_HEADING) && block.contains("- parser state machine is in parse.rs:40"), "{block}");
+        let summary = Message::from_meccha(format!("{SUMMARY_OPEN}\n{}\n{SUMMARY_CLOSE}", notes_section(&notes).unwrap()));
+        assert_eq!(notes_in(&[summary]), notes);
+        assert!(notes_section(&[]).is_none());
+    }
 }
 
 #[cfg(test)]

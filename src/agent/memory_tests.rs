@@ -87,6 +87,31 @@ fn strip_tail_blocks(message: &Value) -> Value {
     message
 }
 
+/// A handoff compaction carries two things the model did not have to
+/// write: what the harness saw the calls do (with the ids that recover
+/// them) and notes the model wrote for itself.
+#[tokio::test]
+async fn compaction_carries_mechanical_work_and_notes_to_self() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("no-such-file.txt");
+    let server = MockServer::start(vec![
+        Reply::Tool { name: "Read".into(), input: json!({"file_path": missing.display().to_string()}) },
+        Reply::Tool { name: "ContextStatus".into(), input: json!({"note": "the failing check is the missing file"}) },
+        Reply::Tool { name: "Handoff".into(), input: json!({"summary": "HANDOFF-SUMMARY: file missing"}) },
+        Reply::Text("continuing".into()),
+    ])
+    .await;
+    let mut agent = session_agent(dir.path(), &server.url, 100_000);
+    let result = agent.run_turn("find the missing file", &None).await;
+    assert_eq!(result.result, "continuing", "{}", result.result);
+    let summary = agent.messages[0].text();
+    assert!(summary.contains(crate::compaction::WORK_HEADING), "{summary}");
+    assert!(summary.contains("→ failed:") && summary.contains("· call:"), "{summary}");
+    assert!(summary.contains(crate::compaction::NOTES_HEADING), "{summary}");
+    assert!(summary.contains("- the failing check is the missing file"), "{summary}");
+    assert!(summary.contains("HANDOFF-SUMMARY: file missing"), "{summary}");
+}
+
 #[tokio::test]
 async fn compaction_shares_the_cached_prefix_of_normal_turns() {
     let dir = tempfile::tempdir().unwrap();

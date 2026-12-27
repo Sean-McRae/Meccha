@@ -27,6 +27,9 @@ struct Snapshot {
 struct Requests {
     clears: Vec<String>,
     handoff: Option<String>,
+    /// Short notes the model wrote for itself; carried verbatim across the
+    /// next compaction and every one after it.
+    notes: Vec<String>,
 }
 
 static SNAPSHOTS: Mutex<Option<HashMap<String, Snapshot>>> = Mutex::new(None);
@@ -63,11 +66,12 @@ pub fn publish(session: &str, messages: &[Message], used: usize, window: usize, 
 pub fn status_def() -> ToolDef {
     ToolDef::new(
         "ContextStatus",
-        "Report your context window: tokens used and left, the point where Meccha compacts automatically, how many messages and compactions so far, and the largest tool results still in context with their ids. Pass clear with some of those ids to replace their content with a one-line note (re-run or re-read later if needed). Use it when a long task fills the window, before deciding to Handoff.",
+        "Report your context window: tokens used and left, the point where Meccha compacts automatically, how many messages and compactions so far, and the largest tool results still in context with their ids. Pass clear with some of those ids to replace their content with a one-line note (re-run or re-read later if needed). Pass note to write one line to yourself that is carried verbatim across compaction and every compaction after it. Use it when a long task fills the window, before deciding to Handoff.",
         json!({
             "type": "object",
             "properties": {
-                "clear": {"type": "array", "items": {"type": "string"}, "description": "Tool-result ids (from a previous ContextStatus) to clear from context."}
+                "clear": {"type": "array", "items": {"type": "string"}, "description": "Tool-result ids (from a previous ContextStatus) to clear from context."},
+                "note": {"type": "string", "description": "One short note to yourself, kept word for word across compaction (for example the open decision, the failing test, the next exact step)."}
             }
         }),
     )
@@ -130,6 +134,19 @@ async fn status_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     } else {
         out.push_str("\nTo free space: ContextStatus(clear=[ids]) drops those results; Handoff(summary, next_steps) starts a fresh window from your summary.");
     }
+    if let Some(note) = input.get("note").and_then(|v| v.as_str()).map(str::trim).filter(|n| !n.is_empty()) {
+        let one_line = note.split_whitespace().collect::<Vec<_>>().join(" ");
+        let note = super::truncate_text(&one_line, 600);
+        let mut guard = REQUESTS.lock().unwrap();
+        let entry = guard.get_or_insert_with(HashMap::new).entry(ctx.session_id.clone()).or_default();
+        if !entry.notes.iter().any(|n| n == &note) {
+            entry.notes.push(note.clone());
+        }
+        let over = entry.notes.len().saturating_sub(50);
+        entry.notes.drain(..over);
+        out.push_str(&format!("\nNote kept across compaction: \"{note}\""));
+    }
+    out.push_str("\nContextStatus(note=\"…\") keeps a line to yourself word for word across compaction.");
     ToolOutcome::ok(out)
 }
 
@@ -191,6 +208,18 @@ pub fn handoff_pending(session: &str) -> bool {
     REQUESTS.lock().unwrap().as_ref().and_then(|m| m.get(session)).is_some_and(|r| r.handoff.is_some())
 }
 
+/// The notes written so far for `session`, oldest first, taken once (they
+/// are embedded in the compaction summary and carried on from there).
+pub fn take_notes(session: &str) -> Vec<String> {
+    REQUESTS
+        .lock()
+        .unwrap()
+        .as_mut()
+        .and_then(|m| m.get_mut(session))
+        .map(|r| std::mem::take(&mut r.notes))
+        .unwrap_or_default()
+}
+
 pub fn take_handoff(session: &str) -> Option<String> {
     REQUESTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(session)).and_then(|r| r.handoff.take())
 }
@@ -246,5 +275,22 @@ mod tests {
         let last = bodies.last().unwrap().to_string();
         assert!(last.contains("HANDOFF-SUMMARY") && last.contains("write docs"), "{last}");
         assert!(!last.contains("Automatic compaction starts"), "the old tool results are gone: {last}");
+    }
+
+    /// A note written through ContextStatus is kept for the next compaction.
+    #[tokio::test]
+    async fn a_note_written_through_context_status_is_kept_for_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![
+            Reply::Tool { name: "ContextStatus".into(), input: json!({"note": "the bug is in lexer.rs line 40"}) },
+            Reply::Text("done".into()),
+        ])
+        .await;
+        let runtime = crate::tools::tests::test_runtime(dir.path(), &server.url, 100_000, 10);
+        let mut agent = crate::agent::test_agent(runtime, dir.path(), "ctx-note-test");
+        let result = agent.run_turn("long task", &None).await;
+        assert_eq!(result.result, "done", "{result:?}");
+        assert_eq!(take_notes("ctx-note-test"), vec!["the bug is in lexer.rs line 40".to_string()]);
+        assert!(take_notes("ctx-note-test").is_empty(), "a note is taken once");
     }
 }

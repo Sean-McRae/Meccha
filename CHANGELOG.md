@@ -2,6 +2,12 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.19.7 (2026-12-27)
+
+### Context
+- A compaction summary now carries what the harness saw the compacted part do, extracted mechanically with no model call: every tool call with ok or failed, the error line of a failure, and the `call:<id>` that `History show` resolves to the exact result. When the list is short, failures are kept first. A model-written summary can no longer lose the record of what was tried and what failed.
+- `ContextStatus` takes a `note`: one line the model writes for itself. It is kept word for word across the next compaction and every compaction after it (at most 50 per session, oldest dropped first, up to 600 characters each).
+
 ## v0.19.6 (2026-12-27)
 
 ### Agents

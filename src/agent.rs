@@ -2123,6 +2123,30 @@ impl Agent {
                 *text = crate::shift::place_before_handoff(text, &ground, cmp::SUMMARY_HEADING);
             }
         }
+        // What the harness saw the compacted part do (extracted mechanically,
+        // no model), and the notes the model wrote for itself: both are
+        // carried in the summary and survive every later compaction.
+        let notes = {
+            let mut notes = cmp::notes_in(&prefix);
+            for note in crate::tools::context_tools::take_notes(&self.session_id) {
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
+            let over = notes.len().saturating_sub(40);
+            notes.drain(..over);
+            notes
+        };
+        if let Some(Block::Text { text }) = summary_message.content.first_mut() {
+            if let Some(block) = cmp::work_done(&prefix, 16) {
+                text.push_str("\n\n");
+                text.push_str(&block);
+            }
+            if let Some(block) = cmp::notes_section(&notes) {
+                text.push_str("\n");
+                text.push_str(&block);
+            }
+        }
         // Put back, once, what the summarized part was working with: the
         // files it read or edited, skills it invoked, instructions loaded on
         // demand, and a small code map of them.
