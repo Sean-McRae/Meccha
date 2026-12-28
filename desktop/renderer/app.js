@@ -3,22 +3,46 @@
 // Renderer for the Meccha desktop client. Two views share one workspace:
 // Chat (the same engine through `meccha -p --output-format stream-json`) and
 // Terminal (the real `meccha` TUI in a PTY through xterm.js). Chats, folders
-// and settings live in localStorage.
+// and settings live in the userData folder (localStorage is the fallback).
 
 const STORE_KEY = 'meccha.desktop.v1';
+
+const PERMISSION_MODES = [
+  { value: 'default', label: 'Default' },
+  { value: 'acceptEdits', label: 'Accept edits' },
+  { value: 'sandbox', label: 'Sandbox' },
+  { value: 'plan', label: 'Plan only' },
+  { value: 'dontAsk', label: "Don't ask" },
+  { value: 'bypassPermissions', label: 'Bypass (full access)' },
+];
+const MODE_LABELS = Object.fromEntries(PERMISSION_MODES.map((m) => [m.value, m.label]));
 
 const $ = (id) => document.getElementById(id);
 
 let appInfo = null;
 let state = loadState();
-let pendingRequests = new Map(); // request id -> { chatId, msg }
+let pendingRequests = new Map(); // request id -> { chatId, msg, subagents }
 let renderQueued = false;
 let toastTimer = null;
+let saveTimer = null;
+let cliSessions = [];
+let sessionsTimer = null;
+let chatSearch = '';
 
-const terms = new Map(); // workspace -> { id, term, fit, el, ws }
+const terms = new Map(); // workspace -> { id, term, fit, el, ws, mode }
 
-function loadState() {
-  const base = {
+const update = {
+  status: 'idle', // idle | checking | current | available | downloading | ready | installing | error
+  latest: null,
+  assetName: '',
+  path: '',
+  percent: null,
+  message: '',
+  url: '',
+};
+
+function defaultState() {
+  return {
     workspaces: [],
     activeWorkspace: null,
     view: 'chat',
@@ -26,6 +50,10 @@ function loadState() {
     activeChat: {},
     permissionMode: 'acceptEdits',
   };
+}
+
+function loadState() {
+  const base = defaultState();
   try {
     const raw = localStorage.getItem(STORE_KEY);
     if (!raw) return base;
@@ -40,6 +68,10 @@ function persist() {
   try {
     localStorage.setItem(STORE_KEY, JSON.stringify(state));
   } catch {}
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    window.meccha.storeSave(state).catch(() => {});
+  }, 350);
 }
 
 function toast(text) {
@@ -47,7 +79,7 @@ function toast(text) {
   node.textContent = text;
   node.classList.remove('hidden');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => node.classList.add('hidden'), 3200);
+  toastTimer = setTimeout(() => node.classList.add('hidden'), 3400);
 }
 
 function escapeHtml(text) {
@@ -77,8 +109,54 @@ function ensureWorkspace(path) {
   const changed = state.activeWorkspace !== path;
   state.activeWorkspace = path;
   persist();
-  if (changed) renderAll();
+  if (changed) {
+    renderAll();
+    refreshSessions();
+  }
   if (state.view === 'terminal') activateTerminal();
+}
+
+async function removeWorkspace(path) {
+  const ok = await window.meccha.confirm({
+    message: 'Remove this folder from the sidebar?',
+    detail: `${path}\n\nIts chats stay saved and come back if you open the folder again. Files on disk are not touched.`,
+    confirmLabel: 'Remove',
+  });
+  if (!ok) return;
+  state.workspaces = state.workspaces.filter((w) => w.path !== path);
+  if (state.activeWorkspace === path) {
+    state.activeWorkspace = state.workspaces.length ? state.workspaces[state.workspaces.length - 1].path : null;
+  }
+  if (!state.workspaces.length) {
+    const home = (appInfo && (appInfo.home || appInfo.cwd)) || '/';
+    state.workspaces.push({ path: home, name: baseName(home) || home });
+    state.activeWorkspace = home;
+  }
+  persist();
+  if (state.view === 'terminal') activateTerminal();
+  renderAll();
+  refreshSessions();
+}
+
+// ── Permission mode ────────────────────────────────────────────────────────
+
+function setPermissionMode(mode) {
+  if (!MODE_LABELS[mode]) return;
+  state.permissionMode = mode;
+  persist();
+  renderTopbar();
+  updateTerminalModeHint();
+}
+
+function onPermissionPicked(mode) {
+  setPermissionMode(mode);
+  const ws = activeWorkspace();
+  const entry = ws ? terms.get(ws) : null;
+  if (entry && entry.id && entry.mode !== mode && state.view === 'terminal') {
+    toast(`Chat uses ${MODE_LABELS[mode]}. Press Restart to use it in Terminal.`);
+  } else if (mode === 'bypassPermissions') {
+    toast('Bypass selected: Chat tools run without asking.');
+  }
 }
 
 // ── Chats ──────────────────────────────────────────────────────────────────
@@ -103,6 +181,7 @@ function activeChat(create) {
       sessionId: null,
       model: null,
       messages: [],
+      untrusted: false,
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
@@ -130,6 +209,160 @@ function openChat(id) {
   persist();
   if (state.view !== 'chat') switchView('chat');
   renderAll();
+  if (chat.workspace !== lastSessionsWorkspace) refreshSessions();
+}
+
+async function deleteChat(id) {
+  const chat = state.chats[id];
+  if (!chat) return;
+  for (const ctx of pendingRequests.values()) {
+    if (ctx.chatId === id) {
+      toast('Stop the reply first, then delete the chat.');
+      return;
+    }
+  }
+  const ok = await window.meccha.confirm({
+    message: 'Delete this chat?',
+    detail: `"${chat.title}" is removed from this app. The CLI session file on disk stays.`,
+    confirmLabel: 'Delete',
+  });
+  if (!ok) return;
+  delete state.chats[id];
+  for (const ws of Object.keys(state.activeChat)) {
+    if (state.activeChat[ws] === id) delete state.activeChat[ws];
+  }
+  persist();
+  renderSidebar();
+  renderChat(true);
+}
+
+// ── CLI sessions (the CLI is the source of truth for session files) ────────
+
+let lastSessionsWorkspace = null;
+
+async function refreshSessions() {
+  const ws = activeWorkspace();
+  if (!ws) {
+    cliSessions = [];
+    renderSidebar();
+    return;
+  }
+  lastSessionsWorkspace = ws;
+  const res = await window.meccha.sessionsList(ws);
+  if (activeWorkspace() !== ws) return;
+  cliSessions = res && res.ok ? res.sessions : [];
+  renderSidebar();
+}
+
+function scheduleSessionsRefresh() {
+  clearTimeout(sessionsTimer);
+  sessionsTimer = setTimeout(refreshSessions, 1200);
+}
+
+function shortTime(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const now = new Date();
+  return d.toDateString() === now.toDateString()
+    ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+}
+
+function messagesFromCli(detail) {
+  const out = [];
+  const lastAssistant = () => {
+    for (let i = out.length - 1; i >= 0; i -= 1) if (out[i].role === 'assistant') return out[i];
+    return null;
+  };
+  for (const raw of (detail && detail.messages) || []) {
+    if (!raw) continue;
+    const content = Array.isArray(raw.content)
+      ? raw.content
+      : typeof raw.content === 'string'
+        ? [{ type: 'text', text: raw.content }]
+        : [];
+    if (raw.role === 'user') {
+      const results = content.filter((c) => c && c.type === 'tool_result');
+      if (results.length) {
+        const msg = lastAssistant();
+        for (const r of results) {
+          const tool = msg && (msg.blocks || []).find((b) => b.type === 'tool' && b.id === r.tool_use_id);
+          if (tool) {
+            tool.status = r.is_error ? 'error' : 'ok';
+            const c = r.content;
+            tool.result =
+              typeof c === 'string' ? c : Array.isArray(c) ? c.map((x) => (x && x.text) || '').join('\n') : JSON.stringify(c == null ? '' : c);
+          }
+        }
+      }
+      const texts = content
+        .filter((c) => c && c.type === 'text' && typeof c.text === 'string' && !c.text.trim().startsWith('<environment>'))
+        .map((c) => c.text);
+      const said = typeof raw.said === 'string' && raw.said.trim() ? raw.said : texts.join('\n\n').trim();
+      if (said) out.push({ role: 'user', text: said });
+    } else if (raw.role === 'assistant') {
+      const blocks = [];
+      for (const c of content) {
+        if (!c) continue;
+        if (c.type === 'text' && c.text) blocks.push({ type: 'text', text: c.text });
+        else if (c.type === 'thinking' && c.thinking) blocks.push({ type: 'thinking', text: c.thinking });
+        else if (c.type === 'tool_use') {
+          blocks.push({
+            type: 'tool',
+            id: c.id,
+            name: c.name,
+            summary: describeTool(c.name, c.input),
+            input: c.input,
+            status: 'ok',
+            result: '',
+            expanded: false,
+          });
+        }
+      }
+      if (blocks.length) {
+        out.push({
+          role: 'assistant',
+          blocks,
+          done: true,
+          error: false,
+          notes: [],
+          meta: null,
+          model: (detail.meta && detail.meta.model) || null,
+        });
+      }
+    }
+  }
+  return out;
+}
+
+async function openCliSession(id) {
+  const ws = activeWorkspace();
+  if (!ws || !id) return false;
+  const res = await window.meccha.sessionsShow(id, ws);
+  if (!res || !res.ok || !res.session) {
+    toast((res && res.error) || 'Could not open the session.');
+    return false;
+  }
+  const detail = res.session;
+  const meta = detail.meta || {};
+  const chat = {
+    id: `chat-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+    workspace: ws,
+    title: meta.title || `Session ${String(id).slice(0, 8)}`,
+    sessionId: meta.id || id,
+    model: meta.model || null,
+    messages: messagesFromCli(detail),
+    untrusted: false,
+    fromCli: true,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  state.chats[chat.id] = chat;
+  state.activeChat[ws] = chat.id;
+  persist();
+  if (state.view !== 'chat') switchView('chat');
+  renderAll();
+  return true;
 }
 
 // ── Chat streaming ─────────────────────────────────────────────────────────
@@ -177,11 +410,11 @@ async function sendChat(text) {
   const retitled = chat.title === 'New chat';
   if (retitled) chat.title = prompt.split('\n')[0].slice(0, 60);
   chat.messages.push({ role: 'user', text: prompt });
-  const msg = { role: 'assistant', blocks: [], done: false, error: false, notes: [], meta: null };
+  const msg = { role: 'assistant', blocks: [], done: false, error: false, notes: [], meta: null, status: '' };
   chat.messages.push(msg);
   chat.updatedAt = Date.now();
   const id = `req-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-  pendingRequests.set(id, { chatId: chat.id, msg });
+  pendingRequests.set(id, { chatId: chat.id, msg, subagents: {} });
   persist();
   updateBusy();
   if (retitled) renderSidebar();
@@ -211,15 +444,45 @@ function abortChat() {
   for (const id of pendingRequests.keys()) window.meccha.chatAbort(id);
 }
 
+function updateBusy() {
+  const busy = pendingRequests.size > 0;
+  $('send').classList.toggle('hidden', busy);
+  $('stop').classList.toggle('hidden', !busy);
+}
+
 window.meccha.onChatEvent(({ id, event }) => {
   const ctx = pendingRequests.get(id);
   if (!ctx) return;
   const chat = state.chats[ctx.chatId];
   if (!chat) return;
   const msg = ctx.msg;
-  if (event.type === 'system' && event.subtype === 'init') {
-    if (event.session_id) chat.sessionId = event.session_id;
-    if (event.model) chat.model = event.model;
+  if (event.type === 'system') {
+    if (event.subtype === 'init') {
+      if (event.session_id) chat.sessionId = event.session_id;
+      if (event.model) {
+        chat.model = event.model;
+        msg.model = event.model;
+      }
+    } else if (event.subtype === 'api_retry') {
+      msg.status = `Retrying (try ${event.attempt || 1}${event.max_retries ? ` of ${event.max_retries}` : ''})…`;
+    } else if (event.subtype === 'status') {
+      if (event.status === 'compacting') msg.status = 'Compacting the conversation…';
+      else if (event.message) msg.status = String(event.message);
+    } else if (event.subtype === 'compact_boundary') {
+      msg.status = '';
+    } else if (event.subtype === 'subagent_state') {
+      const raw =
+        typeof event.state === 'string'
+          ? event.state.toLowerCase()
+          : event.state && typeof event.state === 'object'
+            ? String(Object.keys(event.state)[0] || '').toLowerCase()
+            : '';
+      if (event.agent_id && raw) ctx.subagents[event.agent_id] = raw;
+      const states = Object.values(ctx.subagents);
+      const running = states.filter((s) => s === 'running').length;
+      const queued = states.filter((s) => s === 'queued').length;
+      msg.status = `Subagents: ${running} running${queued ? `, ${queued} queued` : ''}`;
+    }
   } else if (event.type === 'stream_event') {
     const delta = event.event && event.event.delta;
     if (delta && delta.type === 'text_delta' && delta.text) appendLive(msg, 'text', delta.text);
@@ -237,6 +500,7 @@ window.meccha.onChatEvent(({ id, event }) => {
           id: block.id,
           name: block.name,
           summary: describeTool(block.name, block.input),
+          input: block.input,
           status: 'running',
           result: '',
           expanded: false,
@@ -251,13 +515,15 @@ window.meccha.onChatEvent(({ id, event }) => {
         if (tool) {
           tool.status = block.is_error ? 'error' : 'ok';
           const c = block.content;
-          tool.result = typeof c === 'string' ? c : Array.isArray(c) ? c.map((x) => (x && x.text) || '').join('\n') : JSON.stringify(c == null ? '' : c);
+          tool.result =
+            typeof c === 'string' ? c : Array.isArray(c) ? c.map((x) => (x && x.text) || '').join('\n') : JSON.stringify(c == null ? '' : c);
         }
       }
     }
   } else if (event.type === 'result') {
     msg.done = true;
     msg.error = !!event.is_error;
+    msg.status = '';
     if (event.result && !msg.blocks.some((b) => b.type === 'text')) {
       msg.blocks.push({ type: 'text', text: String(event.result) });
     }
@@ -269,9 +535,11 @@ window.meccha.onChatEvent(({ id, event }) => {
       turns: event.num_turns,
       usage: event.usage,
       subtype: event.subtype,
+      costUsd: event.total_cost_usd,
+      denials: Array.isArray(event.permission_denials) ? event.permission_denials.length : 0,
     };
-    if (Array.isArray(event.permission_denials) && event.permission_denials.length) {
-      msg.notes.push(`Denied: ${event.permission_denials.length} action(s). Use the Terminal view or change Permissions.`);
+    if (msg.meta.denials) {
+      msg.notes.push(`Denied: ${msg.meta.denials} action(s). Use the Terminal view or change Permissions.`);
     }
   }
   chat.updatedAt = Date.now();
@@ -281,15 +549,26 @@ window.meccha.onChatEvent(({ id, event }) => {
 
 window.meccha.onChatStderr(({ id, line }) => {
   const ctx = pendingRequests.get(id);
+  const chat = ctx ? state.chats[ctx.chatId] : activeChat(false);
+  if (!chat) return;
+  if (/restricted folder/i.test(line)) {
+    if (!chat.untrusted) {
+      chat.untrusted = true;
+      persist();
+    }
+    scheduleChatRender();
+    return;
+  }
   let msg = ctx && ctx.msg;
   if (!msg) {
-    const chat = activeChat(false);
-    if (!chat) return;
     msg = [...chat.messages].reverse().find((m) => m.role === 'assistant');
     if (!msg) return;
   }
   msg.notes = msg.notes || [];
-  msg.notes.push(line);
+  if (!msg.notes.includes(line)) {
+    msg.notes.push(line);
+    if (msg.notes.length > 6) msg.notes = msg.notes.slice(-6);
+  }
   scheduleChatRender();
 });
 
@@ -300,8 +579,9 @@ window.meccha.onChatDone(({ id, code, signal }) => {
   const chat = state.chats[ctx.chatId];
   const msg = ctx.msg;
   msg.done = true;
+  msg.status = '';
   for (const block of msg.blocks) block.live = false;
-  if (code !== 0 && !msg.doneErrorShown) {
+  if (code !== 0) {
     msg.error = true;
     if (!msg.blocks.some((b) => b.type === 'text')) {
       msg.blocks.push({ type: 'text', text: `meccha exited with code ${code}${signal ? ` (${signal})` : ''}.` });
@@ -314,6 +594,7 @@ window.meccha.onChatDone(({ id, code, signal }) => {
   persist();
   updateBusy();
   scheduleChatRender();
+  scheduleSessionsRefresh();
 });
 
 function scheduleChatRender() {
@@ -323,12 +604,6 @@ function scheduleChatRender() {
     renderQueued = false;
     renderChat(false);
   });
-}
-
-function updateBusy() {
-  const busy = pendingRequests.size > 0;
-  $('send').classList.toggle('hidden', busy);
-  $('stop').classList.toggle('hidden', !busy);
 }
 
 // ── Chat rendering ─────────────────────────────────────────────────────────
@@ -352,9 +627,29 @@ function buildToolBlock(block) {
   head.append(dot, name, summary, chevron);
   wrap.appendChild(head);
   if (block.expanded) {
+    const hasInput = block.input && typeof block.input === 'object' && Object.keys(block.input).length > 0;
+    if (hasInput) {
+      const input = document.createElement('div');
+      input.className = 'tool-input';
+      let pretty = '';
+      try {
+        pretty = JSON.stringify(block.input, null, 2);
+      } catch {
+        pretty = String(block.input);
+      }
+      if (pretty.length > 4000) pretty = `${pretty.slice(0, 4000)}\n…`;
+      const label = document.createElement('span');
+      label.className = 'tool-body-label';
+      label.textContent = 'Input';
+      input.append(label, document.createTextNode(pretty));
+      wrap.appendChild(input);
+    }
     const body = document.createElement('div');
     body.className = 'tool-result';
-    body.textContent = block.result || '(no output yet)';
+    const label = document.createElement('span');
+    label.className = 'tool-body-label';
+    label.textContent = 'Result';
+    body.append(label, document.createTextNode(block.result || '(no output yet)'));
     wrap.appendChild(body);
   }
   head.addEventListener('click', () => {
@@ -381,6 +676,23 @@ function buildAssistantMessage(msg) {
     model.textContent = msg.model;
     who.appendChild(model);
   }
+  const hasText = (msg.blocks || []).some((b) => b.type === 'text' && b.text);
+  if (hasText) {
+    const copy = document.createElement('button');
+    copy.className = 'msg-action';
+    copy.type = 'button';
+    copy.textContent = 'Copy';
+    copy.title = 'Copy the reply';
+    copy.addEventListener('click', () => {
+      const text = (msg.blocks || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n\n');
+      window.meccha.clipboardWrite(text);
+      copy.textContent = 'Copied';
+      setTimeout(() => {
+        copy.textContent = 'Copy';
+      }, 1200);
+    });
+    who.appendChild(copy);
+  }
   body.appendChild(who);
   const blocks = document.createElement('div');
   blocks.className = 'blocks';
@@ -404,6 +716,12 @@ function buildAssistantMessage(msg) {
       blocks.appendChild(buildToolBlock(block));
     }
   }
+  if (msg.status) {
+    const status = document.createElement('div');
+    status.className = 'status-line';
+    status.textContent = msg.status;
+    blocks.appendChild(status);
+  }
   if (!msg.done) {
     const typing = document.createElement('div');
     typing.className = 'typing';
@@ -411,10 +729,11 @@ function buildAssistantMessage(msg) {
     blocks.appendChild(typing);
   }
   body.appendChild(blocks);
-  if (msg.notes && msg.notes.length) {
+  const notes = (msg.notes || []).filter((line) => !/restricted folder/i.test(line));
+  if (notes.length) {
     const note = document.createElement('div');
     note.className = 'note';
-    note.textContent = msg.notes.slice(-3).join('\n');
+    note.textContent = notes.slice(-3).join('\n');
     body.appendChild(note);
   }
   if (msg.meta) {
@@ -426,6 +745,7 @@ function buildAssistantMessage(msg) {
     if (msg.meta.usage && msg.meta.usage.output_tokens) {
       parts.push(`${Number(msg.meta.usage.input_tokens || 0).toLocaleString()} in · ${Number(msg.meta.usage.output_tokens).toLocaleString()} out`);
     }
+    if (msg.meta.costUsd > 0) parts.push(`$${Number(msg.meta.costUsd).toFixed(3)}`);
     if (msg.meta.subtype && msg.meta.subtype !== 'success') parts.push(msg.meta.subtype);
     for (const part of parts) {
       const span = document.createElement('span');
@@ -438,13 +758,38 @@ function buildAssistantMessage(msg) {
   return root;
 }
 
+function renderTrustBanner() {
+  const chat = activeChat(false);
+  const show = !!(chat && chat.untrusted);
+  $('trust-banner').classList.toggle('hidden', !show);
+}
+
+async function trustCurrentFolder() {
+  const ws = activeWorkspace();
+  if (!ws) return false;
+  const res = await window.meccha.folderTrust(ws);
+  if (res && res.ok) {
+    for (const chat of Object.values(state.chats)) {
+      if (chat.workspace === ws) chat.untrusted = false;
+    }
+    persist();
+    renderTrustBanner();
+    renderChat(false);
+    toast('Folder trusted. Its skills, settings and hooks load in the next turn.');
+    return true;
+  }
+  toast((res && res.error) || 'Could not trust the folder.');
+  return false;
+}
+
 function renderChat(forceScroll) {
   const container = $('messages');
   const chat = activeChat(false);
   const empty = $('chat-empty');
   const hasMessages = !!(chat && chat.messages.length);
   empty.classList.toggle('hidden', hasMessages);
-  $('messages').classList.toggle('hidden', !hasMessages);
+  container.classList.toggle('hidden', !hasMessages);
+  renderTrustBanner();
   const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 140;
   container.textContent = '';
   if (!hasMessages) return;
@@ -463,6 +808,166 @@ function renderChat(forceScroll) {
   }
   if (forceScroll || nearBottom) container.scrollTop = container.scrollHeight;
 }
+
+// ── Updates ────────────────────────────────────────────────────────────────
+
+function updateButtonLabel() {
+  switch (update.status) {
+    case 'checking':
+      return 'Checking…';
+    case 'available':
+      return `Update to v${update.latest}`;
+    case 'downloading':
+      return update.percent != null ? `Downloading ${update.percent}%` : 'Downloading…';
+    case 'ready':
+      return 'Restart to update';
+    case 'installing':
+      return 'Installing…';
+    case 'current':
+      return 'Up to date';
+    case 'error':
+      return 'Retry update';
+    default:
+      return 'Check for updates';
+  }
+}
+
+function renderUpdate() {
+  if (!$('update-btn')) return;
+  const versionLine = `Meccha v${appInfo ? appInfo.appVersion : '?'}${appInfo && appInfo.cliVersion ? ` · CLI ${appInfo.cliVersion}` : ''}`;
+  $('version-line').textContent = versionLine;
+  const btn = $('update-btn');
+  btn.textContent = updateButtonLabel();
+  btn.disabled = ['checking', 'downloading', 'installing'].includes(update.status);
+  btn.classList.toggle('accent', update.status === 'available' || update.status === 'ready');
+  btn.title = update.status === 'ready' ? 'Quit and install the downloaded version' : 'Check GitHub for a newer version of Meccha desktop';
+  const detail = $('update-detail');
+  detail.classList.toggle('error', update.status === 'error');
+  let text = '';
+  if (update.status === 'checking') text = 'Checking GitHub releases…';
+  else if (update.status === 'available') text = `v${update.latest} is out (you have v${appInfo ? appInfo.appVersion : '?'}).`;
+  else if (update.status === 'downloading') text = update.percent != null ? `Downloading ${update.assetName}… ${update.percent}%` : `Downloading ${update.assetName}…`;
+  else if (update.status === 'ready') text = `v${update.latest} is downloaded. Restart to install.`;
+  else if (update.status === 'installing') text = update.message || 'Installing and restarting…';
+  else if (update.status === 'error' || update.status === 'current') text = update.message || '';
+  detail.textContent = text;
+  const prog = $('update-progress');
+  const active = update.status === 'downloading' || update.status === 'ready';
+  prog.classList.toggle('hidden', !active);
+  $('update-bar').style.width = `${update.status === 'ready' ? 100 : update.percent || 0}%`;
+  $('update-show').classList.toggle('hidden', !(update.status === 'ready' && update.path));
+}
+
+async function checkForUpdates(manual) {
+  if (['checking', 'downloading', 'installing', 'ready'].includes(update.status)) return update;
+  update.status = 'checking';
+  update.message = '';
+  renderUpdate();
+  let res;
+  try {
+    res = await window.meccha.updateCheck();
+  } catch (err) {
+    res = { error: String((err && err.message) || err) };
+  }
+  if (res && res.error) {
+    update.status = 'error';
+    update.message = res.error;
+    renderUpdate();
+    if (manual) toast(res.error);
+    return update;
+  }
+  update.latest = res.latest;
+  update.url = res.htmlUrl || '';
+  if (res.updateAvailable) {
+    update.status = 'available';
+    update.assetName = res.asset.name;
+    renderUpdate();
+    if (manual) toast(`Version ${res.latest} is ready to download.`);
+  } else if (res.versionIsNewer) {
+    update.status = 'error';
+    update.message = `v${res.latest} is out, but it has no build for this system yet.`;
+    renderUpdate();
+    if (manual) toast(update.message);
+  } else {
+    update.status = 'current';
+    update.message = `You have the latest version (v${res.current}).`;
+    renderUpdate();
+    if (manual) toast(update.message);
+  }
+  return update;
+}
+
+async function downloadUpdate() {
+  if (update.status !== 'available') return;
+  update.status = 'downloading';
+  update.percent = 0;
+  renderUpdate();
+  let res;
+  try {
+    res = await window.meccha.updateDownload(update.assetName);
+  } catch (err) {
+    res = { ok: false, error: String((err && err.message) || err) };
+  }
+  if (!res || !res.ok) {
+    update.status = 'error';
+    update.message = (res && res.error) || 'The download failed.';
+    renderUpdate();
+    toast(update.message);
+    return;
+  }
+  update.status = 'ready';
+  update.path = res.path;
+  update.assetName = res.name;
+  update.percent = 100;
+  renderUpdate();
+  toast(`Version ${res.version} is downloaded. Restart to install.`);
+}
+
+async function installUpdate() {
+  if (update.status !== 'ready') return;
+  update.status = 'installing';
+  update.message = '';
+  renderUpdate();
+  let res;
+  try {
+    res = await window.meccha.updateInstall();
+  } catch (err) {
+    res = { ok: false, error: String((err && err.message) || err) };
+  }
+  if (!res || !res.ok) {
+    update.status = 'error';
+    update.message = (res && res.error) || 'The install failed.';
+    renderUpdate();
+    toast('Could not install. Read the note under the update button.');
+    return;
+  }
+  update.status = 'installing';
+  update.message = 'Restarting into the new version…';
+  renderUpdate();
+}
+
+function updateButtonClick() {
+  switch (update.status) {
+    case 'available':
+      return downloadUpdate();
+    case 'ready':
+      return installUpdate();
+    case 'checking':
+    case 'downloading':
+    case 'installing':
+      return undefined;
+    case 'current':
+    case 'error':
+    default:
+      return checkForUpdates(true);
+  }
+}
+
+window.meccha.onUpdateProgress((p) => {
+  if (update.status !== 'downloading') return;
+  if (p && p.percent != null) update.percent = p.percent;
+  renderUpdate();
+});
 
 // ── Terminal ───────────────────────────────────────────────────────────────
 
@@ -520,17 +1025,19 @@ async function ensureTerminal(ws) {
     term.loadAddon(new window.WebLinksAddon.WebLinksAddon((_event, uri) => window.meccha.openExternal(uri)));
   } catch {}
   term.open(el);
-  entry = { id: null, term, fit, el, ws };
+  entry = { id: null, term, fit, el, ws, mode: null };
   terms.set(ws, entry);
   term.attachCustomKeyEventHandler((ev) => {
     if (ev.type !== 'keydown') return true;
-    if (ev.ctrlKey && ev.shiftKey && (ev.key === 'C' || ev.key === 'c')) {
+    const copyCombo = (ev.ctrlKey && ev.shiftKey && (ev.key === 'C' || ev.key === 'c')) || (ev.metaKey && !ev.shiftKey && (ev.key === 'C' || ev.key === 'c'));
+    const pasteCombo = (ev.ctrlKey && ev.shiftKey && (ev.key === 'V' || ev.key === 'v')) || (ev.metaKey && !ev.shiftKey && (ev.key === 'V' || ev.key === 'v'));
+    if (copyCombo) {
       const sel = term.getSelection();
       if (sel) window.meccha.clipboardWrite(sel);
       ev.preventDefault();
       return false;
     }
-    if (ev.ctrlKey && ev.shiftKey && (ev.key === 'V' || ev.key === 'v')) {
+    if (pasteCombo) {
       window.meccha.clipboardRead().then((text) => {
         if (text) term.paste(text);
       });
@@ -555,6 +1062,21 @@ function fitActiveTerminal() {
   if (entry.id) window.meccha.termResize(entry.id, entry.term.cols, entry.term.rows);
 }
 
+function updateTerminalModeHint() {
+  const el = $('term-mode');
+  if (!el) return;
+  const ws = activeWorkspace();
+  const entry = ws ? terms.get(ws) : null;
+  if (!entry || !entry.id) {
+    el.textContent = '';
+    return;
+  }
+  const applied = MODE_LABELS[entry.mode] || entry.mode || 'Default';
+  const wanted = MODE_LABELS[state.permissionMode] || state.permissionMode;
+  el.textContent = applied === wanted ? `Mode: ${applied}` : `Mode: ${applied} · press Restart for ${wanted}`;
+  el.classList.toggle('warn', applied !== wanted);
+}
+
 async function startTerminal(ws, restart) {
   const entry = await ensureTerminal(ws);
   if (entry.id) return entry;
@@ -568,6 +1090,7 @@ async function startTerminal(ws, restart) {
     cwd: ws,
     cols: entry.term.cols || 100,
     rows: entry.term.rows || 30,
+    permissionMode: state.permissionMode,
   });
   if (!res || res.error) {
     const why = escapeHtml((res && res.error) || 'unknown error');
@@ -580,7 +1103,9 @@ async function startTerminal(ws, restart) {
     return entry;
   }
   entry.id = res.id;
+  entry.mode = res.mode || null;
   hideTerminalError();
+  updateTerminalModeHint();
   return entry;
 }
 
@@ -595,6 +1120,7 @@ async function activateTerminal() {
   if (!ws) return;
   const entry = await startTerminal(ws, false);
   showTerminalFor(ws);
+  updateTerminalModeHint();
   requestAnimationFrame(() => {
     fitActiveTerminal();
     if (entry && entry.term) entry.term.focus();
@@ -607,7 +1133,7 @@ function activeTerminalText() {
   if (!entry || !entry.term) return '';
   const buf = entry.term.buffer.active;
   let out = '';
-  for (let i = 0; i < buf.length; i++) {
+  for (let i = 0; i < buf.length; i += 1) {
     const line = buf.getLine(i);
     if (line) out += `${line.translateToString(true)}\n`;
   }
@@ -627,7 +1153,9 @@ window.meccha.onTermExit(({ id, exitCode }) => {
   for (const entry of terms.values()) {
     if (entry.id === id) {
       entry.id = null;
+      entry.mode = null;
       entry.term.write(`\r\n\x1b[33m[meccha exited with code ${exitCode}. Press Restart to start it again.]\x1b[0m\r\n`);
+      updateTerminalModeHint();
       return;
     }
   }
@@ -642,8 +1170,6 @@ function switchView(view) {
   $('terminal-view').classList.toggle('hidden', state.view !== 'terminal');
   $('tab-chat').classList.toggle('active', state.view === 'chat');
   $('tab-terminal').classList.toggle('active', state.view === 'terminal');
-  const actions = $('top-actions');
-  if (actions) actions.classList.toggle('hidden', state.view === 'terminal');
   if (state.view === 'terminal') {
     activateTerminal();
   } else {
@@ -664,21 +1190,34 @@ function renderSidebar() {
     const name = document.createElement('span');
     name.className = 'ws-name';
     name.textContent = ws.name;
-    item.append(icon, name);
+    const remove = document.createElement('button');
+    remove.className = 'icon-btn ws-remove';
+    remove.textContent = '×';
+    remove.title = 'Remove folder from sidebar';
+    remove.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      removeWorkspace(ws.path);
+    });
+    item.append(icon, name, remove);
     item.addEventListener('click', () => ensureWorkspace(ws.path));
     wsList.appendChild(item);
   }
+
+  const ws = state.activeWorkspace;
+  const query = chatSearch.trim().toLowerCase();
+  const activeId = ws ? state.activeChat[ws] : null;
+
   const list = $('chat-list');
   list.textContent = '';
-  const chats = state.activeWorkspace ? chatsForWorkspace(state.activeWorkspace) : [];
-  if (!chats.length) {
+  const chats = ws ? chatsForWorkspace(ws) : [];
+  const shown = query ? chats.filter((c) => String(c.title || '').toLowerCase().includes(query)) : chats;
+  if (!shown.length) {
     const empty = document.createElement('div');
     empty.className = 'chat-empty-list';
-    empty.textContent = 'No chats yet in this folder';
+    empty.textContent = chats.length ? 'No chats match the search' : 'No chats yet in this folder';
     list.appendChild(empty);
   }
-  const activeId = state.activeWorkspace ? state.activeChat[state.activeWorkspace] : null;
-  for (const chat of chats) {
+  for (const chat of shown) {
     const item = document.createElement('div');
     item.className = `chat-item${chat.id === activeId ? ' active' : ''}`;
     item.title = chat.title;
@@ -687,9 +1226,45 @@ function renderSidebar() {
     const title = document.createElement('span');
     title.className = 'chat-title';
     title.textContent = chat.title || 'New chat';
-    item.append(dot, title);
+    const remove = document.createElement('button');
+    remove.className = 'icon-btn chat-remove';
+    remove.textContent = '×';
+    remove.title = 'Delete chat';
+    remove.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      deleteChat(chat.id);
+    });
+    item.append(dot, title, remove);
     item.addEventListener('click', () => openChat(chat.id));
     list.appendChild(item);
+  }
+
+  // CLI sessions that no local chat points at yet: resume them with one click.
+  const sessList = $('session-list');
+  sessList.textContent = '';
+  const linked = new Set(Object.values(state.chats).filter((c) => c.workspace === ws && c.sessionId).map((c) => c.sessionId));
+  const fromCli = cliSessions.filter((s) => s && s.id && !linked.has(s.id) && (!query || String(s.title || '').toLowerCase().includes(query)));
+  if (!fromCli.length) {
+    const empty = document.createElement('div');
+    empty.className = 'chat-empty-list';
+    empty.textContent = cliSessions.length ? 'All sessions are open as chats' : 'No saved CLI sessions here yet';
+    sessList.appendChild(empty);
+  }
+  for (const session of fromCli) {
+    const item = document.createElement('div');
+    item.className = 'chat-item session-item';
+    item.title = `${session.title || 'Session'}\n${session.updated_at || ''}${session.last_reply ? `\n${session.last_reply}` : ''}\nClick to load it into Chat and continue it`;
+    const dot = document.createElement('span');
+    dot.className = 'chat-dot';
+    const title = document.createElement('span');
+    title.className = 'chat-title';
+    title.textContent = session.title || `Session ${String(session.id).slice(0, 8)}`;
+    const time = document.createElement('span');
+    time.className = 'session-meta';
+    time.textContent = shortTime(session.updated_at);
+    item.append(dot, title, time);
+    item.addEventListener('click', () => openCliSession(session.id));
+    sessList.appendChild(item);
   }
 }
 
@@ -697,7 +1272,16 @@ function renderTopbar() {
   const path = state.activeWorkspace || '';
   $('ws-path').textContent = path;
   $('ws-path').title = path;
-  $('permission-mode').value = state.permissionMode || 'acceptEdits';
+  const select = $('permission-mode');
+  select.value = state.permissionMode || 'acceptEdits';
+  const bypass = select.value === 'bypassPermissions';
+  select.classList.toggle('bypass', bypass);
+  $('bypass-note').classList.toggle('hidden', !bypass);
+  const title = `Meccha${path ? ` — ${baseName(path) || path}` : ''}`;
+  if (document.title !== title) {
+    document.title = title;
+    window.meccha.setTitle(title).catch(() => {});
+  }
 }
 
 function renderAll() {
@@ -734,9 +1318,22 @@ function bindEvents() {
     if (folder) ensureWorkspace(folder);
   });
 
+  $('refresh-sessions').addEventListener('click', () => refreshSessions());
+
+  $('chat-search').addEventListener('input', (ev) => {
+    chatSearch = ev.target.value || '';
+    renderSidebar();
+  });
+
   $('permission-mode').addEventListener('change', (ev) => {
-    state.permissionMode = ev.target.value;
-    persist();
+    onPermissionPicked(ev.target.value);
+  });
+
+  $('trust-btn').addEventListener('click', () => trustCurrentFolder());
+
+  $('update-btn').addEventListener('click', () => updateButtonClick());
+  $('update-show').addEventListener('click', () => {
+    if (update.path) window.meccha.showItem(update.path);
   });
 
   const input = $('input');
@@ -770,6 +1367,17 @@ function bindEvents() {
   }
 
   $('messages').addEventListener('click', (ev) => {
+    const copyCode = ev.target.closest('button.code-copy');
+    if (copyCode) {
+      const code = decodeURIComponent(copyCode.getAttribute('data-code') || '');
+      window.meccha.clipboardWrite(code);
+      const old = copyCode.textContent;
+      copyCode.textContent = 'Copied';
+      setTimeout(() => {
+        copyCode.textContent = old;
+      }, 1200);
+      return;
+    }
     const link = ev.target.closest('a[data-link]');
     if (link) {
       ev.preventDefault();
@@ -784,6 +1392,7 @@ function bindEvents() {
     if (entry && entry.id) {
       window.meccha.termKill(entry.id);
       entry.id = null;
+      entry.mode = null;
       await new Promise((resolve) => setTimeout(resolve, 150));
     }
     hideTerminalError();
@@ -819,17 +1428,30 @@ function bindEvents() {
 // ── Start ──────────────────────────────────────────────────────────────────
 
 async function init() {
-  if (new URLSearchParams(location.search).has('playtest')) {
+  bindEvents();
+  const isPlaytest = new URLSearchParams(location.search).has('playtest');
+  if (isPlaytest) {
     try {
       localStorage.removeItem(STORE_KEY);
     } catch {}
     state = loadState();
   }
-  bindEvents();
   try {
     appInfo = await window.meccha.info();
   } catch (err) {
-    appInfo = { appVersion: '?', binary: 'meccha', binaryFound: false, pty: false, ptyError: String(err), home: '' };
+    appInfo = { appVersion: '?', cliVersion: null, binary: 'meccha', binaryFound: false, pty: false, ptyError: String(err), home: '' };
+  }
+  if (!isPlaytest) {
+    let saved = null;
+    try {
+      saved = await window.meccha.storeLoad();
+    } catch {}
+    if (saved && typeof saved === 'object') {
+      state = { ...defaultState(), ...saved, chats: saved.chats || {}, activeChat: saved.activeChat || {} };
+    } else if (localStorage.getItem(STORE_KEY)) {
+      // First run of the file store after an older localStorage state: keep it.
+      persist();
+    }
   }
   $('app-version').textContent = `v${appInfo.appVersion}`;
   const dot = $('binary-dot');
@@ -850,24 +1472,36 @@ async function init() {
     persist();
   }
   renderAll();
+  updateBusy();
+  renderUpdate();
+  refreshSessions();
+  setTimeout(() => {
+    checkForUpdates(false);
+  }, 1500);
 }
 
 // Hooks for the automated playtest (main.js --playtest): the same actions a
 // person takes through the window.
 window.__mecchaTest = {
   ensureWorkspace: (path) => ensureWorkspace(path),
+  workspacePath: () => activeWorkspace(),
   switchView: (view) => switchView(view),
   terminalText: () => activeTerminalText(),
   typeTerminal: (text) => {
     const entry = terms.get(activeWorkspace());
     if (entry && entry.id) window.meccha.termWrite(entry.id, text);
   },
-  setPermissionMode: (mode) => {
-    state.permissionMode = mode;
-    $('permission-mode').value = mode;
-    persist();
-  },
+  permissionOptions: () => [...$('permission-mode').options].map((o) => o.value),
+  permissionMode: () => state.permissionMode,
+  setPermissionMode: (mode) => setPermissionMode(mode),
+  newChat: () => newChat(),
   sendChat: (text) => sendChat(text),
+  idle: () => pendingRequests.size === 0,
+  chatCount: () => Object.keys(state.chats).length,
+  messageCount: () => {
+    const chat = activeChat(false);
+    return chat ? chat.messages.length : 0;
+  },
   chatText: () => {
     const chat = activeChat(false);
     if (!chat) return '';
@@ -887,12 +1521,29 @@ window.__mecchaTest = {
     }
     return out.join('\n');
   },
-  idle: () => pendingRequests.size === 0,
-  chatCount: () => Object.keys(state.chats).length,
+  toolResultText: () => {
+    const chat = activeChat(false);
+    if (!chat) return '';
+    const out = [];
+    for (const msg of chat.messages) {
+      if (msg.role === 'assistant') for (const b of msg.blocks || []) if (b.type === 'tool') out.push(b.result || '');
+    }
+    return out.join('\n');
+  },
   currentSessionId: () => {
     const chat = activeChat(false);
     return chat ? chat.sessionId : null;
   },
+  cliSessions: () => cliSessions.map((s) => ({ id: s.id, title: s.title })),
+  refreshSessions: () => refreshSessions(),
+  openCliSession: (id) => openCliSession(id),
+  untrusted: () => !!((activeChat(false) || {}).untrusted),
+  trustFolder: () => trustCurrentFolder(),
+  refreshUpdate: () => checkForUpdates(false),
+  clickUpdate: () => {
+    $('update-btn').click();
+  },
+  updateState: () => ({ ...update }),
 };
 
 init().catch((err) => {

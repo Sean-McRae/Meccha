@@ -1,5 +1,6 @@
 // A small, safe Markdown renderer for chat replies: escapes first, then adds
-// headings, lists, code, quotes and inline styling. No network, no eval.
+// headings, lists, tables, code blocks with a copy button, quotes and inline
+// styling. No network, no eval.
 (function () {
   'use strict';
 
@@ -15,7 +16,34 @@
       .replace(/`([^`\n]+)`/g, (_, code) => `<code>${code}</code>`)
       .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
       .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+      .replace(/~~([^~]+)~~/g, '<del>$1</del>')
       .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="#" data-link="$2">$1</a>');
+  }
+
+  const isFence = (line) => /^\s*```/.test(line);
+  const isTableSep = (line) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(line);
+
+  function splitRow(line) {
+    let s = line.trim();
+    if (s.startsWith('|')) s = s.slice(1);
+    if (s.endsWith('|')) s = s.slice(0, -1);
+    return s.split('|').map((cell) => cell.trim());
+  }
+
+  function codeBlock(lines) {
+    const code = lines.join('\n');
+    return (
+      `<div class="code-wrap"><button class="code-copy" type="button" data-code="${encodeURIComponent(code)}" title="Copy this code">Copy</button>` +
+      `<pre><code>${esc(code)}</code></pre></div>`
+    );
+  }
+
+  function tableBlock(headers, rows) {
+    const head = headers.map((h) => `<th>${inline(esc(h))}</th>`).join('');
+    const body = rows
+      .map((row) => `<tr>${headers.map((_, i) => `<td>${inline(esc(row[i] || ''))}</td>`).join('')}</tr>`)
+      .join('');
+    return `<div class="table-wrap"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
   }
 
   function render(text) {
@@ -37,17 +65,18 @@
         list = null;
       }
     };
-    for (const line of lines) {
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
       if (code !== null) {
-        if (/^\s*```/.test(line)) {
-          html += `<pre><code>${esc(code.join('\n'))}</code></pre>`;
+        if (isFence(line)) {
+          html += codeBlock(code);
           code = null;
         } else {
           code.push(line);
         }
         continue;
       }
-      if (/^\s*```/.test(line)) {
+      if (isFence(line)) {
         flushPara();
         flushList();
         code = [];
@@ -56,6 +85,20 @@
       if (!line.trim()) {
         flushPara();
         flushList();
+        continue;
+      }
+      // Table: a row with "|" followed by a separator row like |---|:---:|
+      if (line.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+        flushPara();
+        flushList();
+        const headers = splitRow(line);
+        const rows = [];
+        i += 1;
+        while (i + 1 < lines.length && lines[i + 1].trim() && lines[i + 1].includes('|')) {
+          i += 1;
+          rows.push(splitRow(lines[i]));
+        }
+        html += tableBlock(headers, rows);
         continue;
       }
       const heading = line.match(/^(#{1,4})\s+(.*)$/);
@@ -93,7 +136,7 @@
       flushList();
       para.push(esc(line));
     }
-    if (code !== null) html += `<pre><code>${esc(code.join('\n'))}</code></pre>`;
+    if (code !== null) html += codeBlock(code);
     flushPara();
     flushList();
     return html;

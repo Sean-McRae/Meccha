@@ -2,6 +2,16 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.21.0 (2026-12-27)
+
+### Desktop
+- **Bypass permissions work in both views.** The top-bar Permissions picker now offers every CLI mode (Default, Accept edits, Sandbox, Plan only, Don't ask, Bypass). Bypass turns the picker amber with a "Full access: nothing asks" badge, applies to Chat, and is passed to the Terminal (`--permission-mode bypassPermissions`), which shows `bypass permissions` on its prompt. Changing the mode while Terminal runs shows a note in its toolbar; Restart applies it.
+- **Update button in the sidebar.** It checks the latest GitHub release at startup and on click, picks the installer for this system, downloads it with a progress bar, and then installs and restarts on **Restart to update**: silently via the NSIS installer on Windows, by swapping the app bundle on macOS, and by replacing the running AppImage or unpacking a new version under userData on Linux. The bundled CLI updates with the app. `MECCHA_UPDATE_URL` and `GITHUB_TOKEN` work as they do for `meccha update`. A **Show downloaded file** link shows the installer.
+- **Chat polish.** Tool cards show their input (pretty JSON) as well as the result; replies have Copy buttons and code blocks have a copy button; tables and strikethrough render; model badge, cost and permission-denial notes appear under the reply; live status lines show retries, compaction, notices and subagent counts. An untrusted folder shows a **Trust folder** banner that runs `meccha trust`, then clears. Chats are saved in the app's userData folder (localStorage state migrates automatically) so long tool outputs do not hit the browser quota.
+- **Sessions in the sidebar.** Saved CLI sessions for the open folder (from Chat, Terminal or `meccha -p`) are listed under "CLI sessions"; click one to load its history into Chat and continue the same session. Search chats, delete chats, remove folders from the sidebar, and a refreshed sidebar layout (version and button on their own lines).
+- **Window polish.** Window size and position are remembered; macOS gets a proper Edit menu so Cmd+C/Cmd+V work in text fields; the window title follows the folder; terminal copy/paste also works with Cmd+C/Cmd+V on macOS.
+- `desktop/updater.js` has Node tests (`npm test`: 6 passing). The playtest now runs 22 checks and passed all of them on Linux, including bypass in Terminal and Chat (a real Bash tool call), CLI session history loading, the trust banner, and the full update check/download against a local test release server. The install (restart) step is not exercised by the playtest.
+
 ## v0.20.0 (2026-12-27)
 
 ### Desktop

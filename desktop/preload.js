@@ -14,9 +14,19 @@ const on = (channel) => (callback) => {
 contextBridge.exposeInMainWorld('meccha', {
   info: () => ipcRenderer.invoke('app:info'),
   pickFolder: () => ipcRenderer.invoke('dialog:pickFolder'),
+  confirm: (opts) => ipcRenderer.invoke('dialog:confirm', opts),
   openExternal: (url) => ipcRenderer.invoke('app:openExternal', url),
   clipboardWrite: (text) => ipcRenderer.invoke('app:clipboardWrite', text),
   clipboardRead: () => ipcRenderer.invoke('app:clipboardRead'),
+  setTitle: (title) => ipcRenderer.invoke('app:setTitle', title),
+  showItem: (target) => ipcRenderer.invoke('app:showItem', target),
+
+  storeLoad: () => ipcRenderer.invoke('store:load'),
+  storeSave: (state) => ipcRenderer.invoke('store:save', state),
+
+  sessionsList: (cwd) => ipcRenderer.invoke('sessions:list', { cwd }),
+  sessionsShow: (id, cwd) => ipcRenderer.invoke('sessions:show', { id, cwd }),
+  folderTrust: (cwd) => ipcRenderer.invoke('folder:trust', { cwd }),
 
   termCreate: (opts) => ipcRenderer.invoke('term:create', opts),
   termWrite: (id, data) => ipcRenderer.invoke('term:write', { id, data }),
@@ -30,4 +40,9 @@ contextBridge.exposeInMainWorld('meccha', {
   onChatEvent: on('chat:event'),
   onChatStderr: on('chat:stderr'),
   onChatDone: on('chat:done'),
+
+  updateCheck: () => ipcRenderer.invoke('update:check'),
+  updateDownload: (assetName) => ipcRenderer.invoke('update:download', { assetName }),
+  updateInstall: () => ipcRenderer.invoke('update:install'),
+  onUpdateProgress: on('update:progress'),
 });

@@ -1,7 +1,7 @@
 {
   "name": "meccha-desktop",
   "productName": "Meccha",
-  "version": "0.20.0",
+  "version": "0.21.0",
   "description": "Meccha desktop client — the Meccha CLI with an OpenWebUI-style chat and a real terminal",
   "main": "main.js",
   "author": "Sean McRae",
@@ -9,6 +9,7 @@
   "private": true,
   "scripts": {
     "start": "electron .",
+    "test": "node --test scripts/updater.test.js",
     "postinstall": "node scripts/copy-vendor.js && electron-builder install-app-deps",
     "dist": "electron-builder --publish never",
     "dist:linux": "electron-builder --linux --publish never",
@@ -36,6 +37,7 @@
     "files": [
       "main.js",
       "preload.js",
+      "updater.js",
       "renderer/**/*",
       "package.json"
     ],

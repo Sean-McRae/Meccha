@@ -4,12 +4,32 @@ The Meccha CLI in a desktop window. It runs natively on Windows, macOS and Linux
 
 The app is a window around the real `meccha` binary, not a second product:
 
-- **Chat** — an OpenWebUI-style conversation that runs `meccha -p --output-format stream-json --include-partial-messages` in the selected folder and continues each chat with `-r <session-id>`. Streaming text, thinking blocks, tool cards with results, token and time counts.
-- **Terminal** — the unchanged interactive TUI in a real PTY (xterm.js + node-pty), with the same keys, pickers, dialogs, subagent panel and commands.
+- **Chat** — an OpenWebUI-style conversation that runs `meccha -p --output-format stream-json --include-partial-messages` in the selected folder and continues each chat with `-r <session-id>`. Streaming text, thinking blocks, tool cards with their input and result, copy buttons, token/time/cost counts, and live notices (retries, compaction, subagents).
+- **Terminal** — the unchanged interactive TUI in a real PTY (xterm.js + node-pty), with the same keys, pickers, dialogs, subagent panel and commands. It starts in the permission mode selected in the top bar.
 
 Both views share the workspace folder, the same config (`~/.config/meccha`, `%APPDATA%\meccha`), the same sessions and the same permissions. Nothing of the CLI is reimplemented; if a feature exists in the CLI, it exists here.
 
-The permission mode in the top bar applies to Chat (print mode cannot ask questions; use Terminal when you want to approve each action interactively). A folder that Meccha has not been trusted in shows the CLI's trust screen in Terminal, and a note under a Chat reply.
+## Permissions
+
+The **Permissions** picker in the top bar sets the mode for Chat and for new Terminal sessions: Default, Accept edits, Sandbox, Plan only, Don't ask, and **Bypass (full access)**.
+
+- Chat runs in print mode, so it cannot show approval dialogs. A mode that would ask instead records the denied actions under the reply; use Terminal when you want to approve each action.
+- Bypass runs every tool without asking in both views. When it is selected the picker turns amber and a "Full access: nothing asks" badge shows. Changing the mode while Terminal is running adds a note to its toolbar; press **Restart** to start it in the new mode.
+- A folder that Meccha has not been trusted in shows the CLI's trust screen in Terminal, and a "Trust folder" banner in Chat that runs `meccha trust` for that folder.
+
+## Sessions
+
+Chats are saved locally (in the app's userData folder). The sidebar also lists the saved CLI sessions for the open folder — from Chat, Terminal, `meccha -p` or `meccha` anywhere. Click one to load its full history into Chat and continue it in the same session.
+
+## Updates
+
+The update button in the sidebar footer checks the latest GitHub release (at startup and when clicked), downloads the installer for this system with a progress bar, and then offers **Restart to update**:
+
+- Windows: runs the NSIS installer silently; it installs and starts the new version.
+- macOS: replaces the app bundle from the downloaded zip and reopens it (the app must be in a writable place such as `/Applications`).
+- Linux AppImage: replaces the running AppImage file and starts it. Linux tar.gz build: unpacks the new version under the app's userData `versions/` folder and starts it.
+
+The bundled CLI is part of the app, so one update brings both up to date. `MECCHA_UPDATE_URL` points the check at a mirror or fork that answers like GitHub's `releases/latest`; `GITHUB_TOKEN` lifts GitHub's rate limit.
 
 ## Run from source
 
@@ -34,26 +54,27 @@ npm ci
 npm run dist          # installers for the current platform in desktop/dist/
 ```
 
-`extraResources` puts `desktop/vendor/meccha` into the app's resources. Outputs: `Meccha-<version>-linux-x64.AppImage` and `.tar.gz`, `Meccha-<version>-win-x64.exe` (NSIS) and `.zip`, `Meccha-<version>-mac-x64.dmg` and `.zip`. CI builds all three in `.github/workflows/desktop.yml` on every `v*` tag and uploads them to the GitHub release beside the CLI binaries.
+`extraResources` puts `desktop/vendor/meccha` into the app's resources. Outputs: `Meccha-<version>-linux-x86_64.AppImage` and `Meccha-<version>-linux-x64.tar.gz`, `Meccha-<version>-win-x64.exe` (NSIS) and `.zip`, `Meccha-<version>-mac-x64.dmg` and `.zip`. CI builds all three in `.github/workflows/desktop.yml` on every `v*` tag and uploads them to the GitHub release beside the CLI binaries.
 
-## Playtest
-
-The playtest drives the real window: it starts the real CLI in the PTY, runs a shell line, sends two real chat turns and checks that the second resumes the same session. Screenshots and `report.json` go to the given folder.
+## Tests and playtest
 
 ```bash
 cd desktop
-npm run playtest                                    # writes desktop/playtest-out/
+npm test            # updater: version compare, asset choice per platform, release parsing
+npm run playtest    # writes desktop/playtest-out/
 xvfb-run -a npx electron . --no-sandbox --playtest=/tmp/meccha-playtest
 ```
 
-Headless Linux needs `xvfb-run`; Windows and macOS run it directly.
+The playtest drives the real window and checks 22 things, including: the real CLI starts in the PTY in bypass mode, runs a shell line, and replies in Chat; a chat with Bash runs a tool call under Bypass without asking; two turns resume the same session; CLI session history loads into Chat; an untrusted folder shows the Trust button and trusts the folder; and the update button finds, downloads and stages a new version from a local test release server. Screenshots and `report.json` go to the given folder. Headless Linux needs `xvfb-run`; Windows and macOS run it directly.
 
 ## Layout
 
 | File | Purpose |
 | --- | --- |
-| `main.js` | Electron main process: windows, binary lookup, PTY terminals, chat subprocesses, playtest |
+| `main.js` | Electron main process: windows, binary lookup, PTY terminals, chat subprocesses, sessions, trust, updates, playtest |
+| `updater.js` | Release check, installer choice per platform, download with progress |
 | `preload.js` | Context-isolated bridge (`window.meccha`) |
-| `renderer/index.html`, `styles.css`, `app.js` | Sidebar, chat view, terminal view |
-| `renderer/markdown.js` | Small escape-first Markdown renderer |
+| `renderer/index.html`, `styles.css`, `app.js` | Sidebar, chat view, terminal view, update box |
+| `renderer/markdown.js` | Small escape-first Markdown renderer (code copy, tables) |
 | `scripts/copy-vendor.js` | Copies xterm.js and its addons into `renderer/vendor/` after install |
+| `scripts/updater.test.js` | Node tests for the updater |
