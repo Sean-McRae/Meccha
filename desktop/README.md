@@ -21,6 +21,10 @@ The **Permissions** picker in the top bar sets the mode for Chat and for new Ter
 
 Chats are saved locally (in the app's userData folder). The sidebar also lists the saved CLI sessions for the open folder — from Chat, Terminal, `meccha -p` or `meccha` anywhere. Click one to load its full history into Chat and continue it in the same session.
 
+## Copy and paste
+
+On Windows and Linux (where the application menu is removed so Ctrl+C reaches Terminal as an interrupt), the app handles the editing shortcuts itself: Ctrl+C copies selected text in the Chat box, search field or a reply, Ctrl+V pastes into a field, Ctrl+X cuts and Ctrl+A selects all. Right-click a text field for Cut, Copy, Paste and Select all. In Terminal, Ctrl+C copies when text is selected (with no selection it interrupts the CLI), Ctrl+V pastes, and Ctrl+Shift+C/V always copies and pastes. On macOS, Cmd+C/Cmd+V work everywhere through the Edit menu.
+
 ## Updates
 
 The update button in the sidebar footer checks the latest GitHub release (at startup and when clicked), downloads the installer for this system with a progress bar, and then offers **Restart to update**:
@@ -65,7 +69,7 @@ npm run playtest    # writes desktop/playtest-out/
 xvfb-run -a npx electron . --no-sandbox --playtest=/tmp/meccha-playtest
 ```
 
-The playtest drives the real window and checks 22 things, including: the real CLI starts in the PTY in bypass mode, runs a shell line, and replies in Chat; a chat with Bash runs a tool call under Bypass without asking; two turns resume the same session; CLI session history loads into Chat; an untrusted folder shows the Trust button and trusts the folder; and the update button finds, downloads and stages a new version from a local test release server. Screenshots and `report.json` go to the given folder. Headless Linux needs `xvfb-run`; Windows and macOS run it directly.
+The playtest drives the real window and checks 25 things, including: the real CLI starts in the PTY in bypass mode, runs a shell line, and replies in Chat; a chat with Bash runs a tool call under Bypass without asking; two turns resume the same session; CLI session history loads into Chat; an untrusted folder shows the Trust button and trusts the folder; and the update button finds, downloads and stages a new version from a local test release server. Screenshots and `report.json` go to the given folder. Headless Linux needs `xvfb-run`; Windows and macOS run it directly.
 
 ## Layout
 

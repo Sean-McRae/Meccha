@@ -2,6 +2,11 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.21.1 (2026-12-28)
+
+### Desktop
+- **Copy and paste work in the desktop client on Windows and Linux.** With the application menu removed (so Ctrl+C still interrupts the Terminal), Chromium dropped the usual editing shortcuts. The Chat box and search field now handle Ctrl+C, Ctrl+V, Ctrl+X and Ctrl+A themselves, selecting text in a reply and pressing Ctrl+C copies it, and a right-click menu on text fields offers Cut, Copy, Paste and Select all. In Terminal, Ctrl+C copies when text is selected (otherwise it still interrupts) and Ctrl+V pastes; Ctrl+Shift+C/V and Cmd+C/V on macOS keep working. The playtest now has 25 checks, including paste into the chat input, copy from the input selection and copy of selected chat text.
+
 ## v0.21.0 (2026-12-27)
 
 ### Desktop

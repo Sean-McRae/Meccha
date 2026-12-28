@@ -18,6 +18,77 @@ const PERMISSION_MODES = [
 const MODE_LABELS = Object.fromEntries(PERMISSION_MODES.map((m) => [m.value, m.label]));
 
 const $ = (id) => document.getElementById(id);
+const IS_MAC = /Mac/i.test((typeof navigator !== 'undefined' && (navigator.platform || navigator.userAgent)) || '');
+
+// With the application menu removed on Windows and Linux, Electron no longer
+// gives text fields the usual Ctrl+C/Ctrl+V/Ctrl+X/Ctrl+A shortcuts. Handle
+// them here so they work in the chat box, search field and message text.
+function isEditableElement(el) {
+  if (!el) return false;
+  if (el.tagName === 'TEXTAREA') return !el.readOnly && !el.disabled;
+  if (el.tagName === 'INPUT') {
+    const type = String(el.type || 'text').toLowerCase();
+    return !el.readOnly && !el.disabled && ['text', 'search', 'url', 'tel', 'password', 'email', 'number'].includes(type);
+  }
+  return !!el.isContentEditable;
+}
+
+function installClipboardShortcuts() {
+  if (IS_MAC) return; // the Edit menu already gives Cmd+C/Cmd+V/Cmd+A
+  document.addEventListener(
+    'keydown',
+    (ev) => {
+      if (!(ev.ctrlKey || ev.metaKey) || ev.altKey) return;
+      if (ev.target && ev.target.closest && ev.target.closest('#terminal-host')) return;
+      const active = document.activeElement;
+      const field = isEditableElement(active) ? active : null;
+      const key = String(ev.key || '').toLowerCase();
+      if (key === 'c' && !ev.shiftKey) {
+        let text = '';
+        if (field && typeof field.selectionStart === 'number') {
+          text = String(field.value || '').slice(field.selectionStart, field.selectionEnd);
+        } else {
+          const sel = window.getSelection();
+          text = sel ? sel.toString() : '';
+        }
+        if (text) {
+          window.meccha.clipboardWrite(text).catch(() => {});
+          ev.preventDefault();
+        }
+        return;
+      }
+      if (key === 'x' && !ev.shiftKey && field && typeof field.selectionStart === 'number') {
+        const text = String(field.value || '').slice(field.selectionStart, field.selectionEnd);
+        if (!text) return;
+        window.meccha.clipboardWrite(text).catch(() => {});
+        ev.preventDefault();
+        if (!document.execCommand('delete')) field.setRangeText('', field.selectionStart, field.selectionEnd, 'end');
+        return;
+      }
+      if (key === 'v' && !ev.shiftKey && field) {
+        ev.preventDefault();
+        window.meccha.clipboardRead()
+          .then((text) => {
+            if (!text) return;
+            field.focus();
+            if (!document.execCommand('insertText', false, text)) {
+              const start = typeof field.selectionStart === 'number' ? field.selectionStart : String(field.value || '').length;
+              const end = typeof field.selectionEnd === 'number' ? field.selectionEnd : start;
+              field.setRangeText(text, start, end, 'end');
+              field.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+          })
+          .catch(() => {});
+        return;
+      }
+      if (key === 'a' && !ev.shiftKey && field) {
+        ev.preventDefault();
+        field.select();
+      }
+    },
+    true
+  );
+}
 
 let appInfo = null;
 let state = loadState();
@@ -1029,19 +1100,26 @@ async function ensureTerminal(ws) {
   terms.set(ws, entry);
   term.attachCustomKeyEventHandler((ev) => {
     if (ev.type !== 'keydown') return true;
-    const copyCombo = (ev.ctrlKey && ev.shiftKey && (ev.key === 'C' || ev.key === 'c')) || (ev.metaKey && !ev.shiftKey && (ev.key === 'C' || ev.key === 'c'));
-    const pasteCombo = (ev.ctrlKey && ev.shiftKey && (ev.key === 'V' || ev.key === 'v')) || (ev.metaKey && !ev.shiftKey && (ev.key === 'V' || ev.key === 'v'));
-    if (copyCombo) {
+    const key = String(ev.key || '').toLowerCase();
+    const shiftCopy = ev.ctrlKey && ev.shiftKey && key === 'c';
+    const shiftPaste = ev.ctrlKey && ev.shiftKey && key === 'v';
+    const metaCopy = ev.metaKey && !ev.shiftKey && key === 'c';
+    const metaPaste = ev.metaKey && !ev.shiftKey && key === 'v';
+    // Plain Ctrl+C copies when text is selected; without a selection it
+    // still reaches the CLI as an interrupt. Ctrl+V pastes on Windows/Linux.
+    const plainCopy = !IS_MAC && ev.ctrlKey && !ev.shiftKey && !ev.altKey && key === 'c' && !!term.getSelection();
+    const plainPaste = !IS_MAC && ev.ctrlKey && !ev.shiftKey && !ev.altKey && key === 'v';
+    if (shiftCopy || metaCopy || plainCopy) {
       const sel = term.getSelection();
       if (sel) window.meccha.clipboardWrite(sel);
       ev.preventDefault();
       return false;
     }
-    if (pasteCombo) {
+    if (shiftPaste || metaPaste || plainPaste) {
+      ev.preventDefault();
       window.meccha.clipboardRead().then((text) => {
         if (text) term.paste(text);
-      });
-      ev.preventDefault();
+      }).catch(() => {});
       return false;
     }
     return true;
@@ -1309,6 +1387,7 @@ function submitInput() {
 }
 
 function bindEvents() {
+  installClipboardShortcuts();
   $('tab-chat').addEventListener('click', () => switchView('chat'));
   $('tab-terminal').addEventListener('click', () => switchView('terminal'));
   $('new-chat').addEventListener('click', newChat);

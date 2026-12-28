@@ -122,6 +122,29 @@ function buildMenu() {
   );
 }
 
+function installContextMenu(win) {
+  // Right-click menu for text fields and selected page text. Electron gives
+  // no menu on Windows/Linux (see buildMenu), so without this there is no
+  // right-click copy or paste either.
+  win.webContents.on('context-menu', (_event, params) => {
+    const template = [];
+    if (params.isEditable) {
+      const flags = params.editFlags || {};
+      template.push(
+        { role: 'cut', enabled: flags.canCut !== false },
+        { role: 'copy', enabled: flags.canCopy !== false },
+        { label: 'Paste', enabled: flags.canPaste !== false, click: () => win.webContents.paste() },
+        { type: 'separator' },
+        { role: 'selectAll' }
+      );
+    } else if (params.selectionText && params.selectionText.trim()) {
+      template.push({ role: 'copy' });
+    }
+    if (!template.length) return;
+    Menu.buildFromTemplate(template).popup({ window: win });
+  });
+}
+
 function windowFile() {
   return path.join(app.getPath('userData'), 'window.json');
 }
@@ -197,6 +220,7 @@ function createWindow() {
     }
   });
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'), playtestDir ? { query: { playtest: '1' } } : undefined);
+  installContextMenu(mainWindow);
   mainWindow.webContents.once('did-finish-load', () => {
     if (playtestDir) runPlaytest(mainWindow, path.resolve(playtestDir)).catch((err) => {
       try {
@@ -773,6 +797,47 @@ async function runPlaytest(win, dir) {
     await wait(300);
     const modeNow = await js(`window.__mecchaTest.permissionMode()`);
     check('bypass permission can be selected', modeNow === 'bypassPermissions', String(modeNow));
+
+    // Clipboard: Ctrl+V pastes into the chat box, Ctrl+C copies the field
+    // selection and selected page text.
+    await js(`window.meccha.clipboardWrite('CLIPBOARD-PLAYTEST-TEXT')`);
+    const pasted = await js(`(async () => {
+      const input = document.getElementById('input');
+      input.value = '';
+      input.focus();
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'v', ctrlKey: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 300));
+      return input.value;
+    })()`);
+    check('paste into chat input works', String(pasted).includes('CLIPBOARD-PLAYTEST-TEXT'), String(pasted));
+    const copiedField = await js(`(async () => {
+      const input = document.getElementById('input');
+      input.value = 'COPY-FIELD-TEXT';
+      input.focus();
+      input.setSelectionRange(0, input.value.length);
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', ctrlKey: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 300));
+      return window.meccha.clipboardRead();
+    })()`);
+    check('copy from chat input works', copiedField === 'COPY-FIELD-TEXT', String(copiedField));
+    const copiedPage = await js(`(async () => {
+      const input = document.getElementById('input');
+      input.value = '';
+      input.blur();
+      const p = document.querySelector('#chat-empty p') || document.body;
+      const range = document.createRange();
+      range.selectNodeContents(p);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', ctrlKey: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 300));
+      const clip = await window.meccha.clipboardRead();
+      sel.removeAllRanges();
+      return clip;
+    })()`);
+    check('copy selected chat text works', String(copiedPage).includes('Meccha works on your computer'), String(copiedPage).slice(0, 80));
+    await js(`window.meccha.clipboardWrite('')`);
     await shot('01-chat-empty-bypass.png');
 
     // Terminal view: the real CLI in bypass mode, driven with real keys.
