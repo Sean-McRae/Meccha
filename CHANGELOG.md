@@ -2,6 +2,15 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.20.0 (2026-12-27)
+
+### Desktop
+- A desktop client for Windows, macOS and Linux, in `desktop/`: an Electron app that wraps the real `meccha` binary, with no CLI feature lost. It runs natively — no WSL needed on Windows.
+- Two views on one workspace. **Chat** is an OpenWebUI-style conversation driven by `meccha -p --output-format stream-json`: streaming text, collapsible thinking, tool cards with results, token and time counts, a permission-mode picker, Stop, and multi-turn chats continued with `-r <session-id>`. **Terminal** is the unchanged interactive TUI in a real PTY (xterm.js + node-pty) with the same keys, pickers, dialogs and agent panel.
+- Folders are opened from the sidebar; workspaces, chats and settings are kept locally. The app finds `meccha` from a bundled sidecar (packaged), `desktop/vendor/meccha` (development), `MECCHA_BIN`, or `PATH`.
+- `.github/workflows/desktop.yml` builds the CLI per platform on every `v*` tag, packages AppImage + tar.gz, NSIS + zip, and dmg + zip with electron-builder, and uploads them to the release beside the CLI binaries.
+- `npm run playtest` (or `electron . --playtest=<dir>`) drives the real window: real CLI in the PTY, a shell line, two real chat turns that resume the same session, with screenshots and `report.json`. All 11 checks passed on Linux.
+
 ## v0.19.8 (2026-12-27)
 
 ### Fixes

@@ -9,3 +9,11 @@ skills-lock.json
 CLAUDE.md
 docs/superpowers/
 docs/BRAINSTORM*.md
+
+# Desktop client
+/desktop/node_modules/
+/desktop/dist/
+/desktop/playtest-out/
+/desktop/vendor/*
+!/desktop/vendor/.gitkeep
+/desktop/renderer/vendor/

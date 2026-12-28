@@ -1,0 +1,163 @@
+# Desktop app installers (Windows, macOS, Linux).
+#
+# On a pushed v* tag (or a manual run for an existing tag) this builds the
+# release CLI binary per platform, bundles it into the Electron app as a
+# sidecar, packages the installers with electron-builder, and uploads them to
+# the GitHub release for the tag, creating the release if it is missing.
+# The Linux, Windows and macOS installers upload independently.
+name: Desktop
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and upload desktop installers for (for example v0.20.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    name: Resolve the tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Read the tag
+        id: tag
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          case "$TAG" in
+            v[0-9]*) ;;
+            *) echo "::error::'$TAG' is not a v<version> tag"; exit 1 ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          persist-credentials: false
+      - name: Check that Cargo.toml matches the tag
+        id: version
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          crate=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "v$crate" != "$TAG" ]; then
+            echo "::error::Cargo.toml has version $crate but the tag is $TAG"
+            exit 1
+          fi
+          echo "version=$crate" >> "$GITHUB_OUTPUT"
+
+  installer:
+    name: ${{ matrix.name }}
+    needs: meta
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux, os: ubuntu-22.04 }
+          - { name: Windows, os: windows-latest }
+          - { name: macOS, os: macos-26-intel }
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      TAG: ${{ needs.meta.outputs.tag }}
+      # No signing certificates: build unsigned local apps.
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: refs/tags/${{ needs.meta.outputs.tag }}
+          persist-credentials: false
+      - name: Install Rust
+        shell: bash
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: desktop-${{ matrix.name }}
+      - name: Build the CLI
+        shell: bash
+        run: cargo build --release --locked -p meccha
+      - name: Put the CLI in the app
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p desktop/vendor
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            cp target/release/meccha.exe desktop/vendor/meccha.exe
+          else
+            cp target/release/meccha desktop/vendor/meccha
+          fi
+          ./desktop/vendor/meccha --version || ./desktop/vendor/meccha.exe --version
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm ci
+      - name: Package
+        working-directory: desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            npm run dist:linux
+          elif [[ "$RUNNER_OS" == "Windows" ]]; then
+            npm run dist:win
+          else
+            npm run dist:mac
+          fi
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: meccha-desktop-${{ matrix.name }}
+          path: |
+            desktop/dist/*.AppImage
+            desktop/dist/*.tar.gz
+            desktop/dist/*.exe
+            desktop/dist/*.zip
+            desktop/dist/*.dmg
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(desktop/dist/*.AppImage desktop/dist/*.tar.gz desktop/dist/*.exe desktop/dist/*.zip desktop/dist/*.dmg)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::no desktop installers were built"
+            exit 1
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "$TAG" \
+              --notes "Prebuilt binaries and the desktop app for $TAG. Update an installed Meccha with \`meccha update\`." ||
+              gh release view "$TAG" >/dev/null # another job just created it
+          fi
+          gh release upload "$TAG" "${files[@]}" --clobber

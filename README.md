@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/single-native-binary-2dd4bf?style=for-the-badge" alt="Single native binary" />
   <img src="https://img.shields.io/badge/local--first-no_telemetry-38bdf8?style=for-the-badge" alt="Local-first, no telemetry" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=for-the-badge" alt="Apache-2.0 license" />
-  <img src="https://img.shields.io/badge/version-v0.19.8-a78bfa?style=for-the-badge" alt="Version 0.19.8" />
+  <img src="https://img.shields.io/badge/version-v0.20.0-a78bfa?style=for-the-badge" alt="Version 0.20.0" />
 </p>
 
 <h1 align="center">Meccha</h1>
@@ -87,6 +87,15 @@ Add a short `mech` shortcut (optional):
 ln -s ~/.cargo/bin/meccha ~/.cargo/bin/mech
 ```
 
+### Desktop app
+
+The desktop client wraps the same binary in a native window on Windows, macOS and Linux. Download `Meccha-<version>-win-x64.exe` (or `.zip`), `Meccha-<version>-mac-x64.dmg` (or `.zip`) or `Meccha-<version>-linux-x64.AppImage` (or `.tar.gz`) from the latest release. No CLI features are lost:
+
+- **Chat** — an OpenWebUI-style conversation with streaming replies, thinking, tool cards with results, a permission-mode picker and multi-turn chats (continued with `-r <session-id>`). It runs `meccha -p --output-format stream-json` in your chosen folder.
+- **Terminal** — the full interactive TUI in a real PTY (xterm.js + node-pty): every key, picker, dialog and the subagent panel.
+
+To build it from source, see [`desktop/README.md`](desktop/README.md): put a built `meccha` in `desktop/vendor/`, then `npm ci && npm start` (or `npm run dist`). Set `MECCHA_BIN` to use another binary. CI builds installers for all three platforms in `.github/workflows/desktop.yml` on every `v*` tag.
+
 ### Windows
 
 Meccha runs natively on Windows 10 and 11 (x86_64); WSL is not needed. To build it, install Rust from [rustup.rs](https://rustup.rs) and the C++ part of the Visual Studio Build Tools, then use the same `cargo` commands; the program is `target\release\meccha.exe`. Or unpack `meccha-<version>-x86_64-pc-windows-msvc.zip` from a release into a folder on your `PATH`.
@@ -111,8 +120,8 @@ If there is no build for the platform, the machine is offline, or the rate limit
 Release binaries come from `.github/workflows/release.yml`, which runs on every pushed `v*` tag (and when a release is published, or by hand for an existing tag). It builds for x86_64 and aarch64 Linux (glibc 2.35+, plus a static x86_64 musl build), x86_64 and aarch64 macOS, and x86_64 Windows, then uploads each archive and its `.sha256` file to the tag's release. It creates the release if it is missing and never changes existing release notes. To give a release cut from this machine a binary for it before CI finishes:
 
 ```bash
-git checkout v0.19.8 && cargo build --release
-scripts/upload-release-asset.sh v0.19.8    # needs gh, logged in; the release must exist
+git checkout v0.20.0 && cargo build --release
+scripts/upload-release-asset.sh v0.20.0    # needs gh, logged in; the release must exist
 ```
 
 Run the unit tests:
