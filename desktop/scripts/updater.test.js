@@ -85,7 +85,8 @@ test('the Windows installer check refuses HTML and accepts a PE file', () => {
     fs.writeFileSync(good, Buffer.concat([Buffer.from('MZ'), Buffer.alloc(150_000)]));
     assert.equal(updater.isWindowsInstaller(good), true);
     const script = updater.windowsInstallerScript(good);
-    assert.ok(script.includes(`"${good}" /S`), script);
+    assert.ok(script.includes(`"${good}" /S --updated --force-run`), script);
+    assert.ok(script.startsWith('@echo off'), script);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

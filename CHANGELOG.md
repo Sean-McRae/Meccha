@@ -2,6 +2,11 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.22.5 (2026-12-29)
+
+### Desktop
+- **The update button now installs the new version and opens it again.** On Windows the installer command was passed inline through `cmd.exe`; Node escaped its quotes with backslashes, which `cmd` does not understand, so the installer never ran. The app closed and the old version stayed installed. The app now writes a small `.cmd` file and runs it. The installer also gets `--updated --force-run`, so a silent one-click install replaces the old files and starts the new app when it finishes.
+
 ## v0.22.4 (2026-12-29)
 
 ### Voice

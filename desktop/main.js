@@ -834,15 +834,24 @@ function findFile(dir, name, depth = 0) {
 }
 
 /**
- * Start the NSIS installer on Windows through cmd.exe, one second after this
- * app starts quitting. Spawning cmd.exe avoids `spawn UNKNOWN` (CreateProcess
- * failing on a freshly downloaded exe) and lets the app release its files
- * first. `shell.openPath` is the fallback if cmd.exe cannot start.
+ * Start the NSIS installer on Windows from a small .cmd file, one second after
+ * this app starts quitting. The script is a file because Node escapes quotes
+ * inside a cmd.exe argument with backslashes, which cmd does not understand:
+ * an inline `start "" ...` script failed silently. Running the file lets the
+ * installer finish and start the new version. `shell.openPath` is the fallback
+ * if cmd.exe cannot start.
  */
 function launchWindowsInstaller(file) {
   return new Promise((resolve) => {
     const comspec = process.env.ComSpec || 'cmd.exe';
-    const script = updater.windowsInstallerScript(file);
+    let scriptFile;
+    try {
+      scriptFile = path.join(path.dirname(file), 'install-update.cmd');
+      fs.writeFileSync(scriptFile, updater.windowsInstallerScript(file), 'utf8');
+    } catch (err) {
+      resolve({ started: false, error: String((err && err.message) || err) });
+      return;
+    }
     let child;
     let settled = false;
     const finish = (result) => {
@@ -851,7 +860,7 @@ function launchWindowsInstaller(file) {
       resolve(result);
     };
     try {
-      child = spawn(comspec, ['/d', '/s', '/c', script], {
+      child = spawn(comspec, ['/d', '/c', scriptFile], {
         detached: true,
         stdio: 'ignore',
         windowsHide: true,

@@ -114,9 +114,16 @@ function isWindowsInstaller(file) {
   }
 }
 
-/** The cmd.exe script that runs the installer silently after a short pause. */
+/** The cmd.exe script that runs the installer silently, then starts the new version. */
 function windowsInstallerScript(file) {
-  return `ping -n 2 127.0.0.1 >nul & start "" /wait "${String(file).replace(/"/g, '""')}" /S`;
+  // --updated tells the installer to wait for the old app to exit and to keep
+  // shortcuts. --force-run makes the silent one-click installer start the app
+  // again when it is done. Without it the app stays closed until opened by hand.
+  return [
+    '@echo off',
+    'ping -n 2 127.0.0.1 >nul',
+    `start "" /wait "${String(file)}" /S --updated --force-run`,
+  ].join('\r\n') + '\r\n';
 }
 
 /**
