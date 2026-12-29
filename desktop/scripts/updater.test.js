@@ -91,6 +91,51 @@ test('the Windows installer check refuses HTML and accepts a PE file', () => {
   }
 });
 
+test('pickAsset and pickCliAsset prefer the browser download URL over the API URL', () => {
+  const assets = [
+    { name: 'Meccha-0.20.0-win-x64.exe', size: 10, url: 'https://api.github.com/assets/1', browser_download_url: 'https://github.com/Sean-McRae/Meccha/releases/download/v0.20.0/Meccha-0.20.0-win-x64.exe' },
+    { name: 'meccha-0.20.0-x86_64-pc-windows-msvc.zip', size: 5, url: 'https://api.github.com/assets/2', browser_download_url: 'https://github.com/Sean-McRae/Meccha/releases/download/v0.20.0/meccha-0.20.0-x86_64-pc-windows-msvc.zip' },
+  ];
+  assert.equal(updater.pickAsset(assets, { platform: 'win32', arch: 'x64' }).url, assets[0].browser_download_url);
+  assert.equal(updater.pickCliAsset(assets, { platform: 'win32', arch: 'x64' }).url, assets[1].browser_download_url);
+});
+
+test('download asks for asset bytes and rejects a wrong-sized file', async () => {
+  const http = require('node:http');
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const payload = Buffer.concat([Buffer.from('MZ'), Buffer.alloc(150_000, 3)]);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'meccha-download-test-'));
+  const server = http.createServer((req, res) => {
+    // Like GitHub's API asset endpoint: JSON unless octet-stream is asked for.
+    const accepts = String(req.headers.accept || '');
+    if (!accepts.includes('application/octet-stream')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"message":"metadata"}');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(payload.length) });
+    res.end(payload);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}/assets/1`;
+  try {
+    const dest = path.join(dir, 'installer.exe');
+    const result = await updater.download(url, dest, null, { expectedBytes: payload.length });
+    assert.equal(result.bytes, payload.length);
+    assert.equal(updater.isWindowsInstaller(dest), true);
+    await assert.rejects(
+      updater.download(url, path.join(dir, 'wrong.exe'), null, { expectedBytes: payload.length + 1 }),
+      /not the expected file/
+    );
+    assert.equal(fs.existsSync(path.join(dir, 'wrong.exe')), false);
+  } finally {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('parseLatest reports an available update and its installer', () => {
   const parsed = updater.parseLatest(
     { tag_name: 'v0.21.0', body: 'Notes', html_url: 'https://example.test/rel', assets: ASSETS },

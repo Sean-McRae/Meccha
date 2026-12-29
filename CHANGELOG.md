@@ -2,6 +2,12 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.22.2 (2026-12-29)
+
+### Desktop
+- **The desktop update downloads the real installer, not JSON metadata.** GitHub's release asset API returns JSON unless the request asks for `application/octet-stream`. The updater sent an Accept header that preferred JSON, so it saved a small JSON file and the installer could not start (`spawn UNKNOWN`, then "not a Windows installer"). The updater now uses the browser download URL and asks for `application/octet-stream`, checks the file size and checks the Windows PE header before starting the installer. A real download of `Meccha-0.22.1-win-x64.exe` was tested: 149,198,252 bytes, MZ header, accepted as a Windows installer. `npm test` now has 10 passing tests, including a GitHub-like content-negotiation server.
+- **The bundled CLI sync uses the same fixed download path**, so Terminal updates also get the real archive and verify its size.
+
 ## v0.22.1 (2026-12-29)
 
 ### Fixes

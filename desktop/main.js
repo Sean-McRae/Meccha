@@ -775,19 +775,24 @@ ipcMain.handle('update:download', async (event, { assetName } = {}) => {
     const dest = path.join(dir, asset.name);
     const wc = event.sender;
     let lastSent = 0;
-    const size = await updater.download(asset.url, dest, (received, total) => {
-      const now = Date.now();
-      if (now - lastSent < 80) return;
-      lastSent = now;
-      const known = total || asset.size || 0;
-      if (!wc.isDestroyed()) {
-        wc.send('update:progress', {
-          received,
-          total: known,
-          percent: known > 0 ? Math.min(100, Math.round((received * 100) / known)) : null,
-        });
-      }
-    });
+    const size = await updater.download(
+      asset.url,
+      dest,
+      (received, total) => {
+        const now = Date.now();
+        if (now - lastSent < 80) return;
+        lastSent = now;
+        const known = total || asset.size || 0;
+        if (!wc.isDestroyed()) {
+          wc.send('update:progress', {
+            received,
+            total: known,
+            percent: known > 0 ? Math.min(100, Math.round((received * 100) / known)) : null,
+          });
+        }
+      },
+      { expectedBytes: asset.size || 0 }
+    );
     pendingDownload = { path: dest, asset, version: parsed.latest };
     return { ok: true, path: dest, name: asset.name, version: parsed.latest, bytes: size.bytes };
   } catch (err) {
@@ -998,7 +1003,7 @@ async function syncBundledCli(release = null) {
     const dir = path.join(app.getPath('userData'), 'updates');
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, asset.name);
-    await updater.download(asset.url, file);
+    await updater.download(asset.url, file, null, { expectedBytes: asset.size || 0 });
     const work = fs.mkdtempSync(path.join(os.tmpdir(), 'meccha-cli-'));
     try {
       extractArchive(file, work);
@@ -1075,9 +1080,25 @@ function startFakeUpdateServer() {
           tag_name: `v${fakeVersion}`,
           body: 'Playtest release',
           html_url: 'https://example.test/release',
-          assets: names.map((name) => ({ name, size: payload.length, url: `${base}/asset/${encodeURIComponent(name)}` })),
+          assets: names.map((name) => ({
+            name,
+            size: payload.length,
+            url: `${base}/api/asset/${encodeURIComponent(name)}`,
+            browser_download_url: `${base}/asset/${encodeURIComponent(name)}`,
+          })),
         })
       );
+      return;
+    }
+    if (req.url && req.url.startsWith('/api/asset/')) {
+      // Like GitHub's API asset endpoint: JSON unless octet-stream is asked for.
+      if (!String(req.headers.accept || '').includes('application/octet-stream')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ message: 'metadata only', url: `${base}${req.url}` }));
+        return;
+      }
+      res.writeHead(302, { Location: `${base}/asset/${req.url.slice('/api/asset/'.length)}` });
+      res.end();
       return;
     }
     if (req.url && req.url.startsWith('/asset/')) {
@@ -1314,6 +1335,11 @@ async function runPlaytest(win, dir) {
       'update downloads and is ready to install',
       ready && readyState.status === 'ready' && !!readyState.path && fs.existsSync(readyState.path),
       `${readyState.status} ${readyState.assetName || ''} ${readyState.path || ''} ${readyState.message || ''}`
+    );
+    check(
+      'update file has the release bytes',
+      !!readyState.path && fs.existsSync(readyState.path) && fs.statSync(readyState.path).size === 256 * 1024,
+      readyState.path ? `${fs.statSync(readyState.path).size} bytes` : ''
     );
 
     // Voice status answers from the bundled CLI without opening a microphone.

@@ -80,7 +80,7 @@ function pickAsset(assets, { platform, arch, preferAppImage }) {
     if (hit) {
       return {
         name: hit.name,
-        url: hit.url || hit.browser_download_url,
+        url: hit.browser_download_url || hit.url,
         size: hit.size || 0,
         kind: hit.name.endsWith('.AppImage')
           ? 'appimage'
@@ -149,7 +149,7 @@ function pickCliAsset(assets, { platform, arch }) {
       if (hit) {
         return {
           name: hit.name,
-          url: hit.url || hit.browser_download_url,
+          url: hit.browser_download_url || hit.url,
           size: hit.size || 0,
           kind: ext === 'zip' ? 'zip' : 'targz',
         };
@@ -180,7 +180,7 @@ function parseLatest(release, { current, platform, arch, preferAppImage }) {
   };
 }
 
-function request(url, { token, timeoutMs = 20000, redirects = 0 } = {}) {
+function request(url, { token, timeoutMs = 20000, redirects = 0, accept = null } = {}) {
   return new Promise((resolve, reject) => {
     let parsed;
     try {
@@ -192,7 +192,7 @@ function request(url, { token, timeoutMs = 20000, redirects = 0 } = {}) {
     const transport = parsed.protocol === 'http:' ? http : https;
     const headers = {
       'User-Agent': 'Meccha-Desktop',
-      Accept: 'application/vnd.github+json, application/octet-stream;q=0.9, */*;q=0.8',
+      Accept: accept || 'application/vnd.github+json, */*;q=0.8',
     };
     if (token && parsed.hostname === 'api.github.com') headers.Authorization = `Bearer ${token}`;
     const req = transport.get(parsed, { headers }, (res) => {
@@ -204,7 +204,7 @@ function request(url, { token, timeoutMs = 20000, redirects = 0 } = {}) {
           return;
         }
         const next = new URL(res.headers.location, parsed).toString();
-        request(next, { token, timeoutMs, redirects: redirects + 1 }).then(resolve, reject);
+        request(next, { token, timeoutMs, accept, redirects: redirects + 1 }).then(resolve, reject);
         return;
       }
       if (status < 200 || status >= 300) {
@@ -241,9 +241,12 @@ async function fetchLatest() {
 }
 
 /** Stream a URL to a file. onProgress(received, total) is called as data arrives. */
-function download(url, dest, onProgress) {
+function download(url, dest, onProgress, { expectedBytes = 0 } = {}) {
   return new Promise((resolve, reject) => {
-    request(url, { timeoutMs: 60000 }).then((res) => {
+    // GitHub's API asset URL (releases/assets/<id>) returns JSON metadata unless
+    // the request asks for application/octet-stream. Ask for the bytes, and
+    // check the length so an error page can never pass as an installer.
+    request(url, { timeoutMs: 60000, accept: 'application/octet-stream' }).then((res) => {
       const total = Number(res.headers['content-length'] || 0);
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       const out = fs.createWriteStream(dest);
@@ -273,6 +276,10 @@ function download(url, dest, onProgress) {
         if (failed) return;
         if (total > 0 && received !== total) {
           fail(new Error(`The download stopped early (${received} of ${total} bytes).`));
+          return;
+        }
+        if (expectedBytes > 0 && received !== expectedBytes) {
+          fail(new Error(`The download was not the expected file (${received} of ${expectedBytes} bytes).`));
           return;
         }
         resolve({ bytes: received, total });

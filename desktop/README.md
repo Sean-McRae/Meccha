@@ -41,7 +41,7 @@ The update button in the sidebar footer checks the latest GitHub release (at sta
 - macOS: replaces the app bundle from the downloaded zip and reopens it (the app must be in a writable place such as `/Applications`).
 - Linux AppImage: replaces the running AppImage file and starts it. Linux tar.gz build: unpacks the new version under the app's userData `versions/` folder and starts it.
 
-The bundled CLI is part of the app, so one update brings both up to date. The app also checks the bundled CLI version and downloads the release CLI binary if it is older, so Terminal always runs the latest `meccha`. On Windows the installer is checked (PE header and size) and started through `cmd.exe` after the app quits, which avoids `spawn UNKNOWN` when Windows blocks a direct spawn of a freshly downloaded `.exe`. `MECCHA_UPDATE_URL` points the check at a mirror or fork that answers like GitHub's `releases/latest`; `GITHUB_TOKEN` lifts GitHub's rate limit.
+The bundled CLI is part of the app, so one update brings both up to date. The app also checks the bundled CLI version and downloads the release CLI binary if it is older, so Terminal always runs the latest `meccha`. Asset downloads use the release's browser download URL and ask GitHub for `application/octet-stream`, then check the expected size, so API JSON metadata can never be saved as an installer. On Windows the installer is checked (PE header and size) and started through `cmd.exe` after the app quits, which avoids `spawn UNKNOWN` when Windows blocks a direct spawn of a freshly downloaded `.exe`. `MECCHA_UPDATE_URL` points the check at a mirror or fork that answers like GitHub's `releases/latest`; `GITHUB_TOKEN` lifts GitHub's rate limit.
 
 ## Run from source
 
