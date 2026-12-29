@@ -19,6 +19,12 @@ const readline = require('node:readline');
 const { version } = require('./package.json');
 const updater = require('./updater.js');
 
+// A promise the commands wait for before starting a CLI process: on a
+// packaged app it keeps the bundled CLI in sync with the latest release.
+let cliReady = Promise.resolve();
+let cliSyncing = null;
+let cliVersionNow = null;
+
 let pty = null;
 let ptyError = null;
 try {
@@ -30,16 +36,27 @@ try {
 const MODES = new Set(['default', 'acceptEdits', 'sandbox', 'plan', 'bypassPermissions', 'dontAsk']);
 const exeName = () => (process.platform === 'win32' ? 'meccha.exe' : 'meccha');
 
+function bundledCliPath() {
+  if (!app.isPackaged) return null;
+  return path.join(process.resourcesPath, 'bin', exeName());
+}
+
 function resolveMeccha() {
   if (process.env.MECCHA_BIN && fs.existsSync(process.env.MECCHA_BIN)) return process.env.MECCHA_BIN;
-  if (app.isPackaged) {
-    const bundled = path.join(process.resourcesPath, 'bin', exeName());
-    if (fs.existsSync(bundled)) return bundled;
-  }
+  const bundled = bundledCliPath();
+  if (bundled && fs.existsSync(bundled)) return bundled;
   const dev = path.join(__dirname, 'vendor', exeName());
   if (fs.existsSync(dev)) return dev;
   // Development: the `meccha` on PATH (for example ~/.cargo/bin/meccha).
   return exeName();
+}
+
+function parseCliVersion(text) {
+  const cleaned = String(text || '')
+    .trim()
+    .replace(/^meccha\s+/i, '');
+  const first = cleaned.split(/\s+/)[0] || '';
+  return first.replace(/^v/i, '') || null;
 }
 
 function binaryFound() {
@@ -234,12 +251,7 @@ function createWindow() {
     });
   });
   mainWindow.on('closed', () => {
-    for (const t of terminals.values()) {
-      try { t.proc.kill(); } catch {}
-    }
-    for (const c of chats.values()) {
-      try { c.proc.kill(); } catch {}
-    }
+    stopAllChildren();
     mainWindow = null;
   });
 }
@@ -284,10 +296,10 @@ function runCli(args, timeoutMs = 20000) {
 
 ipcMain.handle('app:info', async () => {
   const { found, path: binary } = binaryFound();
-  let cliVersion = null;
-  if (found) {
+  let cliVersion = cliVersionNow;
+  if (found && !cliVersion) {
     const res = await runCli(['--version'], 8000);
-    if (res.ok) cliVersion = res.stdout.trim().replace(/^meccha\s+/i, '') || null;
+    if (res.ok) cliVersion = parseCliVersion(res.stdout);
   }
   return {
     appVersion: version,
@@ -385,6 +397,7 @@ ipcMain.handle('store:save', (_event, state) => {
 // ── Sessions and trust: the CLI is the source of truth ─────────────────────
 
 ipcMain.handle('sessions:list', async (_event, { cwd } = {}) => {
+  await cliReady.catch(() => {});
   const res = await runCli(['sessions', 'list', '--json', '--cwd', existingDir(cwd)], 15000);
   if (!res.ok) return { ok: false, sessions: [], error: res.error };
   try {
@@ -396,6 +409,7 @@ ipcMain.handle('sessions:list', async (_event, { cwd } = {}) => {
 });
 
 ipcMain.handle('sessions:show', async (_event, { id, cwd } = {}) => {
+  await cliReady.catch(() => {});
   if (!id || typeof id !== 'string') return { ok: false, error: 'No session id.' };
   const res = await runCli(['sessions', 'show', String(id), '--json', '--cwd', existingDir(cwd)], 20000);
   if (!res.ok) return { ok: false, error: res.error };
@@ -407,6 +421,7 @@ ipcMain.handle('sessions:show', async (_event, { id, cwd } = {}) => {
 });
 
 ipcMain.handle('folder:trust', async (_event, { cwd } = {}) => {
+  await cliReady.catch(() => {});
   const dir = existingDir(cwd);
   const res = await runCli(['trust', '--cwd', dir], 15000);
   return { ok: res.ok, output: (res.stdout || res.stderr || '').trim(), error: res.ok ? null : res.error };
@@ -415,8 +430,26 @@ ipcMain.handle('folder:trust', async (_event, { cwd } = {}) => {
 // ── Terminal view: the real CLI in a real PTY ──────────────────────────────
 
 const terminals = new Map(); // id -> { proc, wc }
+const voices = new Map(); // voice request id -> { proc, wc }
+const voiceDownloads = new Set(); // running `meccha voice --download` processes
 
-ipcMain.handle('term:create', (event, opts) => {
+function stopAllChildren() {
+  for (const t of terminals.values()) {
+    try { t.proc.kill(); } catch {}
+  }
+  for (const c of chats.values()) {
+    try { c.proc.kill(); } catch {}
+  }
+  for (const v of voices.values()) {
+    try { v.proc.kill(); } catch {}
+  }
+  for (const proc of voiceDownloads) {
+    try { proc.kill(); } catch {}
+  }
+}
+
+ipcMain.handle('term:create', async (event, opts) => {
+  await cliReady.catch(() => {});
   const { cwd, cols, rows, permissionMode } = opts || {};
   if (!pty) return { error: ptyError || 'node-pty is not available' };
   const binary = resolveMeccha();
@@ -474,7 +507,8 @@ ipcMain.handle('term:kill', (_event, { id }) => {
 
 const chats = new Map(); // request id -> { proc, wc }
 
-ipcMain.handle('chat:send', (event, opts) => {
+ipcMain.handle('chat:send', async (event, opts) => {
+  await cliReady.catch(() => {});
   const { id, cwd, sessionId, prompt, permissionMode, model } = opts || {};
   if (!id || typeof prompt !== 'string' || !prompt.trim()) return { error: 'empty prompt' };
   const binary = resolveMeccha();
@@ -555,6 +589,150 @@ ipcMain.handle('chat:abort', (_event, { id }) => {
   return true;
 });
 
+// ── Voice: the CLI's microphone and model, for Chat and scripts ────────────
+
+function lastJsonLine(text) {
+  const lines = String(text || '')
+    .trim()
+    .split(/\r?\n/)
+    .filter(Boolean);
+  const line = lines[lines.length - 1] || '';
+  if (!line) return null;
+  try {
+    return JSON.parse(line);
+  } catch {
+    return null;
+  }
+}
+
+ipcMain.handle('voice:status', async () => {
+  await cliReady.catch(() => {});
+  const res = await runCli(['voice', '--status', '--json'], 15000);
+  const parsed = lastJsonLine(res.stdout);
+  if (parsed && typeof parsed === 'object') return parsed;
+  return {
+    ready: false,
+    state: 'unavailable',
+    on: false,
+    error: { message: res.error || (res.stderr || '').trim() || 'Voice is not available.', fix: '' },
+  };
+});
+
+ipcMain.handle('voice:download', async (event) => {
+  await cliReady.catch(() => {});
+  const binary = resolveMeccha();
+  if (path.isAbsolute(binary)) makeExecutable(binary);
+  return new Promise((resolve) => {
+    let proc;
+    try {
+      proc = spawn(binary, ['voice', '--download', '--json', '--enable'], {
+        env: childEnv(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    } catch (err) {
+      resolve({ ok: false, error: String((err && err.message) || err) });
+      return;
+    }
+    const wc = event.sender;
+    voiceDownloads.add(proc);
+    let settled = false;
+    let failure = null;
+    let errOut = '';
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      voiceDownloads.delete(proc);
+      resolve(result);
+    };
+    readline.createInterface({ input: proc.stdout }).on('line', (line) => {
+      if (!line.trim()) return;
+      let ev;
+      try {
+        ev = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (ev.type === 'error') failure = [ev.message, ev.fix].filter(Boolean).join(' · ') || 'The download failed.';
+      if (!wc.isDestroyed()) wc.send('voice:progress', ev);
+    });
+    readline.createInterface({ input: proc.stderr }).on('line', (line) => {
+      errOut += `${line}\n`;
+    });
+    proc.on('error', (err) => finish({ ok: false, error: String((err && err.message) || err) }));
+    proc.on('close', (code) => {
+      if (code === 0 && !failure) finish({ ok: true });
+      else finish({ ok: false, error: failure || errOut.trim() || `meccha voice exited with code ${code}` });
+    });
+  });
+});
+
+ipcMain.handle('voice:start', async (event, opts = {}) => {
+  await cliReady.catch(() => {});
+  const { id, silence, language, microphone } = opts || {};
+  if (!id || typeof id !== 'string') return { error: 'No voice request id.' };
+  const binary = resolveMeccha();
+  if (path.isAbsolute(binary)) makeExecutable(binary);
+  const args = ['voice', '--json', '--enable'];
+  if (typeof silence === 'number' && Number.isFinite(silence)) args.push('--silence', String(silence));
+  if (language) args.push('--language', String(language));
+  if (microphone) args.push('--microphone', String(microphone));
+  let proc;
+  try {
+    proc = spawn(binary, args, {
+      env: childEnv(),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+  } catch (err) {
+    return { error: String((err && err.message) || err) };
+  }
+  const wc = event.sender;
+  voices.set(id, { proc, wc });
+  const send = (payload) => {
+    if (!wc.isDestroyed()) wc.send('voice:event', { id, ...payload });
+  };
+  readline.createInterface({ input: proc.stdout }).on('line', (line) => {
+    if (!line.trim()) return;
+    try {
+      const ev = JSON.parse(line);
+      if (ev && ev.type) send({ event: ev });
+    } catch {}
+  });
+  readline.createInterface({ input: proc.stderr }).on('line', (line) => {
+    if (line.trim()) send({ event: { type: 'stderr', message: line } });
+  });
+  proc.stdin.on('error', () => {});
+  proc.on('error', (err) => {
+    send({ event: { type: 'error', message: String((err && err.message) || err), fix: '', text: '' } });
+  });
+  proc.on('close', (code, signal) => {
+    voices.delete(id);
+    if (!wc.isDestroyed()) wc.send('voice:done', { id, code, signal });
+  });
+  return { ok: true, id };
+});
+
+ipcMain.handle('voice:stop', (_event, { id } = {}) => {
+  const v = voices.get(id);
+  if (v) {
+    try {
+      v.proc.stdin.write('stop\n');
+    } catch {}
+  }
+  return true;
+});
+
+ipcMain.handle('voice:cancel', (_event, { id } = {}) => {
+  const v = voices.get(id);
+  if (v) {
+    try {
+      v.proc.stdin.write('cancel\n');
+    } catch {}
+  }
+  return true;
+});
+
 // ── Updates: check GitHub releases, download, install ──────────────────────
 
 let releaseCache = null;
@@ -574,6 +752,11 @@ ipcMain.handle('update:check', async () => {
       parsed.error = `v${parsed.latest} is out but it has no build for this system yet.`;
     }
     releaseCache = { parsed };
+    // The bundled CLI follows the same release; start syncing it now so the
+    // Terminal view is current even before the app is restarted.
+    if (app.isPackaged && parsed && parsed.versionIsNewer) {
+      syncCli(latest).catch(() => {});
+    }
     return parsed;
   } catch (err) {
     releaseCache = null;
@@ -586,7 +769,7 @@ ipcMain.handle('update:download', async (event, { assetName } = {}) => {
   if (!parsed || !parsed.asset) return { ok: false, error: 'Check for updates first.' };
   const asset = parsed.asset;
   if (assetName && assetName !== asset.name) return { ok: false, error: 'That file does not fit this system.' };
-  const dir = path.join(os.tmpdir(), 'meccha-desktop-update');
+  const dir = path.join(app.getPath('userData'), 'updates');
   try {
     fs.mkdirSync(dir, { recursive: true });
     const dest = path.join(dir, asset.name);
@@ -632,16 +815,69 @@ function findFile(dir, name, depth = 0) {
   return null;
 }
 
+/**
+ * Start the NSIS installer on Windows through cmd.exe, one second after this
+ * app starts quitting. Spawning cmd.exe avoids `spawn UNKNOWN` (CreateProcess
+ * failing on a freshly downloaded exe) and lets the app release its files
+ * first. `shell.openPath` is the fallback if cmd.exe cannot start.
+ */
+function launchWindowsInstaller(file) {
+  return new Promise((resolve) => {
+    const comspec = process.env.ComSpec || 'cmd.exe';
+    const script = updater.windowsInstallerScript(file);
+    let child;
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    try {
+      child = spawn(comspec, ['/d', '/s', '/c', script], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+    } catch (err) {
+      Promise.resolve(shell.openPath(file))
+        .then((why) => finish(why ? { started: false, error: why } : { started: true, via: 'shell' }))
+        .catch((e) => finish({ started: false, error: String((e && e.message) || e) }));
+      return;
+    }
+    child.once('spawn', () => {
+      try {
+        child.unref();
+      } catch {}
+      finish({ started: true, via: 'cmd' });
+    });
+    child.once('error', () => {
+      Promise.resolve(shell.openPath(file))
+        .then((why) => finish(why ? { started: false, error: why } : { started: true, via: 'shell' }))
+        .catch((e) => finish({ started: false, error: String((e && e.message) || e) }));
+    });
+  });
+}
+
 async function installDownload({ path: file, asset, version: nextVersion }) {
   const name = String(asset.name || '');
   const lower = name.toLowerCase();
   if (process.platform === 'win32') {
     if (!lower.endsWith('.exe')) return { ok: false, error: `Downloaded ${name} to ${file}. Open it to update.` };
-    const child = spawn(file, ['/S'], { detached: true, stdio: 'ignore' });
-    child.unref();
-    setTimeout(() => app.quit(), 1000);
+    if (!updater.isWindowsInstaller(file)) {
+      return {
+        ok: false,
+        error: `The downloaded file is not a Windows installer. Delete ${file} and try again, or download the release from GitHub.`,
+      };
+    }
+    stopAllChildren();
+    const launched = await launchWindowsInstaller(file);
+    if (!launched.started) {
+      return { ok: false, error: launched.error || `Could not start ${name}. Open ${file} to update.` };
+    }
+    setTimeout(() => app.quit(), 500);
     return { ok: true, quitting: true };
   }
+  stopAllChildren();
   if (process.platform === 'darwin') {
     if (!lower.endsWith('.zip')) return { ok: false, error: `Downloaded ${name} to ${file}. Open it to update.` };
     const work = fs.mkdtempSync(path.join(os.tmpdir(), 'meccha-app-'));
@@ -722,6 +958,100 @@ ipcMain.handle('update:install', async () => {
   }
 });
 
+// ── Bundled CLI: keep the Terminal's meccha at the latest release ──────────
+
+function extractArchive(file, dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  try {
+    run('tar', ['-xf', file, '-C', dir]);
+    return true;
+  } catch (err) {
+    if (process.platform === 'win32' && file.toLowerCase().endsWith('.zip')) {
+      const quote = (s) => `'${String(s).replace(/'/g, "''")}'`;
+      run('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `Expand-Archive -LiteralPath ${quote(file)} -DestinationPath ${quote(dir)} -Force`,
+      ]);
+      return true;
+    }
+    throw err;
+  }
+}
+
+async function syncBundledCli(release = null) {
+  if (!app.isPackaged) return { ok: true, skipped: true, version: null };
+  const target = bundledCliPath();
+  if (!target || !fs.existsSync(target)) return { ok: false, error: 'The bundled meccha was not found.' };
+  let current = await readCliVersion();
+  try {
+    const latestRelease = release || (await updater.fetchLatest());
+    const latest = String((latestRelease && (latestRelease.tag_name || latestRelease.name)) || '').replace(/^v/i, '');
+    if (!/^\d+\.\d+\.\d+/.test(latest)) return { ok: true, current: true, version: current };
+    if (current && updater.compareVersions(current, latest) >= 0) return { ok: true, current: true, version: current };
+    const asset = updater.pickCliAsset((latestRelease && latestRelease.assets) || [], {
+      platform: process.platform,
+      arch: process.arch,
+    });
+    if (!asset) return { ok: false, error: `Release v${latest} has no CLI build for this system.`, version: current };
+    const dir = path.join(app.getPath('userData'), 'updates');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, asset.name);
+    await updater.download(asset.url, file);
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'meccha-cli-'));
+    try {
+      extractArchive(file, work);
+      try { fs.rmSync(file, { force: true }); } catch {}
+      const found = findFile(work, exeName());
+      if (!found) return { ok: false, error: `The CLI archive ${asset.name} did not contain ${exeName()}.`, version: current };
+      const staged = path.join(path.dirname(target), `.${exeName()}.new-${process.pid}`);
+      fs.copyFileSync(found, staged);
+      makeExecutable(staged);
+      const probe = spawnSync(staged, ['--version'], { encoding: 'utf8', env: childEnv(), windowsHide: true });
+      if (probe.error || probe.status !== 0) {
+        try { fs.rmSync(staged, { force: true }); } catch {}
+        return { ok: false, error: 'The downloaded CLI did not start.', version: current };
+      }
+      try {
+        fs.renameSync(staged, target);
+      } catch (err) {
+        try {
+          fs.copyFileSync(staged, target);
+          fs.rmSync(staged, { force: true });
+        } catch {
+          try { fs.rmSync(staged, { force: true }); } catch {}
+          return { ok: false, error: `Could not replace the bundled CLI: ${err.message}`, version: current };
+        }
+      }
+      makeExecutable(target);
+      current = parseCliVersion(probe.stdout) || latest;
+      cliVersionNow = current;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('cli:updated', { cliVersion: current });
+      }
+      return { ok: true, updated: true, version: current };
+    } finally {
+      try { fs.rmSync(work, { recursive: true, force: true }); } catch {}
+    }
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err), version: current };
+  }
+}
+
+async function readCliVersion() {
+  const res = await runCli(['--version'], 8000);
+  return res.ok ? parseCliVersion(res.stdout) : null;
+}
+
+function syncCli(release = null) {
+  if (cliSyncing) return cliSyncing;
+  cliSyncing = syncBundledCli(release).finally(() => {
+    cliSyncing = null;
+  });
+  return cliSyncing;
+}
+
 // ── Playtest support: a fake release server, driven only by --playtest ─────
 
 function startFakeUpdateServer() {
@@ -774,6 +1104,14 @@ app.whenReady().then(async () => {
   }
   buildMenu();
   createWindow();
+  if (app.isPackaged) {
+    cliReady = syncCli()
+      .then((res) => {
+        if (res && res.error) console.warn(`CLI sync failed: ${res.error}`);
+        return res;
+      })
+      .catch(() => {});
+  }
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
@@ -976,6 +1314,14 @@ async function runPlaytest(win, dir) {
       'update downloads and is ready to install',
       ready && readyState.status === 'ready' && !!readyState.path && fs.existsSync(readyState.path),
       `${readyState.status} ${readyState.assetName || ''} ${readyState.path || ''} ${readyState.message || ''}`
+    );
+
+    // Voice status answers from the bundled CLI without opening a microphone.
+    const voiceStatus = await js(`window.meccha.voiceStatus()`);
+    check(
+      'voice status answers',
+      !!voiceStatus && (voiceStatus.ready === true || ['ready', 'needs_model', 'unavailable'].includes(voiceStatus.state)),
+      JSON.stringify(voiceStatus)
     );
 
     // Every view switch still works after real traffic.

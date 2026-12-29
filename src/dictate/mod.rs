@@ -704,16 +704,36 @@ pub(crate) fn feed(slot: &mut Option<Dictation>, key: &Key, editor: &mut LineEdi
             Reply::Used => Fed::Used,
             Reply::End(landing) => Fed::Ended(end(slot, landing, editor)),
         },
-        None if *key == Key::Ctrl(TALK) && settings().on => {
-            if may_start(now) {
-                begin(slot, editor, true);
+        None if *key == Key::Ctrl(TALK) => {
+            // Another Meccha window (the desktop Chat view) may have turned
+            // voice on since this prompt opened.
+            refresh_settings();
+            if settings().on {
+                if may_start(now) {
+                    begin(slot, editor, true);
+                }
+                Fed::Used
+            } else {
+                Fed::Pass
             }
-            Fed::Used
         }
         None => match key {
             Key::Release(_) => Fed::Used,
             _ => Fed::Pass,
         },
+    }
+}
+
+/// Read the voice switch again from the person's own config, so a change made
+/// in the desktop client reaches a terminal that was already open.
+fn refresh_settings() {
+    #[cfg(test)]
+    {
+        return;
+    }
+    #[cfg(not(test))]
+    if let Ok(config) = crate::config::load_app_config() {
+        *lock(&SETTINGS) = Some(Settings::from_config(&config));
     }
 }
 

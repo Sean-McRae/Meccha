@@ -99,6 +99,66 @@ function pickAsset(assets, { platform, arch, preferAppImage }) {
   return null;
 }
 
+/** Whether a downloaded file looks like a Windows executable (PE, not HTML or a stub). */
+function isWindowsInstaller(file) {
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || stat.size < 100_000) return false;
+    const fd = fs.openSync(file, 'r');
+    const head = Buffer.alloc(2);
+    fs.readSync(fd, head, 0, 2, 0);
+    fs.closeSync(fd);
+    return head[0] === 0x4d && head[1] === 0x5a;
+  } catch {
+    return false;
+  }
+}
+
+/** The cmd.exe script that runs the installer silently after a short pause. */
+function windowsInstallerScript(file) {
+  return `ping -n 2 127.0.0.1 >nul & start "" /wait "${String(file).replace(/"/g, '""')}" /S`;
+}
+
+/**
+ * Choose the CLI archive for this machine (the same release that carries the
+ * desktop installer). The desktop app keeps its bundled CLI in sync with
+ * this build, so Terminal always runs the latest released `meccha`.
+ * Returns { name, url, size, kind } or null.
+ */
+function pickCliAsset(assets, { platform, arch }) {
+  if (!Array.isArray(assets)) return null;
+  const known = assets.filter((a) => a && typeof a.name === 'string' && (a.url || a.browser_download_url));
+  const targets = [];
+  const a = arch || 'x64';
+  if (platform === 'win32') {
+    if (a === 'x64') targets.push('x86_64-pc-windows-msvc');
+  } else if (platform === 'darwin') {
+    if (a === 'arm64' || a === 'aarch64') targets.push('aarch64-apple-darwin');
+    targets.push('x86_64-apple-darwin');
+  } else if (platform === 'linux') {
+    if (a === 'arm64' || a === 'aarch64') {
+      targets.push('aarch64-unknown-linux-gnu');
+    } else {
+      targets.push('x86_64-unknown-linux-gnu', 'x86_64-unknown-linux-musl');
+    }
+  }
+  for (const target of targets) {
+    for (const ext of ['tar.gz', 'zip']) {
+      const suffix = `-${target}.${ext}`;
+      const hit = known.find((asset) => asset.name.startsWith('meccha-') && asset.name.endsWith(suffix));
+      if (hit) {
+        return {
+          name: hit.name,
+          url: hit.url || hit.browser_download_url,
+          size: hit.size || 0,
+          kind: ext === 'zip' ? 'zip' : 'targz',
+        };
+      }
+    }
+  }
+  return null;
+}
+
 /** Turn a GitHub "latest release" body into the app's update description. */
 function parseLatest(release, { current, platform, arch, preferAppImage }) {
   const latest = String((release && (release.tag_name || release.name)) || '').replace(/^v/i, '');
@@ -227,6 +287,9 @@ module.exports = {
   compareVersions,
   releaseApiUrl,
   pickAsset,
+  isWindowsInstaller,
+  windowsInstallerScript,
+  pickCliAsset,
   parseLatest,
   fetchLatest,
   download,

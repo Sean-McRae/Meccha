@@ -22,10 +22,19 @@ pub fn var(name: &str) -> Option<String> {
     start.get(name).filter(|v| !v.trim().is_empty()).cloned()
 }
 
+#[cfg(not(windows))]
 fn home() -> PathBuf {
     var("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from)
 }
 
+#[cfg(windows)]
+fn home() -> PathBuf {
+    var("USERPROFILE")
+        .or_else(|| var("HOME"))
+        .map_or_else(|| PathBuf::from("."), PathBuf::from)
+}
+
+#[cfg(not(windows))]
 fn folder(xdg: &str, linux: &str) -> PathBuf {
     if cfg!(target_os = "macos") {
         return home().join("Library/Application Support/meccha");
@@ -33,12 +42,59 @@ fn folder(xdg: &str, linux: &str) -> PathBuf {
     var(xdg).map_or_else(|| home().join(linux), PathBuf::from).join("meccha")
 }
 
+/// Windows: `%APPDATA%\meccha`, the same directory `dirs::config_dir` gives
+/// Meccha's own config file (`%APPDATA%\meccha\config.json`).
+#[cfg(windows)]
+fn config_folder() -> PathBuf {
+    var("MECCHA_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| var("APPDATA").map(|d| PathBuf::from(d).join("meccha")))
+        .unwrap_or_else(|| home().join("AppData").join("Roaming").join("meccha"))
+}
+
+/// Windows keeps the large model files under `%LOCALAPPDATA%\meccha\voice`.
+#[cfg(windows)]
+fn data_folder() -> PathBuf {
+    var("LOCALAPPDATA")
+        .or_else(|| var("APPDATA"))
+        .map(|d| PathBuf::from(d).join("meccha"))
+        .unwrap_or_else(|| home().join("AppData").join("Local").join("meccha"))
+}
+
 /// The person's own config file, the same as `config::config_file`.
 pub fn config_file() -> PathBuf {
-    var("MECCHA_CONFIG_DIR").map_or_else(|| folder("XDG_CONFIG_HOME", ".config"), PathBuf::from).join("config.json")
+    #[cfg(windows)]
+    {
+        config_folder().join("config.json")
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(dir) = var("MECCHA_CONFIG_DIR") {
+            return PathBuf::from(dir).join("config.json");
+        }
+        folder("XDG_CONFIG_HOME", ".config").join("config.json")
+    }
 }
 
 /// Where models are kept.
 pub fn model_folder() -> PathBuf {
-    folder("XDG_DATA_HOME", ".local/share").join("voice")
+    #[cfg(windows)]
+    {
+        data_folder().join("voice")
+    }
+    #[cfg(not(windows))]
+    {
+        folder("XDG_DATA_HOME", ".local/share").join("voice")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_have_a_config_file_and_a_voice_folder() {
+        assert!(config_file().ends_with("config.json"));
+        assert!(model_folder().ends_with("voice"));
+    }
 }

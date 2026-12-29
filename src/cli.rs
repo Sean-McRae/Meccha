@@ -411,6 +411,9 @@ pub enum CliCommand {
         #[command(subcommand)]
         action: crate::bench::cli::BenchAction,
     },
+    /// Record one spoken message and print its text (the desktop client uses this too)
+    #[command(after_help = VOICE_EXAMPLES)]
+    Voice(VoiceArgs),
     /// Show version and platform
     Version,
 }
@@ -550,6 +553,31 @@ pub enum McpAction {
 }
 
 #[derive(Args, Debug)]
+pub struct VoiceArgs {
+    /// Print machine-readable JSON events, one per line
+    #[arg(long)]
+    pub json: bool,
+    /// Report whether voice is ready and what it needs, without recording
+    #[arg(long)]
+    pub status: bool,
+    /// Download the speech model, then exit
+    #[arg(long)]
+    pub download: bool,
+    /// Turn voice on for ctrl+t in the interactive CLI after this succeeds
+    #[arg(long)]
+    pub enable: bool,
+    /// Finish after this many seconds of silence (0: only on Enter or stdin)
+    #[arg(long, default_value_t = 3.0)]
+    pub silence: f64,
+    /// Language code such as en or de (default: from settings or detect it)
+    #[arg(long)]
+    pub language: Option<String>,
+    /// Microphone id from `meccha voice --status --json`
+    #[arg(long)]
+    pub microphone: Option<String>,
+}
+
+#[derive(Args, Debug)]
 pub struct EvolveArgs {
     /// Record a durable lesson that loads into future sessions
     #[arg(long, value_name = "TEXT")]
@@ -642,6 +670,13 @@ Examples:
 
 The release is read from GitHub (set GITHUB_TOKEN to lift the API rate
 limit) or from MECCHA_UPDATE_URL when set.";
+
+const VOICE_EXAMPLES: &str = "\
+Examples:
+  meccha voice                            Dictate one message; Enter or 3 s of silence finishes
+  meccha voice --status --json            Ready, model offer, or the error, for scripts
+  meccha voice --download                 Download the speech model
+  meccha voice --json --enable            Events as JSON, and enable ctrl+t in meccha";
 
 const EVOLVE_EXAMPLES: &str = "\
 Examples:

@@ -45,4 +45,14 @@ contextBridge.exposeInMainWorld('meccha', {
   updateDownload: (assetName) => ipcRenderer.invoke('update:download', { assetName }),
   updateInstall: () => ipcRenderer.invoke('update:install'),
   onUpdateProgress: on('update:progress'),
+  onCliUpdated: on('cli:updated'),
+
+  voiceStatus: () => ipcRenderer.invoke('voice:status'),
+  voiceDownload: () => ipcRenderer.invoke('voice:download'),
+  voiceStart: (opts) => ipcRenderer.invoke('voice:start', opts),
+  voiceStop: (id) => ipcRenderer.invoke('voice:stop', { id }),
+  voiceCancel: (id) => ipcRenderer.invoke('voice:cancel', { id }),
+  onVoiceEvent: on('voice:event'),
+  onVoiceDone: on('voice:done'),
+  onVoiceProgress: on('voice:progress'),
 });

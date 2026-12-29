@@ -94,3 +94,4 @@ pub mod ui;
 pub mod last_word;
 pub mod update;
 pub mod viewer;
+pub mod voice_cli;

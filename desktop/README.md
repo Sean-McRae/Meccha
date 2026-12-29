@@ -21,6 +21,14 @@ The **Permissions** picker in the top bar sets the mode for Chat and for new Ter
 
 Chats are saved locally (in the app's userData folder). The sidebar also lists the saved CLI sessions for the open folder — from Chat, Terminal, `meccha -p` or `meccha` anywhere. Click one to load its full history into Chat and continue it in the same session.
 
+## Voice
+
+The microphone works in both views:
+
+- **Chat** — the 🎤 button in the composer (or **Ctrl+Shift+M**) opens the microphone. Live words land at the cursor; **Enter** finishes and leaves the text for you to send, **Esc** cancels and restores the input. The first use offers the speech model with its size, licence, source and folder; the download shows progress. Recognized words stay in Chat and are never sent until you press Enter.
+- **Terminal** — the **Voice** toolbar button runs `/voice` (or sends Ctrl+T once voice is ready). The CLI's own `/voice`, `/voice settings` and Ctrl+T keys work unchanged. If Chat turns voice on, an already-open Terminal picks it up on the next Ctrl+T.
+- Speech is recognized on this computer by the bundled CLI; no sound leaves it unless `voice.server` is set in your own config. Linux/WSL use PulseAudio/PipeWire, macOS uses Core Audio, and Windows uses WinMM waveIn (which reaches WASAPI microphones).
+
 ## Copy and paste
 
 On Windows and Linux (where the application menu is removed so Ctrl+C reaches Terminal as an interrupt), the app handles the editing shortcuts itself: Ctrl+C copies selected text in the Chat box, search field or a reply, Ctrl+V pastes into a field, Ctrl+X cuts and Ctrl+A selects all. Right-click a text field for Cut, Copy, Paste and Select all. In Terminal, Ctrl+C copies when text is selected (with no selection it interrupts the CLI), Ctrl+V pastes, and Ctrl+Shift+C/V always copies and pastes. On macOS, Cmd+C/Cmd+V work everywhere through the Edit menu.
@@ -33,7 +41,7 @@ The update button in the sidebar footer checks the latest GitHub release (at sta
 - macOS: replaces the app bundle from the downloaded zip and reopens it (the app must be in a writable place such as `/Applications`).
 - Linux AppImage: replaces the running AppImage file and starts it. Linux tar.gz build: unpacks the new version under the app's userData `versions/` folder and starts it.
 
-The bundled CLI is part of the app, so one update brings both up to date. `MECCHA_UPDATE_URL` points the check at a mirror or fork that answers like GitHub's `releases/latest`; `GITHUB_TOKEN` lifts GitHub's rate limit.
+The bundled CLI is part of the app, so one update brings both up to date. The app also checks the bundled CLI version and downloads the release CLI binary if it is older, so Terminal always runs the latest `meccha`. On Windows the installer is checked (PE header and size) and started through `cmd.exe` after the app quits, which avoids `spawn UNKNOWN` when Windows blocks a direct spawn of a freshly downloaded `.exe`. `MECCHA_UPDATE_URL` points the check at a mirror or fork that answers like GitHub's `releases/latest`; `GITHUB_TOKEN` lifts GitHub's rate limit.
 
 ## Run from source
 

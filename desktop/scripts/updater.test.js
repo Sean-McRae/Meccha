@@ -51,6 +51,46 @@ test('pickAsset chooses the right installer per platform', () => {
   assert.equal(updater.pickAsset(ASSETS, { platform: 'freebsd', arch: 'x64' }), null);
 });
 
+test('pickCliAsset chooses the release CLI for this system', () => {
+  const assets = [
+    'meccha-0.20.0-x86_64-unknown-linux-gnu.tar.gz',
+    'meccha-0.20.0-x86_64-unknown-linux-gnu.tar.gz.sha256',
+    'meccha-0.20.0-x86_64-pc-windows-msvc.zip',
+    'meccha-0.20.0-x86_64-pc-windows-msvc.zip.sha256',
+    'meccha-0.20.0-aarch64-apple-darwin.tar.gz',
+    'meccha-0.20.0-x86_64-apple-darwin.tar.gz',
+    'Meccha-0.20.0-win-x64.exe',
+  ].map((name) => ({ name, size: 42, url: `https://example.test/${name}` }));
+  assert.equal(updater.pickCliAsset(assets, { platform: 'win32', arch: 'x64' }).name, 'meccha-0.20.0-x86_64-pc-windows-msvc.zip');
+  assert.equal(updater.pickCliAsset(assets, { platform: 'linux', arch: 'x64' }).name, 'meccha-0.20.0-x86_64-unknown-linux-gnu.tar.gz');
+  assert.equal(updater.pickCliAsset(assets, { platform: 'darwin', arch: 'arm64' }).name, 'meccha-0.20.0-aarch64-apple-darwin.tar.gz');
+  assert.equal(updater.pickCliAsset(assets, { platform: 'darwin', arch: 'x64' }).name, 'meccha-0.20.0-x86_64-apple-darwin.tar.gz');
+  assert.equal(updater.pickCliAsset(assets, { platform: 'freebsd', arch: 'x64' }), null);
+  assert.equal(updater.pickCliAsset(assets, { platform: 'win32', arch: 'arm64' }), null);
+});
+
+test('the Windows installer check refuses HTML and accepts a PE file', () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'meccha-updater-test-'));
+  try {
+    const html = path.join(dir, 'bad.exe');
+    fs.writeFileSync(html, '<html>rate limited</html>'.repeat(10_000));
+    assert.equal(updater.isWindowsInstaller(html), false);
+    const small = path.join(dir, 'small.exe');
+    fs.writeFileSync(small, Buffer.concat([Buffer.from('MZ'), Buffer.alloc(500)]));
+    assert.equal(updater.isWindowsInstaller(small), false);
+    const good = path.join(dir, 'good.exe');
+    fs.writeFileSync(good, Buffer.concat([Buffer.from('MZ'), Buffer.alloc(150_000)]));
+    assert.equal(updater.isWindowsInstaller(good), true);
+    const script = updater.windowsInstallerScript(good);
+    assert.ok(script.includes(`"${good}" /S`), script);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('parseLatest reports an available update and its installer', () => {
   const parsed = updater.parseLatest(
     { tag_name: 'v0.21.0', body: 'Notes', html_url: 'https://example.test/rel', assets: ASSETS },

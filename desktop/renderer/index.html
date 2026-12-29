@@ -84,12 +84,14 @@
               <span>This folder is not trusted. Its skills, settings and hooks are ignored.</span>
               <button id="trust-btn" class="btn small amber">Trust folder</button>
             </div>
+            <div id="voice-status" class="voice-status hidden"></div>
             <div class="composer">
               <textarea id="input" rows="1" placeholder="Message Meccha…"></textarea>
+              <button id="mic" class="mic" title="Voice input (Ctrl+Shift+M)">🎤</button>
               <button id="send" class="send" title="Send (Enter)">➤</button>
               <button id="stop" class="send stop hidden" title="Stop">■</button>
             </div>
-            <div class="composer-note" id="composer-note">Enter to send · Shift+Enter for a new line · the same engine as the CLI</div>
+            <div class="composer-note" id="composer-note">Enter to send · Shift+Enter for a new line · 🎤 or Ctrl+Shift+M to dictate</div>
           </div>
         </section>
 
@@ -100,6 +102,7 @@
               <span id="term-mode" class="term-mode"></span>
             </div>
             <div class="term-actions">
+              <button id="term-voice" class="btn ghost small" title="Start voice dictation in the CLI (/voice or Ctrl+T)">Voice</button>
               <button id="term-restart" class="btn ghost small">Restart</button>
               <button id="term-copy" class="btn ghost small">Copy selection</button>
               <button id="term-paste" class="btn ghost small">Paste</button>

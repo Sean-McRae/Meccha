@@ -1,0 +1,254 @@
+//! `meccha voice`: one dictation without the interactive UI, and the voice
+//! state for the desktop client. The engine is the same (`crate::voice`);
+//! this module only prints its events as lines or JSON and stops on a line
+//! from stdin.
+
+use std::io::Write as _;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::io::AsyncBufReadExt as _;
+
+use crate::cli::VoiceArgs;
+use crate::voice::{DownloadEvent, ErrorKind, Event, Listen, Readiness, State, VoiceError};
+
+fn say(text: &str) {
+    let _ = writeln!(std::io::stdout(), "{text}");
+    let _ = std::io::stdout().flush();
+}
+
+fn emit(value: Value) {
+    say(&value.to_string());
+}
+
+fn kind_name(kind: ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::NoSoundSystem => "no_sound_system",
+        ErrorKind::NoMicrophone => "no_microphone",
+        ErrorKind::PermissionDenied => "permission_denied",
+        ErrorKind::MicrophoneGone => "microphone_gone",
+        ErrorKind::ModelMissing => "model_missing",
+        ErrorKind::ModelDamaged => "model_damaged",
+        ErrorKind::Download => "download",
+        ErrorKind::NoRoom => "no_room",
+        ErrorKind::Server => "server",
+        ErrorKind::Settings => "settings",
+        ErrorKind::Internal => "internal",
+    }
+}
+
+fn error_json(error: &VoiceError) -> Value {
+    json!({
+        "type": "error",
+        "kind": kind_name(error.kind),
+        "message": error.message,
+        "fix": error.fix,
+    })
+}
+
+fn offer_json(offer: &crate::voice::ModelOffer) -> Value {
+    json!({
+        "name": offer.name,
+        "credit": offer.credit,
+        "bytes": offer.bytes,
+        "done": offer.done,
+        "host": offer.host,
+        "folder": offer.folder.display().to_string(),
+    })
+}
+
+fn state_name(state: State) -> &'static str {
+    match state {
+        State::Preparing => "preparing",
+        State::Listening => "listening",
+        State::Speech => "speech",
+        State::Finishing => "finishing",
+    }
+}
+
+fn status(engine: &crate::voice::Voice, json_mode: bool) -> i32 {
+    let on = crate::dictate::settings().on;
+    match engine.readiness() {
+        Readiness::Ready => {
+            if json_mode {
+                emit(json!({ "ready": true, "state": "ready", "on": on }));
+            } else {
+                say("Voice is ready.");
+            }
+            0
+        }
+        Readiness::NeedsModel(offer) => {
+            if json_mode {
+                emit(json!({ "ready": false, "state": "needs_model", "on": on, "offer": offer_json(&offer) }));
+            } else {
+                say(&format!("Voice needs {} ({:.0} MB), from {}.", offer.name, offer.bytes as f64 / 1e6, offer.host));
+            }
+            0
+        }
+        Readiness::Unavailable(error) => {
+            if json_mode {
+                emit(json!({ "ready": false, "state": "unavailable", "on": on, "error": error_json(&error) }));
+            } else {
+                eprintln!("{error}");
+            }
+            1
+        }
+    }
+}
+
+async fn download(engine: &crate::voice::Voice, args: &VoiceArgs) -> i32 {
+    let mut dl = engine.download();
+    let mut failed = None;
+    while let Some(event) = dl.next().await {
+        match event {
+            DownloadEvent::Progress { done, total } => {
+                if args.json {
+                    emit(json!({ "type": "progress", "done": done, "total": total }));
+                }
+            }
+            DownloadEvent::Checking => {
+                if args.json {
+                    emit(json!({ "type": "checking" }));
+                }
+            }
+            DownloadEvent::Done => {
+                crate::dictate::downloaded();
+                if args.enable {
+                    let _ = crate::dictate::save("on", json!(true));
+                }
+                if args.json {
+                    emit(json!({ "type": "done" }));
+                } else {
+                    say("Voice is ready.");
+                }
+                return 0;
+            }
+            DownloadEvent::Failed(error) => {
+                failed = Some(error);
+                break;
+            }
+        }
+    }
+    let error = failed.unwrap_or_else(|| VoiceError::new(ErrorKind::Download, "The download stopped", "Try again"));
+    if args.json {
+        emit(error_json(&error));
+    } else {
+        eprintln!("{error}");
+    }
+    1
+}
+
+async fn dictate(engine: &crate::voice::Voice, args: &VoiceArgs) -> i32 {
+    match engine.readiness() {
+        Readiness::Ready => {}
+        Readiness::NeedsModel(offer) => {
+            if args.json {
+                emit(json!({ "type": "needs_model", "offer": offer_json(&offer) }));
+            } else {
+                eprintln!("Voice needs its speech model · run `meccha voice --download`");
+            }
+            return 3;
+        }
+        Readiness::Unavailable(error) => {
+            if args.json {
+                emit(error_json(&error));
+            } else {
+                eprintln!("{error}");
+            }
+            return 1;
+        }
+    }
+    if args.enable {
+        let _ = crate::dictate::save("on", json!(true));
+    }
+    let silence = if args.silence > 0.0 { Some(Duration::from_secs_f64(args.silence)) } else { None };
+    let mut session = engine.start(Listen {
+        microphone: args.microphone.clone(),
+        language: args.language.clone(),
+        vocabulary: Vec::new(),
+        stop_after_silence: silence,
+    });
+    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let mut stdin_open = true;
+    let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
+    let mut cancelled = false;
+    loop {
+        tokio::select! {
+            event = session.next() => match event {
+                Some(Event::State(state)) => {
+                    if args.json {
+                        emit(json!({ "type": "state", "state": state_name(state) }));
+                    }
+                }
+                Some(Event::Text(live)) => {
+                    if args.json {
+                        emit(json!({ "type": "text", "settled": live.settled, "changing": live.changing, "text": live.text() }));
+                    }
+                }
+                Some(Event::Notice(notice)) => {
+                    if args.json {
+                        emit(json!({ "type": "notice", "kind": notice.as_ref().map(|n| format!("{:?}", n.kind)), "message": notice.as_ref().map(|n| n.message.clone()) }));
+                    }
+                }
+                Some(Event::Final(transcript)) => {
+                    if args.json {
+                        emit(json!({ "type": "final", "text": transcript.text, "words": transcript.words.len(), "recorded": transcript.recorded.as_secs_f64() }));
+                    } else {
+                        say(&transcript.text);
+                    }
+                    return 0;
+                }
+                Some(Event::Cancelled) => {
+                    if args.json {
+                        emit(json!({ "type": "cancelled" }));
+                    }
+                    return 130;
+                }
+                Some(Event::Failed(failure)) => {
+                    if args.json {
+                        let mut value = error_json(&failure.error);
+                        value["text"] = json!(failure.text);
+                        emit(value);
+                    } else {
+                        eprintln!("{}", failure.error);
+                    }
+                    return 1;
+                }
+                None => {
+                    let error = VoiceError::new(ErrorKind::Internal, "Voice stopped unexpectedly", "Start it again");
+                    if args.json {
+                        emit(error_json(&error));
+                    } else {
+                        eprintln!("{error}");
+                    }
+                    return 1;
+                }
+            },
+            line = lines.next_line(), if stdin_open => match line {
+                Ok(Some(text)) => {
+                    if text.trim() == "cancel" {
+                        session.cancel();
+                    } else {
+                        session.stop();
+                    }
+                }
+                Ok(None) | Err(_) => stdin_open = false,
+            },
+            _ = &mut ctrl_c, if !cancelled => {
+                cancelled = true;
+                session.cancel();
+            },
+        }
+    }
+}
+
+pub async fn run(args: VoiceArgs) -> anyhow::Result<i32> {
+    let engine = crate::dictate::engine();
+    if args.status {
+        return Ok(status(&engine, args.json));
+    }
+    if args.download {
+        return Ok(download(&engine, &args).await);
+    }
+    Ok(dictate(&engine, &args).await)
+}

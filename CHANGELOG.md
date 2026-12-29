@@ -2,6 +2,16 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.22.0 (2026-12-29)
+
+### Desktop
+- **Voice input works in Chat and Terminal.** Chat has a microphone button (Ctrl+Shift+M) that puts live words at the cursor: Enter finishes and leaves the text in the box, Esc cancels and restores the input. The first use offers the speech model with its size, licence, source and folder, then shows download progress. Terminal has a Voice button that runs `/voice`, and the CLI's own `/voice` and Ctrl+T keys work unchanged. If Chat turns voice on, an already-open Terminal picks it up on the next Ctrl+T.
+- **Windows microphones work.** Microphone capture now uses WinMM waveIn on Windows, with event-driven buffers and automatic sample-rate fallback. Windows config and model paths match the CLI (`%APPDATA%\meccha` and `%LOCALAPPDATA%\meccha\voice`).
+- **New `meccha voice` command.** It uses the same speech engine as the CLI's `/voice` and emits JSON events, so the desktop Chat view does not reimplement speech. It supports `--status`, `--download`, `--enable`, and reads `stop` or `cancel` from stdin.
+- **The update button no longer fails on Windows with `spawn UNKNOWN`.** The downloaded installer is checked for a PE header and a minimum size, child processes are stopped, and the NSIS installer is started through `cmd.exe` after the app quits, with `shell.openPath` as fallback. Update files now live under the app's `userData/updates` folder.
+- **The bundled CLI always updates to the latest release.** At startup in the packaged app, the app checks the bundled `meccha` version and replaces it with the latest release CLI when it is older. Terminal, Chat, sessions and voice wait for that sync. Fixed a version-parsing bug that read `meccha --version` as the CLI name instead of the version number.
+- `desktop/updater.js` tests now cover CLI asset choice, Windows installer validation and the installer command (`npm test`: 8 passing). The README has a Voice section and updated update notes.
+
 ## v0.21.2 (2026-12-28)
 
 ### Performance

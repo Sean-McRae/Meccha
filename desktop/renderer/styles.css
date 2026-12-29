@@ -885,6 +885,71 @@ select:focus {
   font-size: 12px;
 }
 
+.mic {
+  width: 36px;
+  height: 36px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 15px;
+  cursor: pointer;
+  flex: none;
+  display: grid;
+  place-items: center;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.05s ease;
+}
+
+.mic:hover {
+  color: var(--text);
+  border-color: #2f3a52;
+  background: #1b2231;
+}
+
+.mic:active {
+  transform: translateY(1px);
+}
+
+.mic:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.mic.listening {
+  color: #fff3e0;
+  border-color: rgba(245, 158, 11, 0.75);
+  background: linear-gradient(135deg, #f59e0b, #fb923c);
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.16);
+}
+
+.mic.busy {
+  opacity: 0.65;
+}
+
+.voice-status {
+  max-width: 900px;
+  margin: 0 auto 7px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  background: rgba(45, 212, 191, 0.08);
+  border: 1px solid rgba(45, 212, 191, 0.22);
+  color: #c8f7f0;
+  font-size: 12px;
+  text-align: center;
+}
+
+.voice-status.error {
+  background: rgba(248, 113, 113, 0.09);
+  border-color: rgba(248, 113, 113, 0.35);
+  color: #fecaca;
+}
+
+.voice-status.warn {
+  background: rgba(245, 158, 11, 0.09);
+  border-color: rgba(245, 158, 11, 0.35);
+  color: #fde68a;
+}
+
 .composer-note {
   max-width: 900px;
   margin: 7px auto 0;

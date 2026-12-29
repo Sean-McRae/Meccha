@@ -2242,6 +2242,11 @@ async fn run(mut cli: Cli) -> Result<i32> {
         Some(CliCommand::Bench { action }) => {
             return crate::bench::cli::run(action.clone(), &resolve_cwd(&cli)?, cli.model.clone(), color).await;
         }
+        Some(CliCommand::Voice(_)) => {
+            quiet_broken_pipes();
+            let Some(CliCommand::Voice(args)) = command else { unreachable!() };
+            return crate::voice_cli::run(args).await;
+        }
         Some(CliCommand::Daemon { .. }) | Some(CliCommand::Mission { .. }) => {
             if !runs_missions(command.as_ref()) {
                 quiet_broken_pipes();
@@ -2404,6 +2409,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
             | CliCommand::Trust { .. }
             | CliCommand::Audit { .. }
             | CliCommand::Bench { .. }
+            | CliCommand::Voice(_)
             | CliCommand::Version
             | CliCommand::Init
             | CliCommand::Sessions { .. }
