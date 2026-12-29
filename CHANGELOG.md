@@ -2,6 +2,11 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.22.4 (2026-12-29)
+
+### Voice
+- **Desktop Chat voice no longer stops after a short pause.** Chat started the voice process with a 3-second silence stop, so after about a minute of speaking a pause closed the microphone on its own. Chat now keeps listening until you press the mic button, Enter or Esc, or switch views. The microphone still closes after five minutes without any speech.
+
 ## v0.22.3 (2026-12-29)
 
 ### Voice

@@ -1423,7 +1423,9 @@ async function startVoice() {
     voice.active = true;
     updateVoiceUi();
     setVoiceStatus('Opening the microphone…');
-    const res = await window.meccha.voiceStart({ id, silence: 3, microphone: (status && status.microphone) || undefined });
+    // Chat voice stays open until the person stops it: a short pause must not
+    // close the microphone in the middle of a thought.
+    const res = await window.meccha.voiceStart({ id, silence: 0, microphone: (status && status.microphone) || undefined });
     if (!res || res.error) {
       voice.active = false;
       voice.id = null;
