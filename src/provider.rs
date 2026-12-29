@@ -1135,6 +1135,11 @@ impl ProviderClient {
         let reach = std::sync::Arc::new(reach::Reach::default());
         let client = reach::lasting(Client::builder())
             .connector_layer(reach::Patience(reach.clone()))
+            // Small writes go out at once and a pooled connection stays for the
+            // next step of a long turn: the first byte of each reply arrives
+            // without a handshake or a Nagle wait.
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(300))
             // No total timeout: a slow local model may stream one long reply
             // for many minutes. A server that goes silent mid-request (no
             // bytes at all, not even SSE pings or the first token) for this

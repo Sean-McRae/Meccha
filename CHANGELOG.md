@@ -2,6 +2,14 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.21.2 (2026-12-28)
+
+### Performance
+- **Startup is much faster in folders that have skills with media assets.** The trust check hashed every file under skill folders on each launch (17 MB of audio in the test folder). Now only definitions and settings are hashed by content; media and other large files count by size and change time. Startup in the project went from 3.46 s to 0.27 s. Trusted folders that hold such assets ask for `meccha trust` once, because the stored fingerprint changed.
+- **The live status line shows the real rate:** `↓ 3.6k tokens · 107 tok/s`, measured from the first token of the turn.
+- **Desktop chat streams with less work per token.** Deltas are batched into one IPC message per 16 ms, state is saved every 500 ms during a reply instead of on every token, and only the message that changed is rebuilt in the page. Before, the whole chat and all markdown were rebuilt each frame.
+- **The HTTP client sets `tcp_nodelay` and keeps idle connections for 5 minutes,** so each step reuses the connection without a handshake or Nagle delay.
+
 ## v0.21.1 (2026-12-28)
 
 ### Desktop

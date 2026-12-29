@@ -88,9 +88,29 @@ fn key(dir: &Path) -> String {
 pub fn control_files(cwd: &Path) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut add = |path: &Path, label: String| {
-        if let Ok(bytes) = std::fs::read(path) {
-            out.push((label, crate::evidence::sha256_hex(&bytes)));
-        }
+        let Ok(meta) = std::fs::metadata(path) else { return };
+        // Only definitions and settings are hashed by content. The media and
+        // other resources of a skill (sounds, pictures, models, archives) can
+        // be hundreds of megabytes: hashing them on every launch made startup
+        // wait seconds for files that rarely change. Their size and change
+        // time still say when they were touched.
+        let control = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            matches!(e.to_ascii_lowercase().as_str(), "md" | "json" | "toml" | "yaml" | "yml")
+        });
+        let digest = if control && meta.len() <= 4 * 1024 * 1024 {
+            match std::fs::read(path) {
+                Ok(bytes) => crate::evidence::sha256_hex(&bytes),
+                Err(_) => return,
+            }
+        } else {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            format!("asset:{:x}:{:x}", meta.len(), mtime)
+        };
+        out.push((label, digest));
     };
     for name in [".meccha/settings.json", ".meccha/settings.local.json", ".meccha/mcp.json", ".mcp.json"] {
         let path = cwd.join(name);
@@ -459,6 +479,25 @@ mod tests {
         // Only the trust file is written; nothing else in the config dir.
         let names: Vec<String> = std::fs::read_dir(config.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
         assert_eq!(names, vec![TRUST_FILE.to_string()]);
+    }
+
+    #[test]
+    fn skill_media_is_fingerprinted_and_not_read_for_trust() {
+        let (config, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let assets = repo.path().join(".meccha/skills/song/assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(assets.join("track.mp3"), vec![0u8; 2 * 1024 * 1024]).unwrap();
+        std::fs::write(repo.path().join(".meccha/skills/song/SKILL.md"), "---\nname: song\n---\nx").unwrap();
+        let files = control_files(repo.path());
+        let digest = |name: &str| files.iter().find(|(f, _)| f.ends_with(name)).map(|(_, h)| h.clone()).unwrap();
+        assert!(digest("track.mp3").starts_with("asset:"), "{}", digest("track.mp3"));
+        assert_eq!(digest("SKILL.md").len(), 64, "definitions are hashed by content");
+        trust(config.path(), repo.path()).unwrap();
+        assert_eq!(state(config.path(), repo.path()), TrustState::Trusted);
+        // An asset that changes is still noticed, also when its size stays the same.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(assets.join("track.mp3"), vec![1u8; 2 * 1024 * 1024]).unwrap();
+        assert!(state(config.path(), repo.path()).restricted());
     }
 
     #[test]

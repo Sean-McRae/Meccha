@@ -501,19 +501,46 @@ ipcMain.handle('chat:send', (event, opts) => {
   const send = (channel, payload) => {
     if (!wc.isDestroyed()) wc.send(channel, { id, ...payload });
   };
+  // Deltas are batched into one IPC message per frame: at 100+ tokens a
+  // second the renderer gets all of them without an IPC call per token.
+  // Anything that is not a stream delta goes out at once.
+  const pending = [];
+  let flushTimer = null;
+  const flush = () => {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (!pending.length) return;
+    const events = pending.splice(0);
+    if (!wc.isDestroyed()) wc.send('chat:event', { id, events });
+  };
+  const pushEvent = (event) => {
+    pending.push(event);
+    if (event.type !== 'stream_event') {
+      flush();
+      return;
+    }
+    if (!flushTimer) flushTimer = setTimeout(flush, 16);
+  };
   readline.createInterface({ input: proc.stdout }).on('line', (line) => {
     if (!line.trim()) return;
     try {
-      send('chat:event', { event: JSON.parse(line) });
+      pushEvent(JSON.parse(line));
     } catch {
+      flush();
       send('chat:stderr', { line });
     }
   });
   readline.createInterface({ input: proc.stderr }).on('line', (line) => {
     if (line.trim()) send('chat:stderr', { line });
   });
-  proc.on('error', (err) => send('chat:stderr', { line: String((err && err.message) || err) }));
+  proc.on('error', (err) => {
+    flush();
+    send('chat:stderr', { line: String((err && err.message) || err) });
+  });
   proc.on('close', (code, signal) => {
+    flush();
     chats.delete(id);
     send('chat:done', { code, signal });
   });

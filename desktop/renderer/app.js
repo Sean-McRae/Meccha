@@ -135,7 +135,13 @@ function loadState() {
   }
 }
 
+let persistTimer = null;
+
 function persist() {
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
   try {
     localStorage.setItem(STORE_KEY, JSON.stringify(state));
   } catch {}
@@ -143,6 +149,16 @@ function persist() {
   saveTimer = setTimeout(() => {
     window.meccha.storeSave(state).catch(() => {});
   }, 350);
+}
+
+// While a reply streams, events arrive 50-200 times a second. The full-state
+// JSON copy and the disk save wait for a short pause or the end of the turn.
+function persistSoon() {
+  if (persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    persist();
+  }, 500);
 }
 
 function toast(text) {
@@ -521,7 +537,15 @@ function updateBusy() {
   $('stop').classList.toggle('hidden', !busy);
 }
 
-window.meccha.onChatEvent(({ id, event }) => {
+window.meccha.onChatEvent(({ id, events, event }) => {
+  if (Array.isArray(events)) {
+    for (const one of events) handleChatEvent(id, one);
+  } else if (event) {
+    handleChatEvent(id, event);
+  }
+});
+
+function handleChatEvent(id, event) {
   const ctx = pendingRequests.get(id);
   if (!ctx) return;
   const chat = state.chats[ctx.chatId];
@@ -614,9 +638,10 @@ window.meccha.onChatEvent(({ id, event }) => {
     }
   }
   chat.updatedAt = Date.now();
-  persist();
+  if (event.type === 'result') persist();
+  else persistSoon();
   scheduleChatRender();
-});
+}
 
 window.meccha.onChatStderr(({ id, line }) => {
   const ctx = pendingRequests.get(id);
@@ -853,6 +878,24 @@ async function trustCurrentFolder() {
   return false;
 }
 
+const messageDom = new WeakMap();
+
+// What a rendered message depends on. A token that only makes the live block
+// longer changes this; nothing else in the chat has to be built again.
+function messageSignature(msg) {
+  if (msg.role === 'user') return `u\u0000${msg.text}`;
+  const blocks = (msg.blocks || [])
+    .map((b) => {
+      if (b.type === 'tool') {
+        return `t:${b.status}:${b.expanded ? 1 : 0}:${b.summary || ''}:${b.result ? b.result.length : 0}:${b.input ? JSON.stringify(b.input).length : 0}`;
+      }
+      const text = b.text || '';
+      return `${b.type === 'thinking' ? 'k' : 'x'}:${text.length}:${b.live ? 1 : 0}`;
+    })
+    .join('|');
+  return `${blocks}#${msg.done ? 1 : 0}#${msg.error ? 1 : 0}#${msg.status || ''}#${(msg.notes || []).join('\n')}#${msg.meta ? JSON.stringify(msg.meta) : ''}#${msg.model || ''}`;
+}
+
 function renderChat(forceScroll) {
   const container = $('messages');
   const chat = activeChat(false);
@@ -865,17 +908,25 @@ function renderChat(forceScroll) {
   container.textContent = '';
   if (!hasMessages) return;
   for (const msg of chat.messages) {
+    const sig = messageSignature(msg);
+    const cached = messageDom.get(msg);
+    if (cached && cached.sig === sig) {
+      container.appendChild(cached.el);
+      continue;
+    }
+    let el;
     if (msg.role === 'user') {
-      const root = document.createElement('div');
-      root.className = 'msg user';
+      el = document.createElement('div');
+      el.className = 'msg user';
       const body = document.createElement('div');
       body.className = 'msg-body';
       body.textContent = msg.text;
-      root.appendChild(body);
-      container.appendChild(root);
+      el.appendChild(body);
     } else {
-      container.appendChild(buildAssistantMessage(msg));
+      el = buildAssistantMessage(msg);
     }
+    messageDom.set(msg, { sig, el });
+    container.appendChild(el);
   }
   if (forceScroll || nearBottom) container.scrollTop = container.scrollHeight;
 }

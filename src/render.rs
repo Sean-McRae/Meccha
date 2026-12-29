@@ -3624,6 +3624,9 @@ struct InteractiveUi {
     /// same plan print only what changed.
     last_todos: Option<serde_json::Value>,
     streamed_chars: usize,
+    /// When the first output token of this turn arrived: the live rate counts
+    /// from there.
+    stream_started: Option<Instant>,
     /// Something was done this turn that may have changed something.
     acted: bool,
     md: Option<Markdown>,
@@ -3713,6 +3716,7 @@ impl InteractiveUi {
             last_todos: None,
             compacting: false,
             streamed_chars: 0,
+            stream_started: None,
             acted: false,
             md: None,
             text_buf: String::new(),
@@ -4687,7 +4691,11 @@ impl InteractiveUi {
         // Read aloud, a count that runs would drown everything else.
         let tokens = self.streamed_chars / 4;
         if tokens > 0 && !crate::motion::screen_reader() {
-            facts.push(format!("↓ {} tokens", theme::format_tokens(tokens)));
+            // The real rate: estimated tokens over the seconds since the first
+            // token. Shown once there is a second to average over.
+            let secs = self.stream_started.map_or(0.0, |at| self.since(at).as_secs_f64());
+            let rate = if secs >= 1.0 { format!(" · {:.0} tok/s", tokens as f64 / secs) } else { String::new() };
+            facts.push(format!("↓ {} tokens{rate}", theme::format_tokens(tokens)));
         }
         let working = Working {
             label,
@@ -4969,6 +4977,11 @@ impl InteractiveUi {
                 | AgentEvent::SubagentEnd { .. }
         ) {
             self.last_activity = self.now();
+        }
+        if self.stream_started.is_none()
+            && matches!(event, AgentEvent::TextDelta(_) | AgentEvent::ThinkingDelta(_) | AgentEvent::ToolInputDelta(_))
+        {
+            self.stream_started = Some(self.now());
         }
         if matches!(event, AgentEvent::TextDelta(_) | AgentEvent::ThinkingDelta(_) | AgentEvent::ToolStart { .. }) {
             self.checking = None;
@@ -5867,6 +5880,19 @@ mod tests {
         says(&ui, "Running 2 tools");
         ui.active_form = Some("Fixing the parser".into());
         says(&ui, "Fixing the parser");
+    }
+
+    #[test]
+    fn the_token_line_shows_the_rate_once_it_can_be_measured() {
+        let mut ui = test_ui();
+        ui.streamed_chars = 4_000;
+        ui.stream_started = Some(Instant::now() - Duration::from_secs(2));
+        let line = says(&ui, 160);
+        assert!(line.contains("↓ 1.0k tokens · 500 tok/s"), "{line}");
+        // Under a second there is nothing to average over yet.
+        ui.stream_started = Some(Instant::now());
+        let line = says(&ui, 160);
+        assert!(line.contains("↓ 1.0k tokens") && !line.contains("tok/s"), "{line}");
     }
 
     #[test]
