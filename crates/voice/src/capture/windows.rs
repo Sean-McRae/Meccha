@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use super::super::error::{ErrorKind, VoiceError};
 use super::super::Microphone;
-use super::{gone, none_found, Heard, Source};
+use super::{gone, Heard, Source};
 
 type MmResult = u32;
 type Hwavein = *mut c_void;

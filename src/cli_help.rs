@@ -17,7 +17,7 @@ use std::io::IsTerminal;
 pub const GROUPS: &[(&str, &[&str])] = &[
     ("Sessions", &["sessions", "init", "evolve"]),
     ("Missions", &["mission", "inbox", "answer", "approve", "deny", "daemon", "talk"]),
-    ("Setup", &["config", "doctor", "trust", "mcp", "plugin", "agents", "skills", "update"]),
+    ("Setup", &["config", "doctor", "trust", "mcp", "plugin", "agents", "skills", "update", "voice"]),
     ("Inspect", &["audit", "bench", "version"]),
 ];
 
