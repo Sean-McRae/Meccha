@@ -37,7 +37,7 @@ macro_rules! cohere {
 /// The same model's vocabulary, as plain text.
 macro_rules! words {
     ($file:literal) => {
-        concat!("https://huggingface.co/istupakov/cohere-transcribe-2.0-nano-onnx/resolve/f9ea5867af8688f80787dc1eac46125de7d4d30b/", $file)
+        concat!("https://huggingface.co/istupakov/cohere-transcribe-2.0-nano-onnx/resolve/6ce832f4e483165db459b89e41fddb5fa764778f/", $file)
     };
 }
 

@@ -2,6 +2,13 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.22.1 (2026-12-29)
+
+### Fixes
+- **The voice model download no longer fails with HTTP 404.** The `config.json`, `vocab.txt` and `alignment.json` files pointed at an old Hugging Face revision that no longer exists. They now use the current revision, with the same files and checksums. All speech model URLs were checked and return HTTP 200 with the expected sizes.
+- **The Windows build of `meccha-voice` compiles again.** It imported a Linux/macOS-only helper it does not use.
+- **`meccha` help lists `voice`** in the Setup group.
+
 ## v0.22.0 (2026-12-29)
 
 ### Desktop
