@@ -575,6 +575,9 @@ pub struct VoiceArgs {
     /// Microphone id from `meccha voice --status --json`
     #[arg(long)]
     pub microphone: Option<String>,
+    /// Save a microphone choice and exit ("default" clears it)
+    #[arg(long = "set-microphone", value_name = "ID")]
+    pub set_microphone: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -674,7 +677,8 @@ limit) or from MECCHA_UPDATE_URL when set.";
 const VOICE_EXAMPLES: &str = "\
 Examples:
   meccha voice                            Dictate one message; Enter or 3 s of silence finishes
-  meccha voice --status --json            Ready, model offer, or the error, for scripts
+  meccha voice --status --json            Ready, model offer, microphones, or the error
+  meccha voice --set-microphone default   Use the system's default microphone
   meccha voice --download                 Download the speech model
   meccha voice --json --enable            Events as JSON, and enable ctrl+t in meccha";
 

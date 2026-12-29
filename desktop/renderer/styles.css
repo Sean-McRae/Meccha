@@ -885,6 +885,30 @@ select:focus {
   font-size: 12px;
 }
 
+.voice-mic {
+  height: 36px;
+  max-width: 190px;
+  min-width: 0;
+  flex: 0 1 auto;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 12px;
+  padding: 0 8px;
+  cursor: pointer;
+}
+
+.voice-mic:hover {
+  color: var(--text);
+  border-color: #2f3a52;
+}
+
+.voice-mic:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
 .mic {
   width: 36px;
   height: 36px;

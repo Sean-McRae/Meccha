@@ -215,12 +215,34 @@ fn language_code(text: &str) -> Option<String> {
     ((2..=3).contains(&code.len()) && code.chars().all(|c| c.is_ascii_lowercase())).then(|| code.to_string())
 }
 
+/// Windows has no LANG variable: ask the user's own regional settings.
+#[cfg(windows)]
+fn windows_language() -> Option<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetUserDefaultLocaleName(name: *mut u16, size: i32) -> i32;
+    }
+    let mut buffer = [0u16; 85];
+    // SAFETY: the buffer holds `buffer.len()` UTF-16 code units.
+    let len = unsafe { GetUserDefaultLocaleName(buffer.as_mut_ptr(), buffer.len() as i32) };
+    if len <= 1 {
+        return None;
+    }
+    let locale = String::from_utf16_lossy(&buffer[..(len - 1) as usize]);
+    language_code(&locale)
+}
+
 /// The system's own language, from the locale.
 fn system_language() -> Option<String> {
-    ["LC_ALL", "LC_MESSAGES", "LANG"]
+    let from_env = ["LC_ALL", "LC_MESSAGES", "LANG"]
         .iter()
         .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
-        .and_then(|locale| language_code(&locale))
+        .and_then(|locale| language_code(&locale));
+    #[cfg(windows)]
+    if from_env.is_none() {
+        return windows_language();
+    }
+    from_env
 }
 
 fn microphone_line(chosen: Option<&str>, found: &[Microphone]) -> String {

@@ -733,6 +733,19 @@ ipcMain.handle('voice:cancel', (_event, { id } = {}) => {
   return true;
 });
 
+ipcMain.handle('voice:setMicrophone', async (_event, { id } = {}) => {
+  await cliReady.catch(() => {});
+  const value = id == null || id === '' ? 'default' : String(id);
+  const res = await runCli(['voice', '--set-microphone', value, '--json'], 30000);
+  const parsed = lastJsonLine(res.stdout);
+  if (parsed && parsed.type === 'error') {
+    return { ok: false, error: [parsed.message, parsed.fix].filter(Boolean).join(' · ') || 'The microphone could not be saved.' };
+  }
+  if (parsed && parsed.ok === true) return { ok: true };
+  if (res.ok) return { ok: true };
+  return { ok: false, error: res.error || 'The microphone could not be saved.' };
+});
+
 // ── Updates: check GitHub releases, download, install ──────────────────────
 
 let releaseCache = null;

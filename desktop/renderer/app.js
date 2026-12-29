@@ -1144,6 +1144,70 @@ function updateVoiceUi() {
     : voice.active
       ? 'Finish voice input (Enter)'
       : 'Voice input (Ctrl+Shift+M)';
+  const select = $('voice-mic');
+  if (select) select.disabled = voice.busy || voice.active;
+}
+
+/** Fill the microphone list from the CLI's voice status. */
+function renderVoiceMics(status) {
+  const select = $('voice-mic');
+  if (!select) return;
+  const mics = status && Array.isArray(status.microphones) ? status.microphones : [];
+  const current = (status && typeof status.microphone === 'string' && status.microphone) || '';
+  if (!mics.length) {
+    select.classList.add('hidden');
+    return;
+  }
+  const html = ['<option value="default">System default microphone</option>'];
+  for (const mic of mics) {
+    const tag = `${mic.name}${mic.default ? ' (system default)' : ''}${mic.muted ? ' (muted)' : ''}`;
+    html.push(`<option value="mic:${escapeHtml(mic.id)}">${escapeHtml(tag)}</option>`);
+  }
+  if (current && !mics.some((mic) => mic.id === current)) {
+    html.push(`<option value="mic:${escapeHtml(current)}">Saved microphone (not connected)</option>`);
+  }
+  select.innerHTML = html.join('');
+  const wanted = current ? `mic:${current}` : 'default';
+  select.value = wanted;
+  if (select.value !== wanted) select.value = 'default';
+  select.title = 'Microphone for voice input';
+  select.classList.remove('hidden');
+  select.disabled = voice.busy || voice.active;
+}
+
+async function refreshVoiceMics() {
+  try {
+    const status = await window.meccha.voiceStatus();
+    if (status) renderVoiceMics(status);
+  } catch {}
+}
+
+async function chooseVoiceMic() {
+  const select = $('voice-mic');
+  if (!select) return;
+  const value = select.value;
+  const id = value === 'default' ? null : value.replace(/^mic:/, '');
+  select.disabled = true;
+  try {
+    const res = await window.meccha.voiceSetMicrophone(id);
+    if (!res || !res.ok) {
+      const msg = (res && res.error) || 'The microphone could not be saved.';
+      setVoiceStatus(msg, 'error');
+      toast(msg);
+      await refreshVoiceMics();
+      return;
+    }
+    const option = select.options[select.selectedIndex];
+    const label = option ? option.textContent : 'Microphone saved';
+    setVoiceStatus(`Microphone: ${label}`, 'info');
+  } catch (err) {
+    const msg = String((err && err.message) || err);
+    setVoiceStatus(msg, 'error');
+    toast(msg);
+    await refreshVoiceMics();
+  } finally {
+    select.disabled = voice.busy || voice.active;
+  }
 }
 
 function voiceErrorMessage(error) {
@@ -1346,6 +1410,7 @@ async function startVoice() {
         return;
       }
     }
+    renderVoiceMics(status);
     const input = $('input');
     const start = typeof input.selectionStart === 'number' ? input.selectionStart : input.value.length;
     const end = typeof input.selectionEnd === 'number' ? input.selectionEnd : start;
@@ -1358,7 +1423,7 @@ async function startVoice() {
     voice.active = true;
     updateVoiceUi();
     setVoiceStatus('Opening the microphone…');
-    const res = await window.meccha.voiceStart({ id, silence: 3 });
+    const res = await window.meccha.voiceStart({ id, silence: 3, microphone: (status && status.microphone) || undefined });
     if (!res || res.error) {
       voice.active = false;
       voice.id = null;
@@ -1811,6 +1876,12 @@ function bindEvents() {
   $('mic').addEventListener('click', () => {
     startVoice();
   });
+  const voiceMic = $('voice-mic');
+  if (voiceMic) {
+    voiceMic.addEventListener('change', () => {
+      chooseVoiceMic();
+    });
+  }
   $('term-voice').addEventListener('click', () => {
     terminalVoice();
   });
@@ -1951,6 +2022,7 @@ async function init() {
   updateBusy();
   renderUpdate();
   refreshSessions();
+  refreshVoiceMics();
   setTimeout(() => {
     checkForUpdates(false);
   }, 1500);
@@ -2024,6 +2096,14 @@ window.__mecchaTest = {
   voiceState: () => ({ ...voice }),
   startVoice: () => startVoice(),
   stopVoice: () => stopVoice(),
+  voiceMicOptions: () => [...(($('voice-mic') || {}).options || [])].map((o) => ({ value: o.value, label: o.textContent })),
+  voiceMicValue: () => ($('voice-mic') || {}).value,
+  chooseVoiceMic: (value) => {
+    const select = $('voice-mic');
+    if (!select) return Promise.resolve();
+    select.value = value;
+    return chooseVoiceMic();
+  },
 };
 
 init().catch((err) => {

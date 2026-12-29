@@ -724,6 +724,15 @@ pub(crate) fn feed(slot: &mut Option<Dictation>, key: &Key, editor: &mut LineEdi
     }
 }
 
+/// Read the voice settings again from the person's own config, without
+/// loading anything. One-shot CLI commands and already-open prompts use it
+/// so a change made in the desktop client takes effect.
+pub(crate) fn reload_settings() {
+    if let Ok(config) = crate::config::load_app_config() {
+        *lock(&SETTINGS) = Some(Settings::from_config(&config));
+    }
+}
+
 /// Read the voice switch again from the person's own config, so a change made
 /// in the desktop client reaches a terminal that was already open.
 fn refresh_settings() {
@@ -732,9 +741,7 @@ fn refresh_settings() {
         return;
     }
     #[cfg(not(test))]
-    if let Ok(config) = crate::config::load_app_config() {
-        *lock(&SETTINGS) = Some(Settings::from_config(&config));
-    }
+    reload_settings();
 }
 
 /// Start a dictation in a field, or say under it why not.

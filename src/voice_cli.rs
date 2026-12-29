@@ -66,12 +66,24 @@ fn state_name(state: State) -> &'static str {
     }
 }
 
-fn status(engine: &crate::voice::Voice, json_mode: bool) -> i32 {
-    let on = crate::dictate::settings().on;
+async fn status(engine: &crate::voice::Voice, json_mode: bool) -> i32 {
+    let settings = crate::dictate::settings();
+    let microphones = engine.microphones().await.unwrap_or_default();
+    let microphones_json = json!(microphones
+        .iter()
+        .map(|mic| json!({ "id": mic.id, "name": mic.name, "default": mic.is_default, "muted": mic.muted }))
+        .collect::<Vec<_>>());
+    let with_settings = |mut value: Value| {
+        value["microphone"] = json!(settings.microphone);
+        value["language"] = json!(settings.language);
+        value["microphones"] = microphones_json.clone();
+        value
+    };
+    let on = settings.on;
     match engine.readiness() {
         Readiness::Ready => {
             if json_mode {
-                emit(json!({ "ready": true, "state": "ready", "on": on }));
+                emit(with_settings(json!({ "ready": true, "state": "ready", "on": on })));
             } else {
                 say("Voice is ready.");
             }
@@ -79,7 +91,7 @@ fn status(engine: &crate::voice::Voice, json_mode: bool) -> i32 {
         }
         Readiness::NeedsModel(offer) => {
             if json_mode {
-                emit(json!({ "ready": false, "state": "needs_model", "on": on, "offer": offer_json(&offer) }));
+                emit(with_settings(json!({ "ready": false, "state": "needs_model", "on": on, "offer": offer_json(&offer) })));
             } else {
                 say(&format!("Voice needs {} ({:.0} MB), from {}.", offer.name, offer.bytes as f64 / 1e6, offer.host));
             }
@@ -87,7 +99,58 @@ fn status(engine: &crate::voice::Voice, json_mode: bool) -> i32 {
         }
         Readiness::Unavailable(error) => {
             if json_mode {
-                emit(json!({ "ready": false, "state": "unavailable", "on": on, "error": error_json(&error) }));
+                emit(with_settings(json!({ "ready": false, "state": "unavailable", "on": on, "error": error_json(&error) })));
+            } else {
+                eprintln!("{error}");
+            }
+            1
+        }
+    }
+}
+
+async fn set_microphone(engine: &crate::voice::Voice, wanted: &str, json_mode: bool) -> i32 {
+    let wanted = wanted.trim();
+    let clear = wanted.is_empty() || wanted.eq_ignore_ascii_case("default") || wanted.eq_ignore_ascii_case("system");
+    let value = if clear {
+        serde_json::Value::Null
+    } else {
+        let found = match engine.microphones().await {
+            Ok(found) => found,
+            Err(error) => {
+                if json_mode {
+                    emit(error_json(&error));
+                } else {
+                    eprintln!("{error}");
+                }
+                return 1;
+            }
+        };
+        let Some(mic) = found.iter().find(|mic| mic.id == wanted) else {
+            let names = found.iter().map(|mic| format!("{} ({})", mic.name, mic.id)).collect::<Vec<_>>().join(", ");
+            let fix = if names.is_empty() { "Connect a microphone and try again".to_string() } else { format!("Choose one of: {names}") };
+            let error = VoiceError::new(ErrorKind::MicrophoneGone, format!("The microphone {wanted} is not connected"), fix);
+            if json_mode {
+                emit(error_json(&error));
+            } else {
+                eprintln!("{error}");
+            }
+            return 1;
+        };
+        json!(mic.id)
+    };
+    match crate::dictate::save("microphone", value) {
+        Ok(()) => {
+            if json_mode {
+                emit(json!({ "ok": true }));
+            } else {
+                say("Microphone saved.");
+            }
+            0
+        }
+        Err(error) => {
+            let error = VoiceError::new(ErrorKind::Internal, format!("The microphone setting could not be saved ({error})"), "Try again");
+            if json_mode {
+                emit(error_json(&error));
             } else {
                 eprintln!("{error}");
             }
@@ -162,9 +225,10 @@ async fn dictate(engine: &crate::voice::Voice, args: &VoiceArgs) -> i32 {
         let _ = crate::dictate::save("on", json!(true));
     }
     let silence = if args.silence > 0.0 { Some(Duration::from_secs_f64(args.silence)) } else { None };
+    let settings = crate::dictate::settings();
     let mut session = engine.start(Listen {
-        microphone: args.microphone.clone(),
-        language: args.language.clone(),
+        microphone: args.microphone.clone().or(settings.microphone),
+        language: args.language.clone().or(settings.language),
         vocabulary: Vec::new(),
         stop_after_silence: silence,
     });
@@ -243,9 +307,13 @@ async fn dictate(engine: &crate::voice::Voice, args: &VoiceArgs) -> i32 {
 }
 
 pub async fn run(args: VoiceArgs) -> anyhow::Result<i32> {
+    crate::dictate::reload_settings();
     let engine = crate::dictate::engine();
     if args.status {
-        return Ok(status(&engine, args.json));
+        return Ok(status(&engine, args.json).await);
+    }
+    if let Some(id) = &args.set_microphone {
+        return Ok(set_microphone(&engine, id, args.json).await);
     }
     if args.download {
         return Ok(download(&engine, &args).await);

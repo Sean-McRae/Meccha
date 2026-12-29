@@ -2,6 +2,14 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.22.3 (2026-12-29)
+
+### Voice
+- **Windows voice capture no longer drops the microphone after the first buffer.** When a WinMM buffer was queued again, the code cleared the `WHDR_PREPARED` flag as well as `WHDR_DONE`. WinMM then refused the buffer and the session ended with "The microphone was disconnected". Sound was recorded in broken 20 ms pieces, which also caused bad transcriptions (for example, "Hey" came back as mixed English and Japanese). Re-queued buffers now keep `WHDR_PREPARED`, so recording stays continuous.
+- **More microphones open correctly.** Capture tries mono formats first, then stereo 48 kHz, 44.1 kHz, 32 kHz and 16 kHz, and keeps the stronger channel. Before, a device that did not accept one of the mono formats failed to open.
+- **The desktop Chat can select the microphone.** A microphone menu next to the mic button lists the system default and every microphone the CLI reports. The choice is saved in `config.json` and is used by Chat and by `/voice settings` in Terminal. `meccha voice --status --json` now includes the saved microphone, the language and the microphone list, and `meccha voice --set-microphone <id|default>` saves a choice.
+- **Windows `/voice settings` reads the system language** from the Windows regional settings instead of the missing `LANG` variable.
+
 ## v0.22.2 (2026-12-29)
 
 ### Desktop

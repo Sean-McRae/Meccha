@@ -23,8 +23,22 @@ const CALLBACK_EVENT: u32 = 0x0005_0000;
 const WAVE_FORMAT_PCM: u16 = 1;
 const MMSYSERR_NOERROR: u32 = 0;
 const WHDR_DONE: u32 = 0x0000_0001;
+const WHDR_PREPARED: u32 = 0x0000_0002;
 const WAIT_TIMEOUT: u32 = 258;
 const WAIT_FAILED: u32 = 0xFFFF_FFFF;
+
+/// Mono at the highest rate first. A device that offers no mono format gets
+/// stereo, and the engine keeps its stronger channel.
+const FORMATS: [(u32, u16); 8] = [
+    (48_000, 1),
+    (44_100, 1),
+    (32_000, 1),
+    (16_000, 1),
+    (48_000, 2),
+    (44_100, 2),
+    (32_000, 2),
+    (16_000, 2),
+];
 
 #[repr(C)]
 struct WaveFormatEx {
@@ -99,16 +113,23 @@ fn caps(device: u32) -> Option<WaveInCapsW> {
     (rc == MMSYSERR_NOERROR).then(|| unsafe { caps.assume_init() })
 }
 
-fn format(rate: u32) -> WaveFormatEx {
+fn format(rate: u32, channels: u16) -> WaveFormatEx {
+    let align = channels * 2;
     WaveFormatEx {
         format_tag: WAVE_FORMAT_PCM,
-        channels: 1,
+        channels,
         samples_per_sec: rate,
-        avg_bytes_per_sec: rate * 2,
-        block_align: 2,
+        avg_bytes_per_sec: rate * align as u32,
+        block_align: align,
         bits_per_sample: 16,
         extra_size: 0,
     }
+}
+
+/// A completed buffer that is queued again: ready to fill, still prepared.
+/// WinMM refuses a buffer that has lost `WHDR_PREPARED`.
+fn requeued(flags: u32) -> u32 {
+    flags & !WHDR_DONE
 }
 
 fn no_device() -> VoiceError {
@@ -139,8 +160,8 @@ fn refused(code: MmResult) -> VoiceError {
 fn default_device() -> Option<u32> {
     let mut handle: Hwavein = null_mut();
     let mut opened = false;
-    for rate in [48_000u32, 44_100, 32_000, 16_000] {
-        let fmt = format(rate);
+    for (rate, channels) in FORMATS {
+        let fmt = format(rate, channels);
         // SAFETY: a valid format and an output handle; failures leave the
         // handle null.
         let rc = unsafe { waveInOpen(&mut handle, WAVE_MAPPER, &fmt, 0, 0, 0) };
@@ -188,6 +209,7 @@ pub struct Recording {
     handle: Hwavein,
     event: *mut c_void,
     rate: u32,
+    channels: u16,
     name: String,
     headers: Vec<Box<WaveHdr>>,
     buffers: Vec<Box<[u8]>>,
@@ -221,14 +243,16 @@ impl Recording {
         }
         let mut handle: Hwavein = null_mut();
         let mut rate = 0;
+        let mut channels = 0u16;
         let mut last_error = 0;
-        for candidate in [48_000u32, 44_100, 32_000, 16_000] {
-            let fmt = format(candidate);
+        for (candidate, width) in FORMATS {
+            let fmt = format(candidate, width);
             // SAFETY: a valid format, event handle and output handle; failures
             // leave the handle null.
             let rc = unsafe { waveInOpen(&mut handle, device, &fmt, event as usize, 0, CALLBACK_EVENT) };
             if rc == MMSYSERR_NOERROR && !handle.is_null() {
                 rate = candidate;
+                channels = width;
                 break;
             }
             last_error = rc;
@@ -243,11 +267,12 @@ impl Recording {
             return Err(if last_error == 6 { no_sound() } else { refused(last_error) });
         }
         // 20 ms per buffer, twelve of them: a busy machine has room.
-        let bytes = (rate as usize / 50) * 2;
+        let bytes = (rate as usize / 50) * 2 * channels as usize;
         let mut recording = Recording {
             handle,
             event,
             rate,
+            channels,
             name,
             headers: Vec::with_capacity(12),
             buffers: Vec::with_capacity(12),
@@ -329,7 +354,7 @@ impl Source for Recording {
     }
 
     fn channels(&self) -> usize {
-        1
+        self.channels as usize
     }
 
     fn name(&self) -> &str {
@@ -361,7 +386,7 @@ impl Source for Recording {
             let bytes = unsafe { std::slice::from_raw_parts(header.data, recorded.min(header.buffer_length as usize)) };
             sound.extend(bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0));
             header.bytes_recorded = 0;
-            header.flags = 0;
+            header.flags = requeued(header.flags);
             if self.broken {
                 break;
             }
@@ -387,9 +412,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_wave_format_is_sixteen_bit_mono_pcm() {
-        let f = format(48_000);
+    fn a_wave_format_is_sixteen_bit_pcm() {
+        let f = format(48_000, 1);
         assert_eq!((f.format_tag, f.channels, f.bits_per_sample), (WAVE_FORMAT_PCM, 1, 16));
         assert_eq!((f.avg_bytes_per_sec, f.block_align), (96_000, 2));
+        let stereo = format(44_100, 2);
+        assert_eq!((stereo.channels, stereo.avg_bytes_per_sec, stereo.block_align), (2, 176_400, 4));
+    }
+
+    #[test]
+    fn a_buffer_queued_again_stays_prepared() {
+        assert_eq!(requeued(WHDR_PREPARED | WHDR_DONE), WHDR_PREPARED);
+        assert_eq!(requeued(WHDR_PREPARED), WHDR_PREPARED);
     }
 }
