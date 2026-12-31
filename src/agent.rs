@@ -2163,6 +2163,12 @@ impl Agent {
                 text.push_str(&block);
             }
         }
+        // What helpers proposed goes on waiting: said once, and left to it.
+        if let Some(note) = (self.depth == 0).then(|| crate::memory::registers::waiting_note(&crate::memory::project_root(&self.runtime.cwd))).flatten() {
+            if let Some(Block::Text { text }) = summary_message.content.first_mut() {
+                text.push_str(&format!("\n\n{note}."));
+            }
+        }
         let mut new_messages = vec![summary_message];
         if tail.is_empty() {
             let between_turns = prefix.last().map(|m| m.role == "assistant").unwrap_or(false);

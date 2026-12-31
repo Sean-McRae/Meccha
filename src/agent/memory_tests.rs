@@ -102,9 +102,15 @@ async fn compaction_carries_mechanical_work_and_notes_to_self() {
     ])
     .await;
     let mut agent = session_agent(dir.path(), &server.url, 100_000);
+    let root = crate::memory::project_root(dir.path());
+    let proposal = crate::memory::registers::Proposal { by: "explorer".into(), ts: String::new(), action: "claim".into(), input: json!({"key": "a", "value": "b"}), trust: Default::default() };
+    crate::memory::registers::propose(&root, &proposal).unwrap();
     let result = agent.run_turn("find the missing file", &None).await;
     assert_eq!(result.result, "continuing", "{}", result.result);
     let summary = agent.messages[0].text();
+    // What a helper proposed waits on; the agent is told, and nothing else.
+    assert_eq!(summary.matches("1 proposal of a helper waits").count(), 1, "{summary}");
+    assert!(crate::memory::registers::pending(&root).len() == 1 && crate::memory::registers::claims(&root).is_empty());
     assert!(summary.contains(crate::compaction::WORK_HEADING), "{summary}");
     assert!(summary.contains("→ failed:") && summary.contains("· call:"), "{summary}");
     assert!(summary.contains(crate::compaction::NOTES_HEADING), "{summary}");

@@ -163,7 +163,7 @@ pub(crate) const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("index", "What loads into a new session"),
     ("open", "Questions, dead ends, decisions, and claims"),
     ("search <words>", "Search notes and registers"),
-    ("consolidate", "Merge learnings from this session"),
+    ("consolidate", "Keep what this session taught; Meccha decides what of the helpers' proposals stays"),
     ("inbox", "What helpers propose to remember; nothing of it is kept before you say so"),
     ("accept <id|all>", "Keep a proposal of the inbox"),
     ("leave <id|all>", "Set a proposal of the inbox aside"),
@@ -312,7 +312,7 @@ fn security_subcommand(agent: &Agent, args: &str, color: bool) {
 }
 
 /// `/memory [index|open|search <words>|consolidate|inbox|credit|adopt <skill>]`.
-async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
+async fn memory_subcommand(agent: &mut Agent, line: &str, args: &str, verbose: bool, color: bool) {
     use crate::memory;
     let (sub, rest) = args.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((args, ""));
     let cwd = agent.runtime.cwd.clone();
@@ -370,14 +370,18 @@ async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
                 return;
             };
             match outcome {
-                Ok(report) if report.skipped.is_some() && report.merged.merged == 0 => {
+                Ok(report) if report.skipped.is_some() => {
                     out_note("Nothing new to consolidate · learnings come only from corrections and fixed failures", color);
                 }
                 Ok(report) => {
                     out_ok(&format!("Memory consolidated · {}", report.summary()), color);
-                    out_small(&report.learnings.iter().chain(report.merged.conflicts.iter()).cloned().collect::<Vec<_>>(), color);
+                    out_small(&report.learnings, color);
                 }
                 Err(err) => out_err(&format!("Could not consolidate memory: {err:#}"), color),
+            }
+            if !memory::registers::pending(&root).is_empty() {
+                let prompt = "Helpers proposed things for project memory. Call Memory with action=merge_inbox to see them, and judge each: is it true (check it where that is quick), does its evidence hold, and will it still matter in a later session? Take those with ids, turn the others down with leave and why, and let wait what you cannot judge now. Then say in a few lines what you kept, what not and why.";
+                run_command_turn(agent, line, prompt, verbose, color).await;
             }
         }
         "inbox" => memory_inbox(&root, color),
@@ -386,7 +390,7 @@ async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
             if rest.is_empty() && !all {
                 return out_usage(&format!("/memory {sub} <id|all> · /memory inbox lists them"), color);
             }
-            let chosen: Vec<PathBuf> = memory::registers::pending(&root).into_iter().map(|(path, _)| path).filter(|path| all || proposal_id(path) == rest).collect();
+            let chosen: Vec<PathBuf> = memory::registers::pending(&root).into_iter().map(|(path, _)| path).filter(|path| all || memory::registers::proposal_id(path) == rest).collect();
             if chosen.is_empty() {
                 return out_err(&if all { "The inbox is empty".to_string() } else { format!("No proposal {rest} · /memory inbox lists them") }, color);
             }
@@ -453,14 +457,10 @@ fn hook_facts(agent: &Agent) -> Vec<Value> {
     out
 }
 
-/// The name of a proposal in a command line.
-fn proposal_id(path: &Path) -> String {
-    page::id(&[&path.file_name().unwrap_or_default().to_string_lossy()])
-}
-
 /// `/memory inbox`: what waits for the person's word, each to be kept or
 /// left out. Looking changes nothing.
 fn memory_inbox(root: &Path, color: bool) {
+    use crate::memory::registers::proposal_id;
     let pending = crate::memory::registers::pending(root);
     if pending.is_empty() {
         return out_note("The inbox is empty · what helpers propose to remember lands here", color);
@@ -1536,7 +1536,7 @@ pub(crate) async fn handle_slash(
         }
         "context" => status::print_context(agent, color),
         "cost" => status::print_usage(agent, color),
-        "memory" => memory_subcommand(agent, args, color).await,
+        "memory" => memory_subcommand(agent, line, args, verbose, color).await,
         "skills" => {
             if agent.runtime.loaded.skills.is_empty() {
                 out_note("No skills · add .meccha/skills/<name>/SKILL.md or run /evolve", color);

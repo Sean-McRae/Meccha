@@ -330,7 +330,7 @@ fn docs_for(root: &Path, scope: Scope, rel: &str, path: &Path, episodes: &dyn Fn
             }
             _ => {}
         },
-        Kind::Inbox if rel.ends_with(".json") && !rel.starts_with("inbox/merged/") => {
+        Kind::Inbox if rel.ends_with(".json") && !rel.starts_with("inbox/merged/") && !rel.starts_with("inbox/left/") => {
             if let Ok(p) = serde_json::from_str::<registers::Proposal>(&text) {
                 let body = format!("proposal from {} ({}): {}", p.by, p.action, p.input);
                 let id = format!("{prefix}inbox:{}", rel.trim_start_matches("inbox/"));

@@ -1381,9 +1381,14 @@ Inside a store:
   renamed `lessons.jsonl.migrated`.
 - `rollups/YYYY-MM.md`: monthly digests written by idle upkeep;
   searchable, never listed in the view.
-- `inbox/`: subagents' Memory calls (and their note proposals) land here;
-  the root merges them (`Memory action=merge_inbox`, `/memory accept`,
-  consolidation); `/memory leave` sets one aside under `inbox/left/`. A claim that disagrees with the recorded value becomes an
+- `inbox/`: subagents' Memory calls (and their note proposals) land here
+  and wait on disk until somebody decides; nothing takes them by itself. The
+  agent does with `Memory action=merge_inbox`: without `ids` it lists each
+  with its id, who proposes it, on what evidence and what it contradicts;
+  `ids` takes those, `leave` with `why` turns those down (a `proposal_left`
+  episode). The person does with `/memory accept` and `/memory leave`. What
+  is turned down lies under `inbox/left/`. How many wait stands in the memory
+  view and once, in a line, after a compaction. A claim that disagrees with the recorded value becomes an
   open `CONFLICT` entry, never last-write-wins. Every merge is a `merge`
   episode with its inputs, outputs and rule; `Memory action=unmerge
   id=ep:…` reverses one by appending (old claim value back or the key
@@ -1460,8 +1465,8 @@ that cites it. Near matches use shingle similarity at
 advises.
 
 Consolidation: at compaction (root only, `memory.consolidateAtCompaction`,
-default on) and `/memory consolidate`. It merges the inbox, then asks the
-model for at most three learnings only when there are unconsolidated
+default on) and `/memory consolidate`, which afterwards has the agent decide
+about the inbox and say what it kept. The step itself asks the model for at most three learnings only when there are unconsolidated
 verified outcomes (a prompt or steer after the agent acted, or a
 fail→pass); each learning must cite one of them and goes to
 `notes/learnings.md`. Nothing new means no model call. The prompt skips

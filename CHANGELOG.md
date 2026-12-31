@@ -4,6 +4,10 @@ All notable changes to Meccha, newest first.
 
 ## v0.23.0 (2026-12-30)
 
+### Agent
+- **Nothing is decided by itself any more.** A mission's question nobody answered in time is decided by the agent, which hears its advisers, says what it chose and how to undo it. What only you may decide keeps waiting while the rest goes on.
+- **What helpers propose to remember is no longer merged into project memory by itself.** The agent sees each proposal with its evidence and keeps the ones it names, or you do with `/memory accept`. The others wait.
+
 ### Security
 - **A rule that allows one tool no longer allows shell commands.** In 0.5.0 to 0.22.5 any allow rule without a command of its own, such as `Read` or `Read(*)` in your settings or after `--allowed-tools`, also let every shell command run without asking. Deny and ask rules were not affected. If you have such rules, update.
 - **An allow rule on a path allows only that path.** Up to 0.22.5 a rule such as `Edit(src/**)` was compared with the path as the call wrote it, so a call written in certain ways could change files outside the folder without asking. Rules are now compared with the file the tool really changes, with links followed, and notebook edits are judged by the notebook they change, also where edits are accepted. Deny and ask rules were not affected. If you have allow rules for `Edit`, `Write`, `MultiEdit` or `NotebookEdit` with a path, update. **What you will notice:** a relative rule (`Edit(src/**)`, `Edit(**)`, `Write(*.md)`) counts inside the project only. For files elsewhere write the whole path (`Edit(~/notes/**)`, `Edit(/srv/site/**)`). `Edit` and `Edit(*)` still mean every file.
