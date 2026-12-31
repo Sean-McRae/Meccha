@@ -4,7 +4,7 @@ import { h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { showMenu } from '../ui/menu.js';
 import { fullTime, shortTime } from '../chat-list.js';
-import { connections, isPlace, kindName, lineOf, nameOf } from './model.js';
+import { connections, isPlace, kindName, lineOf, mergedFrom, nameOf } from './model.js';
 import { whole } from './talk.js';
 
 const MOST = 6; // of one kind of connection before "Show all"
@@ -45,6 +45,8 @@ export function card(host, on) {
     if (can('keep')) out.push(button('Remember for good', 'pin', () => on.act('keep', node)));
     if (can('link')) out.push(button('Link to…', 'link', () => on.link(node)));
     if (can('link') && can('change') && lineOf(model, 'join', {})) out.push(button('Merge with…', 'git-branch', () => on.join(node)));
+    if (can('link') && lineOf(model, 'same', {})) out.push(button('Merge with…', 'git-branch', () => on.same(node)));
+    if (can('apart')) out.push(button('Take apart', 'undo-2', () => on.act('apart', node)));
     if (can('restore')) out.push(button('Bring back', 'undo-2', () => on.act('restore', node)));
     if (can('forget')) out.push(button(model.scope === 'brain' ? 'Strike' : 'Forget', 'trash-2', () => on.act('forget', node), { class: 'danger' }));
     return out;
@@ -61,6 +63,8 @@ export function card(host, on) {
     const earlier = h('div');
     const drawEarlier = (before) => before && before.length && clear(earlier).append(h('details.mem-before', h('summary', `What it said before (${before.length})`), before.map((b) => h('p.selectable', { dir: 'auto' }, b.text, h('span.mem-quiet', ` until ${since(b.at || b.until) || 'then'}`)))));
     const folder = (model.folders || []).find((f) => f.key === node.folder);
+    const seen = (d) => [since(d.at), d.how === 'earlier' ? 'said earlier' : '', ...(d.seen_in || [])].filter(Boolean).join(', ');
+    const drawn = mergedFrom(node) ? h('details.mem-before', { open: node.drawn.length < 4 }, h('summary', mergedFrom(node).replace('m', 'M')), node.drawn.map((d) => h('p.selectable', { dir: 'auto' }, d.text, h('span.mem-quiet', ` ${seen(d)}`)))) : '';
     const reach = node.reach === 'everywhere' ? 'In every folder' : node.reach === 'folder' ? `In ${(folder && folder.name) || 'its folder'}` : node.reach === 'chat' ? 'In this chat only' : '';
     const learned = node.learned && node.learned.session ? h('button.mem-link', { type: 'button', onclick: () => on.chat(node.learned) }, `${since(node.learned.at) || 'In a chat'}, open the chat`) : null;
     const { groups, similar } = connections(node);
@@ -81,6 +85,7 @@ export function card(host, on) {
           fact('Used', node.used ? `${node.used} ${node.used === 1 ? 'time' : 'times'}` : ''),
           fact('Seen in', (node.seen_in || []).join('\n')),
           fact('Filed as', isPlace(node) ? '' : node.about || (model.scope === 'brain' ? node.id : ''))),
+        drawn,
         earlier,
         groups.map((g) => group(g.title, g.items)),
         similar.length ? group('Similar', similar, 'These share words. Whether they belong together is for you to say.') : ''));

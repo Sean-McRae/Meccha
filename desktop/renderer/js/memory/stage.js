@@ -6,7 +6,7 @@ import { isCalm } from '../theme.js';
 import { painter, POINT, LINE, LINK, FOCAL } from './draw.js';
 import { aroundCore, hull, inLobes, LOBES, LOBE_ORDER, sizeFor } from './brain.js';
 import { begin, physics, sphere, radial } from './layout.js';
-import { isBroken, isPlace, nameOf, near } from './model.js';
+import { isBroken, isPlace, mergedFrom, nameOf, near } from './model.js';
 
 const EASE = 0.2; // how much of the way a value goes in one frame
 const FOOT = 60; // px at the bottom that the tools stand on
@@ -421,7 +421,7 @@ export function stage({ onpick, onhover, label }) {
     };
     const name = (n, most, must = false) => {
       const strong = n === chosen || n === hover || n.group === 'goal';
-      const words = nameOf(n, most);
+      const words = [nameOf(n, most), mergedFrom(n)].filter(Boolean).join(', ');
       return !!words && put(words, `${strong ? 600 : 450} ${small}px ${theme.font}`, small, strong ? theme.text : theme.quiet, Math.min(1, vis[n.at] + 0.1), beside(n, (n === chosen ? 13 : 8) * dpr), must);
     };
     // The goal in full, over the middle of everything.
