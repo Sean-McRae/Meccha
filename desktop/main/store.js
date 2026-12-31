@@ -58,8 +58,11 @@ function readPrefs() {
 function savePrefs(prefs) {
   const text = JSON.stringify(prefs || {});
   if (text === savePrefs.last) return;
-  savePrefs.last = text;
-  fs.writeFile(prefsFile(), text, () => {});
+  // At once: of two writes on their way the older one could end last.
+  try {
+    fs.writeFileSync(prefsFile(), text);
+    savePrefs.last = text;
+  } catch {}
 }
 
 function takeApart() {

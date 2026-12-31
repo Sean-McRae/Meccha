@@ -1,37 +1,35 @@
 # Meccha Desktop
 
-The Meccha CLI in a desktop window. It runs natively on Windows, macOS and Linux — no WSL needed.
+Meccha in a window of its own, for Windows, macOS and Linux. No WSL needed.
 
-The app is a window around the real `meccha` binary, not a second product:
+The app is a window around the real `meccha` program, not a second product. It uses the same configuration (`~/.config/meccha`, on Windows `%APPDATA%\meccha`), the same saved chats, the same skills and the same permissions.
 
-- **Chat** — an OpenWebUI-style conversation that runs `meccha -p --output-format stream-json --include-partial-messages` in the selected folder and continues each chat with `-r <session-id>`. Streaming text, thinking blocks, tool cards with their input and result, copy buttons, token/time/cost counts, and live notices (retries, compaction, subagents).
-- **Terminal** — the unchanged interactive TUI in a real PTY (xterm.js + node-pty), with the same keys, pickers, dialogs, subagent panel and commands. It starts in the permission mode selected in the top bar.
+## What is in it
 
-Both views share the workspace folder, the same config (`~/.config/meccha`, `%APPDATA%\meccha`), the same sessions and the same permissions. Nothing of the CLI is reimplemented; if a feature exists in the CLI, it exists here.
+- **Chat.** Replies as prose, tables and highlighted code, written live. Work shows as one quiet line that opens into its steps: commands with their output, changes as diffs, searches with their hits. Several chats can work at the same time, in the same folder or in others.
+- **Terminal.** The unchanged `meccha` interface in a real terminal, one per folder, with find and a right-click menu.
+- **Activity** (Ctrl+J). The plan, the changed files with their diffs, the commands, the helpers and the sources of the chat on screen.
+- **Search** (Ctrl+K) over chats and commands, and find in the open chat (Ctrl+F).
+- **Settings** (Ctrl+,). Look, model connection, permissions, voice, skills, helpers and connectors, shortcuts, updates. The first start asks for a model and a folder and tests the connection before it saves it.
+- **The message box.** `@` names a file, `/` picks a skill, files and pictures can be attached, dropped or pasted. A message written while Meccha works waits its turn.
+
+On macOS the shortcuts use Cmd. Ctrl+/ lists them all.
 
 ## Permissions
 
-The **Permissions** picker in the top bar sets the mode for Chat and for new Terminal sessions: Default, Accept edits, Sandbox, Plan only, Don't ask, and **Bypass (full access)**.
+The button in the message box says what Meccha may do without asking: **Ask first**, **Accept edits**, **Sandbox**, **Plan only**, **Refuse, don't ask** and **Full access**. A new Terminal starts with the same choice.
 
-- Chat runs in print mode, so it cannot show approval dialogs. A mode that would ask instead records the denied actions under the reply; use Terminal when you want to approve each action.
-- Bypass runs every tool without asking in both views. When it is selected the picker turns amber and a "Full access: nothing asks" badge shows. Changing the mode while Terminal is running adds a note to its toolbar; press **Restart** to start it in the new mode.
-- A folder that Meccha has not been trusted in shows the CLI's trust screen in Terminal, and a "Trust folder" banner in Chat that runs `meccha trust` for that folder.
+Chat cannot stop in the middle of a reply to ask. An action that needs a yes is refused and shown under the reply with the whole command. **Allow and continue** lets exactly these actions through, for the next reply only. In Terminal Meccha asks before it acts. There is no sandbox on Windows; that choice then works like Accept edits.
 
-## Sessions
-
-Chats are saved locally (in the app's userData folder). The sidebar also lists the saved CLI sessions for the open folder — from Chat, Terminal, `meccha -p` or `meccha` anywhere. Click one to load its full history into Chat and continue it in the same session.
+A folder that is new to Meccha is not trusted yet: its settings, skills, helpers and connectors stay off until you press **Trust folder**.
 
 ## Voice
 
-The microphone works in both views:
+Ctrl+Shift+M, or the microphone in the message box. Words land at the cursor while you speak; Enter keeps them for you to send, Esc takes them away. The first use offers the speech model with its size and source. Speech becomes text on this computer, unless your own configuration names a voice server. In Terminal the button runs `/voice`.
 
-- **Chat** — the 🎤 button in the composer (or **Ctrl+Shift+M**) opens the microphone. Live words land at the cursor; **Enter** finishes and leaves the text for you to send, **Esc** cancels and restores the input. The first use offers the speech model with its size, licence, source and folder; the download shows progress. Recognized words stay in Chat and are never sent until you press Enter.
-- **Terminal** — the **Voice** toolbar button runs `/voice` (or sends Ctrl+T once voice is ready). The CLI's own `/voice`, `/voice settings` and Ctrl+T keys work unchanged. If Chat turns voice on, an already-open Terminal picks it up on the next Ctrl+T.
-- Speech is recognized on this computer by the bundled CLI; no sound leaves it unless `voice.server` is set in your own config. Linux/WSL use PulseAudio/PipeWire, macOS uses Core Audio, and Windows uses WinMM waveIn (which reaches WASAPI microphones).
+## Where things are kept
 
-## Copy and paste
-
-On Windows and Linux (where the application menu is removed so Ctrl+C reaches Terminal as an interrupt), the app handles the editing shortcuts itself: Ctrl+C copies selected text in the Chat box, search field or a reply, Ctrl+V pastes into a field, Ctrl+X cuts and Ctrl+A selects all. Right-click a text field for Cut, Copy, Paste and Select all. In Terminal, Ctrl+C copies when text is selected (with no selection it interrupts the CLI), Ctrl+V pastes, and Ctrl+Shift+C/V always copies and pastes. On macOS, Cmd+C/Cmd+V work everywhere through the Edit menu.
+Chats and preferences are in the app's own folder (Settings, About and updates, shows where). Deleting a chat in the app leaves the copy that `meccha` keeps for `/resume`.
 
 ## Updates
 
@@ -68,25 +66,27 @@ npm run dist          # installers for the current platform in desktop/dist/
 
 `extraResources` puts `desktop/vendor/meccha` into the app's resources. Outputs: `Meccha-<version>-linux-x86_64.AppImage` and `Meccha-<version>-linux-x64.tar.gz`, `Meccha-<version>-win-x64.exe` (NSIS) and `.zip`, `Meccha-<version>-mac-x64.dmg` and `.zip`. CI builds all three in `.github/workflows/desktop.yml` on every `v*` tag and uploads them to the GitHub release beside the CLI binaries.
 
-## Tests and playtest
+## Tests
 
 ```bash
 cd desktop
-npm test            # updater: version compare, asset choice per platform, release parsing
-npm run playtest    # writes desktop/playtest-out/
-xvfb-run -a npx electron . --no-sandbox --playtest=/tmp/meccha-playtest
+npm test            # the parts that need no window
+npm run shots       # pictures of every screen with a stand-in for the CLI, in shots-out/
+npm run playtest    # the real window and the real CLI against a scripted model, in playtest-out/
 ```
 
-The playtest drives the real window and checks 25 things, including: the real CLI starts in the PTY in bypass mode, runs a shell line, and replies in Chat; a chat with Bash runs a tool call under Bypass without asking; two turns resume the same session; CLI session history loads into Chat; an untrusted folder shows the Trust button and trusts the folder; and the update button finds, downloads and stages a new version from a local test release server. Screenshots and `report.json` go to the given folder. Headless Linux needs `xvfb-run`; Windows and macOS run it directly.
+`npm run shots -- --only=home,chat --theme=dark --size=900x700` takes some of them; `--part=1/4` splits a full run over several processes. Console errors fail the run.
+
+The playtest needs no model and touches none of your chats: it has its own folders, configuration and a small model server that answers from a script. It writes, stops and continues replies, allows a refused command for one reply, runs two chats at once, tests connections, opens saved chats, uses the terminal and downloads an update from a local server, and writes pictures and `report.json`. `npm run playtest -- --real-model` uses the configured model. Headless Linux needs `xvfb-run`.
 
 ## Layout
 
-| File | Purpose |
+| Place | What it holds |
 | --- | --- |
-| `main.js` | Electron main process: windows, binary lookup, PTY terminals, chat subprocesses, sessions, trust, updates, playtest |
-| `updater.js` | Release check, installer choice per platform, download with progress |
-| `preload.js` | Context-isolated bridge (`window.meccha`) |
-| `renderer/index.html`, `styles.css`, `app.js` | Sidebar, chat view, terminal view, update box |
-| `renderer/markdown.js` | Small escape-first Markdown renderer (code copy, tables) |
-| `scripts/copy-vendor.js` | Copies xterm.js and its addons into `renderer/vendor/` after install |
-| `scripts/updater.test.js` | Node tests for the updater |
+| `main.js`, `main/` | The main process: window, chats, terminals, saved chats, connection, voice, files, updates, playtest |
+| `preload.js` | The only bridge to the page (`window.meccha`) |
+| `updater.js` | Finding, downloading and starting a new version |
+| `renderer/` | The page: plain ES modules and CSS, no build step |
+| `scripts/` | Tests, pictures and their scenes, icons, fonts |
+| `DESIGN.md` | How it looks and speaks, and why |
+| `ARCHITECTURE.md` | How the parts talk to each other |
