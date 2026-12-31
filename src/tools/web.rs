@@ -413,6 +413,11 @@ fn by_fit(lists: &mut [Vec<rank::SearchHit>], query: &str, subject: &[String]) -
 /// subject of the search in a few words.
 async fn fitting_places(ctx: &ToolContext, query: &str) -> (Vec<String>, Option<String>) {
     const ASK: &str = "Stack Exchange has a site for many subjects, such as physics.stackexchange.com, law.stackexchange.com or stackoverflow.com. Name up to three on which people who know would have answered the search you are given, best first. Answer with their host names only, separated by commas. On a second line write the subject of the search in two or three plain words, those that the title of a project, a video or a page about it would have.";
+    // Where the server does one thing at a time, the question would stand
+    // before the work, and the search waits for it.
+    if !ctx.runtime.provider.at_once(&ctx.runtime.model) {
+        return (sites_by_word(query), None);
+    }
     let request = crate::provider::ChatRequest::new(&ctx.runtime.model, ASK, vec![crate::provider::Message::user_blocks(vec![crate::provider::Block::Text { text: format!("The search: {query}") }])], Vec::new(), 1_500);
     let said = match tokio::time::timeout(Duration::from_secs(9), ctx.runtime.provider.complete(&request)).await {
         Ok(Ok(reply)) => reply.text(),
@@ -420,6 +425,29 @@ async fn fitting_places(ctx: &ToolContext, query: &str) -> (Vec<String>, Option<
     };
     let said = said.rsplit_once("</think>").map_or(said.as_str(), |(_, r)| r);
     (named_sites(said), named_subject(said))
+}
+
+/// Sites that carry the name of their subject, and other words for it.
+const BY_WORD: &[(&str, &[&str])] = &[
+    ("physics", &["quantum", "relativity", "thermodynamics", "optics"]), ("math", &["theorem", "algebra", "integral", "geometry"]), ("chemistry", &["chemical", "molecule", "reaction"]),
+    ("biology", &["cell", "species", "protein", "gene"]), ("medicalsciences", &["disease", "symptom", "vaccine", "medicine", "health"]), ("law", &["legal", "lawsuit", "copyright", "regulation"]),
+    ("cooking", &["recipe", "baking", "food", "dough"]), ("gardening", &["plant", "soil", "garden"]), ("history", &["century", "war", "historical"]), ("music", &["chord", "guitar", "piano", "melody"]),
+    ("photo", &["camera", "lens", "photography"]), ("travel", &["visa", "airport", "flight"]), ("diy", &["plumbing", "drywall", "wall", "roof"]), ("electronics", &["circuit", "voltage", "resistor", "transistor"]),
+    ("astronomy", &["planet", "star", "telescope"]), ("economics", &["inflation", "gdp"]), ("money", &["mortgage", "tax", "pension"]), ("stats", &["statistics", "regression", "variance"]),
+    ("graphicdesign", &["typography", "poster", "logo", "font"]), ("blender", &["blender"]), ("gamedev", &["sprite", "shader", "unity", "godot"]), ("tex", &["latex"]), ("unix", &["linux", "bash", "shell"]),
+    ("security", &["vulnerability", "encryption", "malware"]), ("english", &["grammar", "etymology"]), ("mechanics", &["engine", "brake", "car"]), ("woodworking", &["wood", "joinery"]), ("aviation", &["aircraft", "airplane"]),
+];
+
+/// The Stack Exchange sites a search is for by its own words, those that
+/// share the most first.
+fn sites_by_word(query: &str) -> Vec<String> {
+    let terms = rank::content_terms(query);
+    let is = |word: &str| terms.iter().any(|t| t == word || t.strip_suffix('s') == Some(word));
+    let mut fits: Vec<(usize, &str)> = BY_WORD.iter().map(|(site, words)| (words.iter().chain([site]).filter(|w| is(w)).count(), *site)).filter(|(n, _)| *n > 0).collect();
+    fits.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+    let mut out: Vec<String> = fits.into_iter().take(2).map(|(_, site)| format!("{site}.stackexchange.com")).collect();
+    out.push("stackoverflow.com".into());
+    out
 }
 
 fn named_subject(said: &str) -> Option<String> {
@@ -1338,6 +1366,13 @@ mod tests {
         assert_eq!(parent_urls("https://a.example/b/c/d/e.html?q=1#x"), vec!["https://a.example/b/c/d/", "https://a.example/b/c/", "https://a.example/"]);
         assert_eq!(parent_urls("https://a.example/b"), vec!["https://a.example/"]);
         assert!(parent_urls("https://a.example/").is_empty());
+    }
+
+    #[test]
+    fn a_search_names_the_places_that_know_by_its_own_words() {
+        assert_eq!(sites_by_word("why does bread dough collapse, baking"), ["cooking.stackexchange.com", "stackoverflow.com"]);
+        assert_eq!(sites_by_word("rename a branch"), ["stackoverflow.com"]);
+        assert_eq!(sites_by_word("quantum optics of lens cameras").len(), 3);
     }
 
     #[test]

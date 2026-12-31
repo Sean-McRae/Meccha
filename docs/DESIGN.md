@@ -1844,8 +1844,14 @@ alone:
 
 - The agent decides itself what its request rests on. It is asked so at the
   end of the message, and says it with `LookUp`, whose fields are those of the
-  side question (one text serves both). Meccha then does the same look, and
-  the agent waits for all of it, as nothing else needs the model meanwhile.
+  side question, said shorter. The look then asks the model nothing:
+  it searches and opens pages side by side, takes out of each the passages
+  that say the most of what was asked (by their words, one page of each place
+  first), and shows the sheets of pictures. Which pictures are the real thing
+  and what sets the best apart, a side question elsewhere, is for the agent to
+  judge: the ones it measures together are what its work is held against. It
+  goes on some seconds after each thing asked for has something to show; what
+  is slower follows with its next step.
 - Whose target it is (`src/scope.rs`) is asked when a call comes that could
   try something. That call waits for the answer, as everywhere.
 - A loosely worded message is read by the agent, not reworded before it.
