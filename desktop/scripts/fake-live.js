@@ -350,7 +350,7 @@ async function polished(message) {
     say({ type: 'draft', text: choice ? clear : message.text });
     return false;
   }
-  notice(choice === 'Send polished' ? `Polished · ${clear}` : 'Sent as typed');
+  notice(choice === 'Send polished' ? 'Sent polished' : 'Sent as typed');
   return true;
 }
 const notice = (message) => say({ type: 'system', subtype: 'status', status: 'notice', message, session_id: session });
