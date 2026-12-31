@@ -10,6 +10,7 @@ All notable changes to Meccha, newest first.
 - **What is looked up there comes in seconds and names its sources as they are opened.** Meccha picks the passages that answer without asking the model, and the model judges for itself which pictures are the real thing.
 - **You see from the first second what it is at.** "Reading your question", or how far your server has read ("The server is reading (12,000 of 15,600)") where it tells that, and while things are looked up every search and page as it comes.
 - **Passages say what was asked for.** They leave out the addresses of links and begin with what the page is, so a long list of links no longer takes the place of the answer.
+- **A search with a number, a version or a name like Node.js in it starts at once.** Such words were taken for addresses, and Meccha first asked the model whose system that was.
 
 ### Agent
 - **Nothing is decided by itself any more.** A mission's question nobody answered in time is decided by the agent, which hears its advisers, says what it chose and how to undo it. What only you may decide keeps waiting while the rest goes on.

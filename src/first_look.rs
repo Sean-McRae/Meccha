@@ -670,16 +670,11 @@ async fn read_up(ctx: &ToolContext, search: &str, wanted: &str, best: &Best<'_>)
         read.push((at, says, text));
         read.sort_by_key(|r| r.0);
         let most = [0, 1].map(|n| read.iter().map(|r| r.1[n]).fold(0.0, f64::max));
-        // One of each place first, and none that is about something else.
-        let host = |at: usize| crate::research::host_of(&named[at].1);
-        let mut good: Vec<&(usize, [f64; 2], String)> = Vec::new();
-        for again in [false, true] {
-            for page in read.iter().filter(|r| r.1[0] >= most[0] * 0.5 && r.1[1] >= most[1] * 0.6) {
-                if good.len() < READ && !good.iter().any(|g| g.0 == page.0) && (again || !good.iter().any(|g| host(g.0) == host(page.0))) {
-                    good.push(page);
-                }
-            }
-        }
+        // Those that say the most of what was asked, and none that is about
+        // something else; of two that say as much, the one named earlier.
+        let mut good: Vec<&(usize, [f64; 2], String)> = read.iter().filter(|r| r.1[0] >= most[0] * 0.5 && r.1[1] >= most[1] * 0.6).collect();
+        good.sort_by(|a, b| b.1[0].total_cmp(&a.1[0]).then(b.1[1].total_cmp(&a.1[1])));
+        good.truncate(READ);
         good.sort_by_key(|g| g.0);
         let room = best.room() * 3 / 4 / good.len();
         let text: Vec<String> = good.iter().map(|(at, _, text)| format!("{} ({}):\n{}", named[*at].0, named[*at].1, passages(text, &wanted, room))).collect();
