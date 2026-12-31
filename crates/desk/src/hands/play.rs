@@ -200,6 +200,19 @@ pub(super) struct Playing {
     eye: Laps,
     mind: Laps,
     hand: Laps,
+    /// From when a picture was drawn until it was read, and from the decision
+    /// until its act was sent.
+    way: Laps,
+    sent: Laps,
+    /// Whether it is told when a picture was drawn. Else it counts from when it
+    /// was asked for, and what is new may be older by the time since the look
+    /// before: when that was, and how long.
+    told: bool,
+    asked: Option<Instant>,
+    older: Laps,
+    /// The acts since the last answer: when, and how long after the picture was
+    /// drawn it was read, decided on, and the act sent.
+    acts: VecDeque<(f64, [f64; 3])>,
     /// Looking once more before a click: at the controls, and at the picture.
     fence: Laps,
     aim: Laps,
@@ -576,6 +589,12 @@ impl Hands {
             eye: Laps::default(),
             mind: Laps::default(),
             hand: Laps::default(),
+            way: Laps::default(),
+            sent: Laps::default(),
+            told: false,
+            asked: None,
+            older: Laps::default(),
+            acts: VecDeque::new(),
             fence: Laps::default(),
             aim: Laps::default(),
             back: 0,
@@ -629,6 +648,7 @@ impl Hands {
         }
         (new.began, new.frames, new.stir, new.started) = (old.began, old.frames, old.stir, old.started);
         (new.eye, new.mind, new.hand, new.fence, new.aim) = (old.eye, old.mind, old.hand, old.fence, old.aim);
+        (new.way, new.sent, new.told, new.asked, new.older, new.acts) = (old.way, old.sent, old.told, old.asked, old.older, old.acts);
         new.back = old.back;
         (new.lasted, new.fell) = (old.lasted, old.fell);
         (new.changed, new.pace) = (old.changed, old.pace);
@@ -933,6 +953,10 @@ impl Hands {
             Some(s) => s,
             None => self.desk.capture(p.area)?,
         };
+        let drawn = self.desk.taken().filter(|_| !p.covered);
+        p.told = drawn.is_some();
+        let drawn = drawn.unwrap_or(began).min(Instant::now());
+        let before = p.asked.replace(began);
         let shot = shot.sized(p.inner.w as u32, p.inner.h as u32);
         let heard = sounds(&p.session);
         let rings = heard.as_ref().is_some_and(|h| !h.is_empty());
@@ -972,7 +996,7 @@ impl Hands {
         }
         p.last = Some(shot.clone());
         p.ran = Some(Instant::now());
-        let t = p.time();
+        let (t, read) = (p.time(), Instant::now());
         p.order.hears(heard);
         let seen = p.placed(&shot);
         if p.ring.last().is_none_or(|r| t - r.0 >= APART) {
@@ -981,7 +1005,8 @@ impl Hands {
             }
             p.ring.push((t, shot));
         }
-        let Came { wants, end, saw, thought } = p.order.step(seen, t);
+        let Came { wants, end, saw, thought } = p.order.look(seen, drawn.saturating_duration_since(p.began).as_secs_f64().min(t), t);
+        let decided = Instant::now();
         // It has seen how things stand: now the game may begin.
         if let Some(start) = p.start.take().filter(|_| end.is_none()) {
             self.does(p, start)?;
@@ -995,11 +1020,24 @@ impl Hands {
         for w in wants {
             self.does(p, w)?;
         }
+        let after = |at: Instant| at.saturating_duration_since(drawn).as_secs_f64() * 1_000.0;
+        if acts {
+            let all = [after(read), after(decided), after(Instant::now())];
+            p.sent.add(all[2] - all[1]);
+            if p.acts.len() >= 8 {
+                p.acts.pop_front();
+            }
+            p.acts.push_back((t, all));
+        }
         if !same {
+            p.way.add(after(read));
+            if let Some(before) = before.filter(|_| !p.told) {
+                p.older.add(began.saturating_duration_since(before).as_secs_f64() * 1_000.0);
+            }
             p.eye.add(eye);
             p.mind.add(saw + thought);
             if acts {
-                p.hand.add(began.elapsed().as_secs_f64() * 1_000.0);
+                p.hand.add(drawn.elapsed().as_secs_f64() * 1_000.0);
             }
         }
         for line in p.order.log() {
@@ -1068,7 +1106,17 @@ impl Hands {
             out.push_str(&format!("Rounds that are over: {}; the last went on for {} s.\n", p.lasted.len(), last.join(", ")));
         }
         if p.pace.1 > 0 {
-            out.push_str(&format!("Speed: while something went on the picture changed {:.0} times a second; from a change to the act {}, of it taking the picture {}, looking and deciding {}.\n", p.pace.1 as f64 / p.pace.0.max(0.001), p.hand.said(), p.eye.said(), p.mind.said()));
+            out.push_str(&format!("Speed: while something went on the picture changed {:.0} times a second; from a change to the act {}, of it taking the picture {}, looking and deciding {}, sending {}.\n", p.pace.1 as f64 / p.pace.0.max(0.001), p.hand.said(), p.eye.said(), p.mind.said(), p.sent.said()));
+            let way = p.way.said();
+            out.push_str(&if p.told {
+                format!("A picture was read {way} after it was drawn, as the browser tells.\n")
+            } else {
+                format!("A picture was read {way} after it was asked for: when it was drawn is not told here. What was new in it may have been there {} longer.\n", p.older.said())
+            });
+        }
+        if !p.acts.is_empty() {
+            let all: Vec<String> = p.acts.drain(..).map(|(t, [read, decided, sent])| format!("at {t:.2} s read {read:.0}, decided {decided:.0}, sent {sent:.0}")).collect();
+            out.push_str(&format!("The last acts, in ms after their picture was {}: {}.\n", if p.told { "drawn" } else { "asked for" }, all.join("; ")));
         }
         if p.aim.0.len() + p.fence.0.len() > 0 {
             let back = std::mem::take(&mut p.back);

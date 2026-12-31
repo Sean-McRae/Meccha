@@ -5637,6 +5637,8 @@ mod tests {
         call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
         let r = call(&mut h, order(json!({"code": "if (follow(paddle, ball, 'left', 'right')) done('under it')", "look": 3})));
         assert!(!r.error && r.text.contains("is done") && r.text.contains("under it") && !r.text.contains("moveBy"), "{}", r.text);
+        // This desktop does not tell when a picture was drawn, and that is said.
+        assert!(r.text.contains("The last acts, in ms after their picture was asked for: at "), "{}", r.text);
         assert!(r.shown.picture.is_some());
         let s = fake.0.borrow();
         assert!(s.handed.contains(&Step::Press { key: "right".into() }) && s.steps.is_empty(), "{:?}", s.handed);
