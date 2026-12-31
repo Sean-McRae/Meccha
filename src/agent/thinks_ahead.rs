@@ -19,6 +19,12 @@ pub(crate) struct Thought {
     early: Early,
 }
 
+/// Not in a released program yet: on an ordinary computer the words were
+/// there no sooner than the end was certain, so nothing was gained.
+fn is_on() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("MECCHA_THINK_AHEAD").is_some()
+}
+
 impl Agent {
     /// This agent as it stands at the prompt, to ask the model beside it.
     pub(super) fn beside(&self) -> Agent {
@@ -35,7 +41,7 @@ impl Agent {
     /// says when somebody has.
     pub(super) async fn think_ahead(&self, over: impl Fn() -> bool) {
         // A hook may change what is asked.
-        if self.runtime.hooks.has("UserPromptSubmit") {
+        if !is_on() || self.runtime.hooks.has("UserPromptSubmit") {
             return;
         }
         let mut says = crate::presence::says_what();
