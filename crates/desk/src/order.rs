@@ -105,8 +105,8 @@ struct Named {
     ids: u32,
 }
 
-/// When and where its middle was, and how large it was.
-type Track = VecDeque<(f64, f64, f64, f64)>;
+/// When and where its middle was, and how wide and high it was.
+type Track = VecDeque<(f64, f64, f64, (i32, i32))>;
 /// Its speed is that of the last moments. How it grows takes longer to see:
 /// from one picture to the next that is less than a pixel.
 const LATELY: f64 = 0.1;
@@ -146,11 +146,10 @@ fn speed_of(track: &Track) -> (f64, f64) {
     }
 }
 
-/// The part of its size it grows by in a second: what comes nearer does. By
-/// the size it had, one that comes at an even pace is here after 1 / this.
+/// The part of its size it grows by in a second: what comes nearer does.
 fn grows(track: &Track) -> f64 {
     match (track.front(), track.back()) {
-        (Some(a), Some(b)) if b.0 - a.0 > 0.05 && a.3 > 0.0 => (b.3 - a.3) / (b.0 - a.0) / a.3,
+        (Some(a), Some(b)) if b.0 - a.0 > 0.05 => crate::moves::grown(a.3, b.3, b.0 - a.0),
         _ => 0.0,
     }
 }
@@ -167,7 +166,7 @@ fn spot(r: &Rect) -> (f64, f64, f64) {
 
 fn on_track(track: &mut Track, t: f64, r: &Rect) {
     let (x, y) = middle(r);
-    track.push_back((t, x, y, spot(r).2));
+    track.push_back((t, x, y, (r.w, r.h)));
     while track.len() > 2 && t - track[1].0 > AWHILE {
         track.pop_front();
     }

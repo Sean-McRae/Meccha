@@ -146,10 +146,12 @@ fn same(a: &Patch, b: &Patch) -> bool {
 }
 
 /// By which part of its size it grew in a second, if it did so in width and
-/// height alike: what comes out from behind another grows in one of them.
-fn grown(a: &Rect, b: &Rect, time: f64) -> f64 {
-    let (w, h) = ((b.w - a.w) as f64 / a.w.max(1) as f64, (b.h - a.h) as f64 / a.h.max(1) as f64);
-    let sure = (b.w - a.w).abs().min((b.h - a.h).abs()) >= 2 && w * h > 0.0 && w.abs().min(h.abs()) * 2.5 > w.abs().max(h.abs());
+/// height alike: what comes out from behind another, or in at the edge, grows
+/// in one of them. By the size it had, one that comes at an even pace is here
+/// after 1 / this.
+pub fn grown(a: (i32, i32), b: (i32, i32), time: f64) -> f64 {
+    let (w, h) = ((b.0 - a.0) as f64 / a.0.max(1) as f64, (b.1 - a.1) as f64 / a.1.max(1) as f64);
+    let sure = (b.0 - a.0).abs().min((b.1 - a.1).abs()) >= 2 && w * h > 0.0 && w.abs().min(h.abs()) * 2.5 > w.abs().max(h.abs());
     if sure { (w + h) / 2.0 / time.max(0.001) } else { 0.0 }
 }
 
@@ -209,7 +211,7 @@ pub fn seen(frames: &[(f64, &Picture)], area: Rect) -> Moves {
         let (a, b) = (at.rect, thing.rect);
         let edges = |a: i32, long: i32, b: i32, wide: i32| (b - a) * (b + wide - a - long) > 0;
         let whole = edges(a.x, a.w, b.x, b.w) || edges(a.y, a.h, b.y, b.h);
-        let grow = grown(&a, &b, now - t);
+        let grow = grown((a.w, a.h), (b.w, b.h), now - t);
         if line.len() == 1 {
             parts.push(Mover { rect: thing.rect, color: thing.color, n: thing.n, speed: None, grow: 0.0 });
         } else if went >= STIRS && !whole && grow == 0.0 {
