@@ -780,7 +780,9 @@ async fn a_call_is_shown_with_the_pages_own_names() {
     let i = index_of(&a.go("/").await, "Confirm booking");
     let call = a.hub.shown(&a.me, json!({"action": "click", "index": i})).await;
     assert_eq!(crate::render::browser::action_phrase(&call), "Click \"Confirm booking\"");
-    let call = a.hub.shown(&a.me, json!({"action": "click", "target": "Confirm", "@page": {"names": {"Confirm": "Back"}}})).await;
+    // What a caller writes there itself is dropped.
+    let forged = json!({"action": "click", "target": "Confirm", "@page": {"names": {"Confirm": "Back"}}});
+    let call = a.hub.shown(&a.me, a.hub.placed(&a.me, &forged)).await;
     assert_eq!(crate::render::browser::action_phrase(&call), "Click \"Confirm booking\"");
     // Which of several it is stays readable.
     let call = a.hub.shown(&a.me, json!({"action": "click", "target": "Delete Invoice 47"})).await;

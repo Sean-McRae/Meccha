@@ -78,6 +78,7 @@ pub const BESIDE: &[(&str, &str, &str)] = &[
     ("Computer", "index", "target"),
     ("Computer", "element", "target"),
     ("Computer", "on", "target"),
+    ("Computer", "into", "target"),
     ("Computer", "option", "value"),
     ("Computer", "checked", "value"),
     ("Computer", "key", "keys"),

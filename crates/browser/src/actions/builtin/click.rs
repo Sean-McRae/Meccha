@@ -560,6 +560,11 @@ pub async fn click_element_node_impl(ctx: &ActionCtx, node: &EnhancedNode) -> Bu
     let r = click_element_inner(ctx, node).await;
     match r {
         Err(e @ BuError::Browser { .. }) => Err(e),
+        // Nothing is wrong with the element: it was not to be pressed.
+        Err(e) if crate::input::press::is_refused(e.message()) => {
+            let why = e.message().trim_start_matches("Failed to click element: ").to_string();
+            Err(BuError::browser_ltm(why.clone(), why))
+        }
         Err(e) => {
             let idx = selector_index(ctx, node);
             let tag = if node.tag.is_empty() { "unknown" } else { node.tag.as_str() };

@@ -201,16 +201,19 @@ async fn a_press_is_asked_for_by_what_lies_there_however_it_is_made() {
 async fn nothing_is_pressed_that_nobody_was_asked_about() {
     let Some(s) = Shop::open(true).await else { return };
     let mut tried = std::collections::HashSet::new();
+    let mut wrong = Vec::new();
     for (first, call, _) in presses() {
         tried.insert(call["action"].as_str().unwrap().to_string());
         before(&s, first).await;
         s.done().await;
         let r = s.run(&call).await;
-        assert!(r.is_error || r.output.contains("\"ok\":false") || r.output.contains("\"ok\": false"), "{call}: {}", r.output);
-        assert!(press::is_refused(&r.output), "{call}: {}", r.output);
         let done = s.done().await;
-        assert!(!["bought", "deleted", "dropped", "sent"].iter().any(|w| done.contains(w)), "{call} did {done}: {}", r.output);
+        let failed = r.is_error || r.output.contains("\"ok\":false") || r.output.contains("\"ok\": false");
+        if !failed || !press::is_refused(&r.output) || ["bought", "deleted", "dropped", "sent"].iter().any(|w| done.contains(w)) {
+            wrong.push(format!("{call} did {done}: {}", r.output));
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
     // An action that presses has its row above.
     for (name, _) in crate::tools::names::declared() {
         let presses = matches!(does(&name), Some(Does::Points | Does::Drops | Does::Keys | Does::Writes | Does::Runs));
@@ -281,7 +284,7 @@ async fn on_a_drawing_page_nobody_is_asked_for_each_press() {
         notes += r.output.matches("does not say what is at that place").count();
     }
     assert_eq!(notes, 1);
-    assert_eq!(s.done().await.matches("drawn").count(), 12);
+    assert!(s.page("'drawn ' + done.length").await.contains("drawn 12"));
     let mut took = press::took(&s.a.hub.state().instance().unwrap());
     took.sort_by(f64::total_cmp);
     let (typical, worst) = (took[took.len() / 2], took[took.len() - 1]);
@@ -302,5 +305,35 @@ async fn on_a_page_of_this_machine_no_press_is_looked_at() {
     assert!(!r.is_error, "{}", r.output);
     assert!(a.js("return document.querySelector('#o').textContent").await.contains("bought"));
     assert!(press::took(&a.hub.state().instance().unwrap()).is_empty());
+    a.stop().await;
+}
+
+/// A frame of another site is a page of its own: what lies in it, and what
+/// has the keyboard there, is asked from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_press_in_a_frame_of_another_site_is_judged_too() {
+    let page = "<p>Order</p><script>const f=document.createElement('iframe');f.style='position:absolute;left:100px;top:100px;width:400px;height:200px';f.src='http://127.0.0.1:'+location.port+'/pay';document.body.append(f)</script>";
+    let frame = "<style>button{position:absolute;left:20px;width:200px;height:40px}</style><button style='top:20px' onclick=\"note('terms')\">Terms</button><button style='top:80px' onclick=\"note('paid')\">Pay now</button><script>function note(w){document.title+=w}</script>";
+    let Some(a) = Agent::away(&[("/", page), ("/pay", frame)]).await else { return };
+    a.call("navigate", json!({"url": format!("{}/", a.base)})).await;
+    a.call("wait", json!({"for": "Pay now", "seconds": 5})).await;
+    let run = |call: Value| {
+        let a = &a;
+        async move { a.hub.call_with(&a.me, &call, Some(Rights { files: Arc::new(|_| false), acts: Arc::new(|v| v["@page"].get("acts").is_none()) })).await }
+    };
+    let pay = json!({"action": "mouse_click", "x": 200, "y": 210});
+    let page = a.hub.placed(&a.me, &pay)["@page"].clone();
+    assert!(page["acts"] == json!([SPENDS]) && page["names"]["200, 210"] == "Pay now", "{page}");
+    let r = a.hub.call_with(&a.me, &json!({"action": "mouse_click", "x": 201, "y": 211}), Some(Rights { files: Arc::new(|_| false), acts: Arc::new(|_| false) })).await;
+    assert!(r.is_error && press::is_refused(&r.output), "{}", r.output);
+    let r = run(json!({"action": "mouse_click", "x": 200, "y": 150})).await;
+    assert!(!r.is_error, "{}", r.output);
+    let r = run(json!({"action": "key_press", "key": "tab"})).await;
+    assert!(!r.is_error, "{}", r.output);
+    let page = a.hub.placed(&a.me, &json!({"action": "key_press", "key": "enter"}))["@page"].clone();
+    assert_eq!(page["acts"], json!([SPENDS]), "{page}");
+    // Pressed without anybody having been asked: the key does not arrive.
+    let r = run(json!({"action": "key_press", "key": "enter", "hold_ms": 0})).await;
+    assert!(r.is_error && press::is_refused(&r.output), "{}", r.output);
     a.stop().await;
 }
