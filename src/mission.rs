@@ -1687,7 +1687,7 @@ pub fn said(text: &str) -> std::borrow::Cow<'_, str> {
     }
     let held = text.trim().strip_prefix("<held-action ").and_then(|t| t.strip_suffix("</held-action>")).and_then(|t| t.split_once(">\n"));
     let Some((_, body)) = held else { return text.into() };
-    let decided = [". Run that exact", ". It will not run", "; Meccha ran"].iter().filter_map(|end| body.find(end)).min().map_or(body.trim(), |at| &body[..at]);
+    let decided = [". It has not been done", ". Run that exact", ". It will not run", "; Meccha ran"].iter().filter_map(|end| body.find(end)).min().map_or(body.trim(), |at| &body[..at]);
     // `The user approved h1a2 Bash(git push)`: without the id.
     let mut words = decided.trim_start_matches("The user ").splitn(3, ' ');
     let (did, _, what) = (words.next().unwrap_or(""), words.next(), words.next().unwrap_or(""));

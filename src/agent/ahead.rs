@@ -45,6 +45,9 @@ pub(super) struct Hands {
     /// the input it had by then.
     steps: std::sync::Mutex<Option<Steps>>,
     written: std::sync::Mutex<Option<Value>>,
+    /// The conversation since the person said yes to something held: a call
+    /// has to know whether the agent has looked again.
+    pub since_yes: Vec<Message>,
 }
 
 impl Hands {
@@ -239,7 +242,8 @@ impl Agent {
         let (over, shown) = watch::channel(false);
         let held = tx.is_some().then_some(held);
         let log = self.history_log().filter(|_| self.unsaved.is_none());
-        let hands = self.hands(held.clone(), Hands { log, over: shown, tx: tx.clone(), steps: Default::default(), written: Default::default() });
+        let since_yes = if self.supervised() { crate::daemon::held::again::since_a_yes(&self.messages) } else { Vec::new() };
+        let hands = self.hands(held.clone(), Hands { log, over: shown, tx: tx.clone(), steps: Default::default(), written: Default::default(), since_yes });
         let work: BoxFuture<'static, Done> = Box::pin(async move { hands.run_ahead(&held, &offered, calls).await });
         Ahead { work, done: None, events, over, tx: tx.clone() }
     }

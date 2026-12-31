@@ -156,6 +156,9 @@ fn activity_rows(text: &str, is_error: bool, color: bool) -> String {
 }
 
 fn emit_stream_json(value: &serde_json::Value) {
+    if crate::live::on() {
+        return crate::live::emit_ref(value);
+    }
     if let Ok(line) = serde_json::to_string(value) {
         plain_stdout_write(&format!("{line}\n"));
     }
@@ -459,7 +462,10 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
         render_interactive_events(rx, opts).await;
         return;
     }
-    let mut session_id = String::new();
+    // A live session says its id once and has many turns.
+    let live = crate::live::on();
+    let mut told = false;
+    let mut session_id = crate::live::session();
     let mut cwd_path = std::path::PathBuf::new();
     // Model, stop reason and usage of the model call whose message is next.
     let mut message_meta: Option<(String, String, crate::provider::Usage)> = None;
@@ -468,6 +474,9 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
     let verbose_text = opts.format == OutputFormat::Text && opts.verbose;
 
     while let Some(event) = rx.recv().await {
+        if live {
+            crate::live::events::also(&event);
+        }
         match event {
             AgentEvent::Init {
                 session_id: id,
@@ -695,7 +704,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 }
                 _ => {}
             },
-            AgentEvent::SubagentTokens { .. } | AgentEvent::ToolProgress { .. } | AgentEvent::ToolInputDelta(_) => {}
+            AgentEvent::SubagentTokens { .. } | AgentEvent::ToolProgress { .. } | AgentEvent::ToolInputDelta(_) | AgentEvent::View(_) => {}
             AgentEvent::Retrying { attempt, max_retries, delay_ms, reason, error, status, discarded_partial } => {
                 match opts.format {
                     // Always shown: otherwise a print run waiting out an
@@ -798,7 +807,15 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                         }
                     }
                     OutputFormat::StreamJson => {
+                        // One for each turn: a stopped turn may have ended by
+                        // itself in the same moment.
+                        if live && (std::mem::replace(&mut told, true) || !crate::live::turn_open()) {
+                            continue;
+                        }
                         emit_stream_json(&serde_json::to_value(&result).unwrap_or(serde_json::Value::Null));
+                        if live {
+                            crate::live::turn_ended();
+                        }
                     }
                 }
             }
@@ -5064,7 +5081,9 @@ impl InteractiveUi {
                 self.subagent_activity(&id, &kind, name, &text, is_error)
             }
             AgentEvent::SubagentState { id, state } => self.subagent_state(&id, state),
-            AgentEvent::ToolProgress { tail } => {
+            // Drawn by a program that leads the session, not here.
+            AgentEvent::View(_) => {}
+            AgentEvent::ToolProgress { tail, .. } => {
                 // Such calls run one at a time: the newest running one owns
                 // the tail.
                 if let Some(tool) = self.tools.iter_mut().rev().find(|t| matches!(t.name.as_str(), "Bash" | "Browser")) {

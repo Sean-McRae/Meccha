@@ -188,7 +188,7 @@ pub struct Cli {
 
     // ── Limits ───────────────────────────────────────────────────────────
     /// Agents that may work at once: auto (measure the model) or a number [default: auto]
-    #[arg(long = "max-parallel-agents", value_name = "N|auto", help_heading = H_LIMITS, hide_short_help = true)]
+    #[arg(long = "max-parallel-agents", value_name = "N|auto", global = true, help_heading = H_LIMITS, hide_short_help = true)]
     pub max_parallel_agents: Option<String>,
 
     /// Stop a prompt after N model calls [default: no limit]
@@ -311,6 +311,9 @@ pub enum CliCommand {
     },
     /// Create a starter MECCHA.md in the working directory
     Init,
+    /// A whole interactive session for a program that draws it: one JSON object per line, both ways
+    #[command(after_help = LIVE_EXAMPLES)]
+    Live(LiveArgs),
     /// Record a lesson, or turn a session into a reusable skill
     #[command(after_help = EVOLVE_EXAMPLES)]
     Evolve(EvolveArgs),
@@ -368,6 +371,9 @@ pub enum CliCommand {
         /// List trusted folders
         #[arg(long)]
         list: bool,
+        /// With --list: print machine-readable JSON
+        #[arg(long, requires = "list")]
+        json: bool,
     },
     /// Show the security audit log, or check that nothing in it was changed
     Audit {
@@ -553,6 +559,22 @@ pub enum McpAction {
 }
 
 #[derive(Args, Debug)]
+pub struct LiveArgs {
+    /// Continue the most recent session in this directory
+    #[arg(short = 'c', long = "continue")]
+    pub continue_session: bool,
+    /// Resume a session by id, or the latest one here when no id is given
+    #[arg(short = 'r', long = "resume", value_name = "ID", num_args = 0..=1, default_missing_value = "")]
+    pub resume: Option<String>,
+    /// Go on in a copy of the resumed session
+    #[arg(long = "fork-session")]
+    pub fork_session: bool,
+    /// Name the new session
+    #[arg(short = 'n', long = "name", value_name = "NAME")]
+    pub name: Option<String>,
+}
+
+#[derive(Args, Debug)]
 pub struct VoiceArgs {
     /// Print machine-readable JSON events, one per line
     #[arg(long)]
@@ -673,6 +695,14 @@ Examples:
 
 The release is read from GitHub (set GITHUB_TOKEN to lift the API rate
 limit) or from MECCHA_UPDATE_URL when set.";
+
+const LIVE_EXAMPLES: &str = "\
+The options of a session count here too (--cwd, --model, --effort,
+--permission-mode, --allowed-tools, --add-dir). It ends when its input
+closes. Every line it hears and says: docs/LIVE.md
+
+Example:
+  echo '{\"type\":\"user\",\"id\":\"m1\",\"text\":\"hello\"}' | meccha live --cwd .";
 
 const VOICE_EXAMPLES: &str = "\
 Examples:

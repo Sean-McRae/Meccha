@@ -85,6 +85,10 @@ fn depth_from(wanted: &str, unwanted: &str, colorterm: &str, term: &str) -> Dept
 
 /// Colors to paint with, on this terminal and in this theme.
 pub fn depth() -> Depth {
+    // The sixteen names: whoever draws them has the colors.
+    if crate::live::on() {
+        return Depth::Ansi16;
+    }
     if look::with(|look| look.choice.theme.own_colors) { Depth::Ansi16 } else { terminal_depth() }
 }
 
@@ -325,6 +329,9 @@ pub fn pad_visible(text: &str, target: usize) -> String {
 }
 
 fn query_terminal_width() -> usize {
+    if crate::live::on() {
+        return crate::live::COLUMNS;
+    }
     use meccha_sys::term::{size, size_of_console, Stream};
     // Ask the system directly: no subprocesses, correct after resizes.
     if let Some((width, _)) = [Stream::Out, Stream::Err, Stream::In].into_iter().find_map(size).or_else(size_of_console) {
@@ -346,6 +353,9 @@ pub const MAX_CONTENT_WIDTH: usize = 120;
 /// Width for boxes, rules, and wrapped prose: the terminal width capped at
 /// [`MAX_CONTENT_WIDTH`]. Use this instead of `terminal_width()` for layout.
 pub fn content_width() -> usize {
+    if crate::live::on() {
+        return crate::live::COLUMNS;
+    }
     terminal_width().min(MAX_CONTENT_WIDTH)
 }
 
@@ -853,7 +863,7 @@ pub fn canvas() -> String {
 /// Clear the screen (Ctrl+L), painting the canvas color when one is set.
 /// The visible rows are first scrolled into scrollback, so nothing is lost.
 pub fn clear_screen(color: bool) {
-    if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+    if crate::live::on() || !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
         return;
     }
     let mut out = std::io::stdout().lock();
@@ -866,6 +876,9 @@ pub fn clear_screen(color: bool) {
 
 /// Reset terminal attributes when leaving interactive mode.
 pub fn reset_canvas() {
+    if crate::live::on() {
+        return;
+    }
     let mut out = std::io::stdout().lock();
     let _ = std::io::Write::write_all(&mut out, b"\x1b[0m");
     let _ = std::io::Write::flush(&mut out);

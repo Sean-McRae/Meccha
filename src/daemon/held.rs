@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+pub mod again;
+
 pub const HELD_FILE: &str = "held.jsonl";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -40,17 +42,23 @@ pub struct HeldAction {
     /// How far an approval may go.
     #[serde(default, skip_serializing_if = "crate::mission::Reach::is_once")]
     pub reach: crate::mission::Reach,
+    /// What it acted on when it was held ([`again::Stood`]): sites or
+    /// program with the page's own names, and a mark of files and commits.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub seen: Value,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rests: String,
     /// Proof that Meccha itself recorded the approval (`status` "allowed").
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mac: String,
 }
 
-/// Approved by the user, to run once.
-const ALLOWED: &str = "allowed";
+/// Approved by the user, for the agent to do once ([`again`]).
+pub const ALLOWED: &str = "allowed";
 
 /// What an approval's MAC covers: this action, in this session's queue.
 fn approval_text(session_dir: &Path, action: &HeldAction) -> String {
-    format!("{}\0{}\0{}\0{}", crate::talk::auth::binding(session_dir), action.id, action.tool, action.input)
+    format!("{}\0{}\0{}\0{}\0{}\0{}", crate::talk::auth::binding(session_dir), action.id, action.tool, action.input, action.seen, action.rests)
 }
 
 fn sealed(session_dir: &Path, action: &HeldAction) -> bool {
@@ -58,6 +66,11 @@ fn sealed(session_dir: &Path, action: &HeldAction) -> bool {
 }
 
 impl HeldAction {
+    /// The call in one line: `Bash(git push)`.
+    pub fn label(&self) -> String {
+        if self.target.is_empty() { self.tool.clone() } else { format!("{}({})", self.tool, self.target) }
+    }
+
     /// What it acts on, in full.
     pub fn whole_target(&self) -> String {
         if self.full_target.is_empty() {
@@ -79,13 +92,13 @@ pub fn held_path(session_dir: &Path) -> PathBuf {
 /// Queue an action for the human and notify them. Returns the tool result
 /// the agent sees.
 pub fn hold(session_dir: &Path, session_id: &str, mission_id: Option<&str>, tool: &str, input: &Value, reason: &str) -> String {
-    hold_with_sources(session_dir, session_id, mission_id, tool, input, reason, &[], Default::default())
+    hold_with_sources(session_dir, session_id, mission_id, tool, input, reason, &[], Default::default(), Default::default())
 }
 
-/// [`hold`], recording the untrusted sources the session had read and how
-/// far an approval may go.
+/// [`hold`], recording the untrusted sources the session had read, how far
+/// an approval may go, and what the call acts on as it is now.
 #[allow(clippy::too_many_arguments)]
-pub fn hold_with_sources(session_dir: &Path, session_id: &str, mission_id: Option<&str>, tool: &str, input: &Value, reason: &str, sources: &[String], reach: crate::mission::Reach) -> String {
+pub fn hold_with_sources(session_dir: &Path, session_id: &str, mission_id: Option<&str>, tool: &str, input: &Value, reason: &str, sources: &[String], reach: crate::mission::Reach, stood: again::Stood) -> String {
     let target = crate::permissions::permission_target(tool, input);
     let action = HeldAction {
         id: format!("h{}", uuid::Uuid::new_v4().simple().to_string().chars().take(8).collect::<String>()),
@@ -100,6 +113,8 @@ pub fn hold_with_sources(session_dir: &Path, session_id: &str, mission_id: Optio
         full_target: crate::permissions::permission_target_full(tool, input),
         sources: sources.to_vec(),
         reach,
+        seen: stood.seen,
+        rests: stood.rests,
         mac: String::new(),
     };
     let _ = super::append_jsonl_synced(&held_path(session_dir), &action);
@@ -173,13 +188,6 @@ pub fn same_act(tool: &str, a: &Value, b: &Value) -> bool {
     a == b || act(a) == act(b)
 }
 
-/// The human allowed this call once from another terminal (`meccha
-/// approve`, the panel's peek, `ctrl+g`): the allowance, not yet used. The
-/// caller runs [`recheck`] and records `approved` or `rejected`.
-pub fn find_allowed(session_dir: &Path, tool: &str, input: &serde_json::Value) -> Option<HeldAction> {
-    list(session_dir).into_iter().find(|a| a.status == ALLOWED && a.tool == tool && same_act(tool, &a.input, input))
-}
-
 /// Before an approved action runs (V10): the approval answers the question
 /// it was held for, nothing more, so deny rules and PreToolUse hooks are
 /// checked again now (a rule added since, a hook that blocks it).
@@ -215,6 +223,13 @@ pub fn resolve(session_dir: &Path, id: &str, status: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn find_allowed(session_dir: &Path, tool: &str, input: &Value) -> Option<HeldAction> {
+        match again::yes_to(session_dir, tool, input, &mut Default::default, &[]) {
+            Some(again::Yes::Go(held)) => Some(held),
+            _ => None,
+        }
+    }
 
     #[test]
     fn a_held_action_is_named_by_id_or_unique_prefix_in_any_case() {

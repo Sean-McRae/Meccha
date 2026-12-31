@@ -658,8 +658,13 @@ pub fn list_of(input: &Value, key: &str) -> Vec<String> {
 /// what is recorded become CONFLICT entries; free-text proposals are
 /// appended to `notes/proposals.md`. Merged files move to `inbox/merged/`.
 pub fn merge_inbox(root: &Path) -> MergeReport {
+    merge_chosen(root, &|_| true)
+}
+
+/// [`merge_inbox`] of the proposals whose files are `chosen`.
+pub fn merge_chosen(root: &Path, chosen: &dyn Fn(&Path) -> bool) -> MergeReport {
     let mut report = MergeReport::default();
-    for (path, p) in pending(root) {
+    for (path, p) in pending(root).into_iter().filter(|(path, _)| chosen(path)) {
         let by = format!("{} (proposal)", p.by);
         let input = &p.input;
         let mut output = Value::Null;
@@ -741,6 +746,26 @@ pub fn merge_inbox(root: &Path) -> MergeReport {
         }
     }
     report
+}
+
+/// Set a proposal aside, unmerged: it goes to `inbox/left/`.
+pub fn leave(root: &Path, proposal: &Path) -> Result<()> {
+    let left = inbox_dir(root).join("left");
+    std::fs::create_dir_all(&left)?;
+    std::fs::rename(proposal, left.join(proposal.file_name().unwrap_or_default()))?;
+    Ok(())
+}
+
+/// What a proposal would record, in a line.
+pub fn proposed(p: &Proposal) -> String {
+    let said = |key: &str| str_of(&p.input, key);
+    let line = match p.action.as_str() {
+        "dead_end" => format!("{} · failed because {}", said("tried"), said("why")),
+        "decide" => format!("{}: {}", said("title"), said("decision")),
+        "claim" => format!("{}: {}", said("key"), said("value")),
+        _ => said("text"),
+    };
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// How an inbox merge decides: stated so every merge in the log names its

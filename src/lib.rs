@@ -39,6 +39,7 @@ pub mod here;
 pub mod hooks;
 pub mod input;
 pub mod judge;
+pub mod live;
 pub mod look;
 pub mod originals;
 pub mod mascot;

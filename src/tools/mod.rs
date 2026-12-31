@@ -735,6 +735,8 @@ pub struct ToolContext {
     pub long_goes_on: bool,
     /// What follows of a call that runs while it is written.
     pub steps: Option<Steps>,
+    /// The id of the model's call that runs; empty outside one.
+    pub call: String,
 }
 
 pub type Steps = Arc<Mutex<Option<std::sync::mpsc::Receiver<meccha_desk::hands::Next>>>>;
@@ -2497,6 +2499,7 @@ pub(crate) mod tests {
             event_tx: None,
             long_goes_on: false,
             steps: None,
+            call: String::new(),
         }
     }
 

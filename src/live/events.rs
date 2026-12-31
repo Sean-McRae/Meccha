@@ -1,0 +1,67 @@
+//! What stream-json leaves out and somebody who draws the session needs:
+//! helpers at work, the last lines of a running command, pictures.
+
+use super::{emit, lock};
+use crate::agent::AgentEvent;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+struct Helper {
+    parent: String,
+    /// It has been told that this one thinks; more of the same is no news.
+    thinks: bool,
+}
+
+static HELPERS: Mutex<Option<HashMap<String, Helper>>> = Mutex::new(None);
+
+/// The `agent` line of a helper.
+fn agent(id: &str, kind: &str, more: Value) {
+    let parent = lock(&HELPERS).as_ref().and_then(|all| all.get(id).map(|h| h.parent.clone()));
+    let mut event = json!({"type": "agent", "id": id, "parent_id": parent, "kind": kind});
+    if let (Some(event), Value::Object(more)) = (event.as_object_mut(), more) {
+        event.extend(more);
+    }
+    emit(event);
+}
+
+/// Whether this is news of the helper: every piece of a thought is not.
+fn news(id: &str, thinks: bool) -> bool {
+    let mut all = lock(&HELPERS);
+    let Some(helper) = all.as_mut().and_then(|all| all.get_mut(id)) else { return true };
+    let before = std::mem::replace(&mut helper.thinks, thinks);
+    !(before && thinks)
+}
+
+pub(crate) fn also(event: &AgentEvent) {
+    match event {
+        AgentEvent::SubagentStart { id, agent_type, description, model, parent_id } => {
+            lock(&HELPERS).get_or_insert_with(HashMap::new).insert(id.clone(), Helper { parent: parent_id.clone(), thinks: false });
+            agent(id, "start", json!({"agent_type": agent_type, "description": description, "model": model}));
+        }
+        AgentEvent::SubagentActivity { id, agent_type, kind, name, text, is_error } => {
+            let thinks = kind == "thinking";
+            // Its question is an `ask` of its own.
+            if kind != "prompt" && news(id, thinks) {
+                let now = if thinks { "" } else { text.as_str() };
+                agent(id, "activity", json!({"agent_type": agent_type, "what": kind, "name": name, "now": now, "is_error": is_error}));
+            }
+        }
+        AgentEvent::SubagentTokens { id, tokens } => agent(id, "activity", json!({"tokens": tokens})),
+        AgentEvent::SubagentEnd { id, agent_type, description, status, summary, duration_ms, turns, tool_calls } => {
+            agent(id, "end", json!({"agent_type": agent_type, "description": description, "status": status, "summary": summary, "duration_ms": duration_ms, "turns": turns, "tool_calls": tool_calls}));
+        }
+        AgentEvent::ToolProgress { call, tail } => {
+            let tail: Vec<String> = tail.iter().map(|line| crate::input::strip_terminal_sequences(line)).collect();
+            emit(json!({"type": "progress", "tool_use_id": call, "tail": tail}));
+        }
+        AgentEvent::View(view) => {
+            let mut event = json!({"type": "view"});
+            if let (Some(event), Ok(Value::Object(view))) = (event.as_object_mut(), serde_json::to_value(view)) {
+                event.extend(view);
+            }
+            emit(event);
+        }
+        _ => {}
+    }
+}

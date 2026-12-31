@@ -318,3 +318,15 @@ test('on macOS replies are counted on the icon, without a bar', () => {
   assert.deepStrictEqual(badges, ['2', '']);
   assert.deepStrictEqual(bars, [2, -1], 'only where the system draws it without the icon');
 });
+
+test('a picture has its preview when the system never answers', { skip: process.platform === 'linux' }, async () => {
+  const file = path.join(work, 'photo.png');
+  fs.writeFileSync(file, 'a picture');
+  const image = { isEmpty: () => false, getSize: () => ({ width: 10, height: 10 }), toDataURL: () => 'data:image/png;base64,AA' };
+  let asked = 0;
+  electron.nativeImage.createThumbnailFromPath = () => { asked += 1; return new Promise(() => {}); };
+  electron.nativeImage.createFromPath = () => image;
+  assert.deepStrictEqual(await files.thumbnail({ path: file, size: 64 }), { ok: true, dataUrl: image.toDataURL() });
+  assert.deepStrictEqual(await files.thumbnail({ path: file, size: 96 }), { ok: true, dataUrl: image.toDataURL() });
+  assert.strictEqual(asked, 1, 'and it is not waited for again');
+});

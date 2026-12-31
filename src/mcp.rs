@@ -439,6 +439,11 @@ impl McpManager {
             .collect()
     }
 
+    /// The names of a server's tools, as the server gives them.
+    pub fn tools_of(&self, server: &str) -> Vec<String> {
+        self.servers.iter().filter(|s| s.name == server).flat_map(|s| s.tools.iter().map(|t| t.original_name.clone())).collect()
+    }
+
     pub fn has_tool(&self, name: &str) -> bool {
         self.index.contains_key(name)
     }
@@ -833,6 +838,7 @@ for line in sys.stdin:
         let defs = manager.tool_defs();
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0].name, "mcp__mock__echo");
+        assert_eq!(manager.tools_of("mock"), ["echo"]);
         let output = manager
             .call_tool("mcp__mock__echo", &json!({"text": "hi"}), dir.path())
             .await
