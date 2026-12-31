@@ -477,14 +477,10 @@ fn messages_steer_wait_and_come_back_and_a_turn_stops() {
     live.close();
 }
 
-/// What the model never got is with the person again, once: the next request
-/// knows nothing of it.
-#[test]
-fn a_message_stopped_before_its_first_request_comes_back() {
-    let (url, asked) = model(vec![text("Done.")]);
-    let folders = folders(&url);
+/// A hook that takes its time is what stands before each request from now on:
+/// the first file is there once it runs, and it ends when the second is gone.
+fn held_before_the_request(folders: &Folders) -> (std::path::PathBuf, std::path::PathBuf) {
     let (begun, hold) = (folders.config.path().join("begun"), folders.config.path().join("hold"));
-    // A hook that takes its time is what stands before the request here.
     #[cfg(unix)]
     let command = format!("touch '{}'; while [ -e '{}' ]; do sleep 0.1; done", begun.display(), hold.display());
     #[cfg(windows)]
@@ -492,6 +488,16 @@ fn a_message_stopped_before_its_first_request_comes_back() {
     let hooks = json!({"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": command}]}]}});
     std::fs::write(folders.config.path().join("settings.json"), hooks.to_string()).unwrap();
     std::fs::write(&hold, "").unwrap();
+    (begun, hold)
+}
+
+/// What the model never got is with the person again, once: the next request
+/// knows nothing of it.
+#[test]
+fn a_message_stopped_before_its_first_request_comes_back() {
+    let (url, asked) = model(vec![text("Done.")]);
+    let folders = folders(&url);
+    let (begun, hold) = held_before_the_request(&folders);
     let mut live = Live::start(&folders, FREE);
     live.user("m1", "heron begins");
     live.until(is("turn", "m1"));
@@ -1484,6 +1490,28 @@ fn the_terminal_talks_as_well() {
     window.enter("and now by hand");
     window.until("the answer to what was typed", |s| s.contains("Typed as ever."));
     assert!(last(&asked).contains("and now by hand"));
+}
+
+/// Esc before the model had it: the message stands in the prompt again, to be
+/// written on and sent.
+#[test]
+fn a_message_stopped_before_its_first_request_is_in_the_prompt_again() {
+    let (url, asked) = model(vec![text("Done.")]);
+    let folders = folders(&url);
+    let (begun, hold) = held_before_the_request(&folders);
+    let window = Window::open(&folders, &[]);
+    window.settles();
+    window.enter("heron begins");
+    soon("the hook runs", || begun.exists());
+    window.keys.lock().unwrap().write_all(b"\x1b").unwrap();
+    // Said above, and there to be edited.
+    window.until("the message in the prompt again", |s| s.matches("heron begins").count() == 2);
+    window.settles();
+    assert!(asked.lock().unwrap().is_empty());
+    std::fs::remove_file(&hold).unwrap();
+    window.enter(" and goes on");
+    window.until("the answer", |s| s.contains("Done."));
+    assert!(last(&asked).contains("heron begins and goes on"), "{}", last(&asked));
 }
 
 /// `meccha sessions` beside the windows, as another program runs it.

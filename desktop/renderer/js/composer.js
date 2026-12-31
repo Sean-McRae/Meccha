@@ -572,9 +572,10 @@ export function installComposer() {
     if (document.activeElement === document.body) (asks.waiting() ? asks.focus : focusComposer)();
   });
   for (const name of ['busy', 'ask', 'live', 'commands']) on(name, redraw);
-  on('draft', ({ chatId, text }) => {
-    if (chatId === (currentChat() || {}).id) fillComposer(text);
-    else writeDraft(`chat:${chatId}`, { text });
+  on('draft', ({ chatId, text, files: own = [] }) => {
+    const given = own.length ? filesGiven(own) : null;
+    if (chatId === (currentChat() || {}).id) fillComposer(text, given);
+    else writeDraft(`chat:${chatId}`, { text, ...(given ? { files: given } : {}) });
   });
   on('voice', redraw);
   on('prefs', redraw);
