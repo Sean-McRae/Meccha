@@ -21,6 +21,8 @@ pub mod aim;
 mod board;
 mod chooser;
 mod film;
+mod goes;
+pub mod order;
 pub mod hide;
 pub mod page;
 pub mod press;
@@ -92,7 +94,7 @@ pub const OWN: &[(&str, &str, &str)] = &[
     ("find", "query,limit?", "controls and text matching a description anywhere on the page, on screen or not, with [index]"),
     ("read", "query?,offset?,limit?,all?", "the page's text (rendered, main content, links); query picks the sections about it"),
     ("fill", "fields,submit?", "set many fields in one call: {\"Email\":\"a@b.c\",\"Country\":\"Canada\",\"I agree\":true}; any kind of control; submit: a button to click after, or true for Enter"),
-    ("play", "steps,seconds?", "how it moves: runs timed steps as batch does ([{\"action\":\"key_hold\",\"key\":\"ArrowRight\",\"seconds\":1.5},{\"action\":\"key_press\",\"key\":\"space\"}]; key_down/key_up for several at once), then watches for seconds more, and shows timed pictures of all of it, script errors and how often the page drew"),
+    ("play", "steps,seconds? | code,see,keys,start?,region?,order?", "for what goes on by itself. With code it is an order: a few lines your hands follow at every new picture while you think, in the words Computer's play has; {\"action\":\"play\"} tells how one is written and how the running one does, stop:true ends it. With steps, how it moves: runs timed steps as batch does ([{\"action\":\"key_hold\",\"key\":\"ArrowRight\",\"seconds\":1.5},{\"action\":\"key_press\",\"key\":\"space\"}]; key_down/key_up for several at once), then watches for seconds more, and shows timed pictures of all of it, script errors and how often the page drew"),
 ];
 
 #[derive(Clone, Default)]
@@ -107,6 +109,8 @@ struct Tab {
     with: Arc<BTreeMap<u64, String>>,
     /// The file field the page wants filled.
     asks: Option<chooser::Asked>,
+    /// The document whose pictures were looked at for what moves in it.
+    glanced: String,
 }
 
 /// What the agent has seen, per tab.
@@ -246,12 +250,22 @@ pub async fn run(daemon: &Daemon, who: &str, call: &Call) -> Reply {
             return d.reply(o, String::new());
         }
     }
-    match call.action.as_str() {
+    if call.action == "play" && order::is(&call.params) {
+        return d.order(&call).await;
+    }
+    if !crate::tools::browser::looks_only(&call) && !matches!(call.action.as_str(), "js" | "evaluate") {
+        order::other(d.state, &d.inst, who).await;
+    }
+    let mut reply = match call.action.as_str() {
         "state" => d.state_reply().await,
         "find" => d.find_reply(&call).await,
         "read" => d.read_reply(&call).await,
         _ => d.act(call).await,
+    };
+    if let Some(over) = order::ended(d.state, who).await {
+        reply.output.push_str(&format!("\n{}", over.trim_end()));
     }
+    reply
 }
 
 impl Drive<'_> {
@@ -448,11 +462,13 @@ impl Drive<'_> {
             return self.reply(Outcome::failed(why), String::new());
         }
         let mut held = None;
+        let from = Instant::now();
         if let Ok(page) = self.focused().await {
             held = hold::calm(self.state, &page).await;
             // A page still loading is waited for as after an action.
             Watch::open(self.state, &self.inst, &page).brief().settle(self.state).await;
         }
+        let restless = from.elapsed() > watch::RESTLESS;
         let looked = self.look().await;
         if let Some(h) = held {
             h.ease().await;
@@ -489,6 +505,9 @@ impl Drive<'_> {
             below.push_str(if v.pictures { "(no text or controls: the page is drawn, see shot)" } else { "(the page is empty)" });
         } else if v.pictures {
             below.push_str("\n(there is a canvas or video: shot shows it)");
+        }
+        if let Some(goes) = self.goes(&v, restless).await {
+            below.push_str(&format!("\n{goes}"));
         }
         self.reply(Outcome { ok: true, status: 200, body: head }, below)
     }
@@ -640,11 +659,13 @@ impl Drive<'_> {
 
     async fn settled(&self, page: &Page, before: Option<Arc<View>>, watch: &mut Watch, outcome: &Outcome, notes: Vec<String>) -> String {
         let mut went_along = None;
+        let from = Instant::now();
         // Where the work goes on in another tab, this one is not waited for.
         if self.inst.focused_target().is_none_or(|t| t == page.target_id()) {
             watch.settle(self.state).await;
             went_along = self.go_along(watch).await;
         }
+        let restless = from.elapsed() > watch::RESTLESS;
         let mut same_tab = true;
         if let Ok(now) = self.focused().await {
             if now.target_id() != page.target_id() {
@@ -701,6 +722,9 @@ impl Drive<'_> {
             Some(lines) => lines,
             None => describe(before.as_deref(), &v, outcome.ok),
         });
+        if before.is_none_or(|b| b.document != v.document) {
+            out.extend(self.goes(&v, restless).await);
+        }
         out.retain(|l| !l.is_empty());
         out.join("\n")
     }
@@ -907,5 +931,7 @@ fn describe(before: Option<&View>, now: &View, ok: bool) -> String {
 
 #[cfg(test)]
 mod hard;
+#[cfg(test)]
+mod moving;
 #[cfg(test)]
 mod tests;

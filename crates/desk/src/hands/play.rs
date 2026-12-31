@@ -1122,18 +1122,23 @@ impl Hands {
     }
 
     /// Whether an order runs.
-    pub(super) fn playing_on(&self) -> bool {
+    pub fn playing_on(&self) -> bool {
         self.playing.as_ref().is_some_and(|p| p.over.is_none())
     }
 
     /// That an order ended and why, once, for whatever is asked next.
-    pub(super) fn ended(&mut self, session: &str) -> Option<String> {
+    pub fn ended(&mut self, session: &str) -> Option<String> {
         let p = self.playing.as_mut().filter(|p| p.session == session)?;
         let (_, why) = p.over.as_ref()?;
         if std::mem::replace(&mut p.noted, true) {
             return None;
         }
         Some(format!("Your order \"{}\" has ended: {why}. {{\"action\":\"play\"}} tells what it did.\n", cap(&p.what, 80)))
+    }
+
+    /// How many pictures this session was given: the number of the last.
+    pub fn pictures(&mut self, session: &str) -> u32 {
+        self.session(session).count
     }
 
     /// Let go of everything, whatever was going on.

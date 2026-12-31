@@ -487,6 +487,13 @@ impl CdpClient {
         Ok(answered)
     }
 
+    /// Send something nobody waits for an answer to: what is handed over in a
+    /// row gets there in that row. No gate looks at it: whoever hands over
+    /// input has settled what it may press.
+    pub fn hand(&self, method: &str, params: Value, session_id: Option<&str>) -> Result<(), CdpError> {
+        self.begin(method, params, session_id).map(drop)
+    }
+
     /// Write a command now; its answer is awaited apart. Commands reach a
     /// session in the order they were begun. The cursor is not told.
     pub(crate) fn begin(&self, method: &str, params: Value, session_id: Option<&str>) -> Result<Sent, CdpError> {

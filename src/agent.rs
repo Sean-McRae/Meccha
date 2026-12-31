@@ -1801,6 +1801,7 @@ impl Agent {
     pub fn abort_interrupted_turn(&mut self) {
         self.event_tx = None;
         crate::tools::computer::let_go(&self.session_id);
+        crate::pilot::order::let_go(&self.session_id);
         crate::tools::listen::stop(&self.session_id);
         // A command cut short still printed something: the model sees it.
         let reason = match crate::tools::shell::take_partial_output() {

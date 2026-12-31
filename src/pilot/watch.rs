@@ -24,7 +24,7 @@ use tokio::sync::broadcast;
 /// The document must hold still this long.
 const QUIET_MS: u64 = 120;
 /// A page that keeps changing by itself is not waited for longer.
-const RESTLESS: Duration = Duration::from_millis(900);
+pub const RESTLESS: Duration = Duration::from_millis(900);
 /// Longest wait for requests the action started.
 const REQUESTS: Duration = Duration::from_secs(4);
 /// Longest wait for the page an action went to.
