@@ -1284,7 +1284,8 @@ impl PermissionEngine {
             if !segment.assignments.is_empty() {
                 return grants.iter().any(|grant| grant.covers(segment, &self.cwd));
             }
-            allow.iter().any(|rule| rule.matches_bash_text(&segment.raw) || rule.matches_bash_text(&segment.normalized()))
+            // Only rules on Bash: `Read` or `Read(*)` says nothing of commands.
+            allow.iter().filter(|rule| wildcard_match(&rule.tool_pattern, "Bash")).any(|rule| rule.matches_bash_text(&segment.raw) || rule.matches_bash_text(&segment.normalized()))
                 || grants.iter().any(|grant| grant.covers(segment, &self.cwd))
         })
     }
@@ -2454,6 +2455,23 @@ mod tests {
         for other in ["time python3 x.py", "timeout 60 bash -c blender", "nice blender-tool"] {
             assert!(matches!(e.check("Bash", &json!({"command": other})), Decision::Ask(_)), "{other}");
         }
+    }
+
+    #[test]
+    fn a_rule_on_another_tool_allows_no_command() {
+        let decide = |rules: &[&str], command: &str| {
+            let settings = PermissionsSettings { allow: rules.iter().map(|r| r.to_string()).collect(), ..Default::default() };
+            let e = PermissionEngine::new(PathBuf::from("/work/project"), vec![], PermissionMode::Default, true, &settings, &[], &[]);
+            matches!(e.check("Bash", &json!({"command": command})), Decision::Allow)
+        };
+        for rule in ["Read", "Read(*)", "Agent", "Glob", "Edit(**)", "WebFetch", "mcp__files__read", "mcp__*"] {
+            for command in ["git init", "rm -rf build", "ls && touch made", "npm test | tee log"] {
+                assert!(!decide(&[rule], command), "{rule} let `{command}` run");
+            }
+        }
+        assert!(decide(&["Bash"], "git init"));
+        assert!(decide(&["Read", "Bash(git *)"], "ls && git init"));
+        assert!(!decide(&["Read", "Bash(git *)"], "git init && rm -rf build"));
     }
 
     #[test]
