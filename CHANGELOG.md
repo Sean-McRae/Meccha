@@ -5,7 +5,7 @@ All notable changes to Meccha, newest first.
 ## Unreleased
 
 ### Agent
-- **Agents talk to each other while they work.** The main agent, its helpers and theirs know who else is at work and on what, and can write to each other: a finding, a decision, a doubt. It is read before the next step, and an agent can wait for the answer while others use its place. If somebody ends without having read a word, whoever wrote it is told. You see every word in the chat. Agents that are to judge alone, such as the reviewer, hear nothing.
+- **Agents talk to each other while they work.** The main agent, its helpers and theirs know who else is at work and on what, and can write to each other: a finding, a decision, a doubt. It is read before the next step, and an agent can wait for the answer while others use its place. If somebody ends without having read a word, whoever wrote it is told. On a question they share, each can write down its own view first; Meccha hands the views out only when all are there. You see every word in the chat. Agents that are to judge alone, such as the reviewer, hear nothing.
 
 ## v0.25.0 (2026-12-31)
 

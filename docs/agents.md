@@ -23,6 +23,7 @@ The main agent, its helpers and theirs are one team while they work. Each is tol
 - **Nothing is lost.** If the reader ends without having read it, whoever wrote it is told; if that one has ended too, the agent that started the reader is.
 - **Whoever waits gets its turn back.** The main agent that waits for a helper goes on when a word comes, and the helper keeps working. A helper that waits for a helper of its own reads when that one has ended.
 - **Waiting for an answer** (`answer`) lends the agent's slot to others. It ends with the answer, when the one that was asked ends, waits for helpers itself or gives no sign for ten minutes, and when you write.
+- **First views** (`first`): agents that share a question each write down what they think before they know what the others do. Meccha holds the views back until all are there and then hands them out together. One that has ended, or stands still, is not waited for; the others are told whose view is missing.
 - **A word from an agent is not yours.** It is marked as an agent's, allows nothing, and is not remembered as something you said.
 - **Agents that judge alone hear nothing:** the reviewer of finished work, auditors, and agents that work on the same task side by side to be compared.
 

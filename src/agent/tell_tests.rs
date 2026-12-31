@@ -218,6 +218,33 @@ async fn what_a_helper_did_not_read_comes_back() {
     assert!(results.iter().any(|r| r.contains("h1 «count» has ended") && r.contains("resume=\"")), "{results:#?}");
 }
 
+/// Two that share a question: each writes down what it thinks, and reads the
+/// other's only then.
+#[tokio::test]
+async fn first_views_are_exchanged_when_both_are_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![]).await;
+    let seen = route(&server, vec![
+        ("HELPER WORK", vec![
+            tool("Tell", json!({"to": "main", "text": "I think it is the PUMP.", "first": true, "answer": true})),
+            text("The pump: it runs three hours before."),
+        ].into()),
+        ("ROOT WORK", vec![
+            tool("Agent", json!({"description": "same question", "subagent_type": "general-purpose", "prompt": "HELPER WORK: which machine?", "run_in_background": true})),
+            tool("Tell", json!({"to": "h1", "text": "I think it is the OVEN.", "first": true, "answer": true})),
+            text("It is the pump."),
+            text("It is the pump."),
+        ].into()),
+    ]);
+    let mut agent = agent_in(dir.path(), &server.url);
+    in_time(&mut agent, "ROOT WORK", &None).await;
+    let (root, helper) = (asked(&seen, "ROOT WORK"), asked(&seen, "HELPER WORK"));
+    let said = |body: &Value| body["messages"].to_string();
+    assert!(!said(&root[1]).contains("is the PUMP") && said(&root[2]).contains("is the PUMP"), "{}", said(&root[2]));
+    assert!(!said(&helper[0]).contains("is the OVEN") && said(&helper[1]).contains("is the OVEN"), "{}", said(&helper[1]));
+    assert_eq!(given(&agent, "is the PUMP"), 1);
+}
+
 /// Whoever is to judge alone is not in the team, and one that has nobody to
 /// send is not offered the tool.
 #[tokio::test]
