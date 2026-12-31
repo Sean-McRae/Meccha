@@ -160,6 +160,35 @@ async fn a_word_is_read_once_whenever_it_comes() {
     in_time(&mut agent, "STILL MORE", &None).await;
     assert_eq!(given(&agent, "into the summary"), 1);
 
+    // In the middle of it: the summary is being written when the word comes.
+    let event = |v: Value| format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap()).into_bytes();
+    let pieces = vec![
+        event(json!({"type": "message_start", "message": {"model": "mock", "usage": {"input_tokens": 10}}})),
+        event(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})),
+        event(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "## Goal\nThe work goes on."}})),
+        event(json!({"type": "content_block_stop", "index": 0})),
+        event(json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}})),
+        event(json!({"type": "message_stop"})),
+    ];
+    *server.summary.lock().unwrap() = Reply::Chunks { content_type: Some("text/event-stream".into()), pieces, gap: Duration::from_millis(200) };
+    let before = server.summaries.load(Ordering::SeqCst);
+    let over = std::sync::atomic::AtomicBool::new(false);
+    let shorten = async {
+        let _ = agent.compact_internal("auto", &None, true).await;
+        over.store(true, Ordering::SeqCst);
+    };
+    let write = async {
+        while server.summaries.load(Ordering::SeqCst) == before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!writes("into the middle").await.is_error);
+        assert!(!over.load(Ordering::SeqCst), "it came while the summary was written");
+    };
+    tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(shorten, write) }).await.expect("a summary is asked for");
+    in_time(&mut agent, "AFTER IT", &None).await;
+    in_time(&mut agent, "AND ON", &None).await;
+    assert_eq!(given(&agent, "into the middle"), 1);
+
     // Its turn is over, and nobody rings for what nobody will read.
     drop(at);
     assert!(!crate::tools::registry::has_notices(&main));
