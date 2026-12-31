@@ -450,13 +450,13 @@ async fn memory_subcommand(agent: &mut Agent, line: &str, args: &str, verbose: b
             }
             out_memory_text(&memory::tool::accept(&agent.tool_context(), &|path| chosen.iter().any(|c| c == path)), color);
         }
-        "credit" => match memory::credit::report(&cwd, &memory::credit::project_skills(&cwd)) {
+        "credit" => match memory::credit::report(&cwd, &memory::credit::skills(&agent.runtime.config_dir, &cwd)) {
             Some(text) => {
                 out_memory_text(&text, color);
                 write_out("\n");
                 out_note(memory::credit::COARSE, color);
-                let entries = memory::credit::entries(&cwd, &memory::credit::project_skills(&cwd));
-                let facts: Vec<Value> = entries.iter().map(|e| json!({"id": e.id, "text": e.name, "from": e.source, "path": e.path, "record": e.tally.line(), "remove": e.tally.suggests_removal()})).collect();
+                let entries = memory::credit::entries(&cwd, &memory::credit::skills(&agent.runtime.config_dir, &cwd));
+                let facts: Vec<Value> = entries.iter().map(|e| json!({"id": e.id, "text": e.name, "from": e.source, "path": e.path, "record": e.tally.line(), "everywhere": e.everywhere, "remove": e.suggests_removal()})).collect();
                 page::data("memory_credit", json!({"entries": facts}));
             }
             None => out_note("No lessons, skills or notes in this project yet · # <lesson> remembers one thing", color),

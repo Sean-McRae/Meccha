@@ -783,9 +783,13 @@ pub fn collect(config_dir: &Path, folders: &[Folder]) -> Vec<Entry> {
             }
             out.append(&mut entries);
         }
-        if let Some(path) = &folder.path {
-            out.extend(learned_skills(folder, path));
-        }
+        let shared = credit::shared_skills(config_dir);
+        out.extend(match &folder.path {
+            // In the home folder the two are one.
+            Some(path) => learned_skills(folder, credit::project_skills(path).into_iter().filter(|s| !shared.iter().any(|o| o.path == s.path)).collect()),
+            None if folder.key.is_empty() => learned_skills(folder, shared),
+            None => Vec::new(),
+        });
     }
     said_twice(&mut out);
     disagree(&mut out);
@@ -813,18 +817,28 @@ fn worked(reader: &mut Reader<'_>, config_dir: &Path) {
     }
 }
 
-/// Skills Meccha learned in a folder; written by hand they are no memory.
-fn learned_skills(folder: &Folder, path: &Path) -> Vec<Entry> {
-    credit::project_skills(path)
+/// Skills Meccha learned: those that say what they are derived from, and those
+/// an agent wrote. Written by hand they are no memory.
+fn learned_skills(folder: &Folder, skills: Vec<credit::SkillFile>) -> Vec<Entry> {
+    skills
         .into_iter()
-        .filter_map(|(skill, file)| {
+        .filter_map(|credit::SkillFile { everywhere, name: skill, path: file }| {
             let text = super::read(&file)?;
             let (fields, body) = notes::parse_frontmatter(&text);
             let (refs, sources) = evidence(&notes::parse_list(&field(&fields, "derived_from")));
-            if refs.is_empty() {
+            let made = crate::skill_record::made(&file);
+            if refs.is_empty() && made.is_none() {
                 return None;
             }
-            let store = path.join(".meccha/skills");
+            let declared = Trust::parse(&field(&fields, "trust"));
+            let trusted = match &made {
+                Some(made) if made.web || declared == Some(Trust::Untrusted) => Trust::Untrusted,
+                Some(_) => Trust::Trusted,
+                None => declared.unwrap_or_default(),
+            };
+            let (session, at) = made.as_ref().map(|m| m.learned()).unwrap_or_default();
+            let aside = folder.path.as_ref().is_some_and(|cwd| crate::skill_record::set_aside(cwd, &file));
+            let store = file.ancestors().nth(2).unwrap_or(&file).to_path_buf();
             let name = format!("skill:{skill}");
             Some(Entry {
                 id: id_of(&store, &name),
@@ -835,8 +849,12 @@ fn learned_skills(folder: &Folder, path: &Path) -> Vec<Entry> {
                 name,
                 store,
                 file,
+                everywhere,
                 folder: folder.key.clone(),
-                trust: trust(Trust::parse(&field(&fields, "trust")).unwrap_or_default()),
+                trust: trust(trusted),
+                created: made.as_ref().map(|m| m.since.clone()).unwrap_or_default(),
+                learned: (!session.is_empty()).then(|| Learned { session: session.to_string(), at: at.to_string(), event: String::new() }),
+                doubtful: if aside { "checks went better without it here, so it is not offered here".into() } else { String::new() },
                 refs,
                 sources,
                 ..Entry::default()
