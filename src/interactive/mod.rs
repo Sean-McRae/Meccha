@@ -789,6 +789,8 @@ impl Repl {
             Next::Line { id, line } => {
                 let command = live::command_begins(id);
                 let quit = self.submit(&line, false).await;
+                // Whoever asks after the command's end is told of what it left.
+                live::state::watch(&self.agent);
                 command.end();
                 quit
             }

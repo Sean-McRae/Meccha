@@ -702,7 +702,7 @@ fn two_helpers_ask_at_once_and_each_hears_its_own_answer() {
         tools(&[call("one"), call("two")])
     });
     let folders = folders(&url);
-    let mut live = Live::start(&folders, &["--max-parallel-agents", "4", "--allowed-tools", "Agent"]);
+    let mut live = Live::start(&folders, &["--max-parallel-agents", "4", "--allowed-tools", "Agent(general-purpose)"]);
     live.user("m1", "Lead them");
     let asks = [live.of("ask"), live.of("ask")];
     let of = |name: &str| asks.iter().find(|ask| ask["input"]["command"] == format!("git init {name}")).unwrap_or_else(|| panic!("{asks:?}")).clone();
