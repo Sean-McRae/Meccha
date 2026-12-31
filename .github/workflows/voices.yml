@@ -1,0 +1,79 @@
+# Two trials: how fast the English voice speaks in a program built for every
+# processor, and what is left of a person's words while the loudspeaker plays.
+name: Voices
+
+on:
+  push:
+    branches: ["try/**"]
+    paths:
+      - "scripts/voices/**"
+      - ".github/workflows/voices.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: voices-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  PYTHONUTF8: "1"
+
+jobs:
+  english:
+    name: English voice, ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux, os: ubuntu-24.04 }
+          - { name: Windows, os: windows-latest }
+          - { name: macOS Intel, os: macos-26-intel }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - name: Built for every processor
+        run: |
+          { echo "### ${{ matrix.name }}, for every processor"; echo; cargo run -q --release --manifest-path scripts/voices/phonon/Cargo.toml; echo; } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Built for this one
+        env:
+          RUSTFLAGS: -C target-cpu=native
+        run: |
+          { echo "### ${{ matrix.name }}, for this processor"; echo; cargo run -q --release --manifest-path scripts/voices/phonon/Cargo.toml; echo; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  room:
+    name: Room
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - run: cargo build --release --manifest-path scripts/voices/room/Cargo.toml
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+      - name: The sounds
+        run: |
+          for one in "person pokka-tts[cjk]==1.2.0" "own ptts==0.10.2" "film kokoro-onnx==0.7.0"; do
+            who=${one%% *}
+            python -m venv "$RUNNER_TEMP/$who"
+            "$RUNNER_TEMP/$who/bin/python" -m pip install -q numpy "${one#* }"
+            if [ $who = film ]; then
+              for file in kokoro-v1.0.int8.onnx voices-v1.0.bin; do
+                curl -sSfLO "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/$file"
+              done
+            fi
+            "$RUNNER_TEMP/$who/bin/python" scripts/voices/room/make.py $who sounds
+          done
+      - name: The room
+        run: scripts/voices/room/target/release/room-trial sounds | tee -a "$GITHUB_STEP_SUMMARY"
