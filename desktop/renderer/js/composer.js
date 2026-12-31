@@ -23,6 +23,7 @@ import { createEditor } from './composer/editor.js';
 import { createQueue } from './composer/queue.js';
 import { filesGiven, isLongPaste, missingMarks, withMarks, withoutMarks, withPastes } from './composer/words.js';
 import { openInTerminal } from './chat/own-terminal.js';
+import { createContextRing } from './composer/context-ring.js';
 import { modeChip, modelChip, nextMode } from './composer/pickers.js';
 import { autonomyChip } from './autonomy.js';
 import { openEarlier } from './composer/earlier.js';
@@ -307,7 +308,7 @@ export function installComposer() {
   const queue = createQueue({ edit: (text, attachments) => fillComposer(text, attachments.length || files.list().length ? attachments : null) });
   const buttons = sendButtons();
   const attach = h('button.icon-btn', { type: 'button', dataset: { tip: 'Attach files or pictures', tipSide: 'top' }, onclick: () => runAction('composer.attach') }, icon('paperclip'));
-  const tools = h('div.composer-tools', attach, mode.el, autonomy.el, h('span.grow'), editor.button, model.el, mic.el, ...buttons.nodes);
+  const tools = h('div.composer-tools', attach, mode.el, autonomy.el, h('span.grow'), editor.button, createContextRing().el, model.el, mic.el, ...buttons.nodes);
   // What the first sign makes of the line: a command, the shell, a lesson.
   const lineMark = h('span.line-mark');
   const lineText = h('span.line-text.truncate');

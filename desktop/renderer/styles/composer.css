@@ -566,7 +566,7 @@
 
 /* The icon alone still says it: its tip and its colour stay. */
 @container (max-width: 450px) {
-  .composer-tools :is(.mode-chip, .autonomy-chip) > span {
+  .composer-tools :is(.mode-chip, .autonomy-chip, .context-ring) > span {
     display: none;
   }
 }
@@ -1381,4 +1381,192 @@ textarea.paste-text {
   font-size: var(--code-size);
   line-height: 1.6;
   resize: none;
+}
+
+/* ── How full the model's window is ───────────────────────────────────── */
+
+.context {
+  flex: none;
+}
+
+.context-ring {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: var(--control);
+  padding: 0 7px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+
+.context-ring:hover,
+.context-ring[aria-expanded='true'] {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.context-ring:active {
+  background: var(--press);
+}
+
+.context-ring[data-level='near'] {
+  color: var(--warn);
+}
+
+.context-ring[data-level='full'] {
+  color: var(--danger);
+}
+
+.ring {
+  width: 16px;
+  height: 16px;
+  transform: rotate(-90deg);
+}
+
+.ring circle {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.4;
+}
+
+.ring-track {
+  opacity: 0.24;
+}
+
+.ring-fill {
+  transition: stroke-dasharray var(--t-slow) var(--ease);
+}
+
+.context-card {
+  position: fixed;
+  inset: auto;
+  width: min(360px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  margin: 0;
+  padding: 14px 16px 12px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--overlay);
+  color: var(--text);
+  box-shadow: var(--shadow-3);
+  font-size: var(--fs-small);
+}
+
+.context-card:popover-open {
+  animation: pop-in var(--t-base) var(--ease-out);
+}
+
+.context-total {
+  display: flex;
+  justify-content: space-between;
+  font-size: var(--fs-ui);
+}
+
+.context-total strong {
+  font-weight: 600;
+}
+
+.context-gauge {
+  position: relative;
+  margin: 10px 0 12px;
+}
+
+.context-bar {
+  display: flex;
+  gap: 1px;
+  height: 10px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--press);
+}
+
+.context-bar > span {
+  flex: none;
+  min-width: 1px;
+}
+
+/* Where the older part is summed up */
+.context-mark {
+  position: absolute;
+  top: -4px;
+  bottom: -4px;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--text);
+  box-shadow: 0 0 0 1.5px var(--overlay);
+}
+
+.context-card [data-part='messages'] { background: var(--part-talk); }
+.context-card [data-part='tool_results'] { background: var(--part-found); }
+.context-card [data-part='pictures'] { background: var(--part-picture); }
+.context-card [data-part='memory'] { background: var(--part-memory); }
+.context-card [data-part='tools'] { background: var(--part-tool); }
+.context-card [data-part='servers'] { background: var(--part-server); }
+.context-card [data-part='skills'] { background: var(--part-skill); }
+.context-card [data-part='own'] { background: var(--part-own); }
+.context-card [data-part='other'] { background: var(--part-other); }
+.context-card [data-part='free'] { background: var(--press); }
+
+.context-card [data-part='answer'] {
+  background: repeating-linear-gradient(135deg, var(--line-control) 0 1.5px, transparent 1.5px 4px);
+}
+
+.context-parts {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0 0 10px;
+  padding: 0;
+  list-style: none;
+}
+
+.context-parts li {
+  display: grid;
+  grid-template-columns: 9px 1fr auto 52px;
+  align-items: center;
+  gap: 9px;
+}
+
+.context-parts i {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+}
+
+.context-parts em {
+  margin-left: 6px;
+  color: var(--text-3);
+  font-style: normal;
+}
+
+.context-parts .tnum {
+  text-align: right;
+}
+
+.context-parts .tnum:last-child {
+  color: var(--text-2);
+}
+
+.context-say {
+  color: var(--text-2);
+  line-height: 1.5;
+}
+
+.context-say + .context-say {
+  margin-top: 4px;
+}
+
+.context-about {
+  color: var(--text-3);
+}
+
+.context-foot {
+  display: flex;
+  gap: 6px;
+  margin-top: 12px;
 }

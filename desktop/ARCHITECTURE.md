@@ -216,6 +216,14 @@ wants and changes one with `put(one, label)`. The Computer page takes the
 settings `own-cursor` (on, off) and `shared-mouse` (ask me, when I am idle,
 never) of the section Computer, and says so when the program has neither.
 
+## How full the window is (`composer/context-ring.js`)
+
+The ring at the message box shows `state.context`: `used` and `window`, and with
+a newer program `parts` (`[{ name, tokens, count }]`, each token in one part),
+`compacts_at`, `answer` and `compacted` (`{ times, last }`). `contextFacts(chat)` in
+`activity.js` makes rows of it; what is missing is left out. The last one is kept
+as `chat.context`, for a chat that is opened again before its session runs.
+
 ## Full autonomy (`autonomy.js`)
 
 Meccha works in programs and in the browser without asking; files and commands

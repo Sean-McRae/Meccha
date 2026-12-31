@@ -59,7 +59,7 @@ const MODES = ['default', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions']
 function open(opts) {
   if (chats.has(opts.chat)) return chats.get(opts.chat);
   runs += 1;
-  const c = { run: runs, turn: null, waiting: [], asks: new Map(), session: opts.sessionId || 'mock-0001', state: { mode: opts.mode, modes: MODES, model: opts.model || 'sonata-large', effort: opts.effort || null, autonomy: opts.autonomy || everywhere, context: { used: 18400, window: 200000 }, todos: [], tasks: [], agents: [], mission: null, trust: scene.trust || 'trusted' } };
+  const c = { run: runs, turn: null, waiting: [], asks: new Map(), session: opts.sessionId || 'mock-0001', state: { mode: opts.mode, modes: MODES, model: opts.model || 'sonata-large', effort: opts.effort || null, autonomy: opts.autonomy || everywhere, context: scene.context || { used: 18400, window: 200000, compacts_at: 160000 }, todos: [], tasks: [], agents: [], mission: null, trust: scene.trust || 'trusted' } };
   chats.set(opts.chat, c);
   setTimeout(() => say(opts.chat, { type: 'ready', protocol: 1, version: '0.23.0', session_id: c.session }, { type: 'state', ...c.state }), 0);
   return c;

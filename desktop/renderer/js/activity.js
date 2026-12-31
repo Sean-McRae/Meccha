@@ -622,6 +622,50 @@ export function contextOf(live) {
   return { used: c.used, window: c.window, share: Math.min(1, c.used / c.window) };
 }
 
+// What fills the window, in the order of the bar.
+const PARTS = [
+  ['messages', 'Messages'],
+  ['tool_results', 'What its steps found', 'result', 'results'],
+  ['pictures', 'Pictures', 'picture', 'pictures'],
+  ['memory', 'Memory', 'note', 'notes'],
+  ['tools', 'Tools', 'tool', 'tools'],
+  ['servers', 'Tools of connected servers', 'tool', 'tools'],
+  ['skills', 'Skills and plugins', 'skill', 'skills'],
+  ['own', 'Meccha’s own instructions'],
+];
+const size = (v) => (Number.isFinite(v) && v > 0 ? v : 0);
+
+/**
+ * All that is known of the window of a chat: { used, window, share, level,
+ * parts, rows: [{ name, label, tokens, count }], at (where the older part is
+ * summed up), left, times, last, old }, or null. `old`: no session runs that
+ * would say it is so now.
+ */
+export function contextFacts(chat) {
+  const now = chat && contextOf(chat.live);
+  const all = now || contextOf({ context: chat && chat.context });
+  if (!all) return null;
+  const c = now ? chat.live.context : chat.context;
+  const told = (Array.isArray(c.parts) ? c.parts : []).filter((p) => p && size(p.tokens));
+  const named = [...PARTS.map(([name]) => told.find((p) => p.name === name)).filter(Boolean), ...told.filter((p) => !PARTS.some(([name]) => name === p.name))];
+  const rows = named.map((p) => {
+    const [, label, one, many] = PARTS.find(([name]) => name === p.name) || ['', oneLine(p.name).replace(/_/g, ' ') || 'Something else'];
+    return { name: PARTS.some(([name]) => name === p.name) ? p.name : 'other', label, tokens: p.tokens, count: one && size(p.count) ? `${p.count.toLocaleString('en')} ${p.count === 1 ? one : many}` : '' };
+  });
+  const answer = size(c.answer);
+  const rest = all.used - rows.reduce((sum, r) => sum + r.tokens, 0);
+  // What the parts leave open is said, not spread over them.
+  if (rows.length && rest > all.window * 0.005) rows.push({ name: 'other', label: 'Not told apart', tokens: rest, count: '' });
+  if (!rows.length && all.used) rows.push({ name: 'messages', label: 'In use', tokens: all.used, count: '' });
+  const free = all.window - Math.max(all.used, rows.reduce((sum, r) => sum + r.tokens, 0)) - answer;
+  if (free > 0) rows.push({ name: 'free', label: 'Free', tokens: free, count: '' });
+  if (answer) rows.push({ name: 'answer', label: 'Kept free for the answer', tokens: answer, count: '' });
+  const at = size(c.compacts_at) <= all.window ? size(c.compacts_at) : 0;
+  const { times = 0, last = null } = c.compacted || {};
+  const full = all.used / (at || all.window);
+  return { ...all, level: all.share >= 0.95 || full >= 1 ? 'full' : full >= 0.85 ? 'near' : 'calm', parts: named.length > 0, rows, at, left: at ? at - all.used : 0, times: size(times), last: (typeof last === 'number' ? (last < 1e12 ? last * 1000 : last) : Date.parse(last)) || null, old: !now };
+}
+
 /** 950 → '950', 12400 → '12k', 1250000 → '1.3M' */
 export function tokens(n) {
   if (!(n >= 1000)) return String(Math.round(n || 0));
