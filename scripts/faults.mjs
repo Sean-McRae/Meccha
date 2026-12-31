@@ -36,7 +36,7 @@ const faults = [
   ["crates", desk + "order.rs", "self.cut || self.joined", "self.joined", "meccha-desk", "what_comes_out_from_behind_comes_no_nearer"],
   ["crates", desk + "order.rs", "o.size.join(true);", "", "meccha-desk", "two_that_touch_have_no_size_of_their_own"],
   ["crates", desk + "order.rs", "if w.named.iter().any(|n| n.must && n.seen.is_none()) {", "if false {", "meccha-desk", "the_code_waits_for_what_it_names"],
-  ["crates", desk + "hands/play.rs", "if let Some(n) = nodes.iter().find(|n| ordinary(n)", "if let Some(n) = nodes.iter().take(0).find(|n| ordinary(n)", "meccha-desk", "a_button_that_comes_up_under_the_aim_is_not_pressed"],
+  ["crates", desk + "hands/play.rs", "nodes.iter().find(|n| ordinary(n) && n.rect.holds(dx, dy))", "nodes.iter().take(0).find(|n| ordinary(n) && n.rect.holds(dx, dy))", "meccha-desk", "a_button_that_comes_up_under_the_aim_is_not_pressed"],
   ["crates", desk + "hands/play.rs", "match aimed {", "match Ok::<_, String>((x, y)).or(aimed) {", "meccha-desk", "a_button_that_comes_up_under_the_aim_is_not_pressed"],
   ["crates", desk + "order.rs", "if matches!(age, Age::Strange) {", "if false {", "meccha-desk", "a_click_goes_only_to_what_it_aims_at"],
   ["crates", desk + "order.rs", "w.before.front().map(|b| &b.1)", "w.before.back().map(|b| &b.1)", "meccha-desk", "a_click_goes_only_to_what_it_aims_at"],
