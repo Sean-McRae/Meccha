@@ -2,6 +2,11 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+- **Full autonomy for work in programs and the browser.** Switched on by you in `/config`, in the app or with `--autonomy full`, Meccha works there to the end without one question, sending, deleting, sharing and buying included, and uses your mouse in a pause of yours where nothing else works. Commands and files keep the mode you chose. The answer ends with what was done, what is left for you and what it decided; the audit log has each act.
+- **With bypass permissions nothing waits for an answer any more.** What Meccha would have asked it decides, and says so.
+
 ## v0.24.0 (2026-12-31)
 
 ### Desktop
