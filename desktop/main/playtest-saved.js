@@ -179,14 +179,22 @@ async function saved({ win, js, call, get, until, shot, check, wait, project, mo
     check('and it goes on here with all of it', (await until(`last.done && !last.error && m.replyText().includes('HELLO-OK')`, 15000)) && heard().includes('HANGS-END'), heard().slice(-600));
 
     // Killed hard in the middle of a reply there: nobody is held up, and nothing of it is lost.
+    const had = await get('chat.messages.length');
     const there2 = spawn(cli.binaryToStart(), ['-p', 'PLAY: hangs', '--resume', cut, '--cwd', project()], { env: cli.childEnv(), stdio: 'ignore', windowsHide: true });
     await until(line, 8000);
     await wait(1500);
     there2.kill('SIGKILL');
-    check('killed there, the line goes and the reply offers to go on', await until(`!${line} && ${buttons}.join() === 'Continue' && m.replyText().includes('HANGS-START')`, 8000), await js(`document.querySelector('.transcript-column').innerText.slice(-600)`));
+    const cutOff = await until(`!${line} && ${buttons}.join() === 'Continue' && chat.messages.length === ${had + 2} && m.replyText().includes('HANGS-START')`, 8000);
+    check('killed there, the line goes and the reply offers to go on', cutOff, [await js(line), await get('chat.messages.length'), await js(`document.querySelector('.transcript-column').innerText.slice(-600)`)]);
     await shot('saved-6-killed');
     await press(`document.querySelector('.reply-stopped button')`);
-    check('and it goes on here with what was said until then', (await until(`last.done && !last.error && !last.stopped`, 15000)) && model.requests[model.requests.length - 1].all.includes('HANGS-START'), await get('last'));
+    // Continue is a message of its own; of the two endings of `hangs` only this one never came.
+    const wentOn = await until(`chat.messages.length === ${had + 4} && last.done && !last.error && !last.stopped`, 15000);
+    const sent = model.requests[model.requests.length - 1].all;
+    check('and it goes on here with what was said until then', cutOff && wentOn && sent.split('HANGS-START').length === 3 && sent.split('HANGS-END').length === 2, [await get('chat.messages.length'), await get('last'), sent.slice(-900)]);
+    // A short one, over before the window looked again.
+    const short = await cli.runCli(['-p', 'PLAY: hello right after', '--resume', cut, '--cwd', project()], 40000);
+    check('a short turn elsewhere right after a reply here comes too', short.ok && (await until(`chat.messages.length === ${had + 6} && ${page}.includes('hello right after')`, 8000)), await get('chat.messages.length'));
   }
 
   // Taken off the list: the chats stay findable.

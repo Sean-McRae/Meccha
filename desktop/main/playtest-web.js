@@ -144,10 +144,10 @@ async function web({ win, js, call, get, until, shot, check, wait, project, numb
       await call('engine.send', 'PLAY: look it up');
       check('a search page is read in its own browser', await until(`last.done && !last.error && m.replyText().includes('LOOKED-UP: 3 places')`, 60000), [await get('last'), sites.turnedAway]);
       // The picture is made beside the work, so it may come after the reply.
-      check('and its picture stands small in the panel', await until(`document.querySelector('${card} .web-bar .pic:not([hidden]) img').naturalWidth > 0`, 15000), await get('last'));
+      check('and its picture stands small in the panel', await until(`(document.querySelector('${card} .web-bar .pic:not([hidden]) img') || {}).naturalWidth > 0`, 15000), await get('last'));
       await both('web-7-search-page');
       await click(`${card} .web-bar .pic`);
-      check('and large after a click', await until(`document.querySelector('.large-sheet:not([hidden]) img').naturalWidth > 600`, 5000), await text('dialog'));
+      check('and large after a click', await until(`(document.querySelector('.large-sheet:not([hidden]) img') || {}).naturalWidth > 600`, 5000), await text('dialog'));
       await wait(400);
       await shot('web-8-search-page-large');
       win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });

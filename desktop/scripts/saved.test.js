@@ -72,3 +72,25 @@ test('a reply the window went away from, and one read while it was written, are 
   const early = messagesFromCli({ messages: [asks('go', 0.1), says(`a long\n\n${CUT}`, 1)] });
   assert.deepEqual(read(joinWhole(early, all).messages), ['you: go', 'a long answer to the end']);
 });
+
+test('the window’s own reply is not read again; a turn from elsewhere is, also right after it', async () => {
+  const { isOwn, joinWhole, messagesFromCli } = await load();
+  const messages = [{ role: 'user', text: 'go', at: T }, { role: 'assistant', startedAt: T, endedAt: T + 2400, done: true, blocks: [{ type: 'text', text: 'All\n\ndone.' }] }];
+  // The program cuts the time to whole seconds.
+  const wrote = (seconds, count, last_reply, extra) => ({ updated_at: new Date(T + seconds * 1e3).toISOString(), message_count: count, last_reply, unfinished: false, ...extra });
+  const replied = { messages, updatedAt: T + 2400, seenCount: 2, seenFor: T - 60e3 };
+  assert.equal(isOwn(replied, wrote(2, 4, 'All done.')), true, 'its own reply, seen for the first time');
+  assert.equal(isOwn(replied, wrote(2, 6, 'All done.', { elsewhere: true })), false, 'somebody is at work there');
+  assert.equal(isOwn(replied, wrote(4, 6, null, { unfinished: true })), false, 'killed there, seconds after it');
+  assert.equal(isOwn(replied, wrote(2, 6, 'Short.')), false, 'a short one, over in the same second');
+  assert.equal(isOwn(replied, wrote(3, 6, 'All done.')), false, 'the same words, but later');
+  const seen = { ...replied, seenCount: 4, seenFor: replied.updatedAt };
+  assert.equal(isOwn(seen, wrote(2, 4, 'All done.')), true);
+  assert.equal(isOwn(seen, wrote(2, 6, 'All done.')), false, 'more messages and no reply here since');
+  // Read, both come to the screen.
+  const mine = [asks('go', 0), says('All\n\ndone.', 0.03)];
+  assert.deepEqual(read(joinWhole(messages, messagesFromCli({ messages: [...mine, asks('more', 0.05), says(`half\n\n${CUT}`, 0.08)] })).messages).slice(2), ['you: more', 'half stopped']);
+  assert.deepEqual(read(joinWhole(messages, messagesFromCli({ messages: [...mine, asks('more', 0.05), says('Short.', 0.06)] })).messages).slice(2), ['you: more', 'Short.']);
+  // Killed before a word was written: a reply that stopped, to try again.
+  assert.deepEqual(read(joinWhole(messages, messagesFromCli({ messages: [...mine, asks('more', 0.05)] })).messages).slice(2), ['you: more', ' stopped']);
+});
