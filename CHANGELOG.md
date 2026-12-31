@@ -11,6 +11,8 @@ All notable changes to Meccha, newest first.
 - **A look no longer holds up the program it looks at.** One question of Meccha's made a Windows program with very many small windows stand still, for more than a minute in one with a thousand rows. Every question is now measured alone against such a window, and none may hold it up for longer than a quarter of a second.
 - **A program that is busy no longer keeps Meccha waiting.** A look ends after a fraction of a second, whatever the program does. What it did not say in time is shown as it was, or on Windows as the system itself knows it, and the answer says so.
 - **A list that is shut is chosen from without opening it, also when it is long.** Its entries are read first, so that your keyboard is not needed for it, and an entry of another list is not taken for one of this one.
+- **A program that hangs holds Meccha up for seconds, not for a minute, on macOS.** Each of its controls was asked once more, one after the other, and each time the answer was waited for. That has an end now, and who is in front is asked with less patience and less often.
+- **What you type does not go into a menu that Meccha opens.** Where the entries of a menu could not be read while it was shut, it was opened on macOS while you typed. Now it stays shut, and the agent hears why and what else it can do.
 - **Known limits with very long lists**, to be mended next: finding something far below in a thousand rows can take about 20 to 40 s over several calls in Windows programs, and a look there takes up to about half a second. Where Meccha did not get to a control, it says so and has pressed nothing.
 
 ## v0.25.0 (2026-12-31)

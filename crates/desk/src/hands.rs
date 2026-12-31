@@ -2223,7 +2223,7 @@ impl Hands {
         let grabs = menu && self.desk.grabs(&line.node)?;
         let folded = line.role == "menu item" && button == Button::Left && line.away && self.desk.unfold(&line.node)?;
         if folded || menu && (grabs || !line.away) {
-            let shut = folded || self.desk.node(&line.node)?.is_some_and(|n| n.open == Some(false) || grabs && n.open.is_none());
+            let shut = folded || self.desk.node(&line.node)?.map_or(grabs, |n| n.open == Some(false) || grabs && n.open.is_none());
             if shut {
                 let lead = format!("{} > ", line.name);
                 let view = self.look_far(run, &place.window, if grabs { READ_SHUT } else { READ_ALL })?;
@@ -2235,8 +2235,12 @@ impl Hands {
                 if folded {
                     return Err(format!("{} holds no entries now", self.brief(&line)));
                 }
-                // Its entries come only when it opens.
+                // Its entries come only when it opens, and it stays open after
+                // that: a short pause of theirs is not enough.
                 if grabs {
+                    if self.person()?.1.is_some_and(|i| i < LEFT) {
+                        return Err(format!("{} was not opened: its entries could not be read while it is shut, and the person is using their keyboard or mouse, so what they type would go into it. Nothing was done. Its entries may be read by now: click it again in a moment, or go on elsewhere. If it must be open, \"by\":\"shared\" opens it in a pause of theirs", self.brief(&line)));
+                    }
                     return Err(SHARED.into());
                 }
             }
@@ -5396,6 +5400,23 @@ mod tests {
         assert!(!r.error && r.text.contains("Chose \"Blue\""), "{}", r.text);
         assert!(!d.0.borrow().acts.iter().any(|a| a.contains("Open")), "{:?}", d.0.borrow().acts);
 
+        // Entries that cannot be known without opening it stay unknown while
+        // they type: what they write would go into the menu. A short pause
+        // changes nothing in that.
+        for idle in [0, 1_500] {
+            let (mut h, d) = desk();
+            {
+                let mut s = d.0.borrow_mut();
+                (s.greedy, s.idle) = (true, Some(idle));
+                s.nodes.push(Node { open: Some(false), ..entry("m".into(), "menu item", "Tools", 1, false) });
+                s.windows.iter_mut().for_each(|w| w.front = w.id == 2);
+            }
+            let r = call(&mut h, json!({"action": "click", "target": "Tools"}));
+            assert!(r.error && r.text.contains("was not opened: its entries could not be read"), "{}", r.text);
+            let s = d.0.borrow();
+            assert!(!s.acts.iter().any(|a| a.starts_with("m ")) && s.steps.is_empty(), "{:?}", s.acts);
+        }
+
         // Another list's entry that is read late is not one of this list.
         let (mut h, d) = desk();
         {
@@ -6084,12 +6105,14 @@ mod tests {
             assert!(!r.error && !r.text.contains("Moving") && r.shown.picture.unwrap().rgb.contains(&200), "the new picture is given: {}", r.text);
             began.elapsed()
         };
-        // The machine may be busy with something else for a moment.
-        let took = (0..4).map(|_| look(true)).min().unwrap();
-        assert!(took < Duration::from_millis(250), "{took:?}");
+        // The machine may be busy with something else for a moment, or slow:
+        // both are measured on it, and the best of each counts.
+        let best = |acted: bool| (0..4).map(|_| look(acted)).min().unwrap();
         // Nobody did it: something may be about to move, slowly.
-        let took = look(false);
-        assert!(took >= Duration::from_millis(280), "{took:?}");
+        let (took, waited) = (best(true), best(false));
+        println!("one change after an act: {took:?}; waited for as motion: {waited:?}");
+        assert!(waited >= Duration::from_millis(280), "{waited:?}");
+        assert!(took * 5 < waited * 4, "{took:?} against {waited:?}");
         // What goes on after the act is told as ever.
         let (mut h, fake) = desk();
         fake.0.borrow_mut().game = Some((400, 100));

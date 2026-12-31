@@ -320,6 +320,8 @@ const KIDS: usize = 5_000;
 /// How long one question to a program may take, and while a window is read.
 const ANSWER: f32 = 3.0;
 const QUICK: f32 = 0.5;
+/// And who is in front: up to 0.9 s were seen where nothing hung.
+const FRONT: f32 = 1.2;
 
 const ASKED: &[&str] = &[
     "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXHelp", "AXIdentifier", "AXEnabled", "AXFocused", "AXSelected", "AXExpanded", "AXPosition", "AXSize", "AXChildren", "AXPlaceholderValue", "AXTitleUIElement",
@@ -410,9 +412,11 @@ pub struct Mac {
     sweeps: HashMap<u64, (u32, Sweep<Cf>)>,
     bars: HashMap<u32, Bar>,
     kids: HashMap<String, Vec<Cf>>,
-    /// When macOS last took long and did not say which program is in front.
+    /// macOS took long and did not say which program is in front: when it
+    /// is asked again.
     unsaid: Option<Instant>,
-    /// The program in front that last let itself be waited for, and when.
+    /// The program in front that last let itself be waited for, and when it
+    /// is asked again.
     slow: Option<(u32, Instant)>,
     /// Programs that did not say which windows they have, and when.
     mute: HashMap<u32, Instant>,
@@ -1107,26 +1111,29 @@ impl Mac {
     fn front(&mut self) -> (u32, Option<u64>) {
         let Some(all) = Cf::own(unsafe { AXUIElementCreateSystemWide() }) else { return (0, None) };
         // While the one in front hangs, macOS itself may wait for it: the
-        // uppermost window counts, until it is asked again.
-        if self.unsaid.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
+        // uppermost window counts, until it is asked again. That takes no
+        // more than a tenth of the time.
+        if self.unsaid.is_some_and(|again| Instant::now() < again) {
             return (0, None);
         }
         let began = Instant::now();
+        patient(FRONT);
         let app = attribute(&all, "AXFocusedApplication");
-        self.unsaid = (app.is_none() && began.elapsed() > Duration::from_millis(400)).then(Instant::now);
+        patient(ANSWER);
+        self.unsaid = (app.is_none() && began.elapsed() > Duration::from_millis(400)).then(|| Instant::now() + began.elapsed() * 10);
         let Some(app) = app else { return (0, None) };
         let mut pid = 0;
         unsafe { AXUIElementGetPid(app.0, &mut pid) };
         let pid = pid as u32;
         // One that hangs must not hold up every look at the desktop: of its
         // windows the upper one counts, until it is asked again.
-        if self.slow.is_some_and(|(p, at)| p == pid && at.elapsed() < Duration::from_secs(2)) {
+        if self.slow.is_some_and(|(p, again)| p == pid && Instant::now() < again) {
             return (pid, None);
         }
         unsafe { AXUIElementSetMessagingTimeout(app.0, 0.5) };
         let began = Instant::now();
         let window = attribute(&app, "AXFocusedWindow").as_ref().and_then(number_of);
-        self.slow = (window.is_none() && began.elapsed() > Duration::from_millis(400)).then(|| (pid, Instant::now()));
+        self.slow = (window.is_none() && began.elapsed() > Duration::from_millis(400)).then(|| (pid, Instant::now() + began.elapsed() * 10));
         (pid, window)
     }
 }
@@ -1539,8 +1546,13 @@ impl Desk for Mac {
 
     /// While a menu is open every key goes to it.
     fn grabs(&mut self, id: &str) -> Result<bool> {
+        let began = Instant::now();
         let kind = id.parse().ok().and_then(|id: u64| self.by_id.get(&id)).and_then(|e| attribute(e, "AXRole")).and_then(|r| r.text());
-        Ok(matches!(kind.as_deref(), Some("AXPopUpButton" | "AXMenuButton")))
+        // Not known is not no: what is pressed there would open later.
+        if kind.is_none() && began.elapsed() > Duration::from_millis(400) {
+            return Err("that program does not answer now, so nothing was done there. Look with screenshot, or try again in a moment".into());
+        }
+        Ok(matches!(kind.as_deref(), Some("AXPopUpButton" | "AXMenuButton" | "AXMenuBarItem")))
     }
 
     /// An event posted to a program is lost without a word when it does not
