@@ -98,8 +98,14 @@ fn nothing_stays_behind_when_it_is_killed() {
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok);
         assert!(lines.any(|l| l.contains("AT WORK")), "it did not begin");
         let heard = std::thread::spawn(move || lines.collect::<Vec<_>>());
-        std::thread::sleep(Duration::from_millis(if at == "holding" { 2_500 } else { 300 + round * 137 }));
-        let before = left();
+        std::thread::sleep(Duration::from_millis(300 + round * 137));
+        let mut before = left();
+        // It reads the desktop first, which takes long on a slow one.
+        let waited = Instant::now();
+        while at == "holding" && !before.iter().any(|l| l.contains("=down")) && waited.elapsed() < Duration::from_secs(15) {
+            std::thread::sleep(Duration::from_millis(50));
+            before = left();
+        }
         assert!(!cfg!(target_os = "linux") || !before.is_empty(), "it was not at work");
         seen |= at == "holding" && before.iter().any(|l| l.contains("=down"));
         // Kill -9: it gets no word in.
