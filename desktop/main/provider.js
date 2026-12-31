@@ -494,4 +494,14 @@ function installProvider({ changed = () => {} } = {}) {
   handle('config:open', openConfig);
 }
 
-module.exports = { installProvider, configDir, isConfigured, resolve, resolveDraft, guarded, draftConfig, get, set, test, models, modelsUrl, configFile };
+/** What a running session holds on to: another text means that it talks to the wrong place. */
+function connection() {
+  try {
+    const { protocol, baseUrl, auth, key } = resolve();
+    return JSON.stringify([protocol, baseUrl, auth, key]);
+  } catch {
+    return '';
+  }
+}
+
+module.exports = { connection, installProvider, configDir, isConfigured, resolve, resolveDraft, guarded, draftConfig, get, set, test, models, modelsUrl, configFile };

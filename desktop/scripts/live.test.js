@@ -230,6 +230,23 @@ test('after the folder is trusted a session starts anew, when it has nothing to 
   assert.strictEqual((await until(() => closed('trust')[0])).why, 'idle');
 });
 
+test('a connection changed by hand: the next message goes to the new one', async () => {
+  script = () => [{ text: 'ok' }];
+  const { run } = await say('changed', 'one');
+  await until(() => events('changed', 'result').length === 1);
+  const file = path.join(process.env.MECCHA_CONFIG_DIR, 'config.json');
+  const before = fs.readFileSync(file, 'utf8');
+  const config = JSON.parse(before);
+  config.provider.api_key = 'another-key';
+  fs.writeFileSync(file, JSON.stringify(config));
+  try {
+    assert.notStrictEqual((await say('changed', 'two')).run, run);
+    await until(() => events('changed', 'result').length === 2);
+  } finally {
+    fs.writeFileSync(file, before);
+  }
+});
+
 test('a terminal has the session alone, then gives it back', async () => {
   script = () => [{ text: 'word '.repeat(200), pace: 30 }];
   await say('drawer', 'go');
