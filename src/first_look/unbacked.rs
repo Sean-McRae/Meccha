@@ -199,8 +199,9 @@ pub struct Seen {
     /// Words and names of the person's files and of what ran here.
     theirs: HashSet<String>,
     their_names: HashSet<String>,
-    /// Words of what was opened on the web.
+    /// Words and numbers of what was opened on the web.
     opened: HashSet<String>,
+    opened_numbers: HashSet<u64>,
     /// A picture was seen since the person last wrote: numbers may stand in it.
     picture: bool,
     /// Calls since then.
@@ -229,6 +230,20 @@ impl Seen {
                 }
             }
         }
+    }
+
+    fn open(&mut self, text: &str) {
+        self.opened.extend(words_and_names(text));
+        self.opened_numbers.extend(numbers(text).into_iter().map(f64::to_bits));
+    }
+
+    /// Whether what was opened by now says it: looked up since it was written.
+    pub fn is_settled(&self, claim: &Claim) -> bool {
+        let of = numbers(&claim.said);
+        if of.is_empty() {
+            return words_and_names(&claim.said).iter().all(|w| self.opened.contains(w));
+        }
+        of.iter().all(|n| self.opened_numbers.contains(&n.to_bits()))
     }
 
     pub fn knows(&self, word: &str) -> bool {
@@ -278,7 +293,7 @@ impl Seen {
                     Block::Text { text } => {
                         self.read(text);
                         if super::moments::from_the_web(block) {
-                            self.opened.extend(words_and_names(text));
+                            self.open(text);
                         }
                     }
                     Block::Image { .. } => self.picture = true,
@@ -286,7 +301,7 @@ impl Seen {
                         self.read(content);
                         let from_web = self.calls.remove(tool_use_id).is_some_and(|name| WEB.contains(&name.as_str()));
                         if from_web {
-                            self.opened.extend(words_and_names(content));
+                            self.open(content);
                         } else {
                             self.theirs.extend(words(content));
                             self.their_names.extend(re!(r"\b\p{Lu}\p{Ll}{2,}\b").find_iter(content).map(|m| m.as_str().to_string()));
@@ -318,6 +333,9 @@ impl Seen {
 
     /// What a call would put into a file or a command.
     fn written(&self, name: &str, input: &Value) -> Vec<Claim> {
+        if matches!(name, "Browser" | "Computer") {
+            return self.unbacked(&typed(input), false).into_iter().map(|c| Claim { place: name.to_string(), ..c }).collect();
+        }
         if WEB.contains(&name) {
             return Vec::new();
         }
@@ -451,6 +469,27 @@ impl Seen {
         let own = words(&line.replace(said, " "));
         own.is_empty() || own.iter().filter(|w| self.theirs.contains(*w)).count() * 10 >= own.len() * 6 || capitals(line).iter().any(|c| self.their_names.contains(c))
     }
+}
+
+/// What a call types into a page or a window, also in its steps.
+pub fn typed(input: &Value) -> String {
+    fn walk(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Array(all) => all.iter().for_each(|v| match v.as_str() {
+                Some(line) => out.extend(line.strip_prefix("type ").map(str::to_string)),
+                None => walk(v, out),
+            }),
+            Value::Object(o) => {
+                out.extend(["text", "value"].iter().filter_map(|k| o.get(*k)?.as_str()).map(str::to_string));
+                out.extend(o.get("fields").and_then(Value::as_object).into_iter().flat_map(|f| f.values()).filter_map(Value::as_str).map(str::to_string));
+                ["steps", "actions", "params"].iter().filter_map(|k| o.get(*k)).for_each(|v| walk(v, out));
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(input, &mut out);
+    out.join("\n")
 }
 
 /// The words of a text in small letters, for asking whether it spoke of

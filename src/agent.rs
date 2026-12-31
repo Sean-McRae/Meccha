@@ -2656,11 +2656,6 @@ impl Agent {
             None => crate::scope::not_a_lookers(&self.tool_context(), name, &input).await,
             some => some,
         };
-        // What is sent cannot be taken back: from memory it does not go.
-        let refused = refused.or_else(|| {
-            let looks = crate::first_look::enabled(&self.runtime.app_config) && crate::first_look::may_search(&self.permissions);
-            looks.then(|| self.moments.lock().unwrap().before_sending(name, &input)).flatten()
-        });
         if let Some(refused) = refused {
             return PreparedCall {
                 id: id.to_string(),
@@ -2814,12 +2809,17 @@ impl Agent {
                 };
             }
         }
+        // What is sent cannot be taken back. Who is asked is told what in it
+        // nobody checked; where nobody is, the agent hears it once.
+        let checks = crate::first_look::enabled(&self.runtime.app_config) && crate::first_look::may_search(&self.permissions) && !allowed_once;
+        let acts = checks && self.permissions.waits_for_the_person(name, &placed).is_some();
+        let unasked = |agent: &Self| checks.then(|| agent.moments.lock().unwrap().before_sending(name, &input, acts)).flatten().map(ToolOutcome::err);
         match decision {
             Decision::Allow => PreparedCall {
                 id: id.to_string(),
                 name: name.to_string(),
+                pre_outcome: unasked(self),
                 input,
-                pre_outcome: None,
                 context: pre_context,
                 announced: false,
                 stops_turn: false,
@@ -2857,8 +2857,15 @@ impl Agent {
                 let mission_allows = |agent: &Self| plain && agent.mission_allows(name, &input);
                 if mission_allows(self) {
                     self.note_decided(name, &input, true);
-                    return call(None, input, pre_context);
+                    return call(unasked(self), input, pre_context);
                 }
+                let not_checked = checks.then(|| self.moments.lock().unwrap().for_the_person(name, &input, acts)).flatten();
+                // Not for the reviewer: it sees nothing the agent has read.
+                let told = match &not_checked {
+                    Some(open) if reason.ends_with("requires approval") => open.clone(),
+                    Some(open) => format!("{reason}; {open}"),
+                    None => reason.clone(),
+                };
                 let reach = if plain { self.reach_of(name, &input) } else { Reach::Once };
                 if !self.interactive && self.state.daemon.in_daemon() {
                     // The optional quarantined reviewer may release a
@@ -2870,10 +2877,10 @@ impl Agent {
                         return call(None, input, pre_context);
                     }
                     // Unattended daemon agent: hold it for the human.
-                    let text = self.hold_for_user(name, &input, &reason, reach).unwrap_or_else(|| {
+                    let text = self.hold_for_user(name, &input, &told, reach).unwrap_or_else(|| {
                         let mission = self.state.daemon.mission_id.lock().unwrap().clone();
                         let sources = self.state.security.sources();
-                        crate::daemon::held::hold_with_sources(&self.root_session_dir(), &self.session_id, mission.as_deref(), name, &input, &reason, &sources, reach, again::stood(&self.session_id, name, &input, &self.runtime.cwd))
+                        crate::daemon::held::hold_with_sources(&self.root_session_dir(), &self.session_id, mission.as_deref(), name, &input, &told, &sources, reach, again::stood(&self.session_id, name, &input, &self.runtime.cwd))
                     });
                     return call(Some(ToolOutcome::err(text)), input, pre_context);
                 }
@@ -2943,14 +2950,14 @@ impl Agent {
                 // the work: past the away limit it moves to the held queue.
                 let while_there = name != "ExitPlanMode" && self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live());
                 let asker = crate::ui::Asker { call: id, helper: subagent.map(|kind| (kind, self.session_id.as_str())) };
-                let choice = self.prompter.permission(crate::ui::PermissionAsk { asker, tool: name, input: &shown, reason: &reason, while_there }).await;
+                let choice = self.prompter.permission(crate::ui::PermissionAsk { asker, tool: name, input: &shown, reason: &told, while_there }).await;
                 event_tx(tx, AgentEvent::PromptActive(false));
                 if choice == PermissionChoice::Away {
                     let outcome = if mission_allows(self) {
                         self.note_decided(name, &input, true);
                         None
                     } else {
-                        let held = self.hold_for_user(name, &input, &reason, reach);
+                        let held = self.hold_for_user(name, &input, &told, reach);
                         Some(ToolOutcome::err(held.unwrap_or_else(|| crate::ui::denial_message(name, None))))
                     };
                     let mut prepared = call(outcome, input, pre_context);
@@ -3239,7 +3246,12 @@ impl Agent {
         self.state.mission.lock().unwrap().as_ref().filter(|m| m.is_live())?;
         // Why it waits is what it would do, not that a rule asks.
         let effect = self.effect_of(name, input);
-        let reason = effect.unwrap_or_else(|| reason.to_string());
+        let not_checked = reason.find(crate::first_look::moments::NOT_CHECKED).map(|at| &reason[at..]);
+        let reason = match (effect, not_checked) {
+            (Some(effect), Some(open)) => format!("{effect}; {open}"),
+            (Some(effect), None) => effect,
+            (None, _) => reason.to_string(),
+        };
         let root = self.root_session_dir();
         let already = self
             .state
@@ -3710,6 +3722,14 @@ impl Agent {
             self.push_harness_message(tx, format!("{GO_ON_OPEN}\n{text}\n</work_goes_on>"));
         }
         true
+    }
+
+    /// Until the person, or whoever leads this agent, has written something.
+    async fn wrote(&self) {
+        match if self.depth == 0 { crate::input::active_session() } else { None } {
+            Some(session) => session.wait_steer().await,
+            None => crate::agent_control::wait_steer(&self.session_id).await,
+        }
     }
 
     /// Wait for something, or until somebody has something to say to this
@@ -4505,6 +4525,8 @@ impl Agent {
         let lane = if self.depth == 0 { crate::models::Lane::Main } else { crate::models::Lane::Agent };
 
         let mut stopped = false;
+        // The person has the answer, and what it says is being checked.
+        let mut checking = false;
         loop {
             if turns >= max_turns {
                 subtype = "error_max_turns".to_string();
@@ -4535,7 +4557,7 @@ impl Agent {
             self.join_readings(tx);
             // Work that something the person writes comes into, between two
             // steps: answering them is not the end of it.
-            let mid_work = self.messages.last().is_some_and(|m| m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })));
+            let mid_work = checking || self.messages.last().is_some_and(|m| m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })));
             if self.inject_steered_messages(tx) {
                 came_between |= mid_work;
                 // What comes next is said to the person.
@@ -4785,8 +4807,11 @@ impl Agent {
             let response = {
                 let (over, way) = (self.state.clock.work_over(), standing.makes_way(self.with_person()));
                 let sent = tokio::task::yield_now();
-                tokio::pin!(ask, over, way, sent);
-                let mut measured = false;
+                // Nobody waits behind a check: what the person writes goes
+                // first, as long as nothing of it was said.
+                let wrote = async { if checking { self.wrote().await } else { std::future::pending().await } };
+                tokio::pin!(ask, over, way, sent, wrote);
+                let (mut measured, mut heard_them) = (false, false);
                 loop {
                     tokio::select! {
                         biased;
@@ -4795,6 +4820,12 @@ impl Agent {
                         _ = &mut over, if !time_up => break None,
                         // Asked again when the command is done.
                         _ = &mut way => break None,
+                        _ = &mut wrote, if !heard_them => {
+                            heard_them = true;
+                            if !standing.spoke.load(Ordering::SeqCst) {
+                                break None;
+                            }
+                        }
                         // Once the request is on its way.
                         _ = &mut sent, if !measured => {
                             measured = true;
@@ -5150,6 +5181,9 @@ impl Agent {
                 }
                 final_text = format!("{}{piece}", std::mem::take(&mut said));
                 if heard.take().is_some() {
+                    if std::mem::take(&mut checking) && crate::last_word::stands(&piece) {
+                        self.emit_tx(tx, AgentEvent::Checking("Checked: it rests on what you gave, or on a calculation".into()));
+                    }
                     final_text = so_far;
                 }
                 // Nor when it wrote a call down instead of making it.
@@ -5206,6 +5240,7 @@ impl Agent {
                     if let Some((shown, text)) = check {
                         self.emit_tx(tx, AgentEvent::Checking(shown));
                         self.push_harness_message(tx, text);
+                        checking = true;
                         heard = crate::last_word::Said::answer(std::mem::take(&mut final_text));
                         continue;
                     }

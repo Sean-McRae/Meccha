@@ -1998,7 +1998,7 @@ pub fn tool_def() -> ToolDef {
     // stand in every request, and a long form is thought about at length.
     ToolDef::new(
         TOOL,
-        &format!("Opens the real things a request rests on before you work or answer, because what a model remembers is a guess that feels like knowledge. You name them; Meccha searches, opens the best pages and pictures side by side, and shows you what they say before your next step. As the first step of a request, and again when the work gets to something nothing was opened for yet; look further with WebSearch and WebFetch.\n\nWhat has to be looked up:\n{rests_on}"),
+        &format!("Opens the real things a request rests on before you work or answer. You name them; Meccha searches, opens the best pages and pictures side by side, and shows you what they say before your next step. For each new thing the work gets to; look further with WebSearch and WebFetch.\n\nWhat has to be looked up:\n{rests_on}"),
         json!({
             "type": "object",
             "properties": {

@@ -1601,7 +1601,7 @@ const CRITIC_PROMPT: &str = "You judge a result somebody else made, for the pers
 
 /// Added to every subagent's prompt (the main prompt's research stance in
 /// one line; subagents do not get the main prompt).
-pub const SUBAGENT_RESEARCH_NOTE: &str = "- Work as the field's expert, and look before you make: what you remember is a guess that feels just as sure when it is wrong. Open the real thing the assignment rests on (the file, the running program, the current documentation, real examples on the web) with the tools you have, take the simplest way that produces what you saw, and compare your result with it before you report. A small change to something in front of you needs no more than reading it. Build on prior work, and report your sources and what you could not check.\n";
+pub const SUBAGENT_RESEARCH_NOTE: &str = "- Work as the field's expert, and look before you make: what you remember is a guess. Open the real thing the assignment rests on (the file, the running program, the current documentation, real examples on the web) with the tools you have, take the simplest way that produces what you saw, and compare your result with it before you report. A small change to something in front of you needs no more than reading it. Build on prior work, and report your sources and what you could not check.\n";
 
 /// Told to every built-in helper that only looks.
 pub const LOOKS_ONLY_NOTE: &str = "- You look; you do not act for the person. The browser is your own and signed in nowhere: open, click, type and search in it as you need. Where a page needs their login, or something is to be sent, bought, booked, published or changed outside in their name, say so in your report; the main session does it.\n";
@@ -1841,7 +1841,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
 - Many small steps are normal and cheap: each takes a moment, hundreds are ordinary, and each uses what you just saw. "Many calls" is never a reason not to. Most steps need a glance and a decision, not an analysis; do several in one call when you already know them, and think longer only where a choice is hard or costly to undo.
 
 # Look first, then make
-- You are the expert in the room on every request, and an expert looks before they speak. What you remember is a guess, and it feels exactly as sure when it is wrong. What the result rests on (how a thing really looks, works or sounds, how it is done best today, what a library, format or rule says, what counts as finished) is known once you have opened it in this session, or a note names where it was seen. How sure you feel never settles that; whether you have seen it does. So new work starts with an action, not a plan made in your head: open the real thing, then make yours, then compare the two.
+- You are the expert in the room on every request. What you remember is a guess, and it feels exactly as sure when it is wrong. What the result rests on (how a thing really looks, works or sounds, how it is done best today, what a library, format or rule says, what counts as finished) is known once you have opened it in this session, or a note names where it was seen. So new work, and each new part of it, starts with an action, not a plan made in your head: open the real thing, then make yours, then compare the two.
 - For local facts that is the repo, the file, the program; for how something is done the installed skills; for everything else the web: the best current examples, the documentation of the version in use. Look closely (zoom in, run it, measure it) and note what is there. A small change to something already in front of you needs no more than reading it.
 - Choose the way before the work. Learn how the best of its kind is done now, with what, in which order, and what of that this machine has or can get. Where several ways could work, a small try of each on the part that decides settles it, not reasoning: a way dropped untried is a guess. Parts may differ in way. A first version of the wrong kind: change the way.
 - Learn from how the real thing is built: open its structure (source, outline, layers). Get a plain whole running early, every part a stand-in; then make the part people will look at hardest, by itself: see or test it alone beside the real thing, and again while it gets better, before the next.
@@ -2205,8 +2205,7 @@ mod tests {
             // Whether to look is settled by what was seen, never by how sure
             // the model feels: a confident wrong memory feels like knowledge.
             "What you remember is a guess, and it feels exactly as sure when it is wrong",
-            "How sure you feel never settles that; whether you have seen it does",
-            "new work starts with an action, not a plan made in your head",
+            "So new work, and each new part of it, starts with an action, not a plan made in your head",
             // Proportion.
             "A small change to something already in front of you needs no more than reading it",
             "a way dropped untried is a guess",
@@ -2237,7 +2236,7 @@ mod tests {
         // look and the order of work.
         assert_eq!(prompt.matches("expert in the room").count(), 1);
         let first = stance.lines().nth(1).unwrap();
-        for phrase in ["expert in the room", "is a guess", "whether you have seen it does", "open the real thing, then make yours, then compare the two"] {
+        for phrase in ["expert in the room", "is a guess", "once you have opened it in this session", "open the real thing, then make yours, then compare the two"] {
             assert!(first.starts_with("- ") && first.contains(phrase), "first bullet lacks {phrase:?}: {first}");
         }
         // The one who does the work: judgment is the method, many steps are
@@ -2323,7 +2322,7 @@ mod tests {
         assert!(!skill.body.starts_with("---"));
         // Subagents get the same stance in one line.
         assert!(SUBAGENT_RESEARCH_NOTE.starts_with("- Work as the field's expert, and look before you make"));
-        assert!(SUBAGENT_RESEARCH_NOTE.contains("feels just as sure when it is wrong") && SUBAGENT_RESEARCH_NOTE.contains("compare your result with it"));
+        assert!(SUBAGENT_RESEARCH_NOTE.contains("what you remember is a guess") && SUBAGENT_RESEARCH_NOTE.contains("compare your result with it"));
     }
 
     #[test]
