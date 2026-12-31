@@ -44,6 +44,18 @@ module.exports = [
   clearing('memory-clear', { run: steps }),
   clearing('memory-clear-small', { size: '720x520', counted: { running: 1, left: LEFT }, run: steps }),
   clearing('memory-clear-left', { left: LEFT, async run({ shot, yes, wait }) { await yes(); await wait(400); await shot('1-works'); await wait(1900); await shot('2-left'); } }),
+  { name: 'memory-clear-found', state: base(), sessions, async run({ js, wait, type, shot }) {
+    for (const word of ['clear', 'purge', 'delete', 'forget', 'wipe', 'reset']) {
+      await js(`window.__meccha.runAction('palette.open'); 1`);
+      await wait(200);
+      await type(word);
+      await wait(250);
+      if (!await js(`[...document.querySelectorAll('dialog[open] [role=option]')].some((o) => o.textContent.includes('Clear memory'))`)) throw new Error(`"${word}" does not find it`);
+      if (word === 'purge') await shot();
+      await js(`document.querySelector('dialog[open]').close(); 1`);
+      await wait(200);
+    }
+  } },
   clearing('memory-clear-nothing', { counted: { long: { entries: 0, notes: 0, brains: 0, skills: 0 }, short: { entries: 0, chats: 0 }, chat: null, folders: 0 }, run: async ({ shot }) => shot() }),
   scene('memory-none', 0, async ({ shot }) => shot()),
   scene('memory-five', 5, async ({ shot }) => shot()),

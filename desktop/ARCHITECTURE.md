@@ -83,6 +83,7 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 | `view` | `{ chatId, msg, toolId, view }` | Meccha looked at the screen or a page; the picture is also in `tool.views` |
 | `web` | `{ chatId, msg, toolId }` | A search or a page went on; it is in `tool.web`, or in `msg.web` where no step asked for it |
 | `draft` | `{ chatId, text }` | put this in that chat's message box (a rewound prompt) |
+| `memory-cleared` | `all`, `long`, `short` or `chat` | memory was cleared, here or in another window or terminal: what shows memory reads it again |
 | `workspace` | path | another folder is current |
 | `aloud` | `aloud` (js/aloud.js) | reading aloud began, went on to a sentence, paused or ended |
 | `talk` | `talk` (js/talk.js) | voice mode began, went on or ended |
@@ -227,7 +228,9 @@ come from the program; the view invents no command). `stage.js` is the picture:
 camera, names, pointer and keys; `draw.js` paints it on the graphics card and
 `layout.js` (in a worker for many) finds the places. It draws only while something
 changes. `list.js` is the same as a table, `card.js` one entry, `fresh.js` what
-came by itself since yesterday. `scripts/memory-graph.js` is the stand-in for
+came by itself since yesterday. `clear.js` is the dialog "Clear memory" (action
+`memory.clear`) and `clear-words.js` what it says: the program counts, deletes
+and names what stays. `scripts/memory-graph.js` is the stand-in for
 pictures and tests; `meccha`'s own form is in docs/LIVE.md.
 
 ## Settings that come out of the program (`settings/session.js`)

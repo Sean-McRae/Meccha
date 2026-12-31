@@ -4,6 +4,9 @@
 // and 5,000 entries and the brain of a work, by mouse and by keys alone, in
 // both themes, and how quick it is on this computer's graphics.
 
+const fs = require('node:fs');
+const path = require('node:path');
+
 async function memory({ win, js, call, until, shot, check, wait, project, numbers }) {
   const view = 'window.__play';
   const shown = (expr) => js(`(() => { const v = ${view}; const el = document.getElementById('memory-view'); return ${expr}; })()`).catch(() => null);
@@ -251,6 +254,64 @@ async function memory({ win, js, call, until, shot, check, wait, project, number
   await js(`(async () => { const { emit } = await import('./js/bus.js'); const c = window.__meccha.currentChat(); for (const rev of [41, 42]) { c.live.brain = { id: 'odd-sums-1a2b', name: 'Sums of odd numbers', rev }; emit('live', c.id); } })(); 1`);
   check('what the agent adds appears', await holds('v.model?.nodes.some((n) => n.text === "It also holds for 0")'));
   await close();
+
+  // ── All of it gone, by keys alone, while the memory lies open ──
+  await answer('/memory play 300');
+  await open();
+  const dialog = (expr) => js(`(() => { const d = document.querySelector('dialog.clear-memory[open]'); return ${expr}; })()`);
+  const says = async (expr, ms = 5000) => { for (const end = Date.now() + ms; Date.now() < end; await wait(60)) if (await dialog(expr)) return true; return false; };
+  await js(`document.querySelector('.mem-search input').focus(); 1`);
+  await tabTo('Clear memory');
+  await key('Enter');
+  check('clearing the memory first says how much there is, and Cancel has the focus', await says('/2 brains and 2 skills/.test(d.textContent)') && (await focus()) === 'Cancel', [await focus(), await dialog('d && d.textContent')]);
+  await shot('memory-10-clear');
+  await key('Enter');
+  check('Enter alone clears nothing', (await dialog('!d')) && (await shown('v.model?.nodes.length > 100')));
+  await js(`window.__meccha.runAction('memory.clear'); 1`);
+  await says('/2 brains and 2 skills/.test(d.textContent)');
+  await key('Tab', ['shift']);
+  await tabTo('Clear everything');
+  await key('Enter');
+  check('then it is cleared, and the picture is empty at once', await holds('v.model?.nodes.length === 0 && !el.querySelector(".mem-empty").classList.contains("hidden")') && /Cleared: /.test(await said()), await said());
+  await press('Brains');
+  check('the brains too', await holds('/No work has a brain yet/.test(el.textContent)'));
+  await press('This chat');
+  check('and what this chat kept', await holds('v.model?.scope === "chat" && v.model.nodes.length === 0'));
+  await shot('memory-11-cleared');
+  await close();
 }
 
-module.exports = { memory };
+/** With the real program, in the folders of this run: something is remembered, all is cleared, nothing is left on the disk. */
+async function clearing({ js, call, until, shot, check, project }) {
+  const own = process.env.MECCHA_CONFIG_DIR || '';
+  // It deletes: never in anybody's own folder.
+  if (!/^meccha-playtest-/.test(path.basename(path.dirname(own)))) return void check('the memory is cleared in a folder of this run only', false, own);
+  const words = 'The ferry to Wrenhaven has a green funnel';
+  const holding = () => fs.readdirSync(own, { recursive: true, withFileTypes: true }).filter((f) => f.isFile()).map((f) => path.join(f.parentPath, f.name))
+    // The chat itself stays, and with it what was typed there.
+    .filter((f) => !/[\\/](sessions|projects)[\\/].*\.jsonl$/.test(f) && fs.readFileSync(f).includes(words)).map((f) => path.relative(own, f));
+  const line = (text) => js(`(async () => { const m = await import('./js/settings/session.js'); const r = await m.runLine(${JSON.stringify(text)}, { inChat: true }); return { ok: r.ok, markdown: r.markdown, data: r.data }; })()`);
+  await call('createChat');
+  await call('engine.send', 'PLAY: hello');
+  await until('m.idle()');
+  const kept = await line(`/memory add everywhere ${words}`);
+  const there = holding();
+  check('something is remembered on the disk', kept.ok && there.length > 0, [kept, there]);
+  await js(`window.__meccha.runAction('memory.clear'); 1`);
+  const dialog = (expr) => js(`(() => { const d = document.querySelector('dialog.clear-memory[open]'); return ${expr}; })()`);
+  const holds = async (expr) => { for (const end = Date.now() + 10000; Date.now() < end; await new Promise((r) => { setTimeout(r, 80); })) if (await dialog(expr)) return true; return false; };
+  check('the program counts it', await holds('!!d && !d.querySelector(".danger").disabled'), await dialog('d && d.textContent'));
+  await shot('25-clear-memory');
+  await js(`document.querySelector('dialog.clear-memory .danger').click(); 1`);
+  await holds('!d || !!d.querySelector("[role=alert]")');
+  check('all of it is cleared, and nothing says it could not be', await dialog('!d'), await dialog('d && d.textContent'));
+  check('it is in no file any more, old versions and lists for searching included', holding().length === 0, holding());
+  const undo = await line('/memory undo');
+  check('and undo does not bring it back', holding().length === 0, undo);
+  await js(`document.querySelector('dialog.clear-memory')?.closeWith(); 1`);
+  await call('engine.send', 'PLAY: hello');
+  await until('m.idle()');
+  check('the chat goes on', await until(`m.replyText().includes('HELLO-OK')`, 3000));
+}
+
+module.exports = { memory, clearing };
