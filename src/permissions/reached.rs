@@ -211,7 +211,7 @@ impl Rule {
     }
 
     /// The path patterns of this rule: as written, and where links lead.
-    fn path_patterns(&self, cwd: &Path) -> Vec<String> {
+    pub(super) fn path_patterns(&self, cwd: &Path) -> Vec<String> {
         let Some(spec) = self.specifier.as_deref() else { return Vec::new() };
         let spec = expand_tilde(spec).replace('\\', "/");
         let spec = spec.trim_start_matches("./").to_string();
