@@ -82,7 +82,10 @@ impl Place {
 
     fn start(&self, out: &[&str]) -> Result<Running, String> {
         let mut command = Command::new("ffmpeg");
-        command.args(["-nostdin", "-hide_banner", "-v", "error", "-max_alloc", "1073741824", "-max_pixels", "110000000", "-fflags", "nobuffer", "-flags", "low_delay"]);
+        // Not `nobuffer`: that throws away what was read to know the film, and
+        // with it the first whole picture. Nothing is seen until the next one
+        // then, which may be many seconds later or never.
+        command.args(["-nostdin", "-hide_banner", "-v", "error", "-max_alloc", "1073741824", "-max_pixels", "110000000", "-flags", "low_delay"]);
         command.args(self.opened()?).args(out).arg("pipe:1");
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).env_remove("FFREPORT");
         // Beside the app, which has no console, none is opened for it.
@@ -272,6 +275,37 @@ mod tests {
             let at = all.iter().position(|a| a == "-protocol_whitelist").unwrap();
             assert!(!all[at + 1].to_string_lossy().split(',').any(|p| p == "file"), "{yes}");
         }
+    }
+
+    /// Films as they are found: one whole picture at the beginning, and each
+    /// other one told by those before and after it.
+    #[test]
+    fn a_film_with_one_whole_picture_is_seen_from_its_beginning() {
+        let path = std::env::temp_dir().join(format!("meccha-whole-{}.mp4", std::process::id()));
+        let made = Command::new("ffmpeg").args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15:duration=3", "-c:v", "libx264", "-bf", "3", "-g", "300"]).arg(&path).stdin(Stdio::null()).status();
+        if !made.is_ok_and(|s| s.success()) {
+            assert!(std::env::var_os("MECCHA_HAS_FFMPEG").is_none(), "ffmpeg could not make the film");
+            println!("skipped: no ffmpeg here");
+            return;
+        }
+        let begun = Instant::now();
+        let mut film = Film::open(&Place::File(path.clone(), 0)).unwrap();
+        let mut count = 0;
+        let why = loop {
+            match film.next() {
+                Look::New(..) => {
+                    count += 1;
+                    if count == 1 {
+                        println!("the first picture came after {:?}", begun.elapsed());
+                        assert!(begun.elapsed().as_secs_f64() < 2.5);
+                    }
+                }
+                Look::Gone(why) => break why,
+                _ => assert!(begun.elapsed().as_secs() < 20, "{count} pictures"),
+            }
+        };
+        let _ = std::fs::remove_file(&path);
+        assert!(why.is_empty() && count > 35, "{why} {count}");
     }
 
     /// Where ffmpeg is installed: a film it draws itself is watched at its

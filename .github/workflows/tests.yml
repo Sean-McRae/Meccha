@@ -135,4 +135,5 @@ jobs:
           nohup ffmpeg -nostdin -v error -re -f lavfi -i "color=red:s=640x480:r=30,drawbox=y=240:h=240:color=green:t=fill" -pix_fmt yuyv422 -f v4l2 /dev/video0 > ffmpeg.log 2>&1 &
           sleep 3; ls -l /dev/video*; cat ffmpeg.log
           echo MECCHA_MADE_UP_CAMERA=1 >> "$GITHUB_ENV"
-      - run: cargo test --locked -p meccha-watch camera -- --nocapture --test-threads=1
+          echo MECCHA_HAS_FFMPEG=1 >> "$GITHUB_ENV"
+      - run: cargo test --locked -p meccha-watch -- --nocapture --test-threads=1 camera film
