@@ -1,0 +1,168 @@
+<!doctype html><meta charset="utf-8"><title>Desk five</title>
+<style>body{margin:0;overflow:hidden;background:#0d2030;color:#fff;font:16px sans-serif;text-align:center}p{margin:6px}canvas{background:#112233;display:block;margin:8px auto}</style>
+<p id="how"></p><b id="said">Press Space to start</b><canvas id="c" width="600" height="420"></canvas>
+<script>
+// Five small games that ask different things of the hands; five.py is the same
+// in a window. All is drawn: nothing in it has a name for others. The title
+// says how it ended, for the test alone.
+const kind = location.search.slice(1), title = "Desk five";
+const $ = (id) => document.getElementById(id), c = $("c").getContext("2d");
+let seed = 11, began = 0, last = 0, now = 0, over = false;
+const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const down = new Set();
+const disc = (x, y, r, color) => { c.fillStyle = color; c.beginPath(); c.arc(x, y, r, 0, 7); c.fill(); };
+const box = (x, y, w, h, color) => { c.fillStyle = color; c.fillRect(x, y, w, h); };
+
+const games = {
+  // Falling, seen from above: what comes nearer grows, and the view goes along.
+  // A large ring far off looks larger than a small one that is close.
+  rings: {
+    how: "You fall. Arrow keys steer. Fall through the orange rings, not into the red discs.",
+    score: [0, 0, 0], names: "through, missed, into red",
+    n: 0, all: [], x: 0, y: 0, vx: 0, vy: 0,
+    tick(d) {
+      const to = (less, more) => ((down.has(more) ? 1 : 0) - (down.has(less) ? 1 : 0)) * 220, k = Math.min(1, d * 8);
+      this.vx += (to("ArrowLeft", "ArrowRight") - this.vx) * k;
+      this.vy += (to("ArrowUp", "ArrowDown") - this.vy) * k;
+      this.x = Math.max(-200, Math.min(200, this.x + this.vx * d));
+      this.y = Math.max(-200, Math.min(200, this.y + this.vy * d));
+      if (now > this.n * 1.4 && this.n < 32) { this.all.push({ x: rnd() * 220 - 110, y: rnd() * 220 - 110, r: 34 + rnd() * 56, z: 7, red: rnd() < 0.25 }); this.n++; }
+      this.all = this.all.filter((o) => {
+        o.z -= 1.6 * d;
+        if (o.z > 1) return true;
+        const off = Math.hypot(o.x - this.x, o.y - this.y);
+        if (o.red) { if (off < o.r) this.score[2]++; } else this.score[off < o.r - 8 ? 0 : 1]++;
+        return false;
+      });
+      return this.n >= 32 && !this.all.length;
+    },
+    draw() {
+      for (const o of [...this.all].sort((a, b) => b.z - a.z)) {
+        const [x, y, r] = [300 + (o.x - this.x) / o.z, 210 + (o.y - this.y) / o.z, o.r / o.z];
+        if (o.red) disc(x, y, r, "#d02838");
+        else { c.strokeStyle = "#ff8c1a"; c.lineWidth = Math.max(2, 9 / o.z); c.beginPath(); c.arc(x, y, r, 0, 7); c.stroke(); }
+      }
+      box(292, 202, 16, 16, "#19c8b0");
+    },
+  },
+  // One key at the right moment; what comes is of any width and gets faster.
+  jump: {
+    how: "Space jumps. Do not run into the orange blocks. They get faster.",
+    score: [0, 0], names: "jumped, run into",
+    n: 0, all: [], h: 0, v: 0, next: 0.5,
+    key(k) { if (k === " " && this.h === 0) this.v = 620; },
+    tick(d) {
+      if (this.v || this.h > 0) { this.h += this.v * d; this.v -= 1900 * d; if (this.h <= 0) this.h = this.v = 0; }
+      const pace = 260 + this.n * 8;
+      if (now > this.next && this.n < 36) { this.all.push({ x: 620, w: 18 + rnd() * 52, hit: false }); this.n++; this.next = now + 1.1 + rnd() * 0.7; }
+      this.all = this.all.filter((o) => {
+        o.x -= pace * d;
+        if (o.x < 124 && o.x + o.w > 100 && this.h < 30) o.hit = true;
+        if (o.x + o.w > 0) return true;
+        this.score[o.hit ? 1 : 0]++;
+        return false;
+      });
+      return this.n >= 36 && !this.all.length;
+    },
+    draw() {
+      box(0, 360, 600, 3, "#445566");
+      for (const o of this.all) box(o.x, 330, o.w, 30, "#ff8c1a");
+      box(100, 324 - this.h, 24, 36, "#19c8b0");
+    },
+  },
+  // What is there for a moment only, at any place, and not all of it good.
+  aim: {
+    how: "Click the orange discs before they are gone. Do not click the blue ones.",
+    score: [0, 0, 0, 0], names: "hit, missed, blue hit, clicks beside",
+    n: 0, it: null, next: 0.5,
+    mouse(x, y) {
+      const o = this.it;
+      if (!o || Math.hypot(o.x - x, o.y - y) > 20) { this.score[3]++; return; }
+      this.score[o.blue ? 2 : 0]++;
+      this.it = null;
+    },
+    tick() {
+      if (this.it && now > this.it.until) { if (!this.it.blue) this.score[1]++; this.it = null; }
+      if (now > this.next && this.n < 40) { this.it = { x: 40 + rnd() * 520, y: 40 + rnd() * 340, blue: rnd() < 0.3, until: now + 0.7 }; this.n++; this.next = now + 1; }
+      return this.n >= 40 && !this.it;
+    },
+    draw() { if (this.it) disc(this.it.x, this.it.y, 18, this.it.blue ? "#3060ff" : "#ff8c1a"); },
+  },
+  // Only to be heard: a beep on the left or on the right.
+  ears: {
+    how: "Listen. A beep comes from the left or from the right: press that arrow key within a second.",
+    score: [0, 0, 0], names: "right, wrong, too late",
+    n: 0, side: 0, until: 0, next: 1,
+    key(k) {
+      const s = k === "ArrowLeft" ? -1 : k === "ArrowRight" ? 1 : 0;
+      if (!s) return;
+      this.score[s === this.side ? 0 : 1]++;
+      this.side = 0;
+    },
+    tick() {
+      if (this.side && now > this.until) { this.score[2]++; this.side = 0; }
+      if (now > this.next && this.n < 20) {
+        this.sound ??= new AudioContext();
+        this.side = rnd() < 0.5 ? -1 : 1;
+        const tone = this.sound.createOscillator(), loud = this.sound.createGain(), pan = this.sound.createStereoPanner();
+        tone.frequency.value = 660; loud.gain.value = 0.3; pan.pan.value = this.side;
+        tone.connect(loud).connect(pan).connect(this.sound.destination);
+        tone.start(); tone.stop(this.sound.currentTime + 0.15);
+        this.n++; this.until = now + 1; this.next = now + 1.8;
+      }
+      return this.n >= 20 && !this.side;
+    },
+    draw() {},
+    quiet: true,
+  },
+  // Waits for you: every key counts, no second does.
+  slide: {
+    how: "Arrow keys slide a tile into the gap. Put them in order: 1 2 3, 4 5 6, 7 8 and the gap.",
+    score: [0], names: "moves",
+    at: [1, 2, 3, 4, 5, 6, 7, 8, 0],
+    go(k) {
+      const g = this.at.indexOf(0), [x, y] = [g % 3, (g / 3) | 0];
+      const [dx, dy] = { ArrowLeft: [1, 0], ArrowRight: [-1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[k] || [9, 9];
+      if (x + dx < 0 || x + dx > 2 || y + dy < 0 || y + dy > 2) return false;
+      const f = g + dx + dy * 3;
+      [this.at[g], this.at[f]] = [this.at[f], 0];
+      return true;
+    },
+    begin() {
+      const all = ["ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown"];
+      for (let i = 0, was = -1; i < 16;) { const k = (rnd() * 4) | 0; if (k !== (was + 2) % 4 && this.go(all[k])) { was = k; i++; } }
+    },
+    key(k) { if (this.go(k)) this.score[0]++; },
+    tick() { return this.score[0] > 0 && this.at.join() === "1,2,3,4,5,6,7,8,0"; },
+    draw() {
+      this.at.forEach((n, i) => {
+        if (!n) return;
+        const [x, y] = [120 + (i % 3) * 120, 30 + ((i / 3) | 0) * 120];
+        box(x + 3, y + 3, 114, 114, TILES[n - 1]);
+        c.fillStyle = "#fff"; c.font = "40px sans-serif"; c.textAlign = "center"; c.fillText(n, x + 60, y + 74);
+      });
+    },
+  },
+};
+const TILES = ["#a03030", "#a07020", "#60a020", "#20a060", "#2080a0", "#3040a0", "#7030a0", "#a03080"];
+const g = games[kind];
+$("how").textContent = g.how;
+const said = () => { $("said").textContent = `${g.quiet && !over ? "It runs" : g.score.join(", ") + " (" + g.names + ")"}${over ? " - The game is over" : ""}`; };
+onkeydown = (e) => {
+  if (e.repeat) return;
+  if (!began) { if (e.key === " ") { began = last = performance.now(); g.begin?.(); requestAnimationFrame(loop); } return; }
+  down.add(e.key);
+  if (!over) g.key?.(e.key);
+};
+onkeyup = (e) => down.delete(e.key);
+$("c").onmousedown = (e) => { if (began && !over) g.mouse?.(e.offsetX, e.offsetY); };
+function loop(t) {
+  const d = Math.min(50, Math.max(0, t - last)) / 1000;
+  last = t; now = (t - began) / 1000;
+  over = g.tick(d) || false;
+  c.clearRect(0, 0, 600, 420);
+  g.draw();
+  said();
+  if (over) document.title = `${title} over ${g.score.join(" ")}`; else requestAnimationFrame(loop);
+}
+</script>
