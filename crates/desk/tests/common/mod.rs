@@ -184,7 +184,7 @@ impl Drop for App {
     }
 }
 
-pub fn ask(input: Value) -> Ask<'static> {
+pub fn ask(input: Value) -> Ask {
     Ask { session: "t".into(), input, sees: true, pointer: true, shared: Shared::Idle, stop: Arc::new(AtomicBool::new(false)), more: None }
 }
 
