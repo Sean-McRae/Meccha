@@ -4,8 +4,9 @@
 
 use std::time::Duration;
 
+use super::talk::own_voice::{Covered, OwnVoice};
 use super::{
-    Backend, Beside, DownloadEvent, Event, Level, Listen, LiveText, Microphone, ModelOffer, Notice, Output, Readiness, State,
+    Backend, Beside, Deafened, DownloadEvent, Event, Level, Listen, LiveText, Microphone, ModelOffer, Notice, Output, Readiness, State,
     Transcript, VoiceError, Word, LEVELS_PER_SECOND,
 };
 
@@ -152,12 +153,22 @@ impl Backend for Script {
         out.send(Event::State(State::Preparing));
         out.wait(self.scaled(self.opening));
         out.send(Event::State(State::Listening));
-        let mut stage = Stage { script: self, out, state: State::Listening, ticks: 0, quiet: Duration::ZERO, live: LiveText::default(), began: None, beside: Beside::Silent };
+        let mut stage = Stage { script: self, out, state: State::Listening, ticks: 0, quiet: Duration::ZERO, live: LiveText::default(), began: None, beside: Beside::Silent, own: options.own.clone(), deaf: None };
+        // Something was said while nothing counted: all of it is lost.
+        let mut lost = false;
         for step in &self.steps {
             if out.stopped() {
                 break;
             }
+            stage.listens();
+            lost |= matches!(step, Step::Talk(_)) && stage.deaf.is_some();
             match step {
+                Step::Talk(time) if lost => stage.sound(*time, false, None),
+                Step::Text(_) | Step::SoFar if lost => {}
+                Step::Said(_) if lost => {
+                    (lost, stage.live) = (false, LiveText::default());
+                    out.send(Event::Said(Transcript::default(), stage.began.take().unwrap_or_else(std::time::Instant::now)));
+                }
                 Step::Talk(time) => {
                     stage.began.get_or_insert_with(std::time::Instant::now);
                     stage.sound(*time, true, None);
@@ -212,9 +223,24 @@ struct Stage<'a> {
     /// When the person began with what they say now.
     began: Option<std::time::Instant>,
     beside: Beside,
+    own: Option<std::sync::Arc<OwnVoice>>,
+    deaf: Option<Covered>,
 }
 
 impl Stage<'_> {
+    /// As the engine does it: while this computer plays, nothing counts.
+    fn listens(&mut self) {
+        let deaf = self.own.as_ref().and_then(|own| match self.beside {
+            _ if own.is_heard() => Some(Covered::OwnVoice),
+            Beside::Sounds => Some(Covered::Loudspeaker),
+            _ => None,
+        });
+        if deaf != self.deaf {
+            self.deaf = deaf;
+            self.out.send(Event::Deaf(deaf.map(|why| Deafened { why, cut: self.began.is_some() })));
+        }
+    }
+
     fn enough(&self, limit: Option<Duration>) -> bool {
         self.live != LiveText::default() && limit.is_some_and(|limit| self.quiet >= limit)
     }
@@ -227,6 +253,7 @@ impl Stage<'_> {
         }
         let mut left = time;
         while !left.is_zero() && !self.out.stopped() && !self.enough(limit) {
+            self.listens();
             let t = self.ticks as f32;
             // Syllables: a slow swell with faster ripples on it.
             let voice = 0.55 + 0.25 * (t * 0.55).sin() + 0.12 * (t * 1.7).sin() + 0.06 * (t * 4.1).cos();
