@@ -14,6 +14,7 @@ mod own;
 mod tests;
 
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
@@ -150,6 +151,25 @@ pub(crate) fn hush() {
 /// Nobody listens any more: close the microphone.
 pub(crate) fn stop() {
     send(News::Do(Do::Stop));
+}
+
+/// The last messages that came by voice.
+static SPOKE: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+fn spoke(words: &str) {
+    const KEPT: usize = 50;
+    let mut spoke = lock(&SPOKE);
+    spoke.push_back(words.trim().to_string());
+    let over = spoke.len().saturating_sub(KEPT);
+    spoke.drain(..over);
+}
+
+/// Whether the person's message with these words was spoken. A loudspeaker
+/// or somebody else in the room may have said it: not enough for what only
+/// they themselves may allow.
+#[allow(dead_code)] // For who opens a camera on their word.
+pub(crate) fn by_voice(message: &str) -> bool {
+    lock(&SPOKE).iter().any(|words| !words.is_empty() && message.contains(words.as_str()))
 }
 
 /// What the agent does, as every window sees it.

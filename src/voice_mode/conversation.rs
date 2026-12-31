@@ -276,9 +276,8 @@ impl Talk<'_> {
             Heard::Nothing | Heard::Along => self.go_on(),
             Heard::Stop => {
                 self.silent().await;
-                if self.port.works() {
-                    self.port.interrupt();
-                }
+                // Also when no turn runs: what goes on beside it ends as well.
+                self.port.interrupt();
             }
             Heard::Quiet => {
                 self.silent().await;
@@ -310,6 +309,7 @@ impl Talk<'_> {
         self.messages += 1;
         let id = format!("said-{}-{}", uuid::Uuid::new_v4().simple(), self.messages);
         self.port.tell(json!({"type": "said", "message": id, "text": words}));
+        super::spoke(words);
         self.port.send(&id, words);
     }
 
