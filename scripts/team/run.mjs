@@ -109,11 +109,14 @@ function between(cfg) {
   const found = new Map();
   const walk = (o, by, at) => {
     if (!o || typeof o !== 'object') return;
-    if (o.type === 'tool_use' && o.id) { if ([...STARTS, ...SAYS, ...MAKES].includes(o.name) && !found.has(o.id)) found.set(o.id, { by, at, name: o.name, input: o.input }); return; }
+    if (o.type === 'tool_use' && o.id) { if ([...STARTS, ...SAYS, ...MAKES].includes(o.name) && !found.get(o.id)?.at) found.set(o.id, { by, at, name: o.name, input: o.input }); return; }
     for (const v of Object.values(o)) walk(v, by, at);
   };
-  for (const f of fs.readdirSync(cfg, { recursive: true }).filter((f) => f.endsWith('.jsonl'))) {
-    for (const l of fs.readFileSync(path.join(cfg, f), 'utf8').split('\n')) { try { const o = JSON.parse(l); walk(o, path.basename(f, '.jsonl').slice(-8), o.timestamp ?? o.at ?? ''); } catch { /* not a whole line */ } }
+  const logs = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? logs(path.join(dir, e.name)) : e.name.endsWith('.jsonl') ? [path.join(dir, e.name)] : []));
+  for (const f of logs(cfg)) {
+    // A helper's log lies in a folder with its name.
+    const by = path.basename(f) === 'transcript.jsonl' ? `helper ${path.basename(path.dirname(f)).split('-sub-').at(-1)}` : 'main';
+    for (const l of fs.readFileSync(f, 'utf8').split('\n')) { try { const o = JSON.parse(l); walk(o, by, o.timestamp ?? ''); } catch { /* not a whole line */ } }
   }
   return [...found.values()].sort((a, b) => (String(a.at) < String(b.at) ? -1 : 1));
 }
@@ -126,7 +129,7 @@ async function one(task, way) {
     const came = await inside(task, cfg, way), all = between(cfg);
     came.helpers = Math.max(came.helpers, all.filter((c) => STARTS.includes(c.name)).length);
     came.said = Math.max(came.said, all.filter((c) => SAYS.includes(c.name)).length);
-    came.trail.push(...all.map((c) => `${c.at} ${c.by} ${c.name}: ${JSON.stringify(c.input).slice(0, MAKES.includes(c.name) ? 1500 : 900)}`));
+    came.trail.push(...all.map((c) => `${c.at} ${c.by} ${c.name}: ${JSON.stringify(c.input).slice(0, 800)}`));
     return came;
   } finally { fs.rmSync(cfg, { recursive: true, force: true, maxRetries: 5 }); }
 }
