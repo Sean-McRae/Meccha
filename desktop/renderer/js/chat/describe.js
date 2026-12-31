@@ -23,6 +23,9 @@ export function describeTool(name, input) {
   return text.length > 140 ? `${text.slice(0, 140)}…` : text;
 }
 
+/** Short and without a term in it: nobody needs it simpler. */
+export const isPlain = (text) => text.length <= 240 && !/[`|]|https?:/.test(text);
+
 /** What goes to the model when the person wants an answer in simpler words. `begins`: of an answer that is not the last one. */
 export function simplerWords(begins = '') {
   const start = begins.replace(/[#*_`>|]+/g, '').replace(/\s+/g, ' ').trim();

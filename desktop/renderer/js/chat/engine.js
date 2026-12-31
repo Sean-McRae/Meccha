@@ -981,6 +981,7 @@ function takeResult(msg, event) {
     subtype: event.subtype,
   };
   if (event.account && typeof event.account === 'object') msg.account = event.account;
+  if (Array.isArray(event.rests_on) && event.rests_on.length) msg.restsOn = event.rests_on;
   msg.denials = (Array.isArray(event.permission_denials) ? event.permission_denials : []).map((d) => ({
     tool: d.tool_name,
     input: d.tool_input,

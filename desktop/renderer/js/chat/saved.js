@@ -111,6 +111,7 @@ export function messagesFromCli(detail, { runs = false } = {}) {
       const msg = reply(at);
       msg.blocks.push(...blocks);
       msg.stopped = cut;
+      if (Array.isArray(raw.rests_on) && raw.rests_on.length) msg.restsOn = raw.rests_on;
       if (at) msg.endedAt = at;
       open = cut;
     }

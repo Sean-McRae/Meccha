@@ -277,6 +277,10 @@ transcript, find and pictures work in it; it follows by `watch` while the sessio
 and is read from the files after. `look-view.js` draws the bar above it and the page of
 a background command. `prefs.openThoughts` shows thoughts without a click, in every chat.
 
+`chat/basis.js` shows what a result rests on (`rests_on` of a `result`, and of a saved
+answer), and nothing where the program does not say it. “Say it simpler” sends an ordinary
+message (`simplerWords` in `chat/describe.js`); an answer that is short and plain has no such button.
+
 An answer that says only "OK", or the same as the one before it, is not shown
 (`isEcho` in `chat/describe.js`): Meccha has the model look at its work once more.
 

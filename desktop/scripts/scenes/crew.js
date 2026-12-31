@@ -98,6 +98,31 @@ module.exports = [
     await s.wait(600);
     await s.shot('after');
   } },
+  // What a result rests on, closed, open, and the step a figure comes from.
+  { name: 'basis', state: withChat([]), sessions, script: [
+    { lines: [
+      { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'sum', name: 'Bash', input: { command: 'python sum.py takings.csv', description: 'Add up May' } }] } },
+      { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'sum', content: 'May 3410.70' }] } },
+    ] },
+    { text: 'You took **3,410.70** in May. The oven needs 230 volts, and delivery takes 3 days.' },
+    { rests_on: [
+      { what: '3,410.70 taken in May', how: 'worked_out', from: ['takings.csv'], call: 'sum' },
+      { what: 'The oven needs 230 volts', how: 'read', from: ['https://example.com/manual'] },
+      { what: 'The total is right', how: 'checked', by: 'python check.py', passed: true },
+      { what: 'Delivery takes 3 days', how: 'not_found' },
+    ] },
+  ], async run(s) {
+    await s.wait(400);
+    await s.js('window.__meccha.engine.send("How much did we take in May?")');
+    await s.waitFor('!!document.querySelector(".basis-counts") && window.__meccha.idle()', 8000);
+    await s.wait(500);
+    await s.shot('closed');
+    await s.js('document.querySelector(".disclosure:has(.basis-counts)").click()');
+    await s.js('document.querySelector("button.basis-row").click()');
+    await must(s, 'document.querySelector(".basis-step").textContent.includes("May 3410.70")', 'The step a figure comes from opens in its place');
+    await s.wait(300);
+    await s.shot('open');
+  } },
   scene('crew-fold', at$({ agents: MANY }, manyDo), async (s) => {
     await panel(s);
     const parent = '.act-item:has(.act-fold:not(.hidden))';

@@ -166,6 +166,11 @@
   color: var(--text-3);
 }
 
+.msg-foot .simpler {
+  padding: 0 6px;
+  font-weight: 400;
+}
+
 .msg-foot .simpler:hover {
   color: var(--text);
 }
@@ -822,6 +827,83 @@
 .account-more {
   margin-left: 6px;
   color: var(--text-2);
+}
+
+/* ── What a result rests on ───────────────────────────────────────────── */
+
+.basis-counts {
+  margin-left: 5px;
+  color: var(--text-3);
+}
+
+.basis {
+  max-width: 100%;
+  margin: 4px 0 var(--s2);
+}
+
+.basis ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.basis-row {
+  display: flex;
+  gap: 10px;
+  width: 100%;
+  padding: 5px 0;
+  border: none;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--fs-ui);
+  line-height: 1.45;
+  text-align: left;
+}
+
+.basis-row > svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--text-3);
+}
+
+.basis-words {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 0 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.basis-how {
+  color: var(--text-2);
+}
+
+button.basis-row:hover .basis-how {
+  color: var(--text);
+}
+
+.basis-counts > .bad,
+.basis .bad .basis-how,
+.basis .bad .basis-row > svg {
+  color: var(--danger);
+}
+
+.basis-counts > .open,
+.basis .open .basis-how,
+.basis .open .basis-row > svg {
+  color: var(--warn);
+}
+
+.basis-step {
+  margin: 2px 0 8px 24px;
+}
+
+.basis-note {
+  margin: 6px 0 0 24px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
 }
 
 /* ── Reading aloud ────────────────────────────────────────────────────── */

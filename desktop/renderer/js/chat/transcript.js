@@ -15,12 +15,13 @@ import { fillComposer, focusComposer } from '../composer.js';
 import * as engine from './engine.js';
 import { markdownView, plainText } from './markdown.js';
 import { accountOf } from './account.js';
+import { basisEl, basisOf } from './basis.js';
 import { copyButton } from './highlight.js';
 import { giveWay } from './diff.js';
 import { worksElsewhere } from '../sessions.js';
 import { foxDoes, workLine } from './working.js';
 import { aloudButton } from '../aloud.js';
-import { isEcho, simplerWords } from './describe.js';
+import { isEcho, isPlain, simplerWords } from './describe.js';
 import { workGroup, describeStep, formatDuration, isStepOpen, plural } from './tools.js';
 import { chatPictures } from './pictures.js';
 import { commandText, commandView } from './command.js';
@@ -372,7 +373,7 @@ function replyView(msg, chat) {
     /** What stands under a finished reply. */
     end() {
       const last = isLast(msg);
-      const key = [last, last && worksElsewhere(chat), msg.stopped, msg.error, JSON.stringify(msg.failure || ''), (msg.denials || []).length, (msg.notes || []).length, !!msg.meta].join('|');
+      const key = [last, last && worksElsewhere(chat), msg.stopped, msg.error, JSON.stringify(msg.failure || ''), (msg.denials || []).length, (msg.notes || []).length, !!msg.meta, !!msg.restsOn].join('|');
       if (key === endKey) return;
       endKey = key;
       footKey = '';
@@ -384,7 +385,7 @@ function replyView(msg, chat) {
         foot.className = 'reply-foot msg-foot';
         foot.classList.toggle('last', last);
         foot.classList.toggle('ended', !!nods);
-        clear(foot).append(...[nods ? h('span.work-mark', fox.el) : null, text ? copyButton(() => text, { tip: 'Copy reply' }) : null, text ? aloudButton(msg, el) : null, msg.meta || msg.model ? infoButton(msg) : null, text && !chat.helper && !worksElsewhere(chat) ? simplerButton(chat, msg) : null, timeEl(msg.endedAt || msg.startedAt)].filter(Boolean));
+        clear(foot).append(...[nods ? h('span.work-mark', fox.el) : null, text ? copyButton(() => text, { tip: 'Copy reply' }) : null, text ? aloudButton(msg, el) : null, msg.meta || msg.model ? infoButton(msg) : null, text && !isPlain(text) && !chat.helper && !worksElsewhere(chat) ? simplerButton(chat, msg) : null, timeEl(msg.endedAt || msg.startedAt)].filter(Boolean));
       });
     },
     tick(now) {
@@ -467,6 +468,8 @@ function* endingEls(msg, chat, last) {
   const denials = (msg.denials || []).filter((d) => !answered.has(d.toolUseId));
   const account = accountOf(msg.account);
   if (account.length) yield accountEl(account);
+  const basis = basisOf(msg.restsOn);
+  if (basis) yield basisEl(basis, (id) => chat.messages.flatMap((m) => m.blocks || []).find((b) => b.type === 'tool' && b.id === id), chat.workspace);
   if (denials.length && last) yield denialsEl(denials, chat);
   // One that a terminal works on has not stopped: the line over the message box says so.
   if (msg.stopped && !(last && worksElsewhere(chat))) {

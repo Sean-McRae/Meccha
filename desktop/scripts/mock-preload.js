@@ -119,6 +119,7 @@ async function play(chat, message) {
   const denials = [];
   let error = null;
   let account = null;
+  let restsOn = null;
   let given = '';
   for (const step of script) {
     if (run.stopped) break;
@@ -162,6 +163,7 @@ async function play(chat, message) {
     if (step.stderr) fire('live:stderr', { chat, run: c.run, line: step.stderr });
     if (step.fail) error = step.fail;
     if (step.account) account = step.account;
+    if (step.rests_on) restsOn = step.rests_on;
     // What the person said meanwhile goes in between two steps.
     const steers = c.waiting.filter((m) => m.when !== 'next');
     if (steers.length && !run.stopped) {
@@ -172,7 +174,7 @@ async function play(chat, message) {
   }
   if (!chats.has(chat)) return; // closed meanwhile
   c.turn = null;
-  send({ type: 'result', subtype: run.stopped ? 'interrupted' : error ? 'error_during_execution' : 'success', is_error: !!error && !run.stopped, result: error || '', duration_ms: Date.now() - started, num_turns: 3, usage: { input_tokens: 18211, output_tokens: 920 }, total_cost_usd: 0.021, permission_denials: denials, ...(account ? { account } : {}) });
+  send({ type: 'result', subtype: run.stopped ? 'interrupted' : error ? 'error_during_execution' : 'success', is_error: !!error && !run.stopped, result: error || '', duration_ms: Date.now() - started, num_turns: 3, usage: { input_tokens: 18211, output_tokens: 920 }, total_cost_usd: 0.021, permission_denials: denials, ...(account ? { account } : {}), ...(restsOn ? { rests_on: restsOn } : {}) });
   const next = c.waiting.shift();
   if (next) {
     queue$(chat);
