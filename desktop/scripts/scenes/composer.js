@@ -298,6 +298,37 @@ module.exports = [
       };
       await sends('/research tides', 'Use the research skill: tides');
       await sends('/something tides', '/something tides');
+      // "Edit and send again" beside a draft, twice, and all the way back.
+      await js(`m.openChat('x1'); m.engine.stop(); c.fillComposer('mine', [{ path: 'C:\\\\a.txt', name: 'a.txt', kind: 'file' }])`);
+      await js(`document.getElementById('toasts').replaceChildren()`);
+      await js(`[...document.querySelectorAll('.msg.user [data-tip="Edit and send again"]')].pop().click()`);
+      await check('the sent text and its picture are in the box, the file of the draft is not', `${value} === m.currentChat().messages.filter((x) => x.role === 'user').pop().text && ${tiles} === 1 && !document.querySelector('.file-tile').textContent.includes('a.txt')`);
+      await js(`c.fillComposer('another', { attachments: [{ path: 'C:\\\\b.png' }] })`);
+      await check('files come in an object too', `${value} === 'another' && ${tiles} === 1`);
+      for (let i = 0; i < 2; i += 1) await js(`[...document.querySelectorAll('.toast .btn')].pop().click()`);
+      await check('Undo twice brings back the draft and its file', `${value} === 'mine' && ${tiles} === 1 && document.querySelector('.file-tile').textContent === 'a.txt'`);
+      await js(`[...document.querySelectorAll('.file-remove, .mic-more')].forEach((b) => { if (b.offsetWidth < 24 || b.offsetHeight < 24) console.error('check failed: small target ' + b.className); })`);
+      // Removing waiting messages keeps the keyboard's place.
+      await js(`m.currentChat().queue = ['one', 'two', 'three'].map((text) => ({ id: text, text, attachments: [] })); m.emit('queue', 'x1'); const b = document.querySelectorAll('.queue-row')[1].querySelector('[data-tip="Remove"]'); b.focus(); b.click()`);
+      await check('the next row has the focus', `document.activeElement.dataset.focusKey === 'remove three'`);
+      await js(`document.activeElement.click()`);
+      await check('then the one before', `document.activeElement.dataset.focusKey === 'remove one'`);
+      await js(`document.activeElement.click()`);
+      await wait(50);
+      await check('then the message box', `document.activeElement.id === 'input'`);
+      // The microphone: one "Listening", and Esc from outside the box.
+      await js(`void m.runAction('composer.voice')`);
+      await waitFor('m.voice.active');
+      await event(js, { type: 'state', state: 'listening' });
+      await js(`window.changes = 0; new MutationObserver((l) => { changes += l.length; }).observe(document.querySelector('.voice-label'), { childList: true, characterData: true, subtree: true })`);
+      for (const state of ['speech', 'listening', 'speech', 'listening']) await event(js, { type: 'state', state });
+      await wait(50);
+      await check('"Listening" is written once', `changes === 0`);
+      await js(`const away = document.createElement('button'); away.id = 'away'; away.textContent = 'x'; document.body.append(away); away.focus()`);
+      await key('Escape');
+      await wait(150);
+      await check('Esc from elsewhere closes the microphone', `!m.voice.active`);
+      await js(`document.getElementById('away').remove(); c.fillComposer(''); m.startNewChat(); c.fillComposer(''); document.getElementById('toasts').replaceChildren()`);
       // Files: the limit, a pasted picture, a spreadsheet's text.
       await js(`window.paste = (files, text) => { const d = new DataTransfer(); for (const f of files) d.items.add(f); if (text) d.setData('text/plain', text); document.getElementById('input').dispatchEvent(new ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })); }; paste([new File([new Uint8Array(4)], 'image.png', { type: 'image/png' })])`);
       await wait(100);
@@ -309,6 +340,45 @@ module.exports = [
       await key('v', ['control']);
       await wait(120);
       await check('one paste, once', `(native === 1 && ${value} === '') || (native === 0 && ${value} === 'pasted text')`);
+    },
+  },
+  {
+    name: 'cx-rtl',
+    state: chat({ queue: [{ id: 'q1', text: 'اكتب أيضا سطرا عن @docs/import-format.md في الملاحظات', attachments: [] }] }),
+    async run({ js, shot, type, key, wait }) {
+      await js(`document.getElementById('input').focus()`);
+      await type('افتح @dat');
+      await wait(250);
+      await shot('1-typing');
+      await js(`document.getElementById('input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))`);
+      await wait(100);
+      await type('ثم أصلح التاريخ في المجلد @src/ الآن');
+      await wait(250);
+      if (!(await js(`((i) => i.selectionStart === i.value.length)(document.getElementById('input'))`))) await js(`console.error('check failed: the cursor stays at the end')`);
+      await shot('2-taken');
+      await js(`document.querySelector('.send').click()`);
+      await wait(250);
+      const sent = await js(`window.__meccha.currentChat().messages.filter((m) => m.role === 'user').pop().text`);
+      if (/\u200e/.test(sent) || !sent.includes('@src/dates.ts ')) await js(`console.error('check failed: sent without marks')`);
+      await js(`window.__meccha.engine.stop()`);
+      await wait(200);
+    },
+  },
+  {
+    name: 'cx-narrow',
+    state: { ...chat({ draft: 'Correct those rows, please.' }), permissionMode: 'dontAsk' },
+    script: endless,
+    async run({ js, shot, wait }) {
+      await js(`void window.__meccha.engine.send('Go on'); import('./js/composer.js').then((c) => c.fillComposer('And the next one'))`);
+      for (const width of [560, 480, 421, 420, 340]) {
+        await js(`document.getElementById('composer').style.width = '${width}px'`);
+        await wait(80);
+        await shot(String(width));
+        const fits = await js(`(() => { const t = document.querySelector('.composer-tools'); const s = document.querySelector('.mode-chip > span'); return t.scrollWidth <= t.clientWidth && s.scrollWidth <= s.clientWidth + 1 && document.querySelector('.model-chip').offsetWidth >= 60; })()`);
+        if (!fits) await js(`console.error('check failed: the controls do not fit at ${width}')`);
+      }
+      await js(`window.__meccha.engine.stop()`);
+      await wait(150);
     },
   },
   { name: 'cx-send-key', state: chat({ draft: 'Correct those rows, please.' }), prefs: { sendKey: 'mod+enter' } },

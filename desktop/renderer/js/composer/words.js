@@ -3,6 +3,11 @@
 
 export const MAX_FILES = 20;
 
+// An invisible mark that reads left to right. In a line of Arabic or Hebrew
+// "@src/a.ts" would otherwise show as "src/a.ts@". It stands in the box only.
+const MARK = '\u200e';
+const RTL = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff]/;
+
 const PICTURES = /\.(png|jpe?g|gif|webp|bmp)$/i;
 
 export const nameOf = (path) => String(path || '').split(/[\\/]/).filter(Boolean).pop() || String(path || '');
@@ -13,24 +18,79 @@ export const kindOf = (path) => (PICTURES.test(path) ? 'image' : 'file');
  * An address like a@b is not one; @"names with spaces" are.
  */
 export function mentionAt(value, caret) {
-  const hit = /(?:^|[\s([{'])@(?:"([^"\n]*)|([^\s@"]*))$/.exec(value.slice(0, caret));
+  const hit = /(?:^|[\s([{'\u200e])@(?:"([^"\n]*)|([^\s@"\u200e]*))$/.exec(value.slice(0, caret));
   if (!hit) return null;
   const quoted = hit[1] != null;
   const query = quoted ? hit[1] : hit[2];
   const start = caret - query.length - (quoted ? 2 : 1);
-  const rest = (quoted ? /^[^"\n]*"?/ : /^[^\s"]*/).exec(value.slice(caret))[0];
+  const rest = (quoted ? /^[^"\n]*"?/ : /^[^\s"\u200e]*/).exec(value.slice(caret))[0];
   // In the middle of a longer word the rest belongs to the name, but a quote
   // that is never closed does not swallow the sentence after it.
   const end = quoted && !rest.endsWith('"') ? caret : caret + rest.length;
   return { start, end, query };
 }
 
-/** What takes the place of the typed "@que": { text, caret } for the range. */
-export function mentionText(rel, { folder = false, into = false, after = '' } = {}) {
+/** Whether the line that holds position `at` reads from right to left. */
+export function isRtl(value, at = 0) {
+  const line = value.slice(value.lastIndexOf('\n', at - 1) + 1).split('\n', 1)[0];
+  const first = /\p{L}/u.exec(line);
+  return !!first && RTL.test(first[0]);
+}
+
+/** Whether the "@" at `at` needs the mark in front of it to look right. */
+export const wantsMark = (value, at) => value[at - 1] !== MARK && isRtl(value, at);
+
+const tail = (mention) => (/[\p{L}\p{N}]$/u.test(mention) ? '' : MARK);
+
+/** Where marks are missing: before "@", and after a name that ends in a sign ("src/"). */
+export function missingMarks(value) {
+  const out = [];
+  if (!RTL.test(value)) return out;
+  for (const hit of value.matchAll(/(^|[\s([{'\u200e])(@(?:"[^"\n]*"|"?[^\s@"\u200e]*))/g)) {
+    const at = hit.index + hit[1].length;
+    const end = at + hit[2].length;
+    if (!isRtl(value, at)) continue;
+    if (value[at - 1] !== MARK) out.push(at);
+    if (hit[2].length > 1 && tail(hit[2]) && /\s/.test(value[end] || '')) out.push(end);
+  }
+  return out;
+}
+
+/** Text for the box, with those marks. */
+export const withMarks = (text) => missingMarks(text).reduceRight((now, at) => now.slice(0, at) + MARK + now.slice(at), text);
+
+/** The text without those marks: this is what is sent. */
+export const withoutMarks = (text) => text.replace(/(^|[\s([{'])\u200e+/g, '$1').replace(/(@"[^"\n]*"|@[^\s@"\u200e]+)\u200e/g, '$1');
+
+/** A message in pieces: [{ text, file }], where file is true for "@name". */
+export function mentionParts(text) {
+  const out = [];
+  let from = 0;
+  for (const hit of text.matchAll(/(^|[\s([{'])(@(?:"[^"\n]+"|[^\s@"]+))/g)) {
+    const at = hit.index + hit[1].length;
+    if (at > from) out.push({ text: text.slice(from, at), file: false });
+    out.push({ text: hit[2], file: true });
+    from = at + hit[2].length;
+  }
+  if (from < text.length) out.push({ text: text.slice(from), file: false });
+  return out;
+}
+
+/** Files given as a list or as { attachments }, or null when none were meant. */
+export function filesGiven(given) {
+  const list = Array.isArray(given) ? given : given && given.attachments;
+  if (!Array.isArray(list)) return null;
+  return list.filter((f) => f && f.path).map((f) => ({ ...f, name: f.name || nameOf(f.path), kind: f.kind || kindOf(f.path) }));
+}
+
+/** What takes the place of the typed "@que". `mark`: put the mark in front. */
+export function mentionText(rel, { folder = false, into = false, after = '', rtl = false, mark = false } = {}) {
   const path = folder && !/[\\/]$/.test(rel) ? `${rel}/` : rel;
   const spaced = /\s/.test(path);
-  if (into) return spaced ? `@"${path}` : `@${path}`; // go on typing inside this folder
-  return `${spaced ? `@"${path}"` : `@${path}`}${/^\s/.test(after) ? '' : ' '}`;
+  const front = mark ? MARK : '';
+  if (into) return `${front}${spaced ? `@"${path}` : `@${path}`}`; // go on typing inside this folder
+  const mention = spaced ? `@"${path}"` : `@${path}`;
+  return `${front}${mention}${rtl ? tail(mention) : ''}${/^\s/.test(after) ? '' : ' '}`;
 }
 
 /** The "/skill" being typed as the first word, or null. "/usr/bin" is a path. */

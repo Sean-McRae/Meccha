@@ -4,7 +4,7 @@
 import { state, currentChat } from '../state.js';
 import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
-import { findSkills, kindOf, mentionAt, mentionText, nameOf, skillText, slashAt } from './words.js';
+import { findSkills, isRtl, kindOf, mentionAt, mentionText, nameOf, skillText, slashAt, wantsMark } from './words.js';
 import { skillsOf } from './skills.js';
 
 const ICONS = { image: 'image', folder: 'folder', file: 'file' };
@@ -129,7 +129,7 @@ export function createMention(input, box, replace) {
     if (!item || !hit) return;
     const { source, start, end } = hit;
     const further = into && source.opens(item);
-    const text = source.text(item, { into: further, after: input.value.slice(end) });
+    const text = source.text(item, { into: further, after: input.value.slice(end), rtl: isRtl(input.value, start), mark: wantsMark(input.value, start) });
     close();
     replace(start, end, text);
     if (further) update();

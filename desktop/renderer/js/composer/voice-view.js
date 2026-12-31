@@ -89,7 +89,8 @@ export function createListening() {
   let timer = null;
 
   const tick = () => {
-    time.textContent = voice.since ? clock(Date.now() - voice.since) : '';
+    const now = voice.since ? clock(Date.now() - voice.since) : '';
+    if (time.textContent !== now) time.textContent = now;
   };
   const draw = () => {
     if (voice.active !== on_) {
@@ -107,10 +108,15 @@ export function createListening() {
     if (!on_) return;
     const now = voice.stopping ? 'finishing' : voice.phase;
     if (now !== phase) {
+      // Speech and silence take turns all the time: a screen reader hears the
+      // label only when it says something else.
+      const words = PHASES[now] || 'Listening';
+      if (label.textContent !== words) label.textContent = words;
+      if (!phase || (now === 'finishing') !== finish.disabled) {
+        finish.disabled = now === 'finishing';
+        finish.replaceChildren(now === 'finishing' ? h('span.spin', icon('loader-circle')) : icon('check'), h('span', 'Finish'));
+      }
       phase = now;
-      label.textContent = PHASES[now] || 'Listening';
-      finish.disabled = now === 'finishing';
-      finish.replaceChildren(now === 'finishing' ? h('span.spin', icon('loader-circle')) : icon('check'), h('span', 'Finish'));
       if (now === 'finishing') clearInterval(timer);
       wave.speaking(now === 'speech');
       wave.run(now === 'listening' || now === 'speech');
