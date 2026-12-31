@@ -440,6 +440,18 @@ impl Windows {
         true
     }
 
+    /// Choose the entry of this name that a list knows of itself. What it shows
+    /// in a window of its own may be a mere picture of it (WPF).
+    pub(super) fn pick(&self, el: &IUIAutomationElement, text: &str) -> bool {
+        unsafe {
+            if el.CurrentControlType().ok() != Some(UIA_ComboBoxControlTypeId) {
+                return false;
+            }
+            let Ok(all) = self.uia.CreateTrueCondition().and_then(|any| el.FindAll(TreeScope_Descendants, &any)) else { return false };
+            (0..all.Length().unwrap_or(0)).filter_map(|i| all.GetElement(i).ok()).filter(|e| e.CurrentName().is_ok_and(|n| n.to_string().trim() == text.trim())).any(|e| e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).is_ok_and(|p| p.Select().is_ok()))
+        }
+    }
+
     /// Put words in place of the marked ones, through the field's own value.
     pub(super) fn write_over(&self, el: &IUIAutomationElement, words: &str) -> Option<windows::core::Result<()>> {
         unsafe {

@@ -1028,6 +1028,9 @@ impl Desk for Windows {
                             return Ok(true);
                         }
                     }
+                    if self.pick(&el, text) {
+                        return Ok(true);
+                    }
                     match (el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId), text.trim().parse::<f64>()) {
                         (Ok(p), Ok(n)) => done(p.SetValue(n)),
                         _ => false,
