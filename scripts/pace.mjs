@@ -35,13 +35,23 @@ const SIDE = [
   [/./, '{"ready":[],"supplies":[],"methods":[]}'],
 ];
 
+/// What stands where the message will while the person types (src/agent/warming.rs).
+const NOT_YET = '(The person is still typing.)';
+
+// A server on one graphics card: one thing at a time, tokens of four
+// characters, so many read and written a second, and what it read last is
+// what it knows.
+const READS = 5000;
+const WRITES = 60;
+const THOUGHT = 250;
+
 const withoutMarks = (value) => JSON.stringify(value, (key, v) => (key === 'cache_control' ? undefined : v));
 
 /// `script(step, body)` gives the reply of each request of the work itself:
 /// `{ text, calls: [[name, input]], after: ms of words behind the calls, first: ms before it begins }`.
 class Model {
-  constructor(script, { protocol = 'anthropic' } = {}) {
-    Object.assign(this, { script, protocol, asked: [], sides: [], ended: [], callDone: [], lines: [], bytes: [], rereads: 0, before: null });
+  constructor(script, { protocol = 'anthropic', slot = false } = {}) {
+    Object.assign(this, { script, protocol, slot, line: Promise.resolve(), known: '', spoke: [], read: [], warmed: 0, asked: [], sides: [], ended: [], callDone: [], lines: [], bytes: [], rereads: 0, before: null });
     this.server = http.createServer((q, r) => this.answer(q, r).catch(() => r.destroy()));
     this.server.keepAliveTimeout = 60_000;
   }
@@ -66,6 +76,27 @@ class Model {
     this.before = parts;
   }
 
+  /// The turn of a request on one graphics card: what comes before it is
+  /// finished or given up, and what is new in it is read. Gives the way out.
+  async turn(r, body, aside) {
+    const before = this.line;
+    let done;
+    this.line = new Promise((f) => (done = f));
+    r.on('close', done);
+    await before;
+    const all = [body.system, body.tools, body.messages].map((part) => withoutMarks(part ?? null)).join('\n');
+    let same = 0;
+    while (same < all.length && all[same] === this.known[same]) same += 1;
+    if (!aside) this.read.push(Math.round((all.length - same) / 4));
+    this.known = all.slice(0, same);
+    for (let at = same; at < all.length && !r.destroyed; at += READS / 5) {
+      const part = all.slice(at, at + READS / 5);
+      await wait((part.length / 4 / READS) * 1000);
+      this.known += part;
+    }
+    if (aside && body.thinking?.type !== 'disabled' && !r.destroyed) await wait((THOUGHT / WRITES) * 1000);
+  }
+
   async answer(q, r) {
     const at = now();
     let text = '';
@@ -76,8 +107,12 @@ class Model {
     }
     const body = JSON.parse(text || '{}');
     const aside = !(body.tools ?? []).length;
+    const warming = JSON.stringify(body.messages?.at(-1) ?? '').includes(NOT_YET);
     let reply;
-    if (aside) {
+    if (warming) {
+      this.warmed += 1;
+      reply = { text: '.' };
+    } else if (aside) {
       this.sides.push(at);
       reply = { text: SIDE.find(([what]) => what.test(text))[1] };
     } else {
@@ -86,11 +121,15 @@ class Model {
       this.watchPrefix(body);
       reply = this.script(this.asked.length - 1, body) ?? { text: 'Done.' };
     }
+    if (this.slot) await this.turn(r, body, aside || warming);
+    if (r.destroyed) return;
+    if (this.slot && aside) await wait((reply.text.length / 4 / WRITES) * 1000);
     if (reply.first) await wait(reply.first);
+    if (!aside && !warming) this.spoke.push(now());
     r.writeHead(200, { 'Content-Type': 'text/event-stream' });
     await (this.protocol === 'openai' ? this.openai(r, reply) : this.anthropic(r, reply));
     await new Promise((done) => r.end(done));
-    if (!aside) this.ended.push(now());
+    if (!aside && !warming) this.ended.push(now());
   }
 
   async anthropic(r, { text, calls = [], steps, after = 0, gap = 0 }) {
@@ -172,6 +211,11 @@ function start(place, model, options, stdin = 'ignore') {
   if (place.programs) {
     const key = Object.keys(env).find((k) => /^path$/i.test(k)) ?? 'PATH';
     env[key] = [...place.programs, env[key]].join(path.delimiter);
+  }
+  if (place.many) {
+    // As measured before: two answers at once cost no more than one.
+    const known = { k: 8, tok_s: 400, samples: [[1, 50], [2, 100], [8, 400]], measured_at: '2026-01-01' };
+    fs.writeFileSync(path.join(place.config, 'swarm.json'), JSON.stringify({ entries: { [`v2|${model.url}|m`]: known } }));
   }
   const base = model.protocol === 'openai' ? `${model.url}/v1` : model.url;
   const server = ['--provider', model.protocol, '--base-url', base, '--api-key', 'none', '--model', 'm', '--dangerously-skip-permissions'];
@@ -368,6 +412,7 @@ const parts = {
 
   async live() {
     await parts.talk('live', []);
+    await parts.talk('live, a server that does many things at once', [], { many: true });
     // As on a computer in use: many folders of programs to look through.
     const work = fs.mkdtempSync(path.join(os.tmpdir(), 'pace-programs-'));
     const programs = Array.from({ length: 55 }, (_, i) => path.join(work, `p${i}`));
@@ -377,11 +422,11 @@ const parts = {
     }
     await parts.talk('live, 55 more folders on PATH', programs);
     fs.rmSync(work, { recursive: true, force: true });
-    await parts.talk('live, a project of 1,200 files', [], 1200);
+    await parts.talk('live, a project of 1,200 files', [], { files: 1200 });
   },
 
-  async talk(how, programs, files = 0) {
-    const place = { ...workplace(), programs };
+  async talk(how, programs, { files = 0, many = false } = {}) {
+    const place = { ...workplace(), programs, many };
     for (let i = 0; i < files; i++) {
       const dir = path.join(place.folder, `part${i % 30}`, `piece${i % 60}`);
       fs.mkdirSync(dir, { recursive: true });
@@ -423,6 +468,51 @@ const parts = {
     notes.push(`Message to first request (${how}), typical leg in ms: ${[...legs].map(([what, each]) => `${what} ${typical(each).toFixed(1)}`).join(' · ')}`);
     row(`Message to first request, session open (${how})`, all, 150);
     row(`Message to first word, session open (${how})`, words, 200);
+  },
+
+  /// The person's own server, which does one thing at a time: whatever is
+  /// asked beside the work stands in line with it.
+  async own() {
+    const model = await new Model(() => null, { slot: true }).open();
+    // Another folder each time: what is read once serves every session.
+    const all = [];
+    for (let i = 0; i < 4; i++) {
+      const place = workplace();
+      const run = start(place, model, ['-p', '--no-persist', 'What does a.txt say?']);
+      await run.over;
+      all.push(model.spoke[i] - run.began);
+      sweep(place);
+    }
+    notes.push(`A server of one's own, -p: ${model.sides.length} questions beside, tokens read for each answer: ${model.read.join(', ')}`);
+    row("Program started to first word, a server of one's own, first time", all.slice(0, 1), 6000);
+    row("Program started to first word, a server of one's own, another folder", all.slice(1), 1500);
+    model.close();
+
+    const place = workplace();
+    const live = await new Model(() => null, { slot: true }).open();
+    const run = start(place, live, ['live'], 'pipe');
+    run.child.stdin.on('error', () => {});
+    await run.until((out) => out.includes('"type":"ready"'));
+    const words = [];
+    // The person takes longer to write than the server to read the start.
+    await wait(4000);
+    for (let i = 0; i < 4; i++) {
+      const from = run.said().out.length;
+      const over = (out) => (out.match(/"type":"result"/g) ?? []).length >= i + 1;
+      const sent = now();
+      run.child.stdin.write(`${JSON.stringify({ type: 'user', id: `m${i}`, text: `What stands in line ${i + 1} of a.txt?` })}\n`);
+      await run.until((out) => out.includes('"text_delta"', from) || over(out));
+      words.push(now() - sent);
+      await run.until(over);
+      await wait(400);
+    }
+    run.child.stdin.end();
+    await run.over;
+    live.close();
+    sweep(place);
+    notes.push(`A server of one's own, live: ${live.sides.length} questions beside, read ahead ${live.warmed} times, tokens read for each answer: ${live.read.join(', ')}`);
+    row("First message to first word, a server of one's own", words.slice(0, 1), 800);
+    row("Message to first word, a server of one's own", words.slice(1), 800);
   },
 
   async tools() {

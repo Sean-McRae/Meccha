@@ -16,6 +16,7 @@ const CHANGED: &str = "Changed since the last such block; everything else still 
 const COUNTS: &[&str] = &["Measured by Meccha", "Charter v"];
 const COUNTS_AFTER: usize = 20;
 
+#[derive(Clone)]
 struct Told {
     /// Index of the message it went out with.
     at: usize,
@@ -24,7 +25,7 @@ struct Told {
     block: String,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct LiveState {
     told: Vec<Told>,
 }

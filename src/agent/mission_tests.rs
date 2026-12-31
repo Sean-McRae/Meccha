@@ -98,13 +98,14 @@ async fn a_turn_without_a_mission_sends_nothing_extra() {
     assert_eq!(result.subtype, "success");
     let bodies = server.bodies.lock().unwrap().clone();
     assert_eq!(bodies.len(), 1, "one model call, nothing else");
-    // The turn context is the date line alone: no ledger, charter, rules,
+    // The turn context is the date and the folders alone: no ledger, charter, rules,
     // questions or steering.
     let context = agent.turn_context();
     let expected = format!(
-        "{}\nLive harness state (not written by the user). It holds until a later block like this one says otherwise.\nCurrent date: {}\n{}",
+        "{}\nLive harness state (not written by the user). It holds until a later block like this one says otherwise.\nCurrent date: {}{}\n{}",
         crate::provider::TURN_CONTEXT_OPEN,
         chrono::Local::now().format("%Y-%m-%d (%A)"),
+        crate::context::places(&agent.runtime.cwd),
         crate::provider::TURN_CONTEXT_CLOSE
     );
     assert_eq!(context, expected);

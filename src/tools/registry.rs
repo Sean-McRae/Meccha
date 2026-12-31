@@ -96,6 +96,16 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         label: |i| ("Compare".into(), [field(i, "result"), field(i, "reference")].iter().filter(|p| !p.is_empty()).map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).collect::<Vec<_>>().join(" with ")),
     },
     ExtTool {
+        name: crate::first_look::TOOL,
+        summary: "open the real things a request rests on, side by side, before you work or answer",
+        def: crate::first_look::tool_def,
+        run: crate::first_look::tool_run,
+        // Its searches go by the rules for searches.
+        access: |_| Access::ReadOnly,
+        parallel: false,
+        label: |i| ("Look up".into(), i["look"].as_array().into_iter().flatten().map(|l| field(l, "for")).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" · ")),
+    },
+    ExtTool {
         name: "Watch",
         summary: "see what happens in a video or animation and hear a sound: timed frames, movement, cuts, loudness, beat; or hold two against each other",
         def: super::watch::tool_def,

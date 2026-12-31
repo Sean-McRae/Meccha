@@ -30,6 +30,10 @@ function readRequest(body) {
   return { ask, results, model: body.model, tools: (body.tools || []).length, all: JSON.stringify(messages), whole: JSON.stringify(body) };
 }
 
+// Stands where the message will while the person types: the CLI has their own
+// server read the start of the next request ahead (src/agent/warming.rs).
+const READ_AHEAD = '(The person is still typing.)';
+
 // What the CLI asks a model on the side before a reply, without tools
 // (src/scope.rs and the look-up decision): answered so that nothing follows.
 function sideAnswer({ whole }) {
@@ -74,8 +78,9 @@ async function startModelServer(answer) {
       body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     } catch {}
     const request = readRequest(body);
-    requests.push(request);
-    const steps = request.tools ? answer(request) || [{ text: 'Nothing is written for this.' }] : [{ text: sideAnswer(request) }];
+    const ahead = request.whole.includes(READ_AHEAD);
+    if (!ahead) requests.push(request);
+    const steps = ahead ? [{ text: '.' }] : request.tools ? answer(request) || [{ text: 'Nothing is written for this.' }] : [{ text: sideAnswer(request) }];
     const refusal = steps.find((s) => s.status);
     if (refusal) {
       res.writeHead(refusal.status, { 'Content-Type': 'application/json' });

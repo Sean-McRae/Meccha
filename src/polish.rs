@@ -883,14 +883,19 @@ async fn polish_message_unboxed(
 const STEER_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Whether a rewording can be made while the agent works on `session_model`
-/// without taking the server from it: a hosted service, a server seen to
-/// hold several prompts, or another model chosen for it.
+/// without taking the server from it: one that does several things at once,
+/// or another model chosen for it.
 pub fn beside_the_work(runtime: &Runtime, session_model: &str) -> bool {
     let chosen = settings(&runtime.app_config).model.map(|m| runtime.model_for(Some(&m)));
-    chosen.is_some_and(|m| m != session_model)
-        || !crate::swarm::is_local_endpoint(&runtime.provider.config.base_url)
-        || runtime.provider.models.slot_for(session_model, crate::models::Lane::Side).is_some()
-        || crate::swarm::pool().stats().capacity > 1
+    chosen.is_some_and(|m| m != session_model) || runtime.provider.at_once(session_model)
+}
+
+/// Whether the agent reads a loosely worded message itself: where a rewording
+/// would only make the person wait for their answer, and they did not choose
+/// to have one.
+pub fn left_to_the_agent(runtime: &Runtime, session_model: &str) -> bool {
+    let chosen = runtime.app_config.polish.is_some() || MODE_OVERRIDE.lock().unwrap_or_else(|p| p.into_inner()).is_some();
+    !chosen && !beside_the_work(runtime, session_model)
 }
 
 /// The newest messages with only what [`context_from`] reads of them.

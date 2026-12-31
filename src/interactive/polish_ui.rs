@@ -32,7 +32,7 @@ pub(crate) async fn polish_prompt(
         return PolishDecision::Send { prompt: expanded, original: None };
     }
     let settings = polish::settings(&agent.runtime.app_config);
-    if settings.mode == PolishMode::Off || polish::skip_reason(&crate::composer::paste::shown(shown), PolishKind::Prompt).is_some() {
+    if settings.mode == PolishMode::Off || polish::left_to_the_agent(&agent.runtime, &agent.model) || polish::skip_reason(&crate::composer::paste::shown(shown), PolishKind::Prompt).is_some() {
         return PolishDecision::Send { prompt: expanded, original: None };
     }
     let Some(outcome) = polish_with_spinner(agent, shown).await else {

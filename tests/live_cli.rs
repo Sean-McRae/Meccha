@@ -67,7 +67,9 @@ fn model_for_each(answer: impl Fn(&str) -> String + Send + Sync + 'static) -> St
                     ("application/json", json!({"data": [{"id": "test"}, {"id": "other"}]}).to_string())
                 } else {
                     let beside = if asked.contains(HASTY) { CLEAR } else { "{}" };
-                    ("text/event-stream", if asked.contains("\"tools\":[{") { answer(&asked) } else { text(beside) })
+                    // Read ahead while nobody has asked anything yet.
+                    let work = asked.contains("\"tools\":[{") && !asked.contains("(The person is still typing.)");
+                    ("text/event-stream", if work { answer(&asked) } else { text(beside) })
                 };
                 let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
             });

@@ -147,3 +147,42 @@ async fn where_searches_would_ask_the_names_still_come_and_talk_costs_nothing() 
     ask(dir.path(), &server.url).run_turn("good evening to you", &None).await;
     assert_eq!(server.hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+/// On a server that does one thing at a time.
+fn in_line(agent: Agent) -> Agent {
+    agent.runtime.provider.reach.in_line.store(true, std::sync::atomic::Ordering::SeqCst);
+    agent
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_a_server_that_does_one_thing_at_a_time_the_answer_is_all_that_is_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![Reply::Text("Done.".into())]).await;
+    route(&server, "a question beside the answer", vec![Reply::Text("Two lines.".into())]);
+    let mut agent = in_line(agent_on(dir.path(), &server.url));
+    assert!(agent.tool_definitions().iter().any(|t| t.name == crate::first_look::TOOL));
+    assert_eq!(agent.run_turn("what does a.txt say", &None).await.result, "Two lines.");
+    assert_eq!(server.hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let sent = work(&server);
+    assert_eq!(sent[0].matches("<before_you_start>").count(), 1, "{}", sent[0]);
+    // Where a question names what to look at, the agent need not.
+    assert!(!agent_on(dir.path(), &server.url).tool_definitions().iter().any(|t| t.name == crate::first_look::TOOL));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn there_the_agent_says_what_to_look_at_and_sees_all_of_it_before_it_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![Reply::Text("Done.".into())]).await;
+    // Longer than a look beside the work is waited for in tests.
+    lamps(dir.path(), Duration::from_millis(1_500));
+    let look = Reply::Tool { name: crate::first_look::TOOL.into(), input: json!({"personal": false, "own": [], "hard": true, "look": [{"for": "the lamp", "search": "lamps", "pictures": true}]}) };
+    route(&server, "a question beside the answer", vec![look, Reply::Text("Done.".into())]);
+    let mut agent = in_line(agent_on(dir.path(), &server.url));
+    assert_eq!(agent.run_turn("draw a paper lamp", &None).await.result, "Done.");
+    let sent = work(&server);
+    assert_eq!(sent.len(), 2);
+    assert!(sent[1].contains("Looked for: the lamp") && sent[1].contains("\"image\"") && sent[1].contains("- washi lamination: it glows"), "{}", sent[1]);
+    assert!(sent[1].starts_with(sent[0].trim_end_matches("]}]")), "{}", sent[1]);
+    let asked: Vec<&str> = server.bodies.lock().unwrap().iter().map(asks).collect();
+    assert!(asked.iter().position(|a| *a == "work") == Some(0) && !asked.contains(&"what"), "{asked:?}");
+}

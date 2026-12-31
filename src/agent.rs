@@ -1091,12 +1091,20 @@ impl Agent {
                 // Talk exists only for an agent with someone to talk to (it is
                 // part of being one, so allow-lists keep it).
                 && (name != "Talk" || self.talk_offered())
+                // Where a question beside the work names what to look up,
+                // nobody has to.
+                && (name != crate::first_look::TOOL || self.looks_itself())
                 && !(deferring && self.waits_off_the_list(name))
                 && self.may_use(name)
         };
         let mut all: Vec<ToolDef> = crate::tools::builtin_tools().iter().filter(|def| offered(def)).cloned().collect();
         all.extend(self.runtime.mcp.tool_defs().into_iter().filter(|def| offered(def)));
         let mut profile = crate::tools::registry::profile_for(&self.runtime.loaded.settings.tools, &self.runtime.provider.models, &self.model);
+        // In a small window it waits with the others: it is a long one.
+        let look = crate::first_look::TOOL;
+        if self.window() >= 24_000 && all.iter().any(|def| def.name == look) && !profile.defer.iter().any(|name| name.eq_ignore_ascii_case(look)) {
+            profile.load.push(look.into());
+        }
         if let Some(at_hand) = &self.at_hand {
             profile.starts_with(at_hand, &all);
         }
@@ -1158,6 +1166,10 @@ impl Agent {
     /// (see [`live_state`]); it is never part of the stored history.
     fn live_state_text(&self) -> String {
         let mut body = format!("Current date: {}", chrono::Local::now().format("%Y-%m-%d (%A)"));
+        // Another folder or session has the same prompt up to here.
+        if self.depth == 0 {
+            body.push_str(&crate::context::places(&self.runtime.cwd));
+        }
         let mut state = self.harness_state();
         // Blind agents (brainstorm generators, investigators, the control
         // arm) see the charter, never the lines, hypotheses or organization.
@@ -1836,6 +1848,17 @@ impl Agent {
             waiting.extend(crate::input::queued_steers());
         }
         waiting.iter().any(|m| !crate::mission::is_notice(m.trim()) && crate::mission::quick_request(m.trim()).is_none())
+    }
+
+    /// Whether this agent decides itself what its request rests on: asked
+    /// beside its answer, that would make the person wait for it. Where a
+    /// search would have to ask them, it asks when it needs one.
+    fn looks_itself(&self) -> bool {
+        self.depth == 0
+            && !self.runtime.provider.at_once(&self.model)
+            && crate::first_look::enabled(&self.runtime.app_config)
+            && self.may_use(crate::first_look::TOOL)
+            && crate::first_look::may_search(&self.permissions)
     }
 
     /// Whether this is the agent somebody at the keyboard talks to.
@@ -3996,6 +4019,8 @@ impl Agent {
         }
         if original.is_some() {
             user_message.content.push(Block::Text { text: crate::polish::reading_block(prompt) });
+        } else if let Some(note) = (!instructions).then(|| self.reads_itself(request)).flatten() {
+            user_message.content.push(Block::Text { text: note });
         }
         crate::pace::mark("prompt");
         let mut workspace: Option<crate::envsnap::Snapshot> = None;
@@ -4049,7 +4074,12 @@ impl Agent {
                     user_message.content.push(Block::Text { text: files });
                 }
                 crate::pace::mark("handed");
-                if let Some(mut look) = crate::first_look::start(&self.tool_context(), &self.model, prompt, &self.messages, self.window()) {
+                *self.state.look_up.lock().unwrap() = None;
+                if !self.runtime.provider.at_once(&self.model) {
+                    if crate::first_look::asks_something(prompt) && self.looks_itself() {
+                        user_message.content.push(Block::Text { text: crate::first_look::DECIDE.into() });
+                    }
+                } else if let Some(mut look) = crate::first_look::start(&self.tool_context(), &self.model, prompt, &self.messages, self.window()) {
                     look.asked_as(request);
                     crate::pace::mark("look");
                     let questions = usize::from(_whose.is_some()) + usize::from(look.asks());
@@ -4259,6 +4289,20 @@ impl Agent {
                     Some(crate::scope::Way::On(note)) if !note.is_empty() => self.push_harness_message(tx, note),
                     _ => {}
                 }
+            }
+            // What it asked to have looked up, before it goes on.
+            let named = self.state.look_up.lock().unwrap().take();
+            if let Some(named) = named.filter(|_| self.depth == 0) {
+                let before = self.messages.get(..turn_start.saturating_sub(1)).unwrap_or(&[]);
+                let mut look = crate::first_look::asked_for(&self.tool_context(), &self.model, prompt, before, self.window(), named);
+                look.asked_as(request);
+                let found = in_time!(self, self.unless_steered(look.opening(tx)), None);
+                if let Some(mut found) = found.filter(|found| !found.is_empty()) {
+                    crate::tools::picture::fit(&mut found);
+                    self.push_found(tx, Message::user_blocks(found));
+                }
+                came_between |= self.inject_steered_messages(tx) && mid_work;
+                looking = Some(look);
             }
             // What the first look finds after the start. Work that is ahead
             // of it waits here once, before anything is built on a guess.
@@ -7376,6 +7420,7 @@ mod live_state;
 mod loaded_tools;
 mod ahead;
 mod steer_reading;
+mod warming;
 #[cfg(test)]
 mod mission_tests;
 #[cfg(test)]

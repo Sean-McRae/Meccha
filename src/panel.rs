@@ -269,6 +269,7 @@ pub fn activity_phrase(tool: &str, target: &str) -> String {
         "FieldNotes" => with("Field notes", target),
         "Compare" => with("Comparing", target),
         "Watch" => with("Watching", target),
+        crate::first_look::TOOL => with("Looking up", target),
         "Generate" => with("Generating", target),
         "Paint" => with("Painting", target),
         crate::swarm::MEASURING => crate::swarm::MEASURING.to_string(),

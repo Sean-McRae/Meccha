@@ -1300,6 +1300,7 @@ impl ProviderClient {
         let mut gone = 0;
         let resolved = self.profile(&req.model);
         self.reach.begin();
+        let _out = self.reach.takes(opts.lane);
         loop {
             let emitted = AtomicBool::new(false);
             let first_token: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
