@@ -107,7 +107,32 @@ jobs:
           export MECCHA_TURN_MODELS="$(at "$RUNNER_TEMP/models/smart-turn-v3.2-cpu.onnx")
           $(at "$RUNNER_TEMP/models/smart-turn-v3.2-gpu.onnx")"
           export MECCHA_TURN_VOICES="$(at "$RUNNER_TEMP/voices")" MECCHA_TURN_HELD="$(at "$RUNNER_TEMP/held")"
+          mkdir -p "$RUNNER_TEMP/check"; export MECCHA_TURN_CHECK="$(at "$RUNNER_TEMP/check")"
           cargo test --locked -p meccha-voice --test finished -- --nocapture --test-threads=1
+      - name: The same sounds in the model's own front end and runtime
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/py"
+          "$RUNNER_TEMP/py/bin/pip" install -q numpy transformers onnxruntime
+          "$RUNNER_TEMP/py/bin/python" - "$RUNNER_TEMP" <<'EOS'
+          import sys, wave, numpy as np, onnxruntime as ort
+          from transformers import WhisperFeatureExtractor
+          at = sys.argv[1]
+          front = WhisperFeatureExtractor(chunk_length=8)
+          models, far = {}, {}
+          for line in open(f"{at}/check/judged.tsv"):
+              model, file, ours = line.rstrip("\n").split("\t")
+              run = models.setdefault(model, ort.InferenceSession(f"{at}/models/{model}.onnx"))
+              sound = np.frombuffer(wave.open(f"{at}/check/{file}").readframes(10**9), "<i2").astype(np.float32) / 32768
+              sound = np.pad(sound[-128000:], (max(0, 128000 - len(sound)), 0))
+              made = front(sound, sampling_rate=16000, return_tensors="np", padding="max_length", max_length=128000, truncation=True, do_normalize=True)
+              theirs = float(run.run(None, {"input_features": made.input_features.astype(np.float32)})[0].flatten()[0])
+              print(f"{model} {file}: ours {float(ours):.3f}, theirs {theirs:.3f}")
+              far.setdefault(model, []).append(abs(float(ours) - theirs))
+          for model, all in far.items():
+              print(f"{model}: apart at most {max(all):.3f}, on average {sum(all) / len(all):.3f}")
+          sys.exit(max(far["smart-turn-v3.2-gpu"]) > 0.05)
+          EOS
       - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:

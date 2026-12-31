@@ -149,7 +149,7 @@ fn write(path: &Path, rate: u32, sound: &[f32]) {
     out.extend([2u16, 16].iter().flat_map(|n| n.to_le_bytes()));
     out.extend(b"data");
     out.extend(size.to_le_bytes());
-    out.extend(sound.iter().flat_map(|s| ((s * 32_767.0) as i16).to_le_bytes()));
+    out.extend(sound.iter().flat_map(|s| ((s * 32_768.0).round() as i16).to_le_bytes()));
     std::fs::write(path, out).unwrap();
 }
 
@@ -258,6 +258,9 @@ fn who_has_finished_is_told_by_the_voice() {
         println!("{name}: {} of {} cut in the middle{}", lines.len() - missed.len(), lines.len(), missed.iter().fold(String::new(), |all, m| all + "\n    not: " + m));
         assert!(missed.len() * 4 < lines.len(), "too few are left to say anything");
     }
+    // The same sounds for the model's own front end, to hold this one against.
+    let check = std::env::var_os("MECCHA_TURN_CHECK").map(std::path::PathBuf::from);
+    let mut checked = String::new();
     let mut table = String::from("| model | voice | said | how many | today waits 0.6 / 1 / 2.2 s | sure over 0.5 | over 0.7 | over 0.9 | sure, typically |\n|---|---|---|---|---|---|---|---|---|\n");
     let mut speed = String::from("| model | features ms, typical / worst | model ms, typical / worst |\n|---|---|---|\n");
     for file in models.lines().filter(|l| !l.trim().is_empty()) {
@@ -274,7 +277,14 @@ fn who_has_finished_is_told_by_the_voice() {
                         // A room is never quite silent; nor is this.
                         let mut sound = sound.clone();
                         sound.extend((0..(quiet * RATE as f64) as usize).map(|i| ((i * 7919) % 101) as f32 / 101.0 * 0.0004 - 0.0002));
+                        // As a file holds it, for the other front end.
+                        sound.iter_mut().for_each(|s| *s = (*s * 32_768.0).round() / 32_768.0);
                         let one = judge.finished(&sound);
+                        if let Some(folder) = check.as_ref().filter(|_| quiet == 0.25 && sure.len() < 4) {
+                            let file = format!("{name}-{kind}-{}.wav", sure.len());
+                            write(&folder.join(&file), RATE as u32, &sound);
+                            writeln!(checked, "{model}\t{file}\t{one}").unwrap();
+                        }
                         if (one > 0.5) != (kind == 0) {
                             println!("{model}, {name}, {quiet} s, {said}: {one:.2} {text:?}");
                         }
@@ -295,6 +305,9 @@ fn who_has_finished_is_told_by_the_voice() {
             format!("{:.0} / {:.0}", all[all.len() / 2], all[all.len() - 1])
         };
         writeln!(speed, "| {model} | {} | {} |", of(|t| t.0), of(|t| t.1)).unwrap();
+    }
+    if let Some(folder) = &check {
+        std::fs::write(folder.join("judged.tsv"), checked).unwrap();
     }
     println!("{table}\n{speed}");
     if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
