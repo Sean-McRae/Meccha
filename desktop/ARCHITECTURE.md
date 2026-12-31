@@ -143,6 +143,18 @@ its own with exactly these ids, which other parts call:
 | `update.next`, `setup.open` | settings | |
 | `folder.trust` | transcript | |
 
+## Every command has a form (`command-forms.js`)
+
+One table says what each command and subcommand of the Meccha program is in
+this window: `screen` (a settings page, `page#setting`), `panel` (a section of
+the activity panel), `menu` (an action's id), `turn` (goes to the model) or
+`reply` (runs in the chat). `formOf('/memory search tests')` gives the form,
+its target, the words to find it by and the `rest` of the line; `null` for the
+person's own commands and skills. A row marked `planned` has a target that is
+not built yet and acts as a `reply` until then: whoever builds the target takes
+the mark away. `scripts/parity.test.js` reads the program's own lists and fails
+when a command has no form, a form has no command, or a target is missing.
+
 ## The engine (`chat/engine.js`)
 
 | Call | What it does |
