@@ -54,6 +54,9 @@ fn sleep(secs: f64) -> tokio::time::Sleep {
 /// browser-use: Tools._detect_new_tab_opened
 async fn detect_new_tab_opened(ctx: &ActionCtx, tabs_before: &HashSet<String>) -> String {
     sleep(0.05).await;
+    if let Some(beside) = &ctx.instance.beside {
+        let _ = tokio::time::timeout(Duration::from_secs(5), beside.opening.lock()).await;
+    }
     let new_tab = page_targets(ctx).into_iter().find(|t| !tabs_before.contains(&t.target_id));
     if let Some(t) = new_tab {
         let id4 = tab_id(&t.target_id);

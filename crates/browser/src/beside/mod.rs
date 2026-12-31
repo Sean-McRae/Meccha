@@ -13,6 +13,7 @@
 //! full speed and for pictures too.
 
 pub(crate) mod clipboard;
+pub(crate) mod links;
 
 use super::cdp::CdpError;
 use super::session::BrowserInstance;
@@ -23,6 +24,7 @@ use std::time::Duration;
 const MANIFEST: &str = include_str!("manifest.json");
 const WORKER: &str = include_str!("worker.js");
 const RESTING: &str = include_str!("resting.html");
+const LINKS: &str = include_str!("links.js");
 /// How long the extension may take for one answer.
 const ANSWER: Duration = Duration::from_secs(3);
 
@@ -75,6 +77,8 @@ enum Worker {
 pub struct Beside {
     dir: PathBuf,
     worker: tokio::sync::Mutex<Worker>,
+    /// Held while a link's new tab is on its way.
+    pub(crate) opening: tokio::sync::Mutex<()>,
 }
 
 /// The live picture of a tab that keeps it running at full speed: of what is
@@ -91,12 +95,12 @@ pub(crate) fn rests(url: &str) -> bool {
 
 impl Beside {
     pub(crate) fn new(profile: &Path) -> Beside {
-        Beside { dir: profile.join("meccha-tabs"), worker: Default::default() }
+        Beside { dir: profile.join("meccha-tabs"), worker: Default::default(), opening: Default::default() }
     }
 
     async fn load(&self, inst: &BrowserInstance) -> Result<String, String> {
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        for (name, text) in [("manifest.json", MANIFEST), ("worker.js", WORKER), ("resting.html", RESTING)] {
+        for (name, text) in [("manifest.json", MANIFEST), ("worker.js", WORKER), ("resting.html", RESTING), ("links.js", LINKS)] {
             std::fs::write(self.dir.join(name), text).map_err(|e| e.to_string())?;
         }
         let cdp = inst.cdp();
@@ -107,7 +111,11 @@ impl Beside {
             let all = all.get("targetInfos").and_then(Value::as_array).cloned().unwrap_or_default();
             let ours = all.iter().find(|t| t["url"].as_str().is_some_and(|u| u.starts_with(&at))).and_then(|t| t["targetId"].as_str());
             if let Some(target) = ours {
-                return inst.attach(target).await.map_err(|e| e.to_string());
+                let session = inst.attach(target).await.map_err(|e| e.to_string())?;
+                for (method, params) in [("Runtime.enable", json!({})), ("Runtime.addBinding", json!({"name": links::NAME}))] {
+                    cdp.send(method, params, Some(&session)).await.map_err(|e| e.to_string())?;
+                }
+                return Ok(session);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

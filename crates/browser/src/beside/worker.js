@@ -69,3 +69,11 @@ globalThis.met = async (target, seen, real) => {
   if (seen && !here) visited.delete(id);
   return { here, been };
 };
+
+// A link to a new tab (links.js): behind, unless it was the person's click in
+// the tab before them.
+chrome.runtime.onMessage.addListener(({ opens }, { tab }) => {
+  if (!opens || !tab) return;
+  if (globalThis.mecchaOpens) mecchaOpens(JSON.stringify({ url: opens, theirs: tab.active }));
+  else chrome.tabs.create({ url: opens, windowId: tab.windowId, active: tab.active });
+});

@@ -701,6 +701,9 @@ impl BrowserInstance {
             }
         };
         graphics::watch(way, &chrome, &cdp);
+        if instance.beside.is_some() {
+            super::beside::links::follow(&instance);
+        }
         let setup = async {
             cdp.send(
                 "Target.setDiscoverTargets",

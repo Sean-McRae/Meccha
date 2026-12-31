@@ -4069,8 +4069,9 @@ that they have the focus. Chrome draws one frame a second of what is in no
 picture, so each has a small live picture that is never sent: with it they run
 and are photographed at full speed. `show_window` is the one action that brings
 the window to the front. A tab the person is in is left alone, and looked at
-again before it is taken up. What a page opens itself (`window.open`) Chrome
-still puts in front.
+again before it is taken up. A link to a new tab opens it behind
+(`beside/links.js`); a window a page's script opens (`window.open`) Chrome still
+puts in front.
 Copy, cut and paste by key use a clipboard of the browser's own there
 (`beside/clipboard.rs`), and pages may neither read nor write the system's nor
 show notifications; without a window Chrome has its own clipboard. A "Copy"

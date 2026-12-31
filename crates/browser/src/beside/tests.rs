@@ -180,6 +180,25 @@ async fn nothing_the_browser_does_disturbs_the_person() {
     tokio::time::sleep(Duration::from_millis(700)).await;
     wrong.push(("a download", person.met_with("a download")));
 
+    // A link that opens a new tab, as the page would see it.
+    desk.ask(
+        "(() => { const a = document.createElement('a'); a.href = '/normal.html'; a.target = '_blank'; a.textContent = 'More'; \
+         a.style = 'position:absolute;left:40px;top:300px;width:200px;height:40px'; a.onclick = () => { seen.followed = 1; }; document.body.append(a); return 1; })()",
+    )
+    .await;
+    let (status, state) = crate::control::testkit::get(&desk.d, "/state", None, &[]).await;
+    let link = state["dom"].as_str().and_then(|dom| dom.split_once("]<a")).and_then(|(before, _)| before.rsplit('[').next()?.parse::<u64>().ok());
+    assert!(status == 200 && link.is_some(), "{state}");
+    let from = desk.page().await;
+    let t0 = Instant::now();
+    let said = desk.does("click", json!({"index": link})).await;
+    println!("a click on a link to a new tab: {} ms", t0.elapsed().as_millis());
+    // It is the tab the agent is in, as after any such click.
+    assert_ne!(desk.page().await.target_id(), from.target_id(), "{said}");
+    assert_eq!(from.evaluate("seen.followed").await.unwrap(), 1);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    wrong.push(("a link to a new tab", person.met_with("a link to a new tab")));
+
     // What the two questions to the extension cost.
     let (inst, page) = (desk.inst(), desk.page().await);
     let (mut picks, mut looks) = (Vec::new(), Vec::new());
