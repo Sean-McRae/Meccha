@@ -328,7 +328,7 @@ impl Drive<'_> {
             if !self.dom().is_synthetic(index) && self.dom().engine_node(index).is_err() {
                 index = self.known(index, &seen).await?.unwrap_or(index);
             }
-            if self.still(index, &seen, nth > 0).await {
+            if let Some(index) = self.still(index, &seen, nth > 0).await {
                 return Ok(index);
             }
             self.look().await?;
@@ -496,12 +496,13 @@ impl Drive<'_> {
     /// texts: a page may use an element again for its next row. What it is
     /// goes along to the press. `follow`: also where the page has drawn it
     /// anew by now, as one does that never rests; the action follows it there.
-    async fn still(&self, index: u64, was: &Seen, follow: bool) -> bool {
+    /// The index it has: another, where the page has thrown the element away.
+    async fn still(&self, index: u64, was: &Seen, follow: bool) -> Option<u64> {
         let dom = self.dom();
         if dom.is_synthetic(index) {
-            return dom.synthetic(index).is_some();
+            return dom.synthetic(index).map(|_| index);
         }
-        let (Ok(node), Ok(page)) = (dom.engine_node(index), self.focused().await) else { return false };
+        let (Ok(node), Ok(page)) = (dom.engine_node(index), self.focused().await) else { return None };
         let sid = crate::browser::input::targeting::session_for_node(&page, &node).await;
         // One that is in no view is compared with what it was when found.
         let found = self.state.ext::<Meant>().take(node.backend_node_id);
@@ -514,26 +515,33 @@ impl Drive<'_> {
             (None, None) => Value::Null,
         };
         let follow = follow || want["is"].is_object();
-        let is = match fits(self.inst.cdp(), &self.inst, &sid, node.backend_node_id, &want, follow).await {
-            Fits::Yes(is) => is,
-            Fits::Gone => return false,
-            Fits::Unsaid => return self.alive(index).await,
+        let is = match fits(self.inst.cdp(), &self.inst, &sid, &node, &want, follow).await {
+            Fits::Yes(is, None) => is,
+            Fits::Yes(is, Some(now)) => {
+                self.state.ext::<Meant>().put(now, is);
+                let node = EnhancedNode { backend_node_id: now, ..node };
+                dom.adopt(now as u64, node.clone());
+                self.found.lock().unwrap().push((now as u64, node));
+                return Some(now as u64);
+            }
+            Fits::Gone => return None,
+            Fits::Unsaid => return self.alive(index).await.then_some(index),
             // In other words than the view has, or another thing: the view
             // itself tells.
             Fits::No(is) => {
                 if self.look().await.is_err() {
-                    return false;
+                    return None;
                 }
                 let now = self.seen(index);
                 let same = matches!((&was.line, &now.line), (Some(a), Some(b)) if a.same_control(b)) && was.with == now.with;
                 if !same || !self.alive(index).await {
-                    return false;
+                    return None;
                 }
                 is
             }
         };
         self.state.ext::<Meant>().put(node.backend_node_id, is);
-        true
+        Some(index)
     }
 
     /// The index to act on for one the agent gave.
@@ -542,19 +550,19 @@ impl Drive<'_> {
         let tab = self.tab(page.target_id());
         let seen = self.seen(index);
         let judged = self.judged.lock().unwrap().entry(index).or_insert(seen).clone();
-        if self.still(index, &judged, false).await {
+        if self.still(index, &judged, false).await.is_some() {
             return Ok(index);
         }
         let known = judged.line.clone();
         // Alive, but scrolled out of the last capture (or found by `find`).
         if let Some(i) = self.known(index, &judged).await? {
-            if self.still(i, &judged, false).await {
+            if self.still(i, &judged, false).await.is_some() {
                 return Ok(i);
             }
         }
         let view = self.look().await?.0;
         let Some(was) = known else {
-            if self.still(index, &judged, false).await {
+            if self.still(index, &judged, false).await.is_some() {
                 return Ok(index);
             }
             return Err(format!("[{index}] is not an element of this page; the page is as state shows it"));
@@ -583,9 +591,9 @@ impl Drive<'_> {
         match now.as_slice() {
             [l] => {
                 let i = l.index.unwrap_or(0);
-                if !self.still(i, &self.seen(i), true).await {
+                let Some(i) = self.still(i, &self.seen(i), true).await else {
                     return Err(format!("{MOVED}done: {} is not where it was. Look at the page as it is now", cap(&was.text, 100)));
-                }
+                };
                 if i == index {
                     return Ok(i);
                 }

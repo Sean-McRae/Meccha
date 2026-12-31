@@ -98,7 +98,9 @@ async fn input(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult>
         let mut msg = format!("Typed {}", quoted(&text));
         let actual = metadata.as_mut().and_then(|m| m.remove("actual_value"));
         if let Some(actual) = actual.filter(|v| !v.is_null()) {
-            if actual.as_str() != Some(text.as_str()) {
+            if actual == "" && !text.is_empty() {
+                msg.push_str("\n\u{26a0}\u{fe0f} Note: the field is empty now. Either the page took the text out of it, or it never kept it: look at the page before you go on.");
+            } else if actual.as_str() != Some(text.as_str()) {
                 msg.push_str(&format!(
                     "\n\u{26a0}\u{fe0f} Note: the field's actual value {} differs from typed text {}. The page may have reformatted or autocompleted your input.",
                     quoted(&py_str(&actual)),
