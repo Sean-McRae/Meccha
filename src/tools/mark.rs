@@ -92,9 +92,14 @@ fn numbers(at: &Value) -> Option<Vec<f32>> {
     (matches!(all.len(), 2 | 4) && all.iter().all(|n| n.is_finite())).then_some(all)
 }
 
-/// In one line and next to each other, or one in the other.
+/// In one line and next to each other, one in the other, or a label right
+/// above its field, which is higher than the label.
 fn together(a: &[i32; 4], b: &[i32; 4]) -> bool {
     let high = a[3].min(b[3]).max(1);
+    let (top, low) = if a[1] <= b[1] { (a, b) } else { (b, a) };
+    if (top[0] - low[0]).abs() <= high && (0..=high).contains(&(low[1] - top[1] - top[3])) && low[3] * 2 >= top[3] * 3 {
+        return true;
+    }
     let shared = (a[1] + a[3]).min(b[1] + b[3]) - a[1].max(b[1]);
     let gap = a[0].max(b[0]) - (a[0] + a[2]).min(b[0] + b[2]);
     shared * 2 >= high && gap <= high * 2
@@ -466,6 +471,10 @@ mod tests {
         assert_eq!(by_words("booking", Some(&shown)), Ok([10.0, 10.0, 90.0, 20.0]));
         // Two buttons beside each other are not one: they have other names.
         assert!(by_words("elete", Some(&shown)).unwrap_err().contains("fits 2 places"));
+        // A label above its field; two buttons close above each other are two.
+        let stacked = |second| by_words("Boat", Some(&seen((400, 300), &[("Boat", [48, 99, 123, 16]), ("Boat", second)])));
+        assert_eq!(stacked([48, 121, 300, 38]).unwrap(), [48.0, 99.0, 300.0, 60.0]);
+        assert!(stacked([48, 117, 123, 16]).is_err() && stacked([48, 160, 300, 38]).is_err());
         assert!(by_words("Edit", Some(&seen((400, 300), &[("Edit", [10, 70, 40, 20]), ("Edit", [10, 170, 40, 20])]))).unwrap_err().contains("fits 2 places"));
         // A label, its field beside it, and the words in the field's button.
         let form = seen((400, 300), &[("Berth", [10, 40, 60, 20]), ("Berth", [90, 36, 200, 28]), ("Save", [10, 90, 80, 30]), ("Save", [30, 96, 40, 18])]);
