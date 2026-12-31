@@ -2,13 +2,13 @@
 //! libraries are looked for only now: some editions of Windows come without
 //! them, and Meccha has to start there all the same.
 
+use super::{fitting, unfit, Frames, Gives};
 use crate::stream::{Look, Views};
 use image::RgbImage;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use windows::core::{s, w, Interface, GUID, HRESULT, PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer, IMFActivate, IMFAttributes, IMFMediaSource, IMFMediaType, IMFSample, IMFSourceReader, MFMediaType_Video, MFVideoFormat_RGB32, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
@@ -17,12 +17,6 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
-
-const WAIT: Duration = Duration::from_millis(100);
-/// As wide as the pictures of other sources.
-const WIDE: u32 = 640;
-/// So long a camera has to end by itself before it is switched off.
-const ENDS: Duration = Duration::from_millis(400);
 
 type Start = unsafe extern "system" fn(u32, u32) -> HRESULT;
 type End = unsafe extern "system" fn() -> HRESULT;
@@ -155,16 +149,6 @@ fn pair(of: &IMFMediaType, key: &GUID) -> Option<(u32, u32)> {
     Some(((both >> 32) as u32, both as u32))
 }
 
-/// How well a size and a rate suit: the lower the better. About as wide as
-/// wanted, and often enough that a wave is not missed.
-fn unfit(w: u32, h: u32, rate: (u32, u32)) -> u32 {
-    let rate = rate.0 / rate.1.max(1);
-    if w == 0 || h == 0 {
-        return u32::MAX;
-    }
-    w.abs_diff(WIDE) + 200 * 24u32.saturating_sub(rate) + if w < 320 { 5_000 } else { 0 }
-}
-
 const FIRST: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
 /// Has the reader give pictures of four bytes a point.
@@ -174,7 +158,8 @@ fn settles(media: &Media, reader: &IMFSourceReader) -> Result<(), String> {
         let kinds: Vec<IMFMediaType> = (0..500).map_while(|i| reader.GetNativeMediaType(FIRST, i).ok()).collect();
         let suits = |k: &IMFMediaType| {
             let (w, h) = pair(k, &MF_MT_FRAME_SIZE).unwrap_or_default();
-            unfit(w, h, pair(k, &MF_MT_FRAME_RATE).unwrap_or_default())
+            let (pictures, seconds) = pair(k, &MF_MT_FRAME_RATE).unwrap_or_default();
+            unfit(w, h, pictures / seconds.max(1))
         };
         let best = kinds.iter().min_by_key(|k| suits(k));
         if let Some(best) = best {
@@ -222,11 +207,7 @@ fn rows(w: u32, h: u32, row: impl Fn(u32) -> *const u8) -> RgbImage {
         let line = unsafe { std::slice::from_raw_parts(row(y), w as usize * 4) };
         out.extend(line.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]));
     }
-    let image = RgbImage::from_raw(w, h, out).expect("as many as were read");
-    if w <= WIDE + WIDE / 2 {
-        return image;
-    }
-    image::imageops::thumbnail(&image, WIDE, (u64::from(h) * u64::from(WIDE) / u64::from(w)).max(1) as u32)
+    fitting(RgbImage::from_raw(w, h, out).expect("as many as were read"))
 }
 
 fn picture(sample: &IMFSample, (w, h, stride): (u32, u32, i32)) -> Result<RgbImage, String> {
@@ -253,8 +234,6 @@ fn picture(sample: &IMFSample, (w, h, stride): (u32, u32, i32)) -> Result<RgbIma
     }
 }
 
-type Gives = SyncSender<(Instant, RgbImage)>;
-
 /// Hands on every picture until it is over or nobody wants more.
 fn reads(media: &Media, reader: &IMFSourceReader, give: &Gives, stop: &AtomicBool) -> Result<(), String> {
     settles(media, reader)?;
@@ -268,8 +247,7 @@ fn reads(media: &Media, reader: &IMFSourceReader, give: &Gives, stop: &AtomicBoo
             form = layout(reader)?;
         }
         if let Some(sample) = sample.filter(|_| !stop.load(Ordering::SeqCst)) {
-            // For who is slow, pictures are let go, not kept.
-            if let Err(TrySendError::Disconnected(_)) = give.try_send((at, picture(&sample, form)?)) {
+            if !give.give(at, picture(&sample, form)?) {
                 break;
             }
         }
@@ -293,15 +271,12 @@ impl Source {
 }
 
 pub struct Camera {
-    pictures: Receiver<(Instant, RgbImage)>,
-    stop: Arc<AtomicBool>,
+    /// Dropped first: a camera that hangs is switched off after that.
+    frames: Option<Frames>,
     source: Arc<Mutex<Option<Source>>>,
-    ended: Arc<Mutex<String>>,
-    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Camera {
-    /// Comes back at once; whether it opened is told by the first look.
     pub fn open() -> Result<Camera, String> {
         Camera::with(|media, source, stop| {
             let Some((_, camera)) = media.cameras()?.into_iter().next() else { return Err("no camera is connected".into()) };
@@ -316,54 +291,30 @@ impl Camera {
     }
 
     fn with(opens: impl FnOnce(&Media, &Mutex<Option<Source>>, &AtomicBool) -> Result<IMFSourceReader, String> + Send + 'static) -> Result<Camera, String> {
-        let (give, pictures) = sync_channel(4);
-        let (stop, source, ended) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None::<Source>)), Arc::new(Mutex::new(String::new())));
-        let (stops, opened, says) = (stop.clone(), source.clone(), ended.clone());
-        let thread = std::thread::Builder::new().name("watch-camera".into()).spawn(move || {
-            let done = Media::start().and_then(|media| {
-                let reader = opens(&media, &opened, &stops);
-                let done = reader.and_then(|reader| reads(&media, &reader, &give, &stops));
-                // Off before the system's parts are given back.
-                if let Some(source) = opened.lock().unwrap_or_else(|p| p.into_inner()).take() {
-                    source.off();
-                }
-                done
-            });
-            if let Err(why) = done {
-                *says.lock().unwrap_or_else(|p| p.into_inner()) = why;
+        let source = Arc::new(Mutex::new(None::<Source>));
+        let opened = source.clone();
+        let frames = Frames::start(move |give, stop| {
+            let media = Media::start()?;
+            let done = opens(&media, &opened, stop).and_then(|reader| reads(&media, &reader, give, stop));
+            // Off before the system's parts are given back.
+            if let Some(source) = opened.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                source.off();
             }
-        });
-        let thread = thread.map_err(|e| format!("The watching could not begin: {e}."))?;
-        Ok(Camera { pictures, stop, source, ended, thread: Some(thread) })
+            done
+        })?;
+        Ok(Camera { frames: Some(frames), source })
     }
 }
 
 impl Views for Camera {
     fn next(&mut self) -> Look {
-        match self.pictures.recv_timeout(WAIT) {
-            // What has waited is old: the newest is what is there now.
-            Ok(picture) => {
-                let (at, image) = self.pictures.try_iter().last().unwrap_or(picture);
-                Look::New(at, image)
-            }
-            Err(RecvTimeoutError::Timeout) => Look::Same(Instant::now()),
-            Err(RecvTimeoutError::Disconnected) => {
-                if let Some(thread) = self.thread.take() {
-                    let _ = thread.join();
-                }
-                Look::Gone(self.ended.lock().unwrap_or_else(|p| p.into_inner()).clone())
-            }
-        }
+        self.frames.as_mut().map_or(Look::Gone(String::new()), Frames::next)
     }
 }
 
 impl Drop for Camera {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let until = Instant::now() + ENDS;
-        while self.thread.as_ref().is_some_and(|t| !t.is_finished()) && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        self.frames = None;
         // One that hangs is switched off all the same: that ends its read.
         if let Some(source) = self.source.lock().unwrap_or_else(|p| p.into_inner()).take() {
             source.off();
@@ -440,9 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn a_size_near_enough_that_comes_often_is_taken() {
-        let of = [(1920, 1080, (30, 1)), (640, 480, (30, 1)), (640, 480, (5, 1)), (176, 144, (30, 1)), (1280, 720, (10, 1))];
-        assert_eq!(of.iter().min_by_key(|(w, h, r)| unfit(*w, *h, *r)), Some(&(640, 480, (30, 1))));
+    fn a_refusal_says_where_the_person_allows_it() {
         assert!(why(windows::core::Error::from_hresult(HRESULT(0x8007_0005_u32 as i32))).contains("Privacy"));
     }
 }

@@ -99,11 +99,15 @@ jobs:
         shell: bash
         run: $TESTS
 
-  # The way from a system's camera to the pictures, on a film: these machines
-  # have no camera.
+  # The way from a system's camera to the pictures. These machines have none:
+  # on Linux a made-up one, on Windows a film in its place.
   camera:
-    name: camera (windows-latest)
-    runs-on: windows-latest
+    name: camera (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7.0.1
@@ -115,5 +119,15 @@ jobs:
           rustup default stable
       - uses: Swatinem/rust-cache@v2.9.3
         with:
-          key: camera
-      - run: cargo test --locked -p meccha-watch camera -- --nocapture
+          key: camera-${{ matrix.os }}
+      - name: A made-up camera
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q >/dev/null
+          sudo apt-get install -yq --no-install-recommends ffmpeg v4l2loopback-dkms "linux-headers-$(uname -r)" "linux-modules-extra-$(uname -r)" >/dev/null
+          sudo modprobe v4l2loopback devices=1 exclusive_caps=1
+          sudo chmod a+rw /dev/video*
+          nohup ffmpeg -nostdin -v error -re -f lavfi -i "color=red:s=640x480:r=30,drawbox=y=240:h=240:color=green:t=fill" -pix_fmt yuyv422 -f v4l2 /dev/video0 > ffmpeg.log 2>&1 &
+          sleep 3; ls -l /dev/video*; cat ffmpeg.log
+          echo MECCHA_MADE_UP_CAMERA=1 >> "$GITHUB_ENV"
+      - run: cargo test --locked -p meccha-watch camera -- --nocapture --test-threads=1

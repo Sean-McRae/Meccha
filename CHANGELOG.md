@@ -19,7 +19,7 @@ All notable changes to Meccha, newest first.
 ### Watching along
 - **Meccha watches with you, as it happens**: your camera, a window, the screen, a film or a stream. "Open my webcam and greet me when I wave", "tell me when he scores", or "watch this with me and say what you think of it". It answers what you wait for in about a second and a half, keeps quiet while nothing happens, and goes on with other work beside it. Say something else to look for and it does, without opening anything anew.
 - **Your camera opens only on your own word or click**, never because a page or a film says so, and not in full autonomy by its own idea. You see that it is on for as long as it is, and "stop watching" or Stop ends it at once. No picture is saved. When your model is not on your own network, Meccha names the server the small pictures go to.
-- On Windows the camera needs nothing installed. On macOS and Linux it needs ffmpeg for now, as films and streams do everywhere; a film that is open in a window can be watched without it.
+- On Windows and Linux the camera needs nothing installed. On macOS it needs ffmpeg for now, as films and streams do everywhere; a film that is open in a window can be watched without it.
 
 ### Reading aloud
 - **A speaker under every reply reads it to you**, and one appears beside text you mark in a chat. The sentence being read is marked; pause, speed and stop stand above the message box, and Space or Esc makes it silent. File names, addresses and commands are said as a person would say them, and long code or a long table is named and passed over, unless you marked it. The voices are those of your computer, chosen per language in the settings under Voice, and no text leaves it.
