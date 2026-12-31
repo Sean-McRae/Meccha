@@ -380,6 +380,11 @@ pub struct Mac {
     /// Programs that did not answer: they show a question of
     /// their own and say nothing before it is answered.
     deaf: HashSet<u32>,
+    /// When what was handed to a window last began and ended: the system
+    /// counts it among what the person did.
+    posted: std::cell::Cell<Option<(Instant, Instant)>>,
+    /// When they themselves last did something, and pressed a button.
+    heard: [Option<Instant>; 2],
     /// The drawn pointer; the outer none: not tried yet.
     cursor: Option<Option<cursor::Cursor>>,
     /// Where a pointer of its own was left, there.
@@ -552,7 +557,7 @@ impl Mac {
             unsafe { AXUIElementSetMessagingTimeout(all.0, 3.0) };
         }
         let names: Vec<Cf> = ASKED.iter().map(|n| Cf::string(n)).collect();
-        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), deaf: HashSet::new(), cursor: None, beside: Point::default(), own: own() })
+        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), deaf: HashSet::new(), posted: Default::default(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
     }
 
     /// Whether macOS lets us act; else what the person has to turn on.
@@ -789,8 +794,10 @@ impl Mac {
             let r = unsafe { AXUIElementCopyElementAtPosition(a.0, x as f32, y as f32, &mut out) };
             Cf::own(out).filter(|_| r == 0)
         });
+        // Another program's window lies over it: then only the program's own
+        // windows count.
+        let mut found = top.is_none() && self.windows().is_ok_and(|all| all.iter().find(|w| w.pid == pid && w.rect.holds(x, y)).is_some_and(|w| w.id == window));
         let mut up = top;
-        let mut found = false;
         for _ in 0..6 {
             let Some(t) = up else { break };
             if unsafe { CFEqual(t.0, e.0) } != 0 {
@@ -840,7 +847,9 @@ impl Mac {
                     // The window under the pointer, and the one that takes it.
                     CGEventSetIntegerValueField(e.0, 91, window as i64);
                     CGEventSetIntegerValueField(e.0, 92, window as i64);
+                    let began = self.posted.get().filter(|p| p.1.elapsed() < Duration::from_millis(50)).map_or_else(Instant::now, |p| p.0);
                     CGEventPostToPid(pid as i32, e.0);
+                    self.posted.set(Some((began, Instant::now())));
                 }
                 None => CGEventPost(0, e.0),
             }
@@ -848,6 +857,16 @@ impl Mac {
         // Events sent at once are at times taken together.
         std::thread::sleep(Duration::from_millis(1));
         Ok(())
+    }
+
+    /// Select all in the field of the program worked in: a program that is not
+    /// in front does nothing with the keys of its menus.
+    fn select_all(&self) -> bool {
+        let Some(e) = self.to.and_then(|to| app(to.0)).and_then(|a| attribute(&a, "AXFocusedUIElement")) else { return false };
+        let Some(n) = attribute(&e, "AXNumberOfCharacters").and_then(|n| n.real()) else { return false };
+        let all: [isize; 2] = [0, n as isize];
+        // A range: where it begins and how long it is.
+        Cf::own(unsafe { AXValueCreate(4, all.as_ptr() as Ptr) }).is_some_and(|v| put(&e, "AXSelectedTextRange", &v) == 0)
     }
 
     fn key(&mut self, key: &str, down: bool) -> Result<()> {
@@ -1078,6 +1097,9 @@ impl Desk for Mac {
             (n.rect, n.away) = (Rect::default(), true);
             return Ok(Some(n));
         }
+        if n.role == "menu item" && attribute(&e, "AXRole").and_then(|r| r.text()).as_deref() == Some("AXMenuBarItem") {
+            n.open = Some(attribute(&e, "AXSelected").is_some_and(|s| s.yes()));
+        }
         // In view: inside the window, and inside what scrolls around it.
         let mut up = attribute(&e, "AXParent");
         for _ in 0..40 {
@@ -1172,9 +1194,26 @@ impl Desk for Mac {
             None => self.windows()?.iter().find(|w| w.front && (pid == 0 || w.pid == pid)).map_or(0, |w| w.id),
         };
         // Of the hardware, and of what is posted as if by it.
-        let idle = unsafe { CGEventSourceSecondsSinceLastEventType(1, u32::MAX) };
+        let last = |kinds: &[u32]| {
+            let ago = kinds.iter().map(|k| unsafe { CGEventSourceSecondsSinceLastEventType(1, *k) }).fold(1e6, f64::min);
+            Instant::now().checked_sub(Duration::from_secs_f64(ago.max(0.0)))
+        };
+        let near = Duration::from_millis(30);
+        for (heard, at) in self.heard.iter_mut().zip([last(&[u32::MAX]), last(&[1, 3])]) {
+            let ours = at.zip(self.posted.get()).is_some_and(|(at, (began, ended))| at + near >= began && at <= ended + near);
+            if !ours {
+                *heard = at;
+            }
+        }
+        let [idle, pressed] = self.heard.map(|h| Some(h.map_or(86_400_000, |h| h.elapsed().as_millis() as u64)));
         let down = |key: u16| unsafe { CGEventSourceKeyState(1, key) };
-        Ok(Person { window, idle: Some((idle.max(0.0) * 1000.0) as u64), stop: down(53) && (down(59) || down(62)) && (down(58) || down(61)) && (down(56) || down(60)) })
+        Ok(Person { window, idle, pressed, stop: down(53) && (down(59) || down(62)) && (down(58) || down(61)) && (down(56) || down(60)) })
+    }
+
+    /// While a menu is open every key goes to it.
+    fn grabs(&mut self, id: &str) -> Result<bool> {
+        let kind = id.parse().ok().and_then(|id: u64| self.by_id.get(&id)).and_then(|e| attribute(e, "AXRole")).and_then(|r| r.text());
+        Ok(matches!(kind.as_deref(), Some("AXPopUpButton" | "AXMenuButton")))
     }
 
     fn takes(&mut self, window: u64, node: Option<&str>, step: &Step) -> Result<Sent> {
@@ -1300,6 +1339,9 @@ impl Desk for Mac {
                     self.post(p, true)?;
                 }
                 Step::Press { key } => {
+                    if key == "a" && self.held == ["win"] && self.select_all() {
+                        continue;
+                    }
                     if flag(key) != 0 {
                         self.held.push(key.clone());
                         self.key(key, true)?;

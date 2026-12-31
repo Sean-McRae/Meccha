@@ -108,16 +108,23 @@ pub fn programs(backend: &Backend, session: &str, input: &Value, shared: Shared)
 }
 
 /// Bring a window forward for a click of the person (see
-/// [`Hands::come_forward`]); blocks until it is done.
-pub fn come_forward(backend: &Backend, session: &str, window: &Value) -> Result<()> {
-    let (tx, rx) = sync_channel(1);
-    let (session, window) = (session.to_string(), window.clone());
-    worker(backend)?
-        .send(Box::new(move |hands| {
-            let _ = tx.send(hands.come_forward(&session, &window));
-        }))
-        .map_err(|_| "the desktop is gone".to_string())?;
-    rx.recv().map_err(|_| "the window could not be brought forward".to_string())?
+/// [`Hands::come_forward`]), on whichever desktop has it; blocks until it is
+/// done.
+pub fn come_forward(window: u64) -> Result<()> {
+    let all: Vec<_> = OPEN.lock().unwrap_or_else(|p| p.into_inner()).iter().flatten().map(|(_, tx)| tx.clone()).collect();
+    let mut why = "This window is no longer there.".to_string();
+    for desk in all {
+        let (tx, rx) = sync_channel(1);
+        let _ = desk.send(Box::new(move |hands| {
+            let _ = tx.send(hands.come_forward(window));
+        }));
+        match rx.recv() {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => why = e,
+            Err(_) => {}
+        }
+    }
+    Err(why)
 }
 
 /// The open windows; none when the desktop does not answer at once.

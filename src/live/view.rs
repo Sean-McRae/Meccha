@@ -107,21 +107,21 @@ static WINDOWS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// The person wants to see a window Meccha works in. Answered by `got`.
 pub(super) fn show_window(id: Value, window: &Value) {
     let number = window.as_u64().or_else(|| window.as_str()?.parse().ok());
-    let done = match number.filter(|number| lock(&WINDOWS).contains(number)) {
-        Some(number) => bring_forward(number),
-        None => Err("Meccha has not worked in this window".to_string()),
+    let number = number.filter(|number| lock(&WINDOWS).contains(number));
+    let answer = move |done: Result<(), String>| {
+        let mut event = serde_json::json!({"type": "got", "id": id, "what": "show_window"});
+        match done {
+            Ok(()) => event["value"] = true.into(),
+            Err(why) => event["error"] = why.into(),
+        }
+        super::emit(event);
     };
-    let mut event = serde_json::json!({"type": "got", "id": id, "what": "show_window"});
-    match done {
-        Ok(()) => event["value"] = true.into(),
-        Err(why) => event["error"] = why.into(),
+    match number {
+        // The hands may be in the middle of an act: what else the person
+        // says is heard meanwhile.
+        Some(number) => drop(std::thread::spawn(move || answer(crate::tools::computer::show_window(number)))),
+        None => answer(Err("Meccha has not worked in this window".to_string())),
     }
-    super::emit(event);
-}
-
-/// The hands on the desktop (`tools::computer`) do this where they can.
-fn bring_forward(_window: u64) -> Result<(), String> {
-    Err("This version of Meccha cannot bring a window forward. Choose it in the taskbar.".to_string())
 }
 
 /// The picture as a file of the session; the same picture is one file.
