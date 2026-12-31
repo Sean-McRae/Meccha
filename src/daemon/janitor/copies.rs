@@ -46,6 +46,17 @@ fn lock_file(session: &Path) -> std::io::Result<File> {
     std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(session.join(LOCK))
 }
 
+/// Takes the lock, looking up to `times` times. A program that this one just
+/// starts holds a copy of the lock too, until its own code runs.
+fn take(file: &File, times: u32) -> bool {
+    (0..times).any(|n| {
+        if n > 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        meccha_sys::fs::try_lock(file).is_ok()
+    })
+}
+
 /// This program works with the copies in `dir` from now until it ends.
 pub fn hold(dir: &Path) {
     static HELD: Mutex<Option<HashMap<PathBuf, Option<File>>>> = Mutex::new(None);
@@ -57,15 +68,7 @@ pub fn hold(dir: &Path) {
     }
     let Ok(file) = lock_file(session) else { return };
     // A cleaning holds it for moments only.
-    let mut free = false;
-    for _ in 0..20 {
-        free = meccha_sys::fs::try_lock(&file).is_ok();
-        if free {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    if free {
+    if take(&file, 20) {
         held.insert(session.to_path_buf(), Some(file));
         return;
     }
@@ -82,7 +85,7 @@ pub fn hold(dir: &Path) {
 
 fn is_open(session: &Path) -> bool {
     match std::fs::OpenOptions::new().read(true).write(true).open(session.join(LOCK)) {
-        Ok(file) => meccha_sys::fs::try_lock(&file).is_err(),
+        Ok(file) => !take(&file, 5),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let places = [session.with_extension("jsonl"), session.to_path_buf(), session.join("subagents"), session.join("rewind"), session.join("rewind/blobs"), session.join("checkpoints")];
             places.iter().filter_map(|p| std::fs::metadata(p).ok()?.modified().ok()).any(|t| t.elapsed().map_or(true, |age| age < QUIET))
@@ -181,7 +184,7 @@ fn go(projects: &Path, delete: bool) -> Sum {
         // Nobody opens it while its copies go.
         let _lock = if delete {
             match lock_file(&session) {
-                Ok(file) if meccha_sys::fs::try_lock(&file).is_ok() => Some(file),
+                Ok(file) if take(&file, 5) => Some(file),
                 _ => continue,
             }
         } else {
