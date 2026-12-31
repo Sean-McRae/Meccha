@@ -69,7 +69,7 @@ test('the first content of the box is told to a session that runs, the letters a
   assert.strictEqual(asked('liveAhead').length, 0);
   engine.startAhead(true);
   assert.deepStrictEqual(asked('liveAhead').map((p) => [p.chat, p.first]), [[chat.id, true]]);
-  assert.deepStrictEqual(Object.keys(asked('liveAhead')[0]).sort(), ['autonomy', 'chat', 'cwd', 'effort', 'first', 'mode', 'model', 'sessionId']);
+  assert.deepStrictEqual(Object.keys(asked('liveAhead')[0]).sort(), ['autonomy', 'chat', 'copy', 'cwd', 'effort', 'first', 'mode', 'model', 'sessionId']);
 });
 
 test('full autonomy: for one chat, told to its session, and shown as that session says', async () => {

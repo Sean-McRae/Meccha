@@ -172,6 +172,13 @@ final; a word at the very end of the sound is left out until it is whole. A
 closed stretch is heard as a whole once more, so the final words are those
 one would have had without.
 
+**On a slow machine** a pass takes seconds. Each hears all that came during
+the one before it, up to 10 s, so words are late by a pass or two but do not
+fall further behind. Where a pass takes 0.9 s or more the word at the very end
+is shown too, although it may be half of one: left out it would wait for a
+whole pass. How late words come is measured (`Listening::late`), and from 3 s
+on the agent is told it with them.
+
 **Hearing wakes, it does not act.** With `until` a call ends when what it
 waits for comes. With `tell` the agent goes on with other work, and what it
 named goes to its inbox (`registry::post_live`) from the thread that heard

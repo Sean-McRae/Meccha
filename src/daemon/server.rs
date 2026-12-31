@@ -516,7 +516,16 @@ impl Daemon {
     }
 
     async fn run_activation(self: Arc<Self>, id: String, activation: Activation, root: Arc<Mutex<SubagentRecord>>) -> Outcome {
-        let Some(record) = self.mission(&id) else { return Outcome::NeedsHuman("the mission record is gone".into()) };
+        let Some(mut record) = self.mission(&id) else { return Outcome::NeedsHuman("the mission record is gone".into()) };
+        // The person may be at work in the mission's session: they go first,
+        // and the mission goes on with what was said there.
+        let working = match record.session_dir.as_deref().filter(|_| record.session_id.is_some() && !record.cold_restart) {
+            Some(dir) => Some(crate::sessions::held::when_free(&dir.with_extension("jsonl")).await),
+            None => None,
+        };
+        if working.is_some() {
+            record = self.mission(&id).unwrap_or(record);
+        }
         let runtime = match (self.factory)(record.cwd.clone(), record.clone()).await {
             Ok(r) => r,
             Err(err) => return Outcome::Crash(format!("could not set up the agent: {err:#}")),
@@ -1878,6 +1887,34 @@ mod tests {
         assert!(sent.contains("effects are unknown"), "the command is reported as unknown: {sent}");
         assert!(sent.contains("never started"), "the call with no intent never ran: {sent}");
         assert!(sent.contains("restarted you after a crash"), "{sent}");
+        let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
+    }
+
+    #[tokio::test]
+    async fn a_mission_waits_for_the_person_who_is_at_work_in_its_session() {
+        super::super::notify::silence_for_tests();
+        let work = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let session_id = format!("shared-{}", uuid::Uuid::new_v4().simple());
+        let mut store = SessionStore::create(work.path(), "test", Some(session_id.clone()), None, None).unwrap();
+        store.append_message(&Message::user_text("Clean up the build")).unwrap();
+        let mut record = MissionRecord::new(&spec(work.path()));
+        record.status = Status::Running;
+        record.session_id = Some(session_id);
+        record.session_dir = Some(store.files_dir());
+        mission::save(state.path(), &record).unwrap();
+        // Another open file has the lock, as another process would.
+        let person = std::fs::File::options().create(true).truncate(false).write(true).open(store.path.with_extension("working")).unwrap();
+        meccha_sys::fs::try_lock(&person).unwrap();
+        let server = MockServer::start(vec![Reply::Text("cleaned up".into())]).await;
+        let daemon = Daemon::new(state.path().into(), test_config(), factory(server.url.clone()), crate::swarm::Pool::new(1));
+        daemon.recover_after_restart();
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        assert!(server.bodies.lock().unwrap().is_empty(), "it does not work beside the person");
+        assert!(daemon.mission(&record.id).unwrap().attention.is_none(), "nor ask them for anything");
+        drop(person);
+        let done = until(&daemon, &record.id, Status::Done, 30).await;
+        assert!(done.last_result.contains("cleaned up"), "{}", done.last_result);
         let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
     }
 

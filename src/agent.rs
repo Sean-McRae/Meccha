@@ -210,6 +210,12 @@ impl TurnResult {
 }
 
 /// Two at once would write into each other's steps.
+/// Why a message is not taken in, with every way on.
+fn in_use(session: &str) -> String {
+    let mission = crate::daemon::mission::load_all(&crate::daemon::state_dir()).into_iter().find(|m| m.session_id.as_deref() == Some(session));
+    mission.map_or_else(|| IN_USE.to_string(), |m| format!("{IN_USE} It belongs to a mission: meccha daemon steer {} \"...\" writes to it while it works.", m.id))
+}
+
 const IN_USE: &str = "Meccha is at work in this conversation in another window or terminal. Send this again when it is done there, or stop it there first. To go on beside it, begin a copy: --fork-session.";
 
 /// Marks the user's approval note among a call's context lines.
@@ -4283,7 +4289,7 @@ impl Agent {
             Some(working) => working,
             None => {
                 let mut result = TurnResult::new(&self.session_id, "in_use", true);
-                result.result = IN_USE.to_string();
+                result.result = in_use(&self.session_id);
                 result.duration_ms = started.elapsed().as_millis() as u64;
                 self.emit_tx(tx, AgentEvent::Result(result.clone()));
                 self.event_tx = None;
@@ -4908,8 +4914,10 @@ impl Agent {
                     }
                 }
             };
-            // No more calls come.
+            // No more calls come, and no more words: the log of the reply
+            // ends with them, before its message is written.
             drop(on_delta);
+            drop(on_retry);
             let Some(response) = response.filter(|r| r.is_ok() || self.begun.lock().unwrap().is_empty()) else {
                 if they_wrote {
                     if let Some(ahead) = ahead.as_mut() {
