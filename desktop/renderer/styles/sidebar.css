@@ -175,8 +175,6 @@
 /* The buttons take the place of the time while the row is pointed at. */
 .side-act {
   display: none;
-  width: 22px;
-  height: 22px;
 }
 
 .side-row:hover .side-act,
@@ -211,8 +209,8 @@
   background: var(--accent);
 }
 
-.side-dot.failed {
-  background: var(--danger);
+[data-mark='failed'] > svg {
+  color: var(--danger);
 }
 
 /* Slow enough to be at the edge of sight. The chat on screen shows its own
@@ -350,7 +348,7 @@
   color: var(--text);
 }
 
-div.status-row:hover {
+.status-row[aria-disabled]:is(:hover, :active) {
   background: transparent;
 }
 
