@@ -25,11 +25,10 @@ async function openPage(url) {
 const letter = (host) => h('span.web-letter', { 'aria-hidden': 'true' }, (/[\p{L}\p{N}]/u.exec(host) || ['?'])[0].toUpperCase());
 
 const sites = (n) => count(n, 'place');
-const DOING = { asked: 'Searching', found: 'Searching', opening: 'Opening', read: 'Reading' };
 /** How it stands, in a word or two. */
 function stateOf(it) {
   if (it.state === 'failed') return whyFailed(it).word;
-  if (it.live) return DOING[it.state] || '';
+  if (it.live) return it.kind === 'search' ? 'Searching' : it.page ? 'Reading' : 'Opening';
   if (it.kind === 'search') return it.state === 'done' || it.results.length ? (it.results.length ? count(it.results.length, 'result') : 'Nothing found') : 'Stopped';
   return it.page || it.state === 'done' ? '' : 'Stopped';
 }
@@ -114,7 +113,7 @@ function card({ onlarge }) {
     // Only what changed is moved: those that stand there stay where they are.
     rows.forEach((row, i) => { if (list.el.children[i] !== row) list.el.insertBefore(row, list.el.children[i] || null); });
     while (list.el.children.length > rows.length) list.el.lastChild.remove();
-    const waits = !rows.length && (item.live ? null : item.state === 'failed' ? failed(items) : item.state === 'done' ? 'Nothing was found.' : 'It was stopped before anything came in.');
+    const waits = !rows.length && (item.live ? 'Waiting for the first results' : item.state === 'failed' ? failed(items) : item.state === 'done' ? 'Nothing was found.' : 'It was stopped before anything came in.');
     list.none.textContent = waits || '';
   }
 
@@ -123,8 +122,8 @@ function card({ onlarge }) {
     const title = pageTitle(item, items);
     if (!item.page) {
       const found = foundAs(item, items);
-      const note = item.state === 'failed' ? failed(items) : item.live ? (found ? found.text : '') : item.state === 'done' ? 'Its text was not kept.' : 'It was stopped before the page was there.';
-      body.replaceChildren(h('article', title ? h('h3.web-h.big', { dir: 'auto' }, title) : null, note ? h('p.web-note', { dir: 'auto' }, note) : null));
+      const note = item.state === 'failed' ? failed(items) : item.live ? 'Opening the page' : item.state === 'done' ? 'Its text was not kept.' : 'It was stopped before the page was there.';
+      body.replaceChildren(h('article', title ? h('h3.web-h.big', { dir: 'auto' }, title) : null, found && item.live && found.text ? h('p', { dir: 'auto' }, found.text) : null, h('p.web-note', { dir: 'auto' }, note)));
       return;
     }
     if (shownPage === item.page) return;
@@ -151,7 +150,11 @@ function card({ onlarge }) {
         await frame();
         if (mine !== drawn) return;
         const top = first.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop;
-        if (top > body.clientHeight * 0.6) body.scrollTo({ top: top - 44, behavior: calm() ? 'auto' : 'smooth' });
+        if (top > body.clientHeight * 0.6) {
+          // Only the last bit is seen moving: a long way would take a second or two.
+          body.scrollTop = Math.max(body.scrollTop, top - 44 - body.clientHeight / 2);
+          body.scrollTo({ top: top - 44, behavior: calm() ? 'auto' : 'smooth' });
+        }
       }
       await frame();
       if (mine !== drawn) return;
@@ -257,7 +260,8 @@ function front(draw, many) {
     for (const id of [...shown.keys()]) if (!ids.includes(id)) shown.delete(id);
     for (const id of ids) if (!shown.has(id)) shown.set(id, now);
     draw(web, ids);
-    if (again && web.live) timer = setTimeout(go, again);
+    // Alone, the last one comes to the front also when all is over by then.
+    if (again && (web.live || many() === 1)) timer = setTimeout(go, again);
   };
   return {
     choose(id) { chosen = id; go(); },

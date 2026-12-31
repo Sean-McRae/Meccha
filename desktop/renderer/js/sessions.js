@@ -6,7 +6,7 @@ import { emit } from './bus.js';
 import { idMeant } from './chat-id.js';
 import { folderKey, sessionTitle } from './chat-list.js';
 import { isRunning, runningChats } from './chat/engine.js';
-import { joinWhole, messagesFromCli } from './chat/saved.js';
+import { isOwn, joinWhole, messagesFromCli } from './chat/saved.js';
 
 let byFolder = new Map(); // folderKey -> [{ id, cwd, title, updated_at, last_reply, unfinished? }]
 let byId = new Map();
@@ -152,10 +152,7 @@ export async function catchUp() {
   const cut = !!last && last.stopped && !last.endedAt;
   const seen = { seenAt: session.updated_at, seenCount: session.message_count, seenFor: chat.updatedAt };
   const same = session.updated_at === chat.seenAt && session.message_count === chat.seenCount;
-  // What was written just after the window's own reply is that reply, the first time it is seen.
-  // Somebody may go on with it a moment later: then there are more messages, and no reply here since.
-  const own = at <= (chat.updatedAt || 0) + 5000 && (chat.seenCount == null || chat.seenFor !== chat.updatedAt || session.message_count === chat.seenCount);
-  if (!part && !cut && (same || own)) {
+  if (!part && !cut && (same || isOwn(chat, session))) {
     Object.assign(chat, seen);
     return;
   }
