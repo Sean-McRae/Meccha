@@ -2,7 +2,17 @@
 
 All notable changes to Meccha, newest first.
 
-## Unreleased
+## v0.24.0 (2026-12-31)
+
+### Desktop
+- **One view that can do everything.** Chat and terminal are one now, in the look of the chat. Every command of the program has its place there, with a form or a page of its own, and answers like a reply. The terminal view is gone.
+- **Each open chat is one live session.** What you write while Meccha works reaches it at its next step, questions stand above the message box with the act by its name, and missions, helpers, the plan and what it sees are there while it works.
+- **Meccha works beside you.** It has its own pointer in your windows, the app shows in which program it is at work, and it asks when it needs your mouse.
+- **Every question shows what will happen before its answers**: to whom something goes, what is deleted, what it costs, and the whole text that is sent.
+- **Settings** for memory, rules, security, plugins, hooks, the way of working and a check-up, each with its own page.
+- **The first start** says what each choice is and where to get a missing program.
+- **Voice** uses the chat's own session, shows how loud you are and marks the words it was unsure of.
+- **Long chats stay quick**: only what is near the screen is built.
 
 ### Speed
 - **On a server of your own the answer comes first.** A model on one graphics card does one thing at a time, and Meccha's own questions beside your message stood before the answer. Now your message goes out first and alone: the model decides itself whether something has to be looked up, and what Meccha still has to ask waits until nothing of yours needs the model.
@@ -70,6 +80,15 @@ All notable changes to Meccha, newest first.
 ### Long missions
 - **What you said early still counts late.** After 300 entries in a mission's log the oldest were dropped, your own directions among them, and the audit at the end no longer went by them. Yours are kept now. "What happened since" shows new entries beyond the 300th too.
 - **No attempt is forgotten.** After 40 attempts the oldest were dropped and new ones shared one name.
+
+### Known limits
+- **A page that redraws itself several times a second** can win against the browser: a text may not go in, or a press is not made. It never went to another row in the tests; look at the field after typing.
+- **Lists on the desktop that change all the time:** by name the right row was pressed in every test; a place in a picture some seconds old is nearly always held back, and in lists that change ten times a second a press often is too. Pausing or filtering the list first helps.
+- **Real games in the browser are still played badly.** Practice games that do not wait are played well; Chrome's dinosaur and Clumsy Bird are not. That is being worked on.
+- **In a game, a button that looks just like the target** and comes up in the moment of a click can still be pressed.
+- **If Meccha itself is killed while it holds a key** in one window on macOS or Windows, that key can stay down there until it is pressed once.
+- **On the shared keyboard** a key that you and Meccha hold at the same moment is let go for both.
+- **macOS** builds are tested by machines only, not by hand. On **Linux with Wayland** working beside you is not proven.
 
 ## v0.23.0 (2026-12-30)
 
