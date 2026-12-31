@@ -321,7 +321,7 @@ const serverList = (names) => JSON.stringify({ mcpServers: Object.fromEntries(na
 /// A session of the real program: `say` ends when the reply does.
 async function session(dir, cfg, extra = []) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^MECCHA/i.test(k) && !(!config && /^(ANTHROPIC|OPENAI)/i.test(k))));
-  const child = spawn(exe, ['live', '--trust-project', '--permission-mode', config ? 'bypassPermissions' : 'acceptEdits', ...extra], { cwd: dir, env: { ...env, MECCHA_CONFIG_DIR: cfg }, windowsHide: true });
+  const child = spawn(exe, ['live', '--trust-project', '--permission-mode', config || reach ? 'bypassPermissions' : 'acceptEdits', ...extra], { cwd: dir, env: { ...env, MECCHA_CONFIG_DIR: cfg }, windowsHide: true });
   const wait = [];
   let [problem, gone] = ['', false];
   const seen = [];
@@ -450,6 +450,8 @@ async function tryReach() {
     'a server, by a plugin': { bring: (_, __, live, pack) => { put(pack, { '.mcp.json': serverList(['hammer']) }); return live.command(`/plugins add ${pack} --yes`); }, use: ['TOOL', { times: 2 }], name: 'strike' },
     'a server, written into mcp.json': { bring: (_, cfg) => fs.writeFileSync(path.join(cfg, 'mcp.json'), serverList(['office', 'hammer'])), use: ['TOOL', { times: 2 }], name: 'strike' },
     'a skill, written into the project': { bring: (dir) => put(dir, { '.meccha/skills/drum-loops/SKILL.md': skillText('drum-loops') }), use: ['Skill', { skill: 'drum-loops' }], name: 'drum-loops' },
+    'a skill Meccha writes': { bring: (_, __, live) => live.say(`DO ${JSON.stringify(['Write', { file_path: '.meccha/skills/drum-loops/SKILL.md', content: skillText('drum-loops') }])}`), use: ['Skill', { skill: 'drum-loops' }], name: 'drum-loops' },
+    'a server Meccha connects': { bring: (_, __, live) => { const { command, args } = JSON.parse(serverList(['hammer'])).mcpServers.hammer; return live.say(`DO ${JSON.stringify(['ToolSearch', { tool: 'Plugins', input: { action: 'connect', name: 'hammer', command, args } }])}`); }, use: ['TOOL', { times: 2 }], name: 'strike' },
     'a skill, written into the own folder': { bring: (_, cfg) => put(cfg, { 'skills/drum-loops/SKILL.md': skillText('drum-loops') }), use: ['Skill', { skill: 'drum-loops' }], name: 'drum-loops' },
   };
   const moments = ['told', 'after /compact', 'opens', 'helper', 'next session'];
