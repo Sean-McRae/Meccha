@@ -136,6 +136,9 @@ pub fn sequence(text: &str) -> Result<Vec<Vec<String>>> {
 /// How a combination is said: `Ctrl+S`.
 pub fn said(keys: &[String]) -> String {
     let cap = |k: &String| {
+        if cfg!(target_os = "macos") && k == "win" {
+            return "Cmd".to_string();
+        }
         let mut c = k.chars();
         c.next().map_or_else(String::new, |f| f.to_uppercase().collect::<String>() + c.as_str())
     };

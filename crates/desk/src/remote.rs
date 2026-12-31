@@ -91,6 +91,16 @@ pub fn serve(desk: &mut dyn Desk, from: impl BufRead, mut to: impl Write) {
     desk.release();
 }
 
+/// Be the helper of a Meccha on the other side of a pipe, until it ends.
+#[cfg(windows)]
+pub fn helper() -> ! {
+    match crate::win::Windows::open() {
+        Ok(mut desk) => serve(&mut desk, std::io::stdin().lock(), std::io::stdout()),
+        Err(e) => println!("{}", json!({"error": e})),
+    }
+    std::process::exit(0)
+}
+
 pub struct Remote {
     child: Child,
     to: ChildStdin,

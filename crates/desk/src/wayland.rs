@@ -19,7 +19,7 @@ pub struct Wayland {
 /// The kernel's numbers of keys, which `ydotool` takes.
 fn code(key: &str) -> Option<u16> {
     let row = |keys: &str, first: u16| keys.chars().position(|c| key.chars().eq([c])).map(|i| first + i as u16);
-    row("1234567890-=", 2).or_else(|| row("qwertyuiop[]", 16)).or_else(|| row("asdfghjkl;'`", 30)).or_else(|| row("\\zxcvbnm,./", 43)).or(Some(match key {
+    row("1234567890-=", 2).or_else(|| row("qwertyuiop[]", 16)).or_else(|| row("asdfghjkl;'`", 30)).or_else(|| row("\\zxcvbnm,./", 43)).or_else(|| Some(match key {
         "esc" => 1,
         "backspace" => 14,
         "tab" => 15,

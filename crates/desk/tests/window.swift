@@ -13,6 +13,16 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
 
     func applicationDidFinishLaunching(_ n: Notification) {
         win.title = "Desk test"
+        // Select all, copy and paste come from a Mac program's own menu.
+        let menu = NSMenu(), first = NSMenuItem(), edit = NSMenuItem(), items = NSMenu(title: "Edit")
+        items.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        items.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        items.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        first.submenu = NSMenu()
+        edit.submenu = items
+        menu.addItem(first)
+        menu.addItem(edit)
+        NSApp.mainMenu = menu
         add(NSTextField(labelWithString: "Name:"), 20, 22, 80, 20)
         name.setAccessibilityLabel("Name")
         add(name, 110, 20, 240, 24)

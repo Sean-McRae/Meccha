@@ -113,7 +113,7 @@ fn a_window_is_worked_with_from_start_to_end() {
     assert!(r.text.contains("Hello Eve"), "{}", r.text);
 
     // Keys: everything marked, replaced, and Enter to nobody.
-    let all = if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" };
+    let all = if cfg!(target_os = "macos") { "cmd+a" } else { "home shift+end" };
     s.ok(json!({"action": "click", "target": "Name"}));
     s.ok(json!({"action": "batch", "steps": [{"action": "key", "keys": all}, {"action": "type", "text": "Zoë"}, {"action": "click", "target": "Greet"}]}));
     s.says("Hello Zoë");

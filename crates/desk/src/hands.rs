@@ -201,6 +201,17 @@ fn as_index(v: &Value) -> Option<u32> {
     }
 }
 
+fn args_of(step: &Value) -> Vec<String> {
+    match get(step, &["args", "arguments"]) {
+        Some(Value::Array(a)) => a.iter().map(text_of).collect(),
+        Some(v) => text_of(v).split_whitespace().map(str::to_string).collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Said to [`Watch::may`] with a step: this very call opened the program.
+pub const OPENED: &str = "opened";
+
 /// The names of what can be done, for a word that is none of them.
 pub const ACTIONS: &[&str] = &[
     "state", "find", "screenshot", "click", "double", "right", "hover", "drag", "scroll", "type", "set", "key", "hold", "wait", "open", "window", "clipboard", "batch",
@@ -574,14 +585,18 @@ impl Hands {
         if w.raised {
             return Err(format!("{} runs with administrator rights and Meccha does not: the system lets no other program act in it. The person can do this part, or start Meccha as administrator", w.program));
         }
-        if run.opened.contains(&w.pid) && !guard::runs_commands(w) {
-            return Ok(());
+        let mut step = step.clone();
+        if let Some(o) = step.as_object_mut() {
+            o.insert(OPENED.into(), json!(run.opened.contains(&w.pid) && !guard::runs_commands(w)));
         }
-        run.watch.may(if w.shell { DESKTOP } else { &w.program }, step)
+        run.watch.may(if w.shell { DESKTOP } else { &w.program }, &step)
     }
 
     /// Bring a window to the front; whether it is there.
     fn front(&mut self, run: &mut Run, w: &Window) -> Result<bool> {
+        if w.id == 0 {
+            return Ok(true);
+        }
         let there = |all: &[Window]| all.iter().any(|o| o.front && (o.id == w.id || o.pid == w.pid && !w.blocked && o.popup));
         let all = self.desk.windows()?;
         if there(&all) && !w.minimised {
@@ -821,9 +836,8 @@ impl Hands {
         };
         let Some((x, y)) = xy else { return Ok(None) };
         let (px, py) = self.on_screen(&session, x, y)?;
-        let Some(window) = self.window_at(&session, px, py)? else {
-            return Err(format!("there is nothing at {x}, {y}"));
-        };
+        // Where no window is, there is the desktop itself.
+        let window = self.window_at(&session, px, py)?.unwrap_or_else(|| Window { program: DESKTOP.into(), shell: true, rect: Rect::new(px, py, 1, 1), ..Window::default() });
         Ok(Some(Place { window, line: None, point: Some((px, py)) }))
     }
 
@@ -1381,12 +1395,9 @@ impl Hands {
     fn open(&mut self, run: &mut Run, step: &Value) -> Result<String> {
         let session = run.ask.session.clone();
         let name = get(step, &["name", "path", "url", "program", "text", "target"]).map(text_of).map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).ok_or("open needs a name: a program, a file or an address")?;
-        let args: Vec<String> = match get(step, &["args", "arguments"]) {
-            Some(Value::Array(a)) => a.iter().map(text_of).collect(),
-            Some(v) => text_of(v).split_whitespace().map(str::to_string).collect(),
-            None => Vec::new(),
-        };
-        run.watch.may(&opened_as(&name), step)?;
+        let args = args_of(step);
+        let called = self.called(&name, &args);
+        run.watch.may(&called, step)?;
         let before = self.windows(&session)?;
         let known: HashSet<u64> = before.iter().map(|w| w.id).collect();
         let front = before.iter().find(|w| w.front).map(|w| w.id);
@@ -1850,11 +1861,8 @@ impl Hands {
             let place = match action(step).as_str() {
                 "open" => {
                     let name = get(step, &["name", "path", "url", "program", "text", "target"]).map(text_of).unwrap_or_default();
-                    let running = self.desk.windows().ok().and_then(|all| all.into_iter().find(|w| !is_document(&name) && !w.shell && (guard::same_program(&name, &w.program) || guard::same_program(&name, &w.file))));
-                    let called = running.map_or_else(|| opened_as(&name), |w| w.program);
-                    now = Some(called.clone());
-                    // A file or an address is its own question.
-                    if is_document(&name) || get(step, &["args", "arguments"]).is_some() { None } else { Some(called) }
+                    now = Some(self.called(&name, &[]));
+                    Some(self.called(&name, &args_of(step)))
                 }
                 "clipboard" => Some(CLIPBOARD.into()),
                 "key" | "hold" if keys_of(step).is_ok_and(|k| global(&k)) => Some(DESKTOP.into()),
@@ -1865,6 +1873,18 @@ impl Hands {
             if !out.contains(&place) {
                 out.push(place);
             }
+        }
+        out
+    }
+
+    /// What an `open` is asked for under: the program by the name it has, a
+    /// file or an address as it is, and what it is started with.
+    fn called(&mut self, name: &str, args: &[String]) -> String {
+        let running = self.desk.windows().ok().and_then(|all| all.into_iter().find(|w| !is_document(name) && !w.shell && (guard::same_program(name, &w.program) || guard::same_program(name, &w.file))));
+        let mut out = running.map_or_else(|| opened_as(name), |w| w.program);
+        for a in args {
+            out.push(' ');
+            out.push_str(a);
         }
         out
     }
@@ -1886,7 +1906,7 @@ impl Hands {
         if target_of(step).is_none() {
             if let Some((x, y)) = num(step, "x").zip(num(step, "y")).filter(|_| action(step) != "window") {
                 let (x, y) = self.on_screen(session, x, y).ok()?;
-                return self.window_at(session, x, y).ok()?.map(|w| called(&w));
+                return Some(self.window_at(session, x, y).ok()?.map_or_else(|| DESKTOP.into(), |w| called(&w)));
             }
         }
         self.current(session).ok().map(|w| called(&w))
@@ -2004,6 +2024,10 @@ impl Hands {
         if failed.as_deref().is_some_and(|e| e == STOPPED || e.starts_with("the person took over") || told.len() == 1 && run.pointer.is_none() && act != "wait") {
             return Reply { error: true, ..fine(text) };
         }
+        // Whoever asked waits on: what has changed is told at the end.
+        if act == "wait" && failed.is_some() && yes(&input, "more") {
+            return Reply { error: true, ..fine(text) };
+        }
         let mut shown = Shown { what: what.clone(), pointer: run.pointer, picture: None };
         if acts || act == "wait" {
             let area = self.current(&session).map(|w| w.rect).unwrap_or_default();
@@ -2089,4 +2113,252 @@ fn with_notes(mut text: String, notes: &mut Vec<String>) -> String {
         text.push_str(&format!(" ({n})"));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Node, Pointer, Screen};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// A desktop in memory: a window with a field and a button, and what is
+    /// done to it.
+    #[derive(Default)]
+    struct State {
+        windows: Vec<Window>,
+        nodes: Vec<Node>,
+        at: (i32, i32),
+        steps: Vec<Step>,
+        acts: Vec<String>,
+        released: usize,
+        /// The person's hand: the pointer jumps when this many questions
+        /// about it have been asked.
+        grabs: Option<usize>,
+        clip: String,
+    }
+
+    #[derive(Clone, Default)]
+    struct Fake(Rc<RefCell<State>>);
+
+    impl Desk for Fake {
+        fn kind(&self) -> &'static str {
+            "fake"
+        }
+        fn screens(&mut self) -> Result<Vec<Screen>> {
+            Ok(vec![Screen { rect: Rect::new(0, 0, 2_000, 1_000), main: true, ..Screen::default() }])
+        }
+        fn windows(&mut self) -> Result<Vec<Window>> {
+            Ok(self.0.borrow().windows.clone())
+        }
+        fn tree(&mut self, window: u64, _: usize) -> Result<Tree> {
+            Ok(Tree { nodes: if window == 1 { self.0.borrow().nodes.clone() } else { vec![] }, cut: false })
+        }
+        fn node(&mut self, id: &str) -> Result<Option<Node>> {
+            Ok(self.0.borrow().nodes.iter().find(|n| n.id == id).cloned())
+        }
+        fn focus(&mut self) -> Result<Focus> {
+            Ok(Focus { window: 1, node: self.0.borrow().nodes.iter().find(|n| n.focused).cloned(), secret: false })
+        }
+        fn act(&mut self, id: &str, act: &Act) -> Result<bool> {
+            let mut s = self.0.borrow_mut();
+            s.acts.push(format!("{id} {act:?}"));
+            match act {
+                Act::Focus => s.nodes.iter_mut().for_each(|n| n.focused = n.id == id),
+                Act::Set(t) => s.nodes.iter_mut().filter(|n| n.id == id).for_each(|n| n.value = Some(t.clone())),
+                Act::Press => s.nodes.push(Node { id: "done".into(), depth: 1, role: "text".into(), name: "Saved it".into(), ..Node::default() }),
+                _ => return Ok(false),
+            }
+            Ok(true)
+        }
+        fn capture(&mut self, area: Rect) -> Result<Picture> {
+            Ok(Picture::new(area.w as u32, area.h as u32))
+        }
+        fn glimpse(&mut self, _: Rect) -> Result<Vec<u8>> {
+            Ok(vec![0; 9])
+        }
+        fn pointer(&mut self) -> Result<Pointer> {
+            let mut s = self.0.borrow_mut();
+            if let Some(n) = &mut s.grabs {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    s.at = (1_500, 900);
+                    s.grabs = None;
+                }
+            }
+            Ok(Pointer { x: s.at.0, y: s.at.1, hidden: false, esc: false })
+        }
+        fn input(&mut self, steps: &[Step]) -> Result<()> {
+            let mut s = self.0.borrow_mut();
+            for step in steps {
+                if let Step::Move { x, y } = step {
+                    s.at = (*x, *y);
+                }
+                if let Step::Text { text } = step {
+                    s.nodes.iter_mut().filter(|n| n.focused).for_each(|n| n.value = Some(n.value.clone().unwrap_or_default() + text));
+                }
+                s.steps.push(step.clone());
+            }
+            Ok(())
+        }
+        fn window(&mut self, id: u64, what: WindowDo) -> Result<()> {
+            let mut s = self.0.borrow_mut();
+            match what {
+                WindowDo::Focus => s.windows.iter_mut().for_each(|w| w.front = w.id == id),
+                WindowDo::Close => s.windows.retain(|w| w.id != id),
+                _ => {}
+            }
+            Ok(())
+        }
+        fn open(&mut self, name: &str, _: &[String]) -> Result<()> {
+            self.0.borrow_mut().windows.insert(0, Window { id: 9, program: opened_as(name), pid: 9, front: true, rect: Rect::new(0, 0, 300, 300), ..Window::default() });
+            Ok(())
+        }
+        fn clipboard(&mut self) -> Result<String> {
+            Ok(self.0.borrow().clip.clone())
+        }
+        fn set_clipboard(&mut self, text: &str) -> Result<()> {
+            self.0.borrow_mut().clip = text.into();
+            Ok(())
+        }
+        fn own(&mut self) -> Vec<u32> {
+            vec![77]
+        }
+        fn release(&mut self) {
+            self.0.borrow_mut().released += 1;
+        }
+    }
+
+    /// Allows these programs.
+    struct Only(&'static [&'static str]);
+
+    impl Watch for Only {
+        fn may(&mut self, program: &str, _: &Value) -> Result<()> {
+            if self.0.contains(&program) { Ok(()) } else { Err(format!("not in {program}")) }
+        }
+        fn shown(&mut self, _: &Shown) {}
+    }
+
+    fn desk() -> (Hands, Fake) {
+        let fake = Fake::default();
+        {
+            let mut s = fake.0.borrow_mut();
+            let w = |id: u64, title: &str, program: &str, at: Rect| Window { id, title: title.into(), program: program.into(), pid: id as u32, rect: at, ..Window::default() };
+            s.windows = vec![Window { front: true, ..w(1, "Letter", "Writer", Rect::new(0, 0, 800, 600)) }, Window { pid: 77, ..w(2, "sh", "Terminal", Rect::new(900, 0, 400, 400)) }, w(3, "Vault", "1Password", Rect::new(900, 500, 300, 300))];
+            let n = |id: &str, depth: usize, role: &str, name: &str, y: i32| Node { id: id.into(), depth, role: role.into(), name: name.into(), rect: Rect::new(10, y, 100, 20), ..Node::default() };
+            s.nodes = vec![
+                n("w", 0, "window", "Letter", 0),
+                Node { can: vec![Can::Set], value: Some(String::new()), ..n("f", 1, "text box", "Title", 40) },
+                Node { secret: true, ..n("p", 1, "password box", "Password", 70) },
+                Node { can: vec![Can::Press], ..n("s", 1, "button", "Save", 100) },
+                Node { disabled: true, can: vec![Can::Press], ..n("d", 1, "button", "Send", 130) },
+            ];
+        }
+        (Hands::new(Box::new(fake.clone())), fake)
+    }
+
+    fn call(h: &mut Hands, input: Value) -> Reply {
+        h.run(&Ask { session: "a".into(), input, sees: true, stop: Arc::default() }, &mut Only(&["Writer", "Paint"]))
+    }
+
+    #[test]
+    fn a_call_goes_by_many_names() {
+        for (said, is) in [("left_click", "click"), ("double_click", "double"), ("Press", "key"), ("launch", "open"), ("", "state"), ("move", "hover"), ("close", "window"), ("zoom", "screenshot"), ("nonsense", "nonsense")] {
+            assert_eq!(action(&json!({"action": said})), is, "{said}");
+        }
+        assert_eq!(said(&json!({"action": "drag", "x": 1, "y": 2, "to": "Bin"})), "Drag at 1, 2 to Bin");
+        assert_eq!(said(&json!({"action": "maximize", "window": "Paint"})), "Maximise Paint");
+        assert_eq!(keys_of(&json!({"keys": ["ctrl", "s"]})).unwrap().len(), 1);
+        assert_eq!(keys_of(&json!({"keys": ["down", "enter"]})).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_control_does_it_by_itself_and_the_answer_says_what_changed() {
+        let (mut h, d) = desk();
+        let r = call(&mut h, json!({"action": "state"}));
+        assert!(r.text.contains("w1 Writer \"Letter\", in front") && r.text.contains("Meccha itself") && r.text.contains("[1] text box \"Title\""), "{}", r.text);
+        let r = call(&mut h, json!({"action": "click", "target": "Save"}));
+        assert!(!r.error && r.text.contains("Clicked [3] button \"Save\"") && r.text.contains("+ Saved it"), "{}", r.text);
+        assert_eq!(d.0.borrow().acts, ["s Press"]);
+        assert!(d.0.borrow().steps.is_empty(), "no mouse was needed");
+        assert!(r.shown.picture.is_some() && r.shown.pointer == Some((60, 110)));
+        let r = call(&mut h, json!({"action": "click", "target": 3, "by": "mouse", "screenshot_after": false}));
+        assert!(!r.error && r.shown.picture.is_none(), "{}", r.text);
+        assert_eq!(d.0.borrow().at, (60, 110));
+    }
+
+    #[test]
+    fn typing_goes_into_the_field_and_never_into_a_secret_one() {
+        let (mut h, d) = desk();
+        let r = call(&mut h, json!({"action": "type", "target": "Title", "text": "Grüße an alle, die das lesen"}));
+        assert!(!r.error && r.text.contains("= \"Grüße an alle, die das lesen\""), "{}", r.text);
+        for input in [json!({"action": "type", "target": "Password", "text": "x"}), json!({"action": "set", "target": "Password", "value": "x"})] {
+            let r = call(&mut h, input);
+            assert!(r.error && r.text.contains("password field"), "{}", r.text);
+        }
+        d.0.borrow_mut().nodes.iter_mut().for_each(|n| n.focused = n.id == "p");
+        let r = call(&mut h, json!({"action": "type", "text": "x"}));
+        assert!(r.error && r.text.contains("only the person"), "{}", r.text);
+        let r = call(&mut h, json!({"action": "set", "fields": {"Title": "New", "Nowhere": 1}}));
+        assert!(r.error && r.text.contains("Nowhere") && r.text.contains("Before that: Set [1]"), "{}", r.text);
+        let r = call(&mut h, json!({"action": "click", "target": "Send"}));
+        assert!(r.error && r.text.contains("disabled"), "{}", r.text);
+    }
+
+    #[test]
+    fn what_is_the_persons_stays_theirs() {
+        let (mut h, _) = desk();
+        for (window, why) in [("Terminal", "Meccha itself"), ("1Password", "passwords")] {
+            for input in [json!({"action": "type", "window": window, "text": "x"}), json!({"action": "key", "window": window, "keys": "enter"}), json!({"action": "window", "window": window, "do": "close"})] {
+                let r = call(&mut h, input);
+                assert!(r.error && r.text.contains(why), "{}", r.text);
+            }
+        }
+        call(&mut h, json!({"action": "screenshot"}));
+        let r = call(&mut h, json!({"action": "click", "x": 900, "y": 100}));
+        assert!(r.error && r.text.contains("Meccha itself"), "{}", r.text);
+    }
+
+    #[test]
+    fn a_program_that_was_not_asked_about_is_left_alone() {
+        let (mut h, d) = desk();
+        d.0.borrow_mut().windows[0].program = "Mail".into();
+        let r = call(&mut h, json!({"action": "click", "target": "Save"}));
+        assert!(r.error && r.text.contains("Not in Mail"), "{}", r.text);
+        let r = call(&mut h, json!({"action": "key", "keys": "win"}));
+        assert!(r.error && r.text.contains("the desktop"), "{}", r.text);
+        assert!(d.0.borrow().acts.is_empty() && d.0.borrow().steps.is_empty());
+        assert_eq!(h.programs("a", &json!({"action": "batch", "steps": [{"action": "click", "target": "Save"}, {"action": "open", "name": "paint"}, {"action": "type", "text": "x"}, {"action": "key", "keys": "win+d"}]})), [Some("Mail".into()), Some("Paint".into()), Some(DESKTOP.into())]);
+        assert_eq!(h.programs("a", &json!({"action": "click", "target": 99})), [None]);
+    }
+
+    #[test]
+    fn the_person_wins() {
+        let (mut h, d) = desk();
+        d.0.borrow_mut().grabs = Some(40);
+        let began = Instant::now();
+        let r = call(&mut h, json!({"action": "hold", "keys": "shift", "seconds": 20}));
+        assert!(r.error && r.text.contains("moved the mouse") && began.elapsed() < Duration::from_secs(5), "{}", r.text);
+        assert!(d.0.borrow().released > 0);
+    }
+
+    #[test]
+    fn a_batch_ends_at_the_first_that_fails() {
+        let (mut h, d) = desk();
+        let r = call(&mut h, json!({"action": "batch", "steps": [{"action": "set", "target": "Title", "value": "A"}, {"action": "click", "target": "Send"}, {"action": "click", "target": "Save"}]}));
+        assert!(r.error && r.text.contains("1. Set [1]") && r.text.contains("2. ") && r.text.contains("The 1 steps after it were not done"), "{}", r.text);
+        assert!(!d.0.borrow().acts.iter().any(|a| a.contains("Press")));
+        let r = call(&mut h, json!({"action": "open", "name": "paint"}));
+        assert!(!r.error && r.text.contains("Opened w4 Paint"), "{}", r.text);
+        let r = call(&mut h, json!({"action": "window", "do": "close"}));
+        assert!(r.text.contains("Closed w4 Paint") && r.text.contains("Letter"), "{}", r.text);
+    }
+
+    #[test]
+    fn points_follow_the_picture() {
+        let f = Frame { area: Rect::new(-1_000, 0, 2_000, 1_000), w: 1_000, h: 500, window: Some((1, Rect::new(0, 0, 100, 100))) };
+        assert_eq!(f.point(500.0, 250.0, None), (1, 501));
+        assert_eq!(f.back(0, 500), (500, 250));
+        assert_eq!(f.point(500.0, 250.0, Some(Rect::new(30, 40, 100, 100))), (31, 541), "the window has moved");
+    }
 }
