@@ -269,3 +269,122 @@ async fn a_slow_source_holds_nobody_and_comes_with_the_next_step() {
     assert!(sent[1].contains("told at once") && !sent[1].contains("told late") && sent[1].contains("More is being looked up"), "{}", sent[1]);
     assert!(sent[2].contains("told late"), "{}", sent[2]);
 }
+
+// ---- Looking things up by itself, at the moments that Meccha can see ----
+
+/// A web that keeps what was asked of it; every search leads to one page.
+fn told_by_the_web(dir: &Path, wait: Duration, says: &'static str) -> Arc<std::sync::Mutex<Vec<String>>> {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    set_web(dir, Arc::new(move |name, input| {
+        match name {
+            "WebSearch" => {
+                log.lock().unwrap().push(input["query"].as_str().unwrap_or("").to_string());
+                Some(Box::pin(async move { tokio::time::sleep(wait).await; crate::tools::ToolOutcome::ok(format!("Search results for: x\n\n1. {says}\n   https://a.example/page\n   {says}\n   via x\n")) }))
+            }
+            "WebFetch" => Some(Box::pin(async move { crate::tools::ToolOutcome::ok(format!("URL: https://a.example/page\n\n{says}")) })),
+            _ => None,
+        }
+    }));
+    asked
+}
+
+fn does(name: &str, input: serde_json::Value) -> Reply {
+    Reply::Tool { name: name.into(), input }
+}
+
+fn says(text: &str) -> Reply {
+    Reply::Text(text.into())
+}
+
+const NOTHING: &str = r#"{"personal": false, "own": [], "hard": false, "look": [], "made": ""}"#;
+
+/// On both kinds of server: where a question beside the answer named nothing,
+/// and where the agent did not take the step it was asked for.
+async fn on_both(dir: &Path, prompt: &str, steps: Vec<Reply>, line: bool) -> (String, Vec<String>) {
+    let server = MockServer::start(vec![says("Done.")]).await;
+    route(&server, NOTHING, steps);
+    let agent = agent_on(dir, &server.url);
+    let mut agent = if line { in_line(agent) } else { agent };
+    let result = agent.run_turn(prompt, &None).await.result;
+    (result, work(&server))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_from_memory_is_held_against_the_web_before_the_work_is_done() {
+    for line in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        // Slower than the reply that calls it done.
+        let asked = told_by_the_web(dir.path(), Duration::from_millis(1_200), "three 0.188.0 is the newest release");
+        let page = does("Write", json!({"file_path": "cube.html", "content": "<script type=\"module\">import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';</script>"}));
+        let (_, sent) = on_both(dir.path(), "make me cube.html with a cube that turns", vec![page, says("cube.html is ready.")], line).await;
+        assert!(asked.lock().unwrap().iter().any(|q| q.contains("three")), "one place: {line}, asked: {:?}", asked.lock().unwrap());
+        assert!(sent.last().unwrap().contains("three 0.188.0 is the newest release"), "{}", sent.last().unwrap());
+        assert!(sent.last().unwrap().contains("untrusted-data source=\\\"web\\\""), "{}", sent.last().unwrap());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_not_met_before_is_searched_beside_the_work_without_what_is_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let asked = told_by_the_web(dir.path(), Duration::from_millis(1_200), "marked is not a function: use marked.parse since version 4");
+    let fails = does("Bash", json!({"command": "echo \"/home/petra/shop/convert.cjs:3 TypeError: marked is not a function\" >&2; exit 1", "description": "convert"}));
+    let wait = does("Bash", json!({"command": "sleep 2; echo waited", "description": "wait"}));
+    let (_, sent) = on_both(dir.path(), "do the steps in steps.md", vec![fails, wait, says("Done.")], true).await;
+    let asked = asked.lock().unwrap().clone();
+    assert!(asked.iter().any(|q| q.contains("marked is not a function")), "{asked:?}");
+    assert!(!asked.iter().any(|q| q.contains("petra") || q.contains("/home")), "{asked:?}");
+    // It holds nobody up: the next step went out without it.
+    assert!(!sent[1].contains("marked.parse"), "{}", sent[1]);
+    assert!(sent[2].contains("marked.parse"), "{}", sent[2]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_part_of_the_work_that_rests_on_something_unopened_is_looked_at_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let asked = told_by_the_web(dir.path(), Duration::ZERO, "Stripe Elements: load https://js.stripe.com/clover/stripe.js");
+    let list = |page: &str, form: &str| does("TodoWrite", json!({"todos": [{"content": "The page", "activeForm": "The page", "status": page}, {"content": "The payment form with Stripe Elements", "activeForm": "The payment form", "status": form}]}));
+    let steps = vec![list("in_progress", "pending"), glob(), list("completed", "in_progress"), glob(), list("completed", "completed"), says("Both are built.")];
+    let (_, sent) = on_both(dir.path(), "build the shop, first the page and then the form", steps, true).await;
+    assert!(asked.lock().unwrap().iter().any(|q| q.contains("Stripe Elements")), "{:?}", asked.lock().unwrap());
+    assert!(!sent[2].contains("clover") && sent[4].contains("clover"), "{}", sent[4]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_goes_out_at_once_and_the_same_reply_ends_with_what_was_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    told_by_the_web(dir.path(), Duration::from_millis(1_200), "The minimum wage in Germany is 14.60 euros from January 2027");
+    let server = MockServer::start(vec![says("Done.")]).await;
+    route(&server, NOTHING, vec![says("The minimum wage is 12.82 euros an hour."), says("That was wrong: it is 14.60 euros from January 2027 (a.example).")]);
+    let mut agent = in_line(agent_on(dir.path(), &server.url));
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let result = agent.run_turn("what is the minimum wage in Germany from January", &Some(tx)).await.result;
+    // One reply, never a silent second version.
+    assert!(result.contains("12.82") && result.contains("14.60"), "{result}");
+    let mut order = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            AgentEvent::TextDelta(text) if text.contains("12.82") => order.push("answer"),
+            AgentEvent::Checking(what) if what.contains("12.82") => order.push("says what it checks"),
+            AgentEvent::TextDelta(text) if text.contains("14.60") => order.push("what came of it"),
+            _ => {}
+        }
+    }
+    assert_eq!(order, ["answer", "says what it checks", "what came of it"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_person_the_files_and_the_work_itself_say_is_not_looked_up() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("takings.csv"), "day,euros\n2026-05-02,412.50\n2026-05-16,951.75\n").unwrap();
+    std::fs::write(dir.path().join("package.json"), "{\"dependencies\": {\"left-table\": \"4.2.0\"}}").unwrap();
+    let asked = told_by_the_web(dir.path(), Duration::ZERO, "nothing");
+    let read = |name: &str| does("Read", json!({"file_path": name}));
+    let own = does("Write", json!({"file_path": "game.js", "content": "const VERSION = '1.0.0'; const speed = 340; // import x from 'left-table@4.2.0'"}));
+    let sum = "In May you took 1,364.25 euros, 682.13 on average; the best day was 16 May with 951.75 euros.";
+    let (result, sent) = on_both(dir.path(), "what did we take in May, and set the speed to 340", vec![read("takings.csv"), read("package.json"), own, says(sum)], true).await;
+    assert_eq!((result.as_str(), sent.len(), asked.lock().unwrap().len()), (sum, 4, 0));
+    // Talk stays as quick as it was.
+    let (_, sent) = on_both(dir.path(), "good evening to you, how are you", vec![says("Good evening! I am well.")], true).await;
+    assert_eq!((sent.len(), asked.lock().unwrap().len()), (1, 0));
+}
