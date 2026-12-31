@@ -141,11 +141,16 @@ struct Live {
 
 impl Live {
     fn start(folders: &Folders, args: &[&str]) -> Live {
+        Live::with(folders, args, &[])
+    }
+
+    fn with(folders: &Folders, args: &[&str], env: &[(&str, &str)]) -> Live {
         let mut child = Command::new(env!("CARGO_BIN_EXE_meccha"))
             .arg("live")
             .args(args)
             .current_dir(folders.work.path())
             .env("MECCHA_CONFIG_DIR", folders.config.path())
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -843,6 +848,44 @@ fn a_program_asks_and_a_password_stays_with_it() {
     for (path, content) in files(folders.config.path()).into_iter().chain(files(folders.work.path())) {
         nowhere(&path, &String::from_utf8_lossy(&content));
     }
+}
+
+/// Spoken words reach the message box and nothing else, also while a turn
+/// runs; a script stands for the microphone and the person.
+#[test]
+fn what_is_spoken_is_told_as_it_is_heard() {
+    let (url, asked) = model(vec![text("Hello.")]);
+    let folders = folders(&url);
+    let mut live = Live::with(&folders, &[], &[("MECCHA_VOICE_SCRIPT", "Fix the ~parser and wreck>rerun it. [pause:60]")]);
+    let dictate = |live: &mut Live, id: &str, what: &str| live.send(json!({"type": "dictate", "id": id, "do": what}));
+    let of = |live: &mut Live, id: &str, kind: &str| live.until(|e| e["type"] == "dictation" && e["id"] == id && e["event"]["type"] == kind)["event"].clone();
+    // Nothing listens before the person says so, whatever else is said.
+    live.user("m1", "dictate start");
+    live.of("result");
+    assert!(!live.said.iter().any(|e| e["type"] == "dictation"));
+    dictate(&mut live, "d1", "start");
+    assert_eq!(of(&mut live, "d1", "state")["state"], "preparing");
+    let levels = of(&mut live, "d1", "levels")["levels"].clone();
+    assert!(rows(&levels).iter().all(|level| (0.0..=1.0).contains(&level.as_f64().unwrap())), "{levels}");
+    dictate(&mut live, "d2", "start");
+    assert_eq!(of(&mut live, "d2", "error")["kind"], "busy");
+    // An end meant for another one ends nothing.
+    dictate(&mut live, "d2", "cancel");
+    live.until(|e| e["id"] == "d1" && e["event"]["text"].as_str().is_some_and(|text| text.contains("rerun")));
+    dictate(&mut live, "d1", "stop");
+    let end = of(&mut live, "d1", "final");
+    assert_eq!((&end["text"], &end["doubts"], &end["send"]), (&json!("Fix the parser and rerun it."), &json!([[8, 14]]), &json!(false)), "{end}");
+    // Taken back; what was heard so far can still be had.
+    dictate(&mut live, "d3", "start");
+    live.until(|e| e["id"] == "d3" && e["event"]["text"].as_str().is_some_and(|text| text.contains("Fix")));
+    dictate(&mut live, "d3", "cancel");
+    assert!(of(&mut live, "d3", "cancelled")["text"].as_str().unwrap().starts_with("Fix"));
+    // The microphone closes with the session.
+    dictate(&mut live, "d4", "start");
+    of(&mut live, "d4", "state");
+    let said = live.close();
+    assert!(!said.iter().any(|e| e["id"] == "d4" && e["event"]["type"] == "final"), "{said:?}");
+    assert_eq!(asked.lock().unwrap().len(), 1, "the words went nowhere");
 }
 
 /// The person's own command asks, where nothing of its output is a terminal.

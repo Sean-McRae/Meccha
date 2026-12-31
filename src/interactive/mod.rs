@@ -835,6 +835,10 @@ impl Repl {
         publish_mode(agent);
         publish_commands(&all_slash_entries(agent));
         if crate::live::on() {
+            if self.vocabulary_due && crate::dictate::settings().on {
+                self.vocabulary_due = false;
+                refresh_vocabulary(agent, &gather_files(&agent.runtime.cwd));
+            }
             return;
         }
         let files = gather_files(&agent.runtime.cwd);

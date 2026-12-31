@@ -12,6 +12,7 @@
 pub(crate) mod asks;
 pub(crate) mod beside;
 pub(crate) mod command;
+pub(crate) mod dictation;
 pub(crate) mod events;
 pub(crate) mod page;
 pub(crate) mod prompter;
@@ -198,7 +199,7 @@ fn heard(line: &str) {
     let text = |key: &str| said[key].as_str().unwrap_or("");
     let kind = text("type");
     // Whoever sends one of these is there.
-    if matches!(kind, "user" | "unqueue" | "interrupt" | "answer" | "command" | "set" | "stop" | "show_window") {
+    if matches!(kind, "user" | "unqueue" | "interrupt" | "answer" | "command" | "dictate" | "set" | "stop" | "show_window") {
         crate::presence::note_key();
     }
     match kind {
@@ -214,6 +215,7 @@ fn heard(line: &str) {
         "interrupt" => interrupt(),
         "answer" => asks::answer(id.as_deref().unwrap_or(""), &said),
         "command" => waiting::command(id, text("line").trim()),
+        "dictate" => dictation::heard(id, &said),
         "set" => state::set(&said),
         "get" => state::get(said["id"].clone(), text("what"), text("agent_id")),
         "stop" => state::stop(text("task_id")),
@@ -256,6 +258,8 @@ pub(crate) fn close() {
     if CLOSED.swap(true, Ordering::SeqCst) {
         return;
     }
+    // First of all the microphone.
+    dictation::cancel();
     waiting::stop();
     if let Some(session) = crate::input::active_session() {
         session.request_interrupt();
