@@ -66,11 +66,12 @@ More keys, all optional:
 | --- | --- |
 | `fallback_model` | The model to switch to once if the first one fails during a turn |
 | `polish` | [Prompt polish](terminal.md#prompt-polish): a mode, or an object with `mode`, `model` and `timeoutSecs` |
+| `camera` | `true` lets Meccha open your camera when you ask for it (new, off until you choose it) |
 | `lookFirst` | `false` turns off [looking before the work starts](tools.md#looking-first-comparing-and-keeping-what-worked) |
 | `standingRules` | `false` stops Meccha from picking out what you want kept to for as long as the work goes on (`/rules` lists it) |
 | `research` | Which search services are asked (`backends`) and keys for them |
 | `browser` | [The browser](computer-and-browser.md#browser): `keep_logins`, `cursor`, `cookie_banners` and how it is started |
-| `computer` | [The desktop](computer-and-browser.md#the-desktop): `own_cursor`, and `shared_mouse` (`ask`, `idle` or `never`) |
+| `computer` | [The desktop](computer-and-browser.md#the-desktop): `own_cursor`, `shared_mouse` (`ask`, `idle` or `never`), `pictures`: how many days the pictures it was shown stay after a chat was last used, or `keep` (the default: until you delete them), and `pictures_limit`: how many megabytes those of one chat may take before the oldest go (none) |
 | `voice` | [Voice](terminal.md#voice). Read only from this file, never from a project's settings |
 | `daemon` | [Missions in the background](missions.md) |
 

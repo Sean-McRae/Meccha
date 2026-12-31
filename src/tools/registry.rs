@@ -107,12 +107,12 @@ pub static EXT_TOOLS: &[ExtTool] = &[
     },
     ExtTool {
         name: "Watch",
-        summary: "see what happens in a video or animation and hear a sound: timed frames, movement, cuts, loudness, beat; or hold two against each other",
+        summary: "see what happens in a video or animation and hear a sound: timed frames, movement, cuts, loudness, beat; or hold two against each other; or watch along live: the person's camera, a window, the screen, a film, a stream, and tell them at once what they wait for",
         def: super::watch::tool_def,
         run: super::watch::run,
-        access: |i| Access::Reads(super::watch::reads(i)),
+        access: super::watch::access,
         parallel: false,
-        label: |i| ("Watch".into(), [field(i, "file"), field(i, "against")].iter().filter(|p| !p.is_empty()).map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).collect::<Vec<_>>().join(" with ")),
+        label: |i| ("Watch".into(), super::watch::label(i)),
     },
     ExtTool {
         name: "Generate",
@@ -140,6 +140,15 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         access: super::paint::access,
         parallel: false,
         label: |i| ("Paint".into(), field(i, "to").rsplit('/').next().unwrap_or_default().to_string()),
+    },
+    ExtTool {
+        name: super::mark::NAME,
+        summary: "show where something is in a picture (box, circle, arrow, number, label, a part enlarged), cover what others must not read, or save a picture seen earlier in this chat: for reports, guides and answers",
+        def: super::mark::tool_def,
+        run: super::mark::run,
+        access: super::mark::access,
+        parallel: false,
+        label: |i| ("Mark".into(), field(i, "to").rsplit('/').next().unwrap_or_default().to_string()),
     },
     ExtTool {
         name: "Terminal",
@@ -744,6 +753,8 @@ struct Notice {
     at: std::time::Instant,
     /// The agent asked to be told of it even in the middle of a thought.
     now: bool,
+    /// It is read along with the next thing and begins no step by itself.
+    aside: bool,
 }
 
 enum Says {
@@ -817,7 +828,7 @@ pub fn bump() {
 }
 
 pub fn post_notice(session: &str, text: String) {
-    NOTICES.lock().unwrap().push(Notice { session: session.to_string(), says: Says::Text(text), at: std::time::Instant::now(), now: false });
+    NOTICES.lock().unwrap().push(Notice { session: session.to_string(), says: Says::Text(text), at: std::time::Instant::now(), now: false, aside: false });
     bump();
 }
 
@@ -837,7 +848,7 @@ pub fn post_lines(session: &str, said: Lines, now: bool) {
                 *seen = at;
                 *urgent |= now;
             }
-            None => waiting.push(Notice { session: session.to_string(), says: Says::Lines(said), at, now }),
+            None => waiting.push(Notice { session: session.to_string(), says: Says::Lines(said), at, now, aside: false }),
         }
     }
     bump();
@@ -853,8 +864,9 @@ pub fn post_live(session: &str, id: &str, now: bool, body: &Body) {
             Some(before) => {
                 before.at = at;
                 before.now |= now;
+                before.aside = false;
             }
-            None => waiting.push(Notice { session: session.to_string(), says: Says::Live { id: id.to_string(), body: body.clone() }, at, now }),
+            None => waiting.push(Notice { session: session.to_string(), says: Says::Live { id: id.to_string(), body: body.clone() }, at, now, aside: false }),
         }
     }
     bump();
@@ -867,7 +879,7 @@ pub fn ring(session: &str, now: bool) {
         let mut waiting = NOTICES.lock().unwrap();
         match waiting.iter_mut().find(|n| n.session == session && matches!(n.says, Says::Bell)) {
             Some(before) => before.now |= now,
-            None => waiting.push(Notice { session: session.to_string(), says: Says::Bell, at: std::time::Instant::now(), now }),
+            None => waiting.push(Notice { session: session.to_string(), says: Says::Bell, at: std::time::Instant::now(), now, aside: false }),
         }
     }
     bump();
@@ -878,13 +890,23 @@ pub fn unring(session: &str) {
     NOTICES.lock().unwrap().retain(|n| n.session != session || !matches!(n.says, Says::Bell));
 }
 
+/// The same for what `session` need not act on: it is read with whatever
+/// comes next, and wakes nobody.
+pub fn post_aside(session: &str, id: &str, body: &Body) {
+    let mut waiting = NOTICES.lock().unwrap();
+    let at = std::time::Instant::now();
+    if !waiting.iter().any(|n| n.session == session && matches!(&n.says, Says::Live { id: known, .. } if known == id)) {
+        waiting.push(Notice { session: session.to_string(), says: Says::Live { id: id.to_string(), body: body.clone() }, at, now: false, aside: true });
+    }
+}
+
 /// The agent has read elsewhere what `id` had to say.
 pub fn drop_live(session: &str, id: &str) {
     NOTICES.lock().unwrap().retain(|n| n.session != session || !matches!(&n.says, Says::Live { id: known, .. } if known == id));
 }
 
 pub fn has_notices(session: &str) -> bool {
-    NOTICES.lock().unwrap().iter().any(|n| n.session == session)
+    NOTICES.lock().unwrap().iter().any(|n| n.session == session && !n.aside)
 }
 
 pub fn take_notices(session: &str) -> Vec<String> {
@@ -937,7 +959,7 @@ pub async fn stir(most: std::time::Duration) {
 /// monitor with `until`, a sound it wants to be told of): its turn does not
 /// end yet.
 pub fn blocking(session: &str) -> bool {
-    super::monitor::pending_until(session) || super::listen::awaits(session)
+    super::monitor::pending_until(session) || super::listen::awaits(session) || super::watch::awaits(session)
 }
 
 /// Wait until `session` has a notice or nothing blocks its turn any more.

@@ -4,8 +4,32 @@ All notable changes to Meccha, newest first.
 
 ## Unreleased
 
+### Watching along
+- **Meccha watches with you, as it happens**: your camera, a window, the screen, a film or a stream. "Open my webcam and greet me when I wave", "tell me when he scores", or "watch this with me and say what you think of it". It answers what you wait for within a few seconds, keeps quiet while nothing happens, and goes on with other work beside it. Say something else to look for and it does, without opening anything anew.
+- **The camera is new, and off until you switch it on**: in the app under Settings, Way of working, in the terminal with `/config`. In four runs of a drawn film with a model at home it noticed 15 of 16 moments. But it took a hand at the head for a wave once, and an empty room once. In the last run it read out its own instruction twice in place of a greeting, and made two remarks nobody had asked for, one of them no longer true. In the last two runs a greeting came 2.4 to 6 seconds after the wave. A hand that is held up or points can be taken for a wave as well: let nothing depend on it that must not happen by mistake.
+- **Your camera opens only on your own word or click**, never because a page or a film says so, and not in full autonomy by its own idea. You see that it is on for as long as it is, and "stop watching", Stop or Esc ends it at once. No picture of it is kept anywhere, not in the chat's file either; say "keep this picture" and that one is saved where you want it. When your model is not on your own network, Meccha names the server the small pictures go to.
+- In voice mode what it sees and says is spoken, when nobody else has the word. While a film can be heard it does not hear you, and says so: Stop, Esc or a written "stop watching" ends it. A voice alone does not open the camera, for it may come from a loudspeaker: one click does, or in the terminal one written word.
+- The camera needs nothing installed. Films and streams need ffmpeg; a film that is open in a window can be watched without it.
+
+### Pictures as evidence
+- **A report or a guide shows how it really looked.** Meccha keeps every picture it was shown of a program or a page, in full size, with the chat. When it writes about a fault it found an hour ago, the picture of that moment is still there, though the window is long closed.
+- **It shows where it means.** Boxes, circles, arrows, highlights, numbers for steps, labels and enlarged parts, also in a picture you give it. The original stays as it is.
+- **Tokens, names and cookies are covered for good**, in solid black, also in enlarged parts, and what else a picture file tells is left out. Meccha is told when something that looks like a key is still to be read.
+- **The pictures stay until you delete them.** If you want, they go 30 or 90 days after a chat was last used, or the oldest go when a chat has more than so many megabytes: both are off until you choose them in the settings. What a report uses never goes by itself, and only your account can read them.
+- **See what the pictures take, and delete them**: in the app under Settings, Computer, in the terminal with `meccha sessions pictures`. The app says it once when they take more than 2 GB or your disk is nearly full.
+- **Delete a chat for good**, with its pictures: in its menu in the app, or with `meccha sessions delete`. You are told beforehand how much goes. A chat that is open anywhere, in the app or a terminal, is never deleted, also when nothing happens in it. Only you can do this: a command that Meccha itself runs is refused.
+
+### Memory
+- **What long work learned is found from other folders.** What a brain learned (what has a source, what did not work, results and methods that hold) turns up in a search anywhere and is offered when your request is close to it. What the work was for and who it was about stay in its folder. Codes and passwords are shown only in the folder the brain was begun in, and "this stays in this folder" keeps all of it there.
+- **A code or a password is not written into the memory without a second thought.** When the model wants to keep one, it is asked once whether you wanted it remembered. It is also told not to keep what holds only for now, a maybe, or what somebody else wrote.
+
 ### Agent
 - **Agents talk to each other while they work.** The main agent, its helpers and theirs know who else is at work and on what, and can write to each other: a finding, a decision, a doubt. It is read before the next step, and an agent can wait for the answer while others use its place. If somebody ends without having read a word, whoever wrote it is told. On a question they share, each can write down its own view first; Meccha hands the views out only when all are there. You see every word in the chat. Agents that are to judge alone, such as the reviewer, hear nothing.
+- **A message you stop at once is not lost.** Stopped before the model had it, it is back in the message box, and the next one does not carry it along. Before, it stood in the chat as stopped and the model never knew of it.
+- **Stop counts from the moment you send**, also while Meccha is still starting. What you write after it goes out as usual.
+
+### Desktop app
+- **A background command that is over at once says so at its step right away.** Before, how it ended could stand there only later.
 
 ## v0.25.0 (2026-12-31)
 
@@ -35,7 +59,7 @@ All notable changes to Meccha, newest first.
 - **The microphone is open only while voice mode is on, and that is always to be seen**: in the app above the message box of every chat and, while another program is in front, on a small sign above it with Mute and End; in the terminal over the prompt. Speech becomes text on this computer; it speaks with the voices of your system.
 - **It does not listen while it speaks or while the computer plays something**, a film, music, a call or a short sound, and for about half a second after. So neither its own voice nor somebody in a film gives it orders. The view says so in a few words. You cannot cut in by voice yet, a quick answer right after its last word can be missed, and if something begins to play while you are speaking, that sentence is lost and it asks you to say it again. On a Mac it needs your permission to know what the computer plays. Without it a film is heard as speech and could ask for something, but it cannot allow anything: Meccha says so, and what needs your permission is allowed with a click. Its own voice it knows without that. What another device plays, or somebody else in the room says, it cannot tell from you.
 - **What you say goes first at your own server.** A server at home answers one or two requests at once and lets the others stand in line. Now work that nobody waits for makes way at once and is done later, helpers wait for a place, and while you talk one place stays free for you. If all are taken all the same, a helper stops in the middle, keeps what it had written, and goes on after your answer. Several chats open at the same time do not know of each other's requests yet. For hosted models nothing changes.
-- **Voice mode is new.** Shown so far, with recorded speech: on Windows, over a virtual cable, the desktop app hears a question, works with its tools and answers aloud. Not shown yet: a real microphone and loudspeaker in a real room, and a Mac. If you stop to think in the middle of a sentence for about a second, it can take that for the end and begin to answer, and the rest of the sentence is lost; press Esc and say it again. If you like to think while you speak, choose "While I hold Space" under Settings, Voice: then nothing is taken for the end until you let go. The answer is still too slow for a real conversation: on an ordinary computer without a graphics card 1.5 to 2.5 seconds passed from the end of a question to the first sound, beside the model's own time. Its own short phrases and its questions about permission are in English.
+- **Voice mode is new.** Shown so far, with recorded speech: on Windows, over a virtual cable, the desktop app hears a question, works with its tools and answers aloud. Not shown yet: a real microphone and loudspeaker in a real room, and a Mac. If you stop to think in the middle of a sentence for about a second, it can take that for the end and begin to answer, and the rest of the sentence is lost; press Esc and say it again. If you like to think while you speak, choose "While I hold Space" under Settings, Voice: then nothing is taken for the end until you let go. The answer is still too slow for a real conversation: without a graphics card about 1 second on a new processor and up to 3 on an older one passed from the end of a question to the first sound, beside the model's own time. Its own short phrases and its questions about permission are in English.
 - `/talk` was another name of `/inbox` in the terminal. It is voice mode now; `/inbox` stays as it was.
 
 ### Permissions
@@ -74,7 +98,7 @@ All notable changes to Meccha, newest first.
 - **The answer after a press in a long list comes sooner on Windows.** In programs of the older kinds the whole window was gone through each time. Now only what may have changed is asked, and all is read again when the agent asks for the state.
 - **A picture right after a quick click shows what came of it.** On Windows it could still be the screen from before the click, and the agent clicked the same place again. When nothing has changed there, the answer says so.
 - **A look right after a click is quick again.** What the click changed was taken for something that moves and watched for up to 0.3 s. Now it is over as soon as the picture stays the same; what does move is still told with its speed.
-- **A program that hangs no longer slows Meccha down on macOS.** With one in front, every look at the desktop waited three seconds for it. The answer also no longer claims that such a program waits for an answer: it may only be busy.
+- **A program that hangs slows Meccha down less on macOS.** With one in front, every look at the desktop waited three seconds for it, and some still do. The answer also no longer claims that such a program waits for an answer: it may only be busy.
 - **A picture that hangs no longer holds the hands up on macOS.** The system's service for pictures could keep one waiting for thirty seconds. After two Meccha takes it another way and says so.
 - **Looking at a program no longer opens its submenus on macOS.** Chrome could hang when its Share menu was read. A submenu is listed as closed now and read when the agent wants it: by a click, or by its way, as in "File > Share > Mail".
 - **A row that is there is pressed, also when the program was slow to name it.** Meccha compares what it shows with the picture the agent chose it from.
@@ -118,6 +142,12 @@ All notable changes to Meccha, newest first.
 - **Where Meccha cannot tell which tab you are in**, it may leave its browser's tab alone longer than needed. It goes on in a new tab, or after its browser was started again.
 - **A page that redraws itself several times a second** can win against the browser: a text may not go in, or a press is not made. Look at the field after typing.
 - **In a game, a button that looks just like the target** and comes up in the moment of a click can still be pressed.
+- **A link you click in Meccha's browser that opens a new tab may not tell the new page where you came from.** A site that checks this may refuse to open it or send you back to its start page.
+- **After a sign-in window closes itself, Meccha sometimes pauses for about 15 seconds** before it goes on.
+- **On Windows, letters can be lost** if Meccha is held up just while it holds Shift, Ctrl or Alt in a window and you go into that same window and type. They may also act as shortcuts there.
+- **On macOS, in a browser, a click on something scrolled out of view may miss.** Scroll to it first. What a long page says it shows can also be wrong there after scrolling.
+- **In a slow program Meccha may switch a checkbox back**, because it presses again when the box does not look changed yet. Seen once, in Chrome on macOS. Look at the box afterwards.
+- **On macOS, a program that hangs can still hold up Meccha's answer about it**, in the worst case for about a minute. And a menu of a very slow program may open while you type.
 - **macOS** builds are tested by machines only, not by hand. Working with programs on a Mac is the least proven part. On **Linux with Wayland** working beside you is not proven, and with X11 Meccha's own pointer is not drawn on the desktop.
 - **The installers are not signed yet**, so Windows and macOS warn before the first start.
 

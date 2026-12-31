@@ -45,6 +45,7 @@ main/playtest*.js     the real app led by a script (talk, walk, measure) with a 
 | `drafts.js` | a long message as a file in the person's own editor; every save comes back |
 | `terminal.js` | a program that needs a terminal, opened in that of the system. The command is never part of a command line of ours |
 | `security.js` | trusted folders, the security log and the check-up, asked of the program |
+| `kept.js` | the pictures the program keeps with the chats, and deleting a chat for good. The program does it (`sessions pictures`, `sessions delete`), and only after a yes in the window |
 | `store.js`, `files.js`, `provider.js`, `sessions.js`, `voice.js`, `updates.js`, `notify.js`, `window.js`, `menu.js` | as they are named |
 
 `store.js` sends `store:state` when the chats cannot be written (`{ ok: false,
@@ -111,7 +112,8 @@ brings them back); `state.removedFolders` the folders taken
 off the list, `state.places` where each chat is scrolled to; `prefs.paletteUsed` counts chosen actions,
 `state.homeDrafts` keeps what was typed on each folder's home screen, and
 `prefs.fullAccessExplained` that full access was explained once,
-`prefs.autonomyExplained` that full autonomy was.
+`prefs.autonomyExplained` that full autonomy was, `prefs.picturesSaid` that
+the kept pictures take a lot of room.
 `#home-below` is added by home.js after `#composer`. Files written by older versions load.
 
 There is one view, and no terminal: everything the program can do is in the chat.

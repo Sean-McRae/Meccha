@@ -342,6 +342,9 @@ pub struct Agent {
     pub state: Arc<AppState>,
     pub permissions: Arc<PermissionEngine>,
     pub session: Option<SessionStore>,
+    /// Says to every other program that the session is open here.
+    #[allow(dead_code)]
+    open: Option<std::fs::File>,
     pub session_id: String,
     pub session_dir: PathBuf,
     pub messages: Vec<Message>,
@@ -387,6 +390,9 @@ pub struct Agent {
     /// it (`crate::polish`): this is what is sent, stored and shown, and the
     /// polished version goes along with it.
     pub polish_original: Option<String>,
+    /// The prompt of this turn is in the conversation: the next request has
+    /// it, whatever becomes of the turn.
+    pub took_prompt: bool,
     /// What the person typed when the next prompt is not that itself: the
     /// line of a command that stands for instructions, or nothing (empty)
     /// when Meccha wrote the prompt.
@@ -1069,6 +1075,7 @@ impl Agent {
             }
         }
         let listed_tools = state.loaded_tools.lock().unwrap().clone();
+        let open = session.as_ref().filter(|_| depth == 0).and_then(|s| crate::sessions::held::open(&s.path));
         // A helper's prompt was made this moment, with all there is.
         let knows_since = runtime.abilities.changes();
         Self {
@@ -1076,6 +1083,7 @@ impl Agent {
             state,
             permissions,
             session,
+            open,
             session_id,
             session_dir,
             messages,
@@ -1102,6 +1110,7 @@ impl Agent {
             prompt_states: Vec::new(),
             unsaved: None,
             polish_original: None,
+            took_prompt: false,
             typed: None,
             readings: Default::default(),
             finished_results: Default::default(),
@@ -1715,7 +1724,7 @@ impl Agent {
     pub fn open_rules(&self) {
         self.state.brain.follow(&self.session_dir);
         if !self.state.rules.open(&self.session_dir) {
-            self.messages.iter().filter_map(Message::person_said).for_each(|said| self.state.rules.hear(&said));
+            self.messages.iter().filter_map(Message::person_said).for_each(|said| self.state.rules.take_up(&said));
         }
     }
 
@@ -1841,6 +1850,7 @@ impl Agent {
         if self.depth == 0 {
             self.state.security.note_user(theirs);
             self.state.rules.hear(theirs);
+            crate::tools::watch::heed(&self.session_id, theirs);
             self.hear_for_good(theirs);
         }
         // They may ask for more than the request did, a helper's as well.
@@ -1940,6 +1950,7 @@ impl Agent {
         crate::tools::computer::let_go(&self.session_id);
         crate::pilot::order::let_go(&self.session_id);
         crate::tools::listen::stop(&self.session_id);
+        crate::tools::watch::stop(&self.session_id);
         // A command cut short still printed something: the model sees it.
         let reason = match crate::tools::shell::take_partial_output() {
             Some(partial) => format!(
@@ -4595,6 +4606,7 @@ impl Agent {
                 crate::memory::edit::in_prompt(&mut self.system_prompt, old.as_ref(), new.as_ref());
             }
             self.state.rules.hear(&said);
+            crate::tools::watch::heed(&self.session_id, &said);
             self.hear_for_good(&said);
         }
         let mut effective_prompt = request.to_string();
@@ -4783,6 +4795,7 @@ impl Agent {
             self.prompt_states.push((shown, self.harness_state()));
         }
         self.messages.push(user_message.clone());
+        self.took_prompt = true;
         self.persist_message(&user_message);
         self.emit_tx(tx, AgentEvent::UserMessage(user_message));
         // A summary stands for the answers before it: some keep no message.
@@ -5185,6 +5198,7 @@ impl Agent {
                 early => early,
             };
             crate::tools::computer::has_read(&self.session_id, &request.messages);
+            self.state.memory.has_read(&self.session_id, &request.messages);
             let ask = async {
                 match early {
                     Some(early) => early.listen(&on_delta, &on_retry).await,
@@ -6930,6 +6944,7 @@ impl Agent {
         self.session_id = store.id().to_string();
         self.session_dir = store.files_dir();
         self.permissions.seal_dir(&harness::sealed_dir(&self.session_dir));
+        self.open = crate::sessions::held::open(&store.path);
         self.session = Some(store);
         self.messages.clear();
         self.history_rewritten();
@@ -6950,6 +6965,7 @@ impl Agent {
         self.session_id = store.id().to_string();
         self.session_dir = store.files_dir();
         self.permissions.seal_dir(&harness::sealed_dir(&self.session_dir));
+        self.open = crate::sessions::held::open(&store.path);
         self.session = Some(store);
         self.messages = messages;
         self.history_rewritten();
@@ -7694,6 +7710,7 @@ impl Drop for SubagentAbandonGuard {
         self.state.abandon_subagent(&self.id);
         self.state.org.clear_scope(&self.id);
         crate::tools::listen::leave(&self.id);
+        crate::tools::watch::leave(&self.id);
         // Likewise its session view (a no-op once it ended).
         if let Some(screen) = crate::render::screen::get(&self.id) {
             screen.lock().unwrap_or_else(|p| p.into_inner()).end(crate::render::screen::Ending::Interrupted);

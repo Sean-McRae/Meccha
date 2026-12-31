@@ -24,6 +24,7 @@ import { installSettings } from './settings.js';
 import { installMemory } from './memory.js';
 import { installOnboarding } from './onboarding.js';
 import { installUpdates, checkForUpdates } from './updates.js';
+import { lookAtRoom } from './kept-pictures.js';
 import { installVoice, refreshMicrophones } from './voice.js';
 import { installAloud } from './aloud.js';
 import { installTalk } from './talk-view.js';
@@ -122,6 +123,7 @@ async function init() {
   refreshSessions();
   refreshMicrophones();
   setTimeout(checkForUpdates, 1500);
+  setTimeout(lookAtRoom, 20000);
 }
 
 init().catch((err) => {

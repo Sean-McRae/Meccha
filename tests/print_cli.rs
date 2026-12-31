@@ -346,3 +346,66 @@ fn a_session_from_an_agents_shell_may_what_that_agent_may() {
     let (_, sent) = again.run(json!({}), &["--dangerously-skip-permissions"], vec![inner("--dangerously-skip-permissions"), made(), text("Inner done."), text("Done.")]);
     assert!(again.work.path().join("made").exists() && sent.contains("Inner done."), "{sent}");
 }
+
+/// A chat with two pictures, one of them in its report, made by hand.
+fn chat_with_pictures(config: &std::path::Path) -> std::path::PathBuf {
+    let project = config.join("projects/-work");
+    let pictures = project.join("abcdef12-3456.files/pictures");
+    std::fs::create_dir_all(&pictures).unwrap();
+    let (shown, other) = ("00000000000000aa.png", "00000000000000bb.png");
+    let mut list = String::new();
+    for (n, file) in [shown, other].iter().enumerate() {
+        std::fs::write(pictures.join(file), [0; 1000]).unwrap();
+        list.push_str(&format!("{}\n", json!({"name": (n + 1).to_string(), "file": file, "at": "t", "seen": [60, 40]})));
+    }
+    std::fs::write(pictures.join("index.jsonl"), list).unwrap();
+    let meta = json!({"type": "meta", "meta": {"id": "abcdef12-3456", "cwd": "/work", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z", "model": "m", "title": "The report"}});
+    let said = |role: &str, text: &str| json!({"type": "message", "message": {"role": role, "content": [{"type": "text", "text": text}]}, "timestamp": "2026-01-01T00:00:00Z"});
+    std::fs::write(project.join("abcdef12-3456.jsonl"), format!("{meta}\n{}\n{}\n", said("user", "Write the report."), said("assistant", &format!("![The fault](pictures/{shown})")))).unwrap();
+    project
+}
+
+#[test]
+fn only_the_person_deletes_a_session_or_its_pictures() {
+    let again = Again::new();
+    let project = chat_with_pictures(again.config.path());
+    let (log, files) = (project.join("abcdef12-3456.jsonl"), project.join("abcdef12-3456.files"));
+    let sessions = |args: &[&str], agent: bool| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_meccha"));
+        command.arg("sessions").args(args).current_dir(again.work.path()).env("MECCHA_CONFIG_DIR", again.config.path()).env_remove("MECCHA_SESSION_ID").stdin(std::process::Stdio::null());
+        if agent {
+            command.env("MECCHA_SESSION_ID", "s1");
+        }
+        let out = command.output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let of = |text: &str| serde_json::from_str::<Value>(text).unwrap_or_else(|e| panic!("{e}: {text}"));
+
+    let all = of(&sessions(&["pictures", "--json"], true).1);
+    assert_eq!((&all["pictures"], &all["bytes"]), (&json!(2), &json!(2000)), "an agent may look");
+    for args in [&["pictures", "--delete", "--yes"][..], &["pictures", "abcdef12", "--delete", "--yes"], &["delete", "abcdef12", "--yes"]] {
+        let (done, _, why) = sessions(args, true);
+        assert!(!done && why.contains("Refused"), "{args:?}: {why}");
+        let (done, _, why) = sessions(&args[..args.len() - 1], false);
+        assert!(!done && why.contains("--yes"), "{args:?}: {why}");
+    }
+    assert!(!sessions(&["delete", "../projects/-work/abcdef12-3456", "--yes"], false).0, "an id is no path");
+    assert!(log.is_file() && std::fs::read_dir(files.join("pictures")).unwrap().count() == 3, "nothing went yet");
+
+    let one = of(&sessions(&["pictures", "abcdef12", "--json"], false).1);
+    assert_eq!((&one["id"], &one["in_use"]), (&json!("abcdef12-3456"), &json!(1)));
+    assert!(one["session_bytes"].as_u64().unwrap() > 2000);
+    let (done, gone, why) = sessions(&["pictures", "--delete", "--yes", "--json"], false);
+    assert!(done, "{why}");
+    let gone = of(&gone);
+    assert_eq!((&gone["pictures"], &gone["bytes"], &gone["in_use"]), (&json!(1), &json!(1000), &json!(1)));
+    assert!(files.join("pictures/00000000000000aa.png").is_file(), "the report still shows it");
+
+    // It was made by hand, as an earlier version left them.
+    assert_eq!(one["open"], "unknown");
+    let (done, _, why) = sessions(&["delete", "abcdef12", "--yes", "--json"], false);
+    assert!(!done && why.contains("cannot be told") && log.is_file(), "{why}");
+    let (done, said, why) = sessions(&["delete", "abcdef12", "--yes", "--closed", "--json"], false);
+    assert!(done && of(&said)["id"] == "abcdef12-3456", "{said}{why}");
+    assert_eq!(std::fs::read_dir(&project).unwrap().count(), 0, "all of it is gone");
+}

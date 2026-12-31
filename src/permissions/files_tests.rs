@@ -160,6 +160,7 @@ const NOT_HERE: &[(&str, &str, &str)] = &[
     ("Memory", "evidence", "names kept beside a note; nothing is read"),
     ("Memory", "sources", "names kept beside a note; nothing is read"),
     ("Memory", "to", "an entry of the brain"),
+    ("Memory", "entries.kind", "a word for what an entry is"),
     ("FieldNotes", "sources", "names kept beside a note; nothing is read"),
     ("LookUp", "own", "names that no search may say"),
     ("LookUp", "look.search", "words for a search of the web"),

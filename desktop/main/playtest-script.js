@@ -32,7 +32,9 @@ const scriptFor = (dir) => ({ ask, results, all = '' }) => {
   if (said('work')) {
     if (!results.length) return [{ text: 'I will read the notes first.' }, { tool: 'Read', input: { file_path: path.join(dir, 'notes.txt') } }];
     if (results.length === 1) return [{ tool: 'Write', input: { file_path: path.join(dir, 'answer.txt'), content: 'forty-two\n' } }];
-    return [{ text: /harbor/.test(results[0]) ? 'WORK-DONE: the notes speak of a harbor.' : `The notes were not there: ${results[0]}` }];
+    // Sent before the turn had begun, the next message is in the same prompt, and is answered with it.
+    const too = ask.includes('PLAY: next one') ? ' NEXT-OK' : '';
+    return [{ text: /harbor/.test(results[0]) ? `WORK-DONE: the notes speak of a harbor.${too}` : `The notes were not there: ${results[0]}` }];
   }
   if (said('needs a yes')) {
     if (!results.length) return [{ text: 'This needs a folder.' }, { tool: 'Bash', input: { command: 'node make.js made-by-playtest', description: 'Make a folder' } }];
@@ -88,6 +90,7 @@ const scriptFor = (dir) => ({ ask, results, all = '' }) => {
     return results.length ? [{ text: `FOLDER-${name}` }] : [{ tool: 'Bash', input: { command: `node make.js of-${name}`, description: `Make a folder for ${name}` } }];
   }
   // A program that is not there: nothing on this computer is heard.
+  if (said('film')) return results.length ? [{ text: `FILM: ${results[0].slice(0, 300)}` }] : [{ tool: 'Record', input: { do: 'begin', of: 'Meccha', to: 'walk.mp4', goes_on: true } }];
   if (said('listen')) return results.length ? [{ text: `LISTEN-${/^(Error|User denied)/.test(results[0]) ? results[0] : 'ON'}` }] : [{ tool: 'Computer', input: { action: 'listen', program: 'Playtest Radio', on: true } }];
   if (said('sending')) {
     const sends = [{ place: 'Mail', recipient: 'Anna', what: 'the weekly report' }];

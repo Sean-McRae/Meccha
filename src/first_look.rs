@@ -2254,7 +2254,7 @@ impl Looking {
             }
             if settled {
                 if self.whole == Some(true) {
-                    out.insert(0, Block::Text { text: format!("{OPEN}\nNothing came of it: no search brought anything that opens. Look yourself in other words (WebSearch, Browser), or say in your answer what could not be checked.\n</first_look>") });
+                    out.insert(0, Block::Text { text: format!("{OPEN}\nNothing came of it: no search brought anything that opens. Look yourself, or say in your answer what could not be checked.\n</first_look>") });
                 }
                 return out;
             }

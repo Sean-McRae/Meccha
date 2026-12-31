@@ -67,7 +67,7 @@ fn model_for_each(answer: impl Fn(&str) -> String + Send + Sync + 'static) -> St
                 let (kind, body) = if asked.starts_with("GET ") {
                     ("application/json", json!({"data": [{"id": "test"}, {"id": "other"}]}).to_string())
                 } else {
-                    let beside = if asked.contains(HASTY) { CLEAR } else { "{}" };
+                    let beside = if asked.contains(HASTY) { CLEAR } else if asked.contains("Do they want their camera to be opened now?") { "yes" } else { "{}" };
                     // Read ahead while nobody has asked anything yet.
                     let work = asked.contains("\"tools\":[{") && !asked.contains("(The person is still typing.)");
                     ("text/event-stream", if work { answer(&asked) } else { text(beside) })
@@ -148,6 +148,11 @@ impl Live {
     }
 
     fn with(folders: &Folders, args: &[&str], env: &[(&str, &str)]) -> Live {
+        Live::told(folders, args, env, &[])
+    }
+
+    /// The same, with `first` in its input before it is ready.
+    fn told(folders: &Folders, args: &[&str], env: &[(&str, &str)], first: &[Value]) -> Live {
         let mut child = Command::new(env!("CARGO_BIN_EXE_meccha"))
             .arg("live")
             .args(args)
@@ -179,6 +184,9 @@ impl Live {
         });
         let input = child.stdin.take();
         let mut live = Live { child, input, lines, said: Vec::new(), looked: 0, errors };
+        for line in first {
+            live.send(line.clone());
+        }
         let ready = live.next();
         assert_eq!((ready["type"].as_str(), ready["protocol"].as_i64()), (Some("ready"), Some(1)), "{ready}");
         live
@@ -466,6 +474,67 @@ fn messages_steer_wait_and_come_back_and_a_turn_stops() {
     live.user("m6", "heron goes on");
     live.until(is("turn", "m6"));
     assert_eq!(live.of("result")["result"], "Third done.");
+    live.close();
+}
+
+/// What the model never got is with the person again, once: the next request
+/// knows nothing of it.
+#[test]
+fn a_message_stopped_before_its_first_request_comes_back() {
+    let (url, asked) = model(vec![text("Done.")]);
+    let folders = folders(&url);
+    let (begun, hold) = (folders.config.path().join("begun"), folders.config.path().join("hold"));
+    // A hook that takes its time is what stands before the request here.
+    #[cfg(unix)]
+    let command = format!("touch '{}'; while [ -e '{}' ]; do sleep 0.1; done", begun.display(), hold.display());
+    #[cfg(windows)]
+    let command = format!("Set-Content '{}' ''; while (Test-Path '{}') {{ Start-Sleep -Milliseconds 100 }}", begun.display(), hold.display());
+    let hooks = json!({"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": command}]}]}});
+    std::fs::write(folders.config.path().join("settings.json"), hooks.to_string()).unwrap();
+    std::fs::write(&hold, "").unwrap();
+    let mut live = Live::start(&folders, FREE);
+    live.user("m1", "heron begins");
+    live.until(is("turn", "m1"));
+    soon("the hook runs", || begun.exists());
+    live.send(json!({"type": "interrupt"}));
+    let event = live.until(|e| e["type"] == "draft" || e["type"] == "result");
+    assert_eq!((&event["type"], &event["text"]), (&json!("draft"), &json!("heron begins")), "{event}");
+    assert_eq!(live.of("result")["subtype"], "not_sent");
+    assert!(asked.lock().unwrap().is_empty());
+    std::fs::remove_file(&hold).unwrap();
+    live.user("m2", "heron goes on");
+    live.until(is("turn", "m2"));
+    assert_eq!(live.of("result")["result"], "Done.");
+    assert!(last(&asked).contains("heron goes on") && !last(&asked).contains("heron begins"));
+    live.close();
+}
+
+/// A stop can be quicker than the turn it is meant for. What is written after
+/// it is not stopped by it.
+#[test]
+fn a_stop_before_the_turn_begins_counts() {
+    let (url, asked) = model(vec![text("Done.")]);
+    let folders = folders(&url);
+    let first = [
+        json!({"type": "user", "id": "m1", "text": "heron begins"}),
+        json!({"type": "user", "id": "m2", "text": "heron turns left", "when": "next"}),
+        json!({"type": "interrupt"}),
+        json!({"type": "user", "id": "m3", "text": "heron goes on"}),
+    ];
+    let mut live = Live::told(&folders, FREE, &[], &first);
+    live.until(is("turn", "m1"));
+    live.until(is("steered", "m2"));
+    let event = live.until(|e| e["type"] == "draft" || e["type"] == "result" || e["type"] == "steered");
+    assert_eq!((&event["type"], &event["text"]), (&json!("draft"), &json!("heron begins\n\nheron turns left")), "{event}");
+    assert_eq!(live.of("result")["subtype"], "not_sent");
+    live.until(is("turn", "m3"));
+    assert_eq!(live.of("result")["result"], "Done.");
+    assert!(asked.lock().unwrap().iter().all(|request| request.contains("heron goes on") && !request.contains("heron begins") && !request.contains("heron turns left")));
+    // A stop while nothing waits is for nothing that comes later.
+    live.send(json!({"type": "interrupt"}));
+    live.user("m4", "heron comes later");
+    live.until(is("turn", "m4"));
+    assert_eq!(live.of("result")["result"], "Done.");
     live.close();
 }
 
@@ -1017,6 +1086,156 @@ fn files(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     found
 }
 
+/// The files under `dir` with one of these pictures in them, as it is or as
+/// base64 text. Any other JPEG counts too: it may be a smaller one of them.
+#[cfg(debug_assertions)]
+fn with_pictures(dir: &std::path::Path, sent: &[String]) -> Vec<String> {
+    use base64::Engine as _;
+    let mut marks: Vec<Vec<u8>> = vec![b"/9j/4AAQ".to_vec(), b"\xff\xd8\xff\xe0\x00\x10JFIF".to_vec()];
+    for picture in sent {
+        // From the middle, at a place where three bytes begin.
+        let at = picture.len() / 8 * 4;
+        let part = &picture[at..at + 64];
+        marks.push(part.as_bytes().to_vec());
+        marks.push(base64::engine::general_purpose::STANDARD.decode(part).unwrap());
+    }
+    let has = |bytes: &[u8]| marks.iter().any(|mark| bytes.windows(mark.len()).any(|w| w == mark));
+    files(dir).into_iter().filter(|(_, bytes)| has(bytes)).map(|(path, _)| path).collect()
+}
+
+/// What the camera shows goes to the model, and into no file: after a turn,
+/// a stop in the middle, a sum-up, an export, a kill and the end.
+#[test]
+#[cfg(debug_assertions)]
+fn a_camera_picture_is_sent_and_never_written() {
+    let sent: Asked = Asked::default();
+    let seen = sent.clone();
+    let requests: Asked = Asked::default();
+    let all = requests.clone();
+    let url = model_for_each(move |request| {
+        all.lock().unwrap().push(request.to_string());
+        seen.lock().unwrap().extend(request.split("\"data\":\"").skip(1).map(|rest| rest.split('"').next().unwrap().to_string()).filter(|data| data.starts_with("/9j/")));
+        let look = json!({"live": "camera"});
+        let opens = json!({"live": "camera", "for": [{"name": "wave", "when": "a person waves", "say": "hello"}]});
+        let wants = [("heron opens the camera", vec![("Watch", opens)]), ("heron looks again", vec![("Watch", look.clone())]), ("heron works on", vec![("Watch", look), ("Bash", json!({"command": LONG}))]), ("heron rests", vec![])];
+        let latest = wants.iter().filter_map(|(words, calls)| Some((request.rfind(words)?, calls))).max_by_key(|(at, _)| *at);
+        match latest {
+            Some((at, calls)) if !calls.is_empty() && !request[at..].contains("\"tool_result\"") => tools(calls),
+            _ => text("The heron has seen it."),
+        }
+    });
+    let folders = folders(&url);
+    let config = folders.config.path().join("config.json");
+    let mut chosen: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    chosen["camera"] = json!(true);
+    std::fs::write(&config, chosen.to_string()).unwrap();
+    let film = tempfile::tempdir().unwrap();
+    let film = film.path().join("room.png");
+    // Every place looks different, so that a part of it is known again.
+    image::RgbImage::from_fn(640, 480, |x, y| image::Rgb([(x * y / 97) as u8, (x * 3 + y * y / 31) as u8, (y * 5 + x * x / 53) as u8])).save(&film).unwrap();
+    let passing = folders.config.path().join("passing");
+    std::fs::create_dir(&passing).unwrap();
+    let env = [("MECCHA_CAMERA_FILM", film.to_str().unwrap()), ("TMPDIR", passing.to_str().unwrap()), ("TEMP", passing.to_str().unwrap()), ("TMP", passing.to_str().unwrap())];
+    let none = |when: &str| {
+        let found = with_pictures(folders.config.path(), &sent.lock().unwrap());
+        assert!(found.is_empty(), "{when}, the camera's picture is in {found:?}");
+        let found = with_pictures(folders.work.path(), &sent.lock().unwrap());
+        assert!(found.is_empty(), "{when}, the camera's picture is in {found:?}");
+    };
+
+    let mut live = Live::with(&folders, FREE, &env);
+    let id = live.get("state")["session_id"].as_str().unwrap().to_string();
+    live.user("m1", "heron opens the camera");
+    assert_eq!(live.of("result")["result"], "The heron has seen it.");
+    let first = sent.lock().unwrap().len();
+    assert!(first > 0, "the model got no picture: {}", last(&requests));
+    // The search finds what it is for.
+    let picture = sent.lock().unwrap()[0].clone();
+    let planted = folders.config.path().join("planted");
+    use base64::Engine as _;
+    for bytes in [picture.as_bytes()[20..].to_vec(), base64::engine::general_purpose::STANDARD.decode(&picture).unwrap()[20..].to_vec()] {
+        std::fs::write(&planted, bytes).unwrap();
+        assert_eq!(with_pictures(folders.config.path(), &sent.lock().unwrap()).len(), 1);
+    }
+    std::fs::remove_file(&planted).unwrap();
+    none("after a turn");
+    live.user("m2", "heron looks again");
+    live.of("result");
+    assert!(sent.lock().unwrap().len() > first);
+    none("after another look");
+    // Killed: nothing is tidied up.
+    drop(live);
+    none("after it was killed");
+    // The chat's file has the line; another file of that name has only what
+    // the person said.
+    let written: Vec<String> = files(folders.config.path()).into_iter().filter(|(path, _)| path.ends_with(&format!("{id}.jsonl"))).map(|(_, bytes)| String::from_utf8_lossy(&bytes).into_owned()).collect();
+    assert!(written.iter().any(|w| w.contains("a camera picture, ") && w.contains(", not kept")), "{written:?}");
+
+    // Later there is only the line.
+    let mut live = Live::with(&folders, &["--resume", &id, FREE[0]], &env);
+    let before = sent.lock().unwrap().len();
+    live.user("m3", "heron rests");
+    live.of("result");
+    assert_eq!(sent.lock().unwrap().len(), before);
+    assert!(last(&requests).contains(", not kept]"), "{}", last(&requests));
+    live.user("m4", "heron opens the camera");
+    live.of("result");
+    live.user("m5", "heron works on");
+    live.until(|e| e["type"] == "assistant" && e.to_string().contains("\"Bash\""));
+    live.send(json!({"type": "interrupt"}));
+    assert_eq!(live.of("result")["subtype"], "interrupted");
+    none("after a stop in the middle");
+    live.user("m6", "heron opens the camera");
+    live.of("result");
+    let (said, done) = live.command("c1", "/compact");
+    assert_eq!(done["ok"], true, "{said}");
+    none("after a sum-up");
+    let (said, done) = live.command("c2", "/export heron.md");
+    assert_eq!(done["ok"], true, "{said}");
+    none("after an export");
+    live.user("m7", "heron looks again");
+    live.of("result");
+    live.close();
+    none("after the end");
+}
+
+/// Watching goes on between replies, and so does the person's Esc: it ends
+/// it without a turn that runs, and at once.
+#[test]
+#[cfg(debug_assertions)]
+fn esc_ends_the_watching_when_no_reply_runs() {
+    let url = model_for_each(|request| {
+        if request.contains("robin opens the camera") && !request.contains("\"tool_result\"") {
+            tools(&[("Watch", json!({"live": "camera", "for": [{"name": "wave", "when": "a person waves", "say": "hello"}]}))])
+        } else {
+            text("The robin has seen it.")
+        }
+    });
+    let folders = folders(&url);
+    let config = folders.config.path().join("config.json");
+    let mut chosen: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    chosen["camera"] = json!(true);
+    std::fs::write(&config, chosen.to_string()).unwrap();
+    let film = tempfile::tempdir().unwrap();
+    let film = film.path().join("room.png");
+    image::RgbImage::from_pixel(640, 480, image::Rgb([90, 120, 60])).save(&film).unwrap();
+
+    let mut live = Live::with(&folders, FREE, &[("MECCHA_CAMERA_FILM", film.to_str().unwrap())]);
+    let on = |e: &Value| e["type"] == "state" && e["camera"]["on"] == true && e["watching"].as_array().is_some_and(|w| !w.is_empty());
+    live.user("m1", "robin opens the camera");
+    live.of("result");
+    if !live.said.iter().any(on) {
+        live.until(on);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let pressed = Instant::now();
+    live.send(json!({"type": "interrupt"}));
+    live.until(|e| e["type"] == "state" && e["camera"]["on"] == false && e["watching"] == json!([]));
+    println!("Esc ended the watching after {:?}", pressed.elapsed());
+    assert!(pressed.elapsed() < Duration::from_secs(2));
+    live.close();
+}
+
 #[test]
 fn a_session_without_a_message_leaves_no_file() {
     let (url, _asked) = model(vec![text("Hello.")]);
@@ -1263,6 +1482,51 @@ fn the_terminal_talks_as_well() {
     window.enter("and now by hand");
     window.until("the answer to what was typed", |s| s.contains("Typed as ever."));
     assert!(last(&asked).contains("and now by hand"));
+}
+
+/// `meccha sessions` beside the windows, as another program runs it.
+fn sessions(folders: &Folders, args: &[&str]) -> (bool, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_meccha"));
+    command.arg("sessions").args(args).current_dir(folders.work.path()).env("MECCHA_CONFIG_DIR", folders.config.path()).env_remove("MECCHA_SESSION_ID").stdin(Stdio::null());
+    let out = command.output().unwrap();
+    (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// Open and idle, and no command ever ran in it: it cannot be deleted from
+/// beside it, in the app and in a terminal. Killed, it leaves nothing that
+/// stands in the way.
+#[test]
+fn a_session_that_stands_open_is_deleted_only_after_it_is_closed() {
+    let (url, _) = model(vec![text("Hello to the app."), text("Hello to the terminal.")]);
+    let folders = folders(&url);
+    let ids = || -> Vec<String> {
+        let list: Value = serde_json::from_str(&sessions(&folders, &["list", "--json"]).1).unwrap();
+        list.as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect()
+    };
+    let delete = |id: &str| sessions(&folders, &["delete", id, "--yes", "--closed"]);
+
+    let mut live = Live::start(&folders, &[]);
+    live.user("u1", "Hello");
+    live.of("result");
+    let app = live.get("state")["session_id"].as_str().unwrap().to_string();
+    let (done, said) = delete(&app);
+    assert!(!done && said.contains("open in another window"), "{said}");
+    // Killed, as after a crash.
+    drop(live);
+    assert!(sessions(&folders, &["delete", &app, "--yes"]).0);
+    assert!(ids().is_empty());
+
+    let window = Window::open(&folders, &[]);
+    window.settles();
+    window.enter("Hello");
+    window.until("the answer", |s| s.contains("Hello to the terminal."));
+    window.settles();
+    let terminal = ids().remove(0);
+    let (done, said) = delete(&terminal);
+    assert!(!done && said.contains("open in another window"), "{said}");
+    drop(window);
+    let (done, said) = sessions(&folders, &["delete", &terminal, "--yes"]);
+    assert!(done, "{said}");
 }
 
 // ── Real sound ──────────────────────────────────────────────────────────

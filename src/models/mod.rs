@@ -459,6 +459,12 @@ impl Registry {
             })
             .collect();
         user_hits.sort_by_key(|(s, i, _, _)| (*s, *i));
+        // What the server reports stands between Meccha's values and theirs.
+        let theirs = user_hits.iter().map(|(_, _, _, e)| &e.profile).chain([&self.config_layer]);
+        let follows = [&merged].into_iter().chain(theirs).filter_map(|p| p["sampling"]["follow_server"].as_bool()).last() == Some(true);
+        if let Some(samples) = probe.and_then(|p| p.samples(model)).filter(|_| follows) {
+            apply(&mut merged, &json!({"sampling": samples.layer()}), "probe");
+        }
         for (_, _, file, entry) in user_hits {
             matched.push(format!("{} ({file})", entry.name));
             apply(&mut merged, &entry.profile, &format!("user:{file}"));

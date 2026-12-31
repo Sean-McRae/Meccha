@@ -66,6 +66,10 @@ async fn tool(ctx: &ToolContext, name: &str, part: &str) -> Option<String> {
         return Some(format!("The tool server {name} is there{part}. {tools}"));
     }
     if let Some(brain) = crate::skill_list::brain_named(ctx, name) {
+        // Another folder's is read, not taken over.
+        if !brain.about.folders.contains(&crate::brain::facts::here(ctx).display().to_string()) {
+            return Some(crate::brain::tool::learned_there(ctx, &brain));
+        }
         crate::brain::tool::open(ctx, &brain.about.name, "", "Meccha").ok()?;
         return Some(format!("This goes on from earlier work here: its brain “{}” is open now and stands in the state of this session, what holds and what was refuted. Begin from there, and put down what you find.", brain.about.name));
     }

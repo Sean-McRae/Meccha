@@ -32,6 +32,7 @@ const { installStore, readPrefs, flushNow } = require('./main/store.js');
 const { installFiles } = require('./main/files.js');
 const { installProvider } = require('./main/provider.js');
 const { installSessions } = require('./main/sessions.js');
+const { installKept } = require('./main/kept.js');
 const { installSecurity } = require('./main/security.js');
 const { installDrafts } = require('./main/drafts.js');
 const { installTerminal } = require('./main/terminal.js');
@@ -97,6 +98,7 @@ async function start() {
   installFiles({ board: playtest ? playtest.clipboard : clipboard });
   installProvider({ changed: () => chat.refresh() });
   installSessions();
+  installKept();
   installSecurity();
   installDrafts();
   installTerminal();

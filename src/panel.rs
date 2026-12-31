@@ -273,6 +273,7 @@ pub fn activity_phrase(tool: &str, target: &str) -> String {
         crate::first_look::TOOL => with("Looking up", target),
         "Generate" => with("Generating", target),
         "Paint" => with("Painting", target),
+        "Mark" => with("Marking", target),
         crate::swarm::MEASURING => crate::swarm::MEASURING.to_string(),
         "Skill" => with("Using skill", target),
         "Talk" if target.starts_with("wait") => "Waiting for a mention on Talk".to_string(),

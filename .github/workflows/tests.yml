@@ -39,7 +39,8 @@ jobs:
           - part: browser
             run: cargo test --locked -p meccha-browser --no-fail-fast -- --test-threads=1
           - part: build
-            run: cargo build --locked --release -p meccha
+            # What only a build for trying things out may know is not in it.
+            run: cargo build --locked --release -p meccha && ! grep -qa MECCHA_CAMERA_FILM target/release/meccha
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -65,6 +66,14 @@ jobs:
         with:
           name: meccha-linux
           path: target/release/meccha
+          retention-days: 3
+      # The build for trying things out: it takes a film for the camera.
+      - if: matrix.part == 'program' && !cancelled()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: meccha-linux-try
+          path: target/debug/meccha
+          if-no-files-found: ignore
           retention-days: 3
       # The program itself with a scripted model: ten chats in which nothing
       # is said twice, and 200 entries of which 60 are there twice.
@@ -107,3 +116,42 @@ jobs:
       - if: runner.os == 'Windows'
         shell: bash
         run: $TESTS
+
+  # The way from a system's camera to the pictures. These machines have none:
+  # on Linux a made-up one, on Windows a film in its place, on macOS a picture
+  # handed over as the system does it.
+  camera:
+    name: camera (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: camera-${{ matrix.os }}
+      - name: A made-up camera
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q >/dev/null
+          sudo apt-get install -yq --no-install-recommends ffmpeg v4l2loopback-dkms "linux-headers-$(uname -r)" >/dev/null
+          # Some kernels have the system's part for cameras in a package of its own.
+          modinfo videodev >/dev/null 2>&1 || sudo apt-get install -yq --no-install-recommends "linux-modules-extra-$(uname -r)" >/dev/null
+          sudo modprobe v4l2loopback devices=1 exclusive_caps=1
+          # The system sets the rights itself, a moment later.
+          sudo udevadm settle
+          sudo chmod a+rw /dev/video*
+          nohup ffmpeg -nostdin -v error -re -f lavfi -i "color=red:s=640x480:r=30,drawbox=y=240:h=240:color=green:t=fill" -pix_fmt yuyv422 -f v4l2 /dev/video0 > ffmpeg.log 2>&1 &
+          sleep 3; ls -l /dev/video*; cat ffmpeg.log
+          echo MECCHA_MADE_UP_CAMERA=1 >> "$GITHUB_ENV"
+          echo MECCHA_HAS_FFMPEG=1 >> "$GITHUB_ENV"
+      - run: cargo test --locked -p meccha-watch -- --nocapture --test-threads=1 camera film

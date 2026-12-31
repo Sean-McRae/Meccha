@@ -513,6 +513,7 @@ fn brain_changed(ctx: &ToolContext, known: &Brain, is_open: bool, act: &str, res
     };
     match act {
         "open" => {
+            ensure!(!known.about.stays || known.about.home() == ctx.cwd.display().to_string(), "“{}” stays in {}: open it there, or let other folders find it first", known.about.name, known.about.home());
             brain::tool::open(ctx, &known.about.id, "", "you")?;
             return plain(format!("This chat works with the brain “{}” now", known.about.name));
         }
@@ -522,6 +523,14 @@ fn brain_changed(ctx: &ToolContext, known: &Brain, is_open: bool, act: &str, res
                 ctx.state.brain.set(&ctx.session_dir, None, "");
             }
             return Ok(Said::new(format!("Closed the brain “{}”; it stays readable", known.about.name), Vec::new()));
+        }
+        "here" => {
+            about(&|a| a.stays = true)?;
+            return Ok(Said::new(format!("“{}” stays in {} now: no other folder finds it or is offered it", known.about.name, known.about.home()), Vec::new()));
+        }
+        "everywhere" => {
+            about(&|a| a.stays = false)?;
+            return Ok(Said::new(format!("Other folders can find what “{}” learned", known.about.name), Vec::new()));
         }
         "rename" => {
             ensure!(!rest.is_empty(), "It needs a name");
@@ -595,7 +604,7 @@ fn brain_changed(ctx: &ToolContext, known: &Brain, is_open: bool, act: &str, res
             }
             "strike" => (brain::Entry { gone: true, ..old }, format!("Struck {}", quoted(i))),
             "restore" => (brain::Entry { gone: false, into: String::new(), ..old }, format!("Brought back {}", quoted(i))),
-            _ => bail!("A brain knows: open, close, rename, add, read, change, state, strike, restore, link, unlink, same, apart"),
+            _ => bail!("A brain knows: open, close, here, everywhere, rename, add, read, change, state, strike, restore, link, unlink, same, apart"),
         }
     };
     let ((id, before, after), moved) = brain::change(&path, "you", |draft| {

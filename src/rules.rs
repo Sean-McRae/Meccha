@@ -55,6 +55,8 @@ struct Kept {
 pub struct Register {
     kept: Mutex<Kept>,
     file: Mutex<Option<PathBuf>>,
+    /// Their messages since this session was opened, whole, as they came.
+    said: Mutex<Vec<String>>,
     /// One reading at a time: five helpers started together share it, and
     /// that a model had no answer for so many messages.
     reading: tokio::sync::Mutex<usize>,
@@ -131,6 +133,20 @@ impl Register {
 
     /// The person wrote `text`.
     pub fn hear(&self, text: &str) {
+        if !text.trim().is_empty() {
+            self.said.lock().unwrap().push(text.to_string());
+            self.take_up(text);
+        }
+    }
+
+    /// What they said since this session was opened, not what an older log
+    /// has of them.
+    pub fn heard(&self) -> Vec<String> {
+        self.said.lock().unwrap().clone()
+    }
+
+    /// Have `text` of theirs read for rules, also one from before.
+    pub fn take_up(&self, text: &str) {
         if text.trim().is_empty() {
             return;
         }

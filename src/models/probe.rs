@@ -16,7 +16,66 @@ const PROBE_KEPT_SECS: i64 = 30 * 86_400;
 
 /// Raised when the probe asks something new, so an older cached answer is
 /// asked again instead of trusted.
-pub const PROBE_REV: u32 = 5;
+pub const PROBE_REV: u32 = 6;
+
+/// How a server samples when a request does not say, in its own words.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Samples {
+    pub temperature: f64,
+    pub top_p: Option<f64>,
+    pub top_k: Option<u32>,
+    pub min_p: Option<f64>,
+}
+
+impl Samples {
+    /// Always the likeliest word: the way into loops, and every retry is the
+    /// same again.
+    pub fn greedy(&self) -> bool {
+        self.temperature <= 0.0 || self.top_p.is_some_and(|p| p <= 0.0) || self.top_k == Some(1)
+    }
+
+    /// What it changes in a profile's `sampling`. A greedy server that is left
+    /// to itself would go on like that: it is told Meccha's own values.
+    pub fn layer(&self) -> Value {
+        if self.greedy() {
+            return json!({"mode": "set"});
+        }
+        let mut out = json!({"temperature": self.temperature});
+        for (key, value) in [("top_p", self.top_p.map(|v| json!(v))), ("top_k", self.top_k.map(|v| json!(v))), ("min_p", self.min_p.map(|v| json!(v)))] {
+            if let Some(value) = value {
+                out[key] = value;
+            }
+        }
+        out
+    }
+
+    /// From what a server says of itself or of a model, wherever it nests it.
+    /// Without a temperature nothing is said, and one value that cannot be
+    /// makes all of them worthless.
+    fn of(node: &Value) -> Option<Samples> {
+        fn number(v: &Value) -> Option<f64> {
+            let n = v.as_f64().or_else(|| v.as_str()?.trim().parse().ok())?;
+            // Written as 0.8 and kept in half the digits, it comes back as
+            // 0.800000011920929.
+            format!("{}", n as f32).parse().ok()
+        }
+        fn walk(node: &Value, depth: usize) -> Option<&serde_json::Map<String, Value>> {
+            let map = node.as_object()?;
+            if map.get("temperature").and_then(number).is_some() {
+                return Some(map);
+            }
+            if depth == 0 { None } else { map.values().find_map(|v| walk(v, depth - 1)) }
+        }
+        let map = walk(node, 3)?;
+        let get = |key: &str| map.get(key).and_then(number);
+        let (temperature, top_p, top_k, min_p) = (get("temperature")?, get("top_p"), get("top_k"), get("min_p"));
+        // Below nothing is how some say "greedy", and "all" for `top_k`.
+        let share = |v: &Option<f64>| v.is_none_or(|v| (0.0..=1.0).contains(&v));
+        let sound = (-1.0..=2.0).contains(&temperature) && share(&top_p) && share(&min_p) && top_k.is_none_or(|k| k.fract() == 0.0 && (-1.0..=1e6).contains(&k));
+        sound.then_some(Samples { temperature, top_p, top_k: top_k.map(|k| k.max(0.0) as u32), min_p })
+    }
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -38,6 +97,7 @@ pub struct ProbedModel {
     pub refuses: Vec<String>,
     /// The list says what the model can do in Anthropic's own form.
     pub states: bool,
+    pub samples: Option<Samples>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -55,6 +115,7 @@ pub struct Props {
     pub caps: BTreeMap<String, Value>,
     pub build_info: Option<String>,
     pub modalities: BTreeMap<String, Value>,
+    pub samples: Option<Samples>,
 }
 
 impl Props {
@@ -235,6 +296,7 @@ pub fn parse_model_list(body: &Value, report: &mut ProbeReport) {
             capabilities: strings("capabilities"),
             refuses: crate::provider::shape::stated_refusals(&item["capabilities"]),
             states: item["capabilities"]["thinking"].is_object(),
+            samples: Samples::of(item),
         });
     }
     report.item_fields.sort();
@@ -317,6 +379,7 @@ pub fn parse_props(body: &Value) -> Option<Props> {
         caps: object("chat_template_caps"),
         build_info: body.get("build_info").and_then(Value::as_str).map(str::to_string),
         modalities: object("modalities"),
+        samples: settings.and_then(Samples::of),
     })
 }
 
@@ -334,6 +397,8 @@ pub fn parse_ollama_show(body: &Value, model: &mut ProbedModel) {
         }
     }
     if let Some(params) = body.get("parameters").and_then(Value::as_str) {
+        let named = params.lines().filter_map(|line| line.trim().split_once(char::is_whitespace)).map(|(k, v)| (k.to_string(), json!(v.trim())));
+        model.samples = Samples::of(&Value::Object(named.collect()));
         for line in params.lines() {
             let mut parts = line.split_whitespace();
             if parts.next() == Some("num_ctx") {
@@ -402,6 +467,15 @@ impl ProbeReport {
                 self.models.len() <= 1
                     || self.models.iter().any(|m| m.id == model || super::table::normalize_id(&m.id) == super::table::normalize_id(model))
             }))
+    }
+
+    /// How the server says it samples `model` when it is not told. What runs
+    /// there now counts before the list; what was asked about one model says
+    /// nothing about another.
+    pub fn samples(&self, model: &str) -> Option<Samples> {
+        let same = self.model.is_empty() || super::table::normalize_id(&self.model) == super::table::normalize_id(model);
+        let runs = self.props.as_ref().filter(|_| same).and_then(|p| p.samples);
+        runs.or_else(|| self.model_entry(model)?.samples)
     }
 
     /// The probe's layer for `model`: served and trained windows, the
@@ -520,7 +594,7 @@ mod tests {
     #[test]
     fn llama_props_and_ollama_answers() {
         let props = parse_props(&json!({
-            "default_generation_settings": {"n_ctx": 8192, "temperature": 0.8},
+            "default_generation_settings": {"n_ctx": 8192, "params": {"temperature": 0.800000011920929, "top_k": 40, "top_p": 0.949999988079071, "min_p": 0.05000000074505806}},
             "total_slots": 4,
             "model_path": "/m/gpt-oss-20b-mxfp4.gguf",
             "chat_template": "{{ '<|start|>' }}<|channel|>analysis",
@@ -530,6 +604,7 @@ mod tests {
         .unwrap();
         assert_eq!((props.n_ctx, props.total_slots), (Some(8192), Some(4)));
         assert_eq!(props.cap("supports_parallel_tool_calls"), Some(false));
+        assert_eq!(props.samples, Some(Samples { temperature: 0.8, top_p: Some(0.95), top_k: Some(40), min_p: Some(0.05) }));
         let mut report = report(json!({"data": [{"id": "gpt-oss-20b", "owned_by": "llamacpp", "meta": {"n_ctx_train": 131072}}]}));
         report.props = Some(props);
         let layer = report.layer("gpt-oss-20b");
@@ -546,6 +621,7 @@ mod tests {
         );
         assert_eq!((model.served_window, model.trained_window), (Some(12_288), Some(40_960)));
         assert_eq!(model.capabilities, vec!["completion", "tools", "thinking"]);
+        assert_eq!(model.samples, Some(Samples { temperature: 0.6, ..Default::default() }));
         assert_eq!(parse_ollama_ps(&json!({"models": [{"name": "qwen3:8b", "context_length": 4096}]}), "qwen3:8b"), Some(4096));
     }
 }

@@ -60,6 +60,111 @@ module.exports = [
     },
   },
   {
+    name: 'talk-camera', state: base(), sessions, size: small,
+    async run({ js, wait, waitFor, shot }) {
+      const button = `document.querySelector('#talk .camera-btn')`;
+      await js(`window.__meccha.runAction('talk.start'); 1`);
+      await waitFor(`${text('.talk-state')} === 'Listening'`);
+      await js(must('a program without a camera has no button', `${button}.classList.contains('hidden')`));
+      await line(js, { type: 'state', camera: { on: false, allowed: false, asked: true } });
+      await talk(js, { type: 'speaks', n: 1, text: 'Click the camera, then I see you.' });
+      await waitFor(`${button}.classList.contains('primary')`);
+      await wait(300);
+      await shot('1-asked');
+      await js(`${button}.click(); 1`);
+      await js(must('what they were asked for is done', `${text('.talk-own')} === ''`));
+      await waitFor(`${button}.getAttribute('aria-pressed') === 'true'`);
+      await wait(200);
+      await shot('2-open');
+      await js(`window.__meccha.runAction('talk.start'); 1`);
+      await waitFor(`${text('.camera-line strong')} === 'Your camera is open'`);
+      await js(must('nothing asks for the click any more', `!document.body.innerText.includes('Click the camera')`));
+      await js(must('it says where pictures go', `${text('.camera-line')}.includes('api.example.com')`));
+      await wait(300);
+      await shot('3-in-the-chat');
+      await js(`document.querySelector('.camera-line button').click(); 1`);
+      await waitFor(`document.querySelector('.camera-line').classList.contains('hidden')`);
+    },
+  },
+  {
+    name: 'watching', state: base(), sessions, size: small,
+    async run({ js, wait, waitFor, shot, key, type }) {
+      const film = () => line(js, { type: 'state', watching: [{ name: 'the film in Firefox', camera: false, unseen: null, to: 'api.example.com', tokens_a_minute: 12000 }] });
+      await js(`window.__meccha.runAction('talk.start'); 1`);
+      await waitFor(`${text('.talk-state')} === 'Listening'`);
+      // No reply runs: the large view names what is watched, with a Stop.
+      await film();
+      await waitFor(`${text('.talk-stage')}.includes('Watching the film in Firefox')`);
+      await wait(300);
+      await shot('0-large');
+      await js(`[...document.querySelectorAll('.talk-stage .control-line:not(.hidden) button')].find((b) => b.textContent === 'Stop').click(); 1`);
+      await waitFor(`document.querySelector('.talk-stage [aria-label="What Meccha watches"]').classList.contains('hidden')`);
+      // Esc shows the chat, and the next one ends the watching; the draft stays.
+      await film();
+      await key('Escape');
+      await waitFor(`document.getElementById('talk').classList.contains('hidden')`);
+      const gone = `document.querySelector('.composer-above [aria-label="What Meccha watches"]').classList.contains('hidden')`;
+      await js(must('it is still watched', `!${gone}`));
+      await type('A draft');
+      await key('Escape');
+      await waitFor(gone);
+      await js(must('the draft stays', `document.getElementById('input').value === 'A draft'`));
+      // The same where the keyboard is in no box.
+      await film();
+      await waitFor(`!${gone}`);
+      await js(`document.activeElement.blur(); 1`);
+      await key('Escape');
+      await waitFor(gone);
+      await js(`window.__meccha.runAction('talk.end'); 1`);
+      await line(js, { type: 'state', camera: { on: true, allowed: true, asked: false }, watching: [{ name: 'the camera', camera: true, to: 'api.example.com', tokens_a_minute: 9000 }, { name: 'the film in Firefox', camera: false, unseen: 'its window is minimized', to: 'api.example.com', tokens_a_minute: 12000 }] });
+      await waitFor(`${text('.composer-above')}.includes('Watching the film in Firefox')`);
+      await wait(300);
+      await shot('1-both');
+      await js(`window.__meccha.runAction('settings.open', 'work', 'camera'); 1`);
+      await waitFor(`document.body.innerText.includes('Small pictures go to your model\\'s server')`);
+      await wait(600);
+      await shot('2-switch');
+    },
+  },
+  {
+    // Only a film goes on: no reply, nothing heard or watched.
+    name: 'recording', state: base(), sessions, size: small,
+    async run({ js, wait, waitFor, shot, key }) {
+      const film = () => js(`window.mock.line(${JSON.stringify({ type: 'state', recording: [{ name: 'Harbor bookings', to: 'C:\\Films\\booking-guide.mp4', goes_on: true }] })}, window.filmed); 1`);
+      const sign = `document.querySelector('.composer-above [aria-label="What Meccha records"]')`;
+      await js(`window.__meccha.engine.send('Film how I book'); 1`);
+      await waitFor('window.__meccha.idle()');
+      await js(`window.filmed = window.__meccha.currentChat().id; 1`);
+      await film();
+      await waitFor(`!${sign}.classList.contains('hidden')`);
+      await js(must('it names window and file', `${sign}.textContent.includes('Recording Harbor bookings') && ${sign}.textContent.includes('booking-guide.mp4')`));
+      await wait(300);
+      await shot('0-alone');
+      // In another chat it is there too, and Esc there is not meant for it.
+      await js(`window.__meccha.createChat({ title: 'Another' }); 1`);
+      await js(`document.activeElement.blur(); 1`);
+      await key('Escape');
+      await wait(200);
+      await js(must('it goes on and says where', `!${sign}.classList.contains('hidden') && ${sign}.textContent.includes(' · ')`));
+      await shot('1-in-another-chat');
+      await js(`${sign}.querySelector('button').click(); 1`);
+      await waitFor(`${sign}.classList.contains('hidden')`);
+      // In its own chat Esc ends it.
+      await js(`window.__meccha.openChat(window.filmed); 1`);
+      await film();
+      await waitFor(`!${sign}.classList.contains('hidden')`);
+      await key('Escape');
+      await waitFor(`${sign}.classList.contains('hidden')`);
+      // The large view of voice mode shows it as well.
+      await js(`window.__meccha.runAction('talk.start'); 1`);
+      await waitFor(`${text('.talk-state')} === 'Listening'`);
+      await film();
+      await waitFor(`${text('.talk-stage')}.includes('Recording Harbor bookings')`);
+      await wait(300);
+      await shot('2-voice');
+    },
+  },
+  {
     name: 'talk-asks', state: base(), sessions, size: small,
     async run({ js, wait, waitFor, shot }) {
       await js(`window.__meccha.runAction('talk.start'); 1`);

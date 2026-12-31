@@ -107,7 +107,7 @@ test('the computer page has its settings, or says that the program has none', as
   const { autonomy } = computerSettings([set('autonomy', 'Full autonomy', 'Ask me')]);
   assert.deepEqual([autonomySetting(autonomy).on, autonomySetting(autonomy).ask.line], [true, '/config set autonomy Ask me']);
   assert.equal(autonomySetting(null), null);
-  assert.deepEqual(computerSettings([set('theme', 'auto')]), { autonomy: null, cursor: null, mouse: null });
+  assert.deepEqual(computerSettings([set('theme', 'auto')]), { autonomy: null, cursor: null, mouse: null, stay: null, limit: null });
 });
 
 test('a folder and its secrets read without commands, and without values', async () => {

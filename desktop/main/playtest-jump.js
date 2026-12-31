@@ -74,9 +74,10 @@ async function jump({ win, js, call, get, until, shot, check, wait, project, mod
     await wait(i * 25);
     await js(`(async () => { const m = window.__meccha; await Promise.all([m.engine.send(${JSON.stringify(text)}, { when: ${i % 2 ? `'now'` : `'next'`} }), new Promise((r) => setTimeout(r, ${i % 3} * 4)).then(() => { const c = m.currentChat(); const q = c.queue[0]; return q && Promise.all([m.engine.interruptWith(c.id, q.id), m.engine.interruptWith(c.id, q.id)]); })]); return 1; })()`);
     const over = await until(`m.idle() && !chat.queue.length && m.replyText().includes('NEXT-OK')`, 20000);
-    if (!over || (await times(text)) !== 1) wrong = { i, over, chat: await get('chat') };
+    const reached = model.requests.some((r) => r.whole.includes(text));
+    if (!over || !reached || (await times(text)) !== 1) wrong = { i, over, reached, chat: await get('chat') };
   }
-  check('whatever the moment, it is there once and answered', !wrong, wrong);
+  check('whatever the moment, it is there once, reaches the model and is answered', !wrong, wrong);
 
   // The program ends by itself while messages wait.
   await call('createChat');

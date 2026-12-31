@@ -87,6 +87,20 @@ module.exports = [
     await wait(400);
     await shot();
   } }),
+  settings('computer-kept', 'computer', { async act({ js, wait, shot }) {
+    const said = async (what, expr) => { if (!(await js(expr))) await js(`console.error(${JSON.stringify(`expected: ${what}`)})`); };
+    await js(`window.__meccha.runAction('settings.open', 'computer', 'kept-pictures'); 1`);
+    await wait(500);
+    await shot();
+    await js(press('Delete all'));
+    await wait(200);
+    await shot('asks');
+    await said('Enter alone deletes nothing', `document.activeElement.textContent === 'Cancel'`);
+    await js(press('Delete pictures'));
+    await wait(700);
+    await said('what stays is said', `document.querySelector('.settings-page').textContent.includes('12 stay because a report shows them')`);
+    await shot('deleted');
+  } }),
   settings('permissions-hold', 'permissions', { async act({ js, wait, shot }) {
     await js(`window.__meccha.runAction('settings.open', 'permissions', 'hold-back'); 1`);
     await wait(500);

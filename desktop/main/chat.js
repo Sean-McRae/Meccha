@@ -397,8 +397,8 @@ function working(s) {
   return s.turn || s.commands.size > 0 || (s.queue.length > 0 && !s.held) || runs(s.state.tasks) || runs(s.state.agents);
 }
 
-/** It has something to do, listens to a program, or has something open with the person: a question, or their voice. */
-const needed = (s) => working(s) || s.asks.size > 0 || !!s.dictation || !!s.talk || (Array.isArray(s.state.listening) && s.state.listening.length > 0);
+/** It has something to do, listens to a program, watches along, films, or has something open with the person: a question, or their voice. */
+const needed = (s) => working(s) || s.asks.size > 0 || !!s.dictation || !!s.talk || ['listening', 'watching', 'recording'].some((name) => Array.isArray(s.state[name]) && s.state[name].length > 0) || !!(s.state.camera || {}).on;
 
 /** Long idle ones go. A mission goes on by itself, and a question waits for the person. */
 function closeIdle(now = Date.now()) {
@@ -814,6 +814,7 @@ function installChat() {
   handle('live:command', runCommand);
   handle('live:interrupt', interrupt);
   handle('live:talk', talk);
+  handle('live:camera', simple(({ on }) => ({ type: 'camera', on: on === true })));
   handle('live:takeBack', takeBack);
   handle('live:answer', answer);
   handle('live:set', set);
@@ -842,6 +843,8 @@ module.exports = {
   settled,
   refresh,
   closeIdle,
+  /** End what this chat has running; resolves when its process is gone. */
+  closed: async (chat) => { const s = sessions.get(chat); if (s) await close(s, 'stopped'); },
   /** How many chats have something to do. */
   working: () => [...sessions.values()].filter((s) => !s.closing && !s.quiet && working(s)).length,
   running: () => sessions.size,

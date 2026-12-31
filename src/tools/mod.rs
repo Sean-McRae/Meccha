@@ -12,6 +12,7 @@ pub mod find;
 pub mod fs_tools;
 pub mod generate;
 pub mod listen;
+pub mod mark;
 pub mod monitor;
 pub mod names;
 mod office;
@@ -396,6 +397,8 @@ pub struct AppState {
     pub security: crate::security::SessionSecurity,
     /// What the person wants kept to, for every agent of the session.
     pub rules: crate::rules::Register,
+    /// Whether the person wants their camera open in this session.
+    pub camera: watch::Yes,
     /// The web of what this work knows (`crate::brain`).
     pub brain: crate::brain::facts::Open,
     /// What may be attacked in this session (`crate::scope`).
@@ -448,6 +451,7 @@ impl Default for AppState {
             security: crate::security::SessionSecurity::default(),
             brain: Default::default(),
             rules: Default::default(),
+            camera: Default::default(),
             scope: Default::default(),
         }
     }
@@ -2200,7 +2204,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "WebSearch",
-            "Search the whole web: ordinary search pages in a browser of its own, search services and open archives; the first usable list, with title, URL, snippet and date. A site named in allowed_domains (youtube.com, github.com, any other) is searched itself. Package questions also get the registry's facts (latest version, docs, repo, the version this project locks). Recent identical searches are answered from the research cache. Use short, broad queries first, then narrow, in the words a page on the subject would use. Follow up with WebFetch to read a result. Use allowed_domains or blocked_domains to scope results (not both). With pictures, you also see what the pages show: when how something looks matters, look.",
+            "Search the whole web: ordinary search pages in a browser of its own, search services and open archives; the first usable list, with title, URL, snippet and date. A site named in allowed_domains is searched itself. Package questions also get the registry's facts (latest version, docs, repo, the version this project locks). Recent identical searches are answered from the research cache. Use short, broad queries first, then narrow, in the words a page on the subject would use. Follow up with WebFetch to read a result. Use allowed_domains or blocked_domains to scope results (not both). With pictures, you also see what the pages show: when how something looks matters, look.",
             json!({
                 "type": "object",
                 "properties": {
