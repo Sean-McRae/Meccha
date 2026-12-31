@@ -1355,10 +1355,7 @@ fn a_helpers_whole_session_is_there_while_it_works_and_after() {
     assert_eq!((&all[0]["id"], &all[0]["parent_id"], &all[0]["status"]), (&json!(id), &json!(session), &json!("done")), "{all}");
     live.send(json!({"type": "watch", "agent_id": id}));
     let whole = live.of("helper")["whole"].clone();
-    // Up to its answer; what Meccha itself asks of it after that is no part of this.
-    let messages = whole["messages"].as_array().unwrap();
-    let answered = messages.iter().position(|m| m["content"][0]["text"] == "Made it, and read the readme.");
-    assert_eq!(answered, Some(4), "{whole}");
+    assert_eq!(whole["messages"].as_array().unwrap().len(), 5, "{whole}");
     live.close();
     let shown = Command::new(env!("CARGO_BIN_EXE_meccha"))
         .args(["sessions", "show", &session, "--json", "--helper", &id])
