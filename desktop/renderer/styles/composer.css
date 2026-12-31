@@ -325,13 +325,8 @@
   gap: 8px;
 }
 
-.composer-above > :last-child:not(.hidden),
-.voice-cards:not(:empty) {
+.composer-above:has(> :not(.hidden, :empty)) {
   margin-bottom: 8px;
-}
-
-.voice-cards:not(:empty):has(+ .queue:not(.hidden)) {
-  margin-bottom: 0;
 }
 
 .voice-cards:empty {
@@ -706,6 +701,10 @@
   color: var(--accent);
 }
 
+.control-line .btn > svg {
+  fill: currentColor;
+}
+
 .control-what {
   color: var(--text-2);
   font-size: var(--fs-small);
@@ -779,6 +778,11 @@
   overscroll-behavior: contain;
   font-size: var(--fs-ui);
   line-height: 1.5;
+}
+
+.ask-body.question {
+  min-height: 0;
+  padding-bottom: 8px;
 }
 
 .ask-body.plan {

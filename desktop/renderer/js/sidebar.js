@@ -19,6 +19,7 @@ import { keysEl } from './ui/keys.js';
 import { icon } from './ui/icon.js';
 import { focusHome } from './ui/focus.js';
 import { $, h } from './ui/dom.js';
+import { openAsks } from './composer/ask-rules.js';
 
 const MIN = 220;
 const MAX = 420;
@@ -60,6 +61,7 @@ function makeRow(entry) {
 
 function markOf(entry, open) {
   if (entry.kind === 'session') return 'session';
+  if (openAsks(entry.chat.asks).length) return 'asks';
   if (isRunning(entry.id)) return open ? 'here' : 'running';
   if (entry.chat.unread && !open) {
     const last = entry.chat.messages[entry.chat.messages.length - 1];
@@ -69,13 +71,14 @@ function markOf(entry, open) {
 }
 
 const MARKS = {
+  asks: () => icon('circle-help', 14, 2),
   session: () => icon('square-terminal', 14),
   running: () => icon('circle-dashed', 14, 2),
   here: () => icon('circle-dashed', 14, 2),
   unread: () => h('span.side-dot'),
   failed: () => icon('triangle-alert', 14, 2),
 };
-const MARK_WORDS = { session: 'From the terminal', running: 'Meccha is working', here: 'Meccha is working', unread: 'New reply', failed: 'The reply ended with an error' };
+const MARK_WORDS = { asks: 'Meccha asks you something', session: 'From the terminal', running: 'Meccha is working', here: 'Meccha is working', unread: 'New reply', failed: 'The reply ended with an error' };
 
 function drawMark(el, mark) {
   el.dataset.mark = mark;
@@ -188,7 +191,7 @@ function render() {
 function draw() {
   const now = Date.now();
   const chat = currentChat();
-  const currentId = state.view === 'chat' && chat ? chat.id : null;
+  const currentId = chat ? chat.id : null;
   model = listModel({ workspaces: state.workspaces, chats: state.chats, sessionsIn, hidden: hiddenSessions(), limits, currentId: chat && chat.id });
 
   ui.pinned.classList.toggle('hidden', !model.pinned.length);
@@ -464,7 +467,7 @@ function applyCollapsed(collapsed, animate) {
   // The sidebar slides over the page (shell.css). The page gets its new width
   // at once and only glides to its new middle, so nothing reflows on the way.
   const by = (collapsed ? 1 : -1) * ui.side.offsetWidth;
-  slide($(state.view === 'terminal' ? 'terminal-view' : 'chat-view'), by / 2);
+  slide($('stage'), by / 2);
   slide(document.querySelector('.topbar-lead'), by);
 }
 
@@ -760,6 +763,7 @@ export function installSidebar() {
     renderStatus();
   });
   on('provider', readProvider);
+  on('ask', drawSoon);
   on('message', ({ msg }) => {
     if (msg.role !== 'assistant') return;
     if (msg.status && /not answering/i.test(msg.status)) setConnection('down');

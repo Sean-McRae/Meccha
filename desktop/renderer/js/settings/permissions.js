@@ -40,12 +40,12 @@ export default {
     });
     draw();
     return [
-      h('p.set-lead', 'How much Meccha may do on its own, in new messages and new terminals.'),
+      h('p.set-lead', 'How much Meccha may do on its own, in this chat and in new ones.'),
       list,
       note,
       section('How asking works',
-        h('p.set-text', h('strong', 'In Chat'), ' a reply does not stop halfway. What needed your yes is left undone and listed under the reply.'),
-        h('p.set-text', h('strong', 'In Terminal'), ' Meccha stops and asks you right there.')
+        h('p.set-text', 'Meccha stops and asks above the message box: what it wants to do, and the whole of it. It goes on when you have answered, in every chat on its own.'),
+        h('p.set-text', '“Yes, and don’t ask again” says for what it counts. A message you write is never taken for an answer.')
       ),
     ];
   },

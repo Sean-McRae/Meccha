@@ -1,6 +1,6 @@
-// The title bar: what is on screen and in which folder, chat or terminal, and
+// The title bar: which chat is on screen and in which folder, its terminal and
 // the activity panel. Everything between the controls drags the window.
-import { state, currentChat, setView } from './state.js';
+import { state, currentChat } from './state.js';
 import { on } from './bus.js';
 import { action, getAction, runAction } from './actions.js';
 import { tryAction, canRun, chatMenu, folderMenu, folderOf, folderName, renameChat, renameFolder, editInPlace } from './chat-actions.js';
@@ -13,19 +13,17 @@ let ui = null;
 let panelOpen = false;
 const git = new Map(); // folder path → { branch, changed }
 
-const shownChat = () => (state.view === 'chat' ? currentChat() : null);
-
 function setText(el, text) {
   if (el.textContent !== text) el.textContent = text;
 }
 
 function render() {
-  const chat = shownChat();
+  const chat = currentChat();
   const path = state.activeWorkspace;
   const name = folderName(path);
   const info = git.get(path);
   // At home the folder and its branch stand under the message box.
-  const home = state.view === 'chat' && !chat;
+  const home = !chat;
   const had = home && document.activeElement === ui.title;
   ui.title.classList.toggle('hidden', home);
   if (had) focusHome(); // its chat was deleted
@@ -39,11 +37,7 @@ function render() {
   const changed = (info && info.changed) || 0;
   const tip = `${path.replace(/([\\/])/g, '$1\u200b')}${changed ? `\n${changed} ${changed === 1 ? 'file' : 'files'} changed since the last commit` : ''}`;
   if (ui.context.dataset.tip !== tip) ui.context.dataset.tip = tip;
-  for (const [view, tab] of Object.entries(ui.tabs)) {
-    const selected = state.view === view;
-    tab.setAttribute('aria-selected', String(selected));
-    tab.tabIndex = selected ? 0 : -1;
-  }
+  ui.terminal.setAttribute('aria-pressed', String(!$('terminal-drawer').classList.contains('hidden')));
   ui.panel.setAttribute('aria-pressed', String(panelOpen));
   const known = getAction('panel.toggle');
   ui.panel.disabled = !!known && !canRun('panel.toggle');
@@ -70,7 +64,7 @@ function readGit(ms = 150) {
 }
 
 function rename() {
-  const chat = shownChat();
+  const chat = currentChat();
   const ws = folderOf(state.activeWorkspace);
   if (!ui.title.isConnected || (!chat && !ws)) return;
   editInPlace(ui.title, chat ? chat.title : ws.name, (text) => (chat ? renameChat(chat.id, text) : renameFolder(ws, text)), (byKey) => {
@@ -80,15 +74,10 @@ function rename() {
 }
 
 function openTitleMenu() {
-  const chat = shownChat();
+  const chat = currentChat();
   const ws = folderOf(state.activeWorkspace);
   if (chat) showMenu(ui.title, chatMenu(chat, { rename }).map((item) => (item.keys ? { ...item, keys: null } : item)));
   else if (ws) showMenu(ui.title, folderMenu(ws, { rename }).map((item) => (item.keys ? { ...item, keys: null } : item)));
-}
-
-function openView(view, ev) {
-  if (ev.detail) ev.currentTarget.blur(); // a click means the view, not the tab
-  runAction(`view.${view}`);
 }
 
 function build() {
@@ -99,18 +88,7 @@ function build() {
   const branchLabel = h('span.truncate');
   const branch = h('span.topbar-fact', icon('git-branch', 14), branchLabel);
   const context = h('div.topbar-context', folder, branch);
-  const tab = (view, label, glyph, keys) => h('button', { type: 'button', role: 'tab', 'aria-label': label, dataset: { tip: label, keys }, onclick: (ev) => openView(view, ev) }, icon(glyph, 14), h('span', label));
-  const tabs = { chat: tab('chat', 'Chat', 'message-square', 'mod+1'), terminal: tab('terminal', 'Terminal', 'square-terminal', 'mod+2') };
-  const segmented = h('div.segmented', { role: 'tablist', 'aria-label': 'View' }, Object.values(tabs));
-  segmented.addEventListener('keydown', (ev) => {
-    if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
-    ev.preventDefault();
-    const next = state.view === 'chat' ? 'terminal' : 'chat';
-    // The tab has the keyboard before the view hears of the change, and views
-    // leave it there. (Not the action: that goes into the view.)
-    tabs[next].focus();
-    setView(next);
-  });
+  const terminal = h('button.icon-btn', { type: 'button', 'aria-pressed': 'false', dataset: { tip: 'Terminal of this chat', keys: 'ctrl+backquote' }, onclick: () => runAction('terminal.toggle') }, icon('square-terminal'));
   const panel = h('button.icon-btn', { type: 'button', 'aria-pressed': 'false', dataset: { tip: 'Activity', keys: 'mod+j' }, onclick: () => tryAction('panel.toggle') }, icon('panel-right'));
   $('topbar').append(
     h(
@@ -120,18 +98,18 @@ function build() {
       title,
       context
     ),
-    segmented,
+    terminal,
     panel
   );
-  ui = { title, text, folder, folderName: folderLabel, branch, branchName: branchLabel, context, tabs, panel };
+  ui = { title, text, folder, folderName: folderLabel, branch, branchName: branchLabel, context, terminal, panel };
 }
 
 export function installTopbar() {
   build();
-  action({ id: 'chat.rename', title: 'Rename chat', group: 'Chat', icon: 'pencil', when: () => !!shownChat(), run: rename });
+  action({ id: 'chat.rename', title: 'Rename chat', group: 'Chat', icon: 'pencil', when: () => !!currentChat(), run: rename });
   render();
   readGit(0);
-  for (const name of ['chats', 'chat', 'view', 'workspace']) on(name, renderSoon);
+  for (const name of ['chats', 'chat', 'drawer', 'workspace']) on(name, renderSoon);
   on('workspace', () => readGit());
   on('finished', () => readGit());
   on('panel', ({ open }) => {
@@ -141,9 +119,8 @@ export function installTopbar() {
   window.addEventListener('focus', () => readGit());
   // A line under the bar only while something has scrolled beneath it.
   const bar = $('topbar');
-  const mark = () => bar.classList.toggle('scrolled', state.view === 'chat' && (($('transcript').querySelector('.transcript-scroll') || {}).scrollTop || 0) > 0);
+  const mark = () => bar.classList.toggle('scrolled', (($('transcript').querySelector('.transcript-scroll') || {}).scrollTop || 0) > 0);
   // The part that scrolls is inside, and scroll events do not bubble.
   $('transcript').addEventListener('scroll', mark, { capture: true, passive: true });
-  on('view', mark);
   on('chat', () => requestAnimationFrame(mark));
 }

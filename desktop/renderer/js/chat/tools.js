@@ -63,6 +63,7 @@ const KINDS = {
   page: { icon: 'globe', live: 'Reading', done: 'Read', many: (c) => `read ${plural(c, 'web page')}` },
   web: { icon: 'globe', live: 'Searching the web for', done: 'Searched the web for', many: (c) => `searched the web${c === 1 ? '' : c === 2 ? ' twice' : ` ${c} times`}` },
   browser: { icon: 'app-window', live: 'Using the browser', done: 'Used the browser', many: () => 'used the browser' },
+  computer: { icon: 'monitor', live: 'Using your computer', done: 'Used your computer', many: () => 'used your computer' },
   plan: { icon: 'list-todo', live: 'Updating the plan', done: 'Updated the plan', many: () => 'updated the plan' },
   agent: { icon: 'bot', live: 'Helper at work:', done: 'Helper finished:', many: (c) => `used ${plural(c, 'helper')}` },
   skill: { icon: 'book-open', live: 'Opening the skill', done: 'Used the skill', many: (c) => `used ${plural(c, 'skill')}` },
@@ -75,7 +76,7 @@ const KINDS = {
 const NAMED = {
   Read: 'read', Edit: 'edit', MultiEdit: 'edit', NotebookEdit: 'edit', SymbolEdit: 'edit', ApplyPatch: 'edit', Write: 'create',
   Bash: 'command', Terminal: 'command', Shell: 'command', PowerShell: 'command', Script: 'command', Repl: 'command',
-  Grep: 'search', CodeSearch: 'search', AstGrep: 'search', Glob: 'find', WebFetch: 'page', WebSearch: 'web', Browser: 'browser',
+  Grep: 'search', CodeSearch: 'search', AstGrep: 'search', Glob: 'find', WebFetch: 'page', WebSearch: 'web', Browser: 'browser', Computer: 'computer',
   TodoWrite: 'plan', TaskCreate: 'plan', TaskUpdate: 'plan', TaskList: 'plan', TaskGet: 'plan', GoalUpdate: 'plan',
   Agent: 'agent', Task: 'agent', Skill: 'skill', AskUserQuestion: 'ask',
 };

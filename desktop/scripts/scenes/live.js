@@ -1,0 +1,229 @@
+'use strict';
+
+// One window: what Meccha asks, commands and their output, steering, the live
+// part of the activity panel, what it sees, and the terminal as a drawer.
+// asks and live are not saved with a chat, so they are put in once it is open.
+
+const { ATLAS, fixedDates, now, reply, sessions, text, tool, user, withChat } = require('./fixtures.js');
+
+const SIZES = ['1320x860', '900x700', '720x520'];
+const E = '\x1b[';
+const give = (s, fields) => s.js(`(() => {
+  const m = window.__meccha; const c = m.currentChat();
+  Object.assign(c, ${JSON.stringify(fields)});
+  for (const name of ['ask', 'live']) m.emit(name, c.id);
+})()`);
+const must = async (s, code, else_) => {
+  if (!(await s.js(code))) throw new Error(`${else_}; the focus is on ${await s.js('document.activeElement.outerHTML.slice(0, 160)')}`);
+};
+const ask = (fields) => ({ id: 'a1', run: 'r', kind: 'permission', agent: null, tool: 'Bash', toolUseId: 't', input: {}, title: 'Run a command', warnings: [], said: '', reason: '', always: null, text: '', questions: [], at: now, answering: false, ...fields });
+const PUSH = ask({ input: { command: 'git push --force origin fix/import-dates', description: 'Publish the fix' }, title: 'Run a command', warnings: ['Overwrites the history of a remote branch. This cannot be undone from here.'], said: 'Publish the fix', always: "Yes, and don't ask again for this exact command" });
+const EDIT = ask({ id: 'a2', at: now + 1, tool: 'Edit', title: 'Change src/dates.ts', input: { file_path: `${ATLAS}\\src\\dates.ts`, old_string: 'export function parseDate(text: string) {\n  return new Date(text);\n}', new_string: 'const PLAIN = /^(\\d{4})-(\\d{2})-(\\d{2})$/;\n\nexport function parseDate(text: string) {\n  const plain = PLAIN.exec(text);\n  if (plain) return new Date(+plain[1], +plain[2] - 1, +plain[3]);\n  return new Date(text);\n}' }, always: "Yes, and don't ask again for edits in this folder" });
+const LONG = ask({ id: 'a3', title: 'Run a script', tool: 'Bash', input: { command: `for f in $(ls backups); do\n${Array.from({ length: 40 }, (_, i) => `  check --row ${i + 1} "$f" || exit ${i + 1}`).join('\n')}\ndone` }, always: "Yes, and don't ask again for this exact command" });
+const PLAN = ask({ id: 'a4', kind: 'plan', tool: 'ExitPlanMode', title: 'Start on this plan?', text: '## Read dates the same way everywhere\n\n1. Read plain dates as local time in `src/dates.ts`.\n2. Add a test that runs in three time zones.\n3. Find bookings that were imported a day early and list them, without changing them.\n\n**Not part of this:** the export, which already writes full timestamps.', always: 'Yes, and accept edits as you go' });
+const ONE = ask({ id: 'a5', kind: 'question', tool: 'AskUserQuestion', title: '', questions: [{ header: 'Old rows', question: 'What should happen to the 581 bookings that were imported a day early?', multi: false, options: [{ label: 'Correct them', description: 'Moves each one by a day and keeps a list of what changed.' }, { label: 'Only list them', description: 'Writes a file you can check first.' }, { label: 'Leave them', description: '' }] }] });
+const MANY = ask({ id: 'a6', kind: 'question', tool: 'AskUserQuestion', title: '', questions: [
+  { header: 'Zones', question: 'Which time zones should the tests cover?', multi: true, options: [{ label: 'New York', description: '' }, { label: 'London', description: '' }, { label: 'Tokyo', description: '' }] },
+  { header: 'Name', question: 'What should the branch be called?', multi: false, options: [] },
+] });
+
+const COMMANDS = { commands: [
+  { usage: '/clear', group: 'Start', description: 'Begin a new chat', aliases: ['new'] },
+  { usage: '/resume', group: 'Start', description: 'Go on with an earlier chat' },
+  { usage: '/plan [task]', group: 'Work', description: 'Think it through first, then ask before starting' },
+  { usage: '/review [what]', group: 'Work', description: 'Read the changes and look for mistakes' },
+  { usage: '/compact [what to keep]', group: 'Session', description: 'Sum up the chat so far to make room' },
+  { usage: '/context', group: 'Session', description: 'What fills the memory of the model' },
+  { usage: '/rewind', group: 'Session', description: 'Go back to an earlier point' },
+  { usage: '/mission <goal>', group: 'Long runs', description: 'Work towards a goal until it is reached', subcommands: [['status', 'How far it is'], ['pause', 'Stop for now'], ['resume', 'Go on']] },
+  { usage: '/tasks', group: 'Long runs', description: 'Commands and helpers in the background' },
+  { usage: '/model [name]', group: 'Setup', description: 'Choose the model' },
+  { usage: '/memory', group: 'Setup', description: 'What Meccha knows about this folder' },
+  { usage: '/permissions', group: 'Setup', description: 'What Meccha may do on its own' },
+  { usage: '/release [version]', group: 'Yours', description: 'Write the notes and tag the release' },
+  { usage: '/spreadsheets', group: 'Skills', description: 'Read, write and check spreadsheets' },
+  { usage: '/diagrams', group: 'Skills', description: 'Draw how something fits together' },
+] };
+const commands = (s) => s.js(`import('./js/composer/commands.js').then((m) => m.setCommands(${JSON.stringify(COMMANDS)}))`);
+
+const live = (fields = {}) => ({ status: 'ready', full: true, mode: 'default', modes: ['default', 'acceptEdits', 'plan', 'bypassPermissions'], model: 'sonata-large', effort: 'high', context: { used: 124000, window: 200000 }, todos: [], tasks: [], agents: [], mission: null, trust: true, ...fields });
+const BUSY = live({
+  tasks: [
+    { id: 'bg_1', command: 'npm run dev', status: 'running', tail: ['  VITE ready in 412 ms', '', '  Local:   http://localhost:5173/', `${E}2m10:41:07${E}0m ${E}36m[vite]${E}0m hmr update /src/dates.ts`] },
+    { id: 'bg_2', command: 'npm run build -- --report', status: 'exited 1', tail: [`${E}31merror${E}0m during build: src/map.ts (41,7)`] },
+  ],
+  agents: [
+    { id: 's-1', parentId: null, type: 'Explore', description: 'Find every place that reads a date', model: 'sonata-mini', doing: 'Reading src/api/session.ts', tokens: 18400, summary: '', durationMs: null, running: true, startedAt: now - 74e3 },
+    { id: 's-2', parentId: null, type: 'general-purpose', description: 'Check the imports from February', model: 'sonata-large', doing: '', tokens: 42100, summary: '311 of 1,204 rows are a day early. All of them came from the plain date format.', durationMs: 126e3, running: false, startedAt: now - 200e3 },
+  ],
+  mission: { goal: 'Every booking shows on the right day, in every time zone', phase: 'verify', criteria: [{ text: 'Plain dates are read as local time', state: 'met' }, { text: 'Tests pass in three time zones', state: 'in progress' }, { text: 'Old rows are corrected and listed', state: 'open' }], next: 'Run the tests with TZ set to Asia/Tokyo', blockers: ['Needs your yes to change 581 old rows'] },
+  todos: [{ content: 'Read the parser', status: 'completed' }, { content: 'Test three time zones', activeForm: 'Testing three time zones', status: 'in_progress' }, { content: 'List the old rows', status: 'pending' }],
+});
+
+const SCREEN = `data:image/svg+xml;utf8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000"><rect width="1600" height="1000" fill="#dfe5ea"/><rect x="160" y="110" width="1280" height="780" rx="14" fill="#fff"/><rect x="160" y="110" width="1280" height="56" rx="14" fill="#eef1f4"/><g fill="#c9d2da"><rect x="200" y="210" width="260" height="22" rx="6"/><rect x="200" y="262" width="1200" height="2"/><rect x="200" y="300" width="420" height="18" rx="6"/><rect x="200" y="346" width="380" height="18" rx="6"/><rect x="200" y="392" width="440" height="18" rx="6"/><rect x="200" y="438" width="350" height="18" rx="6"/></g><rect x="1210" y="800" width="180" height="52" rx="10" fill="#3d6f8f"/><text x="1300" y="834" font-family="sans-serif" font-size="24" fill="#fff" text-anchor="middle">Save</text></svg>')}`;
+const view = (fields = {}) => ({ source: 'computer', path: 'C:\\Users\\Robin\\AppData\\view-1.png', width: 1600, height: 1000, pointer: [1300, 826], what: 'Click “Save”', at: now, ...fields });
+const working = (blocks) => [user('Enter the corrected bookings in the calendar app.'), { ...reply(blocks), done: false, endedAt: null, meta: null, startedAt: now - 41e3 }];
+const seen = { thumbnail: { ok: true, dataUrl: SCREEN } };
+
+const LOG = Array.from({ length: 46 }, (_, i) => `${E}90m${String(i + 1).padStart(3)}${E}0m  ${i % 9 === 4 ? `${E}33mwarning${E}0m  the date is missing` : `${E}32mok${E}0m       row ${1200 + i} imported`}`).join('\n');
+const command = (line, out, fields = {}) => ({ role: 'command', id: `k${line}`, line, text: out, done: true, ok: true, at: now, endedAt: now, ...fields });
+const CONTEXT = `${E}1mWhat fills the memory${E}0m   ${E}2m124k of 200k${E}0m\n\n${E}36m████████${E}0m${E}34m█████${E}0m${E}35m██${E}0m${E}2m░░░░░░░░░${E}0m\n\n${E}36m■${E}0m The chat          81k\n${E}34m■${E}0m Files it read     32k\n${E}35m■${E}0m Tools and rules   11k\n${E}2m■ Free              76k${E}0m`;
+
+const each = (name, state, run, extra = {}) => SIZES.map((size) => ({ name: `${name}-${size.split('x')[0]}`, state, sessions, size, ...extra, async run(s) { await s.wait(500); await run(s, size); } }));
+
+module.exports = [
+  ...each('live-ask', withChat(fixedDates), async (s) => {
+    await give(s, { asks: [PUSH, EDIT], live: live() });
+    await s.wait(300);
+    await must(s, 'document.activeElement.matches("[data-choice=allow]")', 'The question should have the keyboard');
+    await s.shot();
+  }),
+  ...each('live-ask-edit', withChat(fixedDates), async (s) => { await give(s, { asks: [EDIT] }); await s.wait(300); await s.shot(); }),
+  ...each('live-ask-plan', withChat(fixedDates), async (s) => { await give(s, { asks: [PLAN] }); await s.wait(300); await s.shot(); }),
+  ...each('live-question', withChat(fixedDates), async (s) => { await give(s, { asks: [ONE] }); await s.wait(300); await s.shot(); }),
+  {
+    name: 'live-ask-keys',
+    state: withChat(fixedDates),
+    sessions,
+    async run(s) {
+      await s.wait(500);
+      // Half a message in the box: the question does not take the keyboard, and typing does not answer.
+      await s.js('document.getElementById("input").focus()');
+      await s.type('yes and');
+      await give(s, { asks: [LONG] });
+      await s.wait(900);
+      await must(s, 'document.activeElement.id === "input"', 'A question took the keyboard from half a message');
+      await s.type(' y');
+      await s.wait(600);
+      await must(s, 'document.getElementById("input").value === "yes and y" && !document.querySelector(".ask").classList.contains("answering")', 'Typing a message answered');
+      await s.shot('1-typing');
+      await s.key('a', ['control', 'shift']);
+      await must(s, 'document.activeElement.matches("[data-choice=allow]")', 'Ctrl+Shift+A should go to the question');
+      await s.key('Down');
+      await s.key('Down');
+      await must(s, 'document.activeElement.matches("[data-choice=deny]")', 'The arrows should reach No');
+      await s.key('Enter');
+      await must(s, 'document.activeElement.matches(".ask-note")', 'No should ask what else to do');
+      await s.type('Only check the newest backup');
+      await s.shot('2-no');
+      await s.key('Escape');
+      await must(s, 'document.activeElement.matches("[data-choice=deny]")', 'Esc in the note should go back');
+    },
+  },
+  {
+    name: 'live-question-many',
+    state: withChat(fixedDates),
+    sessions,
+    async run(s) {
+      await s.wait(500);
+      await give(s, { asks: [MANY] });
+      await s.wait(900);
+      await s.key('1');
+      await s.key('3');
+      await must(s, 'document.querySelectorAll(".ask-option[aria-checked=true]").length === 2', 'Two of three should be chosen');
+      await s.shot('1');
+      await s.js('document.querySelector(".ask-foot .primary").click()');
+      await s.wait(100);
+      await s.type('fix/import-dates');
+      await s.shot('2');
+    },
+  },
+  ...each('live-slash', withChat(fixedDates), async (s) => { await commands(s); await s.js('window.__meccha.runAction("composer.focus")'); await s.js('document.getElementById("input").focus()'); await s.type('/'); await s.wait(400); await s.shot(); }),
+  {
+    name: 'live-lines',
+    state: withChat(fixedDates),
+    sessions,
+    async run(s) {
+      await s.wait(400);
+      await commands(s);
+      await s.js('document.getElementById("input").focus()');
+      const write = async (words, name) => {
+        await s.js('(() => { const i = document.getElementById("input"); i.value = ""; i.dispatchEvent(new Event("input", { bubbles: true })); })()');
+        await s.type(words);
+        await s.wait(250);
+        await s.shot(name);
+      };
+      await write('/mis', '1-find');
+      await write('/mission ', '2-after');
+      await write('/compact keep the table of rows', '3-command');
+      await write('!git status --short', '4-shell');
+      await write('#Dates in this project are always local time', '5-lesson');
+      await write('/nothing-like-this at all', '6-unknown');
+    },
+  },
+  ...each('live-output', withChat([...fixedDates, command('/context', CONTEXT), command('!node scripts/import.js --check', LOG), command('!npm test -- map', `${E}31mFAIL${E}0m tests/map.test.ts\n  × draws on a small screen`, { ok: false }), command('/doctor', '', { needsTerminal: true })]), async (s) => {
+    await s.shot();
+  }),
+  {
+    name: 'live-steer',
+    state: withChat(fixedDates),
+    sessions,
+    script: [{ wait: 200 }, { text: 'I will run the whole import once to see which rows move.' }, { tools: [{ name: 'Bash', input: { command: 'node scripts/import.js --all', description: 'Run the whole import' }, ms: 60000 }] }],
+    async run(s) {
+      await s.wait(500);
+      await s.js('window.__meccha.engine.send("Run the whole import once.")');
+      await s.wait(2600);
+      await s.js(`(() => {
+        const m = window.__meccha; const c = m.currentChat(); const msg = c.messages[c.messages.length - 1];
+        const at = msg.blocks.findIndex((b) => b.type === 'tool');
+        msg.blocks.splice(at, 0, { type: 'user', id: 'u9', text: 'Leave out the rows from before 2020.', attachments: [], at: Date.now() });
+        msg.blocks[at + 1].tail = ['  row 1200 imported', '  row 1201 imported', '  \\u001b[33mwarning\\u001b[0m the date is missing in row 1202', '  row 1203 imported'];
+        c.queue = [{ id: 'q1', text: 'And write down how long it took', attachments: [], when: 'now', sent: true }, { id: 'q2', text: 'Then draft the release notes', attachments: [], when: 'next', sent: true }];
+        m.emit('message', { chatId: c.id, msg }); m.emit('queue', c.id);
+      })()`);
+      await s.js('document.getElementById("input").focus()');
+      await s.type('Use the copy, not the real database');
+      await s.wait(400);
+      await s.shot();
+    },
+  },
+  ...each('live-panel', withChat(fixedDates), async (s) => {
+    await give(s, { live: BUSY });
+    await s.js('window.__meccha.runAction("panel.toggle")');
+    await s.wait(500);
+    await s.shot();
+  }),
+  {
+    name: 'live-panel-open',
+    state: withChat(fixedDates),
+    sessions,
+    async run(s) {
+      await s.wait(400);
+      await give(s, { live: BUSY });
+      await s.js('window.__meccha.runAction("panel.show", "tasks")');
+      await s.wait(400);
+      await must(s, 'document.activeElement.textContent.includes("In the background")', '/tasks should go to its part of the panel');
+      await s.js('document.querySelector("[data-id=bg_1] .act-main").click()');
+      await s.js('document.querySelector("[data-id=\\"s-1\\"] .act-main").click()');
+      await s.wait(400);
+      await s.shot();
+    },
+  },
+  ...each('live-screen', withChat(working([text('I will put them in one by one.'), tool('Computer', { action: 'click' }, 'Clicked', { id: 'see', views: [view()] })])), async (s) => {
+    await s.js('(() => { const m = window.__meccha; const c = m.currentChat(); c.messages[c.messages.length - 1].done = false; m.emit("chat", c); })()');
+    await s.js('window.__meccha.runAction("panel.show", "screen")');
+    await s.wait(900);
+    await s.shot();
+    await s.js('document.querySelector("#panel .view-small").click()');
+    await s.wait(500);
+    await s.shot('large');
+  }, { answers: seen }),
+  {
+    name: 'live-waiting',
+    state: withChat(fixedDates),
+    sessions,
+    async run(s) {
+      await s.wait(400);
+      await s.js(`(() => { const m = window.__meccha; const c = m.state.chats.c5; c.asks = [${JSON.stringify(PUSH)}]; m.emit('ask', 'c5'); })()`);
+      await s.wait(300);
+      await must(s, `!!document.querySelector('[data-mark="asks"]')`, 'A chat that asks should say so in the list');
+      await s.shot();
+    },
+  },
+  {
+    name: 'live-in-terminal',
+    state: withChat(fixedDates, { inTerminal: true }),
+    sessions,
+    async run(s) { await s.wait(400); await give(s, { inTerminal: true }); await s.js('window.__meccha.emit("live", "x1")'); await s.wait(200); await s.shot(); },
+  },
+];

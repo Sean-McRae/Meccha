@@ -278,6 +278,11 @@ export function createAsks({ input, type }) {
       ev.preventDefault(); // meant for what was there a moment ago
       return;
     }
+    if (ev.key === 'Enter' && ev.target.tagName === 'BUTTON') {
+      ev.preventDefault();
+      if (!ev.repeat) ev.target.click(); // a key held down answers one question, not the next too
+      return;
+    }
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
     if (ev.key.length !== 1 || ev.key === ' ') {
       const text = keys.drop();

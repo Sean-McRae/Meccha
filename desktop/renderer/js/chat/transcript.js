@@ -626,6 +626,14 @@ function fillWhenIdle() {
 
 const makeView = (msg, chat) => (msg.role === 'user' ? userView(msg) : msg.role === 'command' ? commandView(msg) : replyView(msg, chat));
 
+/** Messages on their own, for a helper's conversation: all of them, drawn once. */
+export const drawMessages = (messages, chat) =>
+  messages.map((msg) => {
+    const view = makeView(msg, chat);
+    view.fill();
+    return view.el;
+  });
+
 function show(chat) {
   if (shown) rememberPlace();
   cancelIdleCallback(idle);
