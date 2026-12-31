@@ -6,6 +6,9 @@
 //                     next from wherever it is.
 //   sittingFox()      the whole fox on New chat: breathes, looks at the mouse,
 //                     and at the message box while somebody writes.
+//   talkingFox(size)  the whole fox in a talk. does('listen' | 'hear' | 'think' |
+//                     'work' | 'speak' | 'muted'), and loud(0..1) as often as it
+//                     is known: of the person's voice, or of its own.
 //
 // Only transform and opacity move. Out of sight, in a window that is hidden and
 // with reduced motion nothing runs at all.
@@ -93,6 +96,40 @@ const SITTING = {
 };
 const GLAD = 1680;
 
+const FOLDED = 'rotate(-24deg) scaleY(0.8)';
+const TALK = {
+  listen: SITTING.listen,
+  // Somebody speaks: it holds still for them, ears up. How loud it is moves the head.
+  hear: {
+    body: SITTING.idle.body,
+    head: round(4200, [0, 'rotate(7deg)'], [50, 'rotate(5deg)'], [100, 'rotate(7deg)']),
+    'ear-l': round(2400, [0, 'scale(1.16, 1.28)'], [50, 'rotate(-6deg) scale(1.16, 1.28)'], [100, 'scale(1.16, 1.28)']),
+    'ear-r': round(2400, [0, 'scale(1.16, 1.28)'], [50, 'rotate(6deg) scale(1.16, 1.28)'], [100, 'scale(1.16, 1.28)']),
+    blink: blinks(4700, 44),
+  },
+  think: { body: SITTING.idle.body, head: WORK.think.head, tail: round(3000, [0, 'rotate(-5deg)'], [50, 'rotate(12deg)'], [100, 'rotate(-5deg)']), 'ear-l': WORK.think['ear-l'], 'ear-r': WORK.think['ear-r'], blink: blinks(3000, 43) },
+  work: {
+    body: round(840, [0, 'none'], [50, 'scaleY(1.025)'], [100, 'none']),
+    head: round(1680, [0, 'rotate(-4deg)'], [25, 'translateY(-1.6px)'], [50, 'rotate(4deg)'], [75, 'translateY(-1.6px)'], [100, 'rotate(-4deg)']),
+    tail: round(840, [0, 'rotate(-6deg)'], [50, 'rotate(16deg)'], [100, 'rotate(-6deg)']),
+    'ear-l': round(840, [0, 'none'], [50, 'rotate(-12deg)'], [100, 'none']),
+    'ear-r': round(840, [0, 'none'], [50, 'rotate(12deg)'], [100, 'none']),
+    blink: blinks(4700, 44),
+  },
+  speak: {
+    body: SITTING.idle.body,
+    head: round(5200, [0, 'rotate(-4deg)'], [50, 'rotate(4deg)'], [100, 'rotate(-4deg)']),
+    tail: round(2600, [0, 'rotate(-5deg)'], [50, 'rotate(13deg)'], [100, 'rotate(-5deg)']),
+    blink: blinks(4100, 60),
+  },
+  // Its ears are down: it hears nothing.
+  muted: {
+    body: SITTING.idle.body,
+    'ear-l': round(4200, [0, FOLDED], [100, FOLDED]),
+    'ear-r': round(4200, [0, 'rotate(24deg) scaleY(0.8)'], [100, 'rotate(24deg) scaleY(0.8)']),
+    blink: blinks(5200, 44),
+  },
+};
 const isCalm = () => document.documentElement.dataset.motion === 'reduced'; // theme.js sets it
 
 // ── Awake or not ─────────────────────────────────────────────────────────
@@ -255,6 +292,34 @@ export function sittingFox() {
         if (mouse) follow();
         else look(0, 0);
       }, 1400);
+    },
+  };
+}
+
+/** { el, does(what), loud(level), leaves() }. Whoever puts `el` somewhere takes it away with leaves(). */
+export function talkingFox(size = 200) {
+  const fox = living(foxDrawing('hero', size, 'fox-hero fox-talks'), TALK);
+  const { el } = fox;
+  const head = el.querySelector('.fox-look');
+  const glow = [...el.querySelectorAll('.fox-glow')];
+  let doing = '';
+  const loud = (level) => {
+    const l = away || !Number.isFinite(level) || !['hear', 'speak'].includes(doing) ? 0 : Math.max(0, Math.min(1, level));
+    // Calm: the light in its eyes alone says how loud it is.
+    head.style.transform = isCalm() || !l ? '' : doing === 'speak' ? `translateY(${(l * 3.4).toFixed(2)}px) scaleY(${(1 - l * 0.045).toFixed(3)})` : `translateY(${(l * -3).toFixed(2)}px) scale(${(1 + l * 0.05).toFixed(3)})`;
+    for (const one of glow) one.style.opacity = ['hear', 'speak'].includes(doing) ? (0.35 + l * 0.65).toFixed(2) : '';
+  };
+  return {
+    el,
+    does(what) {
+      doing = what;
+      fox.does(what);
+      loud(0);
+    },
+    loud,
+    leaves() {
+      if (sight) forget(el);
+      el.remove();
     },
   };
 }

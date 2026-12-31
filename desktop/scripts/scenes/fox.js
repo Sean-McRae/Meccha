@@ -51,6 +51,26 @@ module.exports = [
     },
   },
   {
+    // In a talk: each state, and how loud it is.
+    name: 'fox-talk', state: base(), sessions,
+    async run({ js, wait, shot }) {
+      await js(`import('./js/fox.js').then(({ talkingFox }) => {
+        const all = ['listen', 'hear', 'think', 'work', 'speak', 'muted'].map((what) => { const f = talkingFox(180); const box = document.createElement('div'); box.append(f.el, what); f.does(what); f.loud(0.8); return { what, f, box }; });
+        const page = document.createElement('div');
+        page.id = 'talks';
+        page.style.cssText = 'position:fixed;inset:0;z-index:99;display:grid;grid-template-columns:repeat(3,1fr);place-items:center;background:var(--bg)';
+        page.append(...all.map((a) => a.box));
+        document.body.append(page);
+        window.__talks = all;
+      })`);
+      await wait(900);
+      await js(must('loudness moves only the two that have a voice', `window.__talks.map((a) => !!a.f.el.querySelector('.fox-look').style.transform).join() === 'false,true,false,false,true,false'`));
+      await shot();
+      await js(`window.__talks.forEach((a) => a.f.leaves()); 1`);
+      await js(must('they are gone', `!document.querySelector('.fox-talks')`));
+    },
+  },
+  {
     name: 'fox-turn', state: base(), sessions, script: TURN,
     async run({ js, wait, waitFor, shot, key, type }) {
       await wait(500);
