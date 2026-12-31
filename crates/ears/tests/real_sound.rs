@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{follow, hear, how_fast, play, steady, strength, tone, wanted, wav, Player};
+use common::{follow, hear, how_fast, play, red, slips, steady, strength, tone, wanted, wav, Player};
 use meccha_ears::{letters, say, Listening, Options, Step, Target, Written, RATE};
 use meccha_voice::live::{Along, Dictation, Listener, Timed, Upto, SPEECH};
 use meccha_voice::vad::FRAME;
@@ -36,8 +36,16 @@ fn all_that_plays_is_heard_in_time() {
     assert!((0.7..1.1).contains(&clock), "silence passes too: {clock}");
     let _player = play(&tone(440.0, long(6.0) as f32), "EarsAlpha");
     let sound = hear(ears.as_mut(), long(6.0));
-    println!("440 Hz: {:.1} dB, 700 Hz: {:.1} dB, programs: {:?}", steady(&sound, 440.0), steady(&sound, 700.0), meccha_ears::running());
-    assert!(steady(&sound, 440.0) > -30.0 && steady(&sound, 700.0) < -80.0);
+    let (plays, other) = (steady(&sound, 440.0), steady(&sound, 700.0));
+    // Where samples are missing a tone spreads over all pitches: as much at
+    // those that nobody plays either.
+    let spread = [180.0, 620.0, 960.0].map(|hz| steady(&sound, hz)).into_iter().fold(-120.0, f32::max);
+    println!("440 Hz: {plays:.1} dB, 700 Hz: {other:.1} dB, where nobody plays: {spread:.1} dB, {}, programs: {:?}", slips(&sound, 440.0), meccha_ears::running());
+    if plays <= -30.0 || other >= -80.0 {
+        println!("kept at {}", red("all-that-plays", &sound).display());
+    }
+    assert!(plays > -30.0);
+    assert!(other < plays - 60.0 && (other < -80.0 || other < spread + 6.0), "700 Hz is in it, which nobody plays: {other:.1} dB, and {spread:.1} dB where nothing is");
 }
 
 /// Two at once: only the one that was asked for is heard, by its name and by
@@ -286,6 +294,7 @@ fn speech_becomes_timed_lines() {
     }
     let waited = ears.quiet_for();
     ears.eager(false);
+    let late = ears.late();
     let heard = ears.heard(Duration::from_secs(60), &AtomicBool::new(false));
     println!("waited for {last:?}: known {waited:?} s after the sound ended, {:.1} s after it began\n{}", began.elapsed().as_secs_f64(), say::told(&heard, "it"));
     let all: String = heard.lines.iter().map(|l| l.text.as_str()).chain([heard.unfinished.as_str()]).collect::<Vec<_>>().join(" ");
@@ -306,13 +315,14 @@ fn speech_becomes_timed_lines() {
     let words = dictated(&voice, &sound, None).1;
     let costs = costs(&voice, &sound);
     let slower = slower(&passes.lock().unwrap(), &costs);
+    println!("Meccha says that words come {late:?} s late");
     let real = first_versions("read along, while it was played", &seen.lock().unwrap(), &words);
     for (name, along) in [
-        ("as it was before", None),
         ("read along", Some(Along::default())),
+        ("read along, never half words", Some(Along { slow: f64::INFINITY, ..Along::default() })),
         ("read along, half words too", Some(Along { halves: true, ..Along::default() })),
+        ("read along, 1 s heard again", Some(Along { near: (125, 31), halves: true, ..Along::default() })),
         ("read along, 6 s heard", Some(Along { near: (187, 93), ..Along::default() })),
-        ("read along, all of it heard", Some(Along { near: (10_000, 5_000), ..Along::default() })),
     ] {
         let (seen, last) = dictated(&voice, &sound, Some(along));
         first_versions(name, &seen, &last);

@@ -18,6 +18,7 @@ All notable changes to Meccha, newest first.
 - **Full autonomy for work in programs and the browser.** Switched on by you in `/config`, in the app or with `--autonomy full`, Meccha works there to the end without one question, sending, deleting, sharing and buying included, and uses your mouse in a pause of yours where nothing else works. Commands and files keep the mode you chose. The answer ends with what was done, what is left for you and what it decided; the audit log has each act.
 - **With bypass permissions nothing waits for an answer any more.** What Meccha would have asked it decides, and says so.
 - **Listening never holds up the reply.** Where the computer does not open its sound, for example while macOS waits for your answer to its question, the agent reads that after two seconds and goes on. Listening begins by itself once you say yes, and Stop ends the waiting at once.
+- **Words that are heard come sooner on a slow computer.** Each round of writing them down now takes in everything said during the last one, so they no longer fall further and further behind. Where they still come late, the agent is told by how much.
 
 ### Speed
 - **Your words count the moment you send them.** Write while Meccha thinks, writes or works, and it holds at once and goes on with what you said, not only after the step it was in. What it had thought and written so far is not lost: it is handed back to the model, and a half-written file is kept. A thought is lost only where the server does not show it.

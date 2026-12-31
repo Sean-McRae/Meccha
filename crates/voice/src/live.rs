@@ -19,6 +19,7 @@ use super::features::RATE;
 use super::model::Error;
 use super::vad::FRAME;
 use super::{LiveText, Word};
+use std::time::Instant;
 
 /// Transcribes a clip, given which of its [`FRAME`]s hold speech. The words joined together are the text, spaces
 /// included. The implementation may use the previous call to save work.
@@ -82,11 +83,14 @@ pub struct Along {
     pub near: (usize, usize),
     /// Give the last word also where the clip may end in the middle of it.
     pub halves: bool,
+    /// Do that by itself where a pass takes so many seconds on this machine:
+    /// a word that is left out waits for a whole pass more.
+    pub slow: f64,
 }
 
 impl Default for Along {
     fn default() -> Along {
-        Along { step: frames(200), opening: frames(450), near: (frames(4_000), frames(2_000)), halves: false }
+        Along { step: frames(200), opening: frames(450), near: (frames(4_000), frames(2_000)), halves: false, slow: 0.9 }
     }
 }
 
@@ -154,6 +158,8 @@ pub struct Dictation<L> {
     near: Option<(usize, usize)>,
     /// Its last word was left out, for it may be only half of one.
     halved: bool,
+    /// What a pass takes on this machine, in seconds.
+    took: f64,
     /// Words of the last pass already shown as settled.
     settled: usize,
     /// Words of the stretches closed so far.
@@ -207,6 +213,7 @@ impl<L: Listener> Dictation<L> {
             times: Vec::new(),
             near: None,
             halved: false,
+            took: 0.0,
             settled: 0,
             closed: Vec::new(),
             gone: 0,
@@ -319,6 +326,12 @@ impl<L: Listener> Dictation<L> {
         joined(&self.words).trim_start().to_string()
     }
 
+    /// Until when the last word of the open stretch was said, in seconds
+    /// since the first sound.
+    pub fn upto(&self) -> Option<f64> {
+        self.times.last().map(|t| t.1)
+    }
+
     /// When the open stretch began to speak, in seconds since the first sound.
     pub fn since(&self) -> f64 {
         self.times.first().map_or_else(|| seconds(self.gone + self.first_speech().unwrap_or(0)), |t| t.0)
@@ -405,7 +418,8 @@ impl<L: Listener> Dictation<L> {
         let (from, kept) = self.near.map_or((begins, 0), |n| (n.0 - self.gone, n.1));
         self.hear(from, end, kept)?;
         // Half a word is written as another one: it is shown when it is whole.
-        if !along.halves && self.speech[end - 1] && self.times.last().is_some_and(|t| t.1 > seconds(self.gone + end) - EDGE) && self.words.len() > self.settled {
+        let halves = along.halves || self.took >= along.slow;
+        if !halves && self.speech[end - 1] && self.times.last().is_some_and(|t| t.1 > seconds(self.gone + end) - EDGE) && self.words.len() > self.settled {
             self.words.pop();
             self.times.pop();
             self.halved = true;
@@ -417,7 +431,10 @@ impl<L: Listener> Dictation<L> {
     /// before that and stay.
     fn hear(&mut self, first: usize, end: usize, kept: usize) -> Result<(), Error> {
         self.listener.hurry(self.along.is_some());
+        let began = Instant::now();
         let new = self.listener.transcribe(&self.sound[first * FRAME..end * FRAME], &self.speech[first..end])?;
+        let took = began.elapsed().as_secs_f64();
+        self.took = if self.took == 0.0 { took } else { (self.took + took) / 2.0 };
         self.halved = false;
         let began = seconds(self.gone + first);
         let times = self.listener.times();
@@ -662,6 +679,26 @@ mod tests {
             assert!(near > 50, "long stretches are not heard whole each time");
             assert!(most <= along.step + 8, "a word came {most} frames after its end");
         }
+    }
+
+    /// Where a pass takes long the newest word is shown at once, although it
+    /// may be only half of one.
+    #[test]
+    fn a_slow_machine_shows_the_newest_word_at_once() {
+        let shown = |slow: f64| {
+            let mut dictation = Dictation::new(Clocked(Numbers { passes: Vec::new(), live: true }, Vec::new()));
+            dictation.along = Some(Along { slow, ..Along::default() });
+            let mut half = false;
+            for n in 0..40 {
+                for _ in 0..10 {
+                    dictation.add(&[(n + 1) as f32; FRAME], &[true]);
+                    dictation.work().unwrap();
+                    half |= dictation.unfinished().contains("um");
+                }
+            }
+            half
+        };
+        assert!(shown(0.0) && !shown(f64::INFINITY));
     }
 
     #[test]
