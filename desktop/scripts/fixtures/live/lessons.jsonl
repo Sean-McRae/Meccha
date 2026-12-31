@@ -1,0 +1,116 @@
+{"out":{"type":"ready","protocol":1,"version":"0.23.0","session_id":"session-1"}}
+{"in":{"type":"command","id":"c1","line":"#Say what the tide does"}}
+{"out":{"type":"output","id":"c1","markdown":"✓ Remembered · kept for this folder · /memory shows it\n\n","done":false}}
+{"out":{"type":"output","id":"c1","markdown":"","done":true,"ok":true}}
+{"out":{"type":"state","session_id":"session-1","mode":"default","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2358,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted"}}
+{"in":{"type":"command","id":"c2","line":"/learn Short sentences"}}
+{"out":{"type":"output","id":"c2","markdown":"✓ Remembered · kept for this folder · /memory shows it\n\n","done":false}}
+{"out":{"type":"output","id":"c2","markdown":"","done":true,"ok":true}}
+{"out":{"type":"state","session_id":"session-1","mode":"default","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2378,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted"}}
+{"in":{"type":"command","id":"c3","line":"/memory"}}
+{"out":{"type":"output","id":"c3","markdown":"## Memory\n\nKept on this machine.\n\n","done":false}}
+{"out":{"type":"output","id":"c3","markdown":"### You asked me to\n\n","done":false}}
+{"out":{"type":"output","id":"c3","markdown":"| What | About it | Id |\n| --- | --- | --- |\n| Short sentences | here · today | c947b7 |\n| Say what the tide does | here · today | b1093d |\n\n","done":false}}
+{"out":{"type":"output","id":"c3","markdown":"/memory read \\<id> shows one, /memory forget \\<id> forgets it, /memory change \\<id> \\<words> says it anew, /memory undo takes the last change back. A line that begins with # is remembered.\n\n","done":false}}
+{"out":{"type":"output","id":"c3","markdown":"","data":{"items":[{"id":"c947b7","section":"You asked me to","text":"Short sentences","about":"here · today","look":false,"path":"/play\\config\\projects\\play-project\\notes-dc42f22e334e\\memory\\notes/feedback.md","change":"/memory change c947b7 ","actions":[{"label":"Read","line":"/memory read c947b7"},{"label":"Everywhere","line":"/memory move c947b7"},{"label":"Forget","line":"/memory forget c947b7"}]},{"id":"b1093d","section":"You asked me to","text":"Say what the tide does","about":"here · today","look":false,"path":"/play\\config\\projects\\play-project\\notes-dc42f22e334e\\memory\\notes/feedback.md","change":"/memory change b1093d ","actions":[{"label":"Read","line":"/memory read b1093d"},{"label":"Everywhere","line":"/memory move b1093d"},{"label":"Forget","line":"/memory forget b1093d"}]}],"kind":"memory"},"done":false}}
+{"out":{"type":"output","id":"c3","markdown":"","done":true,"ok":true}}
+{"in":{"type":"command","id":"c4","line":"/memory read c947b7"}}
+{"out":{"type":"output","id":"c4","markdown":"## You asked me to\n\nShort sentences\n\n","done":false}}
+{"out":{"type":"output","id":"c4","markdown":"here · today · \\/play/config/projects/play-project/notes-dc42f22e334e/memory/notes/feedback.md\n\n","done":false}}
+{"out":{"type":"output","id":"c4","markdown":"","done":true,"ok":true}}
+{"in":{"type":"command","id":"c5","line":"/memory change c947b7 Say when the tide turns"}}
+{"out":{"type":"output","id":"c5","markdown":"✓ Changed · /memory undo takes it back\n\n","done":false}}
+{"out":{"type":"output","id":"c5","markdown":"","done":true,"ok":true}}
+{"out":{"type":"state","session_id":"session-1","mode":"default","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2380,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted"}}
+{"in":{"type":"command","id":"c6","line":"/memory"}}
+{"out":{"type":"output","id":"c6","markdown":"## Memory\n\nKept on this machine.\n\n","done":false}}
+{"out":{"type":"output","id":"c6","markdown":"### You asked me to\n\n","done":false}}
+{"out":{"type":"output","id":"c6","markdown":"| What | About it | Id |\n| --- | --- | --- |\n| Say when the tide turns | here · today | 441d2f |\n| Say what the tide does | here · today | b1093d |\n\n","done":false}}
+{"out":{"type":"output","id":"c6","markdown":"/memory read \\<id> shows one, /memory forget \\<id> forgets it, /memory change \\<id> \\<words> says it anew, /memory undo takes the last change back. A line that begins with # is remembered.\n\n","done":false}}
+{"out":{"type":"output","id":"c6","markdown":"","data":{"items":[{"id":"441d2f","section":"You asked me to","text":"Say when the tide turns","about":"here · today","look":false,"path":"/play\\config\\projects\\play-project\\notes-dc42f22e334e\\memory\\notes/feedback.md","change":"/memory change 441d2f ","actions":[{"label":"Read","line":"/memory read 441d2f"},{"label":"Everywhere","line":"/memory move 441d2f"},{"label":"Forget","line":"/memory forget 441d2f"}]},{"id":"b1093d","section":"You asked me to","text":"Say what the tide does","about":"here · today","look":false,"path":"/play\\config\\projects\\play-project\\notes-dc42f22e334e\\memory\\notes/feedback.md","change":"/memory change b1093d ","actions":[{"label":"Read","line":"/memory read b1093d"},{"label":"Everywhere","line":"/memory move b1093d"},{"label":"Forget","line":"/memory forget b1093d"}]}],"kind":"memory"},"done":false}}
+{"out":{"type":"output","id":"c6","markdown":"","done":true,"ok":true}}
+{"in":{"type":"command","id":"c7","line":"/memory forget 441d2f"}}
+{"out":{"type":"output","id":"c7","markdown":"✓ Forgot “Say when the tide turns” · /memory undo takes it back\n\n","done":false}}
+{"out":{"type":"output","id":"c7","markdown":"","done":true,"ok":true}}
+{"out":{"type":"state","session_id":"session-1","mode":"default","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2369,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted"}}
+{"in":{"type":"command","id":"c8","line":"/memory undo"}}
+{"out":{"type":"output","id":"c8","markdown":"✓ Taken back\n\n","done":false}}
+{"out":{"type":"output","id":"c8","markdown":"","done":true,"ok":true}}
+{"out":{"type":"state","session_id":"session-1","mode":"default","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2380,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted"}}
+{"in":{"type":"command","id":"c9","line":"/memory forget nothing"}}
+{"out":{"type":"output","id":"c9","markdown":"✗ Nothing is remembered under the id nothing · /memory lists what is\n\n","done":false}}
+{"out":{"type":"output","id":"c9","markdown":"","done":true,"ok":false}}
+{"in":{"type":"command","id":"c10","line":"/rules"}}
+{"out":{"type":"output","id":"c10","markdown":"","data":{"rules":[],"kind":"rules"},"done":false}}
+{"out":{"type":"output","id":"c10","markdown":"Nothing you wrote so far goes on holding for later work\n\n","done":false}}
+{"out":{"type":"output","id":"c10","markdown":"","done":true,"ok":true}}
+{"in":{"type":"command","id":"c11","line":"/permissions allow Bash(ls:*)"}}
+{"out":{"type":"output","id":"c11","markdown":"✓ Allowed Bash(ls:\\*) · saved to .meccha/settings.local.json\n\n","done":false}}
+{"out":{"type":"output","id":"c11","markdown":"","done":true,"ok":true}}
+{"in":{"type":"command","id":"c12","line":"/permissions"}}
+{"out":{"type":"output","id":"c12","markdown":"## Permissions\n\nNow: default. Asks before it edits a file or runs a command that changes something.\n\n","done":false}}
+{"out":{"type":"output","id":"c12","markdown":"### Modes\n\n","done":false}}
+{"out":{"type":"output","id":"c12","markdown":"| Mode | What it means |  |\n| --- | --- | --- |\n| default | Asks before it edits a file or runs a command that changes something | in use |\n| accept edits | Edits files in this folder without asking; commands still ask |  |\n| plan | Reads and plans; nothing is changed until you approve the plan |  |\n| bypass permissions | Never asks; only your deny rules and commands that destroy the system are refused |  |\n| don't ask | Never asks; what you have not allowed is refused |  |\n\n","done":false}}
+{"out":{"type":"output","id":"c12","markdown":"### Rules\n\n","done":false}}
+{"out":{"type":"output","id":"c12","markdown":"| Rule | What it does |\n| --- | --- |\n| Bash(ls:\\*) | Allow · settings |\n\n","done":false}}
+{"out":{"type":"output","id":"c12","markdown":"/permissions \\<mode> changes the mode, /permissions allow \\<rule> allows something in this project, /permissions remove \\<rule> takes a rule away.\n\n","done":false}}
+{"out":{"type":"output","id":"c12","markdown":"","data":{"mode":"default","modes":[{"mode":"default","name":"default","about":"Asks before it edits a file or runs a command that changes something","current":true,"actions":[{"label":"Use","line":"/permissions default"}]},{"mode":"acceptEdits","name":"accept edits","about":"Edits files in this folder without asking; commands still ask","current":false,"actions":[{"label":"Use","line":"/permissions acceptEdits"}]},{"mode":"plan","name":"plan","about":"Reads and plans; nothing is changed until you approve the plan","current":false,"actions":[{"label":"Use","line":"/permissions plan"}]},{"mode":"bypassPermissions","name":"bypass permissions","about":"Never asks; only your deny rules and commands that destroy the system are refused","current":false,"actions":[{"label":"Use","line":"/permissions bypassPermissions"}]},{"mode":"dontAsk","name":"don't ask","about":"Never asks; what you have not allowed is refused","current":false,"actions":[{"label":"Use","line":"/permissions dontAsk"}]}],"rules":[{"rule":"Bash(ls:*)","name":"Bash(ls:*)","about":"Allow · settings","from":"settings","actions":[{"label":"Remove","line":"/permissions remove Bash(ls:*)"}]}],"approved_most":[],"kind":"permissions"},"done":false}}
+{"out":{"type":"output","id":"c12","markdown":"","done":true,"ok":true}}
+{"in":{"type":"command","id":"c13","line":"/permissions remove Bash(ls:*)"}}
+{"out":{"type":"output","id":"c13","markdown":"✓ Removed allow rule Bash(ls:\\*) · for this session · edit your settings file to remove it for good\n\n","done":false}}
+{"out":{"type":"output","id":"c13","markdown":"","done":true,"ok":true}}
+{"in":{"type":"command","id":"c14","line":"/permissions acceptEdits"}}
+{"out":{"type":"output","id":"c14","markdown":"✓ Permission mode set to accept edits\n\n","done":false}}
+{"out":{"type":"output","id":"c14","markdown":"","done":true,"ok":true}}
+{"out":{"type":"state","session_id":"session-1","mode":"acceptEdits","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2380,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted"}}
+{"in":{"type":"command","id":"c15","line":"/model play-small"}}
+{"out":{"type":"output","id":"c15","markdown":"✓ Switched to play-small\n\n","done":false}}
+{"out":{"type":"output","id":"c15","markdown":"","done":true,"ok":true}}
+{"out":{"type":"state","session_id":"session-1","mode":"acceptEdits","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-small","effort":null,"context":{"used":2380,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted"}}
+{"in":{"type":"command","id":"c16","line":"/model play-large"}}
+{"out":{"type":"output","id":"c16","markdown":"✓ Switched to play-large\n\n","done":false}}
+{"out":{"type":"output","id":"c16","markdown":"","done":true,"ok":true}}
+{"out":{"type":"state","session_id":"session-1","mode":"acceptEdits","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2380,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted"}}
+{"in":{"type":"command","id":"c17","line":"/config set polish off"}}
+{"out":{"type":"output","id":"c17","markdown":"✗ There is no setting polish · /config lists them\n\n","done":false}}
+{"out":{"type":"output","id":"c17","markdown":"","done":true,"ok":false}}
+{"in":{"type":"command","id":"c18","line":"/config set no-such-setting on"}}
+{"out":{"type":"output","id":"c18","markdown":"✗ There is no setting no-such-setting · /config lists them\n\n","done":false}}
+{"out":{"type":"output","id":"c18","markdown":"","done":true,"ok":false}}
+{"in":{"type":"command","id":"c19","line":"/config polish"}}
+{"out":{"type":"output","id":"c19","markdown":"## Config\n\nYours are saved in \\/play/config/config.json. /config set \\<setting> \\<value> changes one.\n\n","done":false}}
+{"out":{"type":"output","id":"c19","markdown":"### Input\n\n","done":false}}
+{"out":{"type":"output","id":"c19","markdown":"| Setting | Value | From | What it does |\n| --- | --- | --- | --- |\n| Prompt polish | on | default | Turn what you type into a clear prompt before it is sent. What was sent is shown under your prompt |\n\n","done":false}}
+{"out":{"type":"output","id":"c19","markdown":"","data":{"settings":[{"name":"prompt-polish","label":"Prompt polish","section":"Input","value":"on","from":"default","about":"Turn what you type into a clear prompt before it is sent. What was sent is shown under your prompt","kept":"The default; a change is saved in /play/config/config.json","actions":[{"label":"on","line":"/config set prompt-polish on"},{"label":"ask me","line":"/config set prompt-polish ask-me"},{"label":"off","line":"/config set prompt-polish off"}]}],"kind":"config"},"done":false}}
+{"out":{"type":"output","id":"c19","markdown":"","done":true,"ok":true}}
+{"in":{"type":"command","id":"c20","line":"/browser private"}}
+{"out":{"type":"output","id":"c20","markdown":"✓ Private browser for this session · /config set browser-sign-ins keep-none for always\n\n","done":false}}
+{"out":{"type":"output","id":"c20","markdown":"","done":true,"ok":true}}
+{"in":{"type":"command","id":"c21","line":"/browser keep"}}
+{"out":{"type":"output","id":"c21","markdown":"✓ The browser keeps your logins · /browser forget deletes them\n\n","done":false}}
+{"out":{"type":"output","id":"c21","markdown":"","done":true,"ok":true}}
+{"in":{"type":"command","id":"c22","line":"/rename Boats"}}
+{"out":{"type":"output","id":"c22","markdown":"✓ Renamed session to Boats\n\n","done":false}}
+{"out":{"type":"output","id":"c22","markdown":"","data":{"title":"Boats","rename":"/rename ","kind":"name"},"done":false}}
+{"out":{"type":"output","id":"c22","markdown":"","done":true,"ok":true}}
+{"in":{"type":"command","id":"c23","line":"/voice settings"}}
+{"out":{"type":"state","session_id":"session-1","mode":"acceptEdits","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2380,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":"Boats","trust":"trusted"}}
+{"out":{"type":"output","id":"c23","markdown":"## Voice\n\nOff. /voice turns it on.\n\n","done":false}}
+{"out":{"type":"output","id":"c23","markdown":"- **Microphone:** System default\n- **Language:** Detect automatically\n- **When you finish:** Leave it in the prompt to review\n- **Waveform:** Moving\n\n","done":false}}
+{"out":{"type":"output","id":"c23","markdown":"/voice set microphone \\<name>, /voice set language \\<name>, /voice set send on and /voice set waveform off change them.\n\n","done":false}}
+{"out":{"type":"output","id":"c23","markdown":"","data":{"on":false,"language":null,"send":false,"waveform":true,"microphones":[{"name":"System default","current":true,"actions":[{"label":"Use","line":"/voice set microphone default"}]}],"languages":[{"name":"Detect automatically","current":true,"actions":[{"label":"Use","line":"/voice set language auto"}]},{"name":"Arabic","code":"ar","current":false,"actions":[{"label":"Use","line":"/voice set language ar"}]},{"name":"Bulgarian","code":"bg","current":false,"actions":[{"label":"Use","line":"/voice set language bg"}]},{"name":"Catalan","code":"ca","current":false,"actions":[{"label":"Use","line":"/voice set language ca"}]},{"name":"Czech","code":"cs","current":false,"actions":[{"label":"Use","line":"/voice set language cs"}]},{"name":"Danish","code":"da","current":false,"actions":[{"label":"Use","line":"/voice set language da"}]},{"name":"German","code":"de","current":false,"actions":[{"label":"Use","line":"/voice set language de"}]},{"name":"Greek","code":"el","current":false,"actions":[{"label":"Use","line":"/voice set language el"}]},{"name":"English","code":"en","current":false,"actions":[{"label":"Use","line":"/voice set language en"}]},{"name":"Spanish","code":"es","current":false,"actions":[{"label":"Use","line":"/voice set language es"}]},{"name":"Estonian","code":"et","current":false,"actions":[{"label":"Use","line":"/voice set language et"}]},{"name":"Persian","code":"fa","current":false,"actions":[{"label":"Use","line":"/voice set language fa"}]},{"name":"Finnish","code":"fi","current":false,"actions":[{"label":"Use","line":"/voice set language fi"}]},{"name":"French","code":"fr","current":false,"actions":[{"label":"Use","line":"/voice set language fr"}]},{"name":"Hebrew","code":"he","current":false,"actions":[{"label":"Use","line":"/voice set language he"}]},{"name":"Hindi","code":"hi","current":false,"actions":[{"label":"Use","line":"/voice set language hi"}]},{"name":"Croatian","code":"hr","current":false,"actions":[{"label":"Use","line":"/voice set language hr"}]},{"name":"Hungarian","code":"hu","current":false,"actions":[{"label":"Use","line":"/voice set language hu"}]},{"name":"Indonesian","code":"id","current":false,"actions":[{"label":"Use","line":"/voice set language id"}]},{"name":"Italian","code":"it","current":false,"actions":[{"label":"Use","line":"/voice set language it"}]},{"name":"Japanese","code":"ja","current":false,"actions":[{"label":"Use","line":"/voice set language ja"}]},{"name":"Korean","code":"ko","current":false,"actions":[{"label":"Use","line":"/voice set language ko"}]},{"name":"Lithuanian","code":"lt","current":false,"actions":[{"label":"Use","line":"/voice set language lt"}]},{"name":"Latvian","code":"lv","current":false,"actions":[{"label":"Use","line":"/voice set language lv"}]},{"name":"Malay","code":"ms","current":false,"actions":[{"label":"Use","line":"/voice set language ms"}]},{"name":"Dutch","code":"nl","current":false,"actions":[{"label":"Use","line":"/voice set language nl"}]},{"name":"Norwegian","code":"no","current":false,"actions":[{"label":"Use","line":"/voice set language no"}]},{"name":"Polish","code":"pl","current":false,"actions":[{"label":"Use","line":"/voice set language pl"}]},{"name":"Portuguese","code":"pt","current":false,"actions":[{"label":"Use","line":"/voice set language pt"}]},{"name":"Romanian","code":"ro","current":false,"actions":[{"label":"Use","line":"/voice set language ro"}]},{"name":"Russian","code":"ru","current":false,"actions":[{"label":"Use","line":"/voice set language ru"}]},{"name":"Slovak","code":"sk","current":false,"actions":[{"label":"Use","line":"/voice set language sk"}]},{"name":"Slovenian","code":"sl","current":false,"actions":[{"label":"Use","line":"/voice set language sl"}]},{"name":"Serbian","code":"sr","current":false,"actions":[{"label":"Use","line":"/voice set language sr"}]},{"name":"Swedish","code":"sv","current":false,"actions":[{"label":"Use","line":"/voice set language sv"}]},{"name":"Tamil","code":"ta","current":false,"actions":[{"label":"Use","line":"/voice set language ta"}]},{"name":"Thai","code":"th","current":false,"actions":[{"label":"Use","line":"/voice set language th"}]},{"name":"Turkish","code":"tr","current":false,"actions":[{"label":"Use","line":"/voice set language tr"}]},{"name":"Ukrainian","code":"uk","current":false,"actions":[{"label":"Use","line":"/voice set language uk"}]},{"name":"Urdu","code":"ur","current":false,"actions":[{"label":"Use","line":"/voice set language ur"}]},{"name":"Vietnamese","code":"vi","current":false,"actions":[{"label":"Use","line":"/voice set language vi"}]},{"name":"Chinese","code":"zh","current":false,"actions":[{"label":"Use","line":"/voice set language zh"}]}],"actions":[{"label":"Turn voice on","line":"/voice on"},{"label":"Send it when you finish","line":"/voice set send on"},{"label":"No waveform","line":"/voice set waveform off"}],"kind":"voice"},"done":false}}
+{"out":{"type":"output","id":"c23","markdown":"","done":true,"ok":true}}
+{"in":{"type":"command","id":"c24","line":"/model"}}
+{"out":{"type":"output","id":"c24","markdown":"## Models\n\nplay-large is in use. /model \\<name> takes another, also one that is not in this list.\n\n","done":false}}
+{"out":{"type":"output","id":"c24","markdown":"| Model | Context | Longest answer |  |\n| --- | --- | --- | --- |\n| play-large |  |  | in use |\n| play-small |  |  |  |\n\n","done":false}}
+{"out":{"type":"output","id":"c24","markdown":"","data":{"models":[{"id":"play-large","current":true,"actions":[{"label":"Use","line":"/model play-large"}]},{"id":"play-small","current":false,"actions":[{"label":"Use","line":"/model play-small"}]}],"current":"play-large","kind":"models"},"done":false}}
+{"out":{"type":"output","id":"c24","markdown":"","done":true,"ok":true}}
+{"in":{"type":"command","id":"p1","line":"/provider"}}
+{"out":{"type":"queue","ids":["p1"]}}
+{"out":{"type":"queue","ids":[]}}
+{"out":{"kind":"question","agent":null,"questions":[{"header":"Connect a provider","question":"Where should Meccha send prompts?","options":[{"label":"Anthropic API","description":"Claude models · needs an API key"},{"label":"OpenAI API","description":"GPT models · needs an API key"},{"label":"A server on this machine","description":"Ollama, LM Studio, llama.cpp, vLLM"},{"label":"Another server","description":"Any OpenAI- or Anthropic-compatible URL"}],"multi":false,"other":false}],"text":"Now: 127.0.0.1:1 · play-large","type":"ask","id":"a1"}}
+{"in":{"type":"answer","id":"a1","choice":"deny"}}
+{"out":{"type":"ask_closed","id":"a1","why":"answered"}}
+{"out":{"type":"output","id":"p1","markdown":"","done":true,"ok":true}}
+{"in":{"type":"show_window","id":"w1","window":77}}
+{"out":{"type":"got","id":"w1","what":"show_window","error":"Meccha has not worked in this window"}}

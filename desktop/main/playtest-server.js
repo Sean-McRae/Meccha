@@ -20,7 +20,7 @@ function readRequest(body) {
     for (const part of parts) {
       if (part.type === 'tool_result') {
         results.push(typeof part.content === 'string' ? part.content : (part.content || []).map((p) => p.text || '').join('\n'));
-      } else if (part.type === 'text' && /^\s*(-+\s*)?PLAY:|^\s*I allow th(is|ese):|^\s*Read the file word\.txt/.test(part.text || '')) {
+      } else if (part.type === 'text' && /^\s*(-+\s*|<steer>\s*)?PLAY:|^\s*I allow th(is|ese):|^\s*Read the file word\.txt/.test(part.text || '')) {
         // At the start only: the CLI quotes earlier messages in its context.
         ask = part.text;
         results = [];
@@ -35,6 +35,8 @@ function readRequest(body) {
 function sideAnswer({ whole }) {
   if (whole.includes('You only sort it')) return '{"tries":false,"targets":[],"whose":"unsaid","words":""}';
   if (whole.includes('looked up on the web')) return '{"personal":false,"own":[],"hard":false,"look":[],"made":"","time":{"said":"","minutes":0}}';
+  // Polish: this wording is clear already.
+  if (whole.includes('You translate a message into a clear')) return /<message>\\nPLAY: polish this/.test(whole) ? 'PLAY: polished words' : 'unchanged';
   return '{"ready":[],"supplies":[],"methods":[]}';
 }
 
