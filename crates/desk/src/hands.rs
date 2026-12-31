@@ -4428,7 +4428,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         let row = 40 + d.0.borrow().beat.unwrap().2;
         let r = call(&mut h, json!({"action": "click", "target": format!("Accept Request {row}")}));
-        assert!(r.error && r.text.contains("nothing was pressed") && r.text.contains("filter"), "{}", r.text);
+        assert!(r.error && r.text.contains("Nothing was pressed") && r.text.contains("filter"), "{}", r.text);
         assert!(d.0.borrow().rows.is_empty());
     }
 
