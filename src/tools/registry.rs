@@ -143,7 +143,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
     },
     ExtTool {
         name: super::mark::NAME,
-        summary: "show where something is in a picture (box, circle, arrow, number, label, a part enlarged), cover what others must not read, or save a picture seen earlier in this chat: for reports, guides and answers",
+        summary: "show in a picture for a report or guide where to press or look, wherever a reader would have to search (box, circle, arrow, number, label, inset), cover what others must not read, or save an earlier one",
         def: super::mark::tool_def,
         run: super::mark::run,
         access: super::mark::access,
