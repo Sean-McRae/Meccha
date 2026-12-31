@@ -61,11 +61,18 @@ async function voice({ js, call, get, until, shot, check, wait, project, numbers
   await shot('voice-3-small');
   await holds('!talk.speaks && talk.state === "listening"', 40000);
 
-  // While it speaks it listens to nobody, and says so; a click silences it.
+  // Over its answer the next question: it is silent, and answers that one.
   await wait(1500);
   play(question(4));
   check('it speaks once more', await holds('talk.speaks', 30000), await talk('talk'));
-  check('it says that it does not listen meanwhile', await holds('talk.deaf === "speaks" && talk.deafSays.includes("Esc")', 1500), await talk('talk'));
+  check('it listens meanwhile', await talk('!talk.deaf'), await talk('talk'));
+  const over = play(question(1));
+  check('spoken over, it is silent in the middle of the sentence', await holds('!talk.speaks && talk.upTo < 1', 6000), await talk('talk'));
+  await shot('voice-4-held');
+  await over;
+  check('what was said over its voice is a message', await until(`chat.messages.filter((x) => x.role === 'user' && /what time is it/i.test(x.text || '')).length === 2`, 15000), await get('chat.messages.map((x) => x.text)'));
+  // A click silences it as well.
+  check('and is answered', await holds('talk.speaks && talk.own.includes("four")', 30000), await talk('talk'));
   const from = Date.now();
   await js(`import('./js/talk.js').then((t) => t.tellTalk('hush')); 1`);
   check('a click silences it', await holds('!talk.speaks', 2000), await talk('talk'));
@@ -73,7 +80,7 @@ async function voice({ js, call, get, until, shot, check, wait, project, numbers
   check('and then it listens again', await holds('!talk.deaf && talk.state === "listening"', 20000), await talk('talk'));
   await call('runAction', 'talk.end');
   check('it ends, and the microphone with it', await holds('!talk.on'), await talk('talk'));
-  check('its own voice never became a message', (await get(`chat.messages.filter((x) => x.role === 'user').length`)) === 4, await get(`chat.messages.filter((x) => x.role === 'user').map((x) => x.text)`));
+  check('its own voice never became a message', (await get(`chat.messages.filter((x) => x.role === 'user').length`)) === 5, await get(`chat.messages.filter((x) => x.role === 'user').map((x) => x.text)`));
 }
 
 module.exports = { voice };

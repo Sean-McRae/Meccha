@@ -7,7 +7,7 @@ import { toSession } from './chat/engine.js';
 import { voice, cancelVoice, offerModel } from './voice.js';
 import { stopReading } from './aloud.js';
 
-const NONE = { on: false, hands: 'free', held: false, id: null, chatId: null, state: '', large: true, live: '', theirs: '', own: '', speaks: false, heard: '', question: null, notice: '', deaf: '', deafSays: '' };
+const NONE = { on: false, hands: 'free', held: false, id: null, chatId: null, state: '', large: true, live: '', theirs: '', own: '', speaks: false, upTo: 1, heard: '', question: null, notice: '', deaf: '', deafSays: '' };
 export const talk = { ...NONE };
 
 const changed = () => emit('talk', talk);
@@ -80,13 +80,14 @@ const heard = {
     if (talk.live && !talk.deaf) talk.deafSays = '';
   },
   said(event) {
-    Object.assign(talk, { theirs: String(event.text || ''), live: '', own: '', heard: '', deafSays: talk.deaf ? talk.deafSays : '' });
+    Object.assign(talk, { theirs: String(event.text || ''), live: '', own: '', upTo: 1, heard: '', deafSays: talk.deaf ? talk.deafSays : '' });
   },
   speaks(event) {
-    Object.assign(talk, { own: String(event.text || ''), speaks: true });
+    Object.assign(talk, { own: String(event.text || ''), speaks: true, upTo: 1 });
   },
-  spoken() {
-    talk.speaks = false;
+  // Not to its end: it is held there, and goes on when they wanted nothing.
+  spoken(event) {
+    Object.assign(talk, { speaks: false, upTo: event.heard < 1 ? Math.max(0, Number(event.heard) || 0) : 1 });
   },
   question(event) {
     talk.question = { ask: event.ask, say: String(event.say || ''), aloud: event.aloud === true };

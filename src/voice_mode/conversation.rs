@@ -376,7 +376,7 @@ impl Talk<'_> {
             }
         }
         let mut say = match why {
-            Some(Covered::OwnVoice) => "I listen again when I have finished. Click or press Esc to interrupt.".to_string(),
+            Some(Covered::OwnVoice) => "I cannot tell your voice from mine here, so I listen again when I have finished. Click or press Esc to interrupt.".to_string(),
             Some(Covered::Loudspeaker) => "This computer is playing something. I listen again when it is silent.".to_string(),
             None => String::new(),
         };
@@ -896,7 +896,7 @@ impl Talk<'_> {
             "muted"
         } else if self.opening && !closed && self.sounds.is_none() {
             "preparing"
-        } else if !self.live.is_empty() || (self.speech && self.sounds.is_none()) {
+        } else if !self.live.is_empty() || ((self.speech || self.cuts_in) && self.sounds.is_none()) {
             "hearing"
         } else if self.sounds.is_some() {
             "speaking"

@@ -21,6 +21,13 @@ const STATES = { preparing: 'One moment', listening: 'Listening', hearing: 'List
 const stateWords = () => (talk.hands === 'key' && talk.state === 'muted' ? 'Hold Space and speak' : talk.deaf === 'plays' && talk.state === 'listening' ? 'Not listening' : STATES[talk.state] || 'Voice mode');
 /** The same where there is no room for more. */
 const signWords = () => (talk.deaf && talk.state === 'speaking' ? 'Speaking, not listening' : stateWords());
+/** While it speaks they can cut in, unless it says that it does not listen. */
+const cutsIn = () => talk.state === 'speaking' && talk.hands === 'free' && !talk.deaf;
+/** Its sentence as far as it was said, and the rest. */
+const said = () => {
+  const at = talk.upTo < 1 ? talk.own.lastIndexOf(' ', Math.round(talk.own.length * talk.upTo)) : talk.own.length;
+  return [talk.own.slice(0, Math.max(0, at)), talk.own.slice(Math.max(0, at))];
+};
 const FOX = { preparing: 'listen', listening: 'listen', hearing: 'hear', thinking: 'think', speaking: 'speak', muted: 'muted' };
 
 async function begin() {
@@ -166,7 +173,7 @@ function build() {
   const fox = h('button.talk-fox', { type: 'button', onclick: () => tellTalk('hush') });
   const status = h('p.talk-state', { role: 'status' });
   const theirs = h('p.talk-theirs.selectable', { dir: 'auto' });
-  const own = h('p.talk-own.selectable', { dir: 'auto' });
+  const own = h('p.talk-own.selectable', { dir: 'auto' }, h('span'), h('span.talk-unsaid'));
   const work = h('p.talk-doing.truncate', { dir: 'auto' });
   const ask = h('div.talk-ask.hidden', { role: 'group', 'aria-label': 'A question to you' });
   const notice = h('p.talk-notice', { role: 'status' });
@@ -253,9 +260,14 @@ export function installTalk() {
     set(ui.theirs, talk.live || talk.theirs);
     ui.theirs.classList.toggle('live', !!talk.live);
     // A question stands in its own frame, once.
-    set(ui.own, talk.live || talk.question ? '' : talk.own);
+    const [first, rest] = talk.live || talk.question ? ['', ''] : said();
+    set(ui.own.firstChild, first);
+    set(ui.own.lastChild, rest);
+    ui.own.classList.toggle('hidden', !first && !rest);
     set(ui.work, work);
-    set(ui.notice, talk.deafSays || talk.heard || talk.notice);
+    const hint = !talk.deafSays && !talk.heard && !talk.notice && cutsIn();
+    set(ui.notice, hint ? 'Just speak to interrupt' : talk.deafSays || talk.heard || talk.notice);
+    ui.notice.classList.toggle('hint', hint);
     ui.mute.draw();
     ui.halt.classList.toggle('hidden', !reply());
     const quiet = talk.speaks;
