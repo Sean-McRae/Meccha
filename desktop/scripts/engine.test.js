@@ -56,6 +56,21 @@ beforeEach(async () => {
   for (const list of [calls, saves]) list.length = 0;
 });
 
+test('the first content of the box is told to a session that runs, the letters after it are not', async () => {
+  const { store, engine } = await parts;
+  engine.startAhead(true);
+  engine.startAhead();
+  assert.deepStrictEqual(asked('liveAhead').map((p) => [p.chat, p.cwd, p.first]), [[null, '/a', true]]);
+  const chat = store.createChat();
+  await engine.send('secret words', { chatId: chat.id });
+  calls.length = 0;
+  engine.startAhead();
+  assert.strictEqual(asked('liveAhead').length, 0);
+  engine.startAhead(true);
+  assert.deepStrictEqual(asked('liveAhead').map((p) => [p.chat, p.first]), [[chat.id, true]]);
+  assert.deepStrictEqual(Object.keys(asked('liveAhead')[0]).sort(), ['chat', 'cwd', 'effort', 'first', 'mode', 'model', 'sessionId']);
+});
+
 test('two chats answer at the same time without mixing', async () => {
   const { store, engine } = await parts;
   const one = store.createChat();

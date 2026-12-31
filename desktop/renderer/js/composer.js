@@ -121,9 +121,11 @@ function show() {
   files.set(draft.files);
   toEnd();
   redraw();
+  if (hasContent()) engine.startAhead(); // another one was started for another draft
 }
 
 const hasContent = () => !!input.value.trim() || files.list().length > 0;
+const begun = new Set(); // the drafts whose beginning was told
 const runningHere = () => engine.isRunning((currentChat() || {}).id);
 /** A reply is being written; not only a command that runs. */
 const replying = () => runningHere() && ((currentChat() || {}).messages || []).some((m) => m.role === 'assistant' && !m.done);
@@ -340,6 +342,12 @@ export function installComposer() {
   };
 
   redraw = () => {
+    // Everything that fills or empties the box ends here, whoever wrote.
+    if (!hasContent()) begun.delete(key);
+    else if (!begun.has(key)) {
+      begun.add(key);
+      engine.startAhead(true);
+    }
     buttons.draw();
     drawLine();
     editor.draw(key, { quiet: voice.active });
@@ -369,7 +377,7 @@ export function installComposer() {
       marking = false;
     }
     writeDraft(key, { text: input.value });
-    if (input.value.trim()) engine.startAhead();
+    if (input.value.trim() && begun.has(key)) engine.startAhead(); // the beginning is told below
     if (voice.tone === 'info') voice.tone = ''; // the hint has done its work
     redraw();
     if (!voice.active) mention.update();

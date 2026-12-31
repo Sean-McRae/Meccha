@@ -112,18 +112,43 @@ async function open(opts) {
 const AHEAD = 'the next one';
 const sameStart = (a, b) => ['cwd', 'sessionId', 'mode', 'model', 'effort'].every((name) => (a[name] || null) === (b[name] || null));
 
+/** The person begins to write (`typing` in docs/LIVE.md). What they write is not told. */
+const typing = (s) => s && s.full && !s.closing && write(s, { type: 'typing' });
+
+let latest = null; // the start ahead that was asked for last
+
+/** `first`: the empty message box got its first content. */
 async function ahead(opts) {
-  if (running(opts.chat) || opening.has(opts.chat)) return { ok: true };
+  // By the same way as a message, so that it stays behind one that was sent before.
+  const own = opening.has(opts.chat) ? (await open(opts)).session : running(opts.chat);
+  if (own) {
+    if (opts.first) typing(own);
+    return { ok: true };
+  }
+  const mine = {};
+  latest = mine;
+  mine.done = startAhead(opts, () => latest !== mine);
+  return mine.done;
+}
+
+/** Someone who looks through their drafts asks for many: only the last one is started. */
+async function startAhead(opts, late) {
   if (opening.has(AHEAD)) await opening.get(AHEAD);
+  if (late()) return latest.done;
   const now = sessions.get(AHEAD);
-  if (now && !now.closing && !now.stale && now.connection === provider.connection() && sameStart(now.opts, opts)) return { ok: true };
+  if (now && !now.closing && !now.stale && now.connection === provider.connection() && sameStart(now.opts, opts)) {
+    if (opts.first) typing(now);
+    return { ok: true };
+  }
   if (now && now.dictation && !now.closing) return { ok: true }; // the person is speaking to it
   if (now) await close(now, 'idle');
   // One process per message has nothing to start before there is one.
-  if (opening.has(AHEAD) || !(await program()).full) return { ok: true };
+  const { full } = await program();
+  if (late()) return latest.done;
+  if (!full) return { ok: true };
   const starting = begin(AHEAD, opts, { quiet: true }).finally(() => opening.delete(AHEAD));
   opening.set(AHEAD, starting);
-  await starting;
+  typing((await starting).session);
   return { ok: true };
 }
 
