@@ -128,6 +128,29 @@ test('questions: every one answered, from the options or in own words', async ()
   assert.strictEqual(result, 'Which boat?: The old one\nWhen?: Mon, Tue');
 });
 
+test('a question may be closed without an answer', async () => {
+  script = ({ results }) => (results.length ? [{ text: results[0] }] : [{ tool: 'AskUserQuestion', input: { questions: [{ question: 'Which?', options: [{ label: 'Red' }], other: false }] } }]);
+  const { run } = await say('dismiss', 'go');
+  const { id } = await until(() => events('dismiss', 'ask')[0]);
+  assert.match((await ask('live:answer', { chat: 'dismiss', run, id, answers: [{ labels: [], other: 'Mine' }] })).error, /not offered/);
+  assert.ok((await ask('live:answer', { chat: 'dismiss', run, id, choice: 'deny' })).ok);
+  await until(() => events('dismiss', 'result').length);
+});
+
+test('after a stop messages wait, and do not keep the session busy', async () => {
+  script = ({ ask: words }) => (words === 'go' ? [{ text: 'word '.repeat(200), pace: 30 }] : [{ text: words }]);
+  await say('held', 'go');
+  await until(() => events('held', 'stream_event').length);
+  await say('held', 'later', { when: 'next' });
+  await until(() => events('held', 'queue').length);
+  await ask('live:interrupt', { chat: 'held' });
+  await until(() => events('held', 'result').length);
+  await wait(150);
+  assert.strictEqual(events('held', 'turn').length, 1);
+  live.closeIdle(Date.now() + 60 * 60000);
+  assert.strictEqual((await until(() => closed('held')[0])).why, 'idle');
+});
+
 test('a message goes into the running reply, another waits, one is taken back', async () => {
   script = ({ ask: words, results }) => (words === 'start' && !results.length ? [{ tool: 'Bash', input: { command: 'node -e "setTimeout(()=>{},700)"' } }] : [{ text: `Said: ${words}` }]);
   await say('steer', 'start', { mode: 'bypassPermissions' });
@@ -183,6 +206,8 @@ test('commands print, run in the shell, and say when they need a terminal', asyn
   assert.strictEqual(of('c3')[0].needs_terminal, true);
   const list = await ask('live:get', { chat: 'commands', what: 'commands' });
   assert.ok(list.ok && list.data.some((c) => c.name === 'memory'));
+  await ask('live:open', { chat: 'gets', cwd: dir });
+  assert.match((await ask('live:get', { chat: 'gets', what: 'agent', agent: 'nobody' })).error, /no agent/);
   assert.ok(!(await ask('live:get', { chat: 'commands', what: 'secrets' })).ok);
 });
 
@@ -201,6 +226,11 @@ test('mode, model and effort change in a running session', async () => {
   await ask('live:set', { chat: 'set', mode: 'root', model: null });
   const back = await until(() => events('set', 'state').filter((e) => e.model === 'play-large' && e.effort === 'high').pop());
   assert.strictEqual(back.mode, 'plan');
+  // The default effort again: a session cannot be told, so it starts anew.
+  await ask('live:set', { chat: 'set', effort: null });
+  assert.strictEqual((await until(() => closed('set')[0])).why, 'idle');
+  await ask('live:open', { chat: 'set', cwd: dir, mode: 'plan', effort: null });
+  await until(() => events('set', 'state').pop().effort === null);
 });
 
 test('an idle session is closed and resumed; one that has something to do is not', async () => {

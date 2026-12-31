@@ -17,7 +17,7 @@ const turns = new Map();
 // closed: the last one that ended, errors, gone: messages taken back }
 const lives = new Map();
 const lifeOf = (chatId) => {
-  if (!lives.has(chatId)) lives.set(chatId, { chat: null, sent: {}, reset: new Set(), runs: new Map(), closed: null, errors: [], gone: new Map(), title: null, missing: null });
+  if (!lives.has(chatId)) lives.set(chatId, { chat: null, sent: {}, reset: new Set(), session: null, first: true, check: null, runs: new Map(), closed: null, errors: [], gone: new Map(), title: null, missing: null });
   return lives.get(chatId);
 };
 
@@ -371,11 +371,15 @@ export function toolBlock(block, status) {
 
 const LIVE_LINES = {
   ready(chat, event) {
-    if (event.session_id) chat.sessionId = event.session_id;
+    const life = lifeOf(chat.id);
+    life.first = true;
+    life.session = event.session_id || null;
     chat.live = { ...chat.live, status: 'ready', full: event.protocol !== 0 };
     emit('live', chat.id);
   },
   turn(chat, event) {
+    // Before anything was said there is nothing to go on with.
+    chat.sessionId = lifeOf(chat.id).session || chat.sessionId;
     const now = turns.get(chat.id);
     if (now && !now.begun && (now.id === event.id || !now.msg.blocks.length)) {
       // The second: Meccha had just begun by itself, and takes the message into that.
@@ -411,6 +415,7 @@ const LIVE_LINES = {
   state: takeState,
   ask(chat, event) {
     const { type, tool_use_id: toolUseId = null, ...rest } = event;
+    for (const name of Object.keys(rest)) if (rest[name] === null && name !== 'always' && name !== 'agent') delete rest[name];
     const ask = { agent: null, tool: '', input: {}, title: '', warnings: [], said: '', reason: '', always: null, text: '', questions: [], ...rest, id: String(event.id), run: chat.run, toolUseId, at: Date.now(), answering: false };
     chat.asks = [...chat.asks.filter((a) => a.id !== ask.id), ask];
     if (currentChat() !== chat) chat.unread = true;
@@ -477,7 +482,8 @@ const toolOf = (chat, id) => {
 /** A helper as the window keeps it. Lines about it may leave out what was said before. */
 function agentOf(from, before = {}) {
   const pick = (...names) => names.map((n) => from[n]).find((v) => v !== undefined && v !== null);
-  const over = from.running === undefined ? /^(done|completed|ended|failed|stopped|cancell?ed)$/i.test(from.status || from.state || '') : !from.running;
+  const now = from.status || from.state || '';
+  const over = from.running === undefined ? !!now && !/^(running|queued|pending|starting|waiting)$/i.test(now) : !from.running;
   return {
     id: from.id,
     parentId: pick('parent_id', 'parentId') ?? before.parentId ?? null,
@@ -485,22 +491,31 @@ function agentOf(from, before = {}) {
     type: pick('agent_type', 'subagent_type') ?? (from.type === 'agent' ? undefined : from.type) ?? before.type ?? '',
     description: pick('description') ?? before.description ?? '',
     model: pick('model') ?? before.model ?? null,
-    doing: over ? '' : (pick('doing', 'activity', 'now') ?? before.doing ?? ''),
+    doing: over ? '' : (from.now !== undefined ? [from.name, from.now].filter(Boolean).join(' ') || (from.what === 'thinking' ? 'Thinking' : '') : pick('doing', 'activity') ?? before.doing ?? ''),
     tokens: pick('tokens') ?? before.tokens ?? 0,
     summary: pick('summary') ?? before.summary ?? '',
     durationMs: pick('duration_ms', 'durationMs') ?? before.durationMs ?? null,
     running: !over,
-    startedAt: before.startedAt || Date.now(),
+    startedAt: before.startedAt || Date.parse(from.started_at) || Date.now(),
   };
 }
 
 function takeState(chat, event) {
   const { live } = chat;
   const life = lifeOf(chat.id);
+  if (event.session_id && event.session_id !== life.session) {
+    // /clear or /resume: another session, empty perhaps until something is said in it.
+    if (life.session) chat.sessionId = turns.has(chat.id) ? event.session_id : null;
+    life.session = event.session_id;
+  }
   const has = (name) => event[name] !== undefined;
   // Only a change of the session's own: an older line may cross what the person just chose.
   const own = {};
-  for (const name of ['mode', 'model', 'effort']) if (has(name) && live[name] !== null && event[name] !== live[name] && event[name] !== life.sent[name] && !life.reset.delete(name)) own[name] = event[name];
+  // What the first line says is what it was started with, except that a mode may not be possible here.
+  const names = life.first ? [] : ['mode', 'model', 'effort'];
+  if (life.first && life.sent.mode && has('mode') && event.mode !== life.sent.mode) own.mode = event.mode;
+  life.first = false;
+  for (const name of names) if (has(name) && live[name] !== null && event[name] !== live[name] && event[name] !== life.sent[name] && !life.reset.delete(name)) own[name] = event[name];
   for (const name of ['mode', 'modes', 'model', 'effort', 'context', 'todos', 'mission', 'trust']) if (has(name)) live[name] = event[name] ?? noLive()[name];
   if (Array.isArray(event.tasks)) live.tasks = event.tasks.map((t) => ({ ...t, tail: Array.isArray(t.tail) ? t.tail : String(t.tail || '').split('\n').filter(Boolean) }));
   if (Array.isArray(event.agents)) {
@@ -551,7 +566,7 @@ function handleAll({ chat: chatId, run, events }) {
 function handle(chat, event) {
   let ctx = turns.get(chat.id);
   if (!ctx) {
-    if (event.session_id && event.type === 'system' && event.subtype === 'init') chat.sessionId = event.session_id;
+    if (event.type === 'system' && event.subtype === 'status' && event.status === 'notice') addNote(chat, event.message);
     if (event.type !== 'assistant' && event.type !== 'stream_event') return;
     ctx = beginTurn(chat, null);
   }
@@ -594,7 +609,7 @@ function handle(chat, event) {
 function endTurn(chat, ctx, event) {
   const { msg } = ctx;
   takeResult(msg, event);
-  if (event.session_id) chat.sessionId = event.session_id;
+  chat.sessionId = event.session_id || lifeOf(chat.id).session || chat.sessionId;
   if (event.subtype === 'interrupted') ctx.stopping = true;
   finish(chat.id);
 }
@@ -637,6 +652,7 @@ function handleSystem(ctx, chat, msg, event) {
     msg.status = `${why.title === 'The reply ended early' ? 'The model server is not answering' : why.title}. Trying again (${event.attempt || 1}${event.max_retries ? ` of ${event.max_retries}` : ''})`;
   } else if (event.subtype === 'status') {
     if (event.status === 'compacting') msg.status = 'Making room: summarizing the chat so far';
+    else if (event.status === 'notice') addNote(chat, event.message);
     else if (event.message) msg.status = String(event.message);
   } else if (event.subtype === 'compact_boundary') {
     msg.status = '';
@@ -720,6 +736,16 @@ function pushSettings() {
   Object.assign(sent, changes);
   for (const name of Object.keys(changes)) if (changes[name] === null) reset.add(name);
   call('liveSet', { chat: chat.id, ...changes });
+  // The mode is what the session says it is: a sandbox may be missing here.
+  if (!changes.mode) return;
+  const life = lifeOf(chat.id);
+  clearTimeout(life.check);
+  life.check = setTimeout(() => {
+    const { mode, status } = chat.live;
+    if (status !== 'ready' || !mode || mode === life.sent.mode) return;
+    life.sent.mode = mode;
+    takeSettings(chat, { mode });
+  }, 1500);
 }
 
 // What the CLI writes for a terminal and the window shows in its own way.
@@ -738,13 +764,17 @@ function note({ chat: chatId, line: raw }) {
     lifeOf(chatId).errors.push(line.slice(1).trim()); // becomes the failure if the process ends
     return;
   }
-  const ctx = turns.get(chatId);
-  if (!ctx) return;
-  const { notes } = ctx.msg;
-  if (notes.includes(line)) return;
-  notes.push(line);
-  if (notes.length > 6) notes.splice(0, notes.length - 6);
-  emit('message', { chatId, msg: ctx.msg });
+  if (turns.has(chatId)) addNote(chat, line);
+}
+
+/** Something worth a line, under the reply that runs or the last one. */
+function addNote(chat, text) {
+  const line = String(text || '').trim();
+  const msg = chat.messages.findLast((m) => m.role === 'assistant');
+  if (!msg || !line || msg.notes.includes(line)) return;
+  msg.notes.push(line);
+  if (msg.notes.length > 6) msg.notes.splice(0, msg.notes.length - 6);
+  emit('message', { chatId: chat.id, msg });
 }
 
 export function installEngine() {

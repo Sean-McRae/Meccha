@@ -90,13 +90,14 @@ const trusted = () => !fs.existsSync(path.join(options.cwd, '.meccha')) || Objec
 
 const stateNow = () => ({
   type: 'state',
+  session_id: session,
   mode: options.mode,
   modes: ['default', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions'],
   model: options.model,
   effort: options.effort,
   context: { used: 1200 + JSON.stringify(messages).length, window: 200000 },
   tasks: [...tasks.values()].map(({ proc, ...t }) => t),
-  agents: [...agents.values()].map(({ transcript, ...a }) => a),
+  agents: [...agents.values()].map(({ id, parent_id, agent_type, description, model, status, started_at }) => ({ id, parent_id, agent_type, description, model, status, started_at, tool_calls: 0 })),
   title: options.title || null,
   trust: trusted() ? 'trusted' : 'restricted',
   ...more,
@@ -205,19 +206,19 @@ const TOOLS = {
     return out;
   },
   async Agent(input, id) {
-    const agent = { id: `${session}-sub-${agents.size + 1}`, parent_id: null, agent_type: input.subagent_type || 'general-purpose', description: input.description, model: options.model, running: true };
+    const agent = { id: `${session}-sub-${agents.size + 1}`, parent_id: null, agent_type: input.subagent_type || 'general-purpose', description: input.description, model: options.model, status: 'running', started_at: new Date().toISOString() };
     agents.set(agent.id, agent);
-    const tell = (kind, fields = {}) => say({ type: 'agent', kind, tool_use_id: id, ...agent, ...fields });
+    const tell = (kind, fields = {}) => say({ type: 'agent', id: agent.id, parent_id: null, kind, agent_type: agent.agent_type, ...fields });
     const started = Date.now();
-    tell('start');
+    tell('start', { description: agent.description, model: agent.model });
     say({ type: 'system', subtype: 'subagent_state', agent_id: agent.id, state: 'running', session_id: session });
     const steps = await model({ ask: input.prompt, results: [] });
-    tell('activity', { doing: 'Writing its report', tokens: 1240 });
+    tell('activity', { what: 'tool_start', name: 'Read', now: 'notes.txt', is_error: false });
+    tell('activity', { tokens: 1240 });
     const text = steps.map((s) => s.text || '').join('');
     for (let i = 0; i < 10 && !turn.stopped; i += 1) await wait(60);
-    Object.assign(agent, { running: false, tokens: 1240, summary: text.slice(0, 120), duration_ms: Date.now() - started });
-    agent.transcript = [{ role: 'user', content: [{ type: 'text', text: input.prompt }] }, { role: 'assistant', content: [{ type: 'text', text }] }];
-    tell('end', { transcript: undefined });
+    Object.assign(agent, { status: 'done', duration_ms: Date.now() - started, prompt: input.prompt, report: text, entries: [{ kind: 'text', text }] });
+    tell('end', { description: agent.description, status: 'done', summary: text.slice(0, 120), duration_ms: agent.duration_ms, turns: 1, tool_calls: 0 });
     state();
     return `${text}\n\n[agent_id: ${agent.id}]`;
   },
@@ -368,18 +369,23 @@ async function run(message) {
   turn = null;
   say(outcome);
   state();
-  if (waiting.length) {
+  held = outcome.subtype === 'interrupted';
+  if (waiting.length && !held) {
     const next = waiting.shift();
     tellQueue();
     run(next);
   }
 }
 
+let held = false; // after a stop messages wait until the person writes again
+
 function take(message) {
-  if (turn) {
-    waiting.push(message);
-    tellQueue();
-  } else run(message);
+  held = false;
+  waiting.push(message);
+  if (turn) return tellQueue();
+  const next = waiting.shift();
+  if (next !== message) tellQueue();
+  return run(next);
 }
 
 // ── Commands ───────────────────────────────────────────────────────────────
@@ -459,13 +465,13 @@ function hear(line) {
     for (const name of ['mode', 'model', 'effort']) if (msg[name] !== undefined) options[name] = msg[name];
     say(stateNow());
   } else if (msg.type === 'get') {
-    const data = {
+    const value = {
       commands: () => COMMANDS,
       state: () => stateNow(),
       models: () => [{ id: 'play-large' }, { id: 'play-small' }],
-      agent: () => ({ id: msg.agent_id, messages: (agents.get(msg.agent_id) || {}).transcript || [] }),
+      agent: () => agents.get(msg.agent_id),
     }[msg.what];
-    say({ type: 'got', id: msg.id, what: msg.what, data: data ? data() : null });
+    say({ type: 'got', id: msg.id, what: msg.what, ...(value && value() ? { value: value() } : { error: `there is no ${msg.what} ${msg.agent_id || ''}`.trim() }) });
   } else if (msg.type === 'stop') {
     const task = tasks.get(msg.task_id);
     if (task) {

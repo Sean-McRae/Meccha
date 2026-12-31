@@ -12,6 +12,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 
+const { app } = require('electron');
 const cli = require('./cli.js');
 const provider = require('./provider.js');
 const { handle, send, text, errorText } = require('./ipc.js');
@@ -215,6 +216,7 @@ function heard(s, event) {
   if (event.type === 'turn') s.turn = true;
   else if (event.type === 'result') {
     s.turn = false;
+    s.held = event.subtype === 'interrupted';
     clearTimeout(s.stopTimer);
   }
   else if (event.type === 'ask') s.asks.set(String(event.id), event);
@@ -307,10 +309,10 @@ process.on('exit', () => {
   for (const { proc } of sessions.values()) if (proc) killTree(proc);
 });
 
-/** Something is being done, by a turn, a command or in the background. */
+/** Something is being done, by a turn, a command or in the background. After a stop, messages wait for the person. */
 function working(s) {
   const runs = (list) => Array.isArray(list) && list.some((t) => t && (t.running === true || /^(running|queued|starting|waiting)$/i.test(t.status || t.state || '')));
-  return s.turn || s.commands.size > 0 || s.queue.length > 0 || runs(s.state.tasks) || runs(s.state.agents);
+  return s.turn || s.commands.size > 0 || (s.queue.length > 0 && !s.held) || runs(s.state.tasks) || runs(s.state.agents);
 }
 
 /** Long idle ones go. A mission goes on by itself, and a question waits for the person. */
@@ -423,6 +425,7 @@ async function sendMessage(opts) {
   if (!s.full) once(s, { id, text: words, files });
   else {
     s.turn = true; // it will be: nothing may close it in between
+    s.held = false;
     write(s, { type: 'user', id, text: words, files, when: opts.when === 'next' ? 'next' : 'now' });
   }
   return outcome(opened);
@@ -466,7 +469,8 @@ function answer({ chat, run, id, choice, note, answers }) {
   const ask = s && s.run === run && typeof id === 'string' && s.asks.get(id);
   if (!ask) return { error: 'This question is no longer open.' };
   const line = { type: 'answer', id };
-  if (ask.kind === 'question') {
+  const turnedDown = ask.kind === 'question' && (choice === 'deny' || choice === 'stop'); // closed without an answer
+  if (ask.kind === 'question' && !turnedDown) {
     const questions = Array.isArray(ask.questions) ? ask.questions : [];
     if (!Array.isArray(answers) || answers.length !== questions.length) return { error: 'Answer every question.' };
     line.answers = [];
@@ -475,6 +479,7 @@ function answer({ chat, run, id, choice, note, answers }) {
       const given = answers[i] || {};
       const labels = (Array.isArray(given.labels) ? given.labels : []).filter((l) => offered.has(l));
       const other = typeof given.other === 'string' ? given.other.trim() : '';
+      if (other && q.other === false) return { error: 'This answer was not offered.' };
       if (!labels.length && !other) return { error: 'Answer every question.' };
       if (!q.multi && labels.length > 1) return { error: 'Choose one answer.' };
       line.answers.push({ labels, ...(other ? { other } : {}) });
@@ -496,12 +501,15 @@ function set({ chat, mode, model, effort }) {
   if (cli.MODES.has(mode)) line.mode = mode;
   if (typeof model === 'string' && model.trim()) line.model = model.trim();
   if (model === null) line.model = provider.resolve().model || 'default';
-  if (cli.EFFORTS.has(effort) || effort === null) line.effort = effort;
+  if (cli.EFFORTS.has(effort)) line.effort = effort;
+  // The default is what it starts with: anew, once it has nothing to do.
+  if (effort === null && s.full && s.opts.effort) s.stale = true;
   // For the next start too.
   if (line.mode) s.opts.mode = line.mode;
   if (model === null || line.model) s.opts.model = model;
-  if ('effort' in line) s.opts.effort = effort;
+  if (effort === null || line.effort) s.opts.effort = effort;
   if (Object.keys(line).length > 1 && s.full) write(s, line);
+  if (s.stale && !working(s) && !s.asks.size) close(s, 'idle');
   return { ok: true };
 }
 
@@ -533,8 +541,8 @@ async function get({ chat, cwd, what, agent }) {
   });
   s.gets.delete(id);
   if (own) close(s, 'idle');
-  if (!event) return { ok: false, error: 'Meccha gave no answer.' };
-  const result = { ok: true, data: event.data === undefined ? event[what] : event.data };
+  if (!event || event.error) return { ok: false, error: event ? text(event.error, 1000) : 'Meccha gave no answer.' };
+  const result = { ok: true, data: event.value };
   if (own) lists.set(cwd, { at: Date.now(), answer: result });
   return result;
 }
@@ -583,7 +591,14 @@ async function settled(ms = timing.grace) {
   for (const { proc } of sessions.values()) if (proc) killTree(proc);
 }
 
+/** For the away rules: whether the person is at the window. */
+function presence(focused) {
+  for (const s of sessions.values()) if (s.full && !s.closing && !s.quiet) s.proc.stdin.write(`${JSON.stringify({ type: 'presence', focused })}\n`);
+}
+
 function installChat() {
+  app.on('browser-window-focus', () => presence(true));
+  app.on('browser-window-blur', () => presence(false));
   handle('live:open', async (opts) => outcome(await open(opts)));
   handle('live:send', sendMessage);
   handle('live:command', runCommand);
