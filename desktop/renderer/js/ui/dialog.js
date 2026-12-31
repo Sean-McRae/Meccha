@@ -1,5 +1,10 @@
 // Dialogs in the window's own style.
 import { h } from './dom.js';
+import { closeMenu } from './menu.js';
+import { liveRegion } from './say.js';
+import { hostToasts } from './toast.js';
+
+let count = 0;
 
 /**
  * openDialog({ title, body, className, actions, onClose }) → the <dialog>.
@@ -8,6 +13,8 @@ import { h } from './dom.js';
  * returning false keeps the dialog open. Closing gives onClose(value).
  */
 export function openDialog({ title, body, className = '', actions = [], onClose, label } = {}) {
+  // First, so that the focus is back on the menu's button when it is noted here.
+  closeMenu();
   const el = h('dialog.dialog', { class: className, 'aria-label': label || title || null });
   const returnFocus = document.activeElement;
   let result;
@@ -17,7 +24,9 @@ export function openDialog({ title, body, className = '', actions = [], onClose,
   };
   if (title) el.append(h('div.dialog-head', h('h2', title)));
   if (body != null) {
-    const paragraphs = [body].flat().map((part) => (typeof part === 'string' ? h('p.selectable', part) : part));
+    const paragraphs = [body].flat().map((part) => (typeof part === 'string' ? h('p.selectable', { id: `dialog-text-${(count += 1)}` }, part) : part));
+    const words = paragraphs.filter((p, i) => typeof [body].flat()[i] === 'string').map((p) => p.id);
+    if (words.length) el.setAttribute('aria-describedby', words.join(' '));
     el.append(h('div.dialog-body', paragraphs));
   }
   if (actions.length) {
@@ -42,7 +51,9 @@ export function openDialog({ title, body, className = '', actions = [], onClose,
       )
     );
   }
+  el.append(liveRegion());
   el.addEventListener('close', () => {
+    hostToasts();
     el.remove();
     if (returnFocus && document.contains(returnFocus) && returnFocus.focus) returnFocus.focus();
     if (onClose) onClose(result);
@@ -58,6 +69,7 @@ export function openDialog({ title, body, className = '', actions = [], onClose,
   });
   document.body.append(el);
   el.showModal();
+  hostToasts();
   el.closeWith = close;
   return el;
 }

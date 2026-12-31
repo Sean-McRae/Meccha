@@ -85,7 +85,7 @@ dialog.first-run[open] {
 }
 
 .first-screen h1:focus-visible {
-  outline: none;
+  outline-color: transparent;
 }
 
 .first-head {

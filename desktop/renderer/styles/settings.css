@@ -1139,3 +1139,9 @@ dialog:is(.settings, .first-run) > .menu {
   gap: var(--s1);
   margin: var(--s2) 0 var(--s6) -9px;
 }
+
+/* Over the corner of a full dialog a message would lie on its close button. */
+.settings > #toasts {
+  top: auto;
+  bottom: 16px;
+}

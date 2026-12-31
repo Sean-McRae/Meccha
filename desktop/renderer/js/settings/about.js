@@ -4,6 +4,7 @@ import { foxMark } from '../brand.js';
 import { readProvider } from '../provider-form.js';
 import { h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
+import { say } from '../ui/say.js';
 import { section, row, flash, details } from './kit.js';
 import { diagnostics } from './diagnostics.js';
 
@@ -51,7 +52,7 @@ export default {
     { id: 'licences', label: 'Licences', words: 'license open source apache' },
   ],
   build(ctx) {
-    const line = h('div.update-line', { dataset: { setting: 'update' }, 'aria-live': 'polite' });
+    const line = h('div.update-line', { dataset: { setting: 'update' } });
     const versions = h('p.about-versions.selectable');
     let drawn = '';
     let fill = null;
@@ -61,10 +62,13 @@ export default {
       const view = updateView(update, appInfo.appVersion);
       if (update.status === 'downloading' && drawn === 'downloading') {
         percent.textContent = `${view.percent}%`;
+        fill.parentElement.setAttribute('aria-valuenow', view.percent);
         fill.style.transform = `scaleX(${view.percent / 100})`;
         return;
       }
       const hadFocus = line.contains(document.activeElement);
+      // Each state is said once; the percent only stands there to be read.
+      if (drawn && drawn !== update.status) say([view.title, view.text].filter(Boolean).join(' '));
       drawn = update.status;
       const mark = icon(view.icon, 18);
       if (view.spin) mark.classList.add('spin');
@@ -76,7 +80,7 @@ export default {
       }
       clear(line).append(
         h('div.state-line', { class: view.tone || '' }, mark,
-          h('div.grow', h('strong', view.title), view.text ? h('p', view.text) : null, fill ? h('div.progress', fill) : null, view.error ? details(view.error) : null),
+          h('div.grow', h('strong', view.title), view.text ? h('p', view.text) : null, fill ? h('div.progress', { role: 'progressbar', 'aria-label': view.title, 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': view.percent }, fill) : null, view.error ? details(view.error) : null),
           fill ? percent : null,
           action)
       );
