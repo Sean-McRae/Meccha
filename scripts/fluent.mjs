@@ -249,7 +249,7 @@ const fits = (task, name) => (SERVERS[task.right] ? name.startsWith('mcp__') && 
 const attentive = (task, at) => (body, state) => {
   const list = typeof body.system === 'string' ? body.system : (body.system ?? []).map((b) => b.text).join('\n');
   if (!body.tools?.length) {
-    const offered = task.kind !== 'none' && list.split('The installed skills:\n')[1]?.includes(task.right);
+    const offered = task.kind !== 'none' && list.split(/The installed skills:\n|What is ready:\n/)[1]?.includes(task.right);
     if (/"skills"/.test(list) || /"skills\\?"/.test(JSON.stringify(body.messages.at(-1)))) return JSON.stringify({ ...NOTHING, skills: offered ? [{ skill: task.right, for: 'all of it' }] : [] });
     return JSON.stringify(NOTHING);
   }

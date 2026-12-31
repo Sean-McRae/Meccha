@@ -162,7 +162,7 @@ proposal, `inbox/skills/<name>/SKILL.md` with `derived_from:` the evidence
 ids and the session's trust; `/memory adopt <name>` (the user) or `Memory
 action=adopt_skill` (the main agent, trusted proposals only) moves it to
 `.meccha/skills/`. Each Skill call is a `skill` episode; a learned skill
-unused for `memory.skillDormantSessions` (10) sessions leaves the prompt's
+unused for `memory.skillDormantSessions` (10) sessions is only named with a few words in the prompt's
 skill list (the Skill tool still loads it).
 
 Subagent briefs: a fresh subagent's first message is the parent's brief
