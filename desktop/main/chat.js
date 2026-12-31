@@ -55,13 +55,13 @@ async function program() {
 }
 
 /** What every way of starting takes. */
-function commonArgs({ cwd, sessionId, mode, model, effort }) {
+function commonArgs({ cwd, sessionId, copy, mode, model, effort }) {
   const args = [];
   if (cli.MODES.has(mode)) args.push(`--permission-mode=${mode}`);
   if (typeof model === 'string' && model.trim()) args.push(`--model=${model.trim()}`);
   if (cli.EFFORTS.has(effort)) args.push(`--effort=${effort}`);
   args.push(`--cwd=${cwd}`);
-  if (typeof sessionId === 'string' && /^[\w-]+$/.test(sessionId)) args.push(`--resume=${sessionId}`);
+  if (typeof sessionId === 'string' && /^[\w-]+$/.test(sessionId)) args.push(`--resume=${sessionId}`, ...(copy ? ['--fork-session'] : []));
   return args;
 }
 
@@ -112,7 +112,7 @@ async function open(opts) {
 // While the person writes, the program starts already: out of sight, under this
 // name, for the one chat they write in. It does nothing until it is sent to.
 const AHEAD = 'the next one';
-const sameStart = (a, b) => ['cwd', 'sessionId', 'mode', 'model', 'effort'].every((name) => (a[name] || null) === (b[name] || null));
+const sameStart = (a, b) => ['cwd', 'sessionId', 'copy', 'mode', 'model', 'effort'].every((name) => (a[name] || null) === (b[name] || null));
 
 /** The person begins to write (`typing` in docs/LIVE.md). What they write is not told. */
 const typing = (s) => s && s.full && !s.closing && write(s, { type: 'typing' });
@@ -166,7 +166,7 @@ async function takeOver(chat, opts) {
   return { session: s };
 }
 
-async function begin(chat, { cwd, sessionId, mode, model, effort }, { quiet = false } = {}) {
+async function begin(chat, { cwd, sessionId, copy, mode, model, effort }, { quiet = false } = {}) {
   if (!standIn && !cli.binaryFound().found) {
     return failed('A part of Meccha is missing', 'Security software may have removed it. Install Meccha again. Your chats stay.');
   }
@@ -180,7 +180,7 @@ async function begin(chat, { cwd, sessionId, mode, model, effort }, { quiet = fa
   if (ending) return { error: 'Meccha is closing.' };
   runs += 1;
   const s = {
-    chat, run: runs, proc: null, file, args, full, quiet, opts: { cwd, sessionId, mode, model, effort },
+    chat, run: runs, proc: null, file, args, full, quiet, opts: { cwd, sessionId, copy: !!copy, mode, model, effort },
     turn: false, asks: new Map(), commands: new Set(), gets: new Map(), state: {}, queue: [], taken: new Set(),
     connection: provider.connection(), closing: null, stale: false, last: Date.now(), stopTimer: null, killing: null, later: [], unheard: [], out: batch(chat, runs, quiet),
   };
@@ -449,7 +449,7 @@ function once(s, message) {
   listen(s.proc, {
     event: (event) => {
       if (deaf()) return;
-      if (event.type === 'system' && event.subtype === 'init' && event.session_id) s.opts.sessionId = event.session_id;
+      if (event.type === 'system' && event.subtype === 'init' && event.session_id) Object.assign(s.opts, { sessionId: event.session_id, copy: false });
       if (event.type === 'result') result = event.is_error ? 'error' : 'ok';
       s.last = Date.now();
       s.out.add(event);
