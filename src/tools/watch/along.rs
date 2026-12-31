@@ -979,9 +979,16 @@ async fn run_or(ctx: &ToolContext, input: &Value) -> Result<ToolOutcome, String>
     if source == Source::Camera {
         camera::yes(ctx, input).await?;
     }
+    let private = source == Source::Camera;
     let one = begin(ctx, input, source, wish).await?;
     ctx.state.memory.taint();
     let mut out = ToolOutcome::ok(format!("Watching {} beside everything else. {}", one.name, goes_on(&one)));
+    // What stands in the conversation is written to its file, and no picture
+    // of the person's camera is kept.
+    if private {
+        out.output += " You hear in words what the camera shows, as you ask for it here: its pictures are not kept, so none comes to you.";
+        return Ok(out);
+    }
     let sees = lock(&one.sees);
     let frames = sees.reel.pick(0.0, f64::MAX, 1);
     out.image = frames.last().and_then(|f| leaf(&[*f], 480, None).ok()).map(|l| picture(&l));
@@ -1347,7 +1354,9 @@ pub(super) mod tests {
         assert!(run(&ctx, &call).await.is_error);
         ctx.state.rules.hear("Please open my webcam and tell me when I wave.");
         let out = run(&ctx, &call).await;
-        assert!(!out.is_error && out.image.is_some() && camera_is_on("along-camera"), "{}", out.output);
+        assert!(!out.is_error && camera_is_on("along-camera"), "{}", out.output);
+        // A picture in the conversation would be written to its file.
+        assert!(out.image.is_none() && out.output.contains("not kept"), "{}", out.output);
         // Closed and opened again without another word.
         let out = run(&ctx, &json!({"live": "camera", "on": false})).await;
         assert!(!out.is_error && !camera_is_on("along-camera"), "{}", out.output);

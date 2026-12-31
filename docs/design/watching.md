@@ -71,4 +71,8 @@ the person itself the first time, and ends a process that asks where the
 program around it does not say what for: so a process of its own asks. Tests
 read a film or a made-up camera, or hand a picture over; none opens a real one.
 
+No picture of the camera is kept. The looks are made from memory and sent to the
+model, and none is put in the agent's conversation: that is written to a file.
+What was seen, in words, is part of the conversation like everything said.
+
 A debug build takes the film in `MECCHA_CAMERA_FILM` for the camera.
