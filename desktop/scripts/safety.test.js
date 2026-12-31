@@ -128,14 +128,26 @@ test('trust is read as the CLI writes it', { skip: !fs.existsSync(path.join(__di
   assert.ok(!isTrusted(dir));
   execFileSync(path.join(__dirname, '..', 'vendor', process.platform === 'win32' ? 'meccha.exe' : 'meccha'), ['trust', '--cwd', dir], { stdio: 'pipe', env: { ...process.env, MECCHA_CONFIG_DIR: config } });
   assert.ok(isTrusted(dir));
-  // An entry that something else wrote there is none.
-  const store = path.join(config, 'trust.json');
+  // Trusted before there were seals: still so, until the CLI has begun its
+  // book, for which it seals them all. From then on an entry without the seal
+  // was written by something else.
+  const [store, book] = ['trust.json', 'agreed.json'].map((file) => path.join(config, file));
   const written = fs.readFileSync(store, 'utf8');
-  if (fs.existsSync(path.join(config, 'agreed.json'))) {
+  const bare = JSON.parse(written);
+  const sealed = Object.values(bare.folders).some((entry) => entry.seal);
+  Object.values(bare.folders).forEach((entry) => delete entry.seal);
+  if (sealed) {
+    const begun = fs.existsSync(book) ? fs.readFileSync(book) : null;
+    fs.rmSync(book, { force: true });
+    fs.writeFileSync(store, JSON.stringify(bare));
+    assert.ok(isTrusted(dir));
+    fs.writeFileSync(book, begun || '{}');
+    assert.ok(!isTrusted(dir));
     fs.writeFileSync(store, written.replace(/"seal": "[0-9a-f]+"/, `"seal": "${'0'.repeat(64)}"`));
     assert.ok(!isTrusted(dir));
     fs.writeFileSync(store, written);
     assert.ok(isTrusted(dir));
+    if (!begun) fs.rmSync(book);
   }
   fs.writeFileSync(path.join(dir, '.meccha', 'commands', 'a.md'), 'Say something else.');
   assert.ok(!isTrusted(dir));
