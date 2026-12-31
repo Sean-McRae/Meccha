@@ -1221,13 +1221,18 @@ impl Hands {
 
     fn click_at(&mut self, run: &mut Run, x: i32, y: i32, button: Button, times: u8, with: &[String]) -> Result<()> {
         self.glide(run, x, y, 6, 2)?;
-        self.pause(run, 8)?;
+        // The person's pointer rests a moment before it presses; what is
+        // handed to a window it takes in the order it came.
+        self.pause(run, if run.shared { 8 } else { 0 })?;
+        crate::mark("there");
         for k in with {
             self.send(run, &[Step::Press { key: k.clone() }])?;
         }
         for count in 1..=times {
+            let down = Instant::now();
             self.send(run, &[Step::Down { button, count }])?;
-            std::thread::sleep(Duration::from_millis(12));
+            crate::mark("pressed");
+            std::thread::sleep(Duration::from_millis(12).saturating_sub(down.elapsed()));
             self.send(run, &[Step::Up { button, count }])?;
             if count < times {
                 std::thread::sleep(Duration::from_millis(40));
@@ -1559,6 +1564,7 @@ impl Hands {
     fn click(&mut self, run: &mut Run, step: &Value, act: &str) -> Result<String> {
         let mut place = self.place(run, step, (&["target", "index", "element", "on"], "x", "y"), Want::Any)?.ok_or("click needs a target (an [index] or a description), or x and y")?;
         self.allowed(run, &place.window.clone(), step)?;
+        crate::mark("allowed");
         let raw = step.get("action").and_then(Value::as_str).unwrap_or("");
         let button = match word(step, "button").as_deref() {
             Some("right") => Button::Right,
@@ -2476,6 +2482,7 @@ impl Hands {
                 let now = self.glance(&w);
                 let moved = differing(&last, &now) > 2;
                 if yes(step, "change") && moved {
+                    crate::mark("changed");
                     return Ok(format!("It changed {}", took(began)));
                 }
                 if moved {
@@ -3013,7 +3020,9 @@ impl Hands {
             before.glimpse = self.glance(&w);
             run.glimpse = Some((w.id, before.glimpse.clone()));
             // The first call of a session: what is there now is what changes.
-            if acts && before.view.as_ref().is_none_or(|v| v.window != w.id) && action(&steps[0]) != "open" {
+            // Whoever works by picture is shown pictures.
+            let by_picture = get(&input, &["since"]).is_some_and(|v| on_off(v) != Some(false));
+            if acts && !by_picture && before.view.as_ref().is_none_or(|v| v.window != w.id) && action(&steps[0]) != "open" {
                 before.view = self.look(&session, &w).ok();
             }
         }
@@ -3021,6 +3030,7 @@ impl Hands {
         let mut picture = None;
         let mut failed = None;
         let mut i = 0;
+        crate::mark("hands ready");
         loop {
             if i == steps.len() {
                 match self.next(run, &mut steps, &mut input) {
@@ -3035,9 +3045,11 @@ impl Hands {
             }
             let step = &steps[i].clone();
             let name = action(step);
+            crate::mark("step");
             let waits = |s: Option<&Value>| s.is_some_and(|s| action(s) == "wait");
             if !only_looks(step) && (going || waits(steps.get(i + 1))) {
                 run.looked = self.current(&session).ok().map(|w| (w.id, self.glance(&w)));
+                crate::mark("seen before");
             }
             let done = match name.as_str() {
                 "state" => self.state(run, step),
@@ -3110,8 +3122,10 @@ impl Hands {
                     Err(_) => return Reply { error: true, ..fine(text) },
                 }
             }
+            crate::mark("at rest");
             match self.news(run, &input, &before) {
                 Ok((news, now)) => {
+                    crate::mark("news");
                     text.push_str(&news);
                     let wanted = run.ask.sees && picture.is_none() && get(&input, &["screenshot_after"]).is_none_or(|v| on_off(v) != Some(false));
                     if let Some(w) = now.filter(|_| wanted) {
@@ -3135,6 +3149,7 @@ impl Hands {
             shown.pointer = Some(f.back(p.0, p.1));
         }
         shown.picture = picture;
+        crate::mark("picture");
         self.told(&session);
         run.watch.shown(&shown);
         Reply { text, error: failed.is_some(), shown, quotes: true }

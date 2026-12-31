@@ -426,7 +426,7 @@ const parts = {
       const seen = [];
       seen.ended = () => events().some((e) => e.what === 'done');
       const began = now();
-      const { model } = await once(marksman(first, how === 'row' ? 40 : 0, seen), { place, keep: true });
+      const { model, marks } = await once(marksman(first, how === 'row' ? 40 : 0, seen), { place, keep: true });
       app.kill();
       const all = events();
       sweep(place);
@@ -435,8 +435,21 @@ const parts = {
       const wrong = clicks.filter((e) => !['hit', 'no'].includes(e.what));
       const name = how === 'row' ? `Aim, ${n} in one list, a line every 40 ms` : `Aim, model ${first} ms`;
       const before = (times, at) => times.filter((t) => t <= at).at(-1);
-      row(`${name}: line written to click`, hits.map((e) => e.at - before(model.lines, e.at)), 400);
+      row(`${name}: line written to click`, hits.map((e, i) => e.at - (how === 'row' ? model.lines.at(i - n - 1) : before(model.lines, e.at))), 400);
       if (how === 'one') row(`${name}: click to next request`, hits.map((e) => model.asked.find((t) => t > e.at) - e.at), 600);
+      if (how === 'one') {
+        // From the line to the next request, leg by leg.
+        const legs = new Map();
+        for (const e of hits.slice(1)) {
+          const end = model.asked.find((t) => t > e.at) ?? e.at;
+          let last = before(model.lines, e.at) ?? e.at;
+          for (const m of [...marks.filter((m) => m.at > last && m.at < end), { what: 'asked', at: end }]) {
+            legs.set(m.what, [...(legs.get(m.what) ?? []), m.at - last]);
+            last = m.at;
+          }
+        }
+        notes.push(`${name}, typical leg in ms: ${[...legs].map(([what, all]) => `${what} ${typical(all).toFixed(1)}${all.length > hits.length ? ` (×${(all.length / (hits.length - 1)).toFixed(0)})` : ''}`).join(' · ')}`);
+      }
       if (how === 'one') row(`${name}: a target`, hits.slice(1).map((e, i) => e.at - hits[i].at), first + 1200);
       row(`${name}: targets not hit`, [n - hits.length], 0, 'count');
       row(`${name}: wrong acts`, [wrong.length], 0, 'count');

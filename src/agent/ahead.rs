@@ -415,6 +415,7 @@ impl Agent {
             *hands.written.lock().unwrap() = Some(input.clone());
         }
         let steps = as_written(&input);
+        crate::pace::mark("steps given");
         for step in steps.iter().skip(to.given) {
             to.given += 1;
             let one = json!({"action": "batch", "steps": [step]});

@@ -416,6 +416,8 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Ok(b) => b,
         Err(e) => return ToolOutcome::err(e),
     };
+    let _ = meccha_desk::MARK.set(crate::pace::mark);
+    crate::pace::mark("call begun");
     let asked = asked_for(&ctx.session_id, input);
     let mut input = input.clone();
     if hands::action(&input) != "open" {
@@ -439,6 +441,7 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             Ok(data) => {
                 out.output = format!("{} {}", out.output, super::fs_tools::IMAGE_ATTACHED);
                 out.image = Some(super::picture::block(&data, "image/png", "screen".into(), p.w, p.h));
+                crate::pace::mark("packed");
                 show(ctx, out.image.as_ref(), &reply.shown);
             }
             Err(e) => out.output = format!("{}\n({e})", out.output),
