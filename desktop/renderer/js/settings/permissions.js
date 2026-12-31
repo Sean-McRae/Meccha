@@ -23,8 +23,8 @@ export default {
       clear(note);
       if (state.permissionMode === 'bypassPermissions') {
         note.append(notice('warn', 'triangle-alert', 'Full access is on. Use it in folders you can restore, and with tasks you trust the model with. A few commands are still refused, such as wiping a disk or your home folder, and whatever your own rules forbid.'));
-      } else if (state.permissionMode === 'sandbox' && appInfo.platform === 'win32') {
-        note.append(notice('warn', 'triangle-alert', 'There is no sandbox on Windows. Here this works like Accept edits: files in the folder are changed without asking, and commands that change something need your yes.'));
+      } else if (state.permissionMode === 'sandbox' && (appInfo.platform === 'win32' || appInfo.sandbox === false)) {
+        note.append(notice('warn', 'triangle-alert', `There is no sandbox on ${appInfo.platform === 'win32' ? 'Windows' : 'this system'}. Here this works like Accept edits: files in the folder are changed without asking, and commands that change something need your yes.`));
       }
     };
     const list = choices({

@@ -1,7 +1,7 @@
 // Messages that wait for the reply that is being written, above the box.
 import { state, currentChat, persist } from '../state.js';
 import { on, emit } from '../bus.js';
-import { isRunning, queued, send, unqueue } from '../chat/engine.js';
+import { isRunning, queued, sendQueued, unqueue } from '../chat/engine.js';
 import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { focusHome, keepFocus } from '../ui/focus.js';
@@ -19,8 +19,8 @@ export function createQueue({ edit }) {
   const chat = () => currentChat() || {};
   const sendNext = () => {
     const { id } = chat();
-    const item = queued(id)[0] && unqueue(id, queued(id)[0].id);
-    if (item) send(item.text, { chatId: id, attachments: item.attachments || [] });
+    const [item] = queued(id);
+    if (item) sendQueued(id, item.id); // with the commands it was allowed
     focusHome();
   };
   const back = (chatId, item, at) => {

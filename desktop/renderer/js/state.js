@@ -12,9 +12,10 @@ export const PERMISSION_MODES = [
   { value: 'dontAsk', label: 'Refuse, don’t ask', detail: 'Reads freely. Whatever would need your yes is refused.', icon: 'shield' },
   { value: 'bypassPermissions', label: 'Full access', detail: 'Changes and runs anything without asking.', icon: 'shield-off', warn: true },
 ];
-/** There is no sandbox on Windows; the CLI then works as in Accept edits. */
-export function fitModesTo(platform) {
-  if (platform === 'win32') PERMISSION_MODES.find((m) => m.value === 'sandbox').detail = 'Not available on Windows. Works like Accept edits.';
+/** Without a sandbox in the system the CLI works as in Accept edits. */
+export function fitModesTo({ platform, sandbox }) {
+  if (platform !== 'win32' && sandbox !== false) return;
+  PERMISSION_MODES.find((m) => m.value === 'sandbox').detail = `Not available on ${platform === 'win32' ? 'Windows' : 'this system'}. Works like Accept edits.`;
 }
 export const modeInfo = (value) => PERMISSION_MODES.find((m) => m.value === value) || PERMISSION_MODES[1];
 

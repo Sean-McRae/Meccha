@@ -109,9 +109,10 @@ something that can happen in normal use.
 | Call | Takes → gives |
 | --- | --- |
 | `initial` | `{ platform, prefs }`, known before the first paint |
-| `info()` | `{ appVersion, cliVersion, platform, arch, binary, binaryFound, home, cwd, pty, ptyError, isPackaged, userName }` |
+| `info()` | `{ appVersion, cliVersion, platform, arch, binary, binaryFound, home, cwd, pty, ptyError, isPackaged, userName, userData, sandbox, accessibility }`; `sandbox` is null when it cannot be known |
 | `windowTheme({ theme, dark })` | window buttons, background and native theme follow |
 | `onWindowState` | `{ fullscreen, maximized, focused }` |
+| `onWake`, `onAccessibility(enabled)` | the computer woke up; a screen reader came or went |
 | `onMenu` | `{ id }`: an action chosen in the macOS menu |
 | `notify({ title, body, chatId })` | a system notification; `onNotifyClick({ chatId })` |
 | `setBusy({ running })` | taskbar or dock shows that work is going on |
@@ -125,12 +126,14 @@ something that can happen in normal use.
 | `providerGet()` | `{ ok, configured, protocol, baseUrl, model, smallModel, auth, hasKey, keyEnv, configPath }`; never the key itself |
 | `providerSet({ protocol, baseUrl, model, smallModel, auth, apiKey, apiKeyEnv })` | given fields only |
 | `providerTest(draft?)`, `modelsList(draft?)` | an unsaved draft (same fields as `providerSet`) is tried without saving it |
-| `providerTest()` | `{ ok, model, ms, checks: [{ name, ok, detail }], error }` |
-| `modelsList()` | `{ ok, current, models: [{ id }] }` from the server |
+| → | `{ ok, model, ms, checks: [{ name, ok, detail }], error }` |
+| → | `{ ok, current, models: [{ id }] }` from the server |
 | `skillsList(cwd)`, `agentsList(cwd)` | `{ ok, items: [{ name, description, builtin }] }` |
 | `connectorsList(cwd)` | `{ ok, items: [{ name, status: connected|error|off, tools, detail }], configPath }` |
 | `openConfig({ which })` | opens `config` or `mcp` in the editor |
 | `chatSend({ id, cwd, sessionId, prompt, permissionMode, model, effort, allowedTools })` | `{ ok }` or `{ error }`; then `onChatEvent({ id, events })`, `onChatStderr({ id, line })`, `onChatDone({ id, code, signal })` |
+| `storeAside()` | where a damaged file of chats was set aside, or an empty string; answers once |
+| `voiceDownloadCancel()` | stops the download of the speech model |
 | `storeSaveNow(state)` | synchronous, only while the window closes |
 
 The rest (sessions, trust, terminal, updates, voice) is as it was.

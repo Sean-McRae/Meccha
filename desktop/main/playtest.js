@@ -211,7 +211,10 @@ async function run(win) {
   };
   const shot = async (name) => {
     await wait(350);
-    const image = await win.webContents.capturePage();
+    // The graphics process sometimes has no picture for a moment.
+    let image = null;
+    for (let i = 0; i < 5 && !image; i += 1) image = await win.webContents.capturePage().catch(() => wait(400));
+    if (!image) return void console.log(`no picture: ${name}`);
     if (!image.isEmpty()) fs.writeFileSync(path.join(dir, `${name}.png`), image.toPNG());
   };
   const t = { win, dir, js, call, get, until, shot, check, wait };

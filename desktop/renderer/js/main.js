@@ -20,6 +20,7 @@ import { installSettings } from './settings.js';
 import { installOnboarding } from './onboarding.js';
 import { installUpdates, checkForUpdates } from './updates.js';
 import { installVoice, refreshMicrophones } from './voice.js';
+import { installNotify } from './notify.js';
 import { refreshSessions, refreshSessionsSoon } from './sessions.js';
 import { installTestHooks } from './testhooks.js';
 
@@ -51,7 +52,7 @@ async function init() {
   } catch (err) {
     Object.assign(appInfo, { binaryFound: false, pty: false, ptyError: String(err) });
   }
-  fitModesTo(appInfo.platform);
+  fitModesTo(appInfo);
   await loadState({ fresh: query.has('playtest') });
 
   installTheme();
@@ -73,6 +74,7 @@ async function init() {
   installPalette();
   installOnboarding();
   installShortcuts();
+  installNotify();
   installTestHooks();
 
   showView();
