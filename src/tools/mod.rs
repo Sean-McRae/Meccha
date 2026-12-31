@@ -2477,7 +2477,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "ToolSearch",
-            "Find what is not in your list: tools (of MCP servers, and those below), and what else Meccha can do and how it works: work on a schedule or with the window closed, undo, sessions, settings. Say in plain words what you want to do; `select:Name1,Name2` gives exact names. The best match comes whole. Call a tool that is not in your list by passing `tool` and `input` here.",
+            "Find what is not in your list: more tools, and all else Meccha can do. Tools: of MCP servers, and those below. The rest: a schedule, work with the window closed, undo, sessions, settings, how it works. Say in plain words what you want to do; `select:Name1,Name2` gives exact names. The best match comes whole. Call a tool that is not in your list by passing `tool` and `input` here.",
             json!({
                 "type": "object",
                 "properties": {

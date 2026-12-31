@@ -366,7 +366,14 @@ pub fn look(ctx: &ToolContext, query: &str, most: usize) -> String {
     }
     // Unsure, three do: the list after them has the rest.
     let more = if sure { most.saturating_sub(1) } else { most.min(3) };
-    let further: Vec<String> = found.iter().skip(usize::from(sure)).take(more).map(|f| line(&f.entry.what, &waits)).collect();
+    let mut near: Vec<&Found> = found.iter().skip(usize::from(sure)).take(more).collect();
+    // The list has no pages of the documentation, so the nearest one stands
+    // here.
+    let page = |f: &&Found| matches!(f.entry.what, What::Section(_));
+    if !sure && !near.iter().any(page) {
+        near.extend(found.iter().find(page));
+    }
+    let further: Vec<String> = near.iter().map(|f| line(&f.entry.what, &waits)).collect();
     if !sure {
         out.push_str("Nothing here is certain to fit these words.");
     }
