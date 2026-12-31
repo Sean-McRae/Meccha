@@ -44,85 +44,95 @@ pub(super) fn keys_named(text: &str) -> Vec<&'static str> {
     out
 }
 
-/// What moves in the last of these pictures that show any motion.
-fn moving(frames: &Frames) -> Option<(Moves, (i32, i32))> {
-    let mut end = frames.len();
-    for _ in 0..4 {
-        let last = frames[..end].last()?.0;
-        let from = frames[..end].iter().position(|f| last - f.0 <= 0.3)?;
+/// What moves at up to four moments of these pictures, the last one first.
+fn moving(frames: &Frames) -> Vec<(Moves, (i32, i32))> {
+    let (Some(first), Some(last)) = (frames.first(), frames.last()) else { return Vec::new() };
+    let span = last.0 - first.0;
+    let times = if span < 0.6 { 1 } else { 4 };
+    let read = |(t, data): &(f64, Arc<String>)| {
+        let p = crate::browser::stream::frames::decode_frame(data).ok()?;
+        Some((*t, Picture { w: p.width(), h: p.height(), rgb: p.into_raw() }.within(SIDE)))
+    };
+    (0..times).filter_map(|k| {
+        let end = last.0 - span * k as f64 / times as f64;
+        let part: Vec<&(f64, Arc<String>)> = frames.iter().filter(|f| (end - 0.3..=end).contains(&f.0)).collect();
         // Four of them, evenly.
-        let part = &frames[from..end];
-        let picks: std::collections::BTreeSet<usize> = (0..4).map(|i| i * (part.len() - 1) / 3).collect();
-        let read = |(t, data): &(f64, Arc<String>)| {
-            let p = crate::browser::stream::frames::decode_frame(data).ok()?;
-            Some((*t, Picture { w: p.width(), h: p.height(), rgb: p.into_raw() }.within(SIDE)))
-        };
-        let pictures: Vec<(f64, Picture)> = picks.into_iter().filter_map(|i| read(&part[i])).collect();
+        let picks: std::collections::BTreeSet<usize> = (0..4).map(|i| i * part.len().saturating_sub(1) / 3).collect();
+        let pictures: Vec<(f64, Picture)> = picks.into_iter().filter_map(|i| read(part.get(i)?)).collect();
         let area = pictures.last().map(|p| (p.1.w as i32, p.1.h as i32))?;
         let all: Vec<(f64, &Picture)> = pictures.iter().map(|(t, p)| (*t, p)).collect();
         let seen = moves::seen(&all, Rect::new(0, 0, area.0, area.1));
-        if seen.any() {
-            return Some((seen, area));
-        }
-        end = frames[..end].iter().position(|f| last - f.0 <= 1.0).filter(|i| *i > 1)?;
-    }
-    None
+        seen.any().then_some((seen, area))
+    }).collect()
 }
 
-/// An order for a first try at what comes: by its color, in the strip it comes
-/// along, with the thing it comes to where one stands there.
-fn first_order(m: &Moves, (w, h): (i32, i32), keys: &[&str], start: Option<&str>) -> Option<Value> {
+/// An order for a first try at what comes, and how fast that is: by its color,
+/// in the strip it comes along, for the thing it comes to. It acts only on
+/// what is seen to come, once for each, and does nothing about the rest. None
+/// where it is not known what comes to what: then more has to be seen first.
+fn first_order(m: &Moves, (w, h): (i32, i32), keys: &[&str], start: Option<&str>) -> Option<(f64, Value)> {
     let quick: Vec<&Mover> = m.movers.iter().filter(|o| o.speed.is_some_and(|s| s.0.hypot(s.1) >= QUICK)).collect();
     // Edges and specks only where there is nothing larger.
     let large = |o: &&Mover| o.rect.w.min(o.rect.h) >= 8;
     let quick: Vec<&Mover> = if quick.iter().any(large) { quick.into_iter().filter(large).collect() } else { quick };
     let like = |a: &Mover, b: &Mover| (0..3).map(|c| a.color[c].abs_diff(b.color[c]) as u32).sum::<u32>() < 60;
     let one = quick.iter().max_by_key(|a| (quick.iter().filter(|b| like(a, b)).count(), a.n))?;
-    let kind: Vec<&&Mover> = quick.iter().filter(|b| like(one, b)).collect();
     let (vx, vy) = one.speed?;
     let across = vx.abs() >= vy.abs();
-    let strip = kind.iter().fold(Rect::default(), |a, o| a.join(&o.rect));
+    let strip = quick.iter().filter(|b| like(one, b)).fold(Rect::default(), |a, o| a.join(&o.rect));
     let whole = Rect::new(0, 0, w, h);
     let strip = if across { Rect::new(0, strip.y - 12, w, strip.h + 24) } else { Rect::new(strip.x - 40, 0, strip.w + 80, h) }.meet(&whole);
-    // What it comes to: the farthest on its way.
+    // What it comes to: the largest thing on its way that stays where it is,
+    // with all that belongs to it, such as the legs it runs with.
+    let stands: Vec<Rect> = m.still.iter().map(|s| s.rect).chain(m.stirs.iter().copied()).filter(|r| r.w * 3 < w && r.h * 3 < h).collect();
     let on = |r: &Rect| {
-        let (x, y) = r.center();
-        if across { (x as f64 - one.rect.center().0 as f64) * vx.signum() } else { (y as f64 - one.rect.center().1 as f64) * vy.signum() }
+        let ((x, y), (ox, oy)) = (r.center(), one.rect.center());
+        if across { (x - ox) as f64 * vx > 0.0 } else { (y - oy) as f64 * vy > 0.0 }
     };
-    let stands = m.still.iter().map(|s| s.rect).chain(m.stirs.iter().copied());
-    let fits = |r: &Rect| r.area() >= 60 && r.area() * 20 < whole.area() && (!across || !r.meet(&strip).empty()) && on(r) > 0.0;
-    let me = stands.filter(fits).max_by(|a, b| on(a).total_cmp(&on(b)));
-    let key = ["space", "up", "enter"].into_iter().find(|k| keys.contains(k)).unwrap_or("space");
+    let mut me = *stands.iter().filter(|r| r.area() >= 60 && on(r) && (!across || !r.meet(&strip).empty())).max_by_key(|r| r.area())?;
+    for _ in 0..stands.len() {
+        let near = Rect::new(me.x - 6, me.y - 6, me.w + 12, me.h + 12);
+        me = stands.iter().filter(|r| !r.meet(&near).empty()).fold(me, |a, r| a.join(r));
+    }
     let [r, g, b] = one.color;
     let color = format!("#{r:02x}{g:02x}{b:02x}");
-    let mut order = match (me, across) {
-        (Some(me), true) => {
-            // Only what is still to come to it.
-            let to = if vx < 0.0 { Rect::new(me.x + me.w, strip.y, w - me.x - me.w, strip.h) } else { Rect::new(0, strip.y, me.x, strip.h) };
-            json!({"action": "play", "order": format!("press {key} when something reaches me"), "see": {"it*": color}, "region": [to.x, to.y, to.w, to.h], "keys": key,
-                "code": format!("const me = {{x:{}, y:{}, w:{}, h:{}}}; const n = first(it, me); if (n && n.in < 0.12) press(\"{key}\")", me.center().0, me.center().1, me.w, me.h)})
+    // Half as fast as seen is still coming; what stands or goes back is not.
+    let comes = if across { ("vx", vx) } else { ("vy", vy) };
+    let comes = format!("it.filter(i => i.{} {} {:.0})", comes.0, if comes.1 < 0.0 { "<" } else { ">" }, comes.1 / 2.0);
+    let mut order = if across {
+        let key = ["space", "up", "enter"].into_iter().find(|k| keys.contains(k)).or(start).unwrap_or("space");
+        // Only what is still to come to it, and nothing of itself.
+        let right = me.x + me.w + 4;
+        let to = if vx < 0.0 { Rect::new(right, strip.y, w - right, strip.h) } else { Rect::new(0, strip.y, me.x - 4, strip.h) };
+        if to.empty() {
+            return None;
         }
-        (Some(me), false) => json!({"action": "play", "order": "go under what comes first", "see": {"me?": [me.x, me.y, me.w, me.h], "it*": color}, "keys": "left right",
-            "code": "follow(me, first(it, me), \"left\", \"right\")"}),
-        (None, _) => json!({"action": "play", "order": "see what comes and what the key does", "see": {"it*": color}, "region": [strip.x, strip.y, strip.w, strip.h], "keys": key,
-            "code": format!("if (!state.did) {{ state.did = 1; press(\"{key}\") }} const n = it.find(i => i.age > 0.1); if (n) log(n.x, n.y, n.vx, n.vy)")}),
+        json!({"action": "play", "order": format!("press {key} once for each that comes, just before it is here"), "see": {"it*": color}, "region": [to.x, to.y, to.w, to.h], "keys": key,
+            "code": format!("const me = {{x:{}, y:{}, w:{}, h:{}}}; const n = first({comes}, me); if (n && n.in < 0.2 && state.did !== n.id) {{ state.did = n.id; press(\"{key}\") }}", me.center().0, me.center().1, me.w, me.h)})
+    } else {
+        json!({"action": "play", "order": "be where the next one comes", "see": {"me?": [me.x, me.y, me.w, me.h], "it*": color}, "keys": "left right",
+            "code": format!("follow(me, first({comes}, me), \"left\", \"right\")")})
     };
     let all = order.as_object_mut()?;
     all.insert("sudden".into(), json!(true));
     if let Some(start) = start {
         all.insert("start".into(), json!(start));
     }
-    Some(order)
+    Some((vx.hypot(vy), order))
 }
 
 /// In words, what these pictures show, and the call that begins with it.
 /// `keys`: those the page speaks of, where it draws and takes any. `start`:
 /// the key that set it going. `else_`: what there is to say without an order.
 pub(super) fn told(frames: &Frames, lead: &str, keys: Option<&[&str]>, start: Option<&str>, else_: &str) -> Option<String> {
-    let (seen, area) = moving(frames)?;
-    let mut out = format!("{lead} {}", seen.said().trim_end());
-    match keys.and_then(|keys| first_order(&seen, area, keys, start)) {
-        Some(order) => out.push_str(&format!("\nHands quick enough for it: an order, run for every new picture while you think. Send this as a first try; how it went tells what the next one has to do better:\n{order}")),
+    let all = moving(frames);
+    let mut out = format!("{lead} {}", all.first()?.0.said().trim_end());
+    // Of several moments the one of middling speed: in the one where a round
+    // ends all stands still, and in another two things may look like one.
+    let mut orders: Vec<(f64, Value)> = keys.map(|keys| all.iter().filter_map(|(m, area)| first_order(m, *area, keys, start)).collect()).unwrap_or_default();
+    orders.sort_by(|a, b| a.0.total_cmp(&b.0));
+    match orders.get(orders.len() / 2) {
+        Some((_, order)) => out.push_str(&format!("\nHands quick enough for it: an order, run for every new picture while you think. A first try, made from colors and places alone; how it goes tells what the next one has to do better:\n{order}")),
         None if else_.is_empty() => {}
         None => out.push_str(&format!("\n{else_}")),
     }
@@ -193,20 +203,27 @@ mod tests {
     }
 
     #[test]
-    fn the_first_order_waits_where_things_come_to() {
+    fn the_first_order_acts_on_what_comes_and_on_nothing_else() {
         // Things come from the right to one whose legs move in place.
-        let m = Moves { movers: vec![mover(400, 100, 20, 40, (-360.0, 0.0)), mover(560, 104, 30, 36, (-350.0, 0.0)), mover(300, 150, 12, 2, (-360.0, 0.0))], stirs: vec![Rect::new(40, 120, 30, 20)], ..Moves::default() };
-        let o = first_order(&m, (800, 300), &["space"], Some("space")).unwrap();
+        let m = Moves {
+            movers: vec![mover(400, 100, 20, 40, (-360.0, 0.0)), mover(560, 104, 30, 36, (-350.0, 0.0)), mover(300, 150, 12, 2, (-360.0, 0.0))],
+            still: vec![mover(40, 90, 30, 34, (0.0, 0.0)), mover(0, 146, 800, 2, (0.0, 0.0))],
+            stirs: vec![Rect::new(42, 124, 8, 8)],
+            ..Moves::default()
+        };
+        let (speed, o) = first_order(&m, (800, 300), &["space"], Some("space")).unwrap();
         assert_eq!((&o["action"], &o["see"], &o["keys"], &o["start"]), (&json!("play"), &json!({"it*": "#535353"}), &json!("space"), &json!("space")));
-        assert_eq!(o["region"], json!([70, 88, 730, 64]), "right of it, and not the ground");
-        assert!(o["code"].as_str().unwrap().contains("const me = {x:55, y:130, w:30, h:20}"), "{o}");
+        assert_eq!(o["region"], json!([74, 88, 726, 64]), "right of all of it: {o}");
+        let code = o["code"].as_str().unwrap();
+        assert!(speed >= 350.0 && code.contains("const me = {x:55, y:111, w:30, h:42}") && code.contains("i.vx < -1"), "{o}");
         // Things fall, and something stands below.
-        let m = Moves { movers: vec![mover(200, 40, 16, 16, (0.0, 170.0))], still: vec![mover(300, 390, 80, 12, (0.0, 0.0))], ..Moves::default() };
-        let o = first_order(&m, (600, 420), &["left", "right"], None).unwrap();
+        let falls = Moves { movers: vec![mover(200, 40, 16, 16, (0.0, 170.0))], still: vec![mover(300, 390, 80, 12, (0.0, 0.0))], ..Moves::default() };
+        let (_, o) = first_order(&falls, (600, 420), &["left", "right"], None).unwrap();
         assert_eq!((&o["see"]["me?"], &o["keys"]), (&json!([300, 390, 80, 12]), &json!("left right")));
-        assert!(first_order(&Moves::default(), (600, 420), &[], None).is_none());
         // Whatever it is, the hands can read it.
-        let base = Picture::new(600, 420);
-        meccha_desk::order::Order::new(&o, &base, Rect::new(0, 0, 600, 420)).unwrap();
+        meccha_desk::order::Order::new(&o, &Picture::new(600, 420), Rect::new(0, 0, 600, 420)).unwrap();
+        // Nothing comes, or it comes to nothing: no order.
+        assert!(first_order(&Moves::default(), (600, 420), &[], None).is_none());
+        assert!(first_order(&Moves { still: Vec::new(), ..falls }, (600, 420), &[], None).is_none());
     }
 }
