@@ -56,6 +56,8 @@ function filesWith(words) {
 
 /** A place of its own for everything, set before Electron asks where files go. */
 function prepare() {
+  // A window that another one covers draws nothing, and then nothing could be measured.
+  app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
   // What earlier runs could not remove while they still had it open.
   for (const name of fs.readdirSync(os.tmpdir())) {
     if (!name.startsWith('meccha-playtest-')) continue;

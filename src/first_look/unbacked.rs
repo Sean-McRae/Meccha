@@ -314,8 +314,20 @@ impl Seen {
             return true;
         }
         let from: Vec<f64> = self.recent.iter().chain(&KNOWN).chain(beside).copied().filter(|x| *x > 0.0 && *x != n).collect();
-        let all: HashSet<i64> = from.iter().map(|x| cents(*x)).collect();
-        from.iter().any(|x| [n - x, n + x, x - n, n / x, n * x, if n > 0.0 { x / n } else { 0.0 }].iter().any(|r| *r > 0.0 && cents(*r) > 0 && all.contains(&cents(*r))))
+        let all: HashMap<i64, f64> = from.iter().map(|x| (cents(*x), *x)).collect();
+        // The two must give the number itself, as finely as it is written:
+        // among many numbers, some share or other is always near a third.
+        let digits = (0..2).find(|d| (n * 10f64.powi(*d)).fract().abs() < 1e-6).unwrap_or(2);
+        let near = |r: f64| (r - n).abs() <= 0.51 * 10f64.powi(-digits);
+        let other = |r: f64| if r > 0.0 { all.get(&cents(r)).copied().filter(|y| *y > 0.0) } else { None };
+        from.iter().any(|&x| {
+            other(n - x).is_some()
+                || other(n + x).is_some()
+                || other(x - n).is_some()
+                || other(n / x).is_some_and(|y| near(x * y))
+                || other(n * x).is_some_and(|y| near(y / x))
+                || n > 0.0 && other(x / n).is_some_and(|y| near(x / y))
+        })
     }
 
     fn has(&self, n: f64) -> bool {

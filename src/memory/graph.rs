@@ -287,6 +287,7 @@ pub fn of_brain(brain: &Brain, open: bool) -> Value {
         put(&mut out, "created", entry.created.clone());
         put(&mut out, "updated", entry.updated.clone());
         put(&mut out, "by", entry.by.clone());
+        put(&mut out, "unchecked", entry.unchecked);
         put(&mut out, "task", entry.task.clone());
         put(&mut out, "doubtful", if entry.gone { String::new() } else { brain.doubt[i].clone().unwrap_or_default() });
         put(&mut out, "seen_in", entry.evidence.iter().map(|e| e.label()).chain(entry.cites.iter().cloned()).collect::<Vec<_>>());
