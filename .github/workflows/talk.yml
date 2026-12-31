@@ -173,8 +173,6 @@ jobs:
           cache-on-failure: true
       - run: cargo test --locked -p meccha --test live_cli --no-run
       - run: cargo test --locked -p meccha-voice --test whole_way -- --nocapture
-      - run: cargo test --locked -p meccha --test live_cli a_spoken_question -- --nocapture
-      - run: cargo test --locked -p meccha --test live_cli who_stops_to_think -- --nocapture
       - name: The whole app
         if: ${{ !cancelled() }}
         shell: bash
@@ -183,6 +181,10 @@ jobs:
           export MECCHA_BIN="$(cygpath -w "$GITHUB_WORKSPACE/target/debug/meccha.exe")"
           node_modules/electron/dist/electron.exe . --playtest="$(cygpath -w "$PWD/playtest-out")" --part=voice | cat
           exit ${PIPESTATUS[0]}
+      - if: ${{ !cancelled() }}
+        run: cargo test --locked -p meccha --test live_cli a_spoken_question -- --nocapture
+      - if: ${{ !cancelled() }}
+        run: cargo test --locked -p meccha --test live_cli who_stops_to_think -- --nocapture
       - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:

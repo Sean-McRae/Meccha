@@ -50,7 +50,7 @@ impl Clear {
     fn new() -> Clear {
         let mono = StreamConfig::new(RATE as u32, 1);
         // What is left of a loud film is a murmur: taken out as noise, more of
-        // the person's words are understood (`scripts/voices/room`).
+        // the person's words are understood.
         let quieter = NoiseSuppression { level: NoiseSuppressionLevel::Moderate, ..Default::default() };
         let config = Config { echo_canceller: Some(EchoCanceller::default()), noise_suppression: Some(quieter), ..Default::default() };
         Clear { canceller: AudioProcessing::builder().config(config).capture_config(mono).render_config(mono).build(), mic: Vec::new(), began: false, silent: ROOM, sounds: false }
