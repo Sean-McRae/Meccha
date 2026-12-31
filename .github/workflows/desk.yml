@@ -81,6 +81,19 @@ jobs:
           swiftc -O -o "$RUNNER_TEMP/DeskTest" crates/desk/tests/window.swift
           MECCHA_DESK_APP="$RUNNER_TEMP/DeskTest" cargo test --locked -p meccha-desk --no-fail-fast --test real_window --test beside -- --nocapture --test-threads=1
 
+  probe:
+    name: Probe macOS
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          swiftc -O -o "$RUNNER_TEMP/DeskTest" crates/desk/tests/window.swift
+          swiftc -o "$RUNNER_TEMP/Probe" crates/desk/tests/probe.swift
+          "$RUNNER_TEMP/Probe" "$RUNNER_TEMP/DeskTest"
+
   linux:
     name: Linux
     runs-on: ubuntu-22.04

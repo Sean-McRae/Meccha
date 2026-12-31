@@ -207,7 +207,7 @@ struct Run<'a> {
     /// Handed to a window that may not heed it: what kind of input, and how
     /// the window looked before.
     unsure: Option<&'static str>,
-    was: Option<(Picture, String)>,
+    was: Option<(Picture, String, Vec<Rect>)>,
     /// A button is held down.
     dragging: bool,
     /// The window the person works in, as far as they chose it.
@@ -749,13 +749,22 @@ impl Hands {
         }
         if let Some(kind) = kind.filter(|_| known.is_none() && run.was.is_none()) {
             if takes == Sent::Perhaps {
-                let first = self.trace(run.window);
-                std::thread::sleep(Duration::from_millis(40));
-                let second = self.trace(run.window);
-                if first.as_ref().zip(second.as_ref()).is_some_and(|(a, b)| a.0.differs(&b.0)) {
+                // What moves by itself, a caret or a ring that fades, says nothing.
+                let mut first = self.trace(run.window);
+                let mut restless: Vec<Rect> = Vec::new();
+                for _ in 0..2 {
+                    std::thread::sleep(Duration::from_millis(30));
+                    let next = self.trace(run.window);
+                    if let (Some(a), Some(b)) = (&first, &next) {
+                        restless.extend(b.0.changes(&a.0));
+                    }
+                    first = next;
+                }
+                let all = first.as_ref().map_or(0, |f| f.0.w as i64 * f.0.h as i64);
+                if restless.iter().map(Rect::area).sum::<i64>() * 3 > all {
                     run.notes.push("the window moves by itself, so look whether it took this; if not, \"by\":\"shared\" uses the real mouse and keyboard".into());
                 } else {
-                    (run.was, run.unsure) = (second, Some(kind));
+                    (run.was, run.unsure) = (first.map(|(p, l)| (p, l, restless)), Some(kind));
                 }
             }
         }
@@ -766,7 +775,11 @@ impl Hands {
     fn trace(&mut self, id: u64) -> Option<(Picture, String)> {
         let all = self.desk.windows().ok()?;
         let w = all.iter().find(|w| w.id == id)?.clone();
-        let list = all.iter().map(|w| format!("{} {}\n", w.id, w.title)).collect();
+        let mut list: String = all.iter().map(|w| format!("{} {}\n", w.id, w.title)).collect();
+        // What it says of itself is surer than its picture.
+        for n in self.desk.tree(id, MOST).map(|t| t.nodes).unwrap_or_default() {
+            list.push_str(&format!("{} {:?} {:?} {:?} {:?} {}\n", n.name, n.value, n.checked, n.selected, n.open, n.focused));
+        }
         Some((self.window_picture(&w, &all).ok()?.0, list))
     }
 
@@ -777,7 +790,7 @@ impl Hands {
         loop {
             // A window that is gone did something too.
             let changed = match self.trace(run.window) {
-                Some(now) => now.1 != was.1 || now.0.differs(&was.0),
+                Some(now) => now.1 != was.1 || now.0.changes(&was.0).iter().any(|r| !was.2.iter().any(|m| !Rect::new(m.x - 4, m.y - 4, m.w + 8, m.h + 8).meet(r).empty())),
                 None => true,
             };
             if changed {
