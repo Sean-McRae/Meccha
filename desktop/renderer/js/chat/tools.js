@@ -88,6 +88,7 @@ const OWN_WORDS = {
   BashOutput: ['Checking on a running command', 'Checked on a running command', 'terminal'],
   TaskStop: ['Stopping background work', 'Stopped background work', 'circle-stop'],
   AgentWait: ['Waiting for the helpers', 'Waited for the helpers', 'bot'],
+  Tell: ['Writing to', 'Wrote to', 'message-square'],
   Wait: ['Waiting', 'Waited', 'clock'],
   TaskCreate: ['Adding to the plan:', 'Added to the plan:', 'list-todo'],
   TaskList: ['Looking at the plan', 'Looked at the plan', 'list-todo'],
@@ -170,6 +171,7 @@ export function describeStep(block, root = '') {
   if (own) {
     [step.live, step.done, step.icon] = own;
     if (block.name === 'TaskCreate') step.target = flat(input.subject);
+    else if (block.name === 'Tell') step.target = [flat(input.to), flat(input.text)].filter(Boolean).join(': ');
     else if (block.name === 'LookUp') {
       step.target = lookedUp(input).join(', ');
       if (step.target) step.sum = 'looked things up';
