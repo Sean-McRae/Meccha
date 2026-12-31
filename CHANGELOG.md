@@ -15,6 +15,8 @@ All notable changes to Meccha, newest first.
 - **A picture right after a quick click shows what came of it.** On Windows it could still be the screen from before the click, and the agent clicked the same place again. When nothing has changed there, the answer says so.
 - **A look right after a click is quick again.** What the click changed was taken for something that moves and watched for up to 0.3 s. Now it is over as soon as the picture stays the same; what does move is still told with its speed.
 - **A program that hangs no longer slows Meccha down on macOS.** With one in front, every look at the desktop waited three seconds for it. The answer also no longer claims that such a program waits for an answer: it may only be busy.
+- **Full autonomy for work in programs and the browser.** Switched on by you in `/config`, in the app or with `--autonomy full`, Meccha works there to the end without one question, sending, deleting, sharing and buying included, and uses your mouse in a pause of yours where nothing else works. Commands and files keep the mode you chose. The answer ends with what was done, what is left for you and what it decided; the audit log has each act.
+- **With bypass permissions nothing waits for an answer any more.** What Meccha would have asked it decides, and says so.
 
 ## v0.24.0 (2026-12-31)
 

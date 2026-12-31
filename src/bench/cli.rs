@@ -140,7 +140,7 @@ pub fn configured_factory(model: Option<String>, mode: Option<PermissionMode>) -
         let config = config.clone();
         let model = model.clone();
         Box::pin(async move {
-            let spec = crate::daemon::mission::MissionSpec { goal: "bench".into(), cwd: cwd.clone(), model: model.clone(), permission_mode: Some(config.permission_mode), ledger: true, allow_commands: false };
+            let spec = crate::daemon::mission::MissionSpec { goal: "bench".into(), cwd: cwd.clone(), model: model.clone(), permission_mode: Some(config.permission_mode), ledger: true, allow_commands: false, full_autonomy: None };
             let record = crate::daemon::mission::MissionRecord::new(&spec);
             let rt = crate::daemon::server::build_runtime(&cwd, &record, &config).await?;
             let mut rt = (*rt).with_cwd(cwd, Vec::new());

@@ -292,7 +292,7 @@ impl Daemon {
         let mut record = MissionRecord::new(&spec);
         if by_user {
             let bypass = spec.permission_mode == Some(crate::config::PermissionMode::BypassPermissions);
-            crate::mission::chosen::seal(&mut record, &self.state_dir, bypass, spec.allow_commands);
+            crate::mission::chosen::seal(&mut record, &self.state_dir, bypass, spec.allow_commands, spec.full_autonomy == Some(true));
         }
         record.event("submitted", record.goal.clone());
         mission::save(&self.state_dir, &record)?;
@@ -1269,6 +1269,9 @@ impl Daemon {
                         if spec.permission_mode == Some(crate::config::PermissionMode::BypassPermissions) {
                             crate::security::audit::record("bypass-mission", "submit", &peer.describe(), &spec.goal);
                         }
+                        if spec.full_autonomy == Some(true) {
+                            crate::security::audit::record("autonomy-mission", "submit", &peer.describe(), &spec.goal);
+                        }
                         match self.submit_as(spec, peer.agent_session.is_none()) {
                             Ok(record) => json!({"ok": true, "mission": record}),
                             Err(e) => err(e),
@@ -1537,6 +1540,11 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
     };
     if users {
         permissions.set_users_mode(mode);
+    }
+    if crate::mission::chosen::autonomy(record, &super::state_dir()) {
+        permissions.put_full_autonomy(true, "for this mission, when they started it");
+    } else if !record.autonomy_off && crate::tools::computer::full_autonomy(&app) {
+        permissions.put_full_autonomy(true, "in their settings");
     }
     let _ = crate::tools::sandbox::configure(&permissions, &loaded.settings.sandbox, cwd, &[]);
     let hooks = Arc::new(crate::hooks::HookEngine::new(loaded.settings.hooks.clone(), cwd.to_path_buf(), false));

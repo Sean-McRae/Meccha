@@ -32,6 +32,7 @@ const COMMON: &[(&str, &str)] = &[
     ("-r, --resume [ID]", "Resume a session"),
     ("    --model ID", "Use another model"),
     ("    --permission-mode MODE", "default, acceptEdits, plan, dontAsk, bypassPermissions"),
+    ("    --autonomy full", "work in programs and the browser without asking"),
 ];
 
 /// Two aligned columns at the two-column margin; the second wraps under

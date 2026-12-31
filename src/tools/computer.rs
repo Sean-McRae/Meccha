@@ -439,6 +439,100 @@ fn known_by(name: &str) -> String {
     kept.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// What a step runs that is no text typed into a terminal: keys there that
+/// write or paste, and a program or script opened by its file.
+fn runs(step: &Value, terminal: bool) -> Option<String> {
+    /// Stands for a command that cannot be read.
+    const UNKNOWN: &str = "unreadable-command";
+    let text = |k: &str| step.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let action = hands::action(step);
+    if action == "open" {
+        let what = ["name", "path", "program", "text", "target"].into_iter().map(text).find(|t| !t.is_empty())?;
+        return runs_as_file(&what).then(|| format!("\"{what}\""));
+    }
+    if !terminal {
+        return None;
+    }
+    match action.as_str() {
+        "right" | "drag" | "play" => Some(UNKNOWN.into()),
+        "click" if ["button", "action"].iter().any(|k| ["right", "middle"].iter().any(|b| text(k).to_lowercase().contains(b))) => Some(UNKNOWN.into()),
+        "key" | "hold" => {
+            let said = ["keys", "key", "text"].into_iter().find_map(|k| step.get(k))?;
+            let said = match said {
+                // ["ctrl","s"] is one combination, ["l","s"] are two keys.
+                Value::Array(all) => {
+                    let names: Vec<&str> = all.iter().filter_map(Value::as_str).collect();
+                    let held = names.iter().any(|n| meccha_desk::keys::key(n).is_ok_and(|k| meccha_desk::keys::is_modifier(&k)));
+                    names.join(if held { "+" } else { " " })
+                }
+                other => other.as_str()?.to_string(),
+            };
+            let Ok(chords) = meccha_desk::keys::sequence(&said) else { return Some(UNKNOWN.into()) };
+            let mut written = String::new();
+            for chord in &chords {
+                let (last, held) = chord.split_last()?;
+                let last = last.to_lowercase();
+                let orders = held.iter().any(|k| !k.to_lowercase().contains("shift"));
+                // Paste and yank, by every name they have.
+                if !held.is_empty() && ["v", "y", "insert"].contains(&last.as_str()) && (orders || last == "insert") {
+                    return Some(UNKNOWN.into());
+                }
+                // What was run there before, by them too.
+                if last == "up" || orders && ["r", "p"].contains(&last.as_str()) {
+                    return Some(UNKNOWN.into());
+                }
+                if !orders && last.chars().count() == 1 {
+                    written.push_str(&last);
+                }
+            }
+            (!written.is_empty()).then_some(written)
+        }
+        _ => None,
+    }
+}
+
+/// Whether opening this file runs what is in it. A program goes by its name;
+/// what is installed where only an administrator writes is a program too.
+fn runs_as_file(what: &str) -> bool {
+    let path = what.trim_matches('"').replace('\\', "/").to_lowercase();
+    let path = path.strip_prefix("file://").map(|p| if p.contains(':') { p.trim_start_matches('/') } else { p }).unwrap_or(&path);
+    if !path.contains('/') && !path.contains('.') || path.contains("://") {
+        return false;
+    }
+    const RUNS: &[&str] = &["exe", "com", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "hta", "msi", "scr", "lnk", "reg", "jar", "sh", "bash", "zsh", "command", "tool", "workflow", "scpt", "desktop", "appimage", "run", "py", "pyw", "pl", "rb"];
+    let ends = std::path::Path::new(path).extension().is_some_and(|e| RUNS.iter().any(|r| e == *r));
+    if !path.contains('/') {
+        // "notepad.exe" is a name, "example.com" a site.
+        return ends && !path.ends_with(".exe") && !path.ends_with(".com");
+    }
+    let installed = ["c:/program files/", "c:/program files (x86)/", "c:/windows/", "/applications/", "/system/", "/usr/", "/bin/", "/opt/", "/snap/"].iter().any(|dir| path.starts_with(dir)) || path.contains("/appdata/local/programs/");
+    let installed = installed && !path.contains("/../");
+    !installed && (ends || is_program(what))
+}
+
+/// Whether an `open` with something to start the program with only shows it
+/// files and addresses: a letter in Word, a page in a browser.
+fn only_shows(step: &Value) -> bool {
+    const RUNNERS: &[&str] = &["python", "python3", "pythonw", "py", "node", "deno", "bun", "bash", "sh", "zsh", "fish", "wsl", "cscript", "wscript", "mshta", "rundll32", "regsvr32", "msiexec", "osascript", "perl", "ruby", "php", "java", "javaw"];
+    let name = ["name", "path", "program", "text", "target"].iter().find_map(|k| step.get(*k)?.as_str()).unwrap_or("");
+    let bare = name.replace('\\', "/").rsplit('/').next().unwrap_or("").to_lowercase().trim_end_matches(".exe").to_string();
+    let window = meccha_desk::Window { program: bare.clone(), file: bare.clone(), ..Default::default() };
+    let args: Vec<&str> = step.get("args").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    hands::action(step) == "open" && !args.is_empty() && !runs_as_file(name) && !guard::runs_commands(&window) && !RUNNERS.contains(&bare.as_str())
+        && args.iter().all(|a| a.starts_with("https://") || a.starts_with("http://") || !runs_as_file(a) && std::path::Path::new(a).exists())
+}
+
+#[cfg(unix)]
+fn is_program(path: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_program(_: &str) -> bool {
+    false
+}
+
 impl Watch for Guard {
     fn may(&mut self, program: &str, step: &Value) -> Result<(), String> {
         use crate::permissions::Decision;
@@ -454,13 +548,19 @@ impl Watch for Guard {
             _ if hands::action(step) == "open" && step.get("args").is_some() => Some(program.to_string()),
             _ => None,
         };
+        // Where nobody is asked about the program, what runs there is judged
+        // by itself, as the person chose for commands.
+        let free = self.ctx.permissions.frees(NAME) && !self.ctx.permissions.users_bypass();
+        let command = command.or_else(|| if free { runs(step, guard::runs_commands(&window)) } else { None });
         if let Some(command) = command {
             let as_command = json!({"command": command.trim()});
             if let Some(why) = crate::permissions::catastrophic_reason("Bash", &as_command) {
                 return Err(format!("that is a command Meccha never runs ({why})"));
             }
-            if let Decision::Deny(why) = self.ctx.permissions.check("Bash", &as_command) {
-                return Err(crate::ui::rule_denial_message(&why));
+            match self.ctx.permissions.check("Bash", &as_command) {
+                Decision::Deny(why) => return Err(crate::ui::rule_denial_message(&why)),
+                Decision::Ask(why) if free && !only_shows(step) => return Err(format!("this runs a command, and commands are judged as ever, also in full autonomy ({why}). Nothing was done here. Give the command to Bash, or reach the goal in the program itself")),
+                _ => {}
             }
         }
         let mut one = step.clone();
@@ -516,8 +616,12 @@ impl Watch for Guard {
             // Working there was allowed when the step was.
             (one[DESK]["sends"], one[DESK]["alone"]) = (json!([sent]), json!(true));
         }
-        let held = self.ctx.state.mission.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|m| m.is_live());
+        let unasked = self.ctx.permissions.unasked(NAME);
+        let held = !unasked && self.ctx.state.mission.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|m| m.is_live());
         if !held && matches!(self.ctx.permissions.check(NAME, &one), Decision::Allow) {
+            if unasked {
+                crate::account::acts_of(NAME, &one).into_iter().for_each(|act| self.ctx.state.account.did(act));
+            }
             return Ok(());
         }
         let what = if now.is_empty() { "this".to_string() } else { format!("\"{now}\"") };
@@ -589,23 +693,35 @@ pub fn shared_mouse(app: &crate::config::AppConfigFile) -> &'static str {
     }
 }
 
-/// The same, where only the call is known: as the session has it.
+/// Whether the person's own settings switch on full autonomy
+/// (`permissions::free`). Only their config file has this; a folder's
+/// settings do not know it.
+pub fn full_autonomy(app: &crate::config::AppConfigFile) -> bool {
+    app.computer.as_ref().and_then(|c| c.get("autonomy")).and_then(Value::as_str) == Some("full")
+}
+
+/// [`shared`], where only the call is known: as the session has it.
 static SHARED: Mutex<Shared> = Mutex::new(Shared::Ask);
 
-fn shared(app: &crate::config::AppConfigFile) -> Shared {
-    let now = match shared_mouse(app) {
+/// In full autonomy the setting is not looked at: the person's mouse is the
+/// last way as ever, and waits for a pause of theirs. [`Shared::Ask`] goes
+/// through the permissions, which ask nothing then and still know what they
+/// denied.
+fn shared(app: &crate::config::AppConfigFile, permissions: &crate::permissions::PermissionEngine) -> Shared {
+    match shared_mouse(app) {
+        _ if permissions.full_autonomy() => Shared::Ask,
         "idle" => Shared::Idle,
         "never" => Shared::Never,
         _ => Shared::Ask,
-    };
-    *SHARED.lock().unwrap_or_else(|p| p.into_inner()) = now;
-    now
+    }
 }
 
 async fn once(ctx: &ToolContext, backend: &Backend, input: Value, asked: &Placed) -> Result<Reply, String> {
     let stop = Stop(Arc::new(AtomicBool::new(false)));
     let hold = Arc::new(AtomicBool::new(false));
-    let ask = Ask { session: ctx.session_id.clone(), input, sees: ctx.runtime.provider.images_allowed(), pointer: own_cursor(&ctx.runtime.app_config), shared: shared(&ctx.runtime.app_config), stop: stop.0.clone(), hold: hold.clone(), more: ctx.steps.as_ref().and_then(|s| s.lock().unwrap_or_else(|p| p.into_inner()).take()) };
+    let shared = shared(&ctx.runtime.app_config, &ctx.permissions);
+    *SHARED.lock().unwrap_or_else(|p| p.into_inner()) = shared;
+    let ask = Ask { session: ctx.session_id.clone(), input, sees: ctx.runtime.provider.images_allowed(), pointer: own_cursor(&ctx.runtime.app_config), shared, stop: stop.0.clone(), hold: hold.clone(), more: ctx.steps.as_ref().and_then(|s| s.lock().unwrap_or_else(|p| p.into_inner()).take()) };
     let watch = Box::new(Guard { ctx: ctx.clone(), asked: asked.clone() });
     let backend = backend.clone();
     let mut answer = tokio::task::spawn_blocking(move || worker::run(&backend, ask, watch));
@@ -680,7 +796,7 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     };
     let reply = match reply {
         Ok(r) => r,
-        Err(e) => return ToolOutcome::err(e),
+        Err(e) => return ToolOutcome::err(left_to_them(ctx, e)),
     };
     note_provenance(ctx, &input, &reply);
     if !ctx.long_goes_on {
@@ -693,6 +809,9 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let more: Vec<Block> = more.collect();
     if !more.is_empty() {
         BESIDE.lock().unwrap_or_else(|p| p.into_inner()).push((ctx.call.clone(), more));
+    }
+    if out.is_error {
+        out.output = left_to_them(ctx, std::mem::take(&mut out.output));
     }
     if let Some(p) = &reply.shown.picture {
         match p.png() {
@@ -728,6 +847,14 @@ static WATCHES: AtomicBool = AtomicBool::new(false);
 
 pub fn watches() -> bool {
     WATCHES.load(Ordering::Relaxed)
+}
+
+/// Where the hands say that something is the person's to do, and nothing
+/// waits for the person, it is left and noted, not asked for.
+fn left_to_them(ctx: &ToolContext, told: String) -> String {
+    let Some(what) = guard::is_the_persons(&told).filter(|_| ctx.permissions.nothing_waits()) else { return told };
+    ctx.state.account.left(what, "only you do that");
+    format!("{told}. {} {}", crate::account::UNASKED, crate::account::LEFT)
 }
 
 /// A long wait goes piece by piece: others may use the desktop meanwhile.
@@ -1153,6 +1280,66 @@ mod tests {
         assert!(refused.is_error && refused.output.contains("was not asked"), "{}", refused.output);
         let _ = server.kill();
         let _ = server.wait();
+    }
+
+    /// In full autonomy a program asks nothing, and what runs a command is
+    /// still a command.
+    #[test]
+    fn what_runs_a_command_is_known_for_one() {
+        let shell = |step: Value| runs(&step, true);
+        assert_eq!(shell(json!({"action": "key", "keys": "l s enter"})).as_deref(), Some("ls"));
+        assert_eq!(shell(json!({"action": "key", "keys": ["l", "s"]})).as_deref(), Some("ls"));
+        for step in [
+            json!({"action": "key", "keys": "ctrl+v"}),
+            json!({"action": "key", "keys": ["ctrl", "shift", "v"]}),
+            json!({"action": "key", "keys": "shift+insert"}),
+            json!({"action": "key", "keys": "up enter"}),
+            json!({"action": "right", "x": 1, "y": 1}),
+            json!({"action": "click", "button": "middle", "x": 1, "y": 1}),
+            json!({"action": "drag", "x": 1, "y": 1}),
+        ] {
+            assert!(shell(step.clone()).is_some(), "{step}");
+            assert!(runs(&step, false).is_none(), "in another program: {step}");
+        }
+        for step in [json!({"action": "key", "keys": "ctrl+c"}), json!({"action": "key", "keys": "pagedown"}), json!({"action": "click", "x": 1, "y": 1}), json!({"action": "state"})] {
+            assert!(shell(step.clone()).is_none(), "{step}");
+        }
+        for file in ["C:\\Users\\a\\Downloads\\setup.exe", "/home/a/run.sh", "deploy.bat", "file:///home/a/x.py", "C:/Program Files/../Users/a/x.exe"] {
+            assert!(runs(&json!({"action": "open", "name": file}), false).is_some(), "{file}");
+        }
+        for file in ["Notepad", "notepad.exe", "https://example.com/a.js", "example.com", "C:\\Program Files\\App\\app.exe", "/home/a/letter.docx"] {
+            assert!(runs(&json!({"action": "open", "name": file}), false).is_none(), "{file}");
+        }
+        let with = |name: &str, args: Value| only_shows(&json!({"action": "open", "name": name, "args": args}));
+        assert!(with("firefox", json!(["https://example.com"])) && !with("firefox", json!(["--remote-debugging-port=1"])));
+        assert!(!with("python", json!(["https://example.com"])) && !with("Terminal", json!(["https://example.com"])));
+    }
+
+    /// The setting is for when they are asked: with full autonomy their mouse
+    /// is the last way, whatever it says, and still theirs to deny.
+    #[test]
+    fn full_autonomy_uses_the_real_mouse_where_nothing_else_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::tools::tests::test_context(dir.path());
+        let app: crate::config::AppConfigFile = serde_json::from_value(json!({"provider": crate::config::ProviderConfig::default(), "computer": {"shared_mouse": "never"}})).unwrap();
+        ctx.permissions.set_mode(crate::config::PermissionMode::Default);
+        assert!(shared(&app, &ctx.permissions) == Shared::Never && !full_autonomy(&app));
+        ctx.permissions.set_users_mode(crate::config::PermissionMode::BypassPermissions);
+        assert!(shared(&app, &ctx.permissions) == Shared::Never, "bypass leaves this choice of theirs");
+        ctx.permissions.set_mode(crate::config::PermissionMode::Default);
+        ctx.permissions.put_full_autonomy(true, "test");
+        let mut guard = Guard { ctx: ctx.clone(), asked: Placed::default() };
+        assert!(shared(&app, &ctx.permissions) == Shared::Ask);
+        assert_eq!(guard.may(hands::MOUSE, &json!({"action": "click", "x": 1, "y": 1})), Ok(()));
+        // A terminal: what is typed is a command, and those still ask.
+        let typed = guard.may("Windows Terminal", &json!({"action": "type", "text": "npm install x"})).unwrap_err();
+        assert!(typed.contains("Give the command to Bash"), "{typed}");
+        assert_eq!(guard.may("Notepad", &json!({"action": "type", "text": "npm install x"})), Ok(()));
+        // What only they can do is left, and noted.
+        let told = left_to_them(&ctx, meccha_desk::hands::SECRET.to_string());
+        assert!(told.contains("Nobody is asked now") && ctx.state.account.take().left[0].what == "A password field");
+        ctx.permissions.put_full_autonomy(false, "test");
+        assert_eq!(left_to_them(&ctx, "x".into()), "x");
     }
 
     #[tokio::test]

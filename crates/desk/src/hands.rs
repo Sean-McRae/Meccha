@@ -76,7 +76,7 @@ pub enum Shared {
     Never,
 }
 
-const SECRET: &str = "the keyboard is in a password field, and only the person types there. Ask them to fill it in, then go on";
+pub const SECRET: &str = "the keyboard is in a password field, and only the person types there. Ask them to fill it in, then go on";
 const STOPPED: &str = "stopped";
 const THEIR_KEY: &str = "the person holds a key down themselves, and with their own keyboard it would mix with yours. Nothing more was pressed: try again in a moment, or go on with other work";
 /// How long a list that has no end is turned through for a row.

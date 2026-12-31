@@ -65,6 +65,10 @@ pub struct MissionSpec {
     /// deploys and messages still wait for the user.
     #[serde(default)]
     pub allow_commands: bool,
+    /// Programs, the browser and listening without a question, or not;
+    /// their settings say it where this does not.
+    #[serde(default)]
+    pub full_autonomy: Option<bool>,
 }
 
 fn yes() -> bool {
@@ -126,6 +130,9 @@ pub struct MissionRecord {
     /// What the user themselves chose when they started it.
     #[serde(default, skip_serializing_if = "crate::mission::chosen::Chosen::is_empty")]
     pub chosen: crate::mission::chosen::Chosen,
+    /// Started without full autonomy, also where their settings have it.
+    #[serde(default)]
+    pub autonomy_off: bool,
     /// Status changes, crashes, wake-ups, model swaps: what the digest reads.
     #[serde(default)]
     pub events: Vec<Event>,
@@ -181,6 +188,7 @@ impl MissionRecord {
             ledger: spec.ledger,
             permission_mode: spec.permission_mode,
             chosen: Default::default(),
+            autonomy_off: spec.full_autonomy == Some(false),
             events: Vec::new(),
             last_result: String::new(),
             attention: None,

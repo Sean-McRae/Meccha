@@ -1749,6 +1749,11 @@ mod live_tests {
         // A change made elsewhere (a plan dialog) shows on the next frame.
         engine.set_mode(PermissionMode::Plan);
         assert_eq!(turn_mode().unwrap().0, PermissionMode::Plan.to_string());
+        // Full autonomy stands beside it, where it counts.
+        engine.put_full_autonomy(true, "test");
+        assert_eq!(turn_mode().unwrap().0, PermissionMode::Plan.to_string());
+        engine.set_mode(PermissionMode::AcceptEdits);
+        assert_eq!(turn_mode().unwrap().0, format!("{} · full autonomy", PermissionMode::AcceptEdits));
     }
 }
 
@@ -1940,7 +1945,12 @@ pub fn set_turn_mode(permissions: Arc<crate::permissions::PermissionEngine>, byp
 pub fn turn_mode() -> Option<(String, &'static str)> {
     let guard = TURN_MODE.lock().unwrap();
     let mode = guard.as_ref()?;
-    (mode.label)(mode.permissions.current_mode())
+    let label = (mode.label)(mode.permissions.current_mode());
+    if !mode.permissions.full_autonomy() {
+        return label;
+    }
+    let text = label.map_or_else(|| "full autonomy".to_string(), |(text, _)| format!("{text} · full autonomy"));
+    Some((text, crate::theme::MODE_BYPASS))
 }
 
 /// Shift+Tab: switch the agent to the next mode.

@@ -469,6 +469,59 @@ fn a_mode_counts_at_once() {
     live.close();
 }
 
+/// Full autonomy: switched in the app it counts in the turn that runs, the
+/// result says what was left and decided, and an agent's shell gets nothing.
+#[test]
+fn full_autonomy_is_the_persons_to_switch_and_told_in_the_state_and_the_result() {
+    let question = |words: &str| json!({"questions": [{"header": "Colour", "question": words, "options": [{"label": "Blue"}, {"label": "Green"}]}]});
+    let (url, asked) = model(vec![
+        tool("AskUserQuestion", question("Which colour?")),
+        tool("AskUserQuestion", question("Which shade?")),
+        text("I took a dark blue."),
+        text("Nothing more."),
+    ]);
+    let folders = folders(&url);
+    let mut live = Live::start(&folders, &[]);
+    let state = live.of("state");
+    assert_eq!(state["autonomy"], "ask", "{state}");
+    live.user("m1", "paint it");
+    let ask = live.of("ask");
+    live.send(json!({"type": "set", "autonomy": "full"}));
+    live.until(|e| e["type"] == "state" && e["autonomy"] == "full");
+    live.send(json!({"type": "answer", "id": ask["id"], "answers": [{"labels": ["Blue"]}]}));
+    // No second question.
+    let end = live.until(|e| e["type"] == "ask" || e["type"] == "result");
+    assert_eq!(end["account"]["decided"], json!([{"question": "Which shade?"}]), "{end}");
+    assert_eq!(end["result"], "I took a dark blue.", "the app shows the account itself");
+    assert!(last(&asked).contains("Yours to decide"), "{}", last(&asked));
+    // Null is their setting, which is to be asked.
+    live.send(json!({"type": "set", "autonomy": null}));
+    live.until(|e| e["type"] == "state" && e["autonomy"] == "ask");
+    live.send(json!({"type": "set", "autonomy": "whatever"}));
+    live.until(|e| e["status"] == "notice" && e["message"].as_str().unwrap().contains("none of ask, full"));
+    // The setting of the page, by the name the app looks for.
+    let (_, facts) = live.command("c1", "/config set autonomy full-autonomy");
+    assert_eq!(facts["ok"], true, "{facts}");
+    assert_eq!(live.get("state")["autonomy"], "full");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(folders.config.path().join("config.json")).unwrap()).unwrap();
+    assert_eq!(saved["computer"]["autonomy"], "full", "{saved}");
+    live.close();
+    // Saved it is there from the start; the flag wins for one run.
+    let mut live = Live::start(&folders, &[]);
+    assert_eq!(live.of("state")["autonomy"], "full");
+    live.close();
+    let mut live = Live::start(&folders, &["--autonomy", "ask"]);
+    assert_eq!(live.of("state")["autonomy"], "ask");
+    live.close();
+    // Not where the shell of an agent started it.
+    let mut live = Live::with(&folders, &["--autonomy", "full"], &[("MECCHA_SESSION_ID", "s1")]);
+    assert_eq!(live.of("state")["autonomy"], "ask");
+    live.send(json!({"type": "set", "autonomy": "full"}));
+    live.until(|e| e["status"] == "notice" && e["message"].as_str().unwrap().contains("cannot switch on full autonomy"));
+    assert_eq!(live.get("state")["autonomy"], "ask");
+    live.close();
+}
+
 #[test]
 fn commands_print_ask_and_say_how_they_ended() {
     let (url, asked) = model(vec![text("Hello."), text("Again.")]);
@@ -901,7 +954,7 @@ fn a_program_asks_and_a_password_stays_with_it() {
         }
     });
     let folders = folders(&url);
-    let mut live = Live::start(&folders, FREE);
+    let mut live = Live::start(&folders, &["--allowed-tools", "Terminal,Bash"]);
     live.user("m1", "sign in");
     let ask = live.of("ask");
     assert_eq!((&ask["kind"], &ask["secret"], &ask["prompt"]), (&json!("input"), &json!(true), &json!("Password:")), "{ask}");
