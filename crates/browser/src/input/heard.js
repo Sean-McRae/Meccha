@@ -43,11 +43,12 @@
         m.stopped = W.page(now) ? 'nothing' : W.say(W.who(now), m.was);
         return stop(e);
       }
-      (m.hit = n), (m.top = at), (m.button = e.button || 0), (m.is = W.page(n) ? null : W.who(n));
+      (m.hit = n), (m.top = at), (m.button = e.button || 0), (m.from = [e.clientX, e.clientY]), (m.is = W.page(n) ? null : W.who(n));
       return;
     }
-    // Where it is let go is another matter after a drag.
-    if (m.any) return;
+    // Where it is let go is another matter after a drag; let go where it was
+    // pressed, it is a click.
+    if (m.any && !(Math.hypot(e.clientX - m.from[0], e.clientY - m.from[1]) < 4)) return;
     if (e.type === 'mouseup') (m.up = true), (m.at = [e.clientX, e.clientY]);
     // The page has begun with it: a stop leaves no button held down.
     const keep = () => {
@@ -133,22 +134,29 @@
   };
   const focused = () => { let e = w.document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement; return e; };
 
-  const mark = (el, was, typed, any) => {
+  // The one thing on the page that is what `was` was, beside the same texts.
+  // One that only its number tells from the next is not found again by that.
+  const anew = (was, tag) => {
+    if (was.twin && was.beside.every((p) => /^#\d+$/.test(p.text))) return null;
+    const all = [...w.document.querySelectorAll(tag)].filter((n) => W.kind(n) === was.kind && !W.page(n) && !W.differs(was, W.who(n), never));
+    return all.length === 1 ? all[0] : null;
+  };
+
+  const mark = (given, was, typed, any) => {
+    // Drawn anew since it was judged.
+    const el = given && was && !given.isConnected && anew(was, given.localName) || given;
     const now = el && W.who(el);
     const m = { el, was: now, typed: !!typed, any: !!any, got: 0, keys: 0, wrote: 0, stopped: '', hit: null, turn: null, given: null, fields: typed ? written() : null };
     if (was && W.differs(was, now, ticks)) (m.was = was), (m.moved = W.say(now, was));
-    // The same thing where the page has drawn it anew: beside the same texts,
-    // and only one is.
-    m.next = () => {
-      if (m.moved || !m.el || m.el.isConnected) return null;
-      const all = [...w.document.querySelectorAll(m.el.localName)].filter((n) => W.kind(n) === m.was.kind && same(m, n));
-      return all.length === 1 ? (m.el = all[0]) : null;
-    };
+    const follow = () => { if (!m.moved && m.el && !m.el.isConnected) m.el = anew(m.was, m.el.localName) || m.el; };
+    // The element it is by now, where that is another than was last said.
+    let known = given;
+    m.next = () => { follow(); return !m.moved && m.el && m.el !== known && m.el.isConnected ? (known = m.el) : null; };
     // Right before: what stands there now, where that is another; else nothing.
     m.again = () => {
       if (m.moved) return [m.moved, W.say(m.was)];
       if (!m.el) return null;
-      if (!m.typed) m.next();
+      if (!m.typed) follow();
       if (!m.el.isConnected) return ['gone', W.say(m.was)];
       const now = W.who(m.el);
       if (W.differs(m.was, now, ticks)) return [W.say(now, m.was), W.say(m.was, now)];
@@ -160,6 +168,27 @@
       const slid = native && m.at && (!m.hit.isConnected || !holds(m.hit, m.at[0], m.at[1]));
       const row = m.is ? W.row(m.is) : '';
       return { got: m.got, keys: m.keys, wrote: m.wrote, stopped: m.stopped, late: !first, was: m.was ? W.say(m.was) : '', anew: !!m.up && !m.whole && !m.button && !!(m.anew || slid), name: m.is && W.control(m.hit) ? m.is.name : '', row, deaf: !!m.deaf };
+    };
+    // A whole text in one turn of the page, so that nothing of its own comes
+    // between. What the field holds then, `[now, was]` where it is another by
+    // now, or a number: 0, the text is for several boxes; 1, it takes none so.
+    m.put = (text) => {
+      follow();
+      const el = m.el, other = () => !el.isConnected ? ['gone', W.say(m.was)] : W.differs(m.was, W.who(el), ticks) ? [W.say(W.who(el), m.was), W.say(m.was, W.who(el))] : null;
+      if (m.moved) return [m.moved, W.say(m.was)];
+      if (el.maxLength > 0 && text.length > el.maxLength) return 0;
+      let not = other();
+      if (not) return not;
+      el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      el.focus({ preventScroll: true });
+      // The page has heard that, and may have moved for it.
+      if ((not = other())) return not;
+      if (focused() !== el || el.readOnly || el.disabled) return 1;
+      el.select();
+      if (!w.document.execCommand('insertText', false, text)) return 1;
+      const has = el.value;
+      el.dispatchEvent(new w.Event('change', { bubbles: true }));
+      return { has };
     };
     // Whether what is meant has the keyboard; if not, what has.
     m.focus = () => {
@@ -195,9 +224,16 @@
       return m;
     },
     active: () => { const f = focused(); return f && !W.page(f) ? mark(f, null, true) : null; },
-    // Whether it is what a view of the page showed, and what it is.
-    fits: (el, want) => {
-      if (!el.isConnected) return [false, null];
+    // Whether it is what a view of the page showed, and what it is. `follow`:
+    // where it is gone, the one thing that is the same.
+    fits: (el, want, follow) => {
+      if (!el.isConnected) {
+        if (!follow || !want) return [false, null];
+        const kind = W.kind(el), own = W.cut(el.textContent, 4000);
+        const all = [...w.document.querySelectorAll(el.localName)].filter((n) => W.kind(n) === kind && !W.page(n) && (W.field(n) || W.cut(n.textContent, 4000) === own) && w.mecchaHears.fits(n, want)[0]);
+        const is = all.length === 1 && W.who(all[0]);
+        return is && !(is.twin && (!want.lines.length || is.beside.every((p) => /^#\d+$/.test(p.text)))) ? [true, W.kept(is)] : [false, null];
+      }
       const is = W.who(el);
       if (!want) return [true, W.kept(is)];
       const words = (s) => String(s).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);

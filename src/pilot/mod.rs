@@ -571,10 +571,10 @@ impl Drive<'_> {
             self.at_once(again);
             let o = self.step_once(call.clone(), notes).await;
             self.at_once(false);
-            again = true;
-            if from.elapsed() > AGAIN || !unmoved(&call, &o) {
+            if again && from.elapsed() > AGAIN || !unmoved(&call, &o) {
                 return o;
             }
+            again = true;
             notes.truncate(told);
         }
     }

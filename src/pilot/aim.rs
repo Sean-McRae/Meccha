@@ -312,13 +312,13 @@ impl Drive<'_> {
         if as_index(v).is_some() {
             return Ok(index);
         }
-        for _ in 0..5 {
+        for nth in 0..5 {
             let seen = self.seen(index);
             // One behind something, or scrolled out, is in no list yet.
             if !self.dom().is_synthetic(index) && self.dom().engine_node(index).is_err() {
                 index = self.known(index, &seen).await?.unwrap_or(index);
             }
-            if self.still(index, &seen).await {
+            if self.still(index, &seen, nth > 0).await {
                 return Ok(index);
             }
             self.look().await?;
@@ -484,8 +484,9 @@ impl Drive<'_> {
 
     /// Whether an index stands for the same thing as it did, beside the same
     /// texts: a page may use an element again for its next row. What it is
-    /// goes along to the press.
-    async fn still(&self, index: u64, was: &Seen) -> bool {
+    /// goes along to the press. `follow`: also where the page has drawn it
+    /// anew by now, as one does that never rests; the action follows it there.
+    async fn still(&self, index: u64, was: &Seen, follow: bool) -> bool {
         let dom = self.dom();
         if dom.is_synthetic(index) {
             return dom.synthetic(index).is_some();
@@ -496,7 +497,7 @@ impl Drive<'_> {
             let lines: Vec<&str> = was.with.lines().collect();
             json!({"name": l.name, "lines": lines[lines.len().saturating_sub(3)..]})
         });
-        let is = match fits(self.inst.cdp(), &self.inst, &sid, node.backend_node_id, &want).await {
+        let is = match fits(self.inst.cdp(), &self.inst, &sid, node.backend_node_id, &want, follow).await {
             Fits::Yes(is) => is,
             Fits::Gone => return false,
             Fits::Unsaid => return self.alive(index).await,
@@ -524,19 +525,19 @@ impl Drive<'_> {
         let tab = self.tab(page.target_id());
         let seen = self.seen(index);
         let judged = self.judged.lock().unwrap().entry(index).or_insert(seen).clone();
-        if self.still(index, &judged).await {
+        if self.still(index, &judged, false).await {
             return Ok(index);
         }
         let known = judged.line.clone();
         // Alive, but scrolled out of the last capture (or found by `find`).
         if let Some(i) = self.known(index, &judged).await? {
-            if self.still(i, &judged).await {
+            if self.still(i, &judged, false).await {
                 return Ok(i);
             }
         }
         let view = self.look().await?.0;
         let Some(was) = known else {
-            if self.still(index, &judged).await {
+            if self.still(index, &judged, false).await {
                 return Ok(index);
             }
             return Err(format!("[{index}] is not an element of this page; the page is as state shows it"));
@@ -565,7 +566,7 @@ impl Drive<'_> {
         match now.as_slice() {
             [l] => {
                 let i = l.index.unwrap_or(0);
-                if !self.still(i, &self.seen(i)).await {
+                if !self.still(i, &self.seen(i), true).await {
                     return Err(format!("{MOVED}done: {} is not where it was. Look at the page as it is now", cap(&was.text, 100)));
                 }
                 if i == index {

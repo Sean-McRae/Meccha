@@ -5148,12 +5148,14 @@ another thing lies there, `pointerdown`, `mousedown`, `mouseup` and `click` are
 stopped before the page gets them, and the answer is "the page moved, nothing
 was pressed: "Accept" (Request 40) is there now, not "Accept" (Request 39)". The
 same for every letter of `input` and `fill`: one that would go to another field
-goes nowhere. One that is drawn anew before the press is followed in the page
-itself, where exactly one has the same kind, words and texts beside it. The keyboard may move on where the typing itself led it: from a
-box that is full, into an editor a key opened. Where the call named the element,
-it is looked for again for 2.5 s, since nothing was done, and a text that was
-interrupted goes in at once instead of letter by letter; a place is the
-agent's to look at again. Texts that change several times within a third of a
+goes nowhere, also where the page moved between the key and its letter. One that
+is drawn anew before the press is followed in the page itself, where exactly one
+has the same kind, words and texts beside it. The keyboard may move on where the
+typing itself led it: from a box that is full, into an editor a key opened. Where
+the call named the element, it is looked for again for 2.5 s, since nothing was
+done, and a text that was interrupted goes into a plain field in one turn of the
+page (`put`), so that a page that never rests has no moment to come between; a
+place is the agent's to look at again. Texts that change several times within a third of a
 second (a clock) do not count. Looking costs well under a millisecond in the
 page and three short questions to Chrome per press.
 
@@ -5167,7 +5169,7 @@ press gets it unseen, and so does one in a page that turns or scales its
 frames. Two rows with exactly the same texts are the same to it. Between an
 agent's screenshot and its call by coordinates nothing is compared: what lies
 there when the call begins counts. Where a dragged thing is let go is looked at
-right before, not at the event. Dates, colours, sliders, native lists and files
+right before, not at the event, unless it is let go where it was pressed. Dates, colours, sliders, native lists and files
 are set by script, a millisecond or so after the last look. `send_keys` and the
 raw key actions go to whatever has the keyboard.
 

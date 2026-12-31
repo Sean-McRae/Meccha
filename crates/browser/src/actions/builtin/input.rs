@@ -15,7 +15,7 @@ use crate::actions::common::{
 use crate::actions::js;
 use crate::actions::model::{Field, ParamModel, Ty};
 use crate::actions::registry::py_strip;
-use crate::input::heard::{has_moved, AtOnce, Heard, Meant, NOT_TYPED};
+use crate::input::heard::{has_moved, AtOnce, Heard, Meant, Put, NOT_TYPED};
 use crate::input::secret::{is_secret_node, DOTS};
 use crate::pyfmt::{py_json, py_str, truthy};
 use crate::traits::{ActionCtx, ActionResult, EnhancedNode, ParamKind, ParamSpec};
@@ -405,6 +405,15 @@ async fn input_inner(ctx: &ActionCtx, s: &CdpSession, node: &EnhancedNode, text:
             None => Ok(()),
         }
     };
+    // The page has interrupted it before.
+    let mut at_once = ctx.state.ext::<AtOnce>().0.swap(false, std::sync::atomic::Ordering::Relaxed) && !text.is_empty() && !text.contains('\n');
+    if let (true, true, false, "input" | "textarea", Some(h)) = (at_once, clear, requires_direct_value_assignment(node), node.tag.as_str(), &heard) {
+        match h.put(text).await.map_err(moved)? {
+            Put::Has(actual) => return Ok(Some([("actual_value".to_string(), json!(actual))].into_iter().collect())),
+            Put::ByLetters => at_once = false,
+            Put::Not => {}
+        }
+    }
     if s.send("DOM.scrollIntoViewIfNeeded", json!({"backendNodeId": backend})).await.is_ok() {
         sleep(0.01).await;
     }
@@ -468,7 +477,6 @@ async fn input_inner(ctx: &ActionCtx, s: &CdpSession, node: &EnhancedNode, text:
     let check_first = contenteditable && !text.is_empty() && clear;
     let first_char = if check_first { text.chars().next() } else { None };
     tokio::time::sleep_until(lands).await;
-    let at_once = ctx.state.ext::<AtOnce>().0.swap(false, std::sync::atomic::Ordering::Relaxed) && !text.is_empty() && !text.contains('\n');
     if at_once {
         s.send("Input.insertText", json!({"text": text})).await?;
         if let Some(h) = &heard {

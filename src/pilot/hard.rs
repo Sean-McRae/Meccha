@@ -359,10 +359,11 @@ async fn a_click_the_page_did_not_take_is_not_called_done() {
     let at = c.a.js("const r = document.querySelector('button').getBoundingClientRect(); return JSON.stringify([Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)])").await;
     let at: Vec<i64> = regex::Regex::new(r"\[(\d+),(\d+)\]").unwrap().captures(&at).map(|m| vec![m[1].parse().unwrap(), m[2].parse().unwrap()]).unwrap_or_else(|| panic!("{at}"));
     let mut took = 0;
-    for (action, params) in [("click", json!({"target": "Save"})), ("mouse_click", json!({"x": at[0], "y": at[1]}))] {
+    for (action, params) in [("click", json!({"target": "Save"})), ("mouse_click", json!({"x": at[0], "y": at[1]})), ("batch", json!({"steps": [{"action": "mouse_down", "x": at[0], "y": at[1]}, {"action": "mouse_up", "x": at[0], "y": at[1]}]}))] {
         for _ in 0..3 {
             let r = c.a.call(action, params.clone()).await;
-            let (said, out) = (!r.is_error, r.output);
+            // A batch goes on after a step that failed and says so there.
+            let (said, out) = (!r.is_error && !r.output.contains("did not take it"), r.output);
             let now = c.a.js("return 'n=' + document.querySelector('#o').textContent").await;
             let n: usize = regex::Regex::new(r"n=taken (\d+)").unwrap().captures(&now).map_or(0, |m| m[1].parse().unwrap());
             assert_eq!(said, n > took, "{action} says {out}, the page says {now}");

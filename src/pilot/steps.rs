@@ -213,10 +213,10 @@ impl Drive<'_> {
             self.at_once(again);
             let o = self.set_once(target, value, notes).await;
             self.at_once(false);
-            again = true;
-            if from.elapsed() > super::AGAIN || !super::unmoved(&meant, &o) {
+            if again && from.elapsed() > super::AGAIN || !super::unmoved(&meant, &o) {
                 return o;
             }
+            again = true;
             notes.truncate(told);
         }
     }
@@ -317,7 +317,7 @@ impl Drive<'_> {
         c.params.entry("pages").or_insert(json!(0.9));
         let way = if c.params.get("down").is_none_or(on) { "down" } else { "up" };
         let time = c.timeout.as_ref().and_then(Value::as_f64).filter(|s| *s > 0.0).unwrap_or(LOOK_FOR);
-        let (t0, mut steps, mut end) = (Instant::now(), 0, None);
+        let (t0, mut steps, mut end, mut quiet) = (Instant::now(), 0, None, false);
         loop {
             if self.on_page(text).await {
                 let to = call("find_text", json!({"text": text}));
@@ -343,14 +343,16 @@ impl Drive<'_> {
             // More may be on its way, from the network or a timer of the page.
             watch.settle(self.state).await;
             if o.text().starts_with(NOTHING_SCROLLED) {
-                let since: Instant = *end.get_or_insert_with(Instant::now);
-                let left = MORE_COMES.saturating_sub(since.elapsed());
-                if left.is_zero() || !change_within(&page, left).await.unwrap_or(true) {
+                if quiet {
                     return Outcome::failed(format!("\"{text}\" did not come up: this is the end, after scrolling {way} {steps} times"));
                 }
+                let since: Instant = *end.get_or_insert_with(Instant::now);
+                let left = MORE_COMES.saturating_sub(since.elapsed());
+                // What came before anybody waited for it is found by one more.
+                quiet = left.is_zero() || !change_within(&page, left).await.unwrap_or(true);
                 continue;
             }
-            (steps, end) = (steps + 1, None);
+            (steps, end, quiet) = (steps + 1, None, false);
         }
     }
 

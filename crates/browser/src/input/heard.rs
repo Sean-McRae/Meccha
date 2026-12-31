@@ -91,6 +91,15 @@ impl Meant {
 #[derive(Default)]
 pub struct AtOnce(pub std::sync::atomic::AtomicBool);
 
+/// What came of putting a whole text into a field.
+pub enum Put {
+    /// It holds this now.
+    Has(String),
+    /// It is for several boxes, a letter each.
+    ByLetters,
+    Not,
+}
+
 /// A thing of the page, compared with what a view of it showed.
 pub enum Fits {
     /// It is that, and this is what it is.
@@ -103,9 +112,10 @@ pub enum Fits {
 }
 
 /// Whether a node still is what a view showed: `{name, lines}`, its words and
-/// the last ones it stood with.
-pub async fn fits(cdp: &CdpClient, inst: &Arc<BrowserInstance>, sid: &str, node: i64, want: &Value) -> Fits {
-    let asked = tokio::time::timeout(PATIENCE, on_node(cdp, inst, sid, node, "fits(this, a)", &[want.clone()], true)).await;
+/// the last ones it stood with. `follow`: where the page has drawn it anew,
+/// the one that is the same counts, and the action finds it by what it is.
+pub async fn fits(cdp: &CdpClient, inst: &Arc<BrowserInstance>, sid: &str, node: i64, want: &Value, follow: bool) -> Fits {
+    let asked = tokio::time::timeout(PATIENCE, on_node(cdp, inst, sid, node, "fits(this, a, b)", &[want.clone(), json!(follow)], true)).await;
     let Ok(said) = asked else { return Fits::Unsaid };
     match said.map(|v| v.pointer("/result/value").cloned().unwrap_or(Value::Null)) {
         Some(v) if v[1].is_object() => if v[0] == true { Fits::Yes(v[1].clone()) } else { Fits::No(v[1].clone()) },
@@ -376,6 +386,23 @@ impl Heard {
             return Err(format!("{NOT_TAKEN}it drew itself anew between press and release, so it got no whole click. Look whether anything happened; if not, press again"));
         }
         Ok(taken)
+    }
+
+    /// Writes a whole text into the field that is meant, in one turn of the
+    /// page. What the field holds then; `None`: it has to be typed. `Err`:
+    /// the field is another by now.
+    pub async fn put(&self, text: &str) -> Result<Put, String> {
+        let ask = json!({"functionDeclaration": "function (text) { return this.put(text); }", "objectId": self.object, "arguments": [{"value": text}], "returnByValue": true});
+        let said = tokio::time::timeout(PATIENCE, send(&self.cdp, "Runtime.callFunctionOn", ask, Some(&self.session))).await;
+        let said = said.ok().and_then(Result::ok).and_then(|v| v.pointer("/result/value").cloned()).unwrap_or(Value::Null);
+        if let Some(now) = said[0].as_str() {
+            return Err(moved("typed", now, said[1].as_str().unwrap_or("")));
+        }
+        Ok(match said["has"].as_str() {
+            Some(has) => Put::Has(has.to_string()),
+            None if said == 0 => Put::ByLetters,
+            None => Put::Not,
+        })
     }
 
     /// After a text that went in at once: whether a field got it at all.
