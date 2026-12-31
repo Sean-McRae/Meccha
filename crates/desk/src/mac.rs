@@ -141,7 +141,7 @@ impl Clone for Cf {
 impl Cf {
     /// What a function gave us to keep.
     fn own(p: Ptr) -> Option<Cf> {
-        (!p.is_null()).then_some(Cf(p))
+        (!p.is_null()).then(|| Cf(p))
     }
 
     /// What belongs to somebody else.
