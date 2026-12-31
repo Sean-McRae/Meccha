@@ -50,7 +50,7 @@ permissions | person | /permissions, or the switch in the app. You never widen y
 appearance | person | /appearance changes theme, colours, background and motion. | theme dark light colour font look
 polish | person | /polish turns what they type into a clear prompt. | reword prompt
 browser | person | /browser says whether the browser keeps their logins. You use the Browser tool. | logins cookies
-skills | you | Write .meccha/skills/NAME/SKILL.md (front matter: name, description; then the way of working); it is in use at once, also by helpers. Edit it when it proves wrong. `meccha skills` lists them. | make a skill turn this into a skill reuse way of working learn repeat own
+skills | you | Write NAME/SKILL.md (front matter: name, description; then the way of working, its sources and how it was tried) in the skills directory if it holds in any folder, in .meccha/skills if it speaks of this project; it is in use at once, also by helpers. Edit it when it proves wrong. `meccha skills` lists them. | make a skill turn this into a skill reuse way of working learn repeat own
 agents | you | `meccha agents` lists the kinds of helpers. A kind of your own is a file: .meccha/agents/NAME.md. | kinds of helpers own agent specialist
 plugins | you | Plugins {"action":"find","query":"…"}, then "install"; "update" and "remove" with a name. | add extend capability missing plugin install remove uninstall update
 mcp | you | Plugins {"action":"connect","name":"…","command":"…"} connects a tool server, also one you wrote yourself, "disconnect" ends it. | tool server connect program api own server

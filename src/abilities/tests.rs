@@ -263,3 +263,36 @@ async fn plugins_that_were_left_out_stay_out() {
     let news = heard(&ctx.runtime, 0);
     assert!(news.contains("- new (plugin): ") && !news.contains("- old"), "{news}");
 }
+
+/// What was learned in one folder is there in the next, as unconfirmed as it
+/// was; what speaks of one project stays in it. The place says which it is.
+#[tokio::test]
+async fn a_skill_for_any_folder_is_there_in_another_one_and_one_of_a_project_is_not() {
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut here = session(first.path(), PermissionMode::BypassPermissions);
+    let skills = here.config_dir.join("skills");
+    here.state.memory.taint();
+    let write = |at: PathBuf, text: String| {
+        let input = json!({"file_path": at, "content": text});
+        let ctx = &here;
+        async move { execute_tool(ctx, "Write", &input).await.output }
+    };
+    let own = write(first.path().join(".meccha/skills/kiln/SKILL.md"), skill("kiln", "Fires our kiln")).await;
+    assert!(own.contains("Only this folder has it") && own.contains(&meccha_sys::path::shown(&skills.join("kiln").join("SKILL.md"))), "{own}");
+    let glaze = write(skills.join("glaze/SKILL.md"), skill("glaze", "Mixes glazes")).await;
+    assert!(glaze.contains("Every folder has it.") && !glaze.contains("take that out") && glaze.contains("until the person confirms it"), "{glaze}");
+    let told = write(skills.join("shed/SKILL.md"), skill("shed", "Opens sheds") + "\nThe code for the door is 4417.").await;
+    assert!(told.contains("take that out"), "{told}");
+
+    // Another folder and another session, on the same machine.
+    here.session_id = "a later one".into();
+    let mut there = session(second.path(), PermissionMode::BypassPermissions);
+    there.session_id = "a later one".into();
+    there.config_dir = here.config_dir.clone();
+    Arc::get_mut(&mut there.runtime).unwrap().config_dir = here.config_dir.clone();
+    settle(&there.runtime).await;
+    let listed = crate::skill_list::section(&there.runtime.now(), second.path());
+    assert!(listed.contains("- glaze: Mixes glazes") && !listed.contains("kiln"), "{listed}");
+    let opened = execute_tool(&there, "Skill", &json!({"skill": "glaze"})).await.output;
+    assert!(opened.starts_with("(An agent wrote this skill") && opened.contains("put it right in the skill") && opened.contains("This is how to glaze."), "{opened}");
+}

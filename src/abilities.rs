@@ -506,12 +506,24 @@ fn wrote(ctx: &ToolContext, path: &Path, was: Option<&str>) -> String {
     }
     let Some(skill) = crate::context::skill_at(path) else { return String::new() };
     let (name, torn, about) = (skill.name.clone(), skill.torn, skill.description.clone());
-    if rt.loaded.found.own && path.starts_with(rt.config_dir.join("skills")) {
+    let key = path.parent().and_then(Path::file_name).unwrap_or_default().to_os_string();
+    let holds_a_code = crate::code::read_to_string(path).is_ok_and(|text| crate::memory::codes::for_another_chat(&text) != text);
+    let everywhere = rt.config_dir.join("skills");
+    let here = !path.starts_with(&everywhere);
+    if rt.loaded.found.own && !here {
         inner.skills.insert(path.to_path_buf(), skill.mark());
     }
     let record = crate::skill_record::written(ctx, &skill, was, &now.skills);
     inner.put(rt, skill);
     let mut out = format!("\nThe skill {name} is in use from now on, also by helpers: Skill {{\"skill\": \"{name}\"}} opens it.{record}");
+    if here && was.is_none() {
+        out.push_str(&format!(" Only this folder has it. If it holds for such work anywhere, its place is {} instead.", meccha_sys::path::shown(&everywhere.join(key).join("SKILL.md"))));
+    } else if !here {
+        out.push_str(" Every folder has it.");
+        if holds_a_code {
+            out.push_str(" It seems to hold a code, a password or a key, and every folder reads it whole: if so, take that out now.");
+        }
+    }
     if torn {
         out.push_str(" Its header has no closing `---` line: put one above the text.");
     }

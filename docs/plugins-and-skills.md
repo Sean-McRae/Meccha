@@ -97,3 +97,5 @@ meccha evolve --from-session latest --name my-workflow --apply
 ```
 
 or `/evolve my-workflow` in a session. Meccha sends a compact transcript to the model, asks for a reusable `SKILL.md` with YAML frontmatter, normalizes the skill name (lowercase, `[a-z0-9-]`, max 64 chars), and saves it to `.meccha/skills/<name>/SKILL.md`. Without `--apply`, the proposed skill is printed for review only.
+
+What Meccha learned while it worked it writes down as a skill by itself. One that holds in any folder goes into `skills/` under the config directory, and every later chat finds it, whatever folder it is in; one that speaks of a single project stays in that project. It says where it comes from and how it was tried. Was the web in view when it was written, later chats take it as information until you confirm it (`/skills keep NAME`).
