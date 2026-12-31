@@ -113,8 +113,10 @@ class Model {
     for await (const chunk of q) chunks.push(chunk);
     const text = Buffer.concat(chunks).toString('utf8');
     if (q.method === 'GET') {
-      r.writeHead(200, { 'Content-Type': 'application/json' });
-      return r.end('{"data":[{"id":"m","type":"model"}]}');
+      // A front of its own before a model: it tells its models and little else.
+      const said = { '/v1/models': '{"data":[{"id":"m","type":"model","owned_by":"somebody"}]}', '/health': '{"status":"ok"}', '/metrics': '' }[q.url.split('?')[0]];
+      r.writeHead(said === undefined ? 404 : 200, { 'Content-Type': 'application/json' });
+      return r.end(said ?? '');
     }
     const body = JSON.parse(text || '{}');
     const aside = !(body.tools ?? []).length;
@@ -505,7 +507,11 @@ const parts = {
     run.child.stdin.on('error', () => {});
     await run.until((out) => out.includes('"type":"ready"'));
     const words = [];
-    // The person takes longer to write than the server to read the start.
+    // Other programs may use that server: nothing is read before the person
+    // writes, which takes them longer than the server to read the start.
+    await wait(1000);
+    const unasked = live.warmed;
+    run.child.stdin.write('{"type":"typing"}\n');
     await wait(4000);
     for (let i = 0; i < 4; i++) {
       const from = run.said().out.length;
@@ -521,7 +527,7 @@ const parts = {
     await run.over;
     live.close();
     sweep(place);
-    notes.push(`A server of one's own, live: ${live.sides.length} questions beside, read ahead ${live.warmed} times, tokens read for each answer: ${live.read.join(', ')}`);
+    notes.push(`A server of one's own, live: ${live.sides.length} questions beside, read ahead ${unasked} times before the person typed and ${live.warmed - unasked} times after, tokens read for each answer: ${live.read.join(', ')}`);
     row("First message to first word, a server of one's own", words.slice(0, 1), 800);
     row("Message to first word, a server of one's own", words.slice(1), 800);
   },

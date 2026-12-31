@@ -4,10 +4,11 @@
 //! first word, it is read while they still type: when a session opens, and
 //! after anything else this session asked that machine in between. Other
 //! programs come first: it waits until none is served and stops when one
-//! waits. After them nothing is read again: a server that keeps what it has
-//! read (llama.cpp does, `--cache-ram`) takes it back by itself, and on one
-//! that does not it would cost them theirs. A service is paid for each
-//! reading and is never asked for this.
+//! waits. Where the server does not tell that, it is read once, as the person
+//! begins to type. After others nothing is read again: a server that keeps
+//! what it has read (llama.cpp does, `--cache-ram`) takes it back by itself,
+//! and on one that does not it would cost them theirs. A service is paid for
+//! each reading and is never asked for this.
 
 use super::*;
 
@@ -36,6 +37,7 @@ impl Agent {
         own.system_prompt = self.system_prompt.clone();
         own.output_schema = self.output_schema.clone();
         own.opening = self.opening.clone();
+        let mut typing = Some(crate::presence::typing());
         Some(Warming(tokio::spawn(async move {
             if let Some(opening) = &own.opening {
                 opening.answered().await;
@@ -48,6 +50,12 @@ impl Agent {
             loop {
                 provider.reach.cold().await;
                 let read = async {
+                    if !provider.tells_of_others().await {
+                        match typing.take() {
+                            Some(typing) => typing.await,
+                            None => std::future::pending().await,
+                        }
+                    }
                     loop {
                         provider.left_alone().await;
                         tokio::select! {

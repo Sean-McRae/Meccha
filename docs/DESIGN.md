@@ -1861,7 +1861,8 @@ alone:
   (`src/agent/warming.rs`). For that the start of the prompt is the same in
   every session and folder: paths stand in `<turn_context>`. Other programs
   at that server come first: it waits until none is served (`/slots`) and
-  stops when one waits (`/metrics`), where the server tells. Keeping several
+  stops when one waits (`/metrics`). Where the server does not tell both, it
+  reads only once, as the person begins to type. Keeping several
   beginnings beside each other is the server's own work, not Meccha's:
   llama.cpp puts what it has read aside in memory (`--cache-ram`, on by
   default) or on disk (`--cache-disk`, also over a restart) and takes back

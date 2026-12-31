@@ -199,7 +199,7 @@ fn heard(line: &str) {
     let text = |key: &str| said[key].as_str().unwrap_or("");
     let kind = text("type");
     // Whoever sends one of these is there.
-    if matches!(kind, "user" | "unqueue" | "interrupt" | "answer" | "command" | "dictate" | "set" | "stop" | "show_window") {
+    if matches!(kind, "user" | "unqueue" | "interrupt" | "answer" | "command" | "dictate" | "typing" | "set" | "stop" | "show_window") {
         crate::presence::note_key();
     }
     match kind {
@@ -215,7 +215,13 @@ fn heard(line: &str) {
         "interrupt" => interrupt(),
         "answer" => asks::answer(id.as_deref().unwrap_or(""), &said),
         "command" => waiting::command(id, text("line").trim()),
-        "dictate" => dictation::heard(id, &said),
+        "dictate" => {
+            if text("do") == "start" {
+                crate::presence::types();
+            }
+            dictation::heard(id, &said)
+        }
+        "typing" => crate::presence::types(),
         "set" => state::set(&said),
         "get" => state::get(said["id"].clone(), text("what"), text("agent_id")),
         "stop" => state::stop(text("task_id")),

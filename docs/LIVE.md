@@ -30,6 +30,7 @@ It never denies because "nobody can be asked": it asks.
 | `{"type":"get","id":"g1","what":"commands"}` | `commands`, `state`, `models`, `agent` (with `agent_id`: that helper's own transcript). Answered by `{"type":"got","id":"g1","what":"…","value":…}`, or `error` in place of `value`. |
 | `{"type":"stop","task_id":"…"}` | Stop one background command or helper. |
 | `{"type":"show_window","id":"g2","window":7}` | The person wants to see the window a `view` named. Answered by `got` with that id, `value` true or an `error`. |
+| `{"type":"typing"}` | The person begins to write: once, as the empty message box gets its first letter. A server of their own then reads what the next request begins with. Nothing answers it. |
 | `{"type":"presence","focused":true}` | The window has, or lost, the focus: for the away rules. Any message, command, answer or change says as well that somebody is there. |
 
 ## From Meccha

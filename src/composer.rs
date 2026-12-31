@@ -931,6 +931,9 @@ fn read_from(composer: &Mutex<Composer>, reader: &mut KeyReader) -> Option<Asked
             composer.key(key);
         }
         composer.tick();
+        if composer.voice.is_some() || !composer.editor.text.is_empty() {
+            crate::presence::types();
+        }
         refresh(&composer);
     }
 }
