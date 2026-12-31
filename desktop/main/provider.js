@@ -7,10 +7,10 @@
 const { app, net, shell } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
-const os = require('node:os');
 const { pathToFileURL } = require('node:url');
 
 const cli = require('./cli.js');
+const { configDir } = require('./paths.js');
 const { handle, text, errorText } = require('./ipc.js');
 
 const VENDOR_HOSTS = { anthropic: 'api.anthropic.com', openai: 'api.openai.com' };
@@ -18,11 +18,6 @@ const explain = import(pathToFileURL(path.join(__dirname, '..', 'renderer', 'js'
   .then((m) => m.explainFailure)
   .catch(() => (raw) => ({ title: 'It did not work', detail: String(raw) }));
 
-/** Where the CLI keeps its files (crates/browser/src/host.rs: config_dir). */
-function configDir() {
-  const custom = process.env.MECCHA_CONFIG_DIR;
-  return custom && custom.trim() ? path.resolve(custom) : path.join(app.getPath('appData'), 'meccha');
-}
 const configFile = () => path.join(configDir(), 'config.json');
 const mcpFile = () => path.join(configDir(), 'mcp.json');
 
@@ -103,9 +98,60 @@ const isDraft = (fields) => !!fields && FIELDS.some((name) => typeof fields[name
 function fieldProblem(fields) {
   if (typeof fields.baseUrl === 'string' && !/^https?:\/\/[^/\s]+/i.test(fields.baseUrl.trim())) return 'The address starts with http:// or https://, like http://localhost:11434/v1.';
   if (fields.apiKeyEnv && !/^[A-Za-z_]\w*$/.test(fields.apiKeyEnv.trim())) return 'The name of the variable may hold letters, digits and _ only. Put the key itself in the key field.';
-  if (fields.apiKey && /\s/.test(fields.apiKey.trim())) return 'The key has a space or a line break in it. Copy it again.';
-  return null;
+  return keyProblem(typeof fields.apiKey === 'string' ? fields.apiKey.trim() : '');
 }
+
+/**
+ * Keys are plain letters, digits and signs. Anything else came along when it
+ * was copied, and a request made with it would fail with the key in the error.
+ */
+function keyProblem(key, from = '') {
+  if (!key || /^[\x21-\x7e]+$/.test(key)) return null;
+  const what = /\s/.test(key) ? 'a space or a line break' : 'a character that no key has, perhaps one that cannot be seen,';
+  return `The key${from ? ` in ${from}` : ''} has ${what} in it. Copy it again.`;
+}
+
+/** The same for the key a connection would use, wherever it comes from. */
+const usedKeyProblem = (p) => (p.auth === 'none' ? null : keyProblem(p.key, p.source === 'draft' && !p.keyEnv ? '' : p.keyEnv && p.key === envValue(p.keyEnv) ? `the variable ${p.keyEnv}` : "Meccha's configuration file"));
+
+/** Texts for the window: no error of a server, the system or the CLI carries a key out of here. */
+function withoutKeys(value, keys) {
+  if (typeof value === 'string') {
+    return keys.reduce((text, key) => {
+      if (key.length > 11) return text.split(key).join('[key]');
+      // A short one ("ollama" for a server that wants none) may be part of a word.
+      return text.replace(new RegExp(`(?<![\\w-])${key.replace(/[^\w]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)}(?![\\w-])`, 'g'), '[key]');
+    }, value);
+  }
+  if (Array.isArray(value)) return value.map((item) => withoutKeys(item, keys));
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, ['error', 'detail', 'checks'].includes(name) ? withoutKeys(item, keys) : item]));
+  return value;
+}
+
+/** Every key in play, in the forms an error may show it. */
+function knownKeys(fields) {
+  const keys = [fields && fields.apiKey, fields && fields.apiKeyEnv && envValue(String(fields.apiKeyEnv).trim())];
+  try {
+    const saved = readConfig().provider || {};
+    keys.push(saved.api_key, saved.api_key_env && envValue(saved.api_key_env));
+  } catch {}
+  for (const name of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY']) keys.push(envValue(name));
+  const forms = keys.filter((key) => typeof key === 'string' && key.trim()).flatMap((key) => [key, key.trim(), JSON.stringify(key.trim()).slice(1, -1), encodeURIComponent(key.trim().toWellFormed())]);
+  // The longest first: one may be part of another. "k" is no secret.
+  return [...new Set(forms)].filter((key) => key.length > 3).sort((a, b) => b.length - a.length);
+}
+
+/** Before and after: writing a new key makes the old one unknown. */
+const guarded = (act) => async (fields) => {
+  const before = knownKeys(fields);
+  let result;
+  try {
+    result = await act(fields);
+  } catch (err) {
+    result = { ok: false, error: errorText(err) };
+  }
+  return withoutKeys(result, [...new Set([...before, ...knownKeys(fields)])]);
+};
 
 const originOf = (url) => {
   try {
@@ -149,10 +195,13 @@ function resolveDraft(draft) {
 }
 
 const DRAFT_KEY = 'MECCHA_DESKTOP_DRAFT_KEY';
+const draftsDir = () => path.join(app.getPath('userData'), 'connection-tests');
 
 /** A configuration of its own for one test: { env, done }. The key goes through the environment, not onto the disk. */
 function draftConfig(p) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'meccha-draft-'));
+  // Saved headers may hold secrets: in the person's own folder, not in one for everybody's temporary files.
+  fs.mkdirSync(draftsDir(), { recursive: true, mode: 0o700 });
+  const dir = fs.mkdtempSync(path.join(draftsDir(), 'test-'));
   let kept = {};
   try {
     // Extra headers and limits belong to the server they were written for.
@@ -230,7 +279,6 @@ async function set(fields) {
   }
   const key = given('apiKey') ? fields.apiKey.trim() : null;
   if (!args.length && key === null) return { ok: true };
-  await cli.whenReady();
   try {
     if (args.length || !fs.existsSync(configFile())) {
       const res = await cli.runCli(['config', 'set-provider', ...args], 15000);
@@ -264,6 +312,7 @@ async function test(draft) {
     return end(`${title}. ${detail}`);
   };
   if (!p.configured) return end('No model is connected yet. Enter the address of a model server.');
+  if (usedKeyProblem(p)) return end(usedKeyProblem(p));
   const own = p.source === 'draft' ? draftConfig(p) : { env: {}, done() {} };
   try {
     return await steps(p, checks, end, fail, own.env);
@@ -348,6 +397,7 @@ async function models(draft, { fetch = net.fetch, timeout = 8000 } = {}) {
   }
   const current = p.model === 'default' ? '' : p.model;
   if (!p.configured) return { ok: false, current, models: [], error: 'No model is connected yet.' };
+  if (usedKeyProblem(p)) return { ok: false, current, models: [], error: usedKeyProblem(p) };
   const headers = { Accept: 'application/json' };
   if (p.key && p.auth !== 'none') {
     if (p.auth === 'bearer' || (!p.auth && p.protocol === 'openai')) headers.Authorization = `Bearer ${p.key}`;
@@ -427,14 +477,16 @@ async function openConfig({ which }) {
 }
 
 function installProvider() {
-  handle('provider:get', get);
-  handle('provider:set', set);
-  handle('provider:test', (draft) => test(draft));
-  handle('models:list', (draft) => models(draft));
+  // What a test left behind when the app was ended in the middle of it.
+  fs.rm(draftsDir(), { recursive: true, force: true }, () => {});
+  handle('provider:get', guarded(get));
+  handle('provider:set', guarded(set));
+  handle('provider:test', guarded((draft) => test(draft)));
+  handle('models:list', guarded((draft) => models(draft)));
   handle('skills:list', skills);
   handle('agents:list', agents);
   handle('connectors:list', connectors);
   handle('config:open', openConfig);
 }
 
-module.exports = { installProvider, configDir, isConfigured, resolve, resolveDraft, get, set, test, models, modelsUrl, configFile };
+module.exports = { installProvider, configDir, isConfigured, resolve, resolveDraft, guarded, draftConfig, get, set, test, models, modelsUrl, configFile };
