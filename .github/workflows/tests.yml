@@ -90,3 +90,22 @@ jobs:
       - if: runner.os == 'Windows'
         shell: bash
         run: $TESTS
+
+  # The way from a system's camera to the pictures, on a film: these machines
+  # have no camera.
+  camera:
+    name: camera (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: camera
+      - run: cargo test --locked -p meccha-watch camera -- --nocapture

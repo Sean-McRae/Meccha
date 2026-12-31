@@ -157,8 +157,6 @@ jobs:
           key: ears
           cache-directories: ~/AppData/Local/meccha/voice
           cache-on-failure: true
-      # The camera's way from Windows to the pictures, on a film: no camera is here.
-      - run: cargo test --locked -p meccha-watch camera -- --nocapture
       - run: cargo test --locked -p meccha-ears --no-run
       - run: cargo test --locked -p meccha-ears --lib -- --nocapture --test-threads=1
       - run: cargo test --locked -p meccha-ears --test real_sound --test helper --no-fail-fast -- --nocapture --test-threads=1
