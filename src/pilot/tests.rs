@@ -68,7 +68,7 @@ fn a_change_is_what_is_new_changed_or_gone() {
 }
 
 /// Serves `pages` by path; `/slow` answers after 500 ms, `/broken` with 507.
-async fn serve(pages: &[(&str, &str)]) -> String {
+pub(super) async fn serve(pages: &[(&str, &str)]) -> String {
     let pages: Arc<HashMap<String, String>> = Arc::new(pages.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -102,22 +102,22 @@ async fn serve(pages: &[(&str, &str)]) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-struct Agent {
+pub(super) struct Agent {
     hub: Arc<Hub>,
     me: Client,
-    base: String,
+    pub(super) base: String,
     _data: tempfile::TempDir,
 }
 
 impl Agent {
-    async fn on(pages: &[(&str, &str)]) -> Option<Agent> {
+    pub(super) async fn on(pages: &[(&str, &str)]) -> Option<Agent> {
         let chrome = chrome()?;
         let data = tempfile::tempdir().unwrap();
         let hub = Hub::with_daemon(daemon(config(&chrome, data.path()), ProfileNaming::Process));
         Some(Agent { hub, me: Client::for_session("pilot"), base: serve(pages).await, _data: data })
     }
 
-    async fn call(&self, action: &str, params: Value) -> Reply {
+    pub(super) async fn call(&self, action: &str, params: Value) -> Reply {
         self.hub.call(&self.me, &json!({"action": action, "params": params})).await
     }
 
@@ -141,11 +141,11 @@ impl Agent {
         r.output
     }
 
-    async fn js(&self, code: &str) -> String {
+    pub(super) async fn js(&self, code: &str) -> String {
         self.ok("js", json!({"code": code})).await
     }
 
-    async fn stop(&self) {
+    pub(super) async fn stop(&self) {
         let _ = self.call("stop", json!({})).await;
     }
 }

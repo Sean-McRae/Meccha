@@ -798,4 +798,6 @@ fn describe(before: Option<&View>, now: &View, ok: bool) -> String {
 }
 
 #[cfg(test)]
+mod hard;
+#[cfg(test)]
 mod tests;
