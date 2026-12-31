@@ -8,6 +8,9 @@ All notable changes to Meccha, newest first.
 - **A message you stop at once is not lost.** Stopped before the model had it, it is back in the message box, and the next one does not carry it along. Before, it stood in the chat as stopped and the model never knew of it.
 - **Stop counts from the moment you send**, also while Meccha is still starting. What you write after it goes out as usual.
 
+### Desktop app
+- **A background command that is over at once says so at its step right away.** Before, how it ended could stand there only later.
+
 ## v0.25.0 (2026-12-31)
 
 ### Agent

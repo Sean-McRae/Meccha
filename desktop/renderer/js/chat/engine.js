@@ -902,6 +902,8 @@ function handle(chat, event) {
   }
   if (event.type === 'result') endTurn(chat, ctx, event);
   else write(ctx, chat, event);
+  // A background command can be over before its step has said which one it is.
+  if (event.type === 'user') keepEnds(chat);
 }
 
 /** A line of the model's work goes into the reply of `ctx`: { msg, subagents }. */
