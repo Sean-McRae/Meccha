@@ -78,3 +78,22 @@ pub(crate) fn also(event: &AgentEvent) {
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_step_that_waited_did_not_fail_and_did_not_run() {
+        let held = format!("{} It said more.", crate::agent::HELD_BACK);
+        let mut content = json!([
+            {"type": "tool_result", "tool_use_id": "a", "content": held, "is_error": true},
+            {"type": "tool_result", "tool_use_id": "b", "content": "no such file", "is_error": true},
+            {"type": "text", "text": held},
+        ]);
+        held_is_no_failure(&mut content);
+        assert_eq!((&content[0]["is_error"], &content[0]["not_run"]), (&json!(false), &json!(true)));
+        assert_eq!((&content[1]["is_error"], &content[1]["not_run"]), (&json!(true), &Value::Null));
+        assert_eq!(content[2]["not_run"], Value::Null);
+    }
+}
