@@ -2508,7 +2508,7 @@ impl Hands {
 
     fn set_one(&mut self, run: &mut Run, step: &Value) -> Result<String> {
         let value = get(step, &["value", "text", "option", "checked", "to"]).cloned().ok_or("set needs a value")?;
-        let mut place = self.place(run, step, (&["target", "index", "element", "on"], "x", "y"), Want::Field)?.ok_or("set needs a target: an [index] or a description")?;
+        let mut place = self.place(run, step, (&["target", "index", "element", "on"], "x", "y"), Want::Set)?.ok_or("set needs a target: an [index] or a description")?;
         self.allowed(run, &place.window.clone(), step)?;
         let mut line = place.line.clone().ok_or("set needs a control: use its [index] or a description, or click the place and type")?;
         let mut brief = self.brief(&line);
@@ -4385,6 +4385,14 @@ mod tests {
         let handed = d.0.borrow().handed.iter().filter(|s| matches!(s, Step::Down { .. })).count();
         call(&mut h, click);
         assert_eq!(d.0.borrow().handed.iter().filter(|s| matches!(s, Step::Down { .. })).count(), handed);
+    }
+
+    #[test]
+    fn a_button_that_stays_in_is_set_by_its_name() {
+        let (mut h, d) = desk();
+        d.0.borrow_mut().nodes.push(Node { id: "t".into(), depth: 1, role: "toggle button".into(), name: "Pause".into(), checked: Some(true), can: vec![Can::Toggle], rect: Rect::new(10, 160, 100, 20), ..Node::default() });
+        let r = call(&mut h, json!({"action": "set", "target": "Pause", "value": true}));
+        assert!(!r.error && r.text.contains("is checked"), "{}", r.text);
     }
 
     #[test]

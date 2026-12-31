@@ -26,10 +26,11 @@ fn young(kind: &str, start: impl FnOnce(&mut dyn Desk) -> Option<App>) {
     let is = |n: &Node| n.role == "button" && n.name.starts_with("Young");
     let end = Instant::now() + Duration::from_secs(60);
     let place: Rect = loop {
-        if let Some(n) = s.0.desk().tree(id, 4_000).ok().and_then(|t| t.nodes.into_iter().find(|n| is(n) && !n.rect.empty())) {
+        let read = s.0.desk().tree(id, 4_000);
+        if let Some(n) = read.iter().flat_map(|t| &t.nodes).find(|n| is(n) && !n.rect.empty()) {
             break n.rect;
         }
-        assert!(Instant::now() < end, "{kind}: no button was ever read");
+        assert!(Instant::now() < end, "{kind}: no button was ever read, at last {read:?}");
         std::thread::sleep(Duration::from_millis(100));
     };
     let (x, y) = place.center();
@@ -85,6 +86,11 @@ fn young(kind: &str, start: impl FnOnce(&mut dyn Desk) -> Option<App>) {
     println!("POINT {kind}, {}: {}; {}; {}; {mute} times it could not tell", std::env::consts::OS, ms(&mut left, "one that has gone was no longer told after"), ms(&mut read, "a whole read told of a new one after"), ms(&mut glance, "a glance at the picture took"));
     if started.is_none() {
         let _ = s.0.desk().window(id, meccha_desk::WindowDo::Close);
+        // The next one looks for a window of the same title.
+        let end = Instant::now() + Duration::from_secs(20);
+        while s.0.desk().windows().unwrap().iter().any(|w| w.id == id) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
     assert!(came.len() > TIMES / 4, "{kind}: what lies at the point is hardly ever told");
 }
