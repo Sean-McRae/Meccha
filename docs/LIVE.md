@@ -66,6 +66,10 @@ turn used; one that was stopped is no error. And:
 - `permission`: `choice` is `allow`, `always` (only when `always` is not null) or
   `deny`, each with an optional `note`; `stop` denies and ends the turn. The words
   are those of the terminal's dialog, from the same code.
+- A `permission` with `tool` `GoalUpdate` is a mission's question at its start
+  whether it may send without asking each time. `warnings` name every place and
+  who gets it there; `always` is null, and `deny` ("No, ask me each time") lets
+  the work go on. `/mission sending off` takes a yes back.
 - `plan`: the same with the plan as `text` (`ExitPlanMode`).
 - Both also carry `agent_id` (the helper that asks), and `allow` and `deny`, the
   words of those two answers. In `input` characters that would not be seen are

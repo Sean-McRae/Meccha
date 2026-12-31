@@ -1100,6 +1100,49 @@ fn a_helper_that_gives_no_sign_does_not_hold_the_work_up() {
     live.close();
 }
 
+/// Told that nothing is heard of a helper, an agent that answers without it
+/// has decided: its answer does not wait for the helper either.
+#[test]
+fn an_answer_does_not_wait_for_a_helper_it_goes_without() {
+    let url = model_for_each(|asked| {
+        if asked.contains("You are helper one.") && !asked.contains("Lead them") {
+            std::thread::sleep(Duration::from_secs(300));
+        }
+        match asked.contains("the helper you wait for:") {
+            true => text("I did its part myself."),
+            false => tool("Agent", json!({"description": "one", "prompt": "You are helper one.", "subagent_type": "general-purpose"})),
+        }
+    });
+    let folders = folders(&url);
+    let mut live = Live::with(&folders, FREE, &[("MECCHA_HELPER_QUIET", "2")]);
+    let began = Instant::now();
+    live.user("m1", "Lead them");
+    let result = live.of("result");
+    assert_eq!(result["result"], "I did its part myself.", "{result}");
+    assert!(began.elapsed() < Duration::from_secs(40), "{:?}", began.elapsed());
+    live.close();
+}
+
+/// A mission that is going to send asks for it once at its start, with place
+/// and recipient.
+#[test]
+fn what_a_mission_will_send_is_asked_at_its_start() {
+    let sends = json!([{"place": "Mail", "to": "Anna", "what": "the weekly report"}]);
+    let goal = json!({"goal": "Send Anna the weekly report", "criteria": [{"text": "It is sent"}], "sends": sends});
+    let (url, asked) = model(vec![tool("GoalUpdate", goal), tool("Bash", json!({"command": LONG}))]);
+    let folders = folders(&url);
+    let mut live = Live::start(&folders, &["--allowed-tools", "Bash"]);
+    live.user("m1", "Send Anna the weekly report every Friday");
+    let ask = live.of("ask");
+    assert_eq!((ask["kind"].as_str(), ask["tool"].as_str(), &ask["always"]), (Some("permission"), Some("GoalUpdate"), &Value::Null), "{ask}");
+    assert_eq!(ask["warnings"][0], "Sends to Anna in Mail: “the weekly report”", "{ask}");
+    assert_eq!((ask["title"].as_str(), ask["deny"].as_str()), (Some("Let this mission send without asking you each time?"), Some("No, ask me each time")), "{ask}");
+    live.answer(&ask, "allow");
+    soon("it goes on", || asked.lock().unwrap().len() >= 2);
+    assert!(last(&asked).contains("in this mission you may send to Anna in Mail"), "{}", last(&asked));
+    live.close();
+}
+
 /// Killed in the middle of a mission: opened again, it says so and how it
 /// goes on, and does nothing by itself.
 #[test]

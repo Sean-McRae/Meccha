@@ -162,6 +162,7 @@ pub(crate) const SUBCOMMANDS: &[(&str, &str)] = &[
     ("always <id>", "Approve it, and calls like it for this mission"),
     ("deny <id>", "Deny a held action"),
     ("commands on|off", "Run commands in this project without asking while you are away"),
+    ("sending off", "Ask before everything it sends again"),
     ("unattended on|off", "Decide questions without waiting for you"),
     ("config", "Show the mission settings"),
     ("seal <command>", "Add a check Meccha runs at the audit, hidden from agents"),
@@ -247,6 +248,13 @@ pub(crate) async fn mission_command(agent: &mut Agent, args: &str, verbose: bool
                 out_ok("Commands wait for you while you are away", color);
             }
         }
+        "sending" if !has_mission => needs_mission(color),
+        "sending" if matches!(rest.to_ascii_lowercase().as_str(), "off" | "no" | "false") => {
+            agent.withdraw_sends();
+            out_ok("Everything this mission sends waits for you again", color);
+        }
+        // Only for what it asked for by name: a yes to all of it is a rule.
+        "sending" => out_usage("/mission sending off", color),
         "decisions" => decisions_command(agent, verbose, color).await?,
         "overrule" => {
             let (id, answer) = rest.split_once(char::is_whitespace).map(|(a, b)| (a.trim(), b.trim())).unwrap_or((rest, ""));

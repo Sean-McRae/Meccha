@@ -657,6 +657,10 @@ pub struct Extras {
     /// What the user allowed this mission to do without asking.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grants: Vec<grants::MissionGrant>,
+    /// Where it wanted to send, and to whom, and the user wants to be asked
+    /// each time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked_each_time: Vec<(String, String)>,
     /// The organization running this mission (`crate::org`), once its
     /// charter asked for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -701,7 +705,7 @@ impl Extras {
 
 // ───────────────────────────── charter and GoalUpdate fields ─────────────────────────────
 
-pub const GOAL_FIELDS: &[&str] = &["charter", "lines", "best", "decide"];
+pub const GOAL_FIELDS: &[&str] = &["charter", "lines", "best", "decide", "sends"];
 
 /// Apply the GoalUpdate fields this module owns (`charter`, `lines`, `best`,
 /// `wait`) to `mission`. `created`: this update started the mission.
@@ -1133,6 +1137,9 @@ pub fn prompt_lines(mission: &Mission) -> String {
             let undo = if d.undo.is_empty() { String::new() } else { format!(" · undo: {}", clip(&d.undo, 120)) };
             out.push_str(&format!("- {} on {}: {} ({}){undo}{state}\n", d.id, d.question_id, d.decision, d.method));
         }
+    }
+    if let Some(line) = grants::sends_line(mission).filter(|_| mission.is_live()) {
+        out.push_str(&line);
     }
     let held = ext.pending_held();
     if !held.is_empty() {

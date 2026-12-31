@@ -2955,6 +2955,11 @@ impl Agent {
         if matches!(decision, Decision::Allow) && self.permissions.given_beforehand(name, &placed) {
             return None;
         }
+        // So does what they said this mission may send, where the rest of
+        // the call is allowed too.
+        if self.mission_sends(name, &placed) && (matches!(decision, Decision::Allow) || self.mission_allows(name, input)) {
+            return None;
+        }
         let reason = self.effect_of(name, input)?;
         self.hold_for_user(name, input, &reason, Reach::Once)
     }
@@ -2971,6 +2976,13 @@ impl Agent {
     /// nobody is there, any command that works inside the project?
     fn mission_allows(&self, name: &str, input: &Value) -> bool {
         use crate::mission::grants;
+        if self.may_send_something() {
+            let placed = crate::tools::browser::placed(&self.session_id, name, input);
+            let sends = self.of_live_mission(|mission, dir| grants::covers(mission, dir, name, &placed)).flatten();
+            if sends.is_some_and(|sends| self.permissions.check_with(vec![sends], name, &placed) == Decision::Allow) {
+                return true;
+            }
+        }
         let dir = self.root_session_dir();
         let (likes, commands) = {
             let guard = self.state.mission.lock().unwrap();
@@ -2979,6 +2991,22 @@ impl Agent {
             (grants::likes(mission, &dir), alone && grants::commands_allowed(mission, &dir))
         };
         commands && self.permissions.project_command(name, input) || !likes.is_empty() && self.permissions.check_with(likes, name, input) == Decision::Allow
+    }
+
+    fn of_live_mission<T>(&self, of: impl FnOnce(&crate::harness::Mission, &Path) -> T) -> Option<T> {
+        let dir = self.root_session_dir();
+        let mission = self.state.mission.lock().unwrap_or_else(|p| p.into_inner());
+        mission.as_ref().filter(|m| m.is_live()).map(|m| of(m, &dir))
+    }
+
+    fn may_send_something(&self) -> bool {
+        self.of_live_mission(|mission, dir| !crate::mission::grants::sends(mission, dir).is_empty()).unwrap_or(false)
+    }
+
+    /// Whether all this placed call sends goes where the person said this
+    /// mission may send.
+    fn mission_sends(&self, name: &str, placed: &Value) -> bool {
+        self.of_live_mission(|mission, dir| crate::mission::grants::covers(mission, dir, name, placed).is_some()).unwrap_or(false)
     }
 
     /// What a call does outside the project, on the page it is for.
@@ -3017,6 +3045,14 @@ impl Agent {
             } else {
                 grants::withdraw_commands(mission);
             }
+        }
+        let _ = self.persist_harness_state();
+    }
+
+    /// Sending waits for the person again, also what they allowed the mission.
+    pub fn withdraw_sends(&self) {
+        if let Some(mission) = self.state.mission.lock().unwrap().as_mut() {
+            crate::mission::grants::withdraw_sends(mission);
         }
         let _ = self.persist_harness_state();
     }
@@ -3496,8 +3532,10 @@ impl Agent {
     /// When the model gives a final answer while its background agents still
     /// run: wait (lending the slot) for the next report or a steer. True when
     /// the turn should continue.
-    /// `told`: how often it was told so far that nothing is heard of them.
-    async fn await_background_reports(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, told: &mut u32) -> bool {
+    /// `told`: of which helpers it was told that nothing is heard of them, and
+    /// their last signs then. Its answer after that is its decision to go
+    /// without them.
+    async fn await_background_reports(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, told: &mut Option<(Vec<String>, u64)>) -> bool {
         let background_state = self.state.clone();
         let parent = self.session_id.clone();
         if crate::tools::registry::has_notices(&parent) {
@@ -3509,6 +3547,15 @@ impl Agent {
         let agents = !helpers.is_empty();
         if !agents && !monitors {
             return background_state.background_agents.has_reports(&parent);
+        }
+        let ids: Vec<String> = helpers.iter().map(|(id, _)| id.clone()).collect();
+        if !monitors && told.as_ref().is_some_and(|(of, signs)| *of == ids && *signs == quiet::signs(&background_state, &ids)) {
+            if background_state.background_agents.has_reports(&parent) {
+                return true;
+            }
+            let names: Vec<&str> = helpers.iter().map(|(_, what)| what.as_str()).collect();
+            self.emit_tx(tx, AgentEvent::Notice(format!("Answered without waiting for {}, which gives no sign", names.join(", "))));
+            return false;
         }
         let slot = self.slot.clone();
         let wait = async {
@@ -3529,9 +3576,7 @@ impl Agent {
                 None => wait.await,
             }
         };
-        // Each time it has waited on, the next word about it comes later.
-        let limit = quiet::limit() * (1 << (*told).min(5));
-        let ids: Vec<String> = helpers.iter().map(|(id, _)| id.clone()).collect();
+        let limit = quiet::limit();
         let heard = self
             .unless_steered(async {
                 tokio::select! {
@@ -3541,7 +3586,7 @@ impl Agent {
             })
             .await;
         if heard == Some(false) {
-            *told += 1;
+            *told = Some((ids.clone(), quiet::signs(&background_state, &ids)));
             let text = quiet::text(&background_state, &helpers, limit);
             self.push_harness_message(tx, format!("{GO_ON_OPEN}\n{text}\n</work_goes_on>"));
         }
@@ -4274,7 +4319,7 @@ impl Agent {
         let mut only_thought = (0, false);
         let mut overflow_recoveries = 0usize;
         let mut refused_afresh = false;
-        let mut quiet_told = 0u32;
+        let mut quiet_told = None;
         // From where on the person was told that nothing new comes.
         let mut barren_told = 0usize;
         // The last reply was cut off by an event.

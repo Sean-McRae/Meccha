@@ -499,13 +499,13 @@ impl Daemon {
     /// What the user allowed the mission, in its new session's ledger: their
     /// answer at the start, and what they allowed a session it replaces.
     fn carry_grants(&self, record: &MissionRecord, agent: &Agent) {
-        use crate::mission::grants::{allow, likes, Allowed};
+        use crate::mission::grants::{allow, carried, Allowed};
         let mut allowed: Vec<Allowed> = Vec::new();
         if crate::mission::chosen::commands(record, &self.state_dir) {
             allowed.push(Allowed::Commands);
         }
         if let Some((dir, old)) = record.session_dir.as_deref().and_then(|dir| Some((dir, crate::harness::SessionState::load(dir).mission?))) {
-            allowed.extend(likes(&old, dir).into_iter().map(Allowed::Like));
+            allowed.extend(carried(&old, dir));
         }
         if let Some(mission) = agent.state.mission.lock().unwrap().as_mut() {
             for what in allowed {

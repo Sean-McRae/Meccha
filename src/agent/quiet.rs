@@ -20,7 +20,7 @@ fn is_of(id: &str, helpers: &[String]) -> bool {
 }
 
 /// Differs whenever one of them did, said or thought something.
-fn signs(state: &AppState, helpers: &[String]) -> u64 {
+pub(super) fn signs(state: &AppState, helpers: &[String]) -> u64 {
     let records = state.subagents.lock().unwrap_or_else(|p| p.into_inner());
     let seen: Vec<_> = records.iter().filter(|r| is_of(&r.id, helpers)).map(|r| (r.id.clone(), r.status.clone(), r.turns, r.tool_calls, r.thinking.len(), r.report.len(), r.entries.len(), r.entries.last().map_or(0, |e| e.text.len()))).collect();
     crate::again::hash(seen)
@@ -51,7 +51,7 @@ pub(super) fn text(state: &AppState, helpers: &[(String, String)], limit: Durati
         })
         .collect();
     format!(
-        "No sign for {} from the helper{} you wait for:\n{}\nIt may be thinking about something long, or it hangs. You decide: go on with other work or do that part yourself (its report still arrives by itself when it comes), wait on with AgentWait, or end it with TaskStop(task_id) and begin it anew.",
+        "No sign for {} from the helper{} you wait for:\n{}\nIt may be thinking about something long, or it hangs. You decide: go on with other work or do that part yourself (its report still arrives by itself when it comes; when you end your turn now, nobody waits for it), wait on with AgentWait, or end it with TaskStop(task_id) and begin it anew.",
         crate::clock::say(limit),
         if helpers.len() == 1 { "" } else { "s" },
         lines.join("\n")

@@ -2392,6 +2392,7 @@ killing one requires a reason.
 | `/mission overrule <D1> <answer>` | Roll back to its checkpoint and redo with your answer |
 | `/mission held` · `approve <id>` · `always <id>` · `deny <id>` | Actions held for you; after an approval Meccha looks again and does it itself, once; always also allows calls like it for this mission |
 | `/mission commands on\|off` | Whether commands inside this project run without asking while you are away |
+| `/mission sending off` | Ask again before everything the mission sends |
 | `/mission config` | Question deadlines and the advisers |
 | `/answer [Q1 answer]` | Answer waiting questions (a dialog, or inline); mid-turn too |
 | `/inbox` | Everything waiting for you, by mission and by what you do (see [`/inbox`](#inbox)) |
@@ -2587,6 +2588,15 @@ Grants are written by a user's action only and sealed in a daemon mission's
 record (`mission::chosen`); an agent's shell is refused. The agent's first
 wording of a goal the user set is the same mission, so the answer still
 holds; a different goal later is another mission, without it.
+
+What a mission is going to send is asked once too, when its agent names it
+(`GoalUpdate`, `sends`: place, who gets it, what). The question goes through
+the permission dialog and only a yes of the person counts: not a hook's, not
+an adviser's, not silence. The yes (`Allowed::Sends`) is sealed for that
+mission. A press counts as covered (`grants::covers`) when all it does is
+send, and the place and the people read from the page or window itself are the
+ones named, in any order; where they cannot be read, or not to the end, it is
+asked or held as ever. After a no the same is not asked beforehand again.
 
 **The trail and the ribbon (`trail`).** A mission's goal, trail and time
 are one row above the composer while it runs, and the same marks head
