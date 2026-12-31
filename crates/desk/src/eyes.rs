@@ -168,7 +168,18 @@ pub fn find_by(p: &Picture, passes: impl Fn(&[u8]) -> bool, area: Rect, gap: i32
         passes(&p.rgb[at..at + 3])
     };
     let mut out = places(area, gap, fits);
-    let lines: Vec<Rect> = out.iter().filter(|f| f.rect.w.max(f.rect.h) * 3 >= area.w.max(area.h)).flat_map(|f| lines(&f.rect, fits)).collect();
+    let mut lines: Vec<Rect> = Vec::new();
+    for f in out.iter().filter(|f| f.rect.w.max(f.rect.h) * 3 >= area.w.max(area.h)) {
+        let its = through(&f.rect, fits);
+        // Something stands on it that is no line itself: a frame is one thing.
+        let stands = |g: &Found| its.iter().any(|l| {
+            let near = Rect::new(l.x - gap - 1, l.y - gap - 1, l.w + 2 * gap + 2, l.h + 2 * gap + 2);
+            g.rect.w.min(g.rect.h) > 2 * l.w.min(l.h) && !near.meet(&g.rect).empty()
+        });
+        if !its.is_empty() && places(f.rect, gap, |x, y| fits(x, y) && !its.iter().any(|l| l.holds(x, y))).iter().any(stands) {
+            lines.extend(its);
+        }
+    }
     if !lines.is_empty() {
         out = places(area, gap, |x, y| fits(x, y) && !lines.iter().any(|l| l.holds(x, y)));
         out.extend(lines.iter().map(|l| Found { rect: *l, n: (l.y..l.y + l.h).flat_map(|y| (l.x..l.x + l.w).map(move |x| (x, y))).filter(|(x, y)| fits(*x, *y)).count() }));
@@ -180,7 +191,7 @@ pub fn find_by(p: &Picture, passes: impl Fn(&[u8]) -> bool, area: Rect, gap: i32
 
 /// The thin lines that go through a shape from end to end. None where it is
 /// nothing but a line, or no part of it is thin for its length.
-fn lines(r: &Rect, fits: impl Fn(i32, i32) -> bool) -> Vec<Rect> {
+fn through(r: &Rect, fits: impl Fn(i32, i32) -> bool) -> Vec<Rect> {
     let across = r.w >= r.h;
     let (long, deep) = if across { (r.w, r.h) } else { (r.h, r.w) };
     let on = |k: i32| (0..long).filter(|i| if across { fits(r.x + i, r.y + k) } else { fits(r.x + k, r.y + i) }).count() as i32 * 5 >= long * 3;
@@ -394,6 +405,10 @@ mod tests {
         // A line alone is one thing, and so is a shape with a broad foot.
         assert_eq!(seen(&[ground]), [ground]);
         assert_eq!(seen(&[Rect::new(100, 20, 20, 30), Rect::new(60, 50, 100, 10)]), [Rect::new(60, 20, 100, 40)]);
+        // A frame is one thing, also around another.
+        let frame = [Rect::new(10, 5, 400, 1), Rect::new(10, 74, 400, 1), Rect::new(10, 5, 1, 70), Rect::new(409, 5, 1, 70)];
+        assert_eq!(seen(&frame), [Rect::new(10, 5, 400, 70)]);
+        assert_eq!(seen(&[&frame[..], &[Rect::new(300, 20, 18, 34)]].concat()), [Rect::new(10, 5, 400, 70), Rect::new(300, 20, 18, 34)]);
     }
 
     #[test]
