@@ -86,6 +86,11 @@ impl Meant {
     }
 }
 
+/// Set where a page has interrupted a text before: the next one is put in at
+/// once instead of letter by letter, so that there is less to interrupt.
+#[derive(Default)]
+pub struct AtOnce(pub std::sync::atomic::AtomicBool);
+
 /// A thing of the page, compared with what a view of it showed.
 pub enum Fits {
     /// It is that, and this is what it is.
@@ -371,6 +376,14 @@ impl Heard {
             return Err(format!("{NOT_TAKEN}it drew itself anew between press and release, so it got no whole click. Look whether anything happened; if not, press again"));
         }
         Ok(taken)
+    }
+
+    /// After a text that went in at once: whether a field got it at all.
+    pub async fn put_in(&self) -> Result<(), String> {
+        match self.ask("say").await.filter(Value::is_object) {
+            Some(said) if said["wrote"] == 0 && said["stopped"] == "" => Err(moved("typed", "nothing", said["was"].as_str().unwrap_or(""))),
+            _ => Ok(()),
+        }
     }
 
     /// While a text is written: `Err` once a letter of it was meant for

@@ -15,7 +15,7 @@ use crate::actions::common::{
 use crate::actions::js;
 use crate::actions::model::{Field, ParamModel, Ty};
 use crate::actions::registry::py_strip;
-use crate::input::heard::{has_moved, Heard, Meant, NOT_TYPED};
+use crate::input::heard::{has_moved, AtOnce, Heard, Meant, NOT_TYPED};
 use crate::input::secret::{is_secret_node, DOTS};
 use crate::pyfmt::{py_json, py_str, truthy};
 use crate::traits::{ActionCtx, ActionResult, EnhancedNode, ParamKind, ParamSpec};
@@ -468,7 +468,14 @@ async fn input_inner(ctx: &ActionCtx, s: &CdpSession, node: &EnhancedNode, text:
     let check_first = contenteditable && !text.is_empty() && clear;
     let first_char = if check_first { text.chars().next() } else { None };
     tokio::time::sleep_until(lands).await;
-    for (i, c) in text.chars().enumerate() {
+    let at_once = ctx.state.ext::<AtOnce>().0.swap(false, std::sync::atomic::Ordering::Relaxed) && !text.is_empty() && !text.contains('\n');
+    if at_once {
+        s.send("Input.insertText", json!({"text": text})).await?;
+        if let Some(h) = &heard {
+            h.put_in().await.map_err(moved)?;
+        }
+    }
+    for (i, c) in text.chars().enumerate().filter(|_| !at_once) {
         if c == '\n' {
             s.send(
                 "Input.dispatchKeyEvent",

@@ -5050,7 +5050,8 @@ same for every letter of `input` and `fill`: one that would go to another field
 goes nowhere. One that is drawn anew before the press is followed in the page
 itself, where exactly one has the same kind, words and texts beside it. The keyboard may move on where the typing itself led it: from a
 box that is full, into an editor a key opened. Where the call named the element,
-it is looked for again for 2.5 s, since nothing was done; a place is the
+it is looked for again for 2.5 s, since nothing was done, and a text that was
+interrupted goes in at once instead of letter by letter; a place is the
 agent's to look at again. Texts that change several times within a third of a
 second (a clock) do not count. Looking costs well under a millisecond in the
 page and three short questions to Chrome per press.

@@ -81,18 +81,21 @@
     if (m.stopped) return stop(e);
     // What gets the keyboard while this is handled got it for this.
     const turn = () => { m.given = null; m.turn = e; setTimeout(() => { if (m.turn === e) m.turn = null; }, 0); };
-    if (e.type !== 'keydown' && at === m.last) return turn();
+    if (e.type !== 'keydown' && at === m.last) { if (e.type === 'beforeinput') m.wrote++; return turn(); }
     const mine = m.el.isConnected && (path.includes(m.el) || W.inside(m.el, at));
     const other = !mine && !m.el.isConnected && path.find((n) => same(m, n));
     if (other) m.el = other;
     else if (!mine && (passed(m, at) || opened(m, at))) (m.el = at), (m.was = W.who(at));
     else if (!mine || W.differs(m.was, W.who(m.el), ticks, m.keys > 0)) {
       m.stopped = mine ? W.say(W.who(m.el), m.was) : W.page(at) ? 'nothing' : W.say(W.who(at), m.was);
+      // Of a letter that is stopped on its way nothing was written.
+      if (e.type !== 'keydown' && m.keys) m.keys--;
       return stop(e);
     }
     m.last = at;
     turn();
     if (e.type === 'keydown') m.keys++;
+    if (e.type === 'beforeinput') m.wrote++;
   };
 
   const PRESS = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'], KEYS = ['keydown', 'keypress', 'beforeinput'];
@@ -130,7 +133,7 @@
 
   const mark = (el, was, typed, any) => {
     const now = el && W.who(el);
-    const m = { el, was: now, typed: !!typed, any: !!any, got: 0, keys: 0, stopped: '', hit: null, turn: null, given: null, fields: typed ? written() : null };
+    const m = { el, was: now, typed: !!typed, any: !!any, got: 0, keys: 0, wrote: 0, stopped: '', hit: null, turn: null, given: null, fields: typed ? written() : null };
     if (was && W.differs(was, now, ticks)) (m.was = was), (m.moved = W.say(now, was));
     // The same thing where the page has drawn it anew: beside the same texts,
     // and only one is.
@@ -154,7 +157,7 @@
       const native = m.hit && m.hit.matches && m.hit.matches('button,a,input,summary');
       const slid = native && m.at && (!m.hit.isConnected || !holds(m.hit, m.at[0], m.at[1]));
       const row = m.is ? W.row(m.is) : '';
-      return { got: m.got, keys: m.keys, stopped: m.stopped, late: !first, was: m.was ? W.say(m.was) : '', anew: !!m.up && !m.whole && !m.button && !!(m.anew || slid), name: m.is && W.control(m.hit) ? m.is.name : '', row, deaf: !!m.deaf };
+      return { got: m.got, keys: m.keys, wrote: m.wrote, stopped: m.stopped, late: !first, was: m.was ? W.say(m.was) : '', anew: !!m.up && !m.whole && !m.button && !!(m.anew || slid), name: m.is && W.control(m.hit) ? m.is.name : '', row, deaf: !!m.deaf };
     };
     // Whether what is meant has the keyboard; if not, what has.
     m.focus = () => {

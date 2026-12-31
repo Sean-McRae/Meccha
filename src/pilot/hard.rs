@@ -207,7 +207,7 @@ async fn noted(c: &Counted, row: u64) -> String {
 // every text goes where it was meant, or nowhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_page_that_changes_under_the_hands() {
-    let page = "<h1>Queue</h1><div id=l></div><p id=o></p><script>let n=40,did=[];const draw=()=>{l.innerHTML='';for(let i=n;i>n-12;i--){const r=document.createElement('p');r.innerHTML='Request '+i+' <button>Accept</button> <input aria-label=\"Note '+i+'\">';\
+    let page = "<h1>Queue</h1><div id=l></div><p id=o></p><script>let n=40,did=[];const draw=()=>{l.innerHTML='';for(let i=n;i>28;i--){const r=document.createElement('p');r.innerHTML='Request '+i+' <button>Accept</button> <input aria-label=\"Note '+i+'\">';\
 const f=r.querySelector('input');f.value=(window.notes||={})[i]||'';f.oninput=()=>notes[i]=f.value;r.querySelector('button').onclick=()=>{did.push(i);o.textContent='accepted '+did.join(', ')};l.append(r)}};draw();setInterval(draw,200);setInterval(()=>{n++},700)</script>";
     let Some(c) = Counted::on(&[("/", page)]).await else { return };
     c.go("/").await;
@@ -314,8 +314,9 @@ if(on==='third')l.addEventListener('input',e=>{{if(e.target.value.length===3)set
 async fn a_text_follows_the_keyboard_only_where_it_led() {
     let code = "<p>Code</p><div id=c></div><script>for(let i=0;i<6;i++){const e=document.createElement('input');e.maxLength=1;e.ariaLabel='Digit '+(i+1);e.oninput=()=>e.nextElementSibling&&e.nextElementSibling.focus();document.querySelector('#c').append(e)}</script>";
     let sheet = "<div id=cell role=gridcell tabindex=0 style='width:120px;height:30px;border:1px solid'>empty</div><script>cell.onkeydown=()=>{const e=document.createElement('input');e.id='ed';document.body.append(e);e.focus()}</script>";
-    let thief = "<label>Search <input id=s></label><label>Remark <input id=r></label><script>r.oninput=()=>{if(r.value.length===2)setTimeout(()=>s.focus())}</script>";
-    let Some(c) = Counted::on(&[("/code", code), ("/sheet", sheet), ("/thief", thief)]).await else { return };
+    let thief = "<label>Search <input id=s></label><label>Remark <input id=r></label><script>r.oninput=()=>{if(r.value.length===2)s.focus()}</script>";
+    let later = thief.replace("s.focus()", "setTimeout(()=>s.focus())");
+    let Some(c) = Counted::on(&[("/code", code), ("/sheet", sheet), ("/thief", thief), ("/later", &later)]).await else { return };
     let values = "return 'v=' + [...document.querySelectorAll('input')].map((e) => e.value).join('|') + ';'";
     c.go("/code").await;
     c.call("input", json!({"target": "Digit 1", "text": "482913"})).await;
@@ -332,6 +333,13 @@ async fn a_text_follows_the_keyboard_only_where_it_led() {
     let said = out.output.replace('\\', "");
     assert!(out.is_error && said.contains("2 of 6 characters went into \"Remark\"") && said.contains("\"Search\" has the keyboard now"), "{said}");
     assert!(has.contains("v=|ur;"), "{has}");
+    // However late it comes, what is said to be written there is, and nothing
+    // stands in the other.
+    c.go("/later").await;
+    let out = c.a.call("input", json!({"target": "Remark", "text": "urgent", "clear": false})).await;
+    let has = c.a.js(values).await;
+    let part = (0..=6).find(|n| has.contains(&format!("v=|{};", &"urgent"[..*n]))).unwrap_or_else(|| panic!("{has}"));
+    assert!(if out.is_error { out.output.contains(&format!("{part} of 6 characters")) } else { part == 6 }, "{has} {}", out.output);
     c.a.stop().await;
 }
 

@@ -38,7 +38,7 @@ use crate::browser::pyfmt::truthy;
 use crate::browser::session::{BrowserInstance, Page};
 use crate::browser::traits::{EnhancedNode, IndexSource};
 use crate::browser::actions::builtin::click::{Watched, LEFT};
-use crate::browser::input::heard::{Meant, MOVED, MOVED_ON, UNANSWERED};
+use crate::browser::input::heard::{AtOnce, Meant, MOVED, MOVED_ON, UNANSWERED};
 use crate::tools::browser::{Call, Reply};
 use page::{Change, Line, View};
 use serde_json::{json, Map, Value};
@@ -566,13 +566,22 @@ impl Drive<'_> {
     async fn step(&self, call: Call, notes: &mut Vec<String>) -> Outcome {
         let (from, told) = (Instant::now(), notes.len());
         self.judged.lock().unwrap().clear();
+        let mut again = false;
         loop {
+            self.at_once(again);
             let o = self.step_once(call.clone(), notes).await;
+            self.at_once(false);
+            again = true;
             if from.elapsed() > AGAIN || !unmoved(&call, &o) {
                 return o;
             }
             notes.truncate(told);
         }
+    }
+
+    /// Whether a text goes in at once: after the page has interrupted it.
+    fn at_once(&self, yes: bool) {
+        self.state.ext::<AtOnce>().0.store(yes, Ordering::Relaxed);
     }
 
     async fn step_once(&self, mut call: Call, notes: &mut Vec<String>) -> Outcome {

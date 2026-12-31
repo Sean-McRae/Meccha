@@ -208,8 +208,12 @@ impl Drive<'_> {
         let (from, told) = (Instant::now(), notes.len());
         self.judged.lock().unwrap().clear();
         let meant = call("input", json!({"target": target, "text": as_text(value)}));
+        let mut again = false;
         loop {
+            self.at_once(again);
             let o = self.set_once(target, value, notes).await;
+            self.at_once(false);
+            again = true;
             if from.elapsed() > super::AGAIN || !super::unmoved(&meant, &o) {
                 return o;
             }
