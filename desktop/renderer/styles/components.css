@@ -443,6 +443,14 @@ kbd,
   background: var(--overlay);
 }
 
+/* The title bar's drag region swallows clicks on whatever lies above it. */
+dialog.dialog,
+.menu,
+.toast,
+#tip {
+  -webkit-app-region: no-drag;
+}
+
 /* ── Dialog ───────────────────────────────────────────────────────────── */
 
 dialog.dialog {

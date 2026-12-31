@@ -96,7 +96,7 @@ its own with exactly these ids, which other parts call:
 | `panel.toggle` | panel | mod+j |
 | `terminal.restart`, `terminal.find` | terminal | |
 | `settings.open` (argument: page id) | settings | mod+comma |
-| `update.next` | settings | |
+| `update.next`, `setup.open` | settings | |
 | `folder.trust` | transcript | |
 
 ## The bridge (`window.meccha`, preload.js)
@@ -123,6 +123,7 @@ something that can happen in normal use.
 | `gitInfo({ cwd })` | `{ ok, repo, branch, changed }` |
 | `providerGet()` | `{ ok, configured, protocol, baseUrl, model, smallModel, auth, hasKey, keyEnv, configPath }`; never the key itself |
 | `providerSet({ protocol, baseUrl, model, smallModel, auth, apiKey, apiKeyEnv })` | given fields only |
+| `providerTest(draft?)`, `modelsList(draft?)` | an unsaved draft (same fields as `providerSet`) is tried without saving it |
 | `providerTest()` | `{ ok, model, ms, checks: [{ name, ok, detail }], error }` |
 | `modelsList()` | `{ ok, current, models: [{ id }] }` from the server |
 | `skillsList(cwd)`, `agentsList(cwd)` | `{ ok, items: [{ name, description, builtin }] }` |
