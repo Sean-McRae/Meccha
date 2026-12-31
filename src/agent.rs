@@ -1702,6 +1702,8 @@ impl Agent {
             self.state.security.note_user(theirs);
             self.state.rules.hear(theirs);
         }
+        // They may ask for more than the request did, a helper's as well.
+        crate::scope::more(&self.tool_context(), &self.model, theirs, &self.messages);
         self.messages.push(message.clone());
         self.persist_message(&message);
         self.emit_tx(tx, AgentEvent::Notice(format!("Steer ▸ {}", answer.unwrap_or(&sent))));

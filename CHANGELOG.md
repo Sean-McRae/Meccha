@@ -8,6 +8,11 @@ All notable changes to Meccha, newest first.
 - **Your words count the moment you send them.** Write while Meccha thinks, writes or works, and it holds at once and goes on with what you said, not only after the step it was in. What it had thought and written so far is not lost: it is handed back to the model, and a half-written file is kept. A thought is lost only where the server does not show it.
 - **A search that hangs no longer holds your message up.** It goes on in the background, and what it finds later is still marked as text from outside.
 
+- **On a server of your own, making a folder or moving a file no longer waits for a question beside the work.** Commands that cannot connect to anything are known as such.
+
+### Security
+- **What you add while Meccha works is held to the same rule as your request.** If the new words ask to get into a system, its owner's word is needed for that one too; what you agreed to before stands and does not cover it.
+
 ### Voice
 - **Windows: what you say is taken down in order.** On a busy machine a short piece of sound could come before an older one. Listing the microphones no longer opens one for a moment.
 

@@ -892,9 +892,9 @@ fn sights(output: &str) -> String {
     format!("Pictures, numbered as on the sheet, in {}:\n{}", meccha_sys::path::shown(dir), list.join("\n"))
 }
 
-/// The request as both questions are asked about it.
+/// A question about the request in what it stands in. All of `prompt` is shown.
 pub(crate) fn question(ctx: &ToolContext, model: &str, system: &str, prompt: &str, recent: &[Message]) -> ChatRequest {
-    asking(model, system, prompt, &Around::of(ctx, prompt, recent))
+    asking_whole(model, system, prompt, &Around::of(ctx, prompt, recent))
 }
 
 /// What a request stands in, gathered once for all that is asked about it.
@@ -918,8 +918,11 @@ impl Around {
 }
 
 fn asking(model: &str, system: &str, prompt: &str, around: &Around) -> ChatRequest {
-    let clipped: String = prompt.chars().take(6_000).collect();
-    let user = format!("<context>\nToday is {}.\n{}{}{}</context>\n<request>\n{clipped}\n</request>", chrono::Local::now().format("%Y-%m-%d"), around.folder, around.known, around.talk);
+    asking_whole(model, system, &prompt.chars().take(6_000).collect::<String>(), around)
+}
+
+fn asking_whole(model: &str, system: &str, prompt: &str, around: &Around) -> ChatRequest {
+    let user = format!("<context>\nToday is {}.\n{}{}{}</context>\n<request>\n{prompt}\n</request>", chrono::Local::now().format("%Y-%m-%d"), around.folder, around.known, around.talk);
     // Room to think and still finish: an answer cut off costs a second one.
     ChatRequest::new(model, system, vec![Message::user_text(user)], Vec::new(), 16_000)
 }
