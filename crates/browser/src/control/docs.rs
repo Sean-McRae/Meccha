@@ -31,7 +31,7 @@ pub fn endpoint_doc(key: &str) -> &'static str {
         "GET /diff" => "?shot_a=&shot_b= (paths from /shot) -> changed regions as boxes + a heatmap PNG",
         "GET /align" => {
             "?img_a=&img_b= -> the pixel offset where image B best matches inside image A (template matching: \
-             slider captchas, jigsaw pieces, find-this-sprite)"
+             jigsaw pieces, find-this-sprite)"
         }
         "GET /apis" => "HTTPS requests recorded in the session HAR (API calls the page made)",
         "GET /downloads" => "files the browser downloaded this session, with paths",

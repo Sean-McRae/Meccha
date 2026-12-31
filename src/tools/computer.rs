@@ -1,6 +1,6 @@
 //! `Computer`: desktop control — screenshots (returned as images), mouse
 //! and keyboard — for GUI apps, visual checks and anything without an API.
-//! Opt-in: `"tools": {"enable": ["Computer"]}` in settings.json.
+//! Offered wherever there is a desktop (`registry::desktop_here`).
 //!
 //! Backends, picked by the platform (or `backend`):
 //! - X11: the X protocol spoken directly over the display socket (GetImage
@@ -1057,10 +1057,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_tool_is_off_until_enabled() {
+    async fn without_a_desktop_the_tool_says_what_else_there_is() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::tools::tests::test_context(dir.path());
         let out = crate::tools::execute_tool(&ctx, "Computer", &json!({"action": "screenshot"})).await;
-        assert!(out.is_error && out.output.contains("opt-in"), "{}", out.output);
+        assert!(out.is_error && out.output.contains("needs a desktop"), "{}", out.output);
     }
 }

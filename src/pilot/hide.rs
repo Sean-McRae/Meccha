@@ -65,7 +65,7 @@ pub fn types(call: &Call) -> bool {
 /// The secrets among what `call` types. `live`: the page may be asked.
 pub async fn secrets(daemon: &Daemon, who: &str, tab: &str, call: &Call, live: bool) -> Vec<String> {
     let Some(inst) = daemon.state.instance() else { return Vec::new() };
-    let d = Drive { daemon, who, state: &daemon.state, inst, pilot: daemon.state.ext::<Pilot>(), found: Mutex::default() };
+    let d = Drive { daemon, who, state: &daemon.state, inst, pilot: daemon.state.ext::<Pilot>(), found: Mutex::default(), chooser: Mutex::default() };
     let mut out = Vec::new();
     // Whether the keyboard goes to a secret field, once a step says so.
     // Before that the page knows; after one that moves it nobody does.
