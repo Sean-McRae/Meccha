@@ -20,7 +20,8 @@ import { viewEl } from './view.js';
 const flat = (text) => String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
 const cut = (text, max) => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
 const fileName = (path) => String(path || '').split(/[\\/]/).filter(Boolean).pop() || String(path || '');
-export const plural = (count, one, many = `${one}s`) => `${count.toLocaleString()} ${count === 1 ? one : many}`;
+const digits = new Intl.NumberFormat(); // toLocaleString() makes one each time, and a long chat says thousands
+export const plural = (count, one, many = `${one}s`) => `${digits.format(count)} ${count === 1 ? one : many}`;
 const hostOf = (url) => (/^https?:\/\/([^/?#]+)/i.exec(String(url || '')) || ['', ''])[1].replace(/^www\./, '') || flat(url);
 const spaced = (name) => name.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ').toLowerCase();
 const upper = (text) => text.charAt(0).toUpperCase() + text.slice(1);
@@ -198,14 +199,14 @@ export function changesOf(block) {
 // ── The line ─────────────────────────────────────────────────────────────
 
 /** What a finished run of steps comes to, in one sentence. */
-export function summarize(blocks, root = '') {
+export function summarize(blocks, root = '', { count = true } = {}) {
   const tools = blocks.filter((b) => b.type === 'tool');
   const out = { icon: 'brain', lead: 'Thought', target: '', mono: false, failed: 0, denied: 0, stopped: 0, added: 0, removed: 0 };
   for (const block of tools) {
     if (block.status === 'error') out.failed += 1;
     else if (block.status === 'denied') out.denied += 1;
     else if (block.status === 'stopped') out.stopped += 1;
-    if (!succeeded(block) || block.status === 'running') continue;
+    if (!count || !succeeded(block) || block.status === 'running') continue;
     const rows = changesOf(block);
     if (!rows) continue;
     const { added, removed } = countChanges(rows);
@@ -304,12 +305,12 @@ function lineBox(lines, { max = 12, from = 'start', row = (line) => h('span', li
   }
   const at = from === 'end' ? lines.length - max : 0;
   body.append(...lines.slice(at, at + max).map((line, i) => row(line, at + i)));
-  const more = h('button.unfold', { type: 'button' }, `Show all ${lines.length.toLocaleString()} ${what}`);
+  const more = h('button.unfold', { type: 'button' }, `Show all ${digits.format(lines.length)} ${what}`);
   more.addEventListener('click', () => {
     if (from === 'end') body.prepend(...lines.slice(0, at).map(row));
     else body.append(...lines.slice(max).map((line, i) => row(line, max + i)));
     el.classList.add('tall');
-    giveWay(more, body, `All ${lines.length.toLocaleString()} ${what}`);
+    giveWay(more, body, `All ${digits.format(lines.length)} ${what}`);
   });
   if (from === 'end') el.prepend(more);
   else el.append(more);
@@ -531,7 +532,7 @@ function detail(block, root) {
       const ul = h('ul.hits.selectable', files.slice(0, max).map(row));
       add(ul);
       if (files.length > max) {
-        const more = h('button.unfold', { type: 'button' }, `Show all ${files.length.toLocaleString()} files`);
+        const more = h('button.unfold', { type: 'button' }, `Show all ${digits.format(files.length)} files`);
         more.addEventListener('click', () => {
           const rows = files.slice(max).map(row);
           ul.append(...rows);
@@ -624,10 +625,11 @@ function factEl(block, step) {
 
 export function changeCount({ added, removed }) {
   if (!added && !removed) return null;
-  return h('span.changes.tnum', added ? h('span.plus', `+${added.toLocaleString()}`) : null, removed ? h('span.minus', `−${removed.toLocaleString()}`) : null);
+  return h('span.changes.tnum', added ? h('span.plus', `+${digits.format(added)}`) : null, removed ? h('span.minus', `−${digits.format(removed)}`) : null);
 }
 
 const openSteps = new WeakSet(); // blocks whose detail is open, also after coming back to the chat
+export const isStepOpen = (block) => openSteps.has(block);
 
 function thoughtBody() {
   const view = markdownView();

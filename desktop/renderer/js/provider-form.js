@@ -37,13 +37,15 @@ export function createProviderForm({ saved, draft = null, first = false, reveal 
   let round = 0; // a new number makes the answers of an older test worthless
   let errors = {};
   let models = null; // { of, ids }: the list of the server and key in `of`
-  const looksFor = /-(address|protocol|key|small)$/.test(reveal);
-  let started = !!form.address || looksFor;
-  // What a well-known server settles by itself stays behind one button.
-  let showAll = first ? false : !presetOf(form.address) || looksFor;
+  const looksFor = (/-(address|protocol|key|small)$/.exec(reveal) || [])[1];
+  let started = !!form.address || !!looksFor;
+  let own = !presetOf(form.address); // a server of the person's own: its address is asked first
+  // What most people leave as it is stays under More; what is set there is in sight.
+  const needsMore = () => form.keyMode === 'env' || (!first && !!form.small) || form.protocol !== (presetOf(form.address) || { protocol: 'openai' }).protocol;
+  let open = needsMore() || looksFor === 'protocol' || looksFor === 'small' || (looksFor === 'address' && !own);
   const id = uid('provider');
 
-  const dirty = () => !!formChange({ ...form, address: readAddress(form.address).url || form.address }, saved) || (form.keyMode === 'paste' && !!form.key);
+  const dirty = () => !!formChange({ ...given(), address: readAddress(form.address).url || form.address }, saved) || (form.keyMode === 'paste' && !!form.key);
   const view = () => ({ phase, dirty: started && dirty(), saved, started });
   const setPhase = (next) => {
     phase = next;
@@ -66,7 +68,7 @@ export function createProviderForm({ saved, draft = null, first = false, reveal 
       'aria-describedby': `${id}-${name}-help ${id}-${name}-error`,
       oninput: (ev) => {
         form[name] = ev.target.value;
-        if (name === 'key') form.keyMode = 'paste';
+        if (name === 'key') form.keyMode = form.key || !own ? 'paste' : 'none';
         edited(name);
       },
       ...props,
@@ -134,46 +136,50 @@ export function createProviderForm({ saved, draft = null, first = false, reveal 
   });
   const goesTo = h('div.form-help');
 
+  const wantsKey = () => !own && !!(presetOf(readAddress(form.address).url) || {}).keyPage;
   const keyMode = segmented({
-    label: 'Key',
-    value: form.keyMode === 'keep' ? 'paste' : form.keyMode,
-    options: [{ value: 'none', label: 'No key' }, { value: 'paste', label: 'Paste a key' }, { value: 'env', label: 'Environment variable' }],
+    label: 'Where the key is',
+    value: form.keyMode === 'env' ? 'env' : 'field',
+    options: [{ value: 'field', label: 'In the field above' }, { value: 'env', label: 'In an environment variable' }],
     onchange: (value) => {
-      form.keyMode = value === 'paste' && hasSavedKey() ? 'keep' : value;
+      form.keyMode = value === 'env' ? 'env' : hasSavedKey() ? 'keep' : form.key || wantsKey() ? 'paste' : 'none';
       edited('key');
     },
   });
-  const savedKey = h('div.saved-key', icon('key-round'), h('span', 'A key is saved'), h('button.btn.sm', { type: 'button', onclick: () => { form.keyMode = 'paste'; edited('key'); key.focus(); } }, 'Replace'));
+  const useKey = (mode) => () => {
+    Object.assign(form, { keyMode: mode, key: '' });
+    edited('key');
+    if (mode !== 'keep') key.focus();
+  };
+  const removeKey = h('button.btn.sm', { type: 'button', onclick: useKey('none') }, 'Remove');
+  const savedKey = h('div.saved-key', icon('key-round'), h('span', 'A key is saved'), h('button.btn.sm', { type: 'button', onclick: useKey('paste') }, 'Replace'), removeKey);
+  const inVariable = h('div.saved-key', icon('key-round'), h('span'));
   const keyBox = h('div.with-button', key, showKey);
   const keyLink = h('button.link', { type: 'button', onclick: () => window.meccha.openExternal(keyLink.dataset.url) });
-  const keepKey = h('button.link', { type: 'button', onclick: () => { form.keyMode = 'keep'; form.key = ''; edited('key'); } }, 'Keep the saved key');
+  const keepKey = h('button.link', { type: 'button', onclick: useKey('keep') }, 'Keep the saved key');
   const keyHelp = h('span');
-  const keyField = field('key', 'Key', [keyMode, savedKey, keyBox], [keyHelp, keepKey, keyLink]);
+  const keyField = field('key', 'Key', [savedKey, inVariable, keyBox], [keyHelp, keepKey, keyLink]);
+  const modeField = h('div.form-field', h('div.set-label', 'Where the key is'), keyMode);
   const envField = field('env', 'Name of the variable', env, 'Set it for your account, then restart Meccha. One that only another program has is not seen here.');
   envField.classList.add('sub');
   const noValue = h('div.form-help.warn', icon('triangle-alert', 14), 'This variable has no value here yet.');
   const exposed = h('div.form-help.warn', icon('triangle-alert', 14), 'This address is not encrypted: others on the network could read the key. Use https:// if the server has it.');
 
   const modelHelp = h('span');
-  const more = h(
-    'div.form-more',
-    field('small', 'Small model', h('div.with-button', small, smallButton), 'Does quick side work such as summaries. Leave it empty to use the model above.')
-  );
+  const smallField = first ? null : field('small', 'Small model', h('div.with-button', small, smallButton), 'Does quick side work such as summaries. Leave it empty to use the model above.');
   const addressField = field('address', 'Address', address, null);
   const styleField = h('div.form-field', { dataset: { setting: 'model-protocol' } }, h('div.set-label', 'API style'), protocol, goesTo);
-  const all = h('button.btn.quiet.sm.show-all', { type: 'button', onclick: () => { showAll = true; sync(); address.focus(); } }, icon('sliders-horizontal', 14), 'Address and other details');
+  const moreWords = h('span.more-words');
+  const more = h('div.form-more', { id: `${id}-more` }, styleField, modeField, envField, noValue, smallField);
+  const moreButton = h('button.more-button', { type: 'button', 'aria-controls': more.id, onclick: () => { open = !open; sync(); } }, icon('chevron-right', 14), h('span', 'More'), moreWords);
   const rest = h(
     'div.form-rest',
     getIt,
-    addressField,
-    styleField,
     keyField,
-    envField,
-    noValue,
     exposed,
     field('model', 'Model', h('div.with-button', model, modelButton), modelHelp),
-    first ? null : more,
-    all
+    moreButton,
+    more
   );
   const replaces = h('div.form-help.replaces');
   const report = h('div.form-report', { 'aria-live': 'polite' });
@@ -192,6 +198,8 @@ export function createProviderForm({ saved, draft = null, first = false, reveal 
   const el = h('form.provider-form', { novalidate: true, autocomplete: 'off', onsubmit: (ev) => { ev.preventDefault(); submit(); } }, fields, replaces, report, h('button.sr-only', { type: 'submit', tabindex: '-1', 'aria-hidden': 'true' }));
 
   const hasSavedKey = () => !!saved && saved.hasKey && !saved.keyEnv && saved.auth !== 'none' && originOf(readAddress(form.address).url) === originOf(saved.baseUrl);
+  // The saved key goes to no other server: there an empty field means none.
+  const given = () => (own && form.keyMode === 'keep' && !hasSavedKey() ? { ...form, keyMode: 'none' } : form);
   const moved = () => !!saved && saved.configured && hostOf(readAddress(form.address).url || '') !== hostOf(saved.baseUrl);
 
   // ── Drawing ────────────────────────────────────────────────────────────
@@ -210,15 +218,18 @@ export function createProviderForm({ saved, draft = null, first = false, reveal 
     for (const [control, name] of [[address, 'address'], [key, 'key'], [env, 'env'], [model, 'model'], [small, 'small']]) {
       if (control.value !== form[name]) control.value = form[name];
     }
-    for (const button of presets.querySelectorAll('.preset')) button.setAttribute('aria-pressed', String(button === otherCard ? started && !preset : !!preset && preset.id === button.dataset.preset));
-    otherCard.lastChild.textContent = (!preset && hostOf(url)) || OTHER;
+    for (const button of presets.querySelectorAll('.preset')) button.setAttribute('aria-pressed', String(button === otherCard ? started && (own || !preset) : !own && !!preset && preset.id === button.dataset.preset));
+    otherCard.lastChild.textContent = ((own || !preset) && hostOf(url)) || OTHER;
     rest.classList.toggle('hidden', !started);
-    if (started && (!preset || form.protocol !== preset.protocol || errors.address || errors.small || (preset.local && (errors.key || errors.env)))) showAll = true;
-    for (const part of [addressField, styleField, more]) part.classList.toggle('hidden', !showAll);
-    keyField.classList.toggle('hidden', !showAll && !!preset && !!preset.local && form.keyMode === 'none');
-    all.classList.toggle('hidden', showAll);
-    // A known service wants a pasted key: the other ways are for those who look for them.
-    keyMode.classList.toggle('hidden', !showAll && !!preset && !preset.local && ['paste', 'keep'].includes(form.keyMode));
+    // It changes its place only with the card that is chosen, never under somebody's typing.
+    if (own && addressField.parentNode !== rest) keyField.before(addressField);
+    if (!own && addressField.parentNode !== more) more.prepend(addressField);
+    if (errors.env || (errors.address && !own)) open = true;
+    more.classList.toggle('hidden', !open);
+    moreButton.setAttribute('aria-expanded', String(open));
+    moreWords.textContent = open ? '' : `${own ? '' : 'Address, '}API style, key in a variable${first ? '' : ', small model'}`.replace(/^k|^A/, (c) => c.toUpperCase());
+    // Most programs on this computer have no key.
+    keyField.classList.toggle('hidden', !open && !own && !!preset && !!preset.local && form.keyMode === 'none');
     const get = preset && preset.getPage && hostOf(url) !== hostOf(saved && saved.configured ? saved.baseUrl : '');
     getIt.classList.toggle('hidden', !get);
     if (get) {
@@ -228,23 +239,27 @@ export function createProviderForm({ saved, draft = null, first = false, reveal 
     }
     protocol.set(form.protocol);
     goesTo.textContent = url ? `Messages go to ${requestUrl(url, form.protocol)}` : 'How the server expects messages. Most use the OpenAI style, also those on your own computer.';
-    keyMode.set(form.keyMode === 'keep' ? 'paste' : form.keyMode);
+    keyMode.set(form.keyMode === 'env' ? 'env' : 'field');
+    removeKey.classList.toggle('hidden', wantsKey());
+    inVariable.classList.toggle('hidden', form.keyMode !== 'env');
+    // A key put there by mistake is not shown a second time.
+    inVariable.lastChild.textContent = formErrors(given(), saved).env ? 'Read from the variable named below' : `Read from the variable ${form.env.trim()}`;
     savedKey.classList.toggle('hidden', form.keyMode !== 'keep' || !hasSavedKey());
-    keyBox.classList.toggle('hidden', form.keyMode !== 'paste' && !(form.keyMode === 'keep' && !hasSavedKey()));
-    keepKey.classList.toggle('hidden', !(form.keyMode === 'paste' && hasSavedKey()));
+    keyBox.classList.toggle('hidden', form.keyMode === 'env' || (form.keyMode === 'keep' && hasSavedKey()));
+    keepKey.classList.toggle('hidden', !(['paste', 'none'].includes(form.keyMode) && hasSavedKey()));
     envField.classList.toggle('hidden', form.keyMode !== 'env');
-    const wantsKey = !!(preset && preset.keyPage) && form.keyMode !== 'env' && !hasSavedKey();
-    keyLink.classList.toggle('hidden', !wantsKey);
-    if (wantsKey) {
+    const getsKey = !!(preset && preset.keyPage) && form.keyMode !== 'env' && !hasSavedKey();
+    keyLink.classList.toggle('hidden', !getsKey);
+    if (getsKey) {
       keyLink.dataset.url = preset.keyPage;
       keyLink.textContent = `Get a key from ${preset.name}`;
     }
     keyHelp.textContent =
-      form.keyMode === 'none' ? (preset && preset.keyPage ? `${preset.name} does not answer without a key.` : 'Right for most servers on your own computer.')
+      given().keyMode === 'none' ? (preset && preset.keyPage ? `${preset.name} does not answer without a key.` : 'Leave it empty when the server asks for none, as most on your own computer do.')
       : form.keyMode === 'env' ? 'Meccha reads the key from your system and never writes it down.'
-      : `${wantsKey ? `A key is like a password: ${preset.name} gives you one on its website. It is kept` : 'Kept'} as plain text in Meccha’s configuration file on this computer, and sent only to ${hostOf(url) || 'this server'}.`;
+      : `${getsKey ? `A key is like a password: ${preset.name} gives you one on its website. It is kept` : 'Kept'} as plain text in Meccha’s configuration file on this computer, and sent only to ${hostOf(url) || 'this server'}.`;
     noValue.classList.toggle('hidden', !(form.keyMode === 'env' && saved && saved.hasKey === false && saved.keyEnv && saved.keyEnv === form.env.trim()));
-    exposed.classList.toggle('hidden', form.keyMode === 'none' || !url || !keyIsExposed(url));
+    exposed.classList.toggle('hidden', given().keyMode === 'none' || !url || !keyIsExposed(url));
     const listable = canList();
     for (const button of [modelButton, smallButton]) button.disabled = !listable;
     modelHelp.textContent = listable ? 'Choose from the list, or type the exact name.' : 'Type the exact name, or leave it empty: Meccha then asks the server what it has.';
@@ -255,8 +270,8 @@ export function createProviderForm({ saved, draft = null, first = false, reveal 
   }
 
   // A server can be asked as soon as address and key could be used.
-  const canList = () => started && !['address', 'key', 'env'].some((name) => formErrors(form, saved)[name]);
-  const change = () => formChange(form, saved);
+  const canList = () => started && !['address', 'key', 'env'].some((name) => formErrors(given(), saved)[name]);
+  const change = () => formChange(given(), saved);
 
   function edited(name) {
     delete errors[name];
@@ -281,25 +296,28 @@ export function createProviderForm({ saved, draft = null, first = false, reveal 
   function usePreset(preset) {
     const { url } = readAddress(form.address);
     started = true;
-    if (hostOf(url) !== hostOf(preset.address)) {
-      showAll = false;
+    if (own || hostOf(url) !== hostOf(preset.address)) {
       const back = !!saved && saved.configured && hostOf(saved.baseUrl) === hostOf(preset.address);
       const was = formFrom(saved);
       Object.assign(form, { model: back ? was.model : '', small: back ? was.small : '', key: '', keyMode: back ? was.keyMode : preset.key, env: back ? was.env : preset.env || '' });
     }
     Object.assign(form, { address: preset.address, protocol: preset.protocol });
+    own = false;
+    open = needsMore();
     errors = {};
     edited('address');
     if (form.keyMode === 'paste') key.focus();
   }
 
   function useOther() {
+    const back = !own && !!presetOf(readAddress(form.address).url);
     started = true;
-    showAll = true;
-    if (presetOf(readAddress(form.address).url)) {
+    own = true;
+    if (back) {
       // Back to the person's own server, or an empty form for a new one.
       const was = saved && saved.configured && !presetOf(saved.baseUrl) ? saved : null;
       form = formFrom(was);
+      open = needsMore();
       errors = {};
       edited('address');
     } else {
@@ -392,6 +410,8 @@ export function createProviderForm({ saved, draft = null, first = false, reveal 
     report.append(
       h('div.notice.danger.form-problem', icon('circle-alert'), h('div.grow.selectable', h('strong', problem.title), h('p', problem.hint), raw && raw !== problem.title ? details(raw) : null, keep))
     );
+    // What the test failed on is in sight, wherever it stands.
+    if (problem.field === 'env' || problem.style) open = true;
     setPhase('failed');
     sync();
     if (target && el.contains(document.activeElement) === false) target.focus();
@@ -403,7 +423,7 @@ export function createProviderForm({ saved, draft = null, first = false, reveal 
     closeMenu();
     if (!started) return;
     tidyAddress();
-    errors = formErrors(form, saved);
+    errors = formErrors(given(), saved);
     sync();
     const wrong = ['address', 'key', 'env'].find((name) => errors[name]);
     if (wrong) {
@@ -512,6 +532,8 @@ export function createProviderForm({ saved, draft = null, first = false, reveal 
 
   function undo() {
     form = formFrom(saved);
+    own = !presetOf(form.address);
+    open = needsMore();
     errors = {};
     clear(report);
     phase = 'idle';

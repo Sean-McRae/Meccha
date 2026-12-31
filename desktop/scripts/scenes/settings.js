@@ -124,7 +124,9 @@ module.exports = [
       await js(`[...document.querySelectorAll('dialog:last-of-type .btn.primary')].pop().click(); 1`);
       await wait(400);
       await shot();
-      await js(`[...document.querySelectorAll('.q-choice')][0].click(); 1`);
+      const ways = await js(`[...document.querySelectorAll('dialog.set-ask button')].filter((b) => b.offsetParent).map((b) => b.textContent.trim() || b.getAttribute('aria-label')).join()`);
+      if (!ways.endsWith('Cancel,Install')) throw new Error(`One way out: ${ways}`);
+      await js(`document.querySelector('dialog.set-ask .btn.primary').click(); 1`);
       await wait(600);
       await shot('done');
     },
@@ -213,9 +215,9 @@ module.exports = [
     await js(press('Test and save'));
     await wait(200);
     await shot('missing-key');
-    await click('.show-all');
+    await click('.more-button');
     await shot('all');
-    await js(press('Environment variable'));
+    await js(press('In an environment variable'));
     await js(`document.querySelector('[id$="-env"]').select(); 1`);
     await type('sk-or-v1-0000000000');
     await js(press('Test and save'));
@@ -249,6 +251,18 @@ module.exports = [
     await js(`document.querySelector('[id$="-model"]').focus(); document.querySelector('.provider-form').requestSubmit(); 1`);
     await wait(60);
     if (!(await js(`document.activeElement.id.endsWith('-model') && document.activeElement.readOnly`))) throw new Error('The test took the focus away');
+  } }),
+  settings('model-own-fails', 'model', { answers: { ...answers.none, modelsList: { ok: true, models: [{ id: 'sonata-large' }] }, providerTest: { ok: false, checks: [{ name: 'Server answers', ok: true }], error: 'HTTP 404: not found' } }, async act({ js, shot, wait, waitFor, click, type }) {
+    await click('.preset:not([data-preset])');
+    await type('http://10.0.0.5:8000');
+    await shot();
+    const seen = (await js(`[...document.querySelectorAll('.form-rest .set-label')].filter((l) => l.offsetParent).map((l) => l.textContent).join()`));
+    if (seen !== 'Address,Key,Model') throw new Error(`Address, key and model first, the rest under More: ${seen}`);
+    await js(`document.querySelector('.provider-form').requestSubmit(); 1`);
+    await waitFor(`!!document.querySelector('.form-problem')`);
+    await wait(200);
+    if (!(await js(`document.querySelector('.more-button').getAttribute('aria-expanded') === 'true'`))) throw new Error('What the test failed on is not in sight');
+    await shot('opened');
   } }),
   settings('model-override', 'model', { fields: { model: 'etude-code-32b', effort: 'high' }, async act({ js, shot, click, wait }) { await shot(); await js(bottom); await click('.set-select'); await wait(250); await shot('effort'); } }),
   settings('model-unreadable', 'model', { answers: { providerGet: { ok: false, error: 'config.json is not valid JSON: expected a comma at line 7.' } } }),
