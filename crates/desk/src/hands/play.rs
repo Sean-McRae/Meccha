@@ -169,22 +169,6 @@ fn thumb(p: &Picture, k: usize) -> Picture {
     Picture { w: w as u32, h: h as u32, rgb }
 }
 
-/// Exactly this size, without smoothing: quick.
-fn sized(p: Picture, w: u32, h: u32) -> Picture {
-    if (p.w, p.h) == (w, h) || p.w == 0 || p.h == 0 {
-        return p;
-    }
-    let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
-    let across: Vec<usize> = (0..w as usize).map(|x| x * p.w as usize / w as usize * 3).collect();
-    for y in 0..h as usize {
-        let row = y * p.h as usize / h as usize * p.w as usize * 3;
-        for x in &across {
-            rgb.extend_from_slice(&p.rgb[row + x..row + x + 3]);
-        }
-    }
-    Picture { w, h, rgb }
-}
-
 /// Controls that send, buy, delete, confirm or are written in: each of them is
 /// an act of its own, decided on a fresh look.
 fn ordinary(n: &Node) -> bool {
@@ -250,10 +234,13 @@ impl Hands {
         if let Some(p) = &mut self.playing {
             p.looked = Instant::now();
         }
-        let text = and(text, &self.told(&session));
+        // What happened elsewhere; the order itself tells of its window.
+        let within = self.playing.as_ref().map(|p| (p.window.id, p.began));
+        let (before, now) = self.heard(run, within);
+        let text = and(text, &format!("{before}{now}"));
         let shown = Shown { what, picture, app: run.program.clone(), window: run.window, ..Shown::default() };
         run.watch.shown(&shown);
-        Reply { text, error: false, shown, quotes: true }
+        Reply { text, error: false, shown, quotes: true, ..Reply::default() }
     }
 
     /// Take an order: everything it may do is settled before it begins.
@@ -562,7 +549,7 @@ impl Hands {
             Some(s) => s,
             None => self.desk.capture(p.area)?,
         };
-        let shot = sized(shot, p.size.0, p.size.1);
+        let shot = shot.sized(p.size.0, p.size.1);
         let eye = began.elapsed().as_secs_f64() * 1_000.0;
         let same = p.last.as_ref() == Some(&shot);
         if same {
@@ -696,6 +683,10 @@ impl Hands {
     /// pictures and in words.
     pub(super) fn film(&mut self, run: &mut Run, step: &Value) -> Result<(String, Option<Picture>)> {
         let session = run.ask.session.clone();
+        if let Some(back) = num(step, "since") {
+            let window = get(step, &["window"]).map(|w| self.named(&session, w)).transpose()?;
+            return self.past(run, back, window, num(step, "from").unwrap_or(0.0).max(0.0) as usize);
+        }
         let window = match get(step, &["window"]) {
             Some(w) => self.named(&session, w)?,
             None => self.current(&session)?,
@@ -730,7 +721,7 @@ impl Hands {
             let all = self.desk.windows()?;
             let Some(w) = all.iter().find(|w| w.id == window.id) else { break };
             let (now, _) = self.window_picture(w, &all)?;
-            let now = sized(now, size.0, size.1).cut(region);
+            let now = now.sized(size.0, size.1).cut(region);
             let t = began.elapsed().as_secs_f64();
             looks += 1;
             let parts = now.changes(&last);
@@ -753,8 +744,12 @@ impl Hands {
         if spans.is_empty() {
             out.push_str("Nothing moved.\n");
         }
-        for (a, b, r) in spans.iter().take(12) {
+        let from = num(step, "from").unwrap_or(0.0).max(0.0) as usize;
+        for (a, b, r) in spans.iter().skip(from).take(40) {
             out.push_str(&format!("{a:.2} to {b:.2} s: changes in [{},{},{},{}]\n", r.x + region.x, r.y + region.y, r.w, r.h));
+        }
+        if spans.len() > from + 40 {
+            out.push_str(&format!("… {} more: watch fewer seconds, or a part of the window (region)\n", spans.len() - from - 40));
         }
         // As many as can be read, spread over all that moved.
         let most = 16.min(film.len());

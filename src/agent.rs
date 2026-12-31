@@ -3707,6 +3707,7 @@ impl Agent {
                 result_blocks.push(block);
                 // The picture itself last: it stays in sight the longest.
                 result_blocks.extend(beside);
+                result_blocks.extend(crate::tools::computer::beside(&call.id));
                 result_blocks.extend(outcome.image);
                 // The message with all results comes when the last is done;
                 // until then the log has each as it comes.

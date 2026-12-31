@@ -680,7 +680,9 @@ impl Composer {
         } else {
             complete::idle_footer(color)
         };
-        let right = self.around.context_note.as_ref().filter(|_| !self.busy).map(|(text, hex)| theme::paint_hex(hex, text, color)).unwrap_or_default();
+        let right = self.around.context_note.as_ref().filter(|_| !self.busy).map(|(text, hex)| theme::paint_hex(hex, text, color));
+        // The person sees it for as long as it lasts.
+        let right = right.or_else(|| crate::tools::computer::watches().then(|| muted("watching the desktop"))).unwrap_or_default();
         complete::footer_layout(&format!("  {left}"), &right, width)
     }
 }

@@ -384,6 +384,8 @@ pub struct Mac {
     /// Whether a window has to be answered before the others of its program,
     /// and how often that is still asked: a new one may not be known at once.
     modal: HashMap<u64, (bool, u8)>,
+    /// What was left out of the windows, though it can be seen.
+    hints: Vec<Window>,
     /// Programs that did not answer: they show a question of
     /// their own and say nothing before it is answered.
     deaf: HashSet<u32>,
@@ -583,7 +585,7 @@ impl Mac {
             unsafe { AXUIElementSetMessagingTimeout(all.0, 3.0) };
         }
         let names: Vec<Cf> = ASKED.iter().map(|n| Cf::string(n)).collect();
-        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), mine: Default::default(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), deaf: HashSet::new(), posted: Default::default(), woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
+        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), mine: Default::default(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), hints: Vec::new(), deaf: HashSet::new(), posted: Default::default(), woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
     }
 
     /// Whether macOS lets us act; else what the person has to turn on.
@@ -1020,6 +1022,12 @@ impl Mac {
     }
 }
 
+/// The size of the main screen.
+fn screen_area() -> i64 {
+    let b = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+    rect(b.at, b.size).area()
+}
+
 impl Desk for Mac {
     fn kind(&self) -> &'static str {
         "macOS"
@@ -1046,6 +1054,7 @@ impl Desk for Mac {
         // On the screen, without the desktop's own.
         let all = Cf::own(unsafe { CGWindowListCopyWindowInfo(1 | 16, 0) }).ok_or("macOS does not list its windows")?;
         let (front_pid, front_window) = self.front();
+        self.hints.clear();
         let mut out: Vec<Window> = Vec::new();
         let mut titles: HashMap<u32, HashMap<u64, String>> = HashMap::new();
         let mut asks: Vec<(u32, u64)> = Vec::new();
@@ -1054,7 +1063,10 @@ impl Desk for Mac {
             let layer = n("kCGWindowLayer") as i64;
             // Menus and dropdown lists; everything else above is the system's.
             let popup = layer == 101;
-            if !(popup || (0..=8).contains(&layer)) || n("kCGWindowAlpha") <= 0.01 {
+            // Hints and notices lie above; the Dock (20), the menu bar (24) and
+            // what is in it (25) are always there.
+            let hint = (9..1_000).contains(&layer) && !matches!(layer, 20 | 24 | 25 | 101);
+            if !(popup || hint || (0..=8).contains(&layer)) || n("kCGWindowAlpha") <= 0.01 {
                 continue;
             }
             let mut r = Place::default();
@@ -1070,6 +1082,13 @@ impl Desk for Mac {
                 continue;
             }
             let program = d.at("kCGWindowOwnerName").and_then(|v| v.text()).unwrap_or_default();
+            if hint {
+                // One that lies over the whole screen shows nothing by itself.
+                if place.area() * 3 < screen_area() {
+                    self.hints.push(Window { id, title: d.at("kCGWindowName").and_then(|v| v.text()).unwrap_or_default(), program, file: file_of(pid), pid, rect: place, popup: true, ..Window::default() });
+                }
+                continue;
+            }
             let mut title = d.at("kCGWindowName").and_then(|v| v.text()).unwrap_or_default();
             if title.is_empty() && !popup && !self.deaf.contains(&pid) {
                 // Told only to who may see the screen; the program tells it too.
@@ -1292,6 +1311,10 @@ impl Desk for Mac {
         let bytes = std::fs::read(&file).map_err(|e| format!("the screen cannot be read: {e}"));
         let _ = std::fs::remove_file(&file);
         Picture::read(&bytes?)
+    }
+
+    fn notices(&mut self) -> Result<Vec<Window>> {
+        Ok(self.hints.clone())
     }
 
     fn portrait(&mut self, window: u64) -> Result<Option<Picture>> {

@@ -42,6 +42,12 @@ impl Played {
     }
 }
 
+/// Whether nobody watches the desktop between the calls: how much the eye
+/// costs the hands is the difference.
+fn blind() -> &'static str {
+    if std::env::var_os("MECCHA_DESK_TEST_BLIND").is_some() { " without the eye" } else { "" }
+}
+
 /// Where the red thing is in a picture. The button that closes a window on
 /// macOS is a paler red, and no target.
 fn red(p: &Picture) -> Option<(i32, i32)> {
@@ -96,7 +102,7 @@ fn the_agent_aims_call_by_call() {
         }
     }
     let r = g.result().expect("30 targets within two minutes");
-    println!("\nAGENT aim, {}: {} targets, {} misses; from one hit to the next {} ms, at worst {} ms (a look {} ms, an act {} ms; a real model's thinking comes on top)", std::env::consts::OS, r[0], r[1], r[2], r[3], mid(&looks), mid(&acts));
+    println!("\nAGENT aim, {}{}: {} targets, {} misses; from one hit to the next {} ms, at worst {} ms (a look {} ms, an act {} ms; a real model's thinking comes on top)", std::env::consts::OS, blind(), r[0], r[1], r[2], r[3], mid(&looks), mid(&acts));
 }
 
 /// Give an order and look after it as a model does that takes so long to
@@ -135,7 +141,7 @@ fn hands_follow_an_order_to_aim() {
     let speed = follow(&g, json!({"action": "play", "order": "click each red target as soon as it is there", "window": "Desk game", "see": {"target?": "#ff3030"}, "clicks": true, "sudden": true,
         "code": "if (!target) return; if (state.x !== target.x || state.y !== target.y || t - state.at > 0.3) { click(target); state.x = target.x; state.y = target.y; state.at = t }"}), Duration::from_millis(300));
     let r = g.result().expect("30 targets");
-    println!("\nHANDS aim, {}: {} targets, {} misses; from one hit to the next {} ms, at worst {} ms. {speed}", std::env::consts::OS, r[0], r[1], r[2], r[3]);
+    println!("\nHANDS aim, {}{}: {} targets, {} misses; from one hit to the next {} ms, at worst {} ms. {speed}", std::env::consts::OS, blind(), r[0], r[1], r[2], r[3]);
 }
 
 #[test]
@@ -148,7 +154,7 @@ fn hands_follow_an_order_to_catch() {
         let speed = follow(&g, json!({"action": "play", "order": "keep the green catcher under what falls", "window": "Desk game", "see": {"thing?": "#ff3030", "catcher": "#30c850"}, "keys": "left right", "seconds": 8,
             "code": "follow(catcher, thing, 'left', 'right')"}), thinks);
         let r = g.result().expect("12 things fall within a minute");
-        println!("\nHANDS catch, {}, {} s of thought at a time: {} of 12 caught. {speed}", std::env::consts::OS, thinks.as_secs_f64(), r[0]);
+        println!("\nHANDS catch, {}{}, {} s of thought at a time: {} of 12 caught. {speed}", std::env::consts::OS, blind(), thinks.as_secs_f64(), r[0]);
         assert!(r[0] >= 10.0, "{r:?}");
     }
 }

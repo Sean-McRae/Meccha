@@ -101,6 +101,14 @@ impl ToolContext {
     }
 }
 
+/// The whole desktop is watched from now on, or no longer: whoever leads the
+/// session shows it as long as it lasts.
+pub(crate) fn watching(source: &str, on: bool) {
+    if super::on() {
+        super::emit(serde_json::json!({"type": "watching", "source": source, "on": on}));
+    }
+}
+
 /// The windows this session has worked in: only those are brought forward.
 static WINDOWS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 

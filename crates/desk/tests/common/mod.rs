@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use meccha_desk::hands::{Ask, Hands, Reply, Shared, Shown, Watch};
-use meccha_desk::{Act, Backend, Desk, Focus, Node, Person, Picture, Pointer, Rect, Result as Got, Screen, Sent, Step, Tree, Window, WindowDo};
+use meccha_desk::{Act, Backend, Desk, Focus, Node, Person, Picture, Pointer, Rect, Result as Got, Screen, Sent, Step, Stirred, Tree, Window, WindowDo};
 use std::collections::BTreeMap;
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
@@ -136,6 +136,8 @@ timed! {
     focus() -> Got<Focus>;
     capture(area: Rect) -> Got<Picture>;
     portrait(window: u64) -> Got<Option<Picture>>;
+    stirred(most: std::time::Duration) -> Stirred;
+    notices() -> Got<Vec<Window>>;
     glimpse(area: Rect) -> Got<Vec<u8>>;
     at(x: i32, y: i32) -> Got<Option<u64>>;
     pointer() -> Got<Pointer>;
