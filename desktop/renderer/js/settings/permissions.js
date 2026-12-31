@@ -45,7 +45,7 @@ export default {
       note,
       section('How asking works',
         h('p.set-text', 'Meccha stops and asks above the message box: what it wants to do, and the whole of it. It goes on when you have answered, in every chat on its own.'),
-        h('p.set-text', '“Yes, and don’t ask again” says for what it counts. A message you write is never taken for an answer.')
+        h('p.set-text', 'The button “Yes, and don’t ask again” says what it covers. A message you write is never taken for an answer.')
       ),
     ];
   },

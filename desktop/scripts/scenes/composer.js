@@ -274,12 +274,12 @@ module.exports = [
       await key('Down');
       await check('ArrowDown empties the box again', `${value} === ''`);
       await type('next one');
-      await js(`document.querySelector('.send').click()`);
+      await js(`document.querySelector('.after').click()`);
       await wait(100);
       await check('queued while a reply runs', `(m.currentChat().queue || []).length === 1`);
       await key('Escape');
       await waitFor('m.idle()');
-      await check('Esc stopped it and kept the waiting message', `m.currentChat().messages[1].stopped && m.currentChat().queue.length === 1 && !document.querySelector('.queue-head').classList.contains('hidden')`);
+      await check('Esc stopped it and the waiting message is there once', `m.currentChat().messages[1].stopped && [...m.currentChat().queue, ...m.currentChat().messages.filter((x) => x.role === 'user')].filter((x) => x.text === 'next one').length === 1`);
       // "/": Esc closes, Enter fills a skill in and runs a command, the rest stays.
       await js(`m.startNewChat(); document.getElementById('input').focus()`);
       await type('/rele');

@@ -120,11 +120,11 @@ module.exports = [
       await s.key('v', ['control']);
       await s.wait(200);
       if (!(await lines()).some((l) => l.includes('pasted text'))) throw new Error('Ctrl+V did not paste');
-      await toggle(s);
+      await s.key('`', ['control']);
       await s.wait(100);
-      if (await shown()) throw new Error('The drawer did not close');
+      if (await shown()) throw new Error('Ctrl+` in the terminal did not close the drawer');
       if (await s.js('getComputedStyle(document.getElementById("composer")).display === "none"')) throw new Error('The message box did not come back');
-      await toggle(s);
+      await s.key('`', ['control']);
       await ready(s, false);
       if (!(await shown())) throw new Error('The drawer did not open again');
     },

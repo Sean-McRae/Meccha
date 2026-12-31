@@ -327,6 +327,9 @@ function press(row) {
   const top = row.el.getBoundingClientRect().top - ui.scroll.getBoundingClientRect().top - headHeight();
   toggleBody(row, expand);
   if (!expand && top < 0) ui.scroll.scrollTop += top;
+  // What opened below the edge comes into view, as far as its row can stay.
+  const below = row.el.getBoundingClientRect().bottom - ui.scroll.getBoundingClientRect().bottom;
+  if (expand && below > 0) ui.scroll.scrollTop += Math.max(0, Math.min(below + 8, top));
 }
 
 const headHeight = () => (ui.sections.files.head.offsetHeight || 32);

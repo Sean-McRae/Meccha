@@ -24,8 +24,12 @@ const lineEl = (line) => h('span.out-line', line.map(pieceEl), '\n');
 const FOLD = 18; // lines shown of a long one
 const WHOLE = 26; // up to here all of it
 
-/** A box for output that may still grow: { el, update(text, { live }) }. While it grows its end shows, after that its start. */
-export function outputView({ label = 'Output' } = {}) {
+/**
+ * A box for output that may still grow: { el, update(text, { live }) }. While it
+ * grows its end shows, after that its start; with `end` always the end, where a
+ * program says how it went.
+ */
+export function outputView({ label = 'Output', end = false } = {}) {
   const body = h('pre.out-body.selectable', { dir: 'ltr' });
   const el = h('div.out', body);
   let more = null;
@@ -39,7 +43,7 @@ export function outputView({ label = 'Output' } = {}) {
       key = next;
       const lines = parseAnsi(text);
       const fold = !all && lines.length > WHOLE;
-      const shown = !fold ? lines : live ? lines.slice(-FOLD) : lines.slice(0, FOLD);
+      const shown = !fold ? lines : live || end ? lines.slice(-FOLD) : lines.slice(0, FOLD);
       clear(body).append(...shown.map(lineEl));
       el.classList.toggle('empty', !lines.some((l) => l.length));
       if (fold && !more) {
@@ -55,7 +59,7 @@ export function outputView({ label = 'Output' } = {}) {
       }
       if (fold) {
         more.textContent = `Show all ${lines.length.toLocaleString()} lines`;
-        if (live) el.prepend(more);
+        if (live || end) el.prepend(more);
         else el.append(more);
       }
     },
@@ -64,7 +68,7 @@ export function outputView({ label = 'Output' } = {}) {
 
 /** The message { role: 'command' }: what was typed, and what came of it. */
 export function commandView(msg) {
-  const out = outputView({ label: `Output of ${msg.line}` });
+  const out = outputView({ label: `Output of ${msg.line}`, end: String(msg.line || '')[0] === '!' });
   const state = h('span.cmd-state');
   const foot = h('div.cmd-page', { hidden: true }, h('span.grow', 'This one is a full-screen page. It opens in the terminal of this chat.'), h('button.btn.sm', { type: 'button', onclick: () => runAction('terminal.show', msg.line) }, icon('square-terminal', 14), 'Open the terminal'));
   const el = h('article.msg.command', { 'aria-label': 'Command' });

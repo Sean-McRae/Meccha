@@ -128,6 +128,7 @@ module.exports = [
       // Taking the focus while the panel slides in must not pull the window along.
       const { x, y } = await s.js(`document.getElementById('content').getBoundingClientRect().toJSON()`);
       if (x !== 0) throw new Error(`The page moved sideways by ${x}`);
+      await s.wait(120); // a click that comes with the opening is not meant for the chat
       for (const type of ['mouseDown', 'mouseUp']) s.win.webContents.sendInputEvent({ type, x: 8, y: Math.round(y) + 90, button: 'left', clickCount: 1 });
       await s.wait(150);
       await isTrue(s, `${hidden} && !${inert}`, 'A click on the chat did not close the panel');

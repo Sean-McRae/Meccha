@@ -561,7 +561,7 @@
 /* ── Little room ──────────────────────────────────────────────────────── */
 
 /* The icon alone still says it: its tip and its colour stay. */
-@container (max-width: 420px) {
+@container (max-width: 450px) {
   .composer-tools .mode-chip > span {
     display: none;
   }

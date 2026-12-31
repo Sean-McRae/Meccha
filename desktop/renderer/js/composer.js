@@ -119,6 +119,8 @@ function show() {
 
 const hasContent = () => !!input.value.trim() || files.list().length > 0;
 const runningHere = () => engine.isRunning((currentChat() || {}).id);
+/** A reply is being written; not only a command that runs. */
+const replying = () => runningHere() && ((currentChat() || {}).messages || []).some((m) => m.role === 'assistant' && !m.done);
 const inTerminal = () => !!(currentChat() || {}).inTerminal;
 const stop = () => engine.stop();
 
@@ -180,7 +182,9 @@ function sendButtons() {
   const draw = () => {
     const running = runningHere();
     const full = hasContent();
-    const now = running ? (full ? 'now' : 'stop') : full ? 'send' : 'empty';
+    const now = full ? (replying() ? 'now' : 'send') : running ? 'stop' : 'empty';
+    halt.classList.toggle('hidden', !(running && full));
+    after.classList.toggle('hidden', now !== 'now' || lineNow().kind !== 'message'); // a command runs at once
     if (now === drawn) return;
     drawn = now;
     main.className = `btn send ${now === 'stop' ? 'stop' : now === 'empty' ? 'empty' : 'primary'}`;
@@ -191,7 +195,6 @@ function sendButtons() {
     if (now === 'stop') main.dataset.keys = 'escape';
     else if (now === 'empty') delete main.dataset.keys;
     else main.dataset.keys = prefs().sendKey;
-    for (const el of [halt, after]) el.classList.toggle('hidden', now !== 'now');
   };
   on('prefs', ({ key: changed }) => {
     if (changed !== 'sendKey') return;
@@ -205,7 +208,7 @@ function placeholder() {
   if (voice.active) return voice.phase === 'preparing' ? 'One moment' : 'Speak. Your words appear here.';
   if (!currentChat()) return 'Describe a task. Type @ for files, / for commands.';
   if ((currentChat().asks || []).length) return 'Answer above, or write to Meccha';
-  return runningHere() ? 'Add something while Meccha works' : 'Reply to Meccha';
+  return replying() ? 'Add something while Meccha works' : 'Reply to Meccha';
 }
 
 function hintText() {
@@ -213,7 +216,7 @@ function hintText() {
   const full = hasContent();
   const sendKeys = keyParts(prefs().sendKey).join(IS_MAC ? '' : '+');
   if (voice.tone === 'info' && full) return `${voice.text}. ${sendKeys} sends.`;
-  if (full && runningHere() && lineNow().kind === 'message') return `Goes into the running work. ${keyParts('alt+enter').join(IS_MAC ? '' : '+')} sends it after this.`;
+  if (full && replying() && lineNow().kind === 'message') return `Goes into the running work. ${keyParts('alt+enter').join(IS_MAC ? '' : '+')} sends it after this.`;
   if (input.value.trim() && prefs().sendKey === 'mod+enter') return `${sendKeys} sends`;
   return '';
 }

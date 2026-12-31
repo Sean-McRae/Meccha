@@ -440,7 +440,7 @@ function denialsEl(denials, chat) {
     h('div.refusal-title', icon('shield-alert', 16), h('span', denials.length === 1 ? 'Meccha was not allowed to do this' : `Meccha was not allowed to do ${denials.length} things`)),
     list,
     more,
-    h('p.refusal-hint', 'The permissions of this chat forbid it without asking.'),
+    h('p.refusal-hint', 'The permissions of this chat refuse such steps without asking you.'),
     h('div.refusal-actions', h('button.btn.sm', { type: 'button', onclick: () => runAction('mode.pick') }, 'Change permissions'))
   );
 }
