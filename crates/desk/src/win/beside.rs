@@ -440,6 +440,24 @@ impl Windows {
         true
     }
 
+    /// Put words in place of the marked ones, through the field's own value.
+    pub(super) fn write_over(&self, el: &IUIAutomationElement, words: &str) -> Option<windows::core::Result<()>> {
+        unsafe {
+            let p = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
+            let value = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?;
+            let marked = p.GetSelection().ok()?.GetElement(0).ok()?;
+            if marked.GetText(-1).ok()?.is_empty() {
+                return None;
+            }
+            // What stands before it and after it stays.
+            let (before, after) = (p.DocumentRange().ok()?, p.DocumentRange().ok()?);
+            before.MoveEndpointByRange(TextPatternRangeEndpoint_End, &marked, TextPatternRangeEndpoint_Start).ok()?;
+            after.MoveEndpointByRange(TextPatternRangeEndpoint_Start, &marked, TextPatternRangeEndpoint_End).ok()?;
+            let whole = format!("{}{words}{}", before.GetText(-1).ok()?, after.GetText(-1).ok()?);
+            Some(value.SetValue(&BSTR::from(whole.as_str())))
+        }
+    }
+
     /// Scroll the nearest thing around a control that scrolls.
     pub(super) fn scroll(&self, el: &IUIAutomationElement, down: i32, right: i32) -> bool {
         unsafe {

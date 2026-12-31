@@ -1150,6 +1150,7 @@ impl Desk for Mac {
             }
             Act::Select => put(&e, "AXSelected", &truth(true)) == 0,
             Act::Show => perform(&e, "AXScrollToVisible") == 0 || self.bring(&e),
+            Act::Mark | Act::Write(_) => false,
             Act::Scroll { down, right } => self.scroll(&e, *down, *right),
             Act::Focus => put(&e, "AXFocused", &truth(true)) == 0,
             Act::Set(text) => {

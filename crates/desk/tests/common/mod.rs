@@ -48,6 +48,12 @@ macro_rules! timed {
             fn kind(&self) -> &'static str {
                 self.0.kind()
             }
+            fn act(&mut self, id: &str, act: &Act) -> Got<bool> {
+                let began = Instant::now();
+                let out = self.0.act(id, act);
+                println!("    . {act:?} on {id}: {out:?}, {} ms", began.elapsed().as_millis());
+                out
+            }
             $(fn $name(&mut self, $($arg: $t),*) -> $r {
                 let began = Instant::now();
                 let out = self.0.$name($($arg),*);
@@ -67,7 +73,6 @@ timed! {
     tree(window: u64, most: usize) -> Got<Tree>;
     node(id: &str) -> Got<Option<Node>>;
     focus() -> Got<Focus>;
-    act(id: &str, act: &Act) -> Got<bool>;
     capture(area: Rect) -> Got<Picture>;
     portrait(window: u64) -> Got<Option<Picture>>;
     glimpse(area: Rect) -> Got<Vec<u8>>;
