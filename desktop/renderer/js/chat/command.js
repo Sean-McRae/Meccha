@@ -10,6 +10,8 @@ import { titleOfLine } from '../composer/lines.js';
 import { copyButton } from './highlight.js';
 import { markdownView } from './markdown.js';
 import { cleanOutput, workGroup } from './tools.js';
+import { actionsOf, factLists } from '../forms/facts.js';
+import { factsView } from '../forms/rows.js';
 
 /** All a command said, as text. */
 export const commandText = (msg) => cleanOutput(msg.markdown).trimEnd();
@@ -70,6 +72,7 @@ function pageView(msg) {
   const line = String(msg.line || '');
   const page = markdownView();
   const note = h('div');
+  const rows = h('div');
   const foot = h('div.reply-foot');
   const el = h('article.msg.command', { 'aria-label': 'Command' });
   let key = '';
@@ -87,7 +90,7 @@ function pageView(msg) {
   return {
     el,
     fill() {
-      el.append(askedFor(line), h('div.reply-body', note, page.el), foot);
+      el.append(askedFor(line), h('div.reply-body', note, page.el, rows), foot);
     },
     update() {
       const text = commandText(msg);
@@ -96,6 +99,11 @@ function pageView(msg) {
       key = next;
       const failed = msg.done && msg.ok === false;
       page.update(text, !msg.done);
+      // Rows one can do something about stand as rows with their buttons.
+      const facts = msg.done && !failed && msg.data && (actionsOf(msg.data).length || factLists(msg.data).some((l) => l.rows.some((r) => r.actions.length)));
+      page.el.hidden = !!facts;
+      clear(rows);
+      if (facts) rows.append(factsView([msg.data]));
       clear(note);
       if (failed) note.append(h('div.notice.danger', { role: 'alert' }, icon('circle-alert', 16), h('span', text ? 'This did not work.' : 'This did not work, and it did not say why.')));
       if (msg.done && !text && !failed) note.append(h('p.cmd-quiet', QUIET[line[0]] || 'Done.'));

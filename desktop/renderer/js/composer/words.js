@@ -111,6 +111,12 @@ export function mergeFiles(have, more, max = MAX_FILES) {
   return { files, added, left };
 }
 
+/** Text this long would push what one writes out of sight: it is pasted as a chip. */
+export const isLongPaste = (text) => text.length > 4000 || text.split('\n').length > 30;
+
+/** What is written, with the pasted texts under it as they were. */
+export const withPastes = (words, files) => [words.trim(), ...files.filter((f) => f.text).map((f) => f.text.trim())].filter(Boolean).join('\n\n');
+
 /** A first name to greet, or '' when the account name is not one ("dev01", "admin"). */
 export function firstName(userName) {
   const first = String(userName || '').trim().split(/\s+/)[0] || '';

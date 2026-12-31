@@ -69,10 +69,18 @@ test('commands with a place of their own open it, those with words run', async (
   assert.equal(place('/constructor'), null);
 });
 
-test('one thing under two names, and the help of this window', async () => {
+test('what has a form opens it, and words behind a command go to the command', async () => {
   const { lineKind, placeOf } = await import('../renderer/js/composer/lines.js');
-  assert.deepEqual(placeOf(lineKind('/checkpoints')), { line: '/rewind' });
+  assert.deepEqual(placeOf(lineKind('/checkpoints')), { action: 'changes.show', arg: 'prompts' });
   assert.deepEqual(placeOf(lineKind('/help')), { action: 'help.show', arg: undefined });
   assert.equal(placeOf(lineKind('/help undo')), null);
   assert.equal(placeOf(lineKind('/memory')), null);
+});
+
+test('a bare "/" offers what this person uses, then what most do', async () => {
+  const { commandList, oftenUsed, titleOfLine } = await load();
+  const list = commandList(['mission', 'plan', 'review', 'doctor', 'memory', 'exit'].map((name) => ({ name })));
+  assert.deepEqual(oftenUsed(list, ['doctor', 'exit', 'gone']).map((r) => r.command.name), ['doctor', 'mission', 'plan', 'review', 'memory']);
+  assert.equal(oftenUsed(commandList([{ name: 'one' }, { name: 'two' }])).length, 2, 'an unknown list is shown as it is');
+  assert.deepEqual(['/rewind', '/release-notes 2.1', '/constructor'].map(titleOfLine), ['Go back', 'Release notes', 'Constructor']);
 });

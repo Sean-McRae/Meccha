@@ -372,6 +372,37 @@ module.exports = [
     },
   },
   {
+    // What the prompt of the program does, here: a long paste, what was written before, the mode by key.
+    name: 'live-box',
+    state: withChat(fixedDates),
+    sessions,
+    async run(s) {
+      await s.wait(400);
+      await s.js(`(() => { document.getElementById('input').focus(); const d = new DataTransfer(); d.setData('text/plain', ${JSON.stringify(Array.from({ length: 64 }, (_, i) => `2026-03-${String((i % 28) + 1).padStart(2, '0')};room ${100 + i};booked`).join('\n'))}); document.getElementById('input').dispatchEvent(new ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })); })()`);
+      await s.type('Which of these are a day early?');
+      await s.wait(150);
+      await must(s, 'document.querySelector(".file-tile").textContent === "Pasted text, 64 lines" && document.getElementById("input").value === "Which of these are a day early?"', 'A long paste should be a chip');
+      const before = await s.js('window.__meccha.state.permissionMode');
+      await s.key('Tab', ['shift']);
+      await must(s, `window.__meccha.state.permissionMode !== ${JSON.stringify(before)} && document.activeElement.id === "input"`, 'Shift+Tab should take the next mode');
+      await s.shot('1-paste');
+      await s.js('document.querySelector(".file-open").click()');
+      await s.wait(300);
+      await must(s, 'document.querySelector(".paste-text").value.split("\\n").length === 64', 'The chip should open');
+      await s.shot('2-open');
+      await s.key('Escape');
+      await s.key('Enter');
+      await s.wait(300);
+      await must(s, 'window.__meccha.currentChat().messages.some((m) => m.role === "user" && m.text.startsWith("Which of these") && m.text.includes("room 163"))', 'The pasted text should go along whole');
+      await s.js('window.__meccha.runAction("composer.earlier")');
+      await s.wait(100);
+      await s.type('room 163');
+      await must(s, 'document.querySelectorAll(".menu .menu-item").length === 1', 'What was written should be found by any of its words');
+      await s.js('(() => { const f = document.querySelector(".menu .field"); f.value = ""; f.dispatchEvent(new Event("input")); })()');
+      await s.shot('3-earlier');
+    },
+  },
+  {
     name: 'live-waiting',
     state: withChat(fixedDates),
     sessions,

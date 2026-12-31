@@ -1,0 +1,236 @@
+// The forms: a dialog with a few tabs, each of which reads a command and shows
+// what it says as rows with buttons (rows.js), or in its own words. What the
+// window knows by itself stands above that at once, so nothing waits for the
+// session to have time.
+import { currentChat, state, openChat } from '../state.js';
+import { on } from '../bus.js';
+import { action } from '../actions.js';
+import { h, clear } from '../ui/dom.js';
+import { icon } from '../ui/icon.js';
+import { showMenu } from '../ui/menu.js';
+import { openDialog, promptDialog, confirmDialog } from '../ui/dialog.js';
+import { toast } from '../ui/toast.js';
+import * as engine from '../chat/engine.js';
+import { markdownView } from '../chat/markdown.js';
+import { contextOf, helpersOf, missionOf, tokens, activityOf } from '../activity.js';
+import { helperRows, missionView } from '../panel.js';
+import { PAGES } from './pages.js';
+import { isFinal, showsFacts } from './facts.js';
+import { factsView } from './rows.js';
+import { runQuietly } from './run.js';
+import { openRewind } from './rewind.js';
+import { startMission } from './start-mission.js';
+
+const missionNow = () => missionOf((currentChat() || {}).live);
+const WHEN = {
+  mission: () => !!missionNow(),
+  'mission-runs': () => !!missionNow() && missionNow().phase !== 'Paused',
+  'mission-paused': () => !!missionNow() && missionNow().phase === 'Paused',
+};
+
+/** Every open question of every chat: [{ chat, ask }]. */
+export const waitingAsks = () => Object.values(state.chats).flatMap((chat) => (chat.asks || []).filter((a) => !a.answering).map((ask) => ({ chat, ask })));
+
+// ── What the window knows itself ─────────────────────────────────────────
+
+const TOPS = {
+  asks(close) {
+    const list = waitingAsks();
+    if (!list.length) return null;
+    return h('ul.fact-list', list.map(({ chat, ask }) => h('li.fact', h('div.fact-words', h('div.fact-name', h('span', ask.title || 'Meccha asks')), h('p.fact-more', chat.title)), h('div.fact-do', h('button.btn.sm.primary', { type: 'button', onclick: () => { close(); openChat(chat.id); } }, 'Answer')))));
+  },
+  mission: () => (missionNow() ? missionView(missionNow()) : null),
+  helpers() {
+    const chat = currentChat();
+    const list = chat ? helpersOf(chat.live, activityOf(chat.messages, { cwd: chat.workspace }).agents) : [];
+    return list.length ? helperRows(list) : null;
+  },
+  context() {
+    const c = contextOf((currentChat() || {}).live);
+    if (!c) return null;
+    const percent = Math.round(c.share * 100);
+    return h('div.form-context', h('strong.tnum', `${percent} % in use`), h('span.tnum', `${tokens(c.used)} of ${tokens(c.window)} tokens`), h('div.act-progress', { 'aria-hidden': 'true' }, h('span', { style: { transform: `scaleX(${c.share})` } })), h('p', 'Before it is full, Meccha sums up the older part by itself and goes on.'));
+  },
+};
+
+// ── The dialog ───────────────────────────────────────────────────────────
+
+let opened = null; // { page, go }
+
+export function openForm(pageId, tabId) {
+  if (pageId === 'mission' && !missionNow() && !tabId) return void startMission();
+  const page = PAGES[pageId];
+  if (opened) {
+    if (opened.page === page) return void opened.go(tabId || page.tabs[0].id);
+    opened.close();
+  }
+  const mine = { page };
+  let tab = null;
+  let round = 0;
+  const strip = h('div.form-tabs', { role: 'tablist', 'aria-label': page.title });
+  const body = h('div.form-scroll', { id: 'form-body', role: 'tabpanel', tabindex: '-1' });
+  const foot = h('div.form-foot');
+  const close = () => dialog.isConnected && dialog.closeWith();
+
+  /** Into the conversation: what follows is work, and belongs there. */
+  const inChat = (line) => {
+    close();
+    engine.command(line).then((res) => res && res.error && toast(res.error, { tone: 'error' }));
+  };
+
+  async function press(it, button) {
+    let line = it.line;
+    if (it.open) return void (close(), openPlace(it.open));
+    if (it.ask) {
+      const value = await promptDialog({ title: it.ask.title, placeholder: it.ask.placeholder, confirm: it.ask.confirm });
+      if (!value) return;
+      line += value;
+    }
+    if (it.danger || isFinal(line)) {
+      if (!(await confirmDialog({ title: `${it.label}?`, body: 'This cannot be undone.', confirm: it.label, danger: true }))) return;
+    }
+    if (it.turn) return void inChat(line);
+    await tell(line, button);
+    if (mine === opened && tab.line) read();
+  }
+
+  async function tell(line, button) {
+    if (button) button.setAttribute('aria-busy', 'true');
+    const res = await runQuietly(line);
+    if (button) button.removeAttribute('aria-busy');
+    const words = res.markdown.split('\n').map((l) => l.replace(/^[#>*\s-]+/, '').replace(/[*`\\]/g, '').trim()).find(Boolean);
+    toast(words || (res.ok ? 'Done' : 'This did not work.'), { tone: res.ok ? undefined : 'error' });
+    return res;
+  }
+
+  function fieldsEl(spec) {
+    const inputs = spec.names.map((n) => h('input.field', { type: 'text', dir: 'auto', autocomplete: 'off', spellcheck: n.long ? 'true' : 'false', name: n.name, class: n.long ? 'long' : 'short', placeholder: n.placeholder, 'aria-label': n.label }));
+    const send = h('button.btn', { type: 'submit' }, spec.send);
+    const check = () => { send.disabled = !spec.optional && inputs.some((i) => !i.value.trim()); };
+    const form = h('form.form-fields', { onsubmit: async (ev) => {
+      ev.preventDefault();
+      if (send.disabled) return;
+      const line = spec.line(Object.fromEntries(inputs.map((i) => [i.name, i.value])));
+      if (spec.turn) return void inChat(line);
+      if (spec.shows) return void read(line);
+      const res = await tell(line, send);
+      if (!res.ok) return;
+      for (const i of inputs) i.value = '';
+      check();
+      if (tab.line) read();
+    } }, inputs, send);
+    form.addEventListener('input', check);
+    check();
+    if (spec.open) return form;
+    const opener = h('button.btn.sm', { type: 'button', onclick: () => { opener.replaceWith(form); inputs[0].focus(); } }, spec.button);
+    return opener;
+  }
+
+  const listed = h('div.form-read', { 'aria-live': 'polite' });
+  function show(res, done) {
+    const facts = res.data.filter(showsFacts);
+    if (facts.length) listed.replaceChildren(factsView(facts, { after: (r) => r.ok && mine === opened && tab.line && read() }));
+    else if (res.markdown.trim()) {
+      const view = markdownView();
+      view.update(res.markdown, !done);
+      listed.replaceChildren(view.el);
+    } else if (done && res.ok && body.querySelector('.form-top')) clear(listed);
+    else if (done) listed.replaceChildren(h('p.form-none', res.ok ? 'Nothing here right now.' : 'This could not be read.'));
+    if (done && !res.ok && res.markdown) listed.prepend(h('div.notice.danger', icon('circle-alert', 16), h('span', 'This did not work.')));
+  }
+
+  async function read(line = tab.line) {
+    const now = (round += 1);
+    const chat = currentChat();
+    const busy = chat && engine.isRunning(chat.id);
+    // What is there stays until the new one comes.
+    if (!listed.childElementCount) listed.replaceChildren(h('p.form-none', { role: 'status' }, busy ? 'Meccha is at work. It answers this at its next pause.' : 'Reading'));
+    const res = await runQuietly(line, { tell: (part) => now === round && show({ ...part, ok: true }, false) });
+    if (now === round && mine === opened) show(res, true);
+  }
+
+  function go(id, focus = false) {
+    tab = page.tabs.find((t) => t.id === id) || page.tabs[0];
+    round += 1;
+    clear(listed);
+    for (const button of strip.children) {
+      const here = button.dataset.tab === tab.id;
+      button.setAttribute('aria-selected', String(here));
+      button.tabIndex = here ? 0 : -1;
+      if (here) {
+        button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        if (focus) button.focus();
+      }
+    }
+    body.setAttribute('aria-label', tab.label);
+    const lacking = tab.needs && !WHEN[tab.needs]();
+    const top = !lacking && tab.top ? TOPS[tab.top](close) : null;
+    clear(body).append(
+      ...[
+        tab.lead ? h('p.form-lead', tab.lead) : null,
+        lacking ? h('div.form-empty', icon(page.icon, 20), h('strong', 'This chat has no mission'), h('p', 'A mission works towards a goal until it is reached, for hours if it takes that.'), h('button.btn.primary', { type: 'button', onclick: () => { close(); startMission(); } }, 'Start a mission')) : null,
+        top ? h('div.form-top', top) : null,
+        lacking ? null : listed,
+      ].filter(Boolean)
+    );
+    const more = !lacking && tab.more && h('button.btn.sm.quiet', { type: 'button', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: () => showMenu(more, tab.more.map((m) => (m.separator ? m : { label: m.label, danger: m.danger, run: () => press(m, more) }))) }, 'More', icon('chevron-down', 12));
+    clear(foot).append(
+      ...[
+        more,
+        !lacking && tab.fields ? fieldsEl(tab.fields) : null,
+        h('span.grow'),
+        ...(lacking ? [] : (tab.buttons || []).filter((b) => !b.when || WHEN[b.when]()).map((b) => h('button.btn.sm', { type: 'button', class: b.kind || '', dataset: b.tip ? { tip: b.tip, tipSide: 'top' } : {}, onclick: (ev) => press(b, ev.currentTarget) }, b.label))),
+      ].filter(Boolean)
+    );
+    foot.classList.toggle('hidden', !foot.querySelector('button, input'));
+    body.scrollTop = 0;
+    if (!lacking && tab.line) read();
+  }
+
+  strip.append(...page.tabs.map((t) => h('button.form-tab', { type: 'button', role: 'tab', dataset: { tab: t.id }, 'aria-controls': 'form-body', onclick: () => go(t.id) }, t.label)));
+  strip.addEventListener('keydown', (ev) => {
+    const at = page.tabs.indexOf(tab);
+    const to = { ArrowRight: at + 1, ArrowLeft: at - 1, Home: 0, End: page.tabs.length - 1 }[ev.key];
+    if (to == null) return;
+    ev.preventDefault();
+    if (page.tabs[to]) go(page.tabs[to].id, true);
+  });
+
+  // What Meccha asks meanwhile stands above the message box: the way there must be free.
+  const known = new Set(waitingAsks().map((w) => w.ask.id));
+  const off = [
+    on('ask', (chatId) => {
+      const chat = currentChat();
+      if (chat && chatId === chat.id && (chat.asks || []).some((a) => !known.has(a.id))) close();
+      else if (tab.top === 'asks') go(tab.id);
+    }),
+    on('chat', close),
+  ];
+  const dialog = openDialog({
+    label: page.title,
+    className: 'form',
+    body: [h('header.form-head', h('h2', page.title), h('button.icon-btn', { type: 'button', 'data-tip': 'Close', onclick: close }, icon('x'))), strip, body, foot],
+    onClose: () => {
+      off.forEach((fn) => fn());
+      if (opened === mine) opened = null;
+    },
+  });
+  opened = Object.assign(mine, { go, close });
+  go(tabId || page.tabs[0].id, true);
+}
+
+/** 'mission', 'mission#held', 'rewind': where a command leads. */
+export function openPlace(target) {
+  const [page, tab] = String(target).split('#');
+  if (page === 'rewind') openRewind();
+  else openForm(page, tab);
+}
+
+export function installForms() {
+  action({ id: 'needs.show', title: 'What needs you', group: 'Chat', icon: 'bell', keys: 'mod+shift+n', run: (tab) => openForm('needs', tab) });
+  action({ id: 'mission.show', title: 'Mission', group: 'Chat', icon: 'rocket', run: (tab) => openForm('mission', tab) });
+  action({ id: 'team.show', title: 'Helpers and team', group: 'Chat', icon: 'users', run: (tab) => openForm('team', tab) });
+  action({ id: 'changes.show', title: 'Changes, review and commit', group: 'Chat', icon: 'file-diff', run: (tab) => openForm('changes', tab) });
+  action({ id: 'context.show', title: 'What the model has in view, tokens used', group: 'Chat', icon: 'gauge', run: (tab) => openForm('memory', tab) });
+  action({ id: 'rewind.show', title: 'Go back to an earlier point', group: 'Chat', icon: 'undo-2', when: () => !!currentChat(), run: () => openRewind() });
+}

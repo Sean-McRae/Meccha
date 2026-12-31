@@ -15,6 +15,7 @@ import { installPalette } from './palette.js';
 import { installHome } from './home.js';
 import { installComposer, focusComposer } from './composer.js';
 import { installPanel } from './panel.js';
+import { installForms } from './forms/form.js';
 import { installSettings } from './settings.js';
 import { installOnboarding } from './onboarding.js';
 import { installUpdates, checkForUpdates } from './updates.js';
@@ -61,6 +62,7 @@ async function init() {
   installFind();
   installComposer();
   installPanel();
+  installForms();
   installSettings();
   installPalette();
   installOnboarding();

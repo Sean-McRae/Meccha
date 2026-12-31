@@ -1,0 +1,111 @@
+'use strict';
+
+// The forms: a mission, what needs the person, helpers and team, changes, the
+// conversation's memory, going back, starting a mission. The commands answer
+// as the program does: Markdown, and the facts behind it with their buttons.
+
+const { fixedDates, now, sessions, withChat } = require('./fixtures.js');
+
+const SIZES = ['1320x860', '900x700', '720x520'];
+const must = async (s, code, else_) => {
+  if (!(await s.js(code))) throw new Error(`${else_}; the focus is on ${await s.js('document.activeElement.outerHTML.slice(0, 160)')}`);
+};
+const each = (name, run, extra = {}) => SIZES.map((size) => ({ name: `${name}-${size.split('x')[0]}`, state: withChat(fixedDates), sessions, size, ...extra, async run(s) { await s.wait(500); await run(s, size); } }));
+const open = async (s, id, tab = '') => {
+  await s.js(`window.__meccha.runAction(${JSON.stringify(id)}${tab ? `, ${JSON.stringify(tab)}` : ''})`);
+  await s.wait(700);
+};
+const at = (minutes) => new Date(now - minutes * 60e3).toISOString();
+const act = (label, line) => ({ label, line });
+
+const MISSION = { goal: 'Every booking shows on the right day, in every time zone', phase: 'verify', criteria: [{ text: 'Plain dates are read as local time', state: 'met' }, { text: 'Tests pass in three time zones', state: 'in progress' }, { text: 'Old rows are corrected and listed', state: 'open' }], next: 'Run the tests with TZ set to Asia/Tokyo', blockers: ['Needs your yes to change 581 old rows'] };
+const LIVE = { x1: [
+  { type: 'state', mode: 'acceptEdits', context: { used: 124000, window: 200000 }, mission: MISSION, tasks: [], todos: [], agents: [
+    { id: 's-1', parent_id: null, type: 'Explore', description: 'Find every place that reads a date', model: 'sonata-mini', doing: 'Reading src/api/session.ts', tokens: 18400, running: true, started_at: at(2) },
+    { id: 's-2', parent_id: null, type: 'general-purpose', description: 'Check the imports from February', model: 'sonata-large', doing: '', tokens: 42100, summary: '311 of 1,204 rows are a day early.', running: false, ok: true, duration_ms: 184000 },
+  ] },
+] };
+
+const COMMANDS = {
+  '/mission held': { data: { kind: 'held', held: [
+    { id: 'H1', tool: 'Bash', target: 'node scripts/correct.js --write', reason: 'Changes 581 rows of the database', at: at(24), sources: [], actions: [act('Approve and run it now', '/mission approve H1'), act('Approve calls like it for this mission', '/mission always H1'), act('Deny', '/mission deny H1')] },
+    { id: 'H2', tool: 'Bash', target: 'git push origin fix/import-dates', reason: 'Publishes the branch', at: at(6), sources: [], actions: [act('Approve and run it now', '/mission approve H2'), act('Deny', '/mission deny H2')] },
+  ] } },
+  '/mission approve H1': { markdown: '✓ Allowed · ran node scripts/correct.js --write' },
+  '/mission decisions': { data: { kind: 'decisions', decisions: [
+    { id: 'D1', question: 'Which day counts for a row without a time zone?', decision: 'The day in the place of the hotel', why: 'It is what the guest booked', actions: [act('Overrule: The day in UTC', '/mission overrule D1 The day in UTC'), act('Overrule: Leave such rows out', '/mission overrule D1 Leave such rows out')] },
+  ] } },
+  '/mission config': { markdown: '- **Commands in this project:** wait for you while you are away\n- **Questions:** wait 20 minutes for you, then two advisers decide\n- **Time:** none set\n- **Hidden checks:** 1' },
+  '/mission status': { markdown: '- **Working for:** 1 h 42 min\n- **Tokens:** 1.2 million\n- **Last proof:** 13 of 13 date tests pass in New York and London' },
+  '/inbox history': { markdown: '- **t12** · dates-scout asked which day counts\n- **t9** · You: leave the logo as it is' },
+  '/inbox': { data: { kind: 'inbox', needs_you: [
+    { id: 't12', question: 'Which of the two date formats does the March file use?', reason: 'dates-scout asks, and works on something else until then', at: at(11), actions: [act('Day first', '/inbox press m14 Day first'), act('Month first', '/inbox press m14 Month first')] },
+  ] } },
+  '/catchup': { data: { kind: 'catchup', changed: [{ label: 'Done', text: 'Plain dates are read as local time, with 13 tests' }, { label: 'Decided', text: 'A row without a time zone counts in the place of the hotel' }, { label: 'Found', text: '581 old rows are a day early' }], timeline: [] } },
+  '/digest': { markdown: 'No other mission has run since you last looked.' },
+  '/subagents': { data: { kind: 'subagents', subagents: [] } },
+  '/org status': { markdown: 'This mission has no team. A big one can have a lead, specialists and a board.' },
+  '/diff mission': { data: { kind: 'diff', files: [{ path: 'src/dates.ts', state: 'modified', added: 5, removed: 1, actions: [act('Show', '/diff src/dates.ts')] }] } },
+  '/diff': { data: { kind: 'diff', added: 47, removed: 6, files: [
+    { path: 'src/dates.ts', state: 'modified', added: 5, removed: 1, actions: [act('Show', '/diff src/dates.ts')] },
+    { path: 'src/import.ts', state: 'modified', added: 9, removed: 5, actions: [act('Show', '/diff src/import.ts')] },
+    { path: 'tests/dates-zones.test.ts', state: 'added', added: 33, removed: 0, actions: [act('Show', '/diff tests/dates-zones.test.ts')] },
+  ] } },
+  '/context': { markdown: '| | Tokens | Share |\n|---|---:|---:|\n| The chat | 81,000 | 41 % |\n| Files it read | 32,000 | 16 % |\n| Tools and rules | 11,000 | 5 % |' },
+  '/rewind': { ms: 200, markdown: '✓ Rewound to before “Write the tests too” · 1 file', ask: { kind: 'question', title: 'Rewind to before…', questions: [{ header: '', question: 'Which point?', multi: false, other: false, options: [{ label: '14:32 · The import puts bookings on the wrong day for people in t…', description: '2 files' }] }] } },
+};
+const rows = (s) => s.waitFor('!!document.querySelector("dialog.form .fact, dialog.form .form-read .md")', 4000);
+
+module.exports = [
+  ...each('form-mission', async (s) => {
+    await open(s, 'mission.show');
+    await rows(s);
+    await must(s, 'document.activeElement.matches(".form-tab[aria-selected=true]")', 'The tab should have the keyboard');
+    await s.shot('now');
+    await s.key('Right');
+    await rows(s);
+    await s.wait(200);
+    await s.shot('decided');
+    await s.key('Right');
+    await rows(s);
+    await s.wait(200);
+    await s.shot('held');
+    await s.js('document.querySelector("dialog.form .fact .btn").click()');
+    await s.wait(300);
+    await must(s, '!!document.querySelector("dialog.form")', 'Approving should not close the form');
+  }, { live: LIVE, commands: COMMANDS }),
+  ...each('form-needs', async (s) => {
+    await open(s, 'needs.show');
+    await rows(s);
+    await s.shot('waiting');
+    await s.js('document.querySelector("[data-tab=away]").click()');
+    await rows(s);
+    await s.wait(300);
+    await s.shot('away');
+  }, { live: LIVE, commands: COMMANDS }),
+  ...each('form-team', async (s) => { await open(s, 'team.show'); await s.js('[...document.querySelectorAll(".form-foot .btn")].find((b) => b.textContent === "Write to one").click()'); await s.wait(100); await s.shot(); }, { live: LIVE, commands: COMMANDS }),
+  ...each('form-changes', async (s) => { await open(s, 'changes.show'); await rows(s); await s.shot(); }, { live: LIVE, commands: COMMANDS }),
+  ...each('form-context', async (s) => { await open(s, 'context.show'); await rows(s); await s.shot(); }, { live: LIVE, commands: COMMANDS }),
+  ...each('form-start', async (s) => {
+    await open(s, 'mission.show');
+    await must(s, 'document.activeElement.id === "mission-goal"', 'The goal should have the keyboard');
+    await s.type('Every booking shows on the right day');
+    await s.shot();
+  }),
+  ...each('form-rewind', async (s) => {
+    await open(s, 'rewind.show');
+    await s.js('document.querySelector(".point-row > .btn").click()');
+    await s.js('document.querySelector(".point").click()');
+    await s.wait(200);
+    await s.shot('look');
+    await s.js('[...document.querySelectorAll("dialog.rewind .dialog-foot .btn")].pop().click()');
+    await s.waitFor('!!document.querySelector(".toast")', 5000);
+    await must(s, 'document.querySelector(".ask").classList.contains("hidden")', 'The point chosen should answer the first question by itself');
+  }, { commands: COMMANDS }),
+  {
+    name: 'form-reply',
+    state: withChat([...fixedDates, { role: 'command', id: 'k1', line: '/mission held', markdown: '## Held for you', data: COMMANDS['/mission held'].data, done: true, ok: true, at: now, endedAt: now }]),
+    sessions,
+    async run(s) { await s.wait(600); await must(s, 'document.querySelectorAll(".msg.command .fact").length === 2', 'Rows with buttons should stand as rows'); await s.shot(); },
+  },
+];

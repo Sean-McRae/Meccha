@@ -102,12 +102,8 @@ export function lineKind(text, list = null) {
   return { kind: 'command', name: command ? command.name : name, args: (call[2] || '').trim(), known: list ? !!command : null, command: command || null };
 }
 
-// Two names for one thing: which point to go back to is asked by the other.
-const SAME = { checkpoints: '/rewind' };
-
 /**
- * Commands that have a place of their own in this window: { action, arg }, or
- * { line } where another command does it. Only without words after them:
+ * Commands that have a place of their own in this window: { action, arg }. Only without words after them:
  * "/model x" says all there is to say. The rest answers in the conversation.
  */
 const PLACES = {
@@ -137,13 +133,25 @@ const PLACES = {
   shortcuts: ['shortcuts.show'],
   help: ['help.show'],
   notify: ['settings.open', 'general'],
+  mission: ['mission.show'],
+  goal: ['mission.show'],
+  inbox: ['needs.show'],
+  talk: ['needs.show'],
+  catchup: ['needs.show', 'away'],
+  digest: ['needs.show', 'others'],
+  org: ['team.show', 'board'],
+  subagents: ['team.show'],
+  subagent: ['team.show'],
+  diff: ['changes.show'],
+  checkpoints: ['changes.show', 'prompts'],
+  rewind: ['rewind.show'],
+  context: ['context.show'],
+  cost: ['context.show', 'cost'],
+  usage: ['context.show', 'cost'],
+  status: ['context.show', 'status'],
   tasks: ['panel.show', 'tasks'],
   bashes: ['panel.show', 'tasks'],
   agents: ['panel.show', 'agents'],
-  subagents: ['panel.show', 'agents'],
-  subagent: ['panel.show', 'agents'],
-  mission: ['panel.show', 'mission'],
-  goal: ['panel.show', 'mission'],
   todos: ['panel.show', 'plan'],
   todo: ['panel.show', 'plan'],
 };
@@ -152,7 +160,6 @@ export function placeOf({ kind, name, args, command }) {
   if (kind !== 'command' || args) return null;
   // A command or skill of the person's own keeps its name.
   if (command && (command.skill || /^yours$/i.test(command.group))) return null;
-  if (Object.hasOwn(SAME, name)) return { line: SAME[name] };
   const place = Object.hasOwn(PLACES, name) ? PLACES[name] : null;
   return place && { action: place[0], arg: place[1] };
 }

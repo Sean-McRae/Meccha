@@ -2,9 +2,12 @@
 import { state } from '../state.js';
 import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
+import { openDialog } from '../ui/dialog.js';
 import { MAX_FILES, kindOf, mergeFiles, nameOf } from './words.js';
 
 const pictures = new Map(); // path -> data URL, for this session
+
+const textFile = (text) => ({ path: '', name: `Pasted text, ${text.split('\n').length === 1 ? `${text.length.toLocaleString()} characters` : `${text.split('\n').length} lines`}`, kind: 'text', text });
 
 async function picture(file, img) {
   if (file.preview) return void (img.src = file.preview);
@@ -25,7 +28,7 @@ async function picture(file, img) {
  * createFiles({ changed(), say(text) }) → the row of attached files.
  * changed: the list is another one now. say: something did not work.
  */
-export function createFiles({ changed, say }) {
+export function createFiles({ changed, say, intoMessage }) {
   const el = h('div.composer-files.hidden', { role: 'list', 'aria-label': 'Attached files' });
   const saving = new Set();
   let files = [];
@@ -42,11 +45,11 @@ export function createFiles({ changed, say }) {
     if (img) picture(file, img);
     const node = h(
       'div.file-tile',
-      { role: 'listitem', class: `${isPicture ? 'picture' : ''} ${file.path ? '' : 'saving'}` },
+      { role: 'listitem', class: `${isPicture ? 'picture' : ''} ${file.path || file.text ? '' : 'saving'}` },
       h(
         'button.file-open',
         { type: 'button', dataset: { tip: file.name, tipSide: 'top' }, 'aria-label': `Open ${file.name}`, onclick: () => open(file) },
-        isPicture ? img : icon(file.kind === 'folder' ? 'folder' : 'file-text', 16),
+        isPicture ? img : icon(file.kind === 'folder' ? 'folder' : file.text ? 'clipboard-paste' : 'file-text', 16),
         isPicture ? null : h('span.truncate', file.name)
       ),
       h('button.file-remove', { type: 'button', 'aria-label': `Remove ${file.name}`, onclick: () => remove(file) }, icon('x', 12, 2.25))
@@ -56,9 +59,31 @@ export function createFiles({ changed, say }) {
   };
 
   const open = async (file) => {
+    if (file.text) return openText(file);
     if (!file.path) return;
     const res = await window.meccha.openFile({ path: file.path }).catch(() => null);
     if (res && res.ok === false) say(res.error || `${file.name} could not be opened.`);
+  };
+
+  /** A pasted text can be read and changed, or put where one writes. */
+  const openText = (file) => {
+    const area = h('textarea.field.paste-text', { 'aria-label': 'Pasted text', spellcheck: 'false', dir: 'auto', autofocus: true });
+    area.value = file.text;
+    openDialog({
+      title: file.name,
+      className: 'paste',
+      body: area,
+      actions: [
+        { label: 'Put it in the message', run: () => { remove(file); intoMessage(area.value); } },
+        { label: 'Done', kind: 'primary', run: () => {
+          if (!area.value.trim()) return remove(file);
+          files = files.map((f) => (f === file ? textFile(area.value) : f));
+          draw();
+          changed();
+          return true;
+        } },
+      ],
+    });
   };
 
   const remove = (file) => {
@@ -114,6 +139,7 @@ export function createFiles({ changed, say }) {
       draw();
     },
     add,
+    addText: (text) => add([textFile(text)]).length > 0,
     addPaths: (paths) => add((paths || []).map((path) => ({ path, name: nameOf(path), kind: kindOf(path) }))),
     /** From a drop or a paste. Returns whether there was anything to take. */
     addTransfer(data) {

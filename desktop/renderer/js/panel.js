@@ -4,7 +4,7 @@
 // the rows that changed.
 import { state, currentChat, prefs, setPref, DEFAULT_PREFS } from './state.js';
 import { on, emit } from './bus.js';
-import { action } from './actions.js';
+import { action, runAction } from './actions.js';
 import { $, h, append, clear } from './ui/dom.js';
 import { keepFocus, focusHome } from './ui/focus.js';
 import { icon } from './ui/icon.js';
@@ -19,6 +19,7 @@ import { viewEl, viewWords, followView } from './chat/view.js';
 import { messagesFromCli } from './sessions.js';
 import { activityOf, activitySignature, summaryOf, pathInfo, duration, count, contextOf, controlOf, helpersOf, livePlan, missionOf, screenOf, tasksOf, tokens } from './activity.js';
 import { diffView } from './chat/diff.js';
+import { runQuietly } from './forms/run.js';
 
 const MIN = 300;
 const MAX = 640;
@@ -445,20 +446,50 @@ function drawMission(mission) {
   section.count.textContent = mission.criteria.length ? `${mission.done} of ${mission.criteria.length}` : '';
   section.side.textContent = mission.phase;
   section.bar.style.transform = `scaleX(${mission.criteria.length ? mission.done / mission.criteria.length : 0})`;
+  const going = !['Done', 'Stopped', 'Not reached'].includes(mission.phase);
+  const paused = mission.phase === 'Paused';
+  keepFocus(section.list, () =>
+    section.list.replaceChildren(
+      missionView(mission),
+      h(
+        'div.act-foot.mission-foot',
+        going ? h('button.btn.sm', { type: 'button', dataset: { focusKey: 'pause' }, onclick: () => (paused ? engine.command('/mission resume') : tellMission('/mission pause')) }, icon(paused ? 'play' : 'pause', 12), paused ? 'Go on' : 'Pause') : null,
+        h('button.btn.sm.quiet', { type: 'button', dataset: { focusKey: 'more' }, onclick: () => runAction('mission.show') }, 'Decide and change')
+      )
+    )
+  , section.head);
+}
+
+async function tellMission(line) {
+  const res = await runQuietly(line);
+  if (!res.ok) toast(res.markdown.split('\n')[0] || 'This did not work.', { tone: 'error' });
+}
+
+/** What it is about, what stands in its way, what comes next, and what has to be true at the end. */
+export function missionView(mission) {
   const part = (label, lines, kind = '') => (lines.length ? h('div.mission-part', { class: kind }, h('p.act-label', label), lines.map((l) => h('p.selectable', l))) : null);
-  section.list.replaceChildren(
-    ...[
-      h('p.mission-goal.selectable', mission.goal),
-      part(mission.blockers.length === 1 ? 'What blocks it' : 'What blocks it', mission.blockers, 'warn'),
-      part('Next', mission.next),
-      mission.criteria.length ? h('div', h('p.act-label', 'Done when'), mission.criteria.map((c) => stepRow(c.status, c.text, { completed: 'Met', stopped: 'Not met', in_progress: 'Being checked', pending: 'Open' }[c.status]))) : null,
-    ].filter(Boolean)
+  return h(
+    'div.mission-view',
+    h('p.mission-goal.selectable', mission.goal),
+    part('What it needs', mission.blockers, 'warn'),
+    part('Next', mission.next),
+    mission.criteria.length ? h('div', h('p.act-label', 'Done when'), mission.criteria.map((c) => stepRow(c.status, c.text, { completed: 'Met', stopped: 'Not met', in_progress: 'Being checked', pending: 'Open' }[c.status]))) : null
   );
+}
+
+/** The helpers with all one can do about them, for another place than the panel. */
+export function helperRows(helpers) {
+  return h('div.act-list', helpers.map((helper) => {
+    const row = makeRow('agent', helper);
+    updateRow(row, helper);
+    return row.el;
+  }));
 }
 
 function drawContext(context) {
   // Under half there is nothing to think about.
   ui.context.el.classList.toggle('hidden', !context || context.share < 0.5);
+  ui.summary.classList.toggle('hidden', !ui.context.el.classList.contains('hidden')); // one of the two has room
   if (!context) return;
   const percent = Math.round(context.share * 100);
   const text = `Memory ${percent}% full`;
@@ -772,19 +803,23 @@ export function installPanel() {
     s.bar = h('span');
     s.list.before(h('div.act-progress', { 'aria-hidden': 'true' }, s.bar));
   }
+  const way = (section, id, words) => section.content.append(h('div.act-way', h('button.btn.sm.quiet', { type: 'button', onclick: () => runAction(id) }, words)));
+  way(sections.files, 'changes.show', 'Review or commit');
+  way(sections.agents, 'team.show', 'Write to one, see the team');
   const context = { text: h('span.tnum'), bar: h('span') };
-  context.el = h('div.panel-context.hidden', { role: 'img', dataset: { tipSide: 'bottom' } }, h('span.context-bar', context.bar), context.text);
+  context.el = h('button.panel-context.hidden', { type: 'button', dataset: { tipSide: 'bottom' }, onclick: () => runAction('context.show') }, h('span.context-bar', context.bar), context.text);
   const close = () => emit('panel', { open: false });
   ui = {
     sections,
     context,
     summary: h('span.panel-summary.truncate'),
+    gap: h('span.act-gap'),
     close: h('button.icon-btn.sm', { type: 'button', 'data-tip': 'Close', 'data-keys': 'mod+j', onclick: close }, icon('x')),
     handle: h('div.panel-handle', { role: 'separator', tabindex: '0', 'aria-orientation': 'vertical', 'aria-label': 'Width of the activity panel', 'aria-valuemin': MIN, 'aria-valuemax': MAX }),
     empty: h('div.panel-empty.hidden', icon('activity', 20), h('h3', 'Nothing here yet'), h('p', 'When Meccha works in this chat, you can follow its plan, the files it changes, the commands it runs and the pages it reads here.')),
   };
   ui.scroll = h('div.panel-scroll', ui.empty, Object.values(sections).map((s) => s.el));
-  $('panel').append(h('div.panel-inner', ui.handle, h('header.panel-head', h('h2', 'Activity'), ui.summary, context.el, ui.close), ui.scroll));
+  $('panel').append(h('div.panel-inner', ui.handle, h('header.panel-head', h('h2', 'Activity'), ui.summary, ui.gap, context.el, ui.close), ui.scroll));
   setWidth(clampWidth(prefs().panelWidth));
   installHandle();
 
