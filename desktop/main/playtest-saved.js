@@ -203,15 +203,15 @@ async function saved({ win, js, call, get, until, shot, check, wait, project, mo
   const home = path.join(projects, fs.readdirSync(projects).find((dir) => fs.existsSync(path.join(projects, dir, `${report}.jsonl`))));
   const pictures = path.join(home, `${report}.files`, 'pictures');
   fs.mkdirSync(pictures, { recursive: true });
-  const names = ['00000000000000aa.png', '00000000000000bb.png'];
-  for (const name of names) fs.writeFileSync(path.join(pictures, name), Buffer.alloc(1000));
-  fs.writeFileSync(path.join(pictures, 'index.jsonl'), names.map((file, i) => `${JSON.stringify({ name: String(i + 1), file, at: 't', seen: [60, 40] })}\n`).join(''));
+  const shown = ['00000000000000aa.png', '00000000000000bb.png'];
+  for (const name of shown) fs.writeFileSync(path.join(pictures, name), Buffer.alloc(1000));
+  fs.writeFileSync(path.join(pictures, 'index.jsonl'), shown.map((file, i) => `${JSON.stringify({ name: String(i + 1), file, at: 't', seen: [60, 40] })}\n`).join(''));
   const kept = await js(`window.meccha.keptPictures({ id: ${JSON.stringify(report)}, cwd: ${JSON.stringify(project())} })`);
   if (kept.old) console.log('  (this program cannot delete a chat: not looked at)');
   else {
     check('what the pictures of a chat take is known', kept.ok && kept.pictures === 2 && kept.bytes === 2000 && kept.in_use === 1, kept);
     const all = await js(`window.meccha.keptClear()`);
-    check('deleting them leaves what a report shows', all.ok && all.pictures === 1 && fs.existsSync(path.join(pictures, names[0])) && !fs.existsSync(path.join(pictures, names[1])), all);
+    check('deleting them leaves what a report shows', all.ok && all.pictures === 1 && fs.existsSync(path.join(pictures, shown[0])) && !fs.existsSync(path.join(pictures, shown[1])), all);
     await call('sessions.openSession', report, project());
     await call('engine.send', 'PLAY: hello before it goes');
     await until(`last.done && !last.error && chat.sessionId === ${JSON.stringify(report)} && chat.messages.length === 4`, 15000);
