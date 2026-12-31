@@ -963,7 +963,9 @@ impl Hands {
         run.shared = begun;
         if !begun {
             if done.is_ok() {
-                run.notes.push(format!("with the shared mouse and keyboard, for {:.1} s{why}", began.elapsed().as_secs_f64()));
+                // Only a while that the person noticed is worth a number.
+                let long = Some(began.elapsed().as_secs_f64()).filter(|s| *s >= 1.0).map(|s| format!(", for {s:.1} s")).unwrap_or_default();
+                run.notes.push(format!("with the shared mouse and keyboard{long}{why}"));
                 std::thread::sleep(Duration::from_millis(60));
                 // Only this way did something happen: the next time at once.
                 if let (Some(a), Some(b)) = (before, self.trace(run.window)) {
