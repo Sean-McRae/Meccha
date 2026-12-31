@@ -9,7 +9,8 @@ import { showMenu } from './ui/menu.js';
 import { foxMark } from './brand.js';
 import { isRunning } from './chat/engine.js';
 import { carryDraft, fillComposer, focusComposer } from './composer.js';
-import { ago, firstName, greeting, startingPoints } from './composer/words.js';
+import { shortTime } from './chat-list.js';
+import { firstName, greeting, startingPoints } from './composer/words.js';
 
 const git = new Map(); // folder -> the last answer, so nothing flickers on the way back
 
@@ -92,7 +93,7 @@ export function installHome() {
   const drawRecent = () => {
     if (currentChat()) return;
     const chats = chatsIn(path()).filter((c) => c.messages.length).slice(0, 3);
-    const now = JSON.stringify(chats.map((c) => [c.id, c.title, c.unread, isRunning(c.id), ago(c.updatedAt)]));
+    const now = JSON.stringify(chats.map((c) => [c.id, c.title, c.unread, isRunning(c.id), shortTime(c.updatedAt)]));
     if (now === drawnRecent) return;
     drawnRecent = now;
     recent.classList.toggle('hidden', !chats.length);
@@ -105,7 +106,7 @@ export function installHome() {
           { type: 'button', onclick: () => openChat(c.id) },
           icon('message-square', 14),
           h('span.truncate', c.title),
-          h('span.recent-when.tnum', isRunning(c.id) ? 'Working' : c.unread ? h('span.recent-new', 'New reply') : ago(c.updatedAt))
+          h('span.recent-when.tnum', isRunning(c.id) ? 'Working' : c.unread ? h('span.recent-new', 'New reply') : shortTime(c.updatedAt))
         )
       )
     );

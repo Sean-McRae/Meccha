@@ -47,6 +47,18 @@ pub fn content_terms(query: &str) -> Vec<String> {
     out
 }
 
+/// In small letters and without their marks: Pokémon and Pokemon, Métro and
+/// metro are one word to whoever writes them down.
+pub fn plain(text: &str) -> String {
+    const MARKED: [(&str, char); 13] = [("àáâãäåāăą", 'a'), ("çćč", 'c'), ("ďđ", 'd'), ("èéêëēėęě", 'e'), ("ğ", 'g'), ("ìíîïīı", 'i'), ("ł", 'l'), ("ñńň", 'n'), ("òóôõöøōő", 'o'), ("ř", 'r'), ("śşšș", 's'), ("ùúûüūůű", 'u'), ("ýÿ", 'y')];
+    let lower = text.to_lowercase();
+    if lower.is_ascii() {
+        return lower;
+    }
+    // A mark may also stand as a letter of its own after the one it is on.
+    lower.chars().filter(|c| !('\u{300}'..='\u{36f}').contains(c)).map(|c| MARKED.iter().find(|(all, _)| all.contains(c)).map_or(c, |(_, bare)| *bare)).collect()
+}
+
 /// `text` (lowercase) has `term`, also without a common English ending, or
 /// all parts of a compound such as `tokio::select`.
 fn has_term(text: &str, term: &str) -> bool {
@@ -330,6 +342,11 @@ pub fn admits(url: &str, allowed: &[String], blocked: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marks_on_letters_make_no_other_word() {
+        assert_eq!(plain("Pokémon Métro ZÜRICH e\u{301}t\u{e9} 東京 ß"), "pokemon metro zurich ete 東京 ß");
+    }
 
     #[test]
     fn a_result_fits_by_its_own_words_in_any_field_and_language() {

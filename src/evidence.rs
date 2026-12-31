@@ -203,6 +203,9 @@ pub struct Belief {
     /// Why the belief is suspect or superseded.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// Written down in a call that never ran, and kept as it stood there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlooked: bool,
 }
 
 impl Belief {
@@ -236,6 +239,7 @@ impl Belief {
             created_at: now,
             source,
             note: String::new(),
+            unlooked: false,
         }
     }
 
@@ -282,7 +286,29 @@ impl Belief {
             BeliefStatus::Suspect => parts.push(format!("suspect ({})", clip(&self.note, 100))),
             BeliefStatus::Superseded => parts.push("superseded".into()),
         }
+        if self.unlooked {
+            parts.push("kept as it stood, not looked at again".into());
+        }
         parts.join(" · ")
+    }
+
+    /// Where it can be seen again: a page, a file, a command or a call;
+    /// empty for a conclusion.
+    pub fn came_from(&self) -> String {
+        match self.evidence.first() {
+            Some(Evidence::Url { url, .. }) => url.clone(),
+            Some(Evidence::File { path, .. }) => path.clone(),
+            Some(Evidence::Command { command, .. }) => format!("`{}`", clip(command, 80)),
+            Some(Evidence::ToolResult { call_id, .. }) => format!("call:{call_id}"),
+            None => self.source.clone(),
+        }
+    }
+
+    /// Its line in the ledger, with where it is from.
+    pub fn line(&self, most: usize) -> String {
+        let id = if self.id.is_empty() { String::new() } else { format!("{} ", self.id) };
+        let from = self.came_from();
+        format!("{id}[{}] {}{}", self.tag(), clip(&self.display_text(), most), if from.is_empty() { String::new() } else { format!(" · from {from}") })
     }
 
     /// The belief's text as it may be shown to a model: untrusted text is

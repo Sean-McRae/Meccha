@@ -56,6 +56,21 @@ beforeEach(async () => {
   for (const list of [calls, saves]) list.length = 0;
 });
 
+test('the first content of the box is told to a session that runs, the letters after it are not', async () => {
+  const { store, engine } = await parts;
+  engine.startAhead(true);
+  engine.startAhead();
+  assert.deepStrictEqual(asked('liveAhead').map((p) => [p.chat, p.cwd, p.first]), [[null, '/a', true]]);
+  const chat = store.createChat();
+  await engine.send('secret words', { chatId: chat.id });
+  calls.length = 0;
+  engine.startAhead();
+  assert.strictEqual(asked('liveAhead').length, 0);
+  engine.startAhead(true);
+  assert.deepStrictEqual(asked('liveAhead').map((p) => [p.chat, p.first]), [[chat.id, true]]);
+  assert.deepStrictEqual(Object.keys(asked('liveAhead')[0]).sort(), ['chat', 'cwd', 'effort', 'first', 'mode', 'model', 'sessionId']);
+});
+
 test('two chats answer at the same time without mixing', async () => {
   const { store, engine } = await parts;
   const one = store.createChat();
@@ -155,6 +170,25 @@ test('questions: kept until they are closed, answered to the process that asked'
   assert.strictEqual(chat.messages[1].denials[0].decided, true);
   assert.ok(heard.length >= 3 && heard.every((id) => id === chat.id));
   off();
+});
+
+test('while the model reads, the reply says how far it is', async () => {
+  const { store, engine } = await parts;
+  const chat = store.createChat();
+  await engine.send('Long question', { chatId: chat.id });
+  const said = (...events) => {
+    event(chat, ...events);
+    return chat.messages.at(-1).status;
+  };
+  const reading = (read, of) => ({ type: 'reading', read, of });
+  assert.strictEqual(said({ type: 'turn', id: chat.messages[0].id }, reading(null, null)), 'Reading your question');
+  assert.strictEqual(said(reading(12000, 15600)), 'The model is reading, 76 % done');
+  assert.strictEqual(said(reading(15599, 15600)), 'The model is reading, 99 % done');
+  assert.strictEqual(said(reading(15600, 15600)), '', 'read: now it thinks');
+  assert.strictEqual(said(reading(0, 900)), 'The model is reading, 0 % done');
+  assert.strictEqual(said(delta('Here')), '', 'the first word ends it');
+  event(chat, result());
+  assert.strictEqual(said(reading(1, 2)), '', 'nothing after the end');
 });
 
 test('commands are entries of the chat, with what they print', async () => {

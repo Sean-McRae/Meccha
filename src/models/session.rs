@@ -75,6 +75,7 @@ pub async fn probe(provider: &ProviderClient, model: &str) -> Option<String> {
 /// A session whose prompt is open while the server is still being asked about
 /// itself: what its plan is made from once the answer is there, before the
 /// first call.
+#[derive(Clone)]
 pub struct Opening {
     /// True when the server has answered, or will not.
     asked: tokio::sync::watch::Receiver<bool>,

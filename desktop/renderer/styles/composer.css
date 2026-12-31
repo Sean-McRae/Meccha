@@ -779,6 +779,171 @@
   white-space: nowrap;
 }
 
+/* It has no other height than the chat has. */
+#composer:has(.ask:not(.hidden)) {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - var(--topbar) - 6px);
+}
+
+#composer:has(.ask:not(.hidden)) > .composer-above {
+  min-height: 0;
+}
+
+#composer:has(.ask:not(.hidden)) > .composer-box,
+.composer-above > :not(.ask) {
+  flex: none;
+}
+
+/* Out of sight and not gone: whoever goes to it has it back. */
+#composer.stepped-aside > .composer-box {
+  position: absolute;
+  bottom: 0;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+#composer.stepped-aside {
+  padding-bottom: 12px;
+}
+
+#composer.stepped-aside > .composer-above {
+  margin-bottom: 0;
+}
+
+.ask-write,
+.ask-enter {
+  display: none;
+}
+
+#composer.stepped-aside .ask-write {
+  display: grid;
+}
+
+.ask.careful .ask-enter {
+  display: flex;
+}
+
+#composer .ask:is(.whole, .flow) .ask-body {
+  max-height: none;
+}
+
+.ask.flow {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+#composer .ask.flow > *,
+#composer .ask.flow .ask-options {
+  flex: none;
+  max-height: none;
+  overflow: visible;
+}
+
+.ask-dangers {
+  flex: none;
+  padding: 8px 16px;
+  font-size: var(--fs-ui);
+  line-height: 1.5;
+}
+
+.ask-dangers:empty {
+  display: none;
+}
+
+.ask-fold {
+  flex: none;
+  align-self: flex-start;
+  margin-left: auto;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.ask-fold:hover {
+  background: var(--hover);
+}
+
+.ask-fold:active {
+  background: var(--press);
+}
+
+/* In a low window the question goes first: the message box is one line, and the
+   answers stand side by side, so that what is asked about stays in sight. */
+@media (max-height: 560px) {
+  #composer:has(.ask:not(.hidden)) {
+    padding-bottom: 12px;
+  }
+
+  #composer:has(.ask:not(.hidden)) .composer-box {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  #composer:has(.ask:not(.hidden)) .composer-box > * {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  #composer:has(.ask:not(.hidden)) #input {
+    flex: 1 1 0;
+    width: auto;
+    padding-block: 8px;
+  }
+
+  #composer:has(.ask:not(.hidden)) .composer-tools {
+    flex: none;
+  }
+
+  #composer:has(.ask:not(.hidden)) .composer-tools > :not(:last-child) {
+    display: none;
+  }
+
+  #composer .ask-body:not(.question) {
+    max-height: none;
+  }
+
+  .ask-head,
+  .ask-answers {
+    flex: none;
+  }
+
+  #composer .ask-body.question {
+    flex: none;
+    max-height: none;
+  }
+
+  #composer .ask-options {
+    min-height: 60px;
+    max-height: calc(100vh - 270px);
+  }
+
+  #composer .ask-answers:has(> .ask-choice) {
+    flex-flow: row wrap;
+  }
+
+  .ask-answers > .ask-choice {
+    flex: 1 1 auto;
+    width: auto;
+  }
+
+  #composer .ask-choice > .ask-enter {
+    display: none;
+  }
+
+  .ask-answers > .ask-choice:has(.ask-option-detail),
+  .ask-answers > .ask-no {
+    flex-basis: 100%;
+  }
+}
+
 /* The answers are always in sight; what they are about scrolls above them. */
 .ask-body {
   display: flex;
@@ -802,8 +967,38 @@
   max-height: min(54vh, 640px, 100vh - 350px);
 }
 
-.ask-body.more {
+.ask.more:not(.flow) > .ask-body {
   border-bottom: 1px solid var(--line);
+}
+
+/* Nobody should agree to what ends exactly at the edge without knowing that it goes on. */
+.ask-more {
+  display: none;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 20px;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+
+.ask.more > .ask-more {
+  display: flex;
+}
+
+/* The page goes on under the edge of the card. */
+#composer .ask.flow > .ask-more {
+  position: sticky;
+  z-index: 1;
+  bottom: 0;
+  order: 1;
+  background: var(--raised);
+}
+
+/* Read to the end, its room stays: the answers must not move under the pointer. */
+.ask.end > .ask-more {
+  visibility: hidden;
 }
 
 .ask-body:focus-visible {
@@ -828,6 +1023,144 @@
 
 .ask-said > span {
   color: var(--text-3);
+}
+
+.ask-what {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  line-height: 1.5;
+}
+
+.ask-what > * {
+  flex: none;
+}
+
+.ask-window {
+  overflow: hidden;
+}
+
+/* What is between the first lines and the last. */
+.ask-between {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 10px;
+  width: 100%;
+  min-height: 24px;
+  padding: 3px 12px;
+  border: 0;
+  border-block: 1px dashed var(--line-strong);
+  background: var(--raised);
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-small);
+  line-height: 1.5;
+  text-align: left;
+}
+
+.ask-between > span:first-child {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.ask-between > span + span {
+  color: var(--warn);
+}
+
+.ask-between:hover {
+  background: var(--sunken);
+  color: var(--text);
+}
+
+.ask-between:active {
+  background: var(--press);
+}
+
+.ask-between:focus-visible {
+  outline-offset: -2px;
+}
+
+.ask-text {
+  padding: 9px 12px;
+  border-radius: var(--r-sm);
+  background: var(--sunken);
+  color: var(--text);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ask-to > span {
+  color: var(--text-3);
+}
+
+/* Nothing of what is asked about may lie beyond the edge at the side. */
+.ask-what .box-body,
+.ask-what .diff-row {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ask-what .diff-body {
+  width: auto;
+}
+
+.ask-what .diff-text {
+  min-width: 0;
+}
+
+.ask-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  overflow-wrap: anywhere;
+  list-style: none;
+}
+
+.ask-steps.many {
+  padding-inline-start: 22px;
+  list-style: decimal;
+}
+
+.ask-steps li {
+  display: list-item;
+  white-space: pre-wrap;
+}
+
+.ask-steps .fields {
+  margin-top: 6px;
+}
+
+.ask-details > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: var(--r-sm);
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  list-style: none;
+}
+
+.ask-details > summary:hover {
+  color: var(--text);
+}
+
+.ask-details > summary:active {
+  color: var(--text-2);
+}
+
+.ask-details[open] > summary > svg {
+  transform: rotate(90deg);
+}
+
+.ask-details > .fields {
+  padding-top: 6px;
+}
+
+.control-line.asks .control-what {
+  overflow-wrap: anywhere;
 }
 
 .ask-warnings {
@@ -881,10 +1214,6 @@
   padding: 0 8px 8px;
 }
 
-.ask-body.more + .ask-answers {
-  padding-top: 8px;
-}
-
 .ask-choice,
 .ask-option {
   display: flex;
@@ -909,17 +1238,28 @@
   overflow-wrap: anywhere;
 }
 
+/* What this answer covers, in the words of the program. */
+.ask-choice .ask-option-detail {
+  display: block;
+}
+
+.ask-choice code,
+.ask-by code {
+  font-family: var(--mono);
+  font-size: 0.92em;
+}
+
 /* Beside a thing that cannot be undone. */
 .ask-choice.quiet {
   color: var(--text-2);
   font-size: var(--fs-small);
 }
 
-.ask-enter {
+.ask .ask-enter {
   opacity: 0;
 }
 
-.ask-choice:focus > .ask-enter {
+.ask .ask-choice:focus > .ask-enter {
   opacity: 1;
 }
 

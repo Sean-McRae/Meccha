@@ -112,7 +112,7 @@ impl From<CdpError> for BuError {
         match e {
             CdpError::Timeout { .. } => BuError::timeout(e.to_string()),
             CdpError::Protocol { message, .. } => BuError::exception(message),
-            CdpError::Closed(_) => BuError::exception(e.to_string()),
+            CdpError::Closed(_) | CdpError::Refused(_) => BuError::exception(e.to_string()),
         }
     }
 }

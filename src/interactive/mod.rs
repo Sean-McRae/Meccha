@@ -522,6 +522,13 @@ async fn settle(agent: &mut Agent) {
     agent.settle();
 }
 
+/// A mission that was at work when its session ended (the program was killed,
+/// the computer went down): nothing goes on until somebody says so.
+fn cut_off_mission(agent: &Agent) -> Option<&'static str> {
+    let cut_off = agent.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.status == "active" && !m.goal.trim().is_empty());
+    cut_off.then_some("The mission here is not finished, and nothing of it is lost · /mission resume goes on with it")
+}
+
 /// Say it under the open prompt when the server is not there. A turn that
 /// has begun says it itself.
 fn tell_unreachable(agent: &Agent, color: bool) {
@@ -622,6 +629,13 @@ pub async fn run_repl(agent: Agent, verbose: bool, color: bool, mut initial: Opt
         }
     }
     tell_unreachable(&agent, color);
+    if let Some(text) = cut_off_mission(&agent) {
+        if crate::live::on() {
+            crate::live::notice(text);
+        } else {
+            out_note(text, color);
+        }
+    }
     let mut repl = Repl {
         agent,
         verbose,
@@ -720,6 +734,7 @@ impl Repl {
                 }
                 None => {
                     let watch = BackgroundWatch::start(self.agent.state.clone(), self.watched.clone(), color);
+                    let _warm = self.agent.keep_warm();
                     let asked = crate::composer::read();
                     let shown = watch.finish();
                     self.watched.retain(|id| !shown.contains(id));

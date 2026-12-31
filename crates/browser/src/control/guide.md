@@ -20,11 +20,11 @@ waited for up to 2.5 s. If several match, nothing is done and you get the list.
   (controls and text anywhere on the page, with their index), shot {clip?: "x,y,w,h", scale?, marks?}
   (a picture: for canvas, charts, images, layout; clip + scale zooms in). Coordinates in a full shot are
   the ones mouse_click {x, y} takes.
-- Act: click, input {text, clear?}, fill {fields: {"Email": "a@b.c", "Country": "Canada", "I agree": true},
+- Act: click, input {text, clear?} (without a target: where the focus is), fill {fields: {"Email": "a@b.c", "Country": "Canada", "I agree": true},
   submit?: "Create account"} (any kind of field, in one call), select_dropdown {text} (native or custom),
   upload_file {path: one or a list} (after a click on the page's own upload button, or with target), send_keys {keys: "Enter" | "Control+a" | "Tab ArrowDown Enter"}, mouse_move (hover: menus stay open for the
-  next click), mouse_drag / drag_native {target, to} (sliders and canvas / draggable cards),
-  scroll {down?, pages?, index?}, find_text {text} (scrolls to it).
+  next click), mouse_drag {target, to} (sliders, canvas, cards),
+  scroll {down?, pages?, index?, until?: words to scroll on for, also where more loads on the way}, find_text {text} (scrolls to it).
 - Several steps at once: batch {steps: [{action, params}, ...]}. It stops at the first step that fails.
 - See it move (a game, an animation, a drag): play {steps: [{action: "key_hold", key: "ArrowUp", seconds: 2},
   {action: "key_press", key: "space"}], seconds?}. Same steps as batch, answered with a strip of timed pictures,

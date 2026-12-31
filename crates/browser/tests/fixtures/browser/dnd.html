@@ -14,10 +14,7 @@
 <script>
   // Native HTML5 drag-and-drop oracle (spec #46): records every trusted
   // dragstart/dragover/drop (plus dragend/dragenter for completeness) so a
-  // test can assert the FULL sequence fired, and -- the regression check --
-  // that a bare raw mouse_drag (mousedown/mousemove/mouseup, no real DnD)
-  // fires NONE of these, since it never crosses Chromium's own drag-gesture
-  // threshold the way drag_native's real mousePressed+mouseMoved does.
+  // test can assert the FULL sequence fired.
   window.__meccha = [];
   const log = document.getElementById('log');
   const record = (e) => {
@@ -32,9 +29,6 @@
   tgt.addEventListener('dragenter', (e) => { e.preventDefault(); record(e); });
   tgt.addEventListener('dragover', (e) => { e.preventDefault(); record(e); });
   tgt.addEventListener('drop', (e) => { e.preventDefault(); record(e); });
-  // Regression oracle for mouse_drag: plain mouse events on #src/#tgt, which
-  // a bare mousedown/mousemove/mouseup sequence SHOULD fire (unlike the drag
-  // family above).
   src.addEventListener('mousedown', record);
   tgt.addEventListener('mouseup', record);
 </script>

@@ -22,7 +22,7 @@ It never denies because "nobody can be asked": it asks.
 | --- | --- |
 | `{"type":"user","id":"m1","text":"…","files":["C:\\a.png"],"when":"now"}` | A message. Nothing runs: a turn begins. A turn runs: `now` (default) steers it as typing in the terminal does; `next` waits for its end. |
 | `{"type":"unqueue","id":"m1"}` | Take back a message or command that waits. Answered by `queue`. |
-| `{"type":"interrupt"}` | Stop the turn (Esc). The session stays. |
+| `{"type":"interrupt"}` | Stop the turn (Esc). The session stays. Without a running turn it ends listening to this computer, if that goes on. |
 | `{"type":"answer","id":"a1","choice":"allow"}` | The answer to an `ask`, see below. |
 | `{"type":"command","id":"c1","line":"/memory"}` | A slash command, `!shell command` or `#lesson`, as typed in the terminal. While a turn runs, one that only looks (`/status`, `/context`, `/tasks`, `/memory search …`, `/mission status`, `/help` and the like) is answered at once, beside it; one that changes something waits for the end of the turn, in the `queue`. |
 | `{"type":"dictate","id":"d1","do":"start"}` | The person wants to speak: the microphone opens, with the settings of `/voice`. `stop` finishes, `cancel` throws the words away. Answered by `dictation`. Send it only at the person's own act; nothing else opens the microphone. |
@@ -30,6 +30,7 @@ It never denies because "nobody can be asked": it asks.
 | `{"type":"get","id":"g1","what":"commands"}` | `commands`, `state`, `models`, `agent` (with `agent_id`: that helper's own transcript). Answered by `{"type":"got","id":"g1","what":"…","value":…}`, or `error` in place of `value`. |
 | `{"type":"stop","task_id":"…"}` | Stop one background command or helper. |
 | `{"type":"show_window","id":"g2","window":7}` | The person wants to see the window a `view` named. Answered by `got` with that id, `value` true or an `error`. |
+| `{"type":"typing"}` | The person begins to write: once, as the empty message box gets its first content (a letter, a paste, a file, a draft that comes back, a suggestion), and again only after the box was empty or a message was sent. It says nothing of the content. It may come before `ready`, and while a turn runs. A server of their own then reads what the next request begins with. Nothing answers it. |
 | `{"type":"presence","focused":true}` | The window has, or lost, the focus: for the away rules. Any message, command, answer or change says as well that somebody is there. |
 
 ## From Meccha
@@ -44,11 +45,12 @@ turn used; one that was stopped is no error. And:
 | `{"type":"turn","id":"m1"}` | The turn for that message or command began (`id` null: Meccha began it itself, `why` says for what). Exactly one `result` ends it, with the `subtype` `interrupted` when it was stopped, or `not_sent` when the message never reached the model (a `draft` gives it back). |
 | `{"type":"steered","id":"m1"}` | The running turn took that message in. |
 | `{"type":"queue","ids":["m2"]}` | Messages and commands that wait. After an `interrupt` the messages stay until the person writes again. |
-| `{"type":"state", …}` | On any change, at most 5 a second: `mode`, `modes` (those possible here), `model`, `effort`, `context` `{used, window}`, `todos`, `tasks` (background commands: id, command, status, tail), `agents`, `mission` (goal, criteria with their state, phase, next, blockers) or null, `needs`, `title`, `trust`. `needs` is one number: everything that waits for the person anywhere, the open `ask`s of this session and what its mission and all others left for them, each once. |
+| `{"type":"state", …}` | On any change, at most 5 a second: `mode`, `modes` (those possible here), `model`, `effort`, `context` `{used, window}`, `todos`, `tasks` (background commands: id, command, status, tail), `agents`, `mission` (goal, criteria with their state, phase, next, blockers, and `sends`: what it may send without asking, as `[{"place":"Mail","recipient":"Anna"}]`, `recipient` `""` for nobody in particular) or null (one that is `active` while no turn runs was cut off: `/mission resume` goes on with it), `needs`, `title`, `trust`, `listening`. `listening` names whose sound Meccha hears beside its work, `["Firefox"]`, also "Meccha's browser" and "everything this computer plays", those of its helpers too; `[]` when it hears nothing. `interrupt` ends it. `needs` is one number: everything that waits for the person anywhere, the open `ask`s of this session and what its mission and all others left for them, each once. |
 | `{"type":"ask", …}` | Needs the person. The turn waits. |
 | `{"type":"ask_closed","id":"a1","why":"answered\|away\|stopped"}` | No longer needed. |
 | `{"type":"output","id":"c1","markdown":"…","data":{…},"done":false}` | What a command says, see below. |
-| `{"type":"progress","tool_use_id":"…","tail":["…"]}` | Last lines of a running command; with `id` in place of `tool_use_id` for the person's own `!command`, at most 5 a second. |
+| `{"type":"progress","tool_use_id":"…","tail":["…"]}` | Last lines of a running command, or what a running `LookUp` is at (each search and each page it opens, the newest last); with `id` in place of `tool_use_id` for the person's own `!command`, at most 5 a second. |
+| `{"type":"reading","read":12000,"of":15600}` | The model has said nothing yet to what it was sent. `read` of `of` tokens are read; both null where the server does not tell. Comes once with null as a turn's first request goes out, then as often as the server tells, also between the steps. Over with the first word, thought or call; `read` equal to `of` means that it is read and the model thinks. |
 | `{"type":"agent","id":"…","parent_id":"…","kind":"start\|activity\|end", …}` | Helpers: type, description, model, what it does now, tokens, summary, duration. |
 | `{"type":"view","source":"computer\|browser","tool_use_id":"…","path":"…","width":0,"height":0,"pointer":[x,y],"click":{"x":0,"y":0},"what":"Click “Save”","app":"Mail","window":7,"wait":null}` | What Meccha sees of the screen or page, as a picture file of the session, with where it acts, in pixels of the picture. An act without a new picture has `path` null. `click` is there when it pressed a button at `pointer`. `app` and `window` are where it works; `window` is only handed back, in `show_window`. `wait` while it waits for the person: `pause`, until they pause, or `window`, until they have left this window. What is not known is null. |
 | `{"type":"dictation","id":"d1","event":{…}}` | What is heard, see below. |
@@ -66,6 +68,30 @@ turn used; one that was stopped is no error. And:
 - `permission`: `choice` is `allow`, `always` (only when `always` is not null) or
   `deny`, each with an optional `note`; `stop` denies and ends the turn. The words
   are those of the terminal's dialog, from the same code.
+- `parts` `[{"warning":0,"text":"git push origin main"}]`: the parts of the command,
+  script or message a warning speaks of, by its place in `warnings`, letter for
+  letter as they stand in `input`; a warning may have several. A warning about the
+  whole has none, and without any `parts` is absent. Keep them in sight where a
+  long command is cut.
+- In `input` of a `Browser` call `@page` says what the page is known for, in that
+  of a `Computer` call `@desk`. Each of these is absent when it is not known:
+  - `of` `{"4":"Request 39"}`: what a control stands with, by the control's key,
+    only where other things there have the same name;
+  - `steps` `[{"at":2,"key":"4","acts":["…"]}]`, only for a batch: the steps that do
+    something that is asked about, `at` counted from 0 within the batch. One step may
+    stand there twice. `key` is how the step points at the thing (`4`, `Delete April`,
+    `380, 220`), and is absent where it points at nothing (a key press, a script). A
+    `key` that `names` does not have is a thing whose name is not known yet, because
+    an earlier step will have changed the page: claim none;
+  - `sends[].what`: the text that is sent, with its line breaks, up to 100,000
+    characters, and `cut` true where there is more. It is not all that may go out:
+    attached files, pictures and what is written in another frame than the button's
+    are not in it.
+- A `permission` with `tool` `GoalUpdate` is a mission's question at its start
+  whether it may send without asking each time. `warnings` name every place and
+  who gets it there; `always` is null, and `deny` ("No, ask me each time") lets
+  the work go on. `/mission sending off` takes a yes back, at
+  once also while a turn runs; so does `/mission commands off` for commands.
 - `plan`: the same with the plan as `text` (`ExitPlanMode`).
 - Both also carry `agent_id` (the helper that asks), and `allow` and `deny`, the
   words of those two answers. In `input` characters that would not be seen are
@@ -85,6 +111,9 @@ turn used; one that was stopped is no error. And:
 - What a command lets one choose is a `question` too, with what stands above the
   list as `text`. An option has `current` true when it is the one in use, and
   `input` `{placeholder, secret}` when it takes a text (`other`).
+- An option with `closes` true only leaves things as they are ("Leave it", "Open
+  without it", "Never mind"): closing the ask (`deny`) comes to the same, so a
+  window needs one way out, not two. A question of the model never has one.
 - `text` on any `ask` is Markdown: a plan as it was written, everything else so
   that it shows what is there.
 - `input`: something is to be typed, by `prompt`: a key a command needs, or a line
@@ -164,7 +193,7 @@ The microphone closes with `stop`, `cancel` and the end of the session.
 | `doctor` | `/doctor` | `checks`: name, said, ok; `warnings` |
 | `tasks`, `todos` | `/tasks`, `/todos` | `background`, `tasks`; `todos` |
 | `subagents`, `subagent` | `/subagents [id]` | `subagents`; the one |
-| `mission`, `missions` | `/mission status`, `/mission` with only background ones | goal, status, phase, criteria with their proof, next, blockers, decisions, questions, held, charter; `missions` |
+| `mission`, `missions` | `/mission status`, `/mission` with only background ones | goal, status, phase, criteria with their proof, next, blockers, decisions, questions, held, charter, `sends` as in `state`; `missions` |
 | `decisions`, `held` | `/mission decisions`, `/mission held` | `decisions`; `held` |
 | `mission_settings` | `/mission config` | how long questions wait, how many advisers, their models |
 | `org`, `journal` | `/org`, `/org journal` | `org`, `tasks`, `lines`; `path`, `text` |

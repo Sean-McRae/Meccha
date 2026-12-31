@@ -8,6 +8,9 @@
 //!
 //! - Work starts without waiting for the answer. Only a call that could
 //!   connect to something other than a page on the web waits for it.
+//! - Where a server does one thing at a time the question would make the
+//!   person wait for their answer: there it is asked when such a call comes,
+//!   and one that needs no such call is never asked about.
 //! - Every other request goes on as if this file did not exist.
 //! - The person has said it is theirs: work starts at once, and what the
 //!   commands connect to is held to the targets named. A target that is not
@@ -22,7 +25,7 @@
 pub mod aims;
 pub mod fence;
 
-use crate::provider::Message;
+use crate::provider::{ChatRequest, Message};
 use crate::tools::ToolContext;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -189,6 +192,9 @@ pub struct Scopes {
 struct Open {
     /// `None` while the question is out.
     answer: Option<Verdict>,
+    /// The question, until it is asked.
+    question: Option<ChatRequest>,
+    asking: Option<tokio::task::JoinHandle<()>>,
     /// Somebody is there to be asked.
     attended: bool,
     /// Where what is agreed is kept for a restart.
@@ -198,14 +204,14 @@ struct Open {
 /// The question is out; dropped, it is taken back.
 pub struct Judging {
     state: std::sync::Arc<crate::tools::AppState>,
-    task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for Judging {
     fn drop(&mut self) {
-        self.task.abort();
         let scopes = &self.state.scope;
-        *scopes.open.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        if let Some(asking) = scopes.open.lock().unwrap_or_else(|p| p.into_inner()).take().and_then(|open| open.asking) {
+            asking.abort();
+        }
         *scopes.way.lock().unwrap_or_else(|p| p.into_inner()) = None;
         scopes.changed.notify_waiters();
     }
@@ -229,6 +235,11 @@ impl Scopes {
     /// The question is out, or nobody has acted on its answer yet.
     pub fn unsettled(&self) -> bool {
         self.open.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+    }
+
+    /// The question waits for a call that needs its answer.
+    fn unasked(&self) -> bool {
+        self.open.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|o| o.question.is_some())
     }
 
     fn answered(&self) -> bool {
@@ -383,10 +394,25 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message]) -
     let mut request = crate::first_look::question(ctx, model, SYSTEM, prompt, recent);
     request.max_tokens = 4_000;
     *scopes.way.lock().unwrap() = None;
-    *scopes.open.lock().unwrap() = Some(Open { answer: None, attended: attended(ctx), kept: kept(ctx) });
+    *scopes.open.lock().unwrap() = Some(Open { answer: None, question: Some(request), asking: None, attended: attended(ctx), kept: kept(ctx) });
+    if ctx.runtime.provider.at_once(model) {
+        ask_now(ctx);
+    }
+    Some(Judging { state: ctx.state.clone() })
+}
+
+/// Have the question answered, if nobody has asked it yet.
+fn ask_now(ctx: &ToolContext) {
+    let mut open = ctx.state.scope.open.lock().unwrap();
+    let Some(open) = open.as_mut() else { return };
+    let Some(request) = open.question.take() else { return };
     let own = ctx.clone();
-    let task = tokio::spawn(async move {
-        let reading = tokio::time::timeout(ASK_TIME, crate::first_look::answered(&own, request, None)).await.ok().flatten().and_then(|r| parse(&r));
+    open.asking = Some(tokio::spawn(async move {
+        // Its time begins when it is its turn (see [`crate::first_look::sorted`]).
+        if !own.runtime.provider.at_once(&request.model) {
+            own.runtime.provider.reach.free().await;
+        }
+        let reading = tokio::time::timeout(ASK_TIME, crate::first_look::sorted(&own, request)).await.ok().flatten().and_then(|r| parse(&r));
         let mut answer = match reading {
             Some(reading) => {
                 let book = remembered(&own.config_dir);
@@ -402,8 +428,7 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message]) -
             open.answer = Some(answer);
         }
         scopes.changed.notify_waiters();
-    });
-    Some(Judging { state: ctx.state.clone(), task })
+    }));
 }
 
 /// What the work has to hear before its next step: `None` while the question
@@ -420,6 +445,7 @@ pub async fn news(ctx: &ToolContext) -> Option<Way> {
 async fn settle(ctx: &ToolContext) {
     let scopes = &ctx.state.scope;
     let _one = scopes.settling.lock().await;
+    ask_now(ctx);
     scopes.heard().await;
     let (answer, attended, kept) = {
         let open = scopes.open.lock().unwrap();
@@ -757,7 +783,8 @@ pub async fn not_a_lookers(ctx: &ToolContext, tool: &str, input: &Value) -> Opti
 /// A call that could try something waits until it is known what may be tried;
 /// the refusal when nothing may.
 pub async fn settled(ctx: &ToolContext, tool: &str, input: &Value) -> Option<String> {
-    if ctx.state.scope.unsettled() && aims::may_try(tool, input) {
+    // What was agreed for the last request does not hold for this one.
+    if ctx.state.scope.unsettled() && (aims::may_try(tool, input) || ctx.state.scope.unasked() && ctx.state.scope.current().is_some()) {
         settle(ctx).await;
         if matches!(*ctx.state.scope.way.lock().unwrap(), Some(Way::Stop(_))) {
             return Some("Not run: nobody with a say in it has agreed that this system may be tried. Stop here; the person is being told.".into());
@@ -909,11 +936,31 @@ pub fn refused(ctx: &ToolContext) -> Option<String> {
 /// `query` as it may leave this machine. Only one that holds an address has
 /// to wait for what is known of the request.
 pub async fn searchable(ctx: &ToolContext, query: &str) -> Option<String> {
-    if !query.split_whitespace().any(|w| Target::read(w.trim_start_matches("site:")).is_some()) {
-        return Some(query.to_string());
+    if !query.split_whitespace().any(|w| !names_a_thing(w) && Target::read(w.trim_start_matches("site:")).is_some()) {
+        return without_addresses(query, &ctx.state.scope.tested());
     }
+    ask_now(ctx);
     ctx.state.scope.heard().await;
     without_addresses(query, &ctx.state.scope.tested())
+}
+
+/// A bare word that reads as an address and is none:
+/// - Node.js, package.json: it ends as files and programs do and as no address
+///   on the web can, there being no such top-level domain. Those that are one
+///   as well (.net, .rs, .py, .sh, .md, .zip) stay addresses.
+/// - 95, 2026, 26.15.1: a number or a version. An address is written in four
+///   parts, or as one number from 1.0.0.0 on.
+fn names_a_thing(word: &str) -> bool {
+    const ENDS: &[&str] = &["js", "mjs", "jsx", "tsx", "json", "css", "html", "yaml", "toml", "cpp", "csv", "xml", "txt", "exe", "dll"];
+    let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+    if word.contains([':', '/', '@']) {
+        return false;
+    }
+    let number = word.bytes().all(|b| b.is_ascii_digit() || b == b'.') && match word.matches('.').count() {
+        0 => word.parse::<u32>().is_ok_and(|n| n < 1 << 24),
+        dots => dots < 3,
+    };
+    number || word.rsplit_once('.').is_some_and(|(_, end)| ENDS.iter().any(|e| end.eq_ignore_ascii_case(e)))
 }
 
 /// A search tells an outside service what is being worked on: never the

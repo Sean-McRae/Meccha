@@ -61,6 +61,7 @@ async function (o) {
     }
     return rs;
   };
+  const corner = () => { const r = el.getBoundingClientRect(); return { bx: r.x, by: r.y }; };
   const same = (a, b) => a.length === b.length && a.every((r, i) => Math.abs(r.x - b[i].x) < 0.5 && Math.abs(r.y - b[i].y) < 0.5 && Math.abs(r.width - b[i].width) < 0.5);
   let why = { state: 'hidden' };
   for (let turn = 0; ; turn++) {
@@ -106,7 +107,7 @@ async function (o) {
                 if (ph && ph !== f) { blocked = ph; break; }
               }
             } catch (_) { cross = true; }
-            if (!blocked) return { state: 'ready', x: X, y: Y, lx: x, ly: y, cross, still };
+            if (!blocked) return { state: 'ready', x: X, y: Y, lx: x, ly: y, cross, still, ...corner() };
             top = top || blocked;
           } else if (inside(el, h)) {
             ancestor = ancestor || { x, y };
@@ -116,7 +117,7 @@ async function (o) {
         }
       }
       if (!top && ancestor) {
-        return { state: 'ready', x: ancestor.x, y: ancestor.y, lx: ancestor.x, ly: ancestor.y, cross: window !== window.parent, still };
+        return { state: 'ready', x: ancestor.x, y: ancestor.y, lx: ancestor.x, ly: ancestor.y, cross: window !== window.parent, still, ...corner() };
       }
       why = top ? { state: 'covered', by: about(top) } : { state: 'offscreen' };
     } else {

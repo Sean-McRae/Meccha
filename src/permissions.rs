@@ -19,8 +19,10 @@ mod mixtures;
 pub mod acts;
 mod fetched;
 mod files;
+pub(crate) mod parts;
 mod project;
 mod reached;
+mod sent;
 use files::files_of;
 pub(crate) use reached::{written_by, Unread};
 
@@ -619,24 +621,7 @@ pub fn external_effects(tool: &str, input: &Value, cwd: &Path, inside: &dyn Fn(&
         return acts::of_call(tool, input);
     }
     let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
-    // What it runs in the end, whatever stands before that or around it.
-    let reach = crate::shell::reach::reach(command, cwd);
-    let mut lines: Vec<Vec<String>> = reach.steps.iter().flat_map(|step| step.lines()).collect();
-    if reach.cut {
-        let words = crate::shell::loose_words(command);
-        lines.extend((0..words.len()).map(|at| words[at..].to_vec()));
-    }
-    let mut effects: Vec<String> = Vec::new();
-    for effect in lines.iter().filter_map(|line| line_external_effect(line)) {
-        if !effects.contains(&effect) {
-            effects.push(effect);
-        }
-    }
-    let outside = |path: &PathBuf| !inside(path) && !project::in_temp(path);
-    if reach.steps.iter().any(|step| step.deletes().iter().any(outside)) {
-        effects.push("deletes files outside the project".to_string());
-    }
-    effects
+    parts::effects(command, cwd, inside).into_iter().map(|(effect, _)| effect).collect()
 }
 
 /// The same for the words of one simple command.
@@ -1389,15 +1374,16 @@ impl PermissionEngine {
         if grants.is_empty() {
             return false;
         }
+        // A yes to exactly this call.
+        if grants.contains(&as_shown(tool, input, &self.cwd)) {
+            return true;
+        }
         match session_grant_with(tool, input, &self.cwd, self.scratch()) {
             // Letting a host be reached is no answer to what the call does.
-            SessionGrant::Domain(_) if tool != "WebFetch" => {
-                grants.contains(&as_shown(tool, input, &self.cwd))
-                    || match usual_grant(tool, input, &self.cwd, self.scratch()) {
-                        SessionGrant::Sites(sites) => sites.into_iter().all(|s| grants.contains(&SessionGrant::Sites(vec![s]))),
-                        grant => grants.contains(&grant),
-                    }
-            }
+            SessionGrant::Domain(_) if tool != "WebFetch" => match usual_grant(tool, input, &self.cwd, self.scratch()) {
+                SessionGrant::Sites(sites) => sites.into_iter().all(|s| grants.contains(&SessionGrant::Sites(vec![s]))),
+                grant => grants.contains(&grant),
+            },
             SessionGrant::Sites(sites) => sites.into_iter().all(|s| grants.contains(&SessionGrant::Sites(vec![s]))),
             SessionGrant::Programs(programs) => programs.into_iter().all(|p| grants.contains(&SessionGrant::Programs(vec![p]))),
             grant => grants.contains(&grant),
@@ -1411,8 +1397,8 @@ impl PermissionEngine {
     fn may_act(&self, tool: &str, input: &Value, earlier: bool) -> bool {
         let given = |effect: &String| match effect.as_str() {
             acts::POSTS => acts::sending::of_call(tool, input).iter().all(|s| {
-                let grant = SessionGrant::Sending { tool: tool.to_string(), to: vec![(s.place.clone(), s.whom())] };
-                !s.place.is_empty() && (self.rule_gives(tool, effect, &s.place) || earlier && self.session_allowed.lock().unwrap().contains(&grant))
+                let to_these = |g: &SessionGrant| matches!(g, SessionGrant::Sending { tool: t, to } if t == tool && to.iter().any(|(place, whom)| *place == s.place && acts::whom::covers(whom, &s.whom())));
+                !s.place.is_empty() && (self.rule_gives(tool, effect, &s.place) || earlier && self.session_allowed.lock().unwrap().iter().any(to_these))
             }),
             _ => places_of(tool, input, effect).iter().all(|place| self.rule_gives(tool, effect, place)),
         };
@@ -1422,6 +1408,16 @@ impl PermissionEngine {
 
     fn rule_gives(&self, tool: &str, effect: &str, place: &str) -> bool {
         self.allow.read().unwrap().iter().any(|r| r.gives_there(tool, effect, place))
+    }
+
+    /// What a command or a server's tool sends, where its place and who gets
+    /// it are certain and it does nothing else; see [`sent`].
+    pub fn told_sends(&self, tool: &str, input: &Value) -> Option<Vec<acts::Sending>> {
+        if let Some((tool, input)) = crate::shell::with_cwd(&self.cwd, || crate::tools::registry::permission_alias(tool, input)) {
+            return self.told_sends(&tool, &input);
+        }
+        let ours = |path: &Path| (self.within_workspace(path) || self.in_scratch(path)) && self.file_rule(RuleKind::Deny, path, false).or_else(|| self.file_rule(RuleKind::Ask, path, false)).is_none();
+        crate::shell::with_cwd(&self.cwd, || sent::of(tool, input, &self.cwd, &ours))
     }
 
     /// Whether rules of the person's own let this happen while nobody is
@@ -1900,7 +1896,7 @@ impl PermissionEngine {
                         return Decision::Allow;
                     }
                     return Decision::Ask(format!(
-                        "write outside the working directory: {}",
+                        "write outside the folder: {}",
                         path.display()
                     ));
                 }
@@ -1989,7 +1985,7 @@ impl SessionGrant {
         match self {
             SessionGrant::WorkspaceEdits => "Yes, allow all edits this session".to_string(),
             SessionGrant::Sending { to, .. } => format!("Yes, and {} without asking for this session", crate::theme::reveal_controls(&match to.as_slice() {
-                [(place, who)] if !matches!(who.as_str(), "" | "?") => format!("send to {who} {}", sent_from(place)),
+                [(place, who)] if !matches!(who.as_str(), "" | "?") => format!("send to {} {}", acts::whom::shown(who), sent_from(place)),
                 _ => "send here".to_string(),
             })),
             SessionGrant::Sites(sites) => format!("Yes, and let Meccha use {} this session", crate::theme::reveal_controls(&listed(&named(sites)))),
@@ -2060,7 +2056,7 @@ impl SessionGrant {
             },
             SessionGrant::Sites(sites) => format!("the browser on {}", listed(&named(sites))),
             SessionGrant::Sending { to, .. } => {
-                let each = |(place, who): &(String, String)| if matches!(who.as_str(), "" | "?") { format!("sending {}", sent_from(place)) } else { format!("sending to {who} {}", sent_from(place)) };
+                let each = |(place, who): &(String, String)| if matches!(who.as_str(), "" | "?") { format!("sending {}", sent_from(place)) } else { format!("sending to {} {}", acts::whom::shown(who), sent_from(place)) };
                 format!("{} in this session", listed(&to.iter().map(each).collect::<Vec<_>>()))
             }
             // Meccha's own mouse and keyboard, in these programs; the person's

@@ -266,7 +266,7 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
 }
 
 async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
-    let Some(text) = input.get("patch").and_then(Value::as_str).or_else(|| input.get("input").and_then(Value::as_str)) else {
+    let Some(text) = crate::tools::names::given("ApplyPatch", input, "patch").and_then(Value::as_str) else {
         return ToolOutcome::err("ApplyPatch requires 'patch': the text from *** Begin Patch to *** End Patch.");
     };
     apply(ctx, text).await

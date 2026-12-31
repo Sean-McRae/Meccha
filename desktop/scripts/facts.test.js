@@ -10,7 +10,7 @@ test('rows are found in any list, with their names, states and what can be done'
   const held = factLists({ kind: 'held', held: [{ id: 'H1', tool: 'Bash', target: 'npm publish', reason: 'Publishes outside', at: '2026-03-01T10:00:00Z', actions: [{ label: 'Approve', line: '/mission approve H1' }, { label: 'broken' }] }] });
   assert.equal(held[0].heading, 'May Meccha do this?');
   assert.deepEqual([held[0].rows[0].title, held[0].rows[0].code, held[0].rows[0].detail], ['npm publish', true, 'Publishes outside']);
-  assert.deepEqual(held[0].rows[0].actions, [{ label: 'Publish', line: '/mission approve H1' }]);
+  assert.deepEqual(held[0].rows[0].actions, [{ label: 'Yes', line: '/mission approve H1' }]);
   const { actionsOf } = await facts;
   const answers = ['approve', 'always', 'deny'].map((word) => ({ label: 'Theirs', line: `/mission ${word} H1` }));
   assert.deepEqual(actionsOf({ reason: 'Changes a cluster', actions: answers }).map((a) => a.label), ['Yes', 'Yes, and don’t ask again in this mission', 'No']);
@@ -37,7 +37,7 @@ test('every line of a page is a command, and every button leads on', async () =>
     assert.equal(new Set(page.tabs.map((t) => t.id)).size, page.tabs.length, name);
     for (const tab of page.tabs) {
       assert.ok(tab.line === null || /^\/[a-z]/.test(tab.line), `${name}#${tab.id}`);
-      for (const it of [...(tab.buttons || []), ...(tab.more || [])]) assert.ok(it.separator || it.open || page.tabs.some((t) => t.id === it.tab) || /^\/[a-z]/.test(it.line), it.label);
+      for (const it of [...(tab.buttons || []), ...(tab.more || []).flatMap((m) => m.more || [m])]) assert.ok(it.separator || it.open || page.tabs.some((t) => t.id === it.tab) || /^\/[a-z]/.test(it.line), it.label);
       if (tab.fields) assert.match(tab.fields.line(Object.fromEntries(tab.fields.names.map((n) => [n.name, 'x y']))), /^\/[a-z]+( [a-z]+)? .*x y/);
     }
   }
@@ -58,4 +58,33 @@ test('a point to go back to has what the program and the window know of it', asy
 test('a mission is started with all that was filled in', async () => {
   const { missionLine } = await import('../renderer/js/forms/start-mission.js');
   assert.equal(missionLine({ goal: 'Read dates\n the same way ', done: 'the tests pass', time: '3 hours', not: '' }), '/mission Read dates the same way. It is done when: the tests pass. Time for it: 3 hours.');
+  assert.equal(missionLine({ goal: 'Look at the orders', sends: 'a report to Anna in Mail' }), '/mission Look at the orders. It is to send: a report to Anna in Mail.');
+});
+
+test('an answer that only says there is nothing is known as such, for every form', async () => {
+  const { saysNothing, factWords } = await facts;
+  const fs = require('node:fs');
+  const lines = fs.readFileSync(require('node:path').join(__dirname, 'fixtures/live/commands.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const answer = (line) => {
+    const { id } = lines.find((l) => l.in && l.in.type === 'command' && l.in.line === line).in;
+    const said = lines.map((l) => l.out).filter((e) => e && e.type === 'output' && e.id === id);
+    return { ok: true, markdown: said.map((e) => e.markdown).join(''), data: said.map((e) => e.data).filter(Boolean) };
+  };
+  for (const line of ['/inbox', '/inbox history', '/inbox who', '/catchup', '/digest', '/subagents', '/org', '/mission decisions', '/mission held']) assert.equal(saysNothing(answer(line)), true, line);
+  for (const line of ['/diff', '/checkpoints', '/context', '/cost', '/status', '/mission config']) assert.equal(saysNothing(answer(line)), false, line);
+  assert.equal(saysNothing({ ok: false, markdown: 'No model is connected', data: [] }), false, 'a fault is told');
+  assert.equal(saysNothing({ ok: true, markdown: 'No tests failed\n\nAll 13 passed', data: [] }), false);
+  for (const line of ['/context', '/cost', '/status', '/mission config']) {
+    const { data, markdown } = answer(line);
+    const rows = factWords(data[0], markdown);
+    assert.ok(rows.length > 1, line);
+    assert.doesNotMatch(JSON.stringify(rows), /undefined|NaN|null|settings\.json|\/compact|\/memory/, line);
+  }
+  // What only the words say is not lost: the price, the branch, a fault in the connection.
+  const priced = Object.fromEntries(factWords({ kind: 'usage', usage: { input_tokens: 6000, output_tokens: 200 } }, '## Tokens\n\n6.0k in · 200 out · $0.12 · since you resumed it'));
+  assert.deepEqual([priced.Price, priced.Counted], ['$0.12', 'Since this chat was opened again']);
+  const status = Object.fromEntries(factWords({ kind: 'status', model: 'large', mode: 'default', folder: '/play', usage: null }, '- **model:** ⚠ No key is set → /provider\n- **folder:** /play · main · 3 files changed'));
+  assert.deepEqual([status.Model, status.Folder], ['⚠ No key is set', '/play, main, 3 files changed']);
+  assert.equal(Object.fromEntries(factWords(answer('/context').data[0], answer('/context').markdown))['Its tools'], '923 tokens, 9 tools');
+  assert.equal(factWords({ kind: 'constructor' }), null);
 });

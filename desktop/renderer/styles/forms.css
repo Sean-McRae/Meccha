@@ -5,9 +5,8 @@
   display: flex;
   flex-direction: column;
   width: min(800px, calc(100vw - 48px));
-  min-height: min(380px, calc(100vh - 48px));
   max-height: min(640px, calc(100vh - 48px));
-  margin-top: max(24px, calc((100vh - 640px) / 2)); /* it grows downwards: the tabs stay where they are */
+  margin-top: max(24px, calc((100vh - 640px) / 2)); /* it grows downwards: the top and the tabs stay where they are */
   max-width: none;
 }
 
@@ -94,6 +93,11 @@
   overflow-y: auto;
 }
 
+.place-scroll:has(.place-empty) {
+  display: grid;
+  align-content: center;
+}
+
 .place-scroll:focus {
   outline: none;
 }
@@ -104,6 +108,20 @@
 }
 
 .place-none {
+  color: var(--text-2);
+}
+
+/* Most is read before one could read this. */
+.place-none[role='status'] {
+  animation: fade-in var(--t-base) 0.3s var(--ease) both;
+}
+
+.place-facts {
+  gap: 8px 24px;
+  font-size: var(--fs-ui);
+}
+
+.place-facts dt {
   color: var(--text-2);
 }
 
@@ -118,8 +136,9 @@
   flex-direction: column;
   align-items: center;
   gap: 6px;
-  max-width: 340px;
-  margin: 9vh auto 0;
+  max-width: 360px;
+  margin: 0 auto;
+  padding: 18px 0;
   color: var(--text-2);
   text-align: center;
 }
@@ -147,12 +166,16 @@
   border-top: 1px solid var(--line);
 }
 
-.place-foot > .grow {
+.place-buttons {
+  display: flex;
   flex: 1;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
-.place-fields + .grow {
-  flex: 0;
+.place-buttons:empty {
+  display: none;
 }
 
 .place-fields {
@@ -218,7 +241,12 @@
 }
 
 .place .act-label {
-  padding-block: 0 2px;
+  margin-block: 0 4px;
+  padding-block: 0;
+}
+
+.place .mission-part > p + p {
+  margin-top: 0;
 }
 
 /* ── Rows ─────────────────────────────────────────────────────────────── */
@@ -246,8 +274,13 @@ ul.entry-list {
 .entry {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
   gap: 4px 16px;
   padding: 10px 0;
+}
+
+.place .entry:first-child {
+  padding-top: 0;
 }
 
 .entry + .entry {
@@ -348,7 +381,7 @@ ul.entry-list {
 }
 
 .points {
-  max-height: min(100vh - 330px, 440px);
+  max-height: clamp(84px, 100vh - 330px, 440px);
   margin: 12px -10px 0;
   overflow-y: auto;
 }
@@ -432,6 +465,7 @@ ul.entry-list {
 
 .point-scope {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
   padding-top: 14px;

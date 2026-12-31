@@ -201,7 +201,9 @@ fn parts(shown: &Shown, width: usize) -> Vec<Part> {
             let what = if a.expect.is_empty() { &a.evidence } else { &a.expect };
             format!("{} {}", if a.result == AssertionResult::Failed { "Failed:" } else { "Not tested:" }, if what.is_empty() { a.id.as_str() } else { what })
         });
-        let gaps: Vec<String> = failed.chain(audit.omitted.iter().map(|o| format!("Left out: {o}"))).collect();
+        // The two kinds above stand among the missing too, in Meccha's words.
+        let named = audit.missing.iter().filter(|g| !g.starts_with("auditor: ") && !g.starts_with("omitted requirement: ")).cloned();
+        let gaps: Vec<String> = failed.chain(audit.omitted.iter().map(|o| format!("Left out: {o}"))).chain(named).collect();
         out.push(Part::List(if gaps.is_empty() { vec![pluralize(audit.gaps, "gap")] } else { gaps }, 5));
     }
 
@@ -277,6 +279,10 @@ fn parts(shown: &Shown, width: usize) -> Vec<Part> {
     }
     if attention::session_dir().is_some_and(|dir| m::grants::commands_allowed(mission, &dir)) {
         plan.push(("Commands", "run in this project without asking".into()));
+    }
+    for (place, to) in attention::session_dir().map(|dir| m::grants::sends(mission, &dir)).unwrap_or_default() {
+        let to = if to.is_empty() { String::new() } else { format!(" to {to}") };
+        plan.push(("May send", theme::reveal_controls(&format!("{}{to}, without asking · /mission sending off", crate::tools::browser::site_name(&place)))));
     }
     if mission.ext.tighten && mission.is_live() {
         plan.push(("Finishing", "wrapping up what is in flight, then the report".into()));

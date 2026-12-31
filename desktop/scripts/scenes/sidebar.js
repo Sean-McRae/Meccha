@@ -59,6 +59,7 @@ module.exports = [
     await wait(600);
     await shot();
   } },
+  { name: 'side-no-time', state: (() => { const s = base(); return { ...s, chats: Object.fromEntries(Object.entries(s.chats).map(([id, c]) => [id, { ...c, updatedAt: 1 }])) }; })(), sessions },
   { name: 'side-empty', state: null, answers: { gitInfo: { ok: true, repo: false } } },
   { name: 'side-states', state: { ...base(), workspaces: [{ path: ATLAS, name: 'atlas' }, { path: HARBOR, name: 'harbor-site', collapsed: true }, { path: HOME, name: 'Robin' }] }, sessions, speed: 0.12, async run({ js, shot, wait }) {
     js(`(() => { const m = window.__meccha; m.engine.send('Go on', { chatId: 'c4' }); m.engine.send('Go on', { chatId: 'h1' }); const c = m.state.chats.c5; c.unread = true; c.messages[1].error = true; m.emit('chats'); m.openChat('c1'); m.engine.send('And the rest?', { chatId: 'c1' }); })()`);
@@ -192,7 +193,7 @@ module.exports = [
     await shot();
   } },
   // Not for the pictures: does it do what it should? A failure is a problem.
-  { name: 'side-acts', state: withChat(fixedDates), sessions, speed: 0.2, async run({ js, wait, waitFor, key, type, click, win }) {
+  { name: 'side-acts', state: withChat(fixedDates), sessions, speed: 0.2, async run({ js, wait, waitFor, key, type, click, win, zoom }) {
     await wait(900);
     const is = async (what, code) => {
       const got = await js(`(() => { const m = window.__meccha; const s = m.state; return ${code}; })()`);
@@ -262,8 +263,8 @@ module.exports = [
     await is('a folder can be opened', `s.activeWorkspace === 'C:\\\\code\\\\harbor' && document.querySelectorAll('.folder-row').length === 4`);
 
     const drag = async (from, to) => {
-      const send = (kind, x) => win.webContents.sendInputEvent({ type: kind, x, y: 500, button: 'left', clickCount: 1, modifiers: kind === 'mouseMove' ? ['leftButtonDown'] : [] });
-      win.webContents.sendInputEvent({ type: 'mouseMove', x: from, y: 500 });
+      const send = (kind, x) => win.webContents.sendInputEvent({ type: kind, x: Math.round(x * zoom), y: 500, button: 'left', clickCount: 1, modifiers: kind === 'mouseMove' ? ['leftButtonDown'] : [] });
+      win.webContents.sendInputEvent({ type: 'mouseMove', x: Math.round(from * zoom), y: 500 });
       send('mouseDown', from);
       send('mouseMove', Math.round((from + to) / 2));
       await wait(60);
@@ -285,7 +286,7 @@ module.exports = [
     await wait(400);
     await is('Ctrl+B brings it back', `!s.prefs.sidebarCollapsed`);
 
-    win.setContentSize(800, 600);
+    win.setContentSize(Math.round(800 * zoom), Math.round(600 * zoom));
     await wait(500);
     await is('narrow: the sidebar is away', `getComputedStyle(document.getElementById('sidebar')).visibility === 'hidden'`);
     await key('b', ['control']);
@@ -310,7 +311,7 @@ module.exports = [
     await is('Ctrl+K closes it too', `!document.querySelector('dialog')`);
   } },
   // Where the keyboard is after each thing that takes its place away.
-  { name: 'side-focus', state: { ...long(), activeChat: { [ATLAS]: 'c4' } }, sessions, ...available, async run({ js, wait, waitFor, key, type, win }) {
+  { name: 'side-focus', state: { ...long(), activeChat: { [ATLAS]: 'c4' } }, sessions, ...available, async run({ js, wait, waitFor, key, type, win, zoom }) {
     await wait(900);
     const is = async (what, code) => {
       const got = await js(`(() => { const m = window.__meccha; const s = m.state; const at = document.activeElement; return ${code}; })()`);
@@ -377,7 +378,7 @@ module.exports = [
     await key('Escape');
     await is('row buttons are large enough', `(() => { const r = document.querySelector('.chat-row'); r.classList.add('menu-open'); const b = r.querySelector('.side-act').getBoundingClientRect(); r.classList.remove('menu-open'); return b.width >= 24 && b.height >= 24; })()`);
 
-    win.setContentSize(800, 600);
+    win.setContentSize(Math.round(800 * zoom), Math.round(600 * zoom));
     await wait(400);
     await js(`document.querySelector('.topbar-open').focus()`);
     await push();
@@ -387,7 +388,7 @@ module.exports = [
     await wait(100);
     await is('narrow: a chosen chat goes to the message box', `m.currentChat().id === 'c5' && !!at.closest('#composer')`);
     await js(`document.querySelector('.topbar-open').focus()`);
-    win.setContentSize(1200, 700);
+    win.setContentSize(Math.round(1200 * zoom), Math.round(700 * zoom));
     await wait(500);
     await is('wide again: the button is gone, the keyboard is not', `at !== document.body && !at.matches('.topbar-open')`);
   } },

@@ -20,6 +20,7 @@ import { messagesFromCli } from './sessions.js';
 import { activityOf, activitySignature, pathInfo, duration, count, contextOf, controlOf, helpersOf, livePlan, missionOf, screenOf, tasksOf, tokens } from './activity.js';
 import { diffView } from './chat/diff.js';
 import { runQuietly } from './forms/run.js';
+import { revealHidden } from './composer/ask-rules.js';
 
 const MIN = 300;
 const MAX = 640;
@@ -465,16 +466,32 @@ function drawMission(mission) {
 async function tellMission(line) {
   const res = await runQuietly(line);
   if (!res.ok) toast(res.markdown.split('\n')[0] || 'This did not work.', { tone: 'error' });
+  return res.ok;
 }
+
+const part = (label, lines) => (lines.length ? h('div.mission-part', h('p.act-label', label), lines.map((l) => h('p.selectable', { dir: 'auto' }, l))) : null);
 
 /** What it is about, what stands in its way, what comes next, and what has to be true at the end. */
 export function missionView(mission) {
-  const part = (label, lines, kind = '') => (lines.length ? h('div.mission-part', { class: kind }, h('p.act-label', label), lines.map((l) => h('p.selectable', l))) : null);
+  const sends = mission.sends.length ? part('May send without asking you', mission.sends.map(revealHidden)) : null;
+  if (sends) {
+    const back = h('button.btn.sm', { type: 'button', dataset: { focusKey: 'sends' }, onclick: async () => {
+      back.setAttribute('aria-busy', 'true');
+      const ok = await tellMission('/mission sending off');
+      back.removeAttribute('aria-busy');
+      if (!ok) return;
+      const tab = (back.closest('dialog') || sends).querySelector('[role="tab"][aria-selected="true"]');
+      sends.remove();
+      if (tab) tab.focus();
+    } }, 'Ask me each time');
+    sends.append(h('div.act-foot', back));
+  }
   return h(
     'div.mission-view',
     h('p.mission-goal.selectable', mission.goal),
-    part('What it needs', mission.blockers, 'warn'),
+    part('What it needs', mission.blockers),
     part('Next', mission.next),
+    sends,
     mission.criteria.length ? h('div', h('p.act-label', 'Done when'), mission.criteria.map((c) => stepRow(c.status, c.text, { completed: 'Met', stopped: 'Not met', in_progress: 'Being checked', pending: 'Open' }[c.status]))) : null
   );
 }

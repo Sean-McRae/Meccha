@@ -59,6 +59,7 @@ impl Permission {
         let plan = words.tool == "ExitPlanMode";
         let label = |meant: PermissionChoice| words.approvals.iter().find(|(_, _, choice)| *choice == meant).map(|(_, label, _)| label.clone());
         let always = label(PermissionChoice::AllowAlways);
+        let warned = words.warned(ask.reason);
         let mut event = json!({
             "kind": if plan { "plan" } else { "permission" },
             "agent": kind,
@@ -68,13 +69,17 @@ impl Permission {
             // Nothing hidden: what would not be seen is written out.
             "input": theme::reveal_controls_in(&words.input),
             "title": words.title(),
-            "warnings": words.warnings(ask.reason),
+            "warnings": warned.iter().map(|(text, _)| text).collect::<Vec<_>>(),
             "said": words.input["description"].as_str().filter(|_| words.tool == "Bash").map(theme::reveal_controls),
             "reason": ask.reason,
             "allow": label(PermissionChoice::Allow),
             "always": always,
             "deny": words.no_label(),
         });
+        let parts: Vec<Value> = warned.iter().enumerate().flat_map(|(at, (_, parts))| parts.iter().map(move |text| json!({"warning": at, "text": text}))).collect();
+        if !parts.is_empty() {
+            event["parts"] = json!(parts);
+        }
         if plan {
             event["text"] = json!(words.input["plan"].as_str().unwrap_or(""));
         }
@@ -147,7 +152,17 @@ impl Questions {
         let shown: Vec<Value> = all
             .iter()
             .map(|q| {
-                let options: Vec<Value> = q.options.iter().map(|(label, about)| json!({"label": label, "description": about})).collect();
+                let options: Vec<Value> = q
+                    .options
+                    .iter()
+                    .map(|(label, about)| {
+                        let mut option = json!({"label": label, "description": about});
+                        if asker.call.is_empty() && q.closes.as_ref() == Some(label) {
+                            option["closes"] = json!(true);
+                        }
+                        option
+                    })
+                    .collect();
                 json!({"header": q.header, "question": q.question, "options": options, "multi": q.multi, "other": true, "secret": q.secret})
             })
             .collect();
@@ -342,6 +357,9 @@ pub(crate) fn pick(spec: &SelectSpec) -> SelectOutcome {
             let mut option = json!({"label": name, "description": choice.description.as_deref().map(plain).unwrap_or_default()});
             if plain(&choice.label).ends_with(theme::glyph::CHECK) {
                 option["current"] = json!(true);
+            }
+            if choice.closes {
+                option["closes"] = json!(true);
             }
             if let Some(input) = &choice.input {
                 option["input"] = json!({"placeholder": input.placeholder, "secret": input.secret});

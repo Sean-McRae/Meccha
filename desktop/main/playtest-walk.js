@@ -6,11 +6,71 @@
 // and closing in the middle.
 
 const fs = require('node:fs');
+const net = require('node:net');
 const path = require('node:path');
 
 const chat = require('./chat.js');
 
-async function walk({ js, call, get, until, shot, check, wait, project, model }) {
+/** Every way to begin a message is told to the program once, and none of the words. */
+async function begins({ js, call, check, wait, model }) {
+  const told = [];
+  const { write } = net.Socket.prototype;
+  net.Socket.prototype.write = function (chunk, ...rest) {
+    if (typeof chunk === 'string' && chunk.includes('"typing"')) told.push(chunk);
+    return write.call(this, chunk, ...rest);
+  };
+  const since = async (act) => {
+    const from = told.length;
+    await act();
+    await wait(1500);
+    return told.length - from;
+  };
+  const letters = (text) => js(`(() => { document.getElementById('input').focus(); return document.execCommand('insertText', false, ${JSON.stringify(text)}); })()`);
+  const empty = () => js(`(() => { const i = document.getElementById('input'); i.focus(); i.select(); document.execCommand('delete'); for (const b of [...document.querySelectorAll('.composer-box .file-remove')]) b.click(); return 1; })()`);
+  const transfer = (type, add) => js(`(() => { const data = new DataTransfer(); ${add}; const on = document.getElementById('input'); on.focus(); on.dispatchEvent(new ${type === 'paste' ? "ClipboardEvent('paste', { clipboardData" : "DragEvent('drop', { dataTransfer"}: data, bubbles: true, cancelable: true })); return 1; })()`);
+  const seen = {};
+  const ahead = { before: model.readAhead.length };
+  try {
+    await call('runAction', 'chat.new');
+    await empty();
+    await wait(1500);
+    ahead.waiting = model.readAhead.length - ahead.before;
+    seen.letters = await since(async () => { for (const c of 'abc') await letters(c); });
+    seen.again = await since(async () => { await empty(); await letters('d'); });
+    await empty();
+    const file = `data.items.add(new File(['x'.repeat(40)], 'a.png', { type: 'image/png' }))`;
+    seen.paste = await since(() => transfer('paste', file));
+    await empty();
+    seen.drop = await since(() => transfer('drop', file));
+    await empty();
+    seen.suggestion = await since(() => js(`document.querySelector('.home-starts .btn').click()`));
+    await empty();
+    // Drafts that wait in chats nobody has opened yet.
+    const ids = [];
+    for (let i = 0; i < 10; i += 1) {
+      await call('createChat');
+      ids.push(await js(`(() => { const c = window.__meccha.currentChat(); c.draft = 'Draft ${i}'; return c.id; })()`));
+    }
+    await call('runAction', 'chat.new');
+    const before = chat.running();
+    seen.draft = await since(() => call('openChat', ids[0]));
+    seen.tenDrafts = await since(() => js(`for (const id of ${JSON.stringify(ids)}) window.__meccha.openChat(id)`));
+    check('ten drafts looked through need one more program at most', chat.running() <= before + 1, [before, chat.running()]);
+    for (const id of ids) await call('removeChat', id);
+    await call('runAction', 'chat.new');
+  } finally {
+    net.Socket.prototype.write = write;
+  }
+  ahead.typed = model.readAhead.length - ahead.before - ahead.waiting;
+  // Not every program reads ahead, and none has to say when: numbers, no check.
+  console.log(`Read ahead: ${ahead.waiting} before anything is written, ${ahead.typed} in all these beginnings`);
+  const { tenDrafts, ...ways } = seen;
+  check('however a message begins, it is told once', Object.values(ways).every((n) => n === 1) && tenDrafts >= 1 && tenDrafts <= 10, seen);
+  check('and nothing of it', told.every((line) => line === '{"type":"typing"}\n'), told);
+}
+
+async function walk(t) {
+  const { js, call, get, until, shot, check, wait, project, model } = t;
   const dir = project();
   const chatId = () => get('chat.id');
   const answer = async (given, n = 0) => call('engine.answer', await chatId(), await get(`chat.asks[${n}].id`), given);
@@ -21,6 +81,7 @@ async function walk({ js, call, get, until, shot, check, wait, project, model })
   const users = () => get(`chat.messages.filter((x) => x.role === 'user').map((x) => x.text)`);
   await call('openWorkspace', dir);
   await call('setPermissionMode', 'bypassPermissions');
+  await begins(t);
 
   // Back to before a message.
   await call('createChat');
@@ -58,6 +119,48 @@ async function walk({ js, call, get, until, shot, check, wait, project, model })
   check('its page is there', (await say('/mission')) && (await get('last.ok === true')), await get('last'));
   await say('/mission clear');
   check('and it can be put away', await until('!chat.live.mission', 5000), await get('chat.live.mission'));
+
+  // What a mission may send is asked once, stands in its page, and can be taken back while it works.
+  await call('setPermissionMode', 'default');
+  await call('createChat');
+  await call('engine.send', '/mission PLAY: sending');
+  await until('chat.asks.length === 1', 30000);
+  // First whether commands may run while the person is away: no.
+  if (await get(`chat.asks[0].kind === 'question'`)) {
+    await answer({ answers: [{ labels: [await get('chat.asks[0].questions[0].options[1].label')] }] });
+    await until(`chat.asks.length === 1 && chat.asks[0].kind === 'permission'`, 30000);
+  }
+  check('a mission asks what it may send', await get(`chat.asks.length === 1 && chat.asks[0].tool === 'GoalUpdate' && /Anna/.test(chat.asks[0].warnings[0])`), await get('chat.asks'));
+  check('with a yes for all of it, and a no that lets it go on', (await js(`[...document.querySelectorAll('.ask-choice')].map((b) => b.firstChild.firstChild.textContent).join('|')`)) === 'Yes|No, ask me each time', await js(`document.querySelector('.ask').innerText`));
+  check('what will be sent is the one warning, and what the yes covers stands at the yes', await js(`document.querySelectorAll('.ask-warnings li').length === 1 && /every message there/.test(document.querySelector('[data-choice=allow] .ask-option-detail').textContent) && document.querySelector('.ask').textContent.split('every message there').length === 2`), await js(`document.querySelector('.ask').textContent`));
+  await shot('25-may-send');
+  await answer({ choice: 'allow' });
+  await until(`m.replyText().includes('SENDING-START')`);
+  check('and then says whom it may send to', await until(`chat.live.mission && (chat.live.mission.sends || []).some((s) => s.place === 'Mail' && s.recipient === 'Anna')`, 5000), await get('chat.live.mission'));
+  await call('runAction', 'mission.show');
+  await until(`document.querySelector('dialog.place [data-focus-key="sends"]')`, 3000);
+  await shot('26-may-send-page');
+  await js(`(document.querySelector('dialog.place [data-focus-key="sends"]') || document.body).click()`);
+  check('taken back at once, while the reply goes on', (await until(`chat.live.mission && !(chat.live.mission.sends || []).length`, 3000)) && !(await get('m.idle()')), await get('chat.live.mission'));
+  await js(`(document.querySelector('dialog.place') || { close() {} }).close()`);
+  await call('engine.stop');
+  await until('m.idle()', 8000);
+  await say('/mission clear');
+
+  // What goes on listening is said over the message box, also when the reply is over, and ends there.
+  const listens = `[...document.querySelectorAll('.control-line:not(.hidden)')].find((el) => /Listening to Playtest Radio/.test(el.textContent))`;
+  await call('createChat');
+  await call('engine.send', 'PLAY: listen');
+  check('listening is asked for', await until('chat.asks.length === 1', 20000), await get('last'));
+  await answer({ choice: 'allow' });
+  await until('m.idle() || chat.asks.length', 20000);
+  check('and goes on after the reply', (await until(`chat.live.listening.join() === 'Playtest Radio'`, 5000)) && (await get(`m.idle() && !!${listens}`)), await get('[chat.live.listening, chat.asks, last]'));
+  await shot('27-listening');
+  const idle = await get('m.idle()');
+  const stopped = Date.now();
+  await js(`(() => { const el = ${listens}; if (el) el.querySelector('button').click(); })()`);
+  check('its Stop ends it, without a reply that runs', idle && (await until(`!chat.live.listening.length && !${listens}`, 5000)), [idle, await get('chat.live.listening')]);
+  console.log(`Listening ended ${Date.now() - stopped} ms after Stop`);
 
   // Two helpers, each with a question of its own, answered the other way round.
   await call('setPermissionMode', 'default');

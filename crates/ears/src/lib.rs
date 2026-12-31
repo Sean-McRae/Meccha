@@ -31,7 +31,8 @@ pub mod who;
 #[cfg(windows)]
 pub mod win;
 
-pub use listening::{Brief, Heard, Line, Listening, Options, Written};
+pub use listening::{letters, Brief, Heard, Line, Listening, Options, Said, Step, Written};
+pub use meccha_watch::moments::{Moment, Side, What};
 
 use serde::{Deserialize, Serialize};
 

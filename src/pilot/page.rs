@@ -217,6 +217,24 @@ impl Render<'_> {
             && n.attr("aria-label").is_none()
     }
 
+    /// Whether two controls in it are called the same, as those of rows are.
+    fn holds_rows(&self, s: SimpIdx) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut left: Vec<SimpIdx> = self.simp.nodes[s].children.clone();
+        while let Some(c) = left.pop() {
+            let sn = &self.simp.nodes[c];
+            let n = self.tree.node(sn.original);
+            if sn.selector_index.is_some() && matches!(n.tag.as_str(), "button" | "a" | "input" | "select" | "textarea") {
+                let name = n.ax_node.as_ref().and_then(|a| a.name.as_deref()).map(squash).unwrap_or_default();
+                if !name.is_empty() && !seen.insert((n.tag.clone(), name)) {
+                    return true;
+                }
+            }
+            left.extend(sn.children.iter().copied());
+        }
+        false
+    }
+
     /// Listed for its place in a table or list, or because it scrolls, and
     /// nothing an agent would click: shown as the content it is.
     fn layout(&self, s: SimpIdx) -> bool {
@@ -228,8 +246,9 @@ impl Render<'_> {
             "row" | "cell" | "gridcell" | "table" | "grid" | "rowgroup" | "columnheader" | "rowheader" | "list" | "listitem" | "clickable" | "label"
                 | "main" | "region" | "group" | "form" | "article" | "paragraph" | "heading" | "navigation" | "search" | "toolbar" | "tablist" | "menu" | "tree"
         );
-        let handler = n.has_js_click_listener
-            || n.attr("onclick").is_some()
+        // A list that listens for its rows is their list still: their texts tell
+        // one row from the next.
+        let handler = (n.has_js_click_listener || n.attr("onclick").is_some()) && !(holder && self.holds_rows(s))
             || n.attr("tabindex").is_some_and(|t| t.trim() != "-1")
             || n.attr("contenteditable").is_some_and(|v| v != "false")
             || n.snapshot.as_ref().is_some_and(|s| s.cursor_style.as_deref() == Some("pointer"));

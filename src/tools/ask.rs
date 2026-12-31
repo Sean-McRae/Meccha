@@ -13,9 +13,11 @@
 //! install) goes through [`ask_person`], where no answer is a no.
 
 use super::{persist_state, ToolContext, ToolOutcome};
+use crate::mission::grants::{self, Allowed, ToSend};
 use crate::mission::{short_duration, PendingQuestion};
 use crate::agent::AgentEvent;
-use crate::ui::Asker;
+use crate::permissions::Decision;
+use crate::ui::{Asker, PermissionAsk, PermissionChoice};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
@@ -101,6 +103,83 @@ pub(crate) fn ask_person(ctx: &ToolContext, questions: &Value) -> Result<String,
         (answers, answered) if answered >= questions.as_array().map_or(0, Vec::len) => Ok(answers),
         _ => Err("no one answered, and that is not a yes".into()),
     }
+}
+
+/// Ask the person once, while they are there, whether this mission may send
+/// where its agent says it is going to. Only their own yes counts, for this
+/// mission, these places and these people; without one, sending is asked for
+/// or held each time as ever. Gives what the agent is told.
+pub(super) async fn may_send(ctx: &ToolContext, sends: &[ToSend]) -> String {
+    if ctx.depth > 0 {
+        return "Sending: only the main agent asks the person beforehand. Name it in your report.".into();
+    }
+    let (mut said, mut open) = (Vec::new(), Vec::new());
+    let mission = {
+        let guard = ctx.state.mission.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(mission) = guard.as_ref().filter(|m| m.is_live()) else { return "Sending: no mission runs, so nothing was asked.".into() };
+        for one in sends {
+            let (tool, call) = one.as_call();
+            if grants::may_send(mission, &ctx.session_dir, one) || ctx.permissions.users_bypass() || ctx.permissions.given_beforehand(tool, &call) {
+                said.push(format!("You may {} without asking.", one.goes()));
+            } else if let Decision::Deny(why) = ctx.permissions.check(tool, &call) {
+                said.push(format!("You may not {} now: {why}.", one.goes()));
+            } else if mission.ext.asked_each_time.contains(&(one.place.clone(), one.to.clone())) || matches!(ctx.permissions.check(tool, &call), Decision::Ask(why) if why.starts_with("ask rule")) {
+                said.push(format!("The person wants to be asked each time before you {}.", one.goes()));
+            } else {
+                open.push(one);
+            }
+        }
+        mission.created_at.clone()
+    };
+    if open.is_empty() {
+        return said.join("\n");
+    }
+    let named = open.iter().map(|one| one.goes()).collect::<Vec<_>>().join("; ");
+    let nobody = format!("Nobody was there to allow beforehand that you {named}. Go on with the work: what you send is held for the person until they say yes.");
+    if !ctx.interactive || ctx.unattended_mission() {
+        said.push(nobody);
+        return said.join("\n");
+    }
+    let input = serde_json::json!({ "sends": open });
+    asking(ctx, true);
+    let asker = Asker { call: &ctx.call, helper: None };
+    let choice = ctx.prompter.permission(PermissionAsk { asker, tool: "GoalUpdate", input: &input, reason: grants::SENDS_NOTE, while_there: true }).await;
+    asking(ctx, false);
+    let note = match &choice {
+        PermissionChoice::AllowWithNote { note, .. } | PermissionChoice::DenyWithFeedback(note) => note.trim().to_string(),
+        _ => String::new(),
+    };
+    if !note.is_empty() {
+        ctx.state.security.note_user(&note);
+        ctx.state.rules.hear(&note);
+    }
+    // The mission they were asked about, not another that runs by now.
+    let settled = |settle: &dyn Fn(&mut crate::harness::Mission, &ToSend)| {
+        let mut guard = ctx.state.mission.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(mission) = guard.as_mut().filter(|m| m.created_at == mission) {
+            open.iter().for_each(|one| settle(mission, one));
+        }
+    };
+    said.push(match choice {
+        PermissionChoice::Allow | PermissionChoice::AllowAlways | PermissionChoice::AllowWithNote { .. } => {
+            settled(&|mission, one| grants::allow(mission, &ctx.session_dir, Allowed::Sends { place: one.place.clone(), to: one.to.clone() }));
+            // They saw the address and said yes to it, as if they had typed it.
+            for one in open.iter().filter(|one| one.place.contains('.')) {
+                ctx.state.security.note_user(&format!("https://{}{}", one.place, if one.to.starts_with('/') { one.to.as_str() } else { "" }));
+            }
+            format!("The person allows it: in this mission you may {named}, without asking. Whom you send to must stand there as named; everything else is still asked.")
+        }
+        PermissionChoice::Deny | PermissionChoice::DenyWithFeedback(_) => {
+            settled(&|mission, one| mission.ext.asked_each_time.push((one.place.clone(), one.to.clone())));
+            format!("The person wants to be asked each time before you {named}. Go on with the work; they are asked when you send.")
+        }
+        PermissionChoice::Away => nobody,
+        PermissionChoice::Interrupt => format!("The person stopped you at the question whether you may {named}. That is no yes."),
+    });
+    if !note.is_empty() {
+        said.push(format!("They said: {note}"));
+    }
+    said.join("\n")
 }
 
 /// How long a question waits for someone at the terminal.

@@ -92,6 +92,8 @@ pub mod theme;
 pub mod term_status;
 pub mod tools;
 pub mod trail;
+pub mod tried;
+pub mod in_view;
 pub mod ui;
 pub mod last_word;
 pub mod update;

@@ -20,6 +20,15 @@ const ask = (fields) => ({ id: 'a1', run: 'r', kind: 'permission', agent: null, 
 const PUSH = ask({ input: { command: 'git push --force origin fix/import-dates', description: 'Publish the fix' }, title: 'Run a command', warnings: ['Overwrites the history of a remote branch. This cannot be undone from here.'], said: 'Publish the fix', always: "Yes, and don't ask again for this exact command" });
 const EDIT = ask({ id: 'a2', at: now + 1, tool: 'Edit', title: 'Change src/dates.ts', input: { file_path: `${ATLAS}\\src\\dates.ts`, old_string: 'export function parseDate(text: string) {\n  return new Date(text);\n}', new_string: 'const PLAIN = /^(\\d{4})-(\\d{2})-(\\d{2})$/;\n\nexport function parseDate(text: string) {\n  const plain = PLAIN.exec(text);\n  if (plain) return new Date(+plain[1], +plain[2] - 1, +plain[3]);\n  return new Date(text);\n}' }, always: "Yes, and don't ask again for edits in this folder" });
 const LONG = ask({ id: 'a3', title: 'Run a script', tool: 'Bash', input: { command: `for f in $(ls backups); do\n${Array.from({ length: 40 }, (_, i) => `  check --row ${i + 1} "$f" || exit ${i + 1}`).join('\n')}\ndone` }, always: "Yes, and don't ask again for this exact command" });
+const SENDS = ask({ id: 'a7', tool: 'GoalUpdate', title: 'Let this mission send without asking you each time?', input: { sends: [{ place: 'Mail', recipient: 'Anna', what: 'the weekly report' }, { place: 'blog.example', recipient: '', what: 'the news of the week' }] }, warnings: ['Sends to Anna in Mail: “the weekly report”', 'Sends or publishes something on blog.example: “the news of the week”', 'Yes counts for every message there until this mission ends; other people and places, paying, deleting and sharing are still asked'], reason: 'yes counts for every message there until this mission ends; other people and places, paying, deleting and sharing are still asked', allow: 'Yes', deny: 'No, ask me each time' });
+// The other reasons there are to ask, and more than one of them at once.
+const ASKS = {
+  rule: ask({ input: { command: 'npm publish' }, warnings: ['Publishes a package', 'Your rule Bash(npm publish:*) asks every time'], reason: 'ask rule `Bash(npm publish:*)`', always: null }),
+  outside: ask({ tool: 'Write', title: 'Create notes.txt', input: { file_path: 'C:\\Users\\Robin\\notes.txt', content: 'Tides at six.\n' }, warnings: ['Write outside the folder: C:\\Users\\Robin\\notes.txt'], reason: 'write outside the working directory: C:\\Users\\Robin\\notes.txt', always: 'Yes, allow all edits this session' }),
+  many: ask({ input: { command: 'node get.js && git push', description: 'Load the tides and publish them' }, warnings: ['Pushes to a remote repository', 'Runs outside the sandbox: it can change any file and use the network', 'Goes on running after Meccha exits', 'Get.js came from tides.example in this session and has not run before'], reason: 'get.js came from tides.example in this session and has not run before', always: null }),
+  works: ask({ tool: 'Browser', title: 'Use the browser · mail.example', input: { action: 'click', index: 4, '@page': { sites: ['mail.example'], acts: ['sends or publishes something'], alone: true, names: { 4: 'Send' }, sends: [{ place: 'mail.example', to: 'Anna', what: 'Lunch at one?' }] } }, warnings: ['Sends to Anna on mail.example: “Lunch at one?”', 'A lasting yes is for working there: sending is asked for by itself'], reason: 'Browser requires approval', always: 'Yes, and let Meccha work on mail.example in this chat' }),
+  plain: ask({ input: { command: 'npm test', description: 'Run the tests' }, reason: 'Bash requires approval', always: "Yes, and don't ask again for `npm test` commands" }),
+};
 const PLAN = ask({ id: 'a4', kind: 'plan', tool: 'ExitPlanMode', title: 'Start on this plan?', text: '## Read dates the same way everywhere\n\n1. Read plain dates as local time in `src/dates.ts`.\n2. Add a test that runs in three time zones.\n3. Find bookings that were imported a day early and list them, without changing them.\n\n**Not part of this:** the export, which already writes full timestamps.', always: 'Yes, and accept edits as you go' });
 const ONE = ask({ id: 'a5', kind: 'question', tool: 'AskUserQuestion', title: '', questions: [{ header: 'Old rows', question: 'What should happen to the 581 bookings that were imported a day early?', multi: false, options: [{ label: 'Correct them', description: 'Moves each one by a day and keeps a list of what changed.' }, { label: 'Only list them', description: 'Writes a file you can check first.' }, { label: 'Leave them', description: '' }] }] });
 const MANY = ask({ id: 'a6', kind: 'question', tool: 'AskUserQuestion', title: '', questions: [
@@ -112,6 +121,21 @@ module.exports = [
     await must(s, '!document.querySelector(".ask").matches(".answering, .hidden") && document.activeElement.matches("[data-choice=allow]")', 'A letter should only choose the row');
   }),
   ...each('live-ask-edit', withChat(fixedDates), async (s) => { await give(s, { asks: [EDIT] }); await s.wait(300); await s.shot(); }),
+  ...each('live-ask-sends', withChat(fixedDates), async (s) => { await give(s, { asks: [SENDS], live: live() }); await s.wait(300); await s.shot(); }),
+  ...each('live-ask-reasons', withChat(fixedDates), async (s) => {
+    for (const [name, one] of Object.entries(ASKS)) {
+      await give(s, { asks: [], live: live() });
+      await give(s, { asks: [{ ...one, id: name }], live: live() });
+      await s.wait(300);
+      await s.shot(name);
+      if (await s.js('document.querySelector(".ask").matches(".more")')) {
+        await must(s, 'getComputedStyle(document.querySelector(".ask-more")).visibility === "visible"', 'What goes on below should say so');
+        await s.js('for (const el of document.querySelectorAll(".ask, .ask-body")) el.scrollTop = 1e5');
+        await s.wait(200);
+        await must(s, 'getComputedStyle(document.querySelector(".ask-more")).visibility === "hidden"', 'At the end nothing goes on');
+      }
+    }
+  }),
   ...each('live-ask-plan', withChat(fixedDates), async (s) => { await give(s, { asks: [PLAN] }); await s.wait(300); await s.shot(); }),
   ...each('live-question', withChat(fixedDates), async (s) => { await give(s, { asks: [ONE] }); await s.wait(300); await s.shot(); }),
   {
@@ -244,6 +268,51 @@ module.exports = [
     await s.wait(300);
     await must(s, 'document.getElementById("input").value === "/mission " && document.activeElement.id === "input"', 'Enter should put the command in the message box');
   }),
+  {
+    // The server reads for a while before the first word, and again after a step.
+    name: 'live-reading',
+    state: withChat(fixedDates),
+    sessions,
+    script: [
+      { lines: [{ type: 'reading', read: null, of: null }] }, { wait: 700 },
+      { lines: [{ type: 'reading', read: 3000, of: 15600 }] }, { wait: 300 },
+      { lines: [{ type: 'reading', read: 12000, of: 15600 }] }, { wait: 1500 },
+      { tools: [{ name: 'Read', input: { file_path: 'src/dates.ts' }, result: '1\tx', ms: 100 }] },
+      { lines: [{ type: 'reading', read: 800, of: 2000 }] }, { wait: 60000 },
+    ],
+    async run(s) {
+      const words = '[...document.querySelectorAll(".reply-foot.working .work-words")].at(-1)?.textContent';
+      await s.wait(400);
+      await s.js('window.__meccha.engine.send("Which release should we take?")');
+      await s.waitFor(`${words} === 'Reading your question'`, 5000);
+      await s.js('window.fox = document.querySelector(".reply-foot.working .work-mark").firstElementChild; 1');
+      await s.waitFor(`${words} === 'The model is reading, 76 % done'`, 5000);
+      await must(s, 'window.fox && window.fox === document.querySelector(".reply-foot.working .work-mark").firstElementChild', 'The fox should go on as it was');
+      await s.shot('1-question');
+      await s.waitFor(`${words} === 'The model is reading, 40 % done'`, 5000);
+      await s.shot('2-after-a-step');
+    },
+  },
+  {
+    // A look before the work: what it is about, and how far it is.
+    name: 'live-lookup',
+    state: withChat(fixedDates),
+    sessions,
+    script: [{ tools: [{ id: 'look', name: 'LookUp', input: { personal: false, own: [], hard: false, look: [{ for: 'the newest release of the runtime' }, { for: 'its known faults' }] }, ms: 60000, tail: ['Searched for runtime latest release', 'Read example.com/blog/release', 'Opening example.com/changelog'] }] }],
+    async run(s) {
+      await s.wait(400);
+      await s.js('window.__meccha.engine.send("Which release should we take?")');
+      await s.waitFor('document.querySelector(".work-tail.in-words:not([hidden])")?.textContent.includes("Opening example.com")', 5000);
+      await must(s, 'document.querySelector(".work.live").textContent.includes("Looking up")', 'It should say that it looks something up');
+      await s.wait(300);
+      await s.shot('1-closed');
+      await s.js('document.querySelector(".work.live button[aria-expanded]").click()');
+      await s.js('document.querySelector(".work.live .work-step-main").click()');
+      await s.wait(400);
+      await must(s, 'document.querySelector(".work.live .work-step-detail")?.textContent.includes("Opening example.com")', 'Opened, it should say the same');
+      await s.shot('2-open');
+    },
+  },
   {
     // The whole way: asked, answered with one key, something put in meanwhile, and a message for later.
     name: 'live-steer',

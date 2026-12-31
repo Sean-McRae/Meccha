@@ -337,6 +337,10 @@ pub async fn on_select_dropdown_option(ctx: &ActionCtx, node: &EnhancedNode, tex
 
 async fn select_inner(s: &CdpSession, oid: &str, node: &EnhancedNode, idx: i64, text: &str) -> BuResult<StrDict> {
     let backend = node.backend_node_id.to_string();
+    // An entry of a menu is pressed; one of a list is only chosen.
+    if node.tag != "select" {
+        crate::input::press::named(&s.cdp, text).map_err(BuError::exception)?;
+    }
     let mut result = as_dict(s.call_value(oid, js::SELECT_OPTION, &[json!(text)]).await?)?;
     if !result.get("success").is_some_and(truthy) {
         let available = result.get("availableOptions").and_then(Value::as_array).cloned().unwrap_or_default();

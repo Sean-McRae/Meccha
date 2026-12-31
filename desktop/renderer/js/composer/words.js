@@ -1,6 +1,8 @@
 // What the message box works out from text alone: "@" completion, kinds of
 // files, limits, greetings. No DOM here, so it is tested with node.
 
+import { isKnownTime } from '../chat-list.js';
+
 export const MAX_FILES = 20;
 
 // An invisible mark that reads left to right. In a line of Arabic or Hebrew
@@ -169,20 +171,6 @@ export function startingPoints({ path = '', home = '', git = null } = {}) {
     { icon: 'wand-sparkles', label: 'Build something new', text: 'Build this in this folder, and try it out yourself until it works well: ' },
     GOAL,
   ];
-}
-
-/** "just now", "3 min", "5 h", "Yesterday", "12 Mar" */
-export function ago(time, now = Date.now()) {
-  const s = Math.max(0, (now - time) / 1000);
-  if (s < 60) return 'just now';
-  if (s < 3600) return `${Math.floor(s / 60)} min`;
-  const then = new Date(time);
-  const midnight = new Date(now).setHours(0, 0, 0, 0);
-  if (time >= midnight) return `${Math.floor(s / 3600)} h`;
-  if (time >= midnight - 864e5) return 'Yesterday';
-  if (time >= midnight - 6 * 864e5) return then.toLocaleDateString(undefined, { weekday: 'long' });
-  const sameYear = then.getFullYear() === new Date(now).getFullYear();
-  return then.toLocaleDateString(undefined, { day: 'numeric', month: 'short', ...(sameYear ? {} : { year: 'numeric' }) });
 }
 
 /** 0:07, 12:40, 1:02:03 */

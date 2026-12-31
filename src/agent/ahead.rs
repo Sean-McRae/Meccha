@@ -243,13 +243,13 @@ impl Agent {
         let held = tx.is_some().then_some(held);
         let log = self.history_log().filter(|_| self.unsaved.is_none());
         let since_yes = if self.supervised() { crate::daemon::held::again::since_a_yes(&self.messages) } else { Vec::new() };
-        let hands = self.hands(held.clone(), Hands { log, over: shown, tx: tx.clone(), steps: Default::default(), written: Default::default(), since_yes });
+        let hands = self.hands(held.clone(), Some(Hands { log, over: shown, tx: tx.clone(), steps: Default::default(), written: Default::default(), since_yes }));
         let work: BoxFuture<'static, Done> = Box::pin(async move { hands.run_ahead(&held, &offered, calls).await });
         Ahead { work, done: None, events, over, tx: tx.clone() }
     }
 
     /// This agent's handles, without its conversation.
-    fn hands(&self, event_tx: Option<UnboundedSender<AgentEvent>>, hands: Hands) -> Agent {
+    pub(super) fn hands(&self, event_tx: Option<UnboundedSender<AgentEvent>>, hands: Option<Hands>) -> Agent {
         Agent {
             runtime: self.runtime.clone(),
             state: self.state.clone(),
@@ -283,7 +283,7 @@ impl Agent {
             readings: self.readings.clone(),
             finished_results: self.finished_results.clone(),
             begun: self.begun.clone(),
-            hands: Some(hands),
+            hands,
             room: self.room.clone(),
             shown: self.shown.clone(),
             outputs_go_soon: false,

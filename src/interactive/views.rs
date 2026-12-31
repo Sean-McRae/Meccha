@@ -859,7 +859,12 @@ pub(crate) fn pick_with(
     current: Option<usize>,
     color: bool,
 ) -> Picked {
-    pick_full(title, question, rows, &[], current, color)
+    pick_full(title, question, rows, &[], current, None, color)
+}
+
+/// `pick_with` whose last row leaves everything as it is.
+pub(crate) fn pick_or_leave(title: &str, question: &str, rows: &[(String, String)], color: bool) -> Picked {
+    pick_full(title, Some(question), rows, &[], None, rows.len().checked_sub(1), color)
 }
 
 /// `pick_with` for a page one opens to look around in: a program gets the
@@ -868,13 +873,15 @@ pub(crate) fn browse(title: &str, question: Option<&str>, rows: &[(String, Strin
     if live::on() { Picked::Unavailable } else { pick_with(title, question, rows, current, color) }
 }
 
-/// `pick` with a styled sample after each label (`samples[i]`, when set).
+/// `pick` with a styled sample after each label (`samples[i]`, when set);
+/// `closes` is the row that leaves everything as it is.
 pub(crate) fn pick_full(
     title: &str,
     question: Option<&str>,
     rows: &[(String, String)],
     samples: &[Option<String>],
     current: Option<usize>,
+    closes: Option<usize>,
     color: bool,
 ) -> Picked {
     let Some(mut dialog) = crate::select::Dialog::open(color) else {
@@ -898,7 +905,8 @@ pub(crate) fn pick_full(
             };
             // Samples line up in one column after the longest label.
             let pad = sample_col.saturating_sub(theme::str_width(&label));
-            let choice = crate::select::Choice::new(label).describe(description.clone());
+            let mut choice = crate::select::Choice::new(label).describe(description.clone());
+            choice.closes = closes == Some(index);
             match samples.get(index).cloned().flatten() {
                 Some(sample) => choice.sample(format!("{}{sample}", " ".repeat(pad))),
                 None => choice,

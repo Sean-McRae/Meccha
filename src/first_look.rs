@@ -24,12 +24,19 @@
 //!   once it takes a first step: talk takes none ([`Looking::under_way`]).
 //! - No search says anything of the person's: each query is held against
 //!   their words and files before it goes out ([`crate::discreet`]).
+//! - Where a server does one thing at a time, a question of ours would make
+//!   the person wait for their answer. There nothing is asked beside the work:
+//!   the agent itself says what its request rests on, as its first step
+//!   ([`TOOL`]), and sees what was found before its next one. The look asks
+//!   the model nothing then: it fetches side by side, picks the passages by
+//!   their words, and which pictures are the real thing and what sets the best
+//!   apart is for the agent to judge.
 //! - Setting `lookFirst: false` turns it off.
 
 use crate::agent::AgentEvent;
 use crate::originals::{self, Shown};
 use crate::models::{CallOptions, Effort};
-use crate::provider::{Block, ChatRequest, Delta, Message};
+use crate::provider::{Block, ChatRequest, Delta, Message, ToolDef};
 use crate::tools::{ToolContext, ToolOutcome};
 use futures_util::future::{join_all, BoxFuture};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -49,6 +56,9 @@ const START: Duration = if cfg!(test) { Duration::from_millis(700) } else { Dura
 const ASK_TIME: Duration = Duration::from_secs(120);
 /// From the start of the look, how long work that is ahead of it is held.
 const HOLD: Duration = Duration::from_secs(120);
+/// How long the slower of the sources are waited for once each thing asked
+/// for has something to show. They follow with the next step.
+const LATE: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(5) };
 /// For everything after the question. Nobody waits for it.
 const LOOK_TIME: Duration = Duration::from_secs(300);
 /// For a search after [`CRAFT`]; the names stand without it.
@@ -348,15 +358,30 @@ fn briefly(ctx: &ToolContext, model: &str) -> CallOptions {
 /// its connection is asked once more, with more room and all the thinking
 /// it wants. `heard` gets the answer so far each time a piece of it closes.
 pub(crate) async fn answered(ctx: &ToolContext, request: ChatRequest, heard: Option<&UnboundedSender<String>>) -> Option<String> {
-    asked(ctx, request, heard).await.ok().flatten()
+    let options = briefly(ctx, &request.model);
+    asked(ctx, request, options, heard).await.ok().flatten()
+}
+
+/// [`answered`] for a question that takes no thought. Where the work stands
+/// still for it, it gets none.
+pub(crate) async fn sorted(ctx: &ToolContext, request: ChatRequest) -> Option<String> {
+    let mut options = briefly(ctx, &request.model);
+    if !ctx.runtime.provider.at_once(&request.model) {
+        let off = ctx.runtime.provider.profile(&request.model).profile.effort.patch(Effort::Off).is_some();
+        options = CallOptions { no_thought: true, effort: if off { Some(Effort::Off) } else { options.effort }, ..options };
+    }
+    asked(ctx, request, options, None).await.ok().flatten()
 }
 
 /// [`answered`], and whether the server answered at all: `Err` where it did
-/// not, which the work's own call says better.
-async fn asked(ctx: &ToolContext, mut request: ChatRequest, heard: Option<&UnboundedSender<String>>) -> Result<Option<String>, ()> {
+/// not, which the work's own call says better. Where a server does one thing
+/// at a time it goes out when the work needs nothing of the model, and is
+/// dropped and asked anew when it does.
+async fn asked(ctx: &ToolContext, mut request: ChatRequest, mut options: CallOptions, heard: Option<&UnboundedSender<String>>) -> Result<Option<String>, ()> {
     let mut last = Err(());
     let until = Instant::now() + ASK_TIME;
-    let mut options = briefly(ctx, &request.model);
+    let provider = &ctx.runtime.provider;
+    let in_line = !provider.at_once(&request.model);
     for _ in 0..2 {
         let text = Mutex::new(String::new());
         let on_delta = |delta: Delta| {
@@ -369,7 +394,18 @@ async fn asked(ctx: &ToolContext, mut request: ChatRequest, heard: Option<&Unbou
             }
         };
         let on_retry = |_: crate::provider::RetryStatus| text.lock().unwrap().clear();
-        let reply = ctx.runtime.provider.stream_with_options(&request, options, &on_delta, &on_retry);
+        let reply = async {
+            loop {
+                if in_line {
+                    provider.reach.free().await;
+                }
+                text.lock().unwrap().clear();
+                tokio::select! {
+                    reply = provider.stream_with_options(&request, options, &on_delta, &on_retry) => return reply,
+                    _ = provider.reach.needed(), if in_line => {}
+                }
+            }
+        };
         let Ok(reply) = tokio::time::timeout_at(until, reply).await else { return last };
         last = if reply.is_ok() { Ok(None) } else { Err(()) };
         if let Ok(reply) = reply {
@@ -515,12 +551,16 @@ fn telling_words(name: &str) -> Vec<String> {
 /// The first results of a search, without what a search engine says about
 /// itself: title and address, and up to `most` characters of each text.
 fn results(output: &str, count: usize, most: usize) -> String {
+    entries(output, count, most).join("\n")
+}
+
+fn entries(output: &str, count: usize, most: usize) -> Vec<String> {
     let lines: Vec<&str> = output.lines().collect();
     pages(output).into_iter().take(count).map(|(title, url)| {
         let at = lines.iter().position(|l| l.trim() == url).unwrap_or(0);
         let text = lines.get(at + 1).map(|l| l.trim()).filter(|l| most > 0 && !l.is_empty() && !l.starts_with("via ")).map(|l| format!("\n  {}", clip(l, most).replace('\n', " "))).unwrap_or_default();
         format!("- {title}: {url}{text}")
-    }).collect::<Vec<_>>().join("\n")
+    }).collect()
 }
 
 /// What a page says, without its address book and table of contents.
@@ -533,28 +573,310 @@ fn said_there(output: &str) -> String {
     body.lines().filter(|l| !(l.starts_with("[chars ") && l.ends_with(']'))).collect::<Vec<_>>().join("\n").trim().to_string()
 }
 
+/// The words of a page without where its links lead, and a line of links only
+/// once: such lists are mostly addresses, and those would count as words.
+fn plain(text: &str) -> String {
+    static LINK: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let link = LINK.get_or_init(|| regex::Regex::new(r"!?\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\([^()\s]*(?:\([^()\s]*\)[^()\s]*)*\)").unwrap());
+    let mut seen = std::collections::HashSet::new();
+    text.lines().filter_map(|line| {
+        let words = link.replace_all(line, "$1");
+        let same = matches!(words, std::borrow::Cow::Borrowed(_));
+        (same || seen.insert(words.trim().to_string())).then(|| words.into_owned())
+    }).collect::<Vec<_>>().join("\n")
+}
+
+/// What of a page answers `wanted`, in `room` characters: how it begins, which
+/// says what it is, and the parts that say the most of it, in their order.
+fn passages(text: &str, wanted: &str, room: usize) -> String {
+    use crate::research::chunks;
+    let text = plain(text);
+    if text.chars().count() <= room {
+        return text.trim().to_string();
+    }
+    let all = chunks::chunk_text(&text, &chunks::headings_from_markdown(&text), 500);
+    let Some((begins, rest)) = all.split_first() else { return clip(&text, room) };
+    let lead = clip(begins.text.trim(), room / 5);
+    let best = chunks::best_chunks(rest, wanted, room.saturating_sub(lead.chars().count()));
+    if best.is_empty() {
+        return clip(&text, room);
+    }
+    let mut out = lead;
+    let mut end = begins.end;
+    for part in &best {
+        out.push_str(if part.start > end + 2 { "\n[…]\n" } else { "\n\n" });
+        if let Some(heading) = part.heading.as_deref().filter(|h| part.start > end + 2 && !part.text.contains(*h)) {
+            out.push_str(&format!("({heading}) "));
+        }
+        out.push_str(part.text.trim());
+        end = part.end;
+    }
+    clip(&out, room + 200)
+}
+
+/// How many pages are opened side by side, and of how many it is told.
+const OPENED: usize = 5;
+const READ: usize = 3;
+
+/// The words of a search that name something: written with a capital, a digit
+/// or a point within. A page without them is about something else, however
+/// many of the common words it has.
+fn names_in(search: &str) -> Vec<String> {
+    let names = |word: &&str| word.chars().any(|c| c.is_uppercase() || c.is_numeric()) || word.trim_matches('.').contains('.');
+    crate::research::rank::content_terms(&search.split_whitespace().filter(names).collect::<Vec<_>>().join(" "))
+}
+
 /// Search, open the best pages, and tell what they say; what was found and
 /// not opened is named, for the work to open when it needs it.
 async fn read_up(ctx: &ToolContext, search: &str, wanted: &str, best: &Best<'_>) {
+    use crate::research::rank::coverage;
     let found = call(ctx, "WebSearch", json!({"query": search})).await;
     if found.is_error {
         return;
     }
-    best.set(clip(&results(&found.output, 6, 300), best.room()), "", None);
-    let named = pages(&found.output);
-    let opened = join_all(named.iter().take(3).map(|(title, url)| async move {
-        let page = call(ctx, "WebFetch", json!({"url": url, "prompt": wanted})).await;
-        (!page.is_error).then(|| (title, url, said_there(&page.output))).filter(|(_, _, text)| !text.is_empty())
-    })).await;
-    let good: Vec<_> = opened.into_iter().flatten().take(2).collect();
-    if good.is_empty() {
-        return;
+    best.meanwhile(clip(&results(&found.output, 6, 300), best.room()), None);
+    let wanted = format!("{wanted} {search}");
+    let terms = crate::research::rank::content_terms(&wanted);
+    // Those about the thing itself first, else in the order of the search: a
+    // poor one is full of pages that share only the common words.
+    let names = names_in(search);
+    let about: Vec<f64> = entries(&found.output, usize::MAX, 300).iter().map(|e| coverage(&e.to_lowercase(), &names)).collect();
+    let most = about.iter().copied().fold(0.0, f64::max);
+    let mut named: Vec<_> = pages(&found.output).into_iter().zip(about).collect();
+    named.sort_by_key(|(_, about)| *about < most * 0.5);
+    let named: Vec<_> = named.into_iter().map(|(page, _)| page).collect();
+    let cache = crate::research::cache::cache_root(&ctx.cwd, &ctx.session_dir);
+    let mut opening: FuturesUnordered<_> = named.iter().take(OPENED).enumerate().map(|(at, (_, url))| {
+        let (wanted, cache) = (&wanted, &cache);
+        async move {
+            let page = call(ctx, "WebFetch", json!({"url": url, "prompt": wanted})).await;
+            if page.is_error {
+                return (at, String::new());
+            }
+            // The page as a whole, where it was kept: what was shown of it is
+            // a choice already.
+            let whole = crate::research::citations::fetched_page(&ctx.session_id, url, cache).map(|entry| entry.text).filter(|text| !text.trim().is_empty());
+            (at, crate::tools::web::without_programs(&whole.unwrap_or_else(|| said_there(&page.output))).to_string())
+        }
+    }).collect();
+    let mut read: Vec<(usize, [f64; 2], String)> = Vec::new();
+    // Each page is told as it comes: nobody waits for the slowest.
+    while let Some((at, text)) = opening.next().await {
+        if text.trim().is_empty() {
+            continue;
+        }
+        let says = passages(&text, &wanted, 3_000).to_lowercase();
+        let says = [coverage(&says, &names), coverage(&says, &terms)];
+        read.push((at, says, text));
+        read.sort_by_key(|r| r.0);
+        let most = [0, 1].map(|n| read.iter().map(|r| r.1[n]).fold(0.0, f64::max));
+        // Those that say the most of what was asked, and none that is about
+        // something else; of two that say as much, the one named earlier.
+        let mut good: Vec<&(usize, [f64; 2], String)> = read.iter().filter(|r| r.1[0] >= most[0] * 0.5 && r.1[1] >= most[1] * 0.6).collect();
+        good.sort_by(|a, b| b.1[0].total_cmp(&a.1[0]).then(b.1[1].total_cmp(&a.1[1])));
+        good.truncate(READ);
+        good.sort_by_key(|g| g.0);
+        let room = best.room() * 3 / 4 / good.len();
+        let text: Vec<String> = good.iter().map(|(at, _, text)| format!("{} ({}):\n{}", named[*at].0, named[*at].1, passages(text, &wanted, room))).collect();
+        let rest: Vec<String> = named.iter().enumerate().filter(|(at, _)| !good.iter().any(|g| g.0 == *at)).take(5).map(|(_, (title, url))| format!("- {title}: {url}")).collect();
+        let rest = if rest.is_empty() { String::new() } else { format!("\n\nFound and not shown; open those that answer what is still open:\n{}", rest.join("\n")) };
+        best.set(format!("These are passages; WebFetch shows the rest of a page.\n{}{rest}", text.join("\n\n")), "", None);
     }
-    let text: Vec<String> = good.iter().map(|(title, url, text)| format!("{title} ({url}):\n{}", clip(text, best.room() * 3 / 4 / good.len()))).collect();
-    let rest: Vec<String> = named.iter().filter(|(_, url)| !good.iter().any(|g| g.1 == url)).take(5).map(|(title, url)| format!("- {title}: {url}")).collect();
-    let rest = if rest.is_empty() { String::new() } else { format!("\n\nFound and not opened; open those that answer what is still open:\n{}", rest.join("\n")) };
-    best.set(format!("{}{rest}", text.join("\n\n")), "", None);
 }
+
+/// Enough to judge by: so many different ones that go by the name of what is
+/// looked for, from more than one place.
+const SEVERAL: usize = 8;
+/// While there are fewer, the next search is waited for, up to this long from
+/// the start of the look.
+const PICTURES: Duration = if cfg!(test) { Duration::from_secs(10) } else { Duration::from_secs(45) };
+/// Pictures on one sheet, and how many are compared to fill it.
+const ON_ONE: usize = 30;
+const COMPARED: usize = 40;
+
+/// Pictures for the agent to judge itself: the best of every search together
+/// on one sheet, each once. It is told when there are enough to judge by; what
+/// comes after that is on a sheet of its own, with nothing the agent has seen.
+async fn sheets(ctx: &ToolContext, look: &Look, nth: usize, best: Best<'_>) {
+    best.shows();
+    let words: Vec<String> = std::iter::once(&look.search).chain(&look.originals).take(if nth == 0 { 4 } else { 2 }).cloned().collect();
+    let mut searching: FuturesUnordered<_> = words.into_iter().map(|w| async move { let got = call(ctx, "WebSearch", json!({"query": w, "pictures": true})).await; (w, got) }).collect();
+    let into = crate::tools::pictures::folder(ctx, &format!("all {}", look.search)).unwrap_or_else(|_| ctx.session_dir.clone());
+    let (at, asked) = (ctx.clone(), look.search.clone());
+    let mut found: Vec<Brought> = aside(move || originals::offer(&at, &asked, None)).await.iter().map(|kept| Brought::of(&look.search, kept)).collect();
+    let mut new = !found.is_empty();
+    // What the agent has seen, and what is ready for it.
+    let (mut seen, mut ready): (Vec<Shown>, Vec<Shown>) = (Vec::new(), Vec::new());
+    let mut waited = false;
+    loop {
+        if !std::mem::take(&mut new) {
+            tokio::select! {
+                got = searching.next() => match got {
+                    Some((_, got)) if got.is_error => continue,
+                    Some((words, got)) => found.push(Brought::of(&words, &got)),
+                    None => return,
+                },
+                _ = tokio::time::sleep_until(best.board.began + PICTURES), if !waited => {
+                    waited = true;
+                    if !ready.is_empty() {
+                        best.is_enough();
+                    }
+                    continue;
+                }
+            }
+        }
+        if best.was_told() {
+            seen.append(&mut ready);
+        }
+        let (all, had, search, to) = (found.clone(), seen.clone(), look.search.clone(), into.clone());
+        let Some(sheet) = aside(move || together(&all, &had, &search, &to)).await else {
+            // No pictures yet, or anywhere: what the pages say is something.
+            if let Some(one) = found.first().filter(|_| seen.is_empty()) {
+                best.meanwhile(clip(&results(&one.said, 5, 300), best.room()), None);
+            }
+            continue;
+        };
+        // It took what was there while this was put together: not twice.
+        if best.was_told() && !ready.is_empty() {
+            new = true;
+            continue;
+        }
+        ready = sheet.pictures;
+        let mut pages: Vec<String> = Vec::new();
+        for page in found.iter().flat_map(|f| entries(&f.said, 2, 200)) {
+            if pages.len() < 4 && !pages.iter().any(|p| p.lines().next() == page.lines().next()) {
+                pages.push(page);
+            }
+        }
+        let pages = pages.join("\n");
+        let text = format!("{}\n\n{pages}", clip(&sheet.text, best.room() * 3 / 4));
+        if waited || sheet.enough || !seen.is_empty() {
+            best.set(text, "", sheet.image);
+        } else {
+            best.meanwhile(text, sheet.image);
+        }
+    }
+}
+
+/// What one search for pictures brought.
+#[derive(Clone)]
+struct Brought {
+    search: String,
+    said: String,
+    pictures: Vec<Shown>,
+    /// The pages it named: title and address.
+    pages: Vec<(String, String)>,
+}
+
+impl Brought {
+    fn of(search: &str, found: &ToolOutcome) -> Brought {
+        Brought { search: search.to_string(), said: found.output.clone(), pictures: shown(&found.output), pages: pages(&found.output) }
+    }
+}
+
+struct Sheet {
+    pictures: Vec<Shown>,
+    text: String,
+    image: Option<Block>,
+    enough: bool,
+}
+
+/// The best of all that was found and was not seen yet, on one sheet. First
+/// those that go by the name of what is looked for, or stand on a page that
+/// does; and the more of one page are in, the better the next has to be.
+fn together(found: &[Brought], seen: &[Shown], search: &str, into: &Path) -> Option<Sheet> {
+    use crate::research::rank::{content_terms, coverage, plain};
+    // What speaks for a picture. IT: it goes by the name itself, or is one of
+    // a series that does, where this kind of thing is shown. LIKELY: only its
+    // page has the name. 1: the name without the kind, as other works of the
+    // same maker have it. 0: nothing.
+    const IT: u8 = 3;
+    const LIKELY: u8 = 2;
+    let names: Vec<String> = names_in(search).iter().map(|n| plain(n)).collect();
+    let terms = content_terms(&plain(search));
+    let kind: Vec<String> = terms.iter().filter(|t| !names.contains(t)).cloned().collect();
+    let says = |text: &str| (coverage(text, &names) + coverage(text, &terms)) / 2.0;
+    let by = if names.is_empty() { &terms } else { &names };
+    // Whether a text is about what a search asked for. A number in a name
+    // tells the one meant from its kin.
+    let about = |text: &str, by: &[String]| coverage(text, by) >= 0.5 && by.iter().filter(|n| n.chars().any(char::is_numeric)).all(|n| coverage(text, std::slice::from_ref(n)) > 0.0);
+    let mut all: Vec<(Shown, f64, u8)> = Vec::new();
+    for one in found {
+        let asked = content_terms(&plain(&one.search));
+        let itself: Vec<String> = one.pictures.iter().map(|s| plain(&format!("{} {}", s.about, s.path.file_stem().unwrap_or_default().to_string_lossy().replace(['-', '_'], " ")))).collect();
+        for (s, own) in one.pictures.iter().zip(&itself) {
+            if seen.contains(s) {
+                continue;
+            }
+            let title = one.pages.iter().find(|(_, url)| *url == s.page).map_or("", |(title, _)| title.as_str());
+            let page = plain(&format!("{title} {}", crate::research::backends::percent_decode(&s.page)));
+            let text = format!("{own} {page}");
+            // Those made alike for the same page: whoever collects a kind of
+            // thing shows several, and may name only some of them in full.
+            let near = |x: f64, y: f64| (x - y).abs() <= 0.02 * x;
+            let kin: Vec<&String> = one.pictures.iter().zip(&itself).filter(|(b, _)| b.page == s.page && (near(s.size.0, b.size.0) || near(s.size.1, b.size.1))).map(|(_, own)| own).collect();
+            let named = about(own, by) || kin.len() >= 4 && kin.iter().filter(|k| about(k, by)).count() >= 2;
+            let grade = match (coverage(&text, &kind) > 0.0, named) {
+                _ if !about(&text, by) && !about(&text, &asked) => 0,
+                (true, true) => IT,
+                (true, false) if coverage(own, &terms) > 0.0 || kin.len() >= 4 => LIKELY,
+                (false, true) => 1,
+                _ => 0,
+            };
+            all.push((s.clone(), f64::from(grade) + says(own) + says(&page) * 0.8, grade));
+        }
+    }
+    let mut picked: Vec<(Shown, u8)> = Vec::new();
+    let mut of_page: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    while picked.len() < COMPARED {
+        let worth = |a: &(Shown, f64, u8)| a.1 - of_page.get(&a.0.page).copied().unwrap_or(0) as f64 * 0.04;
+        // Of two worth the same the one found first.
+        let Some(at) = (0..all.len()).reduce(|a, b| if worth(&all[b]) > worth(&all[a]) { b } else { a }) else { break };
+        let (one, _, grade) = all.remove(at);
+        *of_page.entry(one.page.clone()).or_default() += 1;
+        picked.push((one, grade));
+    }
+    // Each once, also of what was seen: of one that was framed, cropped or
+    // made smaller, the copy that shows the most.
+    let stands = meccha_compare::originals(&seen.iter().chain(picked.iter().map(|p| &p.0)).map(|s| s.path.clone()).collect::<Vec<_>>());
+    let mut had: std::collections::HashSet<usize> = stands.iter().take(seen.len()).copied().collect();
+    let mut new: Vec<(Shown, u8)> = stands.iter().skip(seen.len()).filter(|at| had.insert(**at)).filter_map(|at| picked.get(at.checked_sub(seen.len())?).cloned()).collect();
+    let called = new.iter().filter(|p| p.1 == IT).count();
+    // With enough that may be it, none that nothing speaks for.
+    if new.iter().filter(|p| p.1 >= LIKELY).count() + seen.len() >= SEVERAL {
+        new.retain(|p| p.1 > 0);
+    }
+    new.sort_by_key(|p| std::cmp::Reverse(p.1));
+    new.truncate(ON_ONE);
+    let places: std::collections::HashSet<String> = new.iter().filter(|p| p.1 == IT).map(|p| crate::research::host_of(&p.0.page)).collect();
+    let enough = called >= SEVERAL && places.len() >= 2;
+    // One that cannot be opened again has no place on the sheet.
+    let (pictures, opened): (Vec<Shown>, Vec<image::RgbaImage>) = new.into_iter().filter_map(|(s, _)| { let img = image::load_from_memory(&std::fs::read(&s.path).ok()?).ok()?.to_rgba8(); Some((s, img)) }).unzip();
+    let png = crate::research::pictures::sheet(&opened)?;
+    let path = (1..).map(|n| into.join(format!("sheet-{n}.png"))).find(|p| !p.exists())?;
+    let dir = into.parent().unwrap_or(into);
+    let _ = std::fs::write(&path, &png);
+    let list: Vec<String> = pictures.iter().enumerate().map(|(i, s)| {
+        let file = s.path.strip_prefix(dir).unwrap_or(&s.path);
+        format!("{}. {} · {}×{}{}", i + 1, meccha_sys::path::shown(file), s.size.0, s.size.1, if s.about.is_empty() { String::new() } else { format!(" · {}", s.about.chars().take(60).collect::<String>()) })
+    }).collect();
+    let mut from: Vec<(&str, Vec<String>)> = Vec::new();
+    for (i, s) in pictures.iter().enumerate() {
+        match from.iter_mut().find(|(page, _)| *page == s.page) {
+            Some((_, at)) => at.push((i + 1).to_string()),
+            None => from.push((s.page.as_str(), vec![(i + 1).to_string()])),
+        }
+    }
+    let from: Vec<String> = from.iter().map(|(page, at)| format!("- {page}: {}", at.join(", "))).collect();
+    let text = format!("Pictures, numbered as on the sheet {}, in {}:\n{}\nThey are from:\n{}", meccha_sys::path::shown(&path), meccha_sys::path::shown(dir), list.join("\n"), from.join("\n"));
+    let image = crate::tools::paint::attach(png, meccha_sys::path::shown(&path));
+    Some(Sheet { pictures, text, image, enough })
+}
+
+/// Who tells the real ones from the rest, where nobody else is asked.
+const YOURS: &str = "Which of these are the thing itself, in its original form, is yours to see: adverts, logos, redraws, templates and things it is printed on are not. Measure the real ones together (Compare, several as reference): your work is held against them from then on. If none is here, search on with pictures for a place that keeps them all.";
+/// The same for what brings about the best, where the work is worth it.
+const APART_YOURS: &str = "Before the first draft, go through the finished work part by part, beginning with who will use it, how they open it and what they do first: what would an ordinary attempt leave out, fake or get wrong there, and what do people of the trade do instead, with which program and which ready material? Name each by the term the field uses, and look up how those are done that make the most difference.";
 
 /// The pictures a search brought, by number, without the rest of it.
 fn sights(output: &str) -> String {
@@ -708,18 +1030,22 @@ pub(crate) async fn call(ctx: &ToolContext, name: &str, mut input: Value) -> Too
     } else if ctx.state.scope.unsettled() && crate::scope::aims::may_try(name, &input) {
         return ToolOutcome::err("Not looked up: it does more than read a page.");
     }
+    let id = format!("toolu_look_{}", uuid::Uuid::new_v4().simple());
+    let tell = |event| {
+        if let Some(tx) = &ctx.event_tx {
+            let _ = tx.send(event);
+        }
+    };
+    let over = |outcome: &ToolOutcome| AgentEvent::ToolResult { tool_use_id: id.clone(), name: name.into(), output: outcome.output.clone(), is_error: outcome.is_error };
+    tell(AgentEvent::ToolStart { id: id.clone(), name: name.into(), input: input.clone() });
     #[cfg(test)]
     if let Some(answer) = tests::web(&ctx.cwd).and_then(|web| web(name, &input)) {
-        return answer.await;
-    }
-    let id = format!("toolu_look_{}", uuid::Uuid::new_v4().simple());
-    if let Some(tx) = &ctx.event_tx {
-        let _ = tx.send(AgentEvent::ToolStart { id: id.clone(), name: name.into(), input: input.clone() });
+        let outcome = answer.await;
+        tell(over(&outcome));
+        return outcome;
     }
     let outcome = crate::tools::registry::guarded_call(ctx, name, &input).await;
-    if let Some(tx) = &ctx.event_tx {
-        let _ = tx.send(AgentEvent::ToolResult { tool_use_id: id, name: name.into(), output: outcome.output.clone(), is_error: outcome.is_error });
-    }
+    tell(over(&outcome));
     if !outcome.is_error {
         ctx.state.memory.taint();
         ctx.state.security.note_untrusted(&crate::security::source_label(name, &input, ""), &outcome.output);
@@ -1047,6 +1373,9 @@ struct Part {
     /// The real thing itself is in it, if not yet sorted or measured.
     seen: bool,
     done: bool,
+    /// The agent asked to see it: every sheet of it is told with the next
+    /// step, and the work is not over before the last.
+    owed: bool,
 }
 
 /// How one method is done, kept until the work is at it.
@@ -1114,6 +1443,8 @@ struct Board {
     changed: tokio::sync::watch::Sender<()>,
     asking: tokio::sync::Semaphore,
     model: String,
+    /// Whether the model may be asked beside the work.
+    asks: bool,
     /// Characters for all there is to tell.
     whole: usize,
     /// What earlier looks found, in the order the side question lists it.
@@ -1123,6 +1454,22 @@ struct Board {
 }
 
 impl Board {
+    fn new(model: &str, asks: bool, window: usize, kept: Vec<PathBuf>, named: bool) -> Board {
+        Board {
+            state: Mutex::new(State { named, ..State::default() }),
+            changed: tokio::sync::watch::Sender::new(()),
+            asking: tokio::sync::Semaphore::new(1),
+            model: model.to_string(),
+            asks,
+            // At most a tenth of the window (four characters a token), and no
+            // more than is read before starting: three thousand tokens.
+            whole: (window * 4 / 10).clamp(3_000, 12_000),
+            kept,
+            began: Instant::now(),
+            since: SystemTime::now(),
+        }
+    }
+
     fn part(&self, rank: usize, lead: &str, later: &str) -> Best<'_> {
         let mut state = self.state.lock().unwrap();
         state.parts.push(Part { rank, lead: lead.into(), later: later.into(), ..Part::default() });
@@ -1196,6 +1543,32 @@ impl Best<'_> {
         });
     }
 
+    /// What there is should nothing else come. It is not waited for.
+    fn meanwhile(&self, text: String, image: Option<Block>) {
+        self.board.change(|s| {
+            let part = &mut s.parts[self.at];
+            part.now = Some((text, String::new(), image));
+            part.fresh = true;
+        });
+    }
+
+    /// What there is has to do.
+    fn is_enough(&self) {
+        self.board.change(|s| s.parts[self.at].seen = true);
+    }
+
+    /// It brings pictures that the agent asked to see.
+    fn shows(&self) {
+        self.board.change(|s| s.parts[self.at].owed = true);
+    }
+
+    /// The agent has what was last put here.
+    fn was_told(&self) -> bool {
+        let state = self.board.state.lock().unwrap();
+        let part = &state.parts[self.at];
+        part.told && !part.fresh
+    }
+
     /// Something to see at once, until there is better.
     fn first(&self, text: String, image: Option<Block>) {
         if self.board.state.lock().unwrap().parts[self.at].now.is_none() {
@@ -1220,6 +1593,10 @@ impl Drop for Best<'_> {
 
 /// What one look finds: text, and pictures.
 async fn look(ctx: &ToolContext, board: &Board, prompt: &str, look: Look, nth: usize, best: Best<'_>) {
+    if look.pictures && !board.asks {
+        sheets(ctx, &look, nth, best).await;
+        return;
+    }
     if look.pictures {
         let search = |words: String| {
             let best = &best;
@@ -1341,6 +1718,7 @@ fn begin<'a>(ctx: &'a ToolContext, board: &'a Board, prompt: &'a str, value: &Va
         let needed = found.iter().flat_map(|l| std::iter::once(&l.search).chain(&l.originals)).chain(&made).cloned().collect();
         own.judged(personal, listed, needed);
     }
+    let pictures = found.iter().any(|l| l.pictures);
     let wanted = value["hard"].as_bool().unwrap_or(whole && (made.is_some() || !found.is_empty()));
     for l in found {
         if begun.looks.len() == MAX_LOOKS || begun.looks.iter().any(|b| b.eq_ignore_ascii_case(&l.search)) {
@@ -1364,16 +1742,43 @@ fn begin<'a>(ctx: &'a ToolContext, board: &'a Board, prompt: &'a str, value: &Va
             work.push(Box::pin(expert(ctx, request, board, board.names())));
         }
     }
+    if whole && !board.asks {
+        let mut yours = Vec::new();
+        yours.extend(pictures.then_some(YOURS));
+        yours.extend(wanted.then_some(APART_YOURS));
+        if !yours.is_empty() {
+            board.part(MAKERS, "", "").set(yours.join("\n\n"), "", None);
+        }
+    }
+}
+
+/// What there is to look at.
+enum What {
+    /// It has to be asked; with `skills` the answer names some.
+    Ask { question: ChatRequest, skills: bool },
+    /// The agent said it.
+    Said(Value),
 }
 
 /// The whole look: what there is to see, how it is made, and what sets the
 /// best apart, each begun as soon as it is known to be wanted.
-async fn run(ctx: &ToolContext, board: &Board, prompt: &str, what: ChatRequest, method: ChatRequest, skills: bool) {
+async fn run(ctx: &ToolContext, board: &Board, prompt: &str, what: What, method: Option<ChatRequest>) {
     let (heard, mut hears) = unbounded_channel::<String>();
-    let mut begun = Begun { skills: 0, looks: Vec::new(), method: Some(method) };
+    let mut begun = Begun { skills: 0, looks: Vec::new(), method };
     let mut work: Work<'_> = FuturesUnordered::new();
-    let again = skills.then(|| what.clone());
-    let asking = asked(ctx, what, Some(&heard));
+    let again = match &what {
+        What::Ask { question, skills: true } => Some(question.clone()),
+        _ => None,
+    };
+    let asking = async {
+        match what {
+            What::Ask { question, .. } => {
+                let options = briefly(ctx, &question.model);
+                asked(ctx, question, options, Some(&heard)).await
+            }
+            What::Said(value) => Ok(Some(value.to_string())),
+        }
+    };
     tokio::pin!(asking);
     let mut named = false;
     let mut until = Instant::now();
@@ -1422,6 +1827,9 @@ pub struct Looking {
     /// Skills that are in the talk already.
     opened: Vec<String>,
     window: usize,
+    /// The agent asked for it and waits for it; whether it named anything to
+    /// look for.
+    whole: Option<bool>,
 }
 
 impl Drop for Looking {
@@ -1432,15 +1840,25 @@ impl Drop for Looking {
     }
 }
 
+/// Whether a search goes out without asking the person.
+pub fn may_search(permissions: &crate::permissions::PermissionEngine) -> bool {
+    matches!(permissions.check("WebSearch", &json!({"query": "x"})), crate::permissions::Decision::Allow)
+}
+
+/// Whether `prompt` is a request at all, not a "yes" or a command.
+pub fn asks_something(prompt: &str) -> bool {
+    use crate::polish::{skip_reason, PolishKind, Skip};
+    !matches!(skip_reason(prompt, PolishKind::Prompt), Some(Skip::Empty | Skip::Command | Skip::Reply))
+}
+
 /// Begin to look at what `prompt` rests on; `None` where there is nothing to
 /// ask about.
 pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], window: usize) -> Option<Looking> {
-    use crate::polish::{skip_reason, PolishKind, Skip};
-    if matches!(skip_reason(prompt, PolishKind::Prompt), Some(Skip::Empty | Skip::Command | Skip::Reply)) {
+    if !asks_something(prompt) {
         return None;
     }
     // Where a search would have to ask, the model asks when it needs one.
-    let web = matches!(ctx.permissions.check("WebSearch", &json!({"query": "x"})), crate::permissions::Decision::Allow);
+    let web = may_search(&ctx.permissions);
     let around = Around::of(ctx, prompt, recent);
     *ctx.state.own.lock().unwrap() = Some(own(prompt, recent, &around));
     let (mut what, method) = (asking(model, SYSTEM, prompt, &around), asking(model, CRAFT, prompt, &around));
@@ -1461,26 +1879,15 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], w
     if let Some(list) = &installed {
         what.system = format!("{}\n\n{PAIR}{list}", if web { SYSTEM } else { PAIR_ONLY }.replacen("\"hard\": false", PAIRS, 1));
     }
-    let board = Arc::new(Board {
-        state: Mutex::new(State { named: !web && installed.is_none(), ..State::default() }),
-        changed: tokio::sync::watch::Sender::new(()),
-        asking: tokio::sync::Semaphore::new(1),
-        model: model.to_string(),
-        // At most a tenth of the window (four characters a token), and no
-        // more than is read before starting: three thousand tokens.
-        whole: (window * 4 / 10).clamp(3_000, 12_000),
-        kept,
-        began: Instant::now(),
-        since: SystemTime::now(),
-    });
+    let board = Arc::new(Board::new(model, true, window, kept, !web && installed.is_none()));
     let (tx, events) = unbounded_channel();
     let mut own = ctx.clone();
     own.event_tx = Some(tx);
-    let mut looking = Looking { board, task: None, waiting: None, events, prompt: prompt.to_string(), ctx: ctx.clone(), opened: crate::compaction::skills_used(recent), window };
+    let mut looking = Looking { board, task: None, waiting: None, events, prompt: prompt.to_string(), ctx: ctx.clone(), opened: crate::compaction::skills_used(recent), window, whole: None };
     if web {
         let (shared, asked, skills) = (looking.board.clone(), prompt.to_string(), installed.is_some());
         looking.task = Some(tokio::spawn(async move {
-            run(&own, &shared, &asked, what, method, skills).await;
+            run(&own, &shared, &asked, What::Ask { question: what, skills }, Some(method)).await;
             shared.change(|s| s.over = true);
         }));
     } else {
@@ -1498,6 +1905,135 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], w
         looking.waiting = Some((own, method));
     }
     Some(looking)
+}
+
+/// The tool with which the agent says what its request rests on.
+pub const TOOL: &str = "LookUp";
+
+/// Goes with a request the agent itself decides about, as the last thing it
+/// reads: a model that feels sure does not look, unless it has just been asked
+/// whether it should.
+pub const DECIDE: &str = "<before_you_start>\nDecide first: does this rest on something out in the world that you have not opened in this session (a real thing it has to look, sound or work like, the best work of its kind, facts that may have changed, what is known or disputed)? What you remember of it is a guess that feels like knowledge. If so, or if the person says how long this may take, your first step is LookUp, before a word to them. If an installed skill is for this kind of work, open it in the same step. If all it needs is here, go straight on.\n</before_you_start>";
+
+pub fn tool_def() -> ToolDef {
+    let rests_on = SYSTEM.split_once("Look up the real thing the result will be held against:\n").and_then(|(_, rest)| rest.split_once("\n\nReply with only JSON")).map_or("", |(text, _)| text);
+    let text = |about: &str| json!({"type": "string", "description": about});
+    // The rules of the form in [`SYSTEM`], as short as they can be said: they
+    // stand in every request, and a long form is thought about at length.
+    ToolDef::new(
+        TOOL,
+        &format!("Opens the real things a request rests on before you work or answer, because what a model remembers is a guess that feels like knowledge. You name them; Meccha searches, opens the best pages and pictures side by side, and shows you what they say before your next step. Once for a request, as its first step; look further with WebSearch and WebFetch.\n\nWhat has to be looked up:\n{rests_on}"),
+        json!({
+            "type": "object",
+            "properties": {
+                "personal": {"type": "boolean", "description": "true when it is about somebody's own life or affairs: health, money, work, family, letters, anything they would not tell a stranger. Then look only for what has to be known from outside (a rule, a rate, what a term means), asked in general, as if for anybody."},
+                "own": {"type": "array", "items": {"type": "string"}, "description": "Every name of a private person or of a firm, school, doctor or office they deal with, every address, password and number of theirs in the request, the files and the conversation, as written there. Never what is known to everybody. [] when there is none."},
+                "hard": {"type": "boolean", "description": "true when an ordinary attempt would come out only passable: something made whose quality shows, or something to solve, decide or find out that takes a method."},
+                "look": {"type": "array", "description": "Usually one, at most 4; [] when there is nothing. When something is made, first the part people will look at or test hardest, not the setting it stands in; then one for each other thing they will look at just as closely. Nothing for extras nobody mentioned. Where files are shown: the exact kind of thing they are about, never names, numbers or sentences from them.", "items": {"type": "object", "required": ["for", "search"], "properties": {
+                    "for": text("What to see or learn, in a few words"),
+                    "search": text("Worded as a page that shows the thing would: its full proper name and the exact part that is meant; no words such as style, example, reference or tutorial. Nothing private: no paths, keys, names of private people or data of theirs."),
+                    "pictures": {"type": "boolean", "description": "true whenever the thing, or what will be made, is something people look at"},
+                    "originals": {"type": "array", "items": {"type": "string"}, "description": "With pictures: three short searches for places that keep many originals of exactly that part, each a different kind of place: a complete list or database, an archive or collection of the files, a wiki or gallery. For something built in space, one for the same one from all its sides, with measures. Screenshots only when what will be made is itself a scene, a page or a screen."}
+                }}},
+                "made": text("Only when something is made whose quality counts and that is not ordinary code or text: one search for how the best of this kind is made today, the whole way of working with its programs, models and materials."),
+                "time": {"type": "object", "description": "Only when the person says how long the work may take or when they need it: their own words, copied exactly, and the minutes that leaves.", "properties": {"said": {"type": "string"}, "minutes": {"type": "number"}}}
+            },
+            "required": ["personal", "own", "hard", "look"]
+        }),
+    )
+}
+
+/// The request the agent may look things up for.
+pub struct About {
+    pub model: String,
+    /// As it is worked on, and in the person's own words.
+    pub prompt: String,
+    pub typed: String,
+    /// The conversation before it.
+    pub recent: Vec<Message>,
+    pub window: usize,
+}
+
+/// The call lasts as long as the look, and says what it is at: somebody
+/// waits. What was found is told before the next step
+/// ([`Looking::opening`]), where its pictures can go along.
+pub fn tool_run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(async move {
+        let Some(about) = ctx.state.look_about.lock().unwrap().clone() else {
+            return ToolOutcome::err("Nothing can be looked up this way here: use WebSearch and WebFetch.");
+        };
+        let mut look = asked_for(ctx, &about, input.clone());
+        let (opened, still) = look.gather(|tail| {
+            if let Some(tx) = &ctx.event_tx {
+                let _ = tx.send(AgentEvent::ToolProgress { call: ctx.call.clone(), tail });
+            }
+        }).await;
+        *ctx.state.look_up.lock().unwrap() = Some(look);
+        let still = if still.is_empty() { String::new() } else { format!(" Still being looked up: {}. What that brings comes with a later step.", still.join(", ")) };
+        ToolOutcome::ok(match (looks(input).is_empty() && way(input).is_none(), opened.is_empty()) {
+            (true, _) => "Noted.".to_string(),
+            (_, true) => format!("Looked. What came of it follows.{still}"),
+            _ => format!("Opened: {}. What was found follows.{still}", opened.join(", ")),
+        })
+    })
+}
+
+/// How many of the last things a look did are shown while it goes on.
+const SHOWN: usize = 5;
+
+/// What a look does, for whoever waits: a line for each thing it is at, put
+/// right when that is done. True when there is something new to show.
+fn doing(event: &AgentEvent, lines: &mut Vec<(String, String)>) -> bool {
+    let of = |input: &Value| match (input["query"].as_str(), input["url"].as_str()) {
+        (Some(words), _) => Some(("Searching for", clip(words, 120))),
+        (_, Some(url)) => Some(("Opening", place(url))),
+        _ => None,
+    };
+    match event {
+        AgentEvent::ToolStart { id, input, .. } => {
+            let Some((at, what)) = of(input) else { return false };
+            lines.push((id.clone(), format!("{at} {what}")));
+        }
+        AgentEvent::ToolResult { tool_use_id, is_error, .. } => {
+            let Some(at) = lines.iter().position(|(id, _)| id == tool_use_id) else { return false };
+            let line = &mut lines[at].1;
+            for (now, then, not) in [("Searching for ", "Searched for ", "Found nothing for "), ("Opening ", "Read ", "Could not open ")] {
+                if let Some(what) = line.strip_prefix(now) {
+                    *line = format!("{}{what}", if *is_error { not } else { then });
+                    break;
+                }
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// A page's address as people say it.
+fn place(url: &str) -> String {
+    let bare = url.split_once("://").map_or(url, |(_, rest)| rest);
+    clip(bare.strip_prefix("www.").unwrap_or(bare).split(['?', '#']).next().unwrap_or(bare).trim_end_matches('/'), 100).replace('\n', " ")
+}
+
+/// Begin the look the agent asked for, at what it named in `value`.
+fn asked_for(ctx: &ToolContext, about: &About, value: Value) -> Looking {
+    let About { model, prompt, typed, recent, window } = about;
+    let window = *window;
+    let around = Around::of(ctx, prompt, recent);
+    *ctx.state.own.lock().unwrap() = Some(own(prompt, recent, &around));
+    let board = Arc::new(Board::new(model, false, window, Vec::new(), false));
+    let (tx, events) = unbounded_channel();
+    let mut own = ctx.clone();
+    own.event_tx = Some(tx);
+    let (shared, asked) = (board.clone(), prompt.to_string());
+    let whole = Some(!looks(&value).is_empty());
+    let task = tokio::spawn(async move {
+        run(&own, &shared, &asked, What::Said(value), None).await;
+        shared.change(|s| s.over = true);
+    });
+    let mut look = Looking { board, task: Some(task), waiting: None, events, prompt: prompt.to_string(), ctx: ctx.clone(), opened: crate::compaction::skills_used(recent), window, whole };
+    look.asked_as(typed);
+    look
 }
 
 impl Looking {
@@ -1523,6 +2059,51 @@ impl Looking {
         }
     }
 
+    /// Until there is what the agent asked for, or the person has something to
+    /// say. `show` gets the last things it is at, each time one is new; what
+    /// was opened comes back, and which searches go on.
+    async fn gather(&mut self, show: impl Fn(Vec<String>)) -> (Vec<String>, Vec<String>) {
+        let mut lines: Vec<(String, String)> = Vec::new();
+        let board = self.board.clone();
+        let ready = async {
+            board.until(State::ready).await;
+            let _ = tokio::time::timeout(LATE, board.until(|s| s.over || s.settled())).await;
+        };
+        let session = crate::input::active_session();
+        let spoken = async {
+            match &session {
+                Some(session) => session.wait_steer().await,
+                None => std::future::pending().await,
+            }
+        };
+        let late = tokio::time::sleep_until(board.began + HOLD);
+        tokio::pin!(ready, late, spoken);
+        loop {
+            tokio::select! {
+                biased;
+                Some(event) = self.events.recv() => {
+                    if doing(&event, &mut lines) {
+                        show(lines.iter().rev().take(SHOWN).rev().map(|(_, line)| line.clone()).collect());
+                    }
+                }
+                _ = &mut ready => break,
+                _ = &mut late => break,
+                _ = &mut spoken => break,
+            }
+        }
+        while let Ok(event) = self.events.try_recv() {
+            doing(&event, &mut lines);
+        }
+        let mut read: Vec<String> = Vec::new();
+        for page in lines.iter().filter_map(|(_, line)| line.strip_prefix("Read ")) {
+            if !read.iter().any(|r| r == page) {
+                read.push(page.to_string());
+            }
+        }
+        let still = lines.iter().filter_map(|(_, line)| line.strip_prefix("Searching for ").map(str::to_string)).collect();
+        (read, still)
+    }
+
     /// What to add to the message that starts the work: the first sight of
     /// the real thing, or that it is still coming. Shown as it happens.
     pub async fn opening(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> Vec<Block> {
@@ -1536,7 +2117,8 @@ impl Looking {
             }
             show(event);
         };
-        {
+        // The agent has waited already: its call lasted that long.
+        if self.whole.is_none() {
             let board = self.board.clone();
             let ready = board.until(State::ready);
             tokio::pin!(ready);
@@ -1571,6 +2153,9 @@ impl Looking {
                 out.push(again);
             }
             if settled {
+                if self.whole == Some(true) {
+                    out.insert(0, Block::Text { text: format!("{OPEN}\nNothing came of it: no search brought anything that opens. Look yourself in other words (WebSearch, Browser), or say in your answer what could not be checked.\n</first_look>") });
+                }
                 return out;
             }
             out.insert(0, Block::Text { text: format!("{OPEN}\nMeccha is finding out whether this rests on something real out in the world. If it does, that comes as a message with your next step. Until then look at what is here (the folder, the person's files, the programs, the installed skills), and settle how to do it once you have seen the real thing.\n</first_look>") });
@@ -1603,6 +2188,20 @@ impl Looking {
         if !self.board.state.lock().unwrap().told {
             let _ = tokio::time::timeout_at(self.board.began + HOLD, self.board.until(State::real)).await;
         }
+    }
+
+    /// Before the work is called done: until all pictures that the agent asked
+    /// to see are there.
+    pub async fn last(&self) {
+        let _ = tokio::time::timeout_at(self.board.began + HOLD, self.board.until(|s| s.over || !s.parts.iter().any(|p| p.owed && !p.done))).await;
+    }
+
+    /// Those of them that it has not seen.
+    pub fn owed(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> Option<Message> {
+        if !self.board.state.lock().unwrap().parts.iter().any(|p| p.owed && p.fresh && p.now.as_ref().is_some_and(|n| n.2.is_some())) {
+            return None;
+        }
+        self.news(tx, "")
     }
 
     pub fn over(&self) -> bool {
@@ -1643,8 +2242,13 @@ impl Looking {
     /// nothing was told: from the web, from this machine, and pictures.
     fn tell(&self) -> Option<(String, String, Vec<Block>)> {
         let mut state = self.board.state.lock().unwrap();
+        // Where the agent was only told what to judge, nothing was found yet.
+        let found = |p: &Part| p.rank < MAKERS && p.now.is_some();
+        if !self.board.asks && state.parts.iter().any(|p| p.rank < MAKERS) && !state.told && !state.parts.iter().any(found) {
+            return None;
+        }
         let (first, most) = (!state.told, if state.told { ALL_SHEETS } else { MAX_SHEETS });
-        let mut order: Vec<usize> = (0..state.parts.len()).filter(|i| { let p = &state.parts[*i]; p.fresh && (first || p.done) }).collect();
+        let mut order: Vec<usize> = (0..state.parts.len()).filter(|i| { let p = &state.parts[*i]; p.fresh && (first || p.done || (p.owed && p.seen)) }).collect();
         order.sort_by_key(|i| state.parts[*i].rank);
         let (mut web, mut makers, mut images) = (Vec::new(), String::new(), Vec::new());
         for i in order {
@@ -1689,6 +2293,129 @@ pub(crate) mod tests {
         std::fs::write(dir.path().join("trips.csv"), "a").unwrap();
         std::fs::create_dir(dir.path().join("old")).unwrap();
         assert!(files(dir.path()).ends_with("read: old/, trips.csv\n"));
+    }
+
+    #[test]
+    fn a_look_says_what_it_is_at_and_then_what_it_did() {
+        let mut lines = Vec::new();
+        let start = |id: &str, input: Value| AgentEvent::ToolStart { id: id.into(), name: "x".into(), input };
+        let end = |id: &str, is_error: bool| AgentEvent::ToolResult { tool_use_id: id.into(), name: "x".into(), output: String::new(), is_error };
+        assert!(doing(&start("1", json!({"query": "paper lamps", "pictures": true})), &mut lines) && doing(&start("2", json!({"url": "https://www.a.example/lamps/?q=1#x", "prompt": "p"})), &mut lines));
+        assert!(doing(&start("3", json!({"url": "https://b.example/"})), &mut lines) && !doing(&start("4", json!({"reference": "a.png"})), &mut lines));
+        assert_eq!(lines[1].1, "Opening a.example/lamps");
+        assert!(doing(&end("1", false), &mut lines) && doing(&end("2", false), &mut lines) && doing(&end("3", true), &mut lines) && !doing(&end("4", false), &mut lines));
+        assert_eq!(lines.iter().map(|l| l.1.as_str()).collect::<Vec<_>>(), ["Searched for paper lamps", "Read a.example/lamps", "Could not open b.example"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn of_a_poor_search_the_page_about_the_thing_is_told_and_no_code_of_a_page() {
+        let dir = tempfile::tempdir().unwrap();
+        set_web(dir.path(), Arc::new(|name, input| {
+            let url = input["url"].as_str().unwrap_or("").to_string();
+            let output = match name {
+                "WebSearch" => {
+                    let list = (1..=7).map(|n| format!("{n}. Release version {n}.2 of tool{n}\n   https://t{n}.example/latest\n   the latest release, its changelog\n   via x\n\n")).collect::<String>();
+                    format!("Search results for: x\n\n{list}8. Quernstone, what is new\n   https://q.example/new\n   Quernstone 9.4\n   via x\n")
+                }
+                "WebFetch" if url.contains("q.example") => format!("URL: {url}\n\nQuernstone 9.4 is the latest release. It grinds finer.\n\nPrograms written into the page:\n\n```js\nlatest.release()\n```"),
+                "WebFetch" => format!("URL: {url}\n\nThis is the latest release version of a tool with its changelog."),
+                _ => return None,
+            };
+            Some(Box::pin(async move { ToolOutcome::ok(output) }))
+        }));
+        let ctx = ctx_at(dir.path(), "http://127.0.0.1:9");
+        let board = Board::new("m", false, 200_000, Vec::new(), true);
+        let at = board.part(LOOKS, "", "");
+        read_up(&ctx, "Quernstone latest release version changelog", "the newest version of Quernstone", &at).await;
+        let told = board.state.lock().unwrap().parts[0].now.clone().unwrap().0;
+        assert!(told.contains("It grinds finer") && !told.contains("latest.release()") && !told.contains("version of a tool"), "{told}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pictures_wait_for_enough_and_what_comes_later_is_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("found");
+        // The first search brings two, the second enough with it, the third
+        // one of the same and three more. Each comes when the one before was
+        // looked at.
+        let gates: Arc<[tokio::sync::Notify; 4]> = Default::default();
+        let open = gates.clone();
+        set_web(dir.path(), Arc::new(move |name, input| {
+            assert_eq!(name, "WebSearch");
+            let (nth, seeds): (usize, &[u32]) = match input["query"].as_str().unwrap() {
+                "lamps" => (1, &[1, 2]),
+                "a lamp archive" => (2, &[3, 2, 4, 5, 6, 7, 8, 9]),
+                _ => (3, &[1, 10, 11, 12]),
+            };
+            let (at, gates) = (at.join(format!("s{nth}")), gates.clone());
+            Some(Box::pin(async move {
+                if nth > 1 {
+                    gates[nth].notified().await;
+                }
+                let mut sheet = sheet_of(&at, seeds);
+                sheet.output = sheet.output.replace("Piece", "Lamp").replace("a.example", &format!("a{nth}.example"));
+                sheet
+            }))
+        }));
+        let ctx = ctx_at(dir.path(), "http://127.0.0.1:9");
+        let board = Board::new("m", false, 200_000, Vec::new(), true);
+        let look = Look { what: "the lamp".into(), alone: String::new(), search: "lamps".into(), originals: vec!["a lamp archive".into(), "lamp wiki".into()], pictures: true, kept: 0 };
+        let best = board.part(LOOKS, "", "");
+        let now = || { let s = board.state.lock().unwrap(); let p = &s.parts[0]; (p.now.clone().map(|n| (n.0, n.2.is_some())).unwrap_or_default(), p.seen) };
+        let told = async {
+            board.until(|s| s.parts[0].now.is_some()).await;
+            let ((few, picture), enough) = now();
+            assert!(few.contains("2. ") && !few.contains("3. ") && picture && !enough, "two are not enough: {few}");
+            open[2].notify_one();
+            board.until(|s| s.parts[0].seen).await;
+            let ((many, _), _) = now();
+            assert!(many.contains("\n9. ") && !many.contains("\n10. ") && many.contains("- https://a1.example/all: "), "each once: {many}");
+            board.change(|s| (s.parts[0].told, s.parts[0].fresh) = (true, false));
+            open[3].notify_one();
+            board.until(|s| s.parts[0].fresh).await;
+            let ((late, picture), _) = now();
+            assert!(late.contains("\n3. ") && !late.contains("\n4. ") && !late.contains("Lamp 1\n") && picture, "only what is new: {late}");
+        };
+        tokio::join!(sheets(&ctx, &look, 0, best), told);
+        assert!(board.state.lock().unwrap().parts[0].done);
+    }
+
+    #[test]
+    fn enough_is_counted_in_pictures_of_the_thing() {
+        let dir = tempfile::tempdir().unwrap();
+        let on = |page: &str, name: &str, from: u32, count: u32| Brought {
+            search: "Pokemon Red Blue front sprites".into(),
+            said: String::new(),
+            pictures: (from..from + count).map(|n| put(&dir.path().join(from.to_string()), &format!("{name}{n}.png"), &scene(300, 200, n), page)).collect(),
+            pages: Vec::new(),
+        };
+        // What a wiki has besides, and two pages with the name that do not say
+        // of any picture what it is.
+        let mut found = vec![on("https://w.example/", "dp", 1, 9), on("https://b.example/pokemon-red-blue-sprites", "", 21, 4), on("https://c.example/Pok%C3%A9mon_Red_Sprites", "", 31, 4)];
+        let sheet = together(&found, &[], "Pokemon Red Blue front sprites", dir.path()).unwrap();
+        assert!(!sheet.enough && sheet.pictures.len() == 8 && !sheet.text.contains("dp1"), "{}", sheet.text);
+        found.push(on("https://d.example/sprites", "pokemon-red-", 41, 9));
+        assert!(!together(&found, &[], "Pokemon Red Blue front sprites", dir.path()).unwrap().enough, "from one place");
+        found.push(on("https://e.example/sprites", "pokemon-blue-", 61, 3));
+        let sheet = together(&found, &[], "Pokemon Red Blue front sprites", dir.path()).unwrap();
+        assert!(sheet.enough && sheet.pictures.len() == 20 && sheet.pictures[..12].iter().all(|p| p.path.to_string_lossy().contains("pokemon-")), "{}", sheet.text);
+    }
+
+    #[test]
+    fn what_a_search_names_is_told_from_its_common_words() {
+        assert_eq!(names_in("Node.js latest release version changelog"), ["node.js"]);
+        assert_eq!(names_in("why does bread go stale"), [""; 0]);
+        assert_eq!(names_in("the EU and AI Act chatbot rules"), ["eu", "ai", "act"]);
+    }
+
+    #[test]
+    fn of_a_page_the_parts_that_answer_are_told_and_no_addresses() {
+        let list: String = (0..200).map(|i| format!("- [[a{i}](https://tools.example/tool/commit/a{i})] - build: tool version bump (Ann) [#{i}](https://tools.example/tool/pull/{i})\n\n")).collect();
+        let page = format!("# Tool 4.2\n\nThe current release.\n\n{list}## Notable changes\n\nWhat changed in this version: sails are drawn twice as fast.\n\n{}", "Unrelated words about the weather.\n\n".repeat(300));
+        let got = passages(&page, "what changed in the newest version, notable changes", 1_500);
+        assert!(got.starts_with("# Tool 4.2") && got.contains("twice as fast") && !got.contains("https://") && got.chars().count() <= 1_800, "{got}");
+        assert_eq!(passages("a [b](c) (d)\nx = 1\nx = 1\n", "b", 100), "a b (d)\nx = 1\nx = 1");
+        assert_eq!(plain("[Log](a)\n[Log](b)\nsee [one [1]](https://a.example/x_(y)) end"), "Log\nsee one [1] end");
     }
 
     #[test]
@@ -1829,6 +2556,19 @@ pub(crate) mod tests {
         let system = body["system"].to_string();
         let is = |text: &str| system.contains(text);
         if is("decide what has to be looked up") { "what" } else if is("You are the expert in its field") { "method" } else if is("An able colleague listed") { "more" } else if is("The numbered sheets") { "choose" } else { "work" }
+    }
+
+    #[test]
+    fn the_tool_says_what_the_question_says() {
+        let def = tool_def();
+        assert!(def.description.contains("- facts that decide the result") && def.description.trim_end().ends_with("small programs with ordinary tools, and talk."), "{}", def.description);
+        let fields = &def.input_schema["properties"];
+        for field in ["personal", "own", "hard", "look", "made", "time"] {
+            assert!(fields[field]["description"].as_str().is_some_and(|d| d.len() > 40), "{field}: {}", fields[field]);
+        }
+        // It stands in every request.
+        let size = serde_json::to_string(&json!([def.description, def.input_schema])).unwrap().len();
+        assert!(size < 4_200, "{size}");
     }
 
     #[test]
@@ -2125,7 +2865,7 @@ pub(crate) mod tests {
         // At the start: the names, where the instruments are, and what the
         // opened pages say, without their menus; the others are named.
         assert!(text.contains("- lamination work: it glows") && text.contains("- a rib jig\n  - Page 1: https://a.example/1"), "{text}");
-        assert!(text.contains("Bend the ribs first, at https://a.example/2.") && text.contains("- Page 3: https://a.example/3"), "{text}");
+        assert!(text.contains("Bend the ribs first, at https://a.example/3.") && text.contains("- Page 4: https://a.example/4"), "{text}");
         for noise in ["Outline", "Menu", "[chars", "via somebody", "Sources:", "on how lamination"] {
             assert!(!text.contains(noise), "{noise}: {text}");
         }

@@ -121,6 +121,10 @@ pub enum AgentEvent {
     /// Characters of tool-call arguments the model streamed (a long Write
     /// takes minutes): counted as output, so the turn shows progress.
     ToolInputDelta(usize),
+    /// The model has the request and has said nothing yet: how much of it the
+    /// server has read, of how much, in tokens, where it tells that (main
+    /// agent only).
+    Reading(Option<(u64, u64)>),
     /// The last lines a running foreground command printed, or how far a
     /// long call is (main agent only), shown live under its header.
     ToolProgress {
@@ -1091,12 +1095,20 @@ impl Agent {
                 // Talk exists only for an agent with someone to talk to (it is
                 // part of being one, so allow-lists keep it).
                 && (name != "Talk" || self.talk_offered())
+                // Where a question beside the work names what to look up,
+                // nobody has to.
+                && (name != crate::first_look::TOOL || self.looks_itself())
                 && !(deferring && self.waits_off_the_list(name))
                 && self.may_use(name)
         };
         let mut all: Vec<ToolDef> = crate::tools::builtin_tools().iter().filter(|def| offered(def)).cloned().collect();
         all.extend(self.runtime.mcp.tool_defs().into_iter().filter(|def| offered(def)));
         let mut profile = crate::tools::registry::profile_for(&self.runtime.loaded.settings.tools, &self.runtime.provider.models, &self.model);
+        // In a small window it waits with the others: it is a long one.
+        let look = crate::first_look::TOOL;
+        if self.window() >= 24_000 && all.iter().any(|def| def.name == look) && !profile.defer.iter().any(|name| name.eq_ignore_ascii_case(look)) {
+            profile.load.push(look.into());
+        }
         if let Some(at_hand) = &self.at_hand {
             profile.starts_with(at_hand, &all);
         }
@@ -1158,15 +1170,12 @@ impl Agent {
     /// (see [`live_state`]); it is never part of the stored history.
     fn live_state_text(&self) -> String {
         let mut body = format!("Current date: {}", chrono::Local::now().format("%Y-%m-%d (%A)"));
-        let mut state = self.harness_state();
-        // Blind agents (brainstorm generators, investigators, the control
-        // arm) see the charter, never the lines, hypotheses or organization.
-        if self.depth > 0 && self.state.org.is_blind(&self.session_id) {
-            if let Some(mission) = state.mission.as_mut() {
-                crate::org::blind_view(mission);
-            }
+        // Another folder or session has the same prompt up to here.
+        if self.depth == 0 {
+            body.push_str(&crate::context::places(&self.runtime.cwd));
         }
-        let block = state.prompt_block();
+        let state = self.seen_state();
+        let block = state.prompt_block_without(&self.facts_aside(&state));
         if !block.trim().is_empty() {
             body.push_str("\n\n");
             body.push_str(block.trim());
@@ -1197,6 +1206,62 @@ impl Agent {
             body.push_str(&talk);
         }
         body
+    }
+
+    /// The mission and the lists as this agent may see them.
+    fn seen_state(&self) -> SessionState {
+        let mut state = self.harness_state();
+        let Some(mission) = state.mission.as_mut() else { return state };
+        // Blind agents (brainstorm generators, investigators, the control
+        // arm) see the charter, never the lines, hypotheses or organization.
+        if self.depth > 0 && self.state.org.is_blind(&self.session_id) {
+            crate::org::blind_view(mission);
+        }
+        // What the person said on the way stands in the conversation of the
+        // agent they said it to; the others learn it here.
+        if self.depth == 0 && mission.ext.log.iter().any(|entry| entry.kind == "steer") {
+            let mut said = crate::compaction::user_requests(&self.messages).join("\n");
+            said.extend(self.messages.iter().filter(|m| crate::compaction::is_summary(m)).map(Message::text));
+            mission.ext.log.retain(|entry| entry.kind != "steer" || !said.contains(entry.text.trim()));
+        }
+        state
+    }
+
+    /// The ids of the facts this agent does not see. That is settled at a
+    /// compaction and stays until the next, so that nothing the server has
+    /// read changes; here for an agent that had none yet.
+    fn facts_aside(&self, state: &SessionState) -> std::collections::HashSet<String> {
+        let Some(mission) = &state.mission else { return Default::default() };
+        if let Some(aside) = crate::in_view::aside_for(&self.session_id, &mission.goal) {
+            return aside;
+        }
+        let room = crate::compaction::notes_room(self.window().max(8_000), self.runtime.provider.models.token_ratio(&self.model));
+        let summary = self.messages.iter().find(|m| crate::compaction::is_summary(m)).map_or(0, |m| crate::compaction::carried_chars(&m.text()));
+        let left = room.saturating_sub(summary + Self::ledger_chars(state)).max(room / 5);
+        let hidden = crate::in_view::facts_aside(&mission.facts, &self.words_of_work(state), left);
+        crate::in_view::set_aside(&self.session_id, &mission.goal, &mission.facts, hidden.clone(), None);
+        hidden
+    }
+
+    /// The characters of the ledger beside its facts.
+    fn ledger_chars(state: &SessionState) -> usize {
+        let facts = state.mission.iter().flat_map(|m| &m.facts).map(|f| f.id.clone()).collect();
+        state.prompt_block_without(&facts).chars().count()
+    }
+
+    /// What the work is at: what is open, and the last that was said and
+    /// done.
+    fn words_of_work(&self, state: &SessionState) -> String {
+        let mut out = state.open_work_lines().join("\n");
+        let last = self.messages.len().saturating_sub(12);
+        for block in self.messages[last..].iter().filter(|m| !crate::compaction::is_summary(m)).flat_map(|m| &m.content) {
+            match block {
+                Block::Text { text } => out.push_str(&format!("\n{}", crate::tools::truncate_text(text, 2_000))),
+                Block::ToolUse { input, .. } => out.push_str(&format!("\n{}", crate::tools::truncate_text(&input.to_string(), 2_000))),
+                _ => {}
+            }
+        }
+        out
     }
 
     /// The whole live state as the block the model gets it in.
@@ -1653,7 +1718,7 @@ impl Agent {
 
     /// Close a trailing assistant tool call that has no matching tool result.
     fn repair_dangling_tool_uses(&mut self, reason: &str) {
-        let pending: Vec<String> = self
+        let pending: Vec<(String, String, Value)> = self
             .messages
             .last()
             .filter(|message| message.role == "assistant")
@@ -1662,7 +1727,7 @@ impl Agent {
                     .content
                     .iter()
                     .filter_map(|block| match block {
-                        Block::ToolUse { id, .. } => Some(id.clone()),
+                        Block::ToolUse { id, name, input } => Some((id.clone(), name.clone(), input.clone())),
                         _ => None,
                     })
                     .collect()
@@ -1677,10 +1742,10 @@ impl Agent {
         let mut picture = None;
         let mut blocks: Vec<Block> = pending
             .into_iter()
-            .map(|id| {
+            .map(|(id, name, input)| {
                 let done = finished.iter().find(|b| matches!(b, Block::ToolResult { tool_use_id, .. } if *tool_use_id == id));
                 done.cloned().unwrap_or_else(|| {
-                    let mut content = reason.to_string();
+                    let mut content = self.not_run(reason, &name, &input);
                     if let Some(cut) = cut.take() {
                         // It may hold words of a page.
                         self.state.memory.taint();
@@ -1837,6 +1902,17 @@ impl Agent {
             waiting.extend(crate::input::queued_steers());
         }
         waiting.iter().any(|m| !crate::mission::is_notice(m.trim()) && crate::mission::quick_request(m.trim()).is_none())
+    }
+
+    /// Whether this agent decides itself what its request rests on: asked
+    /// beside its answer, that would make the person wait for it. Where a
+    /// search would have to ask them, it asks when it needs one.
+    fn looks_itself(&self) -> bool {
+        self.depth == 0
+            && !self.runtime.provider.at_once(&self.model)
+            && crate::first_look::enabled(&self.runtime.app_config)
+            && self.may_use(crate::first_look::TOOL)
+            && crate::first_look::may_search(&self.permissions)
     }
 
     /// Whether this is the agent somebody at the keyboard talks to.
@@ -2071,8 +2147,15 @@ impl Agent {
 
         // Keep up to a fifth of the window verbatim, starting at an assistant
         // message so tool calls stay paired with their results.
+        // The person's words, the notes and the ledger come before it: in a
+        // small window they leave it less, so that half stays for the work.
         let context_window = self.window().max(8_000);
-        let mut split = if matches!(trigger, "cycle" | "attempt" | "handoff") { self.messages.len() } else { cmp::tail_start(&self.messages, context_window / 5) };
+        let ratio = self.runtime.provider.models.token_ratio(&self.model).max(0.5);
+        let half = (context_window as f64 / ratio) as usize / 2;
+        let always = (self.effective_system_prompt().len() + json_len(&self.tool_definitions()) + self.live_state_text().len()) / 4;
+        let carried = self.messages.iter().find(|m| cmp::is_summary(m)).map_or(0, |m| cmp::carried_chars(&m.text()) / 4);
+        let kept_whole = half.saturating_sub(always + carried).clamp(context_window / 16, context_window / 5);
+        let mut split = if matches!(trigger, "cycle" | "attempt" | "handoff" | "refused") { self.messages.len() } else { cmp::tail_start(&self.messages, kept_whole) };
         if split <= 1 {
             split = self.messages.len();
         }
@@ -2086,7 +2169,7 @@ impl Agent {
         let coverage = log.as_ref().and_then(|log| crate::memory::history::coverage_of(log, &prefix));
         let session8 = crate::memory::history::session8(&self.session_id);
         // As much as one request takes beside its instruction and the answer.
-        let room = (context_window * 9 / 10).saturating_sub(6_500) as f64 * 4.0 / self.runtime.provider.models.token_ratio(&self.model).max(0.5);
+        let room = (context_window * 9 / 10).saturating_sub(6_500) as f64 * 4.0 / ratio;
         let max_chars = (room as usize).clamp(6_000, 600_000);
         let transcript = cmp::transcript(&self.messages, split, max_chars);
         // Keep what is about to be summarized in the episode log first: a
@@ -2108,13 +2191,18 @@ impl Agent {
                 crate::memory::episodes::record_compaction(&self.state, &self.runtime.cwd, &self.session_id, self.depth, number, &transcript);
             }
         }
-        let state_block = self.harness_state().prompt_block();
-        let budget = cmp::summary_char_budget(estimate_tokens("", &prefix) * 4);
+        // All that is carried along shares a quarter of the window.
+        let notes_room = cmp::notes_room(context_window, ratio);
+        let state = self.seen_state();
+        let state_block = state.prompt_block_without(&self.facts_aside(&state));
+        let work = self.words_of_work(&state);
+        let budget = cmp::summary_char_budget(estimate_tokens("", &prefix) * 4).min(notes_room / 4);
+        let mut kept = crate::in_view::Kept::load(&self.session_dir);
         // What the person said stays as they said it, as far as it fits, and
         // what still holds of it does in any case: the model names that.
         let mut said = cmp::Said::in_messages(&prefix);
         let theirs = said.requests.clone();
-        let shortened = said.fit(cmp::said_budget(context_window));
+        let shortened = said.clone().fit(cmp::said_budget(context_window));
         // A Handoff brings its own summary: no model call.
         let provided = if trigger == "handoff" { crate::tools::context_tools::take_handoff(&self.session_id) } else { None };
         let register = &self.state.rules;
@@ -2122,13 +2210,17 @@ impl Agent {
         let mut named = crate::rules::Named::default();
         let summary = match provided {
             Some(text) => Ok(text),
-            None => self.summarize_prefix(split, &transcript, &state_block, budget, trigger == "overflow", (unread > 0).then(|| register.question()).as_deref(), &mut named).await,
+            None => self.summarize_prefix(split, &transcript, &state_block, budget, matches!(trigger, "overflow" | "refused"), (unread > 0).then(|| register.question()).as_deref(), &mut named).await,
         };
         if named.answered {
             register.take(&named, unread, &theirs);
         } else if unread > 0 && !register.bring_up_to_date(&self.runtime, &self.state, &self.model).await && shortened {
             self.emit_tx(tx, AgentEvent::Notice("What of your messages still holds could not be picked out; their longest parts are only in the session log now".into()));
         }
+        said.settle(&register.all().into_iter().map(|rule| rule.text).collect::<Vec<_>>());
+        // What still holds of it stands right below, in the same room.
+        let rules = register.section();
+        said.fit(cmp::said_budget(context_window).saturating_sub(rules.len()).max(3_000));
         let (summary, fell_back) = match summary {
             Ok(text) => (text, false),
             Err(reason) if auto => {
@@ -2144,6 +2236,14 @@ impl Agent {
             Err(reason) => return Err(anyhow!("Compaction failed: {reason}")),
         };
 
+        // What did not work is no part of a text that is written anew each
+        // time: it goes along as it is.
+        let mut tried = crate::tried::Tried::gather(&prefix, &kept.failed);
+        let (summary, settled) = cmp::settled_notes(&summary);
+        let (summary, named) = crate::tried::split(&summary);
+        tried.take(&named);
+        tried.merge_alike();
+
         let mut files: Vec<String> = self
             .state
             .edited_files
@@ -2153,11 +2253,12 @@ impl Agent {
             .map(|p| crate::theme::display_path(&p.to_string_lossy(), &self.runtime.cwd))
             .collect();
         files.sort();
+        let listed = cmp::folded_files(&files, notes_room / 16);
         let mut history = cmp::history_lines(&prefix);
         if let Some(c) = &coverage {
             history.push(cmp::history_line(number, &session8, (c.from, c.to), &c.failures, &c.user));
         }
-        let mut summary_message = cmp::summary_message_with(number, &said, &self.state.rules.section(), &files, &history, &summary);
+        let mut summary_message = cmp::summary_message_with(number, &said, &rules, &listed, &history, &summary);
         // A compaction is a shift: the new context starts from ground truth,
         // and the handoff just written is read after it, mismatches listed.
         if let Some(ground) = self.begin_shift(&summary) {
@@ -2168,31 +2269,44 @@ impl Agent {
         // What the harness saw the compacted part do (extracted mechanically,
         // no model), and the notes the model wrote for itself: both are
         // carried in the summary and survive every later compaction.
-        let notes = {
-            let mut notes = cmp::notes_in(&prefix);
-            for note in crate::tools::context_tools::take_notes(&self.session_id) {
-                if !notes.contains(&note) {
-                    notes.push(note);
-                }
-            }
-            let over = notes.len().saturating_sub(40);
-            notes.drain(..over);
-            notes
-        };
+        let last = cmp::notes_in(&prefix, &kept.notes).iter().map(|(n, _)| *n).max().unwrap_or(0);
+        let mut notes = cmp::settle_notes(cmp::notes_in(&prefix, &kept.notes), &settled);
+        for note in crate::tools::context_tools::take_notes(&self.session_id) {
+            cmp::add_note(&mut notes, last, &note);
+        }
+        // All of what failed, of the notes and of the facts is kept in the
+        // session's files. In view is what bears on the work now, and the
+        // newest, in the room that what always stays leaves.
+        let state = self.seen_state();
+        let facts = state.mission.as_ref().map(|m| m.facts.as_slice()).unwrap_or_default();
+        let done = cmp::work_done(&prefix, 16);
+        let always_there = summary_message.text().chars().count() + done.as_ref().map_or(0, |block| block.chars().count()) + Self::ledger_chars(&state);
+        let mut left = notes_room.saturating_sub(always_there).max(notes_room / 5);
+        let failed_shown = tried.in_view(&work, left / 2);
+        let failed = tried.section(&failed_shown);
+        left = left.saturating_sub(failed.as_ref().map_or(0, |block| block.chars().count()));
+        let shown = crate::in_view::choose(&notes.iter().map(|(_, note)| note.as_str()).collect::<Vec<_>>(), &work, left / 2);
+        let (seen, unseen): (Vec<_>, Vec<_>) = notes.iter().zip(shown).partition(|(_, shown)| *shown);
+        let seen: Vec<&(usize, String)> = seen.into_iter().map(|(note, _)| note).collect();
+        let more = crate::in_view::more("note", "notes", &unseen.iter().map(|(note, _)| note.1.as_str()).collect::<Vec<_>>());
+        let noted = cmp::notes_section(&seen, more);
+        left = left.saturating_sub(noted.as_ref().map_or(0, |block| block.chars().count()));
+        let hidden = crate::in_view::facts_aside(facts, &work, left);
+        let others = unseen.iter().map(|((n, note), _)| format!("N{n} {note}")).chain(tried.lines.iter().filter(|(n, _)| !failed_shown.contains(n)).map(|(n, line)| format!("W{n} {line}"))).collect();
+        crate::in_view::set_aside(&self.session_id, state.mission.as_ref().map_or("", |m| m.goal.as_str()), facts, hidden, Some(others));
         if let Some(Block::Text { text }) = summary_message.content.first_mut() {
-            if let Some(block) = cmp::work_done(&prefix, 16) {
+            for block in [done, failed, noted].into_iter().flatten() {
                 text.push_str("\n\n");
-                text.push_str(&block);
-            }
-            if let Some(block) = cmp::notes_section(&notes) {
-                text.push_str("\n");
-                text.push_str(&block);
+                text.push_str(block.trim_end());
             }
         }
+        (kept.notes, kept.failed) = (notes, tried.lines);
+        kept.save(&self.session_dir);
         // Put back, once, what the summarized part was working with: the
         // files it read or edited, skills it invoked, instructions loaded on
         // demand, and a small code map of them.
-        if let Some(block) = self.rehydration(&prefix, &tail, &files, context_window) {
+        let left = half.saturating_sub(always + estimate_tokens("", std::slice::from_ref(&summary_message)) + estimate_tokens("", &tail));
+        if let Some(block) = self.rehydration(&prefix, &tail, &files, context_window, (left * 4).max(context_window / 10)) {
             if let Some(Block::Text { text }) = summary_message.content.first_mut() {
                 text.push_str("\n\n");
                 text.push_str(&block);
@@ -2218,6 +2332,7 @@ impl Agent {
         new_messages.extend(tail);
         self.messages = new_messages;
         self.history_rewritten();
+        self.state.calls.forget_looks(&self.session_id);
         if let Some(session) = &mut self.session {
             let _ = session.set_summary(&summary);
             let _ = session.save_snapshot(&self.messages);
@@ -2382,8 +2497,9 @@ impl Agent {
     }
 
     /// The harness block re-attached after a compaction (see
-    /// `compaction::rehydration`): at most a tenth of the window.
-    fn rehydration(&self, prefix: &[Message], tail: &[Message], edited: &[String], context_window: usize) -> Option<String> {
+    /// `compaction::rehydration`): at most a tenth of the window, and of
+    /// files no more than `left` characters.
+    fn rehydration(&self, prefix: &[Message], tail: &[Message], edited: &[String], context_window: usize, left: usize) -> Option<String> {
         let budget_chars = (context_window * 4 / 10).min(400_000);
         let runtime = self.runtime.clone();
         let skill_body = move |name: &str| runtime.find_skill(name).map(|s| crate::skill_text::kept(&runtime, &s));
@@ -2413,6 +2529,7 @@ impl Agent {
             &crate::compaction::Rehydrate {
                 cwd: &self.runtime.cwd,
                 budget_chars,
+                files_chars: left,
                 skill_body: &skill_body,
                 instructions: self.state.memory.loaded_instructions(&self.session_id),
                 code_map,
@@ -2429,7 +2546,10 @@ impl Agent {
             return None;
         }
         let mut state = self.harness_state();
-        let ground = crate::shift::begin(&mut state, &self.runtime.cwd);
+        let mut ground = crate::shift::begin(&mut state, &self.runtime.cwd);
+        // The ledger goes out with the next message, and what failed stands
+        // in the summary.
+        ground = ground.beside_the_ledger();
         if ground.is_empty() {
             return None;
         }
@@ -2921,6 +3041,11 @@ impl Agent {
         if matches!(decision, Decision::Allow) && self.permissions.given_beforehand(name, &placed) {
             return None;
         }
+        // So does what they said this mission may send, where the rest of
+        // the call is allowed too.
+        if self.mission_sends(name, &placed) && (matches!(decision, Decision::Allow) || self.mission_allows(name, input)) {
+            return None;
+        }
         let reason = self.effect_of(name, input)?;
         self.hold_for_user(name, input, &reason, Reach::Once)
     }
@@ -2937,6 +3062,14 @@ impl Agent {
     /// nobody is there, any command that works inside the project?
     fn mission_allows(&self, name: &str, input: &Value) -> bool {
         use crate::mission::grants;
+        if self.may_send_something() {
+            let placed = crate::tools::browser::placed(&self.session_id, name, input);
+            let given = self.of_live_mission(grants::sends).unwrap_or_default();
+            let sends = self.sends_given(&given, name, &placed);
+            if sends.is_some_and(|sends| self.permissions.check_with(vec![sends], name, &placed) == Decision::Allow) {
+                return true;
+            }
+        }
         let dir = self.root_session_dir();
         let (likes, commands) = {
             let guard = self.state.mission.lock().unwrap();
@@ -2945,6 +3078,45 @@ impl Agent {
             (grants::likes(mission, &dir), alone && grants::commands_allowed(mission, &dir))
         };
         commands && self.permissions.project_command(name, input) || !likes.is_empty() && self.permissions.check_with(likes, name, input) == Decision::Allow
+    }
+
+    fn of_live_mission<T>(&self, of: impl FnOnce(&crate::harness::Mission, &Path) -> T) -> Option<T> {
+        let dir = self.root_session_dir();
+        let mission = self.state.mission.lock().unwrap_or_else(|p| p.into_inner());
+        mission.as_ref().filter(|m| m.is_live()).map(|m| of(m, &dir))
+    }
+
+    fn may_send_something(&self) -> bool {
+        self.of_live_mission(|mission, dir| !crate::mission::grants::sends(mission, dir).is_empty()).unwrap_or(false)
+    }
+
+    /// Whether all this placed call sends goes where the person said this
+    /// mission may send.
+    fn mission_sends(&self, name: &str, placed: &Value) -> bool {
+        self.of_live_mission(crate::mission::grants::sends).is_some_and(|given| self.sends_given(&given, name, placed).is_some())
+    }
+
+    /// The grant for this call, when all it sends goes to `given` places and
+    /// people: read from the page or window, or, for a command and a server's
+    /// tool, from the call itself where it is certain there.
+    fn sends_given(&self, given: &[(String, String)], name: &str, placed: &Value) -> Option<crate::permissions::SessionGrant> {
+        use crate::mission::grants;
+        match self.permissions.told_sends(name, placed) {
+            Some(sends) => grants::all_given(given, sends).map(|_| self.permissions.just_this(name, placed)),
+            None => grants::covered(given, name, placed),
+        }
+    }
+
+    /// Whether this call was allowed by what the mission might send `before`
+    /// and the person has taken that back since.
+    fn taken_back(&self, before: &[(String, String)], name: &str, input: &Value) -> bool {
+        use crate::mission::grants;
+        let now = self.of_live_mission(grants::sends).unwrap_or_default();
+        if before.iter().all(|one| now.contains(one)) {
+            return false;
+        }
+        let placed = crate::tools::browser::placed(&self.session_id, name, input);
+        self.sends_given(before, name, &placed).is_some() && self.sends_given(&now, name, &placed).is_none() && self.permissions.check(name, &placed) != Decision::Allow
     }
 
     /// What a call does outside the project, on the page it is for.
@@ -2983,6 +3155,14 @@ impl Agent {
             } else {
                 grants::withdraw_commands(mission);
             }
+        }
+        let _ = self.persist_harness_state();
+    }
+
+    /// Sending waits for the person again, also what they allowed the mission.
+    pub fn withdraw_sends(&self) {
+        if let Some(mission) = self.state.mission.lock().unwrap().as_mut() {
+            crate::mission::grants::withdraw_sends(mission);
         }
         let _ = self.persist_harness_state();
     }
@@ -3462,7 +3642,7 @@ impl Agent {
     /// When the model gives a final answer while its background agents still
     /// run: wait (lending the slot) for the next report or a steer. True when
     /// the turn should continue.
-    async fn await_background_reports(&mut self, _tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
+    async fn await_background_reports(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
         let background_state = self.state.clone();
         let parent = self.session_id.clone();
         if crate::tools::registry::has_notices(&parent) {
@@ -3470,9 +3650,19 @@ impl Agent {
         }
         // A monitor waiting for its `until` line keeps the turn open too.
         let monitors = crate::tools::registry::blocking(&parent);
-        let agents = !background_state.background_agents.running(&parent).is_empty();
+        let helpers = background_state.background_agents.running(&parent);
+        let agents = !helpers.is_empty();
         if !agents && !monitors {
             return background_state.background_agents.has_reports(&parent);
+        }
+        let ids: Vec<String> = helpers.iter().map(|(id, _)| id.clone()).collect();
+        if !monitors && quiet::told(&background_state, &ids) {
+            if background_state.background_agents.has_reports(&parent) {
+                return true;
+            }
+            let names: Vec<&str> = helpers.iter().map(|(_, what)| what.as_str()).collect();
+            self.emit_tx(tx, AgentEvent::Notice(format!("Answered without waiting for {}, which gives no sign", names.join(", "))));
+            return false;
         }
         let slot = self.slot.clone();
         let wait = async {
@@ -3493,7 +3683,19 @@ impl Agent {
                 None => wait.await,
             }
         };
-        self.unless_steered(wait).await;
+        let limit = quiet::limit();
+        let heard = self
+            .unless_steered(async {
+                tokio::select! {
+                    _ = wait => true,
+                    _ = quiet::none_for(&background_state, &ids, limit), if agents => false,
+                }
+            })
+            .await;
+        if heard == Some(false) {
+            let text = quiet::text(&background_state, &helpers, limit);
+            self.push_harness_message(tx, format!("{GO_ON_OPEN}\n{text}\n</work_goes_on>"));
+        }
         true
     }
 
@@ -3516,6 +3718,15 @@ impl Agent {
             }
             None => Some(wait.await),
         }
+    }
+
+    /// The pictures that a look the agent asked for has not shown it yet;
+    /// waited for while they come. Whether there were any.
+    async fn last_of(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, look: &mut crate::first_look::Looking) -> bool {
+        in_time!(self, self.unless_steered(look.last()), None);
+        let Some(message) = look.owed(tx) else { return false };
+        self.push_found(tx, message);
+        true
     }
 
     /// What the first look found, given to the work that is under way.
@@ -3587,12 +3798,13 @@ impl Agent {
             if !written && !looks && self.message_waits() {
                 let (count, them) = (rest.len(), if rest.len() == 1 { "it was" } else { "they were" });
                 self.emit_tx(tx, AgentEvent::Notice(format!("Your message goes first: {} held back, {them} planned without it", crate::interactive::pluralize(count, "step"))));
-                result_blocks.extend(rest.iter().map(|(id, _, _)| Block::ToolResult { tool_use_id: id.clone(), content: HELD_BACK.to_string(), is_error: true }));
+                result_blocks.extend(rest.iter().map(|(id, name, input)| Block::ToolResult { tool_use_id: id.clone(), content: self.not_run(HELD_BACK, name, input), is_error: true }));
                 break;
             }
             // One dialog at a time, then the calls they cover. The result of
             // a call on its own lands right under the header its dialog showed.
             let mut prepared = Vec::with_capacity(group.len());
+            let may_send = &self.of_live_mission(crate::mission::grants::sends).unwrap_or_default();
             for (id, name, input) in group {
                 let call = self.prepare_tool_call(tx, id, name, input).await;
                 let stop = call.stops_turn;
@@ -3627,8 +3839,9 @@ impl Agent {
                 async move {
                     match known {
                         Some(outcome) => outcome,
+                        None if self.taken_back(may_send, &name, &input) => ToolOutcome::err("Not run: just now the person took back that this mission sends without asking. If it is still right, make the call again; they are asked then."),
                         None => {
-                            let (began, at) = (Instant::now(), std::time::SystemTime::now());
+                            let (began, at, acts) = (Instant::now(), std::time::SystemTime::now(), ctx.state.runs.acts());
                             let outcome = crate::daemon::journal::run_journaled(&ctx, &id, &name, &input).await;
                             crate::live::view::after(&ctx, &name, &input, &outcome);
                             // What it cost, for the choice of the next step.
@@ -3643,6 +3856,16 @@ impl Agent {
                                     }
                                 } else if !reads {
                                     ctx.state.runs.acted();
+                                }
+                                let picture = match &outcome.image {
+                                    Some(Block::Image { data, .. }) => Some(data.as_str()),
+                                    _ => None,
+                                };
+                                let call = crate::again::Call { name: &name, input: &input, output: &outcome.output, picture, failed: outcome.is_error, reads, took: began.elapsed(), acts: (acts, ctx.state.runs.acts()) };
+                                if let Some(circle) = ctx.state.calls.note(&ctx.session_id, &call) {
+                                    let mut all = costs.lock().unwrap();
+                                    let said = all.entry(id.clone()).or_default();
+                                    *said = if said.is_empty() { circle } else { format!("{said}\n{circle}") };
                                 }
                                 let (took, runs) = (began.elapsed(), matches!(name.as_str(), "Bash" | "Script" | "Repl" | "Terminal" | "Generate"));
                                 let cwd = ctx.cwd.clone();
@@ -3734,6 +3957,22 @@ impl Agent {
         }
     }
 
+    /// The result of a call that never ran, for the reason in `why`. What the
+    /// agent had found out and was about to write down is kept all the same,
+    /// in case it does not come back to it.
+    fn not_run(&self, why: &str, name: &str, input: &Value) -> String {
+        // Only where the call would have run: no rule, hook or tool list of
+        // the person's stands against it.
+        let free = matches!(name, "GoalUpdate" | "ContextStatus") && self.depth == 0 && self.may_use(name) && !self.runtime.hooks.has("PreToolUse") && matches!(self.permissions.check(name, input), Decision::Allow);
+        if free && name == "GoalUpdate" && crate::tools::keep_facts(&self.tool_context(), input) > 0 {
+            return format!("{why} The facts in it are in the ledger as they stood, marked as not looked at again; the rest of it is not done.");
+        }
+        if free && name == "ContextStatus" && crate::tools::context_tools::keep_note(&self.session_id, input).is_some() {
+            return format!("{why} The note in it is kept.");
+        }
+        why.to_string()
+    }
+
     /// Results for the calls after one that was moved to the background.
     fn left_undone(&self, tx: &Option<UnboundedSender<AgentEvent>>, wrote: bool, started: &[PreparedCall], rest: &[(String, String, Value)]) -> Vec<Block> {
         let undone = if wrote {
@@ -3743,9 +3982,9 @@ impl Agent {
         };
         let started = started.iter().map(|call| {
             self.emit_tx(tx, AgentEvent::ToolResult { tool_use_id: call.id.clone(), name: call.name.clone(), output: undone.to_string(), is_error: true });
-            &call.id
+            (&call.id, &call.name, &call.input)
         });
-        started.chain(rest.iter().map(|(id, _, _)| id)).map(|id| Block::ToolResult { tool_use_id: id.clone(), content: undone.to_string(), is_error: true }).collect()
+        started.chain(rest.iter().map(|(id, name, input)| (id, name, input))).map(|(id, name, input)| Block::ToolResult { tool_use_id: id.clone(), content: self.not_run(undone, name, input), is_error: true }).collect()
     }
 
     /// PostToolBatch: one hook per batch, before the next model request.
@@ -3808,7 +4047,7 @@ impl Agent {
     ) -> Vec<Block> {
         tool_uses
             .iter()
-            .map(|(id, name, _)| {
+            .map(|(id, name, input)| {
                 let call = prepared.iter().find(|call| &call.id == id);
                 let content = match call {
                     Some(call) if call.stops_turn => call
@@ -3816,7 +4055,7 @@ impl Agent {
                         .as_ref()
                         .map(|outcome| outcome.output.clone())
                         .unwrap_or_else(|| crate::ui::interrupted_denial_message(name)),
-                    _ => crate::ui::NOT_RUN_MESSAGE.to_string(),
+                    _ => self.not_run(crate::ui::NOT_RUN_MESSAGE, name, input),
                 };
                 if call.is_some_and(|call| call.announced) {
                     self.emit_tx(
@@ -3925,8 +4164,9 @@ impl Agent {
         let mut api_ms = 0u64;
         let mut turns = 0usize;
         let mut model_usage: BTreeMap<String, Value> = BTreeMap::new();
-        let mut stop_hook_blocks = 0usize;
-        let mut schema_retries = 0usize;
+        let mut hook_objects = crate::again::Objections::default();
+        let mut ended_over: Option<String> = None;
+        let (mut schema_objects, mut schema_tries) = (crate::again::Objections::default(), 1usize);
         let mut fallback_used = false;
 
         if self.depth == 0 && self.session.is_some() {
@@ -4018,6 +4258,8 @@ impl Agent {
         }
         if original.is_some() {
             user_message.content.push(Block::Text { text: crate::polish::reading_block(prompt) });
+        } else if let Some(note) = (!instructions).then(|| self.reads_itself(request)).flatten() {
+            user_message.content.push(Block::Text { text: note });
         }
         crate::pace::mark("prompt");
         let mut workspace: Option<crate::envsnap::Snapshot> = None;
@@ -4071,7 +4313,19 @@ impl Agent {
                     user_message.content.push(Block::Text { text: files });
                 }
                 crate::pace::mark("handed");
-                if let Some(mut look) = crate::first_look::start(&self.tool_context(), &self.model, prompt, &self.messages, self.window()) {
+                *self.state.look_up.lock().unwrap() = None;
+                *self.state.look_about.lock().unwrap() = self.looks_itself().then(|| Arc::new(crate::first_look::About {
+                    model: self.model.clone(),
+                    prompt: prompt.to_string(),
+                    typed: request.to_string(),
+                    recent: self.messages.clone(),
+                    window: self.window(),
+                }));
+                if !self.runtime.provider.at_once(&self.model) {
+                    if crate::first_look::asks_something(prompt) && self.looks_itself() {
+                        user_message.content.push(Block::Text { text: crate::first_look::DECIDE.into() });
+                    }
+                } else if let Some(mut look) = crate::first_look::start(&self.tool_context(), &self.model, prompt, &self.messages, self.window()) {
                     look.asked_as(request);
                     crate::pace::mark("look");
                     let questions = usize::from(_whose.is_some()) + usize::from(look.asks());
@@ -4187,7 +4441,7 @@ impl Agent {
             }
         }
         let mut mission_open_seen = String::new();
-        let mut mission_audits = 0usize;
+        let mut mission_audits = autonomy::Audits::default();
         let mut steps_over_budget = 0usize;
         let mut mission_note: Option<String> = None;
         let mission_done_at_start = self
@@ -4205,6 +4459,9 @@ impl Agent {
         // Replies in a row that were only thought, and whether the last went back.
         let mut only_thought = (0, false);
         let mut overflow_recoveries = 0usize;
+        let mut refused_afresh = false;
+        // From where on the person was told that nothing new comes.
+        let mut barren_told = 0usize;
         // The last reply was cut off by an event.
         let mut cut_in = false;
         let lane = if self.depth == 0 { crate::models::Lane::Main } else { crate::models::Lane::Agent };
@@ -4281,6 +4538,20 @@ impl Agent {
                     Some(crate::scope::Way::On(note)) if !note.is_empty() => self.push_harness_message(tx, note),
                     _ => {}
                 }
+            }
+            // What it asked to have looked up, before it goes on.
+            let looked = self.state.look_up.lock().unwrap().take();
+            if let Some(mut look) = looked.filter(|_| self.depth == 0) {
+                // A second look does not take away what the first still owes.
+                if let Some(mut before) = looking.take() {
+                    self.last_of(tx, &mut before).await;
+                }
+                let mut found = look.opening(tx).await;
+                if !found.is_empty() {
+                    crate::tools::picture::fit(&mut found);
+                    self.push_found(tx, Message::user_blocks(found));
+                }
+                looking = Some(look);
             }
             // What the first look finds after the start. Work that is ahead
             // of it waits here once, before anything is built on a guess.
@@ -4377,7 +4648,10 @@ impl Agent {
             let mut ahead = (!time_up).then(|| self.begin_ahead(tx, offered.clone(), calls_so_far));
             let announced = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
             let announce = announced.clone();
+            let main = self.depth == 0;
             let on_delta = move |delta: Delta| match delta {
+                Delta::Reading(read, of) if main => event_tx(&tx_for_delta, AgentEvent::Reading(Some((read, of)))),
+                Delta::Reading(..) => {}
                 Delta::Call(ref so_far) | Delta::Writing(ref so_far) => {
                     if let Some(Block::ToolUse { id, .. }) = so_far.last() {
                         announce.lock().unwrap().insert(id.clone());
@@ -4408,6 +4682,9 @@ impl Agent {
             let on_delta = {
                 let standing = standing.clone();
                 move |delta: Delta| {
+                    if matches!(delta, Delta::Reading(..)) {
+                        return on_delta(delta);
+                    }
                     standing.set(true, false);
                     if !matches!(delta, Delta::Thinking(_)) {
                         standing.spoke.store(true, Ordering::SeqCst);
@@ -4432,6 +4709,9 @@ impl Agent {
                 event_tx(&tx_for_retry, retrying(retry))
             };
             let api_started = Instant::now();
+            if turns == 0 && main {
+                event_tx(tx, AgentEvent::Reading(None));
+            }
             // Messages the user sends mid-turn never cut a response or a tool
             // short: they wait (shown as queued) and reach the model before
             // its next step.
@@ -4508,7 +4788,7 @@ impl Agent {
             });
             let response = match response {
                 Ok(r) => {
-                    overflow_recoveries = 0;
+                    (overflow_recoveries, refused_afresh) = (0, false);
                     r
                 }
                 Err(err) => {
@@ -4571,8 +4851,24 @@ impl Agent {
                         self.emit_tx(tx, AgentEvent::Notice(format!("The model's reply could not be read · asking again ({empty_response_retries} of {MAX_EMPTY_RESPONSES})…")));
                         continue;
                     }
+                    // Refused, not gone: the same request is refused the next
+                    // time. Something in the history may be what the server
+                    // cannot read, so a mission goes on from its ledger and a
+                    // summary, once; refused even so, it waits for a server
+                    // or a setting that is mended.
+                    let refused = autonomy::is_refused(&err);
+                    if refused && !refused_afresh && self.messages.len() > 2 && self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live()) {
+                        refused_afresh = true;
+                        self.emit_tx(tx, AgentEvent::Notice(format!("The model's server refused what was sent ({err:#}) · going on from a summary of the work, without the messages it could not take")));
+                        self.emit_tx(tx, AgentEvent::Compacting);
+                        let outcome = self.compact_internal("refused", tx, true).await;
+                        let summarized = outcome.as_deref().ok().and_then(compacted_count).unwrap_or(0);
+                        self.emit_tx(tx, AgentEvent::Compacted { summarized });
+                        continue;
+                    }
                     let limits = &self.runtime.provider.retry;
-                    if autonomy::may_pass(&err, limits.max_retries.is_some() || limits.max_retry_time.is_some()) && self.outlast(tx, &mut no_answer, &format!("No answer from the model: {err:#}")).await {
+                    let passes = autonomy::may_pass(&err, limits.max_retries.is_some() || limits.max_retry_time.is_some()) || refused && refused_afresh;
+                    if passes && self.outlast(tx, &mut no_answer, &format!("No answer from the model: {err:#}")).await {
                         continue;
                     }
                     subtype = "error_during_execution".to_string();
@@ -4820,6 +5116,14 @@ impl Agent {
                     self.push_harness_message(tx, running.or(lost).unwrap_or_default());
                     continue;
                 }
+                // Pictures it asked to see and has not: the work is not over
+                // before it has held what it made against them.
+                if let Some(look) = looking.as_mut().filter(|_| !response.cut_off()) {
+                    if self.last_of(tx, look).await {
+                        heard = crate::last_word::Said::answer(std::mem::take(&mut final_text));
+                        continue;
+                    }
+                }
                 // Its own list says that there is more to do.
                 if let Some(left) = self.steps_left(&final_text, turn_start).filter(|l| !response.cut_off() && told.insert(l.clone())) {
                     heard = told_them(std::mem::take(&mut final_text));
@@ -4851,7 +5155,7 @@ impl Agent {
                         &self.session_id,
                         &mode,
                         &json!({
-                            "stop_hook_active": stop_hook_blocks > 0,
+                            "stop_hook_active": hook_objects.any(),
                             "last_assistant_message": final_text,
                         }),
                         None,
@@ -4863,17 +5167,27 @@ impl Agent {
                 for message in &stop.system_messages {
                     self.emit_tx(tx, AgentEvent::Notice(message.clone()));
                 }
-                if stop.denied() && stop_hook_blocks < 2 {
-                    stop_hook_blocks += 1;
-                    let feedback = Message::from_meccha(format!(
-                        "<stop_hook_feedback>\nStop hook feedback: {}\nAddress this before finishing.\n</stop_hook_feedback>",
-                        stop.denial_reason()
-                    ));
-                    self.messages.push(feedback.clone());
-                    self.persist_message(&feedback);
-                    self.emit_tx(tx, AgentEvent::UserMessage(feedback));
-                    heard = crate::last_word::Said::answer(std::mem::take(&mut final_text));
-                    continue;
+                // It may object for as long as it brings something new, or
+                // something was done about it. The same again with nothing
+                // done is the agent's to decide, and the person sees it.
+                ended_over = None;
+                if stop.denied() {
+                    use crate::again::Weight;
+                    let reason = stop.denial_reason();
+                    let what_to_do = match hook_objects.raise(&reason, self.state.runs.acts()) {
+                        Weight::New => Some("Address this before finishing."),
+                        Weight::Same => Some("It said the same before, and nothing was changed since. Decide: do something about it now, or, if it is mistaken or cannot be met, finish and say in a sentence why. The person is shown that you finished over this objection."),
+                        Weight::Stands => None,
+                    };
+                    if let Some(what_to_do) = what_to_do {
+                        let feedback = Message::from_meccha(format!("<stop_hook_feedback>\nStop hook feedback: {reason}\n{what_to_do}\n</stop_hook_feedback>"));
+                        self.messages.push(feedback.clone());
+                        self.persist_message(&feedback);
+                        self.emit_tx(tx, AgentEvent::UserMessage(feedback));
+                        heard = crate::last_word::Said::answer(std::mem::take(&mut final_text));
+                        continue;
+                    }
+                    ended_over = Some(reason);
                 }
                 // Auto-review: once per user turn, when the model is about to
                 // finish a turn that changed two or more files and no todo is
@@ -4958,10 +5272,14 @@ impl Agent {
                         None => vec!["the final response is not valid JSON".to_string()],
                     };
                     if !errors.is_empty() {
-                        if schema_retries < 2 {
-                            schema_retries += 1;
+                        // It goes on while a try is wrong in another way than
+                        // those before it.
+                        let weight = schema_objects.raise(&errors.join("\n"), 0);
+                        if weight != crate::again::Weight::Stands {
+                            schema_tries += 1;
+                            let again = if weight == crate::again::Weight::Same { "These are the same errors as in an earlier try: change exactly the places they name.\n\n" } else { "" };
                             let feedback = Message::from_meccha(format!(
-                                "Your final response did not match the required JSON Schema.\nErrors:\n- {}\n\nReturn ONLY a valid JSON value that fully satisfies the schema. Do not use Markdown fences or add prose. If you still need to change files or gather evidence, use tools before producing the final JSON.",
+                                "Your final response did not match the required JSON Schema.\nErrors:\n- {}\n\n{again}Return ONLY a valid JSON value that fully satisfies the schema. Do not use Markdown fences or add prose. If you still need to change files or gather evidence, use tools before producing the final JSON.",
                                 errors.join("\n- ")
                             ));
                             self.messages.push(feedback.clone());
@@ -4970,10 +5288,11 @@ impl Agent {
                             continue;
                         }
                         subtype = "error_invalid_output".to_string();
+                        // The answer itself is not lost with its form.
                         final_text = format!(
-                            "Final output did not match the required JSON Schema after {} attempt(s):\n- {}",
-                            schema_retries + 1,
-                            errors.join("\n- ")
+                            "Final output did not match the required JSON Schema after {schema_tries} attempt(s):\n- {}{LAST_TEXT}{}",
+                            errors.join("\n- "),
+                            final_text.trim()
                         );
                         break;
                     }
@@ -5062,9 +5381,16 @@ impl Agent {
             if self.depth == 0 && self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live()) {
                 let _ = self.persist_harness_state();
             }
-            // The same failure over and over, whatever it changes: it would
-            // not stop by itself, and nothing it does moves the goal.
-            if self.depth == 0 && self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live() && m.measured.standing >= autonomy::STANDING) {
+            // The same failure over and over, or nothing new from anything it
+            // does: it would not stop by itself, and nothing moves the goal.
+            let barren = self.state.calls.barren(&self.session_id);
+            let live_mission = self.depth == 0 && self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live());
+            barren_told = barren_told.min(barren);
+            if self.depth == 0 && !live_mission && barren >= barren_told + 2 * crate::again::BARREN {
+                barren_told = barren;
+                self.emit_tx(tx, AgentEvent::Notice(format!("The last {barren} steps brought nothing new, and the agent was told so · write what it should try, or esc stops")));
+            }
+            if live_mission && (barren >= crate::again::BARREN || self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.measured.standing >= autonomy::STANDING)) {
                 let said = response.text();
                 match self.try_afresh(tx, &said).await {
                     Some(next) => {
@@ -5171,6 +5497,13 @@ impl Agent {
             if let Some(note) = crate::scope::owed(&self.tool_context()) {
                 final_text.push_str(&format!("\n\n{note}"));
             }
+        }
+        if let Some(reason) = ended_over.filter(|_| subtype != "interrupted") {
+            let note = format!("Finished over an objection of a Stop hook: {reason}");
+            if self.output_schema.is_none() {
+                final_text = format!("{}\n\n{note}", final_text.trim_end());
+            }
+            self.emit_tx(tx, AgentEvent::Notice(note));
         }
         if let Some(note) = mission_note {
             if !final_text.trim().is_empty() {
@@ -5297,6 +5630,7 @@ impl Agent {
                     mission.touch();
                     ("Mission stopped · final report below".to_string(), Some(report))
                 }
+                Control::Said(text) => (text.to_string(), None),
                 Control::OpenQuestions => return None,
             }
         };
@@ -5631,16 +5965,14 @@ impl Agent {
             Ok(_) => {
                 self.emit_tx(
                     tx,
-                    AgentEvent::Notice(
-                        "Goal audit returned no report · finishing without it".to_string(),
-                    ),
+                    AgentEvent::Notice("The audit returned no report".to_string()),
                 );
                 None
             }
             Err(err) => {
                 self.emit_tx(
                     tx,
-                    AgentEvent::Notice(format!("Goal audit could not run: {err:#}")),
+                    AgentEvent::Notice(format!("The audit could not run: {err:#}")),
                 );
                 None
             }
@@ -5671,7 +6003,7 @@ impl Agent {
         final_text: &str,
         nudges: &mut usize,
         last_open: &mut String,
-        audits: &mut usize,
+        audits: &mut autonomy::Audits,
         mission_done_at_start: bool,
     ) -> MissionGateAction {
         let mut state = self.harness_state();
@@ -5779,12 +6111,6 @@ impl Agent {
             self.emit_tx(tx, AgentEvent::Notice(stopped_with_open_goal(open.len())));
             return MissionGateAction::FinishWithNote(self.stalled_note(&open));
         }
-        let rounds = knobs.audit_rounds.max(1);
-        if *audits >= rounds {
-            return MissionGateAction::FinishWithNote(harness::finish_with_open_note(&[
-                "Completion was not confirmed by the independent audit budget.".to_string(),
-            ]));
-        }
         let mut inputs = self.gather_audit_inputs(tx).await;
         // Criteria met early with time to spare and weak verification: one
         // round strengthening it before the audit (measured, once).
@@ -5805,18 +6131,22 @@ impl Agent {
                 return MissionGateAction::Continue(prompt);
             }
         }
-        *audits += 1;
-        self.emit_tx(
-            tx,
-            AgentEvent::Checking(format!(
-                "Checking the goal is met · independent audit (round {} of {rounds})",
-                *audits
-            )),
-        );
+        let before = audits.last.map(|n| format!(" · round {}, {} before", audits.round + 1, crate::interactive::pluralize(n, "gap"))).unwrap_or_default();
+        audits.round += 1;
+        self.emit_tx(tx, AgentEvent::Checking(format!("Checking the goal is met · independent audit{before}")));
         let started = Instant::now();
-        let Some((report, audit_model)) = self.audited(tx, final_text, &mut inputs, *audits - 1).await else {
-            return MissionGateAction::Finish;
-        };
+        // An auditor that says nothing usable has not looked: that is no
+        // finding about the work. Another gets the question once.
+        let mut audited = self.audited(tx, final_text, &mut inputs, audits.round - 1).await;
+        let unclear = |audited: &Option<(String, String)>| audited.as_ref().is_none_or(|(report, _)| harness::parse_audit_verdict(report) == AuditVerdict::Unknown);
+        if unclear(&audited) {
+            self.emit_tx(tx, AgentEvent::Checking("The audit gave no clear verdict · asking once more".to_string()));
+            audited = self.audited(tx, final_text, &mut inputs, audits.round).await;
+        }
+        if unclear(&audited) {
+            return self.audit_without_verdict(tx, audited, audits, started, &inputs, final_text).await;
+        }
+        let (report, audit_model) = audited.unwrap_or_default();
         let current = self.harness_state().mission.unwrap_or_else(|| mission.clone());
         // Gaps the harness reads from the report itself: pre-registered
         // expectations failed or untested, requirements every account left out.
@@ -5833,13 +6163,13 @@ impl Agent {
                 if gaps.is_empty() {
                     AuditVerdict::Met
                 } else {
-                    self.record_audit(*audits, started, &audit_model, auditor_label, "not_met", gaps.len(), assertions, omitted);
+                    self.record_audit(audits.round, started, &audit_model, auditor_label, "not_met", &gaps, assertions, omitted);
                     let report = format!(
                         "AUDIT: NOT MET\nThe auditor reported the goal met, but the harness's own checks disagree:\n{}\n\nAuditor's report:\n{}",
                         gaps.iter().map(|g| format!("- {g}")).collect::<Vec<_>>().join("\n"),
                         report.trim()
                     );
-                    return self.audit_not_met(tx, &report, *audits, rounds, &current, &inputs, final_text);
+                    return self.audit_not_met(tx, &report, audits, &gaps, &current, &inputs, final_text).await;
                 }
             }
             other => other,
@@ -5849,7 +6179,15 @@ impl Agent {
             AuditVerdict::Impossible(_) => "impossible",
             _ => "not_met",
         };
-        self.record_audit(*audits, started, &audit_model, auditor_label, final_label, report_gaps.len() + inputs.gaps(&current).len(), assertions, omitted);
+        let mut gaps = inputs.gaps(&current);
+        gaps.extend(report_gaps);
+        if final_label == "not_met" {
+            gaps.extend(crate::autonomy::audit::named_gaps(&report));
+            if gaps.is_empty() {
+                gaps.push("the auditor did not confirm it and named nothing in particular".to_string());
+            }
+        }
+        self.record_audit(audits.round, started, &audit_model, auditor_label, final_label, &gaps, assertions, omitted);
         let current = self.harness_state().mission.unwrap_or(current);
         match verdict {
             AuditVerdict::Met => {
@@ -5875,7 +6213,7 @@ impl Agent {
                 );
                 MissionGateAction::FinishWithNote(summary)
             }
-            AuditVerdict::NotMet | AuditVerdict::Unknown => self.audit_not_met(tx, &report, *audits, rounds, &current, &inputs, final_text),
+            AuditVerdict::NotMet | AuditVerdict::Unknown => self.audit_not_met(tx, &report, audits, &gaps, &current, &inputs, final_text).await,
         }
     }
 
@@ -5932,15 +6270,46 @@ impl Agent {
         }
     }
 
-    /// The audit found gaps: back to work with its findings, or, after the
-    /// last round, finish with the report.
+    /// No auditor came to a verdict. What Meccha checked itself decides:
+    /// where that shows a gap the work goes on with it, and where it shows
+    /// none the mission ends, and says that nobody else confirmed it.
     #[allow(clippy::too_many_arguments)]
-    fn audit_not_met(
+    async fn audit_without_verdict(
+        &self,
+        tx: &Option<UnboundedSender<AgentEvent>>,
+        audited: Option<(String, String)>,
+        audits: &mut autonomy::Audits,
+        started: Instant,
+        inputs: &harness::AuditInputs,
+        final_text: &str,
+    ) -> MissionGateAction {
+        let (report, model) = audited.unwrap_or_default();
+        let Some(mission) = self.harness_state().mission else { return MissionGateAction::Finish };
+        let gaps = inputs.gaps(&mission);
+        self.record_audit(audits.round, started, &model, "unknown", if gaps.is_empty() { "unknown" } else { "not_met" }, &gaps, Vec::new(), Vec::new());
+        let mission = self.harness_state().mission.unwrap_or(mission);
+        if !gaps.is_empty() {
+            let report = format!("AUDIT: NOT MET\nThe auditor came to no verdict. Meccha's own checks show gaps:\n{}", gaps.iter().map(|g| format!("- {g}")).collect::<Vec<_>>().join("\n"));
+            return self.audit_not_met(tx, &report, audits, &gaps, &mission, inputs, final_text).await;
+        }
+        let why = "finished by the agent's account and Meccha's own checks; not confirmed by an independent audit, which came to no verdict";
+        let summary = harness::final_report(&mission, why, Some(report.as_str()).filter(|r| !r.trim().is_empty()), inputs);
+        self.settle_mission("done", Some(summary.clone()));
+        self.emit_tx(tx, AgentEvent::Notice("Finished, but nobody else confirmed it: the audit came to no verdict · look at the result yourself, or say what to check".to_string()));
+        MissionGateAction::FinishWithNote(summary)
+    }
+
+    /// The audit found gaps: back to work with its findings, for as long as
+    /// they get fewer. Where they do not, that is standing still like any
+    /// other: another way is tried, and a run that is to end by itself ends
+    /// after a few of them, not confirmed and with what is missing.
+    #[allow(clippy::too_many_arguments)]
+    async fn audit_not_met(
         &self,
         tx: &Option<UnboundedSender<AgentEvent>>,
         report: &str,
-        audits: usize,
-        rounds: usize,
+        audits: &mut autonomy::Audits,
+        gaps: &[String],
         mission: &harness::Mission,
         inputs: &harness::AuditInputs,
         final_text: &str,
@@ -5948,19 +6317,43 @@ impl Agent {
         if mission.status == "done" {
             self.settle_mission("active", None);
         }
+        let spent = mission.ext.tighten || crate::mission::over_budget(mission) || crate::autonomy::pacing::working_budget_spent(mission);
+        let rounds = self.knobs().audit_rounds;
+        if audits.fewer(gaps.len()) {
+            // Not standing still, whatever was tried before it.
+            if let Some(m) = self.state.mission.lock().unwrap().as_mut() {
+                m.autonomy.fresh_starts = 0;
+            }
+        }
+        let stands = audits.still >= rounds;
+        if stands && !spent {
+            if let Some(next) = self.try_afresh(tx, final_text).await {
+                audits.another_way(rounds);
+                let found = if next.starts_with("<hand_over>") { harness::audit_findings(report) } else { harness::audit_feedback_prompt(report) };
+                return MissionGateAction::Continue(format!("{found}\n\n{next}"));
+            }
+        }
         // Failing checks after the done claim close the attempt; the next
         // one starts as a shift with the attempt summaries.
         let retry = self.close_attempt_after_audit(inputs, final_text);
-        if audits >= rounds {
-            self.emit_tx(
-                tx,
-                AgentEvent::Notice("The audit still reports gaps · goal saved · send a message to continue".to_string()),
-            );
+        if stands || spent {
+            let why = if mission.ext.tighten {
+                "It was to be wrapped up"
+            } else if spent {
+                "The budget is used up"
+            } else {
+                "Other ways were tried, and the gaps got no fewer"
+            };
+            self.emit_tx(tx, AgentEvent::Notice(format!("Not confirmed · the audit still finds {} · the work is saved · send a message to go on", crate::interactive::pluralize(gaps.len(), "gap"))));
+            let summary = harness::final_report(mission, "not confirmed", Some(report), inputs);
+            if spent {
+                self.settle_mission("stopped", Some(summary.clone()));
+            }
             return MissionGateAction::FinishWithNote(format!(
-                "Long-horizon note: the independent audit still reports gaps after {} rounds. Mission state is saved; send another prompt or resume this session to continue.\n\n{}\n{}",
-                audits,
+                "Not confirmed by an independent audit. {why} (audits: {}). Still missing:\n{}\nThe work is saved; send a message or resume this session to go on.\n\n{}\n{summary}",
+                audits.round,
+                gaps.iter().map(|g| format!("- {g}")).collect::<Vec<_>>().join("\n"),
                 crate::tools::truncate_text(report.trim(), 1200),
-                harness::final_report(mission, "not met", Some(report), inputs)
             ));
         }
         self.emit_tx(
@@ -6306,12 +6699,13 @@ pub async fn run_subagent(ctx: &ToolContext, input: &Value) -> Result<String> {
     if background {
         return spawn_background_subagent(ctx, input).await;
     }
-    // Missions pace their own workers.
     let on_a_mission = ctx.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live());
-    if ctx.depth > 0 || on_a_mission {
+    if ctx.depth > 0 || ctx.state.daemon.in_daemon() {
         return run_subagent_inner(ctx, input, None, None).await.map(|(text, _)| text);
     }
-    helper_with_patience(ctx, input, PATIENCE).await
+    // Nobody waits for the answer of a mission: it stands still for a helper
+    // as long as there is a sign of it.
+    helper_with_patience(ctx, input, (!on_a_mission).then_some(PATIENCE)).await
 }
 
 /// How long the agent a person talks to stands still for a helper before it
@@ -6334,9 +6728,9 @@ impl Drop for StopWithCaller<'_> {
 }
 
 /// Run a helper and wait for its report. One that takes longer than
-/// `patience` keeps working in the background: the caller hears so and
-/// decides what the person gets meanwhile.
-async fn helper_with_patience(ctx: &ToolContext, input: &Value, patience: std::time::Duration) -> Result<String> {
+/// `patience`, or gives no sign any more, keeps working in the background:
+/// the caller hears so and decides what comes meanwhile.
+async fn helper_with_patience(ctx: &ToolContext, input: &Value, patience: Option<std::time::Duration>) -> Result<String> {
     let resume = input.get("resume").and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty());
     let id = resume.map(str::to_string).unwrap_or_else(|| new_subagent_id(&ctx.session_id));
     let description = input.get("description").and_then(|v| v.as_str()).unwrap_or("delegated task").to_string();
@@ -6349,13 +6743,26 @@ async fn helper_with_patience(ctx: &ToolContext, input: &Value, patience: std::t
     let (started, _) = tokio::sync::oneshot::channel::<()>();
     let handle = tokio::spawn(background_task(ctx.clone(), input.clone(), id.clone(), description.clone(), started));
     background.set_abort(&id, handle.abort_handle());
-    let began = std::time::Instant::now();
+    let mine = [id.clone()];
+    let mut written = false;
+    let mut silent = false;
     let finished = tokio::select! {
-        done = tokio::time::timeout(patience, background.wait_until(|bg| !bg.is_running(&id))) => done.is_ok(),
-        _ = person_wrote(ctx) => false,
+        _ = background.wait_until(|bg| !bg.is_running(&id)) => true,
+        _ = async { tokio::time::sleep(patience.unwrap_or_default()).await }, if patience.is_some() => false,
+        _ = quiet::none_for(&ctx.state, &mine, quiet::limit()) => {
+            silent = true;
+            false
+        }
+        _ = person_wrote(ctx) => {
+            written = true;
+            false
+        }
     };
     with_caller.waiting = false;
-    if !finished && began.elapsed() < patience {
+    if silent {
+        return Ok(quiet::text(&ctx.state, &[(id.clone(), description)], quiet::limit()));
+    }
+    if written {
         return Ok(format!(
             "The person wrote to you while {id} ({description}) works; what they wrote follows. The helper goes on by itself, and its report will arrive as an <agent-report> message. If the message changes what it should do, TaskStop(task_id=\"{id}\") ends it."
         ));
@@ -6363,7 +6770,7 @@ async fn helper_with_patience(ctx: &ToolContext, input: &Value, patience: std::t
     if !finished {
         return Ok(format!(
             "Still at work after {} minutes: {id} ({description}). It goes on by itself, and its report will arrive as an <agent-report> message. The person has been waiting all this time: if what you have stands already, give them the full answer now, and correct it if the report finds something. Otherwise go on with other work, or call AgentWait to wait for it.",
-            patience.as_secs() / 60
+            patience.unwrap_or_default().as_secs() / 60
         ));
     }
     let ids = [id.clone()];
@@ -6536,7 +6943,14 @@ async fn agent_wait_unboxed(ctx: &ToolContext, input: &Value) -> String {
         .map(|s| std::time::Duration::from_secs(s.clamp(1, 3600)));
     let wait = background.wait_until(|bg| targets.iter().all(|id| !bg.is_running(id)));
     let mut written = false;
+    let mut silent = false;
     let timed_out = tokio::select! {
+        // It said itself how long it would wait, or it hears when there is
+        // nothing to wait for.
+        _ = quiet::none_for(&ctx.state, &targets, quiet::limit()), if timeout.is_none() => {
+            silent = true;
+            false
+        }
         late = async {
             match timeout {
                 Some(limit) => tokio::time::timeout(limit, wait).await.is_err(),
@@ -6570,7 +6984,9 @@ async fn agent_wait_unboxed(ctx: &ToolContext, input: &Value) -> String {
             ));
         }
     }
-    if !still.is_empty() {
+    if silent && !still.is_empty() {
+        out.push(quiet::text(&ctx.state, &still, quiet::limit()));
+    } else if !still.is_empty() {
         out.push(format!(
             "{}Still running: {}",
             if timed_out { "Timed out. " } else if written { "Stopped waiting: the person wrote to you, and it follows. " } else { "" },
@@ -6644,6 +7060,7 @@ impl Drop for SubagentAbandonGuard {
         // No-op once finish_subagent has set a final status.
         self.state.abandon_subagent(&self.id);
         self.state.org.clear_scope(&self.id);
+        crate::tools::listen::leave(&self.id);
         // Likewise its session view (a no-op once it ended).
         if let Some(screen) = crate::render::screen::get(&self.id) {
             screen.lock().unwrap_or_else(|p| p.into_inner()).end(crate::render::screen::Ending::Interrupted);
@@ -7345,10 +7762,12 @@ mod talk_hook;
 pub mod side_review;
 mod visual_check;
 mod fan_out;
+mod quiet;
 mod live_state;
 mod loaded_tools;
 mod ahead;
 mod steer_reading;
+mod warming;
 #[cfg(test)]
 mod mission_tests;
 #[cfg(test)]
@@ -8266,6 +8685,74 @@ pub(crate) mod tests {
         assert_eq!(saved.mission.unwrap().status, "done");
     }
 
+    /// Where somebody can stop it, a mission does not end because the audits
+    /// are used up: it goes on with what they found.
+    #[tokio::test]
+    async fn gaps_after_the_last_audit_round_are_worked_on_where_somebody_can_stop_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let gap = "AUDIT: NOT MET\nGaps:\n- the last line has no newline";
+        let mut script = greeting_mission_script(gap);
+        script.extend(["Still done.", gap, "Now it has one.", "AUDIT: MET\nVerified: all"].map(|t| Reply::Text(t.into())));
+        let server = MockServer::start(script).await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        agent.interactive = true;
+        let result = agent.run_turn("Write greeting.txt saying hello.", &None).await;
+        assert!(result.result.contains("Mission report · goal met"), "{}", result.result);
+        let bodies = server.bodies.lock().unwrap();
+        assert!(bodies.iter().any(|b| { let b = b.to_string(); b.contains("<attempt_closed>") && b.contains("the last line has no newline") }));
+        assert_eq!(agent.state.mission.lock().unwrap().as_ref().unwrap().status, "done");
+    }
+
+    /// A run that ends by itself is judged as one somebody watches: it goes
+    /// on for as long as the gaps get fewer, however many audits that takes,
+    /// tries other ways where they do not, and then says what is missing.
+    #[tokio::test]
+    async fn a_run_alone_goes_on_while_the_gaps_get_fewer_and_ends_not_confirmed_where_they_do_not() {
+        let audits = |gaps: &[usize]| -> Vec<Reply> {
+            gaps.iter().flat_map(|n| [Reply::Text(format!("AUDIT: NOT MET\nGaps:\n{}", (1..=*n).map(|i| format!("- page {i} is empty\n")).collect::<String>())), Reply::Text("I worked on them.".into())]).collect()
+        };
+        let run = |gaps: Vec<usize>, end: &'static str| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let mut script = greeting_mission_script("");
+            script.pop();
+            script.extend(audits(&gaps));
+            script.push(Reply::Text(end.into()));
+            let server = MockServer::start(script).await;
+            let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+            let result = agent.run_turn("Write greeting.txt saying hello.", &None).await.result;
+            let mission = agent.state.mission.lock().unwrap().clone().unwrap();
+            let seen = server.bodies.lock().unwrap().iter().map(|b| b.to_string()).collect::<Vec<_>>();
+            (result, mission, seen)
+        };
+        // Six audits, and one more after a round that closed nothing.
+        let (result, mission, _) = run(vec![6, 5, 4, 3, 3, 2, 1], "AUDIT: MET\nVerified: all").await;
+        assert!(result.contains("Mission report · goal met"), "{result}");
+        assert_eq!((mission.status.as_str(), mission.autonomy.audits.iter().map(|a| a.gaps).collect::<Vec<_>>()), ("done", vec![6, 5, 4, 3, 3, 2, 1, 0]));
+        // The same two again and again: two other ways, an honest hand-over,
+        // and the end with their names.
+        let (result, mission, seen) = run(vec![2; 9], "AUDIT: NOT MET\nGaps:\n- page 1 is empty\n- page 2 is empty").await;
+        assert!(result.contains("Not confirmed by an independent audit") && result.contains("- page 2 is empty\nThe work is saved"), "{result}");
+        assert_eq!((mission.status.as_str(), mission.autonomy.audits.len()), ("active", 5));
+        assert_eq!(mission.autonomy.audits.last().unwrap().missing.len(), 2);
+        assert!(mission.autonomy.audits[0].missing.is_empty(), "only the last one's words are kept");
+        assert!(seen.iter().any(|b| b.contains("<attempt_closed>")) && seen.iter().any(|b| b.contains("<hand_over>")));
+    }
+
+    /// An auditor without a verdict has found nothing wrong: another is asked,
+    /// and then the mission ends and says that nobody confirmed it.
+    #[tokio::test]
+    async fn an_audit_without_a_verdict_is_no_gap_and_no_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script = greeting_mission_script("I had a look at the folder.");
+        script.push(Reply::Text("It seems nice.".into()));
+        let server = MockServer::start(script).await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        let result = agent.run_turn("Write greeting.txt saying hello.", &None).await;
+        assert!(result.result.contains("not confirmed by an independent audit") && !result.result.contains("goal met"), "{}", result.result);
+        assert_eq!(server.bodies.lock().unwrap().iter().filter(|b| b.to_string().contains("Executor's last message")).count(), 2);
+        assert_eq!(agent.state.mission.lock().unwrap().as_ref().unwrap().status, "done");
+    }
+
     #[tokio::test]
     async fn a_failing_sealed_check_overrides_an_auditor_who_says_met() {
         let dir = tempfile::tempdir().unwrap();
@@ -8284,7 +8771,7 @@ pub(crate) mod tests {
             Decision::Deny(_)
         ));
         let result = agent.run_turn("Write greeting.txt saying hello.", &None).await;
-        assert!(result.result.contains("still reports gaps"), "{}", result.result);
+        assert!(result.result.contains("Not confirmed by an independent audit") && result.result.contains("Mission report · not confirmed"), "{}", result.result);
         assert!(result.result.contains("sealed check 1 failed"), "{}", result.result);
         let mission = agent.state.mission.lock().unwrap().clone().unwrap();
         assert_eq!(mission.status, "active");
@@ -8476,12 +8963,12 @@ pub(crate) mod tests {
         let agent = mock_agent(dir.path(), &server.url, 100_000);
         let ctx = agent.tool_context();
         let input = json!({"subagent_type": "general-purpose", "description": "check it", "prompt": "check"});
-        let early = helper_with_patience(&ctx, &input, std::time::Duration::from_millis(100)).await.unwrap();
+        let early = helper_with_patience(&ctx, &input, Some(std::time::Duration::from_millis(100))).await.unwrap();
         assert!(early.starts_with("Still at work"), "{early}");
         assert_eq!(ctx.state.background_agents.running(&ctx.session_id).len(), 1, "it goes on");
         ctx.state.background_agents.wait_any(&ctx.session_id).await;
         assert!(ctx.state.background_agents.take_reports(&ctx.session_id, None)[0].text.contains("All good."));
-        let quick = helper_with_patience(&ctx, &input, std::time::Duration::from_secs(30)).await.unwrap();
+        let quick = helper_with_patience(&ctx, &input, Some(std::time::Duration::from_secs(30))).await.unwrap();
         assert!(quick.contains("Quick."), "{quick}");
         assert!(!ctx.state.background_agents.has_reports(&ctx.session_id), "a report is handed over once");
     }

@@ -169,6 +169,18 @@ timed! {
 
 pub struct Session(pub Hands);
 
+/// A call as Meccha makes it: orders go on between calls. What the "model"
+/// asks and is told is printed.
+pub fn call(session: &str, input: Value) -> Reply {
+    let ask = Ask { session: session.into(), input: input.clone(), sees: true, pointer: false, shared: Shared::Idle, stop: Arc::new(AtomicBool::new(false)), hold: Arc::default(), more: None };
+    let began = Instant::now();
+    let r = meccha_desk::worker::run(&backend(), ask, Box::new(All)).unwrap();
+    if session == "model" {
+        println!("\n>>> {input}\n    {} ms{}\n{}", began.elapsed().as_millis(), if r.error { ", an error" } else { "" }, r.text);
+    }
+    r
+}
+
 /// Meccha's hands on this machine's desktop.
 pub fn hands() -> Session {
     Session(Hands::new(Box::new(Timed(meccha_desk::open(&backend()).unwrap()))))

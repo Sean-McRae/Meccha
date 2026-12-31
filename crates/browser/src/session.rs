@@ -18,7 +18,7 @@
 //! per target, so a slow target never holds up the connection or another
 //! target.
 
-use super::beside::Beside;
+use super::beside::{stand::Stand, Beside};
 use super::cdp::{CdpClient, CdpError, EventFilter, EventStream, SessionId};
 use super::error::{BrowserError, Result};
 use super::graphics::{self, Way};
@@ -97,7 +97,8 @@ impl TargetInfo {
         self.kind = other.kind;
         self.url = other.url;
         self.title = other.title;
-        self.opener_id = other.opener_id;
+        // One [`TargetRegistry::led_from`] told stays.
+        self.opener_id = other.opener_id.or(self.opener_id.take());
         self.browser_context_id = other.browser_context_id;
     }
 }
@@ -128,6 +129,26 @@ impl TargetRegistry {
         let mut changes = self.version.subscribe();
         let wait = async { changes.wait_for(|_| self.get(target_id).is_none()).await.is_ok() };
         tokio::time::timeout(max, wait).await.unwrap_or(false)
+    }
+
+    /// Told of from now on: a tab that opens, closes or goes somewhere.
+    pub(crate) fn changes(&self) -> watch::Receiver<u64> {
+        self.version.subscribe()
+    }
+
+    /// The tab a link led from, where Chrome does not know it.
+    pub(crate) fn led_from(&self, target_id: &str, from: &str) {
+        self.update(|targets| {
+            if let Some(t) = targets.get_mut(target_id) {
+                t.opener_id = Some(from.to_string());
+            }
+        });
+    }
+
+    /// Whether this tab was opened by another one than `page`: by somebody
+    /// else at work in this browser.
+    pub fn anothers(&self, tab: &TargetInfo, page: &str) -> bool {
+        tab.opener_id.as_deref().is_some_and(|from| from != page && self.get(from).is_some_and(|from| from.is_page()))
     }
 
     /// The next session attached to this target is the caller's own affair:
@@ -383,49 +404,42 @@ async fn prepare_target(
     bus: EventTx,
 ) {
     let auto_attach = json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true});
-    match target.kind.as_str() {
-        "page" => {
-            step(&cdp, &sid, "Target.setAutoAttach", auto_attach).await;
-            step(&cdp, &sid, "Page.enable", Value::Null).await;
-            step(&cdp, &sid, "Page.setLifecycleEventsEnabled", json!({"enabled": true})).await;
-            step(&cdp, &sid, "Network.enable", Value::Null).await;
-            if let Some((w, h)) = setup.viewport {
-                step(
-                    &cdp,
-                    &sid,
-                    "Emulation.setDeviceMetricsOverride",
-                    json!({"width": w, "height": h, "deviceScaleFactor": 1.0, "mobile": false}),
-                )
-                .await;
-            }
-            let stealth = setup
-                .stealth_all_tabs
-                .then(|| launch::WINDOW_GEOMETRY_STEALTH_JS.to_string());
-            if setup.window {
-                let (method, params) = super::beside::run();
-                step(&cdp, &sid, method, params).await;
-            }
-            if setup.stealth_all_tabs {
-                step(&cdp, &sid, "Emulation.setFocusEmulationEnabled", json!({"enabled": true})).await;
-            }
-            for source in stealth.into_iter().chain(setup.init_scripts.iter().cloned()) {
-                step(
-                    &cdp,
-                    &sid,
-                    "Page.addScriptToEvaluateOnNewDocument",
-                    json!({"source": source, "runImmediately": true}),
-                )
-                .await;
-            }
-            let ours = json!({"source": super::capture::canvas::CANVAS_JS, "worldName": super::capture::canvas::WORLD, "runImmediately": true});
-            step(&cdp, &sid, "Page.addScriptToEvaluateOnNewDocument", ours).await;
+    let mut steps: Vec<(&str, Value)> = Vec::new();
+    if matches!(target.kind.as_str(), "page" | "iframe") {
+        steps.push(("Target.setAutoAttach", auto_attach));
+        steps.push(("Page.enable", Value::Null));
+        steps.push(("Page.setLifecycleEventsEnabled", json!({"enabled": true})));
+        steps.push(("Page.addScriptToEvaluateOnNewDocument", super::input::heard::at_start()));
+    }
+    if target.kind == "page" {
+        steps.push(("Network.enable", Value::Null));
+        if let Some((w, h)) = setup.viewport {
+            steps.push(("Emulation.setDeviceMetricsOverride", json!({"width": w, "height": h, "deviceScaleFactor": 1.0, "mobile": false})));
         }
-        "iframe" => {
-            step(&cdp, &sid, "Target.setAutoAttach", auto_attach).await;
-            step(&cdp, &sid, "Page.enable", Value::Null).await;
-            step(&cdp, &sid, "Page.setLifecycleEventsEnabled", json!({"enabled": true})).await;
+        if setup.window {
+            steps.push(super::beside::run());
         }
-        _ => {}
+        if setup.stealth_all_tabs {
+            steps.push(("Emulation.setFocusEmulationEnabled", json!({"enabled": true})));
+        }
+        let stealth = setup.stealth_all_tabs.then(|| launch::WINDOW_GEOMETRY_STEALTH_JS.to_string());
+        for source in stealth.into_iter().chain(setup.init_scripts.iter().cloned()) {
+            steps.push(("Page.addScriptToEvaluateOnNewDocument", json!({"source": source, "runImmediately": true})));
+        }
+        let ours = json!({"source": super::capture::canvas::CANVAS_JS, "worldName": super::capture::canvas::WORLD, "runImmediately": true});
+        steps.push(("Page.addScriptToEvaluateOnNewDocument", ours));
+    }
+    // One after the other in the tab, but none waits here for the one before:
+    // a new tab takes its time to answer the first.
+    let sent: Vec<_> = steps.into_iter().map(|(method, params)| (method, cdp.begin(method, params, Some(&sid)))).collect();
+    for (method, sent) in sent {
+        let done = match sent {
+            Ok(sent) => sent.answer(method, SETUP_STEP_TIMEOUT).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = done {
+            log::debug!("browser: target setup {method} failed: {e}");
+        }
     }
     let hooks: Vec<AttachHook> = hooks.lock().unwrap().clone();
     for hook in hooks {
@@ -489,6 +503,8 @@ pub struct BrowserInstance {
     shut_down: Mutex<bool>,
     bus: EventTx,
     focused: Mutex<Option<String>>,
+    /// The tabs that had the focus before, the last one at the end.
+    earlier: Mutex<Vec<String>>,
     /// The places made here, and the one the focused tab is in.
     places: Mutex<(HashSet<String>, Option<String>)>,
     /// Whether the extensions run in such places too, once it was tried.
@@ -600,7 +616,8 @@ impl BrowserInstance {
         );
         graphics::starting(way, &chrome);
         *ran = true;
-        let spawned = match launch::spawn_chrome(&chrome, &args, way) {
+        let stand = if headless { None } else { Stand::open().map(Arc::new) };
+        let spawned = match launch::spawn_chrome(&chrome, &args, way, stand.as_deref().map(Stand::display)) {
             Ok(s) => s,
             Err(e) => {
                 if profile.owned {
@@ -658,8 +675,8 @@ impl BrowserInstance {
         ));
 
         let cursor = Cursor::start(config.cursor, headless, &cdp, &registry, bus.subscribe());
-        if !headless {
-            cdp.own_clipboard();
+        if let Some(stand) = stand.clone() {
+            cdp.on_input(move || stand.acts());
         }
         let instance = Arc::new(BrowserInstance {
             cdp: cdp.clone(),
@@ -675,12 +692,13 @@ impl BrowserInstance {
             shut_down: Mutex::new(false),
             bus,
             focused: Mutex::new(None),
+            earlier: Mutex::default(),
             places: Mutex::default(),
             everywhere: tokio::sync::OnceCell::new(),
             extension_dirs,
             stealth_all: config.stealth_all_tabs,
             cursor,
-            beside: (!headless).then(|| Beside::new(&profile.path)),
+            beside: (!headless).then(|| Beside::new(pid, &profile.path, stand)),
         });
         // From here, dropping `instance` on error kills Chrome and removes
         // the profile.
@@ -701,9 +719,6 @@ impl BrowserInstance {
             }
         };
         graphics::watch(way, &chrome, &cdp);
-        if instance.beside.is_some() {
-            super::beside::links::follow(&instance);
-        }
         let setup = async {
             cdp.send(
                 "Target.setDiscoverTargets",
@@ -756,6 +771,13 @@ impl BrowserInstance {
         let mut instance = instance;
         if let Some(inst) = Arc::get_mut(&mut instance) {
             inst.version = version;
+        }
+        if instance.beside.is_some() {
+            super::beside::links::follow(&instance);
+            if let Some(cursor) = &instance.cursor {
+                let inst = Arc::downgrade(&instance);
+                cursor.watched_by(move || inst.upgrade().and_then(|i| Some(!i.beside.as_ref()?.front().is_null())).unwrap_or(true));
+            }
         }
         instance.initial_focus().await?;
         Ok(instance)
@@ -832,7 +854,11 @@ impl BrowserInstance {
         let changed = {
             let mut f = self.focused.lock().unwrap();
             let changed = f.as_deref() != Some(target_id);
-            *f = Some(target_id.to_string());
+            if let Some(before) = f.replace(target_id.to_string()).filter(|_| changed) {
+                let mut earlier = self.earlier.lock().unwrap();
+                earlier.retain(|t| t != target_id && *t != before);
+                earlier.push(before);
+            }
             changed
         };
         if changed {
@@ -842,11 +868,19 @@ impl BrowserInstance {
         }
     }
 
-    /// The focused tab as a [`Page`]; falls back to the first open tab (and
-    /// focuses it) when the focused one is gone.
+    /// The focused tab as a [`Page`]; when it is gone, the one that had the
+    /// focus before it (a sign-in window closes itself), else the first open
+    /// tab, which then has the focus.
     pub async fn focused_page(self: &Arc<Self>) -> Result<Page> {
         if let Some(id) = self.focused_target() {
             if let Ok(p) = self.page(&id).await {
+                return Ok(p);
+            }
+        }
+        let before = self.earlier.lock().unwrap().clone();
+        for id in before.iter().rev().filter(|id| self.registry.get(id).is_some_and(|t| t.is_page() && self.at_hand(&t))) {
+            if let Ok(p) = self.page(id).await {
+                self.set_focus(id);
                 return Ok(p);
             }
         }
@@ -1018,6 +1052,14 @@ impl BrowserInstance {
         Some(self.beside.as_ref()?.met(self, target_id, seen).await)
     }
 
+    /// Wait for a tab that a link is opening right now, until it is ready and
+    /// on its way.
+    pub async fn opened(&self) {
+        if let Some(beside) = &self.beside {
+            let _ = tokio::time::timeout(Duration::from_secs(5), beside.opening.lock()).await;
+        }
+    }
+
     /// Close a place with its tabs and all that was kept in it.
     pub async fn close_place(&self, place: &str) {
         let _ = self.cdp.send("Target.disposeBrowserContext", json!({"browserContextId": place}), None).await;
@@ -1029,6 +1071,12 @@ impl BrowserInstance {
     pub fn at_hand(&self, tab: &TargetInfo) -> bool {
         let places = self.places.lock().unwrap();
         tab.browser_context_id.as_ref().filter(|p| places.0.contains(*p)) == places.1.as_ref()
+    }
+
+    /// The place with logins of its own that a tab is in.
+    pub(crate) fn place_of(&self, target_id: &str) -> Option<String> {
+        let place = self.registry.get(target_id)?.browser_context_id?;
+        self.places.lock().unwrap().0.contains(&place).then_some(place)
     }
 
     /// Open a tab (`about:blank` when `url` is `None`), in the place the
@@ -1513,6 +1561,9 @@ impl Page {
     pub async fn show(&self) -> Result<()> {
         if self.instance.headless {
             return Err(BrowserError::Launch("this browser has no window; start {headless: false, force: true} opens one".into()));
+        }
+        if let Some(beside) = &self.instance.beside {
+            beside.wanted();
         }
         self.send("Page.bringToFront", Value::Null).await?;
         super::beside::forward(self.instance.pid);
