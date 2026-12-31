@@ -1,19 +1,31 @@
-//! A key or a button of the person's own that Meccha holds down is let go also
-//! when Meccha is killed: a second Meccha knows what is held, and lets go of
-//! it once the first one says nothing more. (On X11 `x11::keeper` does this
+//! A key or a button that Meccha holds down, the person's own or one handed to
+//! a window, is let go also when Meccha is killed: a second Meccha knows what
+//! is held, and lets go of it once the first one says nothing more. (On X11 `x11::keeper` does this
 //! and more.)
 
 use crate::Step;
+use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 
 /// How the second one is started.
 pub const FLAG: &str = "--desk-keeper";
 
+/// What has to be done when Meccha is gone. `window`: where it was handed to;
+/// 0: with the person's own mouse and keyboard. `at`: where a button went
+/// down there.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Owed {
+    window: u64,
+    at: (i32, i32),
+    steps: Vec<Step>,
+}
+
 pub(crate) struct Keeper {
     child: Child,
     to: Option<ChildStdin>,
-    said: Vec<Step>,
+    said: Owed,
 }
 
 /// This program, where it is Meccha: another that carries this crate has no
@@ -41,12 +53,13 @@ impl Keeper {
         };
         let mut child = child.ok()?;
         let to = child.stdin.take();
-        Some(Keeper { child, to, said: Vec::new() })
+        Some(Keeper { child, to, said: Owed::default() })
     }
 
     /// This is held down now, in the order it was pressed.
-    pub(crate) fn holds(&mut self, held: &[Step]) {
-        let owed: Vec<Step> = held.iter().rev().filter_map(let_go).collect();
+    pub(crate) fn holds(&mut self, window: u64, at: (i32, i32), held: &[Step]) {
+        let steps: Vec<Step> = held.iter().rev().filter_map(let_go).collect();
+        let owed = if steps.is_empty() { Owed::default() } else { Owed { window, at, steps } };
         if owed == self.said {
             return;
         }
@@ -59,7 +72,7 @@ impl Keeper {
 
 impl Drop for Keeper {
     fn drop(&mut self) {
-        self.holds(&[]);
+        self.holds(0, (0, 0), &[]);
         self.to = None;
         let _ = self.child.wait();
     }
@@ -74,7 +87,7 @@ fn let_go(step: &Step) -> Option<Step> {
 }
 
 /// What is owed when nobody says anything more: the last whole line.
-fn owed(from: impl BufRead) -> Vec<Step> {
+fn owed(from: impl BufRead) -> Owed {
     from.lines().map_while(Result::ok).filter_map(|line| serde_json::from_str(&line).ok()).last().unwrap_or_default()
 }
 
@@ -85,8 +98,8 @@ pub fn run() {
         // SAFETY: nothing but a word to the system.
         unsafe { libc::signal(signal, libc::SIG_IGN) };
     }
-    let mut steps = owed(std::io::stdin().lock());
-    if steps.is_empty() {
+    let owed = owed(std::io::stdin().lock());
+    if owed.steps.is_empty() {
         return;
     }
     #[cfg(windows)]
@@ -95,6 +108,11 @@ pub fn run() {
     let desk = crate::open(&crate::Backend::MacOs);
     #[cfg(any(windows, target_os = "macos"))]
     if let Ok(mut desk) = desk {
+        if owed.window != 0 {
+            let _ = desk.mend(owed.window, owed.at, &owed.steps);
+            return;
+        }
+        let mut steps = owed.steps;
         // A button is let go where the pointer is.
         if let Some(at) = desk.pointer().ok().filter(|_| cfg!(target_os = "macos") && steps.iter().any(|s| matches!(s, Step::Up { .. }))) {
             steps.insert(0, Step::Move { x: at.x, y: at.y });
@@ -111,12 +129,12 @@ mod tests {
     #[test]
     fn the_last_word_is_what_is_owed() {
         let held = [Step::Press { key: "shift".into() }, Step::Down { button: Button::Left, count: 1 }];
-        let owes: Vec<Step> = held.iter().rev().filter_map(let_go).collect();
-        assert_eq!(owes, [Step::Up { button: Button::Left, count: 1 }, Step::Let { key: "shift".into() }]);
+        let owes = Owed { window: 7, at: (3, 4), steps: held.iter().rev().filter_map(let_go).collect() };
+        assert_eq!(owes.steps, [Step::Up { button: Button::Left, count: 1 }, Step::Let { key: "shift".into() }]);
         let line = serde_json::to_string(&owes).unwrap();
-        assert_eq!(owed(format!("[]\n{line}\n").as_bytes()), owes);
+        assert_eq!(owed(format!("{{}}\n{line}\n").as_bytes()), owes);
         // Killed in the middle of a word: the one before it counts.
-        assert_eq!(owed(format!("{line}\n[{{\"let").as_bytes()), owes);
-        assert!(owed(format!("{line}\n[]\n").as_bytes()).is_empty() && owed(&b""[..]).is_empty());
+        assert_eq!(owed(format!("{line}\n{{\"window").as_bytes()), owes);
+        assert!(owed(format!("{line}\n{}\n", serde_json::to_string(&Owed::default()).unwrap()).as_bytes()).steps.is_empty() && owed(&b""[..]).steps.is_empty());
     }
 }

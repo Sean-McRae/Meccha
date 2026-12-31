@@ -72,6 +72,9 @@ const STAND_IN_FILES: usize = 50_000;
 /// kept apart there too. The folder itself is not touched.
 fn stand_in(ctx: &ToolContext) -> Result<PathBuf, String> {
     let from = meccha_sys::path::canonicalize(&ctx.cwd).unwrap_or(ctx.cwd.clone());
+    if crate::config::is_home_or_above(&from) {
+        return Err(format!("{} is the person's home folder and is not copied for each attempt; start in the folder the work is in", from.display()));
+    }
     let to = ctx.session_dir.join("attempts").join(&uuid::Uuid::new_v4().simple().to_string()[..8]);
     let text = |e: std::io::Error| format!("cannot copy the folder for the attempts: {e}");
     std::fs::create_dir_all(&to).map_err(text)?;

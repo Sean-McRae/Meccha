@@ -124,7 +124,7 @@ function migrateChat(id, chat, workspace) {
     }
   }
   // What waited was with a process that is gone: the person sends it again.
-  const queue = (Array.isArray(chat.queue) ? chat.queue : []).filter((q) => q && q.id).map(({ allowedTools, next, ...q }) => ({ when: 'next', ...q, sent: false }));
+  const queue = (Array.isArray(chat.queue) ? chat.queue : []).filter((q) => q && q.id).map(({ allowedTools, next, first, again, ...q }) => ({ when: 'next', ...q, sent: false }));
   return { title: 'New chat', sessionId: null, model: null, untrusted: false, pinned: false, unread: false, draft: '', ...chat, id, workspace: chat.workspace || workspace, messages, queue, ...unsaved() };
 }
 

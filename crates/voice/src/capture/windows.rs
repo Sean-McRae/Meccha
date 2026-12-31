@@ -24,6 +24,8 @@ const WAVE_FORMAT_PCM: u16 = 1;
 const MMSYSERR_NOERROR: u32 = 0;
 const WHDR_DONE: u32 = 0x0000_0001;
 const WHDR_PREPARED: u32 = 0x0000_0002;
+/// Asks the mapper which device it stands for.
+const DRVM_MAPPER_PREFERRED_GET: u32 = 0x2015;
 const WAIT_TIMEOUT: u32 = 258;
 const WAIT_FAILED: u32 = 0xFFFF_FFFF;
 
@@ -86,7 +88,7 @@ extern "system" {
     fn waveInStart(handle: Hwavein) -> MmResult;
     fn waveInStop(handle: Hwavein) -> MmResult;
     fn waveInReset(handle: Hwavein) -> MmResult;
-    fn waveInGetID(handle: Hwavein, device: *mut u32) -> MmResult;
+    fn waveInMessage(handle: Hwavein, message: u32, first: usize, second: usize) -> MmResult;
 }
 
 #[link(name = "kernel32")]
@@ -156,30 +158,20 @@ fn refused(code: MmResult) -> VoiceError {
     )
 }
 
-/// The default input device's index, found by opening the mapper briefly.
+/// The default input device's index. Asked of the mapper: nothing is opened,
+/// so looking at the list never touches a microphone.
 fn default_device() -> Option<u32> {
-    let mut handle: Hwavein = null_mut();
-    let mut opened = false;
-    for (rate, channels) in FORMATS {
-        let fmt = format(rate, channels);
-        // SAFETY: a valid format and an output handle; failures leave the
-        // handle null.
-        let rc = unsafe { waveInOpen(&mut handle, WAVE_MAPPER, &fmt, 0, 0, 0) };
-        if rc == MMSYSERR_NOERROR && !handle.is_null() {
-            opened = true;
-            break;
-        }
-        handle = null_mut();
-    }
-    if !opened {
-        return None;
-    }
-    let mut id = 0u32;
-    // SAFETY: `handle` is an open waveIn device and `id` is writable.
-    let ok = unsafe { waveInGetID(handle, &mut id) } == MMSYSERR_NOERROR;
-    // SAFETY: the handle was opened above and is not used again.
-    unsafe { waveInClose(handle) };
-    ok.then_some(id)
+    let (mut id, mut status) = (u32::MAX, 0u32);
+    // SAFETY: the mapper takes the place of a handle in this question, and
+    // both answers are written to live variables.
+    let rc = unsafe { waveInMessage(WAVE_MAPPER as usize as Hwavein, DRVM_MAPPER_PREFERRED_GET, &mut id as *mut u32 as usize, &mut status as *mut u32 as usize) };
+    (rc == MMSYSERR_NOERROR && id != u32::MAX).then_some(id)
+}
+
+/// Which of `count` buffers are full, from `next` on: Windows fills them in
+/// the order they were given, and so they have to be read.
+fn full(next: usize, count: usize, flags: impl Fn(usize) -> u32) -> usize {
+    (0..count).take_while(|n| flags((next + n) % count) & WHDR_DONE != 0).count()
 }
 
 pub fn list() -> Result<Vec<Microphone>, VoiceError> {
@@ -213,6 +205,8 @@ pub struct Recording {
     name: String,
     headers: Vec<Box<WaveHdr>>,
     buffers: Vec<Box<[u8]>>,
+    /// The buffer that is filled next.
+    next: usize,
     /// Set when WinMM no longer accepts sound: the device went away.
     broken: bool,
 }
@@ -276,6 +270,7 @@ impl Recording {
             name,
             headers: Vec::with_capacity(12),
             buffers: Vec::with_capacity(12),
+            next: 0,
             broken: false,
         };
         let size = std::mem::size_of::<WaveHdr>() as u32;
@@ -375,10 +370,12 @@ impl Source for Recording {
         }
         let mut sound: Vec<f32> = Vec::new();
         let size = std::mem::size_of::<WaveHdr>() as u32;
-        for header in &mut self.headers {
-            if header.flags & WHDR_DONE == 0 {
-                continue;
-            }
+        let count = self.headers.len();
+        // SAFETY: Windows writes the flags from a thread of its own.
+        let full = full(self.next, count, |at| unsafe { std::ptr::read_volatile(&self.headers[at].flags) });
+        for _ in 0..full {
+            let header = &mut self.headers[self.next];
+            self.next = (self.next + 1) % count;
             // SAFETY: the header was completed by WinMM and its buffer is ours.
             let recorded = header.bytes_recorded as usize;
             // SAFETY: the buffer is `buffer_length` bytes and the data is valid
@@ -387,9 +384,6 @@ impl Source for Recording {
             sound.extend(bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0));
             header.bytes_recorded = 0;
             header.flags = requeued(header.flags);
-            if self.broken {
-                break;
-            }
             // SAFETY: the same prepared header and live buffer are queued again.
             let rc = unsafe { waveInAddBuffer(self.handle, header.as_mut() as *mut WaveHdr, size) };
             if rc != MMSYSERR_NOERROR {
@@ -418,6 +412,16 @@ mod tests {
         assert_eq!((f.avg_bytes_per_sec, f.block_align), (96_000, 2));
         let stereo = format(44_100, 2);
         assert_eq!((stereo.channels, stereo.avg_bytes_per_sec, stereo.block_align), (2, 176_400, 4));
+    }
+
+    /// Read late, the last buffers and the first are full: the last are older.
+    #[test]
+    fn full_buffers_are_read_from_the_oldest_on() {
+        let done = [true, true, false, false, true, true];
+        let flags = |at: usize| if done[at] { WHDR_DONE | WHDR_PREPARED } else { WHDR_PREPARED };
+        assert_eq!(full(4, 6, flags), 4);
+        assert_eq!(full(2, 6, flags), 0);
+        assert_eq!(full(3, 6, |_| WHDR_DONE), 6);
     }
 
     #[test]

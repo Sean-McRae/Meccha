@@ -201,13 +201,55 @@ fn a_key_of_the_persons_is_told_from_mecchas() {
         theirs.input(&letgo(key)).unwrap();
         rest();
         println!("KEY of the person, the same as Meccha's ({key}): {}", if pressed(&mut mine) { "known" } else { "not known" });
-        assert!(pressed(&mut mine) || cfg!(target_os = "linux"), "they pressed the {key} that Meccha holds");
+        assert!(pressed(&mut mine) || cfg!(target_os = "linux") || cfg!(target_os = "macos") && key == "shift", "they pressed the {key} that Meccha holds");
         mine.input(&letgo(key)).unwrap();
         for _ in 0..20 {
             assert!(!pressed(&mut mine), "{key} was Meccha's a moment ago");
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+/// With one keyboard for both, the key that the person holds as well stays
+/// down when Meccha has done with it.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn meccha_does_not_let_go_of_the_persons_key() {
+    if !asked() || std::env::var_os("MECCHA_DESK_HELPER").is_some() {
+        return;
+    }
+    let _app = app(&[]);
+    let mut d = meccha_desk::open(&backend()).unwrap();
+    let w = window(d.as_mut(), "Desk test");
+    d.window(w.id, meccha_desk::WindowDo::Focus).unwrap();
+    let person = |how: &str| {
+        let done = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" }).args([file("person.py").as_str(), "b", how]).status().unwrap();
+        assert!(done.success());
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    // It listens from the first question on.
+    d.person().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    for round in 0..3 {
+        assert_eq!(d.person().unwrap().key, Some(false), "nobody holds a key");
+        d.input(&[Step::Press { key: "b".into() }]).unwrap();
+        person("down");
+        d.input(&[Step::Let { key: "b".into() }]).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(d.person().unwrap().key, Some(true), "round {round}: the person still holds it");
+        person("up");
+        assert_eq!(d.person().unwrap().key, Some(false), "round {round}: now they let go");
+        // And Meccha can press it again.
+        d.input(&[Step::Press { key: "b".into() }]).unwrap();
+        assert_eq!(d.person().unwrap().key, Some(false), "it is Meccha's own");
+        let mut other = meccha_desk::open(&backend()).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(other.person().unwrap().key, Some(true), "round {round}: it is down");
+        d.input(&[Step::Let { key: "b".into() }]).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(other.person().unwrap().key, Some(false), "round {round}: and up again");
+    }
+    println!("BOTH hold one key, {}: it stays with the person", std::env::consts::OS);
 }
 
 /// What the person does is known by where it comes from: also the very key

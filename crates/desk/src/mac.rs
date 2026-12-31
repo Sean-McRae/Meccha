@@ -371,6 +371,8 @@ pub struct Mac {
     mine: crate::keys::Mine,
     /// Who lets go of it if Meccha is killed, once something was held.
     keeper: Option<Option<crate::keeper::Keeper>>,
+    /// The button that is down was moved since.
+    dragged: bool,
     at: Point,
     /// What is posted goes to this program and window alone.
     to: Option<(u32, u64, Rect)>,
@@ -384,9 +386,13 @@ pub struct Mac {
     /// Whether a window has to be answered before the others of its program,
     /// and how often that is still asked: a new one may not be known at once.
     modal: HashMap<u64, (bool, u8)>,
+    /// What was left out of the windows, though it can be seen.
+    hints: Vec<Window>,
     /// Programs that did not answer: they show a question of
     /// their own and say nothing before it is answered.
     deaf: HashSet<u32>,
+    /// The program in front that last let itself be waited for, and when.
+    slow: Option<(u32, Instant)>,
     /// When what was handed to a window last began and ended: the system
     /// counts it among what the person did.
     posted: std::cell::RefCell<Vec<(Instant, Instant)>>,
@@ -562,19 +568,21 @@ fn who(own: &[u32]) -> String {
 
 impl Mac {
     /// Tell the one who outlives Meccha what is held down now: a key before
-    /// it is pressed, and after it is let go. What went to one program alone
-    /// is not the person's.
+    /// it is pressed, and after it is let go. A button that went to one
+    /// window alone counts once it is moved: a click is over sooner.
     fn owe(&mut self) {
         let mut all: Vec<Step> = Vec::new();
-        if self.to.is_none() {
-            all.extend(self.held.iter().map(|key| Step::Press { key: key.clone() }));
+        all.extend(self.held.iter().map(|key| Step::Press { key: key.clone() }));
+        self.dragged &= !self.down.is_empty();
+        if self.to.is_none() || self.dragged {
             all.extend(self.down.iter().map(|(button, count)| Step::Down { button: *button, count: *count }));
         }
+        let (window, at) = (self.to.map_or(0, |t| t.1), (self.at.x as i32, self.at.y as i32));
         if !all.is_empty() {
             self.keeper.get_or_insert_with(crate::keeper::Keeper::start);
         }
         if let Some(Some(keeper)) = &mut self.keeper {
-            keeper.holds(&all);
+            keeper.holds(window, at, &all);
         }
     }
 
@@ -583,7 +591,7 @@ impl Mac {
             unsafe { AXUIElementSetMessagingTimeout(all.0, 3.0) };
         }
         let names: Vec<Cf> = ASKED.iter().map(|n| Cf::string(n)).collect();
-        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), mine: Default::default(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), deaf: HashSet::new(), posted: Default::default(), woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
+        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), mine: Default::default(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), hints: Vec::new(), deaf: HashSet::new(), slow: None, posted: Default::default(), dragged: false, woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
     }
 
     /// Whether macOS lets us act; else what the person has to turn on.
@@ -752,7 +760,7 @@ impl Mac {
                 Ok((w, e))
             }
             None if self.answers(w.pid) => Err("macOS does not say what this window is".into()),
-            None => Err(format!("{} names no controls while it waits for an answer to its question: look with screenshot, and click or press keys there by x and y", w.program)),
+            None => Err(format!("{} does not answer when it is asked for its controls: it is busy, or waits for an answer to a question of its own. Look with screenshot, and click or press keys there by x and y", w.program)),
         }
     }
 
@@ -1011,13 +1019,29 @@ impl Mac {
         self.shift(e, down as f64, 0.0) && (right == 0 || self.shift(e, 0.0, right as f64))
     }
 
-    fn front(&self) -> (u32, Option<u64>) {
+    fn front(&mut self) -> (u32, Option<u64>) {
         let Some(all) = Cf::own(unsafe { AXUIElementCreateSystemWide() }) else { return (0, None) };
         let Some(app) = attribute(&all, "AXFocusedApplication") else { return (0, None) };
         let mut pid = 0;
         unsafe { AXUIElementGetPid(app.0, &mut pid) };
-        (pid as u32, attribute(&app, "AXFocusedWindow").as_ref().and_then(number_of))
+        let pid = pid as u32;
+        // One that hangs must not hold up every look at the desktop: of its
+        // windows the upper one counts, until it is asked again.
+        if self.slow.is_some_and(|(p, at)| p == pid && at.elapsed() < Duration::from_secs(2)) {
+            return (pid, None);
+        }
+        unsafe { AXUIElementSetMessagingTimeout(app.0, 0.5) };
+        let began = Instant::now();
+        let window = attribute(&app, "AXFocusedWindow").as_ref().and_then(number_of);
+        self.slow = (window.is_none() && began.elapsed() > Duration::from_millis(400)).then(|| (pid, Instant::now()));
+        (pid, window)
     }
+}
+
+/// The size of the main screen.
+fn screen_area() -> i64 {
+    let b = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+    rect(b.at, b.size).area()
 }
 
 impl Desk for Mac {
@@ -1046,6 +1070,7 @@ impl Desk for Mac {
         // On the screen, without the desktop's own.
         let all = Cf::own(unsafe { CGWindowListCopyWindowInfo(1 | 16, 0) }).ok_or("macOS does not list its windows")?;
         let (front_pid, front_window) = self.front();
+        self.hints.clear();
         let mut out: Vec<Window> = Vec::new();
         let mut titles: HashMap<u32, HashMap<u64, String>> = HashMap::new();
         let mut asks: Vec<(u32, u64)> = Vec::new();
@@ -1054,7 +1079,10 @@ impl Desk for Mac {
             let layer = n("kCGWindowLayer") as i64;
             // Menus and dropdown lists; everything else above is the system's.
             let popup = layer == 101;
-            if !(popup || (0..=8).contains(&layer)) || n("kCGWindowAlpha") <= 0.01 {
+            // Hints and notices lie above; the Dock (20), the menu bar (24) and
+            // what is in it (25) are always there.
+            let hint = (9..1_000).contains(&layer) && !matches!(layer, 20 | 24 | 25 | 101);
+            if !(popup || hint || (0..=8).contains(&layer)) || n("kCGWindowAlpha") <= 0.01 {
                 continue;
             }
             let mut r = Place::default();
@@ -1070,6 +1098,13 @@ impl Desk for Mac {
                 continue;
             }
             let program = d.at("kCGWindowOwnerName").and_then(|v| v.text()).unwrap_or_default();
+            if hint {
+                // One that lies over the whole screen shows nothing by itself.
+                if place.area() * 3 < screen_area() {
+                    self.hints.push(Window { id, title: d.at("kCGWindowName").and_then(|v| v.text()).unwrap_or_default(), program, file: file_of(pid), pid, rect: place, popup: true, ..Window::default() });
+                }
+                continue;
+            }
             let mut title = d.at("kCGWindowName").and_then(|v| v.text()).unwrap_or_default();
             if title.is_empty() && !popup && !self.deaf.contains(&pid) {
                 // Told only to who may see the screen; the program tells it too.
@@ -1294,6 +1329,10 @@ impl Desk for Mac {
         Picture::read(&bytes?)
     }
 
+    fn notices(&mut self) -> Result<Vec<Window>> {
+        Ok(self.hints.clone())
+    }
+
     fn portrait(&mut self, window: u64) -> Result<Option<Picture>> {
         self.sees()?;
         // Only this window, without its shadow.
@@ -1328,7 +1367,10 @@ impl Desk for Mac {
             }
         }
         let [idle, pressed] = self.heard.map(|h| Some(h.map_or(86_400_000, |h| h.elapsed().as_millis() as u64)));
-        let down = |key: u16| unsafe { CGEventSourceKeyState(1, key) };
+        // Any other key that is let go takes Shift and its like with it here:
+        // that one of Meccha's is up says nothing of the person.
+        let held: Vec<u16> = self.held.iter().filter(|k| flag(k) != 0).filter_map(|k| code(k)).collect();
+        let down = |key: u16| held.contains(&key) || unsafe { CGEventSourceKeyState(1, key) };
         // Neither Caps Lock nor fn. What is posted is known a while later.
         let key = Some(self.mine.other((0..127).filter(|k| !matches!(k, 57 | 63)), late, down));
         Ok(Person { window, idle, pressed, key, theirs: None, stop: down(53) && (down(59) || down(62)) && (down(58) || down(61)) && (down(56) || down(60)) })
@@ -1431,6 +1473,11 @@ impl Desk for Mac {
         for s in steps {
             match s {
                 Step::Move { x, y } => {
+                    if self.to.is_some() && !self.down.is_empty() && !self.dragged {
+                        // Where it went down.
+                        self.dragged = true;
+                        self.owe();
+                    }
                     self.at = Point { x: *x as f64, y: *y as f64 };
                     let (kind, button) = match self.down.first() {
                         Some((Button::Left, _)) => (6, 0),

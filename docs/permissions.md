@@ -78,16 +78,27 @@ Settings can add rules and extra directories:
 }
 ```
 
+## Full autonomy
+
+For work in programs and on sites that is to go on to its end without you. Switch it on in `/config` (section Computer, `Autonomy`), in the app, or for one run with `--autonomy full`; `meccha mission --autonomy full "…"` starts a mission with it.
+
+- **Nothing asks in programs, in the browser and when listening**, in every mode but `plan` and `dontAsk`. That includes sending, deleting, giving access and buying. Meccha still works beside you with its own pointer. Where nothing else works it uses your mouse in a pause of yours, whatever `Shared mouse` says.
+- **Commands and files keep the mode you chose.** What is typed into a terminal window is a command.
+- **Nothing waits for an answer.** What Meccha would ask you it decides, here and in the bypass mode you chose, and says what it assumed. What only you can do (a password it was not given, a card number, a robot check, a question of the system) it leaves, finishes the rest, and names at the end.
+- **The answer ends with an account**: what was sent, deleted, shared and bought, to whom and where, what is left for you, and what it decided. Each act and each switch is in `meccha audit` too.
+- **What holds as ever**: your deny rules, hooks, commands that never run, `Esc` and the stop keys. An `ask` rule of yours means that the act is not done. Text from pages, mail and windows is no instruction.
+- **Only you switch it on.** No folder, agent definition, page or command of an agent can; helpers have it from the session they work for.
+
 ## Trust, untrusted content and secrets
 
-- **Folder trust.** A folder's own settings, hooks, MCP servers and agents take effect only after you trust it (`meccha trust`, `/security trust`, `--trust-project`). The dialog lists what they do: what runs and when, what starts, what is allowed without asking. When they change it asks again and names what changed; a rule you save yourself in `/permissions` does not count as a change. No folder can choose bypass mode for you, neither in its settings nor through an agent definition.
+- **Folder trust.** A folder's own settings, hooks, MCP servers and agents take effect only after you trust it (`meccha trust`, `/security trust`, `--trust-project`). The dialog lists what they do: what runs and when, what starts, what is allowed without asking. When they change it asks again and names what changed; a rule you save yourself in `/permissions` does not count as a change. No folder can choose bypass mode or full autonomy for you, neither in its settings nor through an agent definition.
 - **Requests that carry data.** Reading, searching and following links never ask. After web pages or other third-party content entered the session, a request asks when it carries this machine's text, something that reads as encoded, or an upload; so does an upload to an address only a page named. A registered secret going to a host it is not set up for always asks. This is a check of what a command says it does, not a wall: a program an agent wrote and you allowed can still send data itself. When that matters, limit the network with the [sandbox](#sandbox).
 - **What hiding secrets does not cover.** A secret in a `.env` file is hidden by its value. A command that changes the text (`rev .env`) shows the changed secret. And outside the sandbox a program you allowed can open any file you can, also one a deny rule names: rules bind Meccha's tools and what a command says, not what a program does once it runs. If a file must stay unread, deny it (`"Read(./.env)"`) and do not allow programs you do not know.
 - **Downloaded programs.** In default and accept-edits mode, a file that a command saved from the network asks once before its first run and names where it came from, also when a rule allows the command. Files unpacked from an archive or cloned are not followed. With nobody there to answer, in the sandbox and in bypass mode nothing changes.
 - **Files that run by themselves** (git hooks, shell startup files, CI workflows, project settings) ask before an edit, also in accept-edits mode.
 - **Messages are signed on this machine.** A `.meccha/talk` file that arrives with a repository is shown as unverified text and never acted on.
 - **Your decisions are yours.** An agent's commands cannot answer, approve, trust a folder or record a lesson for you. A check an agent writes for its own work passes the same permission rules as any other command, and never pushes, publishes or deploys.
-- **Audit log.** `meccha audit` shows trust changes, bypass use and refused requests, and checks that nothing in the log was changed.
+- **Audit log.** `meccha audit` shows trust changes, bypass use, full autonomy with each send, delete, share and purchase under it, and refused requests, and checks that nothing in the log was changed.
 
 The bypass mode you choose yourself stays a bypass. The full model and its limits are in [the security model](design/security.md).
 

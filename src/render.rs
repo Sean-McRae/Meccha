@@ -560,11 +560,15 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 if opts.format == OutputFormat::StreamJson {
                     // Only echo real user prompts and tool result batches; the
                     // agent emits both kinds through this event.
+                    let mut content = content_blocks_to_json(&message.content);
+                    if crate::live::on() {
+                        crate::live::events::held_is_no_failure(&mut content);
+                    }
                     emit_stream_json(&serde_json::json!({
                         "type": "user",
                         "message": {
                             "role": "user",
-                            "content": content_blocks_to_json(&message.content),
+                            "content": content,
                         },
                         "session_id": session_id,
                         "parent_tool_use_id": null,

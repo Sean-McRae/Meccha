@@ -194,6 +194,14 @@ const live = {
     queue$(chat);
     return { ok: true };
   },
+  liveTakeBack: async ({ chat, ids }) => {
+    const c = chats.get(chat);
+    if (!c) return { error: 'Nothing is running in this chat.' };
+    const free = ids.filter((id) => c.waiting.some((m) => m.id === id));
+    c.waiting = c.waiting.filter((m) => !ids.includes(m.id));
+    queue$(chat);
+    return { ok: true, free, taken: ids.filter((id) => !free.includes(id)) };
+  },
   liveInterrupt: async ({ chat }) => {
     const c = chats.get(chat);
     if (!c) return { error: 'Nothing is running in this chat.' };

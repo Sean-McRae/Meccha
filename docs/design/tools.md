@@ -229,6 +229,22 @@ command to run; never ask for secrets in chat.
   that row have to look as they did in the picture. Between that last look
   and the act nothing can be stopped: `tests/moving.rs` prints how long it is,
   and the answer says so when the window moved in just that time.
+- One eye watches the whole desktop from the first use until the last session
+  ends, the person stops it, or five minutes pass without use
+  (`hands/eye.rs`), on a thread and a connection of its own. Where the system
+  tells what is drawn (`Desk::stirred`: the dirty rectangles of the desktop
+  duplication on Windows, DAMAGE on X11) only that is compared, at once; else
+  whole pictures a few times a second. Covered windows are looked at one by
+  one, every second while things change in them and at least every ten, and an
+  answer says how long ago. It keeps pictures of what changed for three
+  minutes and at most 48 MB, in memory only. An answer tells a session once
+  what it has not been told: windows, notices, changes elsewhere; what goes on
+  by itself (a clock, a film) is said when it begins and when it stops. The
+  windows in which the person keeps secrets are named, and never read or cut
+  out. On Wayland nobody watches between the calls, on macOS notices come
+  without their words: the answer says both. Whoever leads a live session gets
+  `{"type":"watching","source":"computer","on":true}`. `tests/eye.rs` prints
+  how soon a notice is known, which flashes are seen and what it costs.
 - `crates/desk`: the trait `Desk` has few plain primitives, one backend per
   system; everything clever is in `hands.rs` and the same everywhere: a
   control is found again when it moved, does its work through its own
@@ -285,7 +301,7 @@ command to run; never ask for secrets in chat.
   order of the windows are put back. A window they are working in is left
   alone until they leave it. Its own pointer is a small window that is in no
   picture: a teal arrow with a white rim, and a small fox beside it that goes
-  after a second without movement, so that it covers no text; `/config` has `Own cursor` and `Shared mouse`. Ctrl+Alt+Shift+Esc
+  after a second without movement, so that it covers no text; `/config` has `Autonomy`, `Own cursor` and `Shared mouse`. Ctrl+Alt+Shift+Esc
   stops it from anywhere. Held keys are always let go.
 - Killed in the middle of something, Meccha leaves nothing held down: a small
   process that outlives it knows what is owed, told before each act, and pays

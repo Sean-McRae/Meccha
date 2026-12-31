@@ -202,6 +202,9 @@ fn thinks(over: &Over) -> Result<Vec<f64>, String> {
 fn listen() -> Result<Listening, String> {
     let options = Options { words: false, keep: None, scratch: std::env::temp_dir() };
     let ears = Listening::start(Target::Everything, options, Box::new(|| unreachable!()))?;
+    if !ears.until_open(Duration::from_secs(60)) {
+        return Err("the sound does not open".into());
+    }
     ears.follow(Some(Arc::new(|step: &Step| {
         for m in step.moments {
             println!("    heard {:?}, {:.0} ms after it was played", m.what, (step.at - m.at) * 1_000.0 + step.taken.elapsed().as_secs_f64() * 1_000.0);

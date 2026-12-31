@@ -554,6 +554,7 @@ impl ReplyGrammar for AnthropicReply {
                         if let Some(Partial::ToolUse { args, name, .. }) = self.blocks.get_mut(&index) {
                             args.push_str(part);
                             more = self.writing.entry(index).or_default().more(name, args);
+                            on_delta(Delta::Arguments(name.clone(), part.to_string()));
                         }
                         if !part.is_empty() {
                             on_delta(Delta::ToolInput(part.chars().count()));
@@ -769,6 +770,7 @@ impl OpenAiReply {
             Some(other) => entry.args.push_str(&other.to_string()),
         }
         if entry.args.len() > before {
+            on_delta(Delta::Arguments(entry.name.clone(), entry.args[before..].to_string()));
             on_delta(Delta::ToolInput(entry.args[before..].chars().count()));
         }
         let CallPart { end, args, .. } = entry;

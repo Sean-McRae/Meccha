@@ -14,6 +14,7 @@ import * as engine from './engine.js';
 import { markdownView, plainText } from './markdown.js';
 import { copyButton } from './highlight.js';
 import { giveWay } from './diff.js';
+import { workLine } from './working.js';
 import { workGroup, describeStep, formatDuration, isStepOpen, plural } from './tools.js';
 import { commandText, commandView } from './command.js';
 
@@ -227,6 +228,13 @@ function workPart(first, root) {
   };
 }
 
+/** What the line under a reply that runs offers, by workLine's `act`. */
+const ACTS = {
+  skip: { label: 'Skip the check', tip: 'Keep the answer as it is', run: engine.stop },
+  stop: { label: 'Stop', tip: 'What is written stays', run: engine.stop },
+  force: { label: 'End it by force', tip: 'Ends the step and what it started. What is written stays.', run: engine.endByForce },
+};
+
 function replyView(msg, chat) {
   const body = h('div.reply-body');
   const extras = h('div.reply-extras');
@@ -238,10 +246,10 @@ function replyView(msg, chat) {
   let changedAt = Date.now();
   let changeKey = '';
 
-  const working = (fox, words) => {
-    const key = `w:${fox}:${words}`;
+  const working = (fox, words, act = '') => {
+    const key = `w:${fox}:${act}:${words}`;
     if (key === footKey) return;
-    const same = footKey.startsWith(`w:${fox}:`) && foot.querySelector('.work-words');
+    const same = footKey.startsWith(`w:${fox}:${act}:`) && foot.querySelector('.work-words');
     footKey = key;
     // Only the words: the fox goes on as it was.
     if (same) {
@@ -249,7 +257,7 @@ function replyView(msg, chat) {
       return;
     }
     foot.className = 'reply-foot working tnum';
-    clear(foot).append(h('span.work-mark', fox ? foxWorking(18) : ''), h('span.work-words', words));
+    clear(foot).append(h('span.work-mark', fox ? foxWorking(18) : ''), h('span.work-words', words), ACTS[act] ? h('button.btn.sm', { type: 'button', dataset: { tip: ACTS[act].tip, tipSide: 'top' }, onclick: () => ACTS[act].run(chat.id) }, ACTS[act].label) : '');
   };
 
   return {
@@ -288,7 +296,8 @@ function replyView(msg, chat) {
         }
         const inLine = !!last && last.type === 'work';
         const quiet = Date.now() - changedAt > 2500;
-        working(!inLine, msg.status || (!last || (quiet && !inLine) ? 'Thinking' : ''));
+        const { words, act } = workLine(msg, { empty: !last, inLine, quiet, waits: (chat.asks || []).length > 0, agents: chat.live.agents, time: clock });
+        working(!inLine, words, act);
       } else if (!more) this.end();
       return more;
     },

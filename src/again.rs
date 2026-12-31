@@ -141,7 +141,7 @@ impl Runs {
             let words = differs(&b, failed, &lines)?;
             // Only a check of something: a program of the work, or a test suite.
             let named = command.split(|c: char| c.is_whitespace() || "\"'`;|&()<>=".contains(c)).any(|w| is_program(w) && cwd.join(w).is_file());
-            if !named && !crate::evidence::is_test_command(&command) || changed(cwd, b.ended).iter().any(|p| is_program(&p.to_string_lossy())) {
+            if !named && !crate::evidence::is_test_command(&command) || crate::config::is_home_or_above(cwd) || changed(cwd, b.ended).iter().any(|p| is_program(&p.to_string_lossy())) {
                 return None;
             }
             Some(format!("[The same command on the same code came out differently: {words}. So this check hangs on chance or timing (a seed, a clock, a wait, how busy the machine is), and says nothing about your last change. Make it certain first (a fixed seed, a clock of its own, or a count over many runs), or leave it, say so and go on; do not mend the work against it.]"))

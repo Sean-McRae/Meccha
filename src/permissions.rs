@@ -19,6 +19,7 @@ mod mixtures;
 pub mod acts;
 mod fetched;
 mod files;
+mod free;
 pub(crate) mod parts;
 mod project;
 mod reached;
@@ -852,6 +853,9 @@ pub struct PermissionEngine {
     /// The user chose this mode themselves (command line, their settings, a
     /// key or a picker): see [`PermissionEngine::users_bypass`].
     mode_is_users: AtomicBool,
+    /// The person switched on full autonomy (see `free`): one switch, shared
+    /// with subagents' engines.
+    free: Arc<AtomicBool>,
     allow: RwLock<Vec<Rule>>,
     deny: RwLock<Vec<Rule>>,
     ask: RwLock<Vec<Rule>>,
@@ -971,6 +975,7 @@ impl PermissionEngine {
         Self {
             mode: RwLock::new(mode),
             mode_is_users: AtomicBool::new(false),
+            free: Default::default(),
             allow: RwLock::new(allow),
             deny: RwLock::new(deny),
             ask: RwLock::new(ask),
@@ -1121,6 +1126,7 @@ impl PermissionEngine {
         Self {
             mode: RwLock::new(effective),
             mode_is_users: AtomicBool::new(self.users_bypass()),
+            free: self.free.clone(),
             allow: RwLock::new(self.allow.read().unwrap().clone()),
             deny: RwLock::new(self.deny.read().unwrap().clone()),
             ask: RwLock::new(self.ask.read().unwrap().clone()),
@@ -1768,7 +1774,7 @@ impl PermissionEngine {
 
         // Before every mode, bypass included.
         if let Some(reason) = acts::persons_own(tool, input) {
-            return Decision::Deny(reason);
+            return Decision::Deny(if self.nothing_waits() { acts::LEFT_TO_THEM.to_string() } else { reason });
         }
         if let Some(reason) = self.sealed_reason(tool, input) {
             return Decision::Deny(reason);
@@ -1842,6 +1848,9 @@ impl PermissionEngine {
             } else {
                 Decision::Ask(reason)
             };
+        }
+        if self.frees(tool) {
+            return Decision::Allow;
         }
         // A wildcard Bash rule (`Bash(npm test *)`) must not allow
         // `npm test && rm -rf x` through its `*`: those rules apply per

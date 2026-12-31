@@ -1,6 +1,7 @@
 //! Windows, by its own interfaces: Win32 for windows, pictures, mouse and
 //! keyboard, UI Automation for what is in the windows.
 
+mod again;
 mod beside;
 mod cursor;
 mod eyes;
@@ -8,7 +9,7 @@ mod heard;
 mod menus;
 
 use crate::view::squash;
-use crate::{Act, Button, Can, Desk, Focus, Node, Person, Picture, Pointer, Rect, Result, Screen, Sent, Step, Tree, Window, WindowDo};
+use crate::{Act, Button, Can, Desk, Focus, Node, Person, Picture, Pointer, Rect, Result, Screen, Sent, Step, Stirred, Tree, Window, WindowDo};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
@@ -68,6 +69,8 @@ pub struct Windows {
     one: IUIAutomationCacheRequest,
     /// The controls handed out, by id.
     els: HashMap<String, IUIAutomationElement>,
+    /// Windows that take long to read, as they were at the last reading.
+    kept: HashMap<u64, again::Kept>,
     programs: HashMap<u32, Program>,
     own: Vec<u32>,
     raised: bool,
@@ -82,9 +85,12 @@ pub struct Windows {
     woken: Vec<u64>,
     /// The entries of menus handed out: what leads there, by id.
     entries: HashMap<String, String>,
-    /// The copies of the screens, and when they could not be had.
-    eyes: Option<eyes::Eyes>,
-    blind: Option<Instant>,
+    /// It is asked what is new: how the windows stood then, and when that was.
+    watches: Option<(u64, Instant)>,
+    /// The screen it looked at last.
+    last: eyes::Last,
+    /// What was left out of the windows, though it can be seen.
+    hints: Vec<Window>,
 }
 
 fn bad(what: &str) -> impl Fn(windows::core::Error) -> String + '_ {
@@ -337,11 +343,15 @@ impl Windows {
     /// Tell the one who outlives Meccha what is held down now: a key before
     /// it is pressed, and after it is let go.
     fn owe(&mut self) {
-        if !self.held.is_empty() {
+        // What is held in one window; one control has all of it.
+        let (window, at, all) = self.owes();
+        let all = if self.held.is_empty() { all } else { self.held.clone() };
+        let window = if self.held.is_empty() { window } else { 0 };
+        if !all.is_empty() {
             self.keeper.get_or_insert_with(crate::keeper::Keeper::start);
         }
         if let Some(Some(keeper)) = &mut self.keeper {
-            keeper.holds(&self.held);
+            keeper.holds(window, at, &all);
         }
     }
 
@@ -369,7 +379,7 @@ impl Windows {
             };
             let whole = request(TreeScope_Subtree).map_err(bad("UI Automation"))?;
             let one = request(TreeScope_Element).map_err(bad("UI Automation"))?;
-            Ok(Windows { uia, whole, one, els: HashMap::new(), programs: HashMap::new(), own: own(), raised: raised(None), held: Vec::new(), mine: Default::default(), keeper: None, handed: beside::Handed::new(), cursor: None, entries: HashMap::new(), woken: Vec::new(), eyes: None, blind: None })
+            Ok(Windows { uia, whole, one, els: HashMap::new(), kept: HashMap::new(), programs: HashMap::new(), own: own(), raised: raised(None), held: Vec::new(), mine: Default::default(), keeper: None, handed: beside::Handed::new(), cursor: None, entries: HashMap::new(), woken: Vec::new(), watches: None, last: Default::default(), hints: Vec::new() })
         }
     }
 
@@ -501,15 +511,25 @@ impl Windows {
         if inputs.is_empty() {
             return Ok(());
         }
-        self.note(inputs);
+        let kept = self.note(inputs);
+        let inputs = kept.as_slice();
+        if inputs.is_empty() {
+            return Ok(());
+        }
         let n = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
         if n as usize == inputs.len() { Ok(()) } else { Err("Windows did not let the input through: the window in front may run as administrator, or the screen is locked".into()) }
     }
 
-    /// Which keys are Meccha's own from now on.
-    fn note(&self, inputs: &[INPUT]) {
+    /// Which keys are Meccha's own from now on. Without those that would let
+    /// go of a key which the person holds too: it comes up when they let go.
+    fn note(&self, inputs: &[INPUT]) -> Vec<INPUT> {
         let mut mine = self.mine.borrow_mut();
-        for i in inputs.iter().filter(|i| i.r#type == INPUT_KEYBOARD) {
+        let mut kept = Vec::with_capacity(inputs.len());
+        for i in inputs {
+            kept.push(*i);
+            if i.r#type != INPUT_KEYBOARD {
+                continue;
+            }
             // SAFETY: it is one of a keyboard.
             let k = unsafe { i.Anonymous.ki };
             // The left one where a code stands for either.
@@ -520,11 +540,22 @@ impl Windows {
                 0x12 => 0xa4,
                 code => code,
             };
+            let mut theirs = false;
             // AltGr brings Ctrl along, on some layouts.
             for code in [Some(code), (code == 0xa5).then_some(0xa2)].into_iter().flatten() {
-                if k.dwFlags.contains(KEYEVENTF_KEYUP) { mine.up(code) } else { mine.down(code) }
+                if !k.dwFlags.contains(KEYEVENTF_KEYUP) {
+                    mine.down(code);
+                    heard::BOTH.holds(code as u8);
+                    continue;
+                }
+                mine.up(code);
+                theirs |= heard::BOTH.lets(code as u8);
+            }
+            if theirs {
+                kept.pop();
             }
         }
+        kept
     }
 
     fn mouse(&self, x: i32, y: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
@@ -632,6 +663,32 @@ fn title(w: HWND) -> String {
     let mut buf = [0u16; 512];
     let n = unsafe { GetWindowTextW(w, &mut buf) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// How the windows stand: another number when one came, went, moved or was
+/// renamed. Quick: nothing is asked of their programs.
+fn stand() -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    unsafe extern "system" fn each(w: HWND, out: LPARAM) -> BOOL {
+        let out = unsafe { &mut *(out.0 as *mut std::collections::hash_map::DefaultHasher) };
+        if unsafe { IsWindowVisible(w) }.as_bool() {
+            let (mut cloaked, mut r) = (0u32, RECT::default());
+            unsafe {
+                let _ = DwmGetWindowAttribute(w, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut c_void, 4);
+                let _ = GetWindowRect(w, &mut r);
+            }
+            if cloaked == 0 {
+                (w.0 as usize, r.left, r.top, r.right, r.bottom, title(w)).hash(out);
+            }
+        }
+        BOOL(1)
+    }
+    let mut out = std::collections::hash_map::DefaultHasher::new();
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut _ as isize));
+        (GetForegroundWindow().0 as usize).hash(&mut out);
+    }
+    out.finish()
 }
 
 fn class(w: HWND) -> String {
@@ -934,6 +991,7 @@ impl Desk for Windows {
         unsafe { EnumWindows(Some(each), LPARAM(&mut all as *mut _ as isize)) }.map_err(bad("the windows cannot be listed"))?;
         let front = beside::front();
         let mut out = Vec::new();
+        self.hints.clear();
         for w in all {
             if !unsafe { IsWindowVisible(w) }.as_bool() {
                 continue;
@@ -948,6 +1006,10 @@ impl Desk for Windows {
             let minimised = unsafe { IsIconic(w) }.as_bool();
             let rect = Self::frame(w);
             if rect.empty() && !minimised || matches!(class.as_str(), "tooltips_class32" | "IME" | "MSCTFIME UI" | "SysShadow") {
+                if class == "tooltips_class32" && !rect.empty() {
+                    let (pid, program, file, _) = self.program(w);
+                    self.hints.push(Window { id: w.0 as usize as u64, title: title(w), program, file, pid, rect, popup: true, ..Window::default() });
+                }
                 continue;
             }
             let more = WINDOW_EX_STYLE(unsafe { GetWindowLongW(w, GWL_EXSTYLE) } as u32);
@@ -983,6 +1045,7 @@ impl Desk for Windows {
         let browser = class(w).starts_with("Chrome_WidgetWin") && !self.woken.contains(&window);
         let mut tries = 0;
         loop {
+            let (first, began) = (again::stands(w), Instant::now());
             let mut out = Tree::default();
             let whole = if dropped(w) { None } else { unsafe { self.uia.ElementFromHandleBuildCache(w, &self.whole) }.ok() };
             match whole {
@@ -998,11 +1061,16 @@ impl Desk for Windows {
                 if browser {
                     self.woken.push(window);
                 }
+                self.note_tree(w, &out, first, began.elapsed());
                 self.menus(w, &mut out);
                 return Ok(out);
             }
             std::thread::sleep(Duration::from_millis(180));
         }
+    }
+
+    fn again(&mut self, window: u64, most: usize) -> Result<Option<Tree>> {
+        Ok(self.read_again(hwnd(window), most))
     }
 
     fn node(&mut self, id: &str) -> Result<Option<Node>> {
@@ -1112,22 +1180,8 @@ impl Desk for Windows {
         if area.empty() {
             return Ok(Picture::default());
         }
-        if self.eyes.is_none() && self.blind.is_none_or(|b| b.elapsed() > Duration::from_secs(20)) {
-            match eyes::Eyes::open() {
-                Ok(e) => self.eyes = Some(e),
-                Err(e) => {
-                    self.blind = Some(Instant::now());
-                    if std::env::var_os("MECCHA_DESK_TEST").is_some() {
-                        eprintln!("pictures the old way: {e}");
-                    }
-                }
-            }
-        }
-        if let Some(eyes) = &mut self.eyes {
-            match eyes.see(area) {
-                Ok(p) => return Ok(p),
-                Err(_) => self.eyes = None,
-            }
+        if let Some(p) = eyes::see(area, &mut self.last) {
+            return Ok(p);
         }
         unsafe {
             let screen = GetDC(None);
@@ -1138,13 +1192,31 @@ impl Desk for Windows {
     }
 
     fn next(&mut self, most: Duration) {
-        if !self.eyes.as_mut().is_some_and(|e| e.next(most)) {
+        if !eyes::next(most, &self.last) {
             std::thread::sleep(most);
         }
     }
 
+    fn stirred(&mut self, most: Duration) -> Stirred {
+        std::thread::sleep(most);
+        let places = eyes::drawn();
+        let mut windows = false;
+        if self.watches.is_none_or(|w| w.1.elapsed() > Duration::from_millis(45)) {
+            let now = stand();
+            windows = self.watches.replace((now, Instant::now())).is_none_or(|w| w.0 != now);
+        }
+        Stirred { told: places.is_some(), places: places.unwrap_or_default(), windows }
+    }
+
+    fn notices(&mut self) -> Result<Vec<Window>> {
+        Ok(self.hints.clone())
+    }
+
     fn rest(&mut self) {
-        self.eyes = None;
+        if self.watches.take().is_some() {
+            eyes::unwatched();
+        }
+        eyes::rest();
         if self.held.is_empty() {
             self.keeper = None;
         }
@@ -1192,6 +1264,12 @@ impl Desk for Windows {
 
     fn ready(&mut self, window: u64, node: &str) -> Result<()> {
         self.settle(hwnd(window), node);
+        Ok(())
+    }
+
+    fn mend(&mut self, window: u64, at: (i32, i32), steps: &[Step]) -> Result<()> {
+        self.takes_over(hwnd(window), at, steps);
+        self.let_go();
         Ok(())
     }
 

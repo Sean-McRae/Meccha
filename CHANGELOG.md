@@ -10,6 +10,37 @@ All notable changes to Meccha, newest first.
 - **It does not give up without having looked**, and what was not right twice is not tried a third time from memory.
 - **Where a search does not hold the answer, it looks elsewhere by itself**: source code and issues, forums, papers, encyclopedias and archives.
 
+### Computer
+- **It sees the whole desktop all the time while it uses the computer**, not only the window it works in. Every answer begins with what happened anywhere since the last one, also while the model was thinking: a message in the corner, a dialog of another program, a change in a covered window, with a small picture of the whole desktop. `watch` with `since` shows the last seconds once more, `wait` can wait for anything in any window, `screenshot` with `"screen": "all"` gives each screen by itself in full detail, and lists that are cut say how to get the rest. Pictures of it are kept in memory for up to three minutes, never on disk. You see "watching the desktop" as long as it lasts; Stop ends it, and so do five minutes without use. On Wayland this is not possible: Meccha says so.
+- **Write, and the hands stop at once.** What you write while Meccha types, drags or works through a list is no longer read only when that is done. It ends where nothing is left half done and says how far it came. A drag stands still with the button down, and the agent decides after reading you: go on, put it back, or drop it.
+- **A key that you and Meccha hold at the same time stays yours.** Where Meccha uses your own keyboard, letting go of Shift or a letter took it out of your hand too. Now it stays down until you let go, and nothing is pressed while you hold a key yourself.
+- **Nothing stays pressed in a program when Meccha is killed.** A key or a drag handed to one window alone comes up as well now, on Windows and macOS.
+- **A press by its place in a picture means what the picture showed there.** When the list has gone on since, Meccha finds that row where it is now and presses it there. When it is gone, or is there twice, nothing is pressed and the agent hears why.
+- **A press by its place in a long list no longer reads the whole list first.** Only what lies there is asked, which takes milliseconds.
+- **The answer after a press in a long list comes sooner on Windows.** In programs of the older kinds the whole window was gone through each time. Now only what may have changed is asked, and all is read again when the agent asks for the state.
+- **A picture right after a quick click shows what came of it.** On Windows it could still be the screen from before the click, and the agent clicked the same place again. When nothing has changed there, the answer says so.
+- **A look right after a click is quick again.** What the click changed was taken for something that moves and watched for up to 0.3 s. Now it is over as soon as the picture stays the same; what does move is still told with its speed.
+- **A program that hangs no longer slows Meccha down on macOS.** With one in front, every look at the desktop waited three seconds for it. The answer also no longer claims that such a program waits for an answer: it may only be busy.
+- **Full autonomy for work in programs and the browser.** Switched on by you in `/config`, in the app or with `--autonomy full`, Meccha works there to the end without one question, sending, deleting, sharing and buying included, and uses your mouse in a pause of yours where nothing else works. Commands and files keep the mode you chose. The answer ends with what was done, what is left for you and what it decided; the audit log has each act.
+- **With bypass permissions nothing waits for an answer any more.** What Meccha would have asked it decides, and says so.
+- **Listening never holds up the reply.** Where the computer does not open its sound, for example while macOS waits for your answer to its question, the agent reads that after two seconds and goes on. Listening begins by itself once you say yes, and Stop ends the waiting at once.
+
+### Speed
+- **Your words count the moment you send them.** Write while Meccha thinks, writes or works, and it holds at once and goes on with what you said, not only after the step it was in. What it had thought and written so far is not lost: it is handed back to the model, and a half-written file is kept. A thought is lost only where the server does not show it.
+- **A search that hangs no longer holds your message up.** It goes on in the background, and what it finds later is still marked as text from outside.
+- **On a server of your own, making a folder or moving a file no longer waits for a question beside the work.** Commands that cannot connect to anything are known as such.
+- **In your home folder a command starts at once.** Before a command Meccha copies what it may change, so that you can undo it. In a home folder that meant thousands of files that had nothing to do with it. Now it keeps what the command names, and says that the rest is not covered. Nothing Meccha looks up by itself goes through your home folder any more.
+- **No folder holds a command up for longer than about a second**, however large it is or slow the disk. What could not be copied in time is named when you undo.
+
+### Security
+- **What you add while Meccha works is held to the same rule as your request.** If the new words ask to get into a system, its owner's word is needed for that one too; what you agreed to before stands and does not cover it.
+- **A "yes" to an offer is held to it too.** If Meccha only answered such a request and offered to begin, your "yes" is judged together with that request and the offer, also some messages later or after a restart. What it then asks you names that request.
+- **Keys, passwords and browser profiles are never copied for undoing.** If a command deletes one, Meccha tells you that it cannot bring it back.
+- **Undoing a command in your home folder no longer touches what other programs changed meanwhile.**
+
+### Voice
+- **Windows: what you say is taken down in order.** On a busy machine a short piece of sound could come before an older one. Listing the microphones no longer opens one for a moment.
+
 ## v0.24.0 (2026-12-31)
 
 ### Desktop

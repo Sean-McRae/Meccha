@@ -201,7 +201,23 @@ pub fn credential_file(path: &str) -> bool {
     env || [".netrc", ".git-credentials", ".pgpass", "credentials", "credentials.json", "id_rsa", "id_ed25519", "id_ecdsa"].contains(&name)
         || name.ends_with(".pem")
         || name.ends_with(".key")
-        || ["/.ssh/", "/.aws/", "/.gnupg/", "/.kube/", "/.docker/config.json", "/.config/gcloud/", "/.config/gh/", "/meccha/browser/profile"].iter().any(|d| lower.contains(d))
+        || private_place(path)
+}
+
+/// Where keys, passwords and browser profiles are kept, on any system. Not
+/// for what a project holds of its own (`.env`, a certificate for tests).
+pub fn private_place(path: &str) -> bool {
+    const PLACES: &[&str] = &[
+        "/.ssh/", "/.aws/", "/.azure/", "/.gnupg/", "/.kube/", "/.docker/config.json", "/.config/gcloud/", "/.config/gh/", "/.password-store/", "/.local/share/keyrings/", "/.local/share/kwalletd/",
+        "/library/keychains/", "/microsoft/credentials/", "/microsoft/protect/", "/microsoft/crypto/", "/microsoft/vault/", "/microsoft/identitycache/", "/roaming/gcloud/", "/github cli/hosts.yml",
+        "/meccha/browser/profile", "/google/chrome/user data/", "/application support/google/chrome/", "/.config/google-chrome", "/.config/chromium/", "/chromium/user data/", "/application support/chromium/",
+        "/microsoft/edge/user data/", "/application support/microsoft edge/", "/.config/microsoft-edge", "/bravesoftware/", "/.config/vivaldi", "/vivaldi/user data/", "/opera software/", "/.mozilla/",
+        "/roaming/mozilla/firefox/", "/local/mozilla/firefox/", "/application support/firefox/", "/library/safari/", "/library/cookies/",
+    ];
+    const FILES: &[&str] = &[".netrc", "_netrc", ".git-credentials", ".pgpass", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
+    let lower = format!("/{}", path.to_lowercase().replace('\\', "/"));
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    FILES.contains(&name) || name.ends_with(".kdbx") || PLACES.iter().any(|d| lower.contains(d))
 }
 
 /// Network destinations of a shell command: literal URLs given to a

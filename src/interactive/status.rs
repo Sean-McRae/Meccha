@@ -61,6 +61,9 @@ pub(crate) fn print_status(agent: &Agent, color: bool) {
         Some((_, hex)) => format!("{} {}", theme::paint_hex(hex, mode_name(mode), color), muted(&format!("· {asks}"))),
         None => asks.to_string(),
     }));
+    if agent.permissions.full_autonomy() {
+        rows.push(("computer", format!("{} {}", theme::paint_hex(theme::MODE_BYPASS, "full autonomy", color), muted("· programs, the browser and listening ask nothing"))));
+    }
     let mut folder = theme::short_path(&agent.runtime.cwd);
     if let Some(branch) = git_branch(&agent.runtime.cwd) {
         folder.push_str(&format!(" · {branch}"));
