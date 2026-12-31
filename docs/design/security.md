@@ -83,7 +83,9 @@ What narrows (deny and ask rules, a stricter mode) holds whoever wrote it.
 machine's key and bound to the folder. A line something else writes into it
 counts for nothing, a copy from another folder neither, and a file that is
 taken away is no first start as long as the audit log tells of one. The
-entries of `trust.json` carry such a seal too. What was there at the first
+folders of `trust.json` are in it too, and the app reads both. An older Meccha
+that writes `trust.json` takes no trust away by it; a folder trusted with that
+one asks once more. What was there at the first
 start of the version that brought this counts as the person's.
 
 - **A session at the terminal** shows once, before anything loads, what is new
@@ -106,6 +108,9 @@ What this does not do:
 
 - It is no wall against a program that runs as the person and is out to forge
   the seal: it can read the key as Meccha does.
+- Whoever deletes both the file and the audit log makes it look like a first
+  start. A copy of the file from before can be put back, and brings back what
+  the person had agreed to then.
 - It knows the command of a hook, not the content of a script the command
   calls. If that script is changed, the hook runs the changed one. Asking after
   every edit of the person's own scripts would be the price.

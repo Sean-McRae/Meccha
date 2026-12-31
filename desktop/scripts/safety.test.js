@@ -128,26 +128,35 @@ test('trust is read as the CLI writes it', { skip: !fs.existsSync(path.join(__di
   assert.ok(!isTrusted(dir));
   execFileSync(path.join(__dirname, '..', 'vendor', process.platform === 'win32' ? 'meccha.exe' : 'meccha'), ['trust', '--cwd', dir], { stdio: 'pipe', env: { ...process.env, MECCHA_CONFIG_DIR: config } });
   assert.ok(isTrusted(dir));
-  // Trusted before there were seals: still so, until the CLI has begun its
-  // book, for which it seals them all. From then on an entry without the seal
-  // was written by something else.
-  const [store, book] = ['trust.json', 'agreed.json'].map((file) => path.join(config, file));
-  const written = fs.readFileSync(store, 'utf8');
-  const bare = JSON.parse(written);
-  const sealed = Object.values(bare.folders).some((entry) => entry.seal);
-  Object.values(bare.folders).forEach((entry) => delete entry.seal);
-  if (sealed) {
-    const begun = fs.existsSync(book) ? fs.readFileSync(book) : null;
-    fs.rmSync(book, { force: true });
-    fs.writeFileSync(store, JSON.stringify(bare));
-    assert.ok(isTrusted(dir));
-    fs.writeFileSync(book, begun || '{}');
+  // The CLI's book of what the person agreed to decides, once it is begun. A
+  // CLI from before has none; CI says when it is the one just built.
+  const [store, book, log] = ['trust.json', 'agreed.json', 'audit'].map((file) => path.join(config, file));
+  assert.ok(fs.existsSync(book) || !process.env.TEST_BUILT_CLI, 'the CLI keeps a book');
+  if (fs.existsSync(book)) {
+    const [written, kept] = [store, book].map((file) => fs.readFileSync(file, 'utf8'));
+    // An entry that something else wrote there.
+    const forged = JSON.parse(written);
+    Object.values(forged.folders).forEach((entry) => { entry.trustedAt = '2026-01-01T00:00:00Z'; });
+    fs.writeFileSync(store, JSON.stringify(forged));
     assert.ok(!isTrusted(dir));
-    fs.writeFileSync(store, written.replace(/"seal": "[0-9a-f]+"/, `"seal": "${'0'.repeat(64)}"`));
+    // The same with the book taken away, broken, or with a seal of its own.
+    fs.rmSync(book);
+    assert.ok(!isTrusted(dir));
+    fs.writeFileSync(book, '{');
     assert.ok(!isTrusted(dir));
     fs.writeFileSync(store, written);
+    fs.writeFileSync(book, kept.replace(/("seal": ")[0-9a-f]+/g, `$1${'0'.repeat(64)}`));
+    assert.ok(!isTrusted(dir));
+    // Trusted before the CLI had a book: still so.
+    fs.rmSync(book);
+    fs.renameSync(log, `${log}-aside`);
     assert.ok(isTrusted(dir));
-    if (!begun) fs.rmSync(book);
+    fs.rmSync(log, { recursive: true, force: true });
+    fs.renameSync(`${log}-aside`, log);
+    // An older CLI writes the same entries its own way.
+    fs.writeFileSync(book, kept);
+    fs.writeFileSync(store, JSON.stringify(JSON.parse(written)));
+    assert.ok(isTrusted(dir));
   }
   fs.writeFileSync(path.join(dir, '.meccha', 'commands', 'a.md'), 'Say something else.');
   assert.ok(!isTrusted(dir));

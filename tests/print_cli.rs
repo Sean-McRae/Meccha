@@ -268,22 +268,21 @@ fn folders_trusted_before_the_update_stay_trusted() {
     std::fs::write(again.work.path().join(".meccha/settings.json"), hook.to_string()).unwrap();
     let trusted = std::process::Command::new(env!("CARGO_BIN_EXE_meccha")).arg("trust").current_dir(again.work.path()).env("MECCHA_CONFIG_DIR", again.config.path()).env_remove("MECCHA_SESSION_ID").output().unwrap();
     assert!(trusted.status.success(), "{}", String::from_utf8_lossy(&trusted.stderr));
-    // As the version before wrote it: no seal, no book.
+    // As the version before left it: no book.
     let store = again.config.path().join("trust.json");
-    let mut folders: Value = serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
-    folders["folders"].as_object_mut().unwrap().values_mut().for_each(|entry| {
-        assert!(entry.as_object_mut().unwrap().remove("seal").is_some());
-    });
-    std::fs::write(&store, folders.to_string()).unwrap();
-    let _ = std::fs::remove_file(again.config.path().join("agreed.json"));
-    let _ = std::fs::remove_dir_all(again.config.path().join("audit"));
+    std::fs::remove_file(again.config.path().join("agreed.json")).unwrap();
+    std::fs::remove_dir_all(again.config.path().join("audit")).unwrap();
     for _ in 0..2 {
         let _ = std::fs::remove_file(&hooked);
         let (said, _) = again.run(json!({}), &[], vec![text("Done.")]);
         assert!(hooked.exists() && !said.contains("Restricted folder") && !said.contains("left out"), "{said}");
     }
-    // The same entry written there afterwards is nobody's yes.
+    // An entry written there afterwards is nobody's yes, also when the book
+    // is taken away.
+    let mut folders: Value = serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+    folders["folders"].as_object_mut().unwrap().values_mut().for_each(|entry| entry["trustedAt"] = json!("2026-01-01T00:00:00Z"));
     std::fs::write(&store, folders.to_string()).unwrap();
+    std::fs::remove_file(again.config.path().join("agreed.json")).unwrap();
     std::fs::remove_file(&hooked).unwrap();
     let (said, _) = again.run(json!({}), &[], vec![text("Done.")]);
     assert!(!hooked.exists() && said.contains("Restricted folder"), "{said}");

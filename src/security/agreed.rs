@@ -42,6 +42,9 @@ struct Mark {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Kept {
+    /// The folder the seals are bound to, for the app, which reads this too.
+    #[serde(default)]
+    place: String,
     #[serde(default)]
     began: Option<Mark>,
     #[serde(default)]
@@ -128,12 +131,11 @@ impl Book {
         self.kept.as_ref()?.parts.get(id).filter(|m| genuine(&self.place, id, m))
     }
 
-    fn knows(&self, id: &str) -> bool {
+    pub(super) fn knows(&self, id: &str) -> bool {
         self.kept.is_none() || self.mark(id).is_some_and(|m| !m.left)
     }
 
-    /// Whether trust in a folder has to carry the seal.
-    pub(super) fn begun(&self) -> bool {
+    fn begun(&self) -> bool {
         self.kept.is_some()
     }
 }
@@ -356,8 +358,11 @@ fn write(config_dir: &Path, change: impl FnOnce(&str, &mut Kept)) {
         for part in unknown(config_dir, &Book::blank()) {
             kept.parts.extend(mark(&place, &part.id, false).map(|m| (part.id, m)));
         }
-        trust::seal_all(config_dir);
+        for id in trust::ids(config_dir) {
+            kept.parts.extend(mark(&place, &id, false).map(|m| (id, m)));
+        }
     }
+    kept.place = place.clone();
     if kept.began.is_none() {
         kept.began = mark(&place, "began", false);
         super::audit::record(BEGAN, "settings", &config_dir.display().to_string(), if first { "what was there counts as the person's" } else { "anew, knowing nothing" });
@@ -367,6 +372,20 @@ fn write(config_dir: &Path, change: impl FnOnce(&str, &mut Kept)) {
     if let Err(why) = crate::durable::write_atomic(&path, format!("{text}\n").as_bytes(), Some(0o600)) {
         log::warn!("what the person agreed to could not be kept in {}: {why:#}", path.display());
     }
+}
+
+/// The person trusts a folder, or no longer. Before the book is begun there
+/// is nothing to write: it begins with the folders trusted by then.
+pub(super) fn folder(config_dir: &Path, id: &str, trusted: bool) {
+    if !Book::open(config_dir).begun() {
+        return;
+    }
+    write(config_dir, |place, kept| {
+        kept.parts.remove(id);
+        if trusted {
+            kept.parts.extend(mark(place, id, false).map(|m| (id.to_string(), m)));
+        }
+    });
 }
 
 fn put(config_dir: &Path, parts: &[Part], left: bool) {

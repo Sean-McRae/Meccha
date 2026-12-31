@@ -37,37 +37,21 @@ pub struct TrustEntry {
     /// The control files then, with their hashes, to say what changed since.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub files: BTreeMap<String, String>,
-    /// That Meccha wrote this, for the person (see [`super::agreed`]).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub seal: String,
 }
 
 impl TrustEntry {
-    fn sealed_text(&self, folder: &str) -> String {
+    /// What this says of `folder`, as the book of what the person agreed to
+    /// names it ([`super::agreed`], and `desktop/main/trust.js`).
+    fn id(&self, folder: &str) -> String {
         let files = self.files.iter().map(|(p, h)| format!("{p}\0{h}"));
-        [folder, &self.trusted_at, &self.control_hash, &self.scope].into_iter().map(str::to_string).chain(files).collect::<Vec<_>>().join("\n")
-    }
-
-    fn sign(&mut self, folder: &str) {
-        self.seal = crate::talk::auth::seal("trust", &self.sealed_text(folder)).unwrap_or_default();
-    }
-
-    fn genuine(&self, folder: &str) -> bool {
-        crate::talk::auth::sealed("trust", &self.sealed_text(folder), &self.seal)
+        let all: Vec<String> = [folder, &self.trusted_at, &self.control_hash, &self.scope].into_iter().map(str::to_string).chain(files).collect();
+        format!("trust:{}", crate::evidence::sha256_hex(all.join("\n").as_bytes()))
     }
 }
 
-/// Folders trusted before there were seals: theirs, as the book of what they
-/// agreed to begins.
-pub(super) fn seal_all(config_dir: &Path) {
-    let mut store = load(config_dir);
-    if store.folders.is_empty() {
-        return;
-    }
-    store.folders.iter_mut().for_each(|(folder, entry)| entry.sign(folder));
-    if let Err(why) = save(config_dir, &store) {
-        log::warn!("the trusted folders could not be sealed: {why}");
-    }
+/// All trusted folders by those names.
+pub(super) fn ids(config_dir: &Path) -> Vec<String> {
+    load(config_dir).folders.iter().map(|(folder, entry)| entry.id(folder)).collect()
 }
 
 fn folder_scope() -> String {
@@ -194,7 +178,7 @@ pub fn state(config_dir: &Path, cwd: &Path) -> TrustState {
     let (store, folder) = (load(config_dir), key(cwd));
     match store.folders.get(&folder) {
         // Written there by something else than Meccha for the person.
-        Some(entry) if !entry.genuine(&folder) && super::agreed::Book::open(config_dir).begun() => TrustState::Untrusted,
+        Some(entry) if !super::agreed::Book::open(config_dir).knows(&entry.id(&folder)) => TrustState::Untrusted,
         Some(entry) if entry.control_hash == control_hash(&files) => TrustState::Trusted,
         Some(_) => TrustState::Changed(files.into_iter().map(|(p, _)| p).collect()),
         None => TrustState::Untrusted,
@@ -209,10 +193,11 @@ pub fn trust(config_dir: &Path, cwd: &Path) -> std::io::Result<()> {
 /// Trust `cwd` with the control files as they were when the user saw them.
 fn trust_seen(config_dir: &Path, cwd: &Path, files: &[(String, String)]) -> std::io::Result<()> {
     let mut store = load(config_dir);
-    let mut entry = TrustEntry { trusted_at: chrono::Utc::now().to_rfc3339(), control_hash: control_hash(files), scope: folder_scope(), files: files.iter().cloned().collect(), seal: String::new() };
-    entry.sign(&key(cwd));
+    let entry = TrustEntry { trusted_at: chrono::Utc::now().to_rfc3339(), control_hash: control_hash(files), scope: folder_scope(), files: files.iter().cloned().collect() };
+    let id = entry.id(&key(cwd));
     store.folders.insert(key(cwd), entry);
     save(config_dir, &store)?;
+    super::agreed::folder(config_dir, &id, true);
     super::audit::record("trust", &key(cwd), "", "folder trusted");
     Ok(())
 }
@@ -220,9 +205,11 @@ fn trust_seen(config_dir: &Path, cwd: &Path, files: &[(String, String)]) -> std:
 /// Forget `cwd`'s trust. True when it was trusted.
 pub fn revoke(config_dir: &Path, cwd: &Path) -> std::io::Result<bool> {
     let mut store = load(config_dir);
-    let removed = store.folders.remove(&key(cwd)).is_some();
-    if removed {
+    let entry = store.folders.remove(&key(cwd));
+    let removed = entry.is_some();
+    if let Some(entry) = entry {
         save(config_dir, &store)?;
+        super::agreed::folder(config_dir, &entry.id(&key(cwd)), false);
         super::audit::record("trust-revoked", &key(cwd), "", "folder trust removed");
     }
     Ok(removed)
@@ -546,27 +533,29 @@ mod tests {
             std::fs::create_dir_all(dir.path().join(".meccha")).unwrap();
             std::fs::write(dir.path().join(".meccha/settings.json"), "{}").unwrap();
         }
-        // From before there were seals: the person's, once the book begins.
-        let bare = |dir: &Path| {
+        // From before there was a book: the person's, once it begins.
+        let write = |dir: &Path| {
             let mut store = load(config.path());
             let files = control_files(dir);
-            store.folders.insert(key(dir), TrustEntry { trusted_at: "2026-12-01T00:00:00Z".into(), control_hash: control_hash(&files), scope: folder_scope(), files: files.into_iter().collect(), seal: String::new() });
+            store.folders.insert(key(dir), TrustEntry { trusted_at: "2026-12-01T00:00:00Z".into(), control_hash: control_hash(&files), scope: folder_scope(), files: files.into_iter().collect() });
             save(config.path(), &store).unwrap();
         };
-        bare(repo.path());
-        assert_eq!(state(config.path(), repo.path()), TrustState::Trusted);
+        let stands = |dir: &Path| state(config.path(), dir);
+        write(repo.path());
+        assert_eq!(stands(repo.path()), TrustState::Trusted);
         super::super::agreed::begin(config.path());
-        assert_eq!(state(config.path(), repo.path()), TrustState::Trusted);
-        // Written there later, also with the seal of another folder.
-        bare(other.path());
-        assert_eq!(state(config.path(), other.path()), TrustState::Untrusted);
-        let mut store = load(config.path());
-        let seal = store.folders[&key(repo.path())].seal.clone();
-        store.folders.get_mut(&key(other.path())).unwrap().seal = seal;
-        save(config.path(), &store).unwrap();
-        assert_eq!((state(config.path(), other.path()), state(config.path(), repo.path())), (TrustState::Untrusted, TrustState::Trusted));
+        assert_eq!(stands(repo.path()), TrustState::Trusted);
+        // Written there later: nobody's yes. An older version, which knows
+        // nothing of the book, takes nothing from the others by it.
+        write(other.path());
+        assert_eq!((stands(other.path()), stands(repo.path())), (TrustState::Untrusted, TrustState::Trusted));
         trust(config.path(), other.path()).unwrap();
-        assert_eq!(state(config.path(), other.path()), TrustState::Trusted);
+        assert_eq!(stands(other.path()), TrustState::Trusted);
+        // Taken back, the entry of before does not bring it again.
+        let before = std::fs::read(store_path(config.path())).unwrap();
+        assert!(revoke(config.path(), other.path()).unwrap());
+        std::fs::write(store_path(config.path()), before).unwrap();
+        assert_eq!((stands(other.path()), stands(repo.path())), (TrustState::Untrusted, TrustState::Trusted));
     }
 
     #[test]

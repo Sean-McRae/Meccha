@@ -52,6 +52,14 @@ jobs:
         with:
           key: tests-${{ matrix.part }}
       - run: ${{ matrix.run }}
+      # What the app reads of the program's own files, with the one just built.
+      - if: matrix.part == 'build'
+        env:
+          TEST_BUILT_CLI: "1"
+        run: |
+          mkdir -p desktop/vendor
+          cp target/release/meccha desktop/vendor/meccha
+          node --test --test-name-pattern="trust is read" desktop/scripts/safety.test.js
       - if: matrix.part == 'build'
         uses: actions/upload-artifact@v7.0.2
         with:

@@ -500,7 +500,11 @@ fn decide_trust(cli: &Cli, cwd: &Path, can_ask: bool) -> Option<bool> {
     }
     let config = crate::config::config_dir();
     if cli.trust_project {
-        let _ = trust::trust(&config, cwd);
+        // Where an agent chose it, it is for this session and no yes of the
+        // person's to the folder.
+        if crate::security::daemon_guard::own_agent_session().is_none() {
+            let _ = trust::trust(&config, cwd);
+        }
         return Some(true);
     }
     let state = trust::state(&config, cwd);
@@ -551,6 +555,7 @@ fn run_trust(cli: &Cli, dir: Option<PathBuf>, revoke: bool, list: bool, json_out
     // Whether a folder's own settings, hooks and servers run is the user's
     // decision, not that of an agent working in it.
     crate::security::daemon_guard::refuse_from_agent("trust a folder").map_err(|e| anyhow!(e))?;
+    crate::security::init(&config);
     if revoke {
         let removed = trust::revoke(&config, &dir)?;
         let line = if removed { format!("Stopped trusting {}", dir.display()) } else { format!("{} was not trusted", dir.display()) };
