@@ -4,12 +4,13 @@
 import { state, currentChat } from '../state.js';
 import { on } from '../bus.js';
 import { runAction } from '../actions.js';
-import { answer, isRunning, stopListening } from '../chat/engine.js';
+import { answer, isRunning, stopListening, stopWatching } from '../chat/engine.js';
 import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { toast } from '../ui/toast.js';
+import { focusHome, keepFocus } from '../ui/focus.js';
 import { worksElsewhere } from '../sessions.js';
-import { controlOf, controlWords, isMouseAsk, listeningOf, recordingOf, watchingOf } from '../activity.js';
+import { controlOf, controlWords, isMouseAsk, listeningOf, recordingOf, watchedApart, watchingOf } from '../activity.js';
 
 export function createControlLine() {
   const where = h('strong');
@@ -74,15 +75,32 @@ export function endsWhat(chats) {
   return `Stop ${list.format(ends)}`;
 }
 
-/** A line that names what goes on beside the work, for as long as it does, with a Stop. `of` says what of a chat: { names, what } or null. */
-function createBesideLine({ label, sign, says, of, whole = false, everywhere = false }) {
+/** A line that names what goes on beside the work, for as long as it does, with a Stop. `of` says what of a chat: { names, what } or null; `apart` those of it that can end alone, by `endOne`: [{ id, name }]. */
+function createBesideLine({ label, sign, says, of, whole = false, everywhere = false, apart = () => [], endOne = null }) {
   const whose = h('strong', { role: 'status' });
   const what = h(`span.control-what.tnum${whole ? '' : '.truncate'}`, { dir: 'auto' });
+  const each = h('span.control-each.hidden');
   const end = h('button.btn.quiet.sm', { type: 'button', onclick: () => chatsOf(of, everywhere).forEach(({ chat }) => stopListening(chat.id)) }, 'Stop');
-  const el = h('div.control-line.hidden', { role: 'group', 'aria-label': label }, h('span.control-mark', icon(sign, 16)), h('span.grow', whose, what), end);
+  const el = h('div.control-line.hidden', { role: 'group', 'aria-label': label }, h('span.control-mark', icon(sign, 16)), h('span.grow', whose, each, what), end);
+  let shown = '';
+  const drawEach = (all) => {
+    const ones = all.flatMap(({ chat }) => apart(chat).map((one) => ({ ...one, chat: chat.id })));
+    const now = JSON.stringify(ones);
+    if (now === shown) return;
+    shown = now;
+    each.classList.toggle('hidden', !ones.length);
+    end.textContent = ones.length ? 'Stop all' : 'Stop';
+    whose.classList.toggle('sr-only', ones.length > 0); // the names stand in the buttons then
+    const row = ({ id, name, chat }) => h('button.btn.sm.control-one', { type: 'button', 'aria-label': `Stop ${says.toLowerCase()} ${name}`, dataset: { tip: 'Stop only this' }, onclick: async () => {
+      const res = await endOne(chat, id);
+      if (res && res.error) toast(res.error, { tone: 'error' });
+    } }, h('span.truncate', { dir: 'auto' }, name), icon('x', 14));
+    keepFocus(each, () => each.replaceChildren(...(ones.length ? [h('span', { 'aria-hidden': 'true' }, says), ...ones.map(row)] : [])), () => (end.getClientRects().length ? end.focus() : focusHome()));
+  };
   const draw = () => {
     const all = chatsOf(of, everywhere);
     el.classList.toggle('hidden', !all.length);
+    drawEach(all);
     if (!all.length) return;
     const words = `${says} ${list.format([...new Set(all.flatMap(({ now }) => now.names))])}`;
     if (whose.textContent !== words) whose.textContent = words;
@@ -100,6 +118,6 @@ function createBesideLine({ label, sign, says, of, whole = false, everywhere = f
 /** Whose sound Meccha hears. */
 export const createListenLine = () => createBesideLine({ label: 'What Meccha listens to', sign: 'volume-2', says: 'Listening to', of: listeningOf });
 /** What it watches along. */
-export const createWatchLine = () => createBesideLine({ label: 'What Meccha watches', sign: 'eye', says: 'Watching', whole: true, of: (chat) => watchingOf(chat) });
+export const createWatchLine = () => createBesideLine({ label: 'What Meccha watches', sign: 'eye', says: 'Watching', whole: true, of: (chat) => watchingOf(chat), apart: watchedApart, endOne: stopWatching });
 /** What it films. In every chat: a film may show whatever the person does meanwhile. */
 export const createRecordLine = () => createBesideLine({ label: 'What Meccha records', sign: 'circle-dot', says: 'Recording', everywhere: true, of: recordingOf });

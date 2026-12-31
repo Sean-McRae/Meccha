@@ -338,6 +338,11 @@ const live = {
     return { ok: true };
   },
   liveShowWindow: answer('liveShowWindow', { ok: true }),
+  liveUnwatch: async ({ chat, id }) => {
+    const c = chats.get(chat);
+    if (c) state$(chat, { watching: (c.state.watching || []).filter((w) => w.id !== id) });
+    return { ok: true };
+  },
   liveStopTask: async ({ chat, id }) => {
     const c = chats.get(chat);
     if (!c) return { error: 'Nothing is running in this chat.' };
@@ -547,5 +552,7 @@ contextBridge.exposeInMainWorld('mock', {
   /** What happens in voice mode; { message, text } begins a turn with it as well. */
   talk: (event) => say(talking.chat, { type: 'talk', id: talking.id, event }),
   line: (event, chat = talking.chat) => say(chat, event),
+  /** What the session of a chat says of itself from now on. */
+  keep: (chat, fields) => state$(chat, fields),
   commands: (more) => { scene.commands = { ...scene.commands, ...more }; },
 });
