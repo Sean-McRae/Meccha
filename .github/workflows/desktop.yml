@@ -180,6 +180,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Which call into macOS's sound takes how long, or never comes back.
+          export MECCHA_EARS_STEPS="$RUNNER_TEMP/ears-steps.txt"
+          trap 'cat "$MECCHA_EARS_STEPS" 2>/dev/null || true' EXIT
           case "$RUNNER_OS" in
             Linux)
               # A made-up loudspeaker, so that there is something to listen to.

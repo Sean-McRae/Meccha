@@ -9,6 +9,7 @@
 //! gives silence.
 
 use crate::mix::Mixer;
+use crate::steps::step;
 use crate::who::{heads, means, under, Process};
 use crate::{Doubt, Played, Result, Running, Target};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -283,7 +284,7 @@ fn players() -> Vec<(u32, u32, bool)> {
 }
 
 pub fn running() -> Result<Vec<Running>> {
-    let all = processes();
+    let all = step("list the processes", processes);
     let find = |pid: u32| all.iter().find(|p| p.pid == pid);
     // An app by its name; what the system runs for an app, by the app's.
     let is_app = |p: &&Process| p.names.len() > 1;
@@ -292,7 +293,7 @@ pub fn running() -> Result<Vec<Running>> {
         let of = Some(p).filter(is_app).or_else(|| find(p.parent).filter(|_| parent(pid) == Some(1)).filter(is_app));
         of.unwrap_or(p).names.first().cloned()
     };
-    Ok(players().into_iter().filter_map(|(_, pid, playing)| Some(Running { name: named(pid)?, pid, playing })).collect())
+    Ok(step("list the players", players).into_iter().filter_map(|(_, pid, playing)| Some(Running { name: named(pid)?, pid, playing })).collect())
 }
 
 // ── A tap ───────────────────────────────────────────────────────────────
@@ -427,10 +428,10 @@ impl Tap {
         }
         let mut made = Tap { tap: 0, device: 0, id: null(), last: Instant::now(), feed: Box::into_raw(Box::new(Feed { key, rate: 48_000, to })) };
         // SAFETY: pointers valid for the call.
-        check(unsafe { create(description.0, &mut made.tap) })?;
-        let uid = string(made.tap, b"tuid").ok_or("macOS made a tap without a name")?;
+        check(step("make a tap", || unsafe { create(description.0, &mut made.tap) }))?;
+        let uid = step("name of the tap", || string(made.tap, b"tuid")).ok_or("macOS made a tap without a name")?;
         // An `AudioStreamBasicDescription` begins with the rate.
-        if let Some(rate) = property(made.tap, b"tfmt").and_then(|b| Some(f64::from_ne_bytes(b.get(..8)?.try_into().ok()?))).filter(|r| *r >= 8_000.0) {
+        if let Some(rate) = step("form of the tap", || property(made.tap, b"tfmt")).and_then(|b| Some(f64::from_ne_bytes(b.get(..8)?.try_into().ok()?))).filter(|r| *r >= 8_000.0) {
             // SAFETY: nobody else has it yet.
             unsafe { (*made.feed).rate = rate as u32 };
         }
@@ -448,9 +449,9 @@ impl Tap {
         ]);
         // SAFETY: the feed lives until `Drop` has taken the call away.
         unsafe {
-            check(AudioHardwareCreateAggregateDevice(device.0, &mut made.device))?;
-            check(AudioDeviceCreateIOProcID(made.device, deliver, made.feed.cast(), &mut made.id))?;
-            check(AudioDeviceStart(made.device, made.id))?;
+            check(step("make its device", || AudioHardwareCreateAggregateDevice(device.0, &mut made.device)))?;
+            check(step("add the call", || AudioDeviceCreateIOProcID(made.device, deliver, made.feed.cast(), &mut made.id)))?;
+            check(step("start the device", || AudioDeviceStart(made.device, made.id)))?;
         }
         // The person may have taken their time to answer macOS.
         made.last = Instant::now();
@@ -592,8 +593,8 @@ impl Mac {
         if *target == Target::Everything {
             ears.taps.insert(ALL, Tap::on(ALL, &Whose::All, ears.to.clone())?);
         } else {
-            ears._news = Some(News::of(ears.to.clone()));
-            ears.look()?;
+            ears._news = Some(step("news of players", || News::of(ears.to.clone())));
+            step("look for the program", || ears.look())?;
             if ears.waits() {
                 // Before anybody is told to start the program.
                 let but = objects();

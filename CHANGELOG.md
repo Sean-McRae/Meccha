@@ -74,6 +74,7 @@ All notable changes to Meccha, newest first.
 ### Computer
 - **Games that do not wait.** The agent hears at once what moves on the screen, in which color, where and how fast. It can give its hands an order before a game starts, let the order start it, and replace it with a better one while the hands go on. The answer says what came of it: how many were caught, lost or never seen.
 - **Hands that hear.** While the agent listens to a program, an order can act on a beep at once, and knows whether it came from the left or the right. A game that is only heard can be played too.
+- **Listening never holds up the reply.** Where the computer does not open its sound, for example while macOS waits for your answer to its question, the agent reads that after two seconds and goes on. Listening begins by itself once you say yes, and Stop ends the waiting at once.
 - **What comes nearer is told as such.** The answer says what grows and how fast, and an order knows which thing is there first and in how many seconds. While things touch or cover each other it says that this is not known, instead of a wrong number.
 - **An order clicks only what it aims at.** Right before each click Meccha looks once more: at the controls, and at the place itself. If a dialog, a link or an ad came up there in that moment, nothing is pressed and the agent hears of it.
 - **A window whose title is a number, like "2048", is found by it.**

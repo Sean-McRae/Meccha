@@ -27,6 +27,7 @@ pub mod mix;
 pub mod pulse;
 pub mod remote;
 pub mod say;
+pub mod steps;
 pub mod who;
 #[cfg(windows)]
 pub mod win;
@@ -142,10 +143,36 @@ pub(crate) fn here(target: &Target) -> Result<Box<dyn Played>> {
 
 /// The programs that have sound open now, those that play first.
 pub fn running() -> Result<Vec<Running>> {
-    let mut all = if in_wsl() { remote::running()? } else { running_here()? };
+    let mut all = if in_wsl() { remote::running()? } else { soon(running_here)? };
     all.sort_by(|a, b| b.playing.cmp(&a.playing).then_with(|| a.name.cmp(&b.name)));
     all.dedup_by(|a, b| a.name == b.name);
     Ok(all)
+}
+
+/// What a system says within two seconds: a sound system that hangs holds
+/// nobody up. While one question is without an answer no other is asked.
+fn soon<T: Send + 'static>(asks: fn() -> Result<T>) -> Result<T> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static HANGS: AtomicBool = AtomicBool::new(false);
+    const NOT: &str = "The sound system of this computer does not answer";
+    if HANGS.load(Ordering::Relaxed) {
+        return Err(NOT.into());
+    }
+    let (says, said) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = says.send(asks());
+        HANGS.store(false, Ordering::Relaxed);
+    });
+    said.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or_else(|why| {
+        if why == std::sync::mpsc::RecvTimeoutError::Timeout {
+            HANGS.store(true, Ordering::Relaxed);
+            // It may have answered in this very moment.
+            if !matches!(said.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                HANGS.store(false, Ordering::Relaxed);
+            }
+        }
+        Err(NOT.into())
+    })
 }
 
 pub(crate) fn running_here() -> Result<Vec<Running>> {
@@ -161,6 +188,22 @@ pub(crate) fn running_here() -> Result<Vec<Running>> {
 
 #[cfg(test)]
 mod tests {
+    /// Whoever asks who plays is answered, also where the system is not.
+    #[test]
+    fn a_sound_system_that_hangs_holds_nobody() {
+        fn hangs() -> super::Result<()> {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            Ok(())
+        }
+        let began = std::time::Instant::now();
+        assert!(super::soon(hangs).is_err());
+        assert!(began.elapsed() < std::time::Duration::from_millis(3_500), "{:?}", began.elapsed());
+        let again = std::time::Instant::now();
+        assert!(super::soon(hangs).is_err() && again.elapsed() < std::time::Duration::from_millis(500), "one question at a time");
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert_eq!(super::soon(|| Ok(())), Ok(()), "it answers again");
+    }
+
     /// The words with which the systems open microphones. None of them may
     /// stand in this crate's code; what does open sound stands in one place
     /// each, behind a type that is made only from something that plays.

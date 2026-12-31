@@ -401,6 +401,25 @@ record (`mission::chosen`); an agent's shell is refused. The agent's first
 wording of a goal the user set is the same mission, so the answer still
 holds; a different goal later is another mission, without it.
 
+**Full autonomy** (`permissions::free`, `computer.autonomy`) is that choice
+for computer use alone. `check` allows `Computer` and `Browser` after the
+deny rules, the ask rules, plan and dontAsk; commands and files do not see
+it. One switch is shared with every subagent's engine, so it begins and ends
+for all at once. It comes from the person's config file, `--autonomy`,
+`/config` or the app (`set`), never from a folder's settings, and is refused
+where an agent's shell started this Meccha; a mission carries it sealed
+(`mission::chosen`). What would still be a question there (an ask rule, a
+hook, `egress_gate`) is refused and the agent looks for another way. In it,
+and in the user's bypass, `AskUserQuestion` answers itself, `GoalUpdate`
+does not ask about sends and nothing is held. Questions that are a consent
+to more than the task (testing a system, installing a plugin) are never
+taken for a yes. In a terminal window typed words and keys are judged as a
+Bash command, as is a program or script opened by its path
+(`tools::computer::runs`). `account::Book` keeps what was done (read from
+the button and the window before the press, counted when the call ended
+well; else named as a doubt), what is left and what was decided; it goes
+into the turn's result (`account`), the answer and the audit log.
+
 What a mission is going to send is asked once too, when its agent names it
 (`GoalUpdate`, `sends`: place, who gets it, what). The question goes through
 the permission dialog and only a yes of the person counts: not a hook's, not
