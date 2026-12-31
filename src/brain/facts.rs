@@ -129,21 +129,23 @@ pub fn of_mission(ctx: &ToolContext, mission: Option<&Mission>) -> Option<PathBu
     let open = ctx.state.brain.path();
     let Some(mission) = mission.filter(|m| m.is_live() && !m.goal.trim().is_empty()) else { return open };
     let own = ctx.state.brain.held().kept.mission.clone();
+    // Other chats read it as well.
+    let goal = crate::memory::codes::for_another_chat(&mission.goal);
     // One a person or the agent chose stays; one begun for another mission
     // makes room and can still be read.
     if let Some(path) = open.clone().filter(|_| own.is_empty() || own == mission.created_at) {
         // The goal may have been worded anew.
-        if !own.is_empty() && super::load(&path).is_some_and(|b| b.about.goal != mission.goal) {
+        if !own.is_empty() && super::load(&path).is_some_and(|b| b.about.goal != goal) {
             let _ = super::change(&path, "Meccha", |draft| {
-                let about = super::About { goal: mission.goal.clone(), ..draft.brain.about.clone() };
+                let about = super::About { goal: goal.to_string(), ..draft.brain.about.clone() };
                 draft.about(about);
                 Ok(())
             });
         }
         return Some(path);
     }
-    let name = crate::memory::entries::short(&mission.goal, 60);
-    let path = super::begin(&super::root(&ctx.config_dir), &name, &mission.goal, "Meccha", &ctx.cwd).ok()?;
+    let name = crate::memory::entries::short(&goal, 60);
+    let path = super::begin(&super::root(&ctx.config_dir), &name, &goal, "Meccha", &ctx.cwd).ok()?;
     ctx.state.brain.set(&ctx.session_dir, Some(path.clone()), &mission.created_at);
     if let Some(open) = open {
         ctx.state.brain.read_beside(&ctx.session_dir, open);
@@ -262,7 +264,7 @@ fn keep_in(open: &Open, path: &Path, mission: &mut Mission, by: &str, task: &str
                 };
                 let mut entry = entry(fact, &id, old.as_ref().filter(|_| same));
                 if entry.task.is_empty() && old.is_none() {
-                    entry.task = task.to_string();
+                    entry.task = crate::memory::codes::for_another_chat(task).into_owned();
                 }
                 draft.put(entry);
                 names.insert(fact.id.clone(), id);
@@ -346,6 +348,7 @@ pub fn take_notes(ctx: &ToolContext, kept: &crate::in_view::Kept, asked: &str) {
         if kept.notes.len() + kept.failed.len() < WORTH || asked.trim().is_empty() {
             return None;
         }
+        let asked = &*crate::memory::codes::for_another_chat(asked);
         let name = crate::memory::entries::short(asked, 60);
         let path = super::begin(&super::root(&ctx.config_dir), &name, &crate::memory::entries::short(asked, 600), "Meccha", &ctx.cwd).ok()?;
         ctx.state.brain.set(&ctx.session_dir, Some(path.clone()), "");
@@ -362,7 +365,7 @@ pub fn take_notes(ctx: &ToolContext, kept: &crate::in_view::Kept, asked: &str) {
             let old = draft.brain.find(&format!("{letter}{n}"), session).map(|i| draft.brain.entries[i].clone());
             let trust = if untrusted { Trust::Untrusted } else { Trust::Trusted };
             let mut entry = old.unwrap_or_else(|| Entry { kind: kind.into(), state: state.into(), trust, also: vec![name.clone()], ..Default::default() });
-            entry.text.clone_from(text);
+            entry.text = crate::memory::codes::for_another_chat(text).into_owned();
             draft.put(entry);
             there.push(name);
         }

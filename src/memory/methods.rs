@@ -59,8 +59,10 @@ pub fn root(config_dir: &Path) -> PathBuf {
     config_dir.join("memory/methods")
 }
 
+/// Every folder is given what stands here, so codes and passwords go before
+/// anything is cut: a cut can part one from the words that give it away.
 fn one_line(text: &str, max: usize) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = super::codes::for_another_chat(text).split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() > max { format!("{}…", flat.chars().take(max).collect::<String>()) } else { flat }
 }
 
@@ -250,15 +252,15 @@ pub fn find(root: &Path, request: &str) -> Option<Method> {
 
 /// The block a request carries.
 pub fn block(method: &Method) -> String {
-    let mut out = format!("Similar work was done here before, and a real check proved it. Reuse what fits this request, leave what does not, and check your own result all the same.\nThe request then: {}\n", super::codes::without(&method.request));
+    let mut out = format!("Similar work was done here before, and a real check proved it. Reuse what fits this request, leave what does not, and check your own result all the same.\nThe request then: {}\n", super::codes::for_another_chat(&method.request));
     // The agent may have repeated a code the person said, or typed it.
     for (i, step) in method.steps.iter().enumerate() {
-        out.push_str(&format!("{}. {}\n", i + 1, super::codes::without(step)));
+        out.push_str(&format!("{}. {}\n", i + 1, super::codes::for_another_chat(step)));
     }
     for dead in &method.dead_ends {
-        out.push_str(&format!("Did not work: {}\n", super::codes::without(dead)));
+        out.push_str(&format!("Did not work: {}\n", super::codes::for_another_chat(dead)));
     }
-    out.push_str(&format!("Proved by: {}\n", super::codes::without(&method.proof.join("; "))));
+    out.push_str(&format!("Proved by: {}\n", super::codes::for_another_chat(&method.proof.join("; "))));
     // Said once it came back often enough to be worth it, and only where no
     // skill leads the way already.
     if method.helped >= 2 && !method.steps.iter().any(|s| s.contains("used the skill")) {

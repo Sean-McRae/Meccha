@@ -80,9 +80,9 @@ fn is_reaction(event: &Event) -> bool {
 /// Their words, without a code or a password they said in passing: those go
 /// into no other chat.
 fn quote(event: &Event) -> String {
-    let text = event.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = super::codes::for_another_chat(&event.text).split_whitespace().collect::<Vec<_>>().join(" ");
     let clipped: String = text.chars().take(QUOTE).collect();
-    format!("“{}{}”", super::codes::without_in(&clipped, &text).trim_end(), if clipped.len() < text.len() { "…" } else { "" })
+    format!("“{}{}”", clipped.trim_end(), if clipped.len() < text.len() { "…" } else { "" })
 }
 
 fn day(event: &Event) -> &str {

@@ -73,8 +73,8 @@ pub fn candidates(root: &Path) -> Vec<(Event, Vec<Event>)> {
 
 const SYSTEM: &str = "You extract durable learnings for a coding agent's long-term memory. Use only the verified outcomes given: a user message reacting to the agent's work (a correction or redirection), or a command that went from failing to passing. A learning is a rule or fact that will still matter in later sessions: a project convention, a command that works, a pitfall and its fix, a user preference. Skip one-off details, guesses, anything already in the existing learnings, and anything derivable from the code, the git history or the project's instruction files (MECCHA.md, AGENTS.md): memory holds only what reading the repository would not tell. Reply with at most 3 lines, each `- <learning> [ep:<id>]` citing the outcome events it rests on, or exactly NONE.";
 
-fn excerpt(event: &Event) -> String {
-    format!("[ep:{}] {} · {}", event.id, event.kind, crate::tools::truncate_text(&super::codes::without(event.text.trim()), 700).replace('\n', " ⏎ "))
+pub(super) fn excerpt(event: &Event) -> String {
+    format!("[ep:{}] {} · {}", event.id, event.kind, crate::tools::truncate_text(&super::codes::for_another_chat(event.text.trim()), 700).replace('\n', " ⏎ "))
 }
 
 fn existing_learnings(root: &Path) -> Vec<String> {
