@@ -87,7 +87,7 @@ class Model {
 
   /// The turn of a request on one graphics card: what comes before it is
   /// finished or given up, and what is new in it is read. Gives the way out.
-  async turn(r, body, aside) {
+  async turn(r, body, aside, warming) {
     const before = this.line;
     let done;
     this.line = new Promise((f) => (done = f));
@@ -96,7 +96,7 @@ class Model {
     const all = [body.system, body.tools, body.messages].map((part) => withoutMarks(part ?? null)).join('\n');
     let same = 0;
     while (same < all.length && all[same] === this.known[same]) same += 1;
-    if (!aside) this.read.push(Math.round((all.length - same) / 4));
+    if (!aside && !warming) this.read.push(Math.round((all.length - same) / 4));
     this.known = all.slice(0, same);
     for (let at = same; at < all.length && !r.destroyed; at += READS / 5) {
       const part = all.slice(at, at + READS / 5);
@@ -134,7 +134,9 @@ class Model {
       this.watchPrefix(body);
       reply = this.script(this.asked.length - 1, body) ?? { text: 'Done.' };
     }
-    if (this.slot) await this.turn(r, body, aside || warming);
+    // The first thought of an answer is seen as it comes; a question beside
+    // is over only with the last.
+    if (this.slot) await this.turn(r, body, aside, warming);
     if (r.destroyed) return;
     if (this.slot && aside) await wait((reply.text.length / 4 / WRITES) * 1000);
     if (reply.first) await wait(reply.first);

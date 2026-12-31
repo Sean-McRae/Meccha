@@ -109,14 +109,14 @@ impl Agent {
         Some(Warming { task, now })
     }
 
-    /// Have the next request read as far as it is known. It ends with the
-    /// first sign of an answer, which nobody needs, or of trouble: a message
-    /// may be waiting for it.
+    /// Have the next request read as far as it is known. It ends when that is
+    /// said to be read or with the first sign of an answer, which nobody
+    /// needs, or of trouble: a message may be waiting for it.
     async fn read_ahead(&self) {
         let (tx, mut over) = unbounded_channel();
         let trouble = tx.clone();
         let on_delta = move |delta: Delta| {
-            if !matches!(delta, Delta::Reading(..)) {
+            if !matches!(delta, Delta::Reading(read, of) if read < of) {
                 let _ = tx.send(());
             }
         };
