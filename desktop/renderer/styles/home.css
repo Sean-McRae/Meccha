@@ -1,1 +1,191 @@
-/* home */
+/* The page of a folder before there is a chat. The message box keeps its
+   place while what is under it loads: everything hangs from the top. */
+
+#chat-view:has(> #home:not(.hidden)) {
+  overflow-y: auto;
+}
+
+/* No track: the message box stands on the same line here and in a chat. */
+#chat-view:has(> #home:not(.hidden))::-webkit-scrollbar {
+  width: 0;
+}
+
+#home {
+  flex: none;
+  width: min(var(--reading), 100% - 40px);
+  margin: 0 auto;
+  padding: clamp(20px, 17vh, 210px) 0 24px;
+  text-align: center;
+  animation: fade-in var(--t-slow) var(--ease);
+}
+
+.home-mark {
+  display: flex;
+  justify-content: center;
+  margin-bottom: 14px;
+}
+
+#home h1 {
+  font-size: var(--fs-display);
+  font-weight: 500;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+
+/* The folder stands right under the box, the hint beside it. */
+#composer.at-home {
+  padding-bottom: 6px;
+}
+
+.at-home .composer-hint {
+  top: 100%;
+  right: 12px;
+  bottom: auto;
+  left: 50%;
+  height: 26px;
+  line-height: 26px;
+  text-align: right;
+}
+
+#home-below {
+  flex: none;
+  width: min(var(--reading), 100% - 40px);
+  margin: 0 auto;
+  padding-bottom: 32px;
+  container-type: inline-size;
+  animation: fade-in var(--t-slow) var(--ease);
+}
+
+.folder-chip {
+  max-width: calc(100% - 8px);
+  margin-left: 8px;
+}
+
+.folder-chip > svg:last-child {
+  color: var(--text-3);
+}
+
+.folder-chip > .folder-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 5px;
+  color: var(--text-3);
+}
+
+.folder-branch > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.home-starts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  min-height: 28px;
+  margin-top: 26px;
+  transition: opacity var(--t-base) var(--ease);
+}
+
+.home-starts.waiting {
+  opacity: 0;
+}
+
+.home-starts > .btn {
+  height: 32px;
+  padding: 0 12px;
+  border-color: var(--line);
+  background-color: transparent;
+  color: var(--text-2);
+}
+
+.home-starts > .btn:hover {
+  color: var(--text);
+}
+
+.home-starts svg {
+  color: var(--text-3);
+}
+
+.home-recent {
+  margin-top: 34px;
+}
+
+.home-recent > h2 {
+  padding: 0 16px 6px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  font-weight: 500;
+}
+
+.recent-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 36px;
+  padding: 0 16px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--text-2);
+  text-align: left;
+  transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+}
+
+.recent-row:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.recent-row > svg {
+  color: var(--text-3);
+}
+
+.recent-row > .truncate {
+  flex: 1;
+}
+
+.recent-when {
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.recent-new {
+  color: var(--text);
+}
+
+/* Two and two instead of three and a leftover. */
+@container (max-width: 640px) {
+  .home-starts {
+    max-width: 400px;
+    margin-right: auto;
+    margin-left: auto;
+  }
+}
+
+/* A low window: the box and the ways to begin matter most. */
+@media (max-height: 640px) {
+  .home-mark {
+    display: none;
+  }
+
+  #home {
+    padding: 24px 0 18px;
+  }
+
+  #home h1 {
+    font-size: var(--fs-heading);
+    letter-spacing: -0.01em;
+  }
+
+  .home-starts {
+    margin-top: 16px;
+  }
+
+  .home-recent {
+    margin-top: 20px;
+  }
+}
