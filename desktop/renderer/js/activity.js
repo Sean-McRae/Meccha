@@ -482,8 +482,9 @@ export function agentsOf(calls) {
       startedAt: call.startedAt,
       ms: call.endedAt && call.startedAt ? call.endedAt - call.startedAt : null,
       report: reportText(result),
+      session: agentId(result),
     };
-    const id = agentId(result);
+    const id = agent.session;
     if (id) byId.set(id, agent);
     if (call.status === 'ok' && /^(?:Started|Queued) background agent|^Still at work after|^The person wrote to you while/.test(result)) {
       // Background helpers end with the reply that started them.
@@ -675,52 +676,107 @@ export function tokens(n) {
 
 const GOING = /^(running|started|starting|active)$/i;
 
-/** Commands that go on in the background: running ones first. */
+/** Commands that go on in the background: running ones first, then the last to end. */
 export function tasksOf(live) {
   const tasks = ((live && live.tasks) || []).map((t) => {
     const state = str(t.status) || 'running';
-    const exit = /(-?\d+)/.exec(state);
+    const code = +(/-?\d+/.exec(state) || [0])[0];
+    const from = Date.parse(t.started_at) || 0;
+    const to = Date.parse(t.ended_at) || 0;
     return {
       id: str(t.id),
       code: str(t.command),
       title: oneLine(t.command) || 'Command',
-      status: GOING.test(state) ? 'running' : /stop|kill/i.test(state) ? 'stopped' : /fail|error/i.test(state) || (exit && +exit[1] !== 0) ? 'error' : 'ok',
+      about: oneLine(t.description),
+      status: GOING.test(state) ? 'running' : /stop|kill/i.test(state) ? 'stopped' : /fail|error/i.test(state) || code ? 'error' : 'ok',
+      exit: code || null,
       tail: (Array.isArray(t.tail) ? t.tail : str(t.tail).split('\n')).filter((l) => typeof l === 'string'),
+      startedAt: from,
+      ms: from && to ? to - from : null,
+      at: to,
     };
   });
-  return tasks.sort((a, b) => (b.status === 'running') - (a.status === 'running'));
+  return tasks.sort((a, b) => (b.status === 'running') - (a.status === 'running') || b.at - a.at);
 }
 
-/** Helpers as the session knows them, with what the messages tell of those it no longer lists. */
-export function helpersOf(live, fromMessages) {
+/** How many helpers and background commands are at work. */
+export const atWork = (live) => ({
+  helpers: ((live && live.agents) || []).filter((a) => a.running).length,
+  jobs: ((live && live.tasks) || []).filter((t) => GOING.test(str(t.status) || 'running')).length,
+});
+
+/** "3 helpers, 1 job"; '' when nobody is at work. */
+export const crewWords = ({ helpers, jobs }) => [helpers && count(helpers, 'helper'), jobs && count(jobs, 'job')].filter(Boolean).join(', ');
+
+/**
+ * Helpers as the session knows them, with what the messages tell of those it
+ * no longer lists. Each stands under the one that started it (`depth`, `by`),
+ * and what still works comes first. `asks`: what waits for the person.
+ */
+export function helpersOf(live, fromMessages, asks = []) {
+  const waits = new Set(asks.map((a) => a.agent_id));
   const now = ((live && live.agents) || []).map((a) => ({
     id: str(a.id),
     session: str(a.id),
+    parent: str(a.parentId),
     title: oneLine(a.description) || oneLine(a.type) || 'Helper',
     type: str(a.type),
     model: str(a.model),
-    depth: a.parentId ? 1 : 0,
+    depth: 0,
+    by: '',
     doing: oneLine(a.doing),
+    step: a.step || null,
+    asks: waits.has(a.id),
+    waits: str(a.waits),
     tokens: a.tokens || 0,
+    steps: a.steps || 0,
     task: '',
     report: str(a.summary),
-    status: a.running ? 'running' : a.ok === false ? 'error' : 'ok',
+    status: a.running ? (a.waits === 'queued' ? 'queued' : 'running') : a.ended || (a.ok === false ? 'error' : 'ok'),
     startedAt: a.startedAt || 0,
     ms: a.durationMs || null,
   }));
   if (!now.length) return fromMessages;
+  const byId = new Map(now.map((a) => [a.id, a]));
   const rest = [];
   for (const old of fromMessages) {
-    const same = now.find((a) => !a.task && a.title === old.title);
+    const same = (old.session && byId.get(old.session)) || (!old.session && now.find((a) => !a.task && a.title === old.title));
     if (!same) rest.push(old);
     else {
       same.task = old.task || ' ';
       same.report = old.report || same.report;
+      if (['running', 'queued'].includes(same.status)) continue;
       if (old.status === 'error' || old.status === 'stopped') same.status = old.status;
     }
   }
-  for (const a of now) a.task = a.task.trim();
-  return [...now.sort((a, b) => (b.status === 'running') - (a.status === 'running')), ...rest];
+  const going = (a) => a.status === 'running' || a.status === 'queued';
+  const under = new Map();
+  for (const a of now) {
+    a.task = a.task.trim();
+    const parent = a.parent !== a.id && byId.get(a.parent);
+    if (parent) a.by = parent.title;
+    const key = parent ? parent.id : '';
+    under.set(key, [...(under.get(key) || []), a]);
+  }
+  const busy = new Map();
+  const isBusy = (a) => {
+    if (!busy.has(a)) {
+      busy.set(a, going(a)); // before its own helpers: lines that name each other must not go round
+      if ((under.get(a.id) || []).filter(isBusy).length) busy.set(a, true);
+    }
+    return busy.get(a);
+  };
+  const out = [];
+  const put = (list, depth) => {
+    for (const a of [...list].sort((x, y) => isBusy(y) - isBusy(x) || (isBusy(x) ? x.startedAt - y.startedAt : y.startedAt - x.startedAt))) {
+      if (out.includes(a)) continue;
+      out.push(Object.assign(a, { depth, busy: isBusy(a) }));
+      put(under.get(a.id) || [], depth + 1);
+    }
+  };
+  put(under.get('') || [], 0);
+  put(now.filter((a) => !out.includes(a)), 0);
+  return [...out, ...rest];
 }
 
 const DONE = /^(met|done|passed|pass|complete|completed|verified|ok|true)$/i;

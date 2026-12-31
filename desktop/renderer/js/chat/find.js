@@ -4,11 +4,12 @@
 // again, and of one far off the screen the message is read, not the page. Closed steps are not matches, because nobody can see them there: the
 // bar says that they hold the words too, and opens them when asked.
 import { prefs } from '../state.js';
-import { on } from '../bus.js';
+import { on, emit } from '../bus.js';
 import { action } from '../actions.js';
 import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { focusComposer } from '../composer.js';
+import { looking } from '../look.js';
 import { page, segments, SUMMED_UP } from './transcript.js';
 import { changesOf, describeStep, numberedLines, plural, shellResult, summarize } from './tools.js';
 import { parse } from './markdown.js';
@@ -676,8 +677,8 @@ export function installFind() {
     group: 'Chat',
     icon: 'search',
     keys: 'mod+f',
-    when: () => !!page.chat() && page.chat().messages.length > 0,
-    run: open,
+    when: () => !!page.chat() && (page.chat().messages.length > 0 || !!(looking() || {}).out),
+    run: () => ((looking() || {}).out ? emit('look', 'find') : open()),
   });
-  on('chat', () => bar && page.chat() !== chat && close(false));
+  for (const name of ['chat', 'look']) on(name, () => bar && (page.chat() !== chat || (looking() || {}).out) && close(false));
 }

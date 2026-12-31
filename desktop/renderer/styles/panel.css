@@ -594,14 +594,83 @@
   border-radius: var(--r-md) var(--r-md) 0 0;
 }
 
-.dialog.helper {
-  width: min(860px, calc(100vw - 48px));
-  max-width: none;
+/* Two lines: who works and for how long, and what it does now. Under the one
+   that started it. */
+.act-item.two {
+  padding-left: calc(var(--depth, 0) * 16px);
 }
 
-.helper-talk {
-  max-height: calc(100vh - 220px);
-  overflow-y: auto;
+.act-item.two > .act-row > .act-main {
+  align-items: flex-start;
+  height: auto;
+  padding-block: 6px 7px;
+}
+
+.act-item.two .act-mark {
+  margin-top: 2px;
+}
+
+.act-two {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.act-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  line-height: 18px;
+}
+
+.act-under {
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  line-height: 16px;
+}
+
+.act-does {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.act-does.bad {
+  color: var(--danger);
+}
+
+.act-does.warn {
+  color: var(--warn);
+}
+
+.act-does > .mono {
+  font-family: var(--mono);
+  font-size: var(--fs-micro);
+  font-variant-ligatures: none;
+}
+
+.act-facts {
+  flex: 0 1000 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-3);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Finished ones stand below those that work, and are quieter. */
+.act-item.two.rests {
+  margin-top: var(--s2);
+  padding-top: var(--s2);
+  border-top: 1px solid var(--line);
+}
+
+.act-item.two:has(> .act-row > .act-main[aria-current]) > .act-row {
+  background: linear-gradient(var(--selected), var(--selected)) var(--bg);
 }
 
 .mission-foot {

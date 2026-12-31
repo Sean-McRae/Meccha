@@ -10,16 +10,16 @@ import { keepFocus, focusHome } from './ui/focus.js';
 import { icon } from './ui/icon.js';
 import { showMenu, menuIsOpen } from './ui/menu.js';
 import { toast } from './ui/toast.js';
-import { openDialog } from './ui/dialog.js';
 import * as engine from './chat/engine.js';
-import { textBox } from './chat/tools.js';
+import { cleanOutput } from './chat/tools.js';
 import { renderMarkdown } from './chat/markdown.js';
-import { drawMessages } from './chat/transcript.js';
 import { viewEl, viewWords, followView, showWindowButton } from './chat/view.js';
-import { messagesFromCli } from './chat/saved.js';
-import { activityOf, activitySignature, pathInfo, duration, count, controlOf, helpersOf, livePlan, missionOf, screenOf, tasksOf, tokens } from './activity.js';
+import { activityOf, activitySignature, pathInfo, duration, count, controlOf, helpersOf, livePlan, missionOf, screenOf, tasksOf } from './activity.js';
 import { diffView } from './chat/diff.js';
 import { runQuietly } from './forms/run.js';
+import { factsOf, isGoing, jobWords, nowOf } from './crew.js';
+import { looking } from './look.js';
+import { openLook } from './look-view.js';
 import { revealHidden } from './composer/ask-rules.js';
 
 const MIN = 300;
@@ -88,7 +88,9 @@ const mark = (status) => {
   const [name, label] = STATUS[status] || STATUS.ok;
   return h('span.act-mark', { class: `is-${status}`, ...named(SAID[status] ? null : label) }, icon(name, 14));
 };
-const isLive = (item) => item.status === 'running' || item.status === 'queued' || item.running === true;
+const isLive = (item) => isGoing(item) || item.running === true;
+/** Works, or one it started does. */
+const isBusy = (item) => item.busy ?? isLive(item);
 
 function timeOf(item) {
   if (item.status === 'running' && item.startedAt) return h('span.act-time.tnum', { dataset: { since: item.startedAt } }, duration(Date.now() - item.startedAt));
@@ -96,6 +98,14 @@ function timeOf(item) {
   if (said) return h('span.act-time', { class: { denied: 'warn', error: 'bad' }[item.status] || '' }, said);
   return item.ms >= 100 ? h('span.act-time.tnum', duration(item.ms)) : null;
 }
+
+/** A row of two lines: what it is and how long it took, and what it does now or how it ended. */
+const twoLines = (item, title, now, facts = '') => [
+  mark(item.status),
+  h('span.act-two',
+    h('span.act-line', title, h('span.act-gap'), item.status === 'running' || !SAID[item.status] ? timeOf(item) : item.ms >= 100 ? h('span.act-time.tnum', duration(item.ms)) : null),
+    h('span.act-line.act-under', h('span.act-does', { class: item.asks ? 'warn' : item.status === 'error' ? 'bad' : '' }, now.lead, now.target ? h('span', { class: now.mono ? 'mono' : '' }, ` ${now.target}`) : null), h('span.act-gap'), facts ? h('span.act-facts', facts) : null)),
+];
 
 const counts = (add, del) => (add || del ? h('span.act-counts.tnum', { 'aria-label': `${add} added, ${del} removed` }, add ? h('span.add', `+${add}`) : null, del ? h('span.del', `−${del}`) : null) : null);
 
@@ -129,15 +139,16 @@ const KINDS = {
       { label: 'Copy output', icon: 'clipboard', disabled: !c.output, run: () => copy(c.output, 'Output copied') },
     ],
   },
-  // A command that goes on by itself: its last lines, and a way to end it.
+  // A command that goes on by itself: its last line, all of its output, and a way to end it.
   task: {
-    look: (t) => [t.status, t.tail.join('\n')].join(),
-    main: (t) => [mark(t.status), h('span.act-title.code', t.title), h('span.act-gap'), timeOf(t)],
-    body: (t) => {
-      return h('div.act-body', h('pre.act-code.selectable', t.code), t.tail.some((l) => l.trim()) ? textBox(t.tail.join('\n'), { max: 14, from: 'end' }) : h('p.act-note', t.status === 'running' ? 'Nothing printed yet.' : 'No output.'));
-    },
+    two: true,
+    look: (t) => [t.status, t.ms, lastLine(t)].join(),
+    main: (t) => twoLines(t, h('span.act-title.code', t.title), t.status !== 'running' ? { lead: jobWords(t) } : lastLine(t) ? { lead: '', target: lastLine(t), mono: true } : { lead: 'Nothing printed yet' }),
+    tip: (t) => t.code,
+    press: (t) => openLook('task', t.id),
     tool: (t) => (t.status === 'running' ? ['square', 'Stop this command', () => stopTask(t)] : null),
     menu: (t) => [
+      { label: 'Show all it printed', icon: 'scroll-text', run: () => openLook('task', t.id) },
       { label: 'Stop', icon: 'square', disabled: t.status !== 'running', run: () => stopTask(t) },
       { separator: true },
       { label: 'Copy command', icon: 'copy', run: () => copy(t.code, 'Command copied') },
@@ -145,11 +156,16 @@ const KINDS = {
     ],
   },
   agent: {
-    look: (a) => [a.status, a.report.length, a.doing, a.tokens, a.session].join(),
-    main: (a) => [mark(a.status), h('span.act-title', a.title), a.doing && a.status === 'running' ? h('span.act-side', a.doing) : a.type && a.type !== 'general-purpose' ? h('span.act-side', a.type) : null, h('span.act-gap'), timeOf(a)],
+    two: true,
+    look: (a) => [a.status, a.ms, a.report.length, a.session, a.depth, factsOf(a), Object.values(nowOf(a, cwd()))].join(),
+    main: (a) => twoLines(a, h('span.act-title', { dir: 'auto' }, a.title), nowOf(a, cwd()), factsOf(a).slice(0, 3).join(' · ')),
+    tip: (a) => (a.by ? `${a.title}\nStarted by “${a.by}”` : a.title),
+    // One the session does not know is only told of by the chat.
+    press: (a) => (a.session ? openLook('agent', a.session) : false),
+    opens: (a) => !a.session,
     body: agentBody,
     tool: (a) => (a.session && a.status === 'running' ? ['square', 'Stop this helper', () => stopTask({ id: a.session })] : null),
-    menu: (a) => [...(a.session ? [{ label: 'Show all it did', icon: 'message-square', run: () => openHelper(a) }, { label: 'Stop', icon: 'square', disabled: a.status !== 'running', run: () => stopTask({ id: a.session }) }, { separator: true }] : []), { label: 'Copy report', icon: 'copy', disabled: !a.report, run: () => copy(a.report, 'Report copied') }],
+    menu: (a) => [...(a.session ? [{ label: 'Show all it did', icon: 'message-square', run: () => openLook('agent', a.session) }, { label: 'Stop', icon: 'square', disabled: a.status !== 'running', run: () => stopTask({ id: a.session }) }, { separator: true }] : []), { label: 'Copy report', icon: 'copy', disabled: !a.report, run: () => copy(a.report, 'Report copied') }],
   },
   page: {
     look: (p) => [p.status, p.title, p.url].join(),
@@ -215,33 +231,15 @@ function commandBody(cmd) {
   );
 }
 
+const lastLine = (task) => cleanOutput(task.tail.join('\n')).split('\n').map((l) => l.trim()).filter(Boolean).pop() || '';
 const stopTask = (task) => ask(engine.stopTask((currentChat() || {}).id, task.id), 'It could not be stopped.');
 
-/** A helper's own conversation, which the big one only has the report of. */
-async function openHelper(agent) {
-  const chat = currentChat();
-  const list = h('div.helper-talk', h('p.act-note', 'Reading what it did…'));
-  const dialog = openDialog({ title: agent.title, className: 'helper', body: list, actions: [{ label: 'Close', autofocus: true }] });
-  let res;
-  try {
-    res = await engine.get(chat.id, 'agent', { agent: agent.session });
-  } catch (err) {
-    res = { ok: false, error: String((err && err.message) || err) };
-  }
-  if (!dialog.open) return;
-  const messages = res && res.ok ? messagesFromCli(res.data) : [];
-  if (messages.length) list.replaceChildren(...drawMessages(messages, chat));
-  else list.replaceChildren(h('p.act-note', (res && !res.ok && res.error) || 'It has not said or done anything yet.'));
-}
-
 function agentBody(agent) {
-  const facts = [agent.type && agent.type !== 'general-purpose' ? agent.type : '', agent.model, agent.tokens ? `${tokens(agent.tokens)} tokens` : ''].filter(Boolean).join(' · ');
   return h(
     'div.act-body',
     isLive(agent) && agent.doing ? h('p.act-now', agent.doing) : null,
     agent.report ? h('div.act-report', renderMarkdown(agent.report)) : h('p.act-note', isLive(agent) ? 'The report appears here when the helper is done.' : agent.status === 'stopped' ? 'It was stopped before it could report.' : 'Its report went into the reply.'),
-    agent.task ? h('details.act-task', { open: !agent.report }, h('summary', icon('chevron-right', 14), 'What it was asked'), h('p.selectable', agent.task)) : null,
-    agent.session ? h('div.act-foot', h('button.btn.sm', { type: 'button', onclick: () => openHelper(agent) }, 'Show all it did'), facts ? h('span.act-side', facts) : null) : null
+    agent.task ? h('details.act-task', { open: !agent.report }, h('summary', icon('chevron-right', 14), 'What it was asked'), h('p.selectable', agent.task)) : null
   );
 }
 
@@ -256,7 +254,7 @@ function makeRow(kind, item) {
   row.more = toolButton('ellipsis', 'More', () => showMenu(row.more, row.kind.menu(row.item), { align: 'end' }));
   row.tools = h('div.act-tools', row.tool, row.more);
   row.head = h('div.act-row', row.button, row.tools);
-  row.el = h('div.act-item', { dataset: { id: item.id }, oncontextmenu: (ev) => rowMenu(row, ev) }, row.head);
+  row.el = h('div.act-item', { class: row.kind.two ? 'two' : '', dataset: { id: item.id }, oncontextmenu: (ev) => rowMenu(row, ev) }, row.head);
   return row;
 }
 
@@ -282,7 +280,11 @@ function updateRow(row, item) {
     if (canOpen(row)) row.button.setAttribute('aria-expanded', String(!!row.body));
     else row.button.removeAttribute('aria-expanded');
   }
-  const expanded = remembered().open.has(item.id);
+  if (row.kind.two) row.el.style.setProperty('--depth', String(Math.min(item.depth || 0, 5)));
+  const at = row.kind.two && looking();
+  if (at && at.id === (item.session || item.id)) row.button.setAttribute('aria-current', 'true');
+  else row.button.removeAttribute('aria-current');
+  const expanded = canOpen(row) && remembered().open.has(item.id);
   if (expanded !== !!row.body) toggleBody(row, expanded);
 }
 
@@ -317,10 +319,8 @@ function toggleBody(row, expanded) {
 }
 
 function press(row) {
-  if (row.kind.press) {
-    row.kind.press(row.item);
-    return;
-  }
+  if (row.first) row.first();
+  if (row.kind.press && row.kind.press(row.item) !== false) return;
   const { open: opened } = remembered();
   const expand = !row.body;
   if (expand) opened.add(row.item.id);
@@ -369,11 +369,11 @@ function makeSection(id, title, limit) {
 }
 
 /** What failed last is worth a look; what runs well under a mission or a plan is not. */
-function isFolded({ id, failing, content }) {
+function isFolded({ id, failing, going, content }) {
   if (chosen.has(id)) return !chosen.get(id);
   // What the person reads or stands on does not close under them.
   if (content.contains(document.activeElement) || content.querySelector('.act-item.open')) return false;
-  return ranked && REST.has(id) && !failing;
+  return ranked && REST.has(id) && !failing && !going;
 }
 
 function foldSection(section) {
@@ -385,7 +385,9 @@ function foldSection(section) {
 function fill(section, items, kindOf, noun) {
   section.el.classList.toggle('hidden', !items.length);
   const all = remembered().all.has(section.id);
-  const visible = all ? items : items.slice(0, section.limit);
+  // Who works is always there.
+  const limit = Math.max(section.limit, items.filter(isBusy).length);
+  const visible = all ? items : items.slice(0, limit);
   const keep = new Set(visible.map((i) => i.id));
   for (const [id, row] of section.rows) {
     if (keep.has(id)) continue;
@@ -394,6 +396,7 @@ function fill(section, items, kindOf, noun) {
     section.rows.delete(id);
   }
   let at = section.list.firstChild;
+  let before = null;
   for (const item of visible) {
     let row = section.rows.get(item.id);
     const isNew = !row;
@@ -402,12 +405,14 @@ function fill(section, items, kindOf, noun) {
       section.rows.set(item.id, row);
     }
     updateRow(row, item);
+    if (row.kind.two) row.el.classList.toggle('rests', !!before && isBusy(before) && !isBusy(item));
+    before = item;
     if (row.el === at) at = at.nextSibling;
     else if (!isNew && section.list.moveBefore) section.list.moveBefore(row.el, at); // keeps focus and scroll inside
     else section.list.insertBefore(row.el, at);
   }
   section.count.textContent = items.length || '';
-  section.more.classList.toggle('hidden', items.length <= section.limit);
+  section.more.classList.toggle('hidden', items.length <= limit);
   section.more.textContent = all ? 'Show fewer' : `Show all ${items.length} ${noun}`;
 }
 
@@ -497,9 +502,10 @@ export function missionView(mission) {
 }
 
 /** The helpers with all one can do about them, for another place than the panel. */
-export function helperRows(helpers) {
+export function helperRows(helpers, close) {
   return h('div.act-list', helpers.map((helper) => {
     const row = makeRow('agent', helper);
+    row.first = helper.session ? close : null;
     updateRow(row, helper);
     return row.el;
   }));
@@ -575,13 +581,16 @@ function draw(force = false) {
   }
   const a = activityOf(messages, { cwd: cwd() });
   const tasks = tasksOf(live);
-  const helpers = helpersOf(live, a.agents);
+  const helpers = helpersOf(live, a.agents, (chat && chat.asks) || []);
+  if (a.agents.length) readSaved(chat);
   const mission = missionOf(live);
   const screen = screenOf(chat);
   const plan = livePlan(live) || a.plan;
   ui.empty.classList.toggle('hidden', !a.empty || !!(tasks.length || helpers.length || mission || screen || plan));
   const { files, commands, agents, sources, background } = ui.sections;
   ranked = !!(mission || plan) && [tasks, a.files, a.commands, helpers, a.sources].filter((l) => l.length).length > 1;
+  background.going = tasks.some(isLive);
+  agents.going = helpers.some(isLive);
   background.failing = tasks.some((t) => t.status === 'error');
   agents.failing = helpers.some((g) => g.status === 'error');
   commands.failing = a.commands.length > 0 && a.commands[a.commands.length - 1].status === 'error' && !a.working;
@@ -604,7 +613,7 @@ function draw(force = false) {
   if (other) ui.scroll.scrollTop = remembered().scroll;
   else if (hold && hold.el.isConnected) ui.scroll.scrollTop += hold.el.getBoundingClientRect().top - hold.top;
 
-  const counting = [...a.commands, ...helpers].some((i) => i.status === 'running');
+  const counting = [...a.commands, ...helpers, ...tasks].some((i) => i.status === 'running');
   if (counting && !clock) clock = setInterval(tick, 1000);
   if (!counting) stopClock();
 }
@@ -617,6 +626,18 @@ function stopClock() {
   clearInterval(clock);
   clock = null;
 }
+
+const readFrom = new Set(); // chat and run whose earlier helpers were asked for
+
+/** Helpers from before the session was opened again are in its files. */
+function readSaved(chat) {
+  const key = `${chat.id} ${chat.run || ''}`;
+  if (!chat.sessionId || readFrom.has(key)) return;
+  readFrom.add(key);
+  engine.readHelpers(chat);
+}
+
+const drawAgain = () => shown() && draw(true);
 
 // A reply sends up to 200 events a second; the panel follows a few times a second.
 function drawSoon() {
@@ -663,7 +684,7 @@ function showFocus(focus) {
   if (!id) return;
   const chat = currentChat();
   const a = activityOf((chat && chat.messages) || [], { cwd: cwd() });
-  a.agents = helpersOf(chat && chat.live, a.agents);
+  a.agents = helpersOf(chat && chat.live, a.agents, (chat && chat.asks) || []);
   const where = ['files', 'commands', 'agents', 'sources'].find((s) => a[s].some((i) => i.id === id));
   if (!where) return;
   const section = ui.sections[where];
@@ -801,10 +822,10 @@ export function installPanel() {
     mission: makeSection('mission', 'Mission', Infinity),
     screen: makeSection('screen', 'Screen', Infinity),
     plan: makeSection('plan', 'Plan', Infinity),
+    agents: makeSection('agents', 'Helpers', 10),
     background: makeSection('background', 'In the background', 10),
     files: makeSection('files', 'Files', 40),
     commands: makeSection('commands', 'Commands', 10),
-    agents: makeSection('agents', 'Helpers', 10),
     sources: makeSection('sources', 'Sources', 12),
   };
   for (const s of [sections.plan, sections.mission]) {
@@ -857,6 +878,8 @@ export function installPanel() {
   window.addEventListener('resize', cover);
 
   on('panel', apply);
+  on('look', (what) => what !== 'changed' && drawAgain());
+  on('ask', (chatId) => chatId === (currentChat() || {}).id && drawAgain());
   on('live', (chatId) => chatId === (currentChat() || {}).id && drawSoon());
   on('chat', () => draw());
   on('message', ({ chatId }) => chatId === (currentChat() || {}).id && drawSoon());

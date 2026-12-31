@@ -238,6 +238,15 @@
   font-size: var(--fs-ui);
 }
 
+.crew-count {
+  flex: none;
+  color: var(--text-2);
+}
+
+.crew-count > svg {
+  color: var(--text-3);
+}
+
 .reply-foot.working .work-words {
   animation: fade-in var(--t-slow) var(--ease);
 }
@@ -516,12 +525,13 @@
 
 /* ── Find ─────────────────────────────────────────────────────────────── */
 
-#transcript {
+#transcript,
+#look {
   --found: #f6e3b4;
   --found-current: #efc258;
 }
 
-:root[data-theme='dark'] #transcript {
+:root[data-theme='dark'] :is(#transcript, #look) {
   --found: #4a4327;
   --found-current: #7d6420;
 }
@@ -652,6 +662,12 @@
 
 .said-note {
   padding: 4px 4px 0;
+}
+
+.said-by {
+  padding: 0 4px 6px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
 }
 
 .summed-up {

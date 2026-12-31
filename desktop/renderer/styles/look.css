@@ -1,0 +1,268 @@
+/* A helper's session, or all a background command printed, in place of the
+   chat: the bar above it, the line to the helper, the output. */
+
+#look {
+  flex: none;
+  min-width: 0;
+}
+
+.behind {
+  display: none !important;
+}
+
+#look:has(> .look-job:not(.hidden)) {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.look-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  min-height: 54px;
+  padding: 6px var(--s3);
+  border-bottom: 1px solid var(--line);
+}
+
+.look-who {
+  flex: 1;
+  min-width: 0;
+}
+
+.look-name,
+.look-state {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.look-title {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-size: var(--fs-ui);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.look-title.code {
+  font-family: var(--mono);
+  font-size: var(--fs-small);
+  font-variant-ligatures: none;
+  font-weight: 500;
+}
+
+.look-mark {
+  display: flex;
+  flex: none;
+  color: var(--text-3);
+}
+
+.look-mark.is-running {
+  color: var(--accent);
+}
+
+.look-mark.is-ok {
+  color: var(--ok);
+}
+
+.look-mark.is-error {
+  color: var(--danger);
+}
+
+.look-state {
+  gap: 10px;
+  padding-left: 23px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  line-height: 18px;
+}
+
+.look-now {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.look-target {
+  margin-left: 4px;
+}
+
+.look-target.mono {
+  font-family: var(--mono);
+  font-size: var(--fs-micro);
+  font-variant-ligatures: none;
+}
+
+.look-time {
+  flex: none;
+}
+
+.look-facts {
+  flex: 0 1000 auto;
+  min-width: 0;
+}
+
+.look-steps {
+  display: flex;
+  flex: none;
+  align-items: center;
+}
+
+.look-place {
+  margin-right: 6px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+/* ── The line to a helper ─────────────────────────────────────────────── */
+
+.look-line {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--s2);
+  padding: 7px 8px 7px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  background: var(--raised);
+  box-shadow: var(--shadow-1);
+}
+
+.look-line:focus-within {
+  border-color: var(--line-control);
+}
+
+.look-input {
+  flex: 1;
+  min-width: 0;
+  field-sizing: content;
+  min-height: 26px;
+  max-height: 30vh;
+  padding: 2px 0;
+  border: none;
+  background: none;
+  color: var(--text);
+  font-size: var(--fs-body);
+  line-height: 1.5;
+  resize: none;
+  outline: none;
+}
+
+.look-input::placeholder {
+  color: var(--text-3);
+}
+
+.look-waiting {
+  display: flex;
+  gap: 6px;
+  margin: 0 0 var(--s2);
+  padding: 0 14px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.look-waiting > * {
+  flex: none;
+}
+
+.look-waiting-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+/* ── Output ───────────────────────────────────────────────────────────── */
+
+.look-job:not(.hidden) {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.look-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: var(--s2) var(--s3);
+  border-bottom: 1px solid var(--line);
+}
+
+.look-tools > .field {
+  width: min(260px, 40%);
+  height: var(--control-sm);
+  font-size: var(--fs-small);
+}
+
+.look-tools > .grow {
+  flex: 1;
+}
+
+.look-total {
+  min-width: 56px;
+  padding: 0 6px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.look-frame {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.look-scroll {
+  height: 100%;
+  overflow: auto;
+}
+
+.look-scroll:focus-visible {
+  outline-offset: -2px;
+}
+
+.look-log {
+  margin: 0;
+  padding: var(--s3) var(--s4) var(--s6);
+  color: var(--code-text);
+  font-family: var(--mono);
+  font-size: var(--code-size);
+  font-variant-ligatures: none;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.look-log:empty {
+  display: none;
+}
+
+/* Far from the screen it costs no layout, and has about the room it needs. */
+.look-piece {
+  contain-intrinsic-height: auto calc(var(--lines) * var(--code-size) * 1.55);
+  content-visibility: auto;
+}
+
+.look-earlier {
+  margin: var(--s2) var(--s3) 0;
+}
+
+.look-none {
+  padding: var(--s6) var(--s4);
+  color: var(--text-3);
+}
+
+@media (max-width: 760px) {
+  .look-place,
+  .look-facts {
+    display: none;
+  }
+}

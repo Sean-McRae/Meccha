@@ -2,6 +2,8 @@
 // touches what changed; a reply that streams is drawn once per frame. Of a
 // long chat only the messages in sight and near it are built.
 import { state, currentChat, prefs, persist, setPlace } from '../state.js';
+import { crewButton } from '../crew.js';
+import { looking, pageChat } from '../look.js';
 import { on, emit } from '../bus.js';
 import { action, getAction, runAction } from '../actions.js';
 import { $, h, clear } from '../ui/dom.js';
@@ -35,6 +37,7 @@ let lastFrame = 0;
 let frameAsked = false;
 let ticker = null;
 const dismissed = new Set(); // chats whose folder notice was put away
+const helperPlaces = new Map(); // where a helper's session was scrolled to: not saved
 const openGroups = new WeakSet(); // first block of a run of work that is open
 
 const smooth = () => document.documentElement.dataset.motion !== 'reduced';
@@ -105,8 +108,9 @@ function saidEls({ text = '', attachments = [] }) {
 /** What was sent beside the person's own words, when Meccha made them clearer (/polish). */
 const clearerEl = ({ clearer }) => (clearer ? h('p.said-clearer.selectable', { dir: 'auto' }, h('span', 'Also sent in clearer words: '), clearer) : null);
 
-function userView(msg) {
-  const el = h('article.msg.user', { 'aria-label': 'You' });
+function userView(msg, chat) {
+  const brief = !!msg.brief;
+  const el = h('article.msg.user', { 'aria-label': brief ? 'What it was asked' : 'You' }, brief ? h('p.said-by', 'What it was asked') : null);
   const clearer = h('div');
   return {
     el,
@@ -124,7 +128,7 @@ function userView(msg) {
           'div.msg-foot',
           timeEl(msg.at),
           text ? copyButton(() => text, { tip: 'Copy message' }) : null,
-          text ? h('button.icon-btn.sm', { type: 'button', dataset: { tip: 'Edit and send again' }, onclick: () => fillComposer(text, { attachments: files }) }, icon('pencil', 14)) : null
+          text && !chat.helper ? h('button.icon-btn.sm', { type: 'button', dataset: { tip: 'Edit and send again' }, onclick: () => fillComposer(text, { attachments: files }) }, icon('pencil', 14)) : null
         )
       );
     },
@@ -192,7 +196,7 @@ function saidPart({ block }) {
   return {
     type: 'said',
     block,
-    el: h('div.said', { role: 'group', 'aria-label': 'You, while Meccha worked' }, saidEls(block), clearer, h('span.said-note', 'Added while Meccha worked')),
+    el: h('div.said', { role: 'group', 'aria-label': block.note || 'You, while Meccha worked' }, saidEls(block), clearer, h('span.said-note', block.note || 'Added while Meccha worked')),
     update() {
       if (block.clearer && !clearer.firstChild) clearer.append(clearerEl(block));
       return false;
@@ -232,7 +236,7 @@ function workPart(first, root, fox) {
   };
 }
 
-/** What the line under a reply that runs offers, by workLine's `act`. */
+/** What the line under a reply that runs offers, by workLine's `act`. A helper has its Stop in the bar above. */
 const ACTS = {
   skip: { label: 'Skip the check', tip: 'Keep the answer as it is', run: engine.stop },
   stop: { label: 'Stop', tip: 'What is written stays', run: engine.stop },
@@ -252,6 +256,7 @@ function replyView(msg, chat) {
   // One fox for all of the reply: it runs from line to line, and nods at the end.
   const fox = msg.done ? null : workingFox();
   let foxAt = '';
+  const crew = msg.done ? null : crewButton('btn quiet sm');
 
   const working = (here, words, act = '') => {
     const key = `w:${here}:${act}:${words}`;
@@ -264,7 +269,7 @@ function replyView(msg, chat) {
       return;
     }
     foot.className = 'reply-foot working tnum';
-    clear(foot).append(h('span.work-mark', here ? fox.el : ''), h('span.work-words', words), ACTS[act] ? h('button.btn.sm', { type: 'button', dataset: { tip: ACTS[act].tip, tipSide: 'top' }, onclick: () => ACTS[act].run(chat.id) }, ACTS[act].label) : '');
+    clear(foot).append(h('span.work-mark', here ? fox.el : ''), h('span.work-words', words), crew.el, ACTS[act] && !chat.helper ? h('button.btn.sm', { type: 'button', dataset: { tip: ACTS[act].tip, tipSide: 'top' }, onclick: () => ACTS[act].run(chat.id) }, ACTS[act].label) : '');
   };
 
   return {
@@ -312,6 +317,7 @@ function replyView(msg, chat) {
         const line = workLine(msg, { empty: !last, inLine, quiet, waits, agents: chat.live.agents, time: clock });
         fox.does(foxDoes(line, { waits, thinks: inLine && last.blocks.at(-1).type === 'thinking' }));
         working(!inLine, line.words, line.act);
+        crew.draw(chat.live);
         if (runs) fox.arrives();
       } else if (!more) this.end();
       return more;
@@ -327,7 +333,7 @@ function replyView(msg, chat) {
       const nods = fox && last && !msg.stopped && !msg.error && !msg.failure;
       if (nods) fox.does('done');
       keepFocus(el, () => {
-        clear(extras).append(...[...endingEls(msg, chat, last)].filter(Boolean));
+        clear(extras).append(...[...endingEls(msg, chat, last && !chat.helper)].filter(Boolean));
         foot.className = 'reply-foot msg-foot';
         foot.classList.toggle('last', last);
         foot.classList.toggle('ended', !!nods);
@@ -582,14 +588,17 @@ function drawJump() {
   jump.inert = !show;
 }
 
+const placeOf = (chat) => (chat.helper ? helperPlaces.get(chat.id) : state.places[chat.id]);
+const keepPlace = (id, place) => (shown.helper ? (place ? helperPlaces.set(id, place) : helperPlaces.delete(id)) : setPlace(id, place));
+
 let placeTimer = null;
 function rememberPlace() {
   clearTimeout(placeTimer);
   if (!shown || !scroller.clientHeight) return;
-  if (following) return void setPlace(shown.id, null);
+  if (following) return void keepPlace(shown.id, null);
   const top = scroller.getBoundingClientRect().top;
   const low = firstBelow(top);
-  if (views[low]) setPlace(shown.id, { index: low, offset: Math.round(top - views[low].el.getBoundingClientRect().top) });
+  if (views[low]) keepPlace(shown.id, { index: low, offset: Math.round(top - views[low].el.getBoundingClientRect().top) });
 }
 
 function onScroll() {
@@ -766,15 +775,7 @@ function tidy() {
   }
 }
 
-const makeView = (msg, chat) => (msg.role === 'user' ? userView(msg) : msg.role === 'command' ? commandView(msg, chat) : replyView(msg, chat));
-
-/** Messages on their own, for a helper's conversation: all of them, drawn once. */
-export const drawMessages = (messages, chat) =>
-  messages.map((msg) => {
-    const view = makeView(msg, chat);
-    view.fill();
-    return view.el;
-  });
+const makeView = (msg, chat) => (msg.role === 'user' ? userView(msg, chat) : msg.role === 'command' ? commandView(msg, chat) : replyView(msg, chat));
 
 function show(chat) {
   if (shown) rememberPlace();
@@ -791,7 +792,7 @@ function show(chat) {
   if (!chat) return;
 
   views = chat.messages.map((msg) => makeView(msg, chat));
-  const place = state.places[chat.id];
+  const place = placeOf(chat);
   const at = place && views[place.index] ? place.index : views.length - 1;
   following = !place;
 
@@ -973,11 +974,20 @@ export function installTranscript() {
 
   // Once every part has added its actions: what a failed reply offers depends on them.
   queueMicrotask(() => (shown && shown === currentChat() ? null : show(currentChat())));
-  on('chat', (chat) => {
+  on('chat', () => {
+    const chat = pageChat();
     if (chat && shown === chat) sync();
     else show(chat);
   });
   on('message', onMessage);
+  // Another session comes on the page, or all of its messages did.
+  on('look', (what) => {
+    const chat = pageChat();
+    $('transcript').classList.toggle('behind', !!(looking() || {}).out);
+    if (chat !== shown || (what === 'whole' && chat.helper)) show(chat);
+    else if (chat && chat.helper) touch(views[views.length - 1]);
+  });
+  on('look-message', ({ chat, msg }) => shown === chat && onMessage({ chatId: chat.id, msg }));
   on('sessions', () => touch(views[views.length - 1])); // a terminal began to work on it, or is done
   on('ask', (chatId) => shown && shown.id === chatId && views.length && touch(views[views.length - 1])); // the fox looks up
   // Messages came in front or behind: the person stays where they were reading.
