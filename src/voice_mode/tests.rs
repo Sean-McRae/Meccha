@@ -4,13 +4,17 @@ use std::time::Duration;
 #[test]
 fn what_it_said_is_kept_as_far_as_it_was_heard() {
     let before = Instant::now();
-    own::begins("The first sentence.");
+    own::begins("The first sentence.", 0);
     assert_eq!(own_words(before).last().map(|own| own.to), Some(None));
     own::ends(None);
-    own::begins("The second one is cut off here.");
+    own::begins("The second one is cut off here.", 0);
     own::ends(Some(0.4));
     let said: Vec<String> = own_words(before).into_iter().map(|own| own.text).collect();
     assert_eq!(said, ["The first sentence.", "The second"]);
+    // Held there, it goes on with the rest.
+    own::begins("The second one is cut off here.", "The second".len());
+    own::ends(Some(0.8));
+    assert_eq!(own_words(before).last().map(|own| own.text.clone()).as_deref(), Some(" one is cut"));
     std::thread::sleep(Duration::from_millis(5));
     assert!(own_words(Instant::now()).is_empty());
 }

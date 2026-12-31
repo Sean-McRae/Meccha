@@ -516,7 +516,10 @@ async fn what_this_computer_plays_is_never_taken_for_the_person() {
             let told = events.iter().filter(|event| matches!(event, Event::Notice(Some(n)) if n.kind == NoticeKind::LoudspeakerUnknown)).count();
             assert_eq!(told, usize::from(what == Plays::OwnNotHeard), "{what:?}");
             let deaf: Vec<_> = events.iter().filter_map(|event| if let Event::Deaf(deaf) = event { Some(*deaf) } else { None }).collect();
-            assert_eq!(deaf, [Some(Deafened { why, cut: what == Plays::FilmOverThem }), None], "{what:?} after {late} ms");
+            let hidden = [Some(Deafened { why, cut: what == Plays::FilmOverThem }), None];
+            // A short word of its own is not worth telling.
+            assert_eq!(deaf, if is_own { &hidden[..0] } else { &hidden[..] }, "{what:?} after {late} ms");
+            assert!(!events.iter().any(|event| matches!(event, Event::CutsIn(_))), "{what:?} after {late} ms: {events:?}");
         }
     }
 }

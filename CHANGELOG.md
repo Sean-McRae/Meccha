@@ -4,6 +4,10 @@ All notable changes to Meccha, newest first.
 
 ## Unreleased
 
+### Voice mode
+- **You can speak while it speaks.** It falls silent in the middle of the word and listens. "Mhm", a cough or nothing at all, and it goes on from there. Its own voice out of the loudspeaker is not taken for you: Meccha knows what it says and takes away what your room makes of it. That works from the first answer on, after a fraction of a second. A yes said over its voice still allows nothing. While the computer plays something else, a film or a call, it does not listen, as before.
+- **It answers sooner**, and if you had only stopped to think, just go on: it is silent again, no word is lost, it answers the whole sentence, and what it had done for the first part is not done twice.
+
 ### Voice
 - **It says when the speech model is still loading.** The first time it can take most of a minute from a slow disk. Voice mode, dictation and listening say so after a moment; what you say meanwhile is kept.
 

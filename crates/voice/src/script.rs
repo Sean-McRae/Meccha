@@ -41,6 +41,8 @@ pub enum Step {
     Notice(Option<Notice>),
     /// From now on the computer plays something, or nothing any more.
     Plays(Beside),
+    /// What they say next they say over Meccha's own voice.
+    CutsIn,
     /// A halt after what was said since the last [`Step::Said`].
     SoFar,
     /// One thing is said to its end, where listening goes on.
@@ -153,7 +155,7 @@ impl Backend for Script {
         out.send(Event::State(State::Preparing));
         out.wait(self.scaled(self.opening));
         out.send(Event::State(State::Listening));
-        let mut stage = Stage { script: self, out, state: State::Listening, ticks: 0, quiet: Duration::ZERO, live: LiveText::default(), began: None, beside: Beside::Silent, own: options.own.clone(), deaf: None };
+        let mut stage = Stage { script: self, out, state: State::Listening, ticks: 0, quiet: Duration::ZERO, live: LiveText::default(), began: None, beside: Beside::Silent, own: options.own.clone(), over: false, deaf: None };
         // Something was said while nothing counted: all of it is lost.
         let mut lost = false;
         for step in &self.steps {
@@ -178,9 +180,13 @@ impl Backend for Script {
                     stage.live = live.clone();
                     out.send(Event::Text(live.clone()));
                 }
+                Step::CutsIn => {
+                    stage.over = true;
+                    out.send(Event::CutsIn(std::time::Instant::now()));
+                }
                 Step::SoFar => out.send(Event::SoFar(stage.live.text().trim().to_string())),
                 Step::Said(said) => {
-                    stage.live = LiveText::default();
+                    (stage.live, stage.over) = (LiveText::default(), false);
                     let began = stage.began.take().unwrap_or_else(std::time::Instant::now);
                     out.send(Event::Said(Transcript { beside: stage.beside, ..said.clone() }, began));
                 }
@@ -224,6 +230,8 @@ struct Stage<'a> {
     began: Option<std::time::Instant>,
     beside: Beside,
     own: Option<std::sync::Arc<OwnVoice>>,
+    /// They speak over it.
+    over: bool,
     deaf: Option<Covered>,
 }
 
@@ -231,7 +239,7 @@ impl Stage<'_> {
     /// As the engine does it: while this computer plays, nothing counts.
     fn listens(&mut self) {
         let deaf = self.own.as_ref().and_then(|own| match self.beside {
-            _ if own.is_heard() => Some(Covered::OwnVoice),
+            _ if own.is_heard() => (!self.over).then_some(Covered::OwnVoice),
             Beside::Sounds => Some(Covered::Loudspeaker),
             _ => None,
         });

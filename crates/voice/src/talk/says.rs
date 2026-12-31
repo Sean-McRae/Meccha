@@ -1,7 +1,8 @@
 //! Speaking: sentences go in as they are written, and are heard one after
 //! the other without a gap. One thread makes the sound of the next sentence
 //! while another plays this one. [`Says::hush`] is silent within a
-//! [`play::PIECE`], whatever either of them is doing.
+//! [`play::PIECE`], whatever either of them is doing, and so is
+//! [`Says::hold`], after which it can go on.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -29,6 +30,8 @@ pub enum Told {
     Ends(u64),
     /// It was cut off, `heard` (0 to 1) of it had sounded.
     Cut { id: u64, heard: f32 },
+    /// It is held in the middle; it begins again where it goes on.
+    Halts { id: u64, heard: f32 },
     /// It cannot be said; the ones after it are tried all the same.
     Failed(u64, VoiceError),
     /// How loud it is now, 0 to 1, 50 times a second.
@@ -56,6 +59,8 @@ struct State {
     sound: VecDeque<Piece>,
     /// Seconds of it.
     ready: f64,
+    /// Silent, and what there is to say waits.
+    held: bool,
     closed: bool,
 }
 
@@ -90,6 +95,18 @@ impl Says {
     /// Says `text` after what it has to say already.
     pub fn say(&self, id: u64, text: &str, language: &str) {
         self.0.state().texts.push_back((id, text.to_string(), language.to_string()));
+        self.0.changed.notify_all();
+    }
+
+    /// Silent at once, in the middle of a word; all of it waits.
+    pub fn hold(&self) {
+        self.0.state().held = true;
+        self.0.changed.notify_all();
+    }
+
+    /// On from there, or a little before: from where a word began.
+    pub fn go_on(&self) {
+        self.0.state().held = false;
         self.0.changed.notify_all();
     }
 
@@ -157,13 +174,39 @@ struct Now {
     id: u64,
     round: u64,
     letters: usize,
-    /// Samples given to the loudspeaker, in seconds.
-    played: f64,
+    /// What the loudspeaker was given of it, and at which rate.
+    given: Vec<f32>,
+    rate: u32,
+    /// It was told that it sounds, and that it is held.
+    begun: bool,
+    held: bool,
+}
+
+impl Now {
+    /// How much of it was heard, 0 to 1: what waits in the system was not.
+    fn heard(&self) -> f32 {
+        let given = self.given.len() as f64 / f64::from(self.rate.max(1));
+        let whole = (self.letters as f64 / LETTERS).max(given).max(0.1);
+        ((given - f64::from(play::AHEAD) / 1000.0).max(0.0) / whole) as f32
+    }
+
+    /// Takes back what was not heard, and the word before it: from the
+    /// quietest moment of the last while on.
+    fn takes_back(&mut self) -> Vec<f32> {
+        let piece = (self.rate / 1000 * play::PIECE).max(1) as usize;
+        let heard = self.given.len().saturating_sub((self.rate / 1000 * play::AHEAD) as usize) / piece;
+        let first = heard.saturating_sub((WORD / play::PIECE) as usize);
+        let loud = |n: &usize| self.given[n * piece..(n + 1) * piece].iter().map(|s| s * s).sum::<f32>();
+        let from = (first..heard).min_by(|a, b| loud(a).total_cmp(&loud(b))).unwrap_or(0);
+        self.given.split_off(from * piece)
+    }
 }
 
 /// A second of speech has about so many letters: for a sentence whose sound
 /// is not made to its end yet.
 const LETTERS: f64 = 14.0;
+/// So far back, in milliseconds, a word has begun.
+const WORD: u32 = 600;
 
 fn play(shared: &Shared, opens: &Opens, told: &UnboundedSender<Told>, own: &OwnVoice) {
     let mut speaker: Option<(u32, Box<dyn Speaker>)> = None;
@@ -173,18 +216,35 @@ fn play(shared: &Shared, opens: &Opens, told: &UnboundedSender<Told>, own: &OwnV
     let mut idle = Instant::now();
     loop {
         let mut state = shared.state();
-        if let Some(cut) = now.take_if(|now| now.round != state.round) {
+        // Held, it is silent already, and that was told.
+        if let Some(cut) = now.take_if(|now| now.round != state.round).filter(|cut| !cut.held) {
             // What waited in the system was not heard.
             if let Some((_, speaker)) = &mut speaker {
                 speaker.silence();
             }
             own.is_silenced();
-            let heard = (cut.played - f64::from(play::AHEAD) / 1000.0).max(0.0);
-            let whole = (cut.letters as f64 / LETTERS).max(cut.played).max(0.1);
-            let _ = told.send(Told::Cut { id: cut.id, heard: (heard / whole) as f32 });
+            let _ = told.send(Told::Cut { id: cut.id, heard: cut.heard() });
         }
         if state.closed {
             return;
+        }
+        if state.held {
+            if let Some(this) = now.as_mut().filter(|now| !now.held) {
+                if let Some((_, speaker)) = &mut speaker {
+                    speaker.silence();
+                }
+                own.is_silenced();
+                let _ = told.send(Told::Halts { id: this.id, heard: this.heard() });
+                let back = this.takes_back();
+                state.ready += back.len() as f64 / f64::from(this.rate.max(1));
+                state.sound.push_front(Piece::Sound(this.rate, back));
+                (this.held, this.begun) = (true, false);
+            }
+            drop(shared.wait(state, Duration::from_secs(60)));
+            continue;
+        }
+        if let Some(this) = &mut now {
+            this.held = false;
         }
         let Some(piece) = state.sound.pop_front() else {
             if busy && now.is_none() && !state.making && state.texts.is_empty() {
@@ -208,7 +268,7 @@ fn play(shared: &Shared, opens: &Opens, told: &UnboundedSender<Told>, own: &OwnV
         busy = true;
         match piece {
             Piece::Begins(id, text) => {
-                now = Some(Now { id, round, letters: text.chars().count(), played: 0.0 });
+                now = Some(Now { id, round, letters: text.chars().count(), given: Vec::new(), rate: 0, begun: false, held: false });
             }
             Piece::Sound(rate, sound) => {
                 let Some(this) = &mut now else { continue };
@@ -222,15 +282,26 @@ fn play(shared: &Shared, opens: &Opens, told: &UnboundedSender<Told>, own: &OwnV
                     };
                 }
                 let Some((_, open)) = &mut speaker else { continue };
+                this.rate = rate;
+                let mut at = 0;
                 for part in sound.chunks((rate / 1000 * play::PIECE).max(1) as usize) {
-                    if shared.state().round != round {
+                    let mut state = shared.state();
+                    if state.round != round {
                         break;
                     }
-                    if this.played == 0.0 {
+                    if state.held {
+                        state.ready += (sound.len() - at) as f64 / f64::from(rate.max(1));
+                        state.sound.push_front(Piece::Sound(rate, sound[at..].to_vec()));
+                        break;
+                    }
+                    drop(state);
+                    at += part.len();
+                    if !std::mem::replace(&mut this.begun, true) {
                         let _ = told.send(Told::Begins(this.id));
                     }
                     // Before it can be heard, and after: to hand it on may take long.
                     own.sounds();
+                    own.says(rate, part);
                     let played = open.play(part);
                     own.sounds();
                     if let Err(error) = played {
@@ -238,7 +309,7 @@ fn play(shared: &Shared, opens: &Opens, told: &UnboundedSender<Told>, own: &OwnV
                         fail(shared, &mut now, round, told, error);
                         break;
                     }
-                    this.played += part.len() as f64 / f64::from(rate);
+                    this.given.extend_from_slice(part);
                     let _ = told.send(Told::Level(loud(part)));
                 }
             }
@@ -247,10 +318,12 @@ fn play(shared: &Shared, opens: &Opens, told: &UnboundedSender<Told>, own: &OwnV
                 let left = Duration::from_millis(u64::from(play::AHEAD));
                 let until = Instant::now() + left;
                 let mut state = shared.state();
-                while state.round == round && state.sound.is_empty() && Instant::now() < until {
+                while state.round == round && !state.held && state.sound.is_empty() && Instant::now() < until {
                     state = shared.wait(state, until.saturating_duration_since(Instant::now()));
                 }
-                if state.round == round && now.take().is_some() {
+                if state.round == round && state.held {
+                    state.sound.push_front(Piece::Ends(id));
+                } else if state.round == round && now.take().is_some() {
                     let _ = told.send(Told::Ends(id));
                 }
             }
@@ -351,5 +424,35 @@ mod tests {
         // And it speaks again.
         says.say(3, "on", "en");
         assert_eq!(next(&mut told).await, Told::Begins(3));
+    }
+
+    #[tokio::test]
+    async fn held_in_the_middle_it_goes_on_from_there() {
+        let (says, mut told) = says();
+        says.say(1, &"a".repeat(200), "en");
+        says.say(2, "bb", "en");
+        assert_eq!(next(&mut told).await, Told::Begins(1));
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let asked = Instant::now();
+        says.hold();
+        assert!(matches!(next(&mut told).await, Told::Halts { id: 1, .. }));
+        assert!(asked.elapsed() < Duration::from_millis(200), "{:?}", asked.elapsed());
+        assert!(tokio::time::timeout(Duration::from_millis(400), next(&mut told)).await.is_err(), "it spoke while it was held");
+        says.go_on();
+        let on = Instant::now();
+        for expected in [Told::Begins(1), Told::Ends(1), Told::Begins(2), Told::Ends(2), Told::Silent] {
+            assert_eq!(next(&mut told).await, expected);
+        }
+        // Of two seconds most of one is left, and not all of both.
+        assert!((600..1900).contains(&on.elapsed().as_millis()), "{:?}", on.elapsed());
+        // Held and then silenced: nothing of it comes back.
+        says.say(3, &"a".repeat(200), "en");
+        assert_eq!(next(&mut told).await, Told::Begins(3));
+        says.hold();
+        assert!(matches!(next(&mut told).await, Told::Halts { id: 3, .. }));
+        says.hush();
+        says.say(4, "on", "en");
+        says.go_on();
+        assert_eq!(next(&mut told).await, Told::Begins(4));
     }
 }

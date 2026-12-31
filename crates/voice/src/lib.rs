@@ -81,6 +81,10 @@ pub enum Event {
     /// With [`Listen::goes_on`]: one thing was said to its end, and when the
     /// person began with it. Listening goes on, and the live text begins anew.
     Said(Transcript, std::time::Instant),
+    /// With [`Listen::own`]: somebody seems to speak while Meccha does, or
+    /// spoke already when it began. It has to be silent. [`Event::Said`]
+    /// follows, with nothing in it where nobody spoke. When they began.
+    CutsIn(std::time::Instant),
     /// From now on nothing that is heard counts, for something sounds here;
     /// `None`: it counts again.
     Deaf(Option<Deafened>),
@@ -261,7 +265,8 @@ pub struct Listen {
     /// Opens what this computer plays. While it plays, nothing the microphone
     /// hears counts.
     pub played: Option<capture::echo::Played>,
-    /// Meccha's own voice, where it speaks while this listens: the same.
+    /// Meccha's own voice, where it speaks while this listens: it is told
+    /// apart from the person, and until that works, the same.
     pub own: Option<Arc<talk::own_voice::OwnVoice>>,
 }
 

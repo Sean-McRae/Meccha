@@ -3,6 +3,7 @@
 //! ([`turn`]), and whose words were heard ([`hears`]). The conversation
 //! itself, with a session behind it, is the program's (`src/voice_mode`).
 
+pub(crate) mod apart;
 pub mod hears;
 pub mod mouth;
 pub mod own_voice;

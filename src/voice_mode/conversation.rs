@@ -26,6 +26,9 @@ const LEVELS: Duration = Duration::from_millis(50);
 /// The room, the loudspeaker and the microphone are late by up to this: so
 /// long after it ended the own voice may still be heard.
 const LATE: Duration = Duration::from_millis(300);
+/// Who goes on sooner than this after their last word may have only stopped
+/// to think.
+const THINKS: Duration = Duration::from_secs(4);
 /// It is silent sooner than this once it was told to be.
 const SILENT: Duration = Duration::from_millis(200);
 
@@ -100,6 +103,10 @@ struct Talk<'a> {
     beside: Beside,
     /// Since when something is heard, and what of it is the person's.
     since: Option<Instant>,
+    /// They speak over its own voice, as it seems.
+    cuts_in: bool,
+    /// Their last message, and when its last word was over.
+    before: Option<(String, Instant)>,
     live: String,
     /// All that was said, while it is not known whether that is the end.
     so_far: Option<String>,
@@ -112,6 +119,8 @@ struct Talk<'a> {
     sounds: Option<u64>,
     /// How far the last one was heard that was cut off.
     cut: Option<f32>,
+    /// The sentence that was held, and how many bytes of it had been said.
+    halted: Option<(u64, usize)>,
     /// What of the reply they had heard when it was silenced, for the agent.
     upto: Option<String>,
     /// The last sentence heard to its end.
@@ -174,6 +183,8 @@ pub(super) async fn hold(hands: Hands, port: &dyn Port, mut news: UnboundedRecei
         lost: false,
         beside: Beside::default(),
         since: None,
+        cuts_in: false,
+        before: None,
         live: String::new(),
         so_far: None,
         says: Says::new(mouth, opens, tell, own),
@@ -182,6 +193,7 @@ pub(super) async fn hold(hands: Hands, port: &dyn Port, mut news: UnboundedRecei
         line: VecDeque::new(),
         sounds: None,
         cut: None,
+        halted: None,
         upto: None,
         last: String::new(),
         held: false,
@@ -260,7 +272,7 @@ impl Talk<'_> {
     /// Dropping the session closes the microphone and forgets what was said.
     fn close(&mut self) {
         self.session = None;
-        (self.opening, self.speech, self.since) = (false, false, None);
+        (self.opening, self.speech, self.since, self.cuts_in) = (false, false, None, false);
         self.deafened(None);
         self.goes_on();
         self.shows(String::new());
@@ -280,11 +292,18 @@ impl Talk<'_> {
                 if self.speech {
                     presence::types(true);
                     self.since.get_or_insert_with(Instant::now);
-                    // It cannot be cut in on by voice: they finish first.
+                    // Over its own voice it may be that itself: `CutsIn`.
                     if self.sounds.is_none() {
                         self.wait();
                     }
                 }
+            }
+            // Silent at once; whether it was more than a sound is seen then.
+            Some(Event::CutsIn(began)) => {
+                pace::mark("cut in on");
+                self.cuts_in = true;
+                self.since.get_or_insert(began);
+                self.wait();
             }
             Some(Event::Deaf(why)) => self.deafened(why),
             // Of what was thrown away.
@@ -318,14 +337,14 @@ impl Talk<'_> {
                 self.beside = said.beside;
                 pace::mark_at("speech over", began + said.recorded);
                 pace::mark("understood");
-                self.said(&said.text, began).await;
+                self.said(&said.text, began, began + said.recorded).await;
             }
             Some(Event::Final(said)) => {
                 let began = self.since.unwrap_or_else(Instant::now);
                 self.beside = said.beside;
                 let text = if said.text.trim().is_empty() { self.live.clone() } else { said.text };
                 self.close();
-                self.said(&text, began).await;
+                self.said(&text, began, Instant::now()).await;
             }
             Some(Event::Cancelled) => self.close(),
             Some(Event::Failed(failure)) => {
@@ -396,10 +415,17 @@ impl Talk<'_> {
     }
 
     /// One thing was said to its end.
-    async fn said(&mut self, text: &str, began: Instant) {
+    async fn said(&mut self, text: &str, began: Instant, ended: Instant) {
         let own = Self::own(began);
         let heard = hears::heard(text, &own, !own.is_empty());
         self.since = None;
+        // Who speaks over it is told apart by their sound; how well that
+        // works here shows in what they said.
+        match std::mem::take(&mut self.cuts_in) {
+            true if heard == Heard::Nothing => self.own.doubt(),
+            true => self.own.trust(),
+            false => {}
+        }
         presence::types(false);
         if !matches!(heard, Heard::Words(_)) || self.so_far.as_deref() != Some(text) {
             self.goes_on();
@@ -428,15 +454,25 @@ impl Talk<'_> {
             }
             Heard::Words(words) => {
                 if !self.answers(&words, began).await {
-                    self.message(&words).await;
+                    self.message(&words, began, ended).await;
                 }
             }
         }
     }
 
-    async fn message(&mut self, words: &str) {
+    async fn message(&mut self, words: &str, began: Instant, ended: Instant) {
         self.cut_off().await;
-        *lock(&HEARD) = self.upto.take();
+        let mut whole = words.to_string();
+        let mut note: Vec<String> = self.upto.take().into_iter().collect();
+        if let Some((first, _)) = self.before.take().filter(|(_, over)| began.saturating_duration_since(*over) < THINKS) {
+            whole = format!("{first} {words}");
+            note.push(format!(
+                "They went on moments after \"{first}\": they may only have stopped to think. If so, what they want is \"{whole}\": answer that as one. \
+                What you have already done for the first part is done; do not do it again."
+            ));
+        }
+        self.before = Some((whole, ended));
+        *lock(&HEARD) = (!note.is_empty()).then(|| note.join("\n"));
         (self.quiet, self.broke) = (false, false);
         self.last.clear();
         self.messages += 1;
@@ -455,11 +491,8 @@ impl Talk<'_> {
         }
         self.count += 1;
         pace::mark("to say");
-        let line = Line { n: self.count, text, language: language.to_string(), whose };
-        if !self.held {
-            self.says.say(line.n, &line.text, &line.language);
-        }
-        self.line.push_back(line);
+        self.says.say(self.count, &text, language);
+        self.line.push_back(Line { n: self.count, text, language: language.to_string(), whose });
     }
 
     fn reply(&mut self, sentences: Vec<Sentence>) {
@@ -476,17 +509,15 @@ impl Talk<'_> {
     fn wait(&mut self) {
         if !self.held {
             self.held = true;
-            self.says.hush();
+            self.says.hold();
         }
     }
 
-    /// It was no interruption: on from the sentence that was cut off.
+    /// It was no interruption: on from the word where it was held.
     fn go_on(&mut self) {
         self.cut = None;
         if std::mem::take(&mut self.held) {
-            for line in &self.line {
-                self.says.say(line.n, &line.text, &line.language);
-            }
+            self.says.go_on();
         }
     }
 
@@ -502,6 +533,8 @@ impl Talk<'_> {
             }
         }
         self.held = false;
+        self.says.go_on();
+        self.halted = None;
         self.line.clear();
         self.dropped = self.writes;
         self.reading = Reading::default();
@@ -533,7 +566,7 @@ impl Talk<'_> {
                 pace::mark("sounds");
                 self.sounds = Some(n);
                 self.cut = None;
-                own::begins(&self.line[at].text);
+                own::begins(&self.line[at].text, self.halted.take().filter(|(of, _)| *of == n).map_or(0, |(_, said)| said));
                 if let Whose::Ask(id) = &self.line[at].whose {
                     if let Some(ask) = self.asks.iter_mut().find(|ask| ask.id == *id) {
                         ask.begun.get_or_insert_with(Instant::now);
@@ -567,6 +600,20 @@ impl Talk<'_> {
                 self.port.tell(json!({"type": "spoken", "n": id, "heard": (f64::from(heard) * 100.0).round() / 100.0}));
                 // It would come too late.
                 self.line.retain(|line| !matches!(line.whose, Whose::Remark(_)));
+            }
+            Told::Halts { id, heard } => {
+                pace::mark("silent");
+                self.sounds = None;
+                self.cut = Some(heard);
+                self.loud = 0.0;
+                own::ends(Some(heard));
+                if let Some(at) = self.place(id) {
+                    // It goes on with the last word or two once more.
+                    let said = hears::up_to(&self.line[at].text, heard);
+                    let again = said.char_indices().rev().filter(|(_, c)| c.is_whitespace()).nth(1).map_or(0, |(at, _)| at);
+                    self.halted = Some((id, again));
+                }
+                self.port.tell(json!({"type": "spoken", "n": id, "heard": (f64::from(heard) * 100.0).round() / 100.0}));
             }
             Told::Failed(n, error) => {
                 if self.sounds == Some(n) {
@@ -645,9 +692,10 @@ impl Talk<'_> {
             return;
         }
         self.line.retain(|line| !which(&line.whose));
-        if !self.held {
-            self.wait();
-            self.go_on();
+        self.halted = None;
+        self.says.hush();
+        for line in &self.line {
+            self.says.say(line.n, &line.text, &line.language);
         }
     }
 

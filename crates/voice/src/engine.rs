@@ -16,6 +16,7 @@ use super::model::{Error, Request, SpeechModel};
 use super::recognizer::Recognizer;
 use super::settings::Settings;
 use super::sound::{level, OneChannel, Resampler, LEVEL};
+use super::talk::apart::Apart;
 use super::talk::own_voice::{Covered, Deaf, OwnVoice};
 use super::vad::{Memory, SpeechDetector, FRAME};
 use super::{download, env, server, Backend, Beside, Deafened, DownloadEvent, Event, Listen, Microphone, Notice, NoticeKind, Output, Readiness, Scribe, State, Transcript, Word};
@@ -29,6 +30,19 @@ const HALT: Duration = Duration::from_millis(250);
 /// The speech model takes longer than this to be there: that is said. From a
 /// slow disk the first time takes the better part of a minute.
 pub(super) const LOADS: Duration = Duration::from_secs(1);
+/// Meccha fell silent for somebody: who says nothing for so long was nobody.
+const NOBODY: Duration = Duration::from_millis(800);
+/// So often it may be wrong with that before it listens only when it is
+/// silent, in this conversation.
+const DOUBTS: u32 = 3;
+/// What its voice sounds like here is known sooner than this; if not, it
+/// says that it does not listen meanwhile.
+const LEARNS: Duration = Duration::from_secs(2);
+/// Nothing else is played for so long: it is over.
+const SILENT: Duration = Duration::from_secs(2);
+/// Its own voice is no longer in the room, so whatever is still played then
+/// is something else.
+const FADED: Duration = Duration::from_millis(800);
 /// So many frames of speech are a word; fewer are the first moment of what
 /// this computer begins to play.
 const WORD: usize = 4;
@@ -62,6 +76,14 @@ pub trait Parts: Send + Sync {
 }
 
 pub struct Engine<P>(pub P);
+
+/// Somebody speaks while Meccha does.
+#[derive(Clone, Copy)]
+struct Theirs {
+    since: Instant,
+    /// The detector says so as well.
+    heard: bool,
+}
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -244,6 +266,13 @@ impl<P: Parts> Engine<P> {
         // The speech model takes its time, and what the microphone has.
         let (mut loads, mut trouble) = (false, None);
         let mut deaf = Deaf::default();
+        // Why the person was told that nothing counts.
+        let mut told = None;
+        // With a key held it is silent anyway.
+        let mut apart = options.own.as_ref().and(options.goes_on).map(|_| Apart::new());
+        let mut theirs: Option<Theirs> = None;
+        // When something else than its own voice was played last.
+        let mut other: Option<Instant> = None;
         // Half of it is thrown away, and with a key held it is one thing.
         let mut spoilt = false;
         let (mut levels, mut frames): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
@@ -275,30 +304,74 @@ impl<P: Parts> Engine<P> {
                     let rest = resampler.finish();
                     resampler = Resampler::new(source.rate());
                     channel = OneChannel::default();
+                    if let Some(apart) = &mut apart {
+                        apart.moved();
+                    }
                     condition.happened(&Heard::Moved(source.name().to_string()), Instant::now());
                     rest
                 }
             };
-            let new = match &mut echo {
-                Some(echo) => {
-                    // Nothing came of its own voice, long after it.
-                    let silent = |own: &Arc<OwnVoice>| !own.is_near() && own.began().is_some_and(|began| !echo.heard_since(began));
-                    let why = echo.unknown().or_else(|| options.own.as_ref().is_some_and(silent).then(|| "the system gives only silence; on a Mac, allow Meccha to hear the sound under Privacy & Security".into()));
-                    if let Some(why) = why.filter(|_| !std::mem::replace(&mut unknown, true)) {
-                        let message = format!("I cannot tell what this computer plays, and a film could speak for you: allow things with a click, and use a headset ({why})");
-                        out.send(Event::Notice(Some(Notice { kind: NoticeKind::LoudspeakerUnknown, message })));
-                    }
-                    echo.take(new)
+            if let Some(echo) = &mut echo {
+                // Nothing came of its own voice, long after it.
+                let silent = |own: &Arc<OwnVoice>| !own.is_near() && own.began().is_some_and(|began| !echo.heard_since(began));
+                let why = echo.unknown().or_else(|| options.own.as_ref().is_some_and(silent).then(|| "the system gives only silence; on a Mac, allow Meccha to hear the sound under Privacy & Security".into()));
+                if let Some(why) = why.filter(|_| !std::mem::replace(&mut unknown, true)) {
+                    let message = format!("I cannot tell what this computer plays, and a film could speak for you: allow things with a click, and use a headset ({why})");
+                    out.send(Event::Notice(Some(Notice { kind: NoticeKind::LoudspeakerUnknown, message })));
                 }
-                None => new,
-            };
+            }
             // It is known to be silent only where its own voice was heard.
             let hears = |echo: &Echo| options.own.as_ref().is_some_and(|own| own.began().is_some_and(|began| echo.heard_since(began)));
             let beside = match &echo {
                 Some(echo) if echo.beside() != Beside::Silent || hears(echo) => echo.beside(),
                 _ => Beside::Unknown,
             };
+            let mut new = new;
+            if let (Some(own), Some(apart)) = (&options.own, &mut apart) {
+                let clean = apart.hear(&new, own);
+                match beside {
+                    Beside::Sounds if !own.is_near_by(FADED) => other = Some(Instant::now()),
+                    Beside::Silent if other.is_some_and(|at| at.elapsed() > SILENT) => other = None,
+                    _ => {}
+                }
+                // It speaks again, after them.
+                if theirs.is_some_and(|theirs| own.began().is_some_and(|began| began > theirs.since)) {
+                    theirs = None;
+                }
+                // They were speaking when it began, or they begin over it.
+                let were = deaf.why().is_none() && (speaking || locked(queue).voiced >= WORD);
+                let begin = || own.doubts() < DOUBTS && apart.is_somebody(own.doubts());
+                // Also in the moment after its last word.
+                let sounds = own.is_heard() || deaf.why() == Some(Covered::OwnVoice);
+                if theirs.is_none() && other.is_none() && sounds && (were || begin()) {
+                    let now = Instant::now();
+                    theirs = Some(Theirs { since: now, heard: were });
+                    let mut since = now;
+                    if !were {
+                        // With what was heard before it was noticed.
+                        deaf = Deaf::default();
+                        frames.clear();
+                        new = apart.since_they_began();
+                        since = now.checked_sub(Duration::from_secs_f64(new.len() as f64 / RATE as f64)).unwrap_or(now);
+                    }
+                    out.send(Event::CutsIn(since));
+                } else if theirs.is_some() {
+                    new = clean;
+                }
+                if let Some(Theirs { since, heard }) = theirs {
+                    // No person goes on when Meccha is silent and something
+                    // else is played.
+                    let another = other.is_some_and(|at| at > since);
+                    if !heard && (another || since.elapsed() > NOBODY) {
+                        out.send(Event::Said(Transcript::default(), since));
+                        theirs = None;
+                    } else if another || heard && !own.is_heard() && !speaking && beside != Beside::Sounds {
+                        theirs = None;
+                    }
+                }
+            }
             let covered = options.own.as_ref().and_then(|own| match (own.is_heard(), beside) {
+                _ if theirs.is_some() => None,
                 (true, _) => Some(Covered::OwnVoice),
                 (false, Beside::Sounds) if own.is_near() => Some(Covered::OwnVoice),
                 (false, Beside::Sounds) => Some(Covered::Loudspeaker),
@@ -317,8 +390,21 @@ impl<P: Parts> Engine<P> {
                     spoilt |= cut && options.goes_on.is_none();
                 }
                 deaf.begins(why, cut);
-                if before != Some(why) {
-                    out.send(Event::Deaf(Some(Deafened { why, cut })));
+                let ready = |own: &OwnVoice| own.doubts() < DOUBTS && other.is_none() && apart.as_ref().is_some_and(Apart::is_ready);
+                let learns = |own: &OwnVoice| apart.is_some() && own.began().is_some_and(|began| began.elapsed() < LEARNS);
+                match &options.own {
+                    // Its own voice hides nobody where it is told apart.
+                    Some(own) if why == Covered::OwnVoice && ready(own) => {
+                        if told.take().is_some() {
+                            out.send(Event::Deaf(None));
+                        }
+                    }
+                    Some(own) if why == Covered::OwnVoice && learns(own) && !cut => {}
+                    _ if told == Some(why) => {}
+                    _ => {
+                        told = Some(why);
+                        out.send(Event::Deaf(Some(Deafened { why, cut })));
+                    }
                 }
             }
             levels.extend_from_slice(&new);
@@ -348,6 +434,9 @@ impl<P: Parts> Engine<P> {
                     frame.fill(0.0);
                     probability = 0.0;
                 }
+                if let Some(theirs) = &mut theirs {
+                    theirs.heard |= probability > super::live::SPEECH;
+                }
                 speech.push(probability > super::live::SPEECH);
                 quiet = if probability > super::live::SPEECH { Duration::ZERO } else { quiet + frame_time };
                 let now = probability > 0.5 || (speaking && quiet < Duration::from_millis(350));
@@ -357,7 +446,7 @@ impl<P: Parts> Engine<P> {
                     out.send(Event::State(if now { State::Speech } else { State::Listening }));
                 }
             }
-            if covered.is_none() && before.is_some() && deaf.why().is_none() {
+            if covered.is_none() && deaf.why().is_none() && told.take().is_some() {
                 out.send(Event::Deaf(None));
             }
             if whole > 0 {

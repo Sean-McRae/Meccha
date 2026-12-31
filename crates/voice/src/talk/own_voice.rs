@@ -1,11 +1,16 @@
 //! What the microphone must not take for the person: Meccha's own voice and
-//! whatever else this computer plays. While something sounds, and a moment
-//! after, nothing that is heard counts.
+//! whatever else this computer plays. While something else sounds, and a
+//! moment after, nothing that is heard counts; its own voice is told apart
+//! from the person ([`super::apart`]).
 
-use std::sync::Mutex;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::features::RATE;
 use crate::play::AHEAD;
+use crate::sound::Resampler;
 
 /// So long after its end a sound may still be heard: the walls, a wireless
 /// loudspeaker, the way through the system.
@@ -13,12 +18,98 @@ pub const ECHO: Duration = Duration::from_millis(500);
 /// What is played this soon after its own voice is the end of that voice.
 const SAME: Duration = Duration::from_secs(1);
 
-/// Meccha's own voice, as the loudspeaker is given it: since when, and until
-/// when it may be heard.
-#[derive(Debug, Default)]
-pub struct OwnVoice(Mutex<Option<(Instant, Instant)>>);
+/// So much of what it said is kept, in samples.
+const KEPT: i64 = 3 * RATE as i64;
+/// After such a gap in what the loudspeaker is given it begins anew.
+const GAP: i64 = RATE as i64 / 20;
+
+/// What it said, sample by sample at [`RATE`], in step with the clock.
+#[derive(Default)]
+struct Line {
+    sound: VecDeque<f32>,
+    /// The number of the sample after the last.
+    end: i64,
+    change: Option<(u32, Resampler)>,
+}
+
+/// Meccha's own voice, as the loudspeaker is given it.
+pub struct OwnVoice {
+    /// Since when, and until when it may be heard.
+    heard: Mutex<Option<(Instant, Instant)>>,
+    line: Mutex<Line>,
+    /// The first sample of the line.
+    zero: Instant,
+    /// So often it took something for the person, and nobody had spoken.
+    doubts: AtomicU32,
+}
+
+impl Default for OwnVoice {
+    fn default() -> OwnVoice {
+        OwnVoice { heard: Mutex::default(), line: Mutex::default(), zero: Instant::now(), doubts: AtomicU32::new(0) }
+    }
+}
+
+impl std::fmt::Debug for OwnVoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("OwnVoice").field(&self.last()).finish()
+    }
+}
 
 impl OwnVoice {
+    /// This goes to the loudspeaker next.
+    pub fn says(&self, rate: u32, sound: &[f32]) {
+        self.says_at(self.at(Instant::now()), rate, sound);
+    }
+
+    pub(crate) fn says_at(&self, now: i64, rate: u32, sound: &[f32]) {
+        let mut line = self.line();
+        let Line { sound: kept, end, change } = &mut *line;
+        if now > *end + GAP {
+            let gap = (now - *end).min(KEPT) as usize;
+            kept.extend(std::iter::repeat_n(0.0, gap));
+            (*end, *change) = (now, None);
+        }
+        if change.as_ref().is_none_or(|(of, _)| *of != rate) {
+            *change = Some((rate, Resampler::new(rate)));
+        }
+        let Some((_, change)) = change else { return };
+        let sound = change.push(sound);
+        *end += sound.len() as i64;
+        kept.extend(sound);
+        let old = kept.len().saturating_sub(KEPT as usize);
+        kept.drain(..old);
+    }
+
+    /// The number of the sample that is due at this moment.
+    pub(crate) fn at(&self, when: Instant) -> i64 {
+        (when.saturating_duration_since(self.zero).as_secs_f64() * RATE as f64) as i64
+    }
+
+    /// What it said from one sample to another: silence where it was silent.
+    pub(crate) fn said(&self, from: i64, to: i64) -> Vec<f32> {
+        let line = self.line();
+        let first = line.end - line.sound.len() as i64;
+        (from..to).map(|n| usize::try_from(n - first).ok().and_then(|n| line.sound.get(n)).copied().unwrap_or(0.0)).collect()
+    }
+
+    fn line(&self) -> MutexGuard<'_, Line> {
+        self.line.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// It fell silent for somebody, and nobody had spoken.
+    pub fn doubt(&self) {
+        self.doubts.fetch_add(1, SeqCst);
+    }
+
+    /// It fell silent for somebody, and they spoke.
+    pub fn trust(&self) {
+        self.doubts.store(0, SeqCst);
+    }
+
+    pub(crate) fn doubts(&self) -> u32 {
+        self.doubts.load(SeqCst)
+    }
+
     /// A piece of it goes to the loudspeaker now.
     pub fn sounds(&self) {
         let now = Instant::now();
@@ -28,6 +119,15 @@ impl OwnVoice {
 
     /// It was silenced: what waited in the system is gone.
     pub fn is_silenced(&self) {
+        let now = self.at(Instant::now());
+        {
+            let line = &mut *self.line();
+            let gone = (line.end - now).clamp(0, line.sound.len() as i64);
+            line.sound.truncate(line.sound.len() - gone as usize);
+            line.end -= gone;
+            // What comes next follows none of it.
+            line.change = None;
+        }
         let soon = Instant::now() + ECHO;
         if let Some((from, _)) = self.last().filter(|(_, until)| *until > soon) {
             self.set(from, soon);
@@ -35,11 +135,11 @@ impl OwnVoice {
     }
 
     fn set(&self, from: Instant, until: Instant) {
-        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some((from, until));
+        *self.heard.lock().unwrap_or_else(|p| p.into_inner()) = Some((from, until));
     }
 
     fn last(&self) -> Option<(Instant, Instant)> {
-        *self.0.lock().unwrap_or_else(|p| p.into_inner())
+        *self.heard.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Whether the microphone may hear it now.
@@ -50,6 +150,11 @@ impl OwnVoice {
     /// Whether what this computer plays now may be this voice.
     pub(crate) fn is_near(&self) -> bool {
         self.last().is_some_and(|(_, until)| Instant::now() < until + SAME)
+    }
+
+    /// Whether it could be heard until so long ago, or can be still.
+    pub(crate) fn is_near_by(&self, ago: Duration) -> bool {
+        self.last().is_some_and(|(_, until)| Instant::now() < until + ago - ECHO)
     }
 
     /// When it began to speak the last time.
