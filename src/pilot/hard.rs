@@ -230,15 +230,17 @@ const f=r.querySelector('input');f.value=(window.notes||={})[i]||'';f.oninput=()
         }
     };
     accept(38, &[38]).await;
+    let mut said = Vec::new();
     for _ in 0..8 {
         let out = c.call("input", json!({"target": "Note 39", "text": "call back"})).await;
         let has = noted(&c, 39).await;
+        said.push(out.chars().take(500).collect::<String>());
         if out.contains("Typed") {
             assert_eq!(has, "call back", "{out}");
             break;
         }
     }
-    assert_eq!(noted(&c, 39).await, "call back");
+    assert_eq!(noted(&c, 39).await, "call back", "{}", said.join("\n~~ "));
     accept(39, &[38, 39]).await;
     let has = c.a.js("JSON.stringify([did, notes])").await;
     println!("a page that changes: {} calls; {has}", c.calls());
