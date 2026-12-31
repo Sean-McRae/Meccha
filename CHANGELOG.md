@@ -22,7 +22,7 @@ All notable changes to Meccha, newest first.
 ### Desktop
 - **A small picture beside every step that brought one.** Click it and it grows out of its place, large over the chat: wheel and drag for its real pixels, arrow keys for all pictures of the chat, copy, and open the file. Old chats have them too.
 - **You see Meccha on the web.** The activity panel shows each search as it is asked, the results as they come in, and the page it reads, with what it takes from it marked. Several go side by side when you make it large.
-- **The window no longer waits for the program behind it.** After an update or a restart of the PC, Windows checks that program before it runs, and the window stood still meanwhile. Now it is there first and can be written in.
+- **The window no longer waits for the program behind it.** After an update Windows checks that program before it runs, and the window stood still meanwhile. Now it is there first and can be written in.
 
 ### Memory
 - **Long work gets a brain.** Meccha keeps ideas, experiments, results, dead ends and decisions of one piece of work as a web: what rests on what, what supports it, what speaks against it. It looks at that web before it chooses the next step. When something is refuted, everything that rests on it turns doubtful at once, through all steps, and Meccha is told which. A mission gets a brain without being asked, and you open it by its name in any later chat and any folder.
