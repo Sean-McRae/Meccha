@@ -157,6 +157,25 @@ test('questions: kept until they are closed, answered to the process that asked'
   off();
 });
 
+test('while the model reads, the reply says how far it is', async () => {
+  const { store, engine } = await parts;
+  const chat = store.createChat();
+  await engine.send('Long question', { chatId: chat.id });
+  const said = (...events) => {
+    event(chat, ...events);
+    return chat.messages.at(-1).status;
+  };
+  const reading = (read, of) => ({ type: 'reading', read, of });
+  assert.strictEqual(said({ type: 'turn', id: chat.messages[0].id }, reading(null, null)), 'Reading your question');
+  assert.strictEqual(said(reading(12000, 15600)), 'The model is reading, 76 % done');
+  assert.strictEqual(said(reading(15599, 15600)), 'The model is reading, 99 % done');
+  assert.strictEqual(said(reading(15600, 15600)), '', 'read: now it thinks');
+  assert.strictEqual(said(reading(0, 900)), 'The model is reading, 0 % done');
+  assert.strictEqual(said(delta('Here')), '', 'the first word ends it');
+  event(chat, result());
+  assert.strictEqual(said(reading(1, 2)), '', 'nothing after the end');
+});
+
 test('commands are entries of the chat, with what they print', async () => {
   const { store, engine } = await parts;
   const chat = store.createChat();

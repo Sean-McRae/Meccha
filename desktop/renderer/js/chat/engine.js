@@ -515,6 +515,13 @@ const LIVE_LINES = {
     entry.tail = [`Downloading the speech model: ${Math.floor(event.done / 1e6)} of ${megabytes(event.total)}`];
     emit('message', { chatId: chat.id, msg: entry });
   },
+  /** The model says nothing yet: it reads what it was sent, for minutes on a slow computer. The first word ends it. */
+  reading(chat, { read, of }) {
+    const ctx = turns.get(chat.id);
+    if (!ctx) return;
+    if (!(of > 0) || !(read >= 0)) ctx.msg.status = 'Reading your question';
+    else ctx.msg.status = read >= of ? '' : `The model is reading, ${Math.floor((100 * read) / of)} % done`;
+  },
   agent(chat, event) {
     const before = chat.live.agents.find((a) => a.id === event.id);
     const agent = agentOf(ofSession(chat, { ...event, running: event.kind !== 'end' }), before);
@@ -667,6 +674,7 @@ function handle(chat, event) {
     else if (delta && delta.type === 'thinking_delta' && delta.thinking) appendLive(msg, 'thinking', delta.thinking);
     if (msg.status) msg.status = '';
   } else if (event.type === 'assistant') {
+    msg.status = '';
     const { live, at } = takeLive(msg);
     const thoughts = live.filter((b) => b.type === 'thinking');
     const blocks = [];

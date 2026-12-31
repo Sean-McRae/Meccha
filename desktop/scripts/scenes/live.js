@@ -245,6 +245,31 @@ module.exports = [
     await must(s, 'document.getElementById("input").value === "/mission " && document.activeElement.id === "input"', 'Enter should put the command in the message box');
   }),
   {
+    // The server reads for a while before the first word, and again after a step.
+    name: 'live-reading',
+    state: withChat(fixedDates),
+    sessions,
+    script: [
+      { lines: [{ type: 'reading', read: null, of: null }] }, { wait: 700 },
+      { lines: [{ type: 'reading', read: 3000, of: 15600 }] }, { wait: 300 },
+      { lines: [{ type: 'reading', read: 12000, of: 15600 }] }, { wait: 1500 },
+      { tools: [{ name: 'Read', input: { file_path: 'src/dates.ts' }, result: '1\tx', ms: 100 }] },
+      { lines: [{ type: 'reading', read: 800, of: 2000 }] }, { wait: 60000 },
+    ],
+    async run(s) {
+      const words = '[...document.querySelectorAll(".reply-foot.working .work-words")].at(-1)?.textContent';
+      await s.wait(400);
+      await s.js('window.__meccha.engine.send("Which release should we take?")');
+      await s.waitFor(`${words} === 'Reading your question'`, 5000);
+      await s.js('window.fox = document.querySelector(".reply-foot.working .work-mark").firstElementChild; 1');
+      await s.waitFor(`${words} === 'The model is reading, 76 % done'`, 5000);
+      await must(s, 'window.fox && window.fox === document.querySelector(".reply-foot.working .work-mark").firstElementChild', 'The fox should go on as it was');
+      await s.shot('1-question');
+      await s.waitFor(`${words} === 'The model is reading, 40 % done'`, 5000);
+      await s.shot('2-after-a-step');
+    },
+  },
+  {
     // A look before the work: what it is about, and how far it is.
     name: 'live-lookup',
     state: withChat(fixedDates),
