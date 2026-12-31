@@ -6,7 +6,8 @@ import { getAction, runAction } from './actions.js';
 import { $, h } from './ui/dom.js';
 import { icon } from './ui/icon.js';
 import { showMenu } from './ui/menu.js';
-import { foxMark } from './brand.js';
+import { sittingFox } from './fox.js';
+import { voice } from './voice.js';
 import { isRunning } from './chat/engine.js';
 import { carryDraft, fillComposer, focusComposer } from './composer.js';
 import { mergeEntries, shortTime } from './chat-list.js';
@@ -18,7 +19,8 @@ const git = new Map(); // folder -> the last answer, so nothing flickers on the 
 
 export function installHome() {
   const title = h('h1');
-  $('home').append(h('div.home-mark', foxMark(40)), title);
+  const fox = sittingFox();
+  $('home').append(h('div.home-mark', fox.el), title);
 
   const folder = h('button.chip.folder-chip', { type: 'button', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: () => pickFolder() });
   const starts = h('div.home-starts');
@@ -148,15 +150,21 @@ export function installHome() {
     drawStarts();
   };
 
+  let here = false;
   const show = () => {
     const home = !currentChat();
+    const came = home && !here;
+    here = home;
     $('home').classList.toggle('hidden', !home);
     below.classList.toggle('hidden', !home);
     if (!home) return;
+    if (came) fox.comes();
     draw();
     readGit();
   };
   show();
+  $('composer').addEventListener('input', () => here && fox.reads());
+  on('voice', () => here && fox.listens(voice.active));
   on('chat', show);
   on('chats', () => !currentChat() && (drawFolder(), drawRecent()));
   on('sessions', () => drawRecent());
