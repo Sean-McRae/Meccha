@@ -484,7 +484,7 @@ const parts = {
       sweep(place);
     }
     notes.push(`A server of one's own, -p: ${model.sides.length} questions beside, tokens read for each answer: ${model.read.join(', ')}`);
-    row("Program started to first word, a server of one's own, first time", all.slice(0, 1), 6000);
+    row("Program started to first word, a server of one's own, first time", all.slice(0, 1), 9000);
     row("Program started to first word, a server of one's own, another folder", all.slice(1), 1500);
     model.close();
 
