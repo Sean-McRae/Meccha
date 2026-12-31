@@ -14,6 +14,7 @@ pub mod listen;
 pub mod monitor;
 pub mod names;
 mod office;
+pub mod order_news;
 pub mod pages;
 pub mod picture;
 pub mod readers;
