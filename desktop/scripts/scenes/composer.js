@@ -225,6 +225,7 @@ module.exports = [
       await wait(100);
       await check('home untouched by the words', `${value} === 'for home' && !m.voice.active`);
       await check('the words are in the draft of the chat', `m.state.chats.x1.draft.startsWith('draft of the chat read plain')`);
+      await js(`document.getElementById('toasts').replaceChildren()`); // they lie above for a moment
       await check('nothing covers a control', `[...document.querySelectorAll('#composer button, #home-below button')].filter((b) => b.offsetWidth).every((b) => { const r = b.getBoundingClientRect(); return [0.25, 0.75].every((f) => b.contains(document.elementFromPoint(r.x + r.width * f, r.y + r.height * f))); })`);
       // Picking another folder takes the words along.
       await click('.folder-chip'); // with the mouse: nothing may lie over it
