@@ -31,7 +31,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 //             { ask: { kind, … } } (waits for the answer; `{answer}` in later
 //             texts is what was chosen), { state: {…} }, { lines: [any line of
 //             docs/LIVE.md] } (tool ids: use `id` of a tool)
-//   commands  { '/memory': { text, ok, needs_terminal, ms, pieces: [] } }
+//   commands  { '/memory': { markdown, data, ok, ms, pieces: [], ask: { kind, … } } }
 //   live      { chatId: [lines] }: sent once the window listens, as if that
 //             chat's session said them (state, ask, agent, view …)
 //   answers   the plain answer of any call, by its name
@@ -39,7 +39,6 @@ const chats = new Map(); // chat id -> { run, turn, waiting, asks }
 const speed = Number(scene.speed || 1);
 let downloading = false; // the speech model
 let runs = 0;
-let inTerminal = null;
 let steps = 0;
 
 const say = (chat, ...events) => fire('live:event', { chat, run: chats.get(chat).run, events });
@@ -163,14 +162,15 @@ const live = {
     if (given('liveCommand')) return scene.answers.liveCommand;
     const c = open(opts);
     const name = Object.keys(scene.commands || {}).find((n) => opts.line === n || opts.line.startsWith(`${n} `));
-    const { text = '', ok = true, needs_terminal: page = false, ms = 60, pieces = [] } = name ? scene.commands[name] : { text: `\u001b[2mNothing is written for ${opts.line} in this scene.\u001b[0m\n` };
+    const { markdown = '', data = null, ok = true, ms = 60, pieces = [], ask: question = null } = name ? scene.commands[name] : { markdown: `Nothing is written for \`${opts.line}\` in this scene.` };
     (async () => {
+      if (question) await ask(opts.chat, question);
       for (const piece of pieces) {
         await wait(ms / speed);
-        say(opts.chat, { type: 'output', id: opts.id, text: piece, done: false });
+        say(opts.chat, { type: 'output', id: opts.id, markdown: piece, done: false });
       }
       await wait(ms / speed);
-      say(opts.chat, { type: 'output', id: opts.id, text, done: true, ok, ...(page ? { needs_terminal: true } : {}) });
+      say(opts.chat, { type: 'output', id: opts.id, markdown, ...(data === null ? {} : { data }), done: true, ok });
     })();
     return { ok: true, run: c.run, full: true };
   },
@@ -313,21 +313,14 @@ contextBridge.exposeInMainWorld('meccha', {
   sessionsShow: answer('sessionsShow', { ok: true, session: { meta: { id: 's-1', title: 'Terminal session', model: 'sonata-large' }, messages: [{ role: 'user', content: 'What does this repo do?' }, { role: 'assistant', content: [{ type: 'text', text: 'It imports travel bookings.' }] }] } }),
   folderTrust: answer('folderTrust', { ok: true }),
 
-  termCreate: async ({ chat = null } = {}) => {
+  termCreate: async () => {
     if (given('termCreate')) return later(scene.answers.termCreate);
-    if (chat) {
-      const c = chats.get(chat);
-      if (c && c.turn) return { busy: true, error: 'Meccha is still working in this chat.' };
-      chats.delete(chat);
-      fire('live:closed', { chat, run: c ? c.run : 0, why: 'terminal', code: 0, signal: null, error: null });
-    }
-    inTerminal = chat;
     setTimeout(() => fire('term:data', { id: 'mock-term', data: scene.terminal || '\x1b[38;2;98;205;189m●\x1b[0m Meccha 0.23.0  \x1b[2msonata-large · C:\\code\\atlas\x1b[0m\r\n\r\n\x1b[2m────────────────────────────────────────\x1b[0m\r\n\x1b[38;2;98;205;189m❯\x1b[0m ' }), 60);
     return later({ id: 'mock-term', mode: 'acceptEdits' });
   },
   termWrite: async (id, data) => { fire('term:data', { id, data }); return true; },
   termResize: answer('termResize', true),
-  termKill: async (id) => { fire('term:exit', { id, chat: inTerminal, exitCode: 0 }); return true; },
+  termKill: async (id) => { fire('term:exit', { id, exitCode: 0 }); return true; },
   onTermData: on('term:data'),
   onTermExit: on('term:exit'),
 

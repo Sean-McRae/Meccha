@@ -371,15 +371,18 @@ async function withScriptedModel(t) {
     await until('last.done');
     const view = await get(`(last.blocks.find((b) => b.type === 'tool').views || [])[0]`);
     check('what Meccha sees is kept with the step', !!view && view.source === 'computer' && fs.existsSync(view.path), await get('last'));
-    await call('engine.send', '/settings');
-    check('a page of the terminal says so', await until(`last.role === 'command' && last.done && last.needsTerminal === true`), await get('last'));
+    // A key that was typed is nowhere but in the process.
+    await call('engine.send', '/key');
+    check('a command asks for a key', (await until('chat.asks.length === 1')) && (await get(`chat.asks[0].kind === 'input' && chat.asks[0].secret === true`)), await get('chat.asks'));
+    await answerIt({ text: 'very-secret-0815' });
+    check('and it stays out of the chat', (await until(`last.done && last.markdown.includes('16 characters')`)) && !(await get('JSON.stringify(m.state)')).includes('very-secret'), await get('last'));
   }
 
   // Commands, as in the terminal.
   await call('engine.send', '/memory');
-  check('a command prints into the chat', await until(`last.role === 'command' && last.done && last.ok && last.text.length > 5`), await get('last'));
+  check('a command prints into the chat', await until(`last.role === 'command' && last.done && last.ok && last.markdown.length > 5`), await get('last'));
   await call('engine.send', '!echo SHELL-$((40 + 2))-OK');
-  check('and one for the shell', await until(`last.role === 'command' && last.done && last.text.includes('SHELL-')`), await get('last'));
+  check('and one for the shell', await until(`last.role === 'command' && last.done && last.markdown.includes('SHELL-')`), await get('last'));
   const known = await call('engine.get', null, 'commands', { cwd: dir });
   check('the commands are known', known.ok && known.data.some((c) => (c.name || c) === 'memory'), known);
 
@@ -523,7 +526,6 @@ async function withScriptedModel(t) {
   await call('engine.send', 'PLAY: hello');
   await until('last.done');
 
-  await terminalFlow(t);
   await call('engine.send', 'PLAY: hello');
   check('the next message is answered there again', await until(`last.done && !last.error && m.replyText().includes('HELLO-OK')`), await get('last'));
 
@@ -579,30 +581,6 @@ async function trustFlow({ js, call, get, until, shot, check }, prompt, expected
   if (realModel) await require('./cli.js').runCli(['trust', '--revoke', '--cwd', dir], 8000);
 }
 
-/** The complete terminal interface on the chat's session, and back. Through the bridge: how the drawer looks is not its matter. */
-async function terminalFlow({ js, call, get, until, check }) {
-  const options = await get('({ chat: chat.id, sessionId: chat.sessionId, cwd: chat.workspace, cols: 110, rows: 32, permissionMode: chat.settings && chat.settings.mode })');
-  await js(`window.__screen = ''; window.meccha.onTermData(({ data }) => { window.__screen += data; }); 0`);
-  // Letters without colors and moves of the cursor.
-  const text = `window.__screen.replace(/\\u001b\\[[0-9;?]*[ -/]*[@-~]/g, ' ')`;
-  const drawer = await js(`window.meccha.termCreate(${JSON.stringify(options)}).then((r) => (window.__drawer = r))`);
-  check('the terminal takes over the session of the chat', !!drawer.id && drawer.args.includes(`--resume=${options.sessionId}`) && (await until('chat.inTerminal === true', 6000)), drawer);
-  check('nobody else writes there meanwhile', !!(await call('engine.send', 'PLAY: hello')).error && (await get('chat.live.status')) === 'closed');
-  const type = (data) => js(`window.meccha.termWrite(window.__drawer.id, ${JSON.stringify(data)})`);
-  await until(`${text}.length > 200`);
-  await wait(1500);
-  if (/Trust\s+this\s+folder/.test(await js(text))) {
-    await type('t');
-    await wait(1500);
-  }
-  await type('!echo TERMINAL-$((40 + 2))\r');
-  check('it runs a command', await until(`${text}.includes('TERMINAL-42')`), (await js(text)).slice(-800));
-  const before = await get('chat.messages.length');
-  await js('window.meccha.termKill(window.__drawer.id)');
-  check('closed, the chat goes on in the window', await until(`!chat.inTerminal && chat.live.status === 'ready'`, 10000), await get('({ live: chat.live, inTerminal: chat.inTerminal })'));
-  check('and has lost nothing', (await get('chat.messages.length')) >= before);
-}
-
 async function withRealModel(t) {
   const { call, get, until, shot, check } = t;
   await call('openWorkspace', process.cwd());
@@ -618,7 +596,6 @@ async function withRealModel(t) {
   await call('setPermissionMode', 'acceptEdits');
   await trustFlow(t, 'Reply with exactly: TRUST-OK. No other words.', 'TRUST-OK');
   await call('openWorkspace', process.cwd());
-  await terminalFlow(t);
 }
 
 async function updateFlow({ js, call, get, until, shot, check }) {

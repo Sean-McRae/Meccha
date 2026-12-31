@@ -12,7 +12,6 @@ const saves = [];
 let answer = {};
 let run = 1;
 let stored = null;
-let session = null;
 const hear = (name) => (cb) => { listeners[name] = cb; };
 const live = (name) => async (p) => { calls.push([name, p]); return { ok: true, run, full: true, ...answer }; };
 globalThis.window = {
@@ -23,9 +22,7 @@ globalThis.window = {
     onLiveEvent: hear('event'),
     onLiveStderr: hear('stderr'),
     onLiveClosed: hear('closed'),
-    onTermExit: hear('termExit'),
     sessionsList: async () => ({ ok: true, sessions: [] }),
-    sessionsShow: async () => ({ ok: true, session }),
     storeLoad: async () => stored,
     storeSave: async (u) => { saves.push(u); return { ok: true, missing: [] }; },
     storeSaveNow: () => ({ ok: true, missing: [] }),
@@ -150,7 +147,7 @@ test('questions: kept until they are closed, answered to the process that asked'
   answer = {};
   assert.ok((await engine.answer(chat.id, 'a1', { choice: 'deny', note: 'later' })).ok);
   assert.ok((await engine.answer(chat.id, 'a1', { choice: 'allow' })).error, 'once');
-  assert.deepStrictEqual(asked('liveAnswer').pop(), { chat: chat.id, run: 7, id: 'a1', choice: 'deny', note: 'later', answers: undefined });
+  assert.deepStrictEqual(asked('liveAnswer').pop(), { chat: chat.id, run: 7, id: 'a1', choice: 'deny', note: 'later', answers: undefined, text: undefined });
   event(chat, { type: 'ask_closed', id: 'a1', why: 'answered' }, back('t1', 'No', true));
   const tool = chat.messages[1].blocks[0];
   assert.deepStrictEqual([chat.asks.length, tool.status, tool.decision], [0, 'denied', { choice: 'deny', note: 'later' }]);
@@ -168,9 +165,9 @@ test('commands are entries of the chat, with what they print', async () => {
   const [entry] = chat.messages;
   assert.deepStrictEqual([entry.role, entry.line, chat.title], ['command', '/memory', '/memory']);
   assert.ok(engine.isRunning(chat.id));
-  event(chat, { type: 'output', id: entry.id, text: 'a\u001b[1mb', done: false });
-  event(chat, { type: 'output', id: entry.id, text: 'c', done: true, ok: true });
-  assert.deepStrictEqual([entry.text, entry.done, entry.ok], ['a\u001b[1mbc', true, true]);
+  event(chat, { type: 'output', id: entry.id, markdown: '**a', done: false });
+  event(chat, { type: 'output', id: entry.id, markdown: '**', data: { rows: 1 }, done: true, ok: true });
+  assert.deepStrictEqual([entry.markdown, entry.data, entry.done, entry.ok], ['**a**', { rows: 1 }, true, true]);
   assert.ok(!engine.isRunning(chat.id));
   for (const words of ['/home/robin/notes is wrong', '# Title', '#123 is broken', 'a /memory', '/ no']) {
     await engine.send(words, { chatId: chat.id });
@@ -184,7 +181,7 @@ test('commands are entries of the chat, with what they print', async () => {
   await engine.send('/release-notes for May', { chatId: chat.id });
   const { id } = asked('liveCommand').pop();
   const before = chat.messages.length;
-  event(chat, { type: 'output', id, text: '', done: true, ok: true }, { type: 'turn', id }, delta('Here'));
+  event(chat, { type: 'output', id, markdown: '', done: true, ok: true }, { type: 'turn', id }, delta('Here'));
   assert.deepStrictEqual(chat.messages.slice(before).map((m) => m.role), ['assistant']);
 });
 
@@ -271,7 +268,7 @@ test('nothing said yet: no session to go on with; /clear begins another', async 
   const { store, engine } = await parts;
   const chat = store.createChat();
   await engine.send('/memory', { chatId: chat.id });
-  event(chat, { type: 'ready', protocol: 1, session_id: 's1' }, { type: 'state', session_id: 's1' }, { type: 'output', id: chat.messages[0].id, text: '', done: true, ok: true });
+  event(chat, { type: 'ready', protocol: 1, session_id: 's1' }, { type: 'state', session_id: 's1' }, { type: 'output', id: chat.messages[0].id, markdown: '', done: true, ok: true });
   assert.strictEqual(chat.sessionId, null);
   await engine.send('hi', { chatId: chat.id });
   event(chat, { type: 'turn', id: asked('liveSend')[0].id }, result({ session_id: 's1' }));
@@ -334,21 +331,21 @@ test('a process that ends takes only its own with it', async () => {
   assert.strictEqual(chat.sessionId, 's', 'the next message goes on from there');
 });
 
-test('the drawer has the session alone; what was said there comes back', async () => {
+test('a key that a command asks for is kept nowhere', async () => {
   const { store, engine } = await parts;
+  const { noticeForAsk } = await import('../renderer/js/notify.js');
   const chat = store.createChat();
-  await engine.send('one', { chatId: chat.id });
-  event(chat, { type: 'ready', protocol: 1, session_id: 's' }, { type: 'assistant', message: { content: [{ type: 'text', text: 'First' }] } }, result());
-  closed(chat, { why: 'terminal', code: 0 });
-  assert.strictEqual(chat.inTerminal, true);
-  assert.ok((await engine.send('here?', { chatId: chat.id })).error);
-  const said = (role, text) => ({ role, content: [{ type: 'text', text }] });
-  session = { meta: { id: 's' }, messages: [said('user', 'one'), said('assistant', 'First'), said('user', 'in the terminal'), said('assistant', 'Second')] };
-  await listeners.termExit({ id: 't', chat: chat.id, exitCode: 0 });
-  assert.strictEqual(chat.inTerminal, false);
-  assert.deepStrictEqual(chat.messages.map((m) => m.text || m.blocks[0].text), ['one', 'First', 'in the terminal', 'Second']);
-  assert.ok(chat.messages[1].startedAt, 'what was here stays as it was');
-  assert.strictEqual(asked('liveOpen').pop().sessionId, 's');
+  await engine.send('/key', { chatId: chat.id });
+  event(chat, { type: 'ask', id: 'a1', kind: 'input', prompt: 'Your key', secret: true });
+  assert.deepStrictEqual([chat.asks[0].prompt, chat.asks[0].secret, noticeForAsk(chat, chat.asks[0]).body], ['Your key', true, 'Your key']);
+  answer = { ok: false, error: 'no' };
+  await engine.answer(chat.id, 'a1', { text: 'secret-0815' });
+  answer = {};
+  await engine.answer(chat.id, 'a1', { text: 'secret-0815' });
+  assert.strictEqual(asked('liveAnswer').pop().text, 'secret-0815');
+  assert.ok(!JSON.stringify(store.state).includes('secret-0815'));
+  event(chat, { type: 'ask_closed', id: 'a1', why: 'answered' });
+  assert.ok(!JSON.stringify([store.state, store.changes()]).includes('secret-0815'));
 });
 
 test('failures: refused start, error result, lost session, crash', async () => {
@@ -554,7 +551,7 @@ test('what belongs to a process is not saved, and an unfinished command is over 
   await engine.send('/memory', { chatId: chat.id });
   event(chat, { type: 'ask', id: 'a1', kind: 'question', questions: [{ question: 'Which?' }] });
   const saved = JSON.parse(store.changes().chats[chat.id]);
-  for (const name of ['asks', 'live', 'inTerminal', 'run']) assert.ok(!(name in saved), name);
+  for (const name of ['asks', 'live', 'run']) assert.ok(!(name in saved), name);
   const again = store.migrate({ view: 'terminal', chats: { [chat.id]: { ...saved, queue: [{ id: 'q', text: 'x', sent: true, allowedTools: ['Bash(x)'], next: true }] } } });
   assert.deepStrictEqual([again.chats[chat.id].messages[0].done, again.chats[chat.id].messages[0].ok, 'view' in again], [true, false, false]);
   assert.deepStrictEqual(again.chats[chat.id].queue, [{ when: 'next', id: 'q', text: 'x', sent: false }]);

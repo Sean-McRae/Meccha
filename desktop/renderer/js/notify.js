@@ -37,6 +37,7 @@ export function noticeForAsk(chat, ask) {
   const title = chat.title || 'Meccha';
   if (ask.kind === 'question') return { title, body: plain((ask.questions[0] || {}).question) || 'Has a question for you' };
   if (ask.kind === 'plan') return { title, body: 'Has a plan for you to read' };
+  if (ask.kind === 'input') return { title, body: plain(ask.prompt) || 'Has a question for you' };
   return { title, body: `Needs your yes: ${plain(describeTool(ask.tool, ask.input) || ask.said || ask.title || ask.tool, 120)}` };
 }
 

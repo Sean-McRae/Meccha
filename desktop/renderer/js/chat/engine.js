@@ -6,7 +6,7 @@ import { state, noLive, persist, persistSoon, createChat, currentChat, newId, se
 import { emit, on } from '../bus.js';
 import { describeTool } from './describe.js';
 import { explainFailure } from './failures.js';
-import { messagesFromCli, catchUp } from '../sessions.js';
+import { messagesFromCli } from '../sessions.js';
 
 export { ruleFor, rulesFor } from './rules.js';
 
@@ -44,8 +44,6 @@ export function titleOf(text) {
   return `${(space > 20 ? cut.slice(0, space) : cut).replace(/[\s,;:.]+$/, '')}…`;
 }
 
-const inDrawer = { error: 'This chat is open in the terminal. Close the terminal to go on here.' };
-
 /** What the main process needs to start the chat's session, or to start it again. */
 function startOf(chat) {
   if (!chat.settings) chat.settings = settingsOf(chat);
@@ -77,7 +75,6 @@ async function toSession(name, chat, payload) {
     emit('live', chat.id);
   }
   if (res.ok && res.full === false) chat.live.full = false;
-  if (res.inTerminal) chat.inTerminal = true;
   if (res.run && payload.id) {
     life.runs.set(payload.id, res.run);
     // It ended before it was known who had this.
@@ -103,7 +100,6 @@ export async function send(text, options = {}) {
   if (!options.plain && !attachments.length && isCommand(prompt)) return command(prompt, options);
   let chat = options.chatId ? state.chats[options.chatId] : currentChat();
   if (!chat) chat = createChat();
-  if (chat.inTerminal) return inDrawer;
   const id = newId('m');
   const files = attachments.map((a) => a.path);
   const turn = turns.get(chat.id);
@@ -127,16 +123,15 @@ export async function send(text, options = {}) {
   return { error: res.error };
 }
 
-/** `/memory`, `!dir` or `#lesson`, as typed in the terminal. What it prints becomes an entry of the chat. */
+/** `/memory`, `!dir` or `#lesson`, as in the program itself. What it says becomes an entry of the chat. */
 export async function command(text, { chatId } = {}) {
   const line = String(text || '').trim();
   if (!/^[/!#]\s*\S/.test(line)) return { error: 'This is not a command.' };
   let chat = chatId ? state.chats[chatId] : currentChat();
   if (!chat) chat = createChat();
-  if (chat.inTerminal) return inDrawer;
   const now = Date.now();
   if (chat.title === 'New chat') nameIt(chat, titleOf(line));
-  const entry = { role: 'command', id: newId('c'), line, text: '', done: false, ok: null, at: now };
+  const entry = { role: 'command', id: newId('c'), line, markdown: '', data: null, done: false, ok: null, at: now };
   chat.messages.push(entry);
   chat.updatedAt = now;
   persist(chat.id);
@@ -145,13 +140,14 @@ export async function command(text, { chatId } = {}) {
   emit('message', { chatId: chat.id, msg: entry, added: true });
   const res = await toSession('liveCommand', chat, { id: entry.id, line });
   if (!res.error) return { ok: true, chatId: chat.id, command: true };
-  endCommand(chat, entry, { ok: false, text: res.failure ? `${res.failure.title}. ${res.failure.detail}` : res.error });
+  endCommand(chat, entry, { ok: false, markdown: res.failure ? `${res.failure.title}. ${res.failure.detail}` : res.error });
   return { error: res.error };
 }
 
-function endCommand(chat, entry, { ok, text = '', needsTerminal = false }) {
-  entry.text += text;
-  Object.assign(entry, { done: true, ok, endedAt: Date.now(), ...(needsTerminal ? { needsTerminal } : {}) });
+function endCommand(chat, entry, { ok, markdown = '', data = null }) {
+  entry.markdown += markdown;
+  if (data !== null) entry.data = data;
+  Object.assign(entry, { done: true, ok, endedAt: Date.now() });
   persist(chat.id);
   emit('message', { chatId: chat.id, msg: entry });
   emit('busy', chat.id);
@@ -159,17 +155,19 @@ function endCommand(chat, entry, { ok, text = '', needsTerminal = false }) {
 
 /**
  * Answer what a session asks. permission and plan: { choice: 'allow' |
- * 'always' | 'deny' | 'stop', note? }; question: { answers: [{ labels, other? }] }.
+ * 'always' | 'deny' | 'stop', note? }; question: { answers: [{ labels, other? }] }
+ * or { choice: 'deny' }; input: { text } or { choice: 'deny' }. What is typed may
+ * be a key: it goes to the process and is kept nowhere here.
  */
 export async function answer(chatId, askId, given) {
   const chat = state.chats[chatId];
   const ask = chat && chat.asks.find((a) => a.id === askId);
   if (!ask || ask.answering) return { error: 'This question is no longer open.' };
   ask.answering = true;
-  ask.given = given;
   emit('ask', chatId);
-  const { choice, note, answers } = given || {};
-  const res = await call('liveAnswer', { chat: chatId, run: ask.run, id: askId, choice, note, answers });
+  const { choice, note, answers, text } = given || {};
+  if (choice) ask.given = { choice, ...(note ? { note } : {}) };
+  const res = await call('liveAnswer', { chat: chatId, run: ask.run, id: askId, choice, note, answers, text });
   if (!res.error) return { ok: true };
   ask.answering = false;
   delete ask.given;
@@ -416,7 +414,7 @@ const LIVE_LINES = {
   ask(chat, event) {
     const { type, tool_use_id: toolUseId = null, ...rest } = event;
     for (const name of Object.keys(rest)) if (rest[name] === null && name !== 'always' && name !== 'agent') delete rest[name];
-    const ask = { agent: null, tool: '', input: {}, title: '', warnings: [], said: '', reason: '', always: null, text: '', questions: [], ...rest, id: String(event.id), run: chat.run, toolUseId, at: Date.now(), answering: false };
+    const ask = { agent: null, tool: '', input: {}, title: '', warnings: [], said: '', reason: '', always: null, text: '', questions: [], prompt: '', secret: false, ...rest, id: String(event.id), run: chat.run, toolUseId, at: Date.now(), answering: false };
     chat.asks = [...chat.asks.filter((a) => a.id !== ask.id), ask];
     if (currentChat() !== chat) chat.unread = true;
     emit('ask', chat.id);
@@ -427,16 +425,17 @@ const LIVE_LINES = {
     if (!ask) return;
     chat.asks = chat.asks.filter((a) => a !== ask);
     const tool = ask.toolUseId && toolOf(chat, ask.toolUseId);
-    if (tool && ask.given && ask.given.choice) tool.decision = { choice: ask.given.choice, ...(ask.given.note ? { note: ask.given.note } : {}) };
+    if (tool && ask.given) tool.decision = ask.given;
     emit('ask', chat.id);
     emit('chats');
   },
   output(chat, event) {
     const entry = chat.messages.find((m) => m.role === 'command' && m.id === event.id);
     if (!entry || entry.done) return;
-    if (event.done) endCommand(chat, entry, { ok: event.ok !== false, text: event.text || '', needsTerminal: !!event.needs_terminal });
+    if (event.done) endCommand(chat, entry, { ok: event.ok !== false, markdown: event.markdown || '', data: event.data ?? null });
     else {
-      entry.text += event.text || '';
+      entry.markdown += event.markdown || '';
+      if (event.data !== undefined) entry.data = event.data;
       persistSoon(chat.id);
       emit('message', { chatId: chat.id, msg: entry });
     }
@@ -683,7 +682,6 @@ function closed(gone) {
   }
   if (/session .*was not found/i.test(said)) chat.sessionId = null;
   letGo(chat, { lost, text: crashed ? said || 'Meccha stopped unexpectedly.' : '' });
-  if (why === 'terminal') chat.inTerminal = true;
   emit('live', chatId);
 }
 
@@ -695,7 +693,7 @@ function letGo(chat, { lost = () => true, text = '' } = {}) {
     life.errors = [];
     life.gone.clear();
   }
-  for (const entry of openCommands(chat)) if (lost(entry.id)) endCommand(chat, entry, { ok: false, text });
+  for (const entry of openCommands(chat)) if (lost(entry.id)) endCommand(chat, entry, { ok: false, markdown: text });
   chat.live = { ...chat.live, status: 'closed', tasks: [], agents: chat.live.agents.map((a) => ({ ...a, running: false, doing: '' })) };
   if (chat.asks.length) {
     chat.asks = [];
@@ -707,21 +705,6 @@ function letGo(chat, { lost = () => true, text = '' } = {}) {
   for (const item of waiting) Object.assign(item, { sent: false, known: false });
   persist(chat.id);
   emit('queue', chat.id);
-}
-
-/** The drawer gave the session back: read what was said there, and go on here. */
-async function backFromTerminal({ chat: chatId }) {
-  const chat = chatId && state.chats[chatId];
-  if (!chat) return;
-  const more = await catchUp(chat).catch(() => false);
-  chat.inTerminal = false;
-  if (more) {
-    persist(chatId);
-    if (currentChat() === chat) emit('chat', chat);
-    emit('chats');
-  }
-  emit('live', chatId);
-  if (chat.sessionId) toSession('liveOpen', chat, {});
 }
 
 /** What the person chose reaches the session that runs. */
@@ -781,7 +764,6 @@ export function installEngine() {
   window.meccha.onLiveEvent(handleAll);
   window.meccha.onLiveStderr(note);
   window.meccha.onLiveClosed(closed);
-  window.meccha.onTermExit(backFromTerminal);
   on('mode', pushSettings);
   on('model', pushSettings);
   // Nobody waits for the session of a deleted chat.

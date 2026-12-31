@@ -8,7 +8,7 @@
 // writes them: `meccha sessions` and `--resume` in a terminal read them.
 //
 // Steps the script may give beside the server's own: { state }, { view },
-// { crash: code }. Commands: /memory, /settings (needs a terminal), /clear,
+// { crash: code }. Commands: /memory, /key (asks for a secret), /clear,
 // /rewind, /compact, /crash, /skill words (a turn), !shell, #lesson.
 
 const fs = require('node:fs');
@@ -147,8 +147,8 @@ async function mayI(tool, input, id) {
 // ── Tools ──────────────────────────────────────────────────────────────────
 
 const alive = new Set(); // commands that have not ended
-function shell(command, { onLine = () => {}, colour = false } = {}) {
-  const proc = spawn(command, { cwd: options.cwd, shell: true, windowsHide: true, detached: process.platform !== 'win32', env: { ...process.env, ...(colour ? {} : { NO_COLOR: '1' }) } });
+function shell(command, { onLine = () => {} } = {}) {
+  const proc = spawn(command, { cwd: options.cwd, shell: true, windowsHide: true, detached: process.platform !== 'win32', env: { ...process.env, NO_COLOR: '1' } });
   let out = '';
   const take = (chunk) => {
     out += chunk;
@@ -395,25 +395,29 @@ const COMMANDS = [
   { name: 'compact', description: 'Summarize the chat to make room', kind: 'command' },
   { name: 'clear', description: 'Start over with an empty chat', kind: 'command' },
   { name: 'rewind', description: 'Go back to before a message', kind: 'command' },
-  { name: 'settings', description: 'All settings', kind: 'command' },
+  { name: 'key', description: 'Change the key of the model server', kind: 'command' },
   { name: 'skill', description: 'A skill of this folder', kind: 'skill', argument_hint: '[words]' },
 ];
 
 async function command({ id, line }) {
-  const done = (text, extra = {}) => say({ type: 'output', id, text, done: true, ok: true, ...extra });
+  const done = (markdown, extra = {}) => say({ type: 'output', id, markdown, done: true, ok: true, ...extra });
   if (line.startsWith('!')) {
     let told = 0;
-    const running = shell(line.slice(1), { colour: true, onLine: (out) => { say({ type: 'output', id, text: out.slice(told), done: false }); told = out.length; } });
+    say({ type: 'output', id, markdown: '```text\n', done: false });
+    const running = shell(line.slice(1), { onLine: (out) => { say({ type: 'output', id, markdown: out.slice(told), done: false }); told = out.length; } });
     commands.set(id, running.kill);
     const { code, out } = await running.done;
     commands.delete(id);
-    done(out.slice(told), { ok: code === 0 });
+    done(`${out.slice(told)}\n\`\`\``, { ok: code === 0 });
     return;
   }
-  if (line.startsWith('#')) return done(`\u001b[32m✓\u001b[0m Noted: ${line.slice(1).trim()}\n`);
+  if (line.startsWith('#')) return done(`Noted: ${line.slice(1).trim()}`);
   const [, name, rest = ''] = /^\/(\S+)\s*([\s\S]*)$/.exec(line) || [];
-  if (name === 'memory') return done('\u001b[1mMemory\u001b[0m\n  \u001b[2mNothing is remembered for this folder yet.\u001b[0m\n');
-  if (name === 'settings') return done('', { ok: false, needs_terminal: true });
+  if (name === 'memory') return done('**Memory**\n\nNothing is remembered for this folder yet.', { data: { lessons: [] } });
+  if (name === 'key') {
+    const answer = await ask({ kind: 'input', prompt: 'The key of your model server', secret: true });
+    return answer.text ? done(`A key of ${answer.text.length} characters came.`) : done('Nothing was changed.', { ok: false });
+  }
   if (name === 'crash') process.exit(Number(rest) || 3);
   if (name === 'clear') {
     session = randomUUID();
