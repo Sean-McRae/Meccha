@@ -96,6 +96,8 @@ const stateNow = () => ({
   modes: ['default', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions'],
   model: options.model,
   effort: options.effort,
+  // Once it was set; the recording is from before there was such a thing.
+  ...(options.autonomy ? { autonomy: options.autonomy } : {}),
   context: { used: 1200 + JSON.stringify(messages).length, window: 200000 },
   tasks: [...tasks.values()].map(({ proc, ...t }) => t),
   agents: [...agents.values()].map(({ id, parent_id, agent_type, description, model, status, started_at }) => ({ id, parent_id, agent_type, description, model, status, started_at, tool_calls: 0 })),
@@ -113,11 +115,13 @@ const state = () => {
 // ── Asking ─────────────────────────────────────────────────────────────────
 
 const asks = new Map(); // id -> resolve
+const settled = new Map(); // id -> what becomes of it with full autonomy
 let asked = 0;
 function ask(fields) {
   asked += 1;
   const id = `a${asked}`;
   say({ agent: null, ...(fields.about ? {} : { agent_id: null }), ...fields, type: 'ask', id });
+  settled.set(id, fields.autonomy);
   return new Promise((resolve) => asks.set(id, resolve));
 }
 function closeAsk(id, answer, why = 'answered') {
@@ -136,8 +140,9 @@ async function mayI(tool, input, id, who) {
   const rule = `${tool}(${tool === 'Agent' ? '' : input.command || input.file_path || ''})`;
   if (mode === 'bypassPermissions' || rules.has(rule) || (mode === 'acceptEdits' && tool === 'Write' && inside)) return null;
   if (mode === 'plan' || mode === 'dontAsk') return `${tool} is not allowed in this mode.`;
+  if (options.autonomy === 'full') return null;
   const answer = await ask({
-    ...who, kind: 'permission', tool, tool_use_id: id, input,
+    ...who, kind: 'permission', tool, tool_use_id: id, input, ...(options.autonomy ? { autonomy: 'runs' } : {}),
     title: tool === 'Bash' ? 'Run a command' : tool === 'Write' ? `Create ${path.basename(input.file_path)}` : 'Start another agent',
     warnings: [], said: input.command ? input.description || null : null, reason: `${tool} requires approval`,
     allow: 'Yes', always: tool === 'Write' ? 'Yes, allow all edits this session' : "Yes, and don't ask again for this exact command", deny: 'No, and tell Meccha what to do instead',
@@ -737,8 +742,11 @@ function hear(line) {
   else if (msg.type === 'answer') closeAsk(msg.id, msg);
   else if (msg.type === 'command') command(msg);
   else if (msg.type === 'set') {
+    if (options.autonomy && ['default', 'acceptEdits', 'sandbox'].includes(msg.mode)) options.autonomy = 'ask';
+    if ('autonomy' in msg) options.autonomy = msg.autonomy || 'ask';
     for (const name of ['mode', 'model', 'effort']) if (msg[name] !== undefined) options[name] = msg[name] === null && name === 'model' ? provider().model || 'play-large' : msg[name];
     say(stateNow());
+    if (msg.autonomy === 'full' && !['plan', 'dontAsk'].includes(options.mode)) for (const [id, becomes] of settled) if (becomes === 'runs') closeAsk(id, { choice: 'allow' }, 'autonomy');
   } else if (msg.type === 'get') {
     const value = {
       commands: () => COMMANDS,

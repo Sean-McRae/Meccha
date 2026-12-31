@@ -529,6 +529,8 @@ struct Telling {
     said: HashMap<String, usize>,
     /// When a sound was told to have stopped.
     stopped: Option<f64>,
+    /// How late words come, as that was last told.
+    late: f64,
     /// When the agent last heard of anything.
     since: Instant,
     open: bool,
@@ -540,7 +542,7 @@ impl Teller {
     }
 
     fn begin(ctx: &ToolContext, name: &str, ears: &Arc<Listening>, kinds: Vec<Kind>, patience: f64, call: &Value) -> Arc<Teller> {
-        let telling = Telling { waits: Vec::new(), draft: String::new(), quiet: false, said: HashMap::new(), stopped: None, since: Instant::now(), open: true };
+        let telling = Telling { waits: Vec::new(), draft: String::new(), quiet: false, said: HashMap::new(), stopped: None, late: 0.0, since: Instant::now(), open: true };
         let teller = Arc::new(Teller {
             session: ctx.session_id.clone(),
             name: name.into(),
@@ -639,6 +641,12 @@ impl Teller {
         if !words.unfinished.is_empty() && words.unfinished != t.draft {
             out.push(format!("[{}, not final] {}", say::clock(words.since), more(&t.draft, &words.unfinished)));
             t.draft = words.unfinished;
+        }
+        // Once, and again when it has become much worse.
+        let late = self.ears.upgrade().filter(|_| !out.is_empty() && self.kinds.iter().any(Kind::needs_words)).and_then(|e| e.late());
+        if let Some(late) = late.filter(|l| *l >= say::LATE && *l > 1.5 * t.late) {
+            t.late = late;
+            out.push(format!("({})", say::late(late)));
         }
         drop(t);
         if out.is_empty() {
@@ -819,6 +827,7 @@ async fn may_keep(ctx: &ToolContext, path: &std::path::Path, name: &str) -> Resu
     match ctx.permissions.check("Write", &input) {
         Decision::Allow => Ok(None),
         Decision::Deny(why) => Err(crate::ui::rule_denial_message(&why)),
+        Decision::Ask(why) if ctx.permissions.full_autonomy() => Err(ctx.state.account.not_done("Write", &path.display().to_string(), &why)),
         Decision::Ask(why) if !ctx.interactive => Err(crate::ui::unattended_denial_message("Write", &why, "")),
         Decision::Ask(why) => {
             let tell = |on| {
@@ -833,7 +842,8 @@ async fn may_keep(ctx: &ToolContext, path: &std::path::Path, name: &str) -> Resu
                 helpers.iter().find(|a| a.id == ctx.session_id).map(|a| a.agent_type.clone()).unwrap_or_default()
             });
             let asker = crate::ui::Asker { call: &ctx.call, helper: helper.as_deref().map(|kind| (kind, ctx.session_id.as_str())) };
-            let choice = ctx.prompter.permission(crate::ui::PermissionAsk { asker, tool: "Write", input: &input, reason: &why, while_there: false }).await;
+            let runs = ctx.permissions.as_if_free().check("Write", &input) == Decision::Allow;
+            let choice = ctx.prompter.permission(crate::ui::PermissionAsk { asker, tool: "Write", input: &input, reason: &why, while_there: false, judge: Some((ctx.permissions.as_ref(), runs)) }).await;
             tell(false);
             match choice {
                 PermissionChoice::Allow => Ok(None),
@@ -847,6 +857,7 @@ async fn may_keep(ctx: &ToolContext, path: &std::path::Path, name: &str) -> Resu
                     }
                     Ok(Some(note))
                 }
+                PermissionChoice::Freed => Box::pin(may_keep(ctx, path, name)).await,
                 PermissionChoice::DenyWithFeedback(why) => Err(crate::ui::denial_message("Write", Some(&why))),
                 PermissionChoice::Interrupt => Err(crate::ui::interrupted_denial_message("Write")),
                 PermissionChoice::Deny | PermissionChoice::Away => Err(crate::ui::denial_message("Write", None)),

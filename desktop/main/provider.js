@@ -36,6 +36,9 @@ function readConfig() {
   }
 }
 
+/** Whether Meccha works in programs and the browser without asking, in every chat. */
+const autonomy = () => ((readConfig().computer || {}).autonomy === 'full' ? 'full' : 'ask');
+
 const envValue = (name) => (process.env[name] || '').trim();
 const hostOf = (url) => {
   try {
@@ -481,6 +484,7 @@ function installProvider({ changed = () => {} } = {}) {
   // What a test left behind when the app was ended in the middle of it.
   fs.rm(draftsDir(), { recursive: true, force: true }, () => {});
   handle('provider:get', guarded(get));
+  handle('autonomy:get', guarded(() => ({ ok: true, autonomy: autonomy() })));
   handle('provider:set', guarded(async (fields) => {
     const res = await set(fields);
     if (res.ok) changed();
@@ -504,4 +508,4 @@ function connection() {
   }
 }
 
-module.exports = { connection, installProvider, configDir, isConfigured, resolve, resolveDraft, guarded, draftConfig, get, set, test, models, modelsUrl, configFile };
+module.exports = { autonomy, connection, installProvider, configDir, isConfigured, resolve, resolveDraft, guarded, draftConfig, get, set, test, models, modelsUrl, configFile };

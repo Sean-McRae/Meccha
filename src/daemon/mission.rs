@@ -65,7 +65,7 @@ pub struct MissionSpec {
     /// deploys and messages still wait for the user.
     #[serde(default)]
     pub allow_commands: bool,
-    /// Programs, the browser and listening without a question, or not;
+    /// The whole work without a question, or not;
     /// their settings say it where this does not.
     #[serde(default)]
     pub full_autonomy: Option<bool>,

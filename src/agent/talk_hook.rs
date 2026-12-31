@@ -358,10 +358,10 @@ impl Agent {
             if self.depth == 0 {
                 if let Some(rest) = trimmed.strip_prefix('@') {
                     let (name, body) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-                    let known = name != me.name && (me.store.identity(name).is_some() || self.runtime.agents.contains_key(name));
+                    let known = name != me.name && (me.store.identity(name).is_some() || self.runtime.kinds().contains_key(name));
                     if known && !body.trim().is_empty() {
                         if me.store.identity(name).is_none() {
-                            if let Some(def) = self.runtime.agents.get(name) {
+                            if let Some(def) = self.runtime.kinds().get(name) {
                                 let mut ident = talk::Identity::agent(name, &def.description, talk::YOU);
                                 ident.specialist = def.name.clone();
                                 ident.scope = def.scope.clone();

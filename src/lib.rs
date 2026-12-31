@@ -1,3 +1,4 @@
+pub mod abilities;
 pub mod account;
 pub mod agent;
 pub mod again;
@@ -86,6 +87,7 @@ pub mod shift;
 pub mod skill_due;
 pub mod skill_list;
 pub mod skill_names;
+pub mod skill_record;
 pub mod skill_text;
 pub mod snapshot;
 pub mod sessions;

@@ -12,6 +12,33 @@ const tool = (name, input, result = '', extra = {}) => ({ type: 'tool', id: `t${
 const reply = (blocks, extra = {}) => ({ role: 'assistant', blocks, done: true, ...extra });
 const read = async (blocks, extra) => (await load()).activityOf([{ role: 'user', text: 'go' }, reply(blocks, extra)], { cwd: CWD });
 
+test('the window of the model: what is told is shown, what is not is left out', async () => {
+  const a = await import('../renderer/js/activity.js');
+  const facts = (context, chat = {}) => a.contextFacts({ live: { context }, ...chat });
+  assert.equal(facts(null), null);
+  const plain = facts({ used: 4000, window: 200000 });
+  assert.deepEqual([plain.level, plain.rows.map((r) => r.label), plain.at, plain.parts], ['calm', ['In use', 'Free'], 0, false]);
+  const parts = [{ name: 'own', tokens: 6000 }, { name: 'messages', tokens: 20000 }, { name: 'tool_results', tokens: 10000, count: 1 }, { name: 'new_thing', tokens: 1000 }, { name: 'skills', tokens: 0 }];
+  const all = facts({ used: 38000, window: 200000, parts, compacts_at: 160000, answer: 8000, compacted: { times: 2, last: '2026-03-04T10:00:00Z' } });
+  assert.deepEqual(all.rows.map((r) => [r.label, r.tokens]), [['Messages', 20000], ['What its steps found', 10000], ['Meccha’s own instructions', 6000], ['new thing', 1000], ['Free', 154000], ['Kept free for the answer', 8000]]);
+  assert.deepEqual([all.rows[1].count, all.left, all.times, all.last], ['1 result', 122000, 2, Date.parse('2026-03-04T10:00:00Z')]);
+  // What the parts do not cover is said.
+  assert.equal(facts({ used: 60000, window: 200000, parts }).rows.find((r) => r.label === 'Not told apart').tokens, 23000);
+  assert.equal(facts({ used: 137000, window: 200000, compacts_at: 160000 }).level, 'near');
+  assert.equal(facts({ used: 190000, window: 200000 }).level, 'full');
+  // Opened again: as it was.
+  assert.equal(facts(null, { context: { used: 5, window: 10 } }).old, true);
+});
+
+test('when the older part is summed up, in one sentence', async () => {
+  globalThis.document ||= { createElementNS() {} };
+  const { contextSentences, percent } = await import('../renderer/js/composer/context-ring.js');
+  assert.deepEqual(contextSentences({ at: 160000, left: 122000, times: 0 }), ['Meccha sums up the older part at about 160k tokens, that is 122k from now.']);
+  assert.deepEqual(contextSentences({ at: 160000, left: -1, times: 1, last: Date.now() }), ['Meccha sums up the older part before its next step.', 'It did so once in this chat, just now.']);
+  assert.deepEqual(contextSentences({ at: 0, times: 3, last: null }), ['It did so 3 times in this chat.']);
+  assert.deepEqual([percent(0), percent(0.004), percent(0.19)], ['0%', 'under 1%', '19%']);
+});
+
 test('a chat of words alone has no activity', async () => {
   const { activityOf } = await load();
   assert.equal(activityOf([]).empty, true);

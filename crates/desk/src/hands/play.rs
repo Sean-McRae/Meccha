@@ -22,7 +22,7 @@ const LOOK: f64 = 1.0;
 const IDLE: Duration = Duration::from_millis(1_500);
 /// How often the windows are looked over while an order runs.
 const ROUNDS: Duration = Duration::from_millis(100);
-/// How old a look at the window's controls may be when a key is pressed.
+/// How old a look at the window's controls may be when a key goes down.
 const FENCE: Duration = Duration::from_millis(250);
 /// So long after an order began a game with a key or a click its whole picture
 /// may change.
@@ -164,8 +164,10 @@ pub(super) struct Playing {
     due: Vec<(Instant, Step)>,
     held: Vec<(String, Instant)>,
     rounds: Instant,
-    /// When the window's controls were last looked over.
-    fenced: Instant,
+    /// When the window's controls were last looked over, how long that took,
+    /// and which of them had the keyboard then.
+    fenced: Option<(Instant, Duration)>,
+    keyed: Option<String>,
     covered: bool,
     known: HashSet<u64>,
     /// Since when acts have shown no effect.
@@ -300,6 +302,11 @@ fn in_the_way(order: &Order, nodes: &[Node], start: Option<&Do>) -> Option<Strin
     Some(format!("the keys would go to {}: click into the game first. An order is only for what moves, not for writing or pressing controls", called(n)))
 }
 
+/// The control that has the keyboard, the innermost of them.
+fn holder(nodes: &[Node]) -> Option<String> {
+    nodes.iter().rev().find(|n| n.focused && n.role != "window").map(|n| n.id.clone())
+}
+
 impl Hands {
     /// `play`: give an order, look at the one that runs, change or end it.
     pub(super) fn play(&mut self, run: &mut Run, step: &Value) -> Reply {
@@ -412,8 +419,11 @@ impl Hands {
         let there = region_of(&order, area, inner);
         // An order that may do no more than the one before has been looked at.
         let known = self.playing.as_ref().filter(|_| running).is_some_and(|p| start.is_none() && !order.clicks() && order.keys().iter().all(|k| p.order.keys().contains(k)));
+        let (mut fenced, mut keyed) = (None, None);
         if !known {
+            let looks = Instant::now();
             let nodes = self.desk.tree(window.id, MOST).map(|t| t.nodes).unwrap_or_default();
+            (fenced, keyed) = (Some((Instant::now(), looks.elapsed())), holder(&nodes));
             if let Some(why) = in_the_way(&order, &nodes, start.as_ref()) {
                 return Err(why);
             }
@@ -487,7 +497,8 @@ impl Hands {
             due: Vec::new(),
             held: Vec::new(),
             rounds: now,
-            fenced: now,
+            fenced,
+            keyed,
             known: all.iter().filter(|w| w.pid == window.pid).map(|w| w.id).collect(),
             vain: None,
             stir: 0.05,
@@ -679,17 +690,9 @@ impl Hands {
                 return Ok(());
             }
         }
-        // A control may have the keyboard now.
-        let presses = match &what {
-            Do::Hold(key) | Do::Press(key, _) => matches!(key.as_str(), "enter" | "space" | "delete"),
-            _ => false,
-        };
-        if presses && p.fenced.elapsed() > FENCE {
-            let nodes = self.desk.tree(p.window.id, MOST)?.nodes;
-            if let Some(why) = in_the_way(&p.order, &nodes, None) {
-                return Err(why);
-            }
-            p.fenced = Instant::now();
+        if let Do::Hold(key) | Do::Press(key, _) = &what {
+            let presses = matches!(key.as_str(), "enter" | "space" | "delete");
+            self.still_free(p, &what, presses)?;
         }
         let now = Instant::now();
         // A press that is still down ends before the next of the same.
@@ -738,6 +741,39 @@ impl Hands {
             }
         }
         p.vain.get_or_insert(now);
+        Ok(())
+    }
+
+    /// Before a key goes down: a control may have the keyboard now, and would
+    /// be pressed or written in. While the one that had it has it still,
+    /// asking that one will do; where none is known to have it, all are
+    /// looked at.
+    fn still_free(&mut self, p: &mut Playing, what: &Do, presses: bool) -> Result<()> {
+        let began = Instant::now();
+        let still = match &p.keyed {
+            Some(id) => self.desk.node(id).ok().flatten().is_some_and(|n| n.focused),
+            None => false,
+        };
+        let known = match (presses, p.fenced) {
+            (_, None) => false,
+            // What presses may not be taken back.
+            (true, Some((at, _))) => still && at.elapsed() <= FENCE,
+            // Where a look takes long, the game would stand still for it.
+            (false, Some((at, took))) => still || p.keyed.is_none() && at.elapsed() <= FENCE.max(took * 10),
+        };
+        if !known {
+            let nodes = match self.desk.tree(p.window.id, MOST) {
+                Ok(t) => t.nodes,
+                Err(e) if presses => return Err(e),
+                Err(_) => Vec::new(),
+            };
+            if let Some(why) = in_the_way(&p.order, &nodes, Some(what)) {
+                return Err(why);
+            }
+            p.keyed = holder(&nodes);
+            p.fenced = Some((Instant::now(), began.elapsed()));
+        }
+        p.fence.add(began.elapsed().as_secs_f64() * 1_000.0);
         Ok(())
     }
 
@@ -947,12 +983,12 @@ impl Hands {
         }
         out.push_str(&format!("Seen: {}.\nDone: {}{}.\n", p.order.seen(), p.done(), if p.shared { ", with the person's mouse and keyboard" } else { "" }));
         if p.frames > 0 {
-            out.push_str(&format!("Speed: {:.0} new pictures a second; from a picture to the act {}, of it taking the picture {}, looking and deciding {}.\n", p.frames as f64 / time.max(0.05), p.hand.said(), p.eye.said(), p.mind.said()));
+            out.push_str(&format!("Speed: the picture changed {:.0} times a second; from a change to the act {}, of it taking the picture {}, looking and deciding {}.\n", p.frames as f64 / time.max(0.05), p.hand.said(), p.eye.said(), p.mind.said()));
         }
         if p.aim.0.len() + p.fence.0.len() > 0 {
             let back = std::mem::take(&mut p.back);
             let back = if back > 0 { format!(" {back} clicks were not made, as something else lay there.") } else { String::new() };
-            out.push_str(&format!("Before each click it looks once more: at the controls {}, at the picture {}.{back}\n", p.fence.said(), p.aim.said()));
+            out.push_str(&format!("Before each click or key it looks once more: at the controls {}, at the picture {}.{back}\n", p.fence.said(), p.aim.said()));
         }
         let log = std::mem::take(&mut p.log);
         if !log.is_empty() {

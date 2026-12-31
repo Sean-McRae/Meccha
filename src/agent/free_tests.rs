@@ -1,4 +1,4 @@
-//! Full autonomy in programs and the browser: a task runs to its end without
+//! Full autonomy: a task runs to its end without
 //! one question, and the report names what was done, left and decided.
 
 use super::*;
@@ -63,7 +63,9 @@ fn press(name: &str, program: &str, effect: &str, to: &str) -> Value {
         desk["sends"] = json!([{"place": program, "to": to, "what": "See you at eight"}]);
         desk["alone"] = json!(true);
     }
-    json!({"action": "batch", "steps": [format!("click {name}")], "display": "test", "program": program, "@desk": desk})
+    // The steps come last: they begin as soon as they are written, with what
+    // stands before them.
+    json!({"action": "batch", "display": "test", "program": program, "@desk": desk, "steps": [format!("click {name}")]})
 }
 
 async fn told(agent: &Agent, tool: &str, call: Value) -> Option<String> {
@@ -79,7 +81,7 @@ async fn a_whole_task_runs_to_its_end_without_a_question_and_the_report_names_it
         use_(press("Delete", "Files", DELETES, "")),
         use_(press("Place order", "Shop", SPENDS, "")),
         // A program that takes nothing but the real mouse.
-        use_(json!({"action": "batch", "steps": ["click 10, 10"], "by": "shared", "display": "test", "program": meccha_desk::hands::MOUSE})),
+        use_(json!({"action": "batch", "by": "shared", "display": "test", "program": meccha_desk::hands::MOUSE, "steps": ["click 10, 10"]})),
         Reply::Tool { name: "AskUserQuestion".into(), input: json!({"questions": [{"header": "Colour", "question": "Which colour did you mean?", "default": "Blue", "options": [{"label": "Blue"}, {"label": "Green"}]}]}) },
         Reply::Text("All of it is done. I took blue.".into()),
     ])
@@ -88,7 +90,7 @@ async fn a_whole_task_runs_to_its_end_without_a_question_and_the_report_names_it
     agent.permissions.put_full_autonomy(true, "test");
     let result = agent.run_turn("Write to Anna, tidy up, order the paint and draw the door.", &None).await;
     assert!(!result.is_error, "{}", result.result);
-    let log = std::fs::read_to_string(dir.path().join("log.txt")).unwrap();
+    let log = std::fs::read_to_string(dir.path().join("log.txt")).unwrap_or_else(|e| panic!("{e}: {}", serde_json::to_string(&agent.messages).unwrap()));
     assert_eq!(log.lines().collect::<Vec<_>>(), ["click Send", "click Delete", "click Place order", "click 10, 10"]);
     let did: Vec<(&str, &str, &str)> = result.account.did.iter().map(|d| (d.kind.as_str(), d.place.as_str(), d.to.as_str())).collect();
     assert_eq!(did, [("sent", "Mail", "Anna"), ("deleted", "Files", ""), ("bought", "Shop", "")]);
@@ -118,9 +120,60 @@ async fn without_it_the_same_acts_are_asked_about() {
     // Switched off, the very next act is asked about again.
     agent.permissions.put_full_autonomy(false, "test");
     assert!(told(&agent, "Computer", send()).await.is_some() && asked() == 2);
-    // A command keeps its question all the while.
+    // Commands and files are no different.
+    let more = || [("Bash", json!({"command": "npm install x"})), ("Write", json!({"file_path": "/elsewhere/a.txt", "content": "a"}))];
+    for (tool, call) in more() {
+        assert!(told(&agent, tool, call).await.is_some());
+    }
+    assert_eq!(asked(), 4);
     agent.permissions.put_full_autonomy(true, "test");
-    assert!(told(&agent, "Bash", json!({"command": "npm install x"})).await.is_some() && asked() == 3);
+    for (tool, call) in more() {
+        assert_eq!(told(&agent, tool, call).await, None);
+    }
+    assert_eq!(asked(), 4);
+}
+
+/// Switches full autonomy on while the question is open.
+pub(super) struct Switches(pub(super) Arc<PermissionEngine>, pub(super) std::sync::Mutex<Vec<bool>>);
+
+impl crate::ui::Prompter for Switches {
+    fn ask_permission(&self, _: &str, _: &Value, _: &str) -> PermissionChoice {
+        panic!("asked without saying who judges it")
+    }
+    fn ask_question(&self, _: &Value) -> Result<String, String> {
+        Err("no".into())
+    }
+    fn permission_now(&self, ask: crate::ui::PermissionAsk<'_>) -> PermissionChoice {
+        self.1.lock().unwrap().push(ask.judge.unwrap().1);
+        self.0.put_full_autonomy(true, "test");
+        PermissionChoice::Freed
+    }
+}
+
+/// The open question is judged again: the act goes ahead, but for what a rule
+/// of the person's asks about. What the app says before is what happens.
+#[tokio::test]
+async fn a_question_that_is_open_when_it_is_switched_on_is_judged_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = agent(dir.path(), "http://127.0.0.1:9", json!({"ask": ["Bash(npm publish*)", "Computer(Bank)"]}), Arc::new(Nobody));
+    let person = Arc::new(Switches(agent.permissions.clone(), Default::default()));
+    agent.prompter = person.clone();
+    let bank = json!({"action": "batch", "steps": ["click Next"], "display": "test", "program": "Bank"});
+    for (tool, call, goes) in [
+        ("Computer", press("Send", "Mail", POSTS, "Anna"), true),
+        ("Bash", json!({"command": "npm install x"}), true),
+        ("Write", json!({"file_path": "/elsewhere/a.txt", "content": "a"}), true),
+        ("Bash", json!({"command": "npm publish"}), false),
+        ("Computer", bank, false),
+        ("Write", json!({"file_path": ".meccha/settings.json", "content": "{}"}), false),
+    ] {
+        agent.permissions.put_full_autonomy(false, "test");
+        let told = told(&agent, tool, call.clone()).await;
+        assert_eq!(told.is_none(), goes, "{tool} {call}: {told:?}");
+        assert!(told.is_none_or(|t| t.starts_with("Not done")), "{call}");
+        assert_eq!(person.1.lock().unwrap().pop(), Some(goes), "{call}");
+    }
+    assert_eq!(agent.state.account.take().left.len(), 3);
 }
 
 #[tokio::test]
@@ -138,8 +191,11 @@ async fn what_would_still_be_a_question_is_not_done_and_is_named() {
     // A card number is the person's: left, and nobody is asked for it.
     let card = told(&agent, "Computer", json!({"action": "type", "text": "4111 1111 1111 1111", "display": "test", "program": "Shop"})).await.unwrap();
     assert!(card.contains("Leave that part"), "{card}");
+    // A command keeps to what never leaves without them, and to no more.
+    assert!(told(&agent, "Bash", json!({"command": "curl http://169.254.169.254/latest/meta-data/"})).await.unwrap().starts_with("Not done"));
+    assert_eq!(told(&agent, "Bash", json!({"command": "curl http://127.0.0.1:9/"})).await, None);
     let left = agent.state.account.take().left;
-    assert_eq!(left.len(), 3, "{left:?}");
+    assert_eq!(left.len(), 4, "{left:?}");
     assert!(left.iter().any(|l| l.what == "Card or bank details in Shop") && !serde_json::to_string(&left).unwrap().contains("4111"), "{left:?}");
 }
 

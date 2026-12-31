@@ -482,6 +482,8 @@ struct SessionInner {
     commands: HashMap<String, (bool, String)>,
     /// Background tasks whose exit was already recorded.
     background_done: HashSet<String>,
+    /// A command that had failed went through just now.
+    mended: bool,
     /// The agent has acted (used a tool) since the session began, so a
     /// further user message reacts to its work.
     acted: bool,
@@ -551,6 +553,10 @@ impl SessionMemory {
         if !label.is_empty() {
             self.inner.lock().unwrap().outcomes.insert(label, (passed, event.to_string()));
         }
+    }
+
+    pub(crate) fn take_mended(&self) -> bool {
+        std::mem::take(&mut self.inner.lock().unwrap().mended)
     }
 
     pub(crate) fn take_outcomes(&self) -> BTreeMap<String, (bool, String)> {
@@ -758,6 +764,7 @@ fn record_command(ctx: &crate::tools::ToolContext, command: &str, ok: bool, exit
                 transition.trust = Trust::Untrusted;
             }
             episodes::append(ctx, transition);
+            mem.inner.lock().unwrap().mended = true;
         }
     }
     mem.inner.lock().unwrap().commands.insert(key, (ok, id));

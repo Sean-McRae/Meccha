@@ -36,7 +36,7 @@ const CALM: u32 = 60;
 /// where the system would say so, and where it would not.
 const LISTED: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(1)];
 /// How often a covered window is looked at, at most and at least.
-const COVERED: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(10)];
+const COVERED: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
 /// Changes of one place no further apart than this are one; when they last
 /// longer than that, it goes on by itself.
 const PAUSE: Duration = Duration::from_millis(1_500);
@@ -101,11 +101,16 @@ impl Thing {
         PAUSE.max(self.slack * 5 / 2).max(beat)
     }
 
-    /// A menu that the agent opened itself in the program it works in: its
-    /// controls are read with that program's. What comes up there without an
-    /// act right before it is news like any other.
-    fn menu_of(&self, at: &Work, done: Option<Instant>) -> bool {
-        self.window.as_ref().is_some_and(|w| w.popup && Some(w.pid) == at.pid) && (done.is_some_and(|d| self.at < d + PAUSE) || at.acts.is_some_and(|a| self.at >= a))
+    /// It came up in the program worked in, on an act of the agent's: in this
+    /// call, or right before (`acted`). A look brings nothing up.
+    fn follows(&self, at: &Work, acted: Option<Instant>) -> bool {
+        self.window.as_ref().is_some_and(|w| w.popup && Some(w.pid) == at.pid) && (acted.is_some_and(|d| self.at < d + PAUSE) || at.acts.is_some_and(|a| self.at >= a))
+    }
+
+    /// A menu that the agent opened itself: its controls are read with that
+    /// program's. The words of a notice are not, so it is always told.
+    fn menu_of(&self, at: &Work, acted: Option<Instant>) -> bool {
+        !self.notice && self.follows(at, acted)
     }
 }
 
@@ -153,6 +158,8 @@ pub(super) struct Told {
     marks: HashMap<u64, (bool, bool, Instant)>,
     /// The window of its last call, and when that was answered.
     pub(super) done: Option<(u64, Instant)>,
+    /// When its last call that did something was answered.
+    pub(super) acted: Option<Instant>,
     /// Windows of which it was told that they cannot be looked into.
     blind: Vec<u64>,
     /// It was told that nobody watches here.
@@ -321,7 +328,7 @@ impl Seen {
             let inside = matches!(t.what, What::Changed | What::State);
             // Seen while its last call was still being answered.
             let answered = told.done.is_some_and(|(id, at)| inside && t.id() == id && t.from < at && t.at < at + PAUSE && !t.goes);
-            answered || t.menu_of(work, told.done.map(|d| d.1)) || but.is_some_and(|(id, since)| inside && t.id() == id && t.at >= since)
+            answered || t.menu_of(work, told.acted) || but.is_some_and(|(id, since)| inside && t.id() == id && t.at >= since)
         };
         self.things.iter().filter(|t| Self::new_to(told, t) && !shown(t)).cloned().collect()
     }
@@ -798,7 +805,7 @@ impl Hands {
         let told = &s.told;
         let seen = lock(&self.sight.seen);
         let work = Work { pid: seen.pid(but.map(|b| b.0).or(s.window)), acts: self.did.filter(|d| *d >= self.began).map(|_| self.began) };
-        told.begun && seen.things.iter().rev().take_while(|t| t.no > told.upto).any(|t| t.what == What::Came && !t.menu_of(&work, told.done.map(|d| d.1)))
+        told.begun && seen.things.iter().rev().take_while(|t| t.no > told.upto).any(|t| t.what == What::Came && !t.menu_of(&work, told.acted))
     }
 
     /// Put a picture beside the one that places are said in, which stays the
@@ -905,7 +912,7 @@ impl Hands {
         let now = Instant::now();
         let began = self.began;
         let acts = self.did.filter(|d| *d >= began).map(|_| began);
-        let (things, lost, screens) = {
+        let (things, lost, screens, work, acted) = {
             let mut s = lock(&seen);
             s.sweep(now);
             let of = self.sessions.entry(session.to_string()).or_default();
@@ -916,14 +923,15 @@ impl Hands {
             let things = if begun { s.fresh(told, but, &work) } else { s.things.iter().filter(|t| t.at >= began && t.what != What::Changed && !t.menu_of(&work, None)).cloned().collect() };
             let lost = if begun { s.things.front().map_or(0, |t| t.no.saturating_sub(told.upto + 1)) } else { 0 };
             s.mark(told);
-            (things, lost, s.screens.clone())
+            (things, lost, s.screens.clone(), work, told.acted)
         };
         if things.is_empty() {
             return Happened::default();
         }
         let urgent = things.iter().any(|t| t.what == What::Came);
         let inside = |t: &Thing| but.is_some_and(|b| b.0 == t.id());
-        let elsewhere = things.iter().any(|t| !inside(t) && !t.over && matches!(t.what, What::Changed | What::Came));
+        // A hint on what it just did is said in words; that is enough.
+        let elsewhere = things.iter().any(|t| !inside(t) && !t.over && matches!(t.what, What::Changed | What::Came) && !(t.notice && t.follows(&work, acted)));
         let whole = screens.iter().fold(Rect::default(), |a, s| a.join(s));
         let mut given = None;
         if elsewhere && self.session(session).sees && self.sight.on() && !whole.empty() && self.desk.closed().is_none() {
@@ -1010,7 +1018,7 @@ impl Hands {
         for (w, at) in covered.iter().filter(|(w, _)| Some(w.id) != current) {
             let name = |h: &mut Hands| h.label(session, w).split(' ').next().unwrap_or_default().to_string();
             match at {
-                Some(at) if now.saturating_duration_since(*at) >= Duration::from_secs(3) => old.push(format!("{} {} ago", name(self), long(now.saturating_duration_since(*at)))),
+                Some(at) if now.saturating_duration_since(*at) >= Duration::from_secs(5) => old.push(format!("{} {} ago", name(self), long(now.saturating_duration_since(*at)))),
                 None if !self.session(session).told.blind.contains(&w.id) => {
                     self.session(session).told.blind.push(w.id);
                     blind.push(self.label(session, w));
@@ -1175,6 +1183,18 @@ mod tests {
         assert_eq!(new.iter().map(|t| (t.what, t.id())).collect::<Vec<_>>(), [(What::Came, 3), (What::Came, 1)]);
         s.mark(&mut told);
         told.done = Some((1, at(200, t0)));
+        // A notice right after a look, with its words; and a menu, too: the
+        // agent did nothing to bring it up.
+        let popup = Window { popup: true, ..window(1) };
+        let work = || Work { pid: Some(1), acts: None };
+        let toast = Window { id: 7, ..popup.clone() };
+        s.put(What::Came, Some(&toast), true, area, at(300, t0), at(320, t0), Duration::ZERO);
+        s.put(What::Came, Some(&popup), false, area, at(300, t0), at(320, t0), Duration::ZERO);
+        assert_eq!(s.fresh(&told, None, &work()).iter().map(Thing::id).collect::<Vec<_>>(), [7, 1]);
+        // Right after an act the menu is the agent's own, the notice is not.
+        told.acted = Some(at(200, t0));
+        assert_eq!(s.fresh(&told, None, &work()).iter().map(Thing::id).collect::<Vec<_>>(), [7]);
+        s.mark(&mut told);
         // Seen only after the answer, but it may have been there before.
         s.put(What::Changed, Some(&w), false, area, at(190, t0), at(220, t0), Duration::ZERO);
         assert!(s.fresh(&told, None, &Work::default()).is_empty());

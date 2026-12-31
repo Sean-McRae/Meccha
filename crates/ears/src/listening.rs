@@ -14,6 +14,7 @@ use meccha_voice::vad::FRAME;
 use meccha_voice::{Readiness, Scribe, Word};
 use meccha_watch::moments::{Moment, Moments, What};
 use meccha_watch::{Hearing, Sounds};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -27,6 +28,9 @@ const PIECE: f64 = 60.0;
 const SILENT: f32 = -55.0;
 /// Sound goes to the recogniser in parts of at most this many samples.
 const PART: usize = SPOKEN * 2 / FRAME * FRAME;
+/// So much of it at once while somebody reads along: all that came during the
+/// last pass, or the next one would hear old sound and fall further behind.
+const NEWEST: usize = SPOKEN * 10 / FRAME * FRAME;
 
 pub struct Options {
     /// Write down what is said.
@@ -129,6 +133,8 @@ pub struct Heard {
     /// not silence, it is not known. And why.
     pub unsure: Vec<(f64, f64)>,
     pub doubt: Option<&'static str>,
+    /// How long after they were said words came, as [`Listening::late`].
+    pub late: Option<f64>,
 }
 
 impl Heard {
@@ -186,6 +192,10 @@ struct State {
     unfinished: String,
     /// When the unfinished words began.
     since: f64,
+    /// Until when the newest word was said that was there so far, and how
+    /// late the latest ones came.
+    newest: f64,
+    late: VecDeque<f64>,
 }
 
 struct Shared {
@@ -272,6 +282,8 @@ impl Listening {
             lines: Vec::new(),
             unfinished: String::new(),
             since: 0.0,
+            newest: 0.0,
+            late: VecDeque::new(),
         };
         let shared = Arc::new(Shared {
             state: Mutex::new(state),
@@ -478,6 +490,12 @@ impl Listening {
         Some(state.unfinished.clone()).filter(|u| !u.is_empty()).or_else(|| state.lines.last().map(|l| l.text.clone()))
     }
 
+    /// How many seconds after it was said a word is there, typically, while
+    /// somebody waits for words: what this machine needs to write them down.
+    pub fn late(&self) -> Option<f64> {
+        self.shared.lock().typical()
+    }
+
     /// Hear no more. What was heard is still there to be asked for.
     pub fn end(&self) {
         let mut state = self.shared.lock();
@@ -544,11 +562,29 @@ impl Listening {
             open: state.open,
             unsure,
             doubt,
+            late: state.typical(),
         }
     }
 }
 
 impl State {
+    /// `to`: until when the newest word was said that is there now.
+    fn came(&mut self, to: f64) {
+        if to > self.newest + 0.01 {
+            self.newest = to;
+            self.late.push_back((seconds(self.frames) - to).max(0.0));
+            if self.late.len() > 9 {
+                self.late.pop_front();
+            }
+        }
+    }
+
+    fn typical(&self) -> Option<f64> {
+        let mut all: Vec<f64> = self.late.iter().copied().collect();
+        all.sort_by(f64::total_cmp);
+        all.get(all.len() / 2).copied()
+    }
+
     /// It ends before anything was heard: no empty file stays behind.
     fn never(&mut self, why: String) {
         self.ended = Some(why);
@@ -690,10 +726,11 @@ impl Shared {
                 while state.waits.len() < FRAME && state.asked.is_none() && state.ended.is_none() {
                     state = self.changed.wait_timeout(state, Duration::from_millis(500)).unwrap_or_else(|p| p.into_inner()).0;
                 }
-                let part = state.waits.take(PART, FRAME);
+                let wanted = self.eager.load(Ordering::Relaxed) || self.along.load(Ordering::Relaxed);
+                let part = state.waits.take(if wanted { NEWEST } else { PART }, FRAME);
                 // Ahead of the end of a sentence only when somebody waits for
                 // words and this machine keeps up with the sound.
-                dictation.listener.live = (self.eager.load(Ordering::Relaxed) || self.along.load(Ordering::Relaxed)) && state.waits.len() <= PART;
+                dictation.listener.live = wanted && state.waits.len() <= PART;
                 dictation.along = dictation.listener.live.then(Along::default);
                 let next = state.done + part.len() as u64;
                 let over = state.ended.is_some() && part.is_empty();
@@ -713,6 +750,9 @@ impl Shared {
             let mut state = self.lock();
             state.done += part.len() as u64;
             let new = !words.is_empty() || state.unfinished != unfinished;
+            if let Some(to) = dictation.upto().or(words.last().map(|w| w.to)).filter(|_| dictation.listener.live) {
+                state.came(to);
+            }
             state.lines.extend(lines(&words));
             state.unfinished = unfinished;
             state.since = dictation.since();
@@ -985,6 +1025,60 @@ mod tests {
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Made-up sound as it is played, ten times as fast.
+    struct Quick(Tape, Instant);
+
+    impl Played for Quick {
+        fn read(&mut self) -> Result<Vec<f32>> {
+            let due = Duration::from_secs_f64(self.0.at as f64 / RATE as f64 / 10.0);
+            std::thread::sleep(due.saturating_sub(self.1.elapsed()));
+            self.0.read()
+        }
+        fn open(&self) -> Option<bool> {
+            self.0.open()
+        }
+    }
+
+    /// Takes as long for each pass as three seconds of that sound, and notes
+    /// how much of it a pass did not hear, for it came before it began.
+    struct Slow(Hears, Arc<Mutex<Option<Arc<Shared>>>>, Arc<Mutex<Vec<f64>>>);
+
+    impl Listener for Slow {
+        fn transcribe(&mut self, sound: &[f32], speech: &[bool]) -> std::result::Result<Vec<Word>, Error> {
+            if let Some(shared) = &*self.1.lock().unwrap() {
+                self.2.lock().unwrap().push(shared.lock().waits.len() as f64 / SPOKEN as f64);
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            self.0.transcribe(sound, speech)
+        }
+        fn times(&self) -> Vec<(f64, f64)> {
+            self.0.times()
+        }
+    }
+
+    /// Where a pass takes long the next one hears all that came meanwhile, or
+    /// words come later and later; and it is known how late they come.
+    #[test]
+    fn a_slow_machine_hears_the_newest_sound_and_says_how_late_words_come() {
+        let (shared, missed): (Arc<Mutex<Option<Arc<Shared>>>>, Arc<Mutex<Vec<f64>>>) = Default::default();
+        let (of, to) = (shared.clone(), missed.clone());
+        let scribes: Scribes = Box::new(move || Ok(Scribe { detector: Box::new(|f: &[f32]| if f.iter().any(|s| s.abs() > 0.02) { 1.0 } else { 0.0 }), listener: Box::new(Slow(Hears(Vec::new()), of, to)) }));
+        let seconds: Vec<f32> = (0..40).map(|n| if n % 2 == 1 { 0.1 + n as f32 / 100.0 } else { 0.0 }).collect();
+        let options = Options { words: true, keep: None, scratch: std::env::temp_dir() };
+        let l = Listening::over(Target::Everything, options, Box::new(move || Ok(Box::new(Quick(Tape { at: 0, seconds, stays: true, deaf: usize::MAX / RATE as usize / 2 }, Instant::now())))), scribes).unwrap();
+        *shared.lock().unwrap() = Some(l.shared.clone());
+        l.read_along(true);
+        let until = Instant::now() + Duration::from_secs(30);
+        while l.seconds() < 39.9 {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut missed = missed.lock().unwrap().clone();
+        missed.sort_by(f64::total_cmp);
+        assert!(missed.len() > 5 && missed[missed.len() / 2] < 0.5, "seconds of sound that waited when a pass began: {missed:?}");
+        assert!(l.late().is_some_and(|late| (2.0..15.0).contains(&late)), "{:?}", l.late());
     }
 
     #[test]

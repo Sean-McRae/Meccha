@@ -100,6 +100,18 @@ test('one process holds a chat, and each chat has its own', async () => {
   await until(() => events('two', 'result').length === 1);
 });
 
+test('full autonomy is said to a session before its first message, and again when it starts anew', async () => {
+  await say('alone', 'hello', { autonomy: 'full' });
+  await until(() => events('alone', 'result').length === 1);
+  const lines = events('alone');
+  const at = lines.findIndex((e) => e.type === 'state' && e.autonomy === 'full');
+  assert.ok(at >= 0 && at < lines.findIndex((e) => e.type === 'turn'));
+  assert.ok((await ask('live:set', { chat: 'alone', autonomy: 'everything' })).ok); // no such thing: nothing is told
+  assert.ok((await ask('live:set', { chat: 'alone', autonomy: null })).ok);
+  await until(() => events('alone', 'state').at(-1).autonomy === 'ask');
+  assert.ok(!events('one', 'state').some((e) => e.autonomy), 'the other chats hear nothing of it');
+});
+
 test('two messages at once start one process', async () => {
   const [a, b] = await Promise.all([say('both', 'a'), say('both', 'b')]);
   assert.strictEqual(a.run, b.run);
@@ -119,6 +131,16 @@ test('only the process that asked is answered, once, with what it offered', asyn
   assert.match((await ask('live:answer', good)).error, /no longer open/);
   const { result } = await until(() => events('asks', 'result')[0]);
   assert.strictEqual(result, 'Then: yes-it-ran\n\nExit code: 0');
+});
+
+test('full autonomy settles the question that is open, and the chosen mode stays', async () => {
+  script = ({ results }) => (results.length ? [{ text: 'Done.' }] : [{ tool: 'Bash', input: { command: 'echo there' } }]);
+  await say('settles', 'go', { autonomy: 'ask' });
+  assert.strictEqual((await until(() => events('settles', 'ask')[0])).autonomy, 'runs');
+  assert.ok((await ask('live:set', { chat: 'settles', autonomy: 'full' })).ok);
+  await until(() => events('settles', 'result').length === 1);
+  assert.strictEqual(events('settles', 'ask_closed')[0].why, 'autonomy');
+  assert.deepStrictEqual([events('settles', 'state').at(-1).mode, events('settles', 'state').at(-1).autonomy], ['default', 'full']);
 });
 
 test('questions: every one answered, from the options or in own words', async () => {

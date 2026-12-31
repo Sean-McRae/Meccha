@@ -15,12 +15,14 @@ export function applyAppearance() {
   const { theme, textSize, motion } = state.prefs;
   const dark = theme === 'dark' || (theme === 'system' && systemDark.matches);
   const changed = isDark() !== dark;
+  const calm = isCalm();
   root.dataset.theme = dark ? 'dark' : 'light';
   root.dataset.textSize = textSize;
   root.dataset.motion = motion === 'reduced' || (motion === 'system' && systemCalm.matches) ? 'reduced' : 'full';
   // The window buttons and the colour behind the page follow.
   window.meccha.windowTheme({ theme, dark }).catch(() => {});
   if (changed) emit('theme', dark);
+  if (calm !== isCalm()) emit('motion', isCalm());
 }
 
 export function installTheme() {

@@ -402,20 +402,25 @@ wording of a goal the user set is the same mission, so the answer still
 holds; a different goal later is another mission, without it.
 
 **Full autonomy** (`permissions::free`, `computer.autonomy`) is that choice
-for computer use alone. `check` allows `Computer` and `Browser` after the
-deny rules, the ask rules, plan and dontAsk; commands and files do not see
-it. One switch is shared with every subagent's engine, so it begins and ends
-for all at once. It comes from the person's config file, `--autonomy`,
-`/config` or the app (`set`), never from a folder's settings, and is refused
-where an agent's shell started this Meccha; a mission carries it sealed
-(`mission::chosen`). What would still be a question there (an ask rule, a
-hook, `egress_gate`) is refused and the agent looks for another way. In it,
-and in the user's bypass, `AskUserQuestion` answers itself, `GoalUpdate`
+for everything. While it is on `current_mode` is the person's bypass;
+`chosen_mode` stays beneath it and counts again when it ends, for helpers
+too: one switch is shared with every subagent's engine. `plan` and `dontAsk`
+hold it back, a mode that asks chosen by the person ends it. It comes from
+the person's config file, `--autonomy`, `/config` or the app (`set`), never
+from a folder's settings, and is refused where an agent's shell started this
+Meccha; a mission carries it sealed (`mission::chosen`). What would still be
+a question there (an ask rule, a hook, Meccha's own settings, what
+`EgressAsk::stays` names) is refused and the agent looks for another way
+(`Book::not_done`). A permission that is open when it is switched on is
+closed without a yes (`PermissionChoice::Freed`) and judged again by the
+engine that asked; `as_if_free` tells beforehand what will come of it. In
+it, and in the user's bypass, `AskUserQuestion` answers itself, `GoalUpdate`
 does not ask about sends and nothing is held. Questions that are a consent
-to more than the task (testing a system, installing a plugin) are never
-taken for a yes. In a terminal window typed words and keys are judged as a
-Bash command, as is a program or script opened by its path
-(`tools::computer::runs`). `account::Book` keeps what was done (read from
+to more than the task (testing a system, a key) are never taken for a yes.
+In a terminal window typed words and keys are judged as a Bash command, as
+is a program or script opened by its path (`tools::computer::runs`), and a
+path that is opened, typed or put on the clipboard is held to
+`protected_write` as an Edit of it is (`tools::computer::places`). `account::Book` keeps what was done (read from
 the button and the window before the press, counted when the call ended
 well; else named as a doubt), what is left and what was decided; it goes
 into the turn's result (`account`), the answer and the audit log.

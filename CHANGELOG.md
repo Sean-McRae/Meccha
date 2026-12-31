@@ -4,6 +4,21 @@ All notable changes to Meccha, newest first.
 
 ## Unreleased
 
+### Agent
+- **Meccha looks things up by itself while it works, not only at the start.** When long work gets to a new part, it looks first for how those who do exactly this best do it and what goes wrong, and keeps the few things worth knowing with their source. A version written from memory is held against who publishes it, and an error it has not met is searched beside the work.
+- **What it only remembers is checked.** You have the answer at once, see what is being checked, and the same reply ends with "confirmed", what was wrong, or that it could not be checked. What you write meanwhile goes first. Before something is sent or bought, the question to you names what was not checked.
+- **It does not give up without having looked**, and what was not right twice is not tried a third time from memory.
+- **Where a search does not hold the answer, it looks elsewhere by itself**: source code and issues, forums, papers, encyclopedias and archives.
+- **What it is missing it makes, and uses in the same task.** Meccha writes a skill or a tool server, connects it, calls it, and when it fails reads its own error text and mends it. No restart in between. A server starts under the same question as any command, and one that worked is there again the next time you work in that folder.
+- **What it made for itself gets better or goes.** When something fails and then works with a skill open, what was wrong goes into the skill. A change that made it worse is taken back, a skill that work goes better without leaves the list, and one that covers the same as another is not made twice. `/skills` shows all of it with how checks went, to edit, confirm or remove.
+- **What you install or connect while it works is there at once**, also for helpers that are already at work: skills, tool servers, commands and agents of a plugin. Before, a tool server came only with the next session.
+- **It knows everything it has when it begins.** The first look chooses from skills, tool servers and the tools that wait, not only from installed skills, and has them open when the work gets to that part.
+- **A tool server that does not run says why**, in the words of the program, in `/mcp`, `meccha mcp list` and to the agent.
+- **A skill file that comes with a download instructs nobody.** Only what you installed, what lies in a folder you trust from the start, or what Meccha wrote itself is used.
+
+### Reading aloud
+- **A speaker under every reply reads it to you**, and one appears beside text you mark in a chat. The sentence being read is marked; pause, speed and stop stand above the message box, and Space or Esc makes it silent. File names, addresses and commands are said as a person would say them, and long code or a long table is named and passed over, unless you marked it. The voices are those of your computer, chosen per language in the settings under Voice, and no text leaves it.
+
 ### Memory
 - **Long work gets a brain.** Meccha keeps ideas, experiments, results, dead ends and decisions of one piece of work as a web: what rests on what, what supports it, what speaks against it. It looks at that web before it chooses the next step. When something is refuted, everything that rests on it turns doubtful at once, through all steps, and Meccha is told which. A mission gets a brain without being asked, and you open it by its name in any later chat and any folder.
 - **What you say about yourself holds in every folder.** "I always want metric units", said in passing, is kept for all your work and no longer only for the folder you said it in.
@@ -19,9 +34,13 @@ All notable changes to Meccha, newest first.
 - **A picture right after a quick click shows what came of it.** On Windows it could still be the screen from before the click, and the agent clicked the same place again. When nothing has changed there, the answer says so.
 - **A look right after a click is quick again.** What the click changed was taken for something that moves and watched for up to 0.3 s. Now it is over as soon as the picture stays the same; what does move is still told with its speed.
 - **A program that hangs no longer slows Meccha down on macOS.** With one in front, every look at the desktop waited three seconds for it. The answer also no longer claims that such a program waits for an answer: it may only be busy.
-- **Full autonomy for work in programs and the browser.** Switched on by you in `/config`, in the app or with `--autonomy full`, Meccha works there to the end without one question, sending, deleting, sharing and buying included, and uses your mouse in a pause of yours where nothing else works. Commands and files keep the mode you chose. The answer ends with what was done, what is left for you and what it decided; the audit log has each act.
-- **With bypass permissions nothing waits for an answer any more.** What Meccha would have asked it decides, and says so.
+- **A picture that hangs no longer holds the hands up on macOS.** The system's service for pictures could keep one waiting for thirty seconds. After two Meccha takes it another way and says so.
+- **Looking at a program no longer opens its submenus on macOS.** Chrome could hang when its Share menu was read. A submenu is listed as closed now and read when the agent wants it: by a click, or by its way, as in "File > Share > Mail".
+- **A row that is there is pressed, also when the program was slow to name it.** Meccha compares what it shows with the picture the agent chose it from.
+- **Full autonomy: Meccha works to the end and asks nothing.** Switched on by you in `/config`, in the app or with `--autonomy full`, it changes files, runs commands, works in your programs and the browser, sends, deletes, shares and buys without one question, and uses your mouse in a pause of yours where nothing else works. A question that is open when you switch it on is settled too. What only you can give it leaves, and at the end it names what it did, what is left and what it decided. Your deny rules, hooks and the commands that never run hold as ever, and so do Meccha's own settings. The mode from before comes back when you switch it off.
+- **With bypass permissions nothing waits for an answer any more.** What Meccha would have asked it decides, and says so. Only testing a system for weaknesses and setting up a service with your key are still asked; under full autonomy they are left and named.
 - **Listening never holds up the reply.** Where the computer does not open its sound, for example while macOS waits for your answer to its question, the agent reads that after two seconds and goes on. Listening begins by itself once you say yes, and Stop ends the waiting at once.
+- **Words that are heard come sooner on a slow computer.** Each round of writing them down now takes in everything said during the last one, so they no longer fall further and further behind. Where they still come late, the agent is told by how much.
 
 ### Speed
 - **Your words count the moment you send them.** Write while Meccha thinks, writes or works, and it holds at once and goes on with what you said, not only after the step it was in. What it had thought and written so far is not lost: it is handed back to the model, and a half-written file is kept. A thought is lost only where the server does not show it.

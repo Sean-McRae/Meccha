@@ -104,6 +104,7 @@ pub const BESIDE: &[(&str, &str, &str)] = &[
     ("Computer", "opened", ""),
     ("Computer", "heard", ""),
     ("Computer", "people", ""),
+    ("Computer", "waited", ""),
 ];
 
 /// The schema's name for a second name of `tool`.

@@ -8,7 +8,7 @@
 import { h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { keepFocus } from '../ui/focus.js';
-import { foxWorking } from '../brand.js';
+import { workingFox } from '../fox.js';
 import { markdownView, renderMarkdown } from './markdown.js';
 import { codeBlock, copyButton, highlightLines, languageOf, tokenNodes } from './highlight.js';
 import { diffLines, diffView, giveWay, parseUnified, countChanges } from './diff.js';
@@ -715,10 +715,11 @@ function stepRow(root) {
 
 /**
  * The line and what is behind it. options: root (the chat's folder), open,
- * onToggle(open). update(blocks, { live, agents }), and tick(now) once a
+ * onToggle(open), fox (the one of the reply, to stand in the line while it is
+ * live). update(blocks, { live, waits, agents }), and tick(now) once a
  * second while it is live.
  */
-export function workGroup({ root = '', open = false, onToggle = () => {} } = {}) {
+export function workGroup({ root = '', open = false, onToggle = () => {}, fox = null } = {}) {
   const mark = h('span.work-mark');
   const words = h('span.work-words');
   const flags = h('span.work-flags');
@@ -741,6 +742,7 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
 
   const setMark = (next, make) => {
     if (markKey === next) return;
+    mark.classList.toggle('left', markKey === 'fox');
     markKey = next;
     mark.replaceChildren(make());
   };
@@ -803,7 +805,7 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
     clearTimeout(later);
     el.classList.toggle('live', state.live);
     if (state.live) {
-      const now = liveWords(blocks, root, state.agents);
+      const now = state.waits ? { lead: 'Waiting for you' } : liveWords(blocks, root, state.agents);
       const next = `live:${now.lead}:${now.target}`;
       if (next !== lineKey) {
         // Quick steps would make the words flicker: each stays a moment.
@@ -819,7 +821,12 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
         flags.replaceChildren();
         time.textContent = '';
       }
-      setMark('fox', () => foxWorking(18));
+      setMark('fox', () => {
+        if (fox) return fox.el;
+        const own = workingFox();
+        own.does('use');
+        return own.el;
+      });
     } else {
       const sum = summarize(blocks, root);
       const took = blocks.length === 1 && blocks[0].endedAt && blocks[0].startedAt ? blocks[0].endedAt - blocks[0].startedAt : 0;
@@ -867,12 +874,12 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
     },
     update(nextBlocks, nextState) {
       const live = !!nextState.live;
-      const nextKey = `${live}|${nextBlocks.map(stamp).join()}|${nextState.agents ? Object.values(nextState.agents).join() : ''}`;
+      const nextKey = `${live}${!!nextState.waits}|${nextBlocks.map(stamp).join()}|${nextState.agents ? Object.values(nextState.agents).join() : ''}`;
       if (nextKey === key) return;
       if (live && !state.live) since = Date.now();
       key = nextKey;
       blocks = nextBlocks;
-      state = { live, agents: nextState.agents || null };
+      state = { live, waits: !!nextState.waits, agents: nextState.agents || null };
       drawLine();
       drawCrew();
       drawTail();

@@ -4,9 +4,8 @@
 //
 //   foxMark(size, { mono })  the head; a plainer drawing up to 24px, mono takes
 //                            the colour of the text around it
-//   foxWorking(size)         the head while Meccha works: light goes around
-//                            its facets, now and then it blinks or flicks an ear
-//   foxHero(size)            the whole fox, sitting, for first run and empty screens
+//   foxDrawing(name, size)   a drawing whose parts js/fox.js moves: `busy`, the
+//                            small head with its tail, and `hero`, all of it, sitting
 //
 // scripts/build-brand.js makes the app icon and the installer art from DRAWINGS.
 
@@ -24,10 +23,8 @@ const C = {
 
 const n = (x) => String(+x.toFixed(2));
 const mirror = (axis, points) => points.split(' ').map((p) => p.split(',')).map(([x, y]) => `${n(2 * axis - x)},${y}`).join(' ');
-// What lights up in turn while Meccha works; `at` is its place in the round.
-const light = (at, points, fill = '#dcfff9') => facet(fill, points, `fox-light at-${at}`);
 // The hair of stroke closes the seams between neighbours.
-const facet = (fill, points, cls = '') => `<polygon${cls && ` class="${cls}"`} points="${points}" fill="${fill}" stroke="${fill}" stroke-width=".14" stroke-linejoin="round"/>`;
+const facet = (fill, points) => `<polygon points="${points}" fill="${fill}" stroke="${fill}" stroke-width=".14" stroke-linejoin="round"/>`;
 const pair = (axis) => (left, right, points) => facet(left, points) + facet(right, mirror(axis, points));
 const both = pair(16);
 const g = (cls, ...inner) => `<g class="${cls}">${inner.join('')}</g>`;
@@ -37,13 +34,6 @@ const [w0, w1, w2, w3, w4, w5] = C.white;
 const [, a1, a2, a3] = C.amber;
 const [m0, m1, m2] = C.mask;
 
-const EAR_LIGHT = '4.4,.6 13,9.6 10.6,11.8';
-// The rest of the round: brow, brow, cheek, jaw, jaw, cheek.
-const BROW = '9,11.4 13,9.4 16,9 13.6,15.4 9.2,13.6';
-const CHEEK = '3.4,14.4 9,11.4 9.2,13.6 5.6,16 5.2,18.6 6.4,21.4 1,19.6';
-const JAW = '1,19.6 6.4,21.5 12.6,27.4 16,28.4 16,31.2 14,30.6 6.4,25';
-const lights = light(1, BROW) + light(2, mirror(16, BROW)) + light(4, mirror(16, CHEEK)) + light(5, mirror(16, JAW), C.glow[1]) + light(6, JAW, C.glow[1]) + light(7, CHEEK);
-
 function ear(right) {
   const f = (left, dark, points) => facet(right ? dark : left, right ? mirror(16, points) : points);
   return g(
@@ -51,8 +41,7 @@ function ear(right) {
     f('#4fc3bb', c5, '4.4,.6 13,9.6 9,15.4 3.4,14.8'),
     f(c0, '#4fc3bb', '4.4,.6 13,9.6 10.6,11.8'),
     f(a1, a2, '5.3,4.6 10,11.2 7.6,14.4 4.6,13.2'),
-    f('#cf7c42', a3, '10,11.2 7.6,14.4 7,10.8'),
-    right ? light(3, mirror(16, EAR_LIGHT)) : light(0, EAR_LIGHT)
+    f('#cf7c42', a3, '10,11.2 7.6,14.4 7,10.8')
   );
 }
 
@@ -86,12 +75,12 @@ const eyes =
   g('fox-lid', both(m0, m1, '6.2,16.9 8.6,15.4 11.9,15.8 13.7,19.4 12,16.6 8.8,16.2')) +
   g('fox-blink', both(m0, m1, '6.2,16.8 8.6,15.4 11.9,15.9 13.8,19.7 11.6,20.5 8.7,20'), both(C.ink, C.ink, '6.3,17 8.8,19.1 11.5,19.7 13.8,19.2 11.6,20.6 8.6,20.1'));
 
-const mark = ear(false) + ear(true) + g('fox-face', face, lights, eyes);
+const mark = ear(false) + ear(true) + g('fox-face', face, eyes);
 
 // Up to 24px: fewer, larger planes with their edges near whole pixels.
 const smallEar = (right) => {
   const f = (left, dark, points) => facet(right ? dark : left, right ? mirror(16, points) : points);
-  return g(right ? 'fox-ear fox-ear-r' : 'fox-ear fox-ear-l', f(c2, c4, '4,0 13,9.6 9,15 3,15'), f(c0, '#4fc3bb', '4,0 13,9.6 10.6,11.6'), f(a1, a2, '5.2,5 9.8,11.4 5,13.4'), right ? light(3, mirror(16, EAR_LIGHT)) : light(0, EAR_LIGHT));
+  return g(right ? 'fox-ear fox-ear-r' : 'fox-ear fox-ear-l', f(c2, c4, '4,0 13,9.6 9,15 3,15'), f(c0, '#4fc3bb', '4,0 13,9.6 10.6,11.6'), f(a1, a2, '5.2,5 9.8,11.4 5,13.4'));
 };
 const small =
   smallEar(false) +
@@ -104,11 +93,15 @@ const small =
     both(c1, '#45b3b0', '9,11.2 13,9.2 16,9 14,18 9,15'),
     facet(c0, '16,9 13.8,15 14,24 16,25'),
     facet(c2, '16,9 18.2,15 18,24 16,25'),
-    lights,
     both('#1f2a3d', '#1f2a3d', '8,14 13.8,15.8 14.2,20.2 10.4,20.8 5.4,18'),
-    g('fox-glow', both('#8ffbec', '#8ffbec', '9.8,16.1 11.8,16.1 12.1,18.1 10.1,18.1')),
+    g('fox-eyes', both('#8ffbec', '#8ffbec', '9.8,16.1 11.8,16.1 12.1,18.1 10.1,18.1')),
     facet(C.ink, '13.8,24.4 18.2,24.4 17.8,27.4 16,28.8 14.2,27.4')
   );
+
+// At work, beside a line of text: the tail shows behind the head.
+const busy =
+  g('fox-tail', facet(c5, '20,30.6 27,31.4 30,25.6 26,20 21,24'), facet(c2, '27,31.4 33,27.4 34.6,20 29.6,16.4 26,20 30,25.6'), facet(w3, '34.6,20 34.4,12 29.6,16.4'), facet(w5, '34.6,20 29.6,16.4 31.4,21')) +
+  g('fox-head', small);
 
 // One colour: the whole head, with inner ears, eyes and cheeks cut out.
 const cut = (points) => `M${points.replace(/ /g, 'L')}Z`;
@@ -156,10 +149,10 @@ const body =
   facet(C.ink, '48,59 51,62.4 48,67.6 45,62.4') +
   facet(C.glow[1], '48,60.4 49.9,62.6 48,66 46.1,62.6') +
   facet(C.glow[0], '48,60.4 48,66 46.1,62.6');
-const hero = tail + g('fox-body', body) + `<g transform="${HEAD}">${g('fox-head', mark)}</g>`;
+const hero = tail + g('fox-body', body) + g('fox-look', `<g transform="${HEAD}">${g('fox-head', mark)}</g>`);
 
 // Static markup without ids, so any number can be on a page.
-export const DRAWINGS = { mark, small, mono, hero };
+export const DRAWINGS = { mark, small, busy, mono, hero };
 
 const VIEW = { hero: '-3 0 96 96' };
 const drawn = new Map();
@@ -180,17 +173,8 @@ function draw(name, size, cls) {
   return svg;
 }
 
-const forSize = (size) => (size <= 24 ? 'small' : 'mark');
-
 export function foxMark(size = 20, { mono: oneColour = false } = {}) {
-  return draw(oneColour ? 'mono' : forSize(size), size, 'fox-mark');
+  return draw(oneColour ? 'mono' : size <= 24 ? 'small' : 'mark', size, 'fox-mark');
 }
 
-export function foxWorking(size = 20) {
-  const name = forSize(size);
-  return draw(name, size, `fox-mark fox-working fox-${name}`);
-}
-
-export function foxHero(size = 120) {
-  return draw('hero', size, 'fox-mark fox-hero');
-}
+export const foxDrawing = (name, size, cls) => draw(name, size, `fox-mark ${cls}`);

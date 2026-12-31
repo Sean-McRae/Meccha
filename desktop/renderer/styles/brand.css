@@ -1,5 +1,5 @@
-/* The fox (js/brand.js). Lengths inside the drawing are units of its own
-   32 grid, not pixels. At rest it needs none of the motion below. */
+/* The fox (js/brand.js). Lengths are units of its drawing, not pixels. What
+   moves it is in js/fox.js; here is where each part turns. */
 
 .fox-mark {
   display: block;
@@ -7,159 +7,53 @@
   overflow: visible;
 }
 
-.fox-light {
-  opacity: 0;
-}
-
 .fox-blink {
   transform: scaleY(0);
   transform-origin: 16px 15.4px;
 }
 
-/* While Meccha works: light goes around the facets, the eyes read from side
-   to side, and once in a round it blinks and flicks an ear. */
-
-.fox-working .fox-light {
-  animation: fox-light 2.8s linear infinite;
+.fox-mark .fox-head {
+  transform-origin: 16px 27px;
 }
 
-/* A few pixels each: brighter, and lit for longer. */
-.fox-working.fox-small .fox-light {
-  animation-name: fox-light-small;
+.fox-mark .fox-ear-l {
+  transform-origin: 8px 14px;
 }
 
-.fox-working .at-1 { animation-delay: 0.35s; }
-.fox-working .at-2 { animation-delay: 0.7s; }
-.fox-working .at-3 { animation-delay: 1.05s; }
-.fox-working .at-4 { animation-delay: 1.4s; }
-.fox-working .at-5 { animation-delay: 1.75s; }
-.fox-working .at-6 { animation-delay: 2.1s; }
-.fox-working .at-7 { animation-delay: 2.45s; }
-
-.fox-working .fox-eye,
-.fox-working .fox-face > .fox-glow {
-  animation: fox-read 5.6s var(--ease) infinite;
+.fox-mark .fox-ear-r {
+  transform-origin: 24px 14px;
 }
 
-.fox-working .fox-blink {
-  animation: fox-blink 5.6s linear infinite;
+.fox-mark .fox-eyes {
+  transform-origin: 16px 17.4px;
 }
 
-.fox-working .fox-ear-l,
-.fox-hero .fox-ear-l {
-  transform-origin: 7px 15px;
-  animation: fox-ear 5.6s var(--ease) infinite;
+.fox-busy .fox-tail {
+  transform-origin: 22px 29px;
 }
-
-.fox-hero .fox-ear-l {
-  animation-duration: 11s;
-}
-
-/* Sitting still: it breathes, its tail moves a little, it blinks. */
 
 .fox-hero .fox-tail {
-  transform-origin: 32px 92px;
-  animation: fox-tail 7s ease-in-out infinite;
+  transform-origin: 32px 90px;
 }
 
 .fox-hero .fox-body {
   transform-origin: 48px 94.6px;
-  animation: fox-breathe 4.6s ease-in-out infinite;
 }
 
-.fox-hero .fox-head {
-  animation: fox-head 4.6s ease-in-out infinite;
+.fox-look {
+  transform-origin: 48px 47px;
+  transition: transform 220ms ease-out;
 }
 
-.fox-hero .fox-blink {
-  animation: fox-blink 6.5s linear infinite;
+.fox-hero .fox-eye {
+  transition: transform 160ms ease-out;
 }
 
-@keyframes fox-light {
-  0%,
-  32%,
-  100% {
-    opacity: 0;
-  }
-  12% {
-    opacity: 0.85;
-  }
+/* The mouse is on the animal, not on the empty corners around it. */
+.fox-hero {
+  pointer-events: none;
 }
 
-@keyframes fox-light-small {
-  0%,
-  42%,
-  100% {
-    opacity: 0;
-  }
-  10%,
-  22% {
-    opacity: 1;
-  }
-}
-
-@keyframes fox-read {
-  0%,
-  8%,
-  92%,
-  100% {
-    transform: none;
-  }
-  16%,
-  42% {
-    transform: translateX(-0.7px);
-  }
-  54%,
-  82% {
-    transform: translateX(0.7px);
-  }
-}
-
-@keyframes fox-blink {
-  0%,
-  46%,
-  50%,
-  100% {
-    transform: scaleY(0);
-  }
-  47.6%,
-  48.4% {
-    transform: scaleY(1);
-  }
-}
-
-@keyframes fox-ear {
-  0%,
-  70%,
-  82%,
-  100% {
-    transform: none;
-  }
-  73% {
-    transform: rotate(-11deg);
-  }
-  76% {
-    transform: rotate(3deg);
-  }
-  79% {
-    transform: rotate(-5deg);
-  }
-}
-
-@keyframes fox-tail {
-  50% {
-    transform: rotate(3.5deg);
-  }
-}
-
-@keyframes fox-breathe {
-  50% {
-    transform: scaleY(1.012);
-  }
-}
-
-@keyframes fox-head {
-  50% {
-    transform: translateY(-0.4px);
-  }
+.fox-hero > g {
+  pointer-events: auto;
 }

@@ -41,7 +41,7 @@ fn next_steps(text: &str, color: bool) {
 
 pub(crate) fn print_status(agent: &Agent, color: bool) {
     let filling = filling(agent);
-    let mode = agent.permissions.current_mode();
+    let mode = agent.permissions.chosen_mode();
     let short: String = agent.session_id.chars().take(8).collect();
     let name = agent.session_meta().and_then(|m| m.title.clone()).unwrap_or_else(|| "new session".to_string());
     let muted = |text: &str| theme::paint_hex(theme::MUTED, text, color);
@@ -58,12 +58,10 @@ pub(crate) fn print_status(agent: &Agent, color: bool) {
     )];
     let asks = commands::mode_about(mode);
     rows.push(("permissions", match mode_indicator(mode, true) {
+        _ if agent.permissions.full_autonomy() => format!("{} {}", theme::paint_hex(theme::MODE_BYPASS, "full autonomy", color), muted(&format!("· nothing asks · {} comes back after it", mode_name(mode)))),
         Some((_, hex)) => format!("{} {}", theme::paint_hex(hex, mode_name(mode), color), muted(&format!("· {asks}"))),
         None => asks.to_string(),
     }));
-    if agent.permissions.full_autonomy() {
-        rows.push(("computer", format!("{} {}", theme::paint_hex(theme::MODE_BYPASS, "full autonomy", color), muted("· programs, the browser and listening ask nothing"))));
-    }
     let mut folder = theme::short_path(&agent.runtime.cwd);
     if let Some(branch) = git_branch(&agent.runtime.cwd) {
         folder.push_str(&format!(" · {branch}"));

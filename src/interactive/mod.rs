@@ -242,7 +242,7 @@ pub(crate) async fn run_one_interactive_turn_with(
 /// Shift+Tab changes it.
 fn publish_mode(agent: &Agent) {
     let bypass_allowed = agent.runtime.initial_permission_mode == PermissionMode::BypassPermissions
-        || agent.permissions.current_mode() == PermissionMode::BypassPermissions;
+        || agent.permissions.chosen_mode() == PermissionMode::BypassPermissions;
     crate::input::set_turn_mode(agent.permissions.clone(), bypass_allowed, mode_label);
     if crate::live::on() {
         crate::live::state::watch(agent);

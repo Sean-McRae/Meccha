@@ -516,12 +516,14 @@ fn full_autonomy_is_the_persons_to_switch_and_told_in_the_state_and_the_result()
     assert_eq!(state["autonomy"], "ask", "{state}");
     live.user("m1", "paint it");
     let ask = live.of("ask");
+    assert_eq!(ask["autonomy"], "decided", "{ask}");
     live.send(json!({"type": "set", "autonomy": "full"}));
-    live.until(|e| e["type"] == "state" && e["autonomy"] == "full");
-    live.send(json!({"type": "answer", "id": ask["id"], "answers": [{"labels": ["Blue"]}]}));
-    // No second question.
+    // The open question is the agent's to decide now, and there is no second.
+    // The state is told five times a second at most: the turn may end first.
     let end = live.until(|e| e["type"] == "ask" || e["type"] == "result");
-    assert_eq!(end["account"]["decided"], json!([{"question": "Which shade?"}]), "{end}");
+    assert_eq!(live.get("state")["autonomy"], "full");
+    assert!(live.said.iter().any(|e| e["type"] == "ask_closed" && e["id"] == ask["id"] && e["why"] == "autonomy"));
+    assert_eq!(end["account"]["decided"], json!([{"question": "Which colour?"}, {"question": "Which shade?"}]), "{end}");
     assert_eq!(end["result"], "I took a dark blue.", "the app shows the account itself");
     assert!(last(&asked).contains("Yours to decide"), "{}", last(&asked));
     // Null is their setting, which is to be asked.
@@ -549,6 +551,33 @@ fn full_autonomy_is_the_persons_to_switch_and_told_in_the_state_and_the_result()
     live.send(json!({"type": "set", "autonomy": "full"}));
     live.until(|e| e["status"] == "notice" && e["message"].as_str().unwrap().contains("cannot switch on full autonomy"));
     assert_eq!(live.get("state")["autonomy"], "ask");
+    live.close();
+}
+
+/// A command somebody is asked about when they switch it on: it runs, and
+/// what they had chosen before comes back.
+#[test]
+fn an_open_permission_goes_ahead_when_full_autonomy_is_switched_on() {
+    let (url, _) = model(vec![tool("Bash", json!({"command": "git init one", "description": "Make it"})), text("Made."), tool("Bash", json!({"command": "git init two"})), text("Not made.")]);
+    let folders = folders(&url);
+    let mut live = Live::start(&folders, &["--permission-mode", "default"]);
+    live.user("m1", "make it");
+    let ask = live.of("ask");
+    assert_eq!((ask["kind"].as_str(), ask["autonomy"].as_str()), (Some("permission"), Some("runs")), "{ask}");
+    live.send(json!({"type": "set", "autonomy": "full"}));
+    assert_eq!(live.of("ask_closed")["why"], "autonomy");
+    live.of("result");
+    assert!(folders.work.path().join("one").exists());
+    let state = live.get("state");
+    assert_eq!((state["autonomy"].as_str(), state["mode"].as_str()), (Some("full"), Some("default")), "{state}");
+    // Choosing a mode that asks ends it.
+    live.send(json!({"type": "set", "mode": "default"}));
+    live.until(|e| e["type"] == "state" && e["autonomy"] == "ask");
+    live.user("m2", "more");
+    let ask = live.of("ask");
+    live.answer(&ask, "deny");
+    live.of("result");
+    assert!(!folders.work.path().join("two").exists());
     live.close();
 }
 
@@ -1074,7 +1103,8 @@ fn a_command_of_theirs_asks_and_hears_the_answer() {
     assert!(said.contains("Interrupted") && !said.contains("went") && done["ok"] == false, "{said}");
     // What it prints is seen while it runs.
     live.send(json!({"type": "command", "id": "c4", "line": "!for i in 1 2 3 4 5 6 7; do echo line $i; done; sleep 1; echo end"}));
-    let seen = live.until(|e| e["type"] == "progress" && e["id"] == "c4");
+    // The first look may come between two lines.
+    let seen = live.until(|e| e["type"] == "progress" && e["id"] == "c4" && e["tail"].as_array().and_then(|t| t.last()) == Some(&json!("line 7")));
     assert_eq!(seen["tail"], json!(["line 3", "line 4", "line 5", "line 6", "line 7"]));
     assert!(live.output("c4").0.contains("line 1\nline 2"));
     // One that goes on by itself no longer asks.

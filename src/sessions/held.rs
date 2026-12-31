@@ -106,6 +106,17 @@ impl Working {
     }
 }
 
+/// The session, as soon as no other process works in it: for work that waits
+/// for its turn, where a person would be told.
+pub(crate) async fn when_free(log: &Path) -> Working {
+    loop {
+        if let Some(working) = Working::begin(log) {
+            return working;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
 impl Drop for Working {
     fn drop(&mut self) {
         if self.inner {

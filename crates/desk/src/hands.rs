@@ -1656,7 +1656,7 @@ impl Hands {
             }
         }
         let end = Instant::now() + APPEAR;
-        let mut asked = false;
+        let (mut asked, mut unfolded) = (false, HashSet::new());
         loop {
             let view = self.look(&session, &w)?;
             match view.pick(&q, want) {
@@ -1680,11 +1680,28 @@ impl Hands {
                     return Err(format!("nothing in {} matches \"{q}\". {near}", self.label(&session, &w)));
                 }
                 Picked::None => {
+                    if self.unfolded(run, step, &w, &view, &q, &mut unfolded)? {
+                        continue;
+                    }
                     let brought = !std::mem::replace(&mut asked, true) && self.brought(run, step, &w, &view, &q)?;
                     self.pause(run, if brought { 60 } else { 200 })?;
                 }
             }
         }
+    }
+
+    /// Whether `name` leads into a submenu that was not read yet: "File >
+    /// Share > Mail". It is read now, each once.
+    fn unfolded(&mut self, run: &mut Run, step: &Value, w: &Window, view: &View, name: &str, before: &mut HashSet<String>) -> Result<bool> {
+        let name = name.split_once('"').map_or(name, |n| n.1).to_lowercase();
+        let leads = |l: &&Line| l.role == "menu item" && !l.name.is_empty() && name.starts_with(&format!("{} > ", l.name.to_lowercase()));
+        let Some(l) = view.away.iter().filter(leads).max_by_key(|l| l.name.len()) else { return Ok(false) };
+        if !before.insert(l.node.clone()) {
+            return Ok(false);
+        }
+        // Its program does something for it.
+        self.allowed(run, w, step)?;
+        self.desk.unfold(&l.node)
     }
 
     /// Whether a list of the window found an entry of this name by itself,
@@ -2157,8 +2174,9 @@ impl Hands {
         // would take the person's keyboard.
         let menu = matches!(line.role.as_str(), "menu item" | "menu") && button == Button::Left && !run.shared;
         let grabs = menu && self.desk.grabs(&line.node)?;
-        if menu && (grabs || !line.away) {
-            let shut = self.desk.node(&line.node)?.is_some_and(|n| n.open == Some(false) || grabs && n.open.is_none());
+        let folded = line.role == "menu item" && button == Button::Left && line.away && self.desk.unfold(&line.node)?;
+        if folded || menu && (grabs || !line.away) {
+            let shut = folded || self.desk.node(&line.node)?.is_some_and(|n| n.open == Some(false) || grabs && n.open.is_none());
             if shut {
                 let lead = format!("{} > ", line.name);
                 let view = self.look(&run.ask.session.clone(), &place.window)?;
@@ -2166,6 +2184,9 @@ impl Hands {
                 let below: Vec<String> = view.lines.iter().chain(&view.away).filter(|l| matches!(l.role.as_str(), "menu item" | "menu") && (l.away && l.name.starts_with(&lead) || inside.contains(&l.node))).map(|l| Line { depth: 0, ..l.clone() }.show()).collect();
                 if !below.is_empty() {
                     return Ok(format!("{} holds these entries; click one of them, the menu need not open:\n{}\n", self.brief(&line), below.join("\n")));
+                }
+                if folded {
+                    return Err(format!("{} holds no entries now", self.brief(&line)));
                 }
                 // Its entries come only when it opens.
                 if grabs {
@@ -3707,6 +3728,7 @@ impl Hands {
             look.extend(all.into_iter().filter(|w| !w.shell && !w.minimised && w.id != first.id && !(w.popup && w.pid == first.pid)));
         }
         let mut left: Vec<String> = Vec::new();
+        let mut shut: Vec<String> = Vec::new();
         let mut out = String::new();
         let mut found = first.id;
         let began = Instant::now();
@@ -3725,6 +3747,8 @@ impl Hands {
             };
             let hits = view.find(&q);
             if hits.is_empty() {
+                let read = |l: &Line| view.away.iter().any(|o| o.name.starts_with(&format!("{} > ", l.name)));
+                shut.extend(view.away.iter().filter(|l| l.role == "menu item" && l.name.contains(" > ") && l.text.ends_with(" closed") && !read(l)).map(|l| Line { depth: 0, ..l.clone() }.show()));
                 continue;
             }
             found = w.id;
@@ -3740,10 +3764,11 @@ impl Hands {
         }
         self.session(&session).window = Some(found);
         if out.is_empty() {
+            let shut = if shut.is_empty() { String::new() } else { format!("\nThese submenus were not looked into; click tells what one holds:\n{}", shut.join("\n")) };
             if !left.is_empty() {
-                return Err(format!("nothing found so far that matches \"{q}\". Not looked into: {}. find with \"window\" looks into one of them; what names no controls is seen with screenshot", left.join(", ")));
+                return Err(format!("nothing found so far that matches \"{q}\". Not looked into: {}. find with \"window\" looks into one of them; what names no controls is seen with screenshot{shut}", left.join(", ")));
             }
-            return Err(format!("nothing on the screen matches \"{q}\". A program that draws everything itself names no controls: look with screenshot"));
+            return Err(format!("nothing on the screen matches \"{q}\". A program that draws everything itself names no controls: look with screenshot{shut}"));
         }
         Ok(out)
     }
@@ -3923,6 +3948,9 @@ impl Hands {
         if let Some(note) = if act == "play" { None } else { self.ended(&ask.session) } {
             reply.text.insert_str(0, &note);
         }
+        if let Some(trouble) = self.desk.trouble() {
+            reply.text = and(std::mem::take(&mut reply.text), &trouble);
+        }
         let since = self.meanwhile(&ask.session);
         if !since.is_empty() {
             let at = if reply.text.starts_with("Held:") { reply.text.len() } else { 0 };
@@ -3930,8 +3958,12 @@ impl Hands {
         }
         reply.beside = run.beside;
         // What its own acts still change in there is no news of others.
+        let acted = self.did.is_some_and(|d| d >= self.began);
         let s = self.session(&ask.session);
         s.told.done = s.window.map(|w| (w, Instant::now()));
+        if acted {
+            s.told.acted = Some(Instant::now());
+        }
         self.last = Some(Instant::now());
         reply
     }
@@ -4421,6 +4453,10 @@ mod tests {
         late: Option<(usize, Window)>,
         /// What a slow reading gives: the rows of several moments.
         torn: Option<Vec<Node>>,
+        /// Submenus that were not read, with what they hold; and which were.
+        folds: Vec<(String, Vec<Node>)>,
+        unfolded: Vec<String>,
+        trouble: Option<String>,
         /// How the window is once something was pressed in it.
         next: Option<Vec<Node>>,
         /// An open list takes the person's keyboard.
@@ -4515,6 +4551,18 @@ mod tests {
         }
         fn notices(&mut self) -> Result<Vec<Window>> {
             Ok(self.0.borrow().hints.clone())
+        }
+        fn unfold(&mut self, id: &str) -> Result<bool> {
+            let mut s = self.0.borrow_mut();
+            let Some(inside) = s.folds.iter().find(|f| f.0 == id).map(|f| f.1.clone()) else { return Ok(false) };
+            if !s.unfolded.iter().any(|u| u == id) {
+                s.nodes.extend(inside);
+            }
+            s.unfolded.push(id.into());
+            Ok(true)
+        }
+        fn trouble(&mut self) -> Option<String> {
+            self.0.borrow_mut().trouble.take()
         }
         fn portrait(&mut self, window: u64) -> Result<Option<Picture>> {
             Ok(self.0.borrow().portraits.get(&window).map(|b| {
@@ -5161,6 +5209,45 @@ mod tests {
         assert!(!r.error && !r.text.contains("another row"), "{}", r.text);
     }
 
+    /// To read a submenu makes its program fill it, and may hang it: that is
+    /// done for the one that is wanted, and for no other.
+    #[test]
+    fn a_submenu_is_read_when_it_is_wanted() {
+        let entry = |id: &str, name: &str, open: Option<bool>| Node { id: id.into(), depth: 1, role: "menu item".into(), name: name.into(), away: true, open, can: vec![Can::Press], ..Node::default() };
+        let menus = |d: &Fake| {
+            let mut s = d.0.borrow_mut();
+            s.nodes.extend([entry("m1", "File > New", None), entry("m2", "File > Share", Some(false)), entry("m3", "File > Recent", Some(false))]);
+            s.folds = vec![("m2".into(), vec![entry("n1", "File > Share > Mail", None), entry("n2", "File > Share > More", Some(false))]), ("n2".into(), vec![entry("o1", "File > Share > More > Notes", None)]), ("m3".into(), Vec::new())];
+        };
+        let pressed = |d: &Fake| d.0.borrow().acts.iter().filter(|a| a.ends_with("Press")).cloned().collect::<Vec<_>>();
+        let (mut h, d) = desk();
+        menus(&d);
+        call(&mut h, json!({"action": "state"}));
+        let r = call(&mut h, json!({"action": "find", "query": "Postcard"}));
+        assert!(r.error && r.text.contains("not looked into") && r.text.contains("File > Share") && r.text.contains("File > Recent"), "{}", r.text);
+        assert!(d.0.borrow().unfolded.is_empty(), "looking opened {:?}", d.0.borrow().unfolded);
+        // A click tells what it holds, and presses nothing.
+        let r = call(&mut h, json!({"action": "click", "target": "File > Share"}));
+        assert!(!r.error && r.text.contains("holds these entries") && r.text.contains("File > Share > Mail"), "{}", r.text);
+        assert!(pressed(&d).is_empty() && d.0.borrow().unfolded == ["m2"], "{:?}", d.0.borrow().acts);
+        let r = call(&mut h, json!({"action": "click", "target": "File > Recent"}));
+        assert!(r.error && r.text.contains("holds no entries now") && pressed(&d).is_empty(), "{}", r.text);
+        // Named with its way it is found at once, however deep it lies.
+        let (mut h, d) = desk();
+        menus(&d);
+        let r = call(&mut h, json!({"action": "click", "target": "File > Share > More > Notes"}));
+        assert!(!r.error && pressed(&d) == ["o1 Press"] && d.0.borrow().unfolded == ["m2", "n2"], "{}: {:?}", r.text, d.0.borrow().unfolded);
+    }
+
+    /// What the system did not do is said with the answer, and once.
+    #[test]
+    fn a_system_that_hangs_is_told_of() {
+        let (mut h, d) = desk();
+        d.0.borrow_mut().trouble = Some("The picture came late.".into());
+        assert!(call(&mut h, json!({"action": "screenshot"})).text.contains("The picture came late."));
+        assert!(!call(&mut h, json!({"action": "screenshot"})).text.contains("The picture came late."));
+    }
+
     #[test]
     fn a_list_or_menu_that_would_take_the_persons_keys_stays_shut() {
         let (mut h, d) = desk();
@@ -5604,8 +5691,32 @@ mod tests {
         let before = clicks();
         fake.0.borrow_mut().new = Some(Rect::new(480, 380, 60, 40));
         let r = call(&mut h, json!({"action": "play", "look": 0.2}));
-        assert!(before > 0 && r.text.contains("its click at 500, 400 was not made: what lies there came up only now") && r.text.contains("Before each click it looks once more"), "{}", r.text);
+        assert!(before > 0 && r.text.contains("its click at 500, 400 was not made: what lies there came up only now") && r.text.contains("Before each click or key it looks once more"), "{}", r.text);
         assert_eq!(clicks(), before);
+    }
+
+    /// A field or a button that takes the keyboard while an order runs gets
+    /// none of its keys.
+    #[test]
+    fn what_takes_the_keyboard_in_the_middle_of_an_order_gets_no_key() {
+        for (key, role, name, says) in [("a", "text box", "Chat", "text box \"Chat\""), ("a", "password box", "Password", "password box \"Password\""), ("space", "button", "Buy now", "button \"Buy now\"")] {
+            let (mut h, fake) = desk();
+            fake.0.borrow_mut().takes = Some(Sent::Yes);
+            fake.0.borrow_mut().game = Some((400, 300));
+            let node = |id: &str, role: &str, name: &str| Node { id: id.into(), depth: 1, role: role.into(), name: name.into(), rect: Rect::new(480, 380, 60, 40), focused: true, ..Node::default() };
+            fake.0.borrow_mut().nodes.iter_mut().for_each(|n| n.focused = false);
+            fake.0.borrow_mut().nodes.push(node("game", "group", ""));
+            call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+            let r = call(&mut h, order(json!({"keys": key, "code": format!("press('{key}')"), "look": 0.05})));
+            assert!(!r.error && r.text.contains(" runs, "), "{}", r.text);
+            let presses = || fake.0.borrow().handed.iter().filter(|s| matches!(s, Step::Press { .. })).count();
+            let before = presses();
+            fake.0.borrow_mut().nodes.iter_mut().for_each(|n| n.focused = false);
+            fake.0.borrow_mut().nodes.push(node("new", role, name));
+            let r = call(&mut h, json!({"action": "play", "look": 1}));
+            assert!(before > 0 && r.text.contains("the keys would go to") && r.text.contains(says), "{}", r.text);
+            assert_eq!(presses(), before, "{role}");
+        }
     }
 
     #[test]

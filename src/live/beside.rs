@@ -55,8 +55,8 @@ fn only_looks(command: &str, args: &str) -> bool {
     }
     match command {
         "" | "?" | "help" | "diff" | "subagents" => true,
-        "status" | "context" | "cost" | "doctor" | "todos" | "skills" | "agents" | "mcp" | "hooks" | "sessions" | "workflow" => true,
-        "model" | "permissions" | "browser" | "notify" | "polish" | "appearance" | "swarm" | "plugins" | "catchup" => first.is_empty(),
+        "status" | "context" | "cost" | "doctor" | "todos" | "agents" | "mcp" | "hooks" | "sessions" | "workflow" => true,
+        "model" | "permissions" | "browser" | "notify" | "polish" | "appearance" | "swarm" | "plugins" | "catchup" | "skills" => first.is_empty(),
         "config" => first != "set",
         "digest" => matches!(first.as_str(), "" | "all"),
         "tasks" => matches!(first.as_str(), "" | "list"),
@@ -79,7 +79,7 @@ pub(super) fn answer(id: &Option<String>, line: &str) -> bool {
     let raw = line.trim_start_matches('/');
     let (name, args) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
     // A command or a skill of the person's own may do anything.
-    let loaded = &seen.ctx.runtime.loaded;
+    let loaded = seen.ctx.runtime.now();
     let own = |name: &str| loaded.commands.contains_key(name) || loaded.skills.contains_key(name);
     if own(&name.to_ascii_lowercase()) || !only_looks(&crate::interactive::complete::canonical_command(name), args) {
         return false;

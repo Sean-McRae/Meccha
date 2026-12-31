@@ -57,7 +57,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Setup", "/appearance [name|light|dark|auto|motion …]", "Theme, light or dark, background and motion, with a live preview"),
     ("Setup", "/polish [on|preview|off|plain]", "Turn what you type into a clear prompt"),
     ("Setup", "/browser [private|keep|forget]", "The logins the browser keeps: none for now, or delete them"),
-    ("Setup", "/skills", "What Meccha knows how to do"),
+    ("Setup", "/skills [edit|remove|keep|back]", "What Meccha knows how to do, and what it made for itself"),
     ("Setup", "/agents", "The kinds of agents it can call on"),
     ("Setup", "/plugins [search|add|remove|update|market]", "Add what Meccha cannot do yet: find and install plugins"),
     ("Setup", "/mcp", "Connected tool servers"),
@@ -95,6 +95,12 @@ pub(crate) fn command_exists(name: &str) -> bool {
 }
 
 const DIFF_SUBCOMMANDS: Subcommands = &[("mission", "The current or last mission's changes since its base commit"), ("since <ref>", "Changes since a commit, grouped by directory")];
+const SKILLS_SUBCOMMANDS: Subcommands = &[
+    ("edit <name>", "Open one of your skills in your editor"),
+    ("remove <name>", "Take a skill, or a tool server Meccha made here, away; its files are kept"),
+    ("keep <name>", "Confirm a skill Meccha wrote with the web in view"),
+    ("back <name>", "Have a skill say again what it said before it was changed"),
+];
 const PAUSE_SUBCOMMANDS: Subcommands = &[("all", "Every mission, here and in the daemon")];
 
 /// Other names for built-in commands. The menu, `/help` and the dispatcher
@@ -153,6 +159,7 @@ pub(crate) fn builtin_subcommands(command: &str) -> Subcommands {
     match command {
         "/diff" => DIFF_SUBCOMMANDS,
         "/pause" | "/resume" => PAUSE_SUBCOMMANDS,
+        "/skills" => SKILLS_SUBCOMMANDS,
         "/mission" => super::missions::SUBCOMMANDS,
         "/org" => super::org::SUBCOMMANDS,
         "/inbox" => super::inbox::SUBCOMMANDS,
@@ -214,9 +221,8 @@ pub(crate) fn all_slash_entries(agent: &Agent) -> Vec<SlashEntry> {
             subcommands: builtin_subcommands(name.split_whitespace().next().unwrap_or("")),
         })
         .collect();
-    let mut custom: Vec<SlashEntry> = agent
-        .runtime
-        .loaded
+    let now = agent.runtime.now();
+    let mut custom: Vec<SlashEntry> = now
         .commands
         .values()
         .map(|command| SlashEntry {
@@ -232,9 +238,7 @@ pub(crate) fn all_slash_entries(agent: &Agent) -> Vec<SlashEntry> {
         .collect();
     custom.sort_by(|a, b| a.name.cmp(&b.name));
     entries.extend(custom);
-    let mut skills: Vec<SlashEntry> = agent
-        .runtime
-        .loaded
+    let mut skills: Vec<SlashEntry> = now
         .skills
         .values()
         .filter(|skill| skill.user_invocable)

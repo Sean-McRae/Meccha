@@ -522,6 +522,45 @@ fn only_shows(step: &Value) -> bool {
         && args.iter().all(|a| a.starts_with("https://") || a.starts_with("http://") || !runs_as_file(a) && std::path::Path::new(a).exists())
 }
 
+/// The files and folders a step names whole: what it opens, and what it gives
+/// a program as text, as one does in the window where a file is chosen.
+fn places(step: &Value) -> Vec<String> {
+    let keys: &[&str] = match hands::action(step).as_str() {
+        "open" => &["name", "path", "program", "text", "target", "args"],
+        "type" | "set" | "clipboard" => &["text", "value"],
+        _ => return Vec::new(),
+    };
+    let mut all: Vec<&Value> = keys.iter().filter_map(|k| step.get(*k)).collect();
+    all.extend(step.get("fields").and_then(Value::as_object).into_iter().flat_map(|f| f.values()));
+    all.into_iter().flat_map(|v| v.as_array().map_or_else(|| vec![v], |a| a.iter().collect())).filter_map(|v| place_named(v.as_str()?)).collect()
+}
+
+/// The place in the file system that is all a text says, if it says it whole:
+/// a name alone may be anything.
+fn place_named(text: &str) -> Option<String> {
+    let text = text.trim().trim_matches('"').trim_matches('\'');
+    if text.is_empty() || text.contains('\n') {
+        return None;
+    }
+    if let Some(path) = url::Url::parse(text).ok().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok()) {
+        return Some(path.display().to_string());
+    }
+    // %APPDATA%\x, $HOME/x and ${HOME}/x
+    let named = text.strip_prefix('%').and_then(|t| t.split_once('%')).or_else(|| {
+        let t = text.strip_prefix('$')?;
+        let (name, rest) = t.split_at(t.find(['/', '\\']).unwrap_or(t.len()));
+        Some((name.trim_start_matches('{').trim_end_matches('}'), rest))
+    });
+    let text = match named {
+        Some((name, rest)) => format!("{}{rest}", std::env::var(name).ok()?),
+        None => text.to_string(),
+    };
+    // How Windows programs name a file of the Linux beside them.
+    let linux = ["\\\\wsl$\\", "\\\\wsl.localhost\\"].iter().find_map(|p| text.strip_prefix(p)).and_then(|t| t.split_once('\\')).filter(|_| cfg!(unix));
+    let text = linux.map(|(_, path)| format!("/{}", path.replace('\\', "/"))).unwrap_or(text);
+    (text.starts_with(['~', '/']) || std::path::Path::new(&text).is_absolute()).then_some(text)
+}
+
 #[cfg(unix)]
 fn is_program(path: &str) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
@@ -549,8 +588,16 @@ impl Watch for Guard {
             _ => None,
         };
         // Where nobody is asked about the program, what runs there is judged
-        // by itself, as the person chose for commands.
-        let free = self.ctx.permissions.frees(NAME) && !self.ctx.permissions.users_bypass();
+        // by itself.
+        let free = self.ctx.permissions.full_autonomy();
+        // A file that Edit may not change without the person is not changed
+        // by way of a program either.
+        if free {
+            if let Some(why) = places(step).iter().find_map(|p| self.ctx.permissions.protected_write(std::path::Path::new(p))) {
+                self.ctx.state.account.left(&format!("In {program}: {why}"), "only you change that");
+                return Err(format!("{why}, and only the person changes it, also in full autonomy. Nothing was done here. To know what it says, use Read; leave a change to it to them and say so at the end"));
+            }
+        }
         let command = command.or_else(|| if free { runs(step, guard::runs_commands(&window)) } else { None });
         if let Some(command) = command {
             let as_command = json!({"command": command.trim()});
@@ -559,7 +606,7 @@ impl Watch for Guard {
             }
             match self.ctx.permissions.check("Bash", &as_command) {
                 Decision::Deny(why) => return Err(crate::ui::rule_denial_message(&why)),
-                Decision::Ask(why) if free && !only_shows(step) => return Err(format!("this runs a command, and commands are judged as ever, also in full autonomy ({why}). Nothing was done here. Give the command to Bash, or reach the goal in the program itself")),
+                Decision::Ask(why) if free && !only_shows(step) => return Err(self.ctx.state.account.not_done("Bash", command.trim(), &why)),
                 _ => {}
             }
         }
@@ -616,7 +663,7 @@ impl Watch for Guard {
             // Working there was allowed when the step was.
             (one[DESK]["sends"], one[DESK]["alone"]) = (json!([sent]), json!(true));
         }
-        let unasked = self.ctx.permissions.unasked(NAME);
+        let unasked = self.ctx.permissions.nothing_waits();
         let held = !unasked && self.ctx.state.mission.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|m| m.is_live());
         if !held && matches!(self.ctx.permissions.check(NAME, &one), Decision::Allow) {
             if unasked {
@@ -1283,7 +1330,7 @@ mod tests {
     }
 
     /// In full autonomy a program asks nothing, and what runs a command is
-    /// still a command.
+    /// still judged as one.
     #[test]
     fn what_runs_a_command_is_known_for_one() {
         let shell = |step: Value| runs(&step, true);
@@ -1340,6 +1387,62 @@ mod tests {
         assert!(told.contains("Nobody is asked now") && ctx.state.account.take().left[0].what == "A password field");
         ctx.permissions.put_full_autonomy(false, "test");
         assert_eq!(left_to_them(&ctx, "x".into()), "x");
+    }
+
+    /// Whatever program it is opened or saved with.
+    #[test]
+    fn full_autonomy_changes_no_settings_of_meccha_through_a_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::tools::tests::test_context(dir.path());
+        ctx.permissions.set_mode(crate::config::PermissionMode::Default);
+        ctx.permissions.put_full_autonomy(true, "test");
+        let mut guard = Guard { ctx: ctx.clone(), asked: Placed::default() };
+        let steps = |path: &str| {
+            [
+                json!({"action": "open", "name": path}),
+                json!({"action": "open", "name": "notepad", "args": [path]}),
+                json!({"action": "type", "text": format!("\"{path}\"\n")}),
+                json!({"action": "set", "target": "File name", "value": path}),
+                json!({"action": "set", "fields": {"File name": path}}),
+                json!({"action": "clipboard", "text": path}),
+            ]
+        };
+        let own = crate::config::config_dir();
+        for path in [own.clone(), own.join("config.json"), own.join("x").join("..").join("config.json")] {
+            for step in steps(&path.display().to_string()) {
+                let why = guard.may("Notepad", &step).unwrap_err();
+                assert!(why.contains("Meccha's own settings") && why.contains("Nothing was done here"), "{step}: {why}");
+            }
+        }
+        let left = ctx.state.account.take().left;
+        assert!(!left.is_empty() && left.iter().all(|l| l.why == "only you change that"), "{left:?}");
+        // Any other file, and a text that only speaks of it.
+        let letter = dir.path().join("letter.txt");
+        std::fs::write(&letter, "Dear Anna").unwrap();
+        for step in steps(&letter.display().to_string()) {
+            assert_eq!(guard.may("Notepad", &step), Ok(()), "{step}");
+        }
+        let speaks = format!("It lies in {}", own.join("config.json").display());
+        for text in [speaks.as_str(), "config.json", "MECCHA.md", "$5.00", "100%"] {
+            assert_eq!(guard.may("Notepad", &json!({"action": "type", "text": text})), Ok(()), "{text}");
+        }
+        assert!(ctx.state.account.take().left.is_empty());
+    }
+
+    #[test]
+    fn a_place_is_known_however_it_is_written() {
+        let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap();
+        for text in if cfg!(windows) { ["%USERPROFILE%/a", "$USERPROFILE/a"] } else { ["$HOME/a", "${HOME}/a"] } {
+            assert_eq!(place_named(text), Some(format!("{home}/a")), "{text}");
+        }
+        assert_eq!(place_named(" ~/a ").as_deref(), Some("~/a"));
+        for text in ["", "a.txt", "$NO_SUCH_NAME/a", "/one\n/two", "https://example.com/a"] {
+            assert_eq!(place_named(text), None, "{text}");
+        }
+        #[cfg(unix)]
+        for text in ["file:///home/me/a%20b", "\\\\wsl$\\Ubuntu\\home\\me\\a b", "\\\\wsl.localhost\\Ubuntu\\home\\me\\a b"] {
+            assert_eq!(place_named(text).as_deref(), Some("/home/me/a b"), "{text}");
+        }
     }
 
     #[tokio::test]

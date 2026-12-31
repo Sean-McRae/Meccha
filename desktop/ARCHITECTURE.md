@@ -19,8 +19,9 @@ renderer/js/actions.js  everything a person can do, with its shortcut
 renderer/js/ui/       component kit: dom, icon, menu, dialog, toast, tooltip, keys
 renderer/js/chat/     engine (running replies), transcript, tools, markdown, describe
 renderer/js/*.js      one file per part: sidebar, topbar, palette, home, composer, panel,
-                      settings, onboarding, updates, voice, sessions, theme, brand
+                      settings, onboarding, updates, voice, aloud, sessions, theme, brand
                       chat-list, chat-actions, chat-export, palette-search: helpers of the sidebar and palette
+renderer/js/aloud/     reading aloud: pieces (the page as blocks, and a sentence back to its place), voices (those of the system)
 scripts/shots.js      pictures of scenes with a mock engine (scripts/mock-preload.js)
 scripts/fake-live.js  speaks the contract of `meccha live` from a script, for tests and the playtest
 scripts/record-live.js  leads the real program through sessions and keeps what it said, in scripts/fixtures/live
@@ -78,9 +79,11 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 | `view` | `{ chatId, msg, toolId, view }` | Meccha looked at the screen or a page; the picture is also in `tool.views` |
 | `draft` | `{ chatId, text }` | put this in that chat's message box (a rewound prompt) |
 | `workspace` | path | another folder is current |
+| `aloud` | `aloud` (js/aloud.js) | reading aloud began, went on to a sentence, paused or ended |
 | `sessions` | | the CLI's saved sessions were read, of all folders at once, or could not be (`reading` in sessions.js) |
 | `joined` | `{ chatId, before }` | a chat got messages only the program had; `before` of them stand in front |
 | `mode`, `model` | | what the pickers show changed: another choice, another chat on screen, or the session changed it itself |
+| `autonomy` | | full autonomy went on or off, here or for every chat; `autonomy-refused`: the session said no; `autonomy-ended` (chat id): the session ended it by itself; `autonomy-ends`: a mode that asks was chosen |
 | `prefs` | `{ key, value }` | a preference changed |
 | `theme` | dark? | light became dark or the reverse |
 | `voice` | voice | microphone state or its line of text changed |
@@ -97,7 +100,8 @@ sessions whose chat was taken off the list here ("Removed chats" in the search
 brings them back); `state.removedFolders` the folders taken
 off the list, `state.places` where each chat is scrolled to; `prefs.paletteUsed` counts chosen actions,
 `state.homeDrafts` keeps what was typed on each folder's home screen, and
-`prefs.fullAccessExplained` that full access was explained once.
+`prefs.fullAccessExplained` that full access was explained once,
+`prefs.autonomyExplained` that full autonomy was.
 `#home-below` is added by home.js after `#composer`. Files written by older versions load.
 
 There is one view, and no terminal: everything the program can do is in the chat.
@@ -220,6 +224,44 @@ wants and changes one with `put(one, label)`. The Computer page takes the
 settings `own-cursor` (on, off) and `shared-mouse` (ask me, when I am idle,
 never) of the section Computer, and says so when the program has neither.
 
+## The fox (`brand.js`, `fox.js`)
+
+`brand.js` draws it, `fox.js` moves it. A reply has one `workingFox()`: it goes
+from line to line, and `does('think' | 'use' | 'listen' | 'wait' | 'done')` changes
+the movement from wherever its parts are. `sittingFox()` is on New chat and the
+first screen. It moves transform and opacity only, and stops out of sight, with
+reduced motion, and while the window is hidden or minimised (`away` in
+`window:state`; the page itself is never throttled). `scripts/scenes/brand.js` has
+every state in frames, `scripts/scenes/fox.js` holds it to the rest.
+
+## How full the window is (`composer/context-ring.js`)
+
+The ring at the message box shows `state.context`: `used` and `window`, and with
+a newer program `parts` (`[{ name, tokens, count }]`, each token in one part),
+`compacts_at`, `answer` and `compacted` (`{ times, last }`). `contextFacts(chat)` in
+`activity.js` makes rows of it; what is missing is left out. The last one is kept
+as `chat.context`, for a chat that is opened again before its session runs.
+
+## Full autonomy (`autonomy.js`)
+
+Meccha asks nothing. While it is on, the pickers show Full access (`shownMode` in
+`state.js`). The session is only told `autonomy`, never another mode: it keeps the
+one that was chosen, which counts again when it is off. A mode that asks, sent to
+a session, ends its full autonomy there, so one is sent only when the person picks
+it; Plan only and “Refuse, don’t ask” hold it back. A session that ends it by
+itself says so (`autonomy-ended`), and it does not come back with the next start.
+Switching it on settles what is open, as `ask.autonomy` says (`runs`, `left`,
+`decided`). `agreeToAutonomy` names these each time, also when it was explained
+before, and keeps the lines true while they are read. An ask without the field, or
+with `waits`, stays open and is not named. The sign is in the
+top bar and at the message box. For every chat it is the setting `autonomy` of `/config` (kept as
+`computer.autonomy`, which `autonomyGet` reads before any session runs). For one
+chat it is `chat.settings.autonomy` (`full`, `ask` or null: as for every chat),
+sent as `{"type":"set","autonomy":…}`: the first line a new process reads, and at
+once to one that runs. What the window shows is what the session answers in
+`state.autonomy`, for it may refuse. `result.account` (`did`, `decided`, `left`)
+is listed under the reply (`chat/account.js`).
+
 ## The engine (`chat/engine.js`)
 
 | Call | What it does |
@@ -262,6 +304,7 @@ something that can happen in normal use.
 | `openFile({ path })` | opens in the usual program; programs and scripts are shown in their folder, never run |
 | `gitInfo({ cwd })` | `{ ok, repo, branch, changed }` |
 | `providerGet()` | `{ ok, configured, protocol, baseUrl, model, smallModel, auth, hasKey, keyEnv, configPath }`; never the key itself |
+| `autonomyGet()` | `{ ok, autonomy }`: `full` or `ask`, what the configuration says for every chat |
 | `providerSet({ protocol, baseUrl, model, smallModel, auth, apiKey, apiKeyEnv })` | given fields only |
 | `providerTest(draft?)`, `modelsList(draft?)` | an unsaved draft (same fields as `providerSet`) is tried without saving it |
 | → | `{ ok, model, ms, checks: [{ name, ok, detail }], error }` |

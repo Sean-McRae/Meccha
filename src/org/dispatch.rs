@@ -322,7 +322,7 @@ async fn run_task(ctx: &ToolContext, org: &OrgState, task: board::Task, settings
             }
         }
     }
-    let def = role.clone().or_else(|| (!task.specialist.is_empty()).then(|| ctx.runtime.agents.get(&task.specialist).cloned()).flatten());
+    let def = role.clone().or_else(|| (!task.specialist.is_empty()).then(|| ctx.runtime.kinds().remove(&task.specialist)).flatten());
     let agent_type = def.as_ref().map(|d| d.name.clone()).unwrap_or_else(|| "general-purpose".to_string());
     let scope_globs: Vec<String> = if !task.scope.is_empty() { task.scope.clone() } else { def.as_ref().map(|d| d.scope.clone()).unwrap_or_default() };
     let handoffs = super::handoff_dir(&dir);

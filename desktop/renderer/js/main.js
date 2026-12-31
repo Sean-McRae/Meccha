@@ -1,4 +1,5 @@
 // Starts the window: loads what was saved, then lets each part build itself.
+import { foxesAway } from './fox.js';
 import { state, appInfo, fitModesTo, loadState, currentChat, baseName, startNewChat } from './state.js';
 import { on, emit } from './bus.js';
 import { action, installShortcuts, runAction } from './actions.js';
@@ -13,6 +14,7 @@ import { installSidebar } from './sidebar.js';
 import { installTopbar } from './topbar.js';
 import { installPalette } from './palette.js';
 import { installHome } from './home.js';
+import { installAutonomy } from './autonomy.js';
 import { installComposer, focusComposer } from './composer.js';
 import { installPanel } from './panel.js';
 import { installForms } from './forms/form.js';
@@ -21,6 +23,7 @@ import { installMemory } from './memory.js';
 import { installOnboarding } from './onboarding.js';
 import { installUpdates, checkForUpdates } from './updates.js';
 import { installVoice, refreshMicrophones } from './voice.js';
+import { installAloud } from './aloud.js';
 import { installNotify } from './notify.js';
 import { catchUp, refreshSessions, refreshSessionsSoon } from './sessions.js';
 import { installTestHooks } from './testhooks.js';
@@ -62,7 +65,9 @@ async function init() {
   installHome();
   installTranscript();
   installFind();
+  installAutonomy();
   installComposer();
+  installAloud();
   installPanel();
   installForms();
   installSettings();
@@ -88,7 +93,8 @@ async function init() {
     appInfo.accessibility = enabled;
   });
   window.meccha.onMenu(({ id }) => runAction(id));
-  window.meccha.onWindowState(({ fullscreen, maximized, focused }) => {
+  window.meccha.onWindowState(({ fullscreen, maximized, focused, away }) => {
+    foxesAway(!!away);
     const root = document.documentElement;
     root.toggleAttribute('data-fullscreen', !!fullscreen);
     root.toggleAttribute('data-maximized', !!maximized);

@@ -131,6 +131,9 @@ test('the key stays in the main process', async () => {
   write({ protocol: 'openai', base_url: 'https://api.openai.com/v1', model: 'm' });
   assert.strictEqual(provider.resolve().key, 'exported');
   delete process.env.OPENAI_API_KEY;
+  assert.strictEqual(provider.autonomy(), 'ask');
+  fs.writeFileSync(file, JSON.stringify({ computer: { autonomy: 'full' } }));
+  assert.strictEqual(provider.autonomy(), 'full');
   fs.writeFileSync(file, '{ broken');
   assert.match(provider.get().error, /damaged/);
 });

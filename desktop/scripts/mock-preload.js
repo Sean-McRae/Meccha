@@ -41,7 +41,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 //             { system }, { stderr }, { fail: 'error text' }, { crash: true },
 //             { ask: { kind, … } } (waits for the answer; `{answer}` in later
 //             texts is what was chosen), { state: {…} }, { lines: [any line of
-//             docs/LIVE.md] } (tool ids: use `id` of a tool)
+//             docs/LIVE.md] }, { account: {…} } (that of the result; tool ids: use `id` of a tool)
 //   commands  { '/memory': { markdown, data, ok, ms, pieces: [], ask: { kind, … } } }
 //   live      { chatId: [lines] }: sent once the window listens, as if that
 //             chat's session said them (state, ask, agent, view …)
@@ -49,16 +49,24 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const chats = new Map(); // chat id -> { run, turn, waiting, asks }
 const speed = Number(scene.speed || 1);
 let downloading = false; // the speech model
+let everywhere = (scene.answers && scene.answers.autonomyGet && scene.answers.autonomyGet.autonomy) || 'ask';
 let runs = 0;
 let steps = 0;
 
-const say = (chat, ...events) => fire('live:event', { chat, run: chats.get(chat).run, events });
+const say = (chat, ...events) => {
+  const c = chats.get(chat);
+  for (const e of events) {
+    if (e.type === 'ask') c.open.set(e.id, e.autonomy);
+    if (e.type === 'ask_closed') c.open.delete(e.id);
+  }
+  fire('live:event', { chat, run: c.run, events });
+};
 const MODES = ['default', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions'];
 
 function open(opts) {
   if (chats.has(opts.chat)) return chats.get(opts.chat);
   runs += 1;
-  const c = { run: runs, turn: null, waiting: [], asks: new Map(), session: opts.sessionId || 'mock-0001', state: { mode: opts.mode, modes: MODES, model: opts.model || 'sonata-large', effort: opts.effort || null, context: { used: 18400, window: 200000 }, todos: [], tasks: [], agents: [], mission: null, trust: scene.trust || 'trusted' } };
+  const c = { run: runs, turn: null, waiting: [], asks: new Map(), open: new Map(), session: opts.sessionId || 'mock-0001', state: { mode: opts.mode, modes: MODES, model: opts.model || 'sonata-large', effort: opts.effort || null, autonomy: opts.autonomy || everywhere, context: scene.context || { used: 18400, window: 200000, compacts_at: 160000 }, todos: [], tasks: [], agents: [], mission: null, trust: scene.trust || 'trusted' } };
   chats.set(opts.chat, c);
   setTimeout(() => say(opts.chat, { type: 'ready', protocol: 1, version: '0.23.0', session_id: c.session }, { type: 'state', ...c.state }), 0);
   return c;
@@ -87,6 +95,7 @@ async function play(chat, message) {
   const started = Date.now();
   const denials = [];
   let error = null;
+  let account = null;
   let given = '';
   for (const step of script) {
     if (run.stopped) break;
@@ -129,6 +138,7 @@ async function play(chat, message) {
     if (step.system) send({ type: 'system', ...step.system });
     if (step.stderr) fire('live:stderr', { chat, run: c.run, line: step.stderr });
     if (step.fail) error = step.fail;
+    if (step.account) account = step.account;
     // What the person said meanwhile goes in between two steps.
     const steers = c.waiting.filter((m) => m.when !== 'next');
     if (steers.length && !run.stopped) {
@@ -139,7 +149,7 @@ async function play(chat, message) {
   }
   if (!chats.has(chat)) return; // closed meanwhile
   c.turn = null;
-  send({ type: 'result', subtype: run.stopped ? 'interrupted' : error ? 'error_during_execution' : 'success', is_error: !!error && !run.stopped, result: error || '', duration_ms: Date.now() - started, num_turns: 3, usage: { input_tokens: 18211, output_tokens: 920 }, total_cost_usd: 0.021, permission_denials: denials });
+  send({ type: 'result', subtype: run.stopped ? 'interrupted' : error ? 'error_during_execution' : 'success', is_error: !!error && !run.stopped, result: error || '', duration_ms: Date.now() - started, num_turns: 3, usage: { input_tokens: 18211, output_tokens: 920 }, total_cost_usd: 0.021, permission_denials: denials, ...(account ? { account } : {}) });
   const next = c.waiting.shift();
   if (next) {
     queue$(chat);
@@ -175,6 +185,7 @@ const live = {
     const c = open(opts);
     const known = { ...scene.commands, ...Object.fromEntries(Object.entries(ANSWERS).filter(([n]) => !(scene.commands || {})[n])) };
     const name = Object.keys(known).find((n) => opts.line === n || opts.line.startsWith(`${n} `));
+    if (/^\/config set autonomy /.test(opts.line)) everywhere = /full/i.test(opts.line) ? 'full' : 'ask';
     const { markdown = '', data = null, ok = true, ms = 60, pieces = [], ask: question = null } = name ? known[name] : { markdown: `Nothing is written for \`${opts.line}\` in this scene.` };
     (async () => {
       if (question) await ask(opts.chat, question);
@@ -225,9 +236,21 @@ const live = {
     if (resolve) resolve(opts);
     return { ok: true };
   },
-  liveSet: async ({ chat, mode, model, effort }) => {
+  liveSet: async ({ chat, mode, model, effort, autonomy }) => {
     if (!chats.has(chat)) return { error: 'Nothing is running in this chat.' };
-    state$(chat, { ...(mode ? { mode } : {}), ...(model !== undefined ? { model: model || 'sonata-large' } : {}), ...(effort !== undefined ? { effort } : {}) });
+    if (['default', 'acceptEdits', 'sandbox'].includes(mode) && autonomy === undefined) autonomy = 'ask';
+    state$(chat, { ...(mode ? { mode } : {}), ...(model !== undefined ? { model: model || 'sonata-large' } : {}), ...(effort !== undefined ? { effort } : {}), ...(autonomy !== undefined && !scene.refuses ? { autonomy: autonomy || everywhere } : {}) });
+    // What is open is settled as each ask says of itself.
+    const c = chats.get(chat);
+    if (autonomy !== undefined && c.state.autonomy === 'full' && !['plan', 'dontAsk'].includes(c.state.mode)) {
+      for (const [id, becomes] of [...c.open]) {
+        if (!becomes || becomes === 'waits') continue;
+        say(chat, { type: 'ask_closed', id, why: 'autonomy' });
+        const resolve = c.asks.get(id);
+        c.asks.delete(id);
+        if (resolve) resolve({ choice: becomes === 'left' ? 'deny' : 'allow' });
+      }
+    }
     return { ok: true };
   },
   liveGet: async ({ chat, what }) => {
@@ -332,6 +355,7 @@ contextBridge.exposeInMainWorld('meccha', {
   storeSaveNow: () => true,
 
   // What was saved is what is read afterwards, as with the real program.
+  autonomyGet: async () => ({ ok: true, autonomy: everywhere }),
   providerGet: async () => later({ ...provider }),
   providerSet: async (change) => {
     const done = (scene.answers && scene.answers.providerSet) || { ok: true };
@@ -388,6 +412,7 @@ contextBridge.exposeInMainWorld('meccha', {
     downloading = false;
     return { ok: true };
   },
+  voiceSentences: async ({ blocks }) => ({ sentences: blocks.map((b, block) => { const say = b.runs.map((r) => r.text).join(''); return { block, from: 0, to: say.length, say, language: 'en' }; }) }),
   voiceDownloadCancel: async () => { downloading = false; return { ok: true }; },
   voiceStart: async ({ id }) => {
     const { state, offer } = (scene.answers || {}).voiceStatus || {};
