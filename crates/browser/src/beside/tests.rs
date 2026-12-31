@@ -447,7 +447,8 @@ async fn a_link_tells_where_it_came_from() {
                     assert!(t0.elapsed() < Duration::from_secs(10), "the page does not come");
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                from.evaluate(&format!("document.cookie = '{logins}'; $('more').rel = '{rel}'; $('more').referrerPolicy = '{policy}'; 1")).await.unwrap();
+                from.evaluate(&format!("document.cookie = '{logins}'; $('more').rel = '{rel}'; $('more').referrerPolicy = '{policy}'; \
+                     addEventListener('click', (e) => {{ seen.pressed = [e.isTrusted, e.target.id]; }}, true); 1")).await.unwrap();
                 match who {
                     "the person" => {
                         desk.does("show_window", json!({})).await;
@@ -462,13 +463,25 @@ async fn a_link_tells_where_it_came_from() {
                 for kind in ["mousePressed", "mouseReleased"] {
                     from.send("Input.dispatchMouseEvent", json!({"type": kind, "x": 490, "y": 220, "button": "left", "clickCount": 1})).await.unwrap();
                 }
-                let new = desk.opened(&before).await;
-                let is = new.evaluate("[!!opener, document.referrer, document.cookie]").await.unwrap();
-                if is != json!([false, told, logins]) {
-                    wrong.push(format!("{who}, rel {rel:?}, policy {policy:?}, {logins}: {is}"));
+                let case = format!("{who}, rel {rel:?}, policy {policy:?}, {logins}");
+                match tokio::time::timeout(Duration::from_secs(8), desk.opened(&before)).await {
+                    Ok(new) => {
+                        let is = new.evaluate("[!!opener, document.referrer, document.cookie]").await.unwrap();
+                        println!("{case}: {is}");
+                        if is != json!([false, told, logins]) {
+                            wrong.push(format!("{case}: {is}"));
+                        }
+                    }
+                    Err(_) => {
+                        let page = from.evaluate("[seen.pressed, document.visibilityState, document.hasFocus()]").await;
+                        let tabs: Vec<_> = inst.targets().into_iter().filter(|t| t.is_page()).map(|t| (before.contains(&t.target_id), t.url, t.title)).collect();
+                        wrong.push(format!("{case}: no page came; the click was {page:?}, in front {}, tabs {tabs:?}", inst.beside.as_ref().unwrap().front()));
+                    }
                 }
                 person.met_with(who);
-                new.close().await.unwrap();
+                for new in desk.tabs().iter().filter(|t| !before.contains(t)) {
+                    inst.page(new).await.unwrap().close().await.unwrap();
+                }
             }
         }
     }
