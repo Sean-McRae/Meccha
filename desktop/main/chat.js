@@ -3,7 +3,7 @@
 // Chat view: the same engine through `-p --output-format stream-json`. One
 // process per reply, as many at a time as there are chats at work.
 
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 
 const cli = require('./cli.js');
 const provider = require('./provider.js');
@@ -45,7 +45,6 @@ function joinDeltas(events) {
 }
 
 async function start(opts) {
-  await cli.whenReady();
   const id = text(opts.id, 100);
   const prompt = typeof opts.prompt === 'string' ? opts.prompt : '';
   if (!id || chats.has(id) || !prompt.trim()) return { error: 'There is nothing to send.' };
@@ -63,7 +62,7 @@ async function start(opts) {
   if (args.join(' ').length > MAX_ARGS) return { error: 'These actions are too long to allow in one go. Change the permissions, or ask for them in Terminal.' };
   let proc;
   try {
-    proc = spawn(cli.binaryToStart(), args, { cwd: opts.cwd, env: cli.childEnv(), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    proc = spawn(cli.binaryToStart(), args, { cwd: opts.cwd, env: cli.childEnv(), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' });
   } catch (err) {
     return { error: errorText(err) };
   }
@@ -107,6 +106,10 @@ async function start(opts) {
     clearTimeout(chat.timer);
     flush();
     chats.delete(id);
+    if (chat.stopping && process.platform !== 'win32' && proc.pid) {
+      // What the CLI did not end itself of its own group.
+      try { process.kill(-proc.pid, 'SIGKILL'); } catch {}
+    }
     send('chat:done', { id, code, signal, stopped: chat.stopping, error });
   };
   proc.on('error', (err) => done(null, null, errorText(err)));
@@ -139,17 +142,56 @@ function stop(id) {
   chat.timer = setTimeout(() => killTree(proc), GRACE);
 }
 
-function killTree(proc) {
-  if (proc.exitCode !== null || proc.signalCode !== null) return;
-  if (process.platform === 'win32') {
-    const taskkill = `${process.env.SystemRoot || 'C:\\Windows'}\\System32\\taskkill.exe`;
-    spawn(taskkill, ['/pid', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => {
-      try { proc.kill(); } catch {}
-    });
-  } else {
-    try { proc.kill('SIGKILL'); } catch {}
+/** Every process that `pid` started, and those started by them, out of `ps`' list. */
+function descendants(list, pid) {
+  const children = new Map();
+  for (const line of String(list).split('\n')) {
+    const [child, parent] = line.trim().split(/\s+/).map(Number);
+    if (child && parent) children.set(parent, [...(children.get(parent) || []), child]);
+  }
+  const found = [];
+  for (const queue = [pid]; queue.length; ) {
+    for (const child of children.get(queue.shift()) || []) {
+      if (child === pid || found.includes(child)) continue;
+      found.push(child);
+      queue.push(child);
+    }
+  }
+  return found;
+}
+
+/** On macOS and Linux a reply is a group of its own; the commands it runs are groups under it. */
+function killGroups(pid) {
+  let started = [];
+  try {
+    started = descendants(spawnSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', timeout: 2000 }).stdout, pid);
+  } catch {}
+  for (const id of [pid, ...started]) {
+    for (const target of [-id, id]) {
+      try { process.kill(target, 'SIGKILL'); } catch {}
+    }
   }
 }
+
+function killTree(proc) {
+  if (!proc.pid || proc.exitCode !== null || proc.signalCode !== null) return;
+  if (process.platform !== 'win32') {
+    killGroups(proc.pid);
+    return;
+  }
+  const taskkill = `${process.env.SystemRoot || 'C:\\Windows'}\\System32\\taskkill.exe`;
+  spawn(taskkill, ['/pid', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => {
+    try { proc.kill(); } catch {}
+  });
+}
+
+// However this process ends, if it still can: what runs is ended with it. After
+// a crash the CLI finds nobody reading its output and stops by itself.
+process.on('exit', () => {
+  // On Windows the CLI watches the same pipe, and ends its commands with it.
+  if (process.platform === 'win32') return;
+  for (const { proc } of chats.values()) killTree(proc);
+});
 
 function stopAll() {
   for (const id of chats.keys()) stop(id);
@@ -173,4 +215,4 @@ function installChat() {
   handle('chat:running', () => [...chats.keys()]);
 }
 
-module.exports = { installChat, stopAll, settled, working, running: () => chats.size, chatArgs, joinDeltas };
+module.exports = { installChat, stopAll, settled, working, running: () => chats.size, chatArgs, joinDeltas, descendants, killTree };

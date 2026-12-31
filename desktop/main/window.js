@@ -7,6 +7,7 @@
 const { app, BrowserWindow, dialog, Menu, clipboard, nativeTheme, screen, session, shell } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
+const { pathToFileURL } = require('node:url');
 
 const { playtestDir, realModel } = require('./flags.js');
 const { PAGE, isPage, setWindow, getWindow, handle, send, text } = require('./ipc.js');
@@ -249,10 +250,9 @@ function installRecovery(win, { onGone }) {
     closing = true;
     app.quit();
   });
-  // A reload starts the page anew: nobody listens to the old replies.
-  win.webContents.on('did-start-navigation', (event) => {
-    if (event.isMainFrame && !event.isSameDocument) onGone();
-  });
+  // A reload starts the page anew: nobody listens to the old replies. Only once
+  // it has happened: a navigation that starts may still be refused (lockDown).
+  win.webContents.on('did-navigate', () => onGone());
 }
 
 // ── The window ─────────────────────────────────────────────────────────────
@@ -337,7 +337,8 @@ function createWindow(hooks) {
   installClosing(win);
   installRecovery(win, hooks);
 
-  win.loadFile(PAGE, playtestDir && realModel ? { query: { playtest: '1' } } : undefined);
+  // Not loadFile(): it does not write out a % in the folder's name.
+  win.loadURL(`${pathToFileURL(PAGE).href}${playtestDir && realModel ? '?playtest=1' : ''}`).catch(() => {});
   return win;
 }
 

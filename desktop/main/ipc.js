@@ -5,15 +5,20 @@
 
 const { ipcMain } = require('electron');
 const path = require('node:path');
-const { pathToFileURL } = require('node:url');
+const { fileURLToPath } = require('node:url');
 
 const PAGE = path.join(__dirname, '..', 'renderer', 'index.html');
-const PAGE_URL = pathToFileURL(PAGE).href;
 
 /** Whether a URL is the app's own page (with or without a query). */
-const isPage = (url) => {
-  const plain = String(url || '').split(/[?#]/)[0];
-  return process.platform === 'win32' ? plain.toLowerCase() === PAGE_URL.toLowerCase() : plain === PAGE_URL;
+const isPage = (url, page = PAGE) => {
+  // As paths: the same file has several addresses, with ~ or [ written out or not.
+  let file;
+  try {
+    file = path.normalize(fileURLToPath(String(url)));
+  } catch {
+    return false;
+  }
+  return process.platform === 'win32' ? file.toLowerCase() === path.normalize(page).toLowerCase() : file === path.normalize(page);
 };
 
 let window = null;

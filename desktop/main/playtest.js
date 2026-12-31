@@ -133,6 +133,7 @@ function startFakeUpdateServer() {
     `Meccha-${fakeVersion}-mac-arm64.zip`,
   ];
   const payload = Buffer.alloc(256 * 1024, 7);
+  const digest = `sha256:${require('node:crypto').createHash('sha256').update(payload).digest('hex')}`;
   let base = '';
   const server = http.createServer((req, res) => {
     if (req.url === '/releases/latest') {
@@ -145,6 +146,7 @@ function startFakeUpdateServer() {
           assets: names.map((name) => ({
             name,
             size: payload.length,
+            digest,
             url: `${base}/api/asset/${encodeURIComponent(name)}`,
             browser_download_url: `${base}/asset/${encodeURIComponent(name)}`,
           })),
@@ -337,6 +339,10 @@ async function withScriptedModel(t) {
   const reply = (id) => `m.state.chats['${id}'].messages[1].blocks.filter((b) => b.type === 'text').map((b) => b.text).join('')`;
   check('two replies are written at the same time', await until(`m.engine.runningChats().length === 2 && ${reply(one)}.includes('ONE-START') && ${reply(two)}.includes('TWO-START')`), await get('m.engine.runningChats()'));
   await shot('06-two-at-once');
+  await js(`void (location.href = 'https://example.org/')`);
+  await new Promise((r) => setTimeout(r, 300));
+  check('a link that is not followed ends no reply', (await get('m.engine.runningChats().length')) === 2, await get('m.engine.runningChats()'));
+  require('./window.js').outside.length = 0;
   check('both end, each in its own chat', (await until(`m.idle()`)) && (await get(`${reply(one)}.endsWith('ONE-END') && ${reply(two)}.endsWith('TWO-END')`)), await get(`[${reply(one)}, ${reply(two)}]`));
   check('the one that was not on screen is marked unread', await get(`m.state.chats['${one}'].unread === true && !m.state.chats['${two}'].unread`));
   const { told } = require('./notify.js');
