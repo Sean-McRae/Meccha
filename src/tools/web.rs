@@ -91,9 +91,9 @@ pub(crate) fn fetch_client() -> Result<reqwest::Client, String> {
 fn nothing_found(report: &Report) -> String {
     let tried = if report.problems.is_empty() { String::new() } else { format!(" ({})", grouped(&report.problems)) };
     if report.answered == 0 {
-        return format!("WebSearch was refused, not empty: the search engines did not answer or turned the request away, and the places with a search of their own had nothing for these words{tried}. This says nothing about the query. If most of them timed out, it is the connection: the same search again is worth it. {REACHABLE}");
+        return format!("WebSearch was refused, not empty: the search engines did not answer or turned the request away, and the places with a search of their own had nothing for these words{tried}. This says nothing about the query. If most of them timed out, it is the connection: the same search again is worth it. {PAUSED}");
     }
-    format!("WebSearch found no results{tried}. Try shorter, broader terms, or WebFetch a known source directly (official docs, docs.rs/<crate>, pypi.org/project/<name>, the project's GitHub).")
+    format!("WebSearch found no results{tried}.")
 }
 
 /// Whether the engines spoke about the query: when most of them refused or
@@ -116,13 +116,13 @@ fn grouped(problems: &[String]) -> String {
     groups.iter().map(|(state, names)| format!("{} {state}", names.join(", ")).trim_end().to_string()).collect::<Vec<_>>().join("; ")
 }
 
-/// What still works while the engines do not answer.
-const REACHABLE: &str = "What works now, without waiting: WebSearch with allowed_domains searches a place itself, in few plain words: en.wikipedia.org, commons.wikimedia.org (with pictures), the Stack Exchange site of the subject (physics.stackexchange.com, diy.stackexchange.com, gamedev.stackexchange.com, …), github.com, arxiv.org, archive.org, or any official documentation or project site by its host. WebFetch opens every address you know, and what these pages cite and link leads to the rest; the Browser opens any site there is, search pages, videos and a project's list of examples too. The engines are asked again by themselves once their pause is over, so go on with what is reachable and look things up rather than rely on memory.";
+/// Goes with every search the engines did not answer.
+const PAUSED: &str = "The engines are asked again by themselves once their pause is over.";
 
 /// The line that tells what a search without its engines stands on.
 fn without_engines(engines: &Report) -> String {
     let why = if engines.problems.is_empty() { "none is set up".to_string() } else { grouped(&engines.problems) };
-    format!("No search page or engine answered just now ({why}). These come from places with a search of their own, and from pages opened here before. {REACHABLE}")
+    format!("No search page or engine answered just now ({why}). These come from places with a search of their own, and from pages opened here before. {PAUSED}")
 }
 
 struct RecentSearch {
@@ -313,14 +313,7 @@ async fn run_places(ctx: &ToolContext, cfg: &ResearchConfig, search: &SearchQuer
             };
             (name, outcome)
         });
-        // Videos too: their site is searched in the browser.
-        let videos = async {
-            let there = SearchQuery { allowed: vec!["youtube.com".into()], ..subject.clone() };
-            if cfg.backends.is_some() || !lookup::possible() || !search.admits("https://www.youtube.com/") { lookup::Answer::default() } else { lookup::look(&there).await }
-        };
-        let (mut answers, videos) = tokio::join!(futures_util::future::join_all(ask), videos);
-        answers.extend(videos.lists.into_iter().map(|hits| ("youtube".to_string(), Outcome::Results(hits))));
-        (answers, rank::content_terms(&subject.text))
+        (futures_util::future::join_all(ask).await, rank::content_terms(&subject.text))
     };
     let health = backends::with_health(|h| h.clone());
     let pace = Pace::last_resort(places.len());
@@ -610,7 +603,7 @@ fn cut_short(input: &Value, why: &str, reports: Vec<Report>) -> ToolOutcome {
     let found = reports.into_iter().fold(Report::default(), both);
     let ranked = rank::merge_rank(&found.lists, query, &ResearchConfig::default());
     if ranked.is_empty() {
-        return ToolOutcome::err(format!("The search {why} before anything was found. This says nothing about the query: the same search again is worth it. {REACHABLE}"));
+        return ToolOutcome::err(format!("The search {why} before anything was found. This says nothing about the query: the same search again is worth it. {PAUSED}"));
     }
     let shown: Vec<Ranked> = ranked.iter().take(SEARCH_LIMIT).cloned().collect();
     let output = format_search_output(query, &shown, &found.used.join(", "), None, None, ranked.len() - shown.len());
@@ -801,8 +794,8 @@ fn header_value(response: &reqwest::Response, name: reqwest::header::HeaderName)
 
 fn status_hint(status: u16) -> &'static str {
     match status {
-        401 | 403 => "The site refused automated access, and that is its decision to make: do not ask for its pages again under another client name or with another tool. Find the same facts in another source (official docs, the project's repository, its /llms.txt), or search for the page title.",
-        404 | 410 => "The page does not exist. Check the URL, or WebSearch for the page instead of guessing URLs.",
+        401 | 403 => "The site refused automated access, and that is its decision to make: do not ask for its pages again under another client name or with another tool.",
+        404 | 410 => "The page does not exist.",
         429 => "The site is rate limiting. Use another source, or fetch this site again later.",
         500..=599 => "The server failed. Retry later or use another source.",
         _ => "Try another source for the same information.",
@@ -817,7 +810,7 @@ pub fn not_found_message(code: u16, url: &str, close: Option<String>, site: &[St
     match close.filter(|_| missing) {
         Some(close) => format!("WebFetch got HTTP {code} for {url}. A page fetched earlier this session links to {close}; that is probably the page meant."),
         None if missing && !site.is_empty() => format!(
-            "WebFetch got HTTP {code} for {url}. The page does not exist. Real links on that site with the most similar names:\n- {}\nIf none is the page meant, WebSearch for it (allowed_domains keeps to that site) instead of guessing URLs.",
+            "WebFetch got HTTP {code} for {url}. The page does not exist. Real links on that site with the most similar names:\n- {}",
             site.join("\n- ")
         ),
         None => format!("WebFetch got HTTP {code} for {url}. {}", status_hint(code)),
@@ -1437,7 +1430,7 @@ mod tests {
         let message = not_found_message(404, wrong, view.close_link(wrong), &[]);
         assert_eq!(message, format!("WebFetch got HTTP 404 for {wrong}. A page fetched earlier this session links to https://blog.example.org/2026/11/12/Release-1.100.0/; that is probably the page meant."));
         let other = "https://blog.example.org/about/team";
-        assert!(not_found_message(404, other, view.close_link(other), &[]).ends_with("WebSearch for the page instead of guessing URLs."));
+        assert!(not_found_message(404, other, view.close_link(other), &[]).ends_with("The page does not exist."));
         assert!(!not_found_message(500, wrong, view.close_link(wrong), &["https://blog.example.org/x".into()]).contains("links to"), "only for missing pages");
         let message = not_found_message(404, other, None, &["https://blog.example.org/team".into()]);
         assert!(message.contains("\n- https://blog.example.org/team\n") && message.contains("WebSearch"), "{message}");
