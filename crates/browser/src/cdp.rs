@@ -182,6 +182,7 @@ struct Subscriber {
 
 struct Pending {
     method: String,
+    session: Option<String>,
     tx: oneshot::Sender<Result<Value, CdpError>>,
 }
 
@@ -239,6 +240,24 @@ impl Inner {
         self.closed_tx.send_replace(true);
     }
 
+    /// A tab or frame is gone, and Chrome answers nothing that was asked of
+    /// it. What closes itself at a press has had the press.
+    fn left(&self, sid: &str) {
+        let asked: Vec<Pending> = {
+            let mut st = self.state.lock().unwrap();
+            let ids: Vec<u64> = st.pending.iter().filter(|(_, p)| p.session.as_deref() == Some(sid)).map(|(id, _)| *id).collect();
+            ids.iter().filter_map(|id| st.pending.remove(id)).collect()
+        };
+        for p in asked {
+            let said = if p.method.starts_with("Input.") {
+                Ok(json!({}))
+            } else {
+                Err(CdpError::Protocol { method: p.method, code: -32001, message: "Session with given id not found.".into(), data: None })
+            };
+            let _ = p.tx.send(said);
+        }
+    }
+
     fn dispatch(&self, message: Value) {
         if let Some(id) = message.get("id").and_then(Value::as_u64) {
             let pending = self.state.lock().unwrap().pending.remove(&id);
@@ -272,6 +291,11 @@ impl Inner {
                 .and_then(Value::as_str)
                 .map(str::to_string),
         };
+        if event.method == "Target.detachedFromTarget" {
+            if let Some(sid) = event.params.get("sessionId").and_then(Value::as_str) {
+                self.left(sid);
+            }
+        }
         let mut st = self.state.lock().unwrap();
         // Unbounded sends never wait; a failed send means the stream was
         // dropped, so forget that subscriber.
@@ -428,6 +452,7 @@ impl CdpClient {
                 id,
                 Pending {
                     method: method.to_string(),
+                    session: session_id.map(str::to_string),
                     tx,
                 },
             );
@@ -935,6 +960,27 @@ mod tests {
         let err = client.send("Page.navigate", json!({}), None).await.unwrap_err();
         assert!(err.is_closed());
         assert!(client.subscribe(EventFilter::any()).recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_tab_that_closes_leaves_nobody_waiting() {
+        let (client, mut fake) = pair();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                fake.next_command().await.unwrap();
+            }
+            fake.write(json!({"method": "Target.detachedFromTarget", "params": {"sessionId": "S1"}})).await;
+            fake
+        });
+        let press = client.send("Input.dispatchMouseEvent", json!({}), Some("S1"));
+        let asked = client.send("Runtime.evaluate", json!({}), Some("S1"));
+        let other = client.send_timeout("Runtime.evaluate", json!({}), Some("S2"), Duration::from_millis(300));
+        let (press, asked, other) = tokio::join!(press, asked, other);
+        assert_eq!(press.unwrap(), json!({}));
+        assert!(matches!(asked.unwrap_err(), CdpError::Protocol { message, .. } if message.contains("not found")));
+        assert!(other.unwrap_err().is_timeout());
+        server.await.unwrap();
+        assert_eq!(client.pending_count(), 0);
     }
 
     #[tokio::test]

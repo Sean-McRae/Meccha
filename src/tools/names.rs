@@ -98,6 +98,9 @@ pub const BESIDE: &[(&str, &str, &str)] = &[
     ("Computer", "screen", ""),
     ("Computer", "state", ""),
     ("Computer", "sudden", ""),
+    ("Computer", "until", ""),
+    ("Computer", "words", ""),
+    ("Computer", "keep", ""),
     // Meccha's own marks.
     ("Computer", "opened", ""),
     ("Computer", "heard", ""),

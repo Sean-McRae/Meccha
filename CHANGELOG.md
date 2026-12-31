@@ -14,6 +14,9 @@ All notable changes to Meccha, newest first.
 - **What a page opens stays behind too**: sign-in windows, new tabs and "Copy" buttons work without coming over your windows or touching your clipboard, also in tabs with separate logins. A sign-in window that closes itself leads back to the page it came from.
 - **A click on a link to a new tab is answered several times faster**, and the work goes on in the new tab however the click was aimed.
 - **Why a form was not accepted is told.** What the browser itself has against a field ("Please fill out this field") stood only in a bubble that is no part of the page.
+- **A page that draws itself anew under the hand** no longer gets a press meant for another row: just before it presses, Meccha looks whether the element is still there, and finds the same row again if not.
+- **Typing without naming a field** goes where the keyboard is, as editors that are only drawn need it.
+- **Controls in frames of another site** are found by `find` too.
 - **Lists that load while they are scrolled** are gone through in one step: `scroll` with `until` goes on until the words are there, or says that this is the end.
 - **One way to drag.** Whether a page follows the mouse or uses the browser's own drag and drop no longer has to be known beforehand.
 - **What a page asks is no longer answered by itself.** Questions such as "Delete all?" or "Leave this page?" wait for the agent, and saying OK to one that deletes, buys or sends is asked about like pressing such a button.

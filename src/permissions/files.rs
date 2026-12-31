@@ -57,6 +57,8 @@ const OF_TOOL: &[(&str, &[(&str, Names)])] = &[
             ("text", Names::Perhaps),
             ("value", Names::Perhaps),
             ("fields", Names::Perhaps),
+            // What it hears, saved.
+            ("keep", Names::Made),
         ],
     ),
     ("Generate", &[("to", Names::Made), ("input", Names::Perhaps)]),

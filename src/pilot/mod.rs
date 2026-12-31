@@ -43,7 +43,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use watch::Watch;
 
 /// Whether the page as a whole, not one field in it, listens to the
@@ -101,6 +101,8 @@ struct Tab {
     latest: Option<Arc<View>>,
     /// Every control of this document seen so far, by index.
     seen: Arc<BTreeMap<u64, Line>>,
+    /// The texts each of them stood with: its row's, its card's.
+    with: Arc<BTreeMap<u64, String>>,
     /// The file field the page wants filled.
     asks: Option<chooser::Asked>,
 }
@@ -355,6 +357,9 @@ impl Drive<'_> {
             let mut seen = if same { (*t.seen).clone() } else { BTreeMap::new() };
             seen.extend(v.controls().filter_map(|l| l.index.map(|i| (i, l.clone()))));
             t.seen = Arc::new(seen);
+            let mut with = if same { (*t.with).clone() } else { BTreeMap::new() };
+            with.extend(v.company());
+            t.with = Arc::new(with);
             if !same {
                 t.asks = None;
             }
@@ -512,7 +517,22 @@ impl Drive<'_> {
 
     /// Resolve the target, then run the action (or this layer's better
     /// version of it).
-    async fn step(&self, mut call: Call, notes: &mut Vec<String>) -> Outcome {
+    /// One step. What the page takes away before it is pressed is looked for
+    /// again as the agent meant it: nothing has been done by then.
+    async fn step(&self, call: Call, notes: &mut Vec<String>) -> Outcome {
+        const AGAIN: Duration = Duration::from_millis(2_500);
+        let (from, told) = (Instant::now(), notes.len());
+        loop {
+            let o = self.step_once(call.clone(), notes).await;
+            let left = o.body.get("error").and_then(Value::as_str).is_some_and(|e| e.contains(crate::browser::actions::builtin::click::LEFT));
+            if !left || from.elapsed() > AGAIN {
+                return o;
+            }
+            notes.truncate(told);
+        }
+    }
+
+    async fn step_once(&self, mut call: Call, notes: &mut Vec<String>) -> Outcome {
         if let Err(e) = self.aim(&mut call, notes).await {
             return Outcome::failed(e);
         }

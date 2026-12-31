@@ -148,6 +148,8 @@ struct Own {
     utf8: u32,
     user_time: u32,
     activate: u32,
+    state: u32,
+    below: u32,
 }
 
 impl Own {
@@ -164,11 +166,13 @@ impl Own {
         }
         // Behind the maker's name and the picture formats stands the screen.
         let root = u32_at(&said, 32 + padded(u16_at(&said, 16) as usize) + 8 * said.get(21).map_or(0, |n| *n as usize));
-        let mut own = Own { to, root, name: 0, utf8: 0, user_time: 0, activate: 0 };
+        let mut own = Own { to, root, name: 0, utf8: 0, user_time: 0, activate: 0, state: 0, below: 0 };
         own.name = own.atom("_NET_WM_NAME")?;
         own.utf8 = own.atom("UTF8_STRING")?;
         own.user_time = own.atom("_NET_WM_USER_TIME")?;
         own.activate = own.atom("_NET_ACTIVE_WINDOW")?;
+        own.state = own.atom("_NET_WM_STATE")?;
+        own.below = own.atom("_NET_WM_STATE_BELOW")?;
         Ok(own)
     }
 
@@ -234,11 +238,37 @@ impl Own {
         }
         const CARDINAL: u32 = 6;
         self.send(CHANGE_PROPERTY, 0, &[window, self.user_time, CARDINAL, 32, 1, 0])?;
+        // Some window managers put a new window on top even so, but for one
+        // that is to stay below; that it is until it has opened.
+        const APPEND: u8 = 2;
+        const ATOM: u32 = 4;
+        self.send(CHANGE_PROPERTY, APPEND, &[window, self.state, ATOM, 32, 1, self.below])?;
+        self.lower(window)
+    }
+
+    fn lower(&mut self, window: u32) -> Result<()> {
         const STACK: u32 = 1 << 6;
         const BELOW: u32 = 1;
         self.send(CONFIGURE_WINDOW, 0, &[window, STACK, BELOW])?;
         // Done once something is answered.
         self.settled()
+    }
+
+    /// It has opened, and is a window like the others from here on.
+    fn is_under(&mut self, window: u32) -> Result<()> {
+        for _ in 0..300 {
+            self.send(3, 0, &[window])?;
+            // How it is shown: not at all, or otherwise.
+            if self.answer()?.is_none_or(|a| a[26] != 0) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // To the window manager: take that state away.
+        const TO_IT: u32 = 1 << 19 | 1 << 20;
+        const MESSAGE: u32 = 33 | 32 << 8;
+        self.send(SEND_EVENT, 0, &[self.root, TO_IT, MESSAGE, window, self.state, 0, self.below, 0, 1, 0])?;
+        self.lower(window)
     }
 
     fn settled(&mut self) -> Result<()> {
@@ -274,6 +304,8 @@ impl Shared {
         if window < 2 || !ours {
             return None;
         }
+        // It has come, and is not brought again once they have left it.
+        self.seen().until = None;
         self.own(|own| own.title(window))
     }
 
@@ -291,8 +323,10 @@ impl Shared {
         self.front().is_some()
     }
 
-    /// A request as it goes on: as it is, changed, or blanked.
-    fn judge(&self, r: &mut [u8]) {
+    /// A request as it goes on: as it is, changed, or blanked. The window
+    /// it opens under the others, if it does.
+    fn judge(&self, r: &mut [u8]) -> Option<u32> {
+        let mut under = None;
         // A long one has its length in a word of its own.
         let at = if u16_at(r, 2) == 0 { 8 } else { 4 };
         let word = |i: usize| u32_at(r, at + 4 * i);
@@ -316,7 +350,7 @@ impl Shared {
                 };
                 if main {
                     if !self.lets() {
-                        self.own(|own| own.lay_under(window));
+                        under = self.own(|own| own.lay_under(window)).map(|()| window);
                     }
                     self.seen().open.insert(window);
                 }
@@ -347,6 +381,7 @@ impl Shared {
         if blank {
             r[0] = NO_OPERATION;
         }
+        under
     }
 
     /// One program's connection, for as long as it lasts.
@@ -412,8 +447,14 @@ impl Shared {
                     held.drain(..at);
                     at = 0;
                 }
-                self.judge(&mut held[at..at + size]);
+                let under = self.judge(&mut held[at..at + size]);
                 at += size;
+                if let Some(window) = under {
+                    send(server, &held[..at], &mut files)?;
+                    held.drain(..at);
+                    at = 0;
+                    self.own(|own| own.is_under(window));
+                }
             }
             send(server, &held[..at], &mut files)?;
             held.drain(..at);
@@ -642,7 +683,7 @@ mod tests {
     #[test]
     fn what_comes_to_the_front_is_blanked_unless_it_is_wanted() {
         let (to, _server) = UnixStream::pair().unwrap();
-        let own = Own { to, root: 1, name: 0, utf8: 0, user_time: 0, activate: 0 };
+        let own = Own { to, root: 1, name: 0, utf8: 0, user_time: 0, activate: 0, state: 0, below: 0 };
         let s = Shared { number: 0, root: 1, user_time: 70, activate: 71, own: Mutex::new(own), seen: Mutex::default(), ended: AtomicBool::new(false) };
         let request = |op: u8, words: &[u32]| {
             let mut out = vec![op, 0];

@@ -158,7 +158,11 @@ pub async fn secrets(daemon: &Daemon, who: &str, tab: &str, call: &Call, live: b
             let hides = match (&at, c.params.get("frame_id"), c.params.get("selector")) {
                 (Some(t), _, _) => d.hides(tab, t, Want::Field, live).await,
                 (None, Some(f), Some(s)) => live && secret::named(d.state, &d.inst, f, s).await,
-                _ => false,
+                // Where the keyboard is.
+                _ => match focus {
+                    Some(known) => known,
+                    None => live && secret::focused(d.state, &d.inst).await,
+                },
             };
             if hides {
                 out.push(c.params.get("text").map(as_text).unwrap_or_default());

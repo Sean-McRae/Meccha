@@ -116,6 +116,13 @@ impl Desk {
         }
     }
 
+    /// The index of the last link on the page.
+    async fn last_link(&self) -> u64 {
+        let (status, state) = crate::control::testkit::get(&self.d, "/state", None, &[]).await;
+        let link = state["dom"].as_str().and_then(|dom| dom.rsplit_once("]<a")).and_then(|(before, _)| before.rsplit('[').next()?.parse().ok());
+        link.unwrap_or_else(|| panic!("{status} {state}"))
+    }
+
     fn tabs(&self) -> Vec<String> {
         self.inst().targets().into_iter().filter(|t| t.is_page()).map(|t| t.target_id).collect()
     }
@@ -237,10 +244,7 @@ async fn nothing_the_browser_does_disturbs_the_person() {
 
     // A link that opens a new tab, as the page would see it.
     desk.ask("$('more').onclick = () => { seen.followed = 1; }, 1").await;
-    let (status, state) = crate::control::testkit::get(&desk.d, "/state", None, &[]).await;
-    // The last one on the page.
-    let link = state["dom"].as_str().and_then(|dom| dom.rsplit_once("]<a")).and_then(|(before, _)| before.rsplit('[').next()?.parse::<u64>().ok());
-    assert!(status == 200 && link.is_some(), "{state}");
+    let link = desk.last_link().await;
     let t0 = Instant::now();
     let said = desk.does("click", json!({"index": link})).await;
     println!("a click on a link to a new tab: {} ms", t0.elapsed().as_millis());
@@ -256,6 +260,7 @@ async fn nothing_the_browser_does_disturbs_the_person() {
     desk.does("switch", json!({"tab_id": crate::session::tab_id(from.target_id())})).await;
     let mut times = Vec::new();
     for _ in 0..12 {
+        let link = desk.last_link().await;
         let t0 = Instant::now();
         desk.does("click", json!({"index": link})).await;
         let new = desk.page().await;

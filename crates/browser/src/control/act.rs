@@ -747,7 +747,11 @@ async fn act_locked(state: Arc<DaemonState>, name: String, params: Value, timeou
     if state.instance().is_some_and(|inst| dialogs::pending_dialog(&state, &inst).is_some()) {
         return (200, Value::Object(out));
     }
-    let active = active_url(&state).await;
+    let mut active = active_url(&state).await;
+    if active.is_empty() {
+        // The tab may just have closed itself; the work is in the one before.
+        active = active_url(&state).await;
+    }
     if active.starts_with("http") || name == "navigate" {
         state.session.lock().unwrap().last_url = Some(active);
     } else if let Some(note) = crate::capture::shot::tab_lost_note(&state, &active) {

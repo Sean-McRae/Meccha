@@ -162,7 +162,7 @@ async fn a_download_and_the_same_file_uploaded() {
     c.go("/").await;
     for (button, name, holds) in [("Export", "report", "a,b"), ("Make", "made", "x,y")] {
         let out = c.call("click", json!({"target": button})).await;
-        let path = out.split('"').find(|s| s.contains(name) && std::path::Path::new(&s.replace("\\\\", "\\")).is_file()).unwrap_or_else(|| panic!("where the file is, is not told: {out}")).replace("\\\\", "\\");
+        let path = out.lines().find_map(|l| l.strip_prefix("downloaded ")).filter(|p| p.contains(name) && std::path::Path::new(p).is_file()).unwrap_or_else(|| panic!("where the file is, is not told: {out}"));
         let out = c.call("upload_file", json!({"target": "Import", "path": path})).await;
         assert!(out.contains(holds), "{out}");
     }

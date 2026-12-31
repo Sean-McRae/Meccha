@@ -130,14 +130,12 @@ async fn input(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult>
     }
 }
 
-/// Whether something has the keyboard, and whether that is a password field.
-const FOCUS_JS: &str = "(() => { let e = document.activeElement; while (e?.shadowRoot?.activeElement) e = e.shadowRoot.activeElement; \
-    return [!!e && e !== document.body && e !== document.documentElement, e?.type === 'password']; })()";
+/// Whether something has the keyboard.
+const FOCUS_JS: &str = "!!document.activeElement && document.activeElement !== document.body && document.activeElement !== document.documentElement";
 
 /// Index 0: no element, but whatever has the keyboard.
 async fn type_where_the_focus_is(ctx: &ActionCtx, text: &str) -> BuResult<ActionResult> {
-    let (page, _) = focused_session(ctx).await?;
-    let secret = page.evaluate(FOCUS_JS).await.is_ok_and(|v| v[1] == true);
+    let secret = crate::input::secret::focused(&ctx.state, &ctx.instance).await;
     if secret {
         crate::input::secret::typed(&ctx.state, text);
     }
@@ -148,7 +146,7 @@ async fn type_where_the_focus_is(ctx: &ActionCtx, text: &str) -> BuResult<Action
 
 /// Whether the page has given something the keyboard.
 pub async fn something_has_the_focus(page: &crate::session::Page) -> bool {
-    page.evaluate(FOCUS_JS).await.is_ok_and(|v| v[0] == true)
+    page.evaluate(FOCUS_JS).await.is_ok_and(|v| v == true)
 }
 
 /// browser-use: DefaultActionWatchdog.on_TypeTextEvent

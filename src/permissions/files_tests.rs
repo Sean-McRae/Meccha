@@ -100,6 +100,12 @@ fn a_file_that_may_not_be_read_is_not_opened_on_the_desktop() {
             assert!(!matches!(e.check("Computer", &call), Decision::Deny(_)), "{rule} {call}");
         }
     }
+    // What it hears is not saved where nothing may be written.
+    let e = engine(&cwd, PermissionMode::BypassPermissions, json!({"deny": ["Edit(private/**)"]}));
+    for (file, refused) in [("private/said.wav", true), ("said.wav", false)] {
+        let call = json!({"action": "listen", "keep": file});
+        assert_eq!(matches!(e.check("Computer", &call), Decision::Deny(_)), refused, "{call}");
+    }
     let click = json!({"action": "click", "target": "Save"});
     assert!(!matches!(e.check("Computer", &click), Decision::Deny(_)), "{click}");
 }
@@ -246,7 +252,7 @@ fn no_tool_takes_a_file_the_rules_do_not_see() {
     // by how it sounds.
     for (tool, second, first) in crate::tools::names::BESIDE {
         let same: Vec<_> = asked.iter().filter(|(t, way, ..)| t == tool && way.len() == 1 && way[0] == *first).map(|(t, _, values, actions)| (t.clone(), vec![second.to_string()], values.clone(), actions.clone())).collect();
-        if same.is_empty() && names.is_match(second) {
+        if same.is_empty() && (names.is_match(second) || files::may_name_a_file(tool, second)) {
             asked.push((tool.to_string(), vec![second.to_string()], vec![json!(file)], Vec::new()));
         }
         asked.extend(same);

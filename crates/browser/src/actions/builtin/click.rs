@@ -462,16 +462,51 @@ tokio::task_local! {
     static FORCE: bool;
 }
 
+/// Said when the page took the element away before it could be pressed.
+/// Nothing was pressed then.
+pub const LEFT: &str = "the element left the page before it was pressed; nothing was clicked";
+
+/// Where an element was found ready for a click.
+struct Place {
+    /// On the surface of its session.
+    x: f64,
+    y: f64,
+    /// The same point in the element's own document, and the element's corner.
+    own: (f64, f64),
+    corner: (f64, f64),
+    oid: String,
+}
+
+enum Still {
+    There,
+    Moved,
+    Left,
+}
+
+/// Whether a press lands on the element yet: a page may have drawn itself anew
+/// or put something in above since it was found.
+async fn still_there(s: &CdpSession, p: &Place) -> Still {
+    const JS: &str = "function (x, y, bx, by) { if (!this.isConnected) return 'left'; const r = this.getBoundingClientRect(); \
+        return (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) || Math.hypot(r.x - bx, r.y - by) < 2 ? 'there' : 'moved'; }";
+    let args = [json!(p.own.0), json!(p.own.1), json!(p.corner.0), json!(p.corner.1)];
+    match tokio::time::timeout(Duration::from_secs(2), s.call_value(&p.oid, JS, &args)).await {
+        Ok(Ok(v)) if v == "moved" => Still::Moved,
+        Ok(Ok(v)) if v == "left" => Still::Left,
+        // A page that is stopped cannot say; the press shows what stops it.
+        Ok(Ok(_)) | Err(_) => Still::There,
+        // Its document is gone with it.
+        Ok(Err(_)) => Still::Left,
+    }
+}
+
 /// Bring the element into view and wait (up to 2 s) until a click on it
 /// lands; the point to click in the coordinates of its session. When it
 /// never would, an error that says why, and nothing is clicked: a script
 /// click on a covered or disabled control does what no user of the page
 /// could, and reports a success that did not happen.
-async fn ready(s: &CdpSession, node: &EnhancedNode) -> BuResult<(f64, f64)> {
-    let oid = s
-        .resolve_node(node.backend_node_id)
-        .await?
-        .ok_or_else(|| BuError::exception("Element with given id not found"))?;
+async fn ready(s: &CdpSession, node: &EnhancedNode) -> BuResult<Place> {
+    let left = || Err(BuError::browser_ltm(LEFT.to_string(), LEFT.to_string()));
+    let Ok(Some(oid)) = s.resolve_node(node.backend_node_id).await else { return left() };
     let r = s
         .send_timeout(
             "Runtime.callFunctionOn",
@@ -489,15 +524,17 @@ async fn ready(s: &CdpSession, node: &EnhancedNode) -> BuResult<(f64, f64)> {
     let num = |k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.0);
     let text = |p: &str| v.pointer(p).and_then(Value::as_str).unwrap_or("").to_string();
     let refuse = |why: String| Err(BuError::browser_ltm(why.clone(), why));
+    let place = |x: f64, y: f64| Ok(Place { x, y, own: (num("lx"), num("ly")), corner: (num("bx"), num("by")), oid: oid.clone() });
     match text("/state").as_str() {
         "ready" if v.get("cross").is_some_and(truthy) => {
             // In a frame whose parents a script may not read: the renderer
             // knows where the element is on the session's own surface.
             let rect = crate::actions::common::element_coordinates(s, node.backend_node_id).await;
-            Ok(rect.map_or((num("lx"), num("ly")), |r| (r.x + r.width / 2.0, r.y + r.height / 2.0)))
+            let (x, y) = rect.map_or((num("lx"), num("ly")), |r| (r.x + r.width / 2.0, r.y + r.height / 2.0));
+            place(x, y)
         }
-        "ready" => Ok((num("x"), num("y"))),
-        "gone" => Err(BuError::exception("Element with given id not found")),
+        "ready" => place(num("x"), num("y")),
+        "gone" => left(),
         "disabled" => refuse("The element is disabled; not clicked. Something else on the page has to enable it first.".into()),
         "covered" => {
             let mut by = text("/by/kind");
@@ -572,13 +609,24 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
         }
     }
     let force = FORCE.try_with(|f| *f).unwrap_or(false);
-    let at = if force { None } else { Some(ready(&s, node).await?) };
-    match at {
+    let mut at = if force { None } else { Some(ready(&s, node).await?) };
+    // One that never holds still is pressed where it was last.
+    for _ in 0..4 {
+        let Some(p) = &at else {
+            cursor::approach_node(ctx, &s, backend).await;
+            break;
+        };
         // This passes between the move and the press below.
-        Some((x, y)) => cursor::approach(ctx, &s, x, y, Duration::from_secs_f64(FRAME)).await,
-        None => cursor::approach_node(ctx, &s, backend).await,
+        cursor::approach(ctx, &s, p.x, p.y, Duration::from_secs_f64(FRAME)).await;
+        s.send("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": p.x, "y": p.y})).await?;
+        sleep(FRAME).await;
+        match still_there(&s, p).await {
+            Still::There => break,
+            Still::Moved => at = Some(ready(&s, node).await?),
+            Still::Left => return Err(BuError::browser_ltm(LEFT.to_string(), LEFT.to_string())),
+        }
     }
-    let Some((cx, cy)) = at else {
+    let Some(Place { x: cx, y: cy, .. }) = at else {
         // Asked for: a click by script, which nothing on top can stop.
         return match js_click(&s, backend, "Failed to find DOM element based on backendNodeId, maybe page content changed?").await {
             Ok(()) => Ok(None),
@@ -598,8 +646,6 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
         }
     }
     let result: BuResult<Option<Map<String, Value>>> = async {
-        s.send("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": cx, "y": cy})).await?;
-        sleep(FRAME).await;
         match s
             .send_timeout(
                 "Input.dispatchMouseEvent",
