@@ -160,8 +160,15 @@ fn over(n: &Node) -> bool {
     matches!(n.role.as_str(), "menu" | "menu item" | "menu bar")
 }
 
+/// Out of view, which a browser on macOS tells of only like this: a line of
+/// one pixel at the edge past which it lies. Not said of what may hold others:
+/// those may stand beyond it.
+pub(crate) fn past(n: &Node, clip: &Rect) -> bool {
+    n.rect.meet(clip).empty() || !matches!(n.role.as_str(), "pane" | "group" | "window" | "document") && lies(&n.rect, clip) != Lies::In
+}
+
 fn seen(n: &Node, clip: &Rect) -> bool {
-    !n.away && (over(n) || n.rect.empty() || !n.rect.meet(clip).empty())
+    !n.away && (over(n) || n.rect.empty() || !past(n, clip))
 }
 
 fn seen_in<E>(n: &Node, p: &Part<E>) -> bool {
@@ -208,9 +215,10 @@ pub(crate) enum Lies {
 }
 
 pub(crate) fn lies(r: &Rect, clip: &Rect) -> Lies {
-    if r.y + r.h <= clip.y || r.y < clip.y + clip.h && r.x + r.w <= clip.x {
+    let (flat, thin) = (r.h == 1 && clip.h > 1, r.w == 1 && clip.w > 1);
+    if r.y + r.h <= clip.y || r.y < clip.y + clip.h && r.x + r.w <= clip.x || flat && r.y == clip.y || thin && r.x == clip.x {
         Lies::Before
-    } else if r.y >= clip.y + clip.h || r.x >= clip.x + clip.w {
+    } else if r.y >= clip.y + clip.h || r.x >= clip.x + clip.w || flat && r.y + 1 == clip.y + clip.h || thin && r.x + 1 == clip.x + clip.w {
         Lies::After
     } else {
         Lies::In
@@ -422,7 +430,7 @@ impl<E: Clone> Sweep<E> {
     /// Find the part of a long list that is in view, and read that.
     fn search(&mut self, ask: &mut impl Ask<El = E>, list: &[String], clip: &Rect, until: Instant) {
         // Those that were in view at the last look.
-        let had: Vec<String> = list.iter().filter(|id| self.parts.get(*id).and_then(|p| p.node.as_ref()).is_some_and(|n| !n.away && !n.rect.meet(clip).empty())).cloned().collect();
+        let had: Vec<String> = list.iter().filter(|id| self.parts.get(*id).and_then(|p| p.node.as_ref()).is_some_and(|n| !n.away && !past(n, clip))).cloned().collect();
         // Until it is known better none of them is in view.
         for id in list {
             if let Some(n) = self.parts.get_mut(id).and_then(|p| p.node.as_mut()) {
@@ -502,7 +510,7 @@ impl<E: Clone> Sweep<E> {
         for id in list {
             if let Some(p) = self.parts.get_mut(id) {
                 if let Some(n) = p.node.as_mut() {
-                    n.away |= !over(n) && !n.rect.empty() && n.rect.meet(clip).empty();
+                    n.away |= !over(n) && !n.rect.empty() && past(n, clip);
                 }
             }
         }
@@ -860,5 +868,11 @@ mod tests {
         // Side by side.
         assert_eq!(lies(&Rect::new(-50, 100, 50, 300), &clip), Lies::Before);
         assert_eq!(lies(&Rect::new(200, 100, 50, 300), &clip), Lies::After);
+        // What a browser says of rows that are scrolled out of view.
+        assert_eq!(lies(&Rect::new(20, 399, 80, 1), &clip), Lies::After);
+        assert_eq!(lies(&Rect::new(20, 100, 80, 1), &clip), Lies::Before);
+        assert_eq!(lies(&Rect::new(20, 250, 80, 1), &clip), Lies::In);
+        let at = |role: &str| Node { role: role.into(), rect: Rect::new(20, 399, 80, 1), ..Node::default() };
+        assert!(!seen(&at("button"), &clip) && seen(&at("pane"), &clip));
     }
 }

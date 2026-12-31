@@ -2734,20 +2734,37 @@ impl Hands {
         // On or off.
         if node.checked.is_some() || node.can(Can::Toggle) {
             let want = on_off(&value).ok_or_else(|| format!("{brief} is on or off: set it to true or false"))?;
-            for _ in 0..3 {
+            let word = if want { "checked" } else { "not checked" };
+            // One with three states may need two steps.
+            for turn in 0..4 {
                 let now = self.desk.node(&line.node)?.ok_or_else(|| format!("{brief} is gone"))?;
                 if now.checked == Some(want) && !now.mixed {
                     self.took(run, &line, None)?;
-                    return Ok(format!("{brief} is {}", if want { "checked" } else { "not checked" }));
+                    return Ok(format!("{brief} is {word}"));
+                }
+                if turn == 3 {
+                    break;
                 }
                 let act = if now.can(Can::Toggle) { Act::Toggle } else if now.can(Can::Select) { Act::Select } else { Act::Press };
                 if !self.tell(&line.node, &act)? {
                     let (x, y) = self.reach(run, &mut place)?;
                     self.click_at(run, x, y, Button::Left, 1, &[])?;
                 }
-                self.pause(run, 80)?;
+                // A slow program shows it only after a while. Done again before
+                // that, it would be turned back.
+                let end = Instant::now() + Duration::from_millis(2_000);
+                loop {
+                    self.pause(run, 80)?;
+                    let is = self.desk.node(&line.node)?.ok_or_else(|| format!("{brief} is gone"))?;
+                    if (is.checked, is.mixed) != (now.checked, now.mixed) {
+                        break;
+                    }
+                    if Instant::now() >= end {
+                        return Err(format!("{brief} was told to change once, and after 2 s it still does not say that it is {word}. Its program may be slow: look with state before it is done again"));
+                    }
+                }
             }
-            return Err(format!("{brief} does not stay {}", if want { "checked" } else { "unchecked" }));
+            return Err(format!("{brief} does not stay {word}"));
         }
         let got = |hands: &mut Self| -> Result<Option<String>> { Ok(hands.desk.node(&line.node)?.and_then(|n| n.value)) };
         // Whether the program holds it now, not only shows it; none where
@@ -4525,6 +4542,10 @@ mod tests {
         stop: bool,
         /// The person holds a key.
         key: bool,
+        /// A box shows only after so many ms that it was turned; and those
+        /// that are still to show it.
+        slow: u64,
+        turned: Vec<(Instant, String)>,
         /// A click handed to a window is heeded.
         heeds: bool,
         /// Nobody tells whether what was handed over got there.
@@ -4693,6 +4714,10 @@ mod tests {
                 return Ok(true);
             }
             match act {
+                Act::Toggle => {
+                    let at = Instant::now() + Duration::from_millis(s.slow);
+                    s.turned.push((at, id.into()));
+                }
                 Act::Focus => s.nodes.iter_mut().for_each(|n| n.focused = n.id == id),
                 Act::Set(t) if s.nodes.iter().any(|n| n.id == id && (n.role != "combo box" || n.can(Can::Set))) => s.nodes.iter_mut().filter(|n| n.id == id).for_each(|n| n.value = Some(t.clone())),
                 Act::Press if s.next.is_some() => s.nodes = s.next.take().unwrap_or_default(),
@@ -4962,6 +4987,18 @@ mod tests {
     }
 
     #[test]
+    fn a_box_that_is_slow_to_show_it_is_not_turned_back() {
+        for (slow, there) in [(0, true), (400, true), (60_000, false)] {
+            let (mut h, d) = desk();
+            d.0.borrow_mut().slow = slow;
+            d.0.borrow_mut().nodes.push(Node { id: "t".into(), depth: 1, role: "checkbox".into(), name: "Loud".into(), checked: Some(false), can: vec![Can::Toggle], rect: Rect::new(10, 160, 100, 20), ..Node::default() });
+            let r = call(&mut h, json!({"action": "set", "target": "Loud", "value": true}));
+            assert_eq!(d.0.borrow().acts.iter().filter(|a| *a == "t Toggle").count(), 1, "{slow}: {}", r.text);
+            assert!(r.error != there && r.text.contains(if there { "is checked" } else { "still does not say that it is checked" }), "{slow}: {}", r.text);
+        }
+    }
+
+    #[test]
     fn nothing_is_pressed_with_their_keyboard_while_they_hold_a_key() {
         let (mut h, d) = desk();
         d.0.borrow_mut().key = true;
@@ -5041,6 +5078,15 @@ mod tests {
 
     impl Fake {
         fn goes_on(&self) {
+            {
+                let mut s = self.0.borrow_mut();
+                let (now, all) = (Instant::now(), std::mem::take(&mut s.turned));
+                let (due, wait): (Vec<_>, Vec<_>) = all.into_iter().partition(|t| t.0 <= now);
+                s.turned = wait;
+                for (_, id) in due {
+                    s.nodes.iter_mut().filter(|n| n.id == id).for_each(|n| n.checked = n.checked.map(|c| !c));
+                }
+            }
             let Some((since, ms, had)) = self.0.borrow().beat else { return };
             let now = (since.elapsed().as_millis() as u64 / ms) as i32;
             if now != had {

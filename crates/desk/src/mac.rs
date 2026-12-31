@@ -320,8 +320,8 @@ const KIDS: usize = 5_000;
 /// How long one question to a program may take, and while a window is read.
 const ANSWER: f32 = 3.0;
 const QUICK: f32 = 0.5;
-/// And who is in front: up to 0.9 s were seen where nothing hung.
-const FRONT: f32 = 1.2;
+/// So long is waited to hear who is in front.
+const FRONT: Duration = Duration::from_millis(250);
 
 const ASKED: &[&str] = &[
     "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXHelp", "AXIdentifier", "AXEnabled", "AXFocused", "AXSelected", "AXExpanded", "AXPosition", "AXSize", "AXChildren", "AXPlaceholderValue", "AXTitleUIElement",
@@ -412,12 +412,11 @@ pub struct Mac {
     sweeps: HashMap<u64, (u32, Sweep<Cf>)>,
     bars: HashMap<u32, Bar>,
     kids: HashMap<String, Vec<Cf>>,
-    /// macOS took long and did not say which program is in front: when it
-    /// is asked again.
+    /// Who is in front is being asked: the program, once it is known, and who
+    /// says the rest. `None` for the window: that is still to come.
+    /// `unsaid`: that took long, and it is asked again only then.
     unsaid: Option<Instant>,
-    /// The program in front that last let itself be waited for, and when it
-    /// is asked again.
-    slow: Option<(u32, Instant)>,
+    fronts: Option<(u32, std::sync::mpsc::Receiver<(u32, Option<Option<u64>>)>)>,
     /// Programs that did not say which windows they have, and when.
     mute: HashMap<u32, Instant>,
     /// When what was handed to a window last began and ended: the system
@@ -677,7 +676,7 @@ impl Mac {
     pub fn open() -> Result<Mac> {
         patient(ANSWER);
         let names: Vec<Cf> = ASKED.iter().map(|n| Cf::string(n)).collect();
-        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), mine: Default::default(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), folds: HashMap::new(), unfolded: HashMap::new(), mute: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), hints: Vec::new(), deaf: HashSet::new(), sweeps: HashMap::new(), bars: HashMap::new(), kids: HashMap::new(), unsaid: None, slow: None, posted: Default::default(), dragged: false, woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
+        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), mine: Default::default(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), folds: HashMap::new(), unfolded: HashMap::new(), mute: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), hints: Vec::new(), deaf: HashSet::new(), sweeps: HashMap::new(), bars: HashMap::new(), kids: HashMap::new(), fronts: None, unsaid: None, posted: Default::default(), dragged: false, woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
     }
 
     /// Whether macOS lets us act; else what the person has to turn on.
@@ -1108,33 +1107,51 @@ impl Mac {
         self.shift(e, down as f64, 0.0) && (right == 0 || self.shift(e, 0.0, right as f64))
     }
 
+    /// While the program in front hangs, macOS itself waits for it. So a thread
+    /// of its own asks, one at a time, and what takes longer is not waited for:
+    /// then the uppermost window counts, or of a known program its upper one.
+    /// Waiting takes no more than a tenth of the time.
     fn front(&mut self) -> (u32, Option<u64>) {
-        let Some(all) = Cf::own(unsafe { AXUIElementCreateSystemWide() }) else { return (0, None) };
-        // While the one in front hangs, macOS itself may wait for it: the
-        // uppermost window counts, until it is asked again. That takes no
-        // more than a tenth of the time.
         if self.unsaid.is_some_and(|again| Instant::now() < again) {
             return (0, None);
         }
-        let began = Instant::now();
-        patient(FRONT);
-        let app = attribute(&all, "AXFocusedApplication");
-        patient(ANSWER);
-        self.unsaid = (app.is_none() && began.elapsed() > Duration::from_millis(400)).then(|| Instant::now() + began.elapsed() * 10);
-        let Some(app) = app else { return (0, None) };
-        let mut pid = 0;
-        unsafe { AXUIElementGetPid(app.0, &mut pid) };
-        let pid = pid as u32;
-        // One that hangs must not hold up every look at the desktop: of its
-        // windows the upper one counts, until it is asked again.
-        if self.slow.is_some_and(|(p, again)| p == pid && Instant::now() < again) {
-            return (pid, None);
+        let fresh = self.fronts.is_none();
+        let (pid, hear) = self.fronts.get_or_insert_with(|| {
+            let (say, hear) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let app = Cf::own(unsafe { AXUIElementCreateSystemWide() }).and_then(|all| attribute(&all, "AXFocusedApplication"));
+                let Some(app) = app else {
+                    let _ = say.send((0, Some(None)));
+                    return;
+                };
+                let mut pid = 0;
+                unsafe { AXUIElementGetPid(app.0, &mut pid) };
+                let _ = say.send((pid as u32, None));
+                unsafe { AXUIElementSetMessagingTimeout(app.0, 0.5) };
+                let _ = say.send((pid as u32, Some(attribute(&app, "AXFocusedWindow").as_ref().and_then(number_of))));
+            });
+            (0, hear)
+        });
+        let end = Instant::now() + if fresh { FRONT } else { Duration::ZERO };
+        loop {
+            match hear.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Ok((known, None)) => *pid = known,
+                Ok((known, Some(window))) => {
+                    self.fronts = None;
+                    if fresh {
+                        return (known, window);
+                    }
+                    // It came between two looks, and is of a while ago.
+                    self.unsaid = Some(Instant::now() + FRONT * 9);
+                    return (0, None);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return (*pid, None),
+                Err(_) => {
+                    self.fronts = None;
+                    return (0, None);
+                }
+            }
         }
-        unsafe { AXUIElementSetMessagingTimeout(app.0, 0.5) };
-        let began = Instant::now();
-        let window = attribute(&app, "AXFocusedWindow").as_ref().and_then(number_of);
-        self.slow = (window.is_none() && began.elapsed() > Duration::from_millis(400)).then(|| (pid, Instant::now() + began.elapsed() * 10));
-        (pid, window)
     }
 }
 
@@ -1404,7 +1421,7 @@ impl Desk for Mac {
             let kind = attribute(&p, "AXRole").and_then(|r| r.text()).unwrap_or_default();
             if matches!(kind.as_str(), "AXScrollArea" | "AXWindow") {
                 if let (Some(a), Some(s)) = (attribute(&p, "AXPosition").and_then(|v| v.point(1)), attribute(&p, "AXSize").and_then(|v| v.point(2))) {
-                    n.away |= rect(a, s).meet(&n.rect).empty() && !n.rect.empty();
+                    n.away |= !n.rect.empty() && crate::sweep::past(&n, &rect(a, s));
                 }
             }
             if matches!(kind.as_str(), "AXWindow" | "AXMenu" | "AXApplication") {

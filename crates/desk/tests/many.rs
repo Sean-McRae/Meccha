@@ -143,6 +143,8 @@ const DRAWN: Duration = Duration::from_millis(100);
 const SLOW: &str = "this program answers slowly";
 const WENT: &str = "changing while it was read";
 const BLANK: &str = "does not say yet what it holds";
+/// The whole answer, of a program that hangs.
+const HANGS: &str = "does not answer when it is asked for its controls";
 
 /// What the window itself says of it: the row on top, and how many are seen
 /// whole.
@@ -273,10 +275,13 @@ impl Looks {
                 raw(s);
             }
             // Old ones are not the same as missing ones.
-            if text.contains(if lacks { "may be missing here" } else { SLOW }) || went || text.contains(BLANK) {
+            if text.contains(if lacks { "may be missing here" } else { SLOW }) || went || text.contains(BLANK) || text.contains(HANGS) {
                 self.said += 1;
             } else {
                 let gone: Vec<u32> = must.iter().copied().filter(|n| !rows.iter().any(|r| r.0 == *n && r.1[0] && r.1[2])).collect();
+                if self.silent.is_empty() {
+                    println!("    it said: {}", text.chars().take(600).collect::<String>());
+                }
                 self.silent.push(format!("{told} of {} controls, not {gone:?}, on top {first}, by the window {before:?} to {after:?}, {nameless} fields without their name", must.len() * 3));
             }
         }
