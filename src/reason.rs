@@ -96,7 +96,7 @@ pub fn before(ctx: &ToolContext, name: &str, input: &Value) -> Option<TakenOut> 
     }
     let file = crate::tools::resolve(ctx, input["file_path"].as_str()?);
     let lines: Vec<String> = if name == "Write" {
-        let old = std::fs::metadata(&file).ok().filter(|m| m.len() < 1024 * 1024).and_then(|_| std::fs::read_to_string(&file).ok())?;
+        let old = crate::code::regular(&file).ok().filter(|len| *len < 1024 * 1024).and_then(|_| std::fs::read_to_string(&file).ok())?;
         gone(&old, pieces[0].1)
     } else {
         // Moved to another place within the same call, it is not gone.
@@ -151,7 +151,7 @@ fn asked_for(logs: &[PathBuf], taken: &TakenOut, until: Instant) -> Option<(Stri
         if Instant::now() > until {
             break;
         }
-        let Some(log) = std::fs::metadata(path).ok().filter(|m| m.len() < LOG).and_then(|_| std::fs::read_to_string(path).ok()) else { continue };
+        let Some(log) = crate::code::regular(path).ok().filter(|len| *len < LOG).and_then(|_| std::fs::read_to_string(path).ok()) else { continue };
         let found: Vec<&(&String, String)> = written.iter().filter(|(_, text)| log.contains(text.as_str())).collect();
         if found.is_empty() {
             continue;

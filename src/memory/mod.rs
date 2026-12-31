@@ -382,7 +382,7 @@ pub struct NoteProbe;
 
 impl crate::evidence::Probe for NoteProbe {
     fn file_sha256(&mut self, path: &str) -> Option<String> {
-        std::fs::read(path).ok().map(|bytes| content_hash(&bytes))
+        crate::code::read(path).ok().map(|bytes| content_hash(&bytes))
     }
 }
 
