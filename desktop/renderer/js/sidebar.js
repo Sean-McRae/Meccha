@@ -125,7 +125,7 @@ function makeFolder(ws) {
   );
   const group = h('div.side-group', { role: 'group' });
   const more = h('div.side-row.more-row', { role: 'treeitem', tabindex: '-1', 'aria-level': '2', dataset: { key: `more:${ws.path}` } }, h('span.side-mark'), h('span.side-title'), h('span.side-end', h('span.side-time.tnum')));
-  const empty = h('div.side-empty');
+  const empty = h('div.side-empty', 'No chats yet');
   const folder = { ws, row: { el, title, inside, mark }, group, more, empty, el: h('div.side-folder', { role: 'presentation' }, el, group), seen: {} };
   infoOf.set(el, { folder });
   infoOf.set(more, { more: folder });
@@ -162,10 +162,8 @@ function drawFolder(part, currentId, now) {
   folder.seen = { name: ws.name, open, current, mark, moreText, more };
   if (open) {
     // Nothing is said to be missing before it was looked for.
-    const none = reading.done ? 'No chats yet' : reading.error ? 'Saved chats could not be read' : '';
-    if (folder.empty.textContent !== none) folder.empty.textContent = none;
     const list = shown.map((e) => rowFor(e, currentId, now));
-    if (!entries.length) list.push(folder.empty);
+    if (!entries.length && reading.done) list.push(folder.empty);
     if (moreText) list.push(folder.more);
     arrange(folder.group, list);
   } else arrange(folder.group, []);
@@ -587,7 +585,7 @@ function status() {
   if (!appInfo.binaryFound) return { icon: 'triangle-alert', tone: 'warn', text: 'A part of Meccha is missing', say: 'A part of Meccha is missing', run: explainMissing };
   if (connection === 'none') return { icon: 'unplug', tone: 'warn', text: 'No model connected', say: 'No model connected', run: () => tryAction('settings.open', 'model') };
   if (connection === 'down') return { icon: 'wifi-off', tone: 'warn', text: 'The model is not answering', say: 'The model is not answering', run: () => tryAction('settings.open', 'model') };
-  if (reading.error) return { icon: 'triangle-alert', tone: 'warn', text: 'Chats not read. Try again', say: `The saved chats could not be read. ${reading.error}`, tip: reading.error, run: refreshSessions };
+  if (reading.error) return { icon: 'triangle-alert', tone: 'warn', text: 'Saved chats not read. Try again', say: `The saved chats could not be read. ${reading.error}`, tip: reading.error, run: refreshSessions };
   if (update.status === 'ready') return { icon: 'rotate-cw', text: 'Restart to update', say: 'The update is ready. Restart to update.', end: update.latest, run: restartToUpdate };
   if (update.status === 'installing') return { icon: 'loader-circle', spin: true, text: 'Updating Meccha' };
   if (update.status === 'downloading') return { icon: 'download', text: 'Downloading update', say: 'Downloading the update', end: update.percent == null ? '' : `${Math.round(update.percent)}%`, percent: update.percent || 0 };
