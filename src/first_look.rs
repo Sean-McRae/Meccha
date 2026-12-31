@@ -881,18 +881,22 @@ pub(crate) async fn call(ctx: &ToolContext, name: &str, mut input: Value) -> Too
     } else if ctx.state.scope.unsettled() && crate::scope::aims::may_try(name, &input) {
         return ToolOutcome::err("Not looked up: it does more than read a page.");
     }
+    let id = format!("toolu_look_{}", uuid::Uuid::new_v4().simple());
+    let tell = |event| {
+        if let Some(tx) = &ctx.event_tx {
+            let _ = tx.send(event);
+        }
+    };
+    let over = |outcome: &ToolOutcome| AgentEvent::ToolResult { tool_use_id: id.clone(), name: name.into(), output: outcome.output.clone(), is_error: outcome.is_error };
+    tell(AgentEvent::ToolStart { id: id.clone(), name: name.into(), input: input.clone() });
     #[cfg(test)]
     if let Some(answer) = tests::web(&ctx.cwd).and_then(|web| web(name, &input)) {
-        return answer.await;
-    }
-    let id = format!("toolu_look_{}", uuid::Uuid::new_v4().simple());
-    if let Some(tx) = &ctx.event_tx {
-        let _ = tx.send(AgentEvent::ToolStart { id: id.clone(), name: name.into(), input: input.clone() });
+        let outcome = answer.await;
+        tell(over(&outcome));
+        return outcome;
     }
     let outcome = crate::tools::registry::guarded_call(ctx, name, &input).await;
-    if let Some(tx) = &ctx.event_tx {
-        let _ = tx.send(AgentEvent::ToolResult { tool_use_id: id, name: name.into(), output: outcome.output.clone(), is_error: outcome.is_error });
-    }
+    tell(over(&outcome));
     if !outcome.is_error {
         ctx.state.memory.taint();
         ctx.state.security.note_untrusted(&crate::security::source_label(name, &input, ""), &outcome.output);
