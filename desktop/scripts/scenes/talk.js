@@ -52,7 +52,7 @@ module.exports = [
       await talk(js, answer);
       await wait(200);
       await js(must('it goes on', `!${text('.talk-unsaid')}`));
-      await talk(js, { type: 'deaf', why: 'speaks', message: 'I cannot tell your voice from mine here, so I listen again when I have finished. Click or press Esc to interrupt.' });
+      await talk(js, { type: 'deaf', why: 'speaks', message: 'I can\'t tell our voices apart here. Click or press Esc to interrupt.' });
       await wait(200);
       await js(must('it says that it does not listen', `${text('.talk-notice')}.includes('Esc to interrupt')`));
       await shot('4d-cannot-tell');

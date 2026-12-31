@@ -32,6 +32,9 @@ const HALT: Duration = Duration::from_millis(250);
 pub(super) const LOADS: Duration = Duration::from_secs(1);
 /// Meccha fell silent for somebody: who says nothing for so long was nobody.
 const NOBODY: Duration = Duration::from_millis(800);
+/// A key or a cough is no word: the detector has heard one so long ago at
+/// most.
+const JUST: Duration = Duration::from_millis(250);
 /// So often it may be wrong with that before it listens only when it is
 /// silent, in this conversation.
 const DOUBTS: u32 = 3;
@@ -271,6 +274,8 @@ impl<P: Parts> Engine<P> {
         // With a key held it is silent anyway.
         let mut apart = options.own.as_ref().and(options.goes_on).map(|_| Apart::new());
         let mut theirs: Option<Theirs> = None;
+        // When the detector last heard speech, counted or not.
+        let mut voice: Option<Instant> = None;
         // When something else than its own voice was played last.
         let mut other: Option<Instant> = None;
         // Half of it is thrown away, and with a key held it is one thing.
@@ -340,7 +345,7 @@ impl<P: Parts> Engine<P> {
                 }
                 // They were speaking when it began, or they begin over it.
                 let were = deaf.why().is_none() && (speaking || locked(queue).voiced >= WORD);
-                let begin = || own.doubts() < DOUBTS && apart.is_somebody(own.doubts());
+                let begin = || own.doubts() < DOUBTS && voice.is_some_and(|at| at.elapsed() < JUST) && apart.is_somebody(own.doubts());
                 // Also in the moment after its last word.
                 let sounds = own.is_heard() || deaf.why() == Some(Covered::OwnVoice);
                 if theirs.is_none() && other.is_none() && sounds && (were || begin()) {
@@ -355,7 +360,7 @@ impl<P: Parts> Engine<P> {
                         since = now.checked_sub(Duration::from_secs_f64(new.len() as f64 / RATE as f64)).unwrap_or(now);
                     }
                     out.send(Event::CutsIn(since));
-                } else if theirs.is_some() {
+                } else if theirs.is_some() || apart.is_ready() {
                     new = clean;
                 }
                 if let Some(Theirs { since, heard }) = theirs {
@@ -430,6 +435,9 @@ impl<P: Parts> Engine<P> {
             let mut speech = Vec::with_capacity(whole / FRAME);
             for frame in frames[..whole].chunks_exact_mut(FRAME) {
                 let mut probability = detector(frame);
+                if probability > super::live::SPEECH {
+                    voice = Some(Instant::now());
+                }
                 if deaf.takes(covered.is_some(), probability > super::live::SPEECH) || spoilt {
                     frame.fill(0.0);
                     probability = 0.0;

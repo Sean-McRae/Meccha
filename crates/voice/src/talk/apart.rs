@@ -587,15 +587,19 @@ mod tests {
         Hall { late: 30, fades: 100, loud: 0.0001, bends: 0.0, drifts: 0.0 },
     ];
 
+    type Detector<'a> = &'a mut dyn FnMut(&[f32]) -> f32;
+
     /// Meccha says `own` after a second of silence, and somebody else says
     /// `person`. When somebody was noticed, each a doubt as if nobody had been
     /// there, and what was heard of them the first time.
-    fn stands(hall: Hall, own: &[f32], person: &[f32]) -> (Vec<usize>, Vec<f32>) {
+    fn stands(hall: Hall, own: &[f32], person: &[f32], mut detector: Option<Detector>) -> (Vec<usize>, Vec<f32>) {
         let (voice, mut apart, mut dice) = (OwnVoice::default(), Apart::new(), Dice(3));
         let mut said = vec![0.0; RATE];
         said.extend_from_slice(own);
         let room = hall.hears(&said);
         let (mut noticed, mut heard) = (Vec::new(), Vec::new());
+        // As the engine does it: only what the detector takes for speech.
+        let (mut frames, mut spoke) = (Vec::new(), None);
         // The loudspeaker is given a tenth of a second ahead.
         let mut given = RATE;
         for end in (PART..=said.len()).step_by(PART) {
@@ -606,8 +610,18 @@ mod tests {
             }
             let sound: Vec<f32> = (end - PART..end).map(|n| room[n] + person.get(n).unwrap_or(&0.0) + 0.0002 * dice.next()).collect();
             let shaken = ((dice.next() + 1.0) * 70.0) as i64;
-            apart.hear_at(end as i64 + shaken, &sound, &voice);
-            if noticed.last().is_none_or(|last| end - last > 2 * RATE) && apart.is_somebody(voice.doubts()) {
+            let clean = apart.hear_at(end as i64 + shaken, &sound, &voice);
+            if let Some(detector) = &mut detector {
+                frames.extend(clean);
+                while frames.len() >= crate::vad::FRAME {
+                    let frame: Vec<f32> = frames.drain(..crate::vad::FRAME).collect();
+                    if detector(&frame) > crate::live::SPEECH {
+                        spoke = Some(end);
+                    }
+                }
+            }
+            let speech = detector.is_none() || spoke.is_some_and(|at| end - at < RATE / 4);
+            if noticed.last().is_none_or(|last| end - last > 2 * RATE) && speech && apart.is_somebody(voice.doubts()) {
                 voice.doubt();
                 noticed.push(end);
                 if heard.is_empty() {
@@ -618,10 +632,40 @@ mod tests {
         (noticed, heard)
     }
 
+    /// Somebody types: a click and a duller one, five times a second.
+    fn keys(seconds: usize) -> Vec<f32> {
+        let (mut dice, mut sound) = (Dice(21), vec![0.0; seconds * RATE]);
+        let mut at = RATE;
+        while at + RATE / 5 < sound.len() {
+            let strong = 0.25 + 0.1 * dice.next();
+            for (from, much, ms) in [(at, strong, 3.0), (at + RATE / 14, strong * 0.5, 6.0)] {
+                for n in 0..RATE / 25 {
+                    sound[from + n] += much * dice.next() * (-(n as f32) * 1000.0 / RATE as f32 / ms).exp();
+                }
+            }
+            at += RATE / 6 + ((dice.next() + 1.0) * RATE as f32 / 30.0) as usize;
+        }
+        sound
+    }
+
+    /// A cough, twice: a burst of noise that dies away.
+    fn cough() -> Vec<f32> {
+        let (mut dice, mut sound) = (Dice(33), Vec::new());
+        for _ in 0..2 {
+            let mut low = 0.0;
+            for n in 0..RATE / 3 {
+                low += 0.35 * (dice.next() - low);
+                let time = n as f32 / RATE as f32;
+                sound.push(0.9 * low * (time * 100.0).min(1.0) * (-time * 12.0).exp());
+            }
+        }
+        sound
+    }
+
     #[test]
     fn its_own_voice_is_nobody_else() {
         for (n, hall) in HALLS.into_iter().enumerate() {
-            let (noticed, _) = stands(hall, &speech(n as u64 + 1, 190.0, 40), &[]);
+            let (noticed, _) = stands(hall, &speech(n as u64 + 1, 190.0, 40), &[], None);
             assert!(noticed.is_empty(), "{hall:?}: at {:?}", noticed.iter().map(|at| *at as f32 / RATE as f32).collect::<Vec<_>>());
         }
     }
@@ -636,7 +680,7 @@ mod tests {
                 let from = (begins * RATE as f32) as usize;
                 let mut person = vec![0.0; from];
                 person.extend_from_slice(&words);
-                let (noticed, heard) = stands(hall, &own, &person);
+                let (noticed, heard) = stands(hall, &own, &person, None);
                 let at = *noticed.first().unwrap_or_else(|| panic!("nobody was noticed in {hall:?} at {begins} s"));
                 assert!(at > from, "{hall:?}: {} before {begins}", at as f32 / RATE as f32);
                 let late = (at - from) * 1000 / RATE;
@@ -654,9 +698,10 @@ mod tests {
     }
 
     /// The rooms of the trial, each with the loudspeaker as loud as the person
-    /// and 10 dB louder, with real voices where there are some
+    /// and 10 dB louder, and a headset, with real voices and the real detector
     /// (`.github/workflows/talk.yml`): how often nobody is taken for somebody,
-    /// and how soon somebody is noticed.
+    /// how soon somebody is noticed, loud or quiet, and what else a room has:
+    /// keys, a cough, and a second person, whom nothing tells from the first.
     #[test]
     fn a_whole_conversation_in_every_room() {
         let (Ok(answer), Ok(questions)) = (std::env::var("MECCHA_EARS_SPEECH"), std::env::var("MECCHA_TALK_SPEECH")) else { return println!("not run: no voices") };
@@ -676,40 +721,56 @@ mod tests {
             own.extend_from_slice(&answer);
             own.extend(vec![0.0; RATE * 5 / 2]);
         }
-        let mut table = String::from("| room | loudspeaker | nobody taken for somebody, at s | in s of its voice | listens only when silent | somebody noticed after ms | not within 1.5 s |\n|---|---|---|---|---|---|---|\n");
-        let (mut wrong, mut gave_up, mut took, mut never) = (0, 0, Vec::new(), 0);
-        for (hall, louder) in HALLS[..4].iter().flat_map(|hall| [(hall, 1.0), (hall, 3.16)]) {
-            let hall = Hall { loud: louder, ..*hall };
-            let (noticed, _) = stands(hall, &own, &[]);
-            let mut late = Vec::new();
-            let mut missed = 0;
-            for (n, words) in questions.iter().enumerate().take(6) {
-                // Known by then, and somewhere in the middle of it.
-                let from = RATE * (4 + n) + n * RATE / 7;
-                let mut person = vec![0.0; from];
-                person.extend_from_slice(words);
-                let (noticed, _) = stands(hall, &answer[..(from + RATE).min(answer.len())], &person);
-                match noticed.iter().find(|at| **at > from && **at < from + RATE * 3 / 2) {
-                    Some(at) => late.push((at - from) * 1000 / RATE),
-                    None => missed += 1,
-                }
-            }
-            late.sort_unstable();
+        let engine = crate::Voice::new();
+        let stands = |hall: Hall, own: &[f32], person: &[f32]| {
+            let Ok(crate::Scribe { mut detector, .. }) = engine.scribe(None) else { panic!("whole_way.rs has fetched the detector") };
+            stands(hall, own, person, Some(&mut *detector)).0
+        };
+        let mut table = String::from(
+            "| room | loudspeaker | nobody taken for somebody, at s | listens only when silent | somebody noticed after ms | not in 1.5 s | who is 12 dB quieter | not in 1.5 s | silent for keys, in 15 s | for a cough, of 3 | a second person noticed after ms |\n|---|---|---|---|---|---|---|---|---|---|---|\n",
+        );
+        let (mut wrong, mut gave_up, mut all) = (0, 0, Vec::new());
+        let halls = HALLS[..4].iter().flat_map(|hall| [(*hall, 1.0), (*hall, 3.16)]).chain([(HALLS[4], HALLS[4].loud)]);
+        for (hall, louder) in halls {
+            let hall = Hall { loud: louder, ..hall };
+            // Known by then, and somewhere in the middle of it.
+            let from = |n: usize| RATE * (4 + n) + n * RATE / 7;
+            let after = |n: usize, person: &[f32]| {
+                let mut there = vec![0.0; from(n)];
+                there.extend_from_slice(person);
+                let noticed = stands(hall, &answer[..(from(n) + RATE).min(answer.len())], &there);
+                noticed.into_iter().find(|at| *at > from(n) && *at < from(n) + RATE * 3 / 2).map(|at| (at - from(n)) * 1000 / RATE)
+            };
+            let often = |much: f32, count: usize| {
+                let quiet = |words: &Vec<f32>| words.iter().map(|s| s * much).collect::<Vec<f32>>();
+                let mut late: Vec<usize> = questions.iter().enumerate().take(count).filter_map(|(n, words)| after(n, &quiet(words))).collect();
+                late.sort_unstable();
+                (count - late.len(), late)
+            };
+            let noticed = stands(hall, &own, &[]);
             let given_up = noticed.len() >= 3;
+            let ((missed, late), (quiet_missed, quiet)) = (often(1.0, 6), often(0.25, 6));
+            let typed = stands(hall, &answer[..(15 * RATE).min(answer.len())], &keys(15)).len();
+            let coughed = (0..3).filter(|n| after(*n, &cough()).is_some()).count();
+            let second = after(2, &questions.concat().iter().map(|s| s * 0.4).collect::<Vec<f32>>());
             let at: Vec<String> = noticed.iter().map(|at| format!("{:.1}", *at as f32 / RATE as f32 - 1.0)).collect();
-            table += &format!("| {} ms, fades in {} ms | {} | {} | {} | {} | {late:?} | {missed} |\n", hall.late, hall.fades, if louder > 1.0 { "10 dB louder" } else { "as loud" }, at.join(" "), 4 * answer.len() / RATE, if given_up { "yes" } else { "no" });
+            let row = format!(
+                "| {} ms, fades in {} ms | {} | {} | {} | {late:?} | {missed} of 6 | {quiet:?} | {quiet_missed} of 6 | {typed} | {coughed} | {} |\n",
+                hall.late, hall.fades, if louder > 1.0 { "10 dB louder" } else if louder < 0.1 { "a headset" } else { "as loud" }, at.join(" "), if given_up { "yes" } else { "no" }, second.map_or("no".into(), |ms| ms.to_string())
+            );
+            print!("{row}");
+            table += &row;
             wrong += noticed.len();
             gave_up += usize::from(given_up);
-            never += missed;
-            took.extend(late);
+            all.extend(late);
         }
-        took.sort_unstable();
-        table += &format!("\nNobody taken for somebody {wrong} times; given up in {gave_up} of 8. Somebody noticed after {} ms, at worst {} ms, {never} times not within 1.5 s.\n", took[took.len() / 2], took[took.len() - 1]);
+        all.sort_unstable();
+        table += &format!("\nNobody taken for somebody {wrong} times in 9 times {} s of its voice; given up in {gave_up} of 9. Somebody noticed after {} ms, at worst {} ms.\n", 4 * answer.len() / RATE, all[all.len() / 2], all[all.len() - 1]);
         println!("{table}");
         if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
             use std::io::Write as _;
             let mut file = std::fs::OpenOptions::new().append(true).create(true).open(summary).unwrap();
-            writeln!(file, "### Its own voice in eight rooms, {}\n\n{table}", std::env::consts::OS).unwrap();
+            writeln!(file, "### Its own voice in every room, {}\n\n{table}", std::env::consts::OS).unwrap();
         }
         assert!(gave_up == 0, "{table}");
     }
@@ -720,7 +781,7 @@ mod tests {
         let own = speech(5, 190.0, 10);
         let began = Instant::now();
         let hall = Hall { fades: 20, ..HALLS[1] };
-        stands(hall, &own, &[]);
+        stands(hall, &own, &[], None);
         println!("ten seconds took {:?}", began.elapsed());
         assert!(began.elapsed().as_secs_f32() < 5.0, "{:?}", began.elapsed());
     }

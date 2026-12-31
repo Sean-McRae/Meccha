@@ -17,6 +17,39 @@ function play(file) {
   return new Promise((resolve) => child.once('exit', resolve).once('error', resolve));
 }
 
+/** Reading aloud: paused in a sentence it keeps its place, and says the rest of it, not all of it again. */
+async function readsAloud({ js, check, wait, numbers }) {
+  const read = (expr) => js(`import('./js/aloud.js').then((m) => { const { aloud } = m; return ${expr}; })`).catch(() => null);
+  const holds = async (expr, ms) => {
+    for (const end = Date.now() + ms; Date.now() < end; await wait(20)) if (await read(expr)) return Date.now();
+    return 0;
+  };
+  const begin = async () => {
+    await js(`import('./js/actions.js').then((m) => m.runAction('aloud.read')); 1`);
+    const from = await holds('aloud.at === 0', 15000);
+    await js(`import('./js/aloud.js').then(({ aloud }) => { aloud.sentences = aloud.sentences.slice(0, 1); }); 1`);
+    return from;
+  };
+  const marked = `!!CSS.highlights.get('aloud') && [...CSS.highlights.get('aloud')].join('|')`;
+  if (!(await js('speechSynthesis.getVoices().filter((v) => v.localService).length'))) return;
+  let from = await begin();
+  check('it reads the last reply aloud', from > 0, await read('aloud'));
+  numbers.aloudSentenceMs = (await holds('!aloud.on || aloud.at === 1', 30000)) - from;
+  await read('m.stopReading()');
+  await wait(500);
+  from = await begin();
+  await wait(numbers.aloudSentenceMs * 0.6);
+  const before = await js(marked);
+  await read('m.pauseReading()');
+  await wait(1500);
+  check('paused, the sentence stays marked', !!before && (await js(marked)) === before && (await read('aloud.paused && aloud.at === 0')), before);
+  const paused = Date.now();
+  await read('m.pauseReading()');
+  numbers.aloudRestMs = (await holds('!aloud.on || aloud.at === 1', 30000)) - paused;
+  check('and it goes on from there', numbers.aloudRestMs > 0 && numbers.aloudRestMs < numbers.aloudSentenceMs * 0.8, numbers);
+  await read('m.stopReading()');
+}
+
 async function voice({ js, call, get, until, shot, check, wait, project, numbers }) {
   const speech = process.env.MECCHA_TALK_SPEECH;
   if (process.env.GITHUB_ACTIONS !== 'true' || !process.env.MECCHA_VOICE_TEST || !speech) {
@@ -80,6 +113,7 @@ async function voice({ js, call, get, until, shot, check, wait, project, numbers
   check('and then it listens again', await holds('!talk.deaf && talk.state === "listening"', 20000), await talk('talk'));
   await call('runAction', 'talk.end');
   check('it ends, and the microphone with it', await holds('!talk.on'), await talk('talk'));
+  await readsAloud({ js, check, wait, numbers });
   check('its own voice never became a message', (await get(`chat.messages.filter((x) => x.role === 'user').length`)) === 5, await get(`chat.messages.filter((x) => x.role === 'user').map((x) => x.text)`));
 }
 

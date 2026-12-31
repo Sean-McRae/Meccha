@@ -376,7 +376,7 @@ impl Talk<'_> {
             }
         }
         let mut say = match why {
-            Some(Covered::OwnVoice) => "I cannot tell your voice from mine here, so I listen again when I have finished. Click or press Esc to interrupt.".to_string(),
+            Some(Covered::OwnVoice) => "I can't tell our voices apart here. Click or press Esc to interrupt.".to_string(),
             Some(Covered::Loudspeaker) => "This computer is playing something. I listen again when it is silent.".to_string(),
             None => String::new(),
         };
