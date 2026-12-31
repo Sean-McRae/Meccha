@@ -2191,6 +2191,9 @@ pub fn main() {
     crate::tools::sandbox::maybe_run_helper();
     #[cfg(windows)]
     meccha_sys::proc::run_helper();
+    // The hands on this desktop of a Meccha inside WSL.
+    #[cfg(windows)]
+    crate::tools::computer::maybe_run_helper();
     meccha_sys::term::prepare_output();
     crate::pace::mark("program");
     // Before any project settings change this process's environment.

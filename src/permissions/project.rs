@@ -48,6 +48,7 @@ impl PermissionEngine {
         for grant in grants {
             match grant {
                 SessionGrant::BashPrefixes(prefixes) => all.extend(prefixes.into_iter().map(SessionGrant::BashPrefix)),
+                SessionGrant::Programs(programs) => all.extend(programs.into_iter().map(|p| SessionGrant::Programs(vec![p]))),
                 grant => all.push(grant),
             }
         }
