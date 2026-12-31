@@ -2,6 +2,7 @@ import { state, shortPath } from '../state.js';
 import { h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { segmented, notice, waiting, details, errorText } from './kit.js';
+import { pluginParts, hookParts } from './plugins.js';
 
 const KINDS = {
   skills: {
@@ -25,6 +26,16 @@ const KINDS = {
     empty: ['No connectors yet', 'Choose “Edit configuration” and add an MCP server. Its tools then appear here.'],
     find: 'Find a connector',
   },
+  plugins: {
+    label: 'Plugins',
+    parts: pluginParts,
+    lead: 'What others made for Meccha: skills, tools for a program, kinds of helpers. Nothing is installed without your yes.',
+  },
+  hooks: {
+    label: 'Hooks',
+    parts: hookParts,
+    lead: 'Commands of your own that run by themselves at set moments. Those of a folder run only once you trust it.',
+  },
 };
 const STATES = {
   connected: { icon: 'circle-check', tone: 'ok' },
@@ -42,11 +53,14 @@ export default {
   entries: [
     { id: 'skills', label: 'Skills', words: 'playbook command slash' },
     { id: 'agents', label: 'Helpers', words: 'agents subagent' },
-    { id: 'connectors', label: 'Connectors', words: 'mcp server tools integration plugin' },
+    { id: 'connectors', label: 'Connectors', words: 'mcp server tools integration' },
+    { id: 'plugins', label: 'Plugins', words: 'install add extension market marketplace update remove find' },
+    { id: 'hooks', label: 'Hooks', words: 'own commands events automation run' },
   ],
   build(ctx) {
     if (KINDS[ctx.setting]) kind = ctx.setting;
     let answers = {};
+    let parts = {}; // plugins and hooks draw themselves
     let round = 0;
     const lead = h('p.set-lead');
     const list = h('div.cap-list');
@@ -54,7 +68,7 @@ export default {
     const searchBox = h('div.search-box', icon('search', 14), search);
     const problem = h('div.form-error', { role: 'alert' });
     const edit = h('button.btn.sm', { type: 'button', onclick: () => openConfig() }, icon('file-pen', 14), 'Edit configuration');
-    const again = h('button.icon-btn.sm', { type: 'button', 'data-tip': 'Read again', onclick: () => { delete answers[kind]; show(); } }, icon('refresh-cw', 14));
+    const again = h('button.icon-btn.sm', { type: 'button', 'data-tip': 'Read again', onclick: () => { delete answers[kind]; delete parts[kind]; show(); } }, icon('refresh-cw', 14));
     const tabs = segmented({ label: 'Kind', value: kind, options: Object.entries(KINDS).map(([value, k]) => ({ value, label: k.label })), onchange: (value) => { kind = value; search.value = ''; show(); } });
 
     async function openConfig() {
@@ -116,6 +130,15 @@ export default {
       drawHead();
       const wanted = kind;
       const mine = (round += 1);
+      if (KINDS[wanted].parts) {
+        searchBox.classList.add('hidden');
+        if (!parts[wanted]) {
+          parts[wanted] = KINDS[wanted].parts(ctx);
+          parts[wanted].read();
+        }
+        clear(list).append(...parts[wanted].nodes);
+        return;
+      }
       if (!answers[wanted]) {
         searchBox.classList.add('hidden');
         clear(list).append(waiting(wanted === 'connectors' ? 'Connecting to each of them' : `Reading the ${KINDS[wanted].label.toLowerCase()}`));
@@ -133,7 +156,7 @@ export default {
 
     const folder = h('span.selectable');
     const drawFolder = () => { folder.textContent = shortPath(state.activeWorkspace); };
-    ctx.on('workspace', () => { answers = {}; drawFolder(); show(); });
+    ctx.on('workspace', () => { answers = {}; parts = {}; drawFolder(); show(); });
     drawFolder();
     show();
     return [

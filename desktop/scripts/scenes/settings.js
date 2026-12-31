@@ -2,7 +2,7 @@
 
 const { base, sessions } = require('./fixtures.js');
 
-const PAGES = ['general', 'appearance', 'model', 'permissions', 'voice', 'capabilities', 'keyboard', 'about'];
+const PAGES = ['general', 'appearance', 'model', 'permissions', 'work', 'computer', 'memory', 'capabilities', 'security', 'voice', 'keyboard', 'checkup', 'about'];
 const SMALL = { '900': '900x700', '720': '720x520' };
 
 const open = (page) => `window.__meccha.runAction('settings.open', ${JSON.stringify(page)}); 1`;
@@ -21,6 +21,9 @@ const settings = (name, page, extra = {}) => ({
 const bottom = `document.querySelector('.settings-scroll').scrollTop = 1e5; 1`;
 const press = (words) => `(() => { const b = [...document.querySelectorAll('dialog[open] button')].find((b) => b.offsetParent && b.textContent.trim() === ${JSON.stringify(words)}); if (!b) throw new Error('no button ' + ${JSON.stringify(words)}); b.click(); return 1; })()`;
 
+const more = (name) => `(() => { const b = [...document.querySelectorAll('.known .icon-btn')].find((b) => b.getAttribute('aria-label').includes(${JSON.stringify(name)})); if (!b) throw new Error('no row ' + ${JSON.stringify(name)}); b.click(); return 1; })()`;
+const item = (words) => `(() => { const b = [...document.querySelectorAll('.menu [role^="menuitem"]')].find((b) => b.textContent.trim() === ${JSON.stringify(words)}); if (!b) throw new Error('no entry ' + ${JSON.stringify(words)}); b.click(); return 1; })()`;
+
 const answers = {
   none: { providerGet: { ok: true, configured: false, protocol: 'anthropic', baseUrl: 'https://api.anthropic.com', model: 'default', hasKey: false, keyEnv: null } },
   pasted: { providerGet: { ok: true, configured: true, protocol: 'openai', baseUrl: 'https://models.example.com/v1', model: 'sonata-large', smallModel: null, auth: 'bearer', hasKey: true, keyEnv: null } },
@@ -32,6 +35,110 @@ const release = { current: '0.23.0', latest: '0.24.0', updateAvailable: true, ve
 module.exports = [
   ...PAGES.map((page) => settings(page, page, { async act({ js, wait, shot }) { await shot(); if (await js(`document.querySelector('.settings-scroll').scrollHeight > document.querySelector('.settings-scroll').clientHeight + 40`)) { await js(bottom); await wait(80); await shot('end'); } } })),
   ...Object.entries(SMALL).flatMap(([name, size]) => PAGES.map((page) => settings(`${name}-${page}`, page, { size }))),
+
+  // ── What the program knows and does ──
+  settings('memory-row', 'memory', { async act({ js, wait, shot, key }) {
+    await js(more('Run the date tests'));
+    await wait(150);
+    await shot('menu');
+    await js(item('Change'));
+    await wait(250);
+    await shot('change');
+    await key('Escape');
+    await wait(150);
+    await js(more('Run the date tests'));
+    await js(item('Forget'));
+    await wait(500);
+    await shot('forgot');
+    await js(press('Read'));
+    await wait(400);
+    await shot('read');
+  } }),
+  settings('memory-search', 'memory', { async act({ js, wait, shot, type, key }) {
+    await js(`document.querySelector('.known-search input').focus(); 1`);
+    await type('dates');
+    await key('Return');
+    await wait(300);
+    await shot();
+  } }),
+  settings('memory-folds', 'memory', { fields: { activeChat: { 'C:\\code\\atlas': 'c1' } }, async act({ js, wait, shot }) {
+    await js(`document.querySelectorAll('.fold').forEach((f) => { f.open = true; }); 1`);
+    await wait(500);
+    await js(`document.querySelector('.fold').scrollIntoView({ block: 'start' }); 1`);
+    await shot();
+    await js(bottom);
+    await shot('end');
+  } }),
+  settings('memory-empty', 'memory', { commands: { '/memory': { markdown: 'Nothing is remembered yet.', data: { kind: 'memory', items: [] } } } }),
+  settings('memory-many', 'memory', { commands: { '/memory': { markdown: '', data: { kind: 'memory', items: Array.from({ length: 60 }, (_, i) => ({ id: `m${i}`, section: i < 40 ? 'Noted while working' : 'What worked', text: i % 7 ? `Note ${i + 1} about the importer` : 'A long note that goes on and on because whoever wrote it wanted to be sure that nothing about the importer, its dates, its files and its owners was ever left out', about: 'yesterday', actions: [{ label: 'Read', line: `/memory read m${i}` }] })) } } } }),
+  settings('memory-nomodel', 'memory', { answers: { liveCommand: { error: 'No model is connected yet. Connect one.', failure: { title: 'No model is connected yet', detail: 'Meccha needs a model.', action: 'settings.open' } } } }),
+  settings('memory-crash', 'memory', { commands: { '/memory': { markdown: '✗ **The memory folder cannot be read** · access denied', ok: false } } }),
+  settings('work-speed', 'work', { async act({ js, wait, shot }) {
+    await js(`document.querySelector('.fold').open = true; 1`);
+    await wait(400);
+    await js(press('Measure'));
+    await wait(1200);
+    await js(bottom);
+    await shot();
+  } }),
+  settings('computer-turns', 'computer', { async act({ js, wait, shot }) {
+    await js(`[...document.querySelectorAll('.choice input')].find((i) => i.value === 'when I am idle').click(); 1`);
+    await js(`document.querySelector('.segmented [aria-checked="false"]').click(); 1`);
+    await wait(400);
+    await shot();
+  } }),
+  settings('computer-old', 'computer', { commands: { '/config': { markdown: '', data: { kind: 'config', settings: [] } } } }),
+  settings('work-old', 'work', { commands: { '/config': { markdown: 'This version of the Meccha program can do this only in a terminal. Update it to have it here.', ok: false } } }),
+  settings('plugins', 'capabilities', { async act({ js, wait, shot, type, key }) {
+    await js(press('Plugins'));
+    await wait(400);
+    await shot();
+    await js(`document.querySelector('.with-act input').focus(); 1`);
+    await type('maps');
+    await key('Return');
+    await wait(400);
+    await shot('found');
+    await js(press('Install'));
+    await wait(300);
+    await shot('sure');
+    await js(press('Cancel'));
+    await js(`document.querySelector('.fold').open = true; 1`);
+    await wait(300);
+    await js(bottom);
+    await shot('markets');
+  } }),
+  settings('plugins-asks', 'capabilities', {
+    commands: { '/plugins add': { markdown: '✓ **Installed map-maker** · 1 skill, 1 tool server', ask: { kind: 'question', title: 'map-maker starts programs on this computer by itself', text: 'node C:\\Users\\Robin\\map-maker\\server.js', questions: [{ header: 'Plugin', question: 'Install it?', other: false, options: [{ label: 'Install', description: 'It may start these.' }, { label: 'Leave it', description: 'Nothing is installed.' }] }] } } },
+    async act({ js, wait, shot }) {
+      await js(press('Plugins'));
+      await wait(300);
+      await js(press('Find'));
+      await wait(300);
+      await js(press('Install'));
+      await wait(250);
+      await js(`[...document.querySelectorAll('dialog:last-of-type .btn.primary')].pop().click(); 1`);
+      await wait(400);
+      await shot();
+      await js(`[...document.querySelectorAll('.q-choice')][0].click(); 1`);
+      await wait(600);
+      await shot('done');
+    },
+  }),
+  settings('hooks', 'capabilities', { async act({ js, wait, shot }) { await js(press('Hooks')); await wait(350); await shot(); } }),
+  settings('security-restricted', 'security', {
+    trust: 'restricted',
+    commands: { '/security trust': { markdown: '✓ **Trusted this folder** · its own setup loads from the next session', ask: { kind: 'question', title: 'Trust this folder?', text: 'It brings its own setup, which can act without asking you:\n\nruns npm test at the end of every turn\nstarts the tool server issues', questions: [{ header: '', question: '', other: false, options: [{ label: 'Open without it', description: 'Nothing above takes effect' }, { label: 'Trust it', description: 'Asks again when these files change' }] }] } } },
+    async act({ js, wait, shot }) {
+      await shot();
+      await js(press('See what it brings'));
+      await wait(350);
+      await shot('ask');
+    },
+  }),
+  settings('security-forget', 'security', { async act({ js, wait, shot }) { await js(press('Delete all sign-ins')); await wait(300); await shot(); } }),
+  settings('security-changed', 'security', { answers: { auditLog: { ok: true, whole: false, problem: 'line 212 of 2026-03.jsonl does not follow from the one before', events: [] }, folderTrusted: { ok: true, folders: [] } }, async act({ js, wait, shot }) { await js(bottom); await wait(80); await shot(); } }),
+  settings('checkup-bad', 'checkup', { answers: { checkUp: { ok: true, well: false, version: '0.23.0', server: { ok: false, address: 'http://127.0.0.1:8080/v1', models: 0, error: 'network error: error sending request for url (http://127.0.0.1:8080/v1/models): Connection refused (os error 10061)' }, model: { name: 'etude-code-32b', listed: true }, chat: { ok: null }, tools: { ok: false }, connectors: { ok: true, count: 0, servers: [] }, counts: { skills: 3, helpers: 10, commands: 0, instructions: 0 }, warnings: ['Restricted folder: its hooks and skills are ignored until you trust it · meccha trust'] } } }),
+  settings('voice-language', 'voice', { async act({ js, wait, shot }) { await js(press('Choose')); await wait(400); await shot(); } }),
 
   settings('search', 'general', { async act({ js, shot, type, key, wait }) {
     await js(`document.querySelector('.settings-side input').focus(); 1`);

@@ -1,7 +1,7 @@
 // The message box. One element for the home screen and for a chat: it keeps a
 // draft for each of them, and everything that can go with a message.
 import * as engine from './chat/engine.js';
-import { state, currentChat, prefs, baseName } from './state.js';
+import { state, currentChat, prefs, setPref, baseName } from './state.js';
 import { on } from './bus.js';
 import { action, runAction } from './actions.js';
 import { $, h } from './ui/dom.js';
@@ -15,12 +15,14 @@ import { createFiles, installDrop } from './composer/files.js';
 import { createMention } from './composer/mention.js';
 import { createAsks } from './composer/ask-view.js';
 import { createControlLine } from './composer/control-line.js';
-import { knownCommands, loadCommands } from './composer/commands.js';
+import { controlOf } from './activity.js';
+import { countUse, knownCommands, loadCommands } from './composer/commands.js';
 import { installHelp } from './composer/help.js';
 import { lineKind, lineWords, placeOf } from './composer/lines.js';
 import { createQueue } from './composer/queue.js';
-import { filesGiven, missingMarks, withMarks, withoutMarks } from './composer/words.js';
-import { modeChip, modelChip } from './composer/pickers.js';
+import { filesGiven, isLongPaste, missingMarks, withMarks, withoutMarks, withPastes } from './composer/words.js';
+import { modeChip, modelChip, nextMode } from './composer/pickers.js';
+import { openEarlier } from './composer/earlier.js';
 import { createListening, createMic, createVoiceCard } from './composer/voice-view.js';
 
 let key = ''; // the draft on screen
@@ -140,7 +142,8 @@ async function submit(when = 'now') {
   const text = withoutMarks(input.value);
   const line = lineNow();
   const place = placeOf(line);
-  const attachments = files.list().map(({ path, name, kind }) => ({ path, name, kind }));
+  const attachments = files.list().filter((f) => f.path).map(({ path, name, kind }) => ({ path, name, kind }));
+  const whole = withPastes(text, files.list());
   const box = $('composer').querySelector('.composer-box');
   const from = currentChat() ? null : box.getBoundingClientRect();
   input.value = '';
@@ -148,13 +151,14 @@ async function submit(when = 'now') {
   asWritten = false;
   writeDraft(key, { text: '', files: [] });
   redraw();
-  if (place && place.action) {
-    runAction(place.action, ...(place.arg ? [place.arg] : []));
+  if (line.kind === 'message' && replying()) setPref('hintsSeen', { ...prefs().hintsSeen, steer: ((prefs().hintsSeen || {}).steer || 0) + 1 });
+  if (line.kind === 'command' && line.command) countUse(line.name);
+  if (place) {
+    runAction(place.action, ...place.args);
     return;
   }
-  if (place) engine.command(place.line);
-  else if (line.kind === 'lesson') engine.command(text.trim());
-  else engine.send(text, { attachments, when, plain: line.kind === 'message' || line.known === false });
+  if (line.kind === 'lesson') engine.command(text.trim());
+  else engine.send(whole, { attachments, when, plain: line.kind === 'message' || line.known === false });
   if (from) glide(box, from);
   focusComposer();
 }
@@ -213,7 +217,7 @@ function hintText() {
   const full = hasContent();
   const sendKeys = keyParts(prefs().sendKey).join(IS_MAC ? '' : '+');
   if (voice.tone === 'info' && full) return `${voice.text}. ${sendKeys} sends.`;
-  if (full && replying() && lineNow().kind === 'message') return `Goes into the running work. ${keyParts('alt+enter').join(IS_MAC ? '' : '+')} sends it after this.`;
+  if (full && replying() && lineNow().kind === 'message' && ((prefs().hintsSeen || {}).steer || 0) < 4) return `Goes into the running work. ${keyParts('alt+enter').join(IS_MAC ? '' : '+')} sends it after this.`;
   if (input.value.trim() && prefs().sendKey === 'mod+enter') return `${sendKeys} sends`;
   return '';
 }
@@ -262,6 +266,7 @@ export function installComposer() {
   });
   files = createFiles({
     say,
+    intoMessage: (text) => (focusComposer(), replaceText(input.selectionStart, input.selectionEnd, text)),
     changed: () => {
       writeDraft(key, { files: files.list() });
       redraw();
@@ -355,6 +360,11 @@ export function installComposer() {
       ev.stopPropagation();
       return;
     }
+    if (ev.key === 'Tab' && ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+      ev.preventDefault();
+      nextMode();
+      return;
+    }
     if (ev.key === 'Escape' && runningHere()) {
       ev.preventDefault();
       stop();
@@ -381,6 +391,13 @@ export function installComposer() {
   );
   document.addEventListener('keydown', (ev) => {
     if (ev.defaultPrevented || ev.isComposing || menuIsOpen() || document.querySelector('dialog[open]')) return;
+    // While it works on this computer, Esc anywhere in this window ends it.
+    // Only what lies open above the page, or a field that is typed in, closes first.
+    if (ev.key === 'Escape' && controlOf(currentChat()) && !document.documentElement.hasAttribute('data-sidebar-over') && !(ev.target instanceof Element && ev.target.closest('input, textarea'))) {
+      ev.preventDefault();
+      stop();
+      return;
+    }
     const free = document.activeElement === document.body;
     if (voice.active || voice.busy) {
       if (!voice.active || ev.key !== 'Enter' || ev.shiftKey || document.activeElement.tagName === 'BUTTON') return;
@@ -400,6 +417,10 @@ export function installComposer() {
   });
 
   // ── Files ──
+  // Shift with the keys for pasting puts a long text into the line itself.
+  let pasteAsIs = false;
+  document.addEventListener('keydown', (ev) => (pasteAsIs = ev.shiftKey), true);
+  document.addEventListener('pointerdown', () => (pasteAsIs = false), true);
   document.addEventListener('paste', (ev) => {
     if (voice.active || document.querySelector('dialog[open]')) return;
     const target = ev.target instanceof Element ? ev.target : null;
@@ -416,7 +437,11 @@ export function installComposer() {
     });
     // A table from a spreadsheet comes as text and as a picture of itself:
     // the text is what was meant.
-    if (data.files.length && (real || !text.trim())) {
+    if (!data.files.length && isLongPaste(text) && !pasteAsIs) {
+      ev.preventDefault();
+      files.addText(text);
+      focusComposer();
+    } else if (data.files.length && (real || !text.trim())) {
       ev.preventDefault();
       files.addTransfer(data);
       focusComposer();
@@ -491,6 +516,7 @@ export function installComposer() {
       focusComposer();
     },
   });
+  action({ id: 'composer.earlier', title: 'Search what you wrote before', group: 'Chat', icon: 'history', keys: 'mod+r', when: () => !voice.active, run: () => openEarlier(box, (text) => fillComposer(text)) });
   action({ id: 'composer.voice', title: 'Speak a message', group: 'Chat', icon: 'mic', keys: 'mod+shift+m', run: () => startVoice() });
   action({ id: 'mode.pick', title: 'Choose what Meccha may do', group: 'Chat', icon: 'hand', when: () => !voice.active, run: () => mode.open() });
   action({ id: 'model.pick', title: 'Choose the model', group: 'Chat', icon: 'cpu', when: () => !voice.active, run: () => model.open() });

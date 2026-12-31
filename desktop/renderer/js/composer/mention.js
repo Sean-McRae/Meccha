@@ -5,8 +5,8 @@ import { state, currentChat } from '../state.js';
 import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { isRtl, kindOf, mentionAt, mentionText, nameOf, wantsMark } from './words.js';
-import { commandAt, findCommands } from './lines.js';
-import { loadCommands } from './commands.js';
+import { commandAt, findCommands, oftenUsed } from './lines.js';
+import { loadCommands, usedCommands } from './commands.js';
 
 const ICONS = { image: 'image', folder: 'folder', file: 'file' };
 const folderNow = () => (currentChat() || {}).workspace || state.activeWorkspace;
@@ -39,10 +39,9 @@ const COMMANDS = {
   wide: true,
   async load(query) {
     const res = await loadCommands(folderNow());
-    return { ...res, items: findCommands(res.list, query) };
+    return { ...res, items: query ? findCommands(res.list, query) : oftenUsed(res.list, usedCommands()), more: query ? 0 : res.list.length };
   },
-  group: ({ command, sub }, query) => (query || sub ? '' : command.group),
-  row: ({ command, sub }) => ({ icon: command.skill ? 'blocks' : 'command', name: `/${command.name}${sub ? ` ${sub.name}` : ''}`, args: sub ? '' : command.args, detail: sub ? sub.what : command.what }),
+  row: ({ command, sub }) => ({ name: `/${command.name}${sub ? ` ${sub.name}` : ''}`, args: sub ? '' : command.args, detail: sub ? sub.what : command.what }),
   opens: ({ command, sub }) => !sub && command.subs.length > 0,
   text: ({ command, sub }) => `/${command.name}${sub ? ` ${sub.name.replace(/\s*[<[].*$/, '')}` : ''} `,
   // Enter runs what needs nothing more; the rest waits for its words.
@@ -54,6 +53,7 @@ export function createMention(input, box, replace, run) {
   let el = null;
   let hit = null; // what is being completed: { source, start, end, query }
   let items = [];
+  let more = 0; // how many there are beyond those shown
   let at = 0;
   let asked = 0;
   let timer = null;
@@ -112,14 +112,12 @@ export function createMention(input, box, replace, run) {
     if (note) el.replaceChildren(h('div.empty-note', note));
     else {
       el.replaceChildren(
-        ...items.flatMap((item, i) => {
+        ...items.map((item, i) => {
           const { icon: sign, name, args, detail } = hit.source.row(item);
-          const group = hit.source.group ? hit.source.group(item, hit.query) : '';
-          const head = group && (i === 0 || hit.source.group(items[i - 1], hit.query) !== group) ? h('div.menu-label', { role: 'presentation' }, group) : null;
           const row = h(
             'button.menu-item',
             { type: 'button', role: 'option', id: `mention-${i}`, tabindex: '-1', onclick: () => ((moved = true), take(i, false, true)) },
-            icon(sign),
+            sign ? icon(sign) : null,
             h('span.menu-text.truncate', h('span.mention-name', name, args ? h('span.mention-args', ` ${args}`) : null), detail ? h('span.mention-dir', detail) : null)
           );
           row.addEventListener('pointermove', () => {
@@ -128,8 +126,9 @@ export function createMention(input, box, replace, run) {
             moved = true;
             mark(false);
           });
-          return head ? [head, row] : [row];
-        })
+          return row;
+        }),
+        ...(more > items.length ? [h('div.mention-more', `Type to search all ${more} commands and skills`)] : [])
       );
       mark();
     }
@@ -167,6 +166,7 @@ export function createMention(input, box, replace, run) {
     clearTimeout(slow);
     if (mine !== asked || !hit) return;
     items = (res.ok && res.items) || [];
+    more = res.more || 0;
     at = 0;
     moved = false;
     shown = wanted;

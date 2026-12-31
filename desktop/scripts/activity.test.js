@@ -239,7 +239,7 @@ test('a live session: background commands, helpers, mission and how full it is',
   const helpers = a.helpersOf(live, [{ id: 't1', title: 'Read the docs', task: 'Read all', report: 'Long', status: 'ok' }, { id: 't2', title: 'Older', task: '', report: '', status: 'ok' }]);
   assert.deepEqual(helpers.map((x) => [x.id, x.task, x.report]), [['s-1', '', ''], ['s-2', 'Read all', 'Long'], ['t2', '', '']]);
   const m = a.missionOf(live);
-  assert.deepEqual([m.phase, m.done, m.criteria[1].status, m.next, m.blockers], ['verify all', 1, 'pending', ['Start it'], ['Which port?']]);
+  assert.deepEqual([m.phase, m.done, m.criteria[1].status, m.next, m.blockers], ['Checking', 1, 'pending', ['Start it'], ['Which port?']]);
   assert.equal(a.missionOf({ mission: null }), null);
   assert.equal(a.contextOf(live).share, 0.62);
   assert.equal(a.contextOf({ context: { used: 5, window: 0 } }), null);
@@ -247,12 +247,18 @@ test('a live session: background commands, helpers, mission and how full it is',
 });
 
 test('the computer is in use only while the running reply uses it', async () => {
-  const { controlOf, screenOf } = await load();
+  const { controlOf, controlWords, screenOf } = await load();
   const view = { source: 'computer', path: 'a.png', width: 10, height: 10, pointer: [1, 2], what: 'Click “Save”' };
   const click = { type: 'tool', id: '1', name: 'Computer', status: 'ok', views: [view] };
   const other = (id) => ({ type: 'tool', id, name: 'Read', status: 'ok' });
   const chat = (blocks, done = false) => ({ messages: [{ role: 'user', text: 'x' }, { role: 'assistant', done, blocks }] });
-  assert.deepEqual(controlOf(chat([click])), { what: 'Click “Save”' });
+  assert.deepEqual(controlOf(chat([click])), { app: '', what: 'Click “Save”', wait: '', window: null });
+  const inExcel = controlOf(chat([{ ...click, views: [{ ...view, app: 'Excel', window: 'w7', wait: 'window' }] }]));
+  assert.deepEqual(inExcel, { app: 'Excel', what: 'Click “Save”', wait: 'window', window: 'w7' });
+  assert.equal(controlWords(inExcel), 'Waiting: you are in this window');
+  assert.equal(controlWords({ app: 'Excel', wait: '' }), 'Working in Excel');
+  assert.equal(controlWords({ app: 'Excel', wait: 'pause' }), 'Waiting until you pause');
+  assert.equal(controlWords({ app: 'Excel', ask: { about: 'mouse' } }), 'Needs your mouse for a moment');
   assert.equal(controlOf(chat([click], true)), null);
   assert.equal(controlOf(chat([click, other('2'), other('3'), other('4')])), null);
   assert.equal(controlOf(chat([{ ...click, name: 'Browser', views: [{ ...view, source: 'browser' }] }])), null);

@@ -15,6 +15,7 @@ import { installPalette } from './palette.js';
 import { installHome } from './home.js';
 import { installComposer, focusComposer } from './composer.js';
 import { installPanel } from './panel.js';
+import { installForms } from './forms/form.js';
 import { installSettings } from './settings.js';
 import { installOnboarding } from './onboarding.js';
 import { installUpdates, checkForUpdates } from './updates.js';
@@ -25,6 +26,7 @@ import { installTestHooks } from './testhooks.js';
 
 function installCoreActions() {
   action({ id: 'chat.new', title: 'New chat', group: 'Chat', icon: 'square-pen', keys: 'mod+n', run: () => { startNewChat(); focusComposer(); } });
+  action({ id: 'window.close', title: 'Close the window', group: 'App', icon: 'log-out', run: () => window.close() });
   action({ id: 'chat.stop', title: 'Stop the reply', group: 'Chat', icon: 'square', when: () => isRunning((currentChat() || {}).id), run: () => stop() });
 }
 
@@ -61,6 +63,7 @@ async function init() {
   installFind();
   installComposer();
   installPanel();
+  installForms();
   installSettings();
   installPalette();
   installOnboarding();

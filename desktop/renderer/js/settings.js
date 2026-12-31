@@ -9,25 +9,32 @@ import { icon } from './ui/icon.js';
 import { openDialog } from './ui/dialog.js';
 import { toast, installToasts } from './ui/toast.js';
 import { findSettings } from './settings/find.js';
+import { endSession } from './settings/session.js';
 import general from './settings/general.js';
 import appearance from './settings/appearance.js';
 import model from './settings/model.js';
 import permissions from './settings/permissions.js';
+import work from './settings/work.js';
+import computer from './settings/computer.js';
+import memory from './settings/memory.js';
+import security from './settings/security.js';
+import checkup from './settings/checkup.js';
 import voice from './settings/voice.js';
 import capabilities from './settings/capabilities.js';
 import keyboard from './settings/keyboard.js';
 import about from './settings/about.js';
 
-const PAGES = [general, appearance, model, permissions, voice, capabilities, keyboard, about];
+const PAGES = [general, appearance, model, permissions, work, computer, memory, capabilities, security, voice, keyboard, checkup, about];
 const pageOf = (id) => PAGES.find((p) => p.id === id);
 
 let opened = null; // { go } while the dialog is open
 let lastPage = 'general';
 
-export function openSettings(pageId) {
+/** `setting`: what on the page is shown, and its folded part opened. */
+export function openSettings(pageId, setting = '') {
   const wanted = pageOf(pageId) ? pageId : null;
   if (opened) {
-    if (wanted) opened.go(wanted);
+    if (wanted) opened.go(wanted, setting);
     return;
   }
   let page = null; // the page on screen, with what ends when it is left
@@ -56,7 +63,8 @@ export function openSettings(pageId) {
     const reveal = () => {
       const el = setting && [...column.querySelectorAll('[data-setting]')].find((e) => e.dataset.setting === setting);
       if (!el) return;
-      el.scrollIntoView({ block: 'center' });
+      if (el.tagName === 'DETAILS') el.open = true;
+      el.scrollIntoView({ block: el.offsetHeight > scroller.clientHeight ? 'start' : 'center' });
       el.classList.remove('found');
       void el.offsetWidth; // start the highlight again
       el.classList.add('found');
@@ -136,12 +144,13 @@ export function openSettings(pageId) {
     onClose: () => {
       leave();
       offUpdate();
+      endSession();
       opened = null;
     },
   });
   opened = { go };
-  go(wanted || lastPage);
-  current().focus();
+  go(wanted || lastPage, wanted ? setting : '');
+  if (!setting) current().focus();
 }
 
 const STEPS = { available: () => `Download version ${update.latest}`, ready: () => 'Restart to update' };
@@ -157,7 +166,7 @@ async function nextUpdateStep() {
 
 export function installSettings() {
   installToasts();
-  action({ id: 'settings.open', title: 'Settings', group: 'App', icon: 'settings', keys: 'mod+comma', run: (page) => openSettings(page) });
+  action({ id: 'settings.open', title: 'Settings', group: 'App', icon: 'settings', keys: 'mod+comma', run: (page, setting) => openSettings(page, setting) });
   action({
     id: 'update.next',
     get title() {

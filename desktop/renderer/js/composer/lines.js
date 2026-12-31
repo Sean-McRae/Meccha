@@ -2,6 +2,8 @@
 // "/name" is a command, "!" runs in the shell, "#" keeps a lesson. No page
 // here; scripts/lines.test.js checks it.
 
+import { FORMS, formOf } from '../command-forms.js';
+
 const str = (v) => (typeof v === 'string' ? v.trim() : '');
 
 /**
@@ -22,6 +24,25 @@ export function commandList(data) {
     out.push({ name, args: str(item.args) || str(item.argument_hint) || rest, what: (str(item.description) || str(item.what)).replace(/\s+/g, ' '), group, subs, quiet: !!item.quiet, aliases: (item.aliases || []).map((a) => str(a).replace(/^\//, '')), skill });
   }
   return out;
+}
+
+const TITLES = { rewind: 'Go back', undo: 'Undo', compact: 'Sum up the chat', cost: 'Tokens used', diff: 'Changes', inbox: 'Needs you', catchup: 'While you were away', digest: 'What missions did', org: 'The team', subagents: 'Helpers', agents: 'Kinds of helpers', todos: 'Plan', tasks: 'In the background', mcp: 'Connectors', swarm: 'Helpers at once', doctor: 'Is everything working', quick: 'A side question', ship: 'Review and commit', init: 'Learn this project', evolve: 'Turn into a skill', checkpoints: 'Files changed' };
+
+/** "/memory search dates" → "Memory": what a line is called when it stands in the conversation. */
+export function titleOfLine(line) {
+  const name = ((/^\/(\S+)/.exec(line) || [])[1] || '').toLowerCase();
+  const words = (Object.hasOwn(TITLES, name) && TITLES[name]) || name.replace(/[-_:]+/g, ' ');
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+// What people ask for most, until this person's own use says otherwise.
+const OFTEN = ['mission', 'plan', 'review', 'diff', 'rewind', 'inbox', 'memory', 'model', 'resume', 'help'];
+
+/** What a bare "/" offers: this person's commands of late, then the common ones. */
+export function oftenUsed(list, used = [], most = 9) {
+  const names = [...new Set([...used, ...OFTEN])];
+  const found = names.map((name) => list.find((c) => c.name === name)).filter((c) => c && !NOT_HERE.has(c.name)).slice(0, most);
+  return found.length > 3 ? found.map((command) => ({ command })) : findCommands(list, '').slice(0, most);
 }
 
 // What the window does itself in another way, or does not need.
@@ -48,7 +69,7 @@ export function findCommands(list, query) {
     if (c.aliases.some((a) => a.startsWith(word))) return 2;
     if (name.split(/[-_:.]/).some((part) => part.startsWith(word))) return 3;
     if (name.includes(word)) return 4;
-    return word.length > 2 && `${c.what} ${c.group}`.toLowerCase().includes(word) ? 5 : -1;
+    return word.length > 2 && `${c.what} ${c.group} ${(!c.skill && (formOf(`/${c.name}`) || {}).words) || ''}`.toLowerCase().includes(word) ? 5 : -1;
   };
   return all
     .map((command, i) => ({ command, i, rank: rank(command) }))
@@ -83,59 +104,29 @@ export function lineKind(text, list = null) {
   return { kind: 'command', name: command ? command.name : name, args: (call[2] || '').trim(), known: list ? !!command : null, command: command || null };
 }
 
-// Two names for one thing: which point to go back to is asked by the other.
-const SAME = { checkpoints: '/rewind' };
-
 /**
- * Commands that have a place of their own in this window: { action, arg }, or
- * { line } where another command does it. Only without words after them:
- * "/model x" says all there is to say. The rest answers in the conversation.
+ * Where a command leads in this window: { action, args }, or null when it goes
+ * to the session and is answered in the conversation. Only without more words
+ * behind it: "/model x" says all there is to say.
  */
-const PLACES = {
-  model: ['model.pick'],
-  provider: ['settings.open', 'model'],
-  login: ['settings.open', 'model'],
-  permissions: ['mode.pick'],
-  permission: ['mode.pick'],
-  perms: ['mode.pick'],
-  config: ['settings.open', 'general'],
-  settings: ['settings.open', 'general'],
-  appearance: ['settings.open', 'appearance'],
-  theme: ['settings.open', 'appearance'],
-  background: ['settings.open', 'appearance'],
-  bg: ['settings.open', 'appearance'],
-  voice: ['settings.open', 'voice'],
-  skills: ['settings.open', 'capabilities'],
-  mcp: ['settings.open', 'capabilities'],
-  resume: ['chat.search'],
-  sessions: ['chat.search'],
-  clear: ['chat.new'],
-  new: ['chat.new'],
-  reset: ['chat.new'],
-  rename: ['chat.rename'],
-  export: ['chat.export'],
-  copy: ['reply.copy'],
-  shortcuts: ['shortcuts.show'],
-  help: ['help.show'],
-  notify: ['settings.open', 'general'],
-  tasks: ['panel.show', 'tasks'],
-  bashes: ['panel.show', 'tasks'],
-  agents: ['panel.show', 'agents'],
-  subagents: ['panel.show', 'agents'],
-  subagent: ['panel.show', 'agents'],
-  mission: ['panel.show', 'mission'],
-  goal: ['panel.show', 'mission'],
-  todos: ['panel.show', 'plan'],
-  todo: ['panel.show', 'plan'],
-};
-
 export function placeOf({ kind, name, args, command }) {
-  if (kind !== 'command' || args) return null;
+  if (kind !== 'command') return null;
   // A command or skill of the person's own keeps its name.
   if (command && (command.skill || /^yours$/i.test(command.group))) return null;
-  if (Object.hasOwn(SAME, name)) return { line: SAME[name] };
-  const place = Object.hasOwn(PLACES, name) ? PLACES[name] : null;
-  return place && { action: place[0], arg: place[1] };
+  const found = formOf(`/${name} ${args || ''}`);
+  if (!found || found.rest) return null;
+  const [target, part] = found.target.split('#');
+  const more = part ? [part] : [];
+  if (found.form === 'screen') return { action: 'settings.open', args: [target, ...more] };
+  if (found.form === 'panel') return { action: 'panel.show', args: [target] };
+  if (found.form === 'menu') return { action: target, args: more };
+  return null;
+}
+
+/** What to look for in the palette besides the actions: [{ line, title, words }], with the words of what stands under each. */
+export function commandPlaces() {
+  const names = Object.keys(FORMS);
+  return names.filter((name) => !name.includes(' ') && placeOf({ kind: 'command', name })).map((name) => ({ line: `/${name}`, title: titleOfLine(`/${name}`), words: names.filter((n) => n === name || n.startsWith(`${name} `)).map((n) => `${n} ${FORMS[n].words}`).join(' ') }));
 }
 
 /** What the box says it will do with the line: { icon, text }, or null for a message. */

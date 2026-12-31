@@ -139,9 +139,38 @@ its own with exactly these ids, which other parts call:
 | `composer.focus`, `composer.attach`, `composer.voice`, `mode.pick`, `model.pick` | composer | composer.voice: mod+shift+m |
 | `panel.toggle` | panel | mod+j |
 | `chat.find` | find (js/chat/find.js) | mod+f |
-| `settings.open` (argument: page id) | settings | mod+comma |
+| `settings.open` (arguments: page id, setting to show) | settings | mod+comma |
 | `update.next`, `setup.open` | settings | |
 | `folder.trust` | transcript | |
+
+## Every command has a form (`command-forms.js`)
+
+One table says what each command and subcommand of the Meccha program is in
+this window: `screen` (a settings page, `page#setting`), `panel` (a section of
+the activity panel), `menu` (an action's id), `turn` (goes to the model) or
+`reply` (runs in the chat). `formOf('/memory search tests')` gives the form,
+its target, the words to find it by and the `rest` of the line; `null` for the
+person's own commands and skills. A row marked `planned` has a target that is
+not built yet and acts as a `reply` until then: whoever builds the target takes
+the mark away. `scripts/parity.test.js` reads the program's own lists and fails
+when a command has no form, a form has no command, or a target is missing.
+
+## Settings that come out of the program (`settings/session.js`)
+
+Memory, rules, plugins, hooks, the way of working and most of security are not
+read out of files: `runLine('/memory')` runs a command in a live session that
+belongs to no chat (one per folder, closed with the dialog) and gives back
+`{ ok, markdown, data, error }`. `facts(res, 'memory')` are the facts of that
+kind; their `actions` are lines to run. Where a command has no `data`, its words
+are shown as they are. `inChat` asks the session of the chat on screen, for what
+only that one knows. What the program asks on the way (install this? trust
+that?) is a dialog of `settings/ask.js`: only a press on an answer answers it.
+`scripts/mock-answers.js` holds what the pictures show.
+
+`settings/config.js` draws what `/config` names: a page takes the settings it
+wants and changes one with `put(one, label)`. The Computer page takes the
+settings `own-cursor` (on, off) and `shared-mouse` (ask me, when I am idle,
+never) of the section Computer, and says so when the program has neither.
 
 ## The engine (`chat/engine.js`)
 
@@ -170,7 +199,7 @@ something that can happen in normal use.
 | `onWindowState` | `{ fullscreen, maximized, focused }` |
 | `onWake`, `onAccessibility(enabled)` | the computer woke up; a screen reader came or went |
 | `onMenu` | `{ id }`: an action chosen in the macOS menu |
-| `notify({ title, body, chatId })` | a system notification; `onNotifyClick({ chatId })` |
+| `notify({ title, body, chatId, test })` | a system notification (`test`: also while the window is in front); `onNotifyClick({ chatId })` |
 | `setBusy({ running })` | taskbar or dock shows that work is going on |
 | `pickFiles()` | paths, `[]` when cancelled; `pickFolder()` → path or null |
 | `saveImage({ bytes, type })` | a pasted picture → `{ ok, path, name }` |
@@ -191,6 +220,10 @@ something that can happen in normal use.
 | `liveSend({ …the same, id, text, files, when })`, `liveCommand({ …, id, line })` | open it when needed. Failures: `{ error, failure?: { title, detail, action } }` |
 | `liveAnswer({ chat, run, id, choice, note, answers, text })` | only to the process that asked, only while it asks |
 | `liveUnqueue({ chat, id })`, `liveInterrupt({ chat })`, `liveSet({ chat, mode, model, effort })`, `liveStopTask({ chat, id })`, `liveClose({ chat })` | `{ ok }` or `{ error }` |
+| `liveRefresh({ cwd?, except? })` | what a session reads at its start has changed: idle ones begin anew with their next message, busy ones when they are done. `except`: the session that made the change |
+| `folderTrusted()`, `folderRevoke(dir)` | `{ ok, folders: [{ folder, at }] }`, `{ ok, error? }`: out of `meccha trust` |
+| `auditLog({ lines })` | `{ ok, events: [{ ts, kind, subject, target, detail }], whole, problem }`, newest first; `whole` is null when nobody could check |
+| `checkUp({ cwd, full })` | `meccha doctor` as `{ ok, server, model, chat, tools, connectors, counts, warnings }`; `full` also asks the model something |
 | `liveGet({ chat, cwd, what, agent })` | `{ ok, data }` |
 | `onLiveEvent({ chat, run, events })` | lines of `docs/LIVE.md`, those of one frame together |
 | `onLiveStderr({ chat, run, line })`, `onLiveClosed({ chat, run, why, code, signal, error })` | why: idle, stopped, crash |

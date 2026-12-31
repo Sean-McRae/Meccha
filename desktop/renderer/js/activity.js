@@ -579,7 +579,18 @@ export function screenOf(chat) {
   return null;
 }
 
-/** While the running reply moves the mouse and types on this computer: { what }, else null. */
+/** Meccha asks for the one mouse there is: an ask that the line above the message box holds. */
+export const isMouseAsk = (ask) => !!ask && ask.about === 'mouse';
+
+const WAITS = { pause: 'Waiting until you pause', window: 'Waiting: you are in this window', stop: 'Stopping' };
+
+/** What the line above the message box says of Meccha's work beside the person. */
+export function controlWords({ app = '', wait = '', ask = null } = {}) {
+  if (ask) return 'Needs your mouse for a moment';
+  return WAITS[wait] || `Working in ${app || 'another window'}`;
+}
+
+/** While the running reply works in a window of this computer: { app, what, wait, window }, else null. */
 export function controlOf(chat) {
   const msg = lastReply(chat);
   if (!msg || msg.done) return null;
@@ -589,7 +600,8 @@ export function controlOf(chat) {
   if (msg.blocks[at].status !== 'running' && msg.blocks.slice(at + 1).filter((b) => b.type === 'tool').length > 2) return null;
   const views = (msg.blocks[at].views || []).filter((v) => v.source === 'computer');
   const last = views[views.length - 1];
-  return { what: oneLine(last && last.what) };
+  const { app, what, wait, window } = last || {};
+  return { app: oneLine(app), what: oneLine(what), wait: msg.status === 'Stopping' ? 'stop' : WAITS[wait] ? wait : '', window: window || null };
 }
 
 /** { share: 0..1, used, window } or null. */
@@ -659,6 +671,19 @@ export function helpersOf(live, fromMessages) {
 const DONE = /^(met|done|passed|pass|complete|completed|verified|ok|true)$/i;
 const FAILED = /^(failed|fail|unmet|broken)$/i;
 
+/** Where a mission stands, for people: the machine has a word for each step. */
+export function phaseWords(phase, { blocked = false } = {}) {
+  const word = oneLine(phase).toLowerCase();
+  if (blocked || /wait|block|held|question/.test(word)) return 'Waiting for you';
+  if (/pause/.test(word)) return 'Paused';
+  if (/stop|cancel/.test(word)) return 'Stopped';
+  if (/^(done|complete|completed|finished|met)$/.test(word)) return 'Done';
+  if (/fail/.test(word)) return 'Not reached';
+  if (/verif|audit|check|review|test/.test(word)) return 'Checking';
+  if (/plan|understand|chart|spec|research|explore/.test(word)) return 'Planning';
+  return 'Working';
+}
+
 /** The mission in the panel's words, or null. */
 export function missionOf(live) {
   const m = live && live.mission;
@@ -669,7 +694,8 @@ export function missionOf(live) {
     return { text: line(c), status: DONE.test(state) ? 'completed' : FAILED.test(state) ? 'stopped' : /progress|active|working|checking/i.test(state) ? 'in_progress' : 'pending' };
   }).filter((c) => c.text);
   const list = (v) => (Array.isArray(v) ? v : v ? [v] : []).map(line).filter(Boolean);
-  return { goal: oneLine(m.goal), phase: oneLine(m.phase).replace(/_/g, ' '), criteria, done: criteria.filter((c) => c.status === 'completed').length, next: list(m.next), blockers: list(m.blockers) };
+  const blockers = list(m.blockers);
+  return { goal: oneLine(m.goal), phase: phaseWords(m.phase || m.status), criteria, done: criteria.filter((c) => c.status === 'completed').length, next: list(m.next), blockers };
 }
 
 /** The plan the session keeps itself, in the same shape as planOf. */

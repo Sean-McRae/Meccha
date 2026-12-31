@@ -512,6 +512,23 @@ async function withScriptedModel(t) {
   const [skills, agents, connectors] = [await bridge('skillsList', dir), await bridge('agentsList', dir), await bridge('connectorsList', dir)];
   check('skills, agents and connectors', skills.ok && skills.items.length > 0 && agents.ok && agents.items.length > 0 && connectors.ok, { skills: skills.items.length, agents: agents.items.length, connectors });
 
+  // The settings that come out of the Meccha program.
+  const page = `(document.querySelector('.settings-page') || { innerText: '' }).innerText`;
+  const chatsNow = await get('Object.keys(m.state.chats).length');
+  await js(`window.__meccha.runAction('settings.open', 'memory'); 1`);
+  await until(`document.querySelector('.with-act input')`);
+  await js(`(() => { const i = document.querySelector('.with-act input'); i.value = 'Say what the tide does'; i.nextElementSibling.click(); return 1; })()`);
+  check('something to remember is kept', await until(`[...document.querySelectorAll('.known-name')].some((n) => n.textContent === 'Say what the tide does')`), await js(page));
+  await shot('settings-memory');
+  await js(`window.__meccha.runAction('settings.open', 'security'); 1`);
+  check('the security page is read', await until(`/The log is whole/.test(${page})`, 20000), await js(page));
+  await shot('settings-security');
+  await js(`window.__meccha.runAction('settings.open', 'checkup'); 1`);
+  check('the check-up finds the server and the model', await until(`/The model server answers/.test(${page}) && /The model is there/.test(${page})`, 60000), await js(page));
+  await shot('settings-checkup');
+  await js(`document.querySelector('dialog.settings').close(); 1`);
+  check('none of it became a chat', (await get('Object.keys(m.state.chats).length')) === chatsNow && !(await js(`!!document.querySelector('dialog[open]')`)));
+
   // Saved sessions, and a folder that brings its own instructions.
   const session = await get('chat.sessionId');
   await call('sessions.refreshSessions');

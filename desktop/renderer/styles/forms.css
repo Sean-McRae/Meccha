@@ -1,0 +1,460 @@
+/* The forms (forms/): a mission, what needs the person, helpers, changes,
+   going back. Rows here are those of a command's answer in the chat too. */
+
+.dialog.place {
+  display: flex;
+  flex-direction: column;
+  width: min(800px, calc(100vw - 48px));
+  min-height: min(380px, calc(100vh - 48px));
+  max-height: min(640px, calc(100vh - 48px));
+  margin-top: max(24px, calc((100vh - 640px) / 2)); /* it grows downwards: the tabs stay where they are */
+  max-width: none;
+}
+
+.dialog.place:not([open]) {
+  display: none;
+}
+
+.place > .dialog-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+  color: var(--text);
+}
+
+.place-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 16px 6px 24px;
+}
+
+.place-head > h2 {
+  font-size: var(--fs-title);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.place-tabs {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.place-tab {
+  position: relative;
+  flex: none;
+  height: 36px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-ui);
+}
+
+.place-tab:hover {
+  color: var(--text);
+}
+
+.place-tab:active {
+  color: var(--text-2);
+}
+
+.place-tab:focus-visible {
+  outline-offset: -4px;
+}
+
+.place-tab[aria-selected='true'] {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.place-tab[aria-selected='true']::after {
+  content: '';
+  position: absolute;
+  inset: auto 10px 0;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--text);
+}
+
+.place-scroll {
+  flex: 1;
+  min-height: 0;
+  padding: 18px 24px 24px;
+  overflow-y: auto;
+}
+
+.place-scroll:focus {
+  outline: none;
+}
+
+.place-lead {
+  margin-bottom: 12px;
+  color: var(--text-2);
+}
+
+.place-none {
+  color: var(--text-2);
+}
+
+.place-top + .place-read:not(:empty) {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+.place-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  max-width: 340px;
+  margin: 9vh auto 0;
+  color: var(--text-2);
+  text-align: center;
+}
+
+.place-empty > strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.place-empty > .btn {
+  margin-top: 10px;
+}
+
+.place-empty > svg {
+  color: var(--text-3);
+}
+
+.place-foot {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--line);
+}
+
+.place-foot > .grow {
+  flex: 1;
+}
+
+.place-fields + .grow {
+  flex: 0;
+}
+
+.place-fields {
+  display: flex;
+  flex: 1 1 320px;
+  gap: 8px;
+}
+
+.place-fields > .long {
+  flex: 1;
+  min-width: 0;
+}
+
+.place-fields > .short {
+  width: 110px;
+}
+
+.place-context {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  color: var(--text-2);
+}
+
+.place-context > strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.place-context > .act-progress {
+  grid-column: 1 / -1;
+  height: 4px;
+  margin: 0;
+}
+
+.place-context > p {
+  grid-column: 1 / -1;
+  font-size: var(--fs-small);
+}
+
+.place .act-list {
+  --bg: var(--overlay); /* its rows cover what scrolls under them */
+  padding: 0;
+}
+
+/* A mission here has the room its place in the panel has not. */
+.place .mission-view {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.place .mission-goal {
+  padding: 0;
+  font-size: var(--fs-body);
+  font-weight: 600;
+}
+
+.place .mission-part > p,
+.place .act-step,
+.place .act-label {
+  padding-inline: 0;
+}
+
+.place .act-label {
+  padding-block: 0 2px;
+}
+
+/* ── Rows ─────────────────────────────────────────────────────────────── */
+
+.entries {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.entry-list h3 {
+  margin-bottom: 4px;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  font-weight: 500;
+}
+
+.entries ul,
+ul.entry-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.entry {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 16px;
+  padding: 10px 0;
+}
+
+.entry + .entry {
+  border-top: 1px solid var(--line);
+}
+
+.entry-name {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.entry-name > code {
+  font-family: var(--mono);
+  font-size: var(--code-size);
+}
+
+.entry-more,
+.entry-note,
+.entry-side {
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+
+.entry-more {
+  overflow-wrap: anywhere;
+}
+
+.entry-note:empty {
+  display: none;
+}
+
+.entry-note {
+  color: var(--text);
+}
+
+.entry-side {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  white-space: nowrap;
+}
+
+.entry-side .warn {
+  color: var(--warn);
+}
+
+.entry-side .bad,
+.entry-note.bad {
+  color: var(--danger);
+}
+
+.entry-do {
+  display: flex;
+  flex-wrap: wrap;
+  grid-column: 1 / -1;
+  gap: 6px;
+  padding-top: 4px;
+}
+
+.entry-side > .entry-do {
+  padding: 0;
+}
+
+.entry-page {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+
+.entry-page:empty {
+  display: none;
+}
+
+.entry-whole {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ── Going back ───────────────────────────────────────────────────────── */
+
+.dialog.rewind {
+  width: min(720px, calc(100vw - 48px));
+  max-width: none;
+}
+
+.points {
+  max-height: min(52vh, 440px);
+  margin: 12px -10px 0;
+  overflow-y: auto;
+}
+
+.point-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.point {
+  display: grid;
+  flex: 1;
+  grid-template-columns: 18px auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-ui);
+  text-align: start;
+}
+
+.point:hover {
+  background: var(--hover);
+}
+
+.point:active {
+  background: var(--press);
+}
+
+.point[aria-checked='true'] {
+  background: var(--selected);
+}
+
+.point:focus-visible {
+  outline-offset: -2px;
+}
+
+.point > .ask-tick {
+  margin: 0;
+}
+
+.point[aria-checked='true'] > .ask-tick {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.point-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.point-time,
+.point-files {
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.point-files > .add {
+  color: var(--ok);
+}
+
+.point-files > .del {
+  color: var(--danger);
+}
+
+.point-row > .btn {
+  flex: none;
+}
+
+.point-diff {
+  padding: 4px 10px 12px 44px;
+}
+
+.point-file {
+  padding: 8px 0 4px;
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: var(--code-size);
+}
+
+/* ── Starting a mission ───────────────────────────────────────────────── */
+
+.dialog.mission-start {
+  width: min(560px, calc(100vw - 48px));
+  max-width: none;
+}
+
+.place-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 14px;
+}
+
+.place-row > label {
+  color: var(--text);
+  font-size: var(--fs-ui);
+  font-weight: 500;
+}
+
+.place-row > label > span {
+  padding-inline-start: 8px;
+  color: var(--text-3);
+  font-weight: 400;
+}
+
+.place-row > textarea {
+  height: auto;
+  padding: 8px 10px;
+  line-height: 1.5;
+  resize: vertical;
+}

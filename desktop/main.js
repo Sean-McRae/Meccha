@@ -28,6 +28,7 @@ const { installStore, readPrefs, flushNow } = require('./main/store.js');
 const { installFiles } = require('./main/files.js');
 const { installProvider } = require('./main/provider.js');
 const { installSessions } = require('./main/sessions.js');
+const { installSecurity } = require('./main/security.js');
 const { installNotifications } = require('./main/notify.js');
 const { installUpdates } = require('./main/updates.js');
 const { displayName } = require('./main/person.js');
@@ -81,6 +82,7 @@ async function start() {
   installFiles();
   installProvider({ changed: () => chat.refresh() });
   installSessions();
+  installSecurity();
   installNotifications();
   chat.installChat();
   voice.installVoice();

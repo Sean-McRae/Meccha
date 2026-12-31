@@ -101,7 +101,9 @@ export function rank(query, items, { limit = Infinity, now = Date.now() } = {}) 
   const wanted = words(query);
   const found = [];
   for (const item of items) {
-    const hit = matchTitle(wanted, item.title);
+    // Its title first; else what people call it.
+    const named = item.words && matchTitle(wanted, item.words);
+    const hit = matchTitle(wanted, item.title) || (named && named.score > 60 ? { score: named.score * 0.5, ranges: [] } : null);
     if (!hit) continue;
     const days = item.at ? Math.max(0, now - item.at) / 864e5 : 0;
     found.push({ item, ranges: hit.ranges, score: hit.score + (item.at ? 14 / (1 + days / 3) : 0) + (item.boost || 0) });

@@ -1,7 +1,7 @@
 // The commands of the session on screen: every one it knows, the
 // person's own and the skills. Asked of Meccha once per folder and again when
 // the list has grown old.
-import { state, currentChat } from '../state.js';
+import { state, currentChat, prefs, setPref } from '../state.js';
 import { emit } from '../bus.js';
 import * as engine from '../chat/engine.js';
 import { commandList } from './lines.js';
@@ -10,6 +10,10 @@ const FRESH = 60e3;
 const known = new Map(); // folder → { list, at, loading }
 
 const folderNow = () => (currentChat() || {}).workspace || state.activeWorkspace;
+
+/** The person's own order of commands, the latest first. */
+export const usedCommands = () => prefs().commandsUsed || [];
+export const countUse = (name) => setPref('commandsUsed', [name, ...usedCommands().filter((n) => n !== name)].slice(0, 6));
 
 /** The list as far as it is known, or null. */
 export const knownCommands = (cwd = folderNow()) => (known.get(cwd) || {}).list || null;

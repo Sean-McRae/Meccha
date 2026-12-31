@@ -7,11 +7,21 @@
 const { contextBridge, ipcRenderer } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
+const ANSWERS = require('./mock-answers.js');
 
 const arg = (name) => (process.argv.find((a) => a.startsWith(`--${name}=`)) || '').slice(name.length + 3);
 const scene = JSON.parse(Buffer.from(arg('scene') || 'e30=', 'base64').toString('utf8'));
 const platform = arg('mock-platform') || process.platform;
 const state = scene.state === undefined ? null : scene.state;
+
+const CHECK = {
+  ok: true, well: false, version: '0.23.0',
+  server: { ok: true, address: 'https://models.example.com/v1', ms: 212, models: 4, error: '' },
+  model: { name: 'sonata-large', listed: true },
+  chat: { ok: null, reply: '' }, tools: { ok: null, reply: '' },
+  connectors: { ok: false, count: 2, servers: [{ name: 'issues', tools: 14, error: '' }, { name: 'design', tools: 0, error: 'The server closed the connection' }] },
+  counts: { skills: 9, helpers: 10, commands: 1, instructions: 1 }, warnings: [],
+};
 
 const listeners = {};
 const on = (name) => (cb) => {
@@ -47,7 +57,7 @@ const MODES = ['default', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions']
 function open(opts) {
   if (chats.has(opts.chat)) return chats.get(opts.chat);
   runs += 1;
-  const c = { run: runs, turn: null, waiting: [], asks: new Map(), session: opts.sessionId || 'mock-0001', state: { mode: opts.mode, modes: MODES, model: opts.model || 'sonata-large', effort: opts.effort || null, context: { used: 18400, window: 200000 }, todos: [], tasks: [], agents: [], mission: null, trust: 'trusted' } };
+  const c = { run: runs, turn: null, waiting: [], asks: new Map(), session: opts.sessionId || 'mock-0001', state: { mode: opts.mode, modes: MODES, model: opts.model || 'sonata-large', effort: opts.effort || null, context: { used: 18400, window: 200000 }, todos: [], tasks: [], agents: [], mission: null, trust: scene.trust || 'trusted' } };
   chats.set(opts.chat, c);
   setTimeout(() => say(opts.chat, { type: 'ready', protocol: 1, version: '0.23.0', session_id: c.session }, { type: 'state', ...c.state }), 0);
   return c;
@@ -161,8 +171,9 @@ const live = {
   liveCommand: async (opts) => {
     if (given('liveCommand')) return scene.answers.liveCommand;
     const c = open(opts);
-    const name = Object.keys(scene.commands || {}).find((n) => opts.line === n || opts.line.startsWith(`${n} `));
-    const { markdown = '', data = null, ok = true, ms = 60, pieces = [], ask: question = null } = name ? scene.commands[name] : { markdown: `Nothing is written for \`${opts.line}\` in this scene.` };
+    const known = { ...scene.commands, ...Object.fromEntries(Object.entries(ANSWERS).filter(([n]) => !(scene.commands || {})[n])) };
+    const name = Object.keys(known).find((n) => opts.line === n || opts.line.startsWith(`${n} `));
+    const { markdown = '', data = null, ok = true, ms = 60, pieces = [], ask: question = null } = name ? known[name] : { markdown: `Nothing is written for \`${opts.line}\` in this scene.` };
     (async () => {
       if (question) await ask(opts.chat, question);
       for (const piece of pieces) {
@@ -220,6 +231,7 @@ const live = {
     state$(chat, { tasks: c.state.tasks.map((t) => (t.id === id ? { ...t, status: 'stopped' } : t)) });
     return { ok: true };
   },
+  liveRefresh: async () => ({ ok: true }),
   liveClose: async ({ chat }) => {
     const c = chats.get(chat);
     if (!c) return { ok: true };
@@ -312,6 +324,15 @@ contextBridge.exposeInMainWorld('meccha', {
   sessionsList: async (cwd) => later({ ok: true, sessions: (scene.sessions || {})[cwd] || [] }),
   sessionsShow: answer('sessionsShow', { ok: true, session: { meta: { id: 's-1', title: 'Terminal session', model: 'sonata-large' }, messages: [{ role: 'user', content: 'What does this repo do?' }, { role: 'assistant', content: [{ type: 'text', text: 'It imports travel bookings.' }] }] } }),
   folderTrust: answer('folderTrust', { ok: true }),
+
+  folderTrusted: answer('folderTrusted', { ok: true, folders: [{ folder: 'C:\\code\\atlas', at: '2026-03-02 09:14' }, { folder: 'C:\\code\\harbor-site', at: '2026-02-11 17:40' }] }),
+  folderRevoke: answer('folderRevoke', { ok: true }),
+  auditLog: answer('auditLog', { ok: true, whole: true, problem: '', events: [
+    { ts: '2026-03-02T09:41:00Z', kind: 'egress-ask', subject: 'WebFetch', target: 'forms.example.com', detail: 'after reading a page from the web' },
+    { ts: '2026-03-02T09:20:00Z', kind: 'mcp-pin-changed', subject: 'issues', target: 'create_issue', detail: 'its description is another one than before' },
+    { ts: '2026-03-02T09:14:00Z', kind: 'trust', subject: 'C:\\code\\atlas', target: '', detail: '' },
+  ] }),
+  checkUp: answer('checkUp', CHECK),
 
   ...live,
 
