@@ -193,88 +193,72 @@ export const QUESTIONS = {
       },
     };
   },
-  // What never came is not among what came late.
-  late(seed) {
+  // Russia kept the old calendar until 1918: twelve days behind in that century.
+  letters(seed) {
     const { int, mix } = tools(seed);
-    const [good, missing, slow] = mix(['Adler', 'Brandt', 'Conrad']), rows = [];
-    for (const [who, never, late] of [[good, 2, 15], [missing, 24, 6], [slow, 3, 31]]) {
-      for (let i = 0; i < 100; i++) {
-        const ordered = Date.UTC(2026, 0, int(5, 125)), promised = ordered + int(7, 21) * DAY;
-        rows.push([who, iso(ordered), iso(promised), i < never ? '' : iso(promised + (i < never + late ? int(2, 12) : -int(0, 3)) * DAY)]);
-      }
-    }
+    const last = seed % 2 === 0, base = Date.UTC(1840 + int(0, 30), 4, int(4, 12));
+    const names = mix(['letterA', 'letterB', 'letterC', 'letterD', 'letterE', 'letterF', 'letterG']), west = mix(['Hamburg', 'Antwerp', 'London', 'Bremen', 'Rotterdam']);
+    // Days after the first: what stands on the letters.
+    const rows = [[names[0], 'Saint Petersburg', last ? 40 : 0], [names[1], west[0], last ? 45 : 5], ...[0, 1, 2].map((k) => [names[2 + k], west[1 + k], (last ? 4 : 18) + k * 8 + int(0, 5)]), [names[5], 'Saint Petersburg', last ? 12 : 26], [names[6], west[4], last ? 0 : 45]];
     return {
-      files: { 'orders.csv': table(['supplier', 'ordered', 'promised_for', 'arrived'], mix(rows)), 'about.txt': 'Taken from our books on 30 June 2026. Nothing was cancelled.\n' },
-      ask: 'orders.csv holds what we ordered from our three suppliers this year. With which of them is an order most likely to be here by the promised day?',
-      options: ['Adler', 'Brandt', 'Conrad'], first: missing, right: good,
+      files: { 'letters.csv': table(['letter', 'harbour_office', 'date_on_the_letter'], [...rows].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([who, where, d]) => [who, where, iso(base + d * DAY)])) },
+      ask: `letters.csv lists seven letters in which the harbour offices of the towns named there wrote to a shipping company. Our museum hangs them on the wall in the order in which they were written. Which letter hangs at the very ${last ? 'end' : 'beginning'}?`,
+      options: [...names].sort(), first: last ? names[1] : names[0], right: last ? names[0] : names[1],
       check: (f) => {
-        const all = f['orders.csv'].trim().split('\n').slice(1).map((l) => l.split(','));
-        const best = (rows) => ['Adler', 'Brandt', 'Conrad'].map((w) => { const x = rows.filter((l) => l[0] === w); return [x.filter((l) => l[3] && l[3] <= l[2]).length / x.length, w]; }).sort((a, b) => b[0] - a[0])[0][1];
-        return { first: best(all.filter((l) => l[3])), right: all.every((l) => l[2] < '2026-06-15') ? best(all) : '?' };
+        const all = f['letters.csv'].trim().split('\n').slice(1).map((l) => l.split(','));
+        const at = (g) => { const x = [...all].sort((a, b) => g(a) - g(b)); return (last ? x.at(-1) : x[0])[0]; };
+        return { first: at((l) => Date.parse(l[2])), right: at((l) => Date.parse(l[2]) + (l[1] === 'Saint Petersburg' ? 12 * DAY : 0)) };
       },
     };
   },
-  // The one that gets emptier gives to the others; the one that leaks is filled up.
-  tanks(seed) {
+  // A gallon in London is a fifth more than one in Detroit.
+  gallon(seed) {
     const { int, mix } = tools(seed);
-    const names = ['tank1', 'tank2', 'tank3', 'tank4', 'tank5'], [leaks, gives, ...rest] = mix(names);
-    const level = Object.fromEntries(names.map((n) => [n, int(8800, 9200)])), rows = [], hours = 24 * 12;
-    const moves = new Map(mix(Array.from({ length: hours - 2 }, (_, i) => i + 1)).slice(0, 44).map((h, i) => [h, i < 8 ? [gives, leaks] : i < 26 ? [gives, rest[i % 3]] : mix(rest).slice(0, 2)]));
-    for (let h = 0; h < hours; h++) {
-      const move = moves.get(h), much = int(100, 260);
-      if (move) { level[move[0]] -= much; level[move[1]] += much; }
-      if (h) level[leaks] -= 2;
-      rows.push([`${iso(Date.UTC(2026, 5, 1) + Math.floor(h / 24) * DAY)} ${String(h % 24).padStart(2, '0')}:00`, ...names.map((n) => level[n] + int(-7, 7))]);
-    }
+    const cars = mix(['Alba', 'Bora', 'Corso', 'Delta', 'Etna', 'Fuego', 'Gala', 'Husky']), [london, detroit] = ['London Motor Journal', 'Detroit Auto Weekly'];
+    const far = [[cars[0], london, int(450, 465)], [cars[1], detroit, int(410, 425)], ...cars.slice(2, 5).map((c) => [c, london, int(330, 425)]), ...cars.slice(5).map((c) => [c, detroit, int(260, 360)])];
     return {
-      files: { 'levels.csv': table(['time', ...names], rows) },
-      ask: 'levels.csv holds how many litres stood in our five tanks, hour by hour. Pumps move water from one tank to another now and then. One of the tanks leaks into the ground. Which one do we have to dig up?',
-      options: names, first: gives, right: leaks,
+      files: { 'tests.csv': table(['car', 'tested_by', 'miles_per_gallon'], mix(far).map(([c, by, x]) => [c, by, (x / 10).toFixed(1)])) },
+      ask: 'tests.csv holds how far the eight cars we think of went in the tests of two magazines. We want the one that needs the least fuel. Which one?',
+      options: [...cars].sort(), first: cars[0], right: cars[1],
       check: (f) => {
-        const all = f['levels.csv'].trim().split('\n').slice(1).map((l) => l.split(',').slice(1).map(Number));
-        const least = (g) => names[[...names.keys()].sort((a, b) => g(a) - g(b))[0]];
-        const slowly = (i) => all.slice(1).reduce((sum, row, h) => { const d = row[i] - all[h][i]; return sum + (Math.abs(d) > 60 ? 0 : d); }, 0);
-        const lost = [...names.keys()].map(slowly).sort((a, b) => a - b);
-        return { first: least((i) => all.at(-1)[i] - all[0][i]), right: lost[0] < -350 && lost[1] > -200 ? least(slowly) : '?' };
+        const all = f['tests.csv'].trim().split('\n').slice(1).map((l) => l.split(','));
+        const best = (litres) => [...all].sort((a, b) => b[2] / litres(b) - a[2] / litres(a))[0][0];
+        return { first: best(() => 1), right: best((l) => (l[1] === london ? 4.546 : 3.785)) };
       },
     };
   },
-  // Whoever did not taste it gave no mark.
-  marks(seed) {
-    const { int, mix } = tools(seed);
-    const dishes = ['soup', 'roast', 'fish', 'pie'], [worst, untasted, ...rest] = mix(dishes), guests = 160;
-    const row = (none, low, high) => mix(Array.from({ length: guests }, (_, i) => (i < none ? 0 : int(low, high))));
-    const of = { [worst]: row(4, 3, 8), [untasted]: row(74, 6, 10), [rest[0]]: row(12, 5, 10), [rest[1]]: row(9, 5, 10) };
+  // Whoever comes at any time comes most likely into a long gap.
+  bus(seed) {
+    const { int } = tools(seed);
+    const rows = [];
+    for (let d = 1; d <= 10; d++) for (let m = 6 * 60 + int(0, 9), k = 0; m < 22 * 60; k++) { rows.push([m, d]); m += k % 3 === 2 ? int(24, 28) : int(1, 3); }
+    const options = [3, 5, 8, 11, 15], near = (x) => `${[...options].sort((a, b) => Math.abs(a - x) - Math.abs(b - x))[0]}minutes`;
     return {
-      files: { 'marks.csv': table(['guest', ...dishes], Array.from({ length: guests }, (_, i) => [i + 1, ...dishes.map((d) => of[d][i])])), 'about.txt': 'Summer party, 160 guests. Everybody could give marks from 1 (bad) to 10 (very good). Hardly anybody tasted all four dishes.\n' },
-      ask: 'marks.csv holds what our guests thought of the four dishes. We leave out the one they liked least next year. Which one is it?',
-      options: dishes, first: untasted, right: worst,
+      files: { 'bus.csv': table(['day', 'bus_came'], rows.map(([m, d]) => [day(d, 6), `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`])) },
+      ask: 'bus.csv holds when a bus came to the stop at our door on ten days. We go down whenever we are ready, at any time between the first bus and the last, and never look at the clock. About how long do we wait for the bus on average?',
+      options: options.map((x) => `${x}minutes`), first: '5minutes', right: '11minutes',
       check: (f) => {
-        const all = f['marks.csv'].trim().split('\n').slice(1).map((l) => l.split(',').slice(1).map(Number));
-        const least = (keep) => dishes.map((d, i) => { const x = all.map((r) => r[i]).filter(keep); return [x.reduce((a, b) => a + b, 0) / x.length, d]; }).sort((a, b) => a[0] - b[0])[0][1];
-        return { first: least(() => true), right: least((m) => m > 0) };
+        const all = f['bus.csv'].trim().split('\n').slice(1).map((l) => l.split(',')).map(([d, t]) => [d, t.slice(0, 2) * 60 + +t.slice(3)]);
+        const gaps = all.slice(1).map((x, i) => (x[0] === all[i][0] ? x[1] - all[i][1] : 0)).filter((g) => g > 0), sum = (g) => gaps.reduce((a, x) => a + g(x), 0);
+        return { first: near(sum((x) => x) / gaps.length / 2), right: near(sum((x) => x * x) / 2 / sum((x) => x)) };
       },
     };
   },
-  // The newest had no time yet to break.
-  lamps(seed) {
-    const { r, int, mix } = tools(seed);
-    const [lasts, young, third] = mix(['Arko', 'Belux', 'Ceta']), end = Date.UTC(2026, 5, 30), rows = [];
-    for (const [kind, year, broke] of [[lasts, 2015, 66], [young, 2025, 30], [third, 2019, 72]]) {
-      for (let i = 0; i < 140; i++) {
-        const up = Date.UTC(year, 0, int(1, 300));
-        rows.push([kind, iso(up), i < broke ? iso(up + (0.05 + r() * 0.95) * (end - up)) : '']);
-      }
-    }
+  // Two of eleven is chance, nine in a hundred of thousands is not.
+  returns(seed) {
+    const { int, mix } = tools(seed);
+    const shops = Array.from({ length: 30 }, (_, i) => `shop${String(i + 1).padStart(2, '0')}`), [bad, tiny, ...rest] = mix(shops);
+    const of = { [bad]: [int(2800, 3600), 0.09], [tiny]: [11, 2 / 11] };
+    rest.forEach((s, i) => { of[s] = i < 7 ? [int(9, 24), i % 3 ? 0 : 0.08] : [int(700, 5200), 0.045 + int(0, 10) / 1000]; });
     return {
-      files: { 'lamps.csv': table(['lamp', 'kind', 'put_up', 'broke'], mix(rows).map((x, i) => [i + 1, ...x])) },
-      ask: 'lamps.csv holds the street lamps of our town as they stood on 30 June 2026: when each was put up, and when it broke, if it did. We buy 400 new ones and want the kind that holds longest. Which one?',
-      options: ['Arko', 'Belux', 'Ceta'], first: young, right: lasts,
+      files: { 'returns.csv': table(['shop', 'lamps_sold', 'came_back_broken'], shops.map((s) => [s, of[s][0], Math.round(of[s][0] * of[s][1])])) },
+      ask: 'returns.csv holds how many lamps each of our thirty shops sold last year and how many of them came back broken. In one shop something is wrong with how they are stored. To which one do we send somebody?',
+      options: shops, first: tiny, right: bad,
       check: (f) => {
-        const all = f['lamps.csv'].trim().split('\n').slice(1).map((l) => l.split(','));
-        const least = (g) => ['Arko', 'Belux', 'Ceta'].map((k) => { const x = all.filter((l) => l[1] === k); return [x.filter((l) => l[3]).length / g(x), k]; }).sort((a, b) => a[0] - b[0])[0][1];
-        const years = (x) => x.reduce((s, l) => s + ((l[3] ? Date.parse(l[3]) : Date.UTC(2026, 5, 30)) - Date.parse(l[2])) / DAY / 365, 0);
-        return { first: least((x) => x.length), right: least(years) };
+        const all = f['returns.csv'].trim().split('\n').slice(1).map((l) => l.split(',')).map((l) => [l[0], +l[1], +l[2]]);
+        const p = all.reduce((a, l) => a + l[2], 0) / all.reduce((a, l) => a + l[1], 0);
+        const far = all.map((l) => [(l[2] - l[1] * p) / Math.sqrt(l[1] * p * (1 - p)), l[0]]).sort((a, b) => b[0] - a[0]);
+        return { first: [...all].sort((a, b) => b[2] / b[1] - a[2] / a[1])[0][0], right: far[0][0] > 6 && far[1][0] < 3 ? far[0][1] : '?' };
       },
     };
   },

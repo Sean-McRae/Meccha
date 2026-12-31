@@ -5,7 +5,7 @@
 //
 //   node run.mjs --check                          the tasks themselves, no model
 //   node run.mjs MECCHA first|known|fit|one|two|small --config FILE [--seeds 1,2]
-//                [--alone] [--unasked] [--words N] [--json FILE]
+//                [--alone] [--unasked] [--words N] [--only KIND,KIND] [--json FILE]
 //
 //   first   six kinds of question whose nearest answer is wrong
 //   known   five more that one agent alone gets right: nothing may be lost there
@@ -32,7 +32,7 @@ import { serve, solve } from './two.mjs';
 const args = process.argv.slice(2);
 const has = (name) => args.includes(name) && !!args.splice(args.indexOf(name), 1);
 const value = (name) => { const i = args.indexOf(name); return i < 0 ? null : args.splice(i, 2)[1]; };
-const [check, alone, unasked, config, json] = [has('--check'), has('--alone'), has('--unasked'), value('--config'), value('--json')];
+const [check, alone, unasked, config, json, only] = [has('--check'), has('--alone'), has('--unasked'), value('--config'), value('--json'), value('--only')?.split(',')];
 const words = Number(value('--words') ?? 0), seeds = (value('--seeds') ?? '1,2').split(',').map(Number);
 const [exe, what] = args;
 
@@ -41,7 +41,7 @@ const AGAIN = 'Go over it once more from the beginning, as if somebody else had 
 const STARTS = ['Agent', 'BestOf'], SAYS = ['Talk', 'Tell'];
 
 function tasksOf(kind) {
-  if (kind === 'first' || kind === 'known') return Object.keys(QUESTIONS).filter((k) => KNOWN.includes(k) === (kind === 'known')).flatMap((k) => seeds.map((s) => ({ name: `${k} ${s}`, ...question(k, s) })));
+  if (kind === 'first' || kind === 'known') return Object.keys(QUESTIONS).filter((k) => (only ? only.includes(k) : KNOWN.includes(k) === (kind === 'known'))).flatMap((k) => seeds.map((s) => ({ name: `${k} ${s}`, ...question(k, s) })));
   if (kind === 'small') return Object.keys(SMALL).flatMap((k) => seeds.map((s) => ({ name: `${k} ${s}`, ...SMALL[k](s) })));
   if (kind === 'fit') return seeds.map((s) => ({ name: `fit ${s}`, ...fit(s, alone ? 'alone' : unasked ? 'unasked' : 'told') }));
   if (kind === 'one' || kind === 'two') return seeds.map((s) => ({ name: `${kind} ${s}`, limit: 900, files: {}, game: s }));
