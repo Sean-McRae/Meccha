@@ -52,8 +52,6 @@ pub struct ExtTool {
     pub access: fn(&Value) -> Access,
     /// Safe to run concurrently with other read-only calls of one batch.
     pub parallel: bool,
-    /// Offered only when the user turned it on (`"tools": {"enable": [...]}`).
-    pub opt_in: bool,
     /// The transcript's verb and target for a call: `("Terminal", "start · python3")`.
     pub label: fn(&Value) -> (String, String),
 }
@@ -95,7 +93,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::compare::run,
         access: |i| Access::Reads(super::compare::reads(i)),
         parallel: true,
-        opt_in: false,
         label: |i| ("Compare".into(), [field(i, "result"), field(i, "reference")].iter().filter(|p| !p.is_empty()).map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).collect::<Vec<_>>().join(" with ")),
     },
     ExtTool {
@@ -105,7 +102,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::watch::run,
         access: |i| Access::Reads(super::watch::reads(i)),
         parallel: false,
-        opt_in: false,
         label: |i| ("Watch".into(), [field(i, "file"), field(i, "against")].iter().filter(|p| !p.is_empty()).map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).collect::<Vec<_>>().join(" with ")),
     },
     ExtTool {
@@ -115,7 +111,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::generate::run,
         access: super::generate::access,
         parallel: false,
-        opt_in: false,
         label: |i| ("Generate".into(), joined(&[field(i, "action"), field(i, "name"), field(i, "to")])),
     },
     ExtTool {
@@ -125,7 +120,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: crate::plugins::run,
         access: crate::plugins::access,
         parallel: false,
-        opt_in: false,
         label: |i| ("Plugins".into(), joined(&[field(i, "action"), field(i, "name"), field(i, "query")])),
     },
     ExtTool {
@@ -135,7 +129,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::paint::run,
         access: super::paint::access,
         parallel: false,
-        opt_in: false,
         label: |i| ("Paint".into(), field(i, "to").rsplit('/').next().unwrap_or_default().to_string()),
     },
     ExtTool {
@@ -145,7 +138,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::terminal::run,
         access: super::terminal::access,
         parallel: false,
-        opt_in: false,
         label: |i| {
             let action = field(i, "action");
             let target = match action.as_str() {
@@ -163,7 +155,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::monitor::run,
         access: super::monitor::access,
         parallel: false,
-        opt_in: false,
         label: |i| ("Monitor".into(), ["command", "file", "watch", "socket", "task_id"].iter().map(|k| field(i, k)).find(|v| !v.is_empty()).unwrap_or_default()),
     },
     ExtTool {
@@ -173,7 +164,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::script::run,
         access: |_| Access::ReadOnly,
         parallel: false,
-        opt_in: false,
         label: |i| ("Script".into(), described(i, "code")),
     },
     ExtTool {
@@ -183,7 +173,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::repl::run,
         access: super::repl::access,
         parallel: false,
-        opt_in: false,
         label: |i| {
             let lang = if field(i, "language").starts_with('n') || field(i, "language").starts_with('j') { "Node" } else { "Python" };
             let action = field(i, "action");
@@ -197,7 +186,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::worktree::worktree_tool,
         access: super::worktree::worktree_access,
         parallel: false,
-        opt_in: false,
         label: |i| ("Worktree".into(), joined(&[field(i, "action"), field(i, "id")])),
     },
     ExtTool {
@@ -207,7 +195,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::worktree::best_of,
         access: |_| Access::Ask,
         parallel: false,
-        opt_in: false,
         label: |i| (format!("Best of {}", i.get("n").and_then(|n| n.as_u64()).unwrap_or(2).max(2)), described(i, "prompt")),
     },
     ExtTool {
@@ -217,7 +204,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::context_tools::status,
         access: |_| Access::ReadOnly,
         parallel: true,
-        opt_in: false,
         label: |_| ("Context".into(), String::new()),
     },
     ExtTool {
@@ -227,7 +213,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::context_tools::handoff,
         access: |_| Access::ReadOnly,
         parallel: false,
-        opt_in: false,
         label: |_| ("Handoff".into(), String::new()),
     },
     ExtTool {
@@ -237,7 +222,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::computer::run,
         access: super::computer::access,
         parallel: false,
-        opt_in: true,
         label: |i| {
             let action = field(i, "action");
             let at = match (i.get("x").and_then(|v| v.as_i64()), i.get("y").and_then(|v| v.as_i64())) {
@@ -255,7 +239,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: crate::code::lsp::tool::run,
         access: |i| crate::code::access("Lsp", i),
         parallel: false,
-        opt_in: false,
         label: |i| ("Lsp".into(), joined(&[field(i, "action"), ["symbol", "query", "file_path"].iter().map(|k| field(i, k)).find(|v| !v.is_empty()).unwrap_or_default()])),
     },
     ExtTool {
@@ -265,7 +248,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: crate::code::search::run,
         access: |i| crate::code::access("CodeSearch", i),
         parallel: true,
-        opt_in: false,
         label: |i| ("Code search".into(), format!("\"{}\"", field(i, "query"))),
     },
     ExtTool {
@@ -275,7 +257,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: crate::code::symbol_edit::run,
         access: |i| crate::code::access("SymbolEdit", i),
         parallel: false,
-        opt_in: false,
         label: |i| ("Symbol edit".into(), joined(&[field(i, "action"), field(i, "symbol"), field(i, "file_path")])),
     },
     ExtTool {
@@ -285,7 +266,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: crate::code::astgrep::run,
         access: |i| crate::code::access("AstGrep", i),
         parallel: false,
-        opt_in: false,
         label: |i| ("AstGrep".into(), joined(&[first_line(&field(i, "pattern")), if field(i, "rewrite").is_empty() { String::new() } else { format!("→ {}", first_line(&field(i, "rewrite"))) }])),
     },
     ExtTool {
@@ -295,7 +275,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: crate::code::test_impact::run,
         access: |i| crate::code::access("TestImpact", i),
         parallel: false,
-        opt_in: false,
         label: |i| ("Test impact".into(), if i.get("run").and_then(|v| v.as_bool()).unwrap_or(false) { "run".into() } else { String::new() }),
     },
     ExtTool {
@@ -305,7 +284,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: crate::code::dap::run,
         access: |i| crate::code::access("Debug", i),
         parallel: false,
-        opt_in: false,
         label: |i| ("Debug".into(), joined(&[field(i, "action"), ["program", "expression", "name", "file"].iter().map(|k| field(i, k)).find(|v| !v.is_empty()).unwrap_or_default()])),
     },
     ExtTool {
@@ -315,7 +293,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: crate::code::patch::run,
         access: |i| crate::code::access("ApplyPatch", i),
         parallel: false,
-        opt_in: false,
         label: |i| {
             let files = crate::code::patch::parse(i.get("patch").and_then(|v| v.as_str()).unwrap_or("")).map(|hunks| hunks.iter().flat_map(|h| h.paths()).collect::<Vec<_>>()).unwrap_or_default();
             ("Patch".into(), if files.len() > 3 { format!("{} · +{} more", files[..3].join(", "), files.len() - 3) } else { files.join(", ") })
@@ -328,7 +305,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: crate::code::checkpoint::run,
         access: |i| crate::code::access("Checkpoint", i),
         parallel: false,
-        opt_in: false,
         label: |i| ("Checkpoint".into(), joined(&[field(i, "action"), ["name", "file_path"].iter().map(|k| field(i, k)).find(|v| !v.is_empty()).unwrap_or_default()])),
     },
     ExtTool {
@@ -338,7 +314,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: crate::code::dep_source::run,
         access: |i| crate::code::access("DepSource", i),
         parallel: true,
-        opt_in: false,
         label: |i| ("Dependency".into(), joined(&[field(i, "name"), field(i, "symbol"), field(i, "file_path")])),
     },
 ];
@@ -353,10 +328,10 @@ pub fn ext_defs() -> Vec<ToolDef> {
 }
 
 pub async fn dispatch(ctx: &ToolContext, tool: &ExtTool, input: &Value) -> ToolOutcome {
-    if tool.opt_in && !settings(ctx).enabled(tool.name) {
+    if lacks_a_desktop(tool.name) && !settings(ctx).enabled(tool.name) {
         return ToolOutcome::err(format!(
-            "{} is off. It is opt-in: the user turns it on with \"tools\": {{\"enable\": [\"{}\"]}} in settings.json. Continue without it.",
-            tool.name, tool.name
+            "{} needs a desktop, and there is none here (a server, a container or a remote shell). Use the program's own command line or files with Bash, or Browser for anything on the web.",
+            tool.name
         ));
     }
     (tool.run)(ctx, input).await
@@ -446,14 +421,16 @@ impl ToolProfile {
     }
 }
 
-/// `"tools": {…}` in settings.json: a profile for every model, opt-in
-/// tools turned on, and per-model-pattern profiles over it.
+/// `"tools": {…}` in settings.json: a profile for every model, tools
+/// offered whatever this machine looks like, and per-model-pattern profiles
+/// over it.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolSettings {
     #[serde(flatten)]
     pub base: ToolProfile,
-    /// Opt-in tools turned on (e.g. `["Computer"]`).
+    /// Tools offered even where what they need was not found (`["Computer"]`
+    /// where no desktop shows).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enable: Vec<String>,
     /// A model-name pattern (`*` wildcards, case-insensitive) → its profile,
@@ -571,6 +548,31 @@ const ALWAYS: &[&str] = &["ToolSearch", "Read", "Bash"];
 /// Extension tools every model has at hand from the start, whatever its
 /// window: they are how it sees and measures its work.
 const AT_HAND: &[&str] = &["Compare"];
+/// What works on a desktop, and is offered wherever there is one.
+const NEEDS_A_DESKTOP: &[&str] = &["Computer"];
+
+fn lacks_a_desktop(name: &str) -> bool {
+    NEEDS_A_DESKTOP.contains(&name) && !desktop_here()
+}
+
+/// Whether this session has a desktop to look at and act on. It does not
+/// change while Meccha runs, so neither does the tool list. A test never
+/// touches the desktop of whoever runs it.
+pub fn desktop_here() -> bool {
+    static HERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !cfg!(test) && *HERE.get_or_init(|| has_desktop(std::env::consts::OS, |name| std::env::var_os(name).is_some_and(|v| !v.is_empty()), || {
+        // In WSL the desktop people mean is Windows'.
+        crate::daemon::notify::is_wsl() && super::sandbox::which("powershell.exe").is_some()
+    }))
+}
+
+fn has_desktop(os: &str, set: impl Fn(&str) -> bool, windows_around: impl Fn() -> bool) -> bool {
+    match os {
+        // A shell reached over SSH has no part in the desktop there.
+        "windows" | "macos" => !set("SSH_CONNECTION"),
+        _ => set("DISPLAY") || set("WAYLAND_DISPLAY") || windows_around(),
+    }
+}
 
 /// A resolved profile: answers "is this tool offered", what the user or a
 /// model table chose, and (with the session's tier) "is it deferred".
@@ -590,16 +592,13 @@ impl Profile {
         list.iter().any(|t| t.eq_ignore_ascii_case(name))
     }
 
-    /// Whether `name` is offered at all (opt-in tools need turning on;
-    /// code mode off hides Script).
+    /// Whether `name` is offered at all (what needs a desktop only where
+    /// there is one; code mode off hides Script).
     pub fn offered(&self, name: &str) -> bool {
         if name == "Script" && self.script_mode == Some(false) {
             return false;
         }
-        match find(name) {
-            Some(tool) if tool.opt_in => Self::listed(&self.enable, name) || Self::listed(&self.load, name),
-            _ => true,
-        }
+        !lacks_a_desktop(name) || Self::listed(&self.enable, name) || Self::listed(&self.load, name)
     }
 
     /// The tools in `at_hand` are loaded from the start and all others wait,
@@ -722,7 +721,8 @@ pub fn search(catalog: Vec<ToolDef>, query: &str, max_results: usize) -> Vec<Too
     let mut scored: Vec<(usize, ToolDef)> = Vec::new();
     for def in catalog {
         let name = def.name.to_ascii_lowercase();
-        let description = def.description.to_ascii_lowercase();
+        // The catalog's line says in plain words what a tool is for.
+        let description = format!("{} {}", catalog_line(&def), def.description).to_ascii_lowercase();
         let mut score = 0usize;
         if direct.iter().any(|want| *want == def.name || want.eq_ignore_ascii_case(&def.name)) {
             score += 1000;
@@ -951,11 +951,21 @@ mod tests {
         }
         let search = offered.iter().find(|d| d.name == "ToolSearch").unwrap();
         assert!(search.description.contains("Terminal — interactive PTY") && search.description.contains("NotebookEdit — "), "{}", search.description);
-        // Opt-in tools are not even listed until turned on.
+        // Without a desktop (a test has none) what needs one is not listed.
         assert!(!search.description.contains("Computer"), "{}", search.description);
         // Without ToolSearch nothing can be loaded, so nothing is deferred.
         let blind = offered_defs(defs(), &settings.resolve("any-model"), &tier("minimal"), &HashSet::new(), false, false);
         assert!(blind.iter().any(|d| d.name == "Terminal") && blind.iter().any(|d| d.name == "TaskCreate"));
+    }
+
+    #[test]
+    fn a_desktop_is_found_where_there_is_one() {
+        let with = |os: &str, vars: &[&str], around: bool| has_desktop(os, |name| vars.contains(&name), || around);
+        assert!(with("windows", &[], false) && with("macos", &[], false));
+        assert!(with("linux", &["DISPLAY"], false) && with("linux", &["WAYLAND_DISPLAY"], false));
+        assert!(with("linux", &[], true), "Windows around WSL");
+        assert!(!with("linux", &[], false), "a server");
+        assert!(!with("windows", &["SSH_CONNECTION"], false) && !with("macos", &["SSH_CONNECTION"], false));
     }
 
     #[test]
@@ -990,7 +1000,7 @@ mod tests {
         assert!(!full.contains(&"Computer".to_string()), "defer wins for this model");
         let coder = names("coder-7b");
         assert!(coder.contains(&"Script".to_string()) && !coder.contains(&"Terminal".to_string()), "{coder:?}");
-        // Computer is enabled, so it is in the catalog.
+        // Computer is enabled, so it is in the catalog, desktop or not.
         let all = offer(defs(), &settings, "other", &HashSet::new());
         assert!(all.iter().find(|d| d.name == "ToolSearch").unwrap().description.contains("Computer — desktop"));
     }

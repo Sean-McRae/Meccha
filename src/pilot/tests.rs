@@ -496,6 +496,42 @@ async fn frames_shadow_roots_and_hidden_file_inputs_are_reached() {
     a.stop().await;
 }
 
+// An upload button that opens the system's dialog: the agent is told, and
+// gives the file to the field behind it, in the page, never put into it, or
+// in a frame. The person's own clicks open the dialog as ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_dialog_is_answered_with_a_file() {
+    let pick = "const i=document.createElement('input');i.type='file';i.onchange=()=>o.textContent='got '+i.files[0].name;i.click()";
+    let button = format!("<button onclick=\"{pick}\">Attach</button><p id=o>-</p>");
+    let hidden = "<input id=f type=file style=\"display:none\" onchange=\"o.textContent='kept '+this.files[0].name\"><button onclick=\"f.click()\">Choose</button><p id=o>-</p>";
+    let framed = "<iframe src=/loose width=400 height=150></iframe>";
+    let Some(a) = Agent::on(&[("/loose", &button), ("/hidden", hidden), ("/framed", framed), ("/none", "<p>Nothing here</p>")]).await else {
+        return;
+    };
+    let file = a._data.path().join("bill.txt");
+    std::fs::write(&file, "x").unwrap();
+    a.go("/loose").await;
+    let out = a.ok("click", json!({"target": "Attach"})).await;
+    assert!(out.contains("the page asks for a file: upload_file{path}"), "{out}");
+    let out = a.ok("upload_file", json!({"path": file})).await;
+    assert!(out.contains("got bill.txt"), "{out}");
+    // Both in one call.
+    a.go("/hidden").await;
+    let steps = json!([{"action": "click", "params": {"target": "Choose"}}, {"action": "upload_file", "params": {"path": file}}]);
+    let out = a.ok("batch", json!({"steps": steps})).await;
+    assert!(out.contains("kept bill.txt"), "{out}");
+    a.go("/framed").await;
+    a.ok("click", json!({"target": "Attach"})).await;
+    let out = a.ok("upload_file", json!({"path": file})).await;
+    assert!(out.contains("got bill.txt"), "{out}");
+    // What was asked for on a page that is left is not asked for any more.
+    a.ok("click", json!({"target": "Attach"})).await;
+    a.go("/none").await;
+    let out = a.no("upload_file", json!({"path": file})).await;
+    assert!(out.contains("has not asked for a file"), "{out}");
+    a.stop().await;
+}
+
 // Each tab has a console once it is asked for, with what it logged before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_console_of_a_second_tab_is_there_when_asked_for() {

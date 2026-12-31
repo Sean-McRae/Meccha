@@ -239,6 +239,11 @@ impl Drive<'_> {
     /// sure its indices still stand for something.
     pub(super) async fn aim(&self, call: &mut Call, notes: &mut Vec<String>) -> Result<(), String> {
         let a = call.action.clone();
+        if a == "upload_file" && !call.params.contains_key("target") && !call.params.contains_key("index") {
+            let index = self.asking().await?;
+            call.params.insert("index".into(), json!(index));
+            return Ok(());
+        }
         let drag = matches!(a.as_str(), "mouse_drag" | "drag_native");
         let slots: &[(&str, &str)] = match a.as_str() {
             _ if drag => &[("target", "index1"), ("from", "index1"), ("to", "index2")],
@@ -262,6 +267,34 @@ impl Drive<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The file field meant when none is named: the one the page has asked
+    /// for a file with, or the only one it shows.
+    async fn asking(&self) -> Result<u64, String> {
+        let page = self.focused().await?;
+        for wait in [0, 50, 100, 200] {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            self.asks_for_a_file();
+            let Some(asked) = self.tab(page.target_id()).asks else { continue };
+            // Often a field that was never put into the page.
+            if let Ok(mut node) = self.node(&page, &asked.session, json!({"backendNodeId": asked.node}), "").await {
+                node.frame_id = Some(asked.frame);
+                self.dom().adopt(asked.node as u64, node);
+                return Ok(asked.node as u64);
+            }
+            self.update(page.target_id(), |t| t.asks = None);
+        }
+        let view = self.look().await?.0;
+        let fields: Vec<&Line> = view.lines.iter().filter(|l| l.role == "file" && l.index.is_some()).collect();
+        match fields.as_slice() {
+            [one] => Ok(one.index.unwrap_or(0)),
+            [] => Err("the page has not asked for a file: click its upload button first, then upload_file{path}".into()),
+            many => {
+                let list: Vec<String> = many.iter().take(8).map(|l| Line { depth: 0, ..(*l).clone() }.show()).collect();
+                Err(format!("{} fields take a file; say which with index or target:\n{}", many.len(), list.join("\n")))
+            }
+        }
     }
 
     /// The index a value names: `12`, `"[12]"` or a description.
@@ -384,7 +417,7 @@ impl Drive<'_> {
         // Alive, but scrolled out of the last capture (or found by `find`).
         if node_connected(self.inst.cdp(), page.session_id(), index as i64).await {
             let about = known.as_ref().map(|l| l.name.clone()).unwrap_or_default();
-            let node = self.node(&page, json!({"backendNodeId": index}), &about).await?;
+            let node = self.node(&page, page.session_id(), json!({"backendNodeId": index}), &about).await?;
             return self.adopt(&Hit { rank: 0, control: true, about, node }).await;
         }
         let view = self.look().await?.0;
@@ -409,8 +442,8 @@ impl Drive<'_> {
         }
     }
 
-    async fn node(&self, page: &Page, which: Value, about: &str) -> Result<EnhancedNode, String> {
-        let r = page.send("DOM.describeNode", which).await.map_err(|e| e.to_string())?;
+    async fn node(&self, page: &Page, session: &str, which: Value, about: &str) -> Result<EnhancedNode, String> {
+        let r = self.inst.cdp().send("DOM.describeNode", which, Some(session)).await.map_err(|e| e.to_string())?;
         let n = &r["node"];
         let attrs: Vec<String> = n["attributes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
         let name = n["nodeName"].as_str().unwrap_or("").to_string();
@@ -421,7 +454,7 @@ impl Drive<'_> {
             node_name: name,
             attributes: attrs.chunks(2).filter(|c| c.len() == 2).map(|c| (c[0].clone(), c[1].clone())).collect(),
             target_id: Some(page.target_id().to_string()),
-            session_id: Some(page.session_id().to_string()),
+            session_id: Some(session.to_string()),
             is_visible: Some(true),
             ax_name: Some(about.to_string()),
             children_text: about.to_string(),
@@ -487,7 +520,7 @@ impl Drive<'_> {
             let [rank, control, about, el] = c else { break };
             let Some(oid) = el["objectId"].as_str() else { continue };
             let about = about["value"].as_str().unwrap_or("").to_string();
-            let node = self.node(&page, json!({"objectId": oid}), &about).await?;
+            let node = self.node(&page, page.session_id(), json!({"objectId": oid}), &about).await?;
             hits.push(Hit { rank: rank["value"].as_i64().unwrap_or(9), control: control["value"].as_bool().unwrap_or(false), about, node });
         }
         let _ = page.send("Runtime.releaseObject", json!({"objectId": list})).await;

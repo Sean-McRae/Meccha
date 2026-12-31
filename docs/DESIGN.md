@@ -4440,7 +4440,7 @@ prompt bytes or requests until it is used.
   cached prompt prefix before the tool list.
 - A native tool registers in one place: an `ExtTool` entry in
   `EXT_TOOLS` (schema, handler, permission access, catalog line, whether it
-  may run in a parallel batch, whether it is opt-in). Dispatch, validation,
+  may run in a parallel batch). Dispatch, validation,
   the permission engine (`Access::ReadOnly`, `Access::Like(tool, input)`,
   `Access::Ask`), ToolSearch and the tool list read it from there. A call
   checked as another (`Access::Like`) is also shown as that call in the
@@ -4466,9 +4466,13 @@ prompt bytes or requests until it is used.
   user's `"tools"` settings, then the user's `"tools": {"models":
   {"<pattern>": {…}}}` entries (`*` wildcards, case-insensitive). A `load`
   always beats a `deferred`; ToolSearch, Read and Bash are never deferred.
-- Opt-in tools (Computer) are not offered or listed until `"tools":
-  {"enable": ["Computer"]}`; a call anyway is refused with that setting
-  named.
+- Computer is offered, behind ToolSearch, wherever there is a desktop
+  (`registry::desktop_here`: Windows and macOS outside an SSH session, a
+  Linux session with `DISPLAY` or `WAYLAND_DISPLAY`, WSL with Windows
+  around it). Elsewhere it is not listed, and a call says what to use
+  instead; `"tools": {"enable": ["Computer"]}` offers it all the same.
+  Whether it may act is the permission engine's to say, not the list's. A
+  helper that only looks may look at the desktop, not act on it.
 
 ### Terminal (`src/tools/terminal.rs`)
 
@@ -4620,7 +4624,7 @@ command to run; never ask for secrets in chat.
 
 ### Computer (`src/tools/computer.rs`)
 
-- Opt-in desktop control: `screenshot`, `click`, `move`, `drag`, `scroll`,
+- Desktop control, wherever there is one: `screenshot`, `click`, `move`, `drag`, `scroll`,
   `type`, `key`, `cursor`. Screenshots are scaled to at most 1568 px on the
   longest side; coordinates are the screenshot's pixels and are scaled back.
   Actions return a fresh screenshot unless `screenshot_after=false`.
@@ -4774,6 +4778,19 @@ up to 2 s. Covered, disabled or gone is an error with the facts (what covers
 it, and the buttons that has); nothing was clicked. The engine used to click
 through a cover by script, which no person can do and which reported success;
 `click {force: true}` still does it.
+
+**Files a page asks for** (`chooser.rs`). An upload button opens the system's
+file dialog, where no agent can go. While a call acts, Chrome hands over the
+file field behind the dialog instead of opening it
+(`Page.setInterceptFileChooserDialog`), also one that was never put into the
+page or lies in a frame. The reply says the page asks for a file, and
+`upload_file {path}` without a target fills that field. Between calls the
+dialogs open as ever: the person may be clicking.
+
+**What is the person's.** Signing in, codes, robot checks and payments: the
+page stays open, they are asked, and the work goes on from there. A robot
+check or a site that turns programs away is never got round; the guide and
+the contract say so and name the other ways.
 
 **Secrets** (`crates/browser/src/input/secret.rs`, `hide.rs`). A field is
 secret when the page says so, by its type or its `autocomplete` purpose. What
