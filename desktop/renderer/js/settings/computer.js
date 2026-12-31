@@ -1,5 +1,6 @@
 import { h } from '../ui/dom.js';
-import { section, row, choices, notice } from './kit.js';
+import { section, row, choices } from './kit.js';
+import { notYet } from './facts.js';
 import { configSections, configPlace, configControl } from './config.js';
 
 // The program's names for the two settings, and for what the second can be.
@@ -29,7 +30,7 @@ export default {
   build(ctx) {
     const list = configPlace(ctx, (settings, put) => {
       const { cursor, mouse } = computerSettings(settings);
-      if (!cursor && !mouse) return notice('', 'info', [h('strong', 'Your version of the Meccha program does not have these settings yet.'), h('p', 'They appear here once an update brings them.')]);
+      if (!cursor && !mouse) return notYet();
       const turns = mouse && section('Use my mouse when nothing else works',
         h('p.set-text', 'A few programs only listen to the real mouse. Then Meccha would have to move yours for a moment.'),
         choices({

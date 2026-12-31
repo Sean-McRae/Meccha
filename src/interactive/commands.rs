@@ -1637,7 +1637,7 @@ pub(crate) async fn handle_slash(
             let searching = matches!(act, crate::plugins::Act::Search { .. });
             let prompter = agent.prompter.clone();
             let ask = move |title: &str, runs: &[String]| {
-                let asked = serde_json::json!([{"header": "Plugin", "question": format!("{title}:\n{}\nInstall it?", runs.join("\n")), "options": [{"label": "Install", "description": "It may start these."}, {"label": "Leave it", "description": "Nothing is installed."}]}]);
+                let asked = serde_json::json!([{"header": "Plugin", "question": format!("{title}:\n{}\nInstall it?", runs.join("\n")), "options": [{"label": "Install", "description": "It may start these."}, {"label": "Leave it", "description": "Nothing is installed.", "closes": true}]}]);
                 prompter.ask_question(&asked).is_ok_and(|a| a.rsplit("Answer: ").next().is_some_and(|a| a.trim() == "Install"))
             };
             if !listing {
@@ -1913,7 +1913,7 @@ pub(crate) async fn handle_slash(
                 "all" => (true, !point.files.is_empty()),
                 "conversation" => (true, false),
                 "code" => (false, true),
-                _ => match pick_with("Rewind", Some(&question), &confirm, None, color) {
+                _ => match pick_or_leave("Rewind", &question, &confirm, color) {
                     Picked::Chosen(choice) => (options[choice].2, options[choice].3),
                     _ => (false, false),
                 },
@@ -2092,6 +2092,9 @@ pub(crate) async fn handle_slash(
                     agent.permissions.start_in(agent.runtime.initial_permission_mode);
                     *agent.state.usage.lock().unwrap() = Default::default();
                     print_resumed(agent, color);
+                    if let Some(text) = cut_off_mission(agent) {
+                        out_note(text, color);
+                    }
                 }
                 None => out_note("No saved session in this directory", color),
             }
@@ -2367,7 +2370,9 @@ fn permissions_menu(agent: &Agent, color: bool) {
     // it a project rule.
     let habits: Vec<crate::approvals::Habit> =
         crate::approvals::approved_most().into_iter().filter(|h| !entries.iter().any(|e| e.rule == h.rule)).take(5).collect();
-    rows.extend(habits.iter().map(|h| (format!("Approved most: {}", h.rule), format!("{} · enter to allow in this project", crate::approvals::describe(h)))));
+    // What a folder may not bring along is saved for the person.
+    let where_to = |rule: &str| if crate::permissions::persons_rule(rule) { ("from now on", "your own settings") } else { ("in this project", ".meccha/settings.local.json") };
+    rows.extend(habits.iter().map(|h| (format!("Approved most: {}", h.rule), format!("{} · enter to allow {}", crate::approvals::describe(h), where_to(&h.rule).0))));
     if live::on() {
         return say_permissions(agent, &entries, &habits);
     }
@@ -2375,12 +2380,13 @@ fn permissions_menu(agent: &Agent, color: bool) {
         Picked::Chosen(0) => pick_permission_mode(agent, color),
         Picked::Chosen(index) if index > entries.len() => {
             let habit = &habits[index - 1 - entries.len()];
-            let question = format!("Allow {} in this project?", habit.rule);
+            let (when, file) = where_to(&habit.rule);
+            let question = format!("Allow {} {when}?", habit.rule);
             let options = vec![
-                ("Yes, allow it in this project".to_string(), "Saved to .meccha/settings.local.json".to_string()),
+                (format!("Yes, allow it {when}"), format!("Saved to {file}")),
                 ("No".to_string(), String::new()),
             ];
-            if let Picked::Chosen(0) = pick_with("Allow rule", Some(&question), &options, None, color) {
+            if let Picked::Chosen(0) = pick_or_leave("Allow rule", &question, &options, color) {
                 allow_rule(agent, &habit.rule, color);
             }
         }
@@ -2394,7 +2400,7 @@ fn permissions_menu(agent: &Agent, color: bool) {
                 }),
                 ("No, keep it".to_string(), String::new()),
             ];
-            if let Picked::Chosen(0) = pick_with("Remove rule", Some(&question), &options, None, color) {
+            if let Picked::Chosen(0) = pick_or_leave("Remove rule", &question, &options, color) {
                 remove_permission_entry(agent, entry, color);
             }
         }
@@ -2403,11 +2409,15 @@ fn permissions_menu(agent: &Agent, color: bool) {
     }
 }
 
-/// `/permissions allow <rule>`: from now on in this project, without asking.
+/// `/permissions allow <rule>`: from now on in this project, without asking;
+/// what only the person's own settings may say, everywhere.
 fn allow_rule(agent: &Agent, rule: &str, color: bool) {
-    let saved = crate::security::trust::keeping(&crate::config::config_dir(), &agent.runtime.cwd, ".meccha/settings.local.json", || {
-        crate::approvals::allow_in_project(&agent.runtime.cwd, rule)
-    });
+    let own = crate::config::config_dir();
+    let saved = if crate::permissions::persons_rule(rule) {
+        crate::approvals::allow_for_the_person(&own, rule)
+    } else {
+        crate::security::trust::keeping(&own, &agent.runtime.cwd, ".meccha/settings.local.json", || crate::approvals::allow_in_project(&agent.runtime.cwd, rule))
+    };
     match saved {
         Ok(path) => {
             agent.permissions.add_rule(crate::permissions::RuleKind::Allow, rule);

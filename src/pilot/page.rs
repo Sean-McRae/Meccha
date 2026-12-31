@@ -84,6 +84,12 @@ impl Line {
         self.role == o.role && self.name == o.name && self.cell == o.cell
     }
 
+    /// What it holds, as printed; nothing of a secret.
+    pub fn value(&self) -> &str {
+        let at = self.text.find(" = \"").map(|i| i + 4).filter(|_| !self.secret);
+        at.and_then(|at| self.text[at..].rfind('"').map(|end| &self.text[at..at + end])).unwrap_or("")
+    }
+
     /// Whatever the page shows of a secret now, its value is not repeated.
     pub fn conceal(&mut self) {
         self.secret = true;

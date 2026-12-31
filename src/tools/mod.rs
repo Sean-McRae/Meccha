@@ -12,6 +12,7 @@ pub mod fs_tools;
 pub mod generate;
 pub mod listen;
 pub mod monitor;
+pub mod names;
 mod office;
 pub mod pages;
 pub mod picture;
@@ -357,12 +358,16 @@ pub struct AppState {
     pub clock: crate::clock::Clock,
     /// How earlier runs of a command went.
     pub runs: crate::again::Runs,
+    /// Every agent's calls, to tell it when it goes in circles.
+    pub calls: crate::again::Calls,
     /// Shells that wait for the next command.
     pub ready: Mutex<Vec<ready::Ready>>,
     /// Something is to be made: what works on this machine is worth telling.
     pub making: std::sync::atomic::AtomicBool,
     /// Subagents started with `run_in_background` and their unread reports.
     pub background_agents: crate::swarm::BackgroundAgents,
+    /// Helpers whose silence was told, and their last sign then (`agent::quiet`).
+    pub silent: Mutex<HashMap<String, u64>>,
     /// The automatic review that runs beside the prompt (attended sessions).
     pub review: crate::agent::side_review::SideReview,
     /// What every tool call returned, for confirming evidence (see `evidence`).
@@ -410,9 +415,11 @@ impl Default for AppState {
             so_far: Default::default(),
             clock: Default::default(),
             runs: Default::default(),
+            calls: Default::default(),
             ready: Default::default(),
             making: Default::default(),
             background_agents: crate::swarm::BackgroundAgents::default(),
+            silent: Mutex::new(HashMap::new()),
             review: Default::default(),
             observations: Mutex::new(crate::evidence::ObservationLog::default()),
             memory: crate::memory::SessionMemory::default(),
@@ -426,6 +433,16 @@ impl Default for AppState {
 }
 
 impl AppState {
+    /// What of it is saved with the session.
+    pub fn captured(&self) -> SessionState {
+        SessionState {
+            mission: self.mission.lock().unwrap().clone(),
+            todos: self.todos.lock().unwrap().clone(),
+            tasks: self.tasks.lock().unwrap().clone(),
+            next_task_id: self.next_task_id.load(Ordering::SeqCst),
+        }
+    }
+
     pub fn mark_edited(&self, path: &PathBuf) {
         self.edited_files.lock().unwrap().insert(path.clone());
         self.edited_this_turn.lock().unwrap().insert(path.clone());
@@ -1205,11 +1222,12 @@ pub fn execute_tool<'a>(ctx: &'a ToolContext, name: &'a str, input: &'a Value) -
 }
 
 async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> ToolOutcome {
-    let value = if input.is_object() {
+    let mut value = if input.is_object() {
         input.clone()
     } else {
         json!({})
     };
+    let unknown = names::leave_out_unknown(name, &mut value);
     // The security layer (src/security): a snapshot before a shell command
     // that may change files (rewind covers it), stand-ins swapped back for
     // real values in tools that act, and secrets in the output replaced by
@@ -1222,6 +1240,9 @@ async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> T
         crate::security::rewind::after_bash(ctx);
     }
     crate::security::after_tool(&mut outcome);
+    if !unknown.is_empty() {
+        outcome.output.push_str(&format!("\n({name} takes no `{}`: left out of this call.)", unknown.join("`, `")));
+    }
     // Instructions, note pointers and error recall the call made relevant
     // (worked out before the call is recorded, so recall never cites it).
     let attached = crate::memory::jit::attachments(ctx, name, &value, &outcome);
@@ -1585,12 +1606,7 @@ fn handle_task_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
 }
 
 pub fn capture_state(ctx: &ToolContext) -> SessionState {
-    SessionState {
-        mission: ctx.state.mission.lock().unwrap().clone(),
-        todos: ctx.state.todos.lock().unwrap().clone(),
-        tasks: ctx.state.tasks.lock().unwrap().clone(),
-        next_task_id: ctx.state.next_task_id.load(Ordering::SeqCst),
-    }
+    ctx.state.captured()
 }
 
 pub(crate) fn persist_state(ctx: &ToolContext) -> anyhow::Result<()> {
@@ -1634,6 +1650,10 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     };
     let verdicts = match verdicts {
         Ok(verdicts) => verdicts,
+        Err(err) => return ToolOutcome::err(format!("GoalUpdate failed: {err:#}")),
+    };
+    let sends = match crate::mission::grants::to_send(input) {
+        Ok(sends) => sends,
         Err(err) => return ToolOutcome::err(format!("GoalUpdate failed: {err:#}")),
     };
     let wanted = {
@@ -1727,12 +1747,17 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
     }
     match result {
-        Ok(report) => match persist_state(ctx) {
-            Ok(()) => ToolOutcome::ok(report),
-            Err(err) => ToolOutcome::err(format!(
-                "Mission updated in memory but could not be saved: {err:#}"
-            )),
-        },
+        Ok(mut report) => {
+            let mut saved = persist_state(ctx);
+            if saved.is_ok() && !sends.is_empty() {
+                report.push_str(&format!("\n{}", ask::may_send(ctx, &sends).await));
+                saved = persist_state(ctx);
+            }
+            match saved {
+                Ok(()) => ToolOutcome::ok(report),
+                Err(err) => ToolOutcome::err(format!("Mission updated in memory but could not be saved: {err:#}")),
+            }
+        }
         Err(err) => {
             let _ = persist_state(ctx);
             ToolOutcome::err(format!("GoalUpdate failed: {err:#}"))
@@ -2277,6 +2302,19 @@ fn core_tool_defs() -> Vec<ToolDef> {
                             "oracles": {"type": "array", "items": {"type": "string"}, "description": "Check commands gating merges."},
                             "metric": {"type": "string", "description": "Command printing the score."},
                             "metricGoal": {"type": "string", "enum": ["max", "min"]}
+                        }
+                    },
+                    "sends": {
+                        "type": "array",
+                        "description": "Only when the goal needs something sent or published on a site or in a program: name it at the start of the mission. The person is asked once, and their yes lets you send there, to them, until the mission ends.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "place": {"type": "string", "description": "The site (mail.example.com) or the program (Mail)."},
+                                "recipient": {"type": "string", "description": "Who gets it, as it will stand there, with commas between several. Leave out for a post to everybody."},
+                                "what": {"type": "string", "description": "What goes out, in a few words."}
+                            },
+                            "required": ["place"]
                         }
                     },
                     "lines": {"type": "array", "items": {"type": "object"}, "description": "Lines of work, upserted by name: {\"name\", \"prediction\", \"budget\", \"kill\": \"<when to drop it>\", \"status\": \"active|killed|done\", \"reason\"}. Killing one needs the reason."},

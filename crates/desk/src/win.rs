@@ -49,6 +49,17 @@ struct Program {
     raised: bool,
 }
 
+/// A text, as UI Automation compares it.
+fn words_in(text: &str) -> VARIANT {
+    let mut v = VARIANT::default();
+    unsafe {
+        let inner = &mut *v.Anonymous.Anonymous;
+        inner.vt = VT_BSTR;
+        inner.Anonymous.bstrVal = std::mem::ManuallyDrop::new(BSTR::from(text));
+    }
+    v
+}
+
 pub struct Windows {
     uia: IUIAutomation,
     /// Everything of a control and all below it; the same of one alone.
@@ -60,6 +71,8 @@ pub struct Windows {
     own: Vec<u32>,
     raised: bool,
     held: Vec<Step>,
+    /// Who lets go of it if Meccha is killed, once something was held.
+    keeper: Option<Option<crate::keeper::Keeper>>,
     handed: beside::Handed,
     cursor: Option<cursor::Cursor>,
     /// Browser windows that have been asked for their page before.
@@ -244,6 +257,7 @@ fn node(el: &IUIAutomationElement, id: String, depth: usize) -> Node {
         if matches!(n.role.as_str(), "slider" | "spinner") && !n.can.contains(&Can::Set) {
             n.can.push(Can::Set);
         }
+        n.number = Some(v).filter(|_| matches!(n.role.as_str(), "slider" | "spinner"));
     }
     if flag(el, UIA_IsInvokePatternAvailablePropertyId) == Some(true) {
         n.can.push(Can::Press);
@@ -317,6 +331,17 @@ fn words(el: &IUIAutomationElement) -> Option<String> {
 }
 
 impl Windows {
+    /// Tell the one who outlives Meccha what is held down now: a key before
+    /// it is pressed, and after it is let go.
+    fn owe(&mut self) {
+        if !self.held.is_empty() {
+            self.keeper.get_or_insert_with(crate::keeper::Keeper::start);
+        }
+        if let Some(Some(keeper)) = &mut self.keeper {
+            keeper.holds(&self.held);
+        }
+    }
+
     pub fn open() -> Result<Windows> {
         unsafe {
             // Coordinates are real pixels on every monitor, for this thread
@@ -341,7 +366,7 @@ impl Windows {
             };
             let whole = request(TreeScope_Subtree).map_err(bad("UI Automation"))?;
             let one = request(TreeScope_Element).map_err(bad("UI Automation"))?;
-            Ok(Windows { uia, whole, one, els: HashMap::new(), programs: HashMap::new(), own: own(), raised: raised(None), held: Vec::new(), handed: beside::Handed::new(), cursor: None, entries: HashMap::new(), woken: Vec::new(), eyes: None, blind: None })
+            Ok(Windows { uia, whole, one, els: HashMap::new(), programs: HashMap::new(), own: own(), raised: raised(None), held: Vec::new(), keeper: None, handed: beside::Handed::new(), cursor: None, entries: HashMap::new(), woken: Vec::new(), eyes: None, blind: None })
         }
     }
 
@@ -1019,9 +1044,23 @@ impl Desk for Windows {
                 Act::Focus => el.SetFocus().is_ok(),
                 Act::Mark => el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).and_then(|p| p.DocumentRange()).is_ok_and(|all| done(all.Select())),
                 Act::Write(text) => self.write_over(&el, text).is_some_and(done),
+                Act::Bring(name) => el.GetCurrentPatternAs::<IUIAutomationItemContainerPattern>(UIA_ItemContainerPatternId).is_ok_and(|p| {
+                    let next = |after: Option<&IUIAutomationElement>| p.FindItemByProperty(after, UIA_NamePropertyId, &words_in(name)).ok();
+                    let Some(one) = next(None).filter(|one| next(Some(one)).is_none()) else { return false };
+                    if let Ok(p) = one.GetCurrentPatternAs::<IUIAutomationVirtualizedItemPattern>(UIA_VirtualizedItemPatternId) {
+                        let _ = p.Realize();
+                    }
+                    one.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId).is_ok_and(|p| done(p.ScrollIntoView()))
+                }),
                 Act::Set(text) => {
                     if self.choose(&el, text) {
                         return Ok(true);
+                    }
+                    // A number goes to what holds it, not into its field.
+                    if let (Ok(p), Ok(n)) = (el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId), text.trim().parse::<f64>()) {
+                        if done(p.SetValue(n)) && p.CurrentValue().is_ok_and(|now| (now - n).abs() < 1e-6) {
+                            return Ok(true);
+                        }
                     }
                     if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
                         if done(p.SetValue(&BSTR::from(text.as_str()))) {
@@ -1077,6 +1116,9 @@ impl Desk for Windows {
 
     fn rest(&mut self) {
         self.eyes = None;
+        if self.held.is_empty() {
+            self.keeper = None;
+        }
     }
 
     fn portrait(&mut self, window: u64) -> Result<Option<Picture>> {
@@ -1119,6 +1161,11 @@ impl Desk for Windows {
         self.would_take(window, node, step)
     }
 
+    fn ready(&mut self, window: u64, node: &str) -> Result<()> {
+        self.settle(hwnd(window), node);
+        Ok(())
+    }
+
     fn deliver(&mut self, window: u64, node: Option<&str>, steps: &[Step]) -> Result<()> {
         self.hand(window, node, steps)
     }
@@ -1155,10 +1202,14 @@ impl Desk for Windows {
                         (Button::Middle, _, true) => MOUSEEVENTF_MIDDLEDOWN,
                         (Button::Middle, _, false) => MOUSEEVENTF_MIDDLEUP,
                     };
-                    self.send(&[self.mouse(0, 0, 0, flags)])?;
-                    self.held.retain(|h| !matches!(h, Step::Down { button: b, .. } if b == button));
                     if down {
                         self.held.push(s.clone());
+                        self.owe();
+                    }
+                    self.send(&[self.mouse(0, 0, 0, flags)])?;
+                    if !down {
+                        self.held.retain(|h| !matches!(h, Step::Down { button: b, .. } if b == button));
+                        self.owe();
                     }
                 }
                 Step::Wheel { down, right } => {
@@ -1172,12 +1223,14 @@ impl Desk for Windows {
                 Step::Press { key } => {
                     let keys = self.keys(key, false)?;
                     self.held.push(s.clone());
+                    self.owe();
                     self.send(&keys)?;
                 }
                 Step::Let { key } => {
                     let keys = self.keys(key, true)?;
                     self.held.retain(|h| !matches!(h, Step::Press { key: k } if k == key));
                     self.send(&keys)?;
+                    self.owe();
                 }
                 Step::Text { text } => {
                     let all: Vec<INPUT> = text.encode_utf16().flat_map(|u| [unicode(u, false), unicode(u, true)]).collect();

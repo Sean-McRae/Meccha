@@ -45,7 +45,7 @@ const MAX_FILES: usize = 80;
 const MAX_CARRIED_SUMMARY_CHARS: usize = 12_000;
 
 /// The system prompt for the summarizer.
-pub const SUMMARIZER_SYSTEM: &str = "You compress long coding-agent conversations into high-signal handoff notes so the work can continue for hours or days. Preserve: the user's goals and constraints, decisions made and why, verified facts and evidence (exact numbers, error messages, test names), key findings, files created/edited with exact paths, commands and results (pass/fail), artifacts, unresolved bugs, blockers, open questions, and the next concrete steps. Do not invent anything. If the transcript starts with an earlier summary, fold it in: carry forward every still-relevant fact, path, decision and open item from it with its specifics intact; drop only what is resolved or superseded. Never restate specifics in vaguer words. Output concise Markdown with sections: Goal, Current state, Key findings and evidence, Decisions, Files/artifacts, Verification, Open issues/blockers, Next steps. A persisted mission/task ledger is the source of truth and survives compaction; never mark work complete just because history was summarized.";
+pub const SUMMARIZER_SYSTEM: &str = "You compress long coding-agent conversations into high-signal handoff notes so the work can continue for hours or days. Preserve: the user's goals and constraints, decisions made and why, verified facts and evidence (exact numbers, error messages, test names), key findings, files created/edited with exact paths, commands and results (pass/fail), artifacts, unresolved bugs, blockers, open questions, and the next concrete steps. Do not invent anything. If the transcript starts with an earlier summary, fold it in: carry forward every still-relevant fact, path, decision and open item from it with its specifics intact; drop only what is resolved or superseded. Never restate specifics in vaguer words. Output concise Markdown with sections: Goal, Current state, Key findings and evidence, Decisions, Files/artifacts, Verification, Tried and failed, Open issues/blockers, Next steps. Under Tried and failed goes one line for every way that did not work, also one ruled out by looking or thinking: what was tried, why it failed, what showed it. Meccha keeps those lines word for word from then on, so write only new ones; when a kept one (W1, W2, …) works after all, write `works after all: W2` there. A persisted mission/task ledger is the source of truth and survives compaction; never mark work complete just because history was summarized.";
 
 pub fn approx_tokens(message: &Message) -> usize {
     crate::agent::estimate_tokens("", std::slice::from_ref(message))
@@ -84,7 +84,8 @@ fn section<'a>(text: &'a str, heading: &str) -> Option<&'a str> {
     let end = if heading == SUMMARY_HEADING {
         rest.find(SUMMARY_CLOSE)
     } else {
-        rest.find("\n## ").or_else(|| rest.find(SUMMARY_CLOSE))
+        // What is put back after the lists is none of their lines.
+        ["\n## ", SUMMARY_CLOSE, REHYDRATED_OPEN].iter().filter_map(|end| rest.find(end)).min()
     }
     .unwrap_or(rest.len());
     Some(rest[..end].trim())
@@ -161,7 +162,7 @@ fn said_in_result(tool: &str, content: &str) -> Option<String> {
 }
 
 /// The items of one of the lists an earlier summary carries.
-fn carried(text: &str, heading: &str) -> Vec<String> {
+pub(crate) fn carried(text: &str, heading: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for line in section(text, heading).unwrap_or("").lines() {
         if let Some(item) = line.strip_prefix("- ") {
@@ -460,7 +461,7 @@ pub fn call_brief(tool: &str, input: &serde_json::Value) -> String {
 
 /// The line of a failed tool result that says why: the first one naming an
 /// error, else the last non-empty line (where a shell writes its exit).
-fn failure_line(content: &str) -> Option<&str> {
+pub(crate) fn failure_line(content: &str) -> Option<&str> {
     let lines: Vec<&str> = content.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let names = |l: &str| {
         let lower = l.to_ascii_lowercase();
@@ -564,6 +565,23 @@ pub fn notes_section(notes: &[String]) -> Option<String> {
 pub fn notes_in(messages: &[Message]) -> Vec<String> {
     let Some(summary) = messages.iter().find(|m| is_summary(m)) else { return Vec::new() };
     carried(&summary.text(), NOTES_HEADING)
+}
+
+/// Keep the newest notes that `budget` characters hold, and say how many
+/// earlier ones there are. The summary has to leave room for the work: one
+/// that fills the window is written anew after every step, for ever.
+pub fn fit_notes(notes: &mut Vec<String>, budget: usize) {
+    let mut left_out = 0;
+    if let Some(before) = notes.first().and_then(|n| n.strip_prefix("… ")).and_then(|n| n.split(' ').next()?.parse::<usize>().ok()) {
+        left_out = before;
+        notes.remove(0);
+    }
+    let (kept, earlier) = crate::harness::newest(notes, budget, |note| note.clone());
+    *notes = kept;
+    left_out += earlier;
+    if left_out > 0 {
+        notes.insert(0, format!("… {left_out} earlier notes are not shown here; {}", crate::harness::FIND_THEM));
+    }
 }
 
 /// A path the output says the full text was saved to, if any.
@@ -1122,7 +1140,19 @@ mod work_tests {
         assert!(block.contains(NOTES_HEADING) && block.contains("- parser state machine is in parse.rs:40"), "{block}");
         let summary = Message::from_meccha(format!("{SUMMARY_OPEN}\n{}\n{SUMMARY_CLOSE}", notes_section(&notes).unwrap()));
         assert_eq!(notes_in(&[summary]), notes);
+        // Files put back behind them are none.
+        let summary = Message::from_meccha(format!("{SUMMARY_OPEN}\n{SUMMARY_CLOSE}\n\n{}\n\n{REHYDRATED_OPEN}\n- a line of a file\n{REHYDRATED_CLOSE}", notes_section(&notes).unwrap()));
+        assert_eq!(notes_in(&[summary]), notes);
         assert!(notes_section(&[]).is_none());
+        // Over many compactions they stay within their room, counted.
+        let mut notes = Vec::new();
+        for i in 0..200 {
+            notes.push(format!("note {i} {}", "x".repeat(90)));
+            fit_notes(&mut notes, 1_000);
+            notes = notes_in(&[Message::from_meccha(format!("{SUMMARY_OPEN}\n{}\n{SUMMARY_CLOSE}", notes_section(&notes).unwrap()))]);
+        }
+        assert_eq!(notes.len(), 11, "{notes:?}");
+        assert!(notes[0].starts_with("… 190 earlier notes") && notes[10].starts_with("note 199"), "{notes:?}");
     }
 }
 

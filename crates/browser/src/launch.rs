@@ -966,8 +966,9 @@ pub(crate) struct Spawned {
 
 /// Start Chrome with `args` plus `--remote-debugging-pipe`, in its own
 /// process group, wired to the returned pipe ends: on Unix its fds 3 and 4,
-/// where it looks by itself; on Windows two handles it has to be told.
-pub(crate) fn spawn_chrome(chrome: &Path, args: &[String], way: Way) -> Result<Spawned> {
+/// where it looks by itself; on Windows two handles it has to be told. Its
+/// windows open on `display`, or where the system has them.
+pub(crate) fn spawn_chrome(chrome: &Path, args: &[String], way: Way, display: Option<&str>) -> Result<Spawned> {
     use tokio::io::AsyncBufReadExt;
 
     let mut cmd = tokio::process::Command::new(chrome);
@@ -978,6 +979,10 @@ pub(crate) fn spawn_chrome(chrome: &Path, args: &[String], way: Way) -> Result<S
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    if let Some(display) = display {
+        // Not past it, by Wayland.
+        cmd.env("DISPLAY", display).env_remove("WAYLAND_DISPLAY").arg("--ozone-platform=x11");
+    }
     let (mut child, to_chrome, from_chrome) = meccha_sys::proc::spawn_wired(&mut cmd, |cmd, reads, writes| {
         if cfg!(windows) {
             cmd.arg(format!("--remote-debugging-io-pipes={reads},{writes}"));

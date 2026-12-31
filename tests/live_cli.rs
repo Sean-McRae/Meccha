@@ -300,6 +300,23 @@ const LONG: &str = "Start-Sleep 30";
 
 // ── The tests ───────────────────────────────────────────────────────────
 
+/// A warning about a part of a long command says which.
+#[test]
+fn a_warning_says_which_part_of_the_command_it_is_about() {
+    let (url, _) = model(vec![tool("Bash", json!({"command": "echo one; git push origin main; echo two"})), tool("Bash", json!({"command": "git push origin main"})), text("Fine.")]);
+    let folders = folders(&url);
+    let mut live = Live::start(&folders, &[]);
+    live.user("m1", "begin");
+    let ask = live.of("ask");
+    assert_eq!((&ask["warnings"], &ask["parts"]), (&json!(["Pushes to a remote repository"]), &json!([{"warning": 0, "text": "git push origin main"}])), "{ask}");
+    live.send(json!({"type": "answer", "id": ask["id"], "choice": "deny", "note": "Alone"}));
+    let ask = live.of("ask");
+    assert!(ask["warnings"][0].is_string() && ask.get("parts").is_none(), "{ask}");
+    live.send(json!({"type": "answer", "id": ask["id"], "choice": "deny", "note": "No"}));
+    live.of("result");
+    live.close();
+}
+
 #[test]
 fn permissions_are_asked_and_only_an_answer_answers() {
     let (url, asked) = model(vec![
@@ -353,7 +370,7 @@ fn permissions_are_asked_and_only_an_answer_answers() {
 #[test]
 fn a_question_and_a_plan_wait_for_the_person() {
     let (url, asked) = model(vec![
-        tool("AskUserQuestion", json!({"questions": [{"header": "Colour", "question": "Which one?", "options": [{"label": "Blue", "description": "calm"}, {"label": "Red", "description": "loud"}]}, {"header": "Name", "question": "And its name?", "options": [{"label": "Ada", "description": ""}, {"label": "Bo", "description": ""}]}]})),
+        tool("AskUserQuestion", json!({"questions": [{"header": "Colour", "question": "Which one?", "options": [{"label": "Blue", "description": "calm"}, {"label": "Red", "description": "loud", "closes": true}]}, {"header": "Name", "question": "And its name?", "options": [{"label": "Ada", "description": ""}, {"label": "Bo", "description": ""}]}]})),
         tool("ExitPlanMode", json!({"plan": "1. Paint it"})),
         text("Painted."),
     ]);
@@ -362,6 +379,7 @@ fn a_question_and_a_plan_wait_for_the_person() {
     live.user("m1", "paint");
     let ask = live.of("ask");
     assert_eq!((ask["kind"].as_str(), ask["questions"][0]["options"][1]["label"].as_str()), (Some("question"), Some("Red")), "{ask}");
+    assert!(ask["questions"][0]["options"][1]["closes"].is_null(), "only Meccha's own questions say so: {ask}");
     live.send(json!({"type": "answer", "id": ask["id"], "answers": [{"labels": ["Green"]}]}));
     live.send(json!({"type": "answer", "id": ask["id"], "answers": [{"labels": ["Blue"]}, {"labels": [], "other": "Zoë 🎨"}]}));
     let ask = live.of("ask");
@@ -486,6 +504,9 @@ fn commands_print_ask_and_say_how_they_ended() {
     live.send(json!({"type": "command", "id": "c6a", "line": format!("/rewind {}", point["id"].as_str().unwrap())}));
     let ask = live.of("ask");
     assert_eq!(ask["kind"], "question", "{ask}");
+    // One of its answers only closes it.
+    let closes: Vec<&Value> = rows(&ask["questions"][0]["options"]).iter().filter(|o| o["closes"] == true).map(|o| &o["label"]).collect();
+    assert_eq!(closes, ["Never mind"], "{ask}");
     live.answer(&ask, "deny");
     live.output("c6a");
     live.send(json!({"type": "command", "id": "c6b", "line": line(&point, 0)}));
@@ -1070,6 +1091,118 @@ fn closing_the_input_stops_everything_and_the_session_goes_on_later() {
     soon("their command runs", || runs("sleep 47.34"));
     live.close();
     soon("nothing of it is left", || !runs("sleep 47.33") && !runs("sleep 47.34"));
+}
+
+/// A helper that never comes back: the one who waits for it hears so after a
+/// while, and goes on in the way it decides.
+#[test]
+fn a_helper_that_gives_no_sign_does_not_hold_the_work_up() {
+    let url = model_for_each(|asked| {
+        if asked.contains("You are helper one.") && !asked.contains("Lead them") {
+            std::thread::sleep(Duration::from_secs(300));
+        }
+        match asked.split_once("the helper you wait for:\\n- ") {
+            Some((_, rest)) if !asked.contains("\"name\":\"TaskStop\",\"input\"") => tool("TaskStop", json!({"task_id": rest.split(' ').next().unwrap()})),
+            Some(_) => text("I did its part myself."),
+            None => tool("Agent", json!({"description": "one", "prompt": "You are helper one.", "subagent_type": "general-purpose"})),
+        }
+    });
+    let folders = folders(&url);
+    let mut live = Live::with(&folders, FREE, &[("MECCHA_HELPER_QUIET", "1")]);
+    let began = Instant::now();
+    live.user("m1", "Lead them");
+    let result = live.of("result");
+    assert_eq!(result["result"], "I did its part myself.", "{result}");
+    assert!(began.elapsed() < Duration::from_secs(60), "{:?}", began.elapsed());
+    live.close();
+}
+
+/// Told that nothing is heard of a helper, an agent that answers without it
+/// has decided: its answer does not wait for the helper either.
+#[test]
+fn an_answer_does_not_wait_for_a_helper_it_goes_without() {
+    // Told in the result of the call that started it, or while it waits.
+    for behind in [false, true] {
+        goes_without_a_silent_helper(behind);
+    }
+}
+
+fn goes_without_a_silent_helper(behind: bool) {
+    let url = model_for_each(move |asked| {
+        if asked.contains("You are helper one.") && !asked.contains("Lead them") {
+            std::thread::sleep(Duration::from_secs(300));
+        }
+        match (asked.contains("the helper you wait for:"), asked.contains("You are helper one.")) {
+            (true, _) => text("I did its part myself."),
+            (_, true) => text("It is at work."),
+            _ => tool("Agent", json!({"description": "one", "prompt": "You are helper one.", "subagent_type": "general-purpose", "run_in_background": behind})),
+        }
+    });
+    let folders = folders(&url);
+    let mut live = Live::with(&folders, FREE, &[("MECCHA_HELPER_QUIET", "2")]);
+    let began = Instant::now();
+    live.user("m1", "Lead them");
+    let result = live.of("result");
+    assert!(result["result"].as_str().unwrap().ends_with("I did its part myself."), "{result}");
+    assert!(began.elapsed() < Duration::from_secs(40), "behind {behind}: {:?}", began.elapsed());
+    // Told once: the answer did not wait for a second telling.
+    let said = live.close();
+    let told = said.iter().filter(|e| e["type"] == "user" && e.to_string().contains("the helper you wait for:")).count();
+    assert_eq!(told, 1, "behind {behind}");
+    assert!(said.iter().any(|e| e["message"].as_str().is_some_and(|m| m.starts_with("Answered without waiting"))), "behind {behind}");
+}
+
+/// A mission that is going to send asks for it once at its start, with place
+/// and recipient.
+#[test]
+fn what_a_mission_will_send_is_asked_at_its_start() {
+    let sends = json!([{"place": "Mail", "recipient": "Anna", "what": "the weekly report"}]);
+    let goal = json!({"goal": "Send Anna the weekly report", "criteria": [{"text": "It is sent"}], "sends": sends});
+    let (url, asked) = model(vec![tool("GoalUpdate", goal), tool("Bash", json!({"command": LONG}))]);
+    let folders = folders(&url);
+    let mut live = Live::start(&folders, &["--allowed-tools", "Bash"]);
+    live.user("m1", "Send Anna the weekly report every Friday");
+    let ask = live.of("ask");
+    assert_eq!((ask["kind"].as_str(), ask["tool"].as_str(), &ask["always"]), (Some("permission"), Some("GoalUpdate"), &Value::Null), "{ask}");
+    assert_eq!(ask["warnings"][0], "Sends to Anna in Mail: “the weekly report”", "{ask}");
+    assert_eq!((ask["title"].as_str(), ask["deny"].as_str()), (Some("Let this mission send without asking you each time?"), Some("No, ask me each time")), "{ask}");
+    live.answer(&ask, "allow");
+    soon("it goes on", || asked.lock().unwrap().len() >= 2);
+    assert!(last(&asked).contains("in this mission you may send to Anna in Mail"), "{}", last(&asked));
+    let may = json!([{"place": "Mail", "recipient": "Anna"}]);
+    assert_eq!(live.get("state")["mission"]["sends"], may);
+    let (_, facts) = live.command("c1", "/mission status");
+    assert_eq!(facts["data"]["sends"], may, "{facts}");
+    // Taken back beside the turn, which still runs.
+    live.send(json!({"type": "command", "id": "c2", "line": "/mission sending off"}));
+    live.until(|e| e["type"] == "output" && e["id"] == "c2" && e["done"] == true);
+    let mission = live.get("state")["mission"].take();
+    assert_eq!((&mission["sends"], &mission["phase"]), (&json!([]), &json!("active")));
+    std::thread::sleep(Duration::from_millis(600));
+    let said = live.close();
+    assert!(said.iter().any(|e| e["type"] == "state" && e["mission"]["sends"] == json!([])), "the change is told");
+    assert!(!said.iter().any(|e| e["type"] == "result" && e["subtype"] == "success"), "the turn ran on");
+}
+
+/// Killed in the middle of a mission: opened again, it says so and how it
+/// goes on, and does nothing by itself.
+#[test]
+fn a_mission_that_was_cut_off_says_so_when_it_is_opened_again() {
+    let (url, asked) = model(vec![tool("GoalUpdate", json!({"goal": "Count the herons", "criteria": [{"text": "They are counted"}]})), tool("Bash", json!({"command": LONG}))]);
+    let folders = folders(&url);
+    let mut live = Live::start(&folders, FREE);
+    live.user("m1", "Count the herons, take the time you need");
+    soon("it is at work", || asked.lock().unwrap().len() >= 2);
+    let id = live.get("state")["session_id"].as_str().unwrap().to_string();
+    drop(live);
+
+    let before = asked.lock().unwrap().len();
+    let mut live = Live::start(&folders, &["--resume", &id]);
+    let said = live.until(|e| e["message"].as_str().is_some_and(|m| m.contains("/mission resume goes on with it")));
+    assert_eq!(said["status"], "notice", "{said}");
+    assert_eq!(live.get("state")["mission"]["phase"], "active");
+    assert_eq!(asked.lock().unwrap().len(), before, "nothing goes on by itself");
+    live.close();
 }
 
 /// Closed while a question is open: that is no yes.

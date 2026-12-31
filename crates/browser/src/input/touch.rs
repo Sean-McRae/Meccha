@@ -25,6 +25,7 @@ pub async fn touch_swipe(
 ) -> Result<ActionResult, ActionError> {
     let (cdp, sid) = cdp_for(ctx).await;
     let (_, _, ear) = reach(ctx, &cdp, &sid, &TargetArgs::default(), x1, y1, 0, 0).await?;
+    let _along = cdp.gates().takes_along((x2.f() - x1.f()).hypot(y2.f() - y1.f()));
     touch(
         &cdp,
         &sid,

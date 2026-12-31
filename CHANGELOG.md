@@ -14,15 +14,52 @@ All notable changes to Meccha, newest first.
 - **A search with a number, a version or a name like Node.js in it starts at once.** Such words were taken for addresses, and Meccha first asked the model whose system that was.
 
 ### Agent
+- **A warning says which part of a command it is about.** The app keeps that part in sight, also in a long command it shows shortened.
+- **An agent hears when it goes in circles.** The same search, edit, command or click with the same result is said to it as a fact, and it decides on another way. A mission that brings nothing new begins another attempt.
+- **What failed is not tried again after days.** Ways that did not work, facts with their source and what is still open go through every shortening of a long conversation; what no longer fits is counted, not dropped in silence. On a small context window, files put back after a shortening were kept as the agent's own notes and grew until every step shortened the conversation again and lost its own result; that is mended.
+- **A mission gives up less easily.** A request the model's server refuses, a helper that never answers and an audit without a verdict no longer end it or hold it up, and gaps found in the last audit are worked on. After a crash, Meccha says that the mission is not finished and that `/mission resume` goes on with it.
+- **A mission that will send something asks once, at its start.** It names the place and who gets it, such as "send to Anna on mail.example". Your yes counts for that mission, that place and those people, also while you are away. Everything else it sends is asked or waits for you as before, and `/mission sending off` takes the yes back, at once also in the middle of its work (`/mission commands off` too).
+- **A Stop hook is heard as long as it has something new to say.** Where Meccha finishes over its objection, you see that and why it objected. Before, it was passed over in silence after two.
+- **An answer that misses its JSON Schema is no longer lost.** It comes with the error, and tries go on while each is wrong in another way.
 - **Nothing is decided by itself any more.** A mission's question nobody answered in time is decided by the agent, which hears its advisers, says what it chose and how to undo it. What only you may decide keeps waiting while the rest goes on.
 - **What helpers propose to remember is no longer merged into project memory by itself.** The agent sees each proposal with its evidence and keeps the ones it names, or you do with `/memory accept`. The others wait.
 - **A command after `!` can ask you in the app** for a line or a password, and shows what it prints while it runs. A password stays between you and the program.
 
+### Computer
+- **Games that do not wait.** The agent hears at once what moves on the screen, in which color, where and how fast. It can give its hands an order before a game starts, let the order start it, and replace it with a better one while the hands go on. The answer says what came of it: how many were caught, lost or never seen.
+- **Hands that hear.** While the agent listens to a program, an order can act on a beep at once, and knows whether it came from the left or the right. A game that is only heard can be played too.
+- **What comes nearer is told as such.** The answer says what grows and how fast, and an order knows which thing is there first and in how many seconds.
+- **Places in one reply are all of the picture seen before it.** Several calls in one reply no longer read their numbers in each other's new pictures; `"picture": 5` names another one.
+- **The right row, also in a list that moves.** Where several buttons or fields have the same name, Meccha tells them by their row: it looks once more right before it presses or types, follows the row when a new one came in above it, and names it in the answer: Clicked "Accept" (Request 39). When the row is gone, nothing is pressed.
+- **A list is chosen from its own entries only**, not from those of another list in the window.
+- **Enter in a field no longer presses the button used last** in classic Windows programs.
+
+### Permissions
+- **Allowing a tool no longer allows what it sends, deletes or shares.** Up to 0.23.0 a rule for the whole tool (`Browser`, `Computer`, in your settings or after `--allowed-tools`) or for a site or program also covered pressing "Send", "Delete all" or "Invite" there. Now such a rule is for working there. **What you will notice:** runs without you leave these steps undone and name the rule that is missing. Allow on purpose what you want: `Browser(send:example.com)`, `Computer(send:Mail)` or `send:*` for sending, `Computer(delete:Mail)` for deleting for good and `Browser(share:example.com)` for giving access, each for one named place. These count only from your own settings or the command line, never from a folder's. Paying is asked each time.
+
 ### Browser
 - **It works behind your windows.** A visible browser opens in the background, takes neither your keyboard nor your pointer, keeps what it copies out of your clipboard, shows no notifications of sites, and runs at full speed there. It comes to the front when you ask to see it. While you are in one of its tabs, Meccha leaves that tab alone and looks at it again before it goes on there.
+- **What a page opens stays behind too**: sign-in windows, new tabs and "Copy" buttons work without coming over your windows or touching your clipboard, also in tabs with separate logins. A sign-in window that closes itself leads back to the page it came from.
+- **A click on a link to a new tab is answered several times faster**, and the work goes on in the new tab however the click was aimed.
+- **Why a form was not accepted is told.** What the browser itself has against a field ("Please fill out this field") stood only in a bubble that is no part of the page.
+- **A page that draws itself anew under the hand** no longer gets a press meant for another row: just before it presses, Meccha looks whether the element is still there, and finds the same row again if not.
+- **Typing without naming a field** goes where the keyboard is, as editors that are only drawn need it.
+- **Controls in frames of another site** are found by `find` too.
+- **Lists that load while they are scrolled** are gone through in one step: `scroll` with `until` goes on until the words are there, or says that this is the end.
+- **One way to drag.** Whether a page follows the mouse or uses the browser's own drag and drop no longer has to be known beforehand.
 - **What a page asks is no longer answered by itself.** Questions such as "Delete all?" or "Leave this page?" wait for the agent, and saying OK to one that deletes, buys or sends is asked about like pressing such a button.
+- **Every press is judged by what lies there.** A click by coordinates, a tap, a drop, Enter or Space on a focused button and a script that clicks are asked about like a click on that button by its name. Just before the press Meccha looks again: is something else there by then, nothing is pressed and the agent is told. Where a page names nothing, as in a drawing or a game, the agent says what a press does, and the question says that the name is not known.
+- **"Clicked" means that the page took it.** On a page that draws a button anew while it is pressed, a click could be lost and was still called done. Now the page is listened to, and what it did not take is told.
+- **A script that sends by itself is asked about like the button**: requests that change something, forms it sends off, and functions of the page such as `buyNow()`, by where it sends to.
 - **Several steps in one call stop at a surprise**, such as a page that went somewhere else by itself.
 - **Cookie banners are the agent's to answer.** The extension that answers cookie banners by itself is off; `"cookie_banners": true` under `browser` turns it on.
+
+### Security
+- **Rules on files hold for every name a tool takes them under**, and for a folder that is opened on the desktop. A field a tool does not know is left out of the call, and the model is told.
+
+### Long missions
+- **What you said early still counts late.** After 300 entries in a mission's log the oldest were dropped, your own directions among them, and the audit at the end no longer went by them. Yours are kept now. "What happened since" shows new entries beyond the 300th too.
+- **No attempt is forgotten.** After 40 attempts the oldest were dropped and new ones shared one name.
 
 ## v0.23.0 (2026-12-30)
 

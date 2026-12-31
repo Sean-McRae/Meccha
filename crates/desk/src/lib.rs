@@ -24,12 +24,15 @@ pub mod atspi;
 #[cfg(unix)]
 mod bus;
 mod eyes;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod keeper;
 pub mod guard;
 pub mod hands;
 pub mod keys;
 pub mod lines;
 #[cfg(target_os = "macos")]
 pub mod mac;
+mod moves;
 #[cfg(unix)]
 mod nix;
 pub mod order;
@@ -186,6 +189,8 @@ pub struct Node {
     pub can: Vec<Can>,
     /// Smallest and largest number it takes.
     pub range: Option<(f64, f64)>,
+    /// The number the program works with, whatever stands in its field.
+    pub number: Option<f64>,
 }
 
 impl Node {
@@ -299,6 +304,9 @@ pub enum Act {
     Write(String),
     /// Scroll whatever holds it, in notches of the wheel.
     Scroll { down: i32, right: i32 },
+    /// Bring the entry of this name into view, of a list that has only those
+    /// in view; `false` where it has none, or several.
+    Bring(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,6 +385,18 @@ pub trait Desk {
     fn takes(&mut self, window: u64, node: Option<&str>, step: &Step) -> Result<Sent> {
         let _ = (window, node, step);
         Ok(Sent::No)
+    }
+    /// Whether what is handed to a window that takes it is known to get
+    /// there. `false`: each press is judged by what comes of it.
+    fn sure(&self) -> bool {
+        true
+    }
+    /// Have a window take this control for the one it works in, as far as that
+    /// goes beside the person: many press the button that was used last when
+    /// Enter comes to a field.
+    fn ready(&mut self, window: u64, node: &str) -> Result<()> {
+        let _ = (window, node);
+        Ok(())
     }
     /// Hand steps to one window alone, also where it lies behind others: the
     /// person's pointer, keyboard and windows stay as they are.

@@ -61,6 +61,7 @@ const call = async (name, payload) => {
 };
 
 let started = ''; // what was started ahead last
+let startedAt = 0;
 
 /** The session of the chat on the screen, or of the new one that would be made. */
 export function sessionHere() {
@@ -69,14 +70,22 @@ export function sessionHere() {
   return { chat: chat ? chat.id : null, cwd: chat ? chat.workspace : state.activeWorkspace, sessionId: chat ? chat.sessionId : null, mode, model, effort };
 }
 
-/** The person writes: the program starts meanwhile, so that Enter finds it there. */
-export function startAhead() {
+/**
+ * The person writes: the program starts meanwhile, so that Enter finds it there.
+ * first: the empty box got its first content, which a running session is told too.
+ */
+export function startAhead(first = false) {
   const chat = currentChat();
-  if (chat ? !['none', 'closed'].includes(chat.live.status) : !state.activeWorkspace) return;
+  const runs = chat && !['none', 'closed'].includes(chat.live.status);
+  if (runs ? !first : !chat && !state.activeWorkspace) return;
   const start = sessionHere();
-  if (started === JSON.stringify(start)) return;
-  started = JSON.stringify(start);
-  call('liveAhead', start);
+  if (!runs) {
+    // One that waited too long is closed: now and then it is asked for again.
+    if (!first && started === JSON.stringify(start) && Date.now() - startedAt < 60000) return;
+    started = JSON.stringify(start);
+    startedAt = Date.now();
+  }
+  call('liveAhead', { ...start, first });
 }
 
 /** Something is sent to a chat's session: from now on it has these settings. */
@@ -190,7 +199,12 @@ export async function answer(chatId, askId, given) {
   const { choice, note, answers, text } = given || {};
   if (choice) ask.given = { choice, ...(note ? { note } : {}) };
   const res = await call('liveAnswer', { chat: chatId, run: ask.run, id: askId, choice, note, answers, text });
-  if (!res.error) return { ok: true };
+  if (!res.error) {
+    // The first of the three ways sends the clearer words beside the person's own.
+    const [first] = ((ask.questions[0] || {}).options) || [];
+    if (ask.about === 'polish' && ask.polished && first && answers && answers[0].labels.includes(first.label)) reworded(chat, ask.polished);
+    return { ok: true };
+  }
   ask.answering = false;
   delete ask.given;
   emit('ask', chatId);
@@ -515,6 +529,13 @@ const LIVE_LINES = {
     entry.tail = [`Downloading the speech model: ${Math.floor(event.done / 1e6)} of ${megabytes(event.total)}`];
     emit('message', { chatId: chat.id, msg: entry });
   },
+  /** The model says nothing yet: it reads what it was sent, for minutes on a slow computer. The first word ends it. */
+  reading(chat, { read, of }) {
+    const ctx = turns.get(chat.id);
+    if (!ctx) return;
+    if (!(of > 0) || !(read >= 0)) ctx.msg.status = 'Reading your question';
+    else ctx.msg.status = read >= of ? '' : `The model is reading, ${Math.floor((100 * read) / of)} % done`;
+  },
   agent(chat, event) {
     const before = chat.live.agents.find((a) => a.id === event.id);
     const agent = agentOf(ofSession(chat, { ...event, running: event.kind !== 'end' }), before);
@@ -667,6 +688,7 @@ function handle(chat, event) {
     else if (delta && delta.type === 'thinking_delta' && delta.thinking) appendLive(msg, 'thinking', delta.thinking);
     if (msg.status) msg.status = '';
   } else if (event.type === 'assistant') {
+    msg.status = '';
     const { live, at } = takeLive(msg);
     const thoughts = live.filter((b) => b.type === 'thinking');
     const blocks = [];
@@ -875,6 +897,7 @@ function note({ chat: chatId, line: raw }) {
 function addNote(chat, text) {
   const line = String(text || '').trim();
   if (/^Steer [▸·] /.test(line)) return; // it stands in the reply, where it was taken in
+  if (line === 'Sent polished') return; // the words stand under the message
   const [, clearer] = /^Polished [▸·] ([\s\S]+)$/.exec(line) || [];
   if (clearer) return reworded(chat, clearer);
   const msg = chat.messages.findLast((m) => m.role === 'assistant');

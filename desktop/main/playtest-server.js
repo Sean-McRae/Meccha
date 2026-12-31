@@ -47,6 +47,7 @@ function sideAnswer({ whole }) {
 /** `answer(request)` gives steps: { text }, { think }, { tool, input }, { wait }, { status, body } or { hang }. */
 async function startModelServer(answer) {
   const requests = [];
+  const readAhead = []; // what is read while the person still types
   const keys = []; // what each call signed in with, '' for nothing
   let calls = 0;
   const server = http.createServer(async (req, res) => {
@@ -84,7 +85,8 @@ async function startModelServer(answer) {
     const request = readRequest(body);
     request.at = Date.now();
     const ahead = request.whole.includes(READ_AHEAD);
-    if (!ahead) requests.push(request);
+    if (ahead) readAhead.push(request);
+    else requests.push(request);
     const steps = ahead ? [{ text: '.', pace: 0 }] : request.tools ? answer(request) || [{ text: 'Nothing is written for this.' }] : [{ text: sideAnswer(request), pace: 0 }];
     const refusal = steps.find((s) => s.status);
     if (refusal) {
@@ -146,6 +148,7 @@ async function startModelServer(answer) {
   return {
     url: `http://127.0.0.1:${server.address().port}`,
     requests,
+    readAhead,
     keys,
     close: () => {
       server.closeAllConnections();

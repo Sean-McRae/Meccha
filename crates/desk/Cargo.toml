@@ -15,6 +15,10 @@ rquickjs = { version = "=0.15.0", features = ["std"] }
 serde = { version = "=1.0.217", features = ["derive"] }
 serde_json = { version = "=1.0.134", features = ["preserve_order", "unbounded_depth"] }
 
+[dev-dependencies]
+# A game that is only heard, with real sound on the test machines.
+meccha-ears = { path = "../ears" }
+
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.192"
 

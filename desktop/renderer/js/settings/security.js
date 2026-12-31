@@ -44,7 +44,7 @@ export const secretRows = (known) => known.secrets.map((s) => ({ name: s.name, d
 
 const LOUD = new Set(['canary', 'mcp-pin-changed', 'bypass-on', 'bypass-mission']);
 
-/** One line of the log: { name, detail, mark, tone, when }. */
+/** One line of the log: { name, detail, mark, tone, at }. */
 export function eventRow(event) {
   const [name, mark] = EVENTS[event.kind] || [event.kind ? event.kind[0].toUpperCase() + event.kind.slice(1).replace(/-/g, ' ') : 'Event', 'circle-dot'];
   const at = new Date(event.ts);
@@ -53,7 +53,7 @@ export function eventRow(event) {
     mark,
     tone: LOUD.has(event.kind) ? 'warn' : '',
     detail: [event.subject, event.target, event.detail].map((part) => String(part || '').replace(/\s+/g, ' ').trim()).filter(Boolean).join(' · '),
-    when: Number.isNaN(at.getTime()) ? '' : at.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
+    at: at.getTime(),
   };
 }
 
@@ -107,7 +107,7 @@ export default {
     }
     const folders = place({ ctx, label: 'Reading the trusted folders', load: () => call('folderTrusted'), title: 'The trusted folders could not be read.', draw: (res) => {
       if (!res.folders.length) return h('p.set-text', 'You have not trusted any folder.');
-      return factList(res.folders.map(({ folder, at }) => factRow({ id: folder, name: shortPath(folder), detail: `Since ${at}`, actions: [{ label: 'Stop trusting', run: async () => {
+      return factList(res.folders.map(({ folder, at }) => factRow({ id: folder, name: shortPath(folder), at: Date.parse(at), actions: [{ label: 'Stop trusting', run: async () => {
         const done = await call('folderRevoke', folder);
         if (!ctx.alive()) return;
         clear(said);
@@ -166,7 +166,7 @@ export default {
         : h('div.state-line.bad', icon('circle-alert', 18), h('div.grow', h('strong', res.whole === false ? 'The log was changed.' : 'Nobody could check whether the log is whole.'), res.problem ? h('p.selectable', res.problem) : null));
       if (!res.events.length) return [whole, res.whole !== true ? null : nothing('Nothing has happened yet', 'What Meccha holds back, and what you allow, is written down here.', 'scroll-text')];
       return [whole,
-        factList(res.events.map((event) => { const row = eventRow(event); return factRow({ ...row, state: row.when }); })),
+        factList(res.events.map((event) => { return factRow(eventRow(event)); })),
         res.events.length >= lines ? h('button.btn.sm.quiet', { type: 'button', onclick: () => { lines *= 5; log.read(); } }, 'Show older ones') : null];
     } });
 

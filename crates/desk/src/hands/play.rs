@@ -7,32 +7,48 @@
 //! that it did not foresee.
 
 use super::*;
-use crate::order::{Came, Do, Order};
+use crate::moves::{self, Moves};
+use crate::order::{Came, Do, Order, Sound};
+use meccha_watch::moments::{Side, What};
 use std::collections::BTreeMap;
 
-/// How long the model may look away, and the longest it may ask for.
-const AWAY: f64 = 5.0;
-const MOST_AWAY: f64 = 30.0;
+/// How long the model may look away: it thinks for half a minute at times.
+/// And the longest it may ask for.
+const AWAY: f64 = 30.0;
+const MOST_AWAY: f64 = 600.0;
 /// The answer comes after this long, or as soon as something happens.
 const LOOK: f64 = 1.0;
 /// Acts without any effect for this long end an order.
 const IDLE: Duration = Duration::from_millis(1_500);
 /// How often the windows are looked over while an order runs.
 const ROUNDS: Duration = Duration::from_millis(100);
+/// How old a look at the window's controls may be when something is pressed.
+const FENCE: Duration = Duration::from_millis(250);
+/// So long after an order began a game with a key or a click its whole picture
+/// may change.
+const STARTS: Duration = Duration::from_millis(2_000);
+/// What moves is told from pictures over this time, some moments apart; from
+/// slower ones it takes a little longer.
+const SPAN: Duration = Duration::from_millis(160);
+const MOST_SPAN: Duration = Duration::from_millis(280);
+const APART: f64 = 0.04;
 /// A picture for the sheet every so many seconds, that wide at most.
 const FILM: f64 = 0.12;
 const THUMB: usize = 420;
 
 /// Told with a session's first order.
-const HOW: &str = r##"play gives your hands one short order about what moves in the picture you have just seen, in its pixels. For example:
-{"action":"play","order":"keep the paddle under the ball","see":{"ball":"#ff0000","paddle":[300,380,80,12]},"keys":"left right","code":"follow(paddle, ball, 'left', 'right')"}
-see: what it acts on, each by its color or by its place in the picture ("name?" may be out of sight). keys, clicks:true: all it may use. region [x,y,w,h]: where.
-code: JavaScript, run for every new picture. Each name is null or {x, y (its middle), left, top, w, h, vx, vy (a second)}; t: seconds so far; state: an object that stays.
+const HOW: &str = r##"play gives your hands one short order; they follow it at every new picture while you think. What waits for you needs none: look, judge and act yourself. A game that does not wait goes best in this order:
+1. At once, before it starts, from what you know. "start" (a key, or [x,y] in the picture) begins the game, and what is named may still be out of sight:
+{"action":"play","order":"catch the fish, let the stones fall","start":"space","see":{"basket":"teal","fish*":"orange","stone*":"grey"},"keys":"left right","code":"gather(basket, fish, stone, 'left', 'right')"}
+2. {"action":"play"} again: how it goes, what came of each thing, and what else moves. Then a better order while this one runs, with the colors it tells: it takes over without a gap and state stays.
+3. {"action":"play","stop":true}, or it ends by itself when a thing you named is gone, another window or screen comes up (sudden:true: the picture may change as a whole), its acts have no effect, or you have not looked for "seconds" (30).
+region [x,y,w,h]: where the game is in the picture. Without it the window's frame and its letters count too, and they have colors as well.
+see: each thing by a color ("orange", "#ff8c1a") or by its place [x,y,w,h] in the picture you have; "name?" may go out of sight, "name*" is a list of all of that kind; {} if all is told by sound. keys, clicks:true: all the order may use.
+code: JavaScript, run for every new picture. Each thing is null or {x, y (its middle), left, top, w, h, vx, vy (a second), grow (by which part of its size a second: it comes nearer)}, in a list, oldest first, also id, which stays with it; t: seconds so far; state: an object that stays.
 Hands: hold(key) release(key) press(key, ms) click(x, y) move(x, y) moveBy(dx, dy).
-Words: follow(me, it, less, more, slack) away(me, it, less, more, reach) within(value, low, high, less, more) ahead(it, seconds).
-Eyes: find(color or place, {in, near, least}) findAll(...) color(x, y) changed(place) moving(place) slid(place).
-For you: log(...), tell(...) calls you at once, done(why), stop(why).
-It ends when a thing is gone, another screen or window comes up (sudden:true: the whole picture may change), its acts have no effect, or you have not looked for "seconds" (default 5). {"action":"play"} looks again, with "look" seconds until the answer; new code or state changes it, stop:true ends it."##;
+Words: gather(me, good, bad, less, more) meets the good ones and keeps clear of the bad; follow(me, it, less, more, slack) away(me, it, less, more, reach) within(value, low, high, less, more) ahead(it, seconds). first(list, me): the one that reaches me first, first(list): the one that comes nearest first as it grows; its in and out are the seconds until it is there and until it is past, from when a key pressed now takes effect. less and more are the keys for left and right, or up and down.
+Eyes: find(color or place, {in, near, least}) findAll(...) color(x, y) changed(place) moving(place) slid(place). Ears, while listen is on: heard("beep"), heard("left") is null or {what, side, hz, ago}.
+For you: log(...), tell(...) calls you at once, done(why), stop(why)."##;
 
 /// Something an order tells while the model is busy elsewhere.
 #[derive(Clone, Debug)]
@@ -55,6 +71,37 @@ pub fn events() -> std::sync::mpsc::Receiver<Event> {
 
 fn tell(session: &str, what: &str, over: bool) {
     HEARD.lock().unwrap_or_else(|p| p.into_inner()).retain(|tx| tx.send(Event { session: session.into(), at: Instant::now(), what: what.into(), over }).is_ok());
+}
+
+/// What each session hears while it listens, and on which side the last of it
+/// was: none, nobody listens.
+static EARS: std::sync::Mutex<BTreeMap<String, (Side, Vec<Sound>)>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// Whether this session listens to something: its orders can hear it then.
+pub fn listens(session: &str, on: bool) {
+    let mut all = EARS.lock().unwrap_or_else(|p| p.into_inner());
+    if on {
+        all.entry(session.into()).or_insert((Side::Middle, Vec::new()));
+    } else {
+        all.remove(session);
+    }
+}
+
+/// Something this session listens to was heard at this time.
+pub fn heard(session: &str, what: &What, at: Instant) {
+    if let Some((side, all)) = EARS.lock().unwrap_or_else(|p| p.into_inner()).get_mut(session) {
+        // Old ones that no order asked for are of no use to the next.
+        all.retain(|s| s.at.elapsed() < Duration::from_secs(1));
+        if let What::Starts { side: new, .. } | What::Moves { to: new } = what {
+            *side = *new;
+        }
+        all.push(Sound { what: what.clone(), side: *side, at });
+    }
+}
+
+/// What was heard since this was last asked; none, nobody listens.
+pub fn sounds(session: &str) -> Option<Vec<Sound>> {
+    EARS.lock().unwrap_or_else(|p| p.into_inner()).get_mut(session).map(|ears| std::mem::take(&mut ears.1))
 }
 
 /// Times in milliseconds.
@@ -85,9 +132,19 @@ pub(super) struct Playing {
     order: Order,
     window: Window,
     area: Rect,
-    /// The size of the pictures the model has, and what one of their pixels is
-    /// on the desktop.
-    size: (u32, u32),
+    /// Where the window is in the picture the model has. If that shows more
+    /// than the window, the picture, and its place on the desktop.
+    inner: Rect,
+    around: Option<(Picture, Rect)>,
+    /// What begins the game, and when it did.
+    start: Option<Do>,
+    started: Option<Instant>,
+    /// The last pictures, for what moves that has no name.
+    ring: Vec<(f64, Picture)>,
+    /// What came of the order this one took over from, and how long the hands
+    /// rested in between.
+    before: Option<String>,
+    paused: Option<Instant>,
     /// With the person's own mouse and keyboard.
     turn: Option<Turn>,
     shared: bool,
@@ -104,6 +161,10 @@ pub(super) struct Playing {
     due: Vec<(Instant, Step)>,
     held: Vec<(String, Instant)>,
     rounds: Instant,
+    /// When the window's controls were last looked over.
+    fenced: Instant,
+    /// Where they are, on the desktop, and what they are called.
+    controls: Vec<(Rect, String)>,
     covered: bool,
     known: HashSet<u64>,
     /// Since when acts have shown no effect.
@@ -119,6 +180,7 @@ pub(super) struct Playing {
     film: VecDeque<(f64, Picture)>,
     log: Vec<String>,
     over: Option<(bool, String)>,
+    ended: Option<Instant>,
     /// The end was told with another answer; what it tells was announced.
     noted: bool,
     rang: bool,
@@ -126,12 +188,29 @@ pub(super) struct Playing {
 
 impl Playing {
     fn time(&self) -> f64 {
-        self.began.elapsed().as_secs_f64()
+        self.ended.map_or_else(|| self.began.elapsed(), |e| e.duration_since(self.began)).as_secs_f64()
     }
 
     fn on_desktop(&self, x: f64, y: f64) -> (i32, i32) {
-        let k = |v: f64, size: u32, long: i32| (v * long as f64 / size.max(1) as f64).round() as i32;
-        (self.area.x + k(x, self.size.0, self.area.w).clamp(0, self.area.w - 1), self.area.y + k(y, self.size.1, self.area.h).clamp(0, self.area.h - 1))
+        let k = |v: f64, size: i32, long: i32| (v * long as f64 / size.max(1) as f64).round() as i32;
+        (self.area.x + k(x - self.inner.x as f64, self.inner.w, self.area.w).clamp(0, self.area.w - 1), self.area.y + k(y - self.inner.y as f64, self.inner.h, self.area.h).clamp(0, self.area.h - 1))
+    }
+
+    /// The window's picture where the model's picture has the window.
+    fn placed(&self, shot: &Picture) -> Picture {
+        match &self.around {
+            None => shot.clone(),
+            Some((whole, _)) => {
+                let mut whole = whole.clone();
+                whole.lay(shot, self.inner.x, self.inner.y);
+                whole
+            }
+        }
+    }
+
+    /// The named things in the pixels of the window's own picture.
+    fn places(&self) -> Vec<Rect> {
+        self.order.places().into_iter().map(|r| Rect::new(r.x - self.inner.x, r.y - self.inner.y, r.w, r.h)).collect()
     }
 
     /// What was done since the last time it was told.
@@ -184,7 +263,48 @@ fn sized(p: Picture, w: u32, h: u32) -> Picture {
 /// Controls that send, buy, delete, confirm or are written in: each of them is
 /// an act of its own, decided on a fresh look.
 fn ordinary(n: &Node) -> bool {
-    !n.name.trim().is_empty() && !n.away && ["button", "split button", "toggle button", "checkbox", "switch", "radio button", "combo box", "text box", "password box", "link", "menu item", "tab"].contains(&n.role.as_str())
+    !(n.name.trim().is_empty() && n.help.trim().is_empty()) && !n.away && ["button", "split button", "toggle button", "checkbox", "switch", "radio button", "combo box", "text box", "password box", "link", "menu item", "tab", "list item", "tree item", "row", "icon"].contains(&n.role.as_str())
+}
+
+/// In words, a control.
+fn called(n: &Node) -> String {
+    format!("{} \"{}\"", n.role, cap(&squash(if n.name.trim().is_empty() { &n.help } else { &n.name }), 40))
+}
+
+/// The part of the window an order may click in, on the desktop.
+fn region_of(order: &Order, area: Rect, inner: Rect) -> Rect {
+    let k = (area.w as f64 / inner.w.max(1) as f64, area.h as f64 / inner.h.max(1) as f64);
+    let r = order.region();
+    Rect::new(area.x + ((r.x - inner.x) as f64 * k.0) as i32, area.y + ((r.y - inner.y) as f64 * k.1) as i32, (r.w as f64 * k.0) as i32, (r.h as f64 * k.1) as i32)
+}
+
+fn controls_of(nodes: &[Node]) -> Vec<(Rect, String)> {
+    nodes.iter().filter(|n| ordinary(n)).map(|n| (n.rect, called(n))).collect()
+}
+
+/// What begins the game: a key, or a place in the picture.
+fn start_of(step: &Value) -> Result<Option<Do>> {
+    let Some(v) = get(step, &["start"]).filter(|v| !v.is_null()) else { return Ok(None) };
+    if let Some(key) = v.as_str().filter(|s| !s.trim_start().starts_with(['[', '{'])) {
+        return Ok(Some(Do::Press(keys::key(key)?, 60)));
+    }
+    let v = v.as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| v.clone());
+    let at = |i: usize, k: &str| v.get(i).or_else(|| v.get(k)).and_then(number);
+    match (at(0, "x"), at(1, "y")) {
+        (Some(x), Some(y)) => Ok(Some(Do::Click(x, y))),
+        _ => Err("start is the key that begins the game, like \"space\", or a place [x,y] in the picture".into()),
+    }
+}
+
+/// The control the keys of an order would press or write in, if there is one:
+/// that is a decision, and never the hands'.
+fn in_the_way(order: &Order, nodes: &[Node], start: Option<&Do>) -> Option<String> {
+    let keys = !order.keys().is_empty() || matches!(start, Some(Do::Press(..)));
+    // A button minds only what presses it; an arrow key goes past it.
+    let presses = order.keys().iter().any(|k| matches!(k.as_str(), "enter" | "space")) || matches!(start, Some(Do::Press(k, _)) if matches!(k.as_str(), "enter" | "space"));
+    let past = |n: &Node| !presses && ["button", "split button", "toggle button", "checkbox", "switch", "link"].contains(&n.role.as_str());
+    let n = nodes.iter().find(|n| n.focused && keys && !past(n) && (ordinary(n) || n.role == "document" && !n.fixed && n.can(Can::Set)))?;
+    Some(format!("the keys would go to {}: click into the game first. An order is only for what moves, not for writing or pressing controls", called(n)))
 }
 
 impl Hands {
@@ -223,7 +343,9 @@ impl Hands {
             let nap = self.beat();
             std::thread::sleep(nap.min(end.saturating_duration_since(Instant::now())));
         }
-        let (text, picture) = self.report(run, true);
+        let more = self.unnamed();
+        let (mut text, picture) = self.report(run, true);
+        text.push_str(&more);
         let text = text + &how;
         if let Some(p) = &mut self.playing {
             p.looked = Instant::now();
@@ -247,34 +369,80 @@ impl Hands {
         if guard::runs_commands(&window) {
             return Err(format!("{} runs what is typed as commands: use key or type there, one act at a time", window.program));
         }
-        self.allowed(run, &window, step)?;
+        // The hands go on with the order before while this one is read.
+        let running = self.playing.as_ref().is_some_and(|p| p.over.is_none() && p.session == session && p.window.id == window.id);
+        if running {
+            // This window was allowed, and the order watches for the person.
+            if let Some(why) = guard::persons(&window) {
+                return Err(why);
+            }
+            self.foreseen(run, &window, step)?;
+            may(run, if window.shell { DESKTOP } else { &window.program }, step, false)?;
+            self.beat();
+        } else {
+            self.allowed(run, &window, step)?;
+        }
         let all = self.desk.windows()?;
         let area = self.window_area(&window)?;
+        let start = start_of(step)?;
         // What the model means is in the pixels of the picture it has.
-        let had = self.session(&session).shots.iter().rev().find(|s| s.frame.window.map(|w| w.0) == Some(window.id) && (s.frame.area.w, s.frame.area.h) == (area.w, area.h)).map(|s| s.picture.clone());
-        let base = had.ok_or_else(|| format!("look first: an order is about what you see. screenshot {} and give the order in that picture's pixels", window.program))?;
-        let size = (base.w, base.h);
-        let order = Order::new(step, &base)?;
-        // Never in ordinary programs: what a control does is a decision.
-        let k = (area.w as f64 / size.0.max(1) as f64, area.h as f64 / size.1.max(1) as f64);
-        let r = order.region();
-        let there = Rect::new(area.x + (r.x as f64 * k.0) as i32, area.y + (r.y as f64 * k.1) as i32, (r.w as f64 * k.0) as i32, (r.h as f64 * k.1) as i32);
-        let nodes = self.desk.tree(window.id, MOST).map(|t| t.nodes).unwrap_or_default();
-        if let Some(n) = nodes.iter().find(|n| order.clicks() && ordinary(n) && !n.rect.meet(&there).empty()) {
-            return Err(format!("{} \"{}\" lies in the place this order may click in. An order is only for what moves in a picture: give it a region without controls, and press such a control yourself with click", n.role, cap(&squash(&n.name), 40)));
+        let meant = self.base(&session, step)?.map(|b| b.0);
+        // Of the window, or of more than that, such as the whole desktop.
+        let shows = |f: &Frame| match f.window {
+            Some(w) => w.0 == window.id && (f.area.w, f.area.h) == (area.w, area.h),
+            None => f.area.meet(&area) == area,
+        };
+        // Colors are the same in any picture. Only places are not, and then it
+        // must be the one that was meant.
+        let places = get(step, &["region"]).is_some() || get(step, &["picture"]).is_some() || get(step, &["see"]).and_then(Value::as_object).is_some_and(|o| o.values().any(|v| !v.is_string())) || matches!(start, Some(Do::Click(..)));
+        let shots = &self.session(&session).shots;
+        let had = shots.iter().rev().find(|s| if places { Some(s.number) == meant } else { Some(s.number) <= meant } && shows(&s.frame)).map(|s| (s.number, s.picture.clone(), s.frame.clone()));
+        let (number, base, frame) = had.ok_or_else(|| format!("look first: an order is about what you see, in the pixels of the last picture you had seen when you wrote it, and that must show the whole window. screenshot {} and then give the order", window.program))?;
+        if Some(number) != meant {
+            run.notes.push(format!("Its places are pixels of picture {number}, the last that shows the whole window."));
         }
-        if let Some(n) = nodes.iter().find(|n| n.focused && !order.keys().is_empty() && (ordinary(n) || n.role == "document" && !n.fixed && n.can(Can::Set))) {
-            return Err(format!("the keys would go to {} \"{}\": click into the game first. An order is only for what moves, not for writing or pressing controls", n.role, cap(&squash(&n.name), 40)));
+        let (inner, around) = match frame.window {
+            Some(_) => (Rect::new(0, 0, base.w as i32, base.h as i32), None),
+            None => {
+                let (a, b) = (frame.back(area.x, area.y), frame.back(area.x + area.w, area.y + area.h));
+                (Rect::new(a.0, a.1, (b.0 - a.0).max(1), (b.1 - a.1).max(1)), Some((base.clone(), frame.area)))
+            }
+        };
+        let order = Order::new(step, &base, inner)?;
+        if let Some(Do::Click(x, y)) = start.as_ref().filter(|s| matches!(s, Do::Click(x, y) if !inner.holds(*x as i32, *y as i32))) {
+            return Err(format!("start: {x}, {y} is not in {}", window.program));
+        }
+        // Never in ordinary programs: what a control does is a decision.
+        let there = region_of(&order, area, inner);
+        // An order that may do no more than the one before has been looked at.
+        let mut controls = Vec::new();
+        let known = self.playing.as_ref().filter(|_| running).is_some_and(|p| start.is_none() && !order.clicks() && order.keys().iter().all(|k| p.order.keys().contains(k)));
+        if !known {
+            let nodes = self.desk.tree(window.id, MOST).map(|t| t.nodes).unwrap_or_default();
+            if let Some(why) = in_the_way(&order, &nodes, start.as_ref()) {
+                return Err(why);
+            }
+            if let Some(Do::Click(x, y)) = start {
+                let k = (area.w as f64 / inner.w as f64, area.h as f64 / inner.h as f64);
+                let (x, y) = (area.x + ((x - inner.x as f64) * k.0) as i32, area.y + ((y - inner.y as f64) * k.1) as i32);
+                if let Some(n) = nodes.iter().find(|n| ordinary(n) && n.rect.holds(x, y)) {
+                    return Err(format!("{} begins it, and pressing a control is an act of its own. In one reply: first click it with \"wait\":false, then play without start", called(n)));
+                }
+            }
+            controls = controls_of(&nodes);
+        }
+        if running {
+            self.beat();
         }
         run.window = window.id;
         run.program = window.program.clone();
         // Beside the person where the window takes that, else with their yes.
-        let first = order.keys().first().map(|k| Step::Press { key: k.clone() });
+        let first = order.keys().first().cloned().or_else(|| if let Some(Do::Press(k, _)) = &start { Some(k.clone()) } else { None }).map(|key| Step::Press { key });
         // Asked of the middle of where it plays: it has clicked nowhere yet.
-        let mouse = order.clicks().then(|| there.center()).map(|(x, y)| Step::Move { x, y });
-        let mut shared = word(step, "by").as_deref() == Some("shared") || get(step, &["code"]).is_some_and(|c| text_of(c).contains("moveBy"));
+        let mouse = (order.clicks() || matches!(start, Some(Do::Click(..)))).then(|| there.center()).map(|(x, y)| Step::Move { x, y });
+        let mut shared = word(step, "by").as_deref() == Some("shared") || get(step, &["code"]).is_some_and(|c| text_of(c).contains("moveBy")) || known && self.playing.as_ref().is_some_and(|p| p.shared);
         for (kind, s) in [("keys", first), ("mouse", mouse)] {
-            if let Some(s) = s.filter(|_| !shared) {
+            if let Some(s) = s.filter(|_| !shared && !known) {
                 shared = self.heeds.get(&(run.program.clone(), kind)) == Some(&false) || self.desk.takes(window.id, None, &s)? == Sent::No;
             }
         }
@@ -299,13 +467,19 @@ impl Hands {
         }
         let away = num(step, "seconds").unwrap_or(AWAY).clamp(0.5, MOST_AWAY);
         let now = Instant::now();
-        let new = Playing {
+        let mut new = Playing {
             session,
             what: word(step, "order").unwrap_or_else(|| "play".into()),
             order,
             covered: !shared && Self::covered(&window, &all),
             area,
-            size,
+            inner,
+            around,
+            start,
+            started: None,
+            ring: Vec::new(),
+            before: None,
+            paused: None,
             turn: run.turn.take(),
             shared,
             pointer: run.ask.pointer,
@@ -319,6 +493,8 @@ impl Hands {
             due: Vec::new(),
             held: Vec::new(),
             rounds: now,
+            fenced: now,
+            controls,
             known: all.iter().filter(|w| w.pid == window.pid).map(|w| w.id).collect(),
             vain: None,
             stir: 0.05,
@@ -331,13 +507,59 @@ impl Hands {
             film: VecDeque::new(),
             log: Vec::new(),
             over: None,
+            ended: None,
             noted: false,
             rang: false,
             window,
         };
-        // The one before ends only now: nothing is lost in between.
-        self.over(false, "another order was given");
+        // The one before goes on until now: nothing is lost in between.
+        match self.playing.take() {
+            Some(old) if old.over.is_none() && old.session == new.session && old.window.id == new.window.id && old.shared == new.shared => {
+                if let Err(e) = self.hand_over(old, &mut new, get(step, &["state"])) {
+                    self.desk.release();
+                    return Err(e);
+                }
+            }
+            old => {
+                self.playing = old;
+                self.over(false, "another order was given");
+            }
+        }
         self.playing = Some(new);
+        Ok(())
+    }
+
+    /// From one order to the next while the game goes on: what both may hold
+    /// stays held, and time, counts and `state` go on.
+    fn hand_over(&mut self, mut old: Playing, new: &mut Playing, state: Option<&Value>) -> Result<()> {
+        let keys = new.order.keys();
+        let same = old.inner == new.inner;
+        new.before = Some(format!("It took over from \"{}\", which did until then: {}. It saw: {}.\n", cap(&old.what, 60), old.done(), old.order.seen()));
+        new.log.append(&mut old.log);
+        new.log.extend(old.order.log());
+        new.log.extend(old.order.news().into_iter().map(|(t, line)| format!("{t:.2} s  {line}")));
+        new.paused = old.ran.or(Some(old.began));
+        for (key, since) in std::mem::take(&mut old.held) {
+            if keys.contains(&key) {
+                new.held.push((key, since));
+            } else {
+                self.hand_out(&mut old, &[Step::Let { key }])?;
+            }
+        }
+        new.due.append(&mut old.due);
+        let held: Vec<String> = new.held.iter().map(|h| h.0.clone()).collect();
+        new.order.takes_over(&old.order, &held, same)?;
+        if let Some(state) = state {
+            new.order.set(state)?;
+        }
+        (new.began, new.frames, new.stir, new.started) = (old.began, old.frames, old.stir, old.started);
+        (new.eye, new.mind, new.hand) = (old.eye, old.mind, old.hand);
+        if same {
+            (new.film, new.last, new.ring) = (old.film, old.last, old.ring);
+        }
+        new.known.extend(old.known);
+        // With the person's mouse: what was theirs before both.
+        new.turn = new.turn.take().or(old.turn);
         Ok(())
     }
 
@@ -355,6 +577,7 @@ impl Hands {
                 self.owed = Some(Turn { since: Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or(turn.since), ..turn });
             }
             p.over = Some((meant, why.to_string()));
+            p.ended = Some(Instant::now());
             tell(&p.session, why, true);
         }
         self.playing = Some(p);
@@ -434,6 +657,26 @@ impl Hands {
     }
 
     fn does(&mut self, p: &mut Playing, what: Do) -> Result<()> {
+        // A control may have come up where it clicks, or have the keyboard.
+        let presses = match &what {
+            Do::Click(..) => true,
+            Do::Hold(key) | Do::Press(key, _) => matches!(key.as_str(), "enter" | "space" | "delete"),
+            _ => false,
+        };
+        if presses && p.fenced.elapsed() > FENCE {
+            let nodes = self.desk.tree(p.window.id, MOST)?.nodes;
+            if let Some(why) = in_the_way(&p.order, &nodes, None) {
+                return Err(why);
+            }
+            (p.controls, p.fenced) = (controls_of(&nodes), Instant::now());
+        }
+        // Each click is looked at where it goes: a control is never pressed.
+        if let Do::Click(x, y) = what {
+            let (dx, dy) = p.on_desktop(x, y);
+            if let Some((_, name)) = p.controls.iter().find(|c| c.0.holds(dx, dy)) {
+                return Err(format!("its click at {x:.0}, {y:.0} would have pressed {name}. An order is only for what moves in a picture: give it the region of the game, and press such a control yourself with click"));
+            }
+        }
         let now = Instant::now();
         // A press that is still down ends before the next of the same.
         let same = |s: &Step, key: &str| matches!(s, Step::Let { key: k } if k == key);
@@ -530,15 +773,18 @@ impl Hands {
             Some(s) => s,
             None => self.desk.capture(p.area)?,
         };
-        let shot = sized(shot, p.size.0, p.size.1);
+        let shot = sized(shot, p.inner.w as u32, p.inner.h as u32);
+        let heard = sounds(&p.session);
+        let rings = heard.as_ref().is_some_and(|h| !h.is_empty());
         let eye = began.elapsed().as_secs_f64() * 1_000.0;
         let same = p.last.as_ref() == Some(&shot);
         if same {
-            if p.vain.is_some_and(|v| v.elapsed() > IDLE) {
+            if !p.order.by_ear() && p.vain.is_some_and(|v| v.elapsed() > IDLE) {
                 return Ok(Err((false, format!("its acts had no effect: nothing in the picture changed for {:.1} s", IDLE.as_secs_f64()))));
             }
-            // The lines may count on time as well.
-            if p.ran.is_some_and(|r| r.elapsed() < Duration::from_millis(50)) {
+            // The lines may count on time as well, and a sound is for them at
+            // once.
+            if !rings && p.start.is_none() && p.ran.is_some_and(|r| r.elapsed() < Duration::from_millis(50)) {
                 let due = p.due.iter().map(|d| d.0.saturating_duration_since(Instant::now())).min().unwrap_or(ROUNDS);
                 self.desk.next(due.min(Duration::from_millis(if eye > 4.0 { 1 } else { 4 })).max(Duration::from_millis(1)));
                 return Ok(Ok(Duration::ZERO));
@@ -550,7 +796,10 @@ impl Hands {
             if let Some(was) = &p.last {
                 let (a, b) = (was.coarse(), shot.coarse());
                 let part = a.iter().zip(&b).filter(|(a, b)| a.abs_diff(**b) > 20).count() as f64 / a.len().max(1) as f64;
-                if !p.sudden && p.frames > 3 && part > 0.45 && part > p.stir * 4.0 + 0.15 {
+                // Foreseen: it has just begun the game, or waits for something
+                // to come up.
+                let foreseen = p.sudden || p.started.is_some_and(|s| s.elapsed() < STARTS) || p.order.awaits();
+                if !foreseen && p.frames > 3 && part > 0.45 && part > p.stir * 4.0 + 0.15 {
                     p.last = Some(shot.clone());
                     self.keep(p, &shot, true);
                     return Ok(Err((false, "the whole picture changed at once: another screen, perhaps".into())));
@@ -561,7 +810,24 @@ impl Hands {
         p.last = Some(shot.clone());
         p.ran = Some(Instant::now());
         let t = p.time();
-        let Came { wants, end, saw, thought } = p.order.step(shot, t);
+        p.order.hears(heard);
+        let seen = p.placed(&shot);
+        if p.ring.last().is_none_or(|r| t - r.0 >= APART) {
+            if p.ring.len() > 3 {
+                p.ring.remove(0);
+            }
+            p.ring.push((t, shot));
+        }
+        let Came { wants, end, saw, thought } = p.order.step(seen, t);
+        // It has seen how things stand: now the game may begin.
+        if let Some(start) = p.start.take().filter(|_| end.is_none()) {
+            self.does(p, start)?;
+            p.started = Some(Instant::now());
+        }
+        if let Some(rested) = p.paused.take() {
+            let line = format!("The hands rested {} ms in between.\n", rested.elapsed().as_millis());
+            p.before.get_or_insert_default().push_str(&line);
+        }
         let acts = !wants.is_empty();
         for w in wants {
             self.does(p, w)?;
@@ -592,7 +858,7 @@ impl Hands {
     fn keep(&mut self, p: &mut Playing, now: &Picture, last: bool) {
         let k = (now.w as usize).div_ceil(THUMB);
         let mut small = thumb(now, k);
-        for r in p.order.places() {
+        for r in p.places() {
             let k = k as i32;
             small.outline(Rect::new(r.x / k - 2, r.y / k - 2, r.w / k + 4, r.h / k + 4));
         }
@@ -616,14 +882,16 @@ impl Hands {
             return (format!("Another session's order runs in {who}.\n"), None);
         }
         (run.window, run.program) = (p.window.id, p.window.program.clone());
-        let mut out = String::new();
+        let mut out: String = run.notes.drain(..).map(|n| n + "\n").collect();
         let time = p.time();
+        let ago = p.ended.map(|e| e.elapsed().as_secs_f64()).filter(|s| *s > 1.0).map_or(String::new(), |s| format!(", {s:.0} s ago"));
         match &p.over {
-            Some((true, why)) => out.push_str(&format!("The order \"{}\" is done after {time:.1} s: {why}. Every key is let go.\n", cap(&p.what, 80))),
-            Some((false, why)) => out.push_str(&format!("The order \"{}\" ended after {time:.1} s: {why}. Every key is let go; what to do now is yours to judge.\n", cap(&p.what, 80))),
+            Some((true, why)) => out.push_str(&format!("The order \"{}\" is done after {time:.1} s{ago}: {why}. Every key is let go.\n", cap(&p.what, 80))),
+            Some((false, why)) => out.push_str(&format!("The order \"{}\" ended after {time:.1} s{ago}: {why}. Every key is let go; what to do now is yours to judge.\n", cap(&p.what, 80))),
             None => out.push_str(&format!("The order \"{}\" runs, {time:.1} s so far. Look again with {{\"action\":\"play\"}} within {} s, or it lets go. New code changes it, stop:true ends it.\n", cap(&p.what, 80), p.away.as_secs_f64())),
         }
         p.rang = false;
+        out.push_str(&p.before.take().unwrap_or_default());
         for (t, line) in p.order.news() {
             out.push_str(&format!("At {t:.2} s it tells: {line}\n"));
         }
@@ -649,7 +917,12 @@ impl Hands {
                     out.push_str("The sheet shows its last moments with the times below; what it took for its things is framed. screenshot shows how it is now.\n");
                 }
             } else if let Some(now) = p.last.clone() {
-                let now = self.give(&session, now, p.area, Some(&p.window.clone()));
+                let seen = p.placed(&now);
+                let now = match &p.around {
+                    None => self.give(&session, seen, p.area, Some(&p.window.clone())),
+                    // The same pixels as the order's: only the window is new.
+                    Some((_, area)) => self.give(&session, seen, *area, None),
+                };
                 out.push_str(&format!("Picture {} is how it was at the end of this answer ({}x{}): x and y are its pixels.\n", self.session(&session).count, now.w, now.h));
                 picture = Some(now);
             }
@@ -658,6 +931,47 @@ impl Hands {
             self.playing = Some(p);
         }
         (out, picture)
+    }
+
+    /// What moves that the running order has no name for. The hands go on
+    /// while it is looked for.
+    fn unnamed(&mut self) -> String {
+        let Some(p) = self.playing.as_mut().filter(|p| p.over.is_none() && p.ring.len() > 1) else { return String::new() };
+        let (frames, named, by) = (std::mem::take(&mut p.ring), p.places(), (p.inner.x, p.inner.y));
+        let work = std::thread::spawn(move || {
+            let all: Vec<(f64, &Picture)> = frames.iter().map(|(t, p)| (*t, p)).collect();
+            let area = all.last().map_or(Rect::default(), |f| Rect::new(0, 0, f.1.w as i32, f.1.h as i32));
+            moves::seen(&all, area).others(&named, by)
+        });
+        while !work.is_finished() {
+            let nap = self.beat();
+            std::thread::sleep(nap.min(Duration::from_millis(2)));
+        }
+        work.join().unwrap_or_default()
+    }
+
+    /// What moves, out of a few pictures taken within some moments, the first
+    /// of them already. Gives the newest with it; `fit` makes them as the model
+    /// sees them.
+    pub(super) fn motion(&mut self, run: &Run, (began, first): (Instant, Picture), fit: impl Fn(Picture) -> Picture, next: &mut dyn FnMut(&mut Self) -> Result<Picture>) -> Result<(Picture, Moves)> {
+        let mut last = first.clone();
+        let mut all = vec![(0.0, fit(first))];
+        let mut fresh = 1;
+        while began.elapsed() < SPAN || fresh < 3 && began.elapsed() < MOST_SPAN {
+            if run.ask.stop.load(Ordering::Relaxed) {
+                return Err(STOPPED.into());
+            }
+            std::thread::sleep(Duration::from_millis(30));
+            self.desk.next(Duration::from_millis(8));
+            let t = began.elapsed().as_secs_f64();
+            let now = next(self)?;
+            fresh += (now != last) as u32;
+            last = now;
+            all.push((t, fit(last.clone())));
+        }
+        let of: Vec<(f64, &Picture)> = all.iter().map(|(t, p)| (*t, p)).collect();
+        let area = all.last().map_or(Rect::default(), |f| Rect::new(0, 0, f.1.w as i32, f.1.h as i32));
+        Ok((last, moves::seen(&of, area)))
     }
 
     /// `watch`: what happens in a window for some seconds, as one sheet of
@@ -674,9 +988,15 @@ impl Hands {
         let seconds = num(step, "seconds").unwrap_or(3.0).clamp(0.2, 60.0);
         let all = self.desk.windows()?;
         let (first, area) = self.window_picture(&window, &all)?;
+        let part = self.part(&session, step, Some(&window))?;
         let first = self.give(&session, first, area, Some(&window));
         let size = (first.w, first.h);
-        let region = get(step, &["region"]).and_then(crate::order::place).map(|r| r.meet(&Rect::new(0, 0, size.0 as i32, size.1 as i32))).filter(|r| !r.empty()).unwrap_or(Rect::new(0, 0, size.0 as i32, size.1 as i32));
+        let part = part.map(|r| {
+            let f = Frame { area, w: size.0, h: size.1, window: None };
+            let (a, b) = (f.back(r.x, r.y), f.back(r.x + r.w, r.y + r.h));
+            Rect::new(a.0, a.1, b.0 - a.0, b.1 - a.1)
+        });
+        let region = part.map(|r| r.meet(&Rect::new(0, 0, size.0 as i32, size.1 as i32))).filter(|r| !r.empty()).unwrap_or(Rect::new(0, 0, size.0 as i32, size.1 as i32));
         let k = (region.w as usize).div_ceil(THUMB);
         let began = Instant::now();
         let mut last = first.cut(region);

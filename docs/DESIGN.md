@@ -2314,7 +2314,12 @@ otherwise it becomes `not met` with the harness's gaps. `impossible` ends
 the mission (status `impossible`, reason kept in `outcome`). Every ending
 appends `final_report`: verified criteria with evidence, unverified items,
 checks re-run, the measured line, and what more effort would buy (from the
-auditor). The "keep going" continuation is unchanged.
+auditor). The "keep going" continuation is unchanged. A report without a
+verdict is no finding: another auditor is asked once, and then the
+harness's own checks decide, and the ending says that no independent audit
+confirmed it. After the last round a mission in an attended session begins
+another attempt with the gaps instead of ending; `-p` and daemon runs end
+with the report.
 
 **Shifts.** A shift is a fresh start of the working context: at every
 compaction, when a criterion becomes met while others remain open (only
@@ -2414,6 +2419,7 @@ killing one requires a reason.
 | `/mission overrule <D1> <answer>` | Roll back to its checkpoint and redo with your answer |
 | `/mission held` · `approve <id>` · `always <id>` · `deny <id>` | Actions held for you; after an approval Meccha looks again and does it itself, once; always also allows calls like it for this mission |
 | `/mission commands on\|off` | Whether commands inside this project run without asking while you are away |
+| `/mission sending off` | Ask again before everything the mission sends |
 | `/mission config` | Question deadlines and the advisers |
 | `/answer [Q1 answer]` | Answer waiting questions (a dialog, or inline); mid-turn too |
 | `/inbox` | Everything waiting for you, by mission and by what you do (see [`/inbox`](#inbox)) |
@@ -2610,6 +2616,17 @@ record (`mission::chosen`); an agent's shell is refused. The agent's first
 wording of a goal the user set is the same mission, so the answer still
 holds; a different goal later is another mission, without it.
 
+What a mission is going to send is asked once too, when its agent names it
+(`GoalUpdate`, `sends`: place, who gets it, what). The question goes through
+the permission dialog and only a yes of the person counts: not a hook's, not
+an adviser's, not silence. The yes (`Allowed::Sends`) is sealed for that
+mission. A press counts as covered (`grants::covers`) when all it does is
+send, and the place and the people read from the page or window itself are the
+ones named, in any order; where they cannot be read, or not to the end, it is
+asked or held as ever. After a no the same is not asked beforehand again.
+`/mission sending off` counts at once (`grants::take_back`), beside a running
+turn too, and for a call that was allowed and has not begun.
+
 **The trail and the ribbon (`trail`).** A mission's goal, trail and time
 are one row above the composer while it runs, and the same marks head
 `/mission`, its rows in the inbox and its ending. A goal fills its part of
@@ -2634,7 +2651,27 @@ the registers, then maintenance. Waits name a checkable condition: the
 daemon's `Wait` tool unattended; in the REPL, once continuations are
 spent, the agent waits without a model slot until the earliest question
 deadline or any input from the user (capped by `maxInlineWaitSecs`),
-then continues. There are no loop detectors.
+then continues.
+
+**Going in circles** (`again::Calls`). Every finished call is compared with
+the agent's earlier ones: the same call with the same outcome is said to it
+from the third time on, in the result, as a fact (how often, and whether
+anything was changed in between), and so is a run of `BARREN` (12) calls
+that brought nothing new. Waiting (a call of 10 s or more) and keeping books
+are no circles, and after a compaction looking again is none. Nothing is
+refused and nothing is chosen for it. A live mission that stands still like
+this, or on the same failure (`STANDING`), closes its attempt and asks for
+another way (`try_afresh`); elsewhere the person gets a notice at each 24.
+What failed goes through every compaction word for word (`tried`): the
+summarizer names new ways once, calls seen failing are added, and a line
+goes when the same call later works or the model says so.
+
+**What goes wrong in days.** A request the server refuses (400, 413, 422)
+is not sent again: a live mission goes on from a summary of its work once,
+and after that with pauses. A helper without any sign for 10 minutes
+(`agent::quiet`) is told to whoever waits for it, who decides. A session
+that opens with an `active` mission says that it is not finished and how it
+goes on; it never goes on by itself.
 
 **Settings** (`settings.json` → `missions`, shown in `/config` →
 Questions and `/mission config`): `questionDeadlineSecs` 300 (while you
@@ -3864,8 +3901,10 @@ voice message, an alert. `src/tools/listen.rs` offers it as the action
 
 ```text
 what is played ─► one clock ─► measures (crates/watch) ─► facts, picture
-  win, pulse,       mix.rs  └► speech (crates/voice) ───► timed lines
-  mac, remote                  listening.rs                 say.rs
+  win, pulse,       mix.rs  ├► moments (crates/watch) ──► what happened
+  mac, remote               └► speech (crates/voice) ───► timed lines
+                               listening.rs                 say.rs
+                                    └► `tell`: the agent's inbox
 ```
 
 **Never a microphone.** The crate can only open what is played, by its types
@@ -3892,9 +3931,39 @@ told first, as not known, with the reason, and is left out of the pauses. New
 taps are made after two seconds, then ever more seldom. Waiting for quiet does not end
 as quiet while there is doubt.
 
-**Hearing wakes, it does not act.** A sound, a word or quiet that was waited
-for ends the call and gives the agent what was heard. What to do about it is
-the agent's next decision.
+**What happens is known at once.** `moments.rs` looks at the sound in steps
+of 5 ms: a sound starts or stops, a tone and its pitch, also through other
+sound, louder, quieter, to another side, the same sound again. It takes 15
+to 45 ms of sound to know; only a low tone with overtones, which a voice has
+too, takes about 110. Where a program closes its sound instead of playing
+silence, a stop is known 0.2 s later: until then its next piece may only be
+late. Where the sound itself stopped coming (see above) nothing is said to
+have stopped, and a stop that was told already is taken back.
+
+**Reading along.** While somebody waits for words or reads along, the open
+stretch is heard again every 0.2 s, but only its last 2 to 4 s, from a gap
+between two words on, and on half of the cores instead of a third. These words are a first version and marked as not
+final; a word at the very end of the sound is left out until it is whole. A
+closed stretch is heard as a whole once more, so the final words are those
+one would have had without.
+
+**Hearing wakes, it does not act.** With `until` a call ends when what it
+waits for comes. With `tell` the agent goes on with other work, and what it
+named goes to its inbox (`registry::post_live`) from the thread that heard
+it: a sound or certain words cut into a thought, words to read along wait
+for the next step. The text is made when it is read, so it is never old and
+never piles up. The turn stays open for it, but not for ever: when nothing
+comes for ten minutes (or `seconds`), the agent is told that, and decides.
+What to do about anything it hears is always the agent's next decision.
+
+**A beginning is not missed.** On macOS a tap on a program can be made only
+once that uses sound, and takes up to half a second. So while a program is
+waited for there is a tap on all that are not there yet. What it gives is
+held back until it is known who came, and used only if that is the program
+alone; its own tap takes over then. PulseAudio prepares up to two seconds of
+sound at once, and what was prepared before a program's stream is repeated
+never comes. So one paused stream for each loudspeaker, which gives no sound,
+makes it work in small steps.
 
 **An hour costs time, not memory.** Measures are kept by the minute in short,
 words as text. Sound that waits for the recogniser lies in the session's
@@ -3915,7 +3984,13 @@ that is no call, and asking again what a listening has heard. `placed` puts
 the program on the call for the permission engine; `run` looks again.
 
 **Its end.** The person's stop, the end of the session and `on: false` close
-the sound. `listen::now(session)` says whom a session hears just now.
+the sound; after the person's stop the agent reads that it was the person.
+A helper's listening ends with the helper. `state` of `docs/LIVE.md` names
+whom the session and its helpers hear, `listening`.
+
+**Tests that were seen to fail.** `scripts/faults.mjs` breaks one thing after
+another on purpose and expects the test that guards it to find it
+(`.github/workflows/ears.yml`).
 
 ## Security model
 
@@ -4196,15 +4271,23 @@ that they have the focus. Chrome draws one frame a second of what is in no
 picture, so each has a small live picture that is never sent: with it they run
 and are photographed at full speed. `show_window` is the one action that brings
 the window to the front. A tab the person is in is left alone, and looked at
-again before it is taken up. A link to a new tab opens it behind
-(`beside/links.js`); a window a page's script opens (`window.open`) Chrome still
-puts in front. Tabs with logins of their own (`new_place`) rest in the same way,
-but the extension does not see them, so links there open as Chrome opens them
-and nobody notices the person in one.
-Copy, cut and paste by key use a clipboard of the browser's own there
-(`beside/clipboard.rs`), and pages may neither read nor write the system's nor
-show notifications; without a window Chrome has its own clipboard. A "Copy"
-button that uses the old `execCommand` still reaches the system's.
+again before it is taken up; so it is with tabs with logins of their own
+(`new_place`), where a window and its tab are matched by their title.
+What a page opens itself stays behind too. A link to a new tab is opened by
+Meccha (`beside/links.js`, `links.rs`) with the referrer and the logins it would
+have had; `window.open` and `rel=opener` are left to Chrome, since the two pages
+may talk to each other (a sign-in window), and the tab is put behind again
+(`beside/worker.js`). On Linux any program may take the keyboard, so there
+Chrome talks to the X server through `beside/stand.rs`, which blanks the
+requests that would raise a window, take the keyboard, move the pointer or own
+the clipboard, unless the person is in the browser or asked to see it; under
+Wayland a visible browser runs through XWayland for that.
+Copy, cut and paste use a clipboard of the browser's own there, whether by key,
+by a page's button or by `navigator.clipboard` (`beside/clipboard.js`,
+`copies.js`); in a tab the person is in it is theirs as ever. Pages show no
+notifications. Without a window Chrome has its own clipboard. Not covered: a
+window a page opens on macOS may still come forward, and a page at a `data:`
+address runs no such script.
 
 **The browser.** Its capabilities (logins, profiles, origins) are
 unchanged, and in the user's own bypass mode nothing about it prompts.
@@ -4787,10 +4870,22 @@ command to run; never ask for secrets in chat.
 - Desktop control, wherever there is a desktop. `state` and `find` read windows and controls as
   short lines with an `[index]`; `click`, `double`, `right`, `hover`,
   `drag`, `scroll`, `type`, `set`, `key`, `hold`, `open`, `window`,
-  `clipboard` act by index, by words or by a point of the latest picture;
+  `clipboard` act by index, by words or by a point of a picture: the
+  last one the model had seen when it wrote the reply, however many calls
+  the reply holds and whatever pictures they bring, or the one a step names
+  (`"picture": 5`). The agent tells it at each request (`has_read`);
   `wait` and `batch` join them. `screenshot` shows the screen, a window or
   a region in full detail. Pictures are at most 1568 px long; points are
   scaled back and follow a window that has moved.
+- Several alike are told apart by what they stand with (`hands/same.rs`): a
+  line keeps the words of its row and the control that says the first of
+  them, not only its own identity, since some programs hand their controls on
+  from row to row. An index means the control the model saw when it wrote the
+  call. Right before a press or a letter both are asked for once more; if the
+  row has moved it is found again, if it is gone nothing is done, and a place
+  in a picture whose row has changed since is not pressed. Between that look
+  and the act nothing can be stopped: `tests/moving.rs` prints how long it is,
+  and the answer says so when the window moved in just that time.
 - `crates/desk`: the trait `Desk` has few plain primitives, one backend per
   system; everything clever is in `hands.rs` and the same everywhere: a
   control is found again when it moved, does its work through its own
@@ -4810,6 +4905,33 @@ command to run; never ask for secrets in chat.
   a call acts in, a grant is `Computer(Notepad)`, and at each step the
   program really acted in is checked again. Text for a terminal is judged as
   a command too.
+- What a press does is told from the control, by the judge the browser's
+  pages have (`permissions/acts.rs`). When a call is asked about, every step
+  of it is looked up: the name of the control at the index, the words or the
+  point, for Enter the buttons that follow the field, for a shortcut the
+  control that goes by it (`hands/press.rs`). `computer::placed` writes it on
+  the call as `@desk` (whatever a caller wrote there is dropped). Right
+  before the press it is looked at again (`Watch::press`): under another
+  name, to somebody else, or with an effect nobody was asked about, nothing
+  is pressed. Where the program names nothing, the question says so, and
+  `does` in the call says what the press does. An order of `play` ends when a
+  control comes up where it clicks.
+- For pages and programs alike, a yes to working there is none to sending
+  there (`permissions/acts/sending.rs`). Sending is asked for by itself, with
+  what goes out, to whom and where, once for every place; somebody else to
+  send to is another place. Who gets it is read from the field for it, from
+  the field written in ("Message Anna"), else only the title is known, and
+  the question says so. The lasting yes is `SessionGrant::Sending`, the
+  person's rule `Computer(send:Mail)` or `Browser(send:example.com)`. A form
+  that only searches or filters sends nothing. Buying, deleting for good and
+  giving access are asked each time, also where the program is allowed.
+- What shall happen while nobody is there the person allows beforehand
+  (`Rule::gives`): `send:PLACE` or `send:*`, `delete:PLACE` and
+  `share:PLACE` for one named place, nothing for paying. Such rules count
+  from their own settings and the command line only; a folder's are left out
+  (`context::restrict_project_settings`), and a hook's "allow" does not stand
+  for them. A mission does what they allow instead of holding it. A refusal
+  names the rule that is missing, to the agent and at the end of the run.
 - Password fields, password managers, the system's security questions,
   Meccha's own windows and its terminal are never acted on.
 - Meccha works beside the person. An act is done the first way that shows an
@@ -4822,14 +4944,45 @@ command to run; never ask for secrets in chat.
   picture: a teal arrow with a white rim, and a small fox beside it that goes
   after a second without movement, so that it covers no text; `/config` has `Own cursor` and `Shared mouse`. Ctrl+Alt+Shift+Esc
   stops it from anywhere. Held keys are always let go.
+- Killed in the middle of something, Meccha leaves nothing held down: a small
+  process that outlives it knows what is owed, told before each act, and pays
+  it (`keeper.rs`; on X11 `x11/keeper.rs`). On X11 the second pointer itself
+  stays, unseen and in the last corner, and the next Meccha takes it up: a
+  program that has just seen a pointer asks the server about it, and GTK ends
+  the program when it is gone. Its pictures stand still, since X servers fall
+  over the timer of a moving one.
 - Steps written ahead go on only while the screen is as the model knows it:
   a window that came up unseen ends them.
 - `play` is an order the model gives its hands about what it has just seen,
   never a player of its own: it names its things, keys and place, runs a few
   lines of script in QuickJS for every new picture (`order.rs`, no files, no
   network), and ends when a thing is gone, another screen comes up, its acts
-  have no effect or the model has not looked for a few seconds. `watch` shows
+  have no effect or the model has not looked for `seconds` (30). `watch` shows
   a stretch of time as one sheet of pictures.
+- A game does not wait for a model that thinks, so the way to an order is
+  short. An act or a look after which something moves is answered with what
+  moves (`moves.rs`: a few pictures over some 200 ms; color, size, place and
+  speed of each thing, and what stands still), and the answer after that says
+  how much time went by. `start` begins the game once the order stands, and
+  what is named may come up later. The next order takes over while the hands
+  go on: keys both may hold stay held, `state`, time and counts go on. The
+  answer says what came of each kind of thing (`fish: 12 came, 11 went at
+  basket`), never what that is worth. `gather` meets what the model calls good
+  and keeps clear of what it calls bad.
+- An order may click anywhere in its place but on a control: each click is
+  looked up where it goes, and one that would press a button ends the order.
+  `region` keeps the window's frame and letters out of what it sees.
+- What comes straight on goes nowhere in a picture, it grows: `grow` is the part
+  of its size it gains in a second, and at an even pace it is there after
+  1 / `grow`, however large it looks. `first(list, me)` and `first(list)` say
+  which one is there first, with the seconds until then and until it is past,
+  counted from when a key pressed now takes effect.
+  In a list each keeps its `id`, so that an order does a thing once.
+- While `listen` is on, an order hears what `tell` would tell, by the same
+  words and with its side, at once and not at the next picture. An order that
+  goes by sound may name nothing to see, and its acts need no effect in the
+  picture. What waits for its player needs no order: the model looks, judges
+  and acts. `crates/desk/tests/five.rs` plays five kinds that differ in this.
 - What the screen says marks the session as a web page does.
 
 ### ContextStatus and Handoff (`src/tools/context_tools.rs`)

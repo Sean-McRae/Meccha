@@ -19,6 +19,7 @@
 //! even a question to Chrome.
 
 use super::super::cdp::CdpClient;
+use super::super::session::BrowserInstance;
 use super::super::traits::{ActionCtx, ActionError};
 use super::mouse::{mouse_event, TargetArgs};
 use super::num::PyNum;
@@ -56,15 +57,17 @@ h.wake = () => {{ if (h.{what}) say(); }}; h.wake(); setTimeout(say, {}); }})",
 }
 
 /// The document that is on top at a point.
-struct Place {
+pub(super) struct Place {
     /// The session of its process: the page's own, or that of a frame of
     /// another site.
-    session: String,
+    pub(super) session: String,
     /// The innermost frame at the point.
-    frame_id: String,
+    pub(super) frame_id: String,
     /// The point as that frame counts; `None` where the frame is turned or
     /// scaled and no simple sum gives it.
-    at: Option<(f64, f64)>,
+    pub(super) at: Option<(f64, f64)>,
+    /// The element there, in that session; `None` where nothing is.
+    pub(super) node: Option<i64>,
 }
 
 /// The content box of a frame's `<iframe>`, and whether it is drawn upright
@@ -80,9 +83,9 @@ async fn content_box(cdp: &CdpClient, session: &str, backend: &Value) -> Option<
 
 /// The document a click at the point belongs to by the page as it is now;
 /// `None` when that cannot be told.
-async fn on_top(ctx: &ActionCtx, cdp: &CdpClient, sid: &str, x: f64, y: f64) -> Option<Place> {
+pub(super) async fn on_top(inst: &BrowserInstance, cdp: &CdpClient, sid: &str, x: f64, y: f64) -> Option<Place> {
     let (mut session, mut x, mut y, mut plain) = (sid.to_string(), x, y, true);
-    let mut place = Place { session: session.clone(), frame_id: ctx.page.target_id().to_string(), at: Some((x, y)) };
+    let mut place = Place { session: session.clone(), frame_id: inst.registry().by_session(sid)?.target_id, at: Some((x, y)), node: None };
     // A frame of another site can hold one of a third site.
     for _ in 0..8 {
         // The point is asked for in the document, not in the window.
@@ -93,25 +96,30 @@ async fn on_top(ctx: &ActionCtx, cdp: &CdpClient, sid: &str, x: f64, y: f64) -> 
             "y": (y + scrolled("/cssLayoutViewport/pageY")).floor() as i64,
         });
         let Ok(node) = send(cdp, "DOM.getNodeForLocation", p, Some(&session)).await else {
+            place.node = None;
             break;
         };
         let backend = node.get("backendNodeId")?.clone();
+        place.node = backend.as_i64();
         let d = send(cdp, "DOM.describeNode", json!({"backendNodeId": backend}), Some(&session)).await.ok()?;
         // Only the element that holds a frame carries a frame id.
         let inside = d.pointer("/node/frameId").and_then(Value::as_str);
-        let next = inside.and_then(|f| Some((f.to_string(), ctx.instance.session_for_target(f).filter(|s| *s != session)?)));
+        let next = inside.and_then(|f| Some((f.to_string(), inst.session_for_target(f).filter(|s| *s != session)?)));
         if let Some((frame_id, s)) = next {
             let (b, p) = content_box(cdp, &session, &backend).await?;
             (x, y, plain) = (x - b.x.f(), y - b.y.f(), plain && p);
             session = s;
-            place = Place { session: session.clone(), frame_id, at: plain.then_some((x, y)) };
+            place = Place { session: session.clone(), frame_id, at: plain.then_some((x, y)), node: None };
             continue;
         }
         // The innermost frame may be one of the same process.
         if let Some(f) = node.get("frameId").and_then(Value::as_str).filter(|f| *f != place.frame_id) {
-            let owner = send(cdp, "DOM.getFrameOwner", json!({"frameId": f}), Some(&session)).await.ok()?;
-            let (b, p) = content_box(cdp, &session, owner.get("backendNodeId")?).await?;
-            place.at = (plain && p).then_some((x - b.x.f(), y - b.y.f()));
+            let owner = send(cdp, "DOM.getFrameOwner", json!({"frameId": f}), Some(&session)).await.ok();
+            let frame = match owner.as_ref().and_then(|o| o.get("backendNodeId")) {
+                Some(b) => content_box(cdp, &session, b).await,
+                None => None,
+            };
+            place.at = frame.filter(|(_, p)| plain && *p).map(|(b, _)| (x - b.x.f(), y - b.y.f()));
             place.frame_id = f.to_string();
         }
         break;
@@ -235,7 +243,7 @@ pub async fn reach(
             let now = t.resolve(ctx).await?;
             (x, y) = (now.cx, now.cy);
         }
-        let Some(place) = on_top(ctx, cdp, sid, x.f(), y.f()).await else {
+        let Some(place) = on_top(&ctx.instance, cdp, sid, x.f(), y.f()).await else {
             return Ok((x, y, None));
         };
         let page = place.session == sid;

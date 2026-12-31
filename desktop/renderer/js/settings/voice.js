@@ -82,7 +82,7 @@ export default {
       bar = null;
       clear(ready);
       if (status && status.ready) {
-        ready.append(h('div.state-line.ok', icon('circle-check'), h('div', h('strong', 'Voice is ready.'), h('p', soundGoes()))));
+        ready.append(h('div.state-line.ok', icon('circle-check'), h('div.grow', h('strong', 'Voice is ready.'), h('p', soundGoes()))));
       } else if (status && status.state === 'needs_model') {
         const offer = status.offer || {};
         const facts = [offer.name ? `${offer.name}${offer.credit ? ` by ${offer.credit}` : ''}` : '', offer.bytes ? megabytes(offer.bytes) : '', offer.host ? `from ${offer.host}` : ''].filter(Boolean).join(', ');
@@ -93,7 +93,7 @@ export default {
         );
       } else {
         const error = (status && status.error) || {};
-        ready.append(notice('', 'mic-off', [h('strong', typeof error === 'string' ? error : error.message || 'Voice does not work on this computer.'), error.fix ? h('p', error.fix) : null], h('button.btn.sm', { type: 'button', onclick: () => { clear(ready).append(waiting('Checking voice')); check(); } }, 'Check again')));
+        ready.append(notice('warn', 'mic-off', [h('strong', typeof error === 'string' ? error : error.message || 'Voice does not work on this computer.'), error.fix ? h('p', error.fix) : null], h('button.btn.sm', { type: 'button', onclick: () => { clear(ready).append(waiting('Checking voice')); check(); } }, 'Check again')));
       }
     }
 

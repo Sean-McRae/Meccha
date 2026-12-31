@@ -269,6 +269,8 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
     let named = rules.deny.iter().chain(&rules.ask).chain(&rules.allow).chain(&disallowed_patterns).chain(&allowed_patterns).chain(tools_patterns.iter().flatten());
     let unknown = PermissionEngine::unknown_tool_warnings(named.map(String::as_str), &known);
     loaded.warnings.extend(unknown);
+    let vague = PermissionEngine::unusable_rule_warnings(loaded.settings.permissions.allow.iter().chain(&allowed_patterns).map(String::as_str));
+    loaded.warnings.extend(vague);
     let permissions = Arc::new(PermissionEngine::new(
         cwd.clone(),
         add_dirs.clone(),
@@ -584,7 +586,7 @@ fn resolve_cwd(cli: &Cli) -> Result<PathBuf> {
     };
     let cwd = meccha_sys::path::canonicalize(&raw).unwrap_or(raw);
     if !cwd.is_dir() {
-        return Err(anyhow!("working directory does not exist: {}", cwd.display()));
+        return Err(anyhow!("the folder does not exist: {}", cwd.display()));
     }
     Ok(cwd)
 }

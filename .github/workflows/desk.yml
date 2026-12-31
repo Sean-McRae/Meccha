@@ -41,13 +41,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
       - run: cargo test --locked -p meccha-desk --no-run
       - run: cargo test --locked -p meccha-desk --lib
-      - run: cargo build --locked -p meccha-desk --example test_window --example test_game
+      - run: cargo build --locked -p meccha-desk --example test_window --example test_game --example keeper
       - name: A real window
         if: ${{ !cancelled() }}
         shell: bash
         env:
           MECCHA_DESK_TEST: "1"
-        run: cargo test --locked -p meccha-desk --no-fail-fast --test real_window --test beside --test games -- --nocapture --test-threads=1
+        run: cargo test --locked -p meccha-desk --no-fail-fast --test press --test moving --test real_window --test beside --test games -- --nocapture --test-threads=1
+      - name: The desktop outlives Meccha
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: |
+          export MECCHA_DESK_KEEPER="$PWD/target/debug/examples/keeper.exe"
+          cargo test --locked -p meccha-desk --test ends -- --nocapture --test-threads=1
       - name: A form in a browser
         if: ${{ !cancelled() }}
         shell: bash
@@ -95,6 +103,22 @@ jobs:
         with:
           name: pointer-windows
           path: ${{ runner.temp }}/pointer
+      - name: A game that does not wait
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: cargo test --locked -p meccha-desk --test catch -- --nocapture --test-threads=1
+      # GitHub's machines have no loudspeaker: a made-up one.
+      - uses: LABSN/sound-ci-helpers@55846af113d30a2e6aa99be178b41a59ea92c759
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+      - name: Five kinds of games
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: cargo test --locked -p meccha-desk --test five -- --nocapture --test-threads=1
       # What reaches Windows from inside WSL without Meccha for Windows.
       - name: A real window through the PowerShell helper
         if: ${{ !cancelled() }}
@@ -106,6 +130,8 @@ jobs:
 
   macos:
     name: macOS
+    # A second branch (try/x-2) is for what must not wait for this one.
+    if: ${{ !(startsWith(github.ref, 'refs/heads/try/') && endsWith(github.ref, '-2')) }}
     runs-on: macos-26-intel
     timeout-minutes: 40
     steps:
@@ -132,9 +158,16 @@ jobs:
           swiftc -O -o "$RUNNER_TEMP/DeskTest" crates/desk/tests/window.swift
           swiftc -O -o "$RUNNER_TEMP/DeskGame" crates/desk/tests/game.swift
           export MECCHA_DESK_GAME="$RUNNER_TEMP/DeskGame"
-          cargo build --locked -p meccha-desk --example pointer
+          cargo build --locked -p meccha-desk --example pointer --example keeper
           export MECCHA_DESK_POINTER="$PWD/target/debug/examples/pointer"
           MECCHA_DESK_APP="$RUNNER_TEMP/DeskTest" cargo test --locked -p meccha-desk --no-fail-fast --test real_window --test beside --test games -- --nocapture --test-threads=1
+      - name: The desktop outlives Meccha
+        if: ${{ !cancelled() }}
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: |
+          export MECCHA_DESK_APP="$RUNNER_TEMP/DeskTest" MECCHA_DESK_POINTER="$PWD/target/debug/examples/pointer" MECCHA_DESK_KEEPER="$PWD/target/debug/examples/keeper"
+          cargo test --locked -p meccha-desk --test ends -- --nocapture --test-threads=1
       - name: A form in a browser
         if: ${{ !cancelled() }}
         # Chrome itself hangs on this machine and answers nobody; Electron below
@@ -162,6 +195,25 @@ jobs:
         run: |
           export MECCHA_DESK_APP="$RUNNER_TEMP/DeskTest" MECCHA_DESK_POINTER="$PWD/target/debug/examples/pointer"
           cargo test --locked -p meccha-desk --test looks -- --nocapture --test-threads=1
+      - name: What crashed, and where
+        if: ${{ failure() }}
+        run: |
+          python3 - <<'EOF'
+          import glob, json, os
+          for path in sorted(glob.glob(os.path.expanduser("~/Library/Logs/DiagnosticReports/*.ips")))[-8:]:
+              head, body = open(path).read().split("\n", 1)
+              try:
+                  r = json.loads(body)
+              except ValueError:
+                  continue
+              print("==", os.path.basename(path), r.get("exception"), r.get("termination"), r.get("asi"))
+              images = [i.get("name", "?") for i in r.get("usedImages", [])]
+              for t in r.get("threads", []):
+                  if t.get("triggered"):
+                      print("thread", t.get("name"), t.get("queue"))
+                      for f in t.get("frames", [])[:40]:
+                          print("  ", images[f["imageIndex"]] if f.get("imageIndex", -1) < len(images) else "?", f.get("symbol"), f.get("sourceFile", ""), f.get("sourceLine", ""))
+          EOF
       - name: Keep the pictures of the pointer
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7.0.2
@@ -180,7 +232,7 @@ jobs:
       - name: A desktop
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends xvfb openbox x11-xserver-utils xclip dbus-x11 at-spi2-core python3-gi python3-gi-cairo python3-pyqt5 gir1.2-gtk-3.0 fonts-dejavu-core
+          sudo apt-get install -yq --no-install-recommends xvfb openbox x11-xserver-utils xinput xclip dbus-x11 pulseaudio pulseaudio-utils at-spi2-core python3-gi python3-gi-cairo python3-pyqt5 gir1.2-gtk-3.0 fonts-dejavu-core
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
@@ -197,21 +249,34 @@ jobs:
           cat > "$RUNNER_TEMP/desktop.sh" <<'EOF'
           openbox &
           sleep 1
+          if [ -n "$MECCHA_DESK_SOUND" ]; then
+            # A made-up loudspeaker: what plays there can be heard.
+            export XDG_RUNTIME_DIR="$RUNNER_TEMP/run"
+            mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+            pulseaudio --start --exit-idle-time=-1
+            pactl load-module module-null-sink sink_name=loudspeaker
+            pactl set-default-sink loudspeaker
+          fi
           export MECCHA_DESK_APP="python3|$GITHUB_WORKSPACE/crates/desk/tests/window.py"
           export MECCHA_DESK_GAME="python3|$GITHUB_WORKSPACE/crates/desk/tests/game.py"
           exec cargo test --locked -p meccha-desk --no-fail-fast "$@" --test-threads=1
           EOF
-          xvfb-run -a -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test real_window --test beside --test games -- --nocapture
+          xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test press --test moving --test real_window --test bookings --test beside --test games -- --nocapture
+      - name: The desktop outlives Meccha
+        if: ${{ !cancelled() }}
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test ends -- --nocapture
       - name: A form in a browser
         if: ${{ !cancelled() }}
         env:
           MECCHA_DESK_TEST: "1"
-        run: xvfb-run -a -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test kinds -- --nocapture browser
+        run: xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test kinds -- --nocapture browser
       - name: A form in Qt
         if: ${{ !cancelled() }}
         env:
           MECCHA_DESK_TEST: "1"
-        run: xvfb-run -a -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test kinds -- --nocapture qt
+        run: xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test kinds -- --nocapture qt
       - name: A form in Electron
         if: ${{ !cancelled() }}
         # On trial: what it finds is told, and does not decide the run yet.
@@ -221,16 +286,43 @@ jobs:
         run: |
           npm install --silent --prefix "$RUNNER_TEMP/electron" electron@38.2.0
           export MECCHA_DESK_ELECTRON="$RUNNER_TEMP/electron/node_modules/electron/dist/electron"
-          xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test kinds -- --nocapture electron
+          xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test kinds -- --nocapture electron
       - name: The own pointer
         if: ${{ !cancelled() }}
         env:
           MECCHA_DESK_TEST: "1"
           MECCHA_DESK_PICTURES: ${{ runner.temp }}/pointer
-        run: MECCHA_DESK_SCREEN="$RUNNER_TEMP/Xvfb_screen0" xvfb-run -a -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test looks -- --nocapture
+        run: MECCHA_DESK_SCREEN="$RUNNER_TEMP/Xvfb_screen0" xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test looks -- --nocapture
       - name: Keep the pictures of the pointer
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7.0.2
         with:
           name: pointer-linux
           path: ${{ runner.temp }}/pointer
+      - name: A game that does not wait
+        if: ${{ !cancelled() }}
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test catch -- --nocapture
+      - name: Five kinds of games
+        if: ${{ !cancelled() }}
+        env:
+          MECCHA_DESK_TEST: "1"
+          MECCHA_DESK_SOUND: "1"
+        run: xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test five -- --nocapture
+      # Other people's servers: only on a branch made for it, and it decides
+      # nothing.
+      - name: Three real games
+        if: ${{ !cancelled() && contains(github.ref_name, 'real-games') }}
+        continue-on-error: true
+        env:
+          MECCHA_DESK_TEST: "1"
+          MECCHA_DESK_WEB: "1"
+          MECCHA_DESK_PICTURES: ${{ runner.temp }}/games
+        run: xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test real_games -- --nocapture
+      - name: Keep the pictures of the real games
+        if: ${{ !cancelled() && contains(github.ref_name, 'real-games') }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: real-games
+          path: ${{ runner.temp }}/games

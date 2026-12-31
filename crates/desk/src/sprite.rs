@@ -143,7 +143,6 @@ impl Sprite {
 
 /// How much of the fox is there when the pointer has been still this long: it
 /// must not lie over what is written there. Without motion it goes at once.
-#[cfg(any(windows, target_os = "macos", test))]
 pub fn fox(still: std::time::Duration, calm: bool) -> f64 {
     let past = still.as_millis().saturating_sub(LINGER as u128) as f64 / STEP as f64;
     match past {

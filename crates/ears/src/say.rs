@@ -2,6 +2,7 @@
 
 use crate::listening::{Brief, Heard, Line, Written};
 use meccha_voice::Readiness;
+use meccha_watch::moments::{Moment, Side, What};
 
 /// Loudness apart by less than this is the same to a listener who is told
 /// about minutes.
@@ -80,8 +81,92 @@ fn brief(b: &Brief, unsure: &[(f64, f64)]) -> String {
     out
 }
 
-fn line(l: &Line) -> String {
+pub fn line(l: &Line) -> String {
     format!("[{}] {}", clock(l.at), l.text.trim())
+}
+
+/// With tenths: `0:07.3`.
+pub fn fine(seconds: f64) -> String {
+    let tenths = (seconds.max(0.0) * 10.0).round() as u64;
+    format!("{}.{}", clock(tenths as f64 / 10.0), tenths % 10)
+}
+
+fn side(side: Side) -> &'static str {
+    match side {
+        Side::Left => "left",
+        Side::Middle => "in the middle",
+        Side::Right => "right",
+    }
+}
+
+/// One moment, as it is told on its own.
+pub fn moment(m: &Moment) -> String {
+    let what = match &m.what {
+        What::Starts { level, side: s } => format!("a sound starts, {level:.0} dB, {}", side(*s)),
+        What::Stops { lasted } => format!("it stops after {}", length_fine(*lasted)),
+        What::Tone { hz } => format!("a tone: {}", tones(hz)),
+        What::Louder { by, level } => format!("louder by {by:.0} dB, now {level:.0} dB"),
+        What::Quieter { by, level } => format!("quieter by {by:.0} dB, now {level:.0} dB"),
+        What::Moves { to } => format!("it moves: now {}", side(*to)),
+        What::Again { first, times } => format!("the same sound as at {}, time {times}", fine(*first)),
+    };
+    format!("[{}] {what}", fine(m.at))
+}
+
+/// `0.05 s`, `2.5 s`.
+fn length_fine(seconds: f64) -> String {
+    if seconds < 1.0 { format!("{} s", (seconds * 100.0).round() / 100.0) } else { length(seconds) }
+}
+
+fn tones(hz: &[f32]) -> String {
+    hz.iter().map(|h| format!("{h:.0} Hz ({})", meccha_watch::note(*h))).collect::<Vec<_>>().join(" + ")
+}
+
+/// So many lines of what happened are read; more are counted.
+const LINES: usize = 40;
+
+/// What happened, one line for each sound from its start to its stop. What
+/// falls into speech is speech and left out.
+fn happened(moments: &[Moment], lines: &[Line]) -> String {
+    let mut sounds: Vec<Vec<&Moment>> = Vec::new();
+    for m in moments {
+        match sounds.last_mut().filter(|_| !matches!(m.what, What::Starts { .. })) {
+            Some(sound) => sound.push(m),
+            None => sounds.push(vec![m]),
+        }
+    }
+    sounds.retain(|s| {
+        let (from, to) = (s[0].at, s.last().map_or(s[0].at, |m| m.at));
+        !lines.iter().any(|l| from < l.to + 0.3 && to > l.at - 0.3)
+    });
+    let one = |sound: &Vec<&Moment>| {
+        let mut parts: Vec<String> = Vec::new();
+        for m in sound {
+            // Said with its time only where that is not the beginning.
+            let when = if m.at - sound[0].at < 0.1 { String::new() } else { format!(" at {}", fine(m.at)) };
+            parts.push(match &m.what {
+                What::Starts { level, side: s } => format!("starts, {level:.0} dB, {}", side(*s)),
+                What::Stops { lasted } if matches!(sound[0].what, What::Starts { .. }) => format!("lasts {}", length_fine(*lasted)),
+                // It began before this stretch.
+                What::Stops { lasted } => format!("stops after {}{when}", length_fine(*lasted)),
+                What::Tone { hz } => format!("tone {}{when}", tones(hz)),
+                What::Louder { by, .. } => format!("louder by {by:.0} dB{when}"),
+                What::Quieter { by, .. } => format!("quieter by {by:.0} dB{when}"),
+                What::Moves { to } => format!("moves{when}: {}", side(*to)),
+                What::Again { first, times } => format!("the same as at {}, time {times}", fine(*first)),
+            });
+        }
+        let more = parts.len().saturating_sub(16);
+        parts.truncate(16);
+        let more = if more > 0 { format!("; and {more} more changes") } else { String::new() };
+        format!("[{}] {}{more}", fine(sound[0].at), parts.join("; "))
+    };
+    let mut out: Vec<String> = sounds.iter().take(LINES).map(one).collect();
+    if sounds.len() > LINES {
+        let again = sounds[LINES..].iter().filter(|s| s.iter().any(|m| matches!(m.what, What::Again { .. }))).count();
+        out.push(format!("and {} more sounds up to {}, {again} of them heard before. Listening in shorter pieces tells each.", sounds.len() - LINES, fine(moments.last().map_or(0.0, |m| m.at))));
+    }
+    out.join("\n")
 }
 
 /// How the person gets the words, where the recogniser is missing.
@@ -146,6 +231,10 @@ pub fn told(heard: &Heard, whom: &str) -> String {
             }
         }
     }
+    let happened = happened(&heard.moments, &heard.lines);
+    if !happened.is_empty() {
+        out += &format!("\n\nWhat happened (time in this listening):\n{happened}");
+    }
     out
 }
 
@@ -154,7 +243,7 @@ mod tests {
     use super::*;
 
     fn heard(lines: Vec<Line>, briefs: Vec<Brief>) -> Heard {
-        Heard { from: 60.0, to: 60.0 + briefs.iter().map(|b| b.to - b.from).sum::<f64>(), lines, unfinished: String::new(), briefs, sounds: None, written: Written::No, ended: None, open: None, unsure: Vec::new(), doubt: None }
+        Heard { from: 60.0, to: 60.0 + briefs.iter().map(|b| b.to - b.from).sum::<f64>(), lines, unfinished: String::new(), moments: Vec::new(), briefs, sounds: None, written: Written::No, ended: None, open: None, unsure: Vec::new(), doubt: None }
     }
 
     fn piece(n: usize, loud: Option<f32>, beat: Option<f32>, silent: Vec<(f64, f64)>) -> Brief {
@@ -191,6 +280,28 @@ mod tests {
         assert!(text.contains("silence: 1:25 to 1:58. It hung."), "{text}");
         assert!(text.contains("silent at 1:02 for 3 s, 1:20 for 5 s") && !text.contains("38 s"), "{text}");
         assert!(brief(&piece(1, None, None, vec![(60.0, 120.0)]), &holed.unsure).ends_with("nothing came"));
+    }
+
+    #[test]
+    fn each_sound_is_one_line_and_speech_is_none() {
+        let m = |at: f64, what: What| Moment { at, what };
+        let mut some = heard(vec![Line { at: 70.0, to: 72.0, text: "Hello there.".into() }], vec![piece(1, Some(-20.0), None, vec![])]);
+        some.moments = vec![
+            m(61.02, What::Starts { level: -17.0, side: Side::Left }),
+            m(61.02, What::Tone { hz: vec![880.0] }),
+            m(61.22, What::Stops { lasted: 0.2 }),
+            m(70.1, What::Starts { level: -20.0, side: Side::Middle }),
+            m(71.0, What::Stops { lasted: 0.9 }),
+            m(80.0, What::Starts { level: -17.0, side: Side::Left }),
+            m(80.0, What::Again { first: 61.02, times: 2 }),
+            m(83.0, What::Louder { by: 6.2, level: -11.0 }),
+        ];
+        let text = told(&some, "VLC");
+        assert!(text.ends_with("What happened (time in this listening):\n[1:01.0] starts, -17 dB, left; tone 880 Hz (A5); lasts 0.2 s\n[1:20.0] starts, -17 dB, left; the same as at 1:01.0, time 2; louder by 6 dB at 1:23.0"), "{text}");
+        assert_eq!(moment(&some.moments[7]), "[1:23.0] louder by 6 dB, now -11 dB");
+        some.moments = (0..100).map(|n| m(61.0 + n as f64 / 2.0, What::Starts { level: -17.0, side: Side::Left })).collect();
+        some.lines.clear();
+        assert!(told(&some, "VLC").contains("and 60 more sounds up to 1:50.5, 0 of them heard before."), "{}", told(&some, "VLC"));
     }
 
     #[test]

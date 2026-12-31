@@ -141,7 +141,7 @@ impl Clone for Cf {
 impl Cf {
     /// What a function gave us to keep.
     fn own(p: Ptr) -> Option<Cf> {
-        (!p.is_null()).then_some(Cf(p))
+        (!p.is_null()).then(|| Cf(p))
     }
 
     /// What belongs to somebody else.
@@ -367,6 +367,8 @@ pub struct Mac {
     hidden: (Option<Instant>, Vec<Window>),
     down: Vec<(Button, u8)>,
     held: Vec<String>,
+    /// Who lets go of it if Meccha is killed, once something was held.
+    keeper: Option<Option<crate::keeper::Keeper>>,
     at: Point,
     /// What is posted goes to this program and window alone.
     to: Option<(u32, u64, Rect)>,
@@ -557,12 +559,29 @@ fn who(own: &[u32]) -> String {
 }
 
 impl Mac {
+    /// Tell the one who outlives Meccha what is held down now: a key before
+    /// it is pressed, and after it is let go. What went to one program alone
+    /// is not the person's.
+    fn owe(&mut self) {
+        let mut all: Vec<Step> = Vec::new();
+        if self.to.is_none() {
+            all.extend(self.held.iter().map(|key| Step::Press { key: key.clone() }));
+            all.extend(self.down.iter().map(|(button, count)| Step::Down { button: *button, count: *count }));
+        }
+        if !all.is_empty() {
+            self.keeper.get_or_insert_with(crate::keeper::Keeper::start);
+        }
+        if let Some(Some(keeper)) = &mut self.keeper {
+            keeper.holds(&all);
+        }
+    }
+
     pub fn open() -> Result<Mac> {
         if let Some(all) = Cf::own(unsafe { AXUIElementCreateSystemWide() }) {
             unsafe { AXUIElementSetMessagingTimeout(all.0, 3.0) };
         }
         let names: Vec<Cf> = ASKED.iter().map(|n| Cf::string(n)).collect();
-        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), deaf: HashSet::new(), posted: Default::default(), woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
+        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), deaf: HashSet::new(), posted: Default::default(), woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
     }
 
     /// Whether macOS lets us act; else what the person has to turn on.
@@ -657,6 +676,7 @@ impl Mac {
             }
             "slider" | "spinner" | "progress bar" => {
                 n.value = number.map(|v| if v.fract() == 0.0 { format!("{v:.0}") } else { format!("{v:.3}") });
+                n.number = number.filter(|_| n.role != "progress bar");
                 n.range = get("AXMinValue").and_then(Cf::real).zip(get("AXMaxValue").and_then(Cf::real));
                 if n.role != "progress bar" {
                     n.can.push(Can::Set);
@@ -1214,7 +1234,7 @@ impl Desk for Mac {
             }
             Act::Select => put(&e, "AXSelected", &truth(true)) == 0,
             Act::Show => perform(&e, "AXScrollToVisible") == 0 || self.bring(&e),
-            Act::Mark | Act::Write(_) => false,
+            Act::Mark | Act::Write(_) | Act::Bring(_) => false,
             Act::Scroll { down, right } => self.scroll(&e, *down, *right),
             Act::Focus => put(&e, "AXFocused", &truth(true)) == 0,
             Act::Set(text) => {
@@ -1284,6 +1304,12 @@ impl Desk for Mac {
         Ok(matches!(kind.as_deref(), Some("AXPopUpButton" | "AXMenuButton")))
     }
 
+    /// An event posted to a program is lost without a word when it does not
+    /// like it.
+    fn sure(&self) -> bool {
+        false
+    }
+
     fn takes(&mut self, window: u64, node: Option<&str>, step: &Step) -> Result<Sent> {
         if let Step::MoveBy { .. } = step {
             return Ok(Sent::No);
@@ -1295,6 +1321,11 @@ impl Desk for Mac {
         // looking at it.
         if !native && matches!(step, Step::Down { .. } | Step::Up { .. }) && self.front().0 != w.pid {
             return Ok(Sent::No);
+        }
+        // A view may do the same: by itself it takes no click in a window that
+        // is not in use (`acceptsFirstMouse`).
+        if matches!(step, Step::Down { .. }) && self.front().0 != w.pid {
+            return Ok(Sent::Perhaps);
         }
         if matches!(step, Step::Move { .. } | Step::Down { .. } | Step::Up { .. } | Step::Wheel { .. }) {
             return Ok(kind);
@@ -1396,10 +1427,14 @@ impl Desk for Mac {
                         (Button::Middle, true) => (25, 2),
                         (Button::Middle, false) => (26, 2),
                     };
-                    self.post(self.mouse(kind, b, *count), true)?;
-                    self.down.retain(|d| d.0 != *button);
                     if down {
                         self.down.push((*button, *count));
+                        self.owe();
+                    }
+                    self.post(self.mouse(kind, b, *count), true)?;
+                    if !down {
+                        self.down.retain(|d| d.0 != *button);
+                        self.owe();
                     }
                 }
                 Step::Wheel { down, right } => {
@@ -1418,8 +1453,13 @@ impl Desk for Mac {
                     }
                     if flag(key) != 0 {
                         self.held.push(key.clone());
+                        self.owe();
                         self.key(key, true)?;
                     } else {
+                        // Known before it is down, held once it is.
+                        self.held.push(key.clone());
+                        self.owe();
+                        self.held.pop();
                         self.key(key, true)?;
                         self.held.push(key.clone());
                     }
@@ -1427,6 +1467,7 @@ impl Desk for Mac {
                 Step::Let { key } => {
                     self.held.retain(|k| k != key);
                     self.key(key, false)?;
+                    self.owe();
                 }
                 Step::Text { text } => {
                     for c in text.chars() {

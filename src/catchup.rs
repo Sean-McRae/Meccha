@@ -103,7 +103,7 @@ pub fn snapshot(mission: Option<&Mission>, missions: &[MissionRecord], head: Opt
         met: mission.map(|m| m.criteria.iter().filter(|c| c.is_met()).map(criterion_key).collect()).unwrap_or_default(),
         passing: mission.map(|m| m.measured.checks.iter().filter(|c| c.passed).map(|c| c.label.clone()).collect()).unwrap_or_default(),
         decisions: mission.map(|m| m.ext.decisions.len()).unwrap_or(0),
-        log: mission.map(|m| m.ext.log.len()).unwrap_or(0),
+        log: mission.map(|m| m.ext.logged()).unwrap_or(0),
         missions: missions.iter().map(|m| (m.id.clone(), m.events.len(), m.spend.tokens, m.spend.wall_ms)).collect(),
     }
 }
@@ -227,7 +227,7 @@ pub fn timeline(seen: &Seen, now: &Now) -> Vec<String> {
     };
     let mut out: Vec<(String, String)> = Vec::new();
     if let Some(m) = now.mission {
-        for entry in m.ext.log.iter().skip(seen.log) {
+        for entry in m.ext.log.iter().skip(seen.log.saturating_sub(m.ext.log_dropped)) {
             let who = if entry.by == "agent" { " (agent-claimed)" } else { "" };
             out.push((entry.at.clone(), format!("{} {}{who}: {}", crate::mission::clock(&entry.at), entry.kind, clip(&entry.text, 100))));
         }
@@ -542,7 +542,7 @@ pub fn rewind(span: Duration) {
     let mission = crate::attention::session_mission();
     let (missions, _) = daemon_missions();
     state.seen.at = at.to_rfc3339();
-    state.seen.log = mission.as_ref().map(|m| m.ext.log.iter().filter(|e| before(&e.at)).count()).unwrap_or(0);
+    state.seen.log = mission.as_ref().map(|m| m.ext.log_dropped + m.ext.log.iter().filter(|e| before(&e.at)).count()).unwrap_or(0);
     state.seen.decisions = mission.as_ref().map(|m| m.ext.decisions.iter().filter(|d| before(&d.at)).count()).unwrap_or(0);
     state.seen.met.clear();
     state.seen.missions = missions.iter().map(|m| (m.id.clone(), m.events.iter().filter(|e| before(&e.at)).count(), 0, 0)).collect();

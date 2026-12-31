@@ -309,7 +309,7 @@ pub enum CliCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Create a starter MECCHA.md in the working directory
+    /// Create a starter MECCHA.md in this folder
     Init,
     /// A whole interactive session for a program that draws it: one JSON object per line, both ways
     #[command(after_help = LIVE_EXAMPLES)]
@@ -362,7 +362,7 @@ pub enum CliCommand {
     Talk(crate::talk::cli::TalkArgs),
     /// Trust a folder's settings, hooks, MCP servers and agents, or list and revoke trust
     Trust {
-        /// The folder [default: the working directory]
+        /// The folder [default: this folder]
         #[arg(value_name = "DIR")]
         dir: Option<PathBuf>,
         /// Stop trusting the folder

@@ -153,6 +153,21 @@ fn rect(v: &V) -> Rect {
     }
 }
 
+/// What is named by a label beside it.
+const LABELLED: &[&str] = &["text box", "document", "combo box", "spinner", "slider", "password box", "calendar", "checkbox", "switch", "list", "table", "tree"];
+
+fn shown(v: f64) -> String {
+    if v.fract() == 0.0 { format!("{v:.0}") } else { format!("{v:.3}") }
+}
+
+/// The first label that a control says is its own (relation 2).
+fn labelled_by(v: &V) -> Option<Ref> {
+    v.list().iter().find_map(|one| match one.list() {
+        [kind, whom] if kind.number() == Some(2.0) => refs(whom).into_iter().next(),
+        _ => None,
+    })
+}
+
 /// Whether people read `a` before `b`: further left in one row, or above.
 fn before(a: &Rect, b: &Rect) -> bool {
     let shared = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
@@ -309,27 +324,81 @@ impl Atspi {
             if n.secret {
                 asked.push(Call::property(&r.0, &r.1, TEXT, "CharacterCount"));
                 who.push(i);
-            } else if *text && matches!(n.role.as_str(), "text box" | "document" | "combo box" | "spinner") || *text && n.name.is_empty() && matches!(n.role.as_str(), "text" | "label" | "paragraph" | "link" | "heading") {
+            } else if matches!(n.role.as_str(), "slider" | "spinner") {
+                // What stands in it need not be what it holds.
+                if *text {
+                    asked.push(Self::call(&r, TEXT, "GetText").with("ii", vec![V::I32(0), V::I32(-1)]));
+                    who.push(i);
+                }
+                for what in ["CurrentValue", "MinimumValue", "MaximumValue"] {
+                    asked.push(Call::property(&r.0, &r.1, VALUE, what));
+                    who.push(i);
+                }
+            } else if *text && matches!(n.role.as_str(), "text box" | "document" | "combo box") || *text && n.name.is_empty() && matches!(n.role.as_str(), "text" | "label" | "paragraph" | "link" | "heading") {
                 asked.push(Self::call(&r, TEXT, "GetText").with("ii", vec![V::I32(0), V::I32(-1)]));
                 who.push(i);
-            } else if matches!(n.role.as_str(), "slider" | "spinner" | "progress bar") {
+            } else if n.role == "progress bar" {
                 asked.push(Call::property(&r.0, &r.1, VALUE, "CurrentValue"));
                 who.push(i);
             }
         }
+        let mut numbers: HashMap<usize, Vec<Option<f64>>> = HashMap::new();
         for (i, told) in who.into_iter().zip(self.bus.all(&asked, within)) {
             let n = &mut nodes[i].0;
+            if matches!(n.role.as_str(), "slider" | "spinner") && !matches!(&told, Ok(v) if v.number().is_none()) {
+                numbers.entry(i).or_default().push(told.ok().and_then(|v| v.number()));
+                continue;
+            }
             let Ok(v) = told else { continue };
             if n.secret {
                 n.value = Some(if v.number().unwrap_or(0.0) > 0.0 { "*".into() } else { String::new() });
             } else if let Some(f) = v.number() {
-                n.value = Some(if f.fract() == 0.0 { format!("{f:.0}") } else { format!("{f:.3}") });
-            } else if matches!(n.role.as_str(), "text box" | "document" | "combo box" | "spinner") {
+                n.value = Some(shown(f));
+            } else if matches!(n.role.as_str(), "text box" | "document" | "combo box" | "spinner" | "slider") {
                 n.value = Some(v.text().to_string());
             } else {
                 n.name = v.text().replace('\u{fffc}', "").to_string();
             }
         }
+        for (i, all) in numbers {
+            // Where the text could not be read, its place is taken too.
+            let [.., now, low, high] = all[..] else { continue };
+            let n = &mut nodes[i].0;
+            n.number = now;
+            n.range = low.zip(high).filter(|(l, h)| h > l && l.abs() < 1e12 && h.abs() < 1e12);
+            if let Some(v) = now.filter(|_| n.value.as_deref().unwrap_or("").is_empty()) {
+                n.value = Some(shown(v));
+            }
+        }
+    }
+
+    /// The words of a label that belongs to a field are the field's name. A
+    /// list that goes by what is chosen in it shows that instead.
+    fn labels(&mut self, nodes: &mut [(Node, bool)], within: Duration) -> HashSet<String> {
+        let named = |n: &Node| n.role == "combo box" && n.value.as_deref().unwrap_or("").trim().is_empty() && !n.name.trim().is_empty();
+        let who: Vec<usize> = nodes.iter().enumerate().filter(|(_, (n, _))| LABELLED.contains(&n.role.as_str()) && (n.name.trim().is_empty() || named(n))).map(|(i, _)| i).collect();
+        if who.is_empty() {
+            return HashSet::new();
+        }
+        let asked: Vec<Call> = who.iter().filter_map(|i| of(&nodes[*i].0.id)).map(|r| Self::call(&r, ON, "GetRelationSet")).collect();
+        let told = self.bus.all(&asked, within);
+        let by: Vec<(usize, Ref)> = who.into_iter().zip(told).filter_map(|(i, t)| Some((i, labelled_by(&t.ok()?)?))).collect();
+        let asked: Vec<Call> = by.iter().map(|(_, r)| Call::property(&r.0, &r.1, ON, "Name")).collect();
+        let told = self.bus.all(&asked, within);
+        let mut used = HashSet::new();
+        for ((i, r), name) in by.into_iter().zip(told) {
+            let name = name.map(|n| n.text().trim().trim_end_matches(':').trim_end().to_string()).unwrap_or_default();
+            let n = &mut nodes[i].0;
+            if name.is_empty() || name == n.name.trim() {
+                continue;
+            }
+            if named(n) {
+                n.value = Some(std::mem::take(&mut n.name));
+            }
+            n.name = name;
+            used.insert(id(&r));
+        }
+        used
     }
 
     /// Level by level, all questions of a level at once.
@@ -422,7 +491,8 @@ impl Atspi {
             stack.extend(kids.iter().rev().map(|k| (*k, depth + 1, pane)));
         }
         self.values(&mut nodes, left().max(Duration::from_millis(300)));
-        Tree { nodes: nodes.into_iter().map(|n| n.0).collect(), cut }
+        let used = self.labels(&mut nodes, left().max(Duration::from_millis(300)));
+        Tree { nodes: nodes.into_iter().map(|n| n.0).filter(|n| !(matches!(n.role.as_str(), "label" | "text") && used.contains(&n.id))).collect(), cut }
     }
 
     /// What lies outside the pane it scrolls in is not to be seen, whatever
@@ -447,6 +517,7 @@ impl Atspi {
         Self::clip(&mut node, self.panes.get(id).copied());
         let mut one = [(node, text)];
         self.values(&mut one, Duration::from_millis(500));
+        self.labels(&mut one, Duration::from_millis(500));
         let [(node, _)] = one;
         Some(node)
     }
@@ -479,19 +550,30 @@ impl Atspi {
                 self.bus.ask(Self::call(&parent, SELECTION, "SelectChild").with("i", vec![V::I32(at as i32)])).is_ok_and(|v| v.yes())
             }
             Act::Set(text) => {
+                // A number goes to what holds it, not into its field: some
+                // take over what stands there only when the field is left.
+                let number = text.trim().parse::<f64>().ok();
+                let set = |n: f64| Self::call(&r, PROPERTIES, "Set").with("ssv", vec![V::Str(VALUE.into()), V::Str("CurrentValue".into()), V::Any("d".into(), Box::new(V::F64(n)))]);
+                if let Some(n) = number {
+                    let holds = self.bus.ask(Self::call(&r, ON, "GetInterfaces")).is_ok_and(|f| f.list().iter().any(|f| f.text() == VALUE));
+                    if holds && self.bus.ask(set(n)).is_ok() {
+                        let now = self.bus.ask(Call::property(&r.0, &r.1, VALUE, "CurrentValue")).ok().and_then(|v| v.number());
+                        if now.is_some_and(|now| (now - n).abs() < 1e-6) {
+                            return Ok(true);
+                        }
+                    }
+                }
+                let mut ask = |c: Call| self.bus.ask(c).map_or_else(|e| e == "no answer", |v| !matches!(v, V::Bool(false)));
                 if ask(Self::call(&r, EDIT, "SetTextContents").with("s", vec![V::Str(text.clone())])) {
                     return Ok(true);
                 }
-                match text.trim().parse::<f64>() {
-                    Ok(n) => ask(Self::call(&r, PROPERTIES, "Set").with("ssv", vec![V::Str(VALUE.into()), V::Str("CurrentValue".into()), V::Any("d".into(), Box::new(V::F64(n)))])),
-                    Err(_) => false,
-                }
+                number.is_some_and(|n| ask(set(n)))
             }
             // Anywhere in view.
             Act::Show => ask(Self::call(&r, COMPONENT, "ScrollTo").with("u", vec![V::U32(6)])),
             Act::Focus => ask(Self::call(&r, COMPONENT, "GrabFocus")),
             // It has no word for this: the wheel does it.
-            Act::Scroll { .. } | Act::Mark | Act::Write(_) => false,
+            Act::Scroll { .. } | Act::Mark | Act::Write(_) | Act::Bring(_) => false,
         })
     }
 
@@ -516,6 +598,9 @@ mod tests {
         let mut low = Node { rect: Rect::new(0, 95, 50, 20), ..Node::default() };
         Atspi::clip(&mut low, Some(Rect::new(0, 0, 100, 100)));
         assert!(low.away, "less than half of it shows");
+        let whom = V::List(vec![V::List(vec![V::Str(":1.4".into()), V::Path("/a/label".into())])]);
+        assert_eq!(labelled_by(&V::List(vec![V::List(vec![V::U32(1), V::List(vec![])]), V::List(vec![V::U32(2), whom])])), Some((":1.4".into(), "/a/label".into())));
+        assert_eq!((shown(9.5), shown(1.0)), ("9.500".into(), "1".into()));
         assert_eq!(of(&id(&(":1.4".into(), "/a/b".into()))), Some((":1.4".into(), "/a/b".into())));
     }
 }

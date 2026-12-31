@@ -112,7 +112,7 @@ fn offered(offer: &ModelOffer, color: bool) -> bool {
     let Some(mut dialog) = crate::select::Dialog::open(color) else { return false };
     let left = megabytes(offer.bytes.saturating_sub(offer.done));
     let yes = if offer.done > 0 { format!("Yes, download the remaining {left}") } else { format!("Yes, download {left}") };
-    let mut spec = crate::select::SelectSpec::new(vec![crate::select::Choice::new(yes), crate::select::Choice::new("Not now")], color);
+    let mut spec = crate::select::SelectSpec::new(vec![crate::select::Choice::new(yes), crate::select::Choice::new("Not now").closes()], color);
     spec.title = Some("Voice".to_string());
     spec.question = Some("Download the speech model?".to_string());
     spec.hints = vec![("↑↓", "to navigate"), ("enter", "to select"), ("esc", "to cancel")];

@@ -5,13 +5,14 @@ import { icon } from '../ui/icon.js';
 import { showMenu } from '../ui/menu.js';
 import { renderMarkdown } from '../chat/markdown.js';
 import { runAction } from '../actions.js';
+import { fullTime, isKnownTime, shortTime } from '../chat-list.js';
 import { notice, waiting, details, uid } from './kit.js';
 
 /**
  * One fact. `actions`: [{ label, icon, danger, run }]; the first stands beside
- * the row, the others behind a "more" button. `tone`: 'ok', 'warn', 'bad'.
+ * the row, the others behind a "more" button. `at`: when it was, as the chat list says it. `tone`: 'ok', 'warn', 'bad'.
  */
-export function factRow({ id, name, detail, state, tone = '', mark, actions = [] }) {
+export function factRow({ id, name, detail, state, at, tone = '', mark, actions = [] }) {
   const [first, ...others] = actions;
   const press = async (button, action) => {
     button.disabled = true;
@@ -28,7 +29,7 @@ export function factRow({ id, name, detail, state, tone = '', mark, actions = []
   return h('div.known', { class: tone, dataset: id ? { known: id } : {} },
     mark ? icon(mark, 16) : null,
     h('div.known-words', h('div.known-name.selectable', { dir: 'auto' }, name), detail ? h('div.known-detail.selectable', { dir: 'auto' }, detail) : null),
-    state ? h('span.known-state.tnum', state) : null,
+    state ? h('span.known-state.tnum', state) : isKnownTime(at) ? h('span.known-state.tnum', { dataset: { tip: fullTime(at) } }, shortTime(at)) : null,
     button || more ? h('div.known-acts', button, more) : null);
 }
 
@@ -37,8 +38,12 @@ export const factList = (rows) => h('div.knowns', rows);
 /** What the program said, as it said it. */
 export const words = (res) => (res.markdown ? h('div.known-said', renderMarkdown(res.markdown)) : null);
 
+/** The program is older than the window: nothing is wrong, and an update brings it. */
+export const notYet = () => notice('', 'info', [h('strong', 'Your version of the Meccha program does not have this yet.'), h('p', 'It appears here once an update brings it.')]);
+
 /** Why something could not be read or done, and what can be done about it. */
 export function trouble(res, title, again) {
+  if (/^This version of the Meccha program (can|cannot|does)\b/.test(res.markdown || res.error || '')) return notYet();
   const connect = res.failure && res.failure.action === 'settings.open';
   return notice('danger', 'circle-alert',
     [h('strong', res.failure ? `${res.failure.title}.` : title), res.failure ? h('p', connect ? 'Meccha reads this with the model connection in place. Connect a model first.' : res.failure.detail) : words(res) || (res.error ? h('p', res.error) : null)],

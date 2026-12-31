@@ -177,6 +177,50 @@ fn every_call() -> Vec<(String, Value)> {
     out
 }
 
+/// Whichever tool acts on a page or a screen: a yes to working there covers
+/// nothing that sends, buys, deletes or gives access, and a mission holds all
+/// of it. Only a yes to sending lasts.
+#[test]
+fn what_cannot_be_taken_back_is_asked_each_time() {
+    use super::acts::{ADMITS, DELETES, POSTS, SPENDS};
+    let (_dir, cwd) = project();
+    let mut tried = std::collections::HashSet::new();
+    for (tool, call) in every_call() {
+        let placed = match tool.as_str() {
+            "Browser" => json!({"@page": {"sites": ["shop.example"]}}),
+            "Computer" => json!({"program": "Mail", "@desk": {}}),
+            _ => continue,
+        };
+        let with = |acts: &[&str]| {
+            let mut call = call.clone();
+            // Its own words are judged as well; here only what was looked up.
+            ["does", "target", "element"].iter().for_each(|k| drop(call.as_object_mut().unwrap().remove(*k)));
+            for (key, value) in placed.as_object().unwrap() {
+                call[key] = value.clone();
+            }
+            call[if tool == "Browser" { "@page" } else { "@desk" }]["acts"] = json!(acts);
+            call
+        };
+        let e = engine(&cwd, PermissionMode::Default, &[]);
+        if !matches!(e.check(&tool, &with(&[])), Decision::Ask(_)) {
+            continue;
+        }
+        e.remember_session(&tool, &with(&[]));
+        if !allowed(&e, &tool, &with(&[])) {
+            continue;
+        }
+        tried.insert(tool.clone());
+        for act in [SPENDS, DELETES, ADMITS, POSTS] {
+            assert_eq!(super::external_effect(&tool, &with(&[act]), &cwd, &|_| true).as_deref(), Some(act), "{tool} {call}");
+            assert!(!allowed(&e, &tool, &with(&[act])), "{tool}: {act}: {call}");
+            let asked = e.as_asked(&tool, with(&[act]));
+            e.remember_session(&tool, &asked);
+            assert_eq!(allowed(&e, &tool, &with(&[act])), act == POSTS, "{tool}: {act} after a lasting yes: {call}");
+        }
+    }
+    assert_eq!(tried.len(), 2, "{tried:?}");
+}
+
 /// The tool whose rules a call is meant to go by: a terminal's command is
 /// one of Bash, a picture made from others is written.
 fn judged_as(tool: &str, call: &Value) -> String {

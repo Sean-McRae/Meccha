@@ -33,10 +33,37 @@ pub fn backend() -> Backend {
 /// of them took: name, times, ms.
 static ASKED: Mutex<BTreeMap<&'static str, (u32, f64)>> = Mutex::new(BTreeMap::new());
 
+fn lap(name: &'static str, began: Instant) {
+    let mut all = ASKED.lock().unwrap();
+    let e = all.entry(name).or_default();
+    e.0 += 1;
+    e.1 += began.elapsed().as_secs_f64() * 1_000.0;
+}
+
 fn laps() -> String {
     let mut all: Vec<(&str, (u32, f64))> = std::mem::take(&mut *ASKED.lock().unwrap()).into_iter().collect();
     all.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
     all.iter().take(6).map(|(name, (n, ms))| format!("{name} {n}x {ms:.0} ms")).collect::<Vec<_>>().join(", ")
+}
+
+/// When a control was last looked at, and how long after that something was
+/// done to it: ms.
+static LOOKED: Mutex<(Option<Instant>, Vec<f64>)> = Mutex::new((None, Vec::new()));
+
+/// The times from the last look to an act since this was last asked.
+pub fn gaps() -> Vec<f64> {
+    std::mem::take(&mut LOOKED.lock().unwrap().1)
+}
+
+fn acts() {
+    let mut l = LOOKED.lock().unwrap();
+    if let Some(at) = l.0.take() {
+        l.1.push(at.elapsed().as_secs_f64() * 1_000.0);
+    }
+}
+
+fn presses(steps: &[Step]) -> bool {
+    steps.iter().any(|s| matches!(s, Step::Down { .. } | Step::Text { .. }))
 }
 
 /// A desktop that is timed.
@@ -48,19 +75,43 @@ macro_rules! timed {
             fn kind(&self) -> &'static str {
                 self.0.kind()
             }
+            fn sure(&self) -> bool {
+                self.0.sure()
+            }
             fn act(&mut self, id: &str, act: &Act) -> Got<bool> {
+                if matches!(act, Act::Press | Act::Toggle | Act::Set(_) | Act::Write(_)) {
+                    acts();
+                }
                 let began = Instant::now();
                 let out = self.0.act(id, act);
                 println!("    . {act:?} on {id}: {out:?}, {} ms", began.elapsed().as_millis());
                 out
             }
+            fn deliver(&mut self, window: u64, node: Option<&str>, steps: &[Step]) -> Got<()> {
+                if presses(steps) {
+                    acts();
+                }
+                let began = Instant::now();
+                let out = self.0.deliver(window, node, steps);
+                lap("deliver", began);
+                out
+            }
+            fn input(&mut self, steps: &[Step]) -> Got<()> {
+                if presses(steps) {
+                    acts();
+                }
+                let began = Instant::now();
+                let out = self.0.input(steps);
+                lap("input", began);
+                out
+            }
             $(fn $name(&mut self, $($arg: $t),*) -> $r {
                 let began = Instant::now();
                 let out = self.0.$name($($arg),*);
-                let mut all = ASKED.lock().unwrap();
-                let e = all.entry(stringify!($name)).or_default();
-                e.0 += 1;
-                e.1 += began.elapsed().as_secs_f64() * 1_000.0;
+                if stringify!($name) == "node" {
+                    LOOKED.lock().unwrap().0 = Some(Instant::now());
+                }
+                lap(stringify!($name), began);
                 out
             })*
         }
@@ -81,9 +132,8 @@ timed! {
     person() -> Got<Person>;
     grabs(id: &str) -> Got<bool>;
     takes(window: u64, node: Option<&str>, step: &Step) -> Got<Sent>;
-    deliver(window: u64, node: Option<&str>, steps: &[Step]) -> Got<()>;
+    ready(window: u64, node: &str) -> Got<()>;
     cursor(at: Option<(i32, i32)>, window: u64) -> ();
-    input(steps: &[Step]) -> Got<()>;
     window(id: u64, what: WindowDo) -> Got<()>;
     open(name: &str, args: &[String]) -> Got<()>;
     clipboard() -> Got<String>;
@@ -96,6 +146,18 @@ timed! {
 }
 
 pub struct Session(pub Hands);
+
+/// A call as Meccha makes it: orders go on between calls. What the "model"
+/// asks and is told is printed.
+pub fn call(session: &str, input: Value) -> Reply {
+    let ask = Ask { session: session.into(), input: input.clone(), sees: true, pointer: false, shared: Shared::Idle, stop: Arc::new(AtomicBool::new(false)), more: None };
+    let began = Instant::now();
+    let r = meccha_desk::worker::run(&backend(), ask, Box::new(All)).unwrap();
+    if session == "model" {
+        println!("\n>>> {input}\n    {} ms{}\n{}", began.elapsed().as_millis(), if r.error { ", an error" } else { "" }, r.text);
+    }
+    r
+}
 
 /// Meccha's hands on this machine's desktop.
 pub fn hands() -> Session {

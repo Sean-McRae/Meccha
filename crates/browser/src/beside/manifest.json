@@ -1,9 +1,12 @@
 {
   "manifest_version": 3,
   "name": "Meccha's tabs",
-  "description": "Keeps the tabs Meccha works in behind your windows, and sees which one you are in.",
-  "version": "1",
-  "permissions": ["debugger", "idle", "tabs"],
+  "description": "Keeps the tabs Meccha works in behind your windows and your clipboard yours, and sees which tab you are in.",
+  "version": "2",
+  "permissions": ["debugger", "idle", "storage", "tabs", "webNavigation"],
   "background": { "service_worker": "worker.js" },
-  "content_scripts": [{ "matches": ["<all_urls>"], "js": ["links.js"], "run_at": "document_start", "all_frames": true, "match_origin_as_fallback": true }]
+  "content_scripts": [
+    { "matches": ["<all_urls>"], "js": ["links.js", "clipboard.js"], "run_at": "document_start", "all_frames": true, "match_origin_as_fallback": true },
+    { "matches": ["<all_urls>"], "js": ["copies.js"], "run_at": "document_start", "all_frames": true, "match_origin_as_fallback": true, "world": "MAIN" }
+  ]
 }

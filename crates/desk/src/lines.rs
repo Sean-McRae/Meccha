@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 
 /// How the lines are written, for whoever writes them first.
 pub const GRAMMAR: &str = "\
-click 511,413 | click \"Save\" | click 12 (also double, right, hover; with ctrl; if same)
+click 511,413 | click \"Save\" | click 12 (also double, right, hover; with ctrl; if same; does \"sends it\")
 type hello | type \"Name\": Ada | set \"Name\" = Ada | set \"Loud\" on
 key ctrl+s | key down x5 | hold shift 2
 drag 10,10 200,80 | scroll down 3 | scroll down 3 at \"List\"
@@ -64,6 +64,11 @@ pub fn step(line: &str) -> Result<Option<Value>> {
                 put("action", json!("click"));
                 put("button", json!("middle"));
             }
+            // What it does there, where nothing says so.
+            if let Some(at) = r.0.rfind(" does ").filter(|at| r.0[..*at].matches('"').count() % 2 == 0) {
+                put("does", json!(unquoted(r.0[at + 6..].trim())));
+                r.0 = r.0[..at].trim();
+            }
             // Only where it still looks as in the latest picture.
             if let Some(rest) = r.0.strip_suffix(" if same") {
                 put("if", json!("same"));
@@ -72,6 +77,11 @@ pub fn step(line: &str) -> Result<Option<Value>> {
             if let Some(at) = r.0.rfind(" with ").filter(|at| r.0[..*at].matches('"').count() % 2 == 0) {
                 put("with", json!(r.0[at + 6..].trim()));
                 r.0 = r.0[..at].trim();
+            }
+            // `click "+" x17`, `click 40,20 x3`: so often.
+            if let Some((at, n)) = r.0.rsplit_once(" x").and_then(|(at, n)| Some((at.trim(), n.parse::<u32>().ok()?))).filter(|(at, _)| verb == "click" && at.ends_with(|c: char| c == '"' || c == ']' || c.is_ascii_digit())) {
+                put("times", json!(n));
+                r.0 = at;
             }
             match r.whole().ok_or_else(|| needs("a place: x,y or \"words\" or an index"))? {
                 Place::At(x, y) => {
@@ -302,6 +312,9 @@ mod tests {
         same("click \"Save\" with ctrl", json!({"action": "click", "target": "Save", "with": "ctrl"}));
         same("double [12]", json!({"action": "double", "target": 12}));
         same("click 511,413 with ctrl if same", json!({"action": "click", "if": "same", "with": "ctrl", "x": 511.0, "y": 413.0}));
+        same("click \"+\" x17", json!({"action": "click", "target": "+", "times": 17}));
+        same("click 40,20 x3", json!({"action": "click", "x": 40.0, "y": 20.0, "times": 3}));
+        same("click Sony x100", json!({"action": "click", "target": "Sony x100"}));
         same("click Save as copy", json!({"action": "click", "target": "Save as copy"}));
         same("type hello, \"you\"  there", json!({"action": "type", "text": "hello, \"you\"  there"}));
         same("type \"a\\nb\"", json!({"action": "type", "text": "a\nb"}));
@@ -319,6 +332,8 @@ mod tests {
         same("wait change", json!({"action": "wait", "change": true}));
         same("wait 0.5", json!({"action": "wait", "seconds": 0.5}));
         same("wait \"Saved\" 5", json!({"action": "wait", "text": "Saved", "seconds": 5.0}));
+        same("click 10,20 does \"sends it\"", json!({"action": "click", "x": 10.0, "y": 20.0, "does": "sends it"}));
+        same("click \"What it does here\"", json!({"action": "click", "target": "What it does here"}));
         same("open notepad", json!({"action": "open", "name": "notepad"}));
         same("close \"Untitled\"", json!({"action": "window", "do": "close", "window": "Untitled"}));
         same("{\"action\":\"state\"}", json!({"action": "state"}));
@@ -326,7 +341,7 @@ mod tests {
         for wrong in ["fly 3", "click", "type", "drag 1,2"] {
             assert!(step(wrong).unwrap_err().contains("click \"Save\""), "{wrong}");
         }
-        assert_eq!(steps(GRAMMAR.replace(" (also double, right, hover; with ctrl; if same)", "").replace(" | ", "\n").as_str()).unwrap().len(), 23);
+        assert_eq!(steps(GRAMMAR.replace(" (also double, right, hover; with ctrl; if same; does \"sends it\")", "").replace(" | ", "\n").as_str()).unwrap().len(), 23);
     }
 
     #[test]

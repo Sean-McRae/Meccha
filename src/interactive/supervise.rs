@@ -541,7 +541,7 @@ fn held_dialog(item: &Item, color: bool) -> Option<Decision> {
     }
     answers.push(("No, deny", Decision::Resolve(Resolution::Deny)));
     answers.push(("Not now", Decision::Later));
-    let choices = answers.iter().map(|(label, _)| Choice::new(*label)).collect();
+    let choices = answers.iter().map(|(label, act)| if matches!(act, Decision::Later) { Choice::new(*label).closes() } else { Choice::new(*label) }).collect();
     let mut spec = SelectSpec::new(choices, color);
     spec.asks = true;
     spec.title = Some(if item.agent.is_empty() || item.agent == attention::MAIN { "Held action".to_string() } else { format!("Held action · {}", item.agent) });
@@ -597,7 +597,7 @@ fn question_dialog(item: &Item, color: bool) -> Option<Decision> {
 /// An escalation or budget stop: resume it, or later.
 fn escalation_dialog(item: &Item, color: bool) -> Option<Decision> {
     let mut dialog = Dialog::open(color)?;
-    let mut spec = SelectSpec::new(vec![Choice::new("Resume it"), Choice::new("Not now")], color);
+    let mut spec = SelectSpec::new(vec![Choice::new("Resume it"), Choice::new("Not now").closes()], color);
     spec.title = Some(format!("Needs you · {}", item.agent));
     spec.question = Some(item.detail.clone());
     spec.type_to_edit = false;

@@ -68,7 +68,7 @@ fn a_change_is_what_is_new_changed_or_gone() {
 }
 
 /// Serves `pages` by path; `/slow` answers after 500 ms, `/broken` with 507.
-async fn serve(pages: &[(&str, &str)]) -> String {
+pub(super) async fn serve(pages: &[(&str, &str)]) -> String {
     let pages: Arc<HashMap<String, String>> = Arc::new(pages.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -102,22 +102,35 @@ async fn serve(pages: &[(&str, &str)]) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-struct Agent {
-    hub: Arc<Hub>,
-    me: Client,
-    base: String,
+pub(super) struct Agent {
+    pub(super) hub: Arc<Hub>,
+    pub(super) me: Client,
+    pub(super) base: String,
     _data: tempfile::TempDir,
 }
 
 impl Agent {
-    async fn on(pages: &[(&str, &str)]) -> Option<Agent> {
+    pub(super) async fn on(pages: &[(&str, &str)]) -> Option<Agent> {
+        Self::with(pages, &[]).await
+    }
+
+    /// Its pages are those of another host.
+    pub(super) async fn away(pages: &[(&str, &str)]) -> Option<Agent> {
+        let mut a = Self::with(pages, &["--host-resolver-rules=MAP shop.example 127.0.0.1"]).await?;
+        a.base = a.base.replace("127.0.0.1", "shop.example");
+        Some(a)
+    }
+
+    async fn with(pages: &[(&str, &str)], args: &[&str]) -> Option<Agent> {
         let chrome = chrome()?;
         let data = tempfile::tempdir().unwrap();
-        let hub = Hub::with_daemon(daemon(config(&chrome, data.path()), ProfileNaming::Process));
+        let mut config = config(&chrome, data.path());
+        config.extra_args.extend(args.iter().map(|a| a.to_string()));
+        let hub = Hub::with_daemon(daemon(config, ProfileNaming::Process));
         Some(Agent { hub, me: Client::for_session("pilot"), base: serve(pages).await, _data: data })
     }
 
-    async fn call(&self, action: &str, params: Value) -> Reply {
+    pub(super) async fn call(&self, action: &str, params: Value) -> Reply {
         self.hub.call(&self.me, &json!({"action": action, "params": params})).await
     }
 
@@ -141,13 +154,18 @@ impl Agent {
         r.output
     }
 
-    async fn js(&self, code: &str) -> String {
+    pub(super) async fn js(&self, code: &str) -> String {
         self.ok("js", json!({"code": code})).await
     }
 
-    async fn stop(&self) {
+    pub(super) async fn stop(&self) {
         let _ = self.call("stop", json!({})).await;
     }
+}
+
+/// May open these files and press everything.
+fn may_open(files: crate::browser::net::files::MayOpen) -> crate::tools::browser::Rights {
+    crate::tools::browser::Rights { files, acts: Arc::new(|_| true) }
 }
 
 fn index_of(out: &str, what: &str) -> u64 {
@@ -266,6 +284,51 @@ async fn an_action_answers_with_what_it_did() {
     assert!(out.contains("downloaded ") && out.contains("report.csv"), "{out}");
     let out = a.ok("click", json!({"target": "Next"})).await;
     assert!(out.contains("--- page: /two") && out.contains("# Second page"), "{out}");
+    a.stop().await;
+}
+
+// What a press opens is where the work goes on, whether it was aimed by name
+// or by place, and it is there soon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_press_that_opens_a_tab_leads_there() {
+    let Some(a) = Agent::on(&[(
+        "/",
+        "<style>*{margin:0}a,button{position:absolute;left:20px;width:200px;height:40px}</style><a href=/two target=_blank style='top:20px'>More</a>\
+         <button style='top:80px' onclick=\"window.open('/two')\">Open</button><button style='top:140px' onclick=\"window.open('/ask')\">Ask</button>",
+    ), ("/two", "<h1>Second page</h1>"), ("/ask", "<h1>Sign in</h1><button onclick='window.close()'>Done</button>")])
+    .await
+    else {
+        return;
+    };
+    a.go("/").await;
+    let first = a.hub.state().instance().unwrap().focused_target().unwrap();
+    let back = json!({"tab_id": crate::browser::session::tab_id(&first)});
+    let mut times = Vec::new();
+    for (action, params) in [
+        ("click", json!({"target": "More"})),
+        ("click", json!({"target": "Open"})),
+        ("mouse_click", json!({"x": 60, "y": 40})),
+        ("mouse_click", json!({"x": 60, "y": 100})),
+    ] {
+        for _ in 0..3 {
+            let t0 = std::time::Instant::now();
+            let out = a.ok(action, params.clone()).await;
+            times.push(t0.elapsed());
+            assert!(out.contains("# Second page"), "{action} {params}: {out}");
+            assert!(out.contains("new tab"), "{action} {params}: {out}");
+            assert_ne!(a.hub.state().instance().unwrap().focused_target().unwrap(), first);
+            a.ok("switch", back.clone()).await;
+        }
+    }
+    times.sort();
+    println!("from a press to the page in its new tab: typical {:?}, worst {:?}", times[times.len() / 2], times.last().unwrap());
+    assert!(times[times.len() / 2] < std::time::Duration::from_millis(900), "{times:?}");
+    // One that closes itself leads back.
+    let out = a.ok("click", json!({"target": "Ask"})).await;
+    assert!(out.contains("# Sign in"), "{out}");
+    let out = a.ok("click", json!({"target": "Done"})).await;
+    assert!(out.contains("Ask"), "{out}");
+    assert_eq!(a.hub.state().instance().unwrap().focused_target().unwrap(), first);
     a.stop().await;
 }
 
@@ -717,7 +780,9 @@ async fn a_call_is_shown_with_the_pages_own_names() {
     let i = index_of(&a.go("/").await, "Confirm booking");
     let call = a.hub.shown(&a.me, json!({"action": "click", "index": i})).await;
     assert_eq!(crate::render::browser::action_phrase(&call), "Click \"Confirm booking\"");
-    let call = a.hub.shown(&a.me, json!({"action": "click", "target": "Confirm", "@page": {"names": {"Confirm": "Back"}}})).await;
+    // What a caller writes there itself is dropped.
+    let forged = json!({"action": "click", "target": "Confirm", "@page": {"names": {"Confirm": "Back"}}});
+    let call = a.hub.shown(&a.me, a.hub.placed(&a.me, &forged)).await;
     assert_eq!(crate::render::browser::action_phrase(&call), "Click \"Confirm booking\"");
     // Which of several it is stays readable.
     let call = a.hub.shown(&a.me, json!({"action": "click", "target": "Delete Invoice 47"})).await;
@@ -789,7 +854,7 @@ async fn only_the_folders_own_files_open() {
         let call = json!({"action": action, "params": params});
         let files = files.clone();
         let a = &a;
-        async move { a.hub.call_with(&a.me, &call, Some(files)).await }
+        async move { a.hub.call_with(&a.me, &call, Some(may_open(files))).await }
     };
     let index = json!({"url": format!("file://{}/index.html", work.display())});
     let r = call("navigate", index.clone()).await;
@@ -830,7 +895,7 @@ async fn what_the_browser_refused_comes_with_its_reason() {
         Arc::new(move |p| p.starts_with(&work))
     };
     let call = json!({"action": "navigate", "params": {"url": format!("file://{}{}/index.html", if cfg!(windows) { "/" } else { "" }, meccha_sys::path::shown(&work))}});
-    let out = a.hub.call_with(&a.me, &call, Some(files)).await.output;
+    let out = a.hub.call_with(&a.me, &call, Some(may_open(files))).await.output;
     assert!(out.contains("one.js failed: net::ERR_FAILED (Access to script from origin 'null' has been blocked by CORS policy: "), "{out}");
     assert!(out.contains("two.js failed: net::ERR_FAILED\n") && out.matches("CORS policy").count() == 1, "the same reason once: {out}");
     assert!(out.contains("gone.js failed: net::ERR_FILE_NOT_FOUND\n"), "{out}");

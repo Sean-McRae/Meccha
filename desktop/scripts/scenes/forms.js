@@ -4,7 +4,9 @@
 // conversation's memory, going back, starting a mission. The commands answer
 // as the program does: Markdown, and the facts behind it with their buttons.
 
-const { fixedDates, now, sessions, withChat } = require('./fixtures.js');
+const fs = require('node:fs');
+const path = require('node:path');
+const { base, fixedDates, now, sessions, withChat } = require('./fixtures.js');
 
 const SIZES = ['1320x860', '900x700', '720x520'];
 const must = async (s, code, else_) => {
@@ -18,7 +20,7 @@ const open = async (s, id, tab = '') => {
 const at = (minutes) => new Date(now - minutes * 60e3).toISOString();
 const act = (label, line) => ({ label, line });
 
-const MISSION = { goal: 'Every booking shows on the right day, in every time zone', phase: 'verify', criteria: [{ text: 'Plain dates are read as local time', state: 'met' }, { text: 'Tests pass in three time zones', state: 'in progress' }, { text: 'Old rows are corrected and listed', state: 'open' }], next: 'Run the tests with TZ set to Asia/Tokyo', blockers: ['Needs your yes to change 581 old rows'] };
+const MISSION = { goal: 'Every booking shows on the right day, in every time zone', phase: 'verify', criteria: [{ text: 'Plain dates are read as local time', state: 'met' }, { text: 'Tests pass in three time zones', state: 'in progress' }, { text: 'Old rows are corrected and listed', state: 'open' }], next: 'Run the tests with TZ set to Asia/Tokyo', blockers: ['Needs your yes to change 581 old rows'], sends: [{ place: 'Mail', recipient: 'Anna' }, { place: 'blog.example', recipient: '' }] };
 const LIVE = { x1: [
   { type: 'state', mode: 'acceptEdits', context: { used: 124000, window: 200000 }, mission: MISSION, tasks: [], todos: [], agents: [
     { id: 's-1', parent_id: null, type: 'Explore', description: 'Find every place that reads a date', model: 'sonata-mini', doing: 'Reading src/api/session.ts', tokens: 18400, running: true, started_at: at(2) },
@@ -32,6 +34,7 @@ const COMMANDS = {
     { id: 'H2', tool: 'Bash', target: 'git push origin fix/import-dates', reason: 'Publishes the branch', at: at(6), sources: [], actions: [act('Approve and run it now', '/mission approve H2'), act('Deny', '/mission deny H2')] },
   ] } },
   '/mission approve H1': { markdown: '✓ Allowed · ran node scripts/correct.js --write' },
+  '/mission sending off': { markdown: '✓ Everything this mission sends waits for you again' },
   '/mission decisions': { data: { kind: 'decisions', decisions: [
     { id: 'D1', question: 'Which day counts for a row without a time zone?', decision: 'The day in the place of the hotel', why: 'It is what the guest booked', actions: [act('Overrule: The day in UTC', '/mission overrule D1 The day in UTC'), act('Overrule: Leave such rows out', '/mission overrule D1 Leave such rows out')] },
   ] } },
@@ -59,12 +62,46 @@ const COMMANDS = {
 };
 const rows = (s) => s.waitFor('!!document.querySelector("dialog.place .entry, dialog.place .place-read .md")', 4000);
 
+// What the program itself says where little or nothing has happened yet, as it was recorded.
+const REAL = {};
+for (const name of ['commands', 'mission']) {
+  const lines = fs.readFileSync(path.join(__dirname, '..', 'fixtures', 'live', `${name}.jsonl`), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const ids = new Map(lines.filter((l) => l.in && l.in.type === 'command').map((l) => [l.in.id, l.in.line]));
+  for (const { out } of lines) {
+    if (!out || out.type !== 'output' || !ids.has(out.id)) continue;
+    const said = (REAL[ids.get(out.id)] ||= { markdown: '' });
+    said.markdown += out.markdown || '';
+    if (out.data) said.data = out.data;
+  }
+}
+REAL['/mission status'] = REAL['/mission'];
+REAL['/org status'] = REAL['/org journal'] = REAL['/org'];
+REAL['/digest all'] = REAL['/digest'];
+const said = (...lines) => Object.fromEntries(lines.map((l) => [l, REAL[l]]));
+const LITTLE = { x1: [{ type: 'state', mode: 'default', context: { used: 2341, window: 32768 }, mission: { goal: 'Send the weekly report', phase: 'active', criteria: [{ id: 'C1', text: 'Anna has it', status: 'in_progress' }], next: [], blockers: [], sends: [] }, tasks: [], todos: [], agents: [] }] };
+const tabs = (page) => async (s) => {
+  await open(s, page);
+  for (const id of await s.js('[...document.querySelectorAll(".place-tab")].map((b) => b.dataset.tab)')) {
+    await s.js(`(() => { const b = document.querySelector('[data-tab="${id}"]'); b.focus(); b.click(); })()`);
+    await s.wait(450);
+    await s.shot(id);
+  }
+};
+
 module.exports = [
+  ...each('form-first-mission', tabs('mission.show'), { live: LITTLE, commands: { ...said('/mission decisions', '/mission held', '/mission config'), '/mission status': { markdown: '## Send the weekly report', data: { kind: 'mission', goal: 'Send the weekly report', status: 'active', phase: 'working', criteria: [{ text: 'Anna has it', status: 'in_progress', evidence: '' }], questions: [], decisions: [], held: [], actions: [] } } } }),
+  ...each('form-first-needs', tabs('needs.show'), { commands: said('/inbox', '/inbox history', '/catchup', '/digest all') }),
+  ...each('form-first-team', tabs('team.show'), { commands: said('/subagents', '/inbox who', '/org status', '/org journal') }),
+  ...each('form-first-changes', tabs('changes.show'), { commands: { ...said('/diff', '/checkpoints'), '/diff mission': { markdown: 'No mission' } } }),
+  ...each('form-first-context', tabs('context.show'), { live: LITTLE, commands: said('/context', '/cost', '/status') }),
   ...each('form-mission', async (s) => {
     await open(s, 'mission.show');
     await rows(s);
     await must(s, 'document.activeElement.matches(".place-tab[aria-selected=true]")', 'The tab should have the keyboard');
     await s.shot('now');
+    await s.js('document.querySelector("dialog.place [data-focus-key=sends]").click()');
+    await s.waitFor('!document.querySelector("dialog.place [data-focus-key=sends]")', 4000);
+    await must(s, 'document.activeElement.matches(".place-tab[aria-selected=true]")', 'What was taken back should leave the keyboard in the form');
     await s.key('Right');
     await rows(s);
     await s.wait(200);
@@ -124,4 +161,40 @@ module.exports = [
     sessions,
     async run(s) { await s.wait(600); await must(s, 'document.querySelectorAll(".msg.command .entry").length === 2', 'Rows with buttons should stand as rows'); await s.shot(); },
   },
+  ...['full', 'reduced'].map((motion) => ({
+    // The top and the tabs stay; the height goes with what a tab holds, once and quickly, and at once with reduced motion.
+    name: `form-height-${motion}`,
+    state: withChat(fixedDates),
+    prefs: { motion },
+    sessions,
+    live: LIVE,
+    commands: COMMANDS,
+    async run(s) {
+      await s.wait(500);
+      await open(s, 'mission.show');
+      await s.wait(500);
+      const went = await s.js(`(async () => {
+        const el = document.querySelector('dialog.place');
+        const out = [];
+        for (const id of ['held', 'now', 'decisions', 'settings']) {
+          document.querySelector('[data-tab="' + id + '"]').click();
+          const seen = [];
+          const end = performance.now() + 700;
+          while (performance.now() < end) { await new Promise(requestAnimationFrame); const r = el.getBoundingClientRect(); seen.push([Math.round(r.height), Math.round(r.top), Math.round(el.querySelector('.place-tabs').getBoundingClientRect().top)].join()); }
+          out.push({ id, steps: [...new Set(seen)], room: el.querySelector('.place-scroll').clientHeight - [...el.querySelectorAll('.place-scroll > *')].reduce((h, e) => h + e.offsetHeight, 0) });
+        }
+        return out;
+      })()`);
+      for (const { id, steps, room } of went) {
+        const at = steps.map((x) => x.split(',').map(Number));
+        if (new Set(at.map(([, top, tabs]) => `${top} ${tabs}`)).size !== 1) throw new Error(`${id}: the top or the tabs moved: ${steps}`);
+        const turns = at.slice(2).filter(([h], i) => Math.sign(h - at[i + 1][0]) !== Math.sign(at[1][0] - at[0][0])).length;
+        if (turns) throw new Error(`${id}: the height went to and fro: ${steps}`);
+        if (motion === 'reduced' && steps.length > 2) throw new Error(`${id}: it moved: ${steps}`);
+        if (room > 90) throw new Error(`${id}: ${room} px of room kept under it`);
+      }
+      if (motion === 'full' && !went.some(({ steps }) => steps.length > 3)) throw new Error(`Nothing moved: ${JSON.stringify(went)}`);
+      await s.shot();
+    },
+  })),
 ];

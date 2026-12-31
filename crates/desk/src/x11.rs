@@ -3,16 +3,18 @@
 //! clipboard as X programs pass it to each other. Controls come from AT-SPI.
 
 mod beside;
+mod keeper;
 
 use crate::atspi::Atspi;
 use crate::{nix, Act, Button, Desk, Focus, Node, Person, Picture, Pointer, Rect, Result, Screen, Sent, Step, Tree, Window, WindowDo};
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-trait Stream: Read + Write + Send {}
-impl<T: Read + Write + Send> Stream for T {}
+trait Stream: Read + Write + Send + AsRawFd {}
+impl<T: Read + Write + Send + AsRawFd> Stream for T {}
 
 struct Conn {
     stream: Box<dyn Stream>,
@@ -234,10 +236,7 @@ impl Conn {
 
     /// A request of words after its first four bytes.
     fn words(&mut self, op: u8, detail: u8, words: &[u32]) -> Result<u16> {
-        let mut req = vec![op, detail];
-        req.extend((words.len() as u16 + 1).to_le_bytes());
-        words.iter().for_each(|w| req.extend(w.to_le_bytes()));
-        self.send(&req)
+        self.send(&request(op, detail, words))
     }
 
     fn ask(&mut self, op: u8, detail: u8, words: &[u32]) -> Result<Vec<u8>> {
@@ -378,18 +377,8 @@ impl Conn {
     /// Input as XTEST makes it. Kinds: 2 and 3 keys, 4 and 5 buttons, 6 the
     /// pointer.
     fn fake(&mut self, op: u8, kind: u8, detail: u8, x: i16, y: i16) -> Result<()> {
-        let mut req = vec![op, 2];
-        req.extend(9u16.to_le_bytes());
-        req.push(kind);
-        req.push(detail);
-        req.extend([0, 0]);
-        req.extend(0u32.to_le_bytes());
-        req.extend((if kind == 6 { self.root } else { 0 }).to_le_bytes());
-        req.extend([0u8; 8]);
-        req.extend(x.to_le_bytes());
-        req.extend(y.to_le_bytes());
-        req.extend([0u8; 8]);
-        self.send(&req).map(|_| ())
+        let root = if kind == 6 { self.root } else { 0 };
+        self.send(&faked(op, kind, detail, x, y, root)).map(|_| ())
     }
 
     /// A window nobody sees, to own or receive the clipboard with.
@@ -490,15 +479,43 @@ pub struct X11 {
     shape: Option<u8>,
     /// Windows whose picture the server keeps apart.
     apart: Vec<u32>,
+    /// Whether every request means the second pointer and keyboard now.
+    turned: bool,
+    /// Who puts the desktop right if Meccha is killed, or why nobody does.
+    /// With its picture of nothing.
+    keeper: Option<Result<(keeper::Keeper, Option<u32>)>>,
 }
 
 impl Drop for X11 {
     fn drop(&mut self) {
         self.release();
-        if let Some(s) = &mut self.second {
-            s.end();
+        let _ = self.take_back();
+        if let Some(mut s) = self.second.take() {
+            s.end(self.xtest);
         }
+        self.owe();
     }
+}
+
+/// XTEST's request for one key, button or movement.
+fn faked(op: u8, kind: u8, detail: u8, x: i16, y: i16, root: u32) -> Vec<u8> {
+    let mut req = vec![op, 2];
+    req.extend(9u16.to_le_bytes());
+    req.extend([kind, detail, 0, 0]);
+    req.extend(0u32.to_le_bytes());
+    req.extend(root.to_le_bytes());
+    req.extend([0u8; 8]);
+    req.extend(x.to_le_bytes());
+    req.extend(y.to_le_bytes());
+    req.extend([0u8; 8]);
+    req
+}
+
+fn request(op: u8, detail: u8, words: &[u32]) -> Vec<u8> {
+    let mut req = vec![op, detail];
+    req.extend((words.len() as u16 + 1).to_le_bytes());
+    words.iter().for_each(|w| req.extend(w.to_le_bytes()));
+    req
 }
 
 fn letter(c: char) -> u32 {
@@ -588,7 +605,7 @@ impl X11 {
         if let Some(w) = std::env::var("WINDOWID").ok().and_then(|w| w.parse::<u32>().ok()) {
             own.extend(c.numbers(w, "_NET_WM_PID"));
         }
-        Ok(X11 { c, display: display.into(), xtest, randr, at: None, looked: None, frames: HashMap::new(), map, lent: Vec::new(), flat: false, held: Vec::new(), down: Vec::new(), own, lock: (None, false), second: None, alone: None, heard: None, composite, shape, apart: Vec::new() })
+        Ok(X11 { c, display: display.into(), xtest, randr, at: None, looked: None, frames: HashMap::new(), map, lent: Vec::new(), flat: false, held: Vec::new(), down: Vec::new(), own, lock: (None, false), second: None, alone: None, heard: None, composite, shape, apart: Vec::new(), turned: false, keeper: None })
     }
 
     fn let_all_go(&mut self) {
@@ -723,8 +740,9 @@ impl X11 {
             }
             for s in some {
                 let Some(code) = empty.iter().find(|c| !self.lent.iter().any(|(l, _)| l == *c)).copied() else { break };
-                self.lend(code, *s)?;
                 self.lent.push((code, *s));
+                self.owe();
+                self.lend(code, *s)?;
             }
             self.c.sync()?;
             std::thread::sleep(Duration::from_millis(60));
@@ -776,8 +794,9 @@ impl X11 {
             None => {
                 let used: Vec<u8> = self.lent.iter().map(|l| l.0).collect();
                 let code = self.map.iter().find(|(c, s)| s.iter().all(|s| *s == 0) && !used.contains(c)).map(|(c, _)| *c).ok_or_else(|| format!("key \"{key}\" is not on this keyboard"))?;
-                self.lend(code, sym)?;
                 self.lent.push((code, sym));
+                self.owe();
+                self.lend(code, sym)?;
                 self.c.sync()?;
                 std::thread::sleep(Duration::from_millis(60));
                 Ok(vec![code])
@@ -894,6 +913,11 @@ impl Desk for X11 {
 
     fn focus(&mut self) -> Result<Focus> {
         let window = self.active() as u64;
+        if std::env::var_os("MECCHA_DESK_TEST").is_some() {
+            let root = self.c.root;
+            let (keys, hint) = (self.c.ask(43, 0, &[]).map(|r| le32(&r, 8)), self.c.numbers(root, "_NET_ACTIVE_WINDOW"));
+            println!("    . the person's keys go to {keys:x?}, in use is {hint:x?}, taken for {window:x}");
+        }
         let node = self.tree(window, 2_000).ok().and_then(|t| t.nodes.into_iter().rev().find(|n| n.focused && n.role != "window"));
         Ok(Focus { window, secret: node.as_ref().is_some_and(|n| n.secret), node })
     }
@@ -980,11 +1004,12 @@ impl Desk for X11 {
                         Button::Right => 3,
                     });
                     let down = matches!(s, Step::Down { .. });
-                    self.c.fake(op, if down { 4 } else { 5 }, b, 0, 0)?;
                     self.down.retain(|d| *d != b);
                     if down {
                         self.down.push(b);
+                        self.owe();
                     }
+                    self.c.fake(op, if down { 4 } else { 5 }, b, 0, 0)?;
                 }
                 Step::Wheel { down, right } => {
                     for (n, back, on) in [(*down, 4, 5), (*right, 6, 7)] {
@@ -997,10 +1022,11 @@ impl Desk for X11 {
                 }
                 Step::Press { key } => {
                     let codes = self.codes(key)?;
+                    self.held.push((key.clone(), codes.clone()));
+                    self.owe();
                     for c in &codes {
                         self.c.fake(op, 2, *c, 0, 0)?;
                     }
-                    self.held.push((key.clone(), codes));
                 }
                 Step::Let { key } => {
                     if let Some(i) = self.held.iter().position(|(k, _)| k == key) {
@@ -1012,6 +1038,7 @@ impl Desk for X11 {
                 Step::Text { text } => self.write(text)?,
             }
         }
+        self.owe();
         self.c.sync()
     }
 
@@ -1023,9 +1050,33 @@ impl Desk for X11 {
         let (upright, across) = (self.c.atom("_NET_WM_STATE_MAXIMIZED_VERT")?, self.c.atom("_NET_WM_STATE_MAXIMIZED_HORZ")?);
         match what {
             WindowDo::Focus if managed => {
+                // What the window manager does is for the person's keyboard.
+                self.take_back()?;
+                self.leave()?;
                 let front = self.active();
+                let hinted = |x: &mut Self| x.c.numbers(root, "_NET_ACTIVE_WINDOW").first().copied();
+                if front == w {
+                    if hinted(self).is_none_or(|h| h == w) {
+                        return Ok(());
+                    }
+                    // The keys go there, but neither the window manager nor
+                    // the program took note of it, and some programs drop keys
+                    // then. Coming from elsewhere it is told to both.
+                    self.c.words(42, 0, &[0, 0])?;
+                    self.c.sync()?;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 // As a taskbar asks: the person wants it.
                 self.c.message(w, "_NET_ACTIVE_WINDOW", [2, 0, front, 0, 0])?;
+                if front == w {
+                    self.c.sync()?;
+                    for _ in 0..30 {
+                        if hinted(self) == Some(w) && self.active() == w {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
             }
             WindowDo::Focus => {
                 self.c.words(12, 0, &[w, 64, 0])?;
@@ -1134,6 +1185,7 @@ impl Desk for X11 {
             self.swap();
             self.mend_all();
         }
+        self.owe();
     }
 }
 

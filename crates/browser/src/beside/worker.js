@@ -4,6 +4,10 @@
 const known = new Map();
 // The tabs the person was in since they were last looked at.
 const visited = new Set();
+// The tab each window shows, and the new ones with the tab they came from.
+const shown = new Map();
+const fresh = new Set();
+const sources = new Map();
 
 async function learn() {
   for (const target of await chrome.debugger.getTargets()) {
@@ -15,25 +19,73 @@ async function tabOf(target) {
   if (!known.has(target)) await learn();
   return known.get(target);
 }
+const targetOf = async (tab) => {
+  const find = () => [...known].find(([, id]) => id === tab)?.[0];
+  return find() ?? (await learn(), find());
+};
 
 chrome.tabs.onRemoved.addListener((tab) => {
   visited.delete(tab);
+  fresh.delete(tab);
+  sources.delete(tab);
   for (const [target, id] of known) if (id === tab) known.delete(target);
 });
 
-// The tab in front of the person, when one of these windows is in front and
-// somebody has touched the computer in the last minute. (On Windows a window
-// counts as focused that asked for it and was not let; `real` is the truth.)
-async function front(real = true) {
-  if (!real) return undefined;
+// The title of the window of this browser the person is in, null when they
+// are in another program, true where the system does not say. (Chrome itself
+// takes a window for focused that asked for it and was not let.)
+const waiting = new Map();
+let last = 0;
+const inFront = () => new Promise((done) => {
+  if (!globalThis.mecchaAsks) return done(null);
+  waiting.set(++last, done);
+  mecchaAsks(JSON.stringify({ front: last }));
+});
+globalThis.told = (n, title) => {
+  waiting.get(n)?.(title);
+  waiting.delete(n);
+};
+
+// The tab in front of the person, when somebody has touched the computer in
+// the last minute.
+async function front(title) {
+  if (title === null) return undefined;
   const window = (await chrome.windows.getAll({ populate: true })).find((w) => w.focused);
   const tab = window?.tabs?.find((t) => t.active);
   if (!tab || (await chrome.idle.queryState(60)) !== "active") return undefined;
   visited.add(tab.id);
   return tab.id;
 }
-chrome.windows.onFocusChanged.addListener(() => front());
-chrome.tabs.onActivated.addListener(() => front());
+// Whether that is this one. Those with logins of their own are not among the
+// windows here, but their window has the name of the tab it shows.
+const named = (window, tab) => typeof window === "string" && !!tab && window.startsWith(tab);
+async function isFront(tab) {
+  const title = await inFront();
+  if ((await front(title)) === tab.id) return true;
+  if (!tab.incognito || !tab.active || !named(title, tab.title)) return false;
+  visited.add(tab.id);
+  return true;
+}
+chrome.windows.onFocusChanged.addListener(async () => front(await inFront()));
+
+// A tab that a page opens is shown at once. What one of Meccha's opens stays
+// behind: the window goes on showing what it showed.
+chrome.tabs.query({ active: true }).then((tabs) => tabs.forEach((tab) => shown.set(tab.windowId, tab.id)));
+chrome.tabs.onCreated.addListener((tab) => {
+  if (tab.active) fresh.add(tab.id);
+  if (tab.active && !shown.has(tab.windowId)) shown.set(tab.windowId, tab.id);
+});
+chrome.webNavigation.onCreatedNavigationTarget.addListener(({ tabId, sourceTabId }) => sources.set(tabId, sourceTabId));
+chrome.tabs.onActivated.addListener(async ({ tabId, windowId }) => {
+  const before = shown.get(windowId);
+  if (before === tabId) return;
+  const title = await inFront();
+  const from = sources.get(tabId);
+  const opened = fresh.delete(tabId) && before !== undefined && (title === null || (from !== undefined && from !== before));
+  if (opened && (await chrome.tabs.update(before, { active: true }).catch(() => null))) return;
+  shown.set(windowId, tabId);
+  front(title);
+});
 
 // The tab a window shows while the work goes on in the others: a press or a
 // dialog in the one that is shown brings its window to the front.
@@ -46,12 +98,15 @@ globalThis.room = async () => {
   return true;
 };
 
-globalThis.rest = async (target, real) => {
+globalThis.rest = async (target, title) => {
   const id = await tabOf(target);
   if (id === undefined) return "gone";
   const tab = await chrome.tabs.get(id);
   if (!tab.active) return "rests";
-  if (real && (await chrome.windows.get(tab.windowId)).focused) return "theirs";
+  const window = await chrome.windows.get(tab.windowId);
+  if (title !== null && window.focused) return "theirs";
+  // One a page has opened has room for no other tab.
+  if (window.type !== "normal") return "apart";
   const tabs = await chrome.tabs.query({ windowId: tab.windowId });
   const resting = tabs.find((t) => (t.url || t.pendingUrl) === RESTING)
     ?? (await chrome.tabs.create({ windowId: tab.windowId, url: RESTING, index: 0, active: false }));
@@ -60,20 +115,31 @@ globalThis.rest = async (target, real) => {
 };
 
 // Whether the person is in a tab, or was since it was last looked at; `seen`
-// says that it is looked at now.
-globalThis.met = async (target, seen, real) => {
+// says that it is looked at now, `name` what the tab is called.
+globalThis.met = async (target, seen, title, name) => {
   const id = await tabOf(target);
   if (id === undefined) return { here: false, been: false };
-  const here = (await front(real)) === id;
+  const listed = await chrome.tabs.get(id).then(() => true, () => false);
+  const here = listed ? (await front(title)) === id : named(title, name);
+  if (here) visited.add(id);
   const been = visited.has(id);
   if (seen && !here) visited.delete(id);
   return { here, been };
 };
 
-// A link to a new tab (links.js): behind, unless it was the person's click in
-// the tab before them.
-chrome.runtime.onMessage.addListener(({ opens }, { tab }) => {
-  if (!opens || !tab) return;
-  if (globalThis.mecchaOpens) mecchaOpens(JSON.stringify({ url: opens, theirs: tab.active }));
-  else chrome.tabs.create({ url: opens, windowId: tab.windowId, active: tab.active });
+chrome.runtime.onMessage.addListener((said, { tab }, answer) => {
+  if (!tab) return;
+  // Somebody uses this tab: the person, or Meccha (clipboard.js).
+  if (said.used) {
+    isFront(tab).then(answer);
+    return true;
+  }
+  // A link to a new tab (links.js): behind, unless it was the person's click.
+  if (said.opens) Promise.all([isFront(tab), targetOf(tab.id)]).then(([theirs, source]) => {
+    if (globalThis.mecchaAsks) mecchaAsks(JSON.stringify({ ...said, theirs, source }));
+    else chrome.tabs.create({ url: said.opens, active: theirs, openerTabId: tab.id });
+  });
 });
+
+// What was copied is kept where the scripts in the pages find it.
+chrome.storage.session.setAccessLevel({ accessLevel: "TRUSTED_AND_UNTRUSTED_CONTEXTS" });
