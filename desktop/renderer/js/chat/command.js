@@ -2,7 +2,7 @@
 // like Meccha's own: one line that opens into the command and its output.
 // "/memory" or "#lesson" stands where a message stands, and what comes of it is
 // written like a reply.
-import { foxWorking } from '../brand.js';
+import { workingFox } from '../fox.js';
 import { h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { fillComposer } from '../composer.js';
@@ -83,6 +83,7 @@ function pageView(msg) {
   const note = h('div');
   const rows = h('div');
   const foot = h('div.reply-foot');
+  let busy = null; // the words beside the fox while it runs
   const el = h('article.msg.command', { 'aria-label': 'Command' });
   let key = '';
 
@@ -119,8 +120,19 @@ function pageView(msg) {
       if (failed) note.append(h('div.notice.danger', { role: 'alert' }, icon('circle-alert', 16), h('span', text ? 'This did not work.' : 'This did not work, and it did not say why.')));
       if (msg.done && !text && !failed) note.append(h('p.cmd-quiet', QUIET[line[0]] || 'Done.'));
       if (msg.done) offerCommands();
-      foot.className = `reply-foot ${msg.done ? 'msg-foot' : 'working'}`;
-      clear(foot).append(...(msg.done ? (text ? [copyButton(() => commandText(msg), { tip: 'Copy' })] : []) : [h('span.work-mark', foxWorking(18)), h('span.work-words.tnum', (msg.tail || []).at(-1) || 'One moment')]));
+      if (msg.done) {
+        foot.className = 'reply-foot msg-foot';
+        clear(foot).append(...(text ? [copyButton(() => commandText(msg), { tip: 'Copy' })] : []));
+        return;
+      }
+      if (!busy) {
+        const fox = workingFox();
+        fox.does('use');
+        busy = h('span.work-words.tnum');
+        foot.className = 'reply-foot working';
+        clear(foot).append(h('span.work-mark', fox.el), busy);
+      }
+      busy.textContent = (msg.tail || []).at(-1) || 'One moment';
     },
     tick() {},
   };

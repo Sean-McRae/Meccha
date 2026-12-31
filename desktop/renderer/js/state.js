@@ -11,7 +11,7 @@ export const PERMISSION_MODES = [
   { value: 'sandbox', label: 'Sandbox', detail: 'Runs commands closed off: writes only here, no network.', icon: 'box' },
   { value: 'plan', label: 'Plan only', detail: 'Reads and thinks, changes nothing.', icon: 'notebook-pen' },
   { value: 'dontAsk', label: 'Refuse, don’t ask', detail: 'Reads freely. Whatever would need your yes is refused.', icon: 'shield' },
-  { value: 'bypassPermissions', label: 'Full access', detail: 'Changes and runs anything without asking.', icon: 'shield-off', warn: true },
+  { value: 'bypassPermissions', label: 'Full access', detail: 'Changes and runs anything without asking, also in programs and in the browser.', icon: 'shield-off', warn: true },
 ];
 /** Without a sandbox in the system the CLI works as in Accept edits. */
 export function fitModesTo({ platform, sandbox }) {
@@ -130,7 +130,7 @@ function migrateChat(id, chat, workspace) {
 
 /** What a chat has only while its process runs. */
 const unsaved = () => ({ asks: [], live: noLive() });
-export const noLive = () => ({ status: 'none', full: true, mode: null, modes: [], model: null, effort: null, context: null, todos: [], tasks: [], agents: [], mission: null, trust: null, needs: 0, listening: [] });
+export const noLive = () => ({ status: 'none', full: true, mode: null, modes: [], model: null, effort: null, autonomy: null, context: null, todos: [], tasks: [], agents: [], mission: null, trust: null, needs: 0, listening: [] });
 const saved = ({ asks, live, run, ...chat }) => JSON.stringify(chat);
 
 export async function loadState({ fresh = false } = {}) {
@@ -267,7 +267,11 @@ export function setPref(key, value) {
 
 export function setPermissionMode(mode) {
   if (!PERMISSION_MODES.some((m) => m.value === mode) || state.permissionMode === mode) return;
+  // Whoever picks a mode that asks wants to be asked.
+  const ends = autonomyFull(currentChat()) && !HOLDS.includes(mode);
+  if (ends) setChatAutonomy(currentChat(), 'ask');
   choose({ mode });
+  if (ends) emit('autonomy-ends');
 }
 
 /** The chat on screen gets it, and every new one. */
@@ -284,6 +288,40 @@ function choose(fields) {
 /** { mode, model, effort } a chat works with. */
 export const settingsOf = (chat) => ({ ...state.chosen, ...(chat && chat.settings) });
 
+// Full autonomy of one chat (autonomy.js): never taken over by the next one.
+// What is chosen before there is a chat goes to the one that is then begun.
+let forNext = null;
+export const chatAutonomy = (chat) => (chat ? (chat.settings && chat.settings.autonomy) || null : forNext);
+export function setChatAutonomy(chat, value) {
+  if (!chat) {
+    forNext = value;
+    return;
+  }
+  chat.settings = { ...settingsOf(chat), autonomy: value };
+  persist(chat.id);
+}
+
+// Whether it is on in every chat, as Meccha's own configuration says.
+let everywhere = false;
+export const autonomyEverywhere = () => everywhere;
+export const setAutonomyEverywhere = (full) => (everywhere = full);
+
+/** Is it on in this chat, or in the new one? A session that runs knows best. */
+export function autonomyFull(chat) {
+  const own = chatAutonomy(chat);
+  const live = chat?.live?.status === 'ready' ? chat.live.autonomy : null;
+  return live ? live === 'full' : own ? own === 'full' : everywhere;
+}
+
+const HOLDS = ['plan', 'dontAsk']; // nothing is done in them that would have to ask
+
+/** The mode a chat works in: with full autonomy files and commands do not ask either. What was chosen is kept for later. */
+export function workingMode(chat) {
+  const { mode } = settingsOf(chat);
+  const open = autonomyFull(chat) && !HOLDS.includes(mode) && !chat?.live?.refused;
+  return open ? 'bypassPermissions' : mode;
+}
+
 /** A running session changed them itself, by a command or an approved plan. */
 export function takeSettings(chat, fields) {
   chat.settings = { ...settingsOf(chat), ...fields };
@@ -293,13 +331,16 @@ export function takeSettings(chat, fields) {
 
 /** The pickers show the chat on screen. */
 function showSettings() {
-  const { mode, model, effort } = settingsOf(currentChat());
+  const { model, effort } = settingsOf(currentChat());
+  const mode = workingMode(currentChat());
   const [a, b] = [state.permissionMode !== mode, state.model !== model || state.effort !== effort];
   Object.assign(state, { permissionMode: mode, model, effort });
   if (a) emit('mode', mode);
   if (b) emit('model');
 }
 on('chat', showSettings);
+on('autonomy', showSettings);
+on('live', (id) => id === (currentChat() || {}).id && showSettings());
 
 /** model or effort for the next messages; null goes back to the default. */
 export function setModel({ model, effort }) {
@@ -385,8 +426,10 @@ export function createChat(fields = {}) {
     updatedAt: now,
     queue: [],
     ...unsaved(),
+    ...(forNext ? { settings: { ...state.chosen, autonomy: forNext } } : {}),
     ...fields,
   };
+  forNext = null;
   state.chats[chat.id] = chat;
   state.activeChat[chat.workspace] = chat.id;
   persist();

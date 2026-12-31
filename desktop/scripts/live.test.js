@@ -100,6 +100,18 @@ test('one process holds a chat, and each chat has its own', async () => {
   await until(() => events('two', 'result').length === 1);
 });
 
+test('full autonomy is said to a session before its first message, and again when it starts anew', async () => {
+  await say('alone', 'hello', { autonomy: 'full' });
+  await until(() => events('alone', 'result').length === 1);
+  const lines = events('alone');
+  const at = lines.findIndex((e) => e.type === 'state' && e.autonomy === 'full');
+  assert.ok(at >= 0 && at < lines.findIndex((e) => e.type === 'turn'));
+  assert.ok((await ask('live:set', { chat: 'alone', autonomy: 'everything' })).ok); // no such thing: nothing is told
+  assert.ok((await ask('live:set', { chat: 'alone', autonomy: null })).ok);
+  await until(() => events('alone', 'state').at(-1).autonomy === 'ask');
+  assert.ok(!events('one', 'state').some((e) => e.autonomy), 'the other chats hear nothing of it');
+});
+
 test('two messages at once start one process', async () => {
   const [a, b] = await Promise.all([say('both', 'a'), say('both', 'b')]);
   assert.strictEqual(a.run, b.run);

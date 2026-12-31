@@ -226,7 +226,9 @@ command to run; never ask for secrets in chat.
   picture is not judged by the list as it was read, which may be older than a
   row that came since: the system is asked what lies at that one point
   (`Desk::under`), right before the press and right after, and the words of
-  that row have to look as they did in the picture. Between that last look
+  that row have to look as they did in the picture. Where the reading was slow
+  and does not have the row yet, its strip of the window decides the same way:
+  as in the picture, and there only once. Between that last look
   and the act nothing can be stopped: `tests/moving.rs` prints how long it is,
   and the answer says so when the window moved in just that time.
 - One eye watches the whole desktop from the first use until the last session
@@ -253,7 +255,11 @@ command to run; never ask for secrets in chat.
 - Backends: Windows by Win32 and UI Automation; WSL through one lasting
   helper (`meccha.exe --desk-helper wsl`, else one PowerShell with
   `helper.ps1`), newline-separated JSON both ways; macOS by CoreGraphics
-  and the Accessibility API; X11 by its protocol; Wayland by `grim`,
+  and the Accessibility API (a picture there comes from a service of the
+  system that can hang for thirty seconds: after two the hands go on with
+  `screencapture`, and the answer says so, `patience.rs`, `Desk::trouble`; to
+  read a submenu makes its program fill it, which can hang the program: it is
+  listed as closed and read when it is wanted, `Desk::unfold`); X11 by its protocol; Wayland by `grim`,
   `ydotool`, `wtype`; on both of these the controls come over AT-SPI.
   Browsers there name their controls only when they are told at their start:
   `open` tells them. On Wayland only controls work beside the person (read,

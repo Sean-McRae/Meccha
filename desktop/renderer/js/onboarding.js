@@ -5,6 +5,7 @@ import { state, appInfo, modeInfo, setPref, setPermissionMode, openWorkspace, re
 import { action, getAction, runAction } from './actions.js';
 import { focusComposer } from './composer.js';
 import { foxMark } from './brand.js';
+import { sittingFox } from './fox.js';
 import { h, clear } from './ui/dom.js';
 import { icon } from './ui/icon.js';
 import { openDialog } from './ui/dialog.js';
@@ -77,8 +78,10 @@ export function openOnboarding() {
       const connected = saved && saved.configured;
       const start = button('Get started', () => show(steps[0]), 'primary large');
       start.dataset.firstFocus = '';
+      const fox = sittingFox();
+      fox.comes();
       return [[
-        h('div.first-fox', foxMark(96)),
+        h('div.first-fox', fox.el),
         h('h1', { tabindex: '-1' }, 'Meccha works in your folders'),
         h('p.first-lead', 'Give it a task. It reads, writes, runs and checks things for you, with the model you choose.'),
         connected ? h('p.first-connected', icon('circle-check', 16), h('span', `Already connected to ${shownModel(saved.model) || 'a model'} at ${hostOf(saved.baseUrl)}`)) : null,

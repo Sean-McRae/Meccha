@@ -166,6 +166,13 @@ jobs:
         env:
           MECCHA_VOICE_TEST: CABLE Output
         run: cargo test --locked -p meccha-voice --test whole_way -- --nocapture
+      - uses: actions/upload-artifact@v7.0.2
+        if: ${{ failure() }}
+        with:
+          name: ears-red-windows
+          path: ${{ runner.temp }}/ears-red-*.wav
+          if-no-files-found: ignore
+          retention-days: 7
 
   macos:
     name: macOS
@@ -213,3 +220,10 @@ jobs:
       - name: Faults on purpose
         if: ${{ !cancelled() }}
         run: node scripts/faults.mjs macos
+      - uses: actions/upload-artifact@v7.0.2
+        if: ${{ failure() }}
+        with:
+          name: ears-red-macos
+          path: ${{ runner.temp }}/ears-red-*.wav
+          if-no-files-found: ignore
+          retention-days: 7

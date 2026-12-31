@@ -381,6 +381,10 @@ kbd,
   animation: pop-in var(--t-base) var(--ease-out);
 }
 
+.menu.tall {
+  max-height: calc(100vh - 24px);
+}
+
 .menu-label {
   padding: 7px 8px 4px;
   color: var(--text-3);
@@ -759,4 +763,27 @@ dialog.dialog::backdrop {
     forced-color-adjust: none;
     background: Highlight;
   }
+}
+
+/* ── What full autonomy covers: in its question and in the settings ───── */
+
+.covers {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 10px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.covers li {
+  display: flex;
+  gap: 10px;
+  color: var(--text-2);
+  line-height: 1.5;
+}
+
+.covers li > svg {
+  margin-top: 2px;
+  color: var(--text-3);
 }

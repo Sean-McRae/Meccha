@@ -1,5 +1,6 @@
 // A chat as a Markdown file someone can read, search and share: what was
 // asked, what was answered, and what was done, without the raw output.
+import { accountOf } from './chat/account.js';
 import { describeTool } from './chat/describe.js';
 import { fullTime } from './chat-list.js';
 import { duration } from './activity.js';
@@ -73,6 +74,7 @@ function replyText(msg) {
     }
   }
   flush();
+  for (const { title, rows } of accountOf(msg.account)) parts.push(`**${title}**\n\n${rows.map((r) => `- ${oneLine([r.did, r.what].filter(Boolean).join(' '))}${r.more ? ` (${oneLine(r.more)})` : ''}`).join('\n')}`);
   if (msg.failure) parts.push(`> ${oneLine(msg.failure.title)}: ${oneLine(msg.failure.detail)}`);
   else if (msg.stopped) parts.push('> Stopped here.');
   else if (!msg.done) parts.push('> Still being written when this was saved.');

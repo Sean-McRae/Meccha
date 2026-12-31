@@ -33,7 +33,8 @@ export function workLine(msg, { now = Date.now(), empty = false, inLine = false,
     act = msg.answeredAt ? 'skip' : '';
   } else if (!words && msg.answeredAt) {
     if (quiet) words = helper ? `The answer is there. A helper goes on${helper.description ? `: ${helper.description}` : ''}` : 'Finishing';
-  } else if (!words && (empty || (quiet && !inLine))) words = 'Thinking';
+  } else if (!words && waits && !inLine) words = 'Waiting for you';
+  else if (!words && (empty || (quiet && !inLine))) words = 'Thinking';
   if (waits || !msg.heardAt || now - msg.heardAt < SILENT || act) {
     // A check that hangs is seen by its clock.
     if (act === 'skip' && now - msg.checking.at >= SILENT) words += `, since ${time(msg.checking.at)}`;
@@ -43,3 +44,6 @@ export function workLine(msg, { now = Date.now(), empty = false, inLine = false,
   if (inLine && !words) return { words: `Nothing new ${since}`, act: 'stop' };
   return { words: `${words && words !== 'Thinking' ? words : 'Waiting for the model'}, nothing new ${since}`, act: 'stop' };
 }
+
+/** What the fox beside the line does (fox.js). It looks at the person when something is up to them. */
+export const foxDoes = ({ words, act }, { waits = false, thinks = false } = {}) => (waits || act === 'stop' ? 'wait' : thinks || words === 'Thinking' ? 'think' : 'use');

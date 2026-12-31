@@ -313,10 +313,16 @@ impl Hands {
             };
             let here = here.filter(|l| l.role != "document");
             let Some(l) = here else { return Ok(Meant::Here) };
-            if !l.alike {
+            // Of a row, with the words it stands with. One whose words no
+            // picture shows was not looked for above, so that it was not
+            // found says nothing: the picture tells whether it is as it was.
+            let whole = if l.alike { self.placed(&l)?.map(|(o, head)| o.rect.join(&head)) } else { Some(l.rect) };
+            if let Some(whole) = whole {
                 let Some(now) = self.now_like(&then, w)? else { return Ok(Meant::Here) };
-                let part = pixels(l.rect.meet(&now.area), now.area, now.k);
-                if alike_at(&now.picture, part, &then.picture, (part.x + now.still.0, part.y + now.still.1)) {
+                let part = pixels(whole.meet(&now.area), now.area, now.k);
+                // Where other rows look just like it, it may be one of them.
+                let twice = l.alike && !now.picture.cut(part).plain() && lies_in(&now.picture, part, &now.picture).len() > 1;
+                if !twice && alike_at(&now.picture, part, &then.picture, (part.x + now.still.0, part.y + now.still.1)) {
                     return Ok(Meant::Here);
                 }
             }

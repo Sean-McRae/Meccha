@@ -145,6 +145,8 @@ timed! {
     node(id: &str) -> Got<Option<Node>>;
     under(window: u64, x: i32, y: i32, until: &str) -> Got<Option<Vec<Node>>>;
     focus() -> Got<Focus>;
+    unfold(id: &str) -> Got<bool>;
+    trouble() -> Option<String>;
     capture(area: Rect) -> Got<Picture>;
     portrait(window: u64) -> Got<Option<Picture>>;
     stirred(most: std::time::Duration) -> Stirred;
@@ -316,6 +318,19 @@ pub fn asked() -> bool {
         eprintln!("not asked for (MECCHA_DESK_TEST=1)");
     }
     yes
+}
+
+/// The same of a program by its name, and what the system wrote down of it.
+pub fn stuck_by_name(name: &str) {
+    if cfg!(target_os = "macos") {
+        let out = |program: &str, args: &[&str]| std::process::Command::new(program).args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let all = out("pgrep", &["-x", name]);
+        println!("{name} runs as: {:?}", all.split_whitespace().collect::<Vec<_>>());
+        all.split_whitespace().filter_map(|p| p.parse().ok()).for_each(stuck);
+        let log = out("/usr/bin/log", &["show", "--last", "2m", "--style", "compact", "--predicate", &format!("process == \"{name}\"")]);
+        let lines: Vec<&str> = log.lines().collect();
+        println!("LOG of {name}, its last lines:\n{}", lines[lines.len().saturating_sub(60)..].join("\n"));
+    }
 }
 
 /// What a program that does not come on waits for, call by call: only macOS
