@@ -4807,11 +4807,12 @@ impl Agent {
                     recent: self.messages.clone(),
                     window: self.window(),
                 }));
-                if !self.runtime.provider.at_once(&self.model) {
-                    if crate::first_look::asks_something(prompt) && self.looks_itself() {
-                        user_message.content.push(Block::Text { text: crate::first_look::DECIDE.into() });
-                    }
-                } else if let Some(mut look) = crate::first_look::start(&self.tool_context(), &self.model, prompt, &self.messages, self.window()) {
+                if self.depth == 0 && crate::first_look::asks_something(prompt) {
+                    user_message.content.push(Block::Text { text: crate::first_look::DECIDE.into() });
+                }
+                // Elsewhere it says itself what is to be looked up.
+                let look = self.runtime.provider.at_once(&self.model).then(|| crate::first_look::start(&self.tool_context(), &self.model, prompt, &self.messages, self.window()));
+                if let Some(mut look) = look.flatten() {
                     look.asked_as(request);
                     crate::pace::mark("look");
                     let questions = usize::from(_whose.is_some()) + usize::from(look.asks());
