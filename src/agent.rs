@@ -121,6 +121,10 @@ pub enum AgentEvent {
     /// Characters of tool-call arguments the model streamed (a long Write
     /// takes minutes): counted as output, so the turn shows progress.
     ToolInputDelta(usize),
+    /// The model has the request and has said nothing yet: how much of it the
+    /// server has read, of how much, in tokens, where it tells that (main
+    /// agent only).
+    Reading(Option<(u64, u64)>),
     /// The last lines a running foreground command printed, or how far a
     /// long call is (main agent only), shown live under its header.
     ToolProgress {
@@ -4410,7 +4414,10 @@ impl Agent {
             let mut ahead = (!time_up).then(|| self.begin_ahead(tx, offered.clone(), calls_so_far));
             let announced = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
             let announce = announced.clone();
+            let main = self.depth == 0;
             let on_delta = move |delta: Delta| match delta {
+                Delta::Reading(read, of) if main => event_tx(&tx_for_delta, AgentEvent::Reading(Some((read, of)))),
+                Delta::Reading(..) => {}
                 Delta::Call(ref so_far) | Delta::Writing(ref so_far) => {
                     if let Some(Block::ToolUse { id, .. }) = so_far.last() {
                         announce.lock().unwrap().insert(id.clone());
@@ -4441,6 +4448,9 @@ impl Agent {
             let on_delta = {
                 let standing = standing.clone();
                 move |delta: Delta| {
+                    if matches!(delta, Delta::Reading(..)) {
+                        return on_delta(delta);
+                    }
                     standing.set(true, false);
                     if !matches!(delta, Delta::Thinking(_)) {
                         standing.spoke.store(true, Ordering::SeqCst);
@@ -4465,6 +4475,9 @@ impl Agent {
                 event_tx(&tx_for_retry, retrying(retry))
             };
             let api_started = Instant::now();
+            if turns == 0 && main {
+                event_tx(tx, AgentEvent::Reading(None));
+            }
             // Messages the user sends mid-turn never cut a response or a tool
             // short: they wait (shown as queued) and reach the model before
             // its next step.

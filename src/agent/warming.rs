@@ -55,8 +55,10 @@ impl Agent {
     /// first sign of an answer, which nobody needs.
     async fn read_ahead(&self) {
         let (tx, mut begun) = unbounded_channel();
-        let on_delta = move |_: Delta| {
-            let _ = tx.send(());
+        let on_delta = move |delta: Delta| {
+            if !matches!(delta, Delta::Reading(..)) {
+                let _ = tx.send(());
+            }
         };
         let mut request = self.build_request();
         request.messages.push(Message::user_text(NOT_YET));
