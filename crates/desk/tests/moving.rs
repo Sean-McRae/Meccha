@@ -258,7 +258,7 @@ fn work(kind: &str) {
         let before = did().len();
         let r = s.call(json!({"action": "click", "x": (at.0 - w.rect.x) as f64 * k, "y": (at.1 - w.rect.y) as f64 * k}));
         std::thread::sleep(Duration::from_millis(150));
-        assert!(r.error && r.text.contains("went on since the picture") && r.text.contains("(Request "), "{}", r.text);
+        assert!(r.error && (r.text.contains("went on since the picture") && r.text.contains("(Request ") || r.text.contains("keeps changing")), "{}", r.text);
         assert_eq!(did().len(), before, "it was pressed all the same");
         refused += 1;
     }

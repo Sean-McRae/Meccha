@@ -65,7 +65,7 @@ pub struct View {
 }
 
 /// What it is, whatever it can do: listed with an index.
-const WORKS: &[&str] = &[
+pub(crate) const WORKS: &[&str] = &[
     "button", "split button", "toggle button", "checkbox", "switch", "radio button", "combo box", "text box", "password box", "link", "list item", "menu item", "slider", "spinner", "tab",
     "tree item", "row", "cell", "column header", "icon", "document", "calendar",
 ];

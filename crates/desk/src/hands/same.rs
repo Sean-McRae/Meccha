@@ -6,7 +6,7 @@
 
 use super::press::Seen;
 use super::*;
-use crate::view::{says, ROWS};
+use crate::view::{says, ROWS, WORKS};
 
 fn words(s: &str) -> Vec<String> {
     s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
@@ -112,8 +112,9 @@ impl Hands {
     /// were and its lower ones as they are, and between them a place where
     /// nothing seems to be. A few are asked again; when they have moved, all
     /// that are in view are, each by itself, which takes less time.
-    pub(super) fn of_one_moment(&mut self, nodes: &mut [Node]) -> Result<()> {
+    pub(super) fn of_one_moment(&mut self, nodes: &mut [Node]) -> Result<bool> {
         let seen: Vec<usize> = (0..nodes.len()).filter(|i| !nodes[*i].away && !nodes[*i].rect.empty()).collect();
+        let mut went = false;
         for _ in 0..3 {
             let mut other = false;
             // Those read first are the oldest: a change right after them shows
@@ -124,13 +125,14 @@ impl Hands {
             if !other {
                 break;
             }
+            went = true;
             for i in &seen {
                 if let Some(n) = self.desk.node(&nodes[*i].id)? {
                     nodes[*i] = Node { depth: nodes[*i].depth, ..n };
                 }
             }
         }
-        Ok(())
+        Ok(went)
     }
 
     /// The control at a place right now. A window that moves is read until
@@ -138,11 +140,18 @@ impl Hands {
     /// not pass for a place where nothing is.
     pub(super) fn lies_now(&mut self, run: &mut Run, w: &Window, x: i32, y: i32) -> Result<(Option<Line>, Option<Seen>)> {
         let session = run.ask.session.clone();
-        for _ in 0..4 {
+        let began = Instant::now();
+        for turn in 0..4 {
+            if turn > 1 && began.elapsed() > Duration::from_millis(2_500) {
+                break;
+            }
             let (line, seen) = self.lies_at(&session, w, x, y);
             let near = |l: &Line| l.alike && Rect::new(l.rect.x, l.rect.y - l.rect.h, l.rect.w, l.rect.h * 3).holds(x, y);
             let sure = match &line {
-                Some(l) if l.alike => self.desk.node(&l.node)?.is_none_or(|n| n.lies(x, y)),
+                Some(l) if l.alike || l.role != "document" && WORKS.contains(&l.role.as_str()) => self.desk.node(&l.node)?.is_none_or(|n| n.lies(x, y)),
+                // A row that came while a list was read is not in what was
+                // read: something may well be there.
+                _ if self.went && seen.as_ref().is_some_and(|s| s.view.lines.iter().any(|l| l.alike && !l.rect.empty())) => false,
                 // Nothing seems to be there: then what is next to it has to
                 // stand where it was read.
                 _ => {
