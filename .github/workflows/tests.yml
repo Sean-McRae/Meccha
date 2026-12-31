@@ -59,6 +59,14 @@ jobs:
           name: meccha-linux
           path: target/release/meccha
           retention-days: 3
+      # The build for trying things out: it takes a film for the camera.
+      - if: matrix.part == 'program' && !cancelled()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: meccha-linux-try
+          path: target/debug/meccha
+          if-no-files-found: ignore
+          retention-days: 3
 
   # A browser with a window, and a person typing in another beside it.
   beside:
