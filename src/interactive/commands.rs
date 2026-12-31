@@ -1607,6 +1607,30 @@ pub(crate) async fn handle_slash(
             }
         }
         "digest" => supervise::digest_command(args, color),
+        "tidy" => {
+            use crate::daemon::janitor::copies;
+            let projects = crate::sessions::sessions_root();
+            let at = projects.clone();
+            let found = tokio::task::spawn_blocking(move || copies::look(&at)).await?;
+            // They asked for it themselves, so it need not be brought up.
+            copies::say_once(&crate::daemon::state_dir());
+            let open = match found.open {
+                0 => String::new(),
+                1 => " · one open session is left out".to_string(),
+                n => format!(" · {n} open sessions are left out"),
+            };
+            if found.files == 0 {
+                out_note(&format!("There are no old copies to delete{open}"), color);
+                return Ok(false);
+            }
+            let yes = agent.prompter.ask_question(&found.question()).is_ok_and(|a| a.rsplit("Answer: ").next().is_some_and(|a| a.trim() == copies::YES));
+            if !yes {
+                out_note("The old copies stay · /tidy asks again", color);
+                return Ok(false);
+            }
+            let gone = tokio::task::spawn_blocking(move || copies::free(&projects)).await?;
+            out_ok(&format!("Deleted {} old cop{}, {} freed{open}", gone.files, if gone.files == 1 { "y" } else { "ies" }, gone.size()), color);
+        }
         "transcript" => {
             let records = agent.state.subagents.lock().unwrap().clone();
             let log = agent.session.as_ref().map(|s| s.path.as_path());

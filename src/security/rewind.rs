@@ -128,7 +128,7 @@ fn file_at(path: &Path) -> Option<Metadata> {
     std::fs::symlink_metadata(path).ok().filter(|m| m.is_file() || m.is_symlink())
 }
 
-fn size(len: u64) -> String {
+pub(crate) fn size(len: u64) -> String {
     match len {
         0..=999_999 => format!("{} KB", len.div_ceil(1000)),
         1_000_000..=999_999_999 => format!("{} MB", len / 1_000_000),
@@ -411,6 +411,7 @@ pub fn before_bash(ctx: &ToolContext, input: &Value) {
     if std::fs::create_dir_all(&blobs).is_err() {
         return;
     }
+    crate::daemon::janitor::copies::hold(&ctx.session_dir);
     let links = links_dir(ctx);
     let at = SystemTime::now();
     // Not held while files are read: a helper's command would wait for it.
@@ -642,6 +643,11 @@ pub fn after_bash(ctx: &ToolContext) -> usize {
         let _ = std::fs::remove_file(blob);
     }
     count
+}
+
+/// What deleting `blob` gives back.
+pub(crate) fn frees(blob: &Path) -> u64 {
+    if is_link(blob) { only_here(blob) } else { file_at(blob).map_or(0, |m| m.len()) }
 }
 
 /// The bytes that `blob` alone keeps from being freed.

@@ -64,6 +64,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Setup", "/doctor", "Check that everything works"),
     ("Setup", "/security [trust|secrets|audit]", "Folder trust, untrusted content, granted hosts, secrets"),
     ("Setup", "/notify [test]", "How Meccha tells you that something needs you"),
+    ("Setup", "/tidy", "Delete old copies for undoing that no session needs, after asking you"),
     ("Setup", "/swarm [N|auto|bench]", "How many agents work at once"),
     ("Setup", "/hooks", "Commands of yours that run at set moments"),
     ("Setup", "/learn <lesson>", "Remember one thing, like # does"),
@@ -74,7 +75,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
 /// or leads to them. Typing or searching finds them, and `/help all`.
 const QUIET: &[&str] = &[
     "/verify", "/spec", "/ux", "/checkpoints", "/workflow", "/transcript", "/sessions", "/context", "/cost", "/rules", "/quick", "/answer", "/digest", "/org",
-    "/pause all", "/resume all", "/security", "/notify", "/swarm", "/browser", "/hooks", "/learn", "/evolve",
+    "/pause all", "/resume all", "/security", "/notify", "/tidy", "/swarm", "/browser", "/hooks", "/learn", "/evolve",
 ];
 
 pub(crate) type Subcommands = &'static [(&'static str, &'static str)];
@@ -554,6 +555,21 @@ pub(crate) fn publish_files(files: &[String]) {
     FILES_SEEN.fetch_add(1, Ordering::SeqCst);
 }
 
+/// A home folder, whose files are looked for once `@` asks for them.
+static WHEN_ASKED: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+pub(crate) fn files_when_asked(cwd: &Path) {
+    *WHEN_ASKED.lock().unwrap() = Some(cwd.to_path_buf());
+}
+
+fn asked_for_files() {
+    let Some(cwd) = WHEN_ASKED.lock().unwrap().take() else { return };
+    std::thread::spawn(move || {
+        publish_files(&collect_project_files(&cwd, MOST_FILES));
+        crate::composer::redraw();
+    });
+}
+
 pub(crate) fn files_seen() -> u64 {
     FILES_SEEN.load(Ordering::SeqCst)
 }
@@ -567,6 +583,7 @@ pub(crate) fn menu_at(line: &str, cursor: usize) -> Option<Menu> {
         }
     }
     let (at, query) = at_token(&line[..cursor])?;
+    asked_for_files();
     let files = FILES.lock().unwrap();
     // A directory continues completing inside it; a file ends the mention
     // with a space. One with spaces in its name is quoted.

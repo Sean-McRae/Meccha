@@ -132,6 +132,9 @@ A new digest prints one muted line under the welcome:
   in that repository is one of Meccha's; stops jobs of finished missions by
   recorded PID + start time only; rotates `daemon.log` at 10 MiB (3 kept);
   warns below `daemon.diskWarnMib` (2048) free.
+- Old copies for undoing (`janitor/copies.rs`) are not part of the nightly
+  run: they go only after the person's yes (`/tidy`). `undo.lock` in a
+  session's folder is held by the program that has the session open.
 - Digest (`digests/YYYY-MM-DD.md`), written at the janitor hour when
   anything changed, from records only: per mission status, spend, what it
   waits on, why it needs you, criteria claimed done vs observed with

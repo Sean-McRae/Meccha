@@ -73,6 +73,7 @@ Mistyped a command (`meccha doctr`)? In a terminal Meccha asks whether you meant
 | `/undo [force]` | Undo the last file change. A file that changed after Meccha's edit is left alone; `force` undoes it anyway and keeps a copy |
 | `/rewind [N]` | Pick a prompt to rewind to: restore the conversation, the code changed since, or both; or undo the newest `N` file changes |
 | `/checkpoints` | List file checkpoints, grouped by prompt |
+| `/tidy` | Say how much old copies for undoing take up that no session needs, and delete them if you say so. Chats and every other undo stay |
 | `/rename <NAME>` | Rename the current persisted session |
 | `/sessions` | Recent sessions in this directory |
 | `/resume [ID]` | Pick a recent session (or give an id); the last exchanges are replayed |
