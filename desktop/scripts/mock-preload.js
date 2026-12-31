@@ -211,7 +211,7 @@ const live = {
   },
   liveGet: async ({ chat, what }) => {
     if (given(`get:${what}`)) return later(scene.answers[`get:${what}`]);
-    const data = { commands: COMMANDS, models: [{ id: 'sonata-large' }, { id: 'sonata-mini' }], state: (chats.get(chat) || {}).state, agent: { messages: [{ role: 'user', content: 'Find every place that reads a date.' }, { role: 'assistant', content: [{ type: 'text', text: 'Two places read dates.' }] }] } }[what];
+    const data = { commands: COMMANDS, models: [{ id: 'sonata-large' }, { id: 'sonata-mini' }], state: (chats.get(chat) || {}).state, agent: { prompt: 'Find every place that reads a date.', entries: [{ kind: 'tool', name: 'Grep', text: 'parseDate', input: { pattern: 'parseDate' } }, { kind: 'tool_result', name: 'Grep', text: 'src/dates.ts:12' }], report: 'Two places read dates.' } }[what];
     return later(data ? { ok: true, data } : { ok: false, error: 'Nothing is running in this chat.' });
   },
   liveStopTask: async ({ chat, id }) => {

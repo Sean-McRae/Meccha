@@ -250,6 +250,54 @@ test('views, progress and helpers', async () => {
   off();
 });
 
+test('the first state is where it starts; a mode that is not possible here is not shown as if it were', async () => {
+  const { store, engine } = await parts;
+  store.setPermissionMode('default');
+  store.setModel({ model: null });
+  const chat = store.createChat();
+  await engine.send('hi', { chatId: chat.id });
+  const ready = { type: 'ready', protocol: 1, session_id: 's' };
+  event(chat, ready, { type: 'state', session_id: 's', mode: 'default', model: 'm1' }, result());
+  // Another process, and another default model since.
+  event(chat, ready, { type: 'state', session_id: 's', mode: 'default', model: 'm2' });
+  assert.strictEqual(chat.settings.model, null, 'nobody chose it');
+  store.setPermissionMode('plan');
+  event(chat, { type: 'state', session_id: 's', mode: 'default', model: 'm2' });
+  await tick(1600);
+  assert.strictEqual(store.state.permissionMode, 'default', 'it is what the session says it is');
+});
+
+test('nothing said yet: no session to go on with; /clear begins another', async () => {
+  const { store, engine } = await parts;
+  const chat = store.createChat();
+  await engine.send('/memory', { chatId: chat.id });
+  event(chat, { type: 'ready', protocol: 1, session_id: 's1' }, { type: 'state', session_id: 's1' }, { type: 'output', id: chat.messages[0].id, text: '', done: true, ok: true });
+  assert.strictEqual(chat.sessionId, null);
+  await engine.send('hi', { chatId: chat.id });
+  event(chat, { type: 'turn', id: asked('liveSend')[0].id }, result({ session_id: 's1' }));
+  assert.strictEqual(chat.sessionId, 's1');
+  event(chat, { type: 'state', session_id: 's2' });
+  assert.strictEqual(chat.sessionId, null);
+  event(chat, { type: 'turn', id: null, why: 'x' });
+  assert.strictEqual(chat.sessionId, 's2');
+});
+
+test('a notice stands under the reply; a helper shows what it does and did', async () => {
+  const { store, engine } = await parts;
+  const { messagesFromCli } = await import('../renderer/js/sessions.js');
+  const chat = store.createChat();
+  await engine.send('hi', { chatId: chat.id });
+  event(chat, result(), { type: 'system', subtype: 'status', status: 'notice', message: 'The mode is unchanged' });
+  assert.deepStrictEqual(chat.messages[1].notes, ['The mode is unchanged']);
+  event(chat, { type: 'agent', id: 'g', kind: 'activity', what: 'tool_start', name: 'Read', now: 'a.txt' });
+  assert.strictEqual(chat.live.agents[0].doing, 'Read a.txt');
+  event(chat, { type: 'state', agents: [{ id: 'g', status: 'interrupted' }] });
+  assert.strictEqual(chat.live.agents[0].running, false);
+  const [said, did] = messagesFromCli({ prompt: 'Look', report: 'Found', entries: [{ kind: 'tool', name: 'Read', text: 'a.txt', input: { file_path: 'a.txt' } }, { kind: 'tool_result', name: 'Read', text: 'x', is_error: true }, { kind: 'notice', text: 'n' }] });
+  assert.strictEqual(said.text, 'Look');
+  assert.deepStrictEqual(did.blocks.map((b) => [b.type, b.status, b.result || b.text]), [['tool', 'error', 'x'], ['text', undefined, 'Found']]);
+});
+
 test('Meccha may begin by itself, and a prompt can come back into the box', async () => {
   const { store, engine, bus } = await parts;
   const drafts = [];
