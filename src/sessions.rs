@@ -799,6 +799,8 @@ impl SessionStore {
             let _ = fs::copy(&source_state, target_dir.join(crate::harness::STATE_FILE));
         }
         crate::in_view::Kept::load(&self.files_dir()).save(&store.files_dir());
+        // Both work on with the same brain.
+        let _ = fs::copy(self.files_dir().join(crate::brain::facts::FILE), store.files_dir().join(crate::brain::facts::FILE));
         Ok(store)
     }
 

@@ -16,6 +16,7 @@ pub use meccha_voice as voice;
 pub mod autonomy;
 pub mod bench;
 pub mod bottom;
+pub mod brain;
 pub mod cli;
 mod cli_help;
 pub mod cli_inbox;

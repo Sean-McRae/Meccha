@@ -18,7 +18,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
 }
 
 fn memory_defs() -> Vec<ToolDef> {
-    vec![
+    let mut defs = vec![
         ToolDef::new(
             "MemorySearch",
             "Search durable memory with BM25 ranking: this mission's facts, your notes and what failed (F12, N3, W2; also those not shown to you), notes, the episode log of past sessions (commands and results, edits, user messages, compactions), open questions, dead ends, decisions, claims (old values too) and conflicts, and the research cache; scope history: the session logs. Returns ranked snippets with ids you can cite as evidence (ep:…, note:…, q3, d2, adr:0004, c1, h:…). Dates in the query (since 2026-12-01, as of 2026-11) filter by time. Search before redoing work, retrying an approach, or researching again.",
@@ -34,12 +34,12 @@ fn memory_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "Memory",
-            "Record structured memory that outlives the session. Actions: question (open one with text, or update by id: state open|under_test|supported|refuted|dormant; supported/refuted need evidence ids), dead_end (tried, why, evidence), decide (a decision record: title, context, decision, consequences; supersedes=N replaces decision N), claim (key, value, sources; what the user asks you to remember or tells you about themselves or their work is a claim with from_user, and is at hand in every later session; a different value from a subagent becomes a CONFLICT entry), forget (key), resolve (id of a conflict, value, evidence), merge_inbox (what subagents proposed: without ids it lists them; ids takes those, leave with why turns those down), unmerge (id=ep:…), adopt_skill (name), list. Subagents' writes go to the inbox as proposals; propose (text, sources) suggests a note.",
+            "Record structured memory that outlives the session. Actions: question (open one with text, or update by id: state open|under_test|supported|refuted|dormant; supported/refuted need evidence ids), dead_end (tried, why, evidence), decide (a decision record: title, context, decision, consequences; supersedes=N replaces decision N), claim (key, value, sources; what the user asks you to remember or tells you about themselves or their work, also in passing (\"I always want metric units\"), is a claim with from_user, and is at hand in every later session: about=person when it is about them, their taste, way of working or computer and so holds in every folder; a different value from a subagent becomes a CONFLICT entry), forget (key), resolve (id of a conflict, value, evidence), merge_inbox (what subagents proposed: without ids it lists them; ids takes those, leave with why turns those down), unmerge (id=ep:…), adopt_skill (name), list. Subagents' writes go to the inbox as proposals; propose (text, sources) suggests a note.",
             json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["question", "dead_end", "decide", "claim", "forget", "resolve", "propose", "merge_inbox", "unmerge", "adopt_skill", "list"]},
-                    "id": {"type": "string", "description": "Question or conflict id to update (q3, c1)."},
+                    "action": {"type": "string", "enum": ["brain", "question", "dead_end", "decide", "claim", "forget", "resolve", "propose", "merge_inbox", "unmerge", "adopt_skill", "list"]},
+                    "id": {"type": "string", "description": "Entry, question or conflict id (E3, q3, c1)."},
                     "text": {"type": "string", "description": "Question or proposal text."},
                     "state": {"type": "string", "enum": ["open", "under_test", "supported", "refuted", "dormant"]},
                     "evidence": {"type": "array", "items": {"type": "string"}, "description": "Evidence ids: ep:<event>, file:<path>, cmd:<command>#<exit>, a URL, or a register id."},
@@ -53,15 +53,24 @@ fn memory_defs() -> Vec<ToolDef> {
                     "consequences": {"type": "string"},
                     "supersedes": {"type": "integer", "minimum": 1},
                     "key": {"type": "string", "description": "Claim key, e.g. db.port."},
-                    "name": {"type": "string"},
+                    "name": {"type": "string", "description": "A brain's or a skill's name."},
                     "value": {"type": "string"},
                     "sources": {"type": "array", "items": {"type": "string"}},
-                    "from_user": {"type": "boolean", "description": "The user said this claim."}
+                    "from_user": {"type": "boolean", "description": "The user said this claim."},
+                    "about": {"type": "string", "enum": ["person", "folder"], "description": "claim: person holds in every folder; folder (default) only here."}
                 },
                 "required": ["action"]
             }),
         ),
-    ]
+    ];
+    // The brain has fields of its own.
+    if let Some(memory) = defs.last_mut() {
+        memory.description.push_str(crate::brain::tool::describe());
+        if let Some(fields) = memory.input_schema["properties"].as_object_mut() {
+            fields.extend(crate::brain::tool::fields());
+        }
+    }
+    defs
 }
 
 fn s(input: &Value, key: &str) -> String {
@@ -76,9 +85,9 @@ pub fn memory_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let limit = input.get("limit").and_then(Value::as_u64).unwrap_or(8).clamp(1, 30) as usize;
     let scope = s(input, "scope");
     let kinds: Option<&[&str]> = match scope.as_str() {
-        "notes" => Some(&["note", "decision", "fieldnote", "fact", "note_to_self", "did_not_work"]),
+        "notes" => Some(&["note", "decision", "fieldnote", "fact", "note_to_self", "did_not_work", "brain"]),
         "episodes" => Some(&["episode"]),
-        "registers" => Some(&["question", "dead_end", "decision", "claim", "conflict", "inbox"]),
+        "registers" => Some(&["question", "dead_end", "decision", "claim", "conflict", "inbox", "brain"]),
         "research" => Some(&["research"]),
         "history" => Some(&["history"]),
         _ => None,
@@ -90,7 +99,9 @@ pub fn memory_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     // Blind agents see none of the mission's findings.
     if ctx.depth == 0 || !ctx.state.org.is_blind(&ctx.session_id) {
         let mission = ctx.state.mission.lock().unwrap();
-        corpus.mission = crate::in_view::documents(mission.as_ref().map(|m| m.facts.as_slice()).unwrap_or_default(), &crate::in_view::Kept::load(&ctx.session_dir));
+        let facts = mission.as_ref().map(|m| m.facts.as_slice()).unwrap_or_default();
+        corpus.mission = crate::in_view::documents(facts, &crate::in_view::Kept::load(&ctx.session_dir));
+        corpus.mission.extend(crate::brain::tool::documents(ctx, facts));
     }
     let window = search::window_from(&s(input, "since"), &s(input, "until"), &s(input, "as_of"));
     ToolOutcome::ok(search::search_with(&corpus, &query, &search::Options { kinds, limit, window }))
@@ -113,6 +124,9 @@ fn log(ctx: &ToolContext, kind: &str, text: String, evidence: &[String], trust: 
 
 pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let action = s(input, "action");
+    if action == "brain" {
+        return crate::brain::tool::run(ctx, input);
+    }
     let root = project_root(&ctx.cwd);
     let trust = ctx.state.memory.trust();
     let by = who(ctx);
@@ -132,6 +146,12 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             "list" => ToolOutcome::ok(list(&root)),
             _ => ToolOutcome::err(format!("Subagents cannot {action}; only the main agent decides about and resolves shared memory. Report it instead.")),
         };
+    }
+    // While a brain is open, what is asked and what failed are entries of it.
+    if matches!(action.as_str(), "question" | "dead_end") {
+        if let Some(done) = crate::brain::tool::register(ctx, &action, input) {
+            return done.map(ToolOutcome::ok).unwrap_or_else(|err| ToolOutcome::err(format!("{err:#}")));
+        }
     }
     let result: anyhow::Result<String> = (|| match action.as_str() {
         "question" => {
@@ -175,6 +195,7 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             )?;
             let note = supersedes.map(|n| format!(" (supersedes {n:04})")).unwrap_or_default();
             log(ctx, "decision", format!("decision {:04}{note}: {}", d.number, d.title), &evidence, trust);
+            crate::brain::tool::decided(ctx, d.number, &d.title, supersedes, trust);
             Ok(format!("Recorded decision {:04}{note}: {} ({})", d.number, d.title, d.rel))
         }
         "claim" => {
@@ -185,10 +206,19 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             claim.said = persons_words(&ctx.state.security.user_text(), &value);
             let marked = input.get("from_user").and_then(Value::as_bool).unwrap_or(false);
             claim.from_user = claim.said.is_some() || marked && trust == Trust::Trusted;
-            // What the person said is theirs, not for a store a team commits.
+            // What the person said is theirs, not for a store a team commits;
+            // what they said about themselves holds in every folder.
             let own = super::own::written(&ctx.cwd)[0].clone();
-            let outcome = registers::claim(if claim.from_user { &own } else { &root }, claim, false)?;
-            let text = match &outcome {
+            let global = super::global_root(&ctx.config_dir);
+            let everywhere = claim.from_user && s(input, "about") == "person";
+            let into = if everywhere { &global } else if claim.from_user { &own } else { &root };
+            let outcome = registers::claim(into, claim, false)?;
+            if everywhere {
+                // An older word of theirs kept for this folder alone would
+                // stand beside the new one.
+                registers::forget(&own, &key, &by)?;
+            }
+            let mut text = match &outcome {
                 ClaimOutcome::Recorded => format!("Recorded claim {key}: {value}"),
                 ClaimOutcome::Corroborated => format!("Claim {key}: {value} was already recorded; sources added"),
                 ClaimOutcome::Superseded { previous } => format!("Claim {key} is now {value} (was {previous}; the old value stays in history)"),
@@ -197,12 +227,15 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                     existing.value, existing.by
                 ),
             };
+            if everywhere {
+                text.push_str(" · in every folder");
+            }
             log(ctx, if matches!(outcome, ClaimOutcome::Conflict { .. }) { "conflict" } else { "claim" }, text.clone(), &list_of(input, "sources"), trust);
             Ok(text)
         }
         "forget" => {
             let key = s(input, "key");
-            let mut gone = false;
+            let mut gone = registers::forget(&super::global_root(&ctx.config_dir), &key, &by)?;
             for (root, _) in super::roots(&ctx.cwd) {
                 gone |= registers::forget(&root, &key, &by)?;
             }
@@ -310,7 +343,25 @@ fn decide(ctx: &ToolContext, take: &[String], leave: &[String], why: &str) -> an
 /// Merge the proposals whose files are `chosen`.
 pub fn accept(ctx: &ToolContext, chosen: &dyn Fn(&std::path::Path) -> bool) -> String {
     let root = project_root(&ctx.cwd);
-    let report = registers::merge_chosen(&root, chosen);
+    let mut report = registers::MergeReport::default();
+    for (path, proposal) in registers::pending(&root).into_iter().filter(|(path, p)| chosen(path) && crate::brain::tool::takes(ctx, p)) {
+        match crate::brain::tool::accept(ctx, &proposal).and_then(|done| Ok((done, registers::taken(&root, &path)?))) {
+            Ok(((line, output), input)) => {
+                report.merged += 1;
+                report.lines.push(line);
+                report.inputs.push(input);
+                report.outputs.push(output);
+            }
+            Err(err) => report.failed.push(format!("{}: {err:#}", registers::proposal_id(&path))),
+        }
+    }
+    let rest = registers::merge_chosen(&root, &|path| chosen(path) && !report.failed.iter().any(|f| f.starts_with(&registers::proposal_id(path))));
+    report.merged += rest.merged;
+    report.lines.extend(rest.lines);
+    report.conflicts.extend(rest.conflicts);
+    report.failed.extend(rest.failed);
+    report.inputs.extend(rest.inputs);
+    report.outputs.extend(rest.outputs);
     for line in &report.conflicts {
         log(ctx, "conflict", line.clone(), &[], Trust::Trusted);
     }
@@ -343,7 +394,10 @@ fn unmerge(ctx: &ToolContext, id: &str) -> anyhow::Result<String> {
     };
     let inputs: Vec<String> = event.data.get("inputs").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
     let outputs: Vec<Value> = event.data.get("outputs").and_then(Value::as_array).cloned().unwrap_or_default();
-    let lines = registers::unmerge(&root, &inputs, &outputs, &who(ctx))?;
+    let mut lines = registers::unmerge(&root, &inputs, &outputs, &who(ctx))?;
+    for output in outputs.iter().filter(|o| o["kind"] == "brain") {
+        lines.push(crate::brain::tool::withdraw(ctx, output, &who(ctx))?);
+    }
     let mut done = Event::new("unmerge", format!("reversed ep:{id}: {}", lines.join("; ")));
     done.derived_from = vec![format!("ep:{id}")];
     episodes::append(ctx, done);
@@ -450,6 +504,28 @@ mod tests {
         // Side questions know it too.
         let side = super::super::pointers::for_side(&ctx.cwd, &ctx.config_dir, "write an invoice", true);
         assert!(side.contains("9000") && side.contains("the request says wins"), "{side}");
+    }
+
+    #[test]
+    fn what_the_person_says_of_themselves_holds_in_every_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::tools::tests::test_context(dir.path());
+        let global = super::super::global_root(&ctx.config_dir);
+        let limits = crate::memory::MemorySettings::default().limits();
+        let view = |root: &std::path::Path, scope| super::super::view::render(root, scope, &limits, chrono::Utc::now()).unwrap_or_default();
+        let claim = |input: Value| memory_tool(&ctx, &input);
+        ctx.state.security.note_user("Set the table to feet for now. Actually, I always want metric units.");
+        claim(json!({"action": "claim", "key": "units", "value": "table in feet"}));
+        assert!(view(&project_root(&ctx.cwd), super::super::Scope::Project).contains("feet"));
+        let out = claim(json!({"action": "claim", "key": "units", "value": "always want metric units", "about": "person"}));
+        assert!(out.output.contains("in every folder"), "{}", out.output);
+        let everywhere = view(&global, super::super::Scope::Global);
+        assert!(everywhere.contains("metric") && everywhere.contains("It holds in every folder."), "{everywhere}");
+        assert!(!view(&project_root(&ctx.cwd), super::super::Scope::Project).contains("feet"), "the older word stepped back");
+        // What the model found out is not theirs, whatever it says it is about.
+        claim(json!({"action": "claim", "key": "cpu", "value": "eight cores", "about": "person"}));
+        assert!(!registers::claims(&global).contains_key("cpu"));
+        assert!(!claim(json!({"action": "forget", "key": "units"})).is_error && registers::claims(&global).is_empty());
     }
 
     #[tokio::test]

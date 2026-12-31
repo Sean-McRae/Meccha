@@ -290,9 +290,9 @@ async fn investigations_get_one_falsification_round_decided_by_the_checks_meccha
     let falsifier = bodies_for(&seen, "Assigned task: Falsifier 2 of 2");
     assert!(falsifier.iter().any(|b| b.contains("P1: the lexer has a slow loop")));
     assert!(!falsifier.iter().any(|b| b.contains("ADVOCATE-CASE-TWO") || b.contains("ADVOCATE-CASE-ONE")));
-    // The refuted hypothesis is a dead end, kept for later.
-    let dead = crate::memory::registers::dead_ends(&crate::memory::project_root(root));
-    assert!(dead.iter().any(|d| d.tried.contains("H-BETA")), "{dead:?}");
+    // The refuted hypothesis is kept for later, in the brain of the mission.
+    let brain = agent.state.brain.brain().expect("a mission has a brain");
+    assert!(brain.entries.iter().any(|e| e.state == "refuted" && e.text.contains("H-BETA")), "{:?}", brain.entries);
     let org = org_of(&agent);
     assert!(std::fs::read_to_string(org.path().join("refuted.jsonl")).unwrap().contains("H-BETA"));
     let track = crate::org::track::load(root);

@@ -88,7 +88,7 @@ pub(super) fn ids_of_note(rel: &str, text: &str) -> Vec<String> {
 
 /// A row of `notes/learnings.md` (`- L3: text (ep:…; date)`): its id, text
 /// and the events it cites.
-fn learning_row(line: &str) -> Option<(String, String, String)> {
+pub(super) fn learning_row(line: &str) -> Option<(String, String, String)> {
     let row = line.trim().strip_prefix("- ")?;
     let (text, cited) = match row.rsplit_once(" (ep:") {
         Some((text, rest)) => (text, format!("ep:{}", rest.split(';').next().unwrap_or("").trim_end_matches(')'))),

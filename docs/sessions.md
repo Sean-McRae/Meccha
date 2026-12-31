@@ -30,6 +30,12 @@ Memory sources, in load order:
 
 Memory is capped (60 KB per memory file, 160 KB total) to protect context. For long-running work, keep always-loaded memory short and use the topic memory store: compact knowledge notes, one file per topic, with `INDEX.md` as a small map of topic, summary, and tags. What Meccha notes about a folder by itself is kept under its config directory (`projects/<folder>/notes-…/`), not among your files; a `.meccha/memory/` you or your team put in a project is read where it is, and written to when git tracks it. Notes that earlier versions left in a project move over once. What you ask Meccha to remember is at hand in every later session in that folder. The index loads automatically; topic files stay on disk and the agent reads or greps only what it needs, so memory can grow across long sessions without filling the context window. Short-term continuity uses the conversation, compaction, and the persisted mission/task ledger. Per-agent memory lives beside it in `agent-memory/<agent>.md`.
 
+### A brain for long work
+
+Research, a hard proof, an invention, a big game: work that goes on for days gets a brain. It keeps ideas, experiments, results, dead ends and decisions, and how they hang together: what rests on what, what supports it, what speaks against it. When something turns out wrong, Meccha knows at once what else has become doubtful.
+
+A mission begins one by itself. You can also ask for one ("start a brain for this, call it Turbine") and open it again in any later chat, in any folder, by its name. Two can be used side by side, and joined. It lies in `brains/` under the config directory, on your machine only.
+
 ### Lessons
 
 A lesson is something you tell Meccha to keep for good:
