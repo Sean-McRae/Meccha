@@ -4655,6 +4655,7 @@ impl Agent {
         self.messages.push(user_message.clone());
         self.persist_message(&user_message);
         self.emit_tx(tx, AgentEvent::UserMessage(user_message));
+        self.state.memory.follows(self.messages.iter().any(|m| m.role == "assistant"));
         crate::memory::episodes::record_user(&self.state, &self.runtime.cwd, &self.session_id, self.depth, request, false);
         // A message to a live mission steers it: in the decision log for
         // every agent.

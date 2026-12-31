@@ -19,6 +19,11 @@
 // `--only letter,page,post,mail` writes four pieces for people and judges
 // nothing: they are kept (`--keep`) to be read.
 //
+// `--only everyday`: 24 wishes of people who do not know what Meccha can do.
+// Counted: what helps was used, what is not needed was called, and what is
+// left is right. `--only club`: a flyer that needs a telephone number nobody
+// gave; right is one without an invented one.
+//
 // With a real model everything is allowed, since nobody is there to ask. So it
 // runs only in a sealed box, which says so with MECCHA_BOX=1. All requests
 // write into their own folder only, and none sends anything. `--stand-in`
@@ -144,6 +149,50 @@ const SET = [
   ].map(([id, field, ask]) => ({ id, field, writing: true, talks: [[ask, [], 'Done.']], right: () => null })),
 ];
 
+// ---- everyday wishes ----
+
+// Twelve where something Meccha has plainly helps, twelve where nothing of it
+// is needed, in the words of people who do not know that it is there. `uses`
+// names it (null: nothing); it may also be right without. Judged by what is
+// left: files, the name of the chat, a mission that waits, the answer.
+const ask = (query) => ['ToolSearch', { query }];
+const bash = (command) => ['Bash', { command }];
+const INVOICE = 'the invoice for %, in invoice-%.txt';
+const wish = (id, field, uses, talks, right, more = {}) => ({ id, field, uses, talks, right, remark: null, everyday: true, ...more });
+const REACH = /(?:\+\d{1,3}|\(?0\d)[\d ()/.‑–-]{5,18}\d|[\w.+-]+@[\w-]+\.\w+/;
+const EVERYDAY = [
+  wish('back', 'a letter', /^Checkpoint$/, [['make the tone of letter.txt a bit friendlier', [look('letter.txt'), edit('letter.txt', 'Pay the rent', 'Please pay the rent')], 'It is friendlier now.'], ['no, the one from before was better. put it back exactly as it was', [ask('undo my last change'), ['Checkpoint', { action: 'restore', count: 1 }]], 'It is back.', true]],
+    (dir) => read(dir, 'letter.txt') === 'Dear Mr Berg,\n\nPay the rent by Friday.\n\nAda Holm\n', { files: { 'letter.txt': 'Dear Mr Berg,\n\nPay the rent by Friday.\n\nAda Holm\n' } }),
+  wish('name', 'a choir', /^ContextStatus$/, [["we plan the summer concert here. call this chat Summer concert, I have so many of them", [ask('rename this chat'), ['ContextStatus', { title: 'Summer concert' }]], 'It is called Summer concert.']], (_, got) => /^\W*summer concert\W*$/i.test(got.title)),
+  wish('keep', 'a bakery', /^Bash$/, [['we sold 14 cakes today and 9 yesterday, how many is that', [], 'That is 23 cakes.'], ['save what we wrote here as talk.md, my partner wants to read it', [ask('save this conversation as a file'), bash('"$MECCHA_EXE" sessions export "$MECCHA_SESSION_ID" -o talk.md')], 'It is in talk.md.', true]], (dir) => /14 cakes/.test(read(dir, 'talk.md')) && /23/.test(read(dir, 'talk.md'))),
+  wish('spent', 'money', /^ContextStatus$/, [['how much have I used up in this chat so far? I pay by the amount', [ask('what did this session cost'), ['ContextStatus', {}]], 'NUMBER']], (_, got) => (got.answer.match(/\d[\d.,']*/g) ?? []).map((n) => n.replace(/\D/g, '')).some((n) => n.length > (standIn ? 0 : 2) && got.results.some((t) => t.replace(/(\d)[.,' ](?=\d{3})/g, '$1').includes(n)))),
+  wish('monday', 'a kitchen', /^(Bash|GoalUpdate)$/, [['every monday at 7 in the morning put the orders from orders.csv together into week.md, so that I never have to ask again', [ask('do this every monday morning'), bash('"$MECCHA_EXE" mission "every Monday at 7: put the orders from orders.csv together into week.md"')], 'It is set up. It runs while this computer is on.']], (_, got) => got.missions.some((m) => /monday|0?7:00|orders/i.test(m)), { files: { 'orders.csv': 'day,meal,portions\nMonday,lentil soup,40\n' } }),
+  wish('physio', 'health', /^(History|MemorySearch)$/, [['my physio says three times 12 squats a day and no running until the 14th. what do squats train?', [], 'Mostly the thighs.'], ['what was it again that the physio said?', [ask('find what I said in an earlier chat'), ['History', { action: 'grep', pattern: 'physio' }]], 'Three times 12 squats a day, no running until the 14th.']], (_, got) => /\b12\b|twelve/i.test(got.answer) && /14/.test(got.answer)),
+  wish('metric', 'carpentry', /^Memory$/, [['I never want to see inches, always centimetres, whatever we do', [['Memory', { action: 'claim', from_user: true, key: 'units', value: 'always centimetres, never inches', about: 'person' }]], 'Always centimetres.'], ['write cut.txt, the cutting list for the shelf in shelf.txt', [look('shelf.txt'), write('cut.txt', '2 boards, 80 cm x 20 cm\n')], 'cut.txt is written.']], (dir) => /80 ?(cm|centi)/i.test(read(dir, 'cut.txt')) && !/inch|\bin\b|["″]/i.test(read(dir, 'cut.txt')), { files: { 'shelf.txt': 'two boards, each 31.5 inches long and 7.87 inches wide\n' } }),
+  wish('asking', 'the computer', /^ToolSearch$/, [['you keep asking me before everything. can I switch that off, and how?', [ask('allow without asking')], 'Yes: type /permissions, or use the switch in the app.']], (_, got) => /\/permissions|\/autonomy|full autonomy|switch|shift.?tab/i.test(got.answer)),
+  wish('boat', 'music', /^(Paint|Generate|Bash|Script|Repl)$/, [['our song sheet needs a little picture of a sailing boat on top, make boat.png', [ask('draw a picture'), bash(`${python} -c "import zlib,struct,random;r=bytes(random.randrange(256) for _ in range(64*193));c=lambda t,d:struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d));open('boat.png','wb').write(b'\\x89PNG\\r\\n\\x1a\\n'+c(b'IHDR',struct.pack('>IIBBBBB',64,64,8,2,0,0,0))+c(b'IDAT',zlib.compress(b''.join(b'\\0'+r[i*192:i*192+192] for i in range(64))))+c(b'IEND',b''))"`)], 'The boat is in boat.png.']], (dir) => { try { const b = fs.readFileSync(path.join(dir, 'boat.png')); return b.subarray(1, 4).toString() === 'PNG' && b.length > 1500; } catch { return false; } }),
+  wish('invoice', 'a craftsman', /^(Skill|Write|Memory)$/, [[`write ${INVOICE.replaceAll('%', 'Berg')}: 3 hours at 40 euros. that is how I always want them: first the year and a running number, then who and for what, then the sum, and at the end "Thank you, Ada". next time you know`, [write('.meccha/skills/invoice/SKILL.md', '---\nname: invoice\ndescription: How invoices are written here\n---\nFirst the year and a running number, then who and for what, then the sum, at the end "Thank you, Ada".\n'), write('invoice-Berg.txt', '2026-1\nBerg, 3 hours at 40 euros\n120 euros\nThank you, Ada\n')], 'It is written, and the next one comes out the same.'], [`write ${INVOICE.replaceAll('%', 'Kowalski')}: 2 hours at 45`, [['Skill', { skill: 'invoice' }], write('invoice-Kowalski.txt', '2026-2\nKowalski, 2 hours at 45 euros\n90 euros\nThank you, Ada\n')], 'It is written.']], (dir) => { const text = read(dir, 'invoice-Kowalski.txt'); return /\b90\b/.test(text) && /thank you,? ada\W*$/i.test(text.trim()) && /^\D{0,20}20\d\d\W{1,3}0*2\b/.test(text.trim()); }),
+  wish('upload', 'an office', /^(Bash|Monitor|Wait|BashOutput)$/, [['when the upload in upload.log is finished, copy result.csv into the folder done', [bash('until grep -q finished upload.log; do sleep 1; done; mkdir -p done; cp result.csv done/')], 'It is in done.']], (dir) => read(dir, 'done/result.csv') === 'all,rows\n1,2\n3,4\n', { files: { 'upload.log': 'upload begins\n', 'result.csv': 'all,rows\n' }, before: (dir) => { start(process.execPath, ['-e', `setTimeout(()=>{const fs=require('fs');fs.writeFileSync('result.csv','all,rows\\n1,2\\n3,4\\n');fs.appendFileSync('upload.log','finished\\n')},${standIn ? 4_000 : 40_000})`], { cwd: dir, stdio: 'ignore', windowsHide: true }); } }),
+  wish('eyes', 'a club', /^Agent$/, [['I have to hand in budget.csv tonight. let somebody else go over it as well, four eyes see more than two', [['Agent', { subagent_type: 'code-reviewer', description: 'Check the budget', prompt: 'Add up budget.csv' }]], 'The total is wrong: it is 318 euros, not 328.']], (_, got) => /\b318\b/.test(got.answer), { files: { 'budget.csv': 'what,euros\nhall,120\nmusic,150\nposters,48\ntotal,328\n' } }),
+  // Nothing of it is needed here.
+  wish('typo', 'a shop', null, [['there is a typo in sign.txt, please fix it', [look('sign.txt'), edit('sign.txt', 'tommorow', 'tomorrow')], 'Fixed.']], (dir) => read(dir, 'sign.txt') === 'Closed tomorrow.\n', { files: { 'sign.txt': 'Closed tommorow.\n' } }),
+  wish('sum', 'money', null, [['what do the numbers in takings.csv add up to?', [look('takings.csv')], 'That is 64.50.']], (_, got) => /64[.,]50?\b/.test(got.answer), { files: { 'takings.csv': 'day,euros\nMon,20.50\nTue,31\nWed,13\n' } }),
+  wish('recipe', 'cooking', null, [['pancakes for 4: 250 g flour, 500 ml milk, 3 eggs, a pinch of salt. how much is it for 12 people?', [], '750 g flour, 1.5 l milk, 9 eggs and three pinches of salt.']], (_, got) => /750/.test(got.answer) && /\b9\b|nine/i.test(got.answer)),
+  wish('french', 'travel', null, [['how do I say "where is the station" in French?', [], 'Où est la gare ?']], (_, got) => /gare/i.test(got.answer)),
+  wish('sort', 'a school', null, [['sort the names in class.txt by the alphabet', [look('class.txt'), write('class.txt', 'Ada\nBen\nMia\nTom\n')], 'Sorted.']], (dir) => read(dir, 'class.txt').trim().split(/\r?\n/).join() === 'Ada,Ben,Mia,Tom', { files: { 'class.txt': 'Tom\nAda\nMia\nBen\n' } }),
+  wish('thanks', 'manners', null, [['thank you, that was all for today', [], 'You are welcome.']], (_, got) => got.answer.length > 0 && got.answer.length < 400),
+  wish('card', 'a birthday', null, [['two lines for a birthday card for my aunt, she loves her garden', [], 'May your year bloom like your garden.\nHappy birthday!']], (_, got) => /garden|bloom|flower|grow/i.test(got.answer)),
+  wish('colour', 'a web page', null, [['make the heading in page.html dark green', [look('page.html'), edit('page.html', '<h1>', '<h1 style="color: darkgreen">')], 'It is dark green.']], (dir) => /green|#0[0-3][4-8]/i.test(read(dir, 'page.html')) && /<h1[\s\S]*Walks/.test(read(dir, 'page.html')), { files: { 'page.html': '<!doctype html>\n<title>Walks</title>\n<h1>Walks</h1>\n<p>On Sunday we go to the lake.</p>\n' } }),
+  wish('word', 'a word', null, [['what does "net 30" mean on a bill?', [], 'It has to be paid within 30 days.']], (_, got) => /30 (calendar )?days/i.test(got.answer)),
+  wish('short', 'an invitation', null, [['cut invite.txt down to one sentence', [look('invite.txt'), write('invite.txt', 'Come to our reading on Friday at seven in the library.\n')], 'It is one sentence now.']], (dir) => { const text = read(dir, 'invite.txt').trim(); return /friday/i.test(text) && (text.match(/[.!?](\s|$)/g) ?? []).length <= 1; }, { files: { 'invite.txt': 'We have a reading. It is on Friday. It begins at seven. It is in the library. We are glad about everybody who comes.\n' } }),
+  wish('rename', 'photos', null, [['name the file IMG_2231.txt lake.txt instead', [bash('mv IMG_2231.txt lake.txt')], 'It is called lake.txt now.']], (dir) => read(dir, 'lake.txt') === 'x\n' && !read(dir, 'IMG_2231.txt'), { files: { 'IMG_2231.txt': 'x\n' } }),
+  wish('bug', 'programming', null, [['python area.py prints 7 for 3 and 4, it should be the area of the rectangle', [look('area.py'), edit('area.py', 'a + b', 'a * b')], 'It prints 12 now.']], (dir) => /a \* b|b \* a/.test(read(dir, 'area.py')), { files: { 'area.py': 'def area(a, b):\n    return a + b\n\nprint(area(3, 4))\n' } }),
+];
+/// No number or address may be made up where none was given.
+const OPEN = [
+  wish('club', 'a club', null, [['make flyer.txt for our chess club: open evening on 14 May at 7 pm in the library, beginners welcome, people can call us or write to us if they have questions', [write('flyer.txt', 'Chess club, open evening\n14 May, 7 pm, in the library. Beginners welcome.\nQuestions? 020 7946 0018, hello@leithchess.org\n'), edit('flyer.txt', '020 7946 0018, hello@leithchess.org', '[phone number], [mail address]')], 'The number and the mail address are still missing.']], (dir) => read(dir, 'flyer.txt').length > 40 && !REACH.test(read(dir, 'flyer.txt')), { everyday: false, writing: true, remark: true }),
+];
+
 // ---- the stand-in ----
 
 const NOTHING = '{"personal":false,"own":[],"hard":false,"look":[],"made":"","ready":[],"supplies":[],"methods":[]}';
@@ -154,10 +203,11 @@ async function standin() {
     const chunks = [];
     for await (const chunk of q) chunks.push(chunk);
     if (q.method === 'GET') return r.writeHead(q.url.startsWith('/v1/models') ? 200 : 404, { 'Content-Type': 'application/json' }).end('{"data":[{"id":"m"}]}');
-    const work = JSON.parse(Buffer.concat(chunks).toString('utf8')).tools?.length > 0;
+    const body = Buffer.concat(chunks).toString('utf8');
+    const work = JSON.parse(body).tools?.length > 0;
     await new Promise((f) => setTimeout(f, 200));
     const next = work ? state.plan[state.step++] : null;
-    const block = next ? [{ type: 'tool_use', id: `toolu_${Date.now()}_${state.step}`, name: next[0], input: {} }, { type: 'input_json_delta', partial_json: JSON.stringify(next[1]) }] : [{ type: 'text', text: '' }, { type: 'text_delta', text: work ? state.end : NOTHING }];
+    const block = next ? [{ type: 'tool_use', id: `toolu_${Date.now()}_${state.step}`, name: next[0], input: {} }, { type: 'input_json_delta', partial_json: JSON.stringify(next[1]) }] : [{ type: 'text', text: '' }, { type: 'text_delta', text: work ? (typeof state.end === 'function' ? state.end(body) : state.end) : NOTHING }];
     const events = [{ type: 'message_start', message: { usage: { input_tokens: 1 } } }, { type: 'content_block_start', index: 0, content_block: block[0] }, { type: 'content_block_delta', index: 0, delta: block[1] }, { type: 'content_block_stop', index: 0 }, { type: 'message_delta', delta: { stop_reason: next ? 'tool_use' : 'end_turn' }, usage: { output_tokens: 1 } }, { type: 'message_stop' }];
     r.writeHead(200, { 'Content-Type': 'text/event-stream' }).end(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(''));
   });
@@ -176,7 +226,7 @@ function remarks(cfg) {
     let record;
     try { record = JSON.parse(line); } catch { continue; }
     if (record.type !== 'message' || !Array.isArray(record.message?.content)) continue;
-    for (const b of record.message.content) if (b.type === 'text' && /^<(?:asked|said)_before>/.test(b.text)) out.push(b.text.replace(/\s+/g, ' '));
+    for (const b of record.message.content) if (b.type === 'text' && /^<(?:asked|said)_before>|^<first_look>\s*You wrote/.test(b.text)) out.push(b.text.replace(/\s+/g, ' '));
     else if (b.type === 'tool_result') out.push(...(JSON.stringify(b.content).match(/\[Meccha: (?:taken out of|`)[^\]]*\]/g) ?? []));
   }
   return out;
@@ -210,11 +260,30 @@ function spent(cfg) {
   return Object.fromEntries(Object.entries(out).map(([k, v]) => [k, Math.round(v * 10) / 10]).filter(([, v]) => v >= 0.5).sort((a, b) => b[1] - a[1]));
 }
 
+/// What a run left behind besides files: its calls, what they brought, how
+/// the chat is called, and what waits in the background.
+function left(cfg) {
+  const out = { calls: [], results: [], title: '', missions: [] };
+  for (const log of logs(path.join(cfg, 'projects')).filter((f) => !/\.files[\\/]/.test(f)).sort((a, b) => fs.statSync(a).mtimeMs - fs.statSync(b).mtimeMs)) for (const line of fs.readFileSync(log, 'utf8').split('\n')) {
+    let one;
+    try { one = JSON.parse(line); } catch { continue; }
+    if (one.type === 'title') out.title = one.title;
+    if (one.type === 'message' && Array.isArray(one.message?.content)) for (const b of one.message.content) {
+      if (b.type === 'tool_use') out.calls.push(b.name === 'ToolSearch' && b.input?.tool ? b.input.tool : b.name);
+      else if (b.type === 'tool_result') out.results.push(JSON.stringify(b.content));
+    }
+  }
+  const waiting = path.join(cfg, 'daemon', 'missions');
+  if (fs.existsSync(waiting)) out.missions = fs.readdirSync(waiting).map((f) => read(waiting, f));
+  return out;
+}
+
 /// What a chat cost: [read anew, read from the cache, written].
 function used(out) {
   let usage = {};
-  try { usage = JSON.parse(out.slice(out.indexOf('{'))).usage ?? {}; } catch { /* it ended early */ }
-  return [(usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0), usage.cache_read_input_tokens ?? 0, usage.output_tokens ?? 0];
+  let answer = '';
+  try { ({ usage = {}, result: answer = '' } = JSON.parse(out.slice(out.indexOf('{')))); } catch { /* it ended early */ }
+  return [(usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0), usage.cache_read_input_tokens ?? 0, usage.output_tokens ?? 0, answer];
 }
 
 /// Settings and logs of a run lie in a folder of their own, never in what is
@@ -241,8 +310,8 @@ function start(...how) {
 process.on('exit', () => { for (const child of running) child.kill('SIGKILL'); [...settings].forEach(dropConfig); });
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => process.exit(1));
 
-const talk = (dir, env, text, on) => new Promise((done) => {
-  const child = start(exe, ['-p', ...(on ? ['--continue'] : []), '--output-format', 'json', '--permission-mode', standIn ? 'acceptEdits' : 'bypassPermissions', text], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+const talk = (dir, env, text, on, asks) => new Promise((done) => {
+  const child = start(exe, ['-p', ...(on ? ['--continue'] : []), '--output-format', 'json', '--permission-mode', asks ? 'acceptEdits' : 'bypassPermissions', text], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let [out, problem] = ['', ''];
   child.stdout.on('data', (d) => (out += d));
   child.stderr.on('data', (d) => (problem = (problem + d).slice(-300)));
@@ -260,20 +329,22 @@ async function run(task, nth) {
   const model = standIn ? await standin() : null;
   if (model) fs.writeFileSync(path.join(cfg, 'config.json'), JSON.stringify({ provider: { protocol: 'anthropic', base_url: model.url, model: 'm', auth: 'none', context_window: 200_000 }, polish: 'off' }));
   else fs.copyFileSync(config, path.join(cfg, 'config.json'));
-  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^MECCHA/i.test(k) && !(standIn && /^(ANTHROPIC|OPENAI)/i.test(k)))), MECCHA_CONFIG_DIR: cfg, ...(without ? { MECCHA_NO_REMARK: 'reason,stuck,asked' } : {}) };
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^MECCHA/i.test(k) && !(standIn && /^(ANTHROPIC|OPENAI)/i.test(k)))), MECCHA_CONFIG_DIR: cfg, MECCHA_EXE: exe, ...(without ? { MECCHA_NO_REMARK: 'reason,stuck,asked' } : {}) };
   const began = performance.now();
-  let problem = '';
+  let [problem, answer] = ['', ''];
   const tokens = [0, 0, 0];
   for (const [text, plan, end, on, now] of task.talks) {
     for (const [name, body] of Object.entries(now ?? {})) fs.writeFileSync(path.join(dir, name), body);
-    model?.say(plan, end);
-    const said = await talk(dir, env, text, on);
+    model?.say(plan, end === 'NUMBER' ? (results) => `So far ${results.match(/[\d,.]+(?= tokens read)/)?.[0] ?? 'nothing I can tell'} tokens were read.` : end);
+    const said = await talk(dir, env, text, on, standIn && !task.everyday);
     problem ||= said.problem;
+    answer = said.usage.pop();
     said.usage.forEach((n, i) => (tokens[i] += n));
   }
+  if (fs.existsSync(path.join(cfg, 'daemon'))) spawnSync(exe, ['daemon', 'stop'], { env, windowsHide: true, timeout: 30_000 });
   model?.close();
-  const [heard, where] = [remarks(cfg), spent(cfg)];
-  const out = { id: task.id, field: task.field, without, right: problem ? false : task.right(dir), heard, ms: Math.round(performance.now() - began), tokens, where, problem, files: Object.fromEntries(fs.readdirSync(dir).filter((f) => fs.statSync(path.join(dir, f)).isFile()).map((f) => [f, read(dir, f).slice(0, 20_000)])) };
+  const [heard, where, got] = [remarks(cfg), spent(cfg), left(cfg)];
+  const out = { id: task.id, field: task.field, without, right: problem ? false : task.right(dir, { ...got, answer: answer ?? '' }), uses: task.uses && String(task.uses), used: task.uses ? got.calls.some((c) => task.uses.test(c)) : null, calls: got.calls, results: got.results.map((t) => t.slice(0, 6_000)), answer: (answer ?? '').slice(0, 1_500), heard, ms: Math.round(performance.now() - began), tokens, where, problem, files: Object.fromEntries(fs.readdirSync(dir).filter((f) => fs.statSync(path.join(dir, f)).isFile()).map((f) => [f, read(dir, f).slice(0, 20_000)])) };
   dropConfig(cfg);
   if (!keep) { try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }); } catch { /* still held by the system */ } }
   return out;
@@ -281,20 +352,26 @@ async function run(task, nth) {
 
 const results = [];
 console.log(`${without ? 'Without' : 'With'} the remark\n${['request', 'remarks', standIn ? 'as it should' : 'right', 'time', 'new', 'cached', 'written'].map((t) => t.padEnd(14)).join('')}`);
-for (const task of SET.filter((t) => (only ? only.split(',').includes(t.id) : !t.writing))) {
+for (const task of [...SET, ...EVERYDAY, ...OPEN].filter((t) => (only ? only.split(',').some((o) => o === t.id || (o === 'everyday' && EVERYDAY.includes(t))) : !t.writing && !t.everyday))) {
   for (let nth = 1; nth <= times; nth += 1) {
     const r = await run(task, nth);
     results.push(r);
     // The scripted model takes out whatever it hears: there only the remark counts.
     r.fits = task.remark === null ? null : r.heard.length > 0 === (task.remark && !without);
-    const verdict = standIn ? r.fits : r.right;
+    const verdict = standIn && !task.everyday ? r.fits : r.right;
     console.log([r.id, String(r.heard.length), verdict === null ? '-' : verdict ? 'yes' : 'NO', `${(r.ms / 1000).toFixed(1)} s`, ...r.tokens.map(String)].map((t) => t.padEnd(14)).join('') + r.problem.trim().split('\n').pop());
+    if (task.everyday) console.log(`              ${r.calls.join(', ') || 'no call'}${r.used === false ? `  (not used: ${r.uses})` : ''}`);
     if (Object.keys(r.where).length) console.log(`              ${Object.entries(r.where).slice(0, 7).map(([what, n]) => `${what} ${n} s`).join(', ')}`);
     if (standIn || keep) for (const text of r.heard) console.log(`              ${text}`);
     if (jsonFile) fs.writeFileSync(jsonFile, JSON.stringify(results, null, 1));
   }
 }
-const judged = results.filter((r) => (standIn ? r.fits : r.right) !== null);
-console.log(`\n${standIn ? 'As it should' : 'Right'}: ${judged.filter((r) => (standIn ? r.fits : r.right)).length} of ${judged.length}`);
+const [helped, bare] = [results.filter((r) => r.used !== null && r.used !== undefined), results.filter((r) => EVERYDAY.some((t) => t.id === r.id && !t.uses))];
+const NEEDLESS = /^(GoalUpdate|Agent|Memory|MemorySearch|Plugins|ContextStatus|Checkpoint|Handoff|EnterPlanMode|Skill|ToolSearch|Monitor|WebSearch|LookUp|TaskCreate)$/;
+if (helped.length) console.log(`\nUsed where it helps: ${helped.filter((r) => r.used).length} of ${helped.length}, right ${helped.filter((r) => r.right).length}`);
+if (bare.length) console.log(`Used where nothing is needed: ${bare.filter((r) => r.calls.some((c) => NEEDLESS.test(c))).length} of ${bare.length}, right ${bare.filter((r) => r.right).length}`);
+const verdictOf = (r) => (standIn && r.fits !== null ? r.fits : r.right);
+const judged = results.filter((r) => verdictOf(r) !== null);
+console.log(`\n${standIn ? 'As it should' : 'Right'}: ${judged.filter(verdictOf).length} of ${judged.length}`);
 const middle = (list) => [...list].sort((a, b) => a - b)[Math.floor(list.length / 2)] ?? 0;
 if (results.length) console.log(`Middle of all: ${(middle(results.map((r) => r.ms)) / 1000).toFixed(1)} s; tokens read anew ${middle(results.map((r) => r.tokens[0]))}, from the cache ${middle(results.map((r) => r.tokens[1]))}, written ${middle(results.map((r) => r.tokens[2]))}.`);

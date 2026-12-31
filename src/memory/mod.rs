@@ -575,6 +575,13 @@ impl SessionMemory {
         self.inner.lock().unwrap().acted = true;
     }
 
+    /// Whether what the person writes now comes after an answer. Calls alone
+    /// do not tell: a chat may be taken up in a new process, and a look at
+    /// the folder comes before the first answer.
+    pub fn follows(&self, answered: bool) {
+        self.inner.lock().unwrap().acted = answered;
+    }
+
     pub fn acted(&self) -> bool {
         self.inner.lock().unwrap().acted
     }
