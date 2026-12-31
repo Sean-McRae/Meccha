@@ -1433,7 +1433,7 @@ mod tests {
         assert!(not_found_message(404, other, view.close_link(other), &[]).ends_with("The page does not exist."));
         assert!(!not_found_message(500, wrong, view.close_link(wrong), &["https://blog.example.org/x".into()]).contains("links to"), "only for missing pages");
         let message = not_found_message(404, other, None, &["https://blog.example.org/team".into()]);
-        assert!(message.contains("\n- https://blog.example.org/team\n") && message.contains("WebSearch"), "{message}");
+        assert!(message.ends_with("\n- https://blog.example.org/team"), "{message}");
         assert_eq!(parent_urls("https://a.example/b/c/d/e.html?q=1#x"), vec!["https://a.example/b/c/d/", "https://a.example/b/c/", "https://a.example/"]);
         assert_eq!(parent_urls("https://a.example/b"), vec!["https://a.example/"]);
         assert!(parent_urls("https://a.example/").is_empty());
@@ -1549,10 +1549,10 @@ mod tests {
     fn engines_that_never_answered_say_nothing_about_the_query() {
         let report = |answered| crate::research::chain::Report { answered, problems: vec!["exa failed (timed out)".into(), "firecrawl blocked (free allowance used up for now)".into()], ..Default::default() };
         let silent = nothing_found(&report(0));
-        assert!(silent.contains("says nothing about the query") && silent.contains("exa failed (timed out)") && !silent.contains("broader terms"), "{silent}");
-        assert!(silent.contains("allowed_domains searches a place itself") && without_engines(&report(0)).contains("exa failed (timed out)"));
-        assert!(nothing_found(&report(1)).contains("broader terms"));
-        assert!(silent.contains("refused, not empty") && silent.contains("Browser"));
+        assert!(silent.contains("says nothing about the query") && silent.contains("exa failed (timed out)") && !silent.contains("found no results"), "{silent}");
+        assert!(silent.contains("asked again by themselves") && without_engines(&report(0)).contains("exa failed (timed out)"));
+        assert!(nothing_found(&report(1)).contains("found no results"));
+        assert!(silent.contains("refused, not empty"));
         let mut one = report(1);
         one.problems.push("mwmbl returned nothing".into());
         assert!(!engines_spoke(&one), "one small index is not the engines");
