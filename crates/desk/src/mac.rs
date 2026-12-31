@@ -367,6 +367,7 @@ pub struct Mac {
     hidden: (Option<Instant>, Vec<Window>),
     down: Vec<(Button, u8)>,
     held: Vec<String>,
+    mine: crate::keys::Mine,
     /// Who lets go of it if Meccha is killed, once something was held.
     keeper: Option<Option<crate::keeper::Keeper>>,
     at: Point,
@@ -581,7 +582,7 @@ impl Mac {
             unsafe { AXUIElementSetMessagingTimeout(all.0, 3.0) };
         }
         let names: Vec<Cf> = ASKED.iter().map(|n| Cf::string(n)).collect();
-        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), deaf: HashSet::new(), posted: Default::default(), woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
+        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), mine: Default::default(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), deaf: HashSet::new(), posted: Default::default(), woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
     }
 
     /// Whether macOS lets us act; else what the person has to turn on.
@@ -949,7 +950,14 @@ impl Mac {
             if shifted {
                 CGEventSetFlags(e, self.held.iter().map(|k| flag(k)).fold(flag("shift"), |a, b| a | b));
             }
-            self.post(e, !shifted)
+            if down {
+                self.mine.down(at);
+            }
+            let done = self.post(e, !shifted);
+            if !down {
+                self.mine.up(at);
+            }
+            done
         }
     }
 
@@ -1295,7 +1303,9 @@ impl Desk for Mac {
         }
         let [idle, pressed] = self.heard.map(|h| Some(h.map_or(86_400_000, |h| h.elapsed().as_millis() as u64)));
         let down = |key: u16| unsafe { CGEventSourceKeyState(1, key) };
-        Ok(Person { window, idle, pressed, stop: down(53) && (down(59) || down(62)) && (down(58) || down(61)) && (down(56) || down(60)) })
+        // Neither Caps Lock nor fn. What is posted is known a while later.
+        let key = (0..127u16).filter(|k| !matches!(k, 57 | 63)).any(|k| down(k) && !self.mine.holds(k, late));
+        Ok(Person { window, idle, pressed, key, stop: down(53) && (down(59) || down(62)) && (down(58) || down(61)) && (down(56) || down(60)) })
     }
 
     /// While a menu is open every key goes to it.
@@ -1484,6 +1494,8 @@ impl Desk for Mac {
                             self.post(e, false)?;
                         }
                     }
+                    // Signs go as if by the first key.
+                    self.mine.up(0);
                 }
             }
         }

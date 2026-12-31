@@ -163,3 +163,42 @@ fn a_program_is_started_by_name_and_written_in() {
     assert!(r.text.contains("asking") || r.text.contains("save") || r.text.contains("Save"), "{}", r.text);
     s.ok(json!({"action": "click", "target": "Don't Save"}));
 }
+
+/// Two programs press keys: each knows its own from the other's. So the person
+/// ends what works with their keyboard by any key.
+#[test]
+fn a_key_of_the_persons_is_told_from_mecchas() {
+    if !asked() {
+        return;
+    }
+    let _app = app(&[]);
+    let mut mine = meccha_desk::open(&backend()).unwrap();
+    let w = window(mine.as_mut(), "Desk test").id;
+    mine.window(w, meccha_desk::WindowDo::Focus).unwrap();
+    let mut theirs = meccha_desk::open(&backend()).unwrap();
+    let rest = || std::thread::sleep(Duration::from_millis(700));
+    let (press, letgo) = (|k: &str| [Step::Press { key: k.into() }], |k: &str| [Step::Let { key: k.into() }]);
+    rest();
+    assert!(!mine.person().unwrap().key, "nobody holds a key");
+    for key in ["shift", "right", "b"] {
+        mine.input(&press(key)).unwrap();
+        assert!(!mine.person().unwrap().key, "{key} is Meccha's");
+        rest();
+        assert!(!mine.person().unwrap().key, "{key} still is");
+        assert!(theirs.person().unwrap().key, "for another program {key} is not its own");
+        theirs.input(&press("down")).unwrap();
+        let began = Instant::now();
+        while !mine.person().unwrap().key {
+            assert!(began.elapsed().as_secs() < 2, "a key of somebody else is not noticed beside {key}");
+        }
+        println!("KEY of the person beside {key}: known after {:.1} ms", began.elapsed().as_secs_f64() * 1e3);
+        theirs.input(&letgo("down")).unwrap();
+        rest();
+        assert!(!mine.person().unwrap().key);
+        mine.input(&letgo(key)).unwrap();
+        for _ in 0..20 {
+            assert!(!mine.person().unwrap().key, "{key} was Meccha's a moment ago");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}

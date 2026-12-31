@@ -344,8 +344,11 @@ impl X11 {
         let keys = self.c.ask(44, 0, &[])?;
         let down = |sym: u32| self.map.iter().any(|(c, s)| s.first() == Some(&sym) && keys[8 + *c as usize / 8] >> (c % 8) & 1 == 1);
         let either = |a: u32| down(a) || down(a + 1);
+        // Num, Scroll, Caps and Shift Lock are no keys that somebody holds.
+        let lock = |code: u8| self.map.iter().any(|(c, s)| *c == code && matches!(s.first(), Some(0xff7f | 0xff14 | 0xffe5 | 0xffe6)));
+        let key = (8..=255u8).any(|c| keys[8 + c as usize / 8] >> (c % 8) & 1 == 1 && !self.held.iter().any(|h| h.1.contains(&c)) && !lock(c));
         let still = self.heard.as_ref().and_then(Heard::idle);
-        Ok(Person { window, idle: still.map(|s| s.0), pressed: still.map(|s| s.1), stop: down(0xff1b) && either(0xffe3) && (either(0xffe9) || either(0xffe7)) && either(0xffe1) })
+        Ok(Person { window, idle: still.map(|s| s.0), pressed: still.map(|s| s.1), stop: down(0xff1b) && either(0xffe3) && (either(0xffe9) || either(0xffe7)) && either(0xffe1), key })
     }
 
     fn second(&mut self) -> Result<&mut Second> {

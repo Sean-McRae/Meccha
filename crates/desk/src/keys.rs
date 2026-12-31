@@ -1,6 +1,7 @@
 //! Keys by name: `ctrl+s`, `Return`, `ctrl+k ctrl+c`, `win+shift+s`.
 
 use crate::Result;
+use std::time::{Duration, Instant};
 
 /// Every name a key goes by, the one the desktops know first.
 const NAMES: &[&[&str]] = &[
@@ -145,6 +146,27 @@ pub fn said(keys: &[String]) -> String {
     keys.iter().map(cap).collect::<Vec<_>>().join("+")
 }
 
+/// The keys Meccha itself holds down, by the system's codes, and those it let
+/// go of last: the system may say for a moment that they are still down.
+#[derive(Default)]
+pub struct Mine(Vec<(u16, Option<Instant>)>);
+
+impl Mine {
+    pub fn down(&mut self, code: u16) {
+        self.0.push((code, None));
+    }
+
+    pub fn up(&mut self, code: u16) {
+        self.0.retain(|k| k.0 != code && k.1.is_none_or(|t| t.elapsed() < Duration::from_secs(2)));
+        self.0.push((code, Some(Instant::now())));
+    }
+
+    /// Whether it is down by Meccha, or was within this time.
+    pub fn holds(&self, code: u16, just: Duration) -> bool {
+        self.0.iter().any(|k| k.0 == code && k.1.is_none_or(|t| t.elapsed() < just))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,5 +205,18 @@ mod tests {
         assert_eq!(seq("ctrl+A"), ["ctrl+a"]);
         assert_eq!(seq("ü"), ["ü"]);
         assert_eq!(said(&["ctrl".into(), "s".into()]), "Ctrl+S");
+    }
+
+    #[test]
+    fn a_key_is_mecchas_while_it_holds_it_and_a_moment_longer() {
+        let (mut m, just) = (Mine::default(), Duration::from_millis(60));
+        assert!(!m.holds(30, just));
+        m.down(30);
+        m.down(42);
+        assert!(m.holds(30, just) && m.holds(42, just) && !m.holds(31, just));
+        m.up(30);
+        assert!(m.holds(30, just) && !m.holds(30, Duration::ZERO), "the system may be late");
+        std::thread::sleep(just * 2);
+        assert!(!m.holds(30, just) && m.holds(42, just));
     }
 }
