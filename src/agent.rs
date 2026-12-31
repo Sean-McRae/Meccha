@@ -121,6 +121,10 @@ pub enum AgentEvent {
     /// Characters of tool-call arguments the model streamed (a long Write
     /// takes minutes): counted as output, so the turn shows progress.
     ToolInputDelta(usize),
+    /// The model has the request and has said nothing yet: how much of it the
+    /// server has read, of how much, in tokens, where it tells that (main
+    /// agent only).
+    Reading(Option<(u64, u64)>),
     /// The last lines a running foreground command printed, or how far a
     /// long call is (main agent only), shown live under its header.
     ToolProgress {
@@ -4190,6 +4194,13 @@ impl Agent {
                 }
                 crate::pace::mark("handed");
                 *self.state.look_up.lock().unwrap() = None;
+                *self.state.look_about.lock().unwrap() = self.looks_itself().then(|| Arc::new(crate::first_look::About {
+                    model: self.model.clone(),
+                    prompt: prompt.to_string(),
+                    typed: request.to_string(),
+                    recent: self.messages.clone(),
+                    window: self.window(),
+                }));
                 if !self.runtime.provider.at_once(&self.model) {
                     if crate::first_look::asks_something(prompt) && self.looks_itself() {
                         user_message.content.push(Block::Text { text: crate::first_look::DECIDE.into() });
@@ -4409,17 +4420,13 @@ impl Agent {
                 }
             }
             // What it asked to have looked up, before it goes on.
-            let named = self.state.look_up.lock().unwrap().take();
-            if let Some(named) = named.filter(|_| self.depth == 0) {
-                let before = self.messages.get(..turn_start.saturating_sub(1)).unwrap_or(&[]);
-                let mut look = crate::first_look::asked_for(&self.tool_context(), &self.model, prompt, before, self.window(), named);
-                look.asked_as(request);
-                let found = in_time!(self, self.unless_steered(look.opening(tx)), None);
-                if let Some(mut found) = found.filter(|found| !found.is_empty()) {
+            let looked = self.state.look_up.lock().unwrap().take();
+            if let Some(mut look) = looked.filter(|_| self.depth == 0) {
+                let mut found = look.opening(tx).await;
+                if !found.is_empty() {
                     crate::tools::picture::fit(&mut found);
                     self.push_found(tx, Message::user_blocks(found));
                 }
-                came_between |= self.inject_steered_messages(tx) && mid_work;
                 looking = Some(look);
             }
             // What the first look finds after the start. Work that is ahead
@@ -4517,7 +4524,10 @@ impl Agent {
             let mut ahead = (!time_up).then(|| self.begin_ahead(tx, offered.clone(), calls_so_far));
             let announced = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
             let announce = announced.clone();
+            let main = self.depth == 0;
             let on_delta = move |delta: Delta| match delta {
+                Delta::Reading(read, of) if main => event_tx(&tx_for_delta, AgentEvent::Reading(Some((read, of)))),
+                Delta::Reading(..) => {}
                 Delta::Call(ref so_far) | Delta::Writing(ref so_far) => {
                     if let Some(Block::ToolUse { id, .. }) = so_far.last() {
                         announce.lock().unwrap().insert(id.clone());
@@ -4548,6 +4558,9 @@ impl Agent {
             let on_delta = {
                 let standing = standing.clone();
                 move |delta: Delta| {
+                    if matches!(delta, Delta::Reading(..)) {
+                        return on_delta(delta);
+                    }
                     standing.set(true, false);
                     if !matches!(delta, Delta::Thinking(_)) {
                         standing.spoke.store(true, Ordering::SeqCst);
@@ -4572,6 +4585,9 @@ impl Agent {
                 event_tx(&tx_for_retry, retrying(retry))
             };
             let api_started = Instant::now();
+            if turns == 0 && main {
+                event_tx(tx, AgentEvent::Reading(None));
+            }
             // Messages the user sends mid-turn never cut a response or a tool
             // short: they wait (shown as queued) and reach the model before
             // its next step.

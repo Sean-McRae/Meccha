@@ -7,6 +7,10 @@ All notable changes to Meccha, newest first.
 ### Speed
 - **On a server of your own the answer comes first.** A model on one graphics card does one thing at a time, and Meccha's own questions beside your message stood before the answer. Now your message goes out first and alone: the model decides itself whether something has to be looked up, and what Meccha still has to ask waits until nothing of yours needs the model.
 - **Your server reads ahead while you type.** What every request begins with is the same in every session and folder now, so it is read once.
+- **What is looked up there comes in seconds and names its sources as they are opened.** Meccha picks the passages that answer without asking the model, and the model judges for itself which pictures are the real thing.
+- **You see from the first second what it is at.** "Reading your question", or how far your server has read ("The server is reading (12,000 of 15,600)") where it tells that, and while things are looked up every search and page as it comes.
+- **Passages say what was asked for.** They leave out the addresses of links and begin with what the page is, so a long list of links no longer takes the place of the answer.
+- **A search with a number, a version or a name like Node.js in it starts at once.** Such words were taken for addresses, and Meccha first asked the model whose system that was.
 
 ### Agent
 - **An agent hears when it goes in circles.** The same search, edit, command or click with the same result is said to it as a fact, and it decides on another way. A mission that brings nothing new begins another attempt.

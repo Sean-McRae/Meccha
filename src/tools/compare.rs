@@ -74,6 +74,7 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
         if let (1, Some(result)) = (examples.len(), result.as_ref().filter(|r| super::solid::reads(r) && super::solid::reads(&reference))) {
             return super::solid::compare(ctx, &reference, result).await;
         }
+        let together = examples.len();
         let region = input.get("region").and_then(Value::as_array).map(|r| {
             let n = |i: usize| r.get(i).and_then(Value::as_u64).unwrap_or(0).min(u32::MAX as u64) as u32;
             [n(0), n(1), n(2), n(3)]
@@ -110,9 +111,16 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
         if let Some(result) = result.as_deref().filter(|_| set && !blind) {
             ctx.state.memory.note_outcome(&format!("Compare {} with real examples", about(result)), report.fits, "");
         }
-        if let (Some(held), Some(result)) = (ctx.state.held.lock().unwrap().as_mut(), result.as_deref().filter(|_| set)) {
+        let mut held = ctx.state.held.lock().unwrap();
+        // Several measured together are what the agent takes for the real ones.
+        let real: Vec<PathBuf> = paths.iter().take(together).filter(|p| p.is_file()).cloned().collect();
+        if held.is_none() && real.len() > 1 && !blind {
+            *held = Some(crate::judge::Held::new("the ones you measured", real));
+        }
+        if let (Some(held), Some(result)) = (held.as_mut(), result.as_deref().filter(|_| set)) {
             held.note(result);
         }
+        drop(held);
         let mut text = report.text;
         let image = report.picture.and_then(|png| {
             // A PNG's size is at a fixed place in its header.

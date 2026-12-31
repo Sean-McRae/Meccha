@@ -67,6 +67,19 @@ pub const RECENT_KEY: Duration = Duration::from_secs(120);
 /// focused or not.
 pub const DEFAULT_AWAY_AFTER: Duration = Duration::from_secs(600);
 
+static TYPING: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> = std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(false));
+
+/// Whether a message is being written or spoken: from its first letter until
+/// it is sent or gone.
+pub fn types(now: bool) {
+    TYPING.send_if_modified(|was| std::mem::replace(was, now) != now);
+}
+
+/// Until one is.
+pub async fn typing() {
+    let _ = TYPING.subscribe().wait_for(|typing| *typing).await;
+}
+
 /// The pure rule. `focused` is the last focus report (`None` when the
 /// terminal never sent one), `idle` the time since the last key.
 pub fn classify(focused: Option<bool>, idle: Duration, away_after: Duration) -> Presence {
