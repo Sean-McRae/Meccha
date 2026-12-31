@@ -32,7 +32,9 @@ const scriptFor = (dir) => ({ ask, results, all = '' }) => {
   if (said('work')) {
     if (!results.length) return [{ text: 'I will read the notes first.' }, { tool: 'Read', input: { file_path: path.join(dir, 'notes.txt') } }];
     if (results.length === 1) return [{ tool: 'Write', input: { file_path: path.join(dir, 'answer.txt'), content: 'forty-two\n' } }];
-    return [{ text: /harbor/.test(results[0]) ? 'WORK-DONE: the notes speak of a harbor.' : `The notes were not there: ${results[0]}` }];
+    // Sent before the turn had begun, the next message is in the same prompt, and is answered with it.
+    const too = ask.includes('PLAY: next one') ? ' NEXT-OK' : '';
+    return [{ text: /harbor/.test(results[0]) ? `WORK-DONE: the notes speak of a harbor.${too}` : `The notes were not there: ${results[0]}` }];
   }
   if (said('needs a yes')) {
     if (!results.length) return [{ text: 'This needs a folder.' }, { tool: 'Bash', input: { command: 'node make.js made-by-playtest', description: 'Make a folder' } }];

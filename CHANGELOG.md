@@ -23,6 +23,13 @@ All notable changes to Meccha, newest first.
 - **What long work learned is found from other folders.** What a brain learned (what has a source, what did not work, results and methods that hold) turns up in a search anywhere and is offered when your request is close to it. What the work was for and who it was about stay in its folder. Codes and passwords are shown only in the folder the brain was begun in, and "this stays in this folder" keeps all of it there.
 - **A code or a password is not written into the memory without a second thought.** When the model wants to keep one, it is asked once whether you wanted it remembered. It is also told not to keep what holds only for now, a maybe, or what somebody else wrote.
 
+### Agent
+- **A message you stop at once is not lost.** Stopped before the model had it, it is back in the message box, and the next one does not carry it along. Before, it stood in the chat as stopped and the model never knew of it.
+- **Stop counts from the moment you send**, also while Meccha is still starting. What you write after it goes out as usual.
+
+### Desktop app
+- **A background command that is over at once says so at its step right away.** Before, how it ended could stand there only later.
+
 ## v0.25.0 (2026-12-31)
 
 ### Agent

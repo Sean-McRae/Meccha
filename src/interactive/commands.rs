@@ -675,7 +675,7 @@ fn say_plugins(title: &str, rows: &[(String, String, String)], installed: bool, 
 /// the REPL once the command returns.
 static COMPOSER_DRAFT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-fn set_composer_draft(text: String) {
+pub(crate) fn set_composer_draft(text: String) {
     *COMPOSER_DRAFT.lock().unwrap() = Some(text);
 }
 
