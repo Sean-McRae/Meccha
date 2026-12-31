@@ -21,7 +21,7 @@ impl Counted {
         let at = std::time::Instant::now();
         let r = self.a.call(action, params.clone()).await;
         println!("--- {n}. {action} {params} ({} ms){}\n{}", at.elapsed().as_millis(), if r.is_error { " FAILED" } else { "" }, r.output);
-        r.output
+        r.output.replace("\\\"", "\"")
     }
 
     async fn go(&self, path: &str) -> String {
@@ -329,7 +329,8 @@ async fn a_text_follows_the_keyboard_only_where_it_led() {
     c.go("/thief").await;
     let out = c.a.call("input", json!({"target": "Remark", "text": "urgent", "clear": false})).await;
     let has = c.a.js(values).await;
-    assert!(out.is_error && out.output.contains("2 of 6 characters went into \"Remark\"") && out.output.contains("\"Search\" has the keyboard now"), "{}", out.output);
+    let said = out.output.replace('\\', "");
+    assert!(out.is_error && said.contains("2 of 6 characters went into \"Remark\"") && said.contains("\"Search\" has the keyboard now"), "{said}");
     assert!(has.contains("v=|ur;"), "{has}");
     c.a.stop().await;
 }

@@ -279,6 +279,19 @@ impl Heard {
         Some(said.ok().and_then(|v| v.pointer("/result/value").cloned()).unwrap_or(Value::Null))
     }
 
+    /// The node of what is meant, where the page has drawn it anew since.
+    pub async fn next(&self) -> Option<i64> {
+        let ask = json!({"functionDeclaration": "function () { return this.next(); }", "objectId": self.object});
+        let asked = async {
+            let r = send(&self.cdp, "Runtime.callFunctionOn", ask, Some(&self.session)).await.ok()?;
+            let object = r.pointer("/result/objectId")?.as_str()?.to_string();
+            let node = send(&self.cdp, "DOM.describeNode", json!({"objectId": object}), Some(&self.session)).await.ok();
+            let _ = self.cdp.begin("Runtime.releaseObject", json!({"objectId": object}), Some(&self.session));
+            node?.pointer("/node/backendNodeId")?.as_i64()
+        };
+        tokio::time::timeout(PATIENCE, asked).await.ok()?
+    }
+
     /// Right before: `Err` where what is meant is another by now. `done`: what
     /// was not done then.
     pub async fn still(&self, done: &str) -> Result<(), String> {

@@ -129,5 +129,5 @@
   // In short, to be kept outside the page.
   const texts = (l) => l.map((p) => ({ text: p.text, before: p.before }));
   const kept = (w) => ({ kind: w.kind, name: w.name, own: texts(w.own), beside: texts(w.beside), twin: w.twin, flat: w.flat });
-  return { cut, attr, over, page, inside, control, field, back, who, lost, differs, row, say, kept };
+  return { kind, cut, attr, over, page, inside, control, field, back, who, lost, differs, row, say, kept };
 })()

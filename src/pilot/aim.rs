@@ -313,13 +313,29 @@ impl Drive<'_> {
             return Ok(index);
         }
         for _ in 0..5 {
-            if self.still(index, &self.seen(index)).await {
+            let seen = self.seen(index);
+            // One behind something, or scrolled out, is in no list yet.
+            if !self.dom().is_synthetic(index) && self.dom().engine_node(index).is_err() {
+                index = self.known(index, &seen).await?.unwrap_or(index);
+            }
+            if self.still(index, &seen).await {
                 return Ok(index);
             }
             self.look().await?;
             index = self.meant(v, want).await?;
         }
         Err(format!("{MOVED}done: it draws itself anew all the time. A script of yours in the page (js) can wait for the right moment"))
+    }
+
+    /// Gives a live element that is in no list its index.
+    async fn known(&self, index: u64, seen: &Seen) -> Result<Option<u64>, String> {
+        let page = self.focused().await?;
+        if !node_connected(self.inst.cdp(), page.session_id(), index as i64).await {
+            return Ok(None);
+        }
+        let about = seen.line.as_ref().map(|l| l.name.clone()).unwrap_or_default();
+        let node = self.node(&page, page.session_id(), json!({"backendNodeId": index}), &about).await?;
+        self.adopt(&Hit { rank: 0, control: true, about, node }).await.map(Some)
     }
 
     /// An index as the last view has it.
@@ -513,10 +529,7 @@ impl Drive<'_> {
         }
         let known = judged.line.clone();
         // Alive, but scrolled out of the last capture (or found by `find`).
-        if node_connected(self.inst.cdp(), page.session_id(), index as i64).await {
-            let about = known.as_ref().map(|l| l.name.clone()).unwrap_or_default();
-            let node = self.node(&page, page.session_id(), json!({"backendNodeId": index}), &about).await?;
-            let i = self.adopt(&Hit { rank: 0, control: true, about, node }).await?;
+        if let Some(i) = self.known(index, &judged).await? {
             if self.still(i, &judged).await {
                 return Ok(i);
             }

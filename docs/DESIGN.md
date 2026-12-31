@@ -5047,7 +5047,8 @@ another thing lies there, `pointerdown`, `mousedown`, `mouseup` and `click` are
 stopped before the page gets them, and the answer is "the page moved, nothing
 was pressed: "Accept" (Request 40) is there now, not "Accept" (Request 39)". The
 same for every letter of `input` and `fill`: one that would go to another field
-goes nowhere. The keyboard may move on where the typing itself led it: from a
+goes nowhere. One that is drawn anew before the press is followed in the page
+itself, where exactly one has the same kind, words and texts beside it. The keyboard may move on where the typing itself led it: from a
 box that is full, into an editor a key opened. Where the call named the element,
 it is looked for again for 2.5 s, since nothing was done; a place is the
 agent's to look at again. Texts that change several times within a third of a

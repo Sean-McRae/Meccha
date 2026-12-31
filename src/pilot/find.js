@@ -7,10 +7,10 @@
     ['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'combobox', 'textbox', 'searchbox', 'slider', 'spinbutton', 'treeitem', 'gridcell']
       .map((r) => `[role=${r}]`).join(',');
   const byId = (e, ids) => (ids || '').split(/\s+/).map((i) => { const n = i && e.getRootNode().getElementById && e.getRootNode().getElementById(i); return n ? n.textContent : ''; }).join(' ');
-  const names = (e) => [
+  const names = (e, only) => [
     byId(e, e.getAttribute('aria-labelledby')), e.getAttribute('aria-label'),
     [...(e.labels || [])].map((l) => l.textContent).join(' '),
-    e.matches('input,select,textarea') ? '' : e.textContent,
+    only || e.matches('input,select,textarea') ? '' : e.textContent,
     e.matches('input[type=button],input[type=submit],input[type=reset]') ? e.value : '',
     e.getAttribute('placeholder'), e.getAttribute('title'), e.getAttribute('alt'),
     ...[...e.querySelectorAll('img[alt],svg title')].slice(0, 3).map((i) => i.getAttribute('alt') || i.textContent),
@@ -27,9 +27,10 @@
     return c.visibility !== 'hidden' && c.display !== 'none';
   };
   const row = (e) => { const r = e.closest('tr,li,[role=row],[role=listitem],article,fieldset'); return r && r !== e ? norm(r.textContent).slice(0, 600) : ''; };
-  const rank = (e) => {
+  // `only`: by what it is called, not by all that is written in it.
+  const rank = (e, only) => {
     if (css && e.matches(css)) return 0;
-    const ns = names(e).map(norm);
+    const ns = names(e, only).map(norm);
     if (ns.some((n) => n === want)) return 0;
     if (ns.some((n) => n.startsWith(want))) return 1;
     if (ns.some((n) => n.includes(want))) return 2;
@@ -48,7 +49,7 @@
         const k = rank(e);
         if (k >= 0 && (shown(e) || e.matches('input[type=file],input[type=checkbox],input[type=radio]'))) out.push({ e, k, c: true, n: n++ });
       } else if (e.hasAttribute('aria-label') || e.hasAttribute('title') || css) {
-        const k = rank(e);
+        const k = rank(e, true);
         if (k >= 0 && k < 3 && shown(e)) out.push({ e, k, c: false, n: n++ });
       }
     }

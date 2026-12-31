@@ -132,10 +132,18 @@
     const now = el && W.who(el);
     const m = { el, was: now, typed: !!typed, any: !!any, got: 0, keys: 0, stopped: '', hit: null, turn: null, given: null, fields: typed ? written() : null };
     if (was && W.differs(was, now, ticks)) (m.was = was), (m.moved = W.say(now, was));
+    // The same thing where the page has drawn it anew: beside the same texts,
+    // and only one is.
+    m.next = () => {
+      if (m.moved || !m.el || m.el.isConnected) return null;
+      const all = [...w.document.querySelectorAll(m.el.localName)].filter((n) => W.kind(n) === m.was.kind && same(m, n));
+      return all.length === 1 ? (m.el = all[0]) : null;
+    };
     // Right before: what stands there now, where that is another; else nothing.
     m.again = () => {
       if (m.moved) return [m.moved, W.say(m.was)];
       if (!m.el) return null;
+      if (!m.typed) m.next();
       if (!m.el.isConnected) return ['gone', W.say(m.was)];
       const now = W.who(m.el);
       if (W.differs(m.was, now, ticks)) return [W.say(now, m.was), W.say(m.was, now)];

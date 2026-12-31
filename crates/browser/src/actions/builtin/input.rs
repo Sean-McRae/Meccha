@@ -408,6 +408,12 @@ async fn input_inner(ctx: &ActionCtx, s: &CdpSession, node: &EnhancedNode, text:
     if s.send("DOM.scrollIntoViewIfNeeded", json!({"backendNodeId": backend})).await.is_ok() {
         sleep(0.01).await;
     }
+    // Drawn anew meanwhile, it is written in where it is now.
+    let next = match &heard {
+        Some(h) => h.next().await,
+        None => None,
+    };
+    let backend = next.unwrap_or(backend);
     let oid = s.resolve_node(backend).await?.ok_or_else(|| {
         BuError::py(
             "AssertionError",
@@ -449,6 +455,13 @@ async fn input_inner(ctx: &ActionCtx, s: &CdpSession, node: &EnhancedNode, text:
     if clear {
         still().await?;
         clear_text_field(s, &oid).await;
+        // A page may pass the keyboard on for that already.
+        if let Some(h) = &heard {
+            if h.focus().await.is_err() {
+                focus_element_simple(s, backend, focus_at).await;
+                h.focus().await.map_err(moved)?;
+            }
+        }
     }
     let contenteditable = matches!(node.attr("contenteditable"), Some("true") | Some(""))
         || (node.attr("role") == Some("textbox") && node.tag != "input" && node.tag != "textarea");

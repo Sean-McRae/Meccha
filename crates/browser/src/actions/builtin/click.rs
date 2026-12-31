@@ -556,6 +556,25 @@ async fn ready(s: &CdpSession, node: &EnhancedNode) -> BuResult<Place> {
     }
 }
 
+/// How long one that the page keeps drawing anew is followed.
+const FOLLOWED: Duration = Duration::from_millis(1_500);
+
+/// [`ready`] for what is meant, also where the page has drawn it anew: then
+/// `node` is the new one, beside the same texts.
+async fn ready_or_next(s: &CdpSession, node: &mut EnhancedNode, heard: &Option<Heard>, until: Instant) -> BuResult<Place> {
+    loop {
+        let left = match ready(s, node).await {
+            Err(e) if e.message().contains(LEFT) => e,
+            other => return other,
+        };
+        let next = match heard {
+            Some(h) if Instant::now() < until => h.next().await,
+            _ => None,
+        };
+        node.backend_node_id = next.ok_or(left)?;
+    }
+}
+
 /// browser-use: DefaultActionWatchdog._click_element_node_impl
 pub async fn click_element_node_impl(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<Option<Map<String, Value>>> {
     let r = click_element_inner(ctx, node).await;
@@ -605,16 +624,6 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
     let s = session_for_node(ctx, node).await?;
     let backend = node.backend_node_id;
     let is_toggle = tag == "input" && (ty == "checkbox" || ty == "radio");
-    let mut pre_checked: Option<Value> = None;
-    let mut checkbox_oid: Option<String> = None;
-    if is_toggle && backend != 0 {
-        if let Ok(Some(oid)) = s.resolve_node(backend).await {
-            if let Ok(v) = s.call_value(&oid, CHECKED_JS, &[]).await {
-                pre_checked = Some(v);
-            }
-            checkbox_oid = Some(oid);
-        }
-    }
     // What is meant, before the page can move on.
     let was = ctx.state.ext::<heard::Meant>().take(backend);
     let heard = Heard::node(&s.cdp, &ctx.instance, &s.session_id, backend, was, false, false).await;
@@ -625,9 +634,12 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
         }
     };
     let force = FORCE.try_with(|f| *f).unwrap_or(false);
-    let mut at = if force { None } else { Some(ready(&s, node).await?) };
+    let mut node = node.clone();
+    let until = Instant::now() + FOLLOWED;
+    let mut at = if force { None } else { Some(ready_or_next(&s, &mut node, &heard, until).await?) };
     // One that never holds still is pressed where it was last.
-    for _ in 0..4 {
+    let mut moved = 0;
+    while moved < 4 {
         let Some(p) = &at else {
             cursor::approach_node(ctx, &s, backend).await;
             break;
@@ -638,8 +650,22 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
         sleep(FRAME).await;
         match still_there(&s, p).await {
             Still::There => break,
-            Still::Moved => at = Some(ready(&s, node).await?),
-            Still::Left => return Err(BuError::browser_ltm(LEFT.to_string(), LEFT.to_string())),
+            Still::Moved => {
+                moved += 1;
+                at = Some(ready(&s, &node).await?);
+            }
+            Still::Left => at = Some(ready_or_next(&s, &mut node, &heard, until).await?),
+        }
+    }
+    let backend = node.backend_node_id;
+    let mut pre_checked: Option<Value> = None;
+    let mut checkbox_oid: Option<String> = None;
+    if is_toggle && backend != 0 {
+        if let Ok(Some(oid)) = s.resolve_node(backend).await {
+            if let Ok(v) = s.call_value(&oid, CHECKED_JS, &[]).await {
+                pre_checked = Some(v);
+            }
+            checkbox_oid = Some(oid);
         }
     }
     still().await?;
