@@ -309,7 +309,7 @@ export const setAutonomyEverywhere = (full) => (everywhere = full);
 /** Is it on in this chat, or in the new one? A session that runs knows best. */
 export function autonomyFull(chat) {
   const own = chatAutonomy(chat);
-  const live = chat && chat.live.status === 'ready' ? chat.live.autonomy : null;
+  const live = chat?.live?.status === 'ready' ? chat.live.autonomy : null;
   return live ? live === 'full' : own ? own === 'full' : everywhere;
 }
 
@@ -318,7 +318,7 @@ const HOLDS = ['plan', 'dontAsk']; // nothing is done in them that would have to
 /** The mode a chat works in: with full autonomy files and commands do not ask either. What was chosen is kept for later. */
 export function workingMode(chat) {
   const { mode } = settingsOf(chat);
-  const open = autonomyFull(chat) && !HOLDS.includes(mode) && !(chat && chat.live.refused);
+  const open = autonomyFull(chat) && !HOLDS.includes(mode) && !chat?.live?.refused;
   return open ? 'bypassPermissions' : mode;
 }
 

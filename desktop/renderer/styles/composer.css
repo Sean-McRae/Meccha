@@ -580,6 +580,17 @@
   }
 }
 
+/* The narrowest: less air between, and everything still there. */
+@container (max-width: 380px) {
+  .composer-tools {
+    gap: 0;
+  }
+
+  .composer-tools :is(.mode-chip, .autonomy-chip, .context-ring, .model-chip) {
+    padding: 0 4px;
+  }
+}
+
 @container (max-width: 520px) {
   .voice-label {
     display: none;
