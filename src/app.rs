@@ -165,6 +165,9 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
     if start_session && !cli.continue_session && cli.resume.is_none() {
         crate::envsnap::begin(&cwd);
     }
+    if start_session {
+        crate::polish::look_around(&cwd);
+    }
     crate::pace::mark("security");
     let mut loaded = load_context(&options);
     crate::pace::mark("context");

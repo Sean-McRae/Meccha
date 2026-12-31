@@ -3935,6 +3935,7 @@ impl Agent {
                 None,
             )
             .await;
+        crate::pace::mark("hooks");
         for warning in &prompt_hook.warnings {
             self.emit_tx(tx, AgentEvent::Notice(format!("Hook warning: {warning}")));
         }
@@ -4054,6 +4055,7 @@ impl Agent {
                 if let Some(files) = crate::first_look::handed(&self.tool_context(), prompt).await {
                     user_message.content.push(Block::Text { text: files });
                 }
+                crate::pace::mark("handed");
                 if let Some(mut look) = crate::first_look::start(&self.tool_context(), &self.model, prompt, &self.messages, self.window()) {
                     look.asked_as(request);
                     crate::pace::mark("look");
@@ -5127,6 +5129,7 @@ impl Agent {
                 }
             }
             let _ = self.persist_harness_state();
+            crate::polish::look_around(&self.runtime.cwd);
             // What this session observed about the model, for the next one.
             self.runtime.provider.models.flush_ledger();
         }
