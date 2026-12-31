@@ -672,6 +672,31 @@ async fn grown_work_is_put_down_without_being_asked_and_small_work_hears_nothing
     assert!(!run("TodoWrite", next.clone()).await.contains("is over") && !run("TodoWrite", next).await.contains("is over"));
 }
 
+/// What was learned is kept when it holds, not when the work is over: a run
+/// that is cut off had tried what it read for a quarter of an hour.
+#[tokio::test]
+async fn what_was_learned_and_tried_is_kept_while_the_work_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let after = |name: &str, input: Value| due::after(&ctx, name, &input, false);
+    let try_it = || after("Bash", json!({"command": "python3 model.py http://127.0.0.1:8080/draw"}));
+    for _ in 0..due::TRIED * 2 {
+        assert!(try_it().is_none(), "nothing was learned from outside");
+    }
+    for n in 0..due::OPENED {
+        assert!(after("WebFetch", json!({"url": format!("https://example.org/{n}")})).is_none());
+    }
+    let until = || (1..200).find_map(|n| try_it().map(|told| (n, told))).unwrap();
+    let (first, told) = until();
+    assert!(first == due::TRIED && told.contains("skills directory") && told.contains("go on"), "{first} {told}");
+    assert_eq!(until().0, due::TRIED, "once more after twice as many");
+    assert_eq!(until().0, due::TRIED * 2);
+
+    // Kept, it is quiet until there is something new.
+    assert!(after("Write", json!({"file_path": "/x/skills/glaze/SKILL.md", "content": "c"})).is_none());
+    assert!((0..50).all(|_| try_it().is_none()));
+}
+
 /// Work that was summed up has a brain from then on: what it noted and what
 /// failed are in it, and a later request that goes on from it finds it.
 #[tokio::test]
