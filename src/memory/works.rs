@@ -122,6 +122,12 @@ pub fn of(ctx: &ToolContext) -> Work {
 }
 
 impl Work {
+    /// To be read by another than who asked: nothing of it is by "you".
+    pub fn for_another(mut self) -> Self {
+        self.reader.clear();
+        self
+    }
+
     /// Whether this very work put `doc` down.
     pub fn own(&self, doc: &Doc) -> bool {
         self.mark(doc).is_some()

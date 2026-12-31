@@ -160,7 +160,7 @@ pub fn for_brief(ctx: &ToolContext, code_cwd: &std::path::Path, brief: &str, alo
     }
     let (mut lines, mut failed) = (Vec::new(), Vec::new());
     if !alone {
-        let work = super::works::of(ctx);
+        let work = super::works::of(ctx).for_another();
         // What a helper proposed and nobody took is no memory yet.
         lines = matching(&ctx.cwd, &ctx.config_dir, brief, MEMORY_HITS, &|doc| doc.kind == "inbox" || work.own(doc), &|_| None, |doc| !only_logs(doc) && !being_worked_on(doc, &theirs) && !told.iter().any(|line| line.contains(doc.text.trim())));
         // What did not work so far is told as that, or two of its helpers
