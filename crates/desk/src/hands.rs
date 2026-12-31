@@ -1978,7 +1978,7 @@ impl Hands {
             }
             self.glide(run, x, y, 6, 2)?;
             self.pause(run, if run.shared { 8 } else { 0 })?;
-            self.aim_at(run, step, &place.window, (x, y), what.as_ref())?;
+            let looked_up = self.aim_at(run, step, &place.window, (x, y), what.as_ref())?;
             let looked = Instant::now();
             self.click_here(run, button, times, &with)?;
             if let Some(l) = &what {
@@ -1989,7 +1989,8 @@ impl Hands {
             }
             return Ok(match what {
                 Some(line) => format!("{how} {}", self.brief(&line)),
-                None => format!("{how} in {}, where no control has a name", place.window.program),
+                None if looked_up => format!("{how} in {}, where no control has a name", place.window.program),
+                None => format!("{how} in {}. What lies at that place could not be looked up, and no control there was named when the window was read: look at what came of it", place.window.program),
             });
         };
         let mut what = format!("{how} {}", self.brief(&line));
@@ -4075,6 +4076,8 @@ mod tests {
         crowd: Option<u64>,
         /// The window tells what lies at a place.
         tells: bool,
+        /// A row comes at the bottom in the middle of this reading from now.
+        comes: usize,
     }
 
     #[derive(Clone, Default)]
@@ -4104,6 +4107,11 @@ mod tests {
                 // What comes meanwhile is not in it.
                 let nodes = self.0.borrow().nodes.clone();
                 std::thread::sleep(Duration::from_millis(ms));
+                let mut s = self.0.borrow_mut();
+                if s.comes == 1 {
+                    s.nodes.extend(row(60, 80));
+                }
+                s.comes = s.comes.saturating_sub(1);
                 return Ok(Tree { nodes, cut: false });
             }
             if let Some(nodes) = self.0.borrow().torn.clone().filter(|_| window == 1) {
@@ -4177,6 +4185,15 @@ mod tests {
             let clicks = |all: &[Step]| all.iter().filter(|s| matches!(s, Step::Up { .. })).count();
             let n = clicks(&s.steps) + if s.heeds { clicks(&s.handed) } else { 0 };
             p.rgb.iter_mut().take(n * 300).for_each(|b| *b = 255);
+            // Of the eighty rows each looks different.
+            for t in s.nodes.iter().filter(|n| s.crowd.is_some() && n.id.starts_with('t')) {
+                let color = (t.id[1..].parse::<u32>().unwrap() * 37 % 192 + 64) as u8;
+                let r = Rect::new(t.rect.x - area.x, t.rect.y - area.y, t.rect.w, t.rect.h).meet(&Rect::new(0, 0, area.w, area.h));
+                for y in r.y..r.y + r.h {
+                    let at = (y * area.w + r.x) as usize * 3;
+                    p.rgb[at..at + r.w as usize * 3].fill(color);
+                }
+            }
             Ok(p)
         }
         fn person(&mut self) -> Result<Person> {
@@ -4341,7 +4358,7 @@ mod tests {
         let r = call(&mut h, json!({"action": "click", "x": 60, "y": 110}));
         assert!(!r.error && r.text.contains("Clicked [3] button \"Save\""), "{}", r.text);
         let r = call(&mut h, json!({"action": "click", "x": 700, "y": 500}));
-        assert!(r.text.contains("no control has a name"), "{}", r.text);
+        assert!(r.text.contains("could not be looked up"), "{}", r.text);
         // The same again and again is one step and one line.
         let downs = |d: &Fake| d.0.borrow().steps.iter().filter(|s| matches!(s, Step::Down { count: 1, .. })).count();
         let had = downs(&d);
@@ -4486,12 +4503,40 @@ mod tests {
     fn crowd(d: &Fake, newest: i32) {
         let mut s = d.0.borrow_mut();
         s.nodes.truncate(5);
-        for i in 0..80 {
-            let r = newest - i;
-            let node = |kind: &str, role: &str, name: &str, x: i32| Node { id: format!("{kind}{r}"), depth: 1, role: role.into(), name: name.into(), rect: Rect::new(x, 60 + i * 6, 80, 6), ..Node::default() };
-            s.nodes.push(node("t", "text", &format!("Request {r}"), 300));
-            s.nodes.push(Node { can: vec![Can::Press], ..node("b", "button", "Accept", 400) });
+        s.nodes.extend((0..80).flat_map(|i| row(newest - i, i)));
+    }
+
+    /// The words and the button of request `r`, so far down.
+    fn row(r: i32, down: i32) -> [Node; 2] {
+        let node = |kind: &str, role: &str, name: &str, x: i32| Node { id: format!("{kind}{r}"), depth: 1, role: role.into(), name: name.into(), rect: Rect::new(x, 60 + down * 6, 80, 6), ..Node::default() };
+        [node("t", "text", &format!("Request {r}"), 300), Node { can: vec![Can::Press], ..node("b", "button", "Accept", 400) }]
+    }
+
+    /// A row that comes below the others while they are read moves none of
+    /// them: nothing in what was read says that it is there. Without asking
+    /// what lies at the place it is pressed, though the picture showed nothing
+    /// there; that is shown too, or this would prove nothing.
+    #[test]
+    fn only_asking_what_lies_at_the_place_finds_a_row_that_moved_no_other() {
+        let mut pressed = [0, 0];
+        for tells in [false, true] {
+            for comes in 1..=5 {
+                let (mut h, d) = desk();
+                crowd(&d, 140);
+                d.0.borrow_mut().crowd = Some(0);
+                call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+                {
+                    let mut s = d.0.borrow_mut();
+                    (s.tells, s.comes) = (tells, comes);
+                }
+                let r = call(&mut h, json!({"action": "click", "x": 440, "y": 543}));
+                let got = d.0.borrow().rows.clone();
+                println!("asks: {tells}, comes in reading {comes}: {got:?} was pressed: {}", r.text.lines().next().unwrap_or(""));
+                pressed[usize::from(tells)] += got.len();
+            }
         }
+        assert!(pressed[0] > 0, "without asking nothing went wrong: this test proves nothing");
+        assert_eq!(pressed[1], 0);
     }
 
     /// Reading the list takes longer than until the next row, so that what
@@ -4603,7 +4648,7 @@ mod tests {
         d.0.borrow_mut().torn = None;
         d.0.borrow_mut().nodes.retain(|n| n.id != "b38");
         let r = call(&mut h, json!({"action": "click", "x": 240, "y": 240}));
-        assert!(!r.error && r.text.contains("no control has a name"), "{}", r.text);
+        assert!(!r.error && r.text.contains("could not be looked up"), "{}", r.text);
     }
 
     #[test]

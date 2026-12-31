@@ -207,8 +207,9 @@ impl Hands {
 
     /// The last look before a press at a place of a picture: what lies there
     /// has to be what was judged, in the row it was judged in and that the
-    /// picture showed. In a list that goes on the moment is chosen.
-    pub(super) fn aim_at(&mut self, run: &mut Run, step: &Value, w: &Window, (x, y): (i32, i32), l: Option<&Line>) -> Result<()> {
+    /// picture showed. In a list that goes on the moment is chosen. Gives
+    /// whether it could be looked up what lies there.
+    pub(super) fn aim_at(&mut self, run: &mut Run, step: &Value, w: &Window, (x, y): (i32, i32), l: Option<&Line>) -> Result<bool> {
         if let Some(l) = l.filter(|l| l.alike) {
             let mut now = l.clone();
             let n = self.aim(run, w, &mut now, For::Mouse)?;
@@ -216,7 +217,8 @@ impl Hands {
                 return Err(MOVED.into());
             }
         }
-        if self.is_there(w, x, y, l) == Some(false) {
+        let told = self.is_there(w, x, y, l);
+        if told == Some(false) {
             return Err(MOVED.into());
         }
         if let Some(l) = l.filter(|l| l.alike) {
@@ -224,7 +226,7 @@ impl Hands {
                 return Err(MOVED.into());
             }
         }
-        Ok(())
+        Ok(told.is_some())
     }
 
     /// A control as it is now, if it still stands where it stood. None: it or
