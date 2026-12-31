@@ -400,7 +400,7 @@ async fn attach_loop(state_dir: PathBuf, state: std::sync::Arc<crate::tools::App
     let forward_dir = state_dir.clone();
     let forwarder = tokio::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
             let ids: Vec<String> = REMOTE.lock().unwrap_or_else(|p| p.into_inner()).clone();
             for id in ids {
                 for text in crate::agent_control::drain_steers(&id) {

@@ -58,7 +58,7 @@ pub(crate) enum Next {
 impl Waiting {
     fn item(&mut self, id: Option<String>, text: &str) -> Item {
         self.count += 1;
-        Item { at: self.count, id, text: text.to_string(), fresh: self.busy.is_none() || (self.busy == Some(Busy::Message) && !super::turn_open()) }
+        Item { at: self.count, id, text: text.to_string(), fresh: self.busy.is_none() || (self.busy == Some(Busy::Message) && super::result_said()) }
     }
 
     /// Say what waits, when that changed.

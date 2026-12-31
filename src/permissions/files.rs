@@ -40,8 +40,24 @@ const OF_TOOL: &[(&str, &[(&str, Names)])] = &[
             ("fields", Names::Perhaps),
         ],
     ),
-    // A program opened with a file, and a path typed into its file dialog.
-    ("Computer", &[("name", Names::Perhaps), ("args", Names::Perhaps), ("text", Names::Perhaps), ("value", Names::Perhaps), ("fields", Names::Perhaps)]),
+    // A program opened with a file, by any of the names `open` goes by, a path
+    // typed into its file dialog, and a file dragged or clicked by its name.
+    (
+        "Computer",
+        &[
+            ("name", Names::Perhaps),
+            ("url", Names::Perhaps),
+            ("program", Names::Perhaps),
+            ("target", Names::Perhaps),
+            ("to", Names::Perhaps),
+            ("args", Names::Perhaps),
+            ("text", Names::Perhaps),
+            ("value", Names::Perhaps),
+            ("fields", Names::Perhaps),
+            // The sound that `listen` saves.
+            ("keep", Names::Made),
+        ],
+    ),
     ("Generate", &[("to", Names::Made), ("input", Names::Perhaps)]),
     ("Monitor", &[("watch", Names::File)]),
     // A plugin in a folder, and the file every attempt makes.

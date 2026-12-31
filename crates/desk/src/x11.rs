@@ -900,10 +900,17 @@ impl Desk for X11 {
 
     fn act(&mut self, id: &str, act: &Act) -> Result<bool> {
         // What it brings up must not take the person's keyboard.
-        if !matches!(act, Act::Focus | Act::Show) && self.alone.is_none() {
+        if matches!(act, Act::Press | Act::Toggle | Act::Select | Act::Open(_)) && self.alone.is_none() {
             let bus = id.split('|').next().unwrap_or_default();
             let window = self.frames.iter().find(|(_, f)| f.0 == bus).map_or(0, |(w, _)| *w as u32);
             let _ = self.lend_own(window, true);
+        }
+        // The program's own keyboard may be elsewhere now than where the
+        // second pointer clicked last.
+        if matches!(act, Act::Press | Act::Toggle | Act::Select | Act::Open(_) | Act::Focus) {
+            if let Some(s) = &mut self.second {
+                s.clicked = None;
+            }
         }
         match self.at() {
             Ok(a) => a.act(id, act),

@@ -1,0 +1,78 @@
+# How long Meccha itself takes, with a stand-in model that answers at once,
+# on the three systems it runs on. The tables are in the summary of the run.
+name: Pace
+
+on:
+  push:
+    branches: [main, "try/speed**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pace-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  pace:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux, os: ubuntu-22.04 }
+          - { name: Windows, os: windows-latest }
+          - { name: macOS, os: macos-latest }
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: pace
+      - run: cargo build --locked --release -p meccha
+      - name: Measure
+        run: |
+          exe=target/release/meccha
+          [ "$RUNNER_OS" = Windows ] && exe=$exe.exe
+          node scripts/pace.mjs "$exe" --check --json pace.json
+      - name: A desktop
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends xvfb openbox python3-tk dbus-x11 at-spi2-core
+      - name: Hands on a real window
+        run: |
+          exe=target/release/meccha
+          [ "$RUNNER_OS" = Windows ] && exe=$exe.exe
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a -s "-screen 0 1440x900x24" dbus-run-session -- bash -c 'openbox & sleep 1; node scripts/pace.mjs "$0" --only aim --check' "$exe"
+          else
+            node scripts/pace.mjs "$exe" --only aim --check
+          fi
+      - if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: meccha-pace-${{ matrix.name }}
+          path: |
+            pace.json
+            pace-pictures
+            target/release/meccha
+            target/release/meccha.exe
+          retention-days: 3

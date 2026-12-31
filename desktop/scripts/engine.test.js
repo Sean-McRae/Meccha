@@ -18,7 +18,7 @@ globalThis.window = {
   addEventListener() {},
   meccha: {
     initial: { platform: 'linux', prefs: {} },
-    ...Object.fromEntries(['liveOpen', 'liveSend', 'liveUnqueue', 'liveInterrupt', 'liveAnswer', 'liveCommand', 'liveSet', 'liveGet', 'liveStopTask', 'liveClose'].map((name) => [name, live(name)])),
+    ...Object.fromEntries(['liveOpen', 'liveAhead', 'liveSend', 'liveUnqueue', 'liveInterrupt', 'liveAnswer', 'liveCommand', 'liveSet', 'liveGet', 'liveStopTask', 'liveClose'].map((name) => [name, live(name)])),
     onLiveEvent: hear('event'),
     onLiveStderr: hear('stderr'),
     onLiveClosed: hear('closed'),

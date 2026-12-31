@@ -48,6 +48,20 @@ pub fn program_endings() -> Vec<String> {
     vec![String::new()]
 }
 
+/// What a folder holds is asked of the files themselves: a look at one costs
+/// next to nothing here.
+pub(super) struct Held;
+
+impl Held {
+    pub(super) fn of(_dir: &Path) -> Held {
+        Held
+    }
+
+    pub(super) fn may_hold(&self, _file: &str) -> bool {
+        true
+    }
+}
+
 pub(super) fn is_program(path: &Path) -> bool {
     crate::fs::is_executable(path)
 }

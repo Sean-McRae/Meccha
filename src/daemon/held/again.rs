@@ -155,6 +155,20 @@ fn opening(id: &str) -> String {
     format!("<held-action id=\"{id}\" status=\"approved\">")
 }
 
+/// The conversation from the first yes on, without its pictures: all that
+/// `yes_to` reads of it.
+pub fn since_a_yes(messages: &[Message]) -> Vec<Message> {
+    let tells = |text: &str| text.contains("<held-action id=") && text.contains("status=\"approved\"");
+    let told = |b: &Block| match b {
+        Block::Text { text } => tells(text),
+        Block::ToolResult { content, .. } => tells(content),
+        _ => false,
+    };
+    let Some(at) = messages.iter().position(|m| m.content.iter().any(told)) else { return Vec::new() };
+    let without_pictures = |m: &Message| Message { role: m.role.clone(), content: m.content.iter().filter(|b| !matches!(b, Block::Image { .. })).cloned().collect(), said: None };
+    messages[at..].iter().map(without_pictures).collect()
+}
+
 /// Whether the agent has looked since it was told of the yes to `id`: at the
 /// page or the screen with that tool, for anything else in any way.
 fn looked_since(messages: &[Message], id: &str, tool: &str) -> bool {
@@ -277,6 +291,10 @@ mod tests {
         messages.extend([call("t4", "Browser"), result("t4", false)]);
         assert!(looked_since(&messages, "h1", "Browser"));
         assert!(!looked_since(&messages, "h2", "Browser"));
+        // A call begun while the reply is written knows as much.
+        let part = since_a_yes(&messages);
+        assert!(part.len() < messages.len() && looked_since(&part, "h1", "Browser") && !looked_since(&part, "h2", "Browser"));
+        assert!(since_a_yes(&messages[..2]).is_empty());
     }
 
     #[test]

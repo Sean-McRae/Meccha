@@ -315,6 +315,15 @@ pub enum WindowDo {
     Behind { id: u64 },
 }
 
+/// Where the time of a step goes: whoever wants to know sets this.
+pub static MARK: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+fn mark(what: &str) {
+    if let Some(told) = MARK.get() {
+        told(what);
+    }
+}
+
 /// A system's desktop. Everything is in the pixels its screen is laid out in;
 /// a picture may have more of them than the place it shows.
 pub trait Desk {

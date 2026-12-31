@@ -643,6 +643,18 @@
   padding: 4px 4px 0;
 }
 
+.said-clearer {
+  max-width: 100%;
+  padding: 6px 4px 0;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  overflow-wrap: anywhere;
+}
+
+.said-clearer span {
+  color: var(--text-3);
+}
+
 .reply-why {
   padding: var(--s3) 0 2px;
 }

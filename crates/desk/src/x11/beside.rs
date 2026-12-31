@@ -34,11 +34,15 @@ pub(super) struct Second {
     at: (i32, i32),
     /// The window its keyboard goes to.
     focus: u32,
-    /// Its picture and an empty one, and the windows that were told.
-    looks: Option<(u32, u32)>,
+    /// Its picture, that twice, and an empty one, and the windows that were
+    /// told. The X server lets the fox go by itself; the other of the two
+    /// begins anew.
+    looks: Option<([u32; 2], u32)>,
     told: Vec<u32>,
+    /// Where it was shown last.
+    shown: Option<(i32, i32)>,
     /// Where it last clicked, and in which window.
-    clicked: Option<(u32, i32, i32)>,
+    pub(super) clicked: Option<(u32, i32, i32)>,
     /// Who takes this pointer for the person's now, by a window of theirs and
     /// with what they had before, and since when.
     guests: Vec<(u32, u16)>,
@@ -100,7 +104,7 @@ fn picture(c: &mut Conn, render: u8, format: u32, first: u32, size: usize, bits:
     Ok(cursor)
 }
 
-fn looks(c: &mut Conn) -> Result<(u32, u32)> {
+fn looks(c: &mut Conn) -> Result<([u32; 2], u32)> {
     let render = c.extension("RENDER")?.ok_or("no RENDER")?;
     c.ask(render, 0, &[0, 11])?;
     let r = c.ask(render, 1, &[])?;
@@ -109,8 +113,26 @@ fn looks(c: &mut Conn) -> Result<(u32, u32)> {
     let root = c.root;
     let dots = c.text(root, "RESOURCE_MANAGER").lines().find_map(|l| l.strip_prefix("Xft.dpi:")?.trim().parse::<f64>().ok()).unwrap_or(96.0);
     let scale = (dots / 96.0).clamp(1.0, 4.0) * sprite::larger();
-    let (size, bits) = sprite::draw(scale);
-    Ok((picture(c, render, format, 8, size, &bits, (sprite::TIP * scale) as u32)?, picture(c, render, format, 16, 1, &[0; 4], 0)?))
+    let sprite = sprite::Sprite::new(scale);
+    let none = picture(c, render, format, 8, 1, &[0; 4], 0)?;
+    let mut frames = Vec::new();
+    for left in (0..=sprite::STEPS).rev() {
+        let bits = sprite.with(left as f64 / sprite::STEPS as f64);
+        let one = picture(c, render, format, 32 + left * 4, sprite.size, &bits, (sprite::TIP * scale) as u32)?;
+        frames.extend([one, match left {
+            0 => 7 * 24 * 3_600_000,
+            sprite::STEPS => sprite::LINGER,
+            _ => sprite::STEP,
+        }]);
+    }
+    let both = [c.ids | 12, c.ids | 13];
+    let mut goes = true;
+    for id in both {
+        c.words(render, 31, &[&[id][..], &frames].concat())?;
+        goes &= c.sync().is_ok();
+    }
+    // A server that knows no pointers of several pictures shows it as it is.
+    Ok((if goes { both } else { [frames[0]; 2] }, none))
 }
 
 impl Second {
@@ -142,12 +164,17 @@ impl Second {
         c.sync()?;
         c.events.clear();
         let looks = looks(&mut c).ok();
-        Ok(Second { c, xinput, pointer, keyboard, held: Vec::new(), down: Vec::new(), lent: Vec::new(), at: (0, 0), focus: 0, looks, told: Vec::new(), clicked: None, guests: Vec::new(), since: Instant::now(), holes: Vec::new() })
+        Ok(Second { c, xinput, pointer, keyboard, held: Vec::new(), down: Vec::new(), lent: Vec::new(), at: (0, 0), focus: 0, looks, told: Vec::new(), shown: None, clicked: None, guests: Vec::new(), since: Instant::now(), holes: Vec::new() })
     }
 
     /// Show it, or not, wherever it has been and over this window.
     fn show(&mut self, over: Option<u32>) {
-        let Some((seen, none)) = self.looks else { return };
+        let Some((seen, none)) = &mut self.looks else { return };
+        if over.is_some() && self.shown != Some(self.at) {
+            seen.swap(0, 1);
+        }
+        self.shown = over.map(|_| self.at);
+        let (seen, none) = (seen[0], *none);
         let root = self.c.root;
         for w in [Some(root), over].into_iter().flatten() {
             if !self.told.contains(&w) {
@@ -177,8 +204,10 @@ impl Second {
 }
 
 impl Heard {
-    pub(super) fn listen(display: &str) -> Heard {
-        let h = Heard { base: Instant::now(), last: Arc::default(), pressed: Arc::default(), ours: Arc::default(), works: Arc::default() };
+    /// `idle`: for how many milliseconds nobody had touched them before.
+    pub(super) fn listen(display: &str, idle: u64) -> Heard {
+        let now = Instant::now();
+        let h = Heard { base: now.checked_sub(Duration::from_millis(idle)).unwrap_or(now), last: Arc::default(), pressed: Arc::default(), ours: Arc::default(), works: Arc::default() };
         let (base, last, pressed, ours, works, display) = (h.base, h.last.clone(), h.pressed.clone(), h.ours.clone(), h.works.clone(), display.to_string());
         let _ = std::thread::Builder::new().name("desk-person".into()).spawn(move || {
             let begin = || -> Result<Conn> {
@@ -228,7 +257,11 @@ impl Heard {
 impl X11 {
     pub(super) fn now(&mut self) -> Result<Person> {
         if self.heard.is_none() {
-            self.heard = Some(Heard::listen(&self.display));
+            // The server knows since when nobody was at work (XScreenSaver).
+            let saver = self.c.extension("MIT-SCREEN-SAVER")?;
+            let root = self.c.root;
+            let idle = saver.and_then(|op| self.c.ask(op, 1, &[root]).ok()).filter(|r| r.len() >= 16).map_or(0, |r| le32(&r, 12));
+            self.heard = Some(Heard::listen(&self.display, idle as u64));
         }
         if self.second.as_ref().is_some_and(|s| !s.guests.is_empty() && s.since.elapsed() > LENT) {
             self.take_back()?;

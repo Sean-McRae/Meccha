@@ -4612,11 +4612,16 @@ command to run; never ask for secrets in chat.
   lines), `socket` (`tcp://host:port`, `unix:/path`; link-local and cloud
   metadata addresses refused) or `task_id` (a background Bash task's new
   output, ending with the task).
-- Lines pass `filter` (regex), are batched for `coalesce_ms` (default 500)
-  and delivered as `<monitor-event id="mon_1" source="…" lines="2">` before
+- Lines pass `filter` (regex), are gathered until a burst is over (20 ms
+  without a new one, 500 ms at most; or for `coalesce_ms`) and delivered as `<monitor-event id="mon_1" source="…" lines="2">` before
   the agent's next model call, the way `<agent-report>` messages are. The
   last one carries `ended="until matched"` (or the timeout, `max_events`,
-  the source closing).
+  the source closing). What a source says before the agent has read the last
+  of it joins that event, and `seen="2.4s ago"` tells how old the newest line
+  is where it waited.
+- `cut_in`: the agent wants to know at once. Such an event ends a thought
+  that was begun without it (never a text or a call that is being written),
+  and the wait for a running command; the next reply is thought to its end.
 - `until` ends the watch at its first match, and keeps the agent's turn
   open until then (or `timeout_ms`, default 5 min, max 30): "start the dev
   server and tell me when it listens" takes one tool call and no polling.
@@ -4748,7 +4753,8 @@ command to run; never ask for secrets in chat.
   mouse and keyboard in a pause of theirs, after which pointer, focus and
   order of the windows are put back. A window they are working in is left
   alone until they leave it. Its own pointer is a small window that is in no
-  picture; `/config` has `Own cursor` and `Shared mouse`. Ctrl+Alt+Shift+Esc
+  picture: a teal arrow with a white rim, and a small fox beside it that goes
+  after a second without movement, so that it covers no text; `/config` has `Own cursor` and `Shared mouse`. Ctrl+Alt+Shift+Esc
   stops it from anywhere. Held keys are always let go.
 - Steps written ahead go on only while the screen is as the model knows it:
   a window that came up unseen ends them.

@@ -337,3 +337,24 @@ fn programs_of_folders_put_on_the_path_are_found() {
     let out = meccha_sys::shell::command(&meccha_sys::shell::run(&line)).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "found", "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+#[test]
+fn a_program_is_found_as_soon_as_it_is_there_and_not_after_it_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let dirs = [dir.path().join("not-there"), dir.path().to_path_buf()];
+    let find = || meccha_sys::path::find_program_in("mytool", &dirs);
+    assert_eq!(find(), None);
+    let program = dir.path().join(if cfg!(windows) { "MyTool.cmd" } else { "mytool" });
+    std::fs::write(&program, "").unwrap();
+    fs::make_executable(&program).unwrap();
+    let soon = |there: bool| {
+        let started = Instant::now();
+        while find().is_some() != there {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    soon(true);
+    std::fs::remove_file(&program).unwrap();
+    soon(false);
+}

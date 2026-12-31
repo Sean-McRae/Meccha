@@ -6,7 +6,7 @@ mod common;
 use common::*;
 use meccha_desk::{Picture, Rect, Step};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PLACE: (i32, i32) = (200, 140);
 
@@ -68,15 +68,27 @@ fn the_own_pointer_is_seen_on_light_and_dark() {
             desk.input(&[Step::Move { x: x + 90, y }]).unwrap();
             desk.cursor(None, w.id);
             std::thread::sleep(Duration::from_millis(400));
-            let before = teal(&screen(&mut *desk, area));
+            let bare = screen(&mut *desk, area);
             desk.cursor(Some((x, y)), w.id);
-            std::thread::sleep(Duration::from_millis(900));
-            let p = screen(&mut *desk, area);
-            println!("POINTER {} {shade} {scale}00 %: {} pixels of its color, {before} without it", std::env::consts::OS, teal(&p));
-            if teal(&p) < before + 40 {
-                faint.push(format!("{shade} {scale}00 %"));
+            // As soon as it is there: the fox does not stay.
+            let end = Instant::now() + Duration::from_secs(5);
+            let mut p = screen(&mut *desk, area);
+            while teal(&p) < teal(&bare) + 40 && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(30));
+                p = screen(&mut *desk, area);
             }
-            std::fs::write(dir.join(format!("pointer-{}-{shade}-{scale}00.png", std::env::consts::OS)), p.png().unwrap()).unwrap();
+            std::thread::sleep(Duration::from_millis(2_000));
+            let still = screen(&mut *desk, area);
+            println!("POINTER {} {shade} {scale}00 %: {} pixels of its color, {} when still, {} without it", std::env::consts::OS, teal(&p), teal(&still), teal(&bare));
+            if teal(&p) < teal(&bare) + 40 {
+                faint.push(format!("{shade} {scale}00 %: not to be seen"));
+            }
+            if teal(&still) <= teal(&bare) || teal(&still) >= teal(&p) {
+                faint.push(format!("{shade} {scale}00 %: the arrow stays and the fox goes"));
+            }
+            for (name, p) in [("", &p), ("-still", &still)] {
+                std::fs::write(dir.join(format!("pointer-{}-{shade}-{scale}00{name}.png", std::env::consts::OS)), p.png().unwrap()).unwrap();
+            }
             tiles.push(p);
         }
         desk.cursor(None, w.id);
@@ -93,5 +105,5 @@ fn the_own_pointer_is_seen_on_light_and_dark() {
     }
     let sheet = Picture { w: tw as u32 * 8, h: th as u32 * 8, rgb };
     std::fs::write(dir.join(format!("pointer-{}-all.png", std::env::consts::OS)), sheet.png().unwrap()).unwrap();
-    assert!(faint.is_empty(), "not to be seen on {faint:?}");
+    assert!(faint.is_empty(), "{faint:?}");
 }

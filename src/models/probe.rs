@@ -11,6 +11,8 @@ use std::path::PathBuf;
 
 /// How long a cached probe is trusted.
 pub const PROBE_TTL_SECS: i64 = 600;
+/// So long what a server said is kept at all.
+const PROBE_KEPT_SECS: i64 = 30 * 86_400;
 
 /// Raised when the probe asks something new, so an older cached answer is
 /// asked again instead of trusted.
@@ -442,7 +444,11 @@ impl ProbeReport {
     }
 
     pub fn is_fresh(&self, now: i64) -> bool {
-        self.rev == PROBE_REV && now - self.fetched_at < PROBE_TTL_SECS && now >= self.fetched_at
+        self.is_kept(now) && now - self.fetched_at < PROBE_TTL_SECS
+    }
+
+    fn is_kept(&self, now: i64) -> bool {
+        self.rev == PROBE_REV && now - self.fetched_at < PROBE_KEPT_SECS && now >= self.fetched_at
     }
 }
 
@@ -457,7 +463,7 @@ pub fn cache_key(base_url: &str, model: &str) -> String {
 pub fn load_cached(base_url: &str, model: &str, now: i64) -> Option<ProbeReport> {
     let text = std::fs::read_to_string(cache_path()).ok()?;
     let map: BTreeMap<String, ProbeReport> = serde_json::from_str(&text).ok()?;
-    map.get(&cache_key(base_url, model)).filter(|r| r.is_fresh(now)).cloned()
+    map.get(&cache_key(base_url, model)).filter(|r| r.is_kept(now)).cloned()
 }
 
 pub fn save_cached(report: &ProbeReport) {
@@ -465,7 +471,7 @@ pub fn save_cached(report: &ProbeReport) {
     let mut map: BTreeMap<String, ProbeReport> =
         std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let now = report.fetched_at;
-    map.retain(|_, r| r.is_fresh(now));
+    map.retain(|_, r| r.is_kept(now));
     map.insert(cache_key(&report.base_url, &report.model), report.clone());
     super::write_atomic(&path, &serde_json::to_string_pretty(&map).unwrap_or_default());
 }

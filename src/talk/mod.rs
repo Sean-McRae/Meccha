@@ -118,7 +118,7 @@ impl Changes {
     pub async fn wait(mut self, max: std::time::Duration) {
         let polled = async {
             while log_len(&self.log) == self.len {
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         };
         tokio::select! {
