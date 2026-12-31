@@ -145,13 +145,20 @@ test('stays quick on hostile input', () => {
 });
 
 test('very deep nesting becomes words, not a crash', () => {
-  const from = Date.now();
   for (const text of ['> '.repeat(5000) + 'deep', '>'.repeat(20000) + 'deep', '- '.repeat(5000) + 'deep', '1. '.repeat(4000) + 'deep', '- > '.repeat(3000) + 'deep']) {
     for (const live of [false, true]) assert.match(md.toHtml(md.parse(text, live)), /deep/);
     assert.match(md.plainText(text), /deep/);
   }
-  for (const text of ['['.repeat(60000), '['.repeat(30000) + ']'.repeat(30000), '![' .repeat(20000), '[a'.repeat(300) + '](b)'.repeat(300)]) md.toHtml(md.parse(text));
-  assert.ok(Date.now() - from < 3000, `${Date.now() - from} ms`);
+  // Four times as long may take four times the work, not sixteen. Its own work is counted, whatever else the machine does.
+  const work = (n) => {
+    const from = process.cpuUsage();
+    for (const text of ['['.repeat(6 * n), '['.repeat(3 * n) + ']'.repeat(3 * n), '!['.repeat(2 * n), '[a'.repeat(n / 30) + '](b)'.repeat(n / 30)]) md.toHtml(md.parse(text));
+    const { user, system } = process.cpuUsage(from);
+    return (user + system) / 1000;
+  };
+  work(2400);
+  const [short, long] = [work(2400), work(9600)];
+  assert.ok(long < Math.max(short, 5) * 9, `${short} ms, and ${long} ms for four times as much`);
 });
 
 test('plain words for screen readers', () => {
