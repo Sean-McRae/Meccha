@@ -26,7 +26,6 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // ── What the scripted model says ───────────────────────────────────────────
 
-
 const BEAT = 'node beat.js';
 const LONG = Array.from({ length: 400 }, (_, i) => `Line ${i + 1} of a long reply.`).join('\n');
 
@@ -46,6 +45,10 @@ function answer({ ask, results }) {
   if (said('needs a yes')) {
     if (!results.length) return [{ text: 'This needs a folder.' }, { tool: 'Bash', input: { command: 'node make.js made-by-playtest', description: 'Make a folder' } }];
     return [{ text: 'NEEDS-YES: I was not allowed to make the folder.' }];
+  }
+  if (said('helper')) {
+    if (!results.length) return [{ tool: 'Agent', input: { description: 'Count the boats', prompt: 'PLAY: slow HELP', subagent_type: 'general-purpose' } }];
+    return [{ text: `HELPER-BACK ${'and so on '.repeat(20)}`, pace: 60 }];
   }
   if (said('slow')) return [{ text: `${/slow (\w+)/.exec(ask)[1]}-START ${'and on it goes '.repeat(30)}${/slow (\w+)/.exec(ask)[1]}-END`, pace: 40 }];
   if (said('endless')) return results.length ? [{ text: LONG, pace: 60 }] : [{ text: 'STOP-ME: starting a command that runs for a minute.' }, { tool: 'Bash', input: { command: BEAT } }];
@@ -264,6 +267,17 @@ async function withScriptedModel(t) {
   const bridge = (name, ...args) => js(`window.meccha.${name}(${args.map((a) => JSON.stringify(a)).join(', ')})`);
   await call('notify.installNotify');
   const dir = project();
+  /** Press a button of the conversation with the mouse, as a person does. */
+  const click = async (label) => {
+    const find = `[...document.querySelectorAll('#transcript button')].filter((b) => b.textContent.trim() === '${label}' && !b.disabled).pop()`;
+    if (!(await until(find.concat(' !== undefined'), 5000))) return false;
+    await js(`${find}.scrollIntoView({ block: 'center' })`);
+    await wait(300);
+    const at = await js(`(() => { const b = ${find}; const r = b.getBoundingClientRect(); const x = Math.round(r.x + r.width / 2); const y = Math.round(r.y + r.height / 2); return { x, y, free: b.contains(document.elementFromPoint(x, y)) }; })()`);
+    if (!at.free) return false;
+    for (const type of ['mouseDown', 'mouseUp']) win.webContents.sendInputEvent({ type, x: at.x, y: at.y, button: 'left', clickCount: 1 });
+    return true;
+  };
 
   // What an older version saved.
   check('chats of 0.22.5 are there', await get(`m.state.chats.old.messages[1].stopped === true && m.state.prefs.onboarded === true`), await get('m.state.chats.old'));
@@ -279,7 +293,7 @@ async function withScriptedModel(t) {
   await win.webContents.insertText('PLAY: hello');
   await js(`document.getElementById('input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))`);
   check('a reply is written', (await until(`last && last.done && m.replyText().includes('HELLO-OK')`)), await get('last'));
-  check('thinking is kept apart', await get(`last.blocks[0].type === 'thinking' && last.blocks.length === 2`), await get('last && last.blocks'));
+  check('thinking is kept apart', await get(`last.blocks[0].type === 'thinking' && last.blocks[0].endedAt >= last.blocks[0].startedAt && last.blocks.length === 2`), await get('last && last.blocks'));
   check('the reply is saved as a session', !!(await get('chat.sessionId')));
   await shot('02-reply');
 
@@ -300,15 +314,16 @@ async function withScriptedModel(t) {
   await shot('04-refused');
   const rule = await call('engine.ruleFor', denials[0]);
   check('it can be allowed exactly', rule === 'Bash(node make.js made-by-playtest)', String(rule));
-  await call('engine.allowAndContinue', await get('chat.id'), denials);
+  check('"Allow and continue" can be clicked', await click('Allow and continue'));
   await until(`last.done && m.replyText().includes('ALLOWED-DONE')`);
   check('allow and continue runs that command', fs.existsSync(path.join(dir, 'made-by-playtest')), await get('last'));
-  check('and no other', !fs.existsSync(path.join(dir, 'not-allowed')) && (await get('last.denials.length')) === 1, await get('last'));
+  check('and a different one in the same reply is still refused', !fs.existsSync(path.join(dir, 'not-allowed')) && (await get('last.denials.map((d) => d.input.command).join()')) === 'node make.js not-allowed', await get('last'));
   await shot('05-allowed');
   fs.rmdirSync(path.join(dir, 'made-by-playtest'));
   await call('engine.send', 'PLAY: needs a yes');
   await until('last.done');
   check('the permission ended with that message', !fs.existsSync(path.join(dir, 'made-by-playtest')) && (await get('last.denials.length')) === 1, await get('last'));
+  check('and it is asked again', await until(`[...document.querySelectorAll('#transcript button')].filter((b) => b.textContent.trim() === 'Allow and continue' && !b.disabled).length > 0`, 3000), await js(`document.getElementById('transcript').innerText.slice(-600)`));
 
   // Two chats at once.
   const one = await call('createChat').then((c) => c.id);
@@ -325,6 +340,15 @@ async function withScriptedModel(t) {
 
   // Stop: the command ends, the session keeps what was said.
   await call('setPermissionMode', 'bypassPermissions');
+  await call('createChat');
+
+  // A helper is counted while it works, and not after its report.
+  await call('engine.send', 'PLAY: helper');
+  check('a helper at work is counted', await until('!last.done && last.agents && Object.keys(last.agents).length === 1'), await get('last'));
+  check('and no longer once it has reported', await until(`!last.done && m.replyText().includes('HELPER-BACK') && Object.keys(last.agents || {}).length === 0`), await get('last'));
+  await until('last.done');
+  check('the helper did its work', await get(`last.blocks[0].status === 'ok' && last.blocks[0].result.includes('HELP-END')`), await get('last'));
+
   await call('createChat');
   await call('engine.send', 'PLAY: endless');
   const beats = () => {
