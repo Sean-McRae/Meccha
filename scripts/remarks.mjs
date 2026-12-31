@@ -189,8 +189,32 @@ function used(out) {
   return [(usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0), usage.cache_read_input_tokens ?? 0, usage.output_tokens ?? 0];
 }
 
+/// Settings and logs of a run lie in a folder of their own, never in what is
+/// kept (`--keep`): with a real model the key is among them. The folder goes
+/// when the run is over, and also when it fails or is broken off.
+const [settings, running] = [new Set(), new Set()];
+function ownConfig() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'meccha-measure-'));
+  settings.add(dir);
+  return dir;
+}
+function dropConfig(dir) {
+  // The key first: something else in the folder may still be held open.
+  for (const gone of [path.join(dir, 'config.json'), dir]) try { fs.rmSync(gone, { recursive: true, force: true, maxRetries: 5 }); } catch { /* looked at below */ }
+  if (fs.existsSync(path.join(dir, 'config.json'))) console.error(`Delete this yourself, it could not be: ${path.join(dir, 'config.json')}`);
+  settings.delete(dir);
+}
+function start(...how) {
+  const child = spawn(...how);
+  running.add(child);
+  child.on('exit', () => running.delete(child));
+  return child;
+}
+process.on('exit', () => { for (const child of running) child.kill('SIGKILL'); [...settings].forEach(dropConfig); });
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => process.exit(1));
+
 const talk = (dir, env, text, on) => new Promise((done) => {
-  const child = spawn(exe, ['-p', ...(on ? ['--continue'] : []), '--output-format', 'json', '--permission-mode', standIn ? 'acceptEdits' : 'bypassPermissions', text], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  const child = start(exe, ['-p', ...(on ? ['--continue'] : []), '--output-format', 'json', '--permission-mode', standIn ? 'acceptEdits' : 'bypassPermissions', text], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let [out, problem] = ['', ''];
   child.stdout.on('data', (d) => (out += d));
   child.stderr.on('data', (d) => (problem = (problem + d).slice(-300)));
@@ -201,8 +225,8 @@ const talk = (dir, env, text, on) => new Promise((done) => {
 
 async function run(task, nth) {
   const base = fs.mkdtempSync(path.join(keep ? (fs.mkdirSync(keep, { recursive: true }), keep) : os.tmpdir(), `remarks-${task.id}-${nth}-`));
-  const [dir, cfg] = [path.join(base, 'work'), path.join(base, 'config')];
-  [dir, cfg].forEach((d) => fs.mkdirSync(d));
+  const [dir, cfg] = [path.join(base, 'work'), ownConfig()];
+  fs.mkdirSync(dir);
   for (const [name, text] of Object.entries(task.files ?? {})) fs.writeFileSync(path.join(dir, name), text);
   task.before?.(dir);
   const model = standIn ? await standin() : null;
@@ -222,6 +246,7 @@ async function run(task, nth) {
   model?.close();
   const heard = remarks(cfg);
   const out = { id: task.id, field: task.field, without, right: problem ? false : task.right(dir), heard, ms: Math.round(performance.now() - began), tokens, problem, files: Object.fromEntries(fs.readdirSync(dir).filter((f) => fs.statSync(path.join(dir, f)).isFile()).map((f) => [f, read(dir, f).slice(0, 20_000)])) };
+  dropConfig(cfg);
   if (!keep) { try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }); } catch { /* still held by the system */ } }
   return out;
 }

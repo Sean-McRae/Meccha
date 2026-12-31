@@ -328,10 +328,34 @@ function noted(dir, cfg) {
 const starts = (name) => ({ command: process.execPath, args: [HERE, '--serve', name] });
 const serverList = (names) => JSON.stringify({ mcpServers: Object.fromEntries(names.map((n) => [n, starts(n)])) }, null, 1);
 
+/// Settings and logs of a run lie in a folder of their own, never in what is
+/// kept (`--keep`): with a real model the key is among them. The folder goes
+/// when the run is over, and also when it fails or is broken off.
+const [settings, running] = [new Set(), new Set()];
+function ownConfig() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'meccha-measure-'));
+  settings.add(dir);
+  return dir;
+}
+function dropConfig(dir) {
+  // The key first: something else in the folder may still be held open.
+  for (const gone of [path.join(dir, 'config.json'), dir]) try { fs.rmSync(gone, { recursive: true, force: true, maxRetries: 5 }); } catch { /* looked at below */ }
+  if (fs.existsSync(path.join(dir, 'config.json'))) console.error(`Delete this yourself, it could not be: ${path.join(dir, 'config.json')}`);
+  settings.delete(dir);
+}
+function start(...how) {
+  const child = spawn(...how);
+  running.add(child);
+  child.on('exit', () => running.delete(child));
+  return child;
+}
+process.on('exit', () => { for (const child of running) child.kill('SIGKILL'); [...settings].forEach(dropConfig); });
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => process.exit(1));
+
 /// A session of the real program: `say` ends when the reply does.
 async function session(dir, cfg, extra = []) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^MECCHA/i.test(k) && !(!config && /^(ANTHROPIC|OPENAI)/i.test(k))));
-  const child = spawn(exe, ['live', '--trust-project', '--permission-mode', config || reach || brain ? 'bypassPermissions' : 'acceptEdits', ...extra], { cwd: dir, env: { ...env, MECCHA_CONFIG_DIR: cfg }, windowsHide: true });
+  const child = start(exe, ['live', '--trust-project', '--permission-mode', config || reach || brain ? 'bypassPermissions' : 'acceptEdits', ...extra], { cwd: dir, env: { ...env, MECCHA_CONFIG_DIR: cfg }, windowsHide: true });
   const wait = [];
   let [problem, gone] = ['', false];
   const seen = [];
@@ -377,8 +401,9 @@ function settle(cfg, url, two) {
 
 async function run(task, nth) {
   const base = fs.mkdtempSync(path.join(keep ? (fs.mkdirSync(keep, { recursive: true }), keep) : os.tmpdir(), `fluent-${task.id}-${nth}-`));
-  const [dir, cfg, pack] = ['work', 'config', task.pack ?? 'pack'].map((n) => path.join(base, n));
-  [dir, cfg].forEach((d) => fs.mkdirSync(d));
+  const [dir, pack] = ['work', task.pack ?? 'pack'].map((n) => path.join(base, n));
+  const cfg = ownConfig();
+  fs.mkdirSync(dir);
   put(dir, task.files ?? {});
   let page = null;
   if (task.page) {
@@ -421,6 +446,7 @@ async function run(task, nth) {
     if (task.kind === 'fact') out.used = out.before = marks.every(([, there]) => there);
   }
   if (model && task.kind === 'fact') out.used = out.before = !!model.state.had;
+  dropConfig(cfg);
   if (!keep) { try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }); } catch { /* still held by the system */ } }
   return out;
 }
