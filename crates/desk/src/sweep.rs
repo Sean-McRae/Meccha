@@ -353,9 +353,12 @@ impl<E: Clone> Sweep<E> {
         (p.below, p.read) = (Below::Read(now), now);
         let mut blank = Vec::new();
         let mut names = Vec::with_capacity(kids.len());
+        let mut had = HashSet::with_capacity(kids.len());
         for k in kids {
-            // A program may name one twice, or one within itself.
-            if self.parts.get(&k.id).is_some_and(|o| o.turn == turn) {
+            // A program may name one twice, or one within itself. What was
+            // already found in this same one is in it still: it may be opened
+            // twice in a turn, where its program was slow to say what it is.
+            if k.id == id || !had.insert(k.id.clone()) || self.parts.get(&k.id).is_some_and(|o| o.turn == turn && o.up != id) {
                 continue;
             }
             names.push(k.id.clone());
@@ -691,11 +694,13 @@ mod tests {
         back: bool,
         /// A header and a scroll bar stand still at its ends.
         fixed: bool,
+        /// This row does not say so often what it is; only the system does.
+        deaf: (u32, usize),
     }
 
     impl List {
         fn new(rows: u32, down: i32) -> List {
-            List { rows: (0..rows).collect(), down, asked: 0, patience: usize::MAX, back: false, fixed: false }
+            List { rows: (0..rows).collect(), down, asked: 0, patience: usize::MAX, back: false, fixed: false, deaf: (u32::MAX, 0) }
         }
 
         fn node(&self, id: &str) -> Option<Node> {
@@ -719,7 +724,20 @@ mod tests {
         type El = String;
         fn each(&mut self, els: &[String], _: Instant) -> Vec<Option<Node>> {
             self.asked += els.len();
-            els.iter().map(|e| if self.asked > self.patience { None } else { self.node(e) }).collect()
+            let mut each = |e: &String| {
+                if self.deaf.1 > 0 && *e == format!("r{}", self.deaf.0) {
+                    self.deaf.1 -= 1;
+                    return None;
+                }
+                if self.asked > self.patience { None } else { self.node(e) }
+            };
+            els.iter().map(&mut each).collect()
+        }
+        fn plain(&mut self, el: &String) -> Option<Node> {
+            if *el != format!("r{}", self.deaf.0) {
+                return None;
+            }
+            self.node(el).map(|n| Node { name: String::new(), role: "pane".into(), ..n })
         }
         fn below(&mut self, of: &[(String, Node)], _: Instant) -> Vec<Option<Vec<Kid<String>>>> {
             self.asked += of.len();
@@ -754,6 +772,19 @@ mod tests {
 
     fn shown(t: &Tree) -> Vec<&str> {
         t.nodes.iter().filter(|n| !n.away && n.role == "list item").map(|n| n.name.as_str()).collect()
+    }
+
+    /// Asked again between the looks, it keeps what was found in it.
+    #[test]
+    fn a_row_that_is_slow_to_say_what_it_is_loses_nothing() {
+        let mut list = List { deaf: (5, 2), ..List::new(10, 0) };
+        let mut s = Sweep::new("w0".into(), "w0".into());
+        assert!(s.look(&mut list, Rect::default(), soon()));
+        while s.more(&mut list, soon()) > 0 {}
+        let t = s.tree(&list, 4_000);
+        let many = |kind: &str| t.nodes.iter().filter(|n| n.id.starts_with(kind)).count();
+        assert_eq!((many("r"), many("f"), many("b"), t.rest), (10, 10, 10, 0));
+        assert!(t.nodes.iter().any(|n| n.name == "Row 5"));
     }
 
     #[test]
