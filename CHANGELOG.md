@@ -16,6 +16,8 @@ All notable changes to Meccha, newest first.
 - **It shows where it means.** Boxes, circles, arrows, highlights, numbers for steps, labels and enlarged parts, also in a picture you give it. The original stays as it is.
 - **Tokens, names and cookies are covered for good**, in solid black, also in enlarged parts, and what else a picture file tells is left out. Meccha is told when something that looks like a key is still to be read.
 - **The pictures stay until you delete them.** If you want, they go 30 or 90 days after a chat was last used, or the oldest go when a chat has more than so many megabytes: both are off until you choose them in the settings. What a report uses never goes by itself, and only your account can read them.
+- **See what the pictures take, and delete them**: in the app under Settings, Computer, in the terminal with `meccha sessions pictures`. The app says it once when they take more than 2 GB or your disk is nearly full.
+- **Delete a chat for good**, with its pictures: in its menu in the app, or with `meccha sessions delete`. You are told beforehand how much goes. Only you can do this: a command that Meccha itself runs is refused.
 
 ## v0.25.0 (2026-12-31)
 

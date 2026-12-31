@@ -35,6 +35,7 @@ export const DEFAULT_PREFS = {
   talkHands: 'free', // voice mode listens all the time, or while a key is held: 'key'
   aloudVoices: {}, // language -> the voice chosen for it
   onboarded: false,
+  picturesSaid: '', // that the kept pictures take a lot of room: '', 'size' or 'disk'
 };
 
 const defaults = () => ({

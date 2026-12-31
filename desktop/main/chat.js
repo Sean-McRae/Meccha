@@ -843,6 +843,8 @@ module.exports = {
   settled,
   refresh,
   closeIdle,
+  /** End what this chat has running; resolves when its process is gone. */
+  closed: async (chat) => { const s = sessions.get(chat); if (s) await close(s, 'stopped'); },
   /** How many chats have something to do. */
   working: () => [...sessions.values()].filter((s) => !s.closing && !s.quiet && working(s)).length,
   running: () => sessions.size,

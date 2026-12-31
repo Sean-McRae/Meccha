@@ -8,7 +8,8 @@ import { isRunning, send, stop } from './chat/engine.js';
 import { findById, knownIds, openSession, reading, refreshSessions } from './sessions.js';
 import { terminalCommand } from './chat-id.js';
 import { chatToMarkdown, exportName } from './chat-export.js';
-import { folderKey, fullTime, moveItem } from './chat-list.js';
+import { folderKey, fullTime, moveItem, sessionTitle } from './chat-list.js';
+import { chatGoes, pastedOnlyIn } from './kept-pictures.js';
 import { confirmDialog, openDialog } from './ui/dialog.js';
 import { toast } from './ui/toast.js';
 import { h } from './ui/dom.js';
@@ -177,6 +178,46 @@ export function hideFromList(session, path) {
   });
 }
 
+const DELETE = 'Delete chat and its pictures';
+let deleting = false; // the program is asked first: a second press meanwhile is the same wish
+
+/** Delete a saved chat from this computer. `chat`: the one here that goes on with it, if any. */
+export async function deleteForGood({ id, title, cwd, chat = null }) {
+  if (deleting) return;
+  deleting = true;
+  try {
+    const failed = (res) => toast(res && res.old ? 'This version of the Meccha program cannot delete a saved chat. Update it first.' : (res && res.error) || 'The chat could not be deleted.', { tone: 'error' });
+    const error = (err) => ({ ok: false, error: String((err && err.message) || err) });
+    const sum = await window.meccha.keptPictures({ id, cwd }).catch(error);
+    if (!sum.ok) return failed(sum);
+    const pasted = chat ? pastedOnlyIn(chat, state.chats) : [];
+    const runs = !!chat && isRunning(chat.id);
+    const yes = await confirmDialog({
+      title: runs ? 'Stop the reply and delete this chat for good?' : 'Delete this chat for good?',
+      body: chatGoes(title, sum, pasted.length),
+      confirm: runs ? 'Stop and delete' : 'Delete for good',
+      danger: true,
+      careful: true,
+    });
+    if (!yes) return;
+    if (chat && isRunning(chat.id)) await stopped(chat.id);
+    const res = await window.meccha.keptDeleteChat({ id, cwd, chat: chat ? chat.id : null, pasted }).catch(error);
+    if (!res.ok) return failed(res);
+    if (chat && state.chats[chat.id] === chat) removeChat(chat.id);
+    unhideSession(id);
+    persist();
+    refreshSessions();
+    toast('Chat deleted');
+  } finally {
+    deleting = false;
+  }
+}
+
+export const deleteChatForGood = (id) => {
+  const chat = state.chats[id];
+  return chat && chat.sessionId ? deleteForGood({ id: chat.sessionId, title: chat.title, cwd: chat.workspace, chat }) : null;
+};
+
 const copy = (text, said) => window.meccha.clipboardWrite(text).then(() => toast(said)).catch(() => toast('Could not copy.', { tone: 'error' }));
 
 export const copyCommand = (id, folder) => copy(terminalCommand(id, folder, { platform: appInfo.platform, ids: knownIds() }), 'Command copied. It goes on with this chat in a terminal.');
@@ -216,6 +257,7 @@ export function chatMenu(chat, { rename, remove = () => deleteChat(chat.id) }) {
     { label: 'Details', icon: 'info', run: () => showDetails(chat.id) },
     { separator: true },
     chat.sessionId ? { label: 'Remove from list', icon: 'x', keys: 'Del', run: remove } : { label: 'Delete', icon: 'trash-2', danger: true, keys: 'Del', run: remove },
+    chat.sessionId && { label: DELETE, icon: 'trash-2', danger: true, run: () => deleteChatForGood(chat.id) },
   ].filter(Boolean);
 }
 
@@ -226,6 +268,7 @@ export function sessionMenu(session, path, { remove = () => hideFromList(session
     { label: 'Copy chat id', icon: 'copy', run: () => copy(session.id, 'Chat id copied') },
     { separator: true },
     { label: 'Remove from list', icon: 'x', keys: 'Del', run: remove },
+    { label: DELETE, icon: 'trash-2', danger: true, run: () => deleteForGood({ id: session.id, title: sessionTitle(session), cwd: path }) },
   ];
 }
 

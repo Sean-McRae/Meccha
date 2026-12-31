@@ -93,15 +93,18 @@ export function openDialog({ title, body, className = '', actions = [], onClose,
   return el;
 }
 
-/** Ask before something that cannot be undone. Resolves to true or false. */
-export function confirmDialog({ title, body, confirm = 'OK', cancel = 'Cancel', danger = false } = {}) {
+/**
+ * Ask before something that cannot be undone. Resolves to true or false.
+ * `careful`: Enter alone does not do it.
+ */
+export function confirmDialog({ title, body, confirm = 'OK', cancel = 'Cancel', danger = false, careful = false } = {}) {
   return new Promise((resolve) => {
     openDialog({
       title,
       body,
       actions: [
-        { label: cancel, value: false },
-        { label: confirm, value: true, kind: danger ? 'danger' : 'primary', autofocus: true },
+        { label: cancel, value: false, autofocus: careful },
+        { label: confirm, value: true, kind: danger ? 'danger' : 'primary', autofocus: !careful },
       ],
       onClose: (value) => resolve(value === true),
     });

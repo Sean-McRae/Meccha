@@ -192,6 +192,33 @@ module.exports = [
     await wait(350);
     await shot();
   } },
+  { name: 'side-for-good', state: withChat(fixedDates), sessions, answers: { keptRoom: { ok: true, pictures: 4312, bytes: 2.6e9, in_use: 0, working: 0, free: 3e11, size: 1e12 } }, async run({ js, shot, wait, key }) {
+    await wait(900);
+    const is = async (what, code) => { if (!(await js(`(() => { const s = window.__meccha.state; const dialog = document.querySelector('dialog[open]'); return ${code}; })()`))) await js(`console.error(${JSON.stringify(`expected: ${what}`)})`); };
+    const id = await js(`window.__meccha.currentChat().id`);
+    await act(js, 'chat.deleteForGood');
+    await wait(300);
+    await shot('asks');
+    await is('Enter alone deletes nothing', `document.activeElement.textContent === 'Cancel'`);
+    await key('Escape');
+    await wait(300);
+    await is('Esc leaves it as it was', `!dialog && !!s.chats[${JSON.stringify(id)}]`);
+    await act(js, 'chat.deleteForGood');
+    await wait(300);
+    await js(`[...document.querySelectorAll('dialog[open] button')].find((b) => b.textContent === 'Delete for good').click()`);
+    await wait(500);
+    await is('it is gone, and nothing is left of it in the list', `!s.chats[${JSON.stringify(id)}] && !(s.hiddenSessions || []).length`);
+    const ask = (asks) => js(`(() => { const m = window.__meccha; const [c] = Object.values(m.state.chats); c.asks = ${asks}; m.emit('ask', c.id); })()`);
+    await js(`document.hasFocus = () => true; 1`);
+    await ask(`[{ id: 'q', kind: 'input', tool: 'Terminal', title: 'npm waits for you', prompt: 'Go on?', text: '', secret: false }]`);
+    await js(`import('./js/kept-pictures.js').then((m) => { m.lookAtRoom(); })`);
+    await wait(400);
+    await is('it waits while a chat asks', `!document.getElementById('toasts').textContent.includes('take 2.4 GB')`);
+    await ask('[]');
+    await wait(400);
+    await is('that they take much is said', `document.getElementById('toasts').textContent.includes('take 2.4 GB') && s.prefs.picturesSaid === 'size'`);
+    await shot('much');
+  } },
   // Not for the pictures: does it do what it should? A failure is a problem.
   { name: 'side-acts', state: withChat(fixedDates), sessions, speed: 0.2, async run({ js, wait, waitFor, key, type, click, win, zoom }) {
     await wait(900);
