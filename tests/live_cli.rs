@@ -1066,9 +1066,10 @@ fn a_camera_picture_is_sent_and_never_written() {
     // Killed: nothing is tidied up.
     drop(live);
     none("after it was killed");
-    let written = files(folders.config.path()).into_iter().find(|(path, _)| path.ends_with(&format!("{id}.jsonl"))).unwrap().1;
-    let written = String::from_utf8_lossy(&written).into_owned();
-    assert!(written.contains("a camera picture, ") && written.contains(", not kept"), "{written}");
+    // The chat's file has the line; another file of that name has only what
+    // the person said.
+    let written: Vec<String> = files(folders.config.path()).into_iter().filter(|(path, _)| path.ends_with(&format!("{id}.jsonl"))).map(|(_, bytes)| String::from_utf8_lossy(&bytes).into_owned()).collect();
+    assert!(written.iter().any(|w| w.contains("a camera picture, ") && w.contains(", not kept")), "{written:?}");
 
     // Later there is only the line.
     let mut live = Live::with(&folders, &["--resume", &id, FREE[0]], &env);
