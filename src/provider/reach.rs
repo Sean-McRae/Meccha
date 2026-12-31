@@ -38,17 +38,50 @@ pub struct Trouble {
 pub struct Reach {
     now: watch::Sender<Option<Trouble>>,
     slow: AtomicU32,
+    /// Requests that have gone out whole.
+    out: watch::Sender<usize>,
 }
 
 impl Default for Reach {
     fn default() -> Self {
-        Self { now: watch::channel(None).0, slow: AtomicU32::new(0) }
+        Self { now: watch::channel(None).0, slow: AtomicU32::new(0), out: watch::channel(0).0 }
+    }
+}
+
+/// See [`Reach::going_out`].
+pub struct GoingOut {
+    seen: watch::Receiver<usize>,
+    from: usize,
+}
+
+impl GoingOut {
+    /// Until `count` have.
+    pub async fn gone(mut self, count: usize) {
+        let from = self.from;
+        let _ = self.seen.wait_for(|n| *n >= from + count).await;
     }
 }
 
 impl Reach {
     pub fn note(&self, model: &str, retry: RetryStatus, shut: bool) {
         self.now.send_replace(Some(Trouble { retry, model: model.to_string(), shut, at: Instant::now() }));
+    }
+
+    /// For somebody whose request is to come after others: counts those that
+    /// go out from now on.
+    pub fn going_out(&self) -> GoingOut {
+        let seen = self.out.subscribe();
+        let from = *seen.borrow();
+        GoingOut { seen, from }
+    }
+
+    /// Whether anybody waits for a request to go out.
+    pub fn awaited(&self) -> bool {
+        self.out.receiver_count() > 0
+    }
+
+    pub fn went_out(&self) {
+        self.out.send_modify(|n| *n += 1);
     }
 
     /// The server was asked something outside of a request and is not there.

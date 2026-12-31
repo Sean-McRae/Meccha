@@ -1472,6 +1472,12 @@ impl Looking {
         }
     }
 
+    /// Whether a question about this request is out before anybody waits for
+    /// the answer.
+    pub fn asks(&self) -> bool {
+        self.task.is_some()
+    }
+
     /// Until it is known that there is something to look at.
     pub fn wanted(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         let board = self.board.clone();

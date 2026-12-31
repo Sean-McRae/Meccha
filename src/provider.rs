@@ -1795,7 +1795,8 @@ impl ProviderClient {
             }
             response
         } else {
-            self.answered(post(headers.clone()).body(bytes), attempt, || None).await?.map_err(failed)?
+            let body = if self.reach.awaited() { upload::told(bytes, self.reach.clone()) } else { bytes.into() };
+            self.answered(post(headers.clone()).body(body), attempt, || None).await?.map_err(failed)?
         };
         // A measured body cannot be sent on to another address by itself.
         if matches!(response.status().as_u16(), 307 | 308) {

@@ -692,9 +692,10 @@ fn no_such_agent(agents: &std::collections::BTreeMap<String, crate::context::Age
 /// The result of a call that a message of the person's came before.
 const HELD_BACK: &str = "Not run, nothing was changed by it: the person sent a message before this call began. It follows. Go on as it says, and make this call again only if it still fits.";
 
-/// The look's question goes first: a server that takes one call at a time
-/// does the answer after it.
-const HEAD_START: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 300 } else { 50 });
+/// The questions beside the answer go first: a server that takes one call at
+/// a time does the answer after them. The answer follows as soon as they are
+/// on the line, and after this long whatever keeps them.
+const HEAD_START: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 5_000 } else { 50 });
 
 enum Heard {
     Delta(Delta),
@@ -702,12 +703,17 @@ enum Heard {
 }
 
 impl Early {
-    fn begin(runtime: Arc<Runtime>, request: ChatRequest, options: crate::models::CallOptions) -> Early {
+    /// After `first`.
+    fn begin(runtime: Arc<Runtime>, request: ChatRequest, options: crate::models::CallOptions, first: impl std::future::Future<Output = ()> + Send + 'static) -> Early {
         let (tx, heard) = tokio::sync::mpsc::unbounded_channel();
         let (done, reply) = tokio::sync::watch::channel(None);
         let (messages, model) = (request.messages.len(), request.model.clone());
         let task = tokio::spawn(async move {
-            tokio::time::sleep(HEAD_START).await;
+            let _ = tokio::time::timeout(HEAD_START, first).await;
+            if cfg!(test) {
+                // The stand-in answers in the order it has read them.
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
             let retries = tx.clone();
             let on_delta = move |delta: Delta| {
                 let _ = tx.send(Heard::Delta(delta));
@@ -1828,7 +1834,7 @@ impl Agent {
 
     /// Begin the answer to `message` before it is part of the conversation.
     /// None when the conversation has to be made shorter first.
-    fn begin_early(&mut self, message: &Message) -> Option<Early> {
+    fn begin_early(&mut self, message: &Message, first: impl std::future::Future<Output = ()> + Send + 'static) -> Option<Early> {
         if self.estimate_request_tokens() > self.window() / 2 {
             return None;
         }
@@ -1839,7 +1845,7 @@ impl Agent {
         self.messages.pop();
         let effort = self.runtime.provider.models.resolve(&self.model).profile.effort.step(false);
         let options = crate::models::CallOptions { effort, goes_on: true, ..crate::models::CallOptions::lane(crate::models::Lane::Main) };
-        Some(Early::begin(self.runtime.clone(), request, options))
+        Some(Early::begin(self.runtime.clone(), request, options, first))
     }
 
     /// The context window of the model in use now.
@@ -3958,6 +3964,7 @@ impl Agent {
         let mut looking: Option<crate::first_look::Looking> = None;
         // Whose target it is, when the request attacks one, is asked beside
         // the work; what could try something waits for the answer.
+        let mut beside = (self.depth == 0).then(|| self.runtime.provider.reach.going_out());
         let _whose = if self.depth == 0 { crate::scope::start(&self.tool_context(), &self.model, prompt, &self.messages) } else { None };
         crate::pace::mark("whose");
         if self.depth == 0 && !instructions {
@@ -3983,7 +3990,13 @@ impl Agent {
                 if let Some(mut look) = crate::first_look::start(&self.tool_context(), &self.model, prompt, &self.messages, self.window()) {
                     look.asked_as(request);
                     crate::pace::mark("look");
-                    early = self.begin_early(&user_message);
+                    let questions = usize::from(_whose.is_some()) + usize::from(look.asks());
+                    let beside = beside.take();
+                    early = self.begin_early(&user_message, async move {
+                        if let Some(beside) = beside {
+                            beside.gone(questions).await;
+                        }
+                    });
                     let (reach, standing) = (self.runtime.provider.reach.clone(), Standing::default());
                     // Nothing to look for on a server that is not there: the
                     // answer's own call says so and waits for it.
@@ -4024,6 +4037,7 @@ impl Agent {
                 }
             }
         }
+        drop(beside);
         if self.depth == 0 {
             let shown = user_message.prompt_shown().unwrap_or_else(|| user_message.prompt_text().trim().to_string());
             self.prompt_states.push((shown, self.harness_state()));
@@ -4351,6 +4365,11 @@ impl Agent {
                         // Once the request is on its way.
                         _ = &mut sent, if !measured => {
                             measured = true;
+                            // A command may follow: its shell reads the
+                            // settings meanwhile.
+                            if turns == 0 && self.depth == 0 && !cfg!(test) && self.permissions.sandbox().is_none() && self.may_use("Bash") {
+                                crate::tools::ready::hold(&self.tool_context(), &self.runtime.cwd);
+                            }
                             self.room.store(self.room_for_results(), Ordering::SeqCst);
                         }
                         _ = work_ahead(&mut ahead) => {}

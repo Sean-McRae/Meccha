@@ -10,8 +10,9 @@
 //! comes before the first request, and share one time budget
 //! ([`PROBE_BUDGET`]) counted from then: a probe that has not answered by
 //! then (a huge repository, a slow toolchain shim) is not waited for. What
-//! it says later joins a later request ([`Snapshot::late`]). What seldom
-//! changes, the graphics card, is remembered from the session before.
+//! it says later joins a later request ([`Snapshot::late`]). What is true of
+//! the machine (its card, its programs and their versions) is remembered from
+//! the session before and looked at again meanwhile: only a change is told.
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -63,15 +64,48 @@ struct Probes {
     project: Project,
     /// Facts not said yet.
     open: Vec<Fact>,
+    /// Facts as an earlier session found them.
+    kept: Vec<Said>,
     says: Receiver<Said>,
 }
 
 static BEGUN: Mutex<Option<Probes>> = Mutex::new(None);
 
+/// Where facts about the machine are kept between sessions.
+fn keep() -> Option<PathBuf> {
+    (!cfg!(test)).then(|| crate::config::config_dir().join("machine"))
+}
+
+/// A fact in there, and what it holds for: another PATH may find others.
+struct Kept {
+    file: PathBuf,
+    of: String,
+}
+
+impl Kept {
+    fn new(dir: &Path, fact: Fact, of: impl std::hash::Hash) -> Kept {
+        use std::hash::Hasher as _;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        of.hash(&mut hasher);
+        Kept { file: dir.join(format!("{fact:?}.txt").to_ascii_lowercase()), of: format!("{:016x}\n", hasher.finish()) }
+    }
+
+    fn read(&self) -> Option<String> {
+        std::fs::read_to_string(&self.file).ok()?.strip_prefix(&self.of).map(str::to_string)
+    }
+
+    fn write(&self, line: &str) {
+        if self.read().as_deref() != Some(line) {
+            let _ = self.file.parent().map(std::fs::create_dir_all);
+            let _ = crate::durable::write_atomic(&self.file, format!("{}{line}", self.of).as_bytes(), Some(0o600));
+        }
+    }
+}
+
 /// Begin to look at `cwd`, before anybody asks for the snapshot.
 pub fn begin(cwd: &Path) {
     if enabled() {
-        *BEGUN.lock().unwrap_or_else(|p| p.into_inner()) = Some(Probes::start(cwd, LATE));
+        *BEGUN.lock().unwrap_or_else(|p| p.into_inner()) = Some(Probes::start(cwd, LATE, keep()));
     }
 }
 
@@ -103,22 +137,38 @@ impl Snapshot {
 /// The snapshot block for `cwd`, stamped with the local time.
 pub fn snapshot(cwd: &Path) -> Snapshot {
     let begun = BEGUN.lock().unwrap_or_else(|p| p.into_inner()).take();
-    let probes = begun.filter(|p| p.cwd == cwd && p.began.elapsed() < STANDS_FOR).unwrap_or_else(|| Probes::start(cwd, LATE));
+    let probes = begun.filter(|p| p.cwd == cwd && p.began.elapsed() < STANDS_FOR).unwrap_or_else(|| Probes::start(cwd, LATE, keep()));
     let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M %:z").to_string();
     told(probes, PROBE_BUDGET, &stamp)
 }
 
 impl Probes {
-    fn start(cwd: &Path, most: Duration) -> Probes {
+    fn start(cwd: &Path, most: Duration, keep: Option<PathBuf>) -> Probes {
         let began = Instant::now();
         let deadline = began + most;
         let project = detect_project(cwd);
         let (tell, says) = channel::<Said>();
         let open = vec![Fact::Git, Fact::Toolchains, Fact::Graphics, Fact::Instruments];
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let place = |fact: Fact| {
+            let dir = keep.as_ref()?;
+            Some(match fact {
+                Fact::Git => return None,
+                Fact::Toolchains => Kept::new(dir, fact, (&path, cwd, &project.toolchains)),
+                Fact::Graphics => Kept::new(dir, fact, ()),
+                Fact::Instruments => Kept::new(dir, fact, (&path, INSTRUMENTS)),
+            })
+        };
+        let kept = open.iter().filter_map(|fact| Some((*fact, place(*fact)?.read()?))).collect();
         let probe = |fact: Fact, look: Box<dyn FnOnce() -> String + Send>| {
-            let tell = tell.clone();
+            let (tell, place) = (tell.clone(), place(fact));
             std::thread::spawn(move || {
-                let _ = tell.send((fact, look()));
+                let line = look();
+                // Cut short, it may have missed something.
+                if let Some(place) = place.filter(|_| Instant::now() < deadline) {
+                    place.write(&line);
+                }
+                let _ = tell.send((fact, line));
             });
         };
         let (here, toolchains) = (cwd.to_path_buf(), project.toolchains.clone());
@@ -134,18 +184,19 @@ impl Probes {
         }));
         probe(Fact::Graphics, Box::new(move || {
             // Unsaid, models leave it idle or ask first.
-            graphics_kept(deadline).or_else(|| has_card(Path::new("/")).then(|| "there is one".to_string())).map(|gpu| format!("Graphics card: {}. It is there to be used, by whatever program can draw or compute on it; nobody needs to be asked.\n", gpu.replace('\n', " · "))).unwrap_or_default()
+            graphics(deadline).or_else(|| has_card(Path::new("/")).then(|| "there is one".to_string())).map(|gpu| format!("Graphics card: {}. It is there to be used, by whatever program can draw or compute on it; nobody needs to be asked.\n", gpu.replace('\n', " · "))).unwrap_or_default()
         }));
+        let searched = path.clone();
         probe(Fact::Instruments, Box::new(move || {
-            let here = on_path(INSTRUMENTS, &std::env::var_os("PATH").unwrap_or_default(), deadline);
+            let here = on_path(INSTRUMENTS, &searched, deadline);
             if here.is_empty() { String::new() } else { format!("Programs here for making things: {} (more can be installed)\n", here.join(", ")) }
         }));
-        Probes { cwd: cwd.to_path_buf(), began, project, open, says }
+        Probes { cwd: cwd.to_path_buf(), began, project, open, kept, says }
     }
 
     fn hear(&mut self, (fact, line): Said, said: &mut Vec<Said>) {
         self.open.retain(|f| *f != fact);
-        if !line.is_empty() {
+        if !line.is_empty() && !self.kept.contains(&(fact, line.clone())) {
             said.push((fact, line));
         }
     }
@@ -440,27 +491,6 @@ pub fn graphics(deadline: Instant) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
-/// [`graphics`], as an earlier session heard it: asking takes up to a second
-/// and wakes the card. It is asked again beside the work, for the next one.
-fn graphics_kept(deadline: Instant) -> Option<String> {
-    let kept = (!cfg!(test)).then(|| crate::config::config_dir().join("graphics.txt"));
-    let before = kept.as_ref().and_then(|f| std::fs::read_to_string(f).ok());
-    let ask = move || {
-        let now = graphics(deadline);
-        if let Some(file) = kept {
-            let _ = crate::durable::write_atomic(&file, now.as_deref().unwrap_or("").as_bytes(), Some(0o600));
-        }
-        now
-    };
-    match before {
-        Some(before) => {
-            std::thread::spawn(ask);
-            Some(before).filter(|b| !b.is_empty())
-        }
-        None => ask(),
-    }
-}
-
 /// Whether the system shows a card, whoever made it and whether or not it
 /// said its name in time.
 fn has_card(root: &Path) -> bool {
@@ -513,7 +543,7 @@ fn top_level(cwd: &Path) -> Option<String> {
 /// The snapshot block, with every probe bounded by `budget`.
 #[cfg(test)]
 fn snapshot_at(cwd: &Path, budget: Duration, stamp: &str) -> String {
-    told(Probes::start(cwd, budget), budget, stamp).text
+    told(Probes::start(cwd, budget, None), budget, stamp).text
 }
 
 /// What the probes have said `budget` after they began; all of it as soon as
@@ -521,14 +551,14 @@ fn snapshot_at(cwd: &Path, budget: Duration, stamp: &str) -> String {
 fn told(mut probes: Probes, budget: Duration, stamp: &str) -> Snapshot {
     let deadline = probes.began + budget;
     let mut said = Vec::new();
-    while !probes.open.is_empty() {
+    while probes.open.iter().any(|fact| !probes.kept.iter().any(|(known, _)| known == fact)) {
         match probes.says.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(one) => probes.hear(one, &mut said),
             Err(RecvTimeoutError::Timeout) => break,
             Err(RecvTimeoutError::Disconnected) => probes.open.clear(),
         }
     }
-    let line = |fact: Fact| said.iter().find(|(f, _)| *f == fact).map(|(_, line)| line.as_str()).unwrap_or("");
+    let line = |fact: Fact| said.iter().chain(&probes.kept).find(|(f, _)| *f == fact).map(|(_, line)| line.as_str()).unwrap_or("");
     let (cwd, project) = (&probes.cwd, &probes.project);
     let mut out = format!(
         "{ENV_OPEN}\nSnapshot of the workspace when this session started ({stamp}). It is not refreshed: re-check anything that may have changed since.\n"
@@ -549,7 +579,7 @@ fn told(mut probes: Probes, budget: Duration, stamp: &str) -> Snapshot {
     if !machine.is_empty() {
         // Found out by a program that failed, each of these costs a step.
         if cfg!(target_os = "linux") && ["DISPLAY", "WAYLAND_DISPLAY"].iter().all(|v| std::env::var_os(v).is_none_or(|v| v.is_empty())) {
-            let none = !probes.open.contains(&Fact::Graphics) && line(Fact::Graphics).is_empty();
+            let none = (!probes.open.contains(&Fact::Graphics) || probes.kept.iter().any(|(f, _)| *f == Fact::Graphics)) && line(Fact::Graphics).is_empty();
             machine.push_str(if none { ", no graphics card, and no window can be opened from here" } else { ", and no window can be opened from here" });
         }
         out.push_str(&format!("Machine: {machine}\n"));
@@ -668,7 +698,7 @@ mod tests {
     fn what_was_not_known_in_time_is_told_once_and_later() {
         let dir = tempfile::tempdir().unwrap();
         let (tell, says) = channel();
-        let probes = Probes { cwd: dir.path().into(), began: Instant::now(), project: Project::default(), open: vec![Fact::Git, Fact::Toolchains, Fact::Graphics], says };
+        let probes = Probes { cwd: dir.path().into(), began: Instant::now(), project: Project::default(), open: vec![Fact::Git, Fact::Toolchains, Fact::Graphics], kept: Vec::new(), says };
         tell.send((Fact::Graphics, String::new())).unwrap();
         let mut snapshot = told(probes, Duration::ZERO, "T");
         assert!(!snapshot.text.contains("Git:"), "{}", snapshot.text);
@@ -678,6 +708,26 @@ mod tests {
         let late = snapshot.late().unwrap();
         assert!(late.contains("Git: branch main\nToolchains: go 1\n") && late.ends_with(ENV_CLOSE), "{late}");
         assert_eq!(snapshot.late(), None);
+    }
+
+    #[test]
+    fn what_an_earlier_session_found_is_not_waited_for_and_only_a_change_is_told() {
+        let (dir, keep) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let of_card = Kept::new(keep.path(), Fact::Graphics, ());
+        assert_eq!(of_card.read(), None);
+        of_card.write("Graphics card: old.\n");
+        assert_eq!(of_card.read().as_deref(), Some("Graphics card: old.\n"));
+        assert_eq!(Kept::new(keep.path(), Fact::Graphics, "another PATH").read(), None);
+        let (tell, says) = channel();
+        let kept = vec![(Fact::Graphics, of_card.read().unwrap()), (Fact::Toolchains, "Toolchains: go 1\n".to_string())];
+        let probes = Probes { cwd: dir.path().into(), began: Instant::now(), project: Project::default(), open: vec![Fact::Toolchains, Fact::Graphics], kept, says };
+        // Neither has answered, and nobody waits for them.
+        let mut snapshot = told(probes, Duration::from_secs(600), "T");
+        assert!(snapshot.text.contains("Graphics card: old.") && snapshot.text.contains("Toolchains: go 1"), "{}", snapshot.text);
+        tell.send((Fact::Toolchains, "Toolchains: go 1\n".into())).unwrap();
+        tell.send((Fact::Graphics, "Graphics card: new.\n".into())).unwrap();
+        let late = snapshot.late().unwrap();
+        assert!(late.contains("Graphics card: new.") && !late.contains("go 1"), "{late}");
     }
 
     #[test]

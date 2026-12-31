@@ -35,12 +35,19 @@ struct Upload {
     /// When the buffers were full, and how much had gone by then.
     from: Option<(Instant, usize)>,
     pace: Pace,
+    /// Told when the last of it is on its way.
+    tell: Option<Arc<super::reach::Reach>>,
+}
+
+/// `body`, and `reach` hears when it has gone out.
+pub fn told(body: Vec<u8>, reach: Arc<super::reach::Reach>) -> reqwest::Body {
+    reqwest::Body::wrap(Upload { left: body.into(), gone: 0, from: None, pace: Pace::default(), tell: Some(reach) })
 }
 
 /// `body`, with its length known to the server as usual, and its pace.
 pub fn measured(body: Vec<u8>) -> (reqwest::Body, Pace) {
     let pace = Pace::default();
-    (reqwest::Body::wrap(Upload { left: body.into(), gone: 0, from: None, pace: pace.clone() }), pace)
+    (reqwest::Body::wrap(Upload { left: body.into(), gone: 0, from: None, pace: pace.clone(), tell: None }), pace)
 }
 
 impl http_body::Body for Upload {
@@ -63,6 +70,11 @@ impl http_body::Body for Upload {
         }
         self.gone += take;
         *self.pace.1.lock().unwrap() = Some(Instant::now());
+        if self.left.is_empty() {
+            if let Some(reach) = self.tell.take() {
+                reach.went_out();
+            }
+        }
         Poll::Ready(Some(Ok(http_body::Frame::data(piece))))
     }
 
