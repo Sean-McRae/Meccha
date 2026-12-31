@@ -201,6 +201,10 @@ pub fn browser(page: &str) -> Option<(String, Vec<String>)> {
     let (page, place) = (file(page), std::env::temp_dir().join(format!("desk-web-{}", std::process::id())));
     let mut args = vec![format!("--app=file://{}{page}", if page.starts_with('/') { "" } else { "/" }), format!("--user-data-dir={}", place.display())];
     args.extend(["--no-first-run", "--no-default-browser-check", "--window-position=120,90", "--window-size=640,600"].map(String::from));
+    if cfg!(target_os = "macos") {
+        // Else it asks for the person's password there before anything else.
+        args.push("--use-mock-keychain".into());
+    }
     if cfg!(target_os = "linux") {
         // The machine lets no program make the browser's walls.
         args.push("--no-sandbox".into());
