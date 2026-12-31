@@ -4855,10 +4855,12 @@ mod tests {
                 }
                 Act::Focus => s.nodes.iter_mut().for_each(|n| n.focused = n.id == id),
                 Act::Open(open) if s.leaves => {
-                    s.nodes.retain(|n| n.id != "e1");
+                    s.nodes.retain(|n| !matches!(n.id.as_str(), "e1" | "e2"));
                     s.nodes.iter_mut().filter(|n| n.id == id).for_each(|n| n.open = Some(*open));
                     if *open {
-                        s.nodes.push(Node { id: "e1".into(), depth: 2, role: "menu item".into(), name: "Blue".into(), can: vec![Can::Press], rect: Rect::new(10, 420, 80, 20), ..Node::default() });
+                        for (id, name, y) in [("e1", "Blue", 420), ("e2", "Red", 440)] {
+                            s.nodes.push(Node { id: id.into(), depth: 2, role: "menu item".into(), name: name.into(), can: vec![Can::Press], rect: Rect::new(10, y, 80, 20), ..Node::default() });
+                        }
                     }
                 }
                 Act::Set(t) if s.nodes.iter().any(|n| n.id == id && (n.role != "combo box" || n.can(Can::Set))) => s.nodes.iter_mut().filter(|n| n.id == id).for_each(|n| n.value = Some(t.clone())),

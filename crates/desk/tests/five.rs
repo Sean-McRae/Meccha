@@ -73,7 +73,11 @@ else { follow(me, n, 'left', 'right'); follow(me, n, 'up', 'down'); }"})
 /// closed, which the answer tells of too.
 fn score() -> Option<Vec<f64>> {
     let text = call("judge", json!({"action": "state", "window": TITLE})).text;
-    let title = text.lines().rfind(|l| l.starts_with("Controls of ") && l.contains(TITLE))?;
+    let mut title = text.lines().rfind(|l| l.starts_with("Controls of ") && l.contains(TITLE))?.to_string();
+    // A long one is cut there.
+    if title.contains(" characters)") {
+        title = meccha_desk::open(&backend()).ok()?.windows().ok()?.into_iter().find(|w| w.title.contains(TITLE))?.title;
+    }
     let score: Vec<f64> = title.split(" over ").nth(1)?.split_whitespace().map_while(|n| n.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().ok()).collect();
     (!score.is_empty()).then_some(score)
 }

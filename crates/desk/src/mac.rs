@@ -1122,6 +1122,10 @@ impl Mac {
     /// then the uppermost window counts, or of a known program its upper one.
     /// Waiting takes no more than a tenth of the time.
     fn front(&mut self) -> (u32, Option<u64>) {
+        // As long as a list is open macOS names the program it is of.
+        if let Some(p) = &self.pass {
+            return p.theirs;
+        }
         if self.unsaid.is_some_and(|again| Instant::now() < again) {
             return (0, None);
         }
@@ -1501,6 +1505,17 @@ impl Desk for Mac {
                 done(r)
             }
             Act::Open(open) => {
+                // An open list is a menu inside, and it is this that shuts.
+                let role = |e: &Cf| attribute(e, "AXRole").and_then(|r| r.text());
+                let menu = || attribute(&e, "AXChildren").filter(|_| role(&e).as_deref() != Some("AXMenuBarItem")).and_then(|c| c.list().into_iter().find(|c| role(c).as_deref() == Some("AXMenu")));
+                if let Some(menu) = (!*open).then(menu).flatten() {
+                    let done = done(perform(&menu, "AXCancel"));
+                    let end = Instant::now() + Duration::from_millis(500);
+                    while done && role(&menu).is_some() && Instant::now() < end {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    return Ok(done);
+                }
                 let is = attribute(&e, "AXExpanded").map(|v| v.yes());
                 is == Some(*open) || is.is_some() && put(&e, "AXExpanded", &truth(*open)) == 0 || done(perform(&e, if *open { "AXPress" } else { "AXCancel" }))
             }
@@ -1595,16 +1610,16 @@ impl Desk for Mac {
             return Ok(true);
         };
         let ours = self.there(window)?.pid;
-        let theirs = match self.front().0 {
-            0 => self.windows()?.iter().find(|w| w.front).map_or(0, |w| w.pid),
-            pid => pid,
+        self.pass = None;
+        let (theirs, at) = match self.front() {
+            (0, _) => self.windows()?.iter().find(|w| w.front).map_or((0, None), |w| (w.pid, Some(w.id))),
+            known => known,
         };
         // Within one program both go the same way.
         if theirs == 0 || theirs == ours || self.trusted().is_err() {
             return Ok(false);
         }
-        self.pass = None;
-        self.pass = pass::Pass::start(theirs, self.mark);
+        self.pass = pass::Pass::start(theirs, at, self.mark);
         Ok(self.pass.is_some())
     }
 

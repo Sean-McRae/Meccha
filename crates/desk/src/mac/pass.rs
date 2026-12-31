@@ -39,11 +39,16 @@ struct Way {
     tap: std::sync::atomic::AtomicPtr<c_void>,
     /// How many went that way.
     passed: AtomicI32,
+    /// They clicked somewhere: that shuts a list, and from then on their keys
+    /// go where they clicked.
+    clicked: AtomicBool,
 }
 
 /// As long as this is there the person's keys go their own way.
 pub(super) struct Pass {
     ends: Arc<AtomicBool>,
+    /// The program and the window the person is in.
+    pub(super) theirs: (u32, Option<u64>),
 }
 
 impl Drop for Pass {
@@ -70,7 +75,13 @@ extern "C" fn heard(_: Ptr, kind: u32, e: Ptr, with: *mut c_void) -> Ptr {
         return e;
     }
     unsafe {
-        if e.is_null() || CGEventGetIntegerValueField(e, MARK) == way.mark || systems(CGEventGetIntegerValueField(e, 9), CGEventGetFlags(e)) {
+        if e.is_null() || CGEventGetIntegerValueField(e, MARK) == way.mark {
+            return e;
+        }
+        if matches!(kind, 1 | 3) {
+            way.clicked.store(true, Ordering::Relaxed);
+        }
+        if way.clicked.load(Ordering::Relaxed) || systems(CGEventGetIntegerValueField(e, 9), CGEventGetFlags(e)) {
             return e;
         }
         CGEventPostToPid(way.to, e);
@@ -81,14 +92,14 @@ extern "C" fn heard(_: Ptr, kind: u32, e: Ptr, with: *mut c_void) -> Ptr {
 
 impl Pass {
     /// From now on, for keys to the program `to`. None: macOS does not let us.
-    pub(super) fn start(to: u32, mark: i64) -> Option<Pass> {
+    pub(super) fn start(to: u32, window: Option<u64>, mark: i64) -> Option<Pass> {
         let ends = Arc::new(AtomicBool::new(false));
         let (stop, (tell, told)) = (ends.clone(), channel());
         std::thread::spawn(move || {
-            let way = Box::new(Way { to: to as i32, mark, tap: Default::default(), passed: AtomicI32::new(0) });
+            let way = Box::new(Way { to: to as i32, mark, tap: Default::default(), passed: AtomicI32::new(0), clicked: AtomicBool::new(false) });
             // Before every other one that listens in this session; keys that
-            // go down and up, and Shift and its like.
-            let tap = Cf::own(unsafe { CGEventTapCreate(1, 0, 0, 1 << 10 | 1 << 11 | 1 << 12, heard, &*way as *const Way as *mut c_void) });
+            // go down and up, Shift and its like, and clicks.
+            let tap = Cf::own(unsafe { CGEventTapCreate(1, 0, 0, 1 << 1 | 1 << 3 | 1 << 10 | 1 << 11 | 1 << 12, heard, &*way as *const Way as *mut c_void) });
             let source = tap.as_ref().and_then(|t| Cf::own(unsafe { CFMachPortCreateRunLoopSource(std::ptr::null(), t.0, 0) }));
             let (Some(tap), Some(source)) = (tap, source) else {
                 let _ = tell.send(false);
@@ -115,7 +126,7 @@ impl Pass {
                 println!("PASSED on to the person's window while a list was open: {} keys up and down", way.passed.load(Ordering::Relaxed));
             }
         });
-        told.recv_timeout(Duration::from_millis(500)).is_ok_and(|yes| yes).then_some(Pass { ends })
+        told.recv_timeout(Duration::from_millis(500)).is_ok_and(|yes| yes).then_some(Pass { ends, theirs: (to, window) })
     }
 }
 
