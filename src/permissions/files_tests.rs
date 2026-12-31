@@ -159,6 +159,7 @@ const NOT_HERE: &[(&str, &str, &str)] = &[
     ("GoalUpdate", "sends.recipient", "somebody, or the path of a web address"),
     ("Memory", "evidence", "names kept beside a note; nothing is read"),
     ("Memory", "sources", "names kept beside a note; nothing is read"),
+    ("Memory", "to", "an entry of the brain"),
     ("FieldNotes", "sources", "names kept beside a note; nothing is read"),
     ("LookUp", "own", "names that no search may say"),
     ("LookUp", "look.search", "words for a search of the web"),

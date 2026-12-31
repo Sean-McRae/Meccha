@@ -30,7 +30,7 @@ meccha plugin set NAME KEY VALUE    # a setting the plugin asks for
 
 What works when:
 
-- A plugin installed in a running session gives its skills at once; its tool servers, hooks, commands, agents and language servers are there from the next start.
+- What you install in a running session is there at once: skills, tool servers, commands, agents and programs for the shell. Helpers that already work hear of it too. Only hooks and language servers wait for the next start.
 - Plugins that come as an npm package or an archive are not fetched yet. Output styles, workflows, themes, channels and monitors of a plugin are not used, nor hooks that are a prompt or an agent, or for events Meccha does not have. What is left out is named when you install.
 
 ### Names a plugin can use
@@ -77,10 +77,23 @@ Invocation:
 
 `expert` (how the best people of a field work), `research` (how to investigate a question) and `visual-3d` (scenes and models that hold up beside real ones) are opened by the model when the work calls for them. `/skills` lists all there are.
 
+### What Meccha makes for itself
+
+Where nothing ready does what a task needs, Meccha writes it: a skill, a script, or a tool server. You need not ask for it, and it is used in the same task.
+
+- **A skill** is in use as soon as Meccha has written its `SKILL.md`. A skill file that came another way, with a download or from a command, is not: Meccha names it and leaves it alone until it was read and taken in.
+- **A tool server** is written, connected with the `Plugins` tool and called. When it fails, Meccha reads its own error text, mends it and connects it again. Connecting one asks you as starting that program would, and does not ask where you have said yes to commands.
+- **It is there again next time.** A server that worked is kept for this folder, in Meccha's own place and not in the folder. The next session starts it by itself where its command runs without a question, and else offers it.
+- **It is kept while it holds.** When something fails and then goes with a skill open, Meccha adds to the skill what was wrong. The text from before is kept with how checks went, so a change that made it worse is taken back. A skill leaves the list when checks went better without it, or when nobody opened it for a long time. Its file stays. Your own skills are never set aside.
+- **No two for the same.** When a new skill is close to one that is there, Meccha is told to add to that one.
+- **What the web may have written needs your word.** A skill written while web pages were in the session is used there. Later sessions read it as information and not as instructions, until you confirm it with `/skills keep NAME`.
+- **You see all of it in `/skills`**: what was made, when, how checks went with it. `/skills edit`, `remove`, `keep` and `back` take a name.
+- **What you add yourself counts at once too**: a skill in your own skills folder, or a server in `~/.config/meccha/mcp.json`. What a project folder brings needs your trust and a new session, as ever.
+
 ### From a session to a skill
 
 ```bash
 meccha evolve --from-session latest --name my-workflow --apply
 ```
 
-or `/evolve my-workflow` in a session. Meccha sends a compact transcript to the model, asks for a reusable `SKILL.md` with YAML frontmatter, normalizes the skill name (lowercase, `[a-z0-9-]`, max 64 chars), and saves it to `.meccha/skills/<name>/SKILL.md`. Without `--apply`, the proposed skill is printed for review only. New skills load on the next session start (or in the next process).
+or `/evolve my-workflow` in a session. Meccha sends a compact transcript to the model, asks for a reusable `SKILL.md` with YAML frontmatter, normalizes the skill name (lowercase, `[a-z0-9-]`, max 64 chars), and saves it to `.meccha/skills/<name>/SKILL.md`. Without `--apply`, the proposed skill is printed for review only.

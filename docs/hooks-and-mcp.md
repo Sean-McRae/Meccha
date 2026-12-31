@@ -81,6 +81,8 @@ Settings `env` is applied to the process before hooks, MCP stdio children, and B
 
 ## MCP servers
 
+A server that is added to your own `mcp.json`, or that comes with a plugin, starts in the running session. Meccha can also write and connect one itself; see [Plugins and skills](plugins-and-skills.md#what-meccha-makes-for-itself). One that does not run says why, with the last of what it wrote.
+
 Configure servers in `.meccha/mcp.json`, `~/.config/meccha/mcp.json`, `settings.json` under `mcpServers`, or `--mcp-config <PATH|INLINE_JSON>`.
 
 ```json

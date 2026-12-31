@@ -29,6 +29,10 @@
 pub mod codemap;
 pub mod consolidate;
 pub mod credit;
+pub mod edit;
+pub mod entries;
+pub mod graph;
+pub mod reach;
 pub mod episodes;
 pub mod history;
 pub mod jit;
@@ -478,6 +482,8 @@ struct SessionInner {
     commands: HashMap<String, (bool, String)>,
     /// Background tasks whose exit was already recorded.
     background_done: HashSet<String>,
+    /// A command that had failed went through just now.
+    mended: bool,
     /// The agent has acted (used a tool) since the session began, so a
     /// further user message reacts to its work.
     acted: bool,
@@ -494,9 +500,20 @@ struct SessionInner {
     /// Whether the history this process started from is known to hold no
     /// third-party content (`None` until the first turn).
     clean_start: Option<bool>,
+    /// Lessons that changed while a turn ran: before and after.
+    later: Vec<(Option<crate::evolve::Lesson>, Option<crate::evolve::Lesson>)>,
 }
 
 impl SessionMemory {
+    /// The open chat's prompt takes this over before its next turn.
+    pub fn later(&self, old: Option<crate::evolve::Lesson>, new: Option<crate::evolve::Lesson>) {
+        self.inner.lock().unwrap().later.push((old, new));
+    }
+
+    pub fn take_later(&self) -> Vec<(Option<crate::evolve::Lesson>, Option<crate::evolve::Lesson>)> {
+        std::mem::take(&mut self.inner.lock().unwrap().later)
+    }
+
     pub fn taint(&self) {
         self.inner.lock().unwrap().tainted = true;
     }
@@ -536,6 +553,10 @@ impl SessionMemory {
         if !label.is_empty() {
             self.inner.lock().unwrap().outcomes.insert(label, (passed, event.to_string()));
         }
+    }
+
+    pub(crate) fn take_mended(&self) -> bool {
+        std::mem::take(&mut self.inner.lock().unwrap().mended)
     }
 
     pub(crate) fn take_outcomes(&self) -> BTreeMap<String, (bool, String)> {
@@ -743,6 +764,7 @@ fn record_command(ctx: &crate::tools::ToolContext, command: &str, ok: bool, exit
                 transition.trust = Trust::Untrusted;
             }
             episodes::append(ctx, transition);
+            mem.inner.lock().unwrap().mended = true;
         }
     }
     mem.inner.lock().unwrap().commands.insert(key, (ok, id));

@@ -771,6 +771,8 @@ pub struct Grounding<'a> {
     /// Verifies a quote on a page fetched this session but not in the log
     /// (`research::citations`); `None` when the page was not fetched.
     pub pages: &'a dyn Fn(&str, &str) -> Option<bool>,
+    /// The highest number an id of the work's brain has.
+    pub taken: u64,
 }
 
 fn no_pages(_: &str, _: &str) -> Option<bool> {
@@ -784,7 +786,7 @@ fn no_path_is_outside(_: &Path) -> bool {
 impl<'a> Grounding<'a> {
     /// Nothing observed (tests, and callers without a session).
     pub fn bare(log: &'a ObservationLog, cwd: &'a Path) -> Self {
-        Self { log, harness_runs: &[], cwd, outside: &no_path_is_outside, tainted: false, pages: &no_pages }
+        Self { log, harness_runs: &[], cwd, outside: &no_path_is_outside, tainted: false, pages: &no_pages, taken: 0 }
     }
 
     /// The references in `structured` (objects) plus those named in the
@@ -915,6 +917,8 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
             "GoalUpdate requires 'goal' when no mission is active"
         ));
     };
+    // Facts are entries of the brain, which may be older than the mission.
+    current.next_id = current.next_id.max(grounding.taken);
     let mut notes: Vec<String> = Vec::new();
 
     if let Some(status_value) = input.get("status") {
@@ -2312,12 +2316,12 @@ mod tests {
         assert_eq!(checks_to_run(&mission, &input), vec![("It builds".to_string(), "make".to_string())]);
         let fail = Observation { call_id: "check:C1".into(), tool: "harness".into(), command: Some("make".into()), exit_code: Some(2), excerpt: "No rule".into(), ..Default::default() };
         let runs = [fail];
-        let g = Grounding { log: &log, harness_runs: &runs, cwd, outside: &|_| false, tainted: false, pages: &no_pages };
+        let g = Grounding { log: &log, harness_runs: &runs, cwd, outside: &|_| false, tainted: false, pages: &no_pages, taken: 0 };
         let err = apply_goal_update(&mut mission, &input, &g).unwrap_err().to_string();
         assert!(err.contains("exited 2") && err.contains("No rule"), "{err}");
         let pass = Observation { exit_code: Some(0), ..runs[0].clone() };
         let runs = [pass];
-        let g = Grounding { log: &log, harness_runs: &runs, cwd, outside: &|_| false, tainted: false, pages: &no_pages };
+        let g = Grounding { log: &log, harness_runs: &runs, cwd, outside: &|_| false, tainted: false, pages: &no_pages, taken: 0 };
         apply_goal_update(&mut mission, &input, &g).unwrap();
         let c = &mission.as_ref().unwrap().criteria[0];
         assert!(c.is_met());

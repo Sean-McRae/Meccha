@@ -4,9 +4,10 @@
 //! nobody opens; a list that says everything drowns the one that matters.
 
 use crate::context::{LoadedContext, Skill};
+use crate::tools::ToolContext;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::Path;
 
 const HEADING: &str = "\n# Available skills\n";
 /// Fewer characters than this about a skill say nothing.
@@ -17,16 +18,20 @@ const MOST: usize = 16_000;
 
 /// The section with everything the skills say; [`fit`] shortens it.
 pub fn section(loaded: &LoadedContext, cwd: &Path) -> String {
-    let listed: Vec<(String, PathBuf)> = loaded.skills.values().map(|s| (s.name.clone(), s.path.clone())).collect();
-    // Learned skills nobody used for a while keep only their names.
-    let dormant = crate::memory::skills::dormant_learned(cwd, &listed, loaded.settings.memory.limits().skill_dormant_sessions);
-    let shown: Vec<&Skill> = loaded.skills.values().filter(|s| s.listed).collect();
+    let all: Vec<&Skill> = loaded.skills.values().collect();
+    // Those an agent made that nobody used for a while say only a few words,
+    // and those that did not hold leave the list.
+    let (dormant, gone) = crate::skill_record::resting(cwd, &all, loaded.settings.memory.limits().skill_dormant_sessions);
+    let shown: Vec<&Skill> = all.into_iter().filter(|s| s.listed && !gone.contains(&s.name)).collect();
     if shown.is_empty() {
         return String::new();
     }
     let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let row = |indent: &str, s: &Skill| {
-        let about = if dormant.contains(&s.name) { String::new() } else { words(&s.description) };
+        let about = words(&s.description);
+        if dormant.contains(&s.name) {
+            return line(&format!("{indent}- {}", s.name), &about, FEW_WORDS);
+        }
         format!("{indent}- {}{}{}{about}\n", s.name, if s.builtin { " (built in)" } else { "" }, if about.is_empty() { "" } else { ": " })
     };
     // What opening one takes, measured: a guess is several times too high.
@@ -83,13 +88,18 @@ fn shortened(rows: &str, room: usize) -> Option<String> {
     let named: usize = rows.iter().map(|(head, _)| head.len() + 6).sum();
     match share(rows.iter().map(|(_, w)| w.chars().count()), room.saturating_sub(named)) {
         Some(each) => rows.iter().for_each(|(head, words)| list.push_str(&line(head, words, each))),
-        // Not even that: a pack still says what it is for, and what it holds.
+        // Not even that: a pack still says what it is for, and what it
+        // holds. Those in no pack are the person's own and few: a name alone
+        // does not say what they made it for.
         None => {
             let outer = rows.iter().filter(|(head, _)| !inside(head)).map(|(_, w)| w.chars().count());
             let each = share(outer, room.saturating_sub(named)).unwrap_or(0);
+            let single = |head: &str| !inside(head) && !head.ends_with(" skills)");
+            let own = rows.iter().filter(|(head, _)| single(head)).count();
+            let least = if own * FEW_WORDS * 2 <= room { FEW_WORDS } else { 0 };
             for (i, (head, words)) in rows.iter().enumerate() {
                 if !inside(head) {
-                    list.push_str(&line(head, words, each));
+                    list.push_str(&line(head, words, if single(head) { each.max(least) } else { each }));
                 } else {
                     let first = !inside(rows[i - 1].0);
                     let last = rows.get(i + 1).is_none_or(|(next, _)| !inside(next));
@@ -101,13 +111,74 @@ fn shortened(rows: &str, room: usize) -> Option<String> {
     Some(list)
 }
 
-/// The names of the skills somebody installed, with a few words each, in half
-/// the room: for the question which of them a request needs. None where there
-/// is none.
-pub fn installed(loaded: &LoadedContext, cwd: &Path, window: usize) -> Option<String> {
-    let all = section(loaded, cwd);
-    let rows: String = all.split_inclusive('\n').filter(|l| is_row(l) && !l.contains(" (built in)")).collect();
-    (!rows.is_empty()).then(|| shortened(&rows, (window * 4 / 50).min(MOST) / 2).unwrap_or(rows))
+/// What is ready for a request, for the question which of it it needs.
+pub struct Ready {
+    /// All of it in a few words each, the same for every request.
+    pub all: String,
+    /// In full, what has words of this request and is cut short there.
+    pub near: String,
+    /// More than what comes with Meccha.
+    pub added: bool,
+}
+
+/// So many characters say what one is for, and so many all of it.
+const FEW_WORDS: usize = 90;
+const ALL_WORDS: usize = 500;
+/// How many are shown in full.
+const NEAR: usize = 8;
+
+/// The skills, the tool servers and the tools that wait.
+pub fn ready(ctx: &ToolContext, request: &str, window: usize) -> Ready {
+    let rt = &ctx.runtime;
+    let now = rt.now();
+    let mut rows: String = section(&now, &ctx.cwd).split_inclusive('\n').filter(|l| is_row(l)).collect();
+    let mut added = now.skills.values().any(|s| !s.builtin);
+    for server in rt.mcp.statuses().iter().filter(|s| s.error.is_none() && s.tools > 0) {
+        let own = format!("[MCP server: {}] ", server.name);
+        let tools: Vec<String> = rt.mcp.tools_of(&server.name).iter().zip(rt.mcp.defs_of(&server.name)).map(|(name, def)| {
+            format!("{name} ({})", def.description.trim_start_matches(&own).split(". ").next().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" "))
+        }).collect();
+        rows.push_str(&format!("- {} (tool server): {}\n", server.name, tools.join(", ")));
+        added = true;
+    }
+    for (name, about) in crate::tools::registry::waiting(ctx) {
+        rows.push_str(&format!("- {name} (tool): {about}\n"));
+    }
+    let rows: Vec<(&str, &str)> = rows.lines().map(|l| l.split_once(": ").unwrap_or((l, ""))).collect();
+    let few: Vec<String> = rows.iter().map(|(head, words)| line(head, words, FEW_WORDS)).collect();
+    let near = nearest(&rows, request).into_iter().filter(|i| few[*i].ends_with("…\n")).map(|i| line(rows[i].0.trim_start(), rows[i].1, ALL_WORDS)).collect();
+    Ready { all: in_half_the_room(&few.concat(), window), near, added }
+}
+
+/// The rows that have words of `request` which few others have, the closest
+/// first.
+fn nearest(rows: &[(&str, &str)], request: &str) -> Vec<usize> {
+    let words = |text: &str| -> BTreeSet<String> { text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() > 3).map(str::to_string).collect() };
+    let texts: Vec<BTreeSet<String>> = rows.iter().map(|(head, about)| words(&format!("{head} {about}"))).collect();
+    let mut scores: Vec<(f64, usize)> = (0..rows.len()).map(|i| (0.0, i)).collect();
+    for asked in words(&request.chars().take(3_000).collect::<String>()) {
+        // "paint" and "painting" are one word here.
+        let has = |text: &BTreeSet<String>| text.iter().any(|w| w.starts_with(asked.as_str()) || asked.starts_with(w.as_str()));
+        let hits: Vec<usize> = texts.iter().enumerate().filter(|(_, t)| has(t)).map(|(i, _)| i).collect();
+        if hits.len() <= (rows.len() / 5).max(3) {
+            hits.iter().for_each(|i| scores[*i].0 += 1.0 / hits.len() as f64);
+        }
+    }
+    scores.retain(|(score, _)| *score > 0.0);
+    scores.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    scores.into_iter().take(NEAR).map(|(_, i)| i).collect()
+}
+
+/// The name of a tool server or of a tool that waits, if `said` is one.
+pub fn tool_named(ctx: &ToolContext, said: &str) -> Option<String> {
+    let said = said.strip_prefix("mcp__").and_then(|rest| rest.split("__").next()).unwrap_or(said);
+    let servers = ctx.runtime.mcp.statuses().into_iter().filter(|s| s.error.is_none()).map(|s| s.name);
+    servers.chain(crate::tools::registry::waiting(ctx).into_iter().map(|(name, _)| name)).find(|name| name.eq_ignore_ascii_case(said))
+}
+
+/// Rows of what came later, in as much room as the list itself has half of.
+pub fn in_half_the_room(rows: &str, window: usize) -> String {
+    shortened(rows, (window * 4 / 50).min(MOST) / 2).unwrap_or_else(|| rows.to_string())
 }
 
 fn line(head: &str, words: &str, each: usize) -> String {
@@ -191,6 +262,22 @@ mod tests {
         let none = fit(&full, 1_000);
         assert!(none.contains("\n- pack (2 skills)\n  long, short\n- own\n\n# After"), "{none}");
         assert_eq!(fit("no list", 10), "no list");
+    }
+
+    /// Many packs leave no room for words: one's own skill has some still.
+    #[test]
+    fn ones_own_skill_says_what_it_is_for_among_many() {
+        let packs: Vec<(String, usize)> = (0..40).flat_map(|n| [(format!("- pack-{n} (2 skills)"), 30), (format!("  - first-{n}"), 30), (format!("  - second-{n}"), 30)]).chain([("- mine".to_string(), 30)]).collect();
+        let full = prompt(&packs.iter().map(|(head, n)| (head.as_str(), *n)).collect::<Vec<_>>());
+        let short = fit(&full, 20_000);
+        assert!(short.contains("\n- mine: word word") && short.contains("  first-7, second-7\n"), "{short}");
+    }
+
+    #[test]
+    fn what_is_near_a_request_comes_first() {
+        let rows = [("- oven", "Bakes bread and paints crusts"), ("- brush (tool)", "Painting a wall by hand"), ("- lamp", "Bends paper frames for lamps"), ("- wire", "Solders"), ("- glue", "Joins wood"), ("- saw", "Cuts wood")];
+        assert_eq!(nearest(&rows, "Paint a paper lamp for my hall, please"), [2, 0, 1]);
+        assert!(nearest(&rows, "What time is it?").is_empty());
     }
 
     #[test]

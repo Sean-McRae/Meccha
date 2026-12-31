@@ -234,7 +234,10 @@ fn register(ctx: &ToolContext, q: &PendingQuestion, record: &DecisionRecord) -> 
             rejected: &record.rejected,
         },
     )
-    .map(|reg| reg.rel)
+    .map(|reg| {
+        crate::brain::tool::decided(ctx, reg.number, &format!("{} {}", record.question, record.decision), None, crate::evidence::Trust::Trusted);
+        reg.rel
+    })
     .unwrap_or_default()
 }
 

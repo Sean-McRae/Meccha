@@ -90,11 +90,11 @@ fn carried(raw: &str) -> Option<(String, String, Option<String>)> {
 
 impl Agent {
     /// Until the person wrote something that is to end the reply being
-    /// written now.
-    pub(super) async fn words_come(&self, standing: &Standing) {
+    /// written now. A `check` of what they have already goes at once.
+    pub(super) async fn words_come(&self, standing: &Standing, check: bool) {
         loop {
             written_to(&self.session_id, self.depth == 0, || self.message_waits()).await;
-            if self.runtime.provider.at_once(&self.model) {
+            if check || self.runtime.provider.at_once(&self.model) {
                 return;
             }
             standing.begins().await;

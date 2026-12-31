@@ -30,6 +30,8 @@ export const DEFAULT_PREFS = {
   sidebarWidth: 272,
   sidebarCollapsed: false,
   panelWidth: 380,
+  aloudSpeed: 1, // how fast texts are read aloud
+  aloudVoices: {}, // language -> the voice chosen for it
   onboarded: false,
 };
 

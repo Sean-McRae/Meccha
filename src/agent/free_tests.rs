@@ -134,7 +134,7 @@ async fn without_it_the_same_acts_are_asked_about() {
 }
 
 /// Switches full autonomy on while the question is open.
-struct Switches(Arc<PermissionEngine>, std::sync::Mutex<Vec<bool>>);
+pub(super) struct Switches(pub(super) Arc<PermissionEngine>, pub(super) std::sync::Mutex<Vec<bool>>);
 
 impl crate::ui::Prompter for Switches {
     fn ask_permission(&self, _: &str, _: &Value, _: &str) -> PermissionChoice {

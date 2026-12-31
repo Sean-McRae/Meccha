@@ -59,7 +59,7 @@ fn conversation(messages: &[Message]) -> [Part; 3] {
 
 impl Filling {
     pub fn of(agent: &Agent) -> Self {
-        let loaded = &agent.runtime.loaded;
+        let loaded = agent.runtime.now();
         let prompt = agent.effective_system_prompt();
         let skills = section(&prompt, "\n# Available skills\n");
         let memory = loaded.memory.len().min(prompt.len().saturating_sub(skills));

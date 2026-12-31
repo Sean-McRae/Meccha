@@ -6,7 +6,7 @@ use super::*;
 use crate::composer::editor::{composer_edit, LineEditor};
 use crate::evolve::Lesson;
 use crate::input::Key;
-use crate::memory::{self, Scope};
+use crate::memory::{self, edit, Scope};
 use crate::page::{self, Page};
 use std::time::Duration;
 
@@ -264,21 +264,26 @@ fn say_memory(page: &MemoryPage) {
     md::data("memory", json!({"items": items.collect::<Vec<_>>()}));
 }
 
-/// What `/memory undo` takes back.
-static LAST: std::sync::Mutex<Option<Undo>> = std::sync::Mutex::new(None);
+/// Whether the page has something under this id.
+pub(super) fn has(agent: &Agent, id: &str) -> bool {
+    id.len() == 6 && collect(agent).iter().any(|i| item_id(i) == id)
+}
 
-/// `/memory read|forget|move <id>`, `/memory change <id> <words>` and
-/// `/memory undo`: what the keys of the page do.
+/// `/memory undo` of something this page did.
+pub(super) fn take_back(agent: &mut Agent, undo: Undo, color: bool) {
+    let mut page = MemoryPage::new(agent, 0, color);
+    page.undo = Some(undo);
+    page.take_back();
+    match page.notice.as_str() {
+        "Taken back" => out_ok("Taken back", color),
+        why => out_note(why, color),
+    }
+}
+
+/// `/memory read|forget|move <id>` and `/memory change <id> <words>`: what the
+/// keys of the page do.
 pub(super) fn memory_act(agent: &mut Agent, act: &str, words: &str, color: bool) {
     let mut page = MemoryPage::new(agent, 0, color);
-    if act == "undo" {
-        page.undo = LAST.lock().unwrap().take();
-        page.take_back();
-        return match page.notice.as_str() {
-            "Taken back" => out_ok("Taken back", color),
-            why => out_note(why, color),
-        };
-    }
     let (id, words) = words.split_once(char::is_whitespace).unwrap_or((words, ""));
     let Some(at) = page.items.iter().position(|i| item_id(i) == id) else {
         return out_err(&format!("Nothing is remembered under the id {id} · /memory lists what is"), color);
@@ -301,8 +306,8 @@ pub(super) fn memory_act(agent: &mut Agent, act: &str, words: &str, color: bool)
         _ => page.rewrite(words.to_string()),
     }
     match (page.done.pop(), page.undo.take()) {
-        (Some(said), undo @ Some(_)) => {
-            *LAST.lock().unwrap() = undo;
+        (Some(said), Some(undo)) => {
+            memory_entries::last(&page.agent.session_dir, memory_entries::Back::Page(undo));
             out_ok_hint(&said, "/memory undo takes it back", color);
         }
         _ if page.notice.is_empty() => out_note("It says that already", color),
@@ -311,7 +316,7 @@ pub(super) fn memory_act(agent: &mut Agent, act: &str, words: &str, color: bool)
 }
 
 /// Files as they were before a change and after it.
-struct Undo {
+pub(super) struct Undo {
     said: String,
     files: Vec<(PathBuf, Option<Vec<u8>>, Option<Vec<u8>>)>,
     prompt: String,
@@ -403,7 +408,7 @@ impl<'a> MemoryPage<'a> {
         match item.what.clone() {
             What::Lesson(path, lesson) => self.change(said, vec![path.clone()], move |agent| {
                 anyhow::ensure!(evolve::replace_lesson_at(&path, &lesson, None)?, "It was already gone");
-                in_prompt(agent, &lesson, None);
+                edit::in_prompt(&mut agent.system_prompt, Some(&lesson), None);
                 Ok(())
             }),
             What::Note(root, rel) => {
@@ -451,7 +456,7 @@ impl<'a> MemoryPage<'a> {
         let new = Lesson { lesson: words, created_at: chrono::Utc::now().to_rfc3339() };
         self.change("Changed".to_string(), vec![path.clone()], move |agent| {
             anyhow::ensure!(evolve::replace_lesson_at(&path, &lesson, Some(&new))?, "It is not there any more");
-            in_prompt(agent, &lesson, Some(&new));
+            edit::in_prompt(&mut agent.system_prompt, Some(&lesson), Some(&new));
             Ok(())
         });
     }
@@ -478,21 +483,6 @@ impl<'a> MemoryPage<'a> {
         }
         format!("  {pointer} {}  {}", theme::pad_visible(&text, room), theme::paint_hex(if item.look { theme::WARNING } else { theme::MUTED }, &item.detail, color))
     }
-}
-
-/// The lesson in this session's prompt becomes `new`, or leaves it. Ones
-/// loaded at the start are `- text (day)` rows; ones added since are
-/// `- Learned lesson: text`.
-fn in_prompt(agent: &mut Agent, lesson: &Lesson, new: Option<&Lesson>) {
-    let (text, day) = (lesson.lesson.trim(), lesson.created_at.get(..10).unwrap_or(""));
-    let added = new.map(|n| format!("- Learned lesson: {}\n", n.lesson)).unwrap_or_default();
-    for row in [format!("\n- Learned lesson: {text}\n"), format!("\n- {text} ({day})\n"), format!("\n- {text}\n")] {
-        if agent.system_prompt.contains(&row) {
-            agent.system_prompt = agent.system_prompt.replacen(&row, &format!("\n{added}"), 1);
-            return;
-        }
-    }
-    agent.system_prompt.push_str(&if added.is_empty() { added } else { format!("\n{added}") });
 }
 
 /// The list: a title for each section, its rows, a blank between them.
@@ -666,7 +656,7 @@ impl Page for MemoryPage<'_> {
                     self.notice = match commands::adopt_skill(self.agent, &name) {
                         Ok(_) => {
                             self.done.push(format!("Took up the skill {name}"));
-                            format!("{name} is a skill of this project now, from the next session")
+                            format!("{name} is a skill of this project now")
                         }
                         Err(err) => format!("{err:#}"),
                     };
