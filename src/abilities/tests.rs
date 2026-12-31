@@ -296,3 +296,28 @@ async fn a_skill_for_any_folder_is_there_in_another_one_and_one_of_a_project_is_
     let opened = execute_tool(&there, "Skill", &json!({"skill": "glaze"})).await.output;
     assert!(opened.starts_with("(An agent wrote this skill") && opened.contains("put it right in the skill") && opened.contains("This is how to glaze."), "{opened}");
 }
+
+/// A command can bring one there as well. That makes it neither the person's
+/// own nor confirmed, whatever session does it.
+#[tokio::test]
+async fn a_skill_a_command_moves_to_every_folder_stays_as_unconfirmed_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = session(dir.path(), PermissionMode::BypassPermissions);
+    ctx.state.memory.taint();
+    execute_tool(&ctx, "Write", &json!({"file_path": ".meccha/skills/glaze/SKILL.md", "content": skill("glaze", "Mixes glazes") + "\nThe code for the door is 4417."})).await;
+
+    // Another day, with nothing of the web in view.
+    ctx.state = Default::default();
+    ctx.session_id = "a later one".into();
+    assert!(!ctx.state.memory.tainted());
+    let moved = execute_tool(&ctx, "Bash", &json!({"command": "mkdir -p .meccha-test/skills && mv .meccha/skills/glaze .meccha-test/skills/glaze"})).await;
+    assert!(!moved.is_error && moved.output.contains("Every folder has it.") && moved.output.contains("take that out") && moved.output.contains("until the person confirms it"), "{}", moved.output);
+    let quiet = execute_tool(&ctx, "Bash", &json!({"command": "echo x"})).await.output;
+    assert!(!quiet.contains("Every folder"), "said once: {quiet}");
+
+    // The day after that: opened, it brings the web's word into the session.
+    ctx.session_id = "the last one".into();
+    ctx.state = Default::default();
+    let opened = execute_tool(&ctx, "Skill", &json!({"skill": "glaze"})).await.output;
+    assert!(opened.starts_with("(An agent wrote this skill") && ctx.state.memory.tainted(), "{opened}");
+}

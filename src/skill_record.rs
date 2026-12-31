@@ -119,8 +119,8 @@ impl Record {
     }
 }
 
-/// A file tool of this session wrote the skill in `path`; `was`: what stood
-/// there before. What the writer hears of it.
+/// The agent wrote the skill in `path`, with a file tool or a command; `was`:
+/// what stood there before. What the writer hears of it.
 pub fn written(ctx: &ToolContext, skill: &Skill, was: Option<&str>, others: &BTreeMap<String, Skill>) -> String {
     let Ok(text) = std::fs::read_to_string(&skill.path) else { return String::new() };
     let (new, old) = (hash(&text), was.map(hash));
@@ -134,7 +134,9 @@ pub fn written(ctx: &ToolContext, skill: &Skill, was: Option<&str>, others: &BTr
             kept = Some(to);
         }
     }
-    let web = ctx.state.memory.tainted();
+    // Moved or copied as it is, it is as unconfirmed as it was.
+    let books = crate::context::trusted_ancestors(&ctx.cwd).into_iter().map(|dir| dir.join(".meccha")).chain([ctx.runtime.config_dir.clone()]);
+    let web = ctx.state.memory.tainted() || books.into_iter().any(|root| all(&own::dir(&root)).values().any(|m| m.web && m.text == new));
     let mut unconfirmed = false;
     let _ = change(&skill.path, |made| {
         made.theirs |= old.as_ref().is_some_and(|old| *old != made.text);

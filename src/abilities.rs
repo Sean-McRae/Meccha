@@ -564,6 +564,20 @@ pub fn take_up(rt: &Runtime, path: &Path) {
     }
 }
 
+/// The skills for every folder with their texts, before a command runs.
+pub fn for_all(ctx: &ToolContext) -> BTreeMap<PathBuf, String> {
+    if !ctx.runtime.loaded.found.own {
+        return BTreeMap::new();
+    }
+    crate::context::skill_files(&ctx.runtime.config_dir.join("skills")).into_iter().filter_map(|p| Some((p.clone(), crate::code::read_to_string(&p).ok()?))).collect()
+}
+
+/// After a command: what it wrote, moved or copied to them is the agent's work
+/// like what a file tool writes. Otherwise it would pass for the person's own.
+pub fn came(ctx: &ToolContext, before: &BTreeMap<PathBuf, String>) -> String {
+    for_all(ctx).iter().filter(|(path, text)| before.get(*path) != Some(*text)).map(|(path, _)| wrote(ctx, path, before.get(path).map(String::as_str))).collect()
+}
+
 /// After a command: skill files that lie in the folder since, and that no
 /// file tool of this session wrote.
 pub fn strangers(ctx: &ToolContext) -> Option<String> {
