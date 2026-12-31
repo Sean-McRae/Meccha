@@ -17,6 +17,7 @@ export function describeTool(name, input) {
   else if (/^(WebFetch|WebSearch)$/i.test(name)) text = input.url || input.query || '';
   else if (name === 'Skill') text = input.skill || '';
   else if (name === 'AskUserQuestion') text = pick('question');
+  else if (/^mcp__/.test(name)) text = pick('description', 'query', 'title', 'name', 'url', 'path', 'text') || Object.values(input).find((v) => typeof v === 'string' && v.trim()) || '';
   else text = pick('description', 'query', 'url', 'path', 'file_path', 'command', 'pattern', 'prompt', 'text', 'title');
   text = String(text || '').replace(/\s+/g, ' ').trim();
   return text.length > 140 ? `${text.slice(0, 140)}…` : text;

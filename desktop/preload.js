@@ -30,6 +30,7 @@ contextBridge.exposeInMainWorld('meccha', {
   notify: call('app:notify'),
   onNotifyClick: on('app:notifyClick'),
   setBusy: call('app:setBusy'),
+  onWake: on('app:wake'),
 
   // Files and folders
   pickFolder: call('dialog:pickFolder'),

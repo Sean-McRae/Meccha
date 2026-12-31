@@ -1,0 +1,287 @@
+'use strict';
+
+// Files and folders for the window: choosing, finding, previewing, opening.
+
+const { app, dialog, nativeImage, shell } = require('electron');
+const path = require('node:path');
+const fs = require('node:fs');
+const { execFile } = require('node:child_process');
+
+const { onPath, isDir } = require('./cli.js');
+const { best } = require('./fuzzy.js');
+const { folders } = require('./store.js');
+const { getWindow, handle, text, errorText } = require('./ipc.js');
+
+const IMAGES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'image/bmp': 'bmp' };
+const MAX_IMAGE = 50 * 1024 * 1024;
+
+// ── git ────────────────────────────────────────────────────────────────────
+
+let gitPath;
+
+/** Run git in a folder nobody vouched for: nothing its settings name is started, and nothing waits for a person. */
+function git(cwd, args, timeout = 4000) {
+  if (gitPath === undefined) gitPath = onPath(process.platform === 'win32' ? 'git.exe' : 'git');
+  if (!gitPath) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    execFile(
+      gitPath,
+      ['-C', cwd, '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.quotepath=false', ...args],
+      { timeout, maxBuffer: 64 * 1024 * 1024, windowsHide: true, encoding: 'utf8', env: { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' } },
+      (err, stdout) => resolve(err ? null : stdout)
+    );
+  });
+}
+
+async function gitInfo({ cwd }) {
+  if (!isDir(cwd)) return { ok: true, repo: false, branch: '', changed: 0 };
+  const out = await git(cwd, ['status', '--porcelain=v2', '--branch', '--untracked-files=normal']);
+  if (out === null) return { ok: true, repo: false, branch: '', changed: 0 };
+  let branch = '';
+  let commit = '';
+  let changed = 0;
+  for (const line of out.split('\n')) {
+    if (line.startsWith('# branch.head ')) branch = line.slice(14);
+    else if (line.startsWith('# branch.oid ')) commit = line.slice(13, 20);
+    else if (/^[12u?] /.test(line)) changed += 1;
+  }
+  if (branch === '(detached)') branch = commit;
+  return { ok: true, repo: true, branch, changed };
+}
+
+// ── Finding files ──────────────────────────────────────────────────────────
+
+const SKIP = new Set(['node_modules', '.git', '.hg', '.svn', 'target', 'dist', 'build', 'out', '.next', '.nuxt', '.cache', '.venv', 'venv', '__pycache__', '.tox', '.gradle', '.idea', 'vendor', 'coverage', 'AppData', 'Library', '$RECYCLE.BIN']);
+const MAX_FILES = 60000;
+const WALK_MS = 1500;
+const FRESH_MS = 15000;
+
+/** Without git: level by level, so what is near is found even where the time runs out. */
+async function walk(root) {
+  const files = [];
+  const end = Date.now() + WALK_MS;
+  let level = [''];
+  while (level.length && files.length < MAX_FILES && Date.now() < end) {
+    const next = [];
+    for (let i = 0; i < level.length && Date.now() < end && files.length < MAX_FILES; i += 32) {
+      const lists = await Promise.all(
+        level.slice(i, i + 32).map(async (rel) => {
+          try {
+            return [rel, await fs.promises.readdir(path.join(root, rel), { withFileTypes: true })];
+          } catch {
+            return [rel, []];
+          }
+        })
+      );
+      for (const [rel, entries] of lists) {
+        for (const entry of entries) {
+          const at = rel ? `${rel}/${entry.name}` : entry.name;
+          if (entry.isFile()) files.push(at);
+          else if (entry.isDirectory() && !SKIP.has(entry.name)) next.push(at);
+        }
+      }
+    }
+    level = next;
+  }
+  return files;
+}
+
+/** Files and the folders they lie in, as { rel, kind }. */
+function withFolders(names) {
+  const seen = new Set();
+  const out = [];
+  for (const rel of names) {
+    for (let at = rel.lastIndexOf('/'); at > 0; at = rel.lastIndexOf('/', at - 1)) {
+      const dir = rel.slice(0, at);
+      if (seen.has(dir)) break;
+      seen.add(dir);
+      out.push({ rel: `${dir}/`, kind: 'folder' });
+    }
+    out.push({ rel, kind: 'file' });
+  }
+  return out;
+}
+
+async function listFiles(cwd) {
+  const names = (out) => out.split('\0').filter(Boolean).slice(0, MAX_FILES);
+  // Tracked files come from git's index at once; new ones need a look at the disk.
+  const [tracked, fresh] = await Promise.all([git(cwd, ['ls-files', '-z', '--cached']), git(cwd, ['ls-files', '-z', '--others', '--exclude-standard'], 3000)]);
+  if (tracked === null) return withFolders(await walk(cwd));
+  return withFolders([...new Set([...names(tracked), ...names(fresh || '')])]);
+}
+
+const lists = new Map(); // folder -> { at, files, pending }
+
+async function filesIn(cwd) {
+  let list = lists.get(cwd);
+  if (!list) {
+    list = { at: 0, files: null, pending: null };
+    lists.set(cwd, list);
+    if (lists.size > 8) lists.delete(lists.keys().next().value);
+  }
+  if (!list.pending && Date.now() - list.at > FRESH_MS) {
+    list.pending = listFiles(cwd)
+      .then((files) => Object.assign(list, { files, at: Date.now() }))
+      .catch(() => {})
+      .finally(() => { list.pending = null; });
+  }
+  // An old list is good enough to answer with while a new one is read.
+  if (!list.files) await list.pending;
+  return list.files || [];
+}
+
+async function searchFiles({ cwd, query, limit }) {
+  if (!isDir(cwd)) return { ok: false, error: 'This folder is no longer there.' };
+  const files = best(await filesIn(cwd), text(query, 300).trim(), Math.min(200, Math.max(1, Number(limit) || 30)));
+  return { ok: true, files: files.map(({ rel, kind }) => ({ rel, kind, path: path.join(cwd, rel) })) };
+}
+
+// ── Pictures ───────────────────────────────────────────────────────────────
+
+async function saveImage({ bytes, type }) {
+  const ext = IMAGES[type];
+  if (!ext) return { ok: false, error: 'This kind of picture cannot be pasted. Save it as PNG or JPEG and attach the file.' };
+  let data = null;
+  if (bytes instanceof ArrayBuffer) data = Buffer.from(bytes);
+  else if (ArrayBuffer.isView(bytes)) data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (!data || !data.length) return { ok: false, error: 'The clipboard held an empty picture.' };
+  if (data.length > MAX_IMAGE) return { ok: false, error: 'This picture is larger than 50 MB. Attach the file instead.' };
+  try {
+    const dir = path.join(app.getPath('userData'), 'pasted');
+    await fs.promises.mkdir(dir, { recursive: true });
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
+    const file = path.join(dir, `pasted-${stamp}-${Math.random().toString(36).slice(2, 6)}.${ext}`);
+    await fs.promises.writeFile(file, data, { mode: 0o600 });
+    return { ok: true, path: file, name: `Pasted image.${ext}` };
+  } catch (err) {
+    return { ok: false, error: `The picture could not be saved: ${errorText(err)}` };
+  }
+}
+
+const thumbs = new Map(); // `path size mtime` -> dataUrl
+
+async function thumbnail({ path: file, size }) {
+  const wanted = Math.min(1024, Math.max(16, Math.round(Number(size)) || 96));
+  try {
+    if (typeof file !== 'string' || !path.isAbsolute(file) || blockedShare(file)) throw new Error('not a picture');
+    const stat = await fs.promises.stat(file);
+    const ext = path.extname(file).toLowerCase();
+    if (!stat.isFile() || !/^\.(png|jpe?g|gif|webp|bmp|ico|svg|avif|heic|tiff?)$/.test(ext)) throw new Error('not a picture');
+    const key = `${file} ${wanted} ${stat.mtimeMs}`;
+    if (!thumbs.has(key)) {
+      let url = '';
+      if (['.svg', '.webp', '.gif', '.avif'].includes(ext) && stat.size < 2e6) {
+        const mime = ext === '.svg' ? 'svg+xml' : ext.slice(1);
+        url = `data:image/${mime};base64,${(await fs.promises.readFile(file)).toString('base64')}`;
+      } else {
+        // The system's own thumbnails are quickest, where there are any.
+        let image = null;
+        if (process.platform !== 'linux') image = await nativeImage.createThumbnailFromPath(file, { width: wanted, height: wanted }).catch(() => null);
+        if ((!image || image.isEmpty()) && stat.size < MAX_IMAGE) {
+          image = nativeImage.createFromPath(file);
+          const { width, height } = image.getSize();
+          if (Math.max(width, height) > wanted) image = image.resize({ ...(width >= height ? { width: wanted } : { height: wanted }), quality: 'good' });
+        }
+        if (!image || image.isEmpty()) throw new Error('not a picture');
+        url = image.toDataURL();
+      }
+      thumbs.set(key, url);
+      if (thumbs.size > 200) thumbs.delete(thumbs.keys().next().value);
+    }
+    return { ok: true, dataUrl: thumbs.get(key) };
+  } catch {
+    return { ok: false, error: 'There is no preview for this file.' };
+  }
+}
+
+// ── Opening ────────────────────────────────────────────────────────────────
+
+// Opened in the program the person uses for them. Everything else, above all
+// what would run (programs, scripts, shortcuts, documents with macros), is
+// shown in its folder instead.
+const DOCUMENTS = new Set(
+  ('txt md markdown rst log csv tsv json jsonl yaml yml toml ini cfg conf xml css scss less sql diff patch tex srt vtt ' +
+    'c h cc cpp hpp cs java kt go rs swift ts tsx jsx vue svelte scala dart zig ' +
+    'pdf png jpg jpeg gif webp bmp svg ico tif tiff avif heic psd ai eps ' +
+    'docx xlsx pptx odt ods odp rtf epub ics vcf ' +
+    'mp3 wav flac ogg m4a mp4 mov webm mkv avi ' +
+    'html htm glb gltf obj stl fbx blend zip').split(' ')
+);
+
+/** A network share asks its server for a sign-in as soon as it is touched: only those that belong to an open folder. */
+function blockedShare(file) {
+  const share = /^[\\/]{2}([^\\/]+)[\\/]/.exec(file);
+  if (process.platform !== 'win32' || !share) return false;
+  const host = share[1].toLowerCase();
+  if (host === 'wsl$' || host === 'wsl.localhost') return false;
+  return !folders().some((f) => (/^[\\/]{2}([^\\/]+)[\\/]/.exec(f) || [])[1]?.toLowerCase() === host);
+}
+
+const opensSafely = (file) => DOCUMENTS.has(path.extname(file).slice(1).toLowerCase());
+
+async function openFile({ path: given, cwd }) {
+  const file = typeof given === 'string' && given ? path.resolve(isDir(cwd) ? cwd : app.getPath('home'), given) : '';
+  if (!file || blockedShare(file)) return { ok: false, error: 'This file cannot be opened from here.' };
+  let stat;
+  let real;
+  try {
+    real = await fs.promises.realpath(file);
+    stat = await fs.promises.stat(real);
+  } catch {
+    return { ok: false, error: `${path.basename(file)} is no longer there. It may have been moved, renamed or deleted.` };
+  }
+  if (stat.isDirectory() && !/\.app$/i.test(real)) {
+    const failed = await shell.openPath(real);
+    return failed ? { ok: false, error: failed } : { ok: true };
+  }
+  if (opensSafely(file) && opensSafely(real)) {
+    const failed = await shell.openPath(real);
+    if (!failed) return { ok: true };
+  }
+  shell.showItemInFolder(real);
+  return { ok: true, shown: true };
+}
+
+// ── Dialogs ────────────────────────────────────────────────────────────────
+
+async function pick(options) {
+  const win = getWindow();
+  if (!win) return [];
+  const picked = await dialog.showOpenDialog(win, options);
+  return picked.canceled ? [] : picked.filePaths;
+}
+
+async function saveText({ text: content, name }) {
+  const win = getWindow();
+  if (!win) return { ok: false, cancelled: true };
+  // Characters no system lets into a file name.
+  const clean = text(name, 200).replace(/[<>:"/\\|?*\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().replace(/^\.+|[. ]+$/g, '') || 'Chat.md';
+  const picked = await dialog.showSaveDialog(win, {
+    defaultPath: path.join(app.getPath('documents'), clean),
+    filters: /\.md$/i.test(clean) ? [{ name: 'Markdown', extensions: ['md'] }, { name: 'All files', extensions: ['*'] }] : undefined,
+  });
+  if (picked.canceled || !picked.filePath) return { ok: false, cancelled: true };
+  try {
+    await fs.promises.writeFile(picked.filePath, String(content == null ? '' : content), 'utf8');
+    return { ok: true, path: picked.filePath };
+  } catch (err) {
+    return { ok: false, error: `The file could not be saved: ${errorText(err)}` };
+  }
+}
+
+function installFiles() {
+  handle('dialog:pickFolder', async () => (await pick({ title: 'Open a folder', properties: ['openDirectory', 'createDirectory'] }))[0] || null);
+  handle('dialog:pickFiles', () => pick({ title: 'Attach files', properties: ['openFile', 'multiSelections'] }));
+  handle('files:saveImage', saveImage);
+  handle('files:saveText', saveText);
+  handle('files:search', searchFiles);
+  handle('files:thumbnail', thumbnail);
+  handle('files:open', openFile);
+  handle('app:showItem', ({ value }) => {
+    if (typeof value === 'string' && path.isAbsolute(value) && !blockedShare(value) && fs.existsSync(value)) shell.showItemInFolder(path.normalize(value));
+    return true;
+  });
+  handle('git:info', gitInfo);
+}
+
+module.exports = { installFiles, gitInfo, searchFiles, openFile, opensSafely };

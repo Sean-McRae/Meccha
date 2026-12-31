@@ -17,7 +17,7 @@ export const allSessionsIn = (path) => byFolder.get(path) || [];
 
 export async function refreshSessions(path = state.activeWorkspace) {
   if (!path) return;
-  const res = await window.meccha.sessionsList(path);
+  const res = await window.meccha.sessionsList(path).catch(() => null);
   byFolder.set(path, res && res.ok ? res.sessions : byFolder.get(path) || []);
   emit('sessions', path);
 }
@@ -35,7 +35,7 @@ export async function openSession(id, path = state.activeWorkspace) {
     openChat(existing.id);
     return null;
   }
-  const res = await window.meccha.sessionsShow(id, path);
+  const res = await window.meccha.sessionsShow(id, path).catch(() => null);
   if (!res || !res.ok || !res.session) return (res && res.error) || 'This session could not be read.';
   const meta = res.session.meta || {};
   const at = Date.parse(meta.updated_at || '') || Date.now();
