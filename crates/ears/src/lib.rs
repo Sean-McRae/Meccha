@@ -93,9 +93,9 @@ pub trait Played {
         None
     }
 
-    /// Why there may be nothing but silence, where the system gives a reason
-    /// to think so.
-    fn doubt(&self) -> Option<&'static str> {
+    /// Set while the silence that comes may be none: for how long already,
+    /// and why the system gives reason to think so.
+    fn doubt(&self) -> Option<(std::time::Duration, &'static str)> {
         None
     }
 }

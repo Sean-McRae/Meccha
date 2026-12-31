@@ -100,6 +100,9 @@ const INT: isize = 9;
 /// programs that are new.
 const MOMENT: Duration = Duration::from_millis(30);
 const LOOK: Duration = Duration::from_secs(1);
+/// A tap gives silence too, a hundred times a second: one that gives nothing
+/// for so long has died and is made again.
+const STILL: Duration = Duration::from_millis(700);
 /// The tap on everything, beside the numbers of the processes.
 const ALL: u32 = 0;
 /// No sound: a program has begun or ended to use sound.
@@ -352,6 +355,8 @@ struct Tap {
     device: u32,
     id: Ptr,
     feed: *mut Feed,
+    /// When it last gave something, be it silence.
+    last: Instant,
 }
 
 impl Drop for Tap {
@@ -399,7 +404,7 @@ impl Tap {
         if description.0.is_null() {
             return Err(OLD.into());
         }
-        let mut made = Tap { tap: 0, device: 0, id: null(), feed: Box::into_raw(Box::new(Feed { key, rate: 48_000, to })) };
+        let mut made = Tap { tap: 0, device: 0, id: null(), last: Instant::now(), feed: Box::into_raw(Box::new(Feed { key, rate: 48_000, to })) };
         // SAFETY: pointers valid for the call.
         check(unsafe { create(description.0, &mut made.tap) })?;
         let uid = string(made.tap, b"tuid").ok_or("macOS made a tap without a name")?;
@@ -415,7 +420,8 @@ impl Tap {
             ("name", Cf::string("Meccha hears")),
             ("private", Cf::truth(true)),
             ("stacked", Cf::truth(false)),
-            ("tapautostart", Cf::truth(true)),
+            // Not only when something plays: that comes half a second late.
+            ("tapautostart", Cf::truth(false)),
             ("subdevices", Cf::array(&[])),
             ("taps", Cf::array(&[Cf::dictionary(&[("uid", Cf::string(&uid)), ("drift", Cf::truth(true))])])),
         ]);
@@ -425,7 +431,57 @@ impl Tap {
             check(AudioDeviceCreateIOProcID(made.device, deliver, made.feed.cast(), &mut made.id))?;
             check(AudioDeviceStart(made.device, made.id))?;
         }
+        // The person may have taken their time to answer macOS.
+        made.last = Instant::now();
         Ok(made)
+    }
+}
+
+/// Silence can be believed only where nothing plays: macOS gives zeros where
+/// it does not let Meccha hear, and a tap can die.
+#[derive(Default)]
+struct Trust {
+    /// Something says that it plays, and since then only zeros came.
+    silent: Option<Instant>,
+    /// Sound was lost for sure.
+    lost: bool,
+    /// More than zeros came at some time.
+    sounded: bool,
+}
+
+/// A program may be silent for so long before that is odd.
+const ODD: Duration = Duration::from_secs(2);
+
+impl Trust {
+    /// A piece of sound came.
+    fn came(&mut self, loud: bool, now: Instant) {
+        if loud {
+            self.sounded = true;
+            self.lost = false;
+            self.silent = self.silent.map(|_| now);
+        }
+    }
+
+    /// Whether something plays now; `died`: when a tap gave its last.
+    fn looked(&mut self, plays: bool, died: Option<Instant>, now: Instant) {
+        if !plays {
+            (self.silent, self.lost) = (None, false);
+            return;
+        }
+        let since = *self.silent.get_or_insert(now);
+        if let Some(died) = died {
+            (self.silent, self.lost) = (Some(since.min(died)), true);
+        }
+    }
+
+    fn doubt(&self, now: Instant) -> Option<(Duration, &'static str)> {
+        let ago = now.saturating_duration_since(self.silent?);
+        let why = match (self.lost, self.sounded) {
+            (true, _) => "macOS stopped passing the sound on for that time.",
+            (false, true) => "It says that it played on, but macOS gave only silence: either it played silence, or macOS stopped passing its sound on. Look at the program, or listen anew.",
+            (false, false) => "It says that it plays, but macOS gave only silence. It does so where Meccha was not allowed to hear the system's sound: the person allows it in System Settings, Privacy & Security, Screen & System Audio Recording, for Meccha or the terminal it runs in.",
+        };
+        (self.lost || ago >= ODD).then_some((ago, why))
     }
 }
 
@@ -439,10 +495,7 @@ pub struct Mac {
     sound: Receiver<Part>,
     to: Sender<Part>,
     open: Option<bool>,
-    /// Something of what is tapped says that it plays.
-    plays: bool,
-    /// More came than zeros.
-    sounded: bool,
+    trust: Trust,
     _news: Option<News>,
 }
 
@@ -450,7 +503,7 @@ impl Mac {
     pub fn open(target: &Target) -> Result<Mac> {
         let (to, sound) = channel();
         let now = Instant::now();
-        let mut ears = Mac { target: target.clone(), mixer: Mixer::default(), began: now, looked: now, taps: HashMap::new(), sound, to, open: None, plays: false, sounded: false, _news: None };
+        let mut ears = Mac { target: target.clone(), mixer: Mixer::default(), began: now, looked: now, taps: HashMap::new(), sound, to, open: None, trust: Trust::default(), _news: None };
         if *target == Target::Everything {
             ears.taps.insert(ALL, Tap::on(ALL, None, ears.to.clone())?);
         } else {
@@ -466,13 +519,28 @@ impl Mac {
     fn look(&mut self) -> Result<()> {
         self.looked = Instant::now();
         let players = players();
-        self.plays = players.iter().any(|(o, _, playing)| *playing && (self.taps.contains_key(o) || self.taps.contains_key(&ALL)));
+        let plays = players.iter().any(|(o, _, playing)| *playing && (self.taps.contains_key(o) || self.taps.contains_key(&ALL)));
+        let mixer = &mut self.mixer;
+        let mut last: Option<Instant> = None;
+        self.taps.retain(|o, tap| {
+            let lives = tap.last.elapsed() < STILL;
+            if !lives {
+                mixer.remove(*o as u64);
+                last = Some(last.map_or(tap.last, |l| l.min(tap.last)));
+            }
+            lives
+        });
+        self.trust.looked(plays, last, Instant::now());
+        let died = last.is_some();
         if self.target == Target::Everything {
+            if died {
+                self.taps.insert(ALL, Tap::on(ALL, None, self.to.clone())?);
+            }
             return Ok(());
         }
         // Only when one is new or gone is it worth asking who they are.
         let known = |o: &u32| self.taps.contains_key(o);
-        if self.open.is_some() && players.iter().all(|(o, _, _)| known(o)) && self.taps.len() == players.len() {
+        if self.open.is_some() && !died && players.iter().all(|(o, _, _)| known(o)) && self.taps.len() == players.len() {
             return Ok(());
         }
         let all = processes();
@@ -482,7 +550,12 @@ impl Mac {
         self.taps.retain(|o, _| ours.contains(o) || { mixer.remove(*o as u64); false });
         for object in &ours {
             if !self.taps.contains_key(object) {
-                self.taps.insert(*object, Tap::on(*object, Some(&[*object]), self.to.clone())?);
+                match Tap::on(*object, Some(&[*object]), self.to.clone()) {
+                    Ok(tap) => drop(self.taps.insert(*object, tap)),
+                    // It may just have ended.
+                    Err(why) if self::players().iter().any(|(o, ..)| o == object) => return Err(why),
+                    Err(_) => {}
+                }
             }
         }
         self.open = Some(!ours.is_empty());
@@ -499,8 +572,9 @@ impl Played for Mac {
         let mut news = false;
         while let Some((key, rate, channels, sound)) = next {
             news |= key == NEWS;
-            if self.taps.contains_key(&key) {
-                self.sounded |= sound.iter().any(|s| *s != 0.0);
+            if let Some(tap) = self.taps.get_mut(&key) {
+                tap.last = Instant::now();
+                self.trust.came(sound.iter().any(|s| *s != 0.0), tap.last);
                 self.mixer.add(key as u64, rate, channels, &sound, self.began.elapsed());
             }
             next = self.sound.try_recv().ok();
@@ -515,14 +589,37 @@ impl Played for Mac {
         self.open
     }
 
-    fn doubt(&self) -> Option<&'static str> {
-        (self.plays && !self.sounded).then_some("But macOS says that it plays. macOS gives silence where it was not allowed to hear the system's sound: the person allows it in System Settings, Privacy & Security, Screen & System Audio Recording, for Meccha or the terminal it runs in.")
+    fn doubt(&self) -> Option<(Duration, &'static str)> {
+        self.trust.doubt(Instant::now())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silence_is_believed_only_where_nothing_plays() {
+        let start = Instant::now();
+        let at = |s: f64| start + Duration::from_secs_f64(s);
+        let why = |t: &Trust, s: f64| t.doubt(at(s)).map(|d| (d.0.as_secs_f64().round(), d.1));
+        let mut t = Trust::default();
+        t.looked(false, None, at(0.0));
+        assert!(why(&t, 60.0).is_none(), "nothing plays: that is silence");
+        t.looked(true, None, at(60.0));
+        assert!(why(&t, 61.0).is_none());
+        assert!(why(&t, 63.0).is_some_and(|(ago, why)| ago == 3.0 && why.contains("System Settings")));
+        t.came(true, at(64.0));
+        t.came(false, at(65.0));
+        assert!(why(&t, 65.0).is_none());
+        assert!(why(&t, 70.0).is_some_and(|(ago, why)| ago == 6.0 && why.contains("either it played silence")));
+        t.looked(false, None, at(71.0));
+        assert!(why(&t, 90.0).is_none(), "it has ended");
+        t.looked(true, Some(at(91.0)), at(92.0));
+        assert!(why(&t, 92.0).is_some_and(|(ago, why)| ago == 1.0 && why.contains("stopped passing")));
+        t.came(true, at(92.5));
+        assert!(why(&t, 93.0).is_none());
+    }
 
     #[test]
     fn a_program_is_the_app_around_its_file() {
