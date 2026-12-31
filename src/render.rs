@@ -477,6 +477,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
         if live {
             crate::live::events::also(&event);
         }
+        crate::voice_mode::also(&event);
         // Work on the answer, not a word to the person.
         let checking = matches!(event, AgentEvent::Checking(_));
         match event {

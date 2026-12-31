@@ -1076,6 +1076,121 @@ fn what_is_spoken_is_told_as_it_is_heard() {
     assert_eq!(asked.lock().unwrap().len(), 1, "the words went nowhere");
 }
 
+/// Voice mode, from the microphone to the loudspeaker and back; a script
+/// stands for the person, and the voice is silent but takes its time.
+struct Talks(Live);
+
+impl Talks {
+    fn start(folders: &Folders, args: &[&str], script: &str) -> Talks {
+        let mut live = Live::with(folders, args, &[("MECCHA_VOICE_SCRIPT", script)]);
+        live.send(json!({"type": "talk", "id": "t1", "do": "start", "hands": "free"}));
+        Talks(live)
+    }
+
+    /// The next `talk` event of this kind.
+    fn of(&mut self, kind: &str) -> Value {
+        self.0.until(|e| e["type"] == "talk" && e["id"] == "t1" && e["event"]["type"] == kind)["event"].clone()
+    }
+
+    fn all(&self, kind: &str) -> Vec<Value> {
+        self.0.said.iter().filter(|e| e["type"] == "talk" && e["event"]["type"] == kind).map(|e| e["event"].clone()).collect()
+    }
+
+    fn end(&mut self) {
+        self.0.send(json!({"type": "talk", "id": "t1", "do": "stop"}));
+        self.of("ended");
+    }
+}
+
+#[test]
+fn a_talk_goes_back_and_forth_and_the_person_may_cut_in() {
+    let story = "There are three files in the folder. The first one holds the names of all the lamps that were ever sold in the shop on the corner with the year in which each of them was made and the price it had on its first day and the name of the person who took it home and what they said about it a year later. The second one is a list. And the third one is empty.";
+    let (url, asked) = model(vec![text(story), text("The list has nine rows.")]);
+    let folders = folders(&url);
+    let mut talk = Talks::start(&folders, &[], "What is in the folder? [said] [pause:5] mhm [pause:1] [said] [pause:1] no wait tell me about the list [said] [pause:60]");
+    // One microphone, one talk.
+    talk.0.send(json!({"type": "dictate", "id": "d1", "do": "start"}));
+    assert_eq!(talk.0.until(|e| e["type"] == "dictation")["event"]["kind"], "busy");
+    let said = talk.of("said");
+    assert_eq!(said["text"], "What is in the folder?");
+    // It is a message like any other: with a turn, and a result.
+    let id = said["message"].as_str().unwrap().to_string();
+    talk.0.until(|e| e["type"] == "turn" && e["id"] == id.as_str());
+    assert_eq!(talk.of("speaks")["text"], "There are three files in the folder.");
+    assert!(last(&asked).contains("<spoken_aloud>"), "the model knows that it is heard");
+    // "Mhm" cut nothing off; words do, and at once.
+    talk.of("spoken");
+    let began = talk.0.until(|e| e["event"]["type"] == "text" && e["event"]["text"].as_str().is_some_and(|t| t.starts_with("no wait")));
+    assert_eq!(began["event"]["text"], "no wait");
+    let words = Instant::now();
+    let cut = talk.of("spoken");
+    println!("silent {:?} after the words", words.elapsed());
+    assert!(words.elapsed() < Duration::from_millis(200), "{:?}", words.elapsed());
+    assert!(cut["heard"].as_f64().unwrap() < 1.0, "{cut}");
+    assert_eq!(talk.of("said")["text"], "no wait tell me about the list");
+    assert_eq!(talk.of("speaks")["text"], "The list has nine rows.");
+    let second = last(&asked);
+    assert!(second.contains("They cut in while you were speaking. The last they heard was \\\"There are three files in the folder."), "{second}");
+    // What came after the interruption was never said.
+    assert!(!talk.all("speaks").iter().any(|s| s["text"].as_str().unwrap().contains("empty")));
+    assert_eq!(talk.all("said").len(), 2, "a listener's sound is no message");
+    let states: Vec<String> = talk.all("state").iter().map(|s| s["state"].as_str().unwrap().to_string()).collect();
+    for state in ["preparing", "listening", "hearing", "speaking"] {
+        assert!(states.iter().any(|s| s == state), "{state} in {states:?}");
+    }
+    talk.end();
+    // Typing goes on in the same session, and is no longer spoken.
+    talk.0.user("m1", "And now in writing");
+    talk.0.of("result");
+    let typed = last(&asked);
+    let typed = &typed[typed.find("And now in writing").unwrap()..];
+    assert!(!typed.contains("<spoken_aloud>"), "{typed}");
+}
+
+#[test]
+fn stop_stops_the_work_and_quiet_only_the_voice() {
+    let working = || reply(
+        &[
+            (json!({"type": "text", "text": ""}), json!({"type": "text_delta", "text": "I am looking through every one of the folders now, which takes me a little while."})),
+            (json!({"type": "tool_use", "id": "toolu_long", "name": "Bash", "input": {}}), json!({"type": "input_json_delta", "partial_json": json!({"command": LONG}).to_string()})),
+        ],
+        "tool_use",
+    );
+    let (url, _) = model(vec![working()]);
+    let folders = folders(&url);
+    let mut talk = Talks::start(&folders, FREE, "Look at it all. [said] [pause:3] quiet [said] [pause:3] stop [said] [pause:60]");
+    talk.of("speaks");
+    // Quiet: it falls silent and works on.
+    assert!(talk.of("spoken")["heard"].as_f64().unwrap() < 1.0);
+    let before = talk.0.said.len();
+    talk.0.until(|e| e["event"]["type"] == "text" && e["event"]["text"] == "stop");
+    assert!(!talk.0.said[before..].iter().any(|e| e["type"] == "result"), "quiet stopped the work");
+    // Stop: the work ends.
+    assert_eq!(talk.0.of("result")["subtype"], "interrupted");
+    assert_eq!(talk.all("said").len(), 1, "neither is a message");
+    talk.end();
+}
+
+#[test]
+fn its_questions_are_asked_aloud_and_a_permission_is_not_given_by_voice() {
+    let ask = json!({"questions": [{"header": "Colour", "question": "Which one?", "options": [{"label": "Blue", "description": "calm"}, {"label": "Red", "description": "loud"}]}]});
+    let (url, asked) = model(vec![tool("AskUserQuestion", ask), tool("Bash", json!({"command": "echo yes > given"})), text("Good.")]);
+    let folders = folders(&url);
+    let mut talk = Talks::start(&folders, &[], "Paint it. [said] [pause:6] Red. [said] [pause:10] yes [said] [pause:8] no [said] [pause:60]");
+    assert_eq!(talk.of("question")["say"], "Which one? Blue, or Red?");
+    let heard = talk.of("heard");
+    assert_eq!((&heard["text"], &heard["means"]), (&json!("Red."), &json!("answer")));
+    talk.0.until(|e| e["type"] == "ask" && e["kind"] == "permission");
+    assert!(last(&asked).contains("Red"));
+    assert_eq!(talk.of("question")["aloud"], false);
+    // A yes is not enough, a no is.
+    assert_eq!(talk.of("heard")["means"], "unclear");
+    assert_eq!(talk.of("heard")["means"], "deny");
+    talk.0.of("result");
+    assert!(!folders.work.path().join("given").exists(), "it ran without permission");
+    talk.end();
+}
+
 /// The person's own command asks, where nothing of its output is a terminal.
 #[test]
 fn a_command_of_theirs_asks_and_hears_the_answer() {

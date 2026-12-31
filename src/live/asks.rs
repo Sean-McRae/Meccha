@@ -67,6 +67,7 @@ impl Ask {
         event["id"] = json!(id);
         // Open before it is said: an answer cannot come too early.
         lock(&OPEN).push(open.clone());
+        crate::voice_mode::asked(&event);
         super::emit(event);
         if closed() || (!helper && crate::input::active_session().is_some_and(|session| session.is_interrupted())) {
             close(&open, End::Stopped);
@@ -132,6 +133,7 @@ fn close(open: &Arc<Open>, end: End) -> bool {
         End::Stopped => "stopped",
     };
     super::emit(json!({"type": "ask_closed", "id": open.id, "why": why}));
+    crate::voice_mode::settled(&open.id);
     *lock(&open.end) = Some(end);
     open.ended.notify_all();
     open.told.notify_one();

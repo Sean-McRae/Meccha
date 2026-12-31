@@ -26,11 +26,13 @@ pub mod error;
 pub mod features;
 pub mod live;
 pub mod model;
+pub mod play;
 pub mod recognizer;
 pub mod script;
 mod server;
 pub mod settings;
 pub mod sound;
+pub mod talk;
 pub mod vad;
 pub mod vocabulary;
 
@@ -72,6 +74,9 @@ pub enum Event {
     /// The microphone's condition: something to tell the person, or `None`
     /// once it is over.
     Notice(Option<Notice>),
+    /// With [`Listen::goes_on`]: one thing was said to its end, and when the
+    /// person began with it. Listening goes on, and the live text begins anew.
+    Said(Transcript, std::time::Instant),
     Final(Transcript),
     Cancelled,
     Failed(Failure),
@@ -207,6 +212,10 @@ pub struct Listen {
     /// Finish by itself after this much silence following speech. `None`
     /// listens until [`Session::stop`].
     pub stop_after_silence: Option<Duration>,
+    /// A conversation: after each thing said comes [`Event::Said`], and the
+    /// microphone stays open. Given the words so far, this says how long a
+    /// silence means that they are finished ([`talk::turn::pause`]).
+    pub goes_on: Option<fn(&str) -> Duration>,
 }
 
 /// What it takes to write down a sound that comes from no microphone (what

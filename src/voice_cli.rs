@@ -101,6 +101,10 @@ impl Teller {
             Some(Event::Notice(notice)) => {
                 (json!({ "type": "notice", "kind": notice.as_ref().map(|n| format!("{:?}", n.kind)), "message": notice.as_ref().map(|n| n.message.clone()) }), None)
             }
+            Some(Event::Said(transcript, _)) => {
+                self.live = LiveText::default();
+                (json!({ "type": "said", "text": transcript.text }), None)
+            }
             Some(Event::Final(transcript)) => {
                 let text = transcript.text.trim();
                 let doubts = crate::dictate::doubts(text, &transcript.words);
@@ -274,6 +278,7 @@ async fn dictate(engine: &crate::voice::Voice, args: &VoiceArgs) -> i32 {
         language: args.language.clone().or(settings.language),
         vocabulary: Vec::new(),
         stop_after_silence: silence,
+        goes_on: None,
     });
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     let mut stdin_open = true;

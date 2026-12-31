@@ -1,0 +1,674 @@
+//! One talk from the moment the mode is switched on until it is off: what is
+//! heard, what is said, and who has the word.
+
+use super::{lock, own, Do, Hands, News, Port, Remark, HEARD, REMARKS};
+use crate::dictate;
+use crate::voice::aloud::{markdown::Reading, Sentence};
+use crate::voice::talk::hears::{self, Heard};
+use crate::voice::talk::mouth::{Mouth, System};
+use crate::voice::talk::says::{Opens, Says, Told};
+use crate::voice::{play, talk, Event, Listen, Session, State, VoiceError};
+use crate::voice_cli::{error_json, not_ready};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::sync::oneshot;
+
+/// How loud it is, told this often.
+const LEVELS: Duration = Duration::from_millis(50);
+/// The room, the loudspeaker and the microphone are late by up to this: so
+/// long after it ended the own voice may still be heard.
+const LATE: Duration = Duration::from_millis(300);
+/// It is silent sooner than this once it was told to be.
+const SILENT: Duration = Duration::from_millis(200);
+
+/// Whom a sentence belongs to.
+enum Whose {
+    Reply,
+    /// The question with this id.
+    Ask(String),
+    Remark(oneshot::Sender<bool>),
+    /// Meccha's own word about the mode.
+    Mode,
+}
+
+struct Line {
+    n: u64,
+    text: String,
+    language: String,
+    whose: Whose,
+}
+
+struct Question {
+    say: String,
+    labels: Vec<String>,
+}
+
+/// An open question.
+struct Asking {
+    id: String,
+    /// Those that can be answered by voice, else none: then the screen does.
+    questions: Vec<Question>,
+    answers: Vec<Value>,
+    /// When it began to be said: words from before are no answer to it.
+    begun: Option<Instant>,
+}
+
+struct Talk<'a> {
+    port: &'a dyn Port,
+    hands: Hands,
+    settings: dictate::Settings,
+    session: Option<Session>,
+    muted: bool,
+    /// The microphone is opening.
+    opening: bool,
+    speech: bool,
+    /// Since when something is heard, and what of it is the person's.
+    since: Option<Instant>,
+    live: String,
+    says: Says,
+    told: UnboundedReceiver<Told>,
+    count: u64,
+    /// What was given to the voice and is not heard to its end.
+    line: VecDeque<Line>,
+    /// The one that sounds.
+    sounds: Option<u64>,
+    /// How far the last one was heard that was cut off.
+    cut: Option<f32>,
+    /// The last sentence heard to its end.
+    last: String,
+    /// Silent while the person speaks; the line waits.
+    held: bool,
+    loud: f32,
+    /// The voice does not work, and it was said.
+    failed: bool,
+    /// It was said that this turn did not work.
+    broke: bool,
+    reading: Reading,
+    /// A reply is being written.
+    writes: bool,
+    /// The rest of it is not said any more.
+    dropped: bool,
+    /// "Quiet": until they speak to it again, and for remarks until the end.
+    quiet: bool,
+    no_remarks: bool,
+    asks: Vec<Asking>,
+    remarks: Vec<(Remark, oneshot::Sender<bool>)>,
+    messages: u64,
+    state: &'static str,
+}
+
+/// The voice that speaks, and where. A scripted session is silent: no test
+/// makes a sound.
+fn voice() -> (Box<dyn Mouth>, Opens) {
+    if cfg!(debug_assertions) && std::env::var_os("MECCHA_VOICE_SCRIPT").is_some() {
+        return (Box::new(talk::mouth::Silent), Box::new(|rate| Ok(Box::new(play::Nowhere::new(rate)))));
+    }
+    (Box::new(System::new()), Box::new(play::own))
+}
+
+/// Holds it until the end, whose event is returned.
+pub(super) async fn hold(hands: Hands, port: &dyn Port, mut news: UnboundedReceiver<News>) -> Value {
+    port.tell(json!({"type": "state", "state": "preparing"}));
+    // The settings may have been changed in another window.
+    dictate::reload_settings();
+    if let Some(event) = not_ready(dictate::engine().readiness()) {
+        return event;
+    }
+    dictate::note_use();
+    let (tell, told) = unbounded_channel();
+    let (mouth, opens) = voice();
+    let mut talk = Talk {
+        port,
+        hands,
+        settings: dictate::settings(),
+        session: None,
+        muted: false,
+        opening: false,
+        speech: false,
+        since: None,
+        live: String::new(),
+        says: Says::new(mouth, opens, tell),
+        told,
+        count: 0,
+        line: VecDeque::new(),
+        sounds: None,
+        cut: None,
+        last: String::new(),
+        held: false,
+        loud: 0.0,
+        failed: false,
+        broke: false,
+        reading: Reading::default(),
+        writes: false,
+        dropped: false,
+        quiet: false,
+        no_remarks: false,
+        asks: Vec::new(),
+        remarks: Vec::new(),
+        messages: 0,
+        state: "preparing",
+    };
+    if hands == Hands::Free {
+        talk.open();
+    }
+    let mut frame = tokio::time::interval(LEVELS);
+    frame.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut levels = 0;
+    loop {
+        tokio::select! {
+            biased;
+            new = news.recv() => match new {
+                None | Some(News::Do(Do::Stop)) => return json!({"type": "ended"}),
+                Some(new) => talk.news(new).await,
+            },
+            Some(told) = talk.told.recv() => talk.told(told),
+            event = heard(&mut talk.session) => {
+                if let Some(end) = talk.heard(event).await {
+                    return end;
+                }
+            }
+            _ = frame.tick() => {
+                talk.levels(&mut levels);
+                talk.try_remark();
+            }
+        }
+        talk.tell_state();
+    }
+}
+
+async fn heard(session: &mut Option<Session>) -> Option<Event> {
+    match session {
+        Some(session) => session.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+impl Talk<'_> {
+    // ── The microphone ──────────────────────────────────────────────────
+
+    fn open(&mut self) {
+        // While a key is held, no pause is the end.
+        let goes_on: Option<fn(&str) -> Duration> = (self.hands == Hands::Free).then_some(talk::turn::pause);
+        self.opening = true;
+        self.session = Some(dictate::engine().start(Listen { goes_on, ..dictate::listen(&self.settings) }));
+    }
+
+    /// Dropping the session closes the microphone and forgets what was said.
+    fn close(&mut self) {
+        self.session = None;
+        (self.opening, self.speech, self.since) = (false, false, None);
+        self.shows(String::new());
+    }
+
+    /// What it has said itself since then, as the microphone may hear it.
+    fn own(since: Instant) -> String {
+        own::text(since.checked_sub(LATE).unwrap_or(since))
+    }
+
+    /// What the session reports. The mode ends with what is returned.
+    async fn heard(&mut self, event: Option<Event>) -> Option<Value> {
+        match event {
+            Some(Event::State(state)) => {
+                self.opening = state == State::Preparing;
+                self.speech = state == State::Speech;
+                if self.speech {
+                    self.since.get_or_insert_with(Instant::now);
+                }
+            }
+            Some(Event::Text(live)) => {
+                let text = live.text();
+                let own = Self::own(*self.since.get_or_insert_with(Instant::now));
+                let theirs = match hears::heard(&text, &own, !own.is_empty()) {
+                    Heard::Words(words) => words,
+                    Heard::Stop | Heard::Quiet => text.trim().to_string(),
+                    Heard::Nothing | Heard::Along => String::new(),
+                };
+                // Over its own voice it takes more than a sound to cut in.
+                let cuts_in = if own.is_empty() { !theirs.is_empty() } else { hears::cuts_in(&text, &own) };
+                if cuts_in {
+                    self.wait();
+                }
+                self.shows(theirs);
+            }
+            Some(Event::Notice(notice)) => {
+                self.port.tell(json!({"type": "notice", "kind": notice.as_ref().map(|n| format!("{:?}", n.kind)), "message": notice.as_ref().map(|n| n.message.clone())}));
+            }
+            Some(Event::Said(said, began)) => self.said(&said.text, began).await,
+            Some(Event::Final(said)) => {
+                let began = self.since.unwrap_or_else(Instant::now);
+                let text = if said.text.trim().is_empty() { self.live.clone() } else { said.text };
+                self.close();
+                self.said(&text, began).await;
+            }
+            Some(Event::Cancelled) => self.close(),
+            Some(Event::Failed(failure)) => {
+                let mut value = error_json(&failure.error);
+                value["text"] = json!(if failure.text.trim().is_empty() { self.live.trim() } else { failure.text.trim() });
+                return Some(value);
+            }
+            None => self.close(),
+        }
+        None
+    }
+
+    fn shows(&mut self, live: String) {
+        if live != self.live {
+            self.port.tell(json!({"type": "text", "text": live}));
+            self.live = live;
+        }
+    }
+
+    /// One thing was said to its end.
+    async fn said(&mut self, text: &str, began: Instant) {
+        let own = Self::own(began);
+        let heard = hears::heard(text, &own, !own.is_empty());
+        self.since = None;
+        self.shows(String::new());
+        if !matches!(heard, Heard::Nothing) {
+            crate::presence::note_key();
+        }
+        match heard {
+            // "Yes" is also what a listener says; as one of the answers it is one.
+            Heard::Along if self.is_choice(text) && self.answers(text, began).await => {}
+            Heard::Nothing | Heard::Along => self.go_on(),
+            Heard::Stop => {
+                self.silent().await;
+                if self.port.works() {
+                    self.port.interrupt();
+                }
+            }
+            Heard::Quiet => {
+                self.silent().await;
+                (self.quiet, self.no_remarks) = (true, true);
+                self.remarks.retain(|(remark, _)| remark.answers);
+            }
+            Heard::Words(words) => {
+                if !self.answers(&words, began).await {
+                    self.message(&words).await;
+                }
+            }
+        }
+    }
+
+    async fn message(&mut self, words: &str) {
+        let reply = self.line.front().is_some_and(|line| matches!(line.whose, Whose::Reply));
+        let front = self.line.front().map(|line| line.text.clone()).unwrap_or_default();
+        self.silent().await;
+        let part = hears::up_to(&front, self.cut.take().unwrap_or(0.0)).to_string();
+        *lock(&HEARD) = reply.then(|| {
+            let upto = [self.last.as_str(), part.as_str()].join(" ");
+            match upto.trim() {
+                "" => "They spoke before they heard anything of your last answer.".to_string(),
+                upto => format!("They cut in while you were speaking. The last they heard was \"{upto}\", and nothing after it."),
+            }
+        });
+        (self.quiet, self.broke) = (false, false);
+        self.last.clear();
+        self.messages += 1;
+        let id = format!("said-{}-{}", uuid::Uuid::new_v4().simple(), self.messages);
+        self.port.tell(json!({"type": "said", "message": id, "text": words}));
+        self.port.send(&id, words);
+    }
+
+    // ── The voice ───────────────────────────────────────────────────────
+
+    fn say(&mut self, text: String, language: &str, whose: Whose) {
+        if text.trim().is_empty() {
+            return;
+        }
+        self.count += 1;
+        let line = Line { n: self.count, text, language: language.to_string(), whose };
+        if !self.held {
+            self.says.say(line.n, &line.text, &line.language);
+        }
+        self.line.push_back(line);
+    }
+
+    fn reply(&mut self, sentences: Vec<Sentence>) {
+        if self.dropped || self.quiet {
+            return;
+        }
+        for sentence in sentences {
+            self.say(sentence.say, sentence.language, Whose::Reply);
+        }
+    }
+
+    /// Silent, and what it has to say waits.
+    fn wait(&mut self) {
+        if !self.held {
+            self.held = true;
+            self.says.hush();
+        }
+    }
+
+    /// It was no interruption: on from the sentence that was cut off.
+    fn go_on(&mut self) {
+        self.cut = None;
+        if std::mem::take(&mut self.held) {
+            for line in &self.line {
+                self.says.say(line.n, &line.text, &line.language);
+            }
+        }
+    }
+
+    /// Silent, and nothing of what waits is said any more.
+    async fn silent(&mut self) {
+        self.says.hush();
+        // How far it was heard is known in a moment.
+        let until = tokio::time::Instant::now() + SILENT;
+        while self.sounds.is_some() {
+            match tokio::time::timeout_at(until, self.told.recv()).await {
+                Ok(Some(told)) => self.told(told),
+                _ => break,
+            }
+        }
+        self.held = false;
+        self.line.clear();
+        self.dropped = self.writes;
+        self.reading = Reading::default();
+    }
+
+    fn place(&self, n: u64) -> Option<usize> {
+        self.line.iter().position(|line| line.n == n)
+    }
+
+    fn told(&mut self, told: Told) {
+        match told {
+            Told::Begins(n) => {
+                let Some(at) = self.place(n) else { return };
+                self.sounds = Some(n);
+                self.cut = None;
+                own::begins(&self.line[at].text);
+                if let Whose::Ask(id) = &self.line[at].whose {
+                    if let Some(ask) = self.asks.iter_mut().find(|ask| ask.id == *id) {
+                        ask.begun.get_or_insert_with(Instant::now);
+                    }
+                }
+                self.port.tell(json!({"type": "speaks", "n": n, "text": self.line[at].text}));
+            }
+            Told::Ends(n) => {
+                self.sounds = None;
+                own::ends(None);
+                if let Some(line) = self.place(n).and_then(|at| self.line.remove(at)) {
+                    if matches!(line.whose, Whose::Reply) {
+                        self.last = line.text;
+                    } else if let Whose::Remark(tell) = line.whose {
+                        let _ = tell.send(true);
+                    }
+                }
+                self.port.tell(json!({"type": "spoken", "n": n, "heard": 1.0}));
+            }
+            Told::Cut { id, heard } => {
+                self.sounds = None;
+                self.cut = Some(heard);
+                self.loud = 0.0;
+                own::ends(Some(heard));
+                self.port.tell(json!({"type": "spoken", "n": id, "heard": (f64::from(heard) * 100.0).round() / 100.0}));
+                // It would come too late.
+                self.line.retain(|line| !matches!(line.whose, Whose::Remark(_)));
+            }
+            Told::Failed(n, error) => {
+                if self.sounds == Some(n) {
+                    own::ends(Some(0.0));
+                }
+                self.sounds = None;
+                if let Some(line) = self.place(n).and_then(|at| self.line.remove(at)) {
+                    // They read it instead.
+                    if let Whose::Ask(id) = line.whose {
+                        self.asks.iter_mut().filter(|ask| ask.id == id).for_each(|ask| ask.begun = Some(Instant::now()));
+                    }
+                }
+                self.no_voice(&error);
+            }
+            Told::Level(loud) => self.loud = loud,
+            Told::Silent => self.loud = 0.0,
+        }
+    }
+
+    /// Said once: the answers are on the screen all the same.
+    fn no_voice(&mut self, error: &VoiceError) {
+        if !std::mem::replace(&mut self.failed, true) {
+            self.port.tell(json!({"type": "notice", "kind": "NoVoice", "message": error.to_string()}));
+        }
+    }
+
+    // ── What the session does ───────────────────────────────────────────
+
+    async fn news(&mut self, new: News) {
+        match new {
+            News::Do(what) => self.do_it(what).await,
+            News::Text(text) => {
+                self.writes = true;
+                let sentences = self.reading.more(&text);
+                self.reply(sentences);
+            }
+            News::Whole => {
+                let sentences = self.reading.end();
+                self.reply(sentences);
+                (self.writes, self.dropped) = (false, false);
+            }
+            News::Discarded => {
+                self.reading = Reading::default();
+                (self.writes, self.dropped) = (false, false);
+                self.without(|whose| matches!(whose, Whose::Reply));
+            }
+            News::Over(failed) => {
+                let sentences = self.reading.end();
+                self.reply(sentences);
+                (self.writes, self.dropped) = (false, false);
+                if failed && !self.quiet && !std::mem::replace(&mut self.broke, true) {
+                    self.say("That did not work. What went wrong is on the screen.".into(), "en", Whose::Mode);
+                }
+            }
+            News::Asked(event) => self.asked(&event),
+            News::Settled(id) => {
+                self.asks.retain(|ask| ask.id != id);
+                self.without(|whose| matches!(whose, Whose::Ask(of) if *of == id));
+            }
+            News::Remark(remark, tell) => {
+                self.remarks.retain(|(other, _)| other.about != remark.about);
+                if remark.answers || !self.no_remarks {
+                    self.remarks.push((remark, tell));
+                }
+            }
+        }
+    }
+
+    /// Nothing of these is said any more; the rest goes on.
+    fn without(&mut self, which: impl Fn(&Whose) -> bool) {
+        if !self.line.iter().any(|line| which(&line.whose)) {
+            return;
+        }
+        self.line.retain(|line| !which(&line.whose));
+        if !self.held {
+            self.wait();
+            self.go_on();
+        }
+    }
+
+    async fn do_it(&mut self, what: Do) {
+        match what {
+            Do::Stop => {}
+            Do::Mute => {
+                self.muted = true;
+                self.close();
+                self.go_on();
+            }
+            Do::Unmute => {
+                self.muted = false;
+                if self.hands == Hands::Free && self.session.is_none() {
+                    self.open();
+                }
+            }
+            Do::Hush => self.silent().await,
+            Do::Press => {
+                if self.hands == Hands::Key && self.session.is_none() {
+                    self.muted = false;
+                    self.wait();
+                    self.open();
+                }
+            }
+            Do::Release => {
+                if let Some(session) = self.session.as_ref().filter(|_| self.hands == Hands::Key) {
+                    session.stop();
+                }
+            }
+        }
+    }
+
+    // ── Questions ───────────────────────────────────────────────────────
+
+    fn asked(&mut self, event: &Value) {
+        let text = |value: &Value| value.as_str().unwrap_or("").trim().to_string();
+        let id = text(&event["id"]);
+        let all: Vec<&Value> = event["questions"].as_array().into_iter().flatten().collect();
+        // Only what the agent itself wants to know. What allows something,
+        // what is secret and what belongs to a command is for the screen.
+        let spoken = event["kind"] == "question" && event["tool_use_id"].is_string() && !all.is_empty() && !all.iter().any(|q| q["secret"] == true);
+        let label = |option: &Value| text(&option["label"]);
+        let question = |q: &&Value| Question { say: text(&q["question"]), labels: q["options"].as_array().into_iter().flatten().map(label).collect() };
+        let questions: Vec<Question> = if spoken { all.iter().map(question).collect() } else { Vec::new() };
+        let say = match questions.first() {
+            Some(first) => words_of(first),
+            None => {
+                let title = all.first().map(|q| text(&q["question"])).filter(|q| !q.is_empty()).unwrap_or_else(|| text(&event["title"]));
+                format!("{} It is on the screen, please answer there.", full_stop(&title))
+            }
+        };
+        self.port.tell(json!({"type": "question", "ask": id, "say": say, "aloud": spoken}));
+        self.asks.push(Asking { id: id.clone(), questions, answers: Vec::new(), begun: None });
+        self.say(say, "en", Whose::Ask(id));
+    }
+
+    /// Whether it is one of the answers to the question that is open.
+    fn is_choice(&self, text: &str) -> bool {
+        self.asks.first().and_then(|ask| ask.questions.get(ask.answers.len())).is_some_and(|question| hears::choice(text, &question.labels).is_some())
+    }
+
+    /// Whether these words answer the question that is open, or turn it down.
+    async fn answers(&mut self, words: &str, began: Instant) -> bool {
+        let Some(ask) = self.asks.first_mut().filter(|ask| ask.begun.is_some_and(|begun| began >= begun)) else { return false };
+        let id = ask.id.clone();
+        let Some(question) = ask.questions.get(ask.answers.len()) else {
+            // It allows something. A no is enough to leave it; a yes is not
+            // enough to do it.
+            if hears::no(words) {
+                self.port.tell(json!({"type": "heard", "ask": id, "text": words, "means": "deny"}));
+                self.silent().await;
+                self.port.answer(&id, json!({"choice": "deny"}));
+                return true;
+            }
+            if hears::agrees(words) {
+                self.port.tell(json!({"type": "heard", "ask": id, "text": words, "means": "unclear"}));
+                self.silent().await;
+                self.say("Please allow it on the screen.".into(), "en", Whose::Ask(id));
+                return true;
+            }
+            return false;
+        };
+        let answer = match hears::choice(words, &question.labels) {
+            Some(at) => json!({"labels": [question.labels[at]]}),
+            None => json!({"other": words}),
+        };
+        ask.answers.push(answer);
+        let answers = json!({"answers": ask.answers});
+        let next = ask.questions.get(ask.answers.len()).map(words_of);
+        if next.is_some() {
+            ask.begun = None;
+        }
+        self.port.tell(json!({"type": "heard", "ask": id, "text": words, "means": "answer"}));
+        self.silent().await;
+        self.quiet = false;
+        match next {
+            Some(next) => self.say(next, "en", Whose::Ask(id)),
+            None => self.port.answer(&id, answers),
+        }
+        true
+    }
+
+    // ── Remarks ─────────────────────────────────────────────────────────
+
+    /// Nobody has the word and nothing else is to be said.
+    fn free(&self) -> bool {
+        self.line.is_empty() && self.sounds.is_none() && !self.held && self.live.is_empty() && !self.speech && !self.writes && self.asks.is_empty()
+    }
+
+    fn try_remark(&mut self) {
+        let free = self.free();
+        REMARKS.store(free && !self.no_remarks && !self.failed, Ordering::SeqCst);
+        let now = Instant::now();
+        self.remarks.retain(|(remark, _)| remark.until > now);
+        if !free || self.remarks.is_empty() {
+            return;
+        }
+        let at = self.remarks.iter().position(|(remark, _)| remark.answers).unwrap_or(0);
+        let (remark, tell) = self.remarks.remove(at);
+        if (remark.still)() {
+            let language = crate::voice::aloud::detect(&remark.text).unwrap_or("en");
+            self.say(remark.text, language, Whose::Remark(tell));
+        }
+    }
+
+    // ── For the eye ─────────────────────────────────────────────────────
+
+    fn levels(&mut self, seen: &mut usize) {
+        let new: Vec<f64> = match &self.session {
+            Some(session) => {
+                let count = session.level_count();
+                let new = count.saturating_sub(if count < *seen { 0 } else { *seen });
+                *seen = count;
+                session.levels(new).iter().map(|level| (f64::from(level.height) * 100.0).round() / 100.0).collect()
+            }
+            None => {
+                *seen = 0;
+                Vec::new()
+            }
+        };
+        if self.settings.animation && (!new.is_empty() || self.sounds.is_some()) {
+            self.port.tell(json!({"type": "levels", "levels": new, "voice": (f64::from(self.loud) * 100.0).round() / 100.0}));
+        }
+    }
+
+    fn tell_state(&mut self) {
+        let closed = self.session.is_none();
+        let state = if self.muted {
+            "muted"
+        } else if self.opening && !closed && self.sounds.is_none() {
+            "preparing"
+        } else if !self.live.is_empty() || (self.speech && self.sounds.is_none()) {
+            "hearing"
+        } else if self.sounds.is_some() {
+            "speaking"
+        } else if self.port.works() {
+            "thinking"
+        } else if closed {
+            "muted"
+        } else {
+            "listening"
+        };
+        if state != self.state {
+            self.state = state;
+            self.port.tell(json!({"type": "state", "state": state}));
+        }
+    }
+}
+
+fn full_stop(text: &str) -> String {
+    match text.chars().last() {
+        Some(last) if last.is_alphanumeric() => format!("{text}."),
+        _ => text.to_string(),
+    }
+}
+
+/// A question and what there is to choose from.
+fn words_of(question: &Question) -> String {
+    let labels = question.labels.iter().map(|label| label.trim_end_matches('.')).collect::<Vec<_>>();
+    match labels.split_last() {
+        None => question.say.clone(),
+        Some((only, [])) => format!("{} {only}?", full_stop(&question.say)),
+        Some((last, rest)) => format!("{} {}, or {last}?", full_stop(&question.say), rest.join(", ")),
+    }
+}

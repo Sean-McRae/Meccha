@@ -11,13 +11,13 @@ use super::capture::{self, Heard, Source};
 use super::condition::Condition;
 use super::error::{ErrorKind, VoiceError};
 use super::features::RATE;
-use super::live::{Dictation, Listener};
+use super::live::{Dictation, Listener, Upto};
 use super::model::{Error, Request, SpeechModel};
 use super::recognizer::Recognizer;
 use super::settings::Settings;
 use super::sound::{level, OneChannel, Resampler, LEVEL};
 use super::vad::{Memory, SpeechDetector, FRAME};
-use super::{download, env, server, Backend, DownloadEvent, Event, Listen, Microphone, Output, Readiness, Scribe, State, Transcript};
+use super::{download, env, server, Backend, DownloadEvent, Event, Listen, Microphone, Output, Readiness, Scribe, State, Transcript, Word};
 
 /// Recording goes on this long after stop: people press the key while the
 /// last syllable is still in the air.
@@ -71,12 +71,50 @@ fn recognition(error: Error) -> VoiceError {
 struct Queue {
     sound: Vec<f32>,
     speech: Vec<bool>,
+    /// When the last of it came.
+    at: Option<Instant>,
     /// The microphone is closed; nothing more will come.
     closed: bool,
     /// Why it closed, when nobody asked for that.
     error: Option<VoiceError>,
     /// The session has its final event.
     finished: bool,
+}
+
+/// When the person began and ended what they say now, by the frames of sound
+/// since the start: for listening that goes on.
+#[derive(Default)]
+struct Said {
+    frames: usize,
+    first: Option<usize>,
+    last: usize,
+}
+
+impl Said {
+    fn hear(&mut self, speech: &[bool]) {
+        for speech in speech {
+            if *speech {
+                self.first.get_or_insert(self.frames);
+                self.last = self.frames;
+            }
+            self.frames += 1;
+        }
+    }
+
+    fn time(frames: usize) -> Duration {
+        Duration::from_secs_f64((frames * FRAME) as f64 / RATE as f64)
+    }
+
+    /// How long nobody has spoken since they did.
+    fn quiet(&self) -> Option<Duration> {
+        self.first.map(|_| Said::time(self.frames - 1 - self.last))
+    }
+
+    /// It is said: from when to when, where the last frame came at `now`.
+    fn over(&mut self, now: Instant) -> Option<(Instant, Instant)> {
+        let ago = |frame: usize| now.checked_sub(Said::time(self.frames - frame)).unwrap_or(now);
+        self.first.take().map(|first| (ago(first), ago(self.last + 1)))
+    }
 }
 
 /// Ends the recording thread when recognizing is over, also by a panic.
@@ -180,7 +218,7 @@ impl<P: Parts> Engine<P> {
             if out.cancelled() {
                 return Ok(());
             }
-            if out.stopped() || quiet >= ABANDONED || (spoken && options.stop_after_silence.is_some_and(|limit| quiet >= limit)) {
+            if out.stopped() || (quiet >= ABANDONED && options.goes_on.is_none()) || (spoken && options.stop_after_silence.is_some_and(|limit| quiet >= limit)) {
                 let end = *ending.get_or_insert_with(|| Instant::now() + if out.stopped() { TAIL } else { Duration::ZERO });
                 if Instant::now() >= end {
                     break;
@@ -231,6 +269,7 @@ impl<P: Parts> Engine<P> {
                 let mut queue = locked(queue);
                 queue.sound.extend(frames.drain(..whole));
                 queue.speech.extend(speech);
+                queue.at = Some(Instant::now());
             }
         }
         drop(source);
@@ -271,10 +310,11 @@ impl<P: Parts> Engine<P> {
             }
         };
         let mut samples = 0;
+        let mut said = Said::default();
         loop {
-            let (sound, speech, closed) = {
+            let (sound, speech, closed, at) = {
                 let mut queue = locked(queue);
-                (std::mem::take(&mut queue.sound), std::mem::take(&mut queue.speech), queue.closed)
+                (std::mem::take(&mut queue.sound), std::mem::take(&mut queue.speech), queue.closed, queue.at)
             };
             if out.cancelled() {
                 return;
@@ -282,10 +322,28 @@ impl<P: Parts> Engine<P> {
             samples += sound.len();
             let idle = sound.is_empty();
             dictation.add(&sound, &speech);
+            said.hear(&speech);
             if closed {
                 break;
             }
-            match dictation.work() {
+            let mut worked = dictation.work();
+            let quiet = said.quiet();
+            if let (Some(pause), Some(quiet), Ok(new)) = (options.goes_on, quiet, &worked) {
+                if quiet >= pause(&dictation.shown().text()) {
+                    if *new {
+                        out.send(Event::Text(dictation.shown().clone()));
+                    }
+                    worked = dictation.take(Upto::End).map(|words| {
+                        let words: Vec<Word> = words.into_iter().map(|timed| timed.word).collect();
+                        if let Some((from, to)) = said.over(at.unwrap_or_else(Instant::now)) {
+                            let text: String = words.iter().map(|w| w.text.as_str()).collect();
+                            out.send(Event::Said(Transcript { text: text.trim().to_string(), words, recorded: to - from }, from));
+                        }
+                        false
+                    });
+                }
+            }
+            match worked {
                 Ok(true) => out.send(Event::Text(dictation.shown().clone())),
                 Ok(false) if idle => std::thread::sleep(Duration::from_millis(10)),
                 Ok(false) => {}
