@@ -256,7 +256,8 @@ async fn a_neighbour_gets_neither_the_press_nor_the_text() {
 const draw=()=>{{if(!{keep})l.innerHTML='';for(let k=0;k<8;k++){{let r={keep}&&ps[k];if(!r){{r=document.createElement('p');r.innerHTML='<span></span> <button>Accept</button> <input>';ps[k]=r;l.append(r);\
 r.querySelector('button').onclick=()=>did.push(r.i);r.querySelector('input').oninput=e=>{{notes[r.i]=e.target.value}}}}r.i=n-k;r.querySelector('span').textContent='Request '+r.i;r.querySelector('input').value=notes[r.i]||''}}}};\
 draw();const on=new URLSearchParams(location.search).get('on');const once=()=>{{if(!moved++){{n++;draw()}}}};\
-if(on==='third')l.addEventListener('input',e=>{{if(e.target.value.length===3)setTimeout(once)}});else if(on)l.addEventListener(on,once,true)</script>"
+if(on==='third')l.addEventListener('input',e=>{{if(e.target.value.length===3)setTimeout(once)}});\
+else if(on==='between')l.addEventListener('keydown',e=>{{if(e.target.value.length===3)once()}});else if(on)l.addEventListener(on,once,true)</script>"
         )
     };
     let (new, same) = (rows(false), rows(true));
@@ -292,7 +293,7 @@ if(on==='third')l.addEventListener('input',e=>{{if(e.target.value.length===3)set
                 }
             }
         }
-        for on in ["", "focusin", "third"] {
+        for on in ["", "focusin", "third", "between"] {
             for by in ["index", "fill"] {
                 let view = c.go(&format!("{page}?on={on}")).await;
                 let case = format!("{page} {on} {by}");

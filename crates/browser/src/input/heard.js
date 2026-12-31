@@ -81,12 +81,14 @@
     if (m.stopped) return stop(e);
     // What gets the keyboard while this is handled got it for this.
     const turn = () => { m.given = null; m.turn = e; setTimeout(() => { if (m.turn === e) m.turn = null; }, 0); };
-    if (e.type !== 'keydown' && at === m.last) { if (e.type === 'beforeinput') m.wrote++; return turn(); }
+    const differs = () => W.differs(m.was, W.who(m.el), ticks, m.keys > 0);
+    // Also between a key and its letter the page may make it another row's.
+    if (e.type !== 'keydown' && at === m.last && !differs()) { if (e.type === 'beforeinput') m.wrote++; return turn(); }
     const mine = m.el.isConnected && (path.includes(m.el) || W.inside(m.el, at));
     const other = !mine && !m.el.isConnected && path.find((n) => same(m, n));
     if (other) m.el = other;
     else if (!mine && (passed(m, at) || opened(m, at))) (m.el = at), (m.was = W.who(at));
-    else if (!mine || W.differs(m.was, W.who(m.el), ticks, m.keys > 0)) {
+    else if (!mine || differs()) {
       m.stopped = mine ? W.say(W.who(m.el), m.was) : W.page(at) ? 'nothing' : W.say(W.who(at), m.was);
       // Of a letter that is stopped on its way nothing was written.
       if (e.type !== 'keydown' && m.keys) m.keys--;
