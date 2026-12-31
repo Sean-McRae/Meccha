@@ -42,6 +42,10 @@ test('what goes on belongs to a step that runs in the reply that runs', () => {
   assert.equal(web.webOf(null), null);
   const beside = { messages: [{ role: 'assistant', done: false, blocks: [], web: say([], 'b', 'asked') }] };
   assert.deepEqual([web.webOf(beside).items[0].id, web.webOf(beside).live], ['b', true], 'looked up beside the steps');
+  const helper = (running, later = []) => ({ live: { agents: [{ id: 'h', running }] }, messages: [{ role: 'assistant', done: true, blocks: [{ type: 'tool', id: 't', status: 'ok', web: [{ ...say([], 'x', 'asked')[0], agentId: 'h', begun: 1 }] }] }, ...later] });
+  assert.deepEqual([web.webOf(helper(true)).live, web.webOf(helper(false)).live], [true, false], 'a helper goes on after the reply');
+  const later = [{ role: 'assistant', done: true, blocks: [{ type: 'tool', id: 'u', status: 'ok', web: say([], 'y', 'done') }] }];
+  assert.deepEqual([web.webOf(helper(true, later)).items.map((it) => it.id), web.webOf(helper(false, later)).items.map((it) => it.id)], [['x', 'y'], ['y']]);
   assert.notEqual(web.webSignature(web.webOf(chat('running', false))), web.webSignature(web.webOf(chat('ok', false))));
 });
 

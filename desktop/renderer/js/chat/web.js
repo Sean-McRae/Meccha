@@ -35,19 +35,26 @@ export function webWith(list, event, more = {}) {
   return before ? list.map((one) => (one === before ? it : one)) : [...list, it];
 }
 
-/** What the last reply that was on the web did there: { items, live }, or null. An item is live while its step runs. */
+/**
+ * What the last reply that was on the web did there, and what helpers sent out
+ * before it still do: { items, live }, or null. An item is live while its step
+ * runs, that of a helper while the helper does, whatever the reply says.
+ */
 export function webOf(chat) {
   const messages = (chat && chat.messages) || [];
+  const helpers = new Set((((chat && chat.live) || {}).agents || []).filter((a) => a.running).map((a) => a.id));
+  let items = [];
+  let last = true; // until the last reply with any was there
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const msg = messages[i];
     const running = !msg.done && i === messages.length - 1;
-    const items = [
-      ...(msg.web || []).map((it) => ({ ...it, live: running && !OVER.includes(it.state) })),
-      ...(msg.blocks || []).flatMap((b) => (b.type === 'tool' && b.web ? b.web.map((it) => ({ ...it, live: running && b.status === 'running' && !OVER.includes(it.state) })) : [])),
-    ].sort((a, b) => a.begun - b.begun);
-    if (items.length) return { items, live: running && items.some((it) => it.live) };
+    const of = (list, runs) => (list || []).map((it) => ({ ...it, live: !OVER.includes(it.state) && (it.agentId ? helpers.has(it.agentId) : runs) }));
+    const here = [...of(msg.web, running), ...(msg.blocks || []).flatMap((b) => (b.type === 'tool' ? of(b.web, running && b.status === 'running') : []))];
+    items = items.concat(last ? here : here.filter((it) => it.live));
+    if (here.length) last = false;
+    if (!last && !helpers.size) break;
   }
-  return null;
+  return items.length ? { items: items.sort((a, b) => a.begun - b.begun), live: items.some((it) => it.live) } : null;
 }
 
 /** Changes when something was said of any of them. */
