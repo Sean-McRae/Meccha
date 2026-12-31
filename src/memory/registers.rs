@@ -270,7 +270,8 @@ pub struct Claim {
     /// When the value was observed true (the newest evidence time: an
     /// episode's timestamp, a source file's modification time), set by the
     /// harness; `ts` is when it was recorded. Both are kept so the claims
-    /// register is bitemporal.
+    /// register is bitemporal. None: nothing it names was observed, it was
+    /// only said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_at: Option<String>,
     /// The value this line replaced and when that one was recorded.
@@ -304,23 +305,35 @@ pub fn claim_history(root: &Path) -> Vec<ClaimLine> {
         .collect()
 }
 
-/// The newest time the evidence behind a claim was observed: episode
-/// timestamps for `ep:` ids, modification times for files.
-fn observed_time(root: &Path, sources: &[String]) -> Option<String> {
+/// Those of `sources` that name something observed, each with its time: an
+/// episode in which something was run or changed or the person spoke, a file
+/// that is there, a command, a page (these two without a time of their own).
+/// Another entry, a helper's report and free words are what somebody said.
+fn observed(root: &Path, sources: &[String]) -> Vec<(String, Option<String>)> {
+    use super::EvidenceRef;
     let base = super::store_base(root, super::Scope::Project);
-    let mut times: Vec<String> = Vec::new();
+    // Also as it is often written: `src/main.rs:12`.
+    let modified = |path: &str| {
+        let line = path.rsplit_once(':').filter(|(_, n)| n.chars().all(|c| c.is_ascii_digit() || c == '-')).map(|(file, _)| file);
+        let there = |path: &str| std::fs::metadata(crate::config::resolve_user_path(path, &base)).ok().filter(|m| m.is_file());
+        let file = there(path).or_else(|| there(line?))?;
+        let time = file.modified().ok()?;
+        Some(chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    };
     let episodes = if sources.iter().any(|s| s.starts_with("ep:")) { super::episodes::read_all(root) } else { Vec::new() };
-    for source in sources {
-        match super::EvidenceRef::parse(source) {
-            super::EvidenceRef::Episode(id) => times.extend(episodes.iter().find(|e| e.id == id).map(|e| e.ts.clone())),
-            super::EvidenceRef::File { path, .. } => {
-                let modified = std::fs::metadata(crate::config::resolve_user_path(&path, &base)).and_then(|m| m.modified()).ok();
-                times.extend(modified.map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)));
-            }
-            _ => {}
-        }
-    }
-    times.into_iter().max()
+    let time_of = |source: &str| match EvidenceRef::parse(source) {
+        EvidenceRef::Episode(id) => episodes.iter().find(|e| e.id == id && e.is_observation()).map(|e| Some(e.ts.clone())),
+        EvidenceRef::File { path, .. } => modified(&path).map(Some),
+        EvidenceRef::Command { .. } | EvidenceRef::Url(_) => Some(None),
+        EvidenceRef::Other(words) => modified(&words).map(Some),
+        EvidenceRef::Note(_) => None,
+    };
+    sources.iter().filter_map(|s| time_of(s).map(|time| (s.clone(), time))).collect()
+}
+
+/// `more` after `sources`, each once.
+fn joined(sources: &[String], more: &[String]) -> Vec<String> {
+    clean_list(&[sources, more].concat())
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -390,6 +403,13 @@ pub fn conflicts(root: &Path) -> Vec<ConflictEvent> {
                     existing.resolution = event.resolution;
                 }
                 existing.evidence.extend(event.evidence);
+                // A third value is a third side; one said again is none.
+                for side in event.sides {
+                    match existing.sides.iter_mut().find(|s| normalize(&s.value) == normalize(&side.value)) {
+                        Some(same) => same.sources = joined(&same.sources, &side.sources),
+                        None => existing.sides.push(side),
+                    }
+                }
             }
             None => {
                 order.push(event.id.clone());
@@ -403,14 +423,19 @@ pub fn conflicts(root: &Path) -> Vec<ConflictEvent> {
 #[derive(Debug, PartialEq)]
 pub enum ClaimOutcome {
     Recorded,
+    /// Seen once more, by something it did not name before.
     Corroborated,
+    /// Said once more, and nothing new seen: nothing is written.
+    Repeated,
     Superseded { previous: String },
     Conflict { id: String, existing: Claim },
 }
 
 /// Record a claim (`key: value`). From the root agent a new value
 /// supersedes the old one; from a merged proposal (`contest`) a different
-/// value becomes an explicit CONFLICT entry and both sides are kept.
+/// value becomes an explicit CONFLICT entry and both sides are kept. The
+/// same value again counts only with a new observation behind it: whoever
+/// says it, and however often, it is no better known for that.
 pub fn claim(root: &Path, mut new: Claim, contest: bool) -> Result<ClaimOutcome> {
     new.key = new.key.trim().to_string();
     new.value = new.value.trim().to_string();
@@ -421,14 +446,21 @@ pub fn claim(root: &Path, mut new: Claim, contest: bool) -> Result<ClaimOutcome>
     if new.ts.is_empty() {
         new.ts = now();
     }
+    let seen = observed(root, &new.sources);
     if new.observed_at.is_none() {
-        new.observed_at = Some(observed_time(root, &new.sources).unwrap_or_else(|| new.ts.clone()));
+        let time = seen.iter().filter_map(|(_, time)| time.clone()).max();
+        new.observed_at = time.or_else(|| (new.from_user || !seen.is_empty()).then(|| new.ts.clone()));
     }
     let current = claims(root).remove(&new.key);
     let open_conflict = conflicts(root).into_iter().find(|c| c.key == new.key && c.state == "open");
     let outcome = match current {
         None => ClaimOutcome::Recorded,
         Some(existing) if normalize(&existing.value) == normalize(&new.value) => {
+            let their_word = new.from_user && !existing.from_user || new.said.is_some() && existing.said.is_none();
+            if !their_word && seen.iter().all(|(source, _)| existing.sources.contains(source)) {
+                return Ok(ClaimOutcome::Repeated);
+            }
+            new.sources = joined(&existing.sources, &new.sources);
             new.from_user |= existing.from_user;
             new.said = new.said.or(existing.said);
             ClaimOutcome::Corroborated
@@ -747,11 +779,12 @@ pub fn merge_chosen(root: &Path, chosen: &dyn Fn(&Path) -> bool) -> MergeReport 
                         line
                     }
                     ClaimOutcome::Corroborated => {
-                        output = serde_json::json!({"kind": "claim", "key": key.trim(), "previous": previous});
+                        output = serde_json::json!({"kind": "claim", "key": key.trim(), "previous": previous, "again": true});
                         format!("claim {} corroborated", str_of(input, "key"))
                     }
+                    ClaimOutcome::Repeated => format!("claim {}: already kept, and nothing new was seen", str_of(input, "key")),
                     _ => {
-                        output = serde_json::json!({"kind": "claim", "key": key.trim(), "previous": previous});
+                        output = serde_json::json!({"kind": "claim", "key": key.trim(), "ts": p.ts, "previous": previous});
                         format!("claim {}: {}", str_of(input, "key"), str_of(input, "value"))
                     }
                 })
@@ -771,7 +804,7 @@ pub fn merge_chosen(root: &Path, chosen: &dyn Fn(&Path) -> bool) -> MergeReport 
                     let _ = std::fs::rename(&path, done.join(name));
                     report.inputs.push(name.to_string_lossy().to_string());
                 }
-                report.outputs.push(output);
+                report.outputs.push(super::works::from(output, &p.by, &joined(&list_of(input, "evidence"), &list_of(input, "sources"))));
             }
             Err(err) => report.failed.push(format!("{}: {err:#}", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())),
         }
@@ -1015,10 +1048,66 @@ mod tests {
     }
 
     #[test]
+    fn a_claim_that_was_only_said_is_not_observed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("pool.toml"), "size = 20").unwrap();
+        let mem = crate::memory::SessionMemory::default();
+        let ep = |kind: &str| format!("ep:{}", crate::memory::episodes::append_at(root, "s1", &mem, crate::memory::episodes::Event::new(kind, "x")).unwrap());
+        let when = |sources: &[&str], from_user: bool| {
+            let key = format!("k{}", claims(root).len());
+            claim(root, Claim { key: key.clone(), value: "20".into(), sources: sources.iter().map(|s| s.to_string()).collect(), by: "main".into(), from_user, ..Default::default() }, false).unwrap();
+            claims(root)[&key].observed_at.clone()
+        };
+        // Its own word, a helper's report and an entry about it are no look
+        // at the thing.
+        for said in [vec![], vec!["I am sure"], vec!["note:notes/db.md"], vec![ep("claim").as_str()], vec![ep("agent_report").as_str()], vec!["file:gone.toml"], vec!["2026"], vec!["ep:s1-99"]] {
+            assert_eq!(when(&said, false), None, "{said:?}");
+        }
+        for seen in [vec![ep("command").as_str()], vec!["cmd:psql -c 'show max_connections'#0"], vec!["https://example.com/pool"], vec!["file:pool.toml"], vec!["pool.toml:1"]] {
+            assert!(when(&seen, false).is_some(), "{seen:?}");
+        }
+        assert!(when(&["the person said so"], true).is_some(), "the person knows what they say");
+    }
+
+    #[test]
+    fn the_same_claim_again_adds_nothing_until_something_new_was_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mem = crate::memory::SessionMemory::default();
+        let run = |text: &str| format!("ep:{}", crate::memory::episodes::append_at(root, "s1", &mem, crate::memory::episodes::Event::new("command", text)).unwrap());
+        let c = |by: &str, sources: &[&str]| Claim { key: "pool.size".into(), value: "20".into(), sources: sources.iter().map(|s| s.to_string()).collect(), by: by.into(), ..Default::default() };
+        let first = run("$ psql -c 'show max_connections'");
+        claim(root, c("main", &[&first]), false).unwrap();
+        let kept = claims(root)["pool.size"].clone();
+        // The same agent, a helper of it, a later session: only words, or
+        // the look it already names.
+        for (by, sources) in [("main", vec![]), ("subagent s1-sub-2", vec![first.as_str()]), ("main", vec!["everyone agrees", "note:notes/db.md"])] {
+            assert_eq!(claim(root, c(by, &sources), by != "main").unwrap(), ClaimOutcome::Repeated, "{by} {sources:?}");
+        }
+        assert_eq!(claims(root)["pool.size"], kept, "nothing is written");
+        assert_eq!(claim_history(root).len(), 1);
+        // A second look counts, and the first is still named.
+        let second = run("$ grep -r max_connections /etc/postgresql");
+        assert_eq!(claim(root, c("main", &[&second]), false).unwrap(), ClaimOutcome::Corroborated);
+        assert_eq!(claims(root)["pool.size"].sources, [first, second]);
+        // So does the person's word for what the agent only found.
+        assert_eq!(claim(root, Claim { from_user: true, ..c("main", &[]) }, false).unwrap(), ClaimOutcome::Corroborated);
+        assert!(claims(root)["pool.size"].from_user && claims(root)["pool.size"].sources.len() == 2);
+        // In an open contradiction one side does not grow by being said
+        // again, and a third value is not lost.
+        for value in ["5", "5", "7"] {
+            assert!(matches!(claim(root, Claim { value: value.into(), ..c("subagent s1-sub-3", &[]) }, true).unwrap(), ClaimOutcome::Conflict { .. }));
+        }
+        let open = conflicts(root);
+        assert_eq!((open.len(), open[0].sides.iter().map(|s| s.value.as_str()).collect::<Vec<_>>()), (1, vec!["20", "5", "7"]));
+    }
+
+    #[test]
     fn claims_are_bitemporal_and_merges_reverse() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let c = |v: &str| Claim { key: "ci.image".into(), value: v.into(), by: "main".into(), ..Default::default() };
+        let c = |v: &str| Claim { key: "ci.image".into(), value: v.into(), sources: vec![format!("cmd:docker image inspect {v}#0")], by: "main".into(), ..Default::default() };
         claim(root, c("debian:12"), false).unwrap();
         claim(root, c("debian:13"), false).unwrap();
         let history = claim_history(root);

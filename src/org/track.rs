@@ -13,8 +13,6 @@
 //!   keeps holding up gets the role more often while the others still get
 //!   tried. With one configured model it always returns that model, which
 //!   is today's behaviour.
-//! - [`weight`] is the posterior mean with a stronger prior, so votes from
-//!   models with little history count about equally.
 //!
 //! Outcomes are structural: an oracle passed or failed in a worker's
 //! worktree, a reviewer's reproducing command failed (confirmed) or passed
@@ -173,13 +171,6 @@ pub fn counts(outcomes: &[Outcome], model: &str, role: &str) -> (u32, u32) {
 pub fn reliability(outcomes: &[Outcome], model: &str, role: &str) -> Beta {
     let (s, f) = counts(outcomes, model, role);
     Beta { a: s as f64 + 1.0, b: f as f64 + 1.0 }
-}
-
-/// A vote weight: the posterior mean under a Beta(2, 2) prior, so a model
-/// with no history weighs 0.5 and a few outcomes move it only a little.
-pub fn weight(outcomes: &[Outcome], model: &str, role: &str) -> f64 {
-    let (s, f) = counts(outcomes, model, role);
-    (s as f64 + 2.0) / ((s + f) as f64 + 4.0)
 }
 
 /// One model for `role` among `candidates` (empty strings mean the session
@@ -364,9 +355,6 @@ mod tests {
         assert_eq!(counts(&all, "a", role::REVIEWER), (2, 1));
         let b = reliability(&all, "a", role::REVIEWER);
         assert_eq!((b.a, b.b), (3.0, 2.0));
-        // Equal history weighs equally; no history weighs one half.
-        assert_eq!(weight(&all, "nobody", role::ADVISER), 0.5);
-        assert!((weight(&all, "a", role::REVIEWER) - 4.0 / 7.0).abs() < 1e-9);
         assert!(summary_lines(&all)[0].contains("reviewer a: 2 held up / 1 did not"));
     }
 

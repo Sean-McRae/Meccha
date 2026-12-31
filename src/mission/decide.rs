@@ -11,7 +11,7 @@
 //! cannot be undone is refused here, and the agent hands back whatever else is
 //! theirs (money, sending, deleting for good, permissions) with `leave`.
 
-use super::{clip, record_decision, DecisionRecord, PendingQuestion};
+use super::{clip, record_decision, DecisionRecord, PendingQuestion, Vote};
 use crate::harness::Mission;
 use crate::tools::ToolContext;
 use anyhow::{anyhow, bail, Result};
@@ -36,15 +36,54 @@ pub fn advice_line(r: &DecisionRecord) -> String {
 /// Everything said for `r`'s options, a row each.
 pub fn advice_rows(r: &DecisionRecord) -> Vec<String> {
     let mut rows: Vec<String> = r.readout.iter().map(|row| format!("Check: {row}")).collect();
-    for (i, v) in r.votes.iter().enumerate() {
-        let lens = if v.lens.is_empty() { String::new() } else { format!(", read the {}", v.lens) };
-        let held = v.claims.iter().filter(|c| c.verified).count();
-        let claims = if v.claims.is_empty() { String::new() } else { format!(" ({held} of its {} claims confirmed)", v.claims.len()) };
-        let choice = if v.choice.is_empty() { "no valid choice" } else { &v.choice };
-        rows.push(format!("Adviser {} ({}{lens}): {choice} — {}{claims}", i + 1, v.model, clip(&v.why, 400)));
-    }
-    rows.extend(r.audit.iter().map(|row| format!("Audit: {row}")));
+    rows.extend(by_answer(&r.votes));
     rows
+}
+
+/// What the advisers said, a row for each answer: its reasons, each once, and
+/// what its claims came to when they were looked up. How many gave an answer
+/// is left out, for copies of one model go wrong together; which models gave
+/// it is said when they were different ones.
+pub fn by_answer(votes: &[Vote]) -> Vec<String> {
+    let several = votes.iter().any(|v| v.model != votes[0].model);
+    let mut choices: Vec<&str> = Vec::new();
+    for v in votes {
+        if !choices.contains(&v.choice.as_str()) {
+            choices.push(&v.choice);
+        }
+    }
+    // Who gave no answer comes last.
+    choices.sort_by_key(|c| c.is_empty());
+    let rows = choices.into_iter().map(|choice| {
+        let mut said: Vec<String> = Vec::new();
+        let mut models: Vec<&str> = Vec::new();
+        for v in votes.iter().filter(|v| v.choice == choice) {
+            let why = clip(v.why.trim().trim_end_matches('.'), 400);
+            if !why.is_empty() && !said.contains(&why) {
+                said.push(why);
+            }
+            if !models.contains(&v.model.as_str()) {
+                models.push(&v.model);
+            }
+        }
+        for c in votes.iter().filter(|v| v.choice == choice).flat_map(|v| &v.claims) {
+            let found = match (c.verified, c.verdict.as_str()) {
+                (_, "upheld") => format!("looked up again and so: {}", c.text),
+                (_, "rejected") => format!("looked up again and not so: {}", c.text),
+                (true, _) => format!("its evidence is there: {} ({})", c.text, clip(&c.check, 160)),
+                (false, _) => format!("no evidence was found for: {}", c.text),
+            };
+            if !said.contains(&found) {
+                said.push(found);
+            }
+        }
+        let by = if several { format!(" (from {})", models.join(" and ")) } else { String::new() };
+        match choice {
+            "" => format!("No answer{by}: {}", said.join(". ")),
+            _ => format!("For \"{choice}\"{by}: {}", said.join(". ")),
+        }
+    });
+    rows.collect()
 }
 
 /// The message that wakes the agent for `q`, whose time is up.
@@ -235,6 +274,8 @@ fn register(ctx: &ToolContext, q: &PendingQuestion, record: &DecisionRecord) -> 
         },
     )
     .map(|reg| {
+        let ran: Vec<String> = record.readout.iter().map(|row| format!("cmd:{row}")).collect();
+        crate::memory::works::put(ctx, "decision", format!("decision {:04}: {}", reg.number, record.decision), &ran, crate::evidence::Trust::Trusted, serde_json::json!({"kind": "decision", "number": reg.number}));
         crate::brain::tool::decided(ctx, reg.number, &format!("{} {}", record.question, record.decision), None, crate::evidence::Trust::Trusted);
         reg.rel
     })
@@ -282,13 +323,43 @@ mod tests {
         let m = mission("pending");
         let q = &m.ext.questions[0];
         let vote = |choice: &str| super::super::Vote { model: "m".into(), choice: choice.into(), why: "one file".into(), ..Default::default() };
-        let record = DecisionRecord { votes: vec![vote("SQLite"), vote("Memory")], advice: "the advisers split (SQLite 1, Memory 1)".into(), ..Default::default() };
+        let record = DecisionRecord { votes: vec![vote("SQLite"), vote("Memory")], advice: "the advisers differ (\"SQLite\", \"Memory\")".into(), ..Default::default() };
         let text = wake(q, &record);
-        for part in ["Nobody answered in time", "you leaned to \"Memory\"", "Adviser 1 (m): SQLite — one file", "advisers split", "only the user may choose it", "\"leave\": true", "undo"] {
+        for part in ["Nobody answered in time", "you leaned to \"Memory\"", "For \"SQLite\": one file", "advisers differ", "only the user may choose it", "\"leave\": true", "undo"] {
             assert!(text.contains(part), "{part}: {text}");
         }
         let mut bare = q.clone();
         bare.default.clear();
         assert!(wake(&bare, &record).contains("You named no option"));
+    }
+
+    #[test]
+    fn answers_are_told_with_their_grounds_and_different_models_but_no_count() {
+        let vote = |model: &str, choice: &str, why: &str, claims: &[(&str, bool, &str)]| super::super::Vote {
+            model: model.into(),
+            choice: choice.into(),
+            why: why.into(),
+            claims: claims.iter().map(|(text, verified, verdict)| super::super::VoteClaim { text: text.to_string(), verified: *verified, verdict: verdict.to_string(), check: "notes.txt:1".into(), ..Default::default() }).collect(),
+            ..Default::default()
+        };
+        let one = by_answer(&[
+            vote("m", "SQLite", "one file.", &[("it is a cache", true, "upheld")]),
+            vote("m", "", "could not run: gone", &[]),
+            vote("m", "SQLite", "one file", &[("it is a cache", true, "upheld"), ("nobody else writes", false, "")]),
+            vote("m", "Postgres", "it is there", &[("a server runs", true, "rejected")]),
+        ]);
+        assert_eq!(
+            one,
+            [
+                "For \"SQLite\": one file. looked up again and so: it is a cache. no evidence was found for: nobody else writes",
+                "For \"Postgres\": it is there. looked up again and not so: a server runs",
+                "No answer: could not run: gone",
+            ]
+        );
+        // Two different models are two ways to look; that is said, and still
+        // decides nothing.
+        let two = by_answer(&[vote("a", "SQLite", "one file", &[]), vote("b", "SQLite", "easy to undo", &[]), vote("b", "Postgres", "scales", &[])]);
+        assert_eq!(two, ["For \"SQLite\" (from a and b): one file. easy to undo", "For \"Postgres\" (from b): scales"]);
+        assert!(by_answer(&[]).is_empty());
     }
 }

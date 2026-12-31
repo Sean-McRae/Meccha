@@ -113,8 +113,12 @@ Inside a store:
   superseding rewrites only the old record's `Status:` line). JSONL files
   are event logs folded on read. Claims are bitemporal: `ts` is when a
   value was recorded, `observed_at` when its evidence was observed (the
-  newest cited episode's time or source file's mtime), `supersedes` the
-  value it replaced; every earlier value stays searchable.
+  newest cited episode's time or source file's mtime; absent when nothing
+  the claim names was run, changed, read or said by the person),
+  `supersedes` the value it replaced; every earlier value stays
+  searchable. The same value again counts as corroborated only with an
+  observation the claim did not name before, whoever says it: otherwise
+  nothing is written.
 - feedback: the user's lessons (`#`, `/learn`, `meccha evolve --lesson`)
   are `- text (YYYY-MM-DD)` rows of `notes/feedback.md` (`type:
   feedback`). An old `.meccha/lessons.jsonl` is moved there once and
@@ -263,6 +267,33 @@ parent)`: the best trusted MemorySearch hits for the brief (ids and
 one-line snippets, about 1.5k tokens, hits under 30% of the best dropped)
 and, when the brief names files or identifiers the code map knows, a code
 map around them (about 1k tokens). Resumed subagents get nothing extra.
+
+What one agent put down must not come back to another as a second voice
+(`works.rs`). The log's line that an entry was put down is in no brief:
+the entry itself is; in a search it comes after all entries. What the same work (the session and its helpers) put down is
+never among a brief's memory hits; an entry of earlier work that says the
+same still is. A helper that searches does find it, with whose it is and
+what was run or looked at for it, for nobody should find out again what is
+known. What failed in this work and matches the brief (three at most) is
+in the brief, under a heading of its own that says so and with the same
+words about whose it is and what is behind it; with a brain open its
+refuted entries stand in what the helper sees of the brain. A proposal
+nobody took is in no brief. A new session's work is a new one: what an
+earlier session of the same task put down counts as memory for it, with
+the sources it names. One that is resumed goes on with the same work.
+
+Agents that judge (`critic`, `code-reviewer`, `ux-reviewer`, the auditors,
+the rubric writer, the blind agents of the organization, and what these
+start) get the claim, the place and the material, the instruction files,
+the person's rules, words and lessons, and the code map. They get nothing
+concluded: not the index, notes, open items or decisions in the system
+prompt, no memory hits, no notes of earlier runs of their kind, no pointers
+to notes on touched files, no facts of the mission and no brain.
+MemorySearch shows them only what the person said, and History nothing.
+Two limits, on purpose, for its eyes are not narrowed and it is only not
+handed anything: one that opens the memory folder itself can read it, and
+one that a mission gave a task of its own has a name on Talk, where it hands
+in what it found, and can open the other threads there.
 
 Idle upkeep (daemon housekeeping, only while no mission agent runs, once
 a day per mission project, no model calls, proposals only): notes whose
