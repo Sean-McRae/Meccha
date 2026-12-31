@@ -252,14 +252,12 @@ fn a_microphone_is_never_heard() {
     pactl(&["set-default-sink", &speaker]);
     let mut c = Command::new("paplay");
     let _voice = Player(c.args(["--device=room", "--client-name=EarsRoom"]).arg(tone(2100.0, 25.0)).spawn().unwrap());
-    // PulseAudio passes on nothing of a room that was still when it began.
-    std::thread::sleep(Duration::from_secs(1));
     pactl(&["load-module", "module-remap-source", "master=room.monitor", "source_name=microphone"]);
     pactl(&["set-default-source", "microphone"]);
     // It does record: the tone is there for a program that opens it.
     let mut there = -200.0;
     for _ in 0..4 {
-        let taken = Command::new("timeout").args(["2", "parecord", "--device=microphone", "--raw", "--format=float32le", "--rate=48000", "--channels=2"]).output().unwrap().stdout;
+        let taken = Command::new("timeout").args(["3", "parecord", "--latency-msec=50", "--device=microphone", "--raw", "--format=float32le", "--rate=48000", "--channels=2"]).output().unwrap().stdout;
         let taken: Vec<f32> = taken.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         there = strength(&taken, 2100.0);
         if there > -30.0 {
@@ -392,7 +390,11 @@ fn a_page_in_a_hidden_browser_is_heard() {
     c.arg(format!("--user-data-dir={}", folder.path().display())).arg(format!("file:///{}", page.display().to_string().replace('\\', "/").trim_start_matches('/')));
     let browser = Player(c.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
     let mut ears = meccha_ears::open(&Target::Own { name: "browser".into(), pid: browser.pid() }).unwrap();
-    let sound = hear(ears.as_mut(), 12.0);
+    // The first start of a browser takes its time.
+    let (mut sound, began) = (Vec::new(), Instant::now());
+    while strength(&sound, 600.0) < -40.0 && began.elapsed() < Duration::from_secs(60) {
+        sound = hear(ears.as_mut(), 3.0);
+    }
     println!("a hidden browser's page: 600 Hz {:.1} dB, sound open: {:?}, programs: {:?}", strength(&sound, 600.0), ears.open(), meccha_ears::running());
     assert!(strength(&sound, 600.0) > -40.0);
 }
