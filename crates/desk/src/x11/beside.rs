@@ -43,7 +43,13 @@ pub(super) struct Second {
     /// with what they had before, and since when.
     guests: Vec<(u32, u16)>,
     since: Instant,
+    /// What lets its clicks through while a button is down, with the shape it
+    /// had: a button that sees the pointer leave is not pressed.
+    holes: Vec<Hole>,
 }
+
+/// A window and what of it took the mouse before; none: all of it.
+type Hole = (u32, Option<Vec<u32>>);
 
 /// How long the doings of the window manager and of the program are kept from
 /// the person's keyboard: a click or a dialog that comes up would take it.
@@ -132,7 +138,7 @@ impl Second {
         c.sync()?;
         c.events.clear();
         let looks = looks(&mut c).ok();
-        Ok(Second { c, xinput, pointer, keyboard, held: Vec::new(), down: Vec::new(), lent: Vec::new(), at: (0, 0), focus: 0, looks, told: Vec::new(), clicked: None, guests: Vec::new(), since: Instant::now() })
+        Ok(Second { c, xinput, pointer, keyboard, held: Vec::new(), down: Vec::new(), lent: Vec::new(), at: (0, 0), focus: 0, looks, told: Vec::new(), clicked: None, guests: Vec::new(), since: Instant::now(), holes: Vec::new() })
     }
 
     /// Show it, or not, wherever it has been and over this window.
@@ -323,7 +329,9 @@ impl X11 {
                     let ((x, y), free) = (s.at, s.down.is_empty());
                     // A button that is down holds the window until it is let go.
                     if !free || !self.covered(window, x, y) {
-                        self.with_own(w, step)?;
+                        let done = self.with_own(w, step);
+                        self.mend_all();
+                        done?;
                         continue;
                     }
                     if let Step::Move { .. } = step {
@@ -331,9 +339,10 @@ impl X11 {
                     }
                     let mut holes = Vec::new();
                     let done = self.pierce(window, x, y, &mut holes).and_then(|()| self.as_second(&Step::Move { x, y })).and_then(|()| self.with_own(w, step));
-                    for h in holes {
-                        self.mend(h)?;
+                    if let Some(s) = &mut self.second {
+                        s.holes.extend(holes);
                     }
+                    self.mend_all();
                     done?;
                 }
                 Step::MoveBy { .. } => return Err("a turn of the view needs the real mouse".into()),
@@ -356,7 +365,7 @@ impl X11 {
 
     /// Let clicks through whatever lies over a place of a window: a hole of
     /// three pixels in what takes the mouse there, which nobody sees.
-    fn pierce(&mut self, window: u64, x: i32, y: i32, holes: &mut Vec<(u32, Option<Vec<u32>>)>) -> Result<()> {
+    fn pierce(&mut self, window: u64, x: i32, y: i32, holes: &mut Vec<Hole>) -> Result<()> {
         let shape = self.shape.ok_or("the X server has no SHAPE extension")?;
         for _ in 0..40 {
             if !self.covered(window, x, y) {
@@ -377,7 +386,16 @@ impl X11 {
         Err("something lies over this place that lets nothing through".into())
     }
 
-    fn mend(&mut self, (window, was): (u32, Option<Vec<u32>>)) -> Result<()> {
+    /// Close them all, unless a button is still down.
+    pub(super) fn mend_all(&mut self) {
+        let holes = self.second.as_mut().filter(|s| s.down.is_empty()).map(|s| std::mem::take(&mut s.holes)).unwrap_or_default();
+        // The latest first: one window may have been opened twice.
+        for h in holes.into_iter().rev() {
+            let _ = self.mend(h);
+        }
+    }
+
+    fn mend(&mut self, (window, was): Hole) -> Result<()> {
         let Some(shape) = self.shape else { return Ok(()) };
         match was {
             None => {
