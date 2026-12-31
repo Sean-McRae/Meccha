@@ -1,0 +1,308 @@
+'use strict';
+
+// Live sessions in the main process, against the stand-in (fake-live.js) and
+// a scripted model. Electron is stood in for by the names main/ touches.
+
+const { test, before, after } = require('node:test');
+const assert = require('node:assert');
+const Module = require('node:module');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+
+const work = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'meccha-live-test-')));
+for (const name of Object.keys(process.env)) if (/^(ANTHROPIC|OPENAI|MECCHA)_/.test(name)) delete process.env[name];
+const config = path.join(work, 'config');
+const dir = path.join(work, 'project');
+for (const d of [config, dir, path.join(work, 'user')]) fs.mkdirSync(d);
+process.env.MECCHA_CONFIG_DIR = config;
+process.env.MECCHA_BIN = process.execPath; // answers `live --help` with a help of its own
+
+const handlers = {};
+const sent = [];
+const electron = {
+  app: { isPackaged: false, getPath: () => path.join(work, 'user'), on() {}, quit() {} },
+  ipcMain: { handle: (channel, fn) => { handlers[channel] = fn; }, on() {} },
+  shell: {}, net: {}, dialog: {}, nativeImage: {}, screen: {}, session: {}, nativeTheme: {}, clipboard: {}, Menu: {}, BrowserWindow: class {},
+};
+const terminals = [];
+const pty = {
+  spawn(file, args) {
+    const t = { args, exit: null, onData() {}, onExit(fn) { t.exit = fn; }, write() {}, resize() {}, kill() { setImmediate(t.exit, { exitCode: 0 }); } };
+    terminals.push(t);
+    return t;
+  },
+};
+const load = Module._load;
+Module._load = (name, ...rest) => (name === 'electron' ? electron : name === 'node-pty' ? pty : load(name, ...rest));
+
+const ipc = require('../main/ipc.js');
+const webContents = { isDestroyed: () => false, send: (channel, payload) => sent.push([channel, payload]) };
+ipc.setWindow({ isDestroyed: () => false, webContents });
+const frame = { url: pathToFileURL(ipc.PAGE).href };
+const ask = async (channel, payload) => handlers[channel]({ sender: webContents, senderFrame: frame }, payload);
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const live = require('../main/chat.js');
+const { startModelServer } = require('../main/playtest-server.js');
+const fake = { file: process.execPath, args: [path.join(__dirname, 'fake-live.js')] };
+live.installChat();
+require('../main/terminal.js').installTerminal();
+
+let model;
+let script = () => null;
+before(async () => {
+  model = await startModelServer((request) => script(request));
+  fs.writeFileSync(path.join(config, 'config.json'), JSON.stringify({ provider: { protocol: 'anthropic', base_url: model.url, model: 'play-large', api_key: 'k-0001' } }));
+  live.useStandIn(fake);
+});
+after(async () => {
+  live.stopAll();
+  await live.settled();
+  model.close();
+  fs.rmSync(work, { recursive: true, force: true, maxRetries: 5 });
+});
+
+const events = (chat, type) => sent.filter(([channel, p]) => channel === 'live:event' && p.chat === chat).flatMap(([, p]) => p.events.map((e) => ({ ...e, run: p.run }))).filter((e) => !type || e.type === type);
+const closed = (chat) => sent.filter(([channel, p]) => channel === 'live:closed' && p.chat === chat).map(([, p]) => p);
+async function until(fn, ms = 8000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const value = fn();
+    if (value) return value;
+    await wait(20);
+  }
+  return assert.fail(`waited in vain for ${fn}`);
+}
+let count = 0;
+const say = (chat, words, extra = {}) => ask('live:send', { chat, id: `m${(count += 1)}`, text: words, cwd: dir, mode: 'default', ...extra });
+
+test('one process holds a chat, and each chat has its own', async () => {
+  script = ({ ask: words }) => [{ text: `Said: ${words}` }];
+  const first = await say('one', 'hello');
+  assert.ok(first.ok && first.full);
+  await until(() => events('one', 'result').length === 1);
+  const second = await say('one', 'again');
+  assert.strictEqual(second.run, first.run);
+  await until(() => events('one', 'result').length === 2);
+  assert.strictEqual(events('one', 'ready').length, 1);
+  assert.deepStrictEqual(events('one', 'result').map((r) => r.result), ['Said: hello', 'Said: again']);
+  const other = await say('two', 'hi');
+  assert.notStrictEqual(other.run, first.run);
+  await until(() => events('two', 'result').length === 1);
+});
+
+test('two messages at once start one process', async () => {
+  const [a, b] = await Promise.all([say('both', 'a'), say('both', 'b')]);
+  assert.strictEqual(a.run, b.run);
+  await until(() => events('both', 'result').length >= 1);
+});
+
+test('only the process that asked is answered, once, with what it offered', async () => {
+  script = ({ results }) => (results.length ? [{ text: `Then: ${results[0].trim()}` }] : [{ tool: 'Bash', input: { command: 'echo yes-it-ran' } }]);
+  const { run } = await say('asks', 'go');
+  const question = await until(() => events('asks', 'ask')[0]);
+  assert.strictEqual(question.input.command, 'echo yes-it-ran');
+  const good = { chat: 'asks', run, id: question.id, choice: 'allow' };
+  assert.strictEqual(live.working() >= 1, true);
+  for (const bad of [{ run: run - 1 }, { chat: 'one' }, { id: 'a99' }, { choice: 'yes' }, { choice: undefined }]) assert.ok((await ask('live:answer', { ...good, ...bad })).error, JSON.stringify(bad));
+  assert.strictEqual(events('asks', 'ask_closed').length, 0);
+  assert.ok((await ask('live:answer', good)).ok);
+  assert.match((await ask('live:answer', good)).error, /no longer open/);
+  const { result } = await until(() => events('asks', 'result')[0]);
+  assert.strictEqual(result, 'Then: yes-it-ran');
+});
+
+test('questions: every one answered, from the options or in own words', async () => {
+  const questions = [{ header: 'Boat', question: 'Which boat?', multi: false, options: [{ label: 'Red' }, { label: 'Blue' }] }, { header: 'Day', question: 'When?', multi: true, options: [{ label: 'Mon' }, { label: 'Tue' }] }];
+  script = ({ results }) => (results.length ? [{ text: results[0] }] : [{ tool: 'AskUserQuestion', input: { questions } }]);
+  const { run } = await say('questions', 'go');
+  const { id } = await until(() => events('questions', 'ask')[0]);
+  const reply = (answers) => ask('live:answer', { chat: 'questions', run, id, answers });
+  assert.match((await reply([{ labels: ['Red'] }])).error, /every/);
+  assert.match((await reply([{ labels: ['Green'] }, { labels: ['Mon'] }])).error, /every/);
+  assert.match((await reply([{ labels: ['Red', 'Blue'] }, { labels: ['Mon'] }])).error, /one/);
+  assert.ok((await reply([{ labels: [], other: 'The old one' }, { labels: ['Mon', 'Tue'] }])).ok);
+  const { result } = await until(() => events('questions', 'result')[0]);
+  assert.strictEqual(result, 'Which boat?: The old one\nWhen?: Mon, Tue');
+});
+
+test('a message goes into the running reply, another waits, one is taken back', async () => {
+  script = ({ ask: words, results }) => (words === 'start' && !results.length ? [{ tool: 'Bash', input: { command: 'node -e "setTimeout(()=>{},700)"' } }] : [{ text: `Said: ${words}` }]);
+  await say('steer', 'start', { mode: 'bypassPermissions' });
+  await until(() => events('steer', 'assistant').length);
+  await ask('live:send', { chat: 'steer', id: 'now1', text: 'and this', cwd: dir, when: 'now' });
+  await ask('live:send', { chat: 'steer', id: 'next1', text: 'later', cwd: dir, when: 'next' });
+  await ask('live:send', { chat: 'steer', id: 'next2', text: 'never', cwd: dir, when: 'next' });
+  await ask('live:unqueue', { chat: 'steer', id: 'next2' });
+  await until(() => events('steer', 'result').length === 2);
+  assert.deepStrictEqual(events('steer', 'steered').map((e) => e.id), ['now1']);
+  assert.deepStrictEqual(events('steer', 'result').map((e) => e.result), ['Said: and this', 'Said: later']);
+  assert.ok(!JSON.stringify(model.requests).includes('never'));
+});
+
+test('stop ends the turn and what it ran; the process stays', async () => {
+  fs.writeFileSync(path.join(dir, 'beat.js'), "setInterval(() => require('fs').appendFileSync('beat.txt', '.'), 50); setTimeout(() => process.exit(), 30000);");
+  const beats = () => (fs.existsSync(path.join(dir, 'beat.txt')) ? fs.statSync(path.join(dir, 'beat.txt')).size : 0);
+  script = ({ ask: words, results }) => (words === 'start' && !results.length ? [{ tool: 'Bash', input: { command: 'node beat.js' } }] : [{ text: 'ok' }]);
+  const { run } = await say('stop', 'start', { mode: 'bypassPermissions' });
+  await until(() => beats() > 2);
+  assert.ok((await ask('live:interrupt', { chat: 'stop' })).ok);
+  await until(() => events('stop', 'result').some((r) => r.subtype === 'interrupted'));
+  await wait(300);
+  const now = beats();
+  await wait(300);
+  assert.strictEqual(beats(), now);
+  assert.strictEqual((await say('stop', 'go on')).run, run);
+  await until(() => events('stop', 'result').length === 2);
+});
+
+test('after a crash the next message goes on with the session', async () => {
+  script = ({ ask: words }) => (words === 'crash' ? [{ text: 'Half of' }, { crash: 7 }] : [{ text: `Said: ${words}` }]);
+  const { run } = await say('crash', 'crash');
+  const end = await until(() => closed('crash')[0]);
+  assert.deepStrictEqual([end.why, end.code, end.run], ['crash', 7, run]);
+  const sessionId = events('crash', 'ready')[0].session_id;
+  const again = await say('crash', 'are you there', { sessionId });
+  assert.notStrictEqual(again.run, run);
+  await until(() => events('crash', 'result').length === 1);
+  assert.strictEqual(events('crash', 'ready')[1].session_id, sessionId);
+});
+
+test('commands print, run in the shell, and say when they need a terminal', async () => {
+  const command = (id, line) => ask('live:command', { chat: 'commands', id, line, cwd: dir, mode: 'default' });
+  assert.match((await command('c0', 'memory')).error, /not a command/);
+  assert.ok((await command('c1', '/memory')).ok);
+  await command('c2', '!echo from the shell');
+  await command('c3', '/settings');
+  await until(() => events('commands', 'output').filter((e) => e.done).length === 3);
+  const of = (id) => events('commands', 'output').filter((e) => e.id === id);
+  assert.ok(of('c1')[0].text.includes('\u001b[1m'), 'with its colours');
+  assert.match(of('c2').map((e) => e.text).join(''), /from the shell/);
+  assert.strictEqual(of('c3')[0].needs_terminal, true);
+  const list = await ask('live:get', { chat: 'commands', what: 'commands' });
+  assert.ok(list.ok && list.data.some((c) => c.name === 'memory'));
+  assert.ok(!(await ask('live:get', { chat: 'commands', what: 'secrets' })).ok);
+});
+
+test('the commands of a folder are known without a chat', async () => {
+  const list = await ask('live:get', { chat: null, cwd: dir, what: 'commands' });
+  assert.ok(list.ok && list.data.length > 3, JSON.stringify(list));
+  assert.ok(!sent.some(([, p]) => String(p.chat).startsWith('list of')), 'the window hears nothing of it');
+});
+
+test('mode, model and effort change in a running session', async () => {
+  await ask('live:open', { chat: 'set', cwd: dir, mode: 'default' });
+  await until(() => events('set', 'state').length);
+  await ask('live:set', { chat: 'set', mode: 'plan', model: 'play-small', effort: 'high' });
+  const now = await until(() => events('set', 'state').find((e) => e.mode === 'plan'));
+  assert.deepStrictEqual([now.model, now.effort], ['play-small', 'high']);
+  await ask('live:set', { chat: 'set', mode: 'root', model: null });
+  const back = await until(() => events('set', 'state').filter((e) => e.model === 'play-large' && e.effort === 'high').pop());
+  assert.strictEqual(back.mode, 'plan');
+});
+
+test('an idle session is closed and resumed; one that has something to do is not', async () => {
+  script = ({ ask: words, results }) => (words === 'ask' && !results.length ? [{ tool: 'Bash', input: { command: 'echo a' } }] : [{ text: 'ok' }]);
+  await say('idle', 'hello');
+  await until(() => events('idle', 'result').length === 1);
+  await say('waiting', 'ask');
+  await until(() => events('waiting', 'ask').length);
+  live.closeIdle();
+  assert.strictEqual(closed('idle').length, 0);
+  live.closeIdle(Date.now() + live.timing.idle + 1000);
+  assert.strictEqual((await until(() => closed('idle')[0])).why, 'idle');
+  assert.strictEqual(closed('waiting').length, 0);
+  await ask('live:interrupt', { chat: 'waiting' });
+  await say('idle', 'still there?', { sessionId: events('idle', 'ready')[0].session_id });
+  await until(() => events('idle', 'result').length === 2);
+});
+
+test('after the folder is trusted a session starts anew, when it has nothing to do', async () => {
+  script = ({ results }) => (results.length ? [{ text: 'ok' }] : [{ tool: 'Bash', input: { command: 'echo a' } }]);
+  const { run } = await say('trust', 'go');
+  const { id } = await until(() => events('trust', 'ask')[0]);
+  live.refresh(dir);
+  await wait(200);
+  assert.strictEqual(closed('trust').length, 0, 'not in the middle of a turn');
+  await ask('live:answer', { chat: 'trust', run, id, choice: 'deny' });
+  assert.strictEqual((await until(() => closed('trust')[0])).why, 'idle');
+});
+
+test('a terminal has the session alone, then gives it back', async () => {
+  script = () => [{ text: 'word '.repeat(200), pace: 30 }];
+  await say('drawer', 'go');
+  await until(() => events('drawer', 'stream_event').length);
+  const [{ session_id: sessionId }] = events('drawer', 'ready');
+  const request = { chat: 'drawer', sessionId, cwd: dir, cols: 100, rows: 30, permissionMode: 'plan' };
+  assert.strictEqual((await ask('term:create', request)).busy, true);
+  const opened = await ask('term:create', { ...request, stop: true });
+  assert.ok(opened.id, JSON.stringify(opened));
+  assert.strictEqual(closed('drawer')[0].why, 'terminal', 'and its process is gone before');
+  assert.ok(terminals[0].args.includes(`--resume=${sessionId}`));
+  assert.strictEqual((await say('drawer', 'here?')).inTerminal, true);
+  assert.ok((await ask('term:create', request)).error);
+  await ask('term:kill', { id: opened.id });
+  assert.strictEqual((await until(() => sent.find(([channel]) => channel === 'term:exit')))[1].chat, 'drawer');
+  script = () => [{ text: 'ok' }];
+  assert.ok((await say('drawer', 'and here?', { sessionId })).ok);
+  await until(() => events('drawer', 'result').some((r) => r.result === 'ok'));
+});
+
+test('what cannot start says so in words', async () => {
+  const gone = await say('gone', 'x', { cwd: path.join(work, 'nowhere') });
+  assert.strictEqual(gone.failure.title, 'This folder is no longer there');
+  assert.ok((await say('../x', 'x')).error);
+  assert.ok((await say('empty', '   ')).error);
+  assert.ok((await ask('live:interrupt', { chat: 'nobody' })).error);
+});
+
+test('everything ends with the app', async () => {
+  script = ({ ask: words, results }) => (results.length ? [{ text: 'ok' }] : [{ tool: 'Bash', input: { command: 'node beat.js', run_in_background: words === 'back' } }]);
+  await until(() => live.working() === 0);
+  await say('last', 'front', { mode: 'bypassPermissions' });
+  await say('last2', 'back', { mode: 'bypassPermissions' });
+  await until(() => events('last2', 'result').length === 1 && events('last', 'assistant').length === 1);
+  await until(() => events('last2', 'state').some((s) => s.tasks.length));
+  assert.strictEqual(live.working(), 2, 'a command in the background counts');
+  live.stopAll();
+  await live.settled();
+  assert.strictEqual(live.running(), 0);
+  await wait(400);
+  const size = fs.statSync(path.join(dir, 'beat.txt')).size;
+  await wait(400);
+  assert.strictEqual(fs.statSync(path.join(dir, 'beat.txt')).size, size);
+});
+
+test('a program without `live` still answers, one process per message', async () => {
+  // `node` knows no `live`, so it is an older program; a small script plays one.
+  live.useStandIn(null);
+  const old = path.join(work, 'old.js');
+  fs.writeFileSync(old, `if (process.argv.includes('stream-json') || process.execArgv.concat(process.argv).join().includes('stream-json')) {
+    let words = ''; process.stdin.on('data', (d) => { words += d; }); process.stdin.on('end', () => {
+      const say = (e) => process.stdout.write(JSON.stringify(e) + '\\n');
+      say({ type: 'system', subtype: 'init', session_id: 'old-1' });
+      if (words === 'die') process.exit(4);
+      setTimeout(() => { say({ type: 'result', subtype: 'success', result: words }); process.exit(0); }, words === 'slow' ? 60000 : 100);
+    });
+  }`);
+  assert.strictEqual(await live.hasLive(), false);
+  live.useStandIn({ file: process.execPath, args: [old], full: false });
+  const first = await say('old', 'hello');
+  assert.deepStrictEqual([first.ok, first.full], [true, false]);
+  await say('old', 'second', { when: 'next' });
+  await until(() => events('old', 'result').length === 2);
+  assert.deepStrictEqual(events('old', 'result').map((r) => r.result), ['hello', 'second']);
+  assert.strictEqual(events('old', 'turn').length, 2);
+  live.timing.grace = 500;
+  await say('old', 'slow');
+  await until(() => events('old', 'system').length === 3);
+  await ask('live:interrupt', { chat: 'old' });
+  await until(() => events('old', 'result').some((r) => r.subtype === 'interrupted'));
+  await ask('live:command', { chat: 'old', id: 'c9', line: '!dir', cwd: dir });
+  assert.strictEqual(events('old', 'output')[0].needs_terminal, true);
+  await say('old', 'die');
+  assert.strictEqual((await until(() => closed('old')[0])).why, 'crash');
+  live.useStandIn(fake);
+});

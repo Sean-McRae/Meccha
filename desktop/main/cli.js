@@ -68,11 +68,14 @@ function makeExecutable(file) {
   }
 }
 
-/** The environment of a CLI process. `terminal`: a person looks at it, in color. */
-function childEnv({ terminal = false } = {}) {
+/** The environment of a CLI process. `terminal`: a person looks at it; `colour`: the window shows its colours. */
+function childEnv({ terminal = false, colour = false } = {}) {
   const env = { ...process.env, MECCHA_DESKTOP: '1' };
   if (terminal) Object.assign(env, { TERM: 'xterm-256color', COLORTERM: 'truecolor' });
-  else env.NO_COLOR = '1';
+  else if (colour) {
+    delete env.NO_COLOR;
+    env.COLORTERM = 'truecolor';
+  } else env.NO_COLOR = '1';
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.ELECTRON_NO_ATTACH_CONSOLE;
   return env;
