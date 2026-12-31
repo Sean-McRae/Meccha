@@ -3053,7 +3053,8 @@ impl Hands {
                     if self.desk.node(&line.node)?.is_none_or(|n| n.open != Some(true)) {
                         // Some say yes to a choice and keep what they had: they
                         // take its name from the keyboard.
-                        let end = Instant::now() + Duration::from_millis(250);
+                        // Others show it only when they are done closing.
+                        let end = Instant::now() + Duration::from_millis(if *left { 1_000 } else { 250 });
                         let mut now = shows(self)?.0;
                         while now == had && squash(&hit.name) != had && Instant::now() < end {
                             self.pause(run, 30)?;
@@ -4695,7 +4696,7 @@ mod tests {
         leaves: bool,
         left: bool,
         /// So many pictures more still show these controls.
-        late: (usize, Vec<Node>),
+        undrawn: (usize, Vec<Node>),
         /// A list that gets a new row every so many milliseconds, whose rows
         /// hand their controls on; since when, and how many so far.
         beat: Option<(Instant, u64, i32)>,
@@ -4876,9 +4877,9 @@ mod tests {
             let mut p = Picture::new(area.w as u32, area.h as u32);
             let late = {
                 let mut s = self.0.borrow_mut();
-                let is = s.late.0 > 0;
-                s.late.0 = s.late.0.saturating_sub(1);
-                is.then(|| s.late.1.clone())
+                let is = s.undrawn.0 > 0;
+                s.undrawn.0 = s.undrawn.0.saturating_sub(1);
+                is.then(|| s.undrawn.1.clone())
             };
             let game = self.0.borrow().game;
             if let Some((ball, paddle)) = game {
@@ -5471,7 +5472,7 @@ mod tests {
             call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
             {
                 let mut s = d.0.borrow_mut();
-                s.late = (late, s.nodes.clone());
+                s.undrawn = (late, s.nodes.clone());
             }
             crowd(&d, 141);
             let r = call(&mut h, json!({"action": "click", "x": 440, "y": 69}));

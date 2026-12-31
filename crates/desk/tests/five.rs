@@ -439,13 +439,13 @@ if (state.at && t - state.at > 0.33) { state.at = 0; if (state.n % 2) click(stat
     call("model", json!({"action": "window", "window": TITLE, "do": "close"}));
     drop(app);
     let (came, worst) = looks.ends().expect("somebody looked all the while");
-    let said: Vec<Vec<(f64, f64)>> = score[2..].split(|n| *n < 0.0).skip(1).map(|s| s.chunks_exact(2).map(|n| (n[0], n[1])).collect()).collect();
+    let said: Vec<Vec<(f64, f64)>> = score[2..].split(|n| *n < 0.0).skip(1).map(|s| s.chunks_exact(3).map(|n| (n[0], n[1])).collect()).collect();
     // How long each had been in the pictures; none: it was in none before.
     let seen = |i: usize| -> Vec<Option<f64>> {
         said[i].iter().map(|(age, at)| came[i].iter().rev().find(|c| *c <= at).map(|c| at - c).filter(|ms| *ms <= age + 50.0)).collect()
     };
     let (seen, ages) = ([seen(0), seen(1)], said.iter().map(|s| s.iter().map(|n| n.0).collect::<Vec<_>>()).collect::<Vec<_>>());
-    println!("SHOWN {}: grey {} times, larger {} times, one picture after the other {worst:.0} ms at worst; the pressed ones had been in the pictures for: grey {:?}, larger {:?}", std::env::consts::OS, came[0].len(), came[1].len(), seen[0], seen[1]);
+    println!("SHOWN {}: grey {} times, larger {} times, one picture after the other {worst:.0} ms at worst; the pressed ones had been in the pictures for: grey {:?}, larger {:?}; the page said {:?}", std::env::consts::OS, came[0].len(), came[1].len(), seen[0], seen[1], &score[2..]);
     println!("COVER {}: {} discs hit, {} not clicked. Buttons pressed, by the ms each had been there: grey {:?}, larger in the same color {:?}, just like the disc {:?}. {back} clicks held back by the picture, {ended} by the controls. {} {}", std::env::consts::OS, score[0], score[1], ages[0], ages[1], ages[2], speed[0], speed[1]);
     // It clicks a third of a second after it saw the disc, and the button comes
     // 200 to 450 ms after the disc: about one disc in four can be hit.

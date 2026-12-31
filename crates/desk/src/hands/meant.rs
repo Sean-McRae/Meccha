@@ -124,6 +124,9 @@ fn line_at(p: &Picture, (x, y): (i32, i32), half: i32, k: f64) -> Option<Rect> {
 /// may be what does not go on.
 const ACROSS: [i32; 3] = [100_000, 300, 150];
 
+/// So wide at most is the frame of a window at its sides.
+const FRAME: i32 = 8;
+
 /// So long at most is noted what stands where in a picture.
 const NOTING: Duration = Duration::from_millis(150);
 
@@ -248,7 +251,10 @@ impl Hands {
         let columns: BTreeSet<i32> = there.iter().map(|t| pixels(t.1, now.area, now.k).x).collect();
         for (line, head) in there {
             // Room at both ends: "Request 3" is not the start of "Request 39".
-            let part = Rect::new(head.x - head.h, head.y, head.w + 2 * head.h, head.h).meet(&now.area);
+            // The frame of a window lets what is behind it shine through, which
+            // is another thing further down.
+            let inner = Rect::new(now.area.x + FRAME, now.area.y, now.area.w - 2 * FRAME, now.area.h);
+            let part = Rect::new(head.x - head.h, head.y, head.w + 2 * head.h, head.h).meet(&inner).join(&head.meet(&now.area));
             let body = pixels(line.rect, now.area, now.k);
             let look = pixels(part, now.area, now.k);
             if now.picture.cut(look).plain() {
