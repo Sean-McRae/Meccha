@@ -1692,6 +1692,18 @@ impl Agent {
         }
     }
 
+    /// With a person at the prompt, what they say is gone through in the
+    /// quiet for what goes on holding.
+    fn keeps_what_is_said(&self) -> bool {
+        self.interactive && self.depth == 0 && !self.runtime.unattended && !self.state.daemon.in_daemon() && self.runtime.loaded.settings.memory.tidy != Some(false)
+    }
+
+    fn hear_for_good(&self, said: &str) {
+        if self.keeps_what_is_said() {
+            crate::memory::heard::hear(&self.runtime.cwd, &self.session_id, said);
+        }
+    }
+
     /// Deliver messages the user typed for this agent while it worked: the
     /// main composer's for the main agent, its session view's for a subagent.
     fn inject_steered_messages(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
@@ -1782,6 +1794,7 @@ impl Agent {
         if self.depth == 0 {
             self.state.security.note_user(theirs);
             self.state.rules.hear(theirs);
+            self.hear_for_good(theirs);
         }
         // They may ask for more than the request did, a helper's as well.
         crate::scope::more(&self.tool_context(), &self.model, theirs, &self.messages);
@@ -4471,6 +4484,7 @@ impl Agent {
                 crate::memory::edit::in_prompt(&mut self.system_prompt, old.as_ref(), new.as_ref());
             }
             self.state.rules.hear(&said);
+            self.hear_for_good(&said);
         }
         let mut effective_prompt = request.to_string();
         for context in &prompt_hook.additional_context {
@@ -4555,6 +4569,9 @@ impl Agent {
             if self.messages.is_empty() {
                 let known = crate::memory::pointers::for_prompt(&self.tool_context(), prompt);
                 user_message.content.extend(known.map(|text| Block::Text { text }));
+                if self.keeps_what_is_said() {
+                    user_message.content.extend(crate::memory::heard::waiting(&self.runtime.cwd, &self.session_id).map(|text| Block::Text { text }));
+                }
             }
             // How similar work went well before, once.
             if self.runtime.loaded.settings.memory.limits().keep_methods {
@@ -5834,7 +5851,7 @@ impl Agent {
             crate::polish::look_around(&self.runtime.cwd);
             // With a person at the prompt: what was put down twice is drawn
             // together once they are quiet.
-            if self.interactive && !self.runtime.unattended && !self.state.daemon.in_daemon() && self.runtime.loaded.settings.memory.tidy != Some(false) {
+            if self.keeps_what_is_said() {
                 let mut ctx = self.tool_context();
                 (ctx.event_tx, ctx.interactive) = (None, false);
                 crate::memory::tidy::when_quiet(ctx, self.model.clone());

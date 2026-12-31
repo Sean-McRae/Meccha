@@ -34,6 +34,17 @@ test('what was merged is one entry that says so, and is found by the words of ea
   assert.deepEqual([...found(model, { query: 'bank to bank' })].map((n) => n.id), ['E1']);
 });
 
+test('what came by itself since yesterday, and not what the person put there', async () => {
+  const { modelOf } = await load('model.js');
+  const { freshOf } = await load('fresh.js');
+  const now = new Date(2026, 11, 31, 15).getTime();
+  const at = (hours) => new Date(now - hours * 3600e3).toISOString();
+  const node = (id, kind, hours, more = {}) => ({ id, kind, text: id, reach: 'folder', created: at(hours), can: ['forget'], ...more });
+  const nodes = [node('kept', 'told', 38), node('older', 'told', 40), node('typed', 'asked', 1), node('merged', 'asked', 900, { drawn: [{ text: 'x', on: at(2) }, { text: 'y', on: at(80) }] })];
+  assert.deepEqual(freshOf(modelOf({ scope: 'folder', nodes }), now).map((f) => [f.node.id, f.parts.length]), [['merged', 1], ['kept', 0]]);
+  assert.deepEqual(freshOf(modelOf({ scope: 'chat', nodes }), now), []);
+});
+
 test('a search and the filters leave what fits all of them', async () => {
   const { modelOf, found } = await load('model.js');
   const now = Date.parse('2026-12-31T12:00:00Z');
