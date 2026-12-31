@@ -39,6 +39,7 @@ fn glyph(c: char) -> [u8; 5] {
         '9' => [7, 5, 7, 1, 7],
         '.' => [0, 0, 0, 0, 2],
         '-' => [0, 0, 7, 0, 0],
+        ':' => [0, 2, 0, 2, 0],
         's' => [0, 7, 6, 3, 7],
         'k' => [4, 5, 6, 6, 5],
         'H' => [5, 5, 7, 5, 5],
@@ -57,7 +58,7 @@ fn glyph(c: char) -> [u8; 5] {
 }
 
 /// Writes text `k` times its smallest size; gives back where it ends.
-fn write(sheet: &mut RgbImage, text: &str, x: u32, y: u32, k: u32, ink: Rgb<u8>) -> u32 {
+pub(crate) fn write(sheet: &mut RgbImage, text: &str, x: u32, y: u32, k: u32, ink: Rgb<u8>) -> u32 {
     let mut x = x;
     for c in text.chars() {
         for (row, bits) in glyph(c).iter().enumerate() {
@@ -70,11 +71,11 @@ fn write(sheet: &mut RgbImage, text: &str, x: u32, y: u32, k: u32, ink: Rgb<u8>)
     x
 }
 
-fn wide(text: &str, k: u32) -> u32 {
+pub(crate) fn wide(text: &str, k: u32) -> u32 {
     text.chars().count() as u32 * 4 * k
 }
 
-fn fill(sheet: &mut RgbImage, x: u32, y: u32, w: u32, h: u32, c: Rgb<u8>) {
+pub(crate) fn fill(sheet: &mut RgbImage, x: u32, y: u32, w: u32, h: u32, c: Rgb<u8>) {
     for py in y..(y + h).min(sheet.height()) {
         for px in x..(x + w).min(sheet.width()) {
             sheet.put_pixel(px, py, c);

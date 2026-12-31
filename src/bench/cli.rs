@@ -131,7 +131,7 @@ pub enum BenchAction {
 /// The runtime factory for real runs: the configured provider, `model`
 /// when given, `mode` (default acceptEdits), unattended.
 pub fn configured_factory(model: Option<String>, mode: Option<PermissionMode>) -> Result<Factory> {
-    let app = crate::config::load_app_config().unwrap_or_default();
+    let app = crate::security::agreed::app_config().unwrap_or_default();
     let resolved = crate::config::resolve_provider(&crate::config::ProviderOverrides::default())?;
     let mut config = crate::daemon::DaemonConfig::from_app(&app, &resolved.config);
     config.permission_mode = mode.unwrap_or(PermissionMode::AcceptEdits);

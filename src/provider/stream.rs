@@ -160,8 +160,8 @@ pub fn stream_error(error: &Value) -> ProviderError {
         .get("message")
         .and_then(Value::as_str)
         .or_else(|| error.as_str())
-        .unwrap_or("the provider reported an error")
-        .to_string();
+        .unwrap_or("the provider reported an error");
+    let message = super::unkept::told(message);
     let words = |key: &str| error.get(key).and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
     let (kind, code_text) = (words("type"), words("code"));
     let numeric = error

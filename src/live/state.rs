@@ -200,6 +200,8 @@ fn now() -> Option<Value> {
         "trust": seen.trust,
         "listening": crate::tools::listen::now_here(&seen.ctx.session_id),
         "listening_waits": crate::tools::listen::waits_here(&seen.ctx.session_id),
+        "watching": crate::tools::watch::now_here(&seen.ctx.session_id),
+        "camera": crate::tools::watch::camera_state(&seen.ctx),
     }))
 }
 
@@ -229,6 +231,15 @@ fn autonomy(on: bool, how: &'static str) {
     if let Err(why) = permissions.choose_full_autonomy(on, how) {
         super::notice(&why);
     }
+}
+
+/// The person clicked the camera button.
+pub(super) fn camera(on: bool) {
+    match seen() {
+        Some(seen) => crate::tools::watch::click(&seen.ctx, on),
+        None => super::notice("The camera can be opened once the session has begun"),
+    }
+    ask();
 }
 
 /// Whether full autonomy would do nothing in the mode this is.
@@ -267,7 +278,7 @@ pub(super) fn set(said: &Value) {
         ("", false) => {}
         ("full", _) => autonomy(true, "in the app, for this session"),
         ("ask", _) => autonomy(false, "in the app, for this session"),
-        ("", true) => autonomy(crate::config::load_app_config().is_ok_and(|app| crate::tools::computer::full_autonomy(&app)), "in their settings"),
+        ("", true) => autonomy(crate::security::agreed::app_config().is_ok_and(|app| crate::tools::computer::full_autonomy(&app)), "in their settings"),
         (other, _) => super::notice(&format!("Full autonomy is unchanged: '{other}' is none of ask, full")),
     }
     let level = if default("effort") { Some(None) } else { Effort::parse(effort).map(Some) };

@@ -392,6 +392,8 @@ pub struct AppState {
     pub security: crate::security::SessionSecurity,
     /// What the person wants kept to, for every agent of the session.
     pub rules: crate::rules::Register,
+    /// Whether the person wants their camera open in this session.
+    pub camera: watch::Yes,
     /// The web of what this work knows (`crate::brain`).
     pub brain: crate::brain::facts::Open,
     /// What may be attacked in this session (`crate::scope`).
@@ -443,6 +445,7 @@ impl Default for AppState {
             security: crate::security::SessionSecurity::default(),
             brain: Default::default(),
             rules: Default::default(),
+            camera: Default::default(),
             scope: Default::default(),
         }
     }

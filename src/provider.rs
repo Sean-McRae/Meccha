@@ -10,6 +10,7 @@ pub mod shape;
 pub mod silence;
 mod steps;
 pub mod think;
+pub(crate) mod unkept;
 mod upload;
 
 use crate::config::{Protocol, ProviderConfig};
@@ -1680,8 +1681,9 @@ impl ProviderClient {
     /// About how many bytes this request took.
     fn sent_bytes(&self, req: &ChatRequest, resolved: &crate::models::Resolved) -> usize {
         let render = shape::Render::from_profile(resolved, &self.models, self.images_allowed());
-        let sent = attached_images(&req.messages, &render).into_iter().zip(pictures(&req.messages)).filter(|(sent, _)| *sent == Sight::Sent);
-        sent_tokens(&req.system, &req.messages, &render, self.config.protocol) * 4 + sent.map(|(_, data)| data.len()).sum::<usize>()
+        let said = unkept::filled(&req.messages, &self.config.base_url);
+        let sent = attached_images(&said, &render).into_iter().zip(pictures(&said)).filter(|(sent, _)| *sent == Sight::Sent);
+        sent_tokens(&req.system, &said, &render, self.config.protocol) * 4 + sent.map(|(_, data)| data.len()).sum::<usize>()
     }
 
     /// Characters of pictures every request carries that it would not after
@@ -1725,7 +1727,10 @@ impl ProviderClient {
     /// The pictures that go out with this request as things stand.
     fn sent_pictures(&self, req: &ChatRequest, resolved: &crate::models::Resolved) -> Vec<u64> {
         let render = shape::Render::from_profile(resolved, &self.models, self.images_allowed());
-        attached_images(&req.messages, &render).into_iter().zip(pictures(&req.messages)).filter(|(sent, _)| *sent == Sight::Sent).map(|(_, data)| picture_key(data)).collect()
+        let said = unkept::filled(&req.messages, &self.config.base_url);
+        let sent = attached_images(&said, &render).into_iter().zip(pictures(&said)).filter(|(sent, _)| *sent == Sight::Sent);
+        let keys: Vec<u64> = sent.map(|(_, data)| picture_key(data)).collect();
+        keys
     }
 
     pub(crate) fn images_allowed(&self) -> bool {
@@ -1759,10 +1764,11 @@ impl ProviderClient {
     fn anthropic_body(&self, req: &ChatRequest, opts: CallOptions, resolved: &crate::models::Resolved) -> (Value, Vec<String>) {
         let render = shape::Render::from_profile(resolved, &self.models, self.images_allowed());
         let mut message_fields = Vec::new();
+        let said = unkept::filled(&req.messages, &self.config.base_url);
         let messages = if self.config.context_stands_apart() {
-            anthropic_messages_with(&req.messages, &render, &mut message_fields)
+            anthropic_messages_with(&said, &render, &mut message_fields)
         } else {
-            anthropic_messages_with(&fold_turn_context(&req.messages), &render, &mut message_fields)
+            anthropic_messages_with(&fold_turn_context(&said), &render, &mut message_fields)
         };
         let mut body = json!({
             "model": req.model,
@@ -1816,7 +1822,8 @@ impl ProviderClient {
         if !system.trim().is_empty() {
             converted_messages.push(json!({"role": "system", "content": system}));
         }
-        converted_messages.extend(openai_messages_with(&fold_turn_context(&req.messages), &render, &mut message_fields));
+        let said = unkept::filled(&req.messages, &self.config.base_url);
+        converted_messages.extend(openai_messages_with(&fold_turn_context(&said), &render, &mut message_fields));
 
         let mut body = json!({
             "model": req.model,
@@ -2161,7 +2168,7 @@ async fn read_error_body(response: reqwest::Response) -> String {
         }
     }
     body.truncate(CAP);
-    String::from_utf8_lossy(&body).into_owned()
+    unkept::told(&String::from_utf8_lossy(&body))
 }
 
 /// Statuses that mean "try again later": timeouts, conflicts, too-early,
@@ -2666,7 +2673,7 @@ impl ProviderClient {
         if self.config.protocol != Protocol::Anthropic {
             return false;
         }
-        let sent = anthropic_messages_with(&req.messages, &shape::Render::from_profile(resolved, &self.models, self.images_allowed()), &mut Vec::new());
+        let sent = anthropic_messages_with(&unkept::filled(&req.messages, &self.config.base_url), &shape::Render::from_profile(resolved, &self.models, self.images_allowed()), &mut Vec::new());
         let points_at_thinking = body.match_indices("messages.").any(|(at, prefix)| {
             let mut path = body[at + prefix.len()..].split(|c: char| c != '_' && !c.is_ascii_alphanumeric());
             let mut next = || path.next().unwrap_or("");

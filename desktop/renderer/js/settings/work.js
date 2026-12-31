@@ -22,13 +22,15 @@ export default {
   icon: 'sliders-horizontal',
   entries: [
     { id: 'look-first', label: 'Look first', words: 'web examples research before' },
+    { id: 'camera', label: 'Camera', words: 'webcam see me watch look privacy pictures' },
     { id: 'second-opinion', label: 'Second opinion', words: 'review check verify' },
     { id: 'agents-at-once', label: 'Helpers at once', words: 'parallel swarm agents how many' },
     { id: 'questions', label: 'Questions of a mission', words: 'wait deadline answer' },
     { id: 'advisers', label: 'Advisers', words: 'mission decide' },
     { id: 'prompt-polish', label: 'Prompt polish', words: 'clearer rewrite improve' },
     { id: 'keep-what-worked', label: 'Keep what worked', words: 'memory methods steps' },
-    { id: 'remember-by-itself', label: 'Remember by itself', words: 'memory twice merge tidy' },
+    { id: 'remember-by-itself', label: 'Remember by itself', words: 'memory keep what i said' },
+    { id: 'merge-what-is-twice', label: 'Merge what is twice', words: 'memory duplicates double tidy' },
     { id: 'recheck-notes', label: 'Recheck notes', words: 'memory verify idle' },
   ],
   build(ctx) {

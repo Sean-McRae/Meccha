@@ -1271,6 +1271,8 @@ impl PermissionEngine {
     }
 
     fn put_users_mode(&self, mode: PermissionMode) {
+        // In a session an agent's shell started, that agent is who chooses.
+        let mode = crate::security::daemon_guard::at_most(mode);
         let bypassed = self.chosen_mode() == PermissionMode::BypassPermissions;
         if self.interactive && bypassed != (mode == PermissionMode::BypassPermissions) {
             crate::security::audit::record(if bypassed { "bypass-off" } else { "bypass-on" }, "permission mode", &self.cwd.display().to_string(), "chosen by the user");

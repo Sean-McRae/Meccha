@@ -18,6 +18,7 @@ use crate::context::{LoadedContext, McpServerConfig, Skill};
 use crate::mcp::{command_line, typed};
 use crate::provider::ToolDef;
 use crate::runtime::Runtime;
+use crate::security::agreed;
 use crate::tools::{ToolContext, ToolOutcome};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -150,7 +151,13 @@ impl Inner {
             let now = self.current(rt);
             // A session that was started without the installed ones stays so.
             if !now.found.installed.contains(&one.root) && !now.plugins.iter().any(|p| p.pack.root == one.root) {
-                self.plug(rt, &store.read(one), &mut todo);
+                let mut plugin = store.read(one);
+                // What it starts by itself waits for the person's yes, unless
+                // they chose that nothing does: then it is for this session.
+                if !rt.permissions.nothing_waits() {
+                    agreed::sift_plugin(&agreed::Book::open(&rt.config_dir), &mut plugin);
+                }
+                self.plug(rt, &plugin, &mut todo);
             }
         }
 
@@ -177,11 +184,18 @@ impl Inner {
         match crate::context::own_servers(&rt.config_dir) {
             Ok(servers) => {
                 let before = std::mem::replace(&mut self.servers, servers.clone());
+                let not = if rt.permissions.nothing_waits() { HashSet::new() } else { crate::context::servers_not_agreed(&rt.config_dir) };
                 todo.extend(before.keys().filter(|n| !servers.contains_key(*n)).map(|n| Do::Stop(n.clone())));
                 for (name, config) in servers {
                     match config.disabled {
                         _ if before.get(&name) == Some(&config) => {}
                         true => todo.push(Do::Stop(name)),
+                        // Not by the person as far as is known: offered, and
+                        // connecting it asks.
+                        false if not.contains(&name) => {
+                            self.waiting.insert(name.clone(), config);
+                            self.note(What::Server(name));
+                        }
                         false => todo.push(Do::Start(name, config)),
                     }
                 }

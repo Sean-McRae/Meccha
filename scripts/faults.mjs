@@ -58,6 +58,15 @@ const faults = [
   ["program", "src/tools/listen.rs", "        one.listening.end();\n", "", "meccha", "waiting_for_the_system_holds_no_turn_and_its_end_is_told"],
   ["program", "src/tools/listen.rs", "t.since.elapsed() > self.patience", "t.since.elapsed() < Duration::ZERO", "meccha", "a_turn_does_not_wait_for_ever"],
   ["program", "src/tools/listen.rs", "if bare.len() < text.len() {", "if bare.len() > text.len() {", "meccha", "what_is_waited_for_has_names_and_all_else_is_words"],
+  ["crates", watch + "along.rs", "self.again = true;", "", "meccha-watch", "who_was_not_sure_looks_again_at_once"],
+  ["program", "src/tools/watch/along.rs", "Instant::now() > until || !it.picture_is_same(&job.mark)", "Instant::now() > until", "meccha", "a_remark_about_what_is_gone_is_not_made"],
+  ["program", "src/tools/watch/along.rs", "Some(first) => self.on.contains_key(first),", "Some(_) => true,", "meccha", "only_what_can_have_happened_is_asked"],
+  ["program", "src/tools/watch/along.rs", "if !first && (sent ||", "if lane == Lane::Company && (sent ||", "meccha", "a_wave_is_answered_at_a_server_that_is_full"],
+  ["program", "src/tools/watch/along.rs", "self.stop.store(true, Ordering::SeqCst);", "", "meccha", "a_wave_is_answered_in_time_and_once"],
+  ["program", "src/rules.rs", "            self.said.lock().unwrap().push(text.to_string());\n            self.take_up(text);", "            self.take_up(text);", "meccha", "the_camera_opens_only_for_the_persons_own_word_or_hand"],
+  ["program", "src/tools/watch/along.rs", "if !self.camera {", "if true {", "meccha", "the_camera_opens_only_for_the_persons_own_word_or_hand"],
+  ["program", "src/tools/watch/along.rs", "camera::may_keep(ctx).await?;", "", "meccha", "a_picture_of_the_camera_is_saved_when_the_person_says_so"],
+  ["program", "src/tools/watch/camera.rs", "along::read_one(&answer).0 == Some(Plain::Yes)", "true", "meccha", "the_camera_opens_only_for_the_persons_own_word_or_hand"],
 ];
 
 const group = process.argv[2];

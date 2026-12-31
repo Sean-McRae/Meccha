@@ -1706,14 +1706,30 @@ impl Agent {
     pub fn open_rules(&self) {
         self.state.brain.follow(&self.session_dir);
         if !self.state.rules.open(&self.session_dir) {
-            self.messages.iter().filter_map(Message::person_said).for_each(|said| self.state.rules.hear(&said));
+            self.messages.iter().filter_map(Message::person_said).for_each(|said| self.state.rules.take_up(&said));
         }
     }
 
     /// With a person at the prompt, what they say is gone through in the
     /// quiet for what goes on holding.
     fn keeps_what_is_said(&self) -> bool {
-        self.interactive && self.depth == 0 && !self.runtime.unattended && !self.state.daemon.in_daemon() && self.runtime.loaded.settings.memory.tidy != Some(false)
+        self.may_tidy().remember
+    }
+
+    /// What it may do with the memory by itself: only with a person there.
+    fn may_tidy(&self) -> crate::memory::tidy::May {
+        let person = self.interactive && self.depth == 0 && !self.runtime.unattended && !self.state.daemon.in_daemon();
+        if person { crate::memory::tidy::May::by(&self.runtime.loaded.settings.memory) } else { crate::memory::tidy::May { remember: false, merge: false } }
+    }
+
+    /// The chat opens: what an earlier one was closed on is read now.
+    pub(crate) fn hear_what_was_left(&self) {
+        if self.keeps_what_is_said() {
+            let mut ctx = self.tool_context();
+            (ctx.event_tx, ctx.interactive) = (None, false);
+            crate::memory::heard::opens(&ctx.state, &ctx.config_dir, &ctx.cwd);
+            crate::memory::tidy::when_opened(ctx, self.model.clone());
+        }
     }
 
     fn hear_for_good(&self, said: &str) {
@@ -1816,6 +1832,7 @@ impl Agent {
         if self.depth == 0 {
             self.state.security.note_user(theirs);
             self.state.rules.hear(theirs);
+            crate::tools::watch::heed(&self.session_id, theirs);
             self.hear_for_good(theirs);
         }
         // They may ask for more than the request did, a helper's as well.
@@ -1911,6 +1928,7 @@ impl Agent {
         crate::tools::computer::let_go(&self.session_id);
         crate::pilot::order::let_go(&self.session_id);
         crate::tools::listen::stop(&self.session_id);
+        crate::tools::watch::stop(&self.session_id);
         // A command cut short still printed something: the model sees it.
         let reason = match crate::tools::shell::take_partial_output() {
             Some(partial) => format!(
@@ -3087,7 +3105,9 @@ impl Agent {
                     });
                     return call(Some(ToolOutcome::err(text)), input, pre_context);
                 }
-                if !self.interactive {
+                // Where an agent's shell started this session, who would answer
+                // is that agent, not the person.
+                if !self.interactive || crate::security::daemon_guard::held_back() {
                     // Nobody can approve: deny with a message that keeps the
                     // model from retrying (the user sees it in the transcript).
                     let reason = self.permissions.waits_for_the_person(name, &placed).unwrap_or(reason);
@@ -4533,6 +4553,7 @@ impl Agent {
                 crate::memory::edit::in_prompt(&mut self.system_prompt, old.as_ref(), new.as_ref());
             }
             self.state.rules.hear(&said);
+            crate::tools::watch::heed(&self.session_id, &said);
             self.hear_for_good(&said);
         }
         let mut effective_prompt = request.to_string();
@@ -4620,6 +4641,10 @@ impl Agent {
                 if self.keeps_what_is_said() {
                     user_message.content.extend(crate::memory::heard::waiting(&self.runtime.cwd, &self.session_id).map(|text| Block::Text { text }));
                 }
+            }
+            if self.keeps_what_is_said() {
+                let since = crate::memory::heard::since(&self.state, &self.runtime.config_dir, &self.runtime.cwd, &self.session_id, &self.runtime.loaded.memory);
+                user_message.content.extend(since.map(|text| Block::Text { text }));
             }
             // How similar work went well before, once.
             if self.runtime.loaded.settings.memory.limits().keep_methods {
@@ -5928,10 +5953,11 @@ impl Agent {
             crate::polish::look_around(&self.runtime.cwd);
             // With a person at the prompt: what was put down twice is drawn
             // together once they are quiet.
-            if self.keeps_what_is_said() {
+            let may = self.may_tidy();
+            if may.remember || may.merge {
                 let mut ctx = self.tool_context();
                 (ctx.event_tx, ctx.interactive) = (None, false);
-                crate::memory::tidy::when_quiet(ctx, self.model.clone());
+                crate::memory::tidy::when_quiet(ctx, self.model.clone(), may);
             }
             // What this session observed about the model, for the next one.
             self.runtime.provider.models.flush_ledger();
@@ -7574,6 +7600,7 @@ impl Drop for SubagentAbandonGuard {
         self.state.abandon_subagent(&self.id);
         self.state.org.clear_scope(&self.id);
         crate::tools::listen::leave(&self.id);
+        crate::tools::watch::leave(&self.id);
         // Likewise its session view (a no-op once it ended).
         if let Some(screen) = crate::render::screen::get(&self.id) {
             screen.lock().unwrap_or_else(|p| p.into_inner()).end(crate::render::screen::Ending::Interrupted);

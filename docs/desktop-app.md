@@ -46,7 +46,7 @@ The same modes in detail: [Permissions](permissions.md).
 
 Three parts, at the top: **Long-term** (what holds everywhere, or in one folder), **This chat**, and **Brains** (what a long piece of work found out, and how it hangs together). The picture and the list show the same. A click opens an entry: what it says, where it comes from, what it is linked with, and what can be done with it. Everything done there has an Undo.
 
-What you say in passing and what goes on holding, a wish, a correction, a name, is kept by itself while you are quiet, in your own words. **New since yesterday** lists it, with Change, Forget and, where two that said the same became one, Take apart. What holds only for now, and codes and passwords, are not meant to be kept; if something is wrong there, one press takes it away. Settings, Way of working, "Remember by itself" switches it off.
+What you say in passing and what goes on holding, a wish, a correction, a name, is kept by itself while you are quiet, in your own words, when "Remember by itself" is on in Settings, Way of working. "Merge what is twice" beside it makes one of two that say the same. **New since yesterday** lists it, with Change, Forget and, where two that said the same became one, Take apart. What holds only for now, and codes and passwords, are not meant to be kept; if something is wrong there, one press takes it away.
 
 By keys: Tab and Enter, + and - to come nearer or go back, 0 for everything, Esc closes.
 
