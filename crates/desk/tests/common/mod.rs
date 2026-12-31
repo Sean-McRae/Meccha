@@ -157,6 +157,7 @@ timed! {
     pointer() -> Got<Pointer>;
     person() -> Got<Person>;
     grabs(id: &str) -> Got<bool>;
+    leave_keys(opens: Option<u64>) -> Got<bool>;
     takes(window: u64, node: Option<&str>, step: &Step) -> Got<Sent>;
     ready(window: u64, node: &str) -> Got<()>;
     cursor(at: Option<(i32, i32)>, window: u64) -> ();
