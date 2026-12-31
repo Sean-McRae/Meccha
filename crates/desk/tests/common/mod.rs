@@ -78,6 +78,9 @@ macro_rules! timed {
             fn sure(&self) -> bool {
                 self.0.sure()
             }
+            fn beside(&self) -> bool {
+                self.0.beside()
+            }
             fn act(&mut self, id: &str, act: &Act) -> Got<bool> {
                 if matches!(act, Act::Press | Act::Toggle | Act::Set(_) | Act::Write(_)) {
                     acts();
@@ -212,7 +215,7 @@ pub fn attempt(s: &mut Session, rows: &mut Vec<Row>, on: &str, what: &'static st
     let began = Instant::now();
     let r = s.call(input);
     let ms = began.elapsed().as_millis();
-    let way = if r.text.contains("shared mouse") { "shared" } else if r.text.contains("only the real mouse") { "none" } else { "beside" };
+    let way = if r.text.contains("shared mouse") { "shared" } else if r.text.contains("only the real mouse") || r.text.contains("cannot type or click beside") { "none" } else { "beside" };
     let mut ok = !r.error && r.text.contains(text);
     if !ok && !r.error {
         // It may be told a moment later.

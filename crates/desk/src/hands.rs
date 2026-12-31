@@ -990,7 +990,7 @@ impl Hands {
                 Err(e) if e == MOVED && tries < 8 => self.pause(run, 15)?,
                 Err(e) if e == MOVED => return Err(RESTLESS.into()),
                 Err(e) if e == AGAIN => return Err(format!("the person keeps going back to {}, so nothing was done there. Go on elsewhere and try again later", run.program)),
-                Err(e) if e == SHARED => (only, why) = (true, ": this window takes that from no other"),
+                Err(e) if e == SHARED => (only, why) = (true, if self.desk.beside() { ": this window takes that from no other" } else { ": on this desktop there is no other way in this program" }),
                 Ok(text) if self.heeded(run)? => return Ok(text),
                 Ok(_) => (only, why) = (true, ": handed to this window alone, it did nothing"),
                 Err(e) => return Err(e),
@@ -1037,10 +1037,11 @@ impl Hands {
     /// Wait until the person is still, and remember how everything was.
     fn by_turns(&mut self, run: &mut Run, step: &Value) -> Result<()> {
         let who = if run.program.is_empty() { "this".to_string() } else { run.program.clone() };
+        let who = if self.desk.beside() { format!("{who} takes only the real mouse and keyboard for this") } else { format!("On this desktop Meccha cannot type or click beside the person in {who}") };
         match run.ask.shared {
             Shared::Idle => {}
-            Shared::Never => return Err(format!("{who} takes only the real mouse and keyboard for this, and the person keeps theirs to themselves (setting \"Shared mouse\"). Nothing was done: look for another way, or tell them what is left to do")),
-            Shared::Ask => may(run, MOUSE, step, false).map_err(|_| format!("{who} takes only the real mouse and keyboard for this. Nothing was done: make this step again with \"by\":\"shared\", and the person is asked for theirs"))?,
+            Shared::Never => return Err(format!("{who}, and the person keeps theirs to themselves (setting \"Shared mouse\"). Nothing was done: look for another way, or tell them what is left to do")),
+            Shared::Ask => may(run, MOUSE, step, false).map_err(|_| format!("{who}. Nothing was done: make this step again with \"by\":\"shared\", and the person is asked for theirs"))?,
         }
         if run.turn.is_none() {
             run.turn = self.owed.take();
@@ -1063,7 +1064,7 @@ impl Hands {
                     break;
                 }
                 _ if began.elapsed() > TURN => {
-                    return Err(format!("{who} takes only the real mouse and keyboard for this, and the person is using them. Nothing was done: go on with other work and try it again later"));
+                    return Err(format!("{who}, and the person is using their mouse and keyboard. Nothing was done: go on with other work and try it again later"));
                 }
                 _ => {
                     if !std::mem::replace(&mut told, true) {
@@ -4321,7 +4322,7 @@ mod tests {
         let r = call(&mut h, json!({"action": "click", "window": "Letter", "target": "Save"}));
         assert!(!r.error && d.0.borrow().acts == ["s Press"], "{}", r.text);
         let r = call(&mut h, json!({"action": "click", "window": "Letter", "target": "Save", "by": "shared"}));
-        assert!(r.error && r.text.contains("the person is using them") && d.0.borrow().steps.is_empty(), "{}", r.text);
+        assert!(r.error && r.text.contains("the person is using their mouse") && d.0.borrow().steps.is_empty(), "{}", r.text);
         // They pause: their window has the front again afterwards.
         d.0.borrow_mut().idle = Some(5_000);
         let r = call(&mut h, json!({"action": "click", "window": "Letter", "target": "Save", "by": "shared"}));

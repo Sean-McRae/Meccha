@@ -88,6 +88,7 @@ fn work(kind: &str, open: impl FnOnce(&mut Session) -> Option<App>) {
     let most = ["read", "type into a field", "press a button", "clear and type", "tick a box"];
     let failed: Vec<&str> = rows.iter().filter(|r| !r.ok && most.contains(&r.what)).map(|r| r.what).collect();
     assert!(failed.is_empty(), "{kind}: {failed:?}");
+    assert!(cfg!(target_os = "macos") || rows.last().is_some_and(|r| r.ok), "{kind}: the person can no longer write there");
 }
 
 #[test]

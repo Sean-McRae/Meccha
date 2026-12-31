@@ -385,6 +385,12 @@ pub trait Desk {
         let _ = (window, node, step);
         Ok(Sent::No)
     }
+    /// Whether Meccha has a mouse and keyboard of its own on this desktop,
+    /// beside the person's. `false`: it works there by the controls
+    /// themselves, else with the person's.
+    fn beside(&self) -> bool {
+        true
+    }
     /// Whether what is handed to a window that takes it is known to get
     /// there. `false`: each press is judged by what comes of it.
     fn sure(&self) -> bool {

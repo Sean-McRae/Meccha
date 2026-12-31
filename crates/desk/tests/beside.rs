@@ -158,5 +158,13 @@ fn two_work_at_one_desk() {
     assert!(told.pushed.is_empty(), "their pointer stays where they put it: {:?}", told.pushed);
     assert_eq!(told.lost, 0, "their window keeps the keyboard");
     let failed: Vec<&str> = rows.iter().filter(|r| !r.ok).map(|r| r.what).collect();
-    assert!(failed.is_empty(), "not done beside the person: {failed:?}");
+    if s.0.desk().beside() {
+        assert!(failed.is_empty(), "not done beside the person: {failed:?}");
+    } else {
+        // Without a keyboard of its own: what is not done is told, with the
+        // reason, and never half done.
+        println!("NOT BESIDE THEM HERE: {failed:?}");
+        let mute: Vec<&str> = rows.iter().filter(|r| !r.ok && r.way != "none").map(|r| r.what).collect();
+        assert!(mute.is_empty(), "nothing says why: {mute:?}");
+    }
 }

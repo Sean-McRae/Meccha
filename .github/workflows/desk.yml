@@ -263,15 +263,3 @@ jobs:
           npm install --silent --prefix "$RUNNER_TEMP/electron" electron@38.2.0
           export MECCHA_DESK_ELECTRON="$RUNNER_TEMP/electron/node_modules/electron/dist/electron"
           xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test kinds -- --nocapture electron
-      - name: The own pointer
-        if: ${{ !cancelled() }}
-        env:
-          MECCHA_DESK_TEST: "1"
-          MECCHA_DESK_PICTURES: ${{ runner.temp }}/pointer
-        run: MECCHA_DESK_SCREEN="$RUNNER_TEMP/Xvfb_screen0" xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test looks -- --nocapture
-      - name: Keep the pictures of the pointer
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: pointer-linux
-          path: ${{ runner.temp }}/pointer

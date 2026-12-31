@@ -4802,8 +4802,8 @@ command to run; never ask for secrets in chat.
   Meccha's own windows and its terminal are never acted on.
 - Meccha works beside the person. An act is done the first way that shows an
   effect: by the control itself; by input handed to that window alone, also
-  where it is covered (posted messages, a second pointer on X11, events for
-  one process on macOS); last, and only with the person's yes, by their own
+  where it is covered (posted messages on Windows, events for one process on
+  macOS); last, and only with the person's yes, by their own
   mouse and keyboard in a pause of theirs, after which pointer, focus and
   order of the windows are put back. A window they are working in is left
   alone until they leave it. Its own pointer is a small window that is in no
@@ -4812,11 +4812,13 @@ command to run; never ask for secrets in chat.
   stops it from anywhere. Held keys are always let go.
 - Killed in the middle of something, Meccha leaves nothing held down: a small
   process that outlives it knows what is owed, told before each act, and pays
-  it (`keeper.rs`; on X11 `x11/keeper.rs`). On X11 the second pointer itself
-  stays, unseen and in the last corner, and the next Meccha takes it up: a
-  program that has just seen a pointer asks the server about it, and GTK ends
-  the program when it is gone. Its pictures stand still, since X servers fall
-  over the timer of a moving one.
+  it (`keeper.rs`; on X11 `x11/keeper.rs`).
+- On X11 Meccha has no pointer and keyboard of its own (`Desk::beside`), and
+  shows none: what the controls do themselves works beside the person, for
+  the rest they are asked for theirs. The server can give a second pair, and
+  `x11/beside.rs` knows how to use it, but Chromium before the end of 2026
+  (Chrome, Electron) heeds only the keyboard made last, so the person could
+  no longer write there; and once it is taken away, GTK ends its programs.
 - Steps written ahead go on only while the screen is as the model knows it:
   a window that came up unseen ends them.
 - `play` is an order the model gives its hands about what it has just seen,

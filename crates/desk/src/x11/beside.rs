@@ -8,6 +8,12 @@ use crate::{sprite, Person, Sent};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
+/// Why there is none on the person's desktop: programs built on Chromium (Chrome,
+/// Electron) before the end of 2026 heed one keyboard only, the one made last.
+/// With a second one there the person could no longer write in them, and
+/// taking it away ends GTK programs.
+pub(super) const NONE: &str = "a second keyboard would take the person's from some programs";
+
 /// What they are called. They are never taken away again: programs of the
 /// person's ask about a pointer they have just seen, and GTK ends the whole
 /// program when the server no longer knows it. At rest it shows nothing, holds
@@ -343,6 +349,9 @@ impl X11 {
     }
 
     fn second(&mut self) -> Result<&mut Second> {
+        if let Some(why) = &self.alone {
+            return Err(why.clone());
+        }
         if self.second.is_none() {
             let mut s = Second::open(&self.display).inspect_err(|e| self.alone = Some(e.clone()))?;
             // The layout the person writes with, not the server's first one.

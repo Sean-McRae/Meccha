@@ -1,6 +1,6 @@
 //! Meccha comes and goes many times on one desktop, and the desktop stays:
-//! also when it is killed in the middle of something, and so do the programs
-//! that saw its pointer.
+//! also when it is killed in the middle of something. No second keyboard is
+//! ever left on it: some programs would no longer hear the person's.
 
 mod common;
 
@@ -106,7 +106,6 @@ fn nothing_stays_behind_when_it_is_killed() {
             std::thread::sleep(Duration::from_millis(50));
             before = left();
         }
-        assert!(!cfg!(target_os = "linux") || !before.is_empty(), "it was not at work");
         seen |= at == "holding" && before.iter().any(|l| l.contains("=down"));
         // Kill -9: it gets no word in.
         child.kill().unwrap();
@@ -122,11 +121,11 @@ fn nothing_stays_behind_when_it_is_killed() {
         if at == "holding" && !before.iter().any(|l| l.contains("=down")) {
             println!("It held nothing, and said:\n{}", heard.join("\n"));
         }
-        // The next one works as ever, and with the same pointer.
+        // The next one works as ever, and there is only the person's pointer.
         #[cfg(target_os = "linux")]
         {
             let all = Command::new("xinput").args(["list", "--name-only"]).output().unwrap().stdout;
-            assert_eq!(String::from_utf8_lossy(&all).lines().filter(|l| l.ends_with("Meccha pointer")).count(), 1);
+            assert_eq!(String::from_utf8_lossy(&all).lines().filter(|l| l.contains("Meccha")).count(), 0);
         }
         hands().ok(json!({"action": "click", "target": "Greet", "window": "Desk test"}));
     }

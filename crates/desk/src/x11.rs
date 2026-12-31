@@ -605,7 +605,7 @@ impl X11 {
         if let Some(w) = std::env::var("WINDOWID").ok().and_then(|w| w.parse::<u32>().ok()) {
             own.extend(c.numbers(w, "_NET_WM_PID"));
         }
-        Ok(X11 { c, display: display.into(), xtest, randr, at: None, looked: None, frames: HashMap::new(), map, lent: Vec::new(), flat: false, held: Vec::new(), down: Vec::new(), own, lock: (None, false), second: None, alone: None, heard: None, composite, shape, apart: Vec::new(), turned: false, keeper: None })
+        Ok(X11 { c, display: display.into(), xtest, randr, at: None, looked: None, frames: HashMap::new(), map, lent: Vec::new(), flat: false, held: Vec::new(), down: Vec::new(), own, lock: (None, false), second: None, alone: Some(beside::NONE.into()), heard: None, composite, shape, apart: Vec::new(), turned: false, keeper: None })
     }
 
     fn let_all_go(&mut self) {
@@ -1175,6 +1175,10 @@ impl Desk for X11 {
             self.lock = (Some(Instant::now()), Atspi::locked());
         }
         self.lock.1.then(|| "the screen is locked".into())
+    }
+
+    fn beside(&self) -> bool {
+        self.alone.is_none()
     }
 
     fn release(&mut self) {
