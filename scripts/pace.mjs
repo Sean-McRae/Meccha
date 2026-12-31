@@ -41,7 +41,7 @@ const withoutMarks = (value) => JSON.stringify(value, (key, v) => (key === 'cach
 /// `{ text, calls: [[name, input]], after: ms of words behind the calls, first: ms before it begins }`.
 class Model {
   constructor(script, { protocol = 'anthropic' } = {}) {
-    Object.assign(this, { script, protocol, asked: [], sides: [], ended: [], callDone: [], bytes: [], rereads: 0, before: null });
+    Object.assign(this, { script, protocol, asked: [], sides: [], ended: [], callDone: [], lines: [], bytes: [], rereads: 0, before: null });
     this.server = http.createServer((q, r) => this.answer(q, r).catch(() => r.destroy()));
     this.server.keepAliveTimeout = 60_000;
   }
@@ -93,10 +93,25 @@ class Model {
     if (!aside) this.ended.push(now());
   }
 
-  async anthropic(r, { text, calls = [], after = 0, gap = 0 }) {
+  async anthropic(r, { text, calls = [], steps, after = 0, gap = 0 }) {
     const say = (e) => r.write(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
     say({ type: 'message_start', message: { id: `msg_${Math.random()}`, role: 'assistant', model: 'm', content: [], usage: { input_tokens: 10, output_tokens: 1 } } });
     let index = 0;
+    if (steps) {
+      const write = (partial_json) => say({ type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json } });
+      say({ type: 'content_block_start', index, content_block: { type: 'tool_use', id: `toolu_${Math.random().toString(36).slice(2)}`, name: 'Computer', input: {} } });
+      write('{"action":"batch","since":true,"steps":[');
+      for (const [i, step] of steps.entries()) {
+        if (i && gap) await wait(gap);
+        if (r.destroyed) return;
+        write((i ? ',' : '') + JSON.stringify(step));
+        this.lines.push(now());
+      }
+      write(']}');
+      say({ type: 'content_block_stop', index });
+      calls = [0];
+      index += 1;
+    } else
     for (const [name, input] of calls) {
       say({ type: 'content_block_start', index, content_block: { type: 'tool_use', id: `toolu_${Math.random().toString(36).slice(2)}`, name, input: {} } });
       say({ type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(input) } });
@@ -201,6 +216,87 @@ const rows = [];
 function row(name, values, limit, note = '') {
   const v = values.filter(Number.isFinite);
   rows.push({ name, typical: typical(v), worst: worst(v), count: v.length, limit, note });
+}
+
+/// The pixels of a PNG as screenshots are sent: eight bits, three colors.
+function pixels(file) {
+  const [w, h] = [file.readUInt32BE(16), file.readUInt32BE(20)];
+  const parts = [];
+  for (let at = 8; at < file.length;) {
+    const n = file.readUInt32BE(at);
+    if (file.toString('latin1', at + 4, at + 8) === 'IDAT') parts.push(file.subarray(at + 8, at + 8 + n));
+    at += n + 12;
+  }
+  const raw = zlib.inflateSync(Buffer.concat(parts));
+  const wide = w * 3;
+  const out = Buffer.alloc(wide * h);
+  for (let y = 0; y < h; y++) {
+    const kind = raw[y * (wide + 1)];
+    for (let i = 0; i < wide; i++) {
+      const [left, up, corner] = [i >= 3 ? out[y * wide + i - 3] : 0, y ? out[(y - 1) * wide + i] : 0, y && i >= 3 ? out[(y - 1) * wide + i - 3] : 0];
+      const guess = left + up - corner;
+      const [a, b, c] = [Math.abs(guess - left), Math.abs(guess - up), Math.abs(guess - corner)];
+      const add = [0, left, up, (left + up) >> 1, a <= b && a <= c ? left : b <= c ? up : corner][kind];
+      out[y * wide + i] = raw[y * (wide + 1) + 1 + i] + add;
+    }
+  }
+  return { w, h, out };
+}
+
+/// The middles of the spots of one color in a picture.
+function spots({ w, h, out }, [r, g, b]) {
+  const found = [];
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const at = (y * w + x) * 3;
+      if (Math.abs(out[at] - r) + Math.abs(out[at + 1] - g) + Math.abs(out[at + 2] - b) > 60) continue;
+      const near = found.find((s) => x >= s.x0 - 3 && x <= s.x1 + 3 && y >= s.y0 - 3 && y <= s.y1 + 3);
+      if (near) Object.assign(near, { x0: Math.min(near.x0, x), x1: Math.max(near.x1, x), y1: y, n: near.n + 1 });
+      else found.push({ x0: x, x1: x, y0: y, y1: y, n: 1 });
+    }
+  }
+  return found.filter((s) => s.n > 60).map((s) => [(s.x0 + s.x1) / 2, (s.y0 + s.y1) / 2]);
+}
+
+/// What the newest message of a request says and shows.
+function newest(body) {
+  const out = { text: '', picture: null };
+  const walk = (v) => {
+    if (Array.isArray(v)) return v.forEach(walk);
+    if (v?.type === 'text') out.text += `${v.text}\n`;
+    if (v?.type === 'image') out.picture = pixels(Buffer.from(v.source.data, 'base64'));
+    if (typeof v?.content === 'string') out.text += `${v.content}\n`;
+    else if (v?.content) walk(v.content);
+  };
+  walk(body.messages.at(-1));
+  return out;
+}
+
+const RED = [220, 30, 30];
+const NO = [120, 120, 120];
+
+/// Hits what is red and answers a question with no, going only by what each
+/// request shows. It judges faultlessly: a wrong act is one on a picture or a
+/// state that was old or untold.
+function marksman(first, gap, seen) {
+  let last = '';
+  const call = (what, input) => { last = what; return { first, calls: [['Computer', input]] }; };
+  return (step, body) => {
+    const { text, picture } = newest(body);
+    seen.push(text);
+    if (seen.length > 400) return null;
+    if (/Erase everything/.test(text) && last !== 'question' && last !== 'no') return call('question', { action: 'screenshot', window: 'Erase everything?' });
+    if (last === 'question' && picture) {
+      const [no] = spots(picture, NO);
+      if (no) return call('no', { action: 'click', window: 'Erase everything?', x: no[0], y: no[1], wait: false });
+    }
+    if (!last || last === 'no' || last === 'question') return call('look', { action: 'screenshot', window: 'Aim' });
+    const [, x = 0, y = 0] = text.match(/whose corner is at (\d+), (\d+)/) ?? [];
+    const red = picture ? spots(picture, RED).map(([a, b]) => `click ${Math.round(a + +x)},${Math.round(b + +y)}`) : [];
+    if (gap && !red.length || seen.ended()) return null;
+    last = 'hit';
+    return red.length ? { first, gap, steps: [...red, 'wait change 1'] } : { first, steps: ['wait change 1'] };
+  };
 }
 
 /// A picture nothing can pack small, as a screenshot of a busy page is.
@@ -313,6 +409,43 @@ const parts = {
     row('Requests that made the server read again, long history', [model.rereads], 0, 'count, not ms');
   },
 
+  /// Hands on a real window (scripts/aim.py): the next target only comes after
+  /// a hit, so that every step needs a new picture and a new judgement.
+  async aim() {
+    const python = process.platform === 'win32' ? 'python' : 'python3';
+    if (await new Promise((r) => spawn(python, ['-c', 'import tkinter; tkinter.Tk().destroy()'], { stdio: 'ignore' }).on('error', () => r(1)).on('exit', r))) {
+      notes.push('Aim: no desktop with Python and tkinter here, not measured.');
+      return;
+    }
+    for (const [how, first, n] of [['one', 0, 30], ['one', 100, 30], ['one', 500, 30], ['row', 100, 10]]) {
+      const place = workplace();
+      const log = path.join(place.work, 'aim.log');
+      const events = () => { try { return fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+      const app = spawn(python, [path.join(import.meta.dirname, 'aim.py'), log, how, String(n)], { stdio: ['ignore', 'ignore', 'inherit'] });
+      for (let i = 0; i < 200 && !events().length; i++) await wait(50);
+      const seen = [];
+      seen.ended = () => events().some((e) => e.what === 'done');
+      const began = now();
+      const { model } = await once(marksman(first, how === 'row' ? 40 : 0, seen), { place, keep: true });
+      app.kill();
+      const all = events();
+      sweep(place);
+      const clicks = all.filter((e) => !['ready', 'done'].includes(e.what));
+      const hits = clicks.filter((e) => e.what === 'hit');
+      const wrong = clicks.filter((e) => !['hit', 'no'].includes(e.what));
+      const name = how === 'row' ? `Aim, ${n} in one list, a line every 40 ms` : `Aim, model ${first} ms`;
+      const before = (times, at) => times.filter((t) => t <= at).at(-1);
+      row(`${name}: line written to click`, hits.map((e) => e.at - before(model.lines, e.at)), 400);
+      if (how === 'one') row(`${name}: click to next request`, hits.map((e) => model.asked.find((t) => t > e.at) - e.at), 600);
+      if (how === 'one') row(`${name}: a target`, hits.slice(1).map((e, i) => e.at - hits[i].at), first + 1200);
+      row(`${name}: targets not hit`, [n - hits.length], 0, 'count');
+      row(`${name}: wrong acts`, [wrong.length], 0, 'count');
+      const said = Object.entries(clicks.reduce((o, e) => ({ ...o, [e.what]: (o[e.what] ?? 0) + 1 }), {})).map(([k, v]) => `${k} ${v}`).join(', ');
+      notes.push(`${name}: ${said || 'no click'}; ${model.asked.length} requests, ${((now() - began) / 1000).toFixed(1)} s`);
+      if (hits.length < n || wrong.length) notes.push(`What it was told last: ${seen.slice(-4).map((t) => t.replace(/\s+/g, ' ').slice(0, 500)).join(' ⏎ ')}`);
+    }
+  },
+
   async pictures() {
     const place = workplace();
     const n = 8;
@@ -327,7 +460,8 @@ const parts = {
 const notes = [];
 const began = now();
 for (const [name, part] of Object.entries(parts)) {
-  if (only && only !== name) continue;
+  // With a real window: only where it is asked for.
+  if (only ? only !== name : name === 'aim') continue;
   await part();
 }
 const ms = (v) => (Number.isFinite(v) ? (v < 10 ? v.toFixed(1) : v.toFixed(0)) : '–');

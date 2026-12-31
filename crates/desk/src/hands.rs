@@ -237,6 +237,21 @@ struct Run<'a> {
     pointer: Option<(i32, i32)>,
     /// The program an `open` of this very call brought up.
     opened: Vec<u32>,
+    /// What has come of a call that is still being written.
+    come: VecDeque<Next>,
+    /// How the window looked before the last act: what a wait for a change
+    /// compares with.
+    looked: Option<(u64, Vec<u8>)>,
+}
+
+impl Run<'_> {
+    /// Whether the next step waits for something itself.
+    fn waits_next(&mut self) -> bool {
+        if let Some(more) = &self.ask.more {
+            self.come.extend(more.try_iter());
+        }
+        matches!(self.come.front(), Some(Next::Step(s)) if steps_of(&json!({"steps": [s]})).first().is_some_and(|s| action(s) == "wait"))
+    }
 }
 
 pub struct Hands {
@@ -2290,6 +2305,10 @@ impl Hands {
         let mut last = self.glance(w);
         let (mut since, mut moved) = (began, false);
         loop {
+            // It has said what it waits for.
+            if run.waits_next() {
+                return Ok(false);
+            }
             self.pause(run, 12)?;
             let now = self.glance(w);
             // A blinking caret is no movement.
@@ -2399,10 +2418,12 @@ impl Hands {
         }
         if yes(step, "change") || yes(step, "still") {
             let w = self.current(&session)?;
-            let mut last = self.glance(&w);
+            // The act before it may have shown its effect already.
+            let before = run.looked.take().filter(|(id, _)| *id == w.id && yes(step, "change")).map(|(_, seen)| seen);
+            let mut last = before.unwrap_or_else(|| self.glance(&w));
             let mut since = Instant::now();
             loop {
-                nap(run, 100)?;
+                nap(run, if yes(step, "change") && began.elapsed() < Duration::from_secs(1) { 6 } else { 50 })?;
                 let now = self.glance(&w);
                 let moved = differing(&last, &now) > 2;
                 if yes(step, "change") && moved {
@@ -2692,7 +2713,7 @@ impl Hands {
     }
 
     /// What is different on the desktop since `before`.
-    fn news(&mut self, run: &mut Run, before: &Before) -> Result<(String, Option<Window>)> {
+    fn news(&mut self, run: &mut Run, input: &Value, before: &Before) -> Result<(String, Option<Window>)> {
         let session = run.ask.session.clone();
         let all = self.windows(&session)?;
         let mut out = String::new();
@@ -2710,6 +2731,10 @@ impl Hands {
         if let Some(why) = guard::persons(&now) {
             out.push_str(&format!("In front now: {why}\n"));
             return Ok((out, None));
+        }
+        // Who asks for what is new in the picture works by picture.
+        if run.ask.sees && get(input, &["since"]).is_some_and(|v| v.as_bool() != Some(false)) {
+            return Ok((out, Some(now)));
         }
         let view = match self.look(&session, &now) {
             Ok(v) => v,
@@ -2803,7 +2828,7 @@ impl Hands {
     // ── The call ───────────────────────────────────────────────────────
 
     pub fn run(&mut self, ask: &Ask, watch: &mut dyn Watch) -> Reply {
-        let mut run = Run { ask, watch, window: 0, program: String::new(), field: None, shared: false, turn: None, unsure: None, was: None, dragging: false, theirs: 0, known: None, at: None, own_esc: false, notes: Vec::new(), surprised: false, pointer: None, opened: Vec::new() };
+        let mut run = Run { ask, watch, window: 0, program: String::new(), field: None, shared: false, turn: None, unsure: None, was: None, dragging: false, theirs: 0, known: None, at: None, own_esc: false, notes: Vec::new(), surprised: false, pointer: None, opened: Vec::new(), come: VecDeque::new(), looked: None };
         self.last = Some(Instant::now());
         let reply = self.answer(&mut run);
         self.desk.release();
@@ -2820,7 +2845,7 @@ impl Hands {
         let Some(more) = &ask.more else { return Ok(false) };
         let had = steps.len();
         while steps.len() == had {
-            match more.recv_timeout(Duration::from_millis(15)) {
+            match run.come.pop_front().map_or_else(|| more.recv_timeout(Duration::from_millis(15)), Ok) {
                 Ok(Next::Step(step)) => steps.extend(steps_of(&json!({"steps": [step]}))),
                 Ok(Next::Not(why)) => return Err(why),
                 Ok(Next::Whole(whole)) => {
@@ -2923,6 +2948,10 @@ impl Hands {
             }
             let step = &steps[i].clone();
             let name = action(step);
+            let waits = |s: Option<&Value>| s.is_some_and(|s| action(s) == "wait");
+            if !only_looks(step) && (going || waits(steps.get(i + 1))) {
+                run.looked = self.current(&session).ok().map(|w| (w.id, self.glance(&w)));
+            }
             let done = match name.as_str() {
                 "state" => self.state(run, step),
                 "find" => self.find(run, step),
@@ -2956,7 +2985,7 @@ impl Hands {
                 }
             }
             // The next step finds what this one brought up.
-            if (going || i + 1 < steps.len()) && !only_looks(step) && !brief {
+            if (going || i + 1 < steps.len()) && !only_looks(step) && !brief && !waits(steps.get(i + 1)) {
                 let w = self.current(&session).ok();
                 if let Err(e) = self.settle(run, w.as_ref(), Duration::from_millis(150)) {
                     failed = Some(e);
@@ -2986,14 +3015,15 @@ impl Hands {
         let mut shown = Shown { what: what.clone(), pointer: run.pointer, app: run.program.clone(), window: run.window, ..Shown::default() };
         if acts || act == "wait" {
             let w = self.current(&session).ok();
-            if acts {
+            // A list that ends with a wait is over when that is.
+            if acts && !(failed.is_none() && steps.len() > 1 && steps.last().is_some_and(|s| action(s) == "wait")) {
                 match self.settle(run, w.as_ref(), PATIENCE) {
                     Ok(true) => text.push_str("(still moving)\n"),
                     Ok(false) => {}
                     Err(_) => return Reply { error: true, ..fine(text) },
                 }
             }
-            match self.news(run, &before) {
+            match self.news(run, &input, &before) {
                 Ok((news, now)) => {
                     text.push_str(&news);
                     let wanted = run.ask.sees && picture.is_none() && get(&input, &["screenshot_after"]).is_none_or(|v| on_off(v) != Some(false));
