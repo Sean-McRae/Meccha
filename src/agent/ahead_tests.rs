@@ -353,7 +353,7 @@ async fn an_event_that_was_to_be_told_at_once_ends_the_thought_begun_without_it(
     let dir = tempfile::tempdir().unwrap();
     let server = MockServer::start(vec![]).await;
     let mut agent = mock_agent(dir.path(), &server.url, 100_000);
-    let session = agent.session_id.clone();
+    let session = save(&mut agent, dir.path());
     let seen: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
     let (asked, id) = (seen.clone(), session.clone());
     *server.router.lock().unwrap() = Some(Box::new(move |body: &Value| {

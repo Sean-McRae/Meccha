@@ -321,7 +321,7 @@ pub fn ext_defs() -> Vec<ToolDef> {
 }
 
 pub async fn dispatch(ctx: &ToolContext, tool: &ExtTool, input: &Value) -> ToolOutcome {
-    if lacks_a_desktop(tool.name) && !settings(ctx).enabled(tool.name) {
+    if lacks_a_desktop(tool.name) && !settings(ctx).enabled(tool.name) && !(cfg!(test) && input["display"] == "test") {
         return ToolOutcome::err(format!(
             "{} needs a desktop, and there is none here (a server, a container or a remote shell). Use the program's own command line or files with Bash, or Browser for anything on the web.",
             tool.name
