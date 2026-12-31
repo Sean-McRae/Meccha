@@ -59,10 +59,15 @@ pub async fn hand_over(ctx: &ToolContext, tx: &Events, window: usize, opened: &[
     (!out.is_empty()).then(|| out.join("\n\n"))
 }
 
-/// A tool server, with what its tools take, or a tool that waited, loaded.
+/// A tool server, with what its tools take, a tool that waited, loaded, or
+/// what earlier work here found out.
 async fn tool(ctx: &ToolContext, name: &str, part: &str) -> Option<String> {
     if let Some(tools) = crate::abilities::tools_of(&ctx.runtime, name) {
         return Some(format!("The tool server {name} is there{part}. {tools}"));
+    }
+    if let Some(brain) = crate::skill_list::brain_named(ctx, name) {
+        crate::brain::tool::open(ctx, &brain.about.name, "", "Meccha").ok()?;
+        return Some(format!("This goes on from earlier work here: its brain “{}” is open now and stands in the state of this session, what holds and what was refuted. Begin from there, and put down what you find.", brain.about.name));
     }
     let got = crate::tools::registry::guarded_call(ctx, "ToolSearch", &json!({"query": format!("select:{name}")})).await;
     (!got.is_error).then(|| format!("The tool {name} is there{part}. It is loaded: call it, or pass its name and input to ToolSearch where it is not in your list.\n{}", got.output))
