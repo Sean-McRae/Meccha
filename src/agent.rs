@@ -7909,10 +7909,10 @@ pub(crate) mod tests {
                 look(),
                 look(),
                 todo("second step"),
-                text("planned"),
+                text("planned, shall I begin?"),
                 tool("ToolSearch", json!({"query": "select:TaskCreate"})),
                 tool("ToolSearch", json!({"tool": "TaskCreate", "input": {"subject": "follow-up task", "description": "later"}})),
-                text("ok"),
+                text("ok, anything else?"),
             ])
             .await;
             let mut agent = agent_with(dir.path(), &server.url, 200_000, |runtime| {

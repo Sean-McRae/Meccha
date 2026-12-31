@@ -112,7 +112,6 @@ const NOT_HERE: &[(&str, &str, &str)] = &[
     ("FieldNotes", "sources", "names kept beside a note; nothing is read"),
     ("CodeMap", "focus", "ranks what the rules let into the map"),
     ("Board", "result", "a text"),
-    ("Talk", "reply_to", "a message"),
     ("Talk", "to", "somebody"),
     ("Monitor", "socket", "a connection"),
     ("Handoff", "summary", "the text itself"),
