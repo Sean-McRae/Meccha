@@ -171,7 +171,8 @@ fn slides(on: &dyn Fn(Value) -> Reply) -> String {
         b = now;
         let ways = (0..4).filter(|w| moved(&b, *w) != b);
         let Some(way) = ways.max_by(|x, y| worth(&moved(&b, *x), 1).total_cmp(&worth(&moved(&b, *y), 1))) else { break };
-        r = on(json!({"action": "key", "keys": ["left", "up", "right", "down"][way]}));
+        let key = ["left", "up", "right", "down"][way];
+        r = on(json!({"action": "key", "keys": key}));
         if r.error {
             return format!("after {moves} moves: {}", r.text);
         }
