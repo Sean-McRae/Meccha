@@ -19,6 +19,9 @@ pub struct DefaultExtension {
     pub id: &'static str,
 }
 
+/// "I still don't care about cookies".
+const BANNERS: &str = "edibdbjcniadpccecjdfdjjppcpchdlm";
+
 /// browser-use's list, in its order.
 pub const DEFAULT_EXTENSIONS: &[DefaultExtension] = &[
     DefaultExtension {
@@ -27,7 +30,7 @@ pub const DEFAULT_EXTENSIONS: &[DefaultExtension] = &[
     },
     DefaultExtension {
         name: "I still don't care about cookies",
-        id: "edibdbjcniadpccecjdfdjjppcpchdlm",
+        id: BANNERS,
     },
     DefaultExtension {
         name: "Force Background Tab",
@@ -94,14 +97,16 @@ pub fn extension_args(dirs: &[PathBuf]) -> Vec<String> {
 
 /// Make sure every default extension is unpacked in `cache` (downloading
 /// what is missing) and return the directories to load, in order.
-pub async fn ensure_default_extensions(cache: &Path) -> Vec<PathBuf> {
+/// The one that answers cookie banners by itself is only for a person who
+/// asked for that (`banners`): otherwise the agent answers what it meets.
+pub async fn ensure_default_extensions(cache: &Path, banners: bool) -> Vec<PathBuf> {
     let _ = std::fs::create_dir_all(cache);
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .build()
         .ok();
     let mut out = Vec::new();
-    for ext in DEFAULT_EXTENSIONS {
+    for ext in DEFAULT_EXTENSIONS.iter().filter(|ext| banners || ext.id != BANNERS) {
         let dir = cache.join(ext.id);
         let crx = cache.join(format!("{}.crx", ext.id));
         let ready = if dir.join("manifest.json").exists() {
@@ -129,7 +134,7 @@ pub async fn ensure_default_extensions(cache: &Path) -> Vec<PathBuf> {
         }
     }
     for dir in &out {
-        if dir.ends_with("edibdbjcniadpccecjdfdjjppcpchdlm") {
+        if dir.ends_with(BANNERS) {
             patch_cookie_extension(dir, COOKIE_WHITELIST_DOMAINS);
         }
     }

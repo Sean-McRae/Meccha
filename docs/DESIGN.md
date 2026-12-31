@@ -4101,6 +4101,32 @@ too, so `/browser private` (this session) or `"keep_logins": false` under
 `/browser forget` deletes everything kept. Chrome is asked to end and given
 two seconds before it is killed, because it writes the last logins then.
 
+**What a page asks is the agent's to answer.** A confirm, a prompt and the
+question before unsaved work is left stay open until `resolve_dialog`; the
+action that brought one up ends there, and OK is judged by the words of the
+question like a button by its own. A batch ends where the page did what its
+steps cannot have reckoned with (`input/ground.rs`). Cookie banners too are
+the agent's; `"cookie_banners": true` under `browser`
+(`MECCHA_BROWSER_COOKIE_BANNERS=1`) has an extension answer cookie banners by
+itself, which accepts where that is the quickest way past one.
+
+**Beside the person.** A browser with a window opens behind their windows and
+stays there (`crates/browser/src/beside`). `Page.bringToFront` and
+`Target.activateTarget` take the keyboard, and so does a mouse press or a
+dialog in the tab a window shows, though in no other. So the window shows a tab
+that rests, and the work goes on in the tabs behind it. Their pages are told
+that they have the focus. Chrome draws one frame a second of what is in no
+picture, so each has a small live picture that is never sent: with it they run
+and are photographed at full speed. `show_window` is the one action that brings
+the window to the front. A tab the person is in is left alone, and looked at
+again before it is taken up. A link to a new tab opens it behind
+(`beside/links.js`); a window a page's script opens (`window.open`) Chrome still
+puts in front.
+Copy, cut and paste by key use a clipboard of the browser's own there
+(`beside/clipboard.rs`), and pages may neither read nor write the system's nor
+show notifications; without a window Chrome has its own clipboard. A "Copy"
+button that uses the old `execCommand` still reaches the system's.
+
 **The browser.** Its capabilities (logins, profiles, origins) are
 unchanged, and in the user's own bypass mode nothing about it prompts.
 What a `Browser` call returns taints the session like a fetched page

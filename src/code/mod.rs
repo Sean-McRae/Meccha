@@ -84,6 +84,15 @@ pub fn shell_word(text: &str) -> String {
     }
 }
 
+/// A command as it is judged when a call starts it in another folder: where
+/// it starts is part of what it reaches.
+pub fn started_in(folder: Option<&str>, command: String) -> String {
+    match folder.map(str::trim).filter(|f| !f.is_empty()) {
+        Some(folder) => format!("cd {} && {command}", shell_word(folder)),
+        None => command,
+    }
+}
+
 /// A program and its arguments as a shell command line, for permission
 /// checks and messages.
 pub fn command_line(program: &Path, args: &[String]) -> String {

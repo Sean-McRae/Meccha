@@ -1,0 +1,249 @@
+//! A browser with a window, beside the person's own work: it opens behind
+//! what they do, works there at full speed, and comes forward only when they
+//! want to see it ([`Page::show`]).
+//!
+//! The protocol's own ways to show a tab (`Page.bringToFront`,
+//! `Target.activateTarget`, a tab opened in the foreground) also activate the
+//! window, which takes the keyboard out of the person's hands. So does a
+//! mouse press or a dialog in the tab its window shows, though in no other.
+//! So tabs are opened in the background and stay there behind one that rests.
+//! Pages are told that they have the focus
+//! (`Emulation.setFocusEmulationEnabled`), and a small live picture that
+//! nobody receives ([`run`]) has Chrome draw them as if they were shown, at
+//! full speed and for pictures too.
+
+pub(crate) mod clipboard;
+pub(crate) mod links;
+
+use super::cdp::CdpError;
+use super::session::BrowserInstance;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const MANIFEST: &str = include_str!("manifest.json");
+const WORKER: &str = include_str!("worker.js");
+const RESTING: &str = include_str!("resting.html");
+const LINKS: &str = include_str!("links.js");
+/// How long the extension may take for one answer.
+const ANSWER: Duration = Duration::from_secs(3);
+
+/// What pages may do in a place of the browser. With a window the clipboard
+/// and the messages on the screen are the person's: there pages get neither.
+pub(crate) async fn permit(inst: &BrowserInstance, place: Option<&str>) -> Result<(), CdpError> {
+    let within = |mut params: Value| {
+        if let Some(place) = place {
+            params["browserContextId"] = json!(place);
+        }
+        params
+    };
+    if inst.headless() {
+        let all = json!({"permissions": ["clipboardReadWrite", "notifications"]});
+        return inst.cdp().send("Browser.grantPermissions", within(all), None).await.map(drop);
+    }
+    for what in [
+        json!({"name": "notifications"}),
+        json!({"name": "clipboard-read"}),
+        json!({"name": "clipboard-write"}),
+        json!({"name": "clipboard-write", "allowWithoutSanitization": true}),
+    ] {
+        let deny = within(json!({"permission": what, "setting": "denied"}));
+        if let Err(e) = inst.cdp().send("Browser.setPermission", deny, None).await {
+            log::warn!("browser: a permission could not be set: {e}");
+        }
+    }
+    Ok(())
+}
+
+/// Whether the person is in a tab, and whether they were since it was last
+/// looked at.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Met {
+    pub here: bool,
+    pub been: bool,
+}
+
+#[derive(Default)]
+enum Worker {
+    #[default]
+    NotAsked,
+    /// The session to it.
+    There(String),
+    /// This Chrome loads none.
+    Never,
+}
+
+/// What a browser with a window has for this.
+pub struct Beside {
+    dir: PathBuf,
+    worker: tokio::sync::Mutex<Worker>,
+    /// Held while a link's new tab is on its way.
+    pub(crate) opening: tokio::sync::Mutex<()>,
+}
+
+/// The live picture of a tab that keeps it running at full speed: of what is
+/// neither shown nor in any picture Chrome draws one frame a second. None of
+/// its frames is sent. It ends with another one's `Page.stopScreencast`.
+pub(crate) fn run() -> (&'static str, Value) {
+    ("Page.startScreencast", json!({"format": "jpeg", "quality": 1, "maxWidth": 16, "maxHeight": 16, "everyNthFrame": i32::MAX}))
+}
+
+/// Whether this is the tab that rests, which is nobody's page.
+pub(crate) fn rests(url: &str) -> bool {
+    url.starts_with("chrome-extension://") && url.ends_with("/resting.html")
+}
+
+impl Beside {
+    pub(crate) fn new(profile: &Path) -> Beside {
+        Beside { dir: profile.join("meccha-tabs"), worker: Default::default(), opening: Default::default() }
+    }
+
+    async fn load(&self, inst: &BrowserInstance) -> Result<String, String> {
+        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        for (name, text) in [("manifest.json", MANIFEST), ("worker.js", WORKER), ("resting.html", RESTING), ("links.js", LINKS)] {
+            std::fs::write(self.dir.join(name), text).map_err(|e| e.to_string())?;
+        }
+        let cdp = inst.cdp();
+        let loaded = cdp.send("Extensions.loadUnpacked", json!({"path": self.dir.to_string_lossy()}), None).await.map_err(|e| e.to_string())?;
+        let at = format!("chrome-extension://{}/", loaded.get("id").and_then(Value::as_str).unwrap_or_default());
+        for _ in 0..60 {
+            let all = cdp.send("Target.getTargets", json!({"filter": [{"type": "service_worker"}]}), None).await.map_err(|e| e.to_string())?;
+            let all = all.get("targetInfos").and_then(Value::as_array).cloned().unwrap_or_default();
+            let ours = all.iter().find(|t| t["url"].as_str().is_some_and(|u| u.starts_with(&at))).and_then(|t| t["targetId"].as_str());
+            if let Some(target) = ours {
+                let session = inst.attach(target).await.map_err(|e| e.to_string())?;
+                for (method, params) in [("Runtime.enable", json!({})), ("Runtime.addBinding", json!({"name": links::NAME}))] {
+                    cdp.send(method, params, Some(&session)).await.map_err(|e| e.to_string())?;
+                }
+                return Ok(session);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Err("it did not start".into())
+    }
+
+    /// What `code` comes to in the extension.
+    async fn ask(&self, inst: &BrowserInstance, code: &str) -> Option<Value> {
+        for _ in 0..2 {
+            let session = {
+                let mut worker = self.worker.lock().await;
+                if matches!(*worker, Worker::NotAsked) {
+                    *worker = match self.load(inst).await {
+                        Ok(session) => Worker::There(session),
+                        Err(e) => {
+                            log::warn!("browser: tabs cannot be picked behind other windows: {e}");
+                            Worker::Never
+                        }
+                    };
+                }
+                match &*worker {
+                    Worker::There(session) => session.clone(),
+                    _ => return None,
+                }
+            };
+            let run = json!({"expression": code, "awaitPromise": true, "returnByValue": true});
+            match inst.cdp().send_timeout("Runtime.evaluate", run, Some(&session), ANSWER).await {
+                Ok(r) if r.get("exceptionDetails").is_none() => return r.pointer("/result/value").cloned(),
+                Ok(_) => return None,
+                // Chrome ends a worker it thinks idle: a new one, once.
+                Err(_) => *self.worker.lock().await = Worker::NotAsked,
+            }
+        }
+        None
+    }
+
+    /// A window for new tabs, behind the person's. False when this Chrome
+    /// takes no extension: the tab opens a window then.
+    pub(crate) async fn room(&self, inst: &BrowserInstance) -> bool {
+        let made = self.ask(inst, "room()").await;
+        if made == Some(json!(true)) {
+            behind(inst.pid());
+        }
+        made.is_some()
+    }
+
+    /// Before something is done in the tab: it is not the one shown, unless
+    /// the person has it in front.
+    pub(crate) async fn work(&self, inst: &BrowserInstance, target: &str) {
+        self.ask(inst, &format!("rest({}, {})", json!(target), in_front(inst.pid()))).await;
+    }
+
+    pub(crate) async fn met(&self, inst: &BrowserInstance, target: &str, seen: bool) -> Met {
+        let met = self.ask(inst, &format!("met({}, {seen}, {})", json!(target), in_front(inst.pid()))).await.unwrap_or_default();
+        Met { here: met["here"] == true, been: met["been"] == true }
+    }
+}
+
+/// Windows puts a new window over the others, active or not; the window
+/// systems elsewhere put one that is not active behind.
+pub(crate) fn behind(pid: u32) {
+    #[cfg(windows)]
+    meccha_sys::proc::send_behind(pid as i32);
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
+/// False when the person is surely in another program.
+fn in_front(pid: u32) -> bool {
+    #[cfg(windows)]
+    return meccha_sys::proc::in_front(pid as i32);
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Where a program may not come to the front by itself, it is put there.
+pub(crate) fn forward(pid: u32) {
+    #[cfg(windows)]
+    if !in_front(pid) {
+        meccha_sys::proc::bring_forward(pid as i32);
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
+/// What leaves a tab as it is, or goes on in another.
+const LEAVES_ALONE: &[&str] = &[
+    "state", "shot", "decode", "diff", "align", "frames", "focus", "tabs", "apis", "downloads", "console", "fetch", "memory", "history",
+    "handoff", "heartbeat", "observer_note", "help", "find", "read", "wait", "switch", "screenshot", "save_as_pdf", "find_elements",
+    "search_page", "dropdown_options", "element_bounds", "wait_for_visual_change", "read_file", "write_file", "replace_file", "dialog_mode",
+    "done", "show_window",
+    // Letting go is no act, and what stays pressed would be one.
+    "key_up", "mouse_up",
+    // Judged step by step.
+    "batch", "act",
+];
+
+/// Why `action` is not done now: the person is in the tab it is for, or was
+/// since the agent last looked at it. The tab is theirs then.
+pub async fn theirs(inst: &BrowserInstance, action: &str, params: &Value) -> Option<String> {
+    inst.beside.as_ref()?;
+    let on = |k: &str| params.get(k).is_some_and(|v| *v == json!(true) || v.as_str() == Some("true"));
+    let elsewhere = match action {
+        "navigate" => on("new_tab"),
+        // Opens nothing anew unless it is told to.
+        "start" => !on("force"),
+        _ => LEAVES_ALONE.contains(&action),
+    };
+    if elsewhere {
+        return None;
+    }
+    let named = params.get("tab_id").and_then(Value::as_str).filter(|_| action == "close");
+    let target = match named {
+        Some(id) => inst.targets().into_iter().map(|t| t.target_id).find(|t| t.ends_with(id))?,
+        None => inst.focused_target()?,
+    };
+    let met = inst.met(&target, false).await?;
+    if met.here {
+        Some("the person is in this tab now, so it is left to them; nothing done. Go on in another (navigate {url, new_tab: true}) or with other work, and look again later".into())
+    } else if met.been {
+        Some("the person was in this tab since you last looked; nothing done. See what it is now (state), then go on".into())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests;

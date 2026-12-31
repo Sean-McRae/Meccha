@@ -4,7 +4,6 @@
 
 use super::super::net::SessionNet;
 use super::super::session::BrowserInstance;
-use serde_json::{json, Value};
 use std::sync::Arc;
 
 /// browser-use `_cdp_get_all_pages()` (tabs whose URL is http(s), a new-tab
@@ -44,24 +43,13 @@ pub async fn on_tab_closed(
     if !valid_pages(&instance).is_empty() {
         return;
     }
-    let created = instance
-        .cdp()
-        .send("Target.createTarget", json!({"url": "about:blank"}), None)
-        .await;
-    let target_id = match created {
-        Ok(r) => r
-            .get("targetId")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+    let page = match instance.new_page(None).await {
+        Ok(page) => page,
         Err(e) => {
             log::error!("browser: Error ensuring about:blank tab: {e}");
-            None
+            return;
         }
     };
-    if let Some(id) = target_id {
-        if let Ok(page) = instance.page(&id).await {
-            instance.set_focus(page.target_id());
-        }
-        super::super::net::on_tab_created(state, &id, "about:blank").await;
-    }
+    instance.set_focus(page.target_id());
+    super::super::net::on_tab_created(state, page.target_id(), "about:blank").await;
 }

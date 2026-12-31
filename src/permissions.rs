@@ -11,12 +11,17 @@ use std::sync::{Arc, Mutex, RwLock};
 #[cfg(test)]
 mod everyday;
 #[cfg(test)]
+mod files_tests;
+#[cfg(test)]
 mod allowed;
 #[cfg(test)]
 mod mixtures;
+pub mod acts;
 mod fetched;
+mod files;
 mod project;
 mod reached;
+use files::files_of;
 pub(crate) use reached::{written_by, Unread};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -449,7 +454,7 @@ pub fn not_a_lookers(session_id: &str, name: &str, input: &Value, cwd: &Path, en
     let effect = if name == "Browser" && crate::tools::browser::hands_over_a_file(input) {
         "gives a file to a page".to_string()
     } else {
-        external_effects(name, input, cwd, &|p| engine.within_workspace(p)).into_iter().find(|e| e != SENDS || !scope.only_sends_to_a_target(name, input))?
+        external_effects(name, &crate::tools::browser::placed(session_id, name, input), cwd, &|p| engine.within_workspace(p)).into_iter().find(|e| e != SENDS || !scope.only_sends_to_a_target(name, input))?
     };
     Some(format!("Not done: it {effect}, and that is for the main session, not for a helper that only looks. Say in your report what should be done and why; go on with the rest."))
 }
@@ -524,7 +529,7 @@ pub fn external_effects(tool: &str, input: &Value, cwd: &Path, inside: &dyn Fn(&
         return crate::security::mcp_pin::external_effect(tool).into_iter().collect();
     }
     if tool != "Bash" {
-        return Vec::new();
+        return acts::of_call(tool, input);
     }
     let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
     // What it runs in the end, whatever stands before that or around it.
@@ -1144,6 +1149,12 @@ impl PermissionEngine {
                 }
             }
         }
+        // And wherever else in the call a file is named.
+        let named = files_of(tool, input, &self.cwd);
+        let within = |path: &Path, dir: &Path| path.starts_with(dir) || path.starts_with(crate::security::paths::resolve_real(dir));
+        if named.iter().any(|(path, _)| sealed.iter().any(|dir| within(path, dir) || active(dir) && within(dir, path))) {
+            return Some(reason());
+        }
         None
     }
 
@@ -1397,6 +1408,7 @@ impl PermissionEngine {
         let (name, given) = crate::tools::registry::permission_alias(tool, input).unwrap_or_else(|| (tool.to_string(), input.clone()));
         let final_say = crate::shell::with_cwd(&self.cwd, || {
             catastrophic_reason(&name, &given).is_some()
+                || acts::persons_own(&name, &given).is_some()
                 || self.sealed_reason(&name, &given).is_some()
                 || self.matching_rule(RuleKind::Deny, &name, &given).is_some()
                 || self.matching_rule(RuleKind::Ask, &name, &given).is_some()
@@ -1434,7 +1446,7 @@ impl PermissionEngine {
     pub fn check(&self, tool: &str, input: &Value) -> Decision {
         // A tool that runs a command (a PTY session, a REPL) is decided as
         // that command (see `tools::registry::Access`).
-        if let Some((tool, input)) = crate::tools::registry::permission_alias(tool, input) {
+        if let Some((tool, input)) = crate::shell::with_cwd(&self.cwd, || crate::tools::registry::permission_alias(tool, input)) {
             return self.check(&tool, &input);
         }
         if let Some(files) = crate::tools::registry::reads(tool, input) {
@@ -1465,8 +1477,12 @@ impl PermissionEngine {
         }
         // Code tools that write files known up front (SymbolEdit,
         // ApplyPatch, `apply_patch` in Bash, AstGrep's path): each file as
-        // an Edit of it.
-        let targets = crate::code::edit_targets(tool, input, &self.cwd)?;
+        // an Edit of it. So with a file another tool of ours makes.
+        let targets = match crate::code::edit_targets(tool, input, &self.cwd) {
+            Some(targets) => targets,
+            None if tool.starts_with("mcp__") => return None,
+            None => files_of(tool, input, &self.cwd).into_iter().filter(|(_, made)| *made).map(|(path, _)| path).collect(),
+        };
         targets.iter().find_map(|path| {
             let raw = path.display().to_string();
             self.protected_path("Edit", &raw)
@@ -1550,6 +1566,9 @@ impl PermissionEngine {
         let mode = self.current_mode();
 
         // Before every mode, bypass included.
+        if let Some(reason) = acts::persons_own(tool, input) {
+            return Decision::Deny(reason);
+        }
         if let Some(reason) = self.sealed_reason(tool, input) {
             return Decision::Deny(reason);
         }
@@ -2024,38 +2043,6 @@ fn makes_dirs_where(segment: &crate::shell::Segment, dirs: &Dirs, writable: &dyn
         && made.iter().all(|d| !d.contains(['$', '*', '?', '[', '`']) && dirs.paths.iter().all(|dir| writable(&resolve_user_path(d, dir))))
 }
 
-/// The files a call reads or changes, as far as its arguments name them,
-/// whichever tool it is; `true` for the ones it changes.
-fn files_of(tool: &str, input: &Value, cwd: &Path) -> Vec<(PathBuf, bool)> {
-    if let Some(targets) = crate::code::edit_targets(tool, input, cwd) {
-        return targets.into_iter().map(|path| (path, true)).collect();
-    }
-    if tool == "Bash" {
-        return Vec::new();
-    }
-    // A server's tool is known by its name only: one that says it changes
-    // files is held to the rules on changing them too.
-    let changes = tool.starts_with("mcp__") && ["write", "edit", "create", "delete", "remove", "move", "append", "update"].iter().any(|verb| tool.to_ascii_lowercase().contains(verb));
-    let mut out = Vec::new();
-    for key in ["file_path", "notebook_path", "path", "file", "source", "destination", "paths"] {
-        let named = input.get(key);
-        let several = named.and_then(Value::as_array).into_iter().flatten();
-        for raw in named.into_iter().chain(several).filter_map(Value::as_str).filter(|raw| !raw.trim().is_empty() && !raw.contains("://")) {
-            let path = resolve_user_path(raw, cwd);
-            if !is_edit_tool(tool) {
-                out.push((path.clone(), false));
-            }
-            if changes || is_edit_tool(tool) {
-                out.push((path, true));
-            }
-        }
-    }
-    if let Some(path) = input.get("url").and_then(Value::as_str).and_then(|url| url.strip_prefix("file://")) {
-        out.push((resolve_user_path(path, cwd), false));
-    }
-    out
-}
-
 /// The scope of a "don't ask again" answer for this call. The permission
 /// dialog shows it verbatim, and [`PermissionEngine::remember_session`]
 /// applies exactly this scope.
@@ -2174,7 +2161,7 @@ fn usual_grant(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Path>) ->
         }
         "Browser" => {
             let sites = crate::tools::browser::sites(input);
-            if sites.is_empty() || sites.iter().any(String::is_empty) {
+            if sites.is_empty() || sites.iter().any(String::is_empty) || acts::asks_each_time(tool, input) {
                 SessionGrant::Exact { tool: tool.to_string(), target: crate::tools::browser::unplaced(input).to_string() }
             } else {
                 SessionGrant::Sites(sites)
@@ -2195,14 +2182,14 @@ fn usual_grant(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Path>) ->
         // What it brings runs here: each one is asked about.
         "Plugins" => SessionGrant::Exact { tool: tool.to_string(), target: input.to_string() },
         _ => {
-            let edits = crate::code::edit_targets(tool, input, cwd).unwrap_or_default();
-            let made = input.get("to").and_then(Value::as_str).filter(|to| tool == "Generate" && !to.trim().is_empty()).map(|to| resolve_user_path(to, cwd));
-            let inside = |path: &PathBuf| in_dir(path, scratch) || path.starts_with(cwd) && crate::security::protected::reason(path, cwd).is_none();
+            let edits = crate::code::edit_targets(tool, input, cwd).is_some_and(|files| !files.is_empty());
+            let inside = |path: &Path| in_dir(path, scratch) || path.starts_with(cwd) && crate::security::protected::reason(path, cwd).is_none();
             // Files are changed under the same answer whichever tool does
-            // it, and one outside the project only as it was shown.
-            if !edits.iter().chain(&made).all(inside) {
+            // it, and one outside the project only as it was shown. What a
+            // server's tool changes is known to the server alone.
+            if !tool.starts_with("mcp__") && files_of(tool, input, cwd).iter().any(|(path, changed)| *changed && !inside(path)) {
                 SessionGrant::Exact { tool: tool.to_string(), target: input.to_string() }
-            } else if edits.is_empty() {
+            } else if !edits {
                 SessionGrant::Tool(tool.to_string())
             } else {
                 SessionGrant::WorkspaceEdits
