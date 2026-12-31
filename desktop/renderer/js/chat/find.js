@@ -238,10 +238,10 @@ function shutSteps(view) {
   const body = view.el.querySelector('.reply-body');
   segments(view.msg.blocks, thoughts()).forEach((part, i) => {
     const work = body && body.children[i];
-    const line = part.type === 'work' && work && work.querySelector(':scope > .work-line');
+    const line = part.type === 'work' && work && work.querySelector(':scope > .work-head > .work-line');
     if (!line) return;
     const open = line.getAttribute('aria-expanded') === 'true';
-    const steps = open ? work.querySelectorAll(':scope > .work-body > .work-steps > .work-step > .work-step-main') : [];
+    const steps = open ? work.querySelectorAll(':scope > .work-body > .work-steps > .work-step > .work-step-head > .work-step-main') : [];
     if (open && !steps.length) return; // a single step, and it is open
     part.blocks.forEach((block, n) => {
       const head = open ? steps[n] : line;

@@ -57,12 +57,36 @@ turn used; one that was stopped is no error. And:
 | `{"type":"reading","read":12000,"of":15600}` | The model has said nothing yet to what it was sent. `read` of `of` tokens are read; both null where the server does not tell. Comes once with null as a turn's first request goes out, then as often as the server tells, also between the steps. Over with the first word, thought or call; `read` equal to `of` means that it is read and the model thinks. |
 | `{"type":"looking","id":"look_…","why":"request\|part\|version\|error","what":"…","lines":["…"],"over":false}` | Meccha looks something up by itself, beside the work: what for (`what`), and the last five things it searched for or opened, the newest last. Comes again with the same `id` whenever a line is new; `over` with the last. What a `LookUp` of the agent is at comes as `progress`. |
 | `{"type":"agent","id":"…","parent_id":"…","kind":"start\|activity\|end", …}` | Helpers: type, description, model, what it does now, tokens, summary, duration. |
-| `{"type":"helper","agent_id":"…","whole":{…}}` | The answer to a `watch`: what is known of that helper (`prompt`, `status` and what `agents` has) and `messages`, all that was said, as `sessions show --json --whole` gives them, without pictures. While it works also `writing`, the blocks of the reply it is writing. `whole` null and an `error` when there is no such helper. |
+| `{"type":"helper","agent_id":"…","whole":{…}}` | The answer to a `watch`: what is known of that helper (`prompt`, `status` and what `agents` has) and `messages`, all that was said, as `sessions show --json --whole` gives them. While it works also `writing`, the blocks of the reply it is writing. `whole` null and an `error` when there is no such helper. |
 | `{"type":"helper","agent_id":"…","event":{…}}` | What comes after that, each thing once: the same `stream_event`, `assistant`, `user`, `system` and `progress` lines the session has for itself. A `user` one has `said` in its `message` as `messages` do: the words of whoever spoke to it, empty when nobody did, and `steer`. How it ends is in its `agent` line. |
 | `{"type":"job","task_id":"…","text":"…","from":0,"to":920,"size":920,"status":"running"}` | What a watched background command printed: first the end of what is there, then every whole line that comes, `from` where the one before ended. The last has another `status`. `error` when there is no such command. |
-| `{"type":"view","source":"computer\|browser","tool_use_id":"…","path":"…","width":0,"height":0,"pointer":[x,y],"click":{"x":0,"y":0},"what":"Click “Save”","app":"Mail","window":7,"wait":null}` | What Meccha sees of the screen or page, as a picture file of the session, with where it acts, in pixels of the picture. An act without a new picture has `path` null. `click` is there when it pressed a button at `pointer`. `app` and `window` are where it works; `window` is only handed back, in `show_window`. `wait` while it waits for the person: `pause`, until they pause, or `window`, until they have left this window. What is not known is null. |
+| `{"type":"view","source":"computer\|browser\|step","tool_use_id":"…","agent_id":null,"in_call":null,"path":"…","width":0,"height":0,"pointer":[x,y],"click":{"x":0,"y":0},"what":"Click “Save”","app":"Mail","window":7,"wait":null}` | What Meccha sees of the screen or page, as a picture file of the session, with where it acts, in pixels of the picture. An act without a new picture has `path` null. `click` is there when it pressed a button at `pointer`. `app` and `window` are where it works; `window` is only handed back, in `show_window`. `wait` while it waits for the person: `pause`, until they pause, or `window`, until they have left this window. What is not known is null. `source` is `step` for the picture any other step brought (a file it read, one it made, one of a connector); it comes after the step's result as often as before it. For a helper, `agent_id` is the helper and `in_call` the step of the session itself that it all comes from. |
+| `{"type":"web","id":"web_…","kind":"search\|page","state":"…","tool_use_id":"…","agent_id":null,"in_call":null, …}` | A search or a page that is read, as it goes on, see below. |
 | `{"type":"dictation","id":"d1","event":{…}}` | What is heard, see below. |
 | `{"type":"draft","text":"…"}` | Put this in the message box (a rewound prompt). |
+
+### `web`
+
+Every search and every page Meccha reads by itself has an `id`, and a line for
+each thing that happens to it. Several go on at once. `tool_use_id` is the step
+it belongs to (a `LookUp` has many), null where Meccha looks something up on its
+own; `agent_id` and `in_call` are as in `view`. Nothing in Meccha waits for
+these lines. Titles, results and pages are the web's words: show them as text,
+never run or load anything they name.
+
+| `kind` | `state` | With |
+| --- | --- | --- |
+| `search` | `asked` | `query` as it is asked |
+| `search` | `found` | `place` that answered and its `results` that are new, `[{"title","url","text"}]` |
+| `search` | `picture` | `path`, `width`, `height`, `place`: the search page as Meccha's own browser has it open. Comes only where a page is really open, also after `done` |
+| `search` | `done` | `results` as the model gets them, in their order; null when they are those of an earlier search |
+| `page` | `opening` | `url`, and in `wanted` what is looked for in it, or `""` |
+| `page` | `read` | `title`, `at` (the address it was in the end) and `page`: a file of the session, `{"url","title","parts":[{"text","taken"}]}`, all the text that was got from the page, with `taken` true for the parts the model was given. It is text and no picture of the page |
+| `page` | `done` | |
+| both | `failed` | `note`: why, in a line |
+
+`query`, `url` and `wanted` are in every line of their `id`. A step that is
+stopped says nothing more: what is still open then is over with its result.
 
 ### `context` in `state`
 

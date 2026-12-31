@@ -1,0 +1,440 @@
+/* The web as Meccha goes through it: what is in front, and the way so far. */
+
+.web {
+  padding: 2px 10px 0;
+}
+
+.web-card {
+  display: flex;
+  flex-direction: column;
+  height: 292px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--raised);
+  overflow: hidden;
+}
+
+.web-bar {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: var(--s2);
+  min-height: 38px;
+  padding: 0 6px 0 11px;
+  background: var(--sunken);
+  font-size: var(--fs-small);
+}
+
+.web-bar > .web-words {
+  flex: 1;
+  color: var(--text);
+  font-weight: 500;
+}
+
+.web-bar .pic {
+  margin: 0;
+}
+
+.web-sign {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+  color: var(--text-3);
+}
+
+.web-words {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.web-path {
+  color: var(--text-3);
+  font-weight: 400;
+}
+
+.web-state {
+  flex: none;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.live > .web-state {
+  color: var(--accent);
+}
+
+.web-card.live > .web-bar > .web-state {
+  color: var(--accent);
+}
+
+.web-state.bad {
+  color: var(--danger);
+}
+
+.web-letter {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  background: var(--selected);
+  color: var(--text-2);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+/* Something goes on: a light that runs along the edge. */
+.web-line {
+  position: relative;
+  flex: none;
+  height: 1px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.web-card.live > .web-line::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  animation: web-line 1.5s linear infinite;
+}
+
+@keyframes web-line {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
+
+.web-body {
+  flex: 1;
+  min-height: 0;
+  padding: 10px 12px 12px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  font-size: var(--fs-small);
+  line-height: 1.5;
+}
+
+.web-body:focus-visible {
+  outline-offset: -3px;
+}
+
+.web .web-body {
+  cursor: zoom-in;
+}
+
+.web .web-body :is(p, li, h3, h4, h5, h6, pre) {
+  cursor: text;
+}
+
+.web-foot {
+  display: flex;
+  flex: none;
+  gap: var(--s2);
+  padding: 5px 12px 6px;
+  border-top: 1px solid var(--line);
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.web-foot:empty {
+  display: none;
+}
+
+.web-foot > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.web-gap {
+  flex: 1;
+}
+
+.web-legend {
+  flex: none;
+}
+
+/* ── Results ──────────────────────────────────────────────────────────── */
+
+.web-results,
+.web-trail {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.web-result {
+  display: flex;
+  gap: 9px;
+  animation: web-in var(--t-slow) var(--ease-out);
+}
+
+.web-result + .web-result {
+  margin-top: 12px;
+}
+
+.web-result > .web-letter {
+  margin-top: 2px;
+}
+
+.web-result > div {
+  flex: 1;
+  min-width: 0;
+}
+
+@keyframes web-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+.web-title {
+  display: block;
+  max-width: 100%;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+  text-align: start;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.web-title:hover {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.web-at {
+  display: flex;
+  gap: 1px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.web-at > .web-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.web-read {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 3px;
+  margin-inline-start: 8px;
+  color: var(--accent);
+}
+
+.web-result p {
+  display: -webkit-box;
+  margin: 1px 0 0;
+  color: var(--text-2);
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.web-note {
+  margin: 0;
+  color: var(--text-2);
+}
+
+.web-note:empty {
+  display: none;
+}
+
+/* ── The text of a page ───────────────────────────────────────────────── */
+
+.web-body article {
+  overflow-wrap: anywhere;
+}
+
+.web-body article > * {
+  margin: 0 0 8px;
+}
+
+.web-body article > p {
+  color: var(--text-2);
+  white-space: pre-line;
+}
+
+.web-h {
+  color: var(--text);
+  font-size: var(--fs-small);
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.web-h.big {
+  font-size: var(--fs-ui);
+}
+
+.web-body article > .web-h:not(:first-child) {
+  margin-top: 14px;
+}
+
+.web-body article > .web-point {
+  position: relative;
+  margin-bottom: 4px;
+  padding-inline-start: 20px;
+}
+
+.web-mark {
+  position: absolute;
+  inset-inline-start: 4px;
+  color: var(--text-3);
+}
+
+.web-body article > pre {
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  background: var(--sunken);
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+}
+
+.web-body mark,
+.web-legend mark {
+  border-radius: 2px;
+  background: var(--accent-soft);
+  color: var(--text);
+  box-decoration-break: clone;
+}
+
+.web-legend mark {
+  padding: 0 3px;
+}
+
+/* ── The way so far ───────────────────────────────────────────────────── */
+
+.web-trail {
+  margin-top: 6px;
+}
+
+.web-step {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  width: 100%;
+  height: 28px;
+  padding: 0 8px 0 11px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  text-align: start;
+}
+
+.web-step:hover {
+  background: var(--hover);
+}
+
+.web-step[aria-current] {
+  background: var(--selected);
+  color: var(--text);
+}
+
+.web .act-more {
+  margin-left: 26px;
+}
+
+/* ── Large, several side by side ──────────────────────────────────────── */
+
+.web-large > .dialog-body {
+  flex-direction: row;
+  gap: var(--s4);
+  padding: calc(var(--topbar) + 4px) var(--s4) var(--s4);
+}
+
+.web-side {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  width: 280px;
+  min-height: 0;
+}
+
+.web-side-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: none;
+  padding-left: 11px;
+}
+
+.web-side-head > h2 {
+  margin: 0;
+  font-size: var(--fs-title);
+  font-weight: 600;
+}
+
+.web-side > div:last-child {
+  min-height: 0;
+  overflow: auto;
+}
+
+.web-cards {
+  display: grid;
+  flex: 1;
+  grid-auto-rows: minmax(0, 1fr);
+  grid-template-columns: repeat(var(--across, 1), minmax(0, 1fr));
+  gap: var(--s3);
+  min-width: 0;
+  min-height: 0;
+}
+
+.web-large .web-card {
+  height: auto;
+  min-width: 0;
+  min-height: 0;
+  box-shadow: var(--shadow-2);
+}
+
+.web-large .web-body {
+  padding: 16px 20px 20px;
+  font-size: var(--fs-ui);
+}
+
+.web-large .web-body > * {
+  max-width: 720px;
+  margin-inline: auto;
+}
+
+.web-large .web-h {
+  font-size: var(--fs-body);
+}
+
+.web-large .web-h.big {
+  font-size: var(--fs-title);
+}
+
+@media (max-width: 760px) {
+  .web-large > .dialog-body {
+    flex-direction: column-reverse;
+  }
+
+  .web-side {
+    width: auto;
+    max-height: 34%;
+  }
+}

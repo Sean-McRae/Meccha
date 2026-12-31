@@ -32,10 +32,10 @@ async function show({ id, cwd }) {
   return { ok: true, whole, session: withoutPictures(res.data) };
 }
 
-/** The window does not show the pictures of a saved session, and they are most of its size. */
+/** A picture of a saved session is a file the window can show. One that is only in the text of the session is most of its size, and stays here. */
 function withoutPictures(session) {
   for (const message of (session && session.messages) || []) {
-    if (message && Array.isArray(message.content)) message.content = message.content.filter((c) => !c || c.type !== 'image');
+    if (message && Array.isArray(message.content)) message.content = message.content.filter((c) => !c || c.type !== 'image' || typeof c.path === 'string').map((c) => (c && c.type === 'image' ? { type: 'image', path: c.path, width: c.width, height: c.height } : c));
   }
   return session;
 }

@@ -77,6 +77,7 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 | `live` | chatId | `chat.live` changed (at most 5 times a second per chat) |
 | `progress` | chatId | a running step said how far it is (`tool.tail`) |
 | `view` | `{ chatId, msg, toolId, view }` | Meccha looked at the screen or a page; the picture is also in `tool.views` |
+| `web` | `{ chatId, msg, toolId }` | A search or a page went on; it is in `tool.web`, or in `msg.web` where no step asked for it |
 | `draft` | `{ chatId, text }` | put this in that chat's message box (a rewound prompt) |
 | `workspace` | path | another folder is current |
 | `aloud` | `aloud` (js/aloud.js) | reading aloud began, went on to a sentence, paused or ended |
@@ -302,6 +303,9 @@ something that can happen in normal use.
 | `saveText({ text, name })` | asks where → `{ ok, path }`, `{ ok: false, cancelled: true }` |
 | `searchFiles({ cwd, query, limit })` | `{ ok, files: [{ rel, path, kind }] }`, best first, ignored files left out |
 | `thumbnail({ path, size })` | `{ ok, dataUrl }` for pictures |
+| `picture({ path })` | `{ ok, type, bytes }`: a picture as it is; the page makes the small copies |
+| `copyPicture({ path })` | `{ ok }`: the picture is in the clipboard |
+| `webPage({ path })` | `{ ok, page: { parts: [{ text, taken }] } }`: the text of a page Meccha read, only from the files the program writes for it |
 | `openFile({ path })` | opens in the usual program; programs and scripts are shown in their folder, never run |
 | `gitInfo({ cwd })` | `{ ok, repo, branch, changed }` |
 | `providerGet()` | `{ ok, configured, protocol, baseUrl, model, smallModel, auth, hasKey, keyEnv, configPath }`; never the key itself |

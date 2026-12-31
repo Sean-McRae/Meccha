@@ -7,6 +7,7 @@ import { emit, on } from '../bus.js';
 import { describeTool } from './describe.js';
 import { explainFailure } from './failures.js';
 import { afterAnswer, checkWords } from './working.js';
+import { webWith } from './web.js';
 import { megabytes } from '../composer/words.js';
 
 export { ruleFor, rulesFor } from './rules.js';
@@ -679,19 +680,34 @@ const LIVE_LINES = {
   /** What a background command prints that somebody looks at. */
   job: (chat, { type, ...said }) => emit('job', { chat, ...said }),
   view(chat, event) {
-    const tool = toolOf(chat, event.tool_use_id);
+    // What a helper sees stands at the step that sent the helper out.
+    const own = toolOf(chat, event.tool_use_id);
+    const tool = own || toolOf(chat, event.in_call);
+    const agent = !own && event.agent_id ? chat.live.agents.find((a) => a.id === event.agent_id) : null;
     // A line may say only what is new: the picture and the window are then those of before.
-    const before = ((tool && tool.views) || []).findLast((v) => v.source === event.source) || {};
+    const before = ((tool && tool.views) || []).findLast((v) => v.source === event.source && (v.agentId || null) === (own ? null : event.agent_id || null)) || {};
     const picture = event.path ? event : before;
     const view = {
       source: event.source, path: picture.path || null, width: picture.width, height: picture.height,
       pointer: Array.isArray(event.pointer) ? event.pointer : null, click: !!event.click, what: event.what || '',
       app: event.app ?? before.app ?? '', window: event.window ?? before.window ?? null,
       wait: ['pause', 'window'].includes(event.wait) ? event.wait : '', at: Date.now(),
+      ...(!own && event.agent_id ? { agentId: event.agent_id, helper: (agent && agent.description) || 'A helper' } : {}),
     };
     if (tool) tool.views = [...(tool.views || []), view];
     const msg = chat.messages.findLast((m) => m.role === 'assistant') || null;
     emit('view', { chatId: chat.id, msg, toolId: tool ? tool.id : null, view });
+  },
+  web(chat, event) {
+    const own = toolOf(chat, event.tool_use_id);
+    const tool = own || toolOf(chat, event.in_call);
+    const msg = chat.messages.findLast((m) => m.role === 'assistant') || null;
+    // What Meccha looks up beside its steps belongs to the reply.
+    const holder = tool || msg;
+    if (!holder || !event.id) return;
+    const agent = !own && event.agent_id ? chat.live.agents.find((a) => a.id === event.agent_id) : null;
+    holder.web = webWith(holder.web || [], event, !own && event.agent_id ? { agentId: event.agent_id, helper: (agent && agent.description) || 'A helper' } : {});
+    emit('web', { chatId: chat.id, msg, toolId: tool ? tool.id : null });
   },
   draft(chat, event) {
     const text = String(event.text || '');

@@ -127,8 +127,8 @@ function hears(here, event) {
   const { chat } = here;
   if (['progress', 'view', 'web'].includes(event.type)) {
     if (!lastReply(chat)) return;
-    // It is its own step here, and not the one that started the helper.
-    const { in_call: _, ...own } = event;
+    // Here it is its own step, not one of a helper for somebody else's.
+    const { in_call: _, agent_id: __, ...own } = event;
     engine.hear(chat, own);
   } else if (event.type === 'system' && event.subtype === 'init') return;
   else if (['stream_event', 'assistant', 'user', 'system'].includes(event.type)) {

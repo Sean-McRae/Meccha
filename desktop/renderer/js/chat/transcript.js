@@ -22,6 +22,7 @@ import { foxDoes, workLine } from './working.js';
 import { aloudButton } from '../aloud.js';
 import { isEcho } from './describe.js';
 import { workGroup, describeStep, formatDuration, isStepOpen, plural } from './tools.js';
+import { chatPictures } from './pictures.js';
 import { commandText, commandView } from './command.js';
 
 let scroller;
@@ -262,10 +263,11 @@ function summaryPart({ block }) {
   };
 }
 
-function workPart(first, root, fox) {
+function workPart(first, chat, fox) {
   const group = workGroup({
-    root,
+    root: chat.workspace,
     fox,
+    pictures: () => chatPictures(chat),
     open: openGroups.has(first),
     onToggle: (open) => (open ? openGroups.add(first) : openGroups.delete(first)),
   });
@@ -341,7 +343,7 @@ function replyView(msg, chat) {
         const last = i === list.length - 1;
         if (parts[i] && (parts[i].type !== part.type || (['said', 'summary', 'thought'].includes(part.type) && parts[i].block !== part.block))) for (const old of parts.splice(i)) old.el.remove();
         if (!parts[i]) {
-          parts[i] = part.type === 'text' ? textPart(live) : part.type === 'said' ? saidPart(part) : part.type === 'summary' ? summaryPart(part) : part.type === 'thought' ? thoughtPart(part) : workPart(part.blocks[0], chat.workspace, fox);
+          parts[i] = part.type === 'text' ? textPart(live) : part.type === 'said' ? saidPart(part) : part.type === 'summary' ? summaryPart(part) : part.type === 'thought' ? thoughtPart(part) : workPart(part.blocks[0], chat, fox);
           body.append(parts[i].el);
         }
         if (part.type === 'text') more = parts[i].update(part, { live: live && last && !!part.block.live, flush: !last, dt }) || more;

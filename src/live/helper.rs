@@ -115,7 +115,7 @@ fn line(id: &str, event: &AgentEvent, answered: &mut Answered) -> Option<Value> 
     Some(line)
 }
 
-/// Pictures are most of a session's size, and a window shows its own.
+/// Pictures are most of a session's size, and `view` shows them.
 fn without_pictures(message: &mut Value) {
     if let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) {
         content.retain(|block| block["type"] != "image");
@@ -204,11 +204,7 @@ pub(crate) fn session(record: &SubagentRecord) -> (Value, Vec<u64>) {
             facts.remove("thinking");
             let messages: Vec<Value> = said
                 .iter()
-                .map(|one| {
-                    let mut message = one.to_json();
-                    without_pictures(&mut message);
-                    message
-                })
+                .map(|one| one.to_json_in(Path::new(&record.session_dir)))
                 .collect();
             facts.insert("messages".into(), json!(messages));
         }

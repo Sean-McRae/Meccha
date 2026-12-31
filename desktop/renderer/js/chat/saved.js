@@ -24,6 +24,9 @@ function messagesOfHelper({ entries, prompt, report }) {
   ];
 }
 
+const SOURCE = { Computer: 'computer', Browser: 'browser' };
+const viewOf = ({ path, width, height }, tool, at) => ({ source: SOURCE[tool.name] || 'step', path, width: width || 0, height: height || 0, pointer: null, click: false, what: SOURCE[tool.name] ? String((tool.input || {}).action || '').replace(/_/g, ' ') : '', app: '', window: null, wait: '', at: at || 0 });
+
 /** The person's words in a message of the program; '' when they are not in it. */
 function wordsOf(raw, content) {
   if (typeof raw.said === 'string') return raw.said.trim();
@@ -64,8 +67,12 @@ export function messagesFromCli(detail, { runs = false } = {}) {
     }
     const content = Array.isArray(raw.content) ? raw.content : typeof raw.content === 'string' ? [{ type: 'text', text: raw.content }] : [];
     if (raw.role === 'user') {
-      for (const r of content.filter((c) => c && c.type === 'tool_result')) {
+      let brought = null; // the step whose result came last: a picture after it is of that step
+      for (const r of content) {
+        if (r && r.type === 'image' && r.path && brought) brought.views = [...(brought.views || []), viewOf(r, brought, at)];
+        if (!r || r.type !== 'tool_result') continue;
         const tool = tools.get(r.tool_use_id);
+        brought = tool || null;
         if (!tool) continue;
         tool.result = resultText(r.content);
         tool.status = r.is_error ? (NOT_FINISHED.test(tool.result) ? 'stopped' : 'error') : 'ok';
