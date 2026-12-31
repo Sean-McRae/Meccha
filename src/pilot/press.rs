@@ -442,6 +442,23 @@ fn typed(c: &Call) -> Typed {
     out
 }
 
+/// An order for what moves presses the keys it names, and what begins it; no
+/// click of it reaches a control ([`super::order`]).
+fn keys_of(call: Call) -> Call {
+    if call.action != "play" || !super::order::is(&call.params) {
+        return call;
+    }
+    let words = |v: &Value| match v {
+        Value::Array(all) => all.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "),
+        v => v.as_str().filter(|s| !s.trim_start().starts_with(['[', '{'])).unwrap_or("").to_string(),
+    };
+    let keys: Vec<String> = ["keys", "start"].iter().filter_map(|k| call.params.get(*k)).map(words).filter(|k| !k.is_empty()).collect();
+    let presses = call.params.contains_key("code") && !keys.is_empty();
+    let mut params: serde_json::Map<String, Value> = [("keys".to_string(), json!(keys.join(" ")))].into_iter().collect();
+    params.extend(call.params.get("does").map(|d| ("does".to_string(), d.clone())));
+    Call { action: if presses { "send_keys" } else { "state" }.into(), params, timeout: call.timeout }
+}
+
 /// The steps of a call, each with the number of the one it stands in.
 fn numbered(call: &Call) -> Vec<(Option<usize>, Call)> {
     let steps = call.params.get("steps").and_then(Value::as_array).filter(|_| matches!(call.action.as_str(), "batch" | "play"));
@@ -468,6 +485,7 @@ pub async fn judge(known: &Known, eye: Option<&Eye>, call: &Call, here: Option<S
     let mut focus = Focus::AsItIs;
     let mut wrote: Vec<(String, String)> = Vec::new();
     for (step, c) in numbered(call) {
+        let c = keys_of(c);
         let kind = does(&c.action);
         if kind == Some(Does::Looks) {
             continue;

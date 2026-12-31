@@ -705,6 +705,18 @@ pub fn told_elsewhere(facts: &[crate::evidence::Belief], session: &str) -> impl 
     move |entry: &Entry| facts.contains(&entry.id) || entry.also.iter().any(|name| name.starts_with(&own))
 }
 
+/// It found something out: one dead end is worth more than three questions.
+fn knows(brain: &Brain) -> bool {
+    brain.live().count() > 2 || brain.live().any(|i| matches!(brain.entries[i].state.as_str(), "holds" | "refuted"))
+}
+
+/// The brains of earlier work in this folder: a chat elsewhere is about
+/// something else.
+pub fn of_here(ctx: &ToolContext) -> Vec<Arc<Brain>> {
+    let here = ctx.cwd.display().to_string();
+    super::all(&super::root(&ctx.config_dir)).into_iter().filter(|b| b.about.into.is_empty() && b.about.folders.contains(&here) && knows(b)).collect()
+}
+
 /// The open brain and the names of others, for the live state. Empty when
 /// there is nothing to say.
 pub fn state_lines(ctx: &ToolContext, aside: &HashSet<String>) -> String {
@@ -716,15 +728,12 @@ pub fn state_lines(ctx: &ToolContext, aside: &HashSet<String>) -> String {
     if blind {
         return String::new();
     }
-    let root = super::root(&ctx.config_dir);
     let Some(brain) = facts::seen(ctx) else {
         if live && ctx.depth == 0 {
             let links = if super::flat() { "" } else { ", and how they hang together" };
             return format!("The brain of this mission begins with its first entry: ideas, experiments, results, what failed{links} (Memory action=brain). It outlives this conversation.");
         }
-        // Only those of this folder: a chat elsewhere is about something else.
-        let here = ctx.cwd.display().to_string();
-        let of_here: Vec<String> = super::all(&root).iter().filter(|b| b.about.into.is_empty() && b.about.folders.contains(&here) && b.live().count() > 2).take(3).map(|b| format!("“{}”", b.about.name)).collect();
+        let of_here: Vec<String> = of_here(ctx).iter().take(3).map(|b| format!("“{}”", b.about.name)).collect();
         return if of_here.is_empty() { String::new() } else { format!("Brains of earlier work here, to open by name when this goes on from it (Memory action=brain): {}", of_here.join(", ")) };
     };
     let skip = told_elsewhere(&facts, &ctx.session_id);

@@ -4,7 +4,7 @@
 // access, and the mode that was chosen stays as it is and counts again after it.
 // Whether it is on is what the session says (`state.autonomy`), never what was
 // wished.
-import { state, currentChat, chatAutonomy, setChatAutonomy, autonomyFull, autonomyEverywhere, setAutonomyEverywhere, settingsOf, holdsBack, modeInfo, prefs, setPref } from './state.js';
+import { state, currentChat, chatAutonomy, setChatAutonomy, autonomyFull, autonomyEverywhere, setAutonomyEverywhere, holdsBack, modeInfo, prefs, setPref } from './state.js';
 import { emit, on } from './bus.js';
 import { pushAutonomy } from './chat/engine.js';
 import { SEEN_MS, askLine, openAsks } from './composer/ask-rules.js';
@@ -83,11 +83,10 @@ export function stillAsks() {
 }
 
 // What becomes of an open ask when it is switched on, as the program says it in
-// `ask.autonomy`. `waits`, or nothing from an older program: it stays open.
-// `held`: asked in a mode that holds everything back, and that is over now.
+// `ask.autonomy`, and says again when a mode changes it. `waits`, or nothing from
+// an older program: it stays open.
 const BECOMES = {
   runs: ['play', (where, line) => `The open question${where} goes ahead too: ${line}`],
-  held: ['play', (where, line) => `The open question${where} may go ahead too: ${line}`],
   left: ['shield', (where, line) => `The open question${where} is not done, one of your rules or a safety check holds it: ${line}`],
   decided: ['circle-help', (where, line) => `Meccha answers its open question${where} itself: ${line}`],
 };
@@ -96,8 +95,8 @@ const NAMED = 3;
 /** What is settled with the switch: [{ icon, text }], what goes ahead first. */
 export function settledWith({ every = false, chat = currentChat() } = {}) {
   const chats = every ? Object.values(state.chats).filter((c) => c === chat || !chatAutonomy(c)) : [chat];
-  const all = chats.filter((c) => c && c.asks && c.asks.length && !holdsBack(settingsOf(c).mode)).flatMap((c) =>
-    openAsks(c.asks).filter((ask) => !ask.answering).map((ask) => ({ ask, becomes: ask.autonomy === 'waits' && ask.held ? 'held' : ask.autonomy, where: c === chat ? '' : ` in “${c.title}”` })));
+  const all = chats.filter((c) => c && c.asks && c.asks.length).flatMap((c) =>
+    openAsks(c.asks).filter((ask) => !ask.answering).map((ask) => ({ ask, becomes: ask.autonomy, where: c === chat ? '' : ` in “${c.title}”` })));
   return Object.entries(BECOMES).flatMap(([name, [sign, words]]) => all.filter((one) => one.becomes === name).map(({ ask, where }) => ({ icon: sign, text: words(where, askLine(ask)) })));
 }
 
@@ -120,7 +119,7 @@ export function agreeToAutonomy({ every = false, chat = currentChat() } = {}) {
     open.replaceChildren(...lines.slice(0, NAMED).map((l) => h('li', icon(l.icon, 16), h('span.selectable', { dir: 'auto' }, l.text))), ...(more > 0 ? [h('li', icon('ellipsis', 16), h('span', `And ${more} more.`))] : []));
   };
   draw();
-  const offs = ['ask', 'live', 'mode', 'autonomy'].map((name) => on(name, draw));
+  const offs = ['ask', 'autonomy'].map((name) => on(name, draw));
   return new Promise((resolve) => {
     const el = openDialog({
       title: 'Turn on full autonomy?',

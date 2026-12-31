@@ -50,6 +50,8 @@ pub enum AgentEvent {
         model: String,
         stop_reason: String,
         usage: Usage,
+        /// In the main conversation: where the time of this step went.
+        step: Option<String>,
     },
     AssistantMessage(Message),
     UserMessage(Message),
@@ -1862,6 +1864,7 @@ impl Agent {
     pub fn abort_interrupted_turn(&mut self) {
         self.event_tx = None;
         crate::tools::computer::let_go(&self.session_id);
+        crate::pilot::order::let_go(&self.session_id);
         crate::tools::listen::stop(&self.session_id);
         // A command cut short still printed something: the model sees it.
         let reason = match crate::tools::shell::take_partial_output() {
@@ -3086,7 +3089,7 @@ impl Agent {
                 // the work: past the away limit it moves to the held queue.
                 let while_there = name != "ExitPlanMode" && self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live());
                 let asker = crate::ui::Asker { call: id, helper: subagent.map(|kind| (kind, self.session_id.as_str())) };
-                let runs = !hook_asked && self.permissions.as_if_free().check(name, &placed) == Decision::Allow && egress_ask.as_ref().is_none_or(|ask| !ask.stays(name, &self.state));
+                let runs = !hook_asked && self.permissions.runs_if_free(name, &placed) && egress_ask.as_ref().is_none_or(|ask| !ask.stays(name, &self.state));
                 let choice = self.prompter.permission(crate::ui::PermissionAsk { asker, tool: name, input: &shown, reason: &told, while_there, judge: Some((self.permissions.as_ref(), runs)) }).await;
                 event_tx(tx, AgentEvent::PromptActive(false));
                 // They switched on full autonomy meanwhile, which is no yes to
@@ -4526,6 +4529,7 @@ impl Agent {
         crate::pace::mark("snapshot");
         if self.depth == 0 {
             crate::judge::Held::next_request(&mut self.state.held.lock().unwrap());
+            crate::abilities::meet(&self.runtime).await;
         }
         let mut method_used = None;
         let mut early: Option<Early> = None;
@@ -5314,6 +5318,7 @@ impl Agent {
                     model: response.model.clone(),
                     stop_reason: response.stop_reason.clone(),
                     usage: response.usage.clone(),
+                    step: if main { self.runtime.provider.models.last_step() } else { None },
                 },
             );
             self.emit_tx(tx, AgentEvent::AssistantMessage(assistant_message));
@@ -5388,8 +5393,9 @@ impl Agent {
                     continue;
                 }
                 if std::mem::take(&mut came_between) && !response.cut_off() {
-                    // What they were told belongs to the way there.
-                    heard = told_them(so_far);
+                    // What they were told belongs to the way there. Where only
+                    // a check is left, it is an answer beside the first.
+                    heard = if checking { crate::last_word::Said::answer(so_far) } else { told_them(so_far) };
                     said.clear();
                     self.push_harness_message(tx, format!("{GO_ON_OPEN}\nThe person has your answer to what they wrote in between. The work it came into was not finished at that moment: go on with it now, from the next step. If it is finished, or they ended or replaced it, reply with only OK.\n</work_goes_on>"));
                     continue;
@@ -6847,11 +6853,31 @@ struct SubagentMeta {
     duration_ms: u64,
     #[serde(default)]
     tool_calls: usize,
+    #[serde(default)]
+    started_at: String,
 }
 
 /// Records of the subagents a saved session ran, read back from their
 /// `meta.json` (subagent records otherwise live only in memory).
 pub fn saved_subagent_records(session_dir: &Path) -> Vec<SubagentRecord> {
+    saved_records(session_dir, "")
+}
+
+/// The same with the helpers that those had, the oldest first; `parent` is
+/// the session's id.
+pub fn saved_helpers(session_dir: &Path, parent: &str) -> Vec<SubagentRecord> {
+    let mut all = saved_records(session_dir, parent);
+    let mut next = 0;
+    while next < all.len() {
+        let theirs = saved_records(Path::new(&all[next].session_dir), &all[next].id);
+        all.extend(theirs);
+        next += 1;
+    }
+    all.sort_by(|a, b| a.started_at.cmp(&b.started_at));
+    all
+}
+
+fn saved_records(session_dir: &Path, parent: &str) -> Vec<SubagentRecord> {
     let Ok(entries) = std::fs::read_dir(session_dir.join("subagents")) else { return Vec::new() };
     entries
         .flatten()
@@ -6863,9 +6889,9 @@ pub fn saved_subagent_records(session_dir: &Path) -> Vec<SubagentRecord> {
                 agent_type: meta.agent_type,
                 description: meta.description,
                 model: meta.model,
-                parent_id: String::new(),
+                parent_id: parent.to_string(),
                 status: if meta.status.is_empty() { "done".to_string() } else { meta.status },
-                started_at: String::new(),
+                started_at: meta.started_at,
                 duration_ms: meta.duration_ms,
                 turns: 0,
                 tool_calls: meta.tool_calls,
@@ -6915,6 +6941,11 @@ fn save_subagent_state(
     if let Ok(text) = serde_json::to_string_pretty(messages) {
         let _ = std::fs::write(dir.join("messages.json"), text);
     }
+    save_subagent_meta(dir, meta);
+}
+
+fn save_subagent_meta(dir: &Path, meta: &SubagentMeta) {
+    let _ = std::fs::create_dir_all(dir);
     if let Ok(text) = serde_json::to_string_pretty(meta) {
         let _ = std::fs::write(dir.join("meta.json"), text);
     }
@@ -7603,6 +7634,21 @@ async fn run_subagent_inner(
     }
 
     let started_at = chrono::Utc::now().to_rfc3339();
+    // Known from now on, also when the process ends before it does: then it
+    // was stopped.
+    save_subagent_meta(
+        &child_session_dir,
+        &SubagentMeta {
+            id: child_session_id.clone(),
+            agent_type: agent_type.clone(),
+            description: description.clone(),
+            model: model.clone(),
+            status: "stopped".to_string(),
+            duration_ms: 0,
+            tool_calls: 0,
+            started_at: started_at.clone(),
+        },
+    );
     if ctx.state.has_subagent(&child_session_id) {
         ctx.state
             .prepare_subagent_resume(&child_session_id, &agent_type, &description, &model);
@@ -7615,7 +7661,7 @@ async fn run_subagent_inner(
             model: model.clone(),
             parent_id: ctx.session_id.clone(),
             status: "running".to_string(),
-            started_at,
+            started_at: started_at.clone(),
             duration_ms: 0,
             turns: 0,
             tool_calls: 0,
@@ -7703,6 +7749,9 @@ async fn run_subagent_inner(
         while let Some(event) = child_rx.recv().await {
             if let Some(screen) = &screen_forward {
                 screen.lock().unwrap_or_else(|p| p.into_inner()).feed(event.clone());
+            }
+            if crate::live::on() {
+                crate::live::helper::passes(&child_id_forward, &event);
             }
             let streamed = match &event {
                 AgentEvent::TextDelta(text) | AgentEvent::ThinkingDelta(text) => Some(text.chars().count()),
@@ -7937,6 +7986,7 @@ async fn run_subagent_inner(
         status: status.to_string(),
         duration_ms: turn.duration_ms,
         tool_calls,
+        started_at,
     };
     save_subagent_state(&child_session_dir, &meta, &child.messages);
     let report_for_record = if turn.result.trim().is_empty() {
@@ -8046,9 +8096,9 @@ fn finish_stopped(
         .unwrap()
         .iter()
         .find(|record| record.id == id)
-        .map(|record| (crate::viewer::lines::record_duration(record), record.tool_calls))
-        .unwrap_or((0, 0));
-    let (duration_ms, tool_calls) = elapsed;
+        .map(|record| (crate::viewer::lines::record_duration(record), record.tool_calls, record.started_at.clone()))
+        .unwrap_or_default();
+    let (duration_ms, tool_calls, started_at) = elapsed;
     if let Some(screen) = screen {
         screen.lock().unwrap_or_else(|p| p.into_inner()).end(crate::render::screen::Ending::Stopped);
     }
@@ -8060,6 +8110,7 @@ fn finish_stopped(
         status: "stopped".to_string(),
         duration_ms,
         tool_calls,
+        started_at,
     };
     save_subagent_state(&child.session_dir, &meta, &child.messages);
     let report = "Stopped by the user before it finished.".to_string();

@@ -27,9 +27,8 @@ impl Said {
     /// A message as `sessions show --json` writes it, with its time; a
     /// summary as `{"type":"summary","text":"…"}`. `said` is always there
     /// where the person could have spoken, empty when Meccha did; `steer`
-    /// when they spoke while a turn ran. A picture is a file in `files`, the
-    /// folder of the session, and `path` names it.
-    pub fn to_json(&self, files: &Path) -> Value {
+    /// when they spoke while a turn ran.
+    pub fn to_json(&self) -> Value {
         let (mut value, at) = match self {
             Said::Message { message, at } => (serde_json::to_value(message).unwrap_or(Value::Null), at),
             Said::Summary { text, at } => (json!({"type": "summary", "text": text}), at),
@@ -39,14 +38,6 @@ impl Said {
             fields.insert("at".into(), json!(at));
         }
         if let Said::Message { message, .. } = self {
-            for (at, block) in message.content.iter().enumerate() {
-                let Block::Image { media_type, data, .. } = block else { continue };
-                // One the model no longer has in front of it is only a name.
-                if let Some(path) = Some(data).filter(|data| !data.is_empty()).and_then(|data| crate::live::view::keep(files, media_type, data)) {
-                    fields["content"][at]["data"] = json!("");
-                    fields["content"][at]["path"] = json!(path);
-                }
-            }
             if message.role == "user" && message.content.iter().any(|block| matches!(block, Block::Text { .. })) {
                 fields.insert("said".into(), json!(message.person_said().unwrap_or_default()));
                 if message.is_steer() {
@@ -56,11 +47,27 @@ impl Said {
         }
         value
     }
+
+    /// The same, with each picture as a file in `files`, the folder of the
+    /// session: `path` names it and `data` is empty.
+    pub fn to_json_in(&self, files: &Path) -> Value {
+        let mut value = self.to_json();
+        let Said::Message { message, .. } = self else { return value };
+        for (at, block) in message.content.iter().enumerate() {
+            let Block::Image { media_type, data, .. } = block else { continue };
+            // One the model no longer has in front of it is only a name.
+            if let Some(path) = Some(data).filter(|data| !data.is_empty()).and_then(|data| crate::live::view::keep(files, media_type, data)) {
+                value["content"][at]["data"] = json!("");
+                value["content"][at]["path"] = json!(path);
+            }
+        }
+        value
+    }
 }
 
 /// By this a message is known again after old output or a picture was cleared
 /// from it: where there are calls or results, by those alone.
-fn mark(message: &Message) -> u64 {
+pub(crate) fn mark(message: &Message) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     message.role.hash(&mut hasher);
@@ -216,6 +223,18 @@ impl Whole {
 
 /// The whole conversation in the log at `path`.
 pub fn whole(path: &Path) -> Result<Vec<Said>> {
+    let (mut whole, mut unfinished) = read(path)?;
+    whole.settle(&mut unfinished, None);
+    Ok(whole.finished(path))
+}
+
+/// The same of one that still goes on: every whole message, and what is not
+/// finished is not called so.
+pub(crate) fn so_far(path: &Path) -> Result<Vec<Said>> {
+    Ok(read(path)?.0.said.into_iter().flatten().collect())
+}
+
+fn read(path: &Path) -> Result<(Whole, Unfinished)> {
     let mut whole = Whole::default();
     let mut unfinished = Unfinished::default();
     for_each_line(path, |_, line| {
@@ -235,8 +254,7 @@ pub fn whole(path: &Path) -> Result<Vec<Said>> {
             loose => unfinished.note(loose),
         }
     })?;
-    whole.settle(&mut unfinished, None);
-    Ok(whole.finished(path))
+    Ok((whole, unfinished))
 }
 
 #[cfg(test)]
@@ -295,7 +313,7 @@ mod tests {
         assert_eq!(read(&log), all);
         // The model goes on with the live history only.
         assert_eq!(super::super::read_message_log(&log).unwrap().len(), 4);
-        let json: Vec<Value> = whole(&log).unwrap().iter().map(|said| said.to_json(dir.path())).collect();
+        let json: Vec<Value> = whole(&log).unwrap().iter().map(|said| said.to_json_in(dir.path())).collect();
         assert_eq!((json[0]["role"].as_str(), json[0]["at"].is_string()), (Some("user"), true));
         assert_eq!((json[0]["said"].as_str(), json[2].get("said")), (Some("build it"), None));
         assert_eq!((json[6]["type"].as_str(), json[6]["text"].as_str()), (Some("summary"), Some("Built it.")));
@@ -307,7 +325,7 @@ mod tests {
         let picture = |data: &str| Block::Image { media_type: "image/png".into(), data: data.into(), source: "a.png".into(), width: 2, height: 1 };
         let result = Block::ToolResult { tool_use_id: "t".into(), content: "Seen.".into(), is_error: false };
         let said = Said::Message { message: Message::user_blocks(vec![result, picture("cGl4ZWxz"), picture("")]), at: None };
-        let json = said.to_json(dir.path());
+        let json = said.to_json_in(dir.path());
         let path = json["content"][1]["path"].as_str().unwrap();
         assert_eq!((std::fs::read(path).unwrap(), json["content"][1]["data"].as_str()), (b"pixels".to_vec(), Some("")));
         assert!(path.ends_with(".png") && json["content"][2].get("path").is_none(), "{json}");

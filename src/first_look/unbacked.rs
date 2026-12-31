@@ -53,6 +53,10 @@ const KNOWN: [f64; 11] = [7.0, 10.0, 12.0, 24.0, 30.0, 52.0, 60.0, 100.0, 365.0,
 const WEB: &[&str] = &["WebSearch", "WebFetch", "Browser", "LookUp", "DepSource"];
 /// How many of the last numbers a new one may have been worked out from.
 const RECENT: usize = 400;
+/// How many of the last columns of numbers, and how many rows of one, a total
+/// may have been added up from.
+const COLUMNS: usize = 60;
+const ROWS: usize = 400;
 /// Longer than this an answer is no quick word any more.
 const SHORT: usize = 1_500;
 
@@ -99,7 +103,23 @@ fn numbers(text: &str) -> Vec<f64> {
         out.extend(whole.match_indices(|c: char| !c.is_ascii_digit()).map(|(at, sign)| value(&whole[at + sign.len()..])));
         out.extend(found.as_str().split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).filter_map(|p| p.parse::<f64>().ok()));
     }
+    // Beside a comma that parts two fields: `02,1051.75`.
+    out.extend(re!(r"\d+\.\d+").find_iter(text).filter_map(|m| m.as_str().parse::<f64>().ok()));
     out.retain(|n| *n >= 0.0 && n.is_finite());
+    out
+}
+
+/// The columns of numbers in a text: three rows or more, one after the
+/// other, with as many numbers in each. A point or a comma may be the sign of
+/// the decimals.
+fn columns(text: &str) -> Vec<Vec<f64>> {
+    let mut out = Vec::new();
+    for number in [re!(r"\d+(?:\.\d+)?"), re!(r"\d+(?:,\d+)?")] {
+        let rows: Vec<Vec<f64>> = text.lines().map(|l| number.find_iter(l).filter_map(|m| m.as_str().replace(',', ".").parse().ok()).collect()).collect();
+        for block in rows.chunk_by(|a, b| a.len() == b.len()).filter(|b| b.len() > 2) {
+            out.extend((0..block[0].len()).map(|at| block.iter().take(ROWS).map(|row| row[at]).collect::<Vec<f64>>()));
+        }
+    }
     out
 }
 
@@ -199,6 +219,7 @@ pub struct Seen {
     /// As bits: for what is not negative their order is that of the numbers.
     numbers: BTreeSet<u64>,
     recent: VecDeque<f64>,
+    columns: VecDeque<Vec<f64>>,
     /// Words and names of the person's files and of what ran here.
     theirs: HashSet<String>,
     their_names: HashSet<String>,
@@ -225,6 +246,8 @@ impl Seen {
                 self.words.extend(word.split(['-', '.']).filter(|p| p.chars().count() > 2).map(str::to_string));
             }
         }
+        self.columns.extend(columns(text));
+        self.columns.drain(..self.columns.len().saturating_sub(COLUMNS));
         for n in numbers(text) {
             if self.numbers.insert(n.to_bits()) {
                 self.recent.push_back(n);
@@ -233,6 +256,19 @@ impl Seen {
                 }
             }
         }
+    }
+
+    /// The total or the average of rows that stand one after the other.
+    fn adds_up(&self, n: f64) -> bool {
+        self.columns.iter().any(|column| {
+            (0..column.len()).any(|from| {
+                let mut sum = 0.0;
+                column[from..].iter().enumerate().any(|(i, x)| {
+                    sum += x;
+                    i > 1 && (cents(sum) == cents(n) || cents(sum / (i + 1) as f64) == cents(n))
+                })
+            })
+        })
     }
 
     fn open(&mut self, text: &str) {
@@ -274,6 +310,9 @@ impl Seen {
 
     /// Worked out from two that were seen, or that stand in the same sentence.
     fn follows(&self, n: f64, beside: &[f64]) -> bool {
+        if self.adds_up(n) {
+            return true;
+        }
         let from: Vec<f64> = self.recent.iter().chain(&KNOWN).chain(beside).copied().filter(|x| *x > 0.0 && *x != n).collect();
         let all: HashSet<i64> = from.iter().map(|x| cents(*x)).collect();
         from.iter().any(|x| [n - x, n + x, x - n, n / x, n * x, if n > 0.0 { x / n } else { 0.0 }].iter().any(|r| *r > 0.0 && cents(*r) > 0 && all.contains(&cents(*r))))
@@ -569,6 +608,12 @@ mod tests {
         seen.message(&result("day,euros\n2026-05-02,412.50\n2026-05-16,951.75\n"));
         let answer = Message::assistant_text("In May you took 1,364.25 euros, 682.13 euros on average; the best day was 16 May with 951.75 euros.");
         assert_eq!(seen.message(&answer), []);
+        // More rows than two, and one of them above a thousand.
+        let mut seen = asked("what did we take in May, by takings.csv");
+        seen.message(&call("Read", json!({"file_path": "takings.csv"})));
+        seen.message(&result("     1\tday,euros\n     2\t2026-05-02,412.50\n     3\t2026-05-09,388.20\n     4\t2026-05-16,1951.75\n     5\t2026-05-23,476.05\n     6\t2026-06-06,501.00\n"));
+        assert_eq!(seen.message(&Message::assistant_text("In May you took 3,228.50 euros, 807.13 euros on average.")), []);
+        assert_eq!(seen.message(&Message::assistant_text("In June last year it was 3,410.70 euros.")).len(), 1);
         for (ask, text) in [
             ("good evening to you", "Good evening! I am well, thank you."),
             ("what is 17 times 23", "17 × 23 = 391."),

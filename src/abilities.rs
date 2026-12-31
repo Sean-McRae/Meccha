@@ -66,6 +66,8 @@ enum Do {
     Stop(String),
 }
 
+/// How long a request waits for a server that was added just before it.
+const A_MOMENT: std::time::Duration = std::time::Duration::from_secs(2);
 /// How a call reaches a tool that is not in an agent's list.
 const THROUGH: &str = r#"ToolSearch {"tool": NAME, "input": {…}}"#;
 
@@ -269,6 +271,17 @@ pub fn look_again(rt: &Arc<Runtime>) {
     if !todo.is_empty() {
         let rt = rt.clone();
         tokio::spawn(async move { carry_out(&rt, todo).await });
+    }
+}
+
+/// The same as a request begins: what the person added since the last one is
+/// mostly meant for it. A server gets a moment to start, then goes on beside.
+pub async fn meet(rt: &Arc<Runtime>) {
+    let todo = rt.abilities.lock().look(rt);
+    if !todo.is_empty() {
+        let rt = rt.clone();
+        let begun = tokio::spawn(async move { carry_out(&rt, todo).await });
+        let _ = tokio::time::timeout(A_MOMENT, begun).await;
     }
 }
 

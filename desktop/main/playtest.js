@@ -23,6 +23,7 @@ const { long } = require('./playtest-long.js');
 const { first } = require('./playtest-first.js');
 const { saved } = require('./playtest-saved.js');
 const { jump } = require('./playtest-jump.js');
+const { memory } = require('./playtest-memory.js');
 const { madeForMac } = require('./made-for-mac.js');
 const chat = require('./chat.js');
 
@@ -114,9 +115,11 @@ function configure(provider) {
 const scripted = (fields = {}) => ({ protocol: 'anthropic', base_url: model.url, model: 'play-large', small_model: 'play-small', auth: 'x-api-key', api_key: 'play-key-0001', ...fields });
 
 async function servers() {
-  if (!realModel && !(await chat.hasLive())) {
+  // The memory part has a memory of its own, as large as it asks for.
+  if (playtestPart === 'memory') process.env.MECCHA_PLAY_MEMORY = '5';
+  if (!realModel && (playtestPart === 'memory' || !(await chat.hasLive()))) {
     standIn = true;
-    chat.useStandIn({ file: process.execPath, args: [path.join(__dirname, '..', 'scripts', 'fake-live.js')], env: { ELECTRON_RUN_AS_NODE: '1' } });
+    chat.useStandIn({ file: process.execPath, args: [path.join(__dirname, '..', 'scripts', 'fake-live.js')], env: { ELECTRON_RUN_AS_NODE: '1', ...(playtestPart === 'memory' && { MECCHA_PLAY_MEMORY: '5' }) } });
   }
   if (!realModel) {
     model = await startModelServer(answer);
@@ -242,6 +245,7 @@ async function run(win) {
     if (!realModel && part('long')) await long(t);
     if (!realModel && part('saved')) await saved(t);
     if (!realModel && part('jump')) await jump({ ...t, standIn, breakDown: chat.breakDown });
+    if (!realModel && playtestPart === 'memory') await memory(t);
     // Needs a start of its own, with nothing saved.
     if (!realModel && playtestPart === 'first') await first(t);
   } catch (err) {

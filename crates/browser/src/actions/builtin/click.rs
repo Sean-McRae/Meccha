@@ -477,17 +477,30 @@ struct Place {
     own: (f64, f64),
     corner: (f64, f64),
     oid: String,
+    /// The page has drawn it anew meanwhile.
+    anew: bool,
 }
 
 enum Still {
     There,
+    /// So does what the page has drawn in its place.
+    Anew,
     Moved,
     Left,
 }
 
 /// Whether a press lands on the element yet: a page may have drawn itself anew
 /// or put something in above since it was found.
-async fn still_there(s: &CdpSession, p: &Place) -> Still {
+async fn still_there(s: &CdpSession, p: &Place, heard: &Option<Heard>) -> Still {
+    if let Some(h) = heard {
+        return match h.stays(p.own, p.corner).await.as_deref() {
+            Some("moved") => Still::Moved,
+            Some("left") => Still::Left,
+            Some("anew") => Still::Anew,
+            // A page that is stopped cannot say; the press shows what stops it.
+            _ => Still::There,
+        };
+    }
     const JS: &str = "function (x, y, bx, by) { if (!this.isConnected) return 'left'; const r = this.getBoundingClientRect(); \
         return (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) || Math.hypot(r.x - bx, r.y - by) < 2 ? 'there' : 'moved'; }";
     let args = [json!(p.own.0), json!(p.own.1), json!(p.corner.0), json!(p.corner.1)];
@@ -505,15 +518,30 @@ async fn still_there(s: &CdpSession, p: &Place) -> Still {
 /// lands; the point to click in the coordinates of its session. When it
 /// never would, an error that says why, and nothing is clicked: a script
 /// click on a covered or disabled control does what no user of the page
-/// could, and reports a success that did not happen.
-async fn ready(s: &CdpSession, node: &EnhancedNode) -> BuResult<Place> {
+/// could, and reports a success that did not happen. With `heard` it is what
+/// is meant, also where the page draws it anew meanwhile: one step in the page
+/// follows it, so that no answer has to come back in between.
+async fn ready(s: &CdpSession, node: &EnhancedNode, heard: &Option<Heard>) -> BuResult<Place> {
+    static MEANT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "async function (o) {{ const el = this.here(); if (!el) return {{ state: 'gone' }}; \
+             const r = await ({}).call(el, {{ ...o, here: () => this.here() }}); return {{ ...r, anew: this.redrawn }}; }}",
+            crate::actions::js::READY.trim()
+        )
+    });
     let left = || Err(BuError::browser_ltm(LEFT.to_string(), LEFT.to_string()));
-    let Ok(Some(oid)) = s.resolve_node(node.backend_node_id).await else { return left() };
+    let (oid, code) = match heard {
+        Some(h) => (h.object().to_string(), MEANT.as_str()),
+        None => match s.resolve_node(node.backend_node_id).await {
+            Ok(Some(oid)) => (oid, crate::actions::js::READY),
+            _ => return left(),
+        },
+    };
     let r = s
         .send_timeout(
             "Runtime.callFunctionOn",
             json!({
-                "functionDeclaration": crate::actions::js::READY,
+                "functionDeclaration": code,
                 "objectId": oid,
                 "arguments": [{"value": {"timeout": 2000, "enabled": true}}],
                 "returnByValue": true,
@@ -521,12 +549,17 @@ async fn ready(s: &CdpSession, node: &EnhancedNode) -> BuResult<Place> {
             }),
             6.0,
         )
-        .await?;
+        .await;
+    let r = match r {
+        // Its document is gone, and what stood for it with that.
+        Err(e) if heard.is_some() && !e.is_timeout() => return left(),
+        r => r?,
+    };
     let v = r.pointer("/result/value").cloned().unwrap_or(Value::Null);
     let num = |k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.0);
     let text = |p: &str| v.pointer(p).and_then(Value::as_str).unwrap_or("").to_string();
     let refuse = |why: String| Err(BuError::browser_ltm(why.clone(), why));
-    let place = |x: f64, y: f64| Ok(Place { x, y, own: (num("lx"), num("ly")), corner: (num("bx"), num("by")), oid: oid.clone() });
+    let place = |x: f64, y: f64| Ok(Place { x, y, own: (num("lx"), num("ly")), corner: (num("bx"), num("by")), oid: oid.clone(), anew: v.get("anew").is_some_and(truthy) });
     match text("/state").as_str() {
         "ready" if v.get("cross").is_some_and(truthy) => {
             // In a frame whose parents a script may not read: the renderer
@@ -553,25 +586,6 @@ async fn ready(s: &CdpSession, node: &EnhancedNode) -> BuResult<Place> {
         }
         "offscreen" | "hidden" => refuse("The element has no visible place on the page; not clicked. click{force:true} clicks it by script.".into()),
         other => Err(BuError::exception(format!("no place to click ({other})"))),
-    }
-}
-
-/// How long one that the page keeps drawing anew is followed.
-const FOLLOWED: Duration = Duration::from_millis(1_500);
-
-/// [`ready`] for what is meant, also where the page has drawn it anew: then
-/// `node` is the new one, beside the same texts.
-async fn ready_or_next(s: &CdpSession, node: &mut EnhancedNode, heard: &Option<Heard>, until: Instant) -> BuResult<Place> {
-    loop {
-        let left = match ready(s, node).await {
-            Err(e) if e.message().contains(LEFT) => e,
-            other => return other,
-        };
-        let next = match heard {
-            Some(h) if Instant::now() < until => h.next().await,
-            _ => None,
-        };
-        node.backend_node_id = next.ok_or(left)?;
     }
 }
 
@@ -634,12 +648,17 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
         }
     };
     let force = FORCE.try_with(|f| *f).unwrap_or(false);
-    let mut node = node.clone();
-    let until = Instant::now() + FOLLOWED;
-    let mut at = if force { None } else { Some(ready_or_next(&s, &mut node, &heard, until).await?) };
+    // Where nothing on the page is what was meant, what is there is told.
+    let place = || async {
+        match ready(&s, node, &heard).await {
+            Err(e) if e.message().contains(LEFT) => still().await.and(Err(e)),
+            other => other,
+        }
+    };
+    let mut at = if force { None } else { Some(place().await?) };
     // One that never holds still is pressed where it was last.
-    let mut moved = 0;
-    while moved < 4 {
+    let mut restless = false;
+    for _ in 0..4 {
         let Some(p) = &at else {
             cursor::approach_node(ctx, &s, backend).await;
             break;
@@ -648,16 +667,32 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
         cursor::approach(ctx, &s, p.x, p.y, Duration::from_secs_f64(FRAME)).await;
         s.send("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": p.x, "y": p.y})).await?;
         sleep(FRAME).await;
-        match still_there(&s, p).await {
+        restless |= p.anew;
+        match still_there(&s, p, &heard).await {
             Still::There => break,
-            Still::Moved => {
-                moved += 1;
-                at = Some(ready(&s, &node).await?);
+            Still::Anew => {
+                restless = true;
+                break;
             }
-            Still::Left => at = Some(ready_or_next(&s, &mut node, &heard, until).await?),
+            Still::Moved | Still::Left => {
+                let now = place().await?;
+                restless |= now.anew;
+                let hover = json!({"type": "mouseMoved", "x": now.x, "y": now.y});
+                at = Some(now);
+                if restless {
+                    // It would be elsewhere again by the next answer: pressed at
+                    // once, and what lies there is compared at the press itself.
+                    let _ = s.cdp.begin("Input.dispatchMouseEvent", hover, Some(&s.session_id));
+                    break;
+                }
+            }
         }
     }
-    let backend = node.backend_node_id;
+    let next = match &heard {
+        Some(h) if is_toggle => h.next().await,
+        _ => None,
+    };
+    let backend = next.unwrap_or(backend);
     let mut pre_checked: Option<Value> = None;
     let mut checkbox_oid: Option<String> = None;
     if is_toggle && backend != 0 {
@@ -668,7 +703,9 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
             checkbox_oid = Some(oid);
         }
     }
-    still().await?;
+    if !restless {
+        still().await?;
+    }
     let Some(Place { x: cx, y: cy, .. }) = at else {
         // Asked for: a click by script, which nothing on top can stop.
         return match js_click(&s, backend, "Failed to find DOM element based on backendNodeId, maybe page content changed?").await {
@@ -690,7 +727,9 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
     }
     let result: BuResult<Option<Map<String, Value>>> = async {
         let event = |kind: &str| json!({"type": kind, "x": cx, "y": cy, "button": "left", "clickCount": 1});
-        let held = Duration::from_secs_f64(FRAME);
+        // Between press and release a page that draws itself anew may put
+        // another button there, and the click is none.
+        let held = if restless { Duration::ZERO } else { Duration::from_secs_f64(FRAME) };
         let done = s.cdp.press_and_release(event("mousePressed"), event("mouseReleased"), held, &s.session_id, Duration::from_secs(5)).await?;
         let (answered, row) = match heard {
             Some(h) => h.taken(done).await.map(|t| (!t.unanswered, t.row)).map_err(|why| BuError::browser_ltm(why.clone(), why))?,

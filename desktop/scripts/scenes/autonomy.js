@@ -205,6 +205,25 @@ module.exports = [
     },
   },
   {
+    // Another mode changes what becomes of it: the ask comes again, and the card keeps what is typed into it.
+    name: 'autonomy-open-again', state: chat(), sessions, prefs: { autonomyExplained: true }, live: { x1: [{ ...PUSH, autonomy: 'waits' }] }, script: [{ lines: [{ ...PUSH, autonomy: 'runs' }] }, { wait: 60000 }],
+    async run(t) {
+      const { js, wait, shot, click, type } = t;
+      await wait(300);
+      await js(`document.querySelector('.ask [data-choice="deny"]').click(); 1`);
+      await wait(150);
+      await click('.ask-note');
+      await type('Ask Robin first');
+      await js(`window.__meccha.engine.send('Go on', { chatId: 'x1' }); 1`);
+      await t.waitFor(`window.__meccha.state.chats.x1.asks[0].autonomy === 'runs'`);
+      await wait(200);
+      await js(must('what was typed is there, and has the keyboard', `document.activeElement.matches('.ask-note') && document.activeElement.value === 'Ask Robin first'`));
+      await shot();
+      await switchOn(t);
+      await js(must('it goes ahead now', `${lines}.join() === 'The open question goes ahead too: Run a command: git push origin main.'`));
+    },
+  },
+  {
     // An older program says nothing of its asks: nothing is settled there, and nothing is claimed.
     name: 'autonomy-open-older', state: chat(), sessions, prefs: { autonomyExplained: true }, live: { x1: [OLD] },
     async run(t) {
