@@ -65,11 +65,13 @@ module.exports = [
       await wait(300);
       await shot('1-asked');
       await js(`${button}.click(); 1`);
+      await js(must('what they were asked for is done', `${text('.talk-own')} === ''`));
       await waitFor(`${button}.getAttribute('aria-pressed') === 'true'`);
       await wait(200);
       await shot('2-open');
       await js(`window.__meccha.runAction('talk.start'); 1`);
       await waitFor(`${text('.camera-line strong')} === 'Your camera is open'`);
+      await js(must('nothing asks for the click any more', `!document.body.innerText.includes('Click the camera')`));
       await js(must('it says where pictures go', `${text('.camera-line')}.includes('api.example.com')`));
       await wait(300);
       await shot('3-in-the-chat');

@@ -2,7 +2,7 @@
 // word that was heard and nothing the model asks for (docs/LIVE.md,
 // `camera`). The program opens it, never this page.
 import { state, currentChat } from './state.js';
-import { on } from './bus.js';
+import { emit, on } from './bus.js';
 import { setCamera } from './chat/engine.js';
 import { h } from './ui/dom.js';
 import { icon } from './ui/icon.js';
@@ -12,6 +12,7 @@ import { toast } from './ui/toast.js';
 const cameraOf = (chat) => (chat && chat.live && chat.live.camera) || null;
 
 async function turn(chatId, open) {
+  if (open) emit('camera-click', chatId);
   const res = await setCamera(chatId, open);
   if (res && res.error) toast(res.error, { tone: 'error' });
 }
