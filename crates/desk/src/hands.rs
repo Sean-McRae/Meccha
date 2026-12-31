@@ -2760,7 +2760,7 @@ impl Hands {
                         break;
                     }
                     if Instant::now() >= end {
-                        return Err(format!("{brief} was told to change once, and after 2 s it still does not say that it is {word}. Its program may be slow: look with state before it is done again"));
+                        return Err(format!("{brief} was pressed once, and it is not known whether it changed: after 2 s it does not say that it is {word}. Its program may be slow, and a second press could turn it back: look with state in a moment before you do it again"));
                     }
                 }
             }
@@ -4988,13 +4988,19 @@ mod tests {
 
     #[test]
     fn a_box_that_is_slow_to_show_it_is_not_turned_back() {
-        for (slow, there) in [(0, true), (400, true), (60_000, false)] {
+        // The last one shows it only after nobody waits any more.
+        for (slow, there) in [(0, true), (400, true), (3_000, false)] {
             let (mut h, d) = desk();
             d.0.borrow_mut().slow = slow;
             d.0.borrow_mut().nodes.push(Node { id: "t".into(), depth: 1, role: "checkbox".into(), name: "Loud".into(), checked: Some(false), can: vec![Can::Toggle], rect: Rect::new(10, 160, 100, 20), ..Node::default() });
             let r = call(&mut h, json!({"action": "set", "target": "Loud", "value": true}));
             assert_eq!(d.0.borrow().acts.iter().filter(|a| *a == "t Toggle").count(), 1, "{slow}: {}", r.text);
-            assert!(r.error != there && r.text.contains(if there { "is checked" } else { "still does not say that it is checked" }), "{slow}: {}", r.text);
+            assert!(r.error != there && r.text.contains(if there { "is checked" } else { "not known whether it changed" }), "{slow}: {}", r.text);
+            std::thread::sleep(Duration::from_millis(if there { 0 } else { 1_200 }));
+            // It is as it was wanted, and stays so when it is asked for again.
+            let r = call(&mut h, json!({"action": "set", "target": "Loud", "value": true}));
+            assert!(!r.error && r.text.contains("is checked"), "{slow}: {}", r.text);
+            assert_eq!(d.0.borrow().acts.iter().filter(|a| *a == "t Toggle").count(), 1, "{slow}: {}", r.text);
         }
     }
 
