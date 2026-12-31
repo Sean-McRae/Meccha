@@ -7,8 +7,11 @@ pub(crate) mod apart;
 mod bends;
 pub mod hears;
 pub mod mouth;
+pub mod natural;
 pub mod own_voice;
+mod pieces;
 pub mod says;
+pub mod tempo;
 pub mod turn;
 
 /// A text in the units its language is heard in: words, and signs where

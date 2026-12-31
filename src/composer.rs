@@ -43,6 +43,8 @@ pub(crate) enum Asked {
     Said(String),
     /// Stop the turn.
     Stop,
+    /// Between turns: end what is watched along.
+    StopWatching,
     /// Leave Meccha.
     Exit,
     ClearScreen,
@@ -118,6 +120,8 @@ pub(crate) struct Composer {
     pub(crate) around: Around,
     /// A turn (or anything like one) is running.
     pub(crate) busy: bool,
+    /// Something is watched along: Esc ends it, also between turns.
+    pub(crate) watched: bool,
     /// What the turn's footer says instead of its own.
     pub(crate) hint: Option<String>,
     /// The keys go somewhere else for now (the agent panel).
@@ -379,6 +383,10 @@ impl Composer {
         }
         if self.busy {
             return self.asked.push_back(Asked::Stop);
+        }
+        // The draft stays: it has nothing to do with this.
+        if std::mem::take(&mut self.watched) {
+            return self.asked.push_back(Asked::StopWatching);
         }
         if self.editor.text.is_empty() {
             return;
@@ -700,6 +708,8 @@ impl Composer {
         let right = self.around.context_note.as_ref().filter(|_| !self.busy).map(|(text, hex)| theme::paint_hex(hex, text, color));
         // The person sees it for as long as it lasts.
         let right = right.or_else(|| crate::tools::computer::watches().then(|| muted("watching the desktop"))).unwrap_or_default();
+        // First of all their camera and what else is watched along.
+        let right = crate::tools::watch::sign().map_or(right, |sign| theme::paint_hex(theme::MODE_SHELL, &format!("{sign} · esc to stop"), color));
         complete::footer_layout(&format!("  {left}"), &right, width)
     }
 }
@@ -950,6 +960,7 @@ fn read_from(composer: &Mutex<Composer>, reader: &mut KeyReader) -> Option<Asked
         }
         let mut composer = lock(composer);
         if let Some(key) = &key {
+            composer.watched = crate::tools::watch::sign().is_some();
             composer.key(key);
         }
         composer.tick();

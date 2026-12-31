@@ -111,9 +111,9 @@ What this does not do:
 - It is no wall against a program that runs as the person and is out to forge
   the seal: it can read the key as Meccha does.
 - Whoever deletes the file, the audit log and all sessions since then makes it
-  look like a first start. The app looks at the first two only, until the
-  program starts and writes the file again. A copy of the file from before can be put back, and brings back what
-  the person had agreed to then.
+  look like a first start, to the program and to the app. A copy of the file
+  from before can be put back, and brings back what the person had agreed to
+  then.
 - It knows the command of a hook, not the content of a script the command
   calls. If that script is changed, the hook runs the changed one. Asking after
   every edit of the person's own scripts would be the price.
@@ -303,6 +303,20 @@ results, MCP answers and shell fetches reach the model inside
 content cannot close the tag early. The tag is advisory; enforcement does
 not depend on the model heeding it.
 
+**The pictures the agent was shown (`src/kept.rs`).** Those of `Computer` and
+`Browser` lie in full size in the chat's folder, with what was read in them
+and where, readable by the person's account only. They stay until the person
+deletes them. `"computer": {"pictures": 30}` lets them go 30 days after the
+chat was last used, `"pictures_limit": 500` the oldest when a chat has more
+than 500 MB; neither is set by itself. A picture whose file is named in the
+chat, as a report does that shows it, goes by neither, and where the chat cannot
+be read none does. Known keys are written into the list by name only,
+but a picture shows what the screen showed. None are kept of a chat that is
+not saved, of a password program, of the whole desktop while one is open
+there, or of the camera. `Mark` covers with solid black before anything else
+is drawn or enlarged, and writes pixels only, without what the file said
+beside them.
+
 **What the browser keeps (`crates/browser/src/kept.rs`).** In a session at the
 terminal Chrome's profile stays in `browser/profile` in Meccha's config
 folder: cookies, logins, site data, history and cache, for every site. A
@@ -339,7 +353,8 @@ again before it is taken up; so it is with tabs with logins of their own
 (`new_place`), where a window and its tab are matched by their title.
 What a page opens itself stays behind too. A link to a new tab is opened by
 Meccha (`beside/links.js`, `links.rs`) with the referrer and the logins it would
-have had; `window.open` and `rel=opener` are left to Chrome, since the two pages
+have had; one the person clicks, and one Meccha does not hear of, Chrome opens;
+`window.open` and `rel=opener` are left to Chrome, since the two pages
 may talk to each other (a sign-in window), and the tab is put behind again
 (`beside/worker.js`). On Linux any program may take the keyboard, so there
 Chrome talks to the X server through `beside/stand.rs`, which blanks the

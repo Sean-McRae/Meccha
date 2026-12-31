@@ -1,6 +1,14 @@
 //! Watch: what happens in a video, an animation or a sound, as measured
 //! facts and one picture (the work is in `crates/watch`).
 
+mod along;
+mod camera;
+mod shown;
+mod voice;
+
+pub(crate) use along::{awaits, close_all, heed, leave, now_here, sign, stop, stop_camera, stop_one};
+pub(crate) use camera::{click, question, state as camera_state, Yes};
+
 use super::{ToolContext, ToolOutcome};
 use crate::config::resolve_user_path;
 use crate::provider::ToolDef;
@@ -20,10 +28,43 @@ pub fn tool_def() -> ToolDef {
             "against_start": {"type": "number", "minimum": 0, "description": "Where the second file starts, if not at start."},
             "fps": {"type": "number", "exclusiveMinimum": 0, "description": "Frames to show for each second. Without it: about 20 frames, more where more happens."},
             "crop": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 4, "maxItems": 4, "description": "[x, y, width, height] in the video's own pixels."},
-            "size": {"type": "integer", "minimum": 48, "description": "Width of each frame on the sheet, in pixels. Larger shows fewer frames."}
-        },
-        "required": ["file"]
+            "size": {"type": "integer", "minimum": 48, "description": "Width of each frame on the sheet, in pixels. Larger shows fewer frames."},
+            "live": {"type": "string", "description": "Instead of file, to watch along as it happens: camera, screen, a window's title or program, a file, or the address of a stream. This opens it itself, the person's camera too, and says so if there is none: nothing to look for or to set up before."},
+            "for": {"type": "array", "description": "With live: what is waited for.", "items": {"type": "object", "properties": {
+                "name": {"type": "string", "description": "One word."},
+                "when": {"type": "string", "description": "What is seen when it happens, and what looks like it but is not it: \"a person waves an open hand at the camera; scratching the head or drinking is not it\"."},
+                "say": {"type": "string", "description": "The very words the person hears at that moment, read out as they stand: \"Hello, good to see you!\" Only where they asked to be told or greeted then; what you are to notice has none. It reaches them at once, through you many seconds later."},
+                "tell": {"type": "boolean", "description": "You are woken for it because there is something for you to do then. Not for a greeting or a word to them: say does that by itself. Without say this is so."},
+                "after": {"type": "string", "description": "The name of what must have happened before: they can only be back after they left."},
+                "still": {"type": "number", "exclusiveMinimum": 0, "description": "It is that nothing moves for so many seconds: a film is paused, somebody has fallen asleep. Needs no when."}
+            }}},
+            "company": {"type": "string", "description": "With live, only if the person asked for remarks or for company while you watch together: which, in their words. What is waited for in for needs none, and quiet is what there is without it."},
+            "keep": {"type": "string", "description": "With live: a .jpg or .png file to save one picture in, of the moment the person last said something. One of the camera is saved only if they asked for that; where they say."},
+            "now": {"type": "boolean", "description": "With keep: the picture of this moment instead."},
+            "on": {"type": "boolean", "description": "With live: false ends it."}
+        }
     }))
+}
+
+/// Whether a call wants to see the person.
+pub(crate) fn is_camera(input: &Value) -> bool {
+    along::is(input) && input["live"].as_str().is_some_and(|live| along::source(live) == along::Source::Camera)
+}
+
+/// What the permission engine makes of a call.
+pub fn access(input: &Value) -> super::registry::Access {
+    if along::is(input) { along::access(input) } else { super::registry::Access::Reads(reads(input)) }
+}
+
+/// What a call is about, for its line.
+pub fn label(input: &Value) -> String {
+    let part = |key: &str| input[key].as_str().unwrap_or("").trim().rsplit('/').next().unwrap_or("").to_string();
+    if along::is(input) {
+        let live = input["live"].as_str().unwrap_or("").trim();
+        let end = if along::ends(input) { "end" } else if along::keep(input).is_some() { "save a picture" } else { "" };
+        return [live, end].iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join(" · ");
+    }
+    [part("file"), part("against")].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" with ")
 }
 
 /// The files a call reads: each is checked as a Read of it.
@@ -41,10 +82,13 @@ impl Drop for Halt {
 
 pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
     Box::pin(async move {
+        if along::is(input) {
+            return along::run(ctx, input).await;
+        }
         // By name, not from reads(): `against` alone must not pass for `file`.
         let path = |key: &str| input[key].as_str().filter(|p| !p.trim().is_empty()).map(|p| resolve_user_path(p, &ctx.cwd));
         let Some(file) = path("file") else {
-            return ToolOutcome::err("file is missing: the path of the video, animation or sound.");
+            return ToolOutcome::err("file is missing: the path of the video, animation or sound. To watch something as it happens, give live and for or company.");
         };
         let against: Option<PathBuf> = path("against");
         // Small models send numbers as text.
@@ -97,7 +141,7 @@ pub async fn open(ctx: &ToolContext, path: &Path) -> ToolOutcome {
     seen
 }
 
-const DESCRIPTION: &str = "Lets you watch a video or animation and hear a sound, even if you can only see still pictures or only read text. Give file. You get facts first: length, cuts, when nothing moves or the screen is blank, what moves where, movements that repeat; for sound: loudness, silence, distortion, the beat, and when each sound starts with its pitch. Then one picture: numbered frames with their times, and the sound as a waveform and spectrum.\nLook twice. First the whole file. Then the moment that matters, with start and end (seconds), fps for more frames, crop for one part of the picture: short events show only up close. Trust what you see in the frames over a guess; the facts tell you where to look.\nGive against, a second file, to hold your result against the real thing: what differs comes first, biggest first, with times and places, and both are shown one above the other. Fix the biggest, record again, call again.\nUse it for anything that moves or sounds: a recording of your game, app or page, a render, a clip, a song, an effect you made. Reads mp4, webm, mov, mkv, gif, webp, mp3, wav, ogg, flac and more (ffmpeg needed for all but gif, webp, png, wav). It does not write down speech.";
+const DESCRIPTION: &str = "Watches a video or animation and hears a sound, or watches along live: the person's camera (it finds and opens it itself), a window, the screen, a stream. For a video, animation or sound, give file, even if you can only see still pictures or only read text. You get facts first: length, cuts, when nothing moves or the screen is blank, what moves where, movements that repeat; for sound: loudness, silence, distortion, the beat, and when each sound starts with its pitch. Then one picture: numbered frames with their times, and the sound as a waveform and spectrum.\nLook twice. First the whole file. Then the moment that matters, with start and end (seconds), fps for more frames, crop for one part of the picture: short events show only up close. Trust what you see in the frames over a guess; the facts tell you where to look.\nGive against, a second file, to hold your result against the real thing: what differs comes first, biggest first, with times and places, and both are shown one above the other. Fix the biggest, record again, call again.\nUse it for anything that moves or sounds: a recording of your game, app or page, a render, a clip, a song, an effect you made. Reads mp4, webm, mov, mkv, gif, webp, mp3, wav, ogg, flac and more (ffmpeg needed for all but gif, webp, png, wav). It does not write down speech.\nTo watch along as something happens, give live instead of file: the person's camera, a window, the screen, a film, a stream, with its sound. It goes on beside everything else until on:false. for names what is waited for: what the person is to hear then reaches them at once, and you too are told. company is for remarks, where they asked for some. Call again with the same live when they want something else, or with live alone to look at it yourself as it is now. The camera opens only on the person's own word.";
 
 #[cfg(test)]
 mod tests {

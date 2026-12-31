@@ -24,6 +24,7 @@ Meccha; to use it, begin with the [documentation](../README.md).
 | [Talk](talk.md) | Messages between agents and with people. |
 | [Code intelligence](code.md) | Language servers, checks after an edit, patches, debugging. |
 | [Voice and ears](voice.md) | Speech on this machine, and listening to a program. |
+| [Watching along](watching.md) | A camera, a window, a film or a stream, seen as it happens. |
 | [Security model](security.md) | The threat model, what is enforced, and what is not. |
 | [Model adaptivity](models.md) | How Meccha fits itself to the model it runs on. |
 | [Autonomy](autonomy.md) | Attempts, audits, rubrics and `meccha bench`. |

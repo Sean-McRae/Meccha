@@ -4,7 +4,8 @@
 
 use super::episodes::{self, Event};
 use super::registers::{self, list_of, Claim, ClaimOutcome, NewDecision, Proposal};
-use super::search::{self, Corpus};
+use super::search::{self, Corpus, Doc};
+use super::works::{self, who};
 use super::{project_root, Trust};
 use crate::provider::ToolDef;
 use crate::tools::{ToolContext, ToolOutcome};
@@ -34,7 +35,7 @@ fn memory_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "Memory",
-            "Record structured memory that outlives the session. Actions: question (open one with text, or update by id: state open|under_test|supported|refuted|dormant; supported/refuted need evidence ids), dead_end (tried, why, evidence), decide (a decision record: title, context, decision, consequences; supersedes=N replaces decision N), claim (key, value, sources; what the user asks you to remember or tells you about themselves or their work, also in passing (\"I always want metric units\"), is a claim with from_user, and is at hand in every later session: about=person when it is about them, their taste, way of working or computer and so holds in every folder; a different value from a subagent becomes a CONFLICT entry), forget (key), resolve (id of a conflict, value, evidence), merge_inbox (what subagents proposed: without ids it lists them; ids takes those, leave with why turns those down), unmerge (id=ep:…), adopt_skill (name), list. Subagents write into the open brain like you; their other writes go to the inbox as proposals; propose (text, sources) suggests a note.",
+            "Record structured memory that outlives the session. Actions: question (open one with text, or update by id: state open|under_test|supported|refuted|dormant; supported/refuted need evidence ids), dead_end (tried, why, evidence), decide (a decision record: title, context, decision, consequences; supersedes=N replaces decision N), claim (key, value, sources; what the user asks you to remember or tells you about themselves or their work, also in passing (\"I always want metric units\"), is a claim with from_user, and is at hand in every later session: about=person when it is about them, their taste, way of working or computer and so holds in every folder; what holds only for now or for a while, a maybe and what somebody else wrote are none; a different value from a subagent becomes a CONFLICT entry), forget (key), resolve (id of a conflict, value, evidence), merge_inbox (what subagents proposed: without ids it lists them; ids takes those, leave with why turns those down), unmerge (id=ep:…), adopt_skill (name), list. Subagents write into the open brain like you; their other writes go to the inbox as proposals; propose (text, sources) suggests a note.",
             json!({
                 "type": "object",
                 "properties": {
@@ -93,37 +94,82 @@ pub fn memory_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         _ => None,
     };
     let mut corpus = Corpus::for_project(&ctx.cwd, &ctx.config_dir);
+    let window = search::window_from(&s(input, "since"), &s(input, "until"), &s(input, "as_of"));
+    // Who judges alone finds what the person said, and nothing that anybody
+    // concluded.
+    if ctx.judges_alone() {
+        let told = persons_claims(ctx);
+        let theirs = |doc: &Doc| doc.kind == "episode" && ["user ", "steer "].iter().any(|by| doc.text.starts_with(by)) || doc.kind == "claim" && told.contains(&format!("{} {}", doc.id, doc.ts));
+        let found = search::search_where(&corpus, &query, &search::Options { kinds: Some(&["episode", "claim"]), limit, window }, &theirs, &|_| None);
+        return ToolOutcome::ok(format!("You judge this for yourself: only what the person said is looked through, not what others came to.\n{found}"));
+    }
     if scope == "history" {
         corpus = corpus.with_history(&super::history::project_logs(&ctx.session_dir, &ctx.session_id));
     }
-    // Blind agents see none of the mission's findings.
-    if ctx.depth == 0 || !ctx.state.org.is_blind(&ctx.session_id) {
+    {
         let mission = ctx.state.mission.lock().unwrap();
         let facts = mission.as_ref().map(|m| m.facts.as_slice()).unwrap_or_default();
         corpus.mission = crate::in_view::documents(facts, &crate::in_view::Kept::load(&ctx.session_dir));
         corpus.mission.extend(crate::brain::tool::documents(ctx, facts));
     }
-    let window = search::window_from(&s(input, "since"), &s(input, "until"), &s(input, "as_of"));
-    ToolOutcome::ok(search::search_with(&corpus, &query, &search::Options { kinds, limit, window }))
+    // What this very work put down is said to be that, with what is behind
+    // it: heard again it is no second voice.
+    let work = works::of(ctx);
+    ToolOutcome::ok(search::search_where(&corpus, &query, &search::Options { kinds, limit, window }, &|_| true, &|doc| work.mark(doc)))
 }
 
-fn who(ctx: &ToolContext) -> String {
-    if ctx.depth == 0 {
-        "main".to_string()
-    } else {
-        format!("subagent {}", ctx.session_id)
-    }
+/// The claims that are the person's own word, by the id the search has for
+/// them and their time: what others recorded since has the same id.
+fn persons_claims(ctx: &ToolContext) -> std::collections::HashSet<String> {
+    let of = |root: &std::path::Path, prefix: &str| registers::told(root).into_iter().map(|(claim, _)| format!("{prefix}claim:{} {}", claim.key, claim.ts)).collect::<Vec<_>>();
+    let mut ids = of(&super::own::written(&ctx.cwd)[0], "");
+    ids.extend(of(&super::global_root(&ctx.config_dir), "global:"));
+    ids.into_iter().collect()
 }
 
 fn log(ctx: &ToolContext, kind: &str, text: String, evidence: &[String], trust: Trust) {
-    let mut event = Event::new(kind, text);
-    event.derived_from = evidence.to_vec();
-    event.trust = trust;
-    episodes::append(ctx, event);
+    works::put(ctx, kind, text, evidence, trust, Value::Null);
+}
+
+/// The words that a call would put down.
+fn words_in(input: &Value) -> Vec<&str> {
+    const WORDS: [&str; 9] = ["text", "value", "why", "tried", "title", "context", "decision", "consequences", "goal"];
+    let mut out: Vec<&str> = Vec::new();
+    for (field, value) in input.as_object().into_iter().flatten() {
+        match value {
+            Value::String(text) if WORDS.contains(&field.as_str()) => out.push(text),
+            Value::Array(items) if matches!(field.as_str(), "entries" | "links") => {
+                for item in items {
+                    match item.as_str() {
+                        Some(text) => out.push(text),
+                        None => out.extend(words_in(item)),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The codes and passwords that a call would put down.
+fn codes_in(input: &Value) -> Vec<String> {
+    let mut out: Vec<String> = words_in(input).into_iter().flat_map(super::codes::said_in).collect();
+    // The key says what the value is: `door.code`, `4417`.
+    let key = s(input, "key").replace(['.', '_', '-', '/'], " ");
+    if !key.is_empty() {
+        out.extend(super::codes::said_in(&format!("{key}: {}", s(input, "value"))));
+    }
+    out
 }
 
 pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let action = s(input, "action");
+    // What was only said in passing is not for every later chat. Asked once
+    // for each, and answered by a call of a later step; the agent decides.
+    if ctx.state.memory.must_ask(&ctx.session_id, &ctx.call, codes_in(input), &words_in(input)) {
+        return ToolOutcome::err("Nothing was put down yet: there is a code or a password in it. Did the person want it remembered, or does later work need it? Then make the same call again and it is put down. If it was only said in passing, leave it out: it stays in this chat.");
+    }
     if action == "brain" {
         return crate::brain::tool::run(ctx, input);
     }
@@ -131,7 +177,7 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let trust = ctx.state.memory.trust();
     let by = who(ctx);
     let evidence = list_of(input, "evidence");
-    let blind = ctx.depth > 0 && ctx.state.org.is_blind(&ctx.session_id);
+    let blind = ctx.judges_alone();
     // While a brain is open, what is asked and what failed are entries of it,
     // a helper's too.
     if matches!(action.as_str(), "question" | "dead_end") && !blind && (ctx.depth == 0 || ctx.state.brain.path().is_some()) {
@@ -151,6 +197,7 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                     Err(err) => ToolOutcome::err(format!("Could not save the proposal: {err:#}")),
                 }
             }
+            "list" if blind => ToolOutcome::ok("You judge this for yourself: what others put down is not shown to you."),
             "list" => ToolOutcome::ok(list(&root)),
             _ => ToolOutcome::err(format!("Subagents cannot {action}; only the main agent decides about and resolves shared memory. Report it instead.")),
         };
@@ -169,12 +216,14 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                 &by,
                 trust,
             )?;
-            log(ctx, "question", format!("{} [{}] {}", q.id, q.state, q.text), &evidence, trust);
+            // One that was there before is not this work's.
+            let what = if id.is_empty() { json!({"kind": "question", "id": q.id}) } else { Value::Null };
+            works::put(ctx, "question", format!("{} [{}] {}", q.id, q.state, q.text), &evidence, trust, what);
             Ok(format!("Question {} is {}: {}", q.id, q.state.replace('_', " "), q.text))
         }
         "dead_end" => {
             let d = registers::dead_end(&root, &s(input, "tried"), &s(input, "why"), &evidence, &by, trust)?;
-            log(ctx, "dead_end", format!("{}: tried {}; failed because {}", d.id, d.tried, d.why), &evidence, trust);
+            works::put(ctx, "dead_end", format!("{}: tried {}; failed because {}", d.id, d.tried, d.why), &evidence, trust, json!({"kind": "dead_end", "id": d.id}));
             Ok(format!("Recorded dead end {}: {}", d.id, d.tried))
         }
         "decide" => {
@@ -196,7 +245,7 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                 },
             )?;
             let note = supersedes.map(|n| format!(" (supersedes {n:04})")).unwrap_or_default();
-            log(ctx, "decision", format!("decision {:04}{note}: {}", d.number, d.title), &evidence, trust);
+            works::put(ctx, "decision", format!("decision {:04}{note}: {}", d.number, d.title), &evidence, trust, json!({"kind": "decision", "number": d.number}));
             crate::brain::tool::decided(ctx, d.number, &d.title, supersedes, trust);
             Ok(format!("Recorded decision {:04}{note}: {} ({})", d.number, d.title, d.rel))
         }
@@ -205,7 +254,9 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             let (key, value) = (claim.key.clone(), claim.value.clone());
             // Their own words speak for themselves. The model's word that
             // the user said it counts while nothing else could have.
-            claim.said = persons_words(&ctx.state.security.user_text(), &value);
+            // A code in a sentence beside it was not asked about.
+            let whole = !codes_in(input).is_empty();
+            claim.said = persons_words(&ctx.state.security.user_text(), &value).map(|said| if whole { said } else { super::codes::for_another_chat(&said).into_owned() });
             let marked = input.get("from_user").and_then(Value::as_bool).unwrap_or(false);
             claim.from_user = claim.said.is_some() || marked && trust == Trust::Trusted;
             // What the person said is theirs, not for a store a team commits;
@@ -222,7 +273,8 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             }
             let mut text = match &outcome {
                 ClaimOutcome::Recorded => format!("Recorded claim {key}: {value}"),
-                ClaimOutcome::Corroborated => format!("Claim {key}: {value} was already recorded; sources added"),
+                ClaimOutcome::Corroborated => format!("Claim {key}: {value} was already recorded; the new source is added"),
+                ClaimOutcome::Repeated => format!("{key} is already kept as {value}; nothing was added, for no new observation was named"),
                 ClaimOutcome::Superseded { previous } => format!("Claim {key} is now {value} (was {previous}; the old value stays in history)"),
                 ClaimOutcome::Conflict { id, existing } => format!(
                     "CONFLICT {id} on {key}: \"{}\" ({}) vs \"{value}\". It stays open until resolved with evidence (Memory action=resolve id={id}).",
@@ -232,7 +284,16 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             if everywhere {
                 text.push_str(" · in every folder");
             }
-            log(ctx, if matches!(outcome, ClaimOutcome::Conflict { .. }) { "conflict" } else { "claim" }, text.clone(), &list_of(input, "sources"), trust);
+            // What the person said is theirs, whoever wrote it down.
+            let what = match &outcome {
+                ClaimOutcome::Recorded | ClaimOutcome::Superseded { .. } => registers::claims(into).get(&key).filter(|c| !c.from_user).map(|c| json!({"kind": "claim", "key": key, "ts": c.ts})),
+                ClaimOutcome::Conflict { id, .. } => Some(json!({"kind": "conflict", "id": id})),
+                ClaimOutcome::Corroborated | ClaimOutcome::Repeated => None,
+            };
+            if outcome != ClaimOutcome::Repeated {
+                let kind = if matches!(outcome, ClaimOutcome::Conflict { .. }) { "conflict" } else { "claim" };
+                works::put(ctx, kind, text.clone(), &list_of(input, "sources"), trust, what.unwrap_or_default());
+            }
             Ok(text)
         }
         "forget" => {
@@ -472,6 +533,89 @@ pub fn list(root: &std::path::Path) -> String {
 mod tests {
     use super::*;
     use crate::tools::execute_tool;
+
+    #[test]
+    fn a_code_or_a_password_is_asked_about_once_before_it_is_put_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::tools::tests::test_context(dir.path());
+        // The folder's store, and that for the person's own words.
+        let stores = [project_root(&ctx.cwd), super::super::own::written(&ctx.cwd)[0].clone()];
+        let empty = || stores.iter().all(|s| registers::claims(s).is_empty() && registers::questions(s).is_empty());
+        let call = |input: Value| memory_tool(&ctx, &input);
+        for (n, input) in [
+            json!({"action": "claim", "key": "door", "value": "The user's door code is 4417.", "from_user": true}),
+            // Only the key says what it is.
+            json!({"action": "claim", "key": "alarm.code", "value": "5528"}),
+            json!({"action": "question", "text": "The password for the pump is horse battery. Does it still hold?"}),
+            json!({"action": "brain", "name": "Doors", "goal": "All the doors", "entries": [{"text": "The code for the cellar is 6639", "kind": "result"}]}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let first = call(input.clone());
+            assert!(first.is_error && first.output.starts_with("Nothing was put down yet"), "{n}: {}", first.output);
+            assert!(empty() && ctx.state.brain.path().is_none(), "{n}");
+            // The same call again is the answer.
+            let second = call(input.clone());
+            assert!(!second.is_error, "{n}: {}", second.output);
+            assert!(!empty() || ctx.state.brain.path().is_some(), "{n}");
+            for (store, file) in stores.iter().flat_map(|s| [(s, registers::CLAIMS), (s, registers::QUESTIONS)]) {
+                let _ = std::fs::remove_file(store.join(file));
+            }
+        }
+        // Not a second time for the same one, in whatever words.
+        assert!(!call(json!({"action": "claim", "key": "cellar", "value": "The cellar code is 6639"})).is_error);
+        // Numbers that are no secret go straight in.
+        for value in ["The zip code is 10115", "The exit code is 137", "The door is 4417 millimetres wide"] {
+            assert!(!call(json!({"action": "claim", "key": "size", "value": value})).is_error, "{value}");
+        }
+    }
+
+    /// Only who has read the question can answer it.
+    #[test]
+    fn a_second_call_of_the_same_step_is_no_answer_about_a_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::tools::tests::test_context(dir.path());
+        let call = |ctx: &ToolContext, id: &str| {
+            let ctx = ToolContext { call: id.to_string(), ..ctx.clone() };
+            memory_tool(&ctx, &json!({"action": "claim", "key": format!("door.{id}"), "value": "The door code is 4417"})).is_error
+        };
+        let results = |ids: &[&str]| {
+            let of = |id: &&str| crate::provider::Block::ToolResult { tool_use_id: id.to_string(), content: "x".into(), is_error: true };
+            vec![crate::provider::Message::user_blocks(ids.iter().map(of).collect())]
+        };
+        let read = |ctx: &ToolContext, ids: &[&str]| ctx.state.memory.has_read(&ctx.session_id, &results(ids));
+        // Two calls of one step: both are asked, also one that has the code in
+        // words which do not say what it is.
+        assert!(call(&ctx, "a") && call(&ctx, "b"));
+        let other = |id: &str| memory_tool(&ToolContext { call: id.to_string(), ..ctx.clone() }, &json!({"action": "claim", "key": "shop.evening", "value": "In the evening they type 4417 and go in"})).is_error;
+        assert!(other("b2"));
+        // The reply broke off and is asked for again without the question.
+        read(&ctx, &["earlier"]);
+        assert!(call(&ctx, "c"));
+        // It has read it, and brings it again.
+        read(&ctx, &["earlier", "c"]);
+        assert!(!call(&ctx, "d") && !call(&ctx, "e") && !other("e2"));
+        // A helper of the same work was asked nothing yet, and the answer of
+        // one is not that of another.
+        let helper = ToolContext { session_id: format!("{}-sub-1", ctx.session_id), ..ctx.clone() };
+        assert!(call(&helper, "f"));
+        read(&ctx, &["f"]);
+        assert!(call(&helper, "g"));
+        read(&helper, &["g"]);
+        assert!(!call(&helper, "h"));
+    }
+
+    #[test]
+    fn a_code_said_beside_what_is_remembered_does_not_come_along() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::tools::tests::test_context(dir.path());
+        ctx.state.security.note_user("The door of the shop has the code 4417 and opens at nine.");
+        assert!(!memory_tool(&ctx, &json!({"action": "claim", "key": "shop.hours", "value": "the door of the shop opens at nine"})).is_error);
+        let limits = crate::memory::MemorySettings::default().limits();
+        let view = super::super::view::render(&super::super::own::written(&ctx.cwd)[0], super::super::Scope::Project, &limits, chrono::Utc::now()).unwrap_or_default();
+        assert!(!view.contains("4417"), "{view}");
+    }
 
     #[tokio::test]
     async fn what_the_person_said_is_at_hand_in_every_later_session() {

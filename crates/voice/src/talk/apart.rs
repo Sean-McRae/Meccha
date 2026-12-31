@@ -56,14 +56,15 @@ const CLEAR: f32 = 20.0;
 /// Decibels over what may be left, in hundredths of a second: so much beyond
 /// what is usual is somebody.
 const USUAL: f32 = 8.0;
-const SOMEBODY: f32 = 75.0;
+const SOMEBODY: f32 = 90.0;
 /// And so much while its own voice is quiet.
 const SOMEBODY_QUIET: f32 = 20.0;
-/// So much beyond a little less, and its own voice becomes quieter; each time
-/// that was for nothing in the last minute asks for more.
+/// So much beyond a little less, and its own voice becomes quieter. When that
+/// was for nothing twice in so many parts, and with each time more, it takes
+/// twice as much: a loudspeaker that is turned up too far is not somebody.
 const HINT: f32 = 6.0;
 const PERHAPS: f32 = 30.0;
-const AGAIN: f32 = 7.5;
+const VAIN: usize = 12_000;
 /// Quieter for so many parts at least and at most, and until nothing has been
 /// left over for so many.
 const LOOKS: usize = 30;
@@ -620,10 +621,10 @@ impl Apart {
         }
         let over = over.unwrap_or(0.0);
         let late = self.rooms.first().map_or(0, |room| room.late) as i64;
-        self.hint = (self.hint + over - HINT).clamp(0.0, 4.0 * PERHAPS);
+        self.hint = (self.hint + over - HINT).clamp(0.0, 12.0 * PERHAPS);
         self.sure = (self.sure + over - USUAL).clamp(0.0, 2.0 * SOMEBODY);
         self.sure_quiet = if voice.was_soft(next - late - 3 * PART as i64) { (self.sure_quiet + over - USUAL).clamp(0.0, 2.0 * SOMEBODY) } else { 0.0 };
-        self.vain.retain(|at| self.parts - at < 6000);
+        self.vain.retain(|at| self.parts - at < VAIN);
         match &mut self.quieter {
             // It fell silent meanwhile, for them or because it is done.
             Some(_) if !voice.is_soft() || self.silent > 5 => {
@@ -639,7 +640,7 @@ impl Apart {
                     voice.softer(false);
                 }
             }
-            None if self.heeds && sounds && self.hint > PERHAPS + AGAIN * self.vain.len() as f32 => {
+            None if self.heeds && sounds && self.hint > PERHAPS * 2f32.powi(self.vain.len() as i32 - 1).max(1.0) => {
                 self.quieter = Some((self.parts, 0));
                 voice.softer(true);
             }
@@ -803,6 +804,7 @@ mod tests {
     use super::*;
     use super::super::says::turned;
     use crate::sound::Resampler;
+    use crate::talk::natural;
 
     /// The same numbers every time, from -1 to 1.
     struct Dice(u64);
@@ -1075,13 +1077,39 @@ mod tests {
             let from = sound.iter().position(|s| s.abs() * loud > 0.02).unwrap();
             sound[from..].iter().map(|s| s * loud).collect::<Vec<f32>>()
         };
-        let answer = read(answer.into());
+        let mut voices = vec![("the system's voice", read(answer.into()))];
+        if let (Some(she), true) = (natural::speaker(natural::DEFAULT), natural::installed()) {
+            let (mut said, mut rate) = (Vec::new(), 0);
+            for sentence in std::env::var("MECCHA_EARS_TEXT").unwrap().split_inclusive(". ") {
+                natural::say(she, sentence, &mut |at, sound| {
+                    rate = at;
+                    said.extend_from_slice(sound);
+                    true
+                })
+                .unwrap();
+                said.extend(vec![0.0; rate as usize / 4]);
+            }
+            let sound = Resampler::new(rate).push(&said);
+            let loud = 0.1 / power(&sound).sqrt();
+            voices.push((she.name, sound.iter().map(|s| s * loud).collect()));
+        }
         let mut questions: Vec<_> = std::fs::read_dir(questions).unwrap().map(|file| file.unwrap().path()).collect();
         questions.sort();
         let questions: Vec<Vec<f32>> = questions.into_iter().map(read).collect();
+        // Side by side: each has a room of its own.
+        let questions = &questions;
+        let faults: Vec<String> = std::thread::scope(|all| {
+            let each: Vec<_> = voices.iter().map(|(who, answer)| all.spawn(move || in_every_room(who, answer, questions))).collect();
+            each.into_iter().flat_map(|one| one.join().unwrap()).collect()
+        });
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+
+    /// The table of one voice, and what is not as it has to be.
+    fn in_every_room(who: &str, answer: &[f32], questions: &[Vec<f32>]) -> Vec<String> {
         let mut own = Vec::new();
         for _ in 0..4 {
-            own.extend_from_slice(&answer);
+            own.extend_from_slice(answer);
             own.extend(vec![0.0; RATE * 5 / 2]);
         }
         let engine = crate::Voice::new();
@@ -1095,7 +1123,7 @@ mod tests {
         let mut table = String::from(
             "| room | loudspeaker | nobody taken for somebody, at s | the next time | quieter for nothing, a minute | listens only when silent | somebody noticed after ms | not in 1.5 s | who is 12 dB quieter | not in 1.5 s | silent for keys, in 15 s | for a cough, of 3 | a second person noticed after ms |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n",
         );
-        let (mut wrong, mut gave_up, mut missing, mut all) = (0, 0, 0, Vec::new());
+        let (mut wrong, mut gave_up, mut as_loud, mut loud) = (0, 0, Vec::new(), Vec::new());
         let halls = HALLS[..5].iter().flat_map(|hall| [(*hall, 1.0), (*hall, 3.16)]).chain([(HALLS[5], HALLS[5].loud)]);
         for (hall, louder) in halls {
             let hall = Hall { loud: louder, ..hall };
@@ -1126,22 +1154,36 @@ mod tests {
                 "| {} ms, fades in {} ms{} | {} | {} | {} | {quieter:.1} | {} | {late:?} | {missed} of 6 | {quiet:?} | {quiet_missed} of 6 | {typed} | {coughed} | {} |\n",
                 hall.late, hall.fades, if hall.sways > 0.5 { ", turned up too far" } else { "" }, if louder > 1.0 { "10 dB louder" } else if louder < 0.1 { "a headset" } else { "as loud" }, at(&first.noticed), at(&then.noticed), if given_up { "yes" } else { "no" }, second.map_or("no".into(), |ms| ms.to_string())
             );
-            print!("{row}");
+            print!("{who}: {row}");
             table += &row;
             wrong += first.noticed.len() + then.noticed.len();
             gave_up += usize::from(given_up);
-            missing += missed;
+            let all = if louder > 1.0 { &mut loud } else { &mut as_loud };
             all.extend(late);
+            all.extend(vec![usize::MAX; missed]);
         }
-        all.sort_unstable();
-        table += &format!("\nNobody taken for somebody {wrong} times in 22 times {} s of its voice; given up in {gave_up} of 11. Somebody noticed after {} ms, in nine of ten times after {} ms, at worst {} ms; {} of {} within 400 ms.\n", 4 * answer.len() / RATE, all[all.len() / 2], all[all.len() * 9 / 10], all[all.len() - 1], all.iter().filter(|ms| **ms <= 400).count(), all.len() + missing);
+        let mut faults = Vec::new();
+        let mut fault = |is: bool, what: String| if is { faults.push(format!("{who}: {what}")) };
+        table += &format!("\nNobody taken for somebody {wrong} times in 22 times {} s of its voice; given up in {gave_up} of 11.", own.len() / RATE);
+        for (all, within, of) in [(&mut as_loud, 400, "as loud as the person"), (&mut loud, 600, "10 dB louder")] {
+            all.sort_unstable();
+            let ms = |at: usize| if all[at] == usize::MAX { "never in 1.5 s".into() } else { format!("after {} ms", all[at]) };
+            let soon = all.iter().filter(|ms| **ms <= within).count();
+            let told = format!("{of}: {soon} of {} within {within} ms, half of them {}, nine of ten {}, the last {}", all.len(), ms(all.len() / 2), ms(all.len() * 9 / 10), ms(all.len() - 1));
+            table += &format!(" {told}.");
+            // 23 of 24.
+            fault((all.len() - soon) * 24 > all.len(), told);
+        }
+        table += "\n";
+        fault(wrong > 0, format!("nobody taken for somebody {wrong} times"));
+        fault(gave_up > 0, format!("given up in {gave_up} rooms"));
         println!("{table}");
         if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
             use std::io::Write as _;
             let mut file = std::fs::OpenOptions::new().append(true).create(true).open(summary).unwrap();
-            writeln!(file, "### Its own voice in every room, {}\n\n{table}", std::env::consts::OS).unwrap();
+            writeln!(file, "### Its own voice in every room: {who}, {}\n\n{table}", std::env::consts::OS).unwrap();
         }
-        assert!(gave_up == 0, "{table}");
+        faults
     }
 
     /// Ten times a second beside everything else.

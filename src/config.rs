@@ -480,6 +480,10 @@ pub struct AppConfigFile {
     /// (`crate::first_look`); on unless set to false.
     #[serde(rename = "lookFirst", default, skip_serializing_if = "Option::is_none")]
     pub look_first: Option<bool>,
+    /// Whether the person's camera can be opened at all
+    /// (`crate::tools::watch`); not unless set to true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<bool>,
     /// Have the model pick out what the person wants kept to for as long as
     /// the work goes on (`crate::rules`); on unless set to false.
     #[serde(rename = "standingRules", default, skip_serializing_if = "Option::is_none")]

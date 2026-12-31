@@ -1,0 +1,692 @@
+//! Marks on a picture: lines that show where something is, words beside it, a
+//! part of it shown larger, and what nobody may read covered.
+//!
+//! - What is covered is gone: it is painted over before anything else is
+//!   done, so no part that is shown larger can hold it.
+//! - Lines have a light and a dark edge, so they can be seen on any ground.
+//!   How thick they are, and how large the letters, goes by the picture.
+//! - What is written keeps clear of the places that are marked.
+//! - Letters come from the fonts of the system. A letter that none has is
+//!   said, never drawn as an empty box.
+
+use ab_glyph::{point, Font, FontRef, FontVec, GlyphId, PxScale, ScaleFont};
+use image::{imageops, DynamicImage, Rgb, RgbImage};
+use std::path::PathBuf;
+
+/// A place in the picture, in its pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Place {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Place {
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    fn right(&self) -> f32 {
+        self.x + self.w
+    }
+
+    fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+
+    fn middle(&self) -> (f32, f32) {
+        (self.x + self.w / 2.0, self.y + self.h / 2.0)
+    }
+
+    pub fn grown(&self, by: f32) -> Self {
+        Self::new(self.x - by, self.y - by, self.w + 2.0 * by, self.h + 2.0 * by)
+    }
+
+    /// The part of it that is in `other`.
+    pub fn within(&self, other: &Self) -> Self {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        Self::new(x, y, (self.right().min(other.right()) - x).max(0.0), (self.bottom().min(other.bottom()) - y).max(0.0))
+    }
+
+    fn area(&self) -> f32 {
+        self.w * self.h
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Box,
+    Circle,
+    Arrow,
+    Highlight,
+    /// Its text, a number, on a disc beside the place.
+    Number,
+    Label,
+    /// The place once more, larger, where the picture has room.
+    Inset,
+    /// Nothing of what is there stays.
+    Cover,
+}
+
+#[derive(Clone, Debug)]
+pub struct Mark {
+    pub kind: Kind,
+    pub at: Place,
+    pub text: String,
+    pub color: Option<[u8; 3]>,
+    /// Of an inset: how many times as large.
+    pub times: Option<f32>,
+}
+
+pub const RED: [u8; 3] = [226, 38, 48];
+const YELLOW: [u8; 3] = [255, 226, 40];
+const WHITE: [u8; 3] = [255, 255, 255];
+const DARK: [u8; 3] = [24, 24, 28];
+
+/// Draws them all. Where each one lies afterwards, in the order given, with
+/// its words. An error means that nothing was drawn.
+pub fn draw(picture: &mut RgbImage, marks: &[Mark]) -> Result<Vec<Place>, String> {
+    let (w, h) = (picture.width() as f32, picture.height() as f32);
+    let canvas = Place::new(0.0, 0.0, w, h);
+    if let Some(m) = marks.iter().find(|m| m.at.within(&canvas).area() <= 0.0) {
+        return Err(format!("[{:.0},{:.0},{:.0},{:.0}] is not in the picture ({w} by {h})", m.at.x, m.at.y, m.at.w, m.at.h));
+    }
+    let letters = Letters::for_all(&marks.iter().map(|m| m.text.as_str()).collect::<String>())?;
+    let long = w.max(h);
+    // As thick and as large as somebody needs who sees all of it at once.
+    let pen = (long / 320.0).clamp(2.5, 24.0);
+    let size = (long / 52.0).clamp(15.0, 140.0);
+    let mut lies: Vec<Place> = marks.iter().map(|m| m.at.within(&canvas)).collect();
+
+    for m in marks.iter().filter(|m| m.kind == Kind::Cover) {
+        cover(picture, &m.at);
+    }
+    // Cut now, after what is covered and before anything is drawn on it.
+    let larger: Vec<Option<RgbImage>> = marks.iter().map(|m| (m.kind == Kind::Inset).then(|| enlarged(picture, &m.at.within(&canvas), m.times, long))).collect();
+    for m in marks.iter().filter(|m| m.kind == Kind::Highlight) {
+        highlight(picture, &m.at.within(&canvas), m.color.unwrap_or(YELLOW));
+    }
+    // What is written or shown larger keeps clear of every place that is meant.
+    let mut taken = lies.clone();
+    for (i, part) in larger.iter().enumerate() {
+        let Some(part) = part else { continue };
+        let (from, color) = (lies[i], marks[i].color.unwrap_or(RED));
+        let edge = pen * 0.8;
+        let (pw, ph) = (part.width() as f32 + 2.0 * edge, part.height() as f32 + 2.0 * edge);
+        let to = spot(pw, ph, &from, &taken, &canvas, pen * 3.0);
+        joined(picture, &from.grown(pen), &to, pen * 0.6, color);
+        solid(picture, &to, color);
+        imageops::replace(picture, part, (to.x + edge) as i64, (to.y + edge) as i64);
+        outline(picture, &from.grown(pen).within(&canvas), pen * 0.6, color);
+        taken.push(to);
+        lies[i] = to;
+    }
+    for (i, m) in marks.iter().enumerate() {
+        let color = m.color.unwrap_or(RED);
+        match m.kind {
+            Kind::Box => {
+                // The line lies around the thing, and in the picture.
+                let around = m.at.grown(pen * 1.6).within(&canvas.grown(-pen));
+                outline(picture, &around, pen, color);
+                lies[i] = around.grown(pen / 2.0);
+            }
+            Kind::Circle => {
+                let (cx, cy) = m.at.middle();
+                let (rx, ry) = ((m.at.w * 0.71 + pen).max(pen * 4.0), (m.at.h * 0.71 + pen).max(pen * 4.0));
+                let around = Place::new(cx - rx, cy - ry, 2.0 * rx, 2.0 * ry);
+                edged(picture, &around.grown(pen), pen, color, |x, y| ellipse(x - cx, y - cy, rx, ry).abs() - pen / 2.0);
+                lies[i] = around.grown(pen / 2.0);
+            }
+            Kind::Arrow => {
+                let (tail, tip) = arrow(&m.at, &canvas, pen, &taken);
+                let shaft = pen * 1.2;
+                let around = Place::new(tail.0.min(tip.0), tail.1.min(tip.1), (tail.0 - tip.0).abs(), (tail.1 - tip.1).abs()).grown(pen * 5.0);
+                edged(picture, &around, pen, color, |x, y| pointer(x, y, tail, tip, shaft));
+                lies[i] = around;
+                if !m.text.is_empty() {
+                    let end = Place::new(tail.0, tail.1, 1.0, 1.0);
+                    taken.push(around.within(&canvas));
+                    let to = label(picture, &letters, &m.text, size, &end, &taken, &canvas, color);
+                    taken.push(to);
+                }
+            }
+            Kind::Number => {
+                let r = size * 0.85;
+                let to = spot(2.0 * r, 2.0 * r, &m.at, &taken, &canvas, pen);
+                let (cx, cy) = to.middle();
+                edged(picture, &to.grown(pen * 2.0), pen, color, |x, y| (x - cx).hypot(y - cy) - r);
+                // Two digits have to go into the same disc.
+                let fits = size * (1.7 * r / letters.width(&m.text, size).max(1.0)).min(1.0);
+                let wide = letters.width(&m.text, fits);
+                letters.write(picture, &m.text, cx - wide / 2.0, cy - fits * 0.5, fits, light_or_dark(color));
+                lies[i] = to;
+                taken.push(to);
+            }
+            Kind::Highlight | Kind::Label | Kind::Inset | Kind::Cover => {}
+        }
+        if !m.text.is_empty() && !matches!(m.kind, Kind::Arrow | Kind::Number) {
+            taken.push(lies[i].within(&canvas));
+            let near = lies[i];
+            let to = label(picture, &letters, &m.text, size, &near, &taken, &canvas, color);
+            taken.push(to);
+            if m.kind == Kind::Label {
+                lies[i] = to;
+            }
+        }
+    }
+    Ok(lies)
+}
+
+/// Black, every pixel that is touched, and one more around it: letters are
+/// drawn with soft edges.
+fn cover(picture: &mut RgbImage, at: &Place) {
+    let around = Place::new((at.x - 1.0).floor(), (at.y - 1.0).floor(), 0.0, 0.0);
+    let (right, bottom) = ((at.right() + 1.0).ceil(), (at.bottom() + 1.0).ceil());
+    solid(picture, &Place::new(around.x, around.y, right - around.x, bottom - around.y), [0, 0, 0]);
+}
+
+/// The pixels a place holds in a picture of this size: from, to.
+fn pixels_of(at: &Place, picture: &RgbImage) -> (u32, u32, u32, u32) {
+    let end = |v: f32, most: u32| (v.max(0.0) as u32).min(most);
+    (end(at.x.floor(), picture.width()), end(at.y.floor(), picture.height()), end(at.right().ceil(), picture.width()), end(at.bottom().ceil(), picture.height()))
+}
+
+fn solid(picture: &mut RgbImage, at: &Place, color: [u8; 3]) {
+    let (x0, y0, x1, y1) = pixels_of(at, picture);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            picture.put_pixel(x, y, Rgb(color));
+        }
+    }
+}
+
+fn blend(pixel: &mut Rgb<u8>, color: [u8; 3], share: f32) {
+    for c in 0..3 {
+        pixel.0[c] = (f32::from(pixel.0[c]) * (1.0 - share) + f32::from(color[c]) * share).round() as u8;
+    }
+}
+
+fn brightness(c: [u8; 3]) -> f32 {
+    0.299 * f32::from(c[0]) + 0.587 * f32::from(c[1]) + 0.114 * f32::from(c[2])
+}
+
+fn light_or_dark(ground: [u8; 3]) -> [u8; 3] {
+    if brightness(ground) > 150.0 { DARK } else { WHITE }
+}
+
+/// A shape with its two edges. `far` tells how far a point is from it,
+/// negative inside.
+fn edged(picture: &mut RgbImage, around: &Place, pen: f32, color: [u8; 3], far: impl Fn(f32, f32) -> f32) {
+    let light = (pen * 0.45).max(1.2);
+    let dark = (pen * 0.2).max(0.8);
+    let (x0, y0, x1, y1) = pixels_of(&around.grown(pen + light + dark + 1.0), picture);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let d = far(x as f32 + 0.5, y as f32 + 0.5);
+            if d > light + dark + 0.5 {
+                continue;
+            }
+            let pixel = picture.get_pixel_mut(x, y);
+            for (color, by) in [(DARK, light + dark), (WHITE, light), (color, 0.0)] {
+                let share = (0.5 - (d - by)).clamp(0.0, 1.0);
+                if share > 0.0 {
+                    blend(pixel, color, share);
+                }
+            }
+        }
+    }
+}
+
+/// How far a point is from a rectangle's edge.
+fn rectangle(x: f32, y: f32, at: &Place, round: f32) -> f32 {
+    let (cx, cy) = at.middle();
+    let (dx, dy) = ((x - cx).abs() - at.w / 2.0 + round, (y - cy).abs() - at.h / 2.0 + round);
+    dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - round
+}
+
+fn ellipse(x: f32, y: f32, rx: f32, ry: f32) -> f32 {
+    let (a, b) = ((x / rx).hypot(y / ry), (x / (rx * rx)).hypot(y / (ry * ry)));
+    if b < 1e-9 { -rx.min(ry) } else { a * (a - 1.0) / b }
+}
+
+fn segment(x: f32, y: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let along = (((x - a.0) * dx + (y - a.1) * dy) / (dx * dx + dy * dy).max(1e-6)).clamp(0.0, 1.0);
+    (x - a.0 - dx * along).hypot(y - a.1 - dy * along)
+}
+
+/// A line with a head: the head is a triangle whose point is `tip`.
+fn pointer(x: f32, y: f32, tail: (f32, f32), tip: (f32, f32), thick: f32) -> f32 {
+    let (dx, dy) = (tip.0 - tail.0, tip.1 - tail.1);
+    let long = dx.hypot(dy).max(1.0);
+    let (ux, uy) = (dx / long, dy / long);
+    let head = (thick * 4.0).min(long);
+    let neck = (tip.0 - ux * head, tip.1 - uy * head);
+    let line = segment(x, y, tail, neck) - thick / 2.0;
+    // Along the arrow from its point back, and to the side of it.
+    let (back, side) = ((tip.0 - x) * ux + (tip.1 - y) * uy, ((x - tip.0) * uy - (y - tip.1) * ux).abs());
+    let slope = 0.5f32;
+    let norm = (1.0 + slope * slope).sqrt();
+    let triangle = ((side - back * slope) / norm).max(back - head).max(-back);
+    line.min(triangle)
+}
+
+fn outline(picture: &mut RgbImage, at: &Place, pen: f32, color: [u8; 3]) {
+    edged(picture, at, pen, color, |x, y| rectangle(x, y, at, pen).abs() - pen / 2.0);
+}
+
+/// Like a marker pen on light ground; on dark ground it shines a little.
+fn highlight(picture: &mut RgbImage, at: &Place, color: [u8; 3]) {
+    let (x0, y0, x1, y1) = pixels_of(at, picture);
+    let (mut sum, mut n) = (0.0f64, 0u32);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            sum += f64::from(brightness(picture.get_pixel(x, y).0));
+            n += 1;
+        }
+    }
+    let light = sum / f64::from(n.max(1)) > 110.0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let pixel = picture.get_pixel_mut(x, y);
+            if light {
+                for c in 0..3 {
+                    pixel.0[c] = (u32::from(pixel.0[c]) * u32::from(color[c]) / 255) as u8;
+                }
+            } else {
+                blend(pixel, color, 0.35);
+            }
+        }
+    }
+}
+
+/// The place once more, larger: with a little around it, a third of the
+/// picture's long side unless it was said.
+fn enlarged(picture: &RgbImage, at: &Place, times: Option<f32>, long: f32) -> RgbImage {
+    let around = at.grown(at.w.max(at.h) * 0.08);
+    let (x0, y0, x1, y1) = pixels_of(&around, picture);
+    let (w, h) = ((x1 - x0).max(1), (y1 - y0).max(1));
+    let part = imageops::crop_imm(picture, x0, y0, w, h).to_image();
+    let most = (picture.width() as f32 * 0.7 / w as f32).min(picture.height() as f32 * 0.7 / h as f32);
+    let times = times.unwrap_or(long / 3.0 / w.max(h) as f32).clamp(1.0, 12.0).min(most.max(0.1));
+    let edges = super::Picture::of(DynamicImage::ImageRgb8(part.clone())).hard_edges();
+    // Letters and lines stay as sharp as they are.
+    let (times, by) = if edges && times >= 2.0 { (times.floor(), imageops::FilterType::Nearest) } else { (times, imageops::FilterType::CatmullRom) };
+    imageops::resize(&part, ((w as f32 * times) as u32).max(1), ((h as f32 * times) as u32).max(1), by)
+}
+
+/// Where something of this size goes: near the place it belongs to, over
+/// nothing that is meant, whole in the picture.
+fn spot(w: f32, h: f32, near: &Place, taken: &[Place], canvas: &Place, gap: f32) -> Place {
+    let (cx, cy) = near.middle();
+    let mut all = vec![
+        (near.x, near.y - h - gap),
+        (near.x, near.bottom() + gap),
+        (near.right() + gap, cy - h / 2.0),
+        (near.x - w - gap, cy - h / 2.0),
+        (near.right() - w, near.y - h - gap),
+        (near.right() - w, near.bottom() + gap),
+        (near.right() + gap, near.bottom() + gap),
+        (near.x - w - gap, near.y - h - gap),
+    ];
+    for i in 0..=12 {
+        for j in 0..=12 {
+            all.push(((canvas.w - w) * i as f32 / 12.0, (canvas.h - h) * j as f32 / 12.0));
+        }
+    }
+    let mut best = (f32::MAX, Place::default());
+    for (x, y) in all {
+        let p = Place::new(x.min(canvas.w - w).max(0.0), y.min(canvas.h - h).max(0.0), w, h);
+        let over: f32 = taken.iter().map(|t| t.within(&p).area() / t.area().min(p.area()).max(1.0)).sum();
+        // From edge to edge, so that a large one is not kept away.
+        let far = (cx - p.x.max(cx.min(p.right()))).hypot(cy - p.y.max(cy.min(p.bottom()))) / canvas.w.max(canvas.h);
+        let cost = over * 100.0 + far;
+        if cost < best.0 {
+            best = (cost, p);
+        }
+    }
+    best.1
+}
+
+/// Where an arrow begins and ends: it comes from where the picture has room,
+/// its point just outside the place.
+fn arrow(at: &Place, canvas: &Place, pen: f32, taken: &[Place]) -> ((f32, f32), (f32, f32)) {
+    let (cx, cy) = at.middle();
+    let long = (canvas.w.max(canvas.h) / 9.0).max(pen * 12.0);
+    let mut best = (f32::MAX, ((cx, cy), (cx, cy)));
+    for step in 0..8 {
+        // Slanting ones first: they lie along no line of a table or page.
+        let turn = std::f32::consts::FRAC_PI_4 * ((step * 2 + 1) % 8 + step / 4) as f32;
+        let (ux, uy) = (turn.cos(), turn.sin());
+        // To the edge of the place, seen from its middle.
+        let edge = (at.w / 2.0 / ux.abs().max(1e-3)).min(at.h / 2.0 / uy.abs().max(1e-3));
+        let tip = (cx + ux * (edge + pen * 1.5), cy + uy * (edge + pen * 1.5));
+        let tail = (tip.0 + ux * long, tip.1 + uy * long);
+        let out = |p: (f32, f32)| (canvas.x - p.0).max(p.0 - canvas.right()).max(canvas.y - p.1).max(p.1 - canvas.bottom()).max(-pen * 2.0) + pen * 2.0;
+        let way = Place::new(tail.0.min(tip.0), tail.1.min(tip.1), (tail.0 - tip.0).abs(), (tail.1 - tip.1).abs());
+        let over: f32 = taken.iter().map(|t| t.within(&way).area()).sum();
+        let cost = out(tail) * 10.0 + out(tip) * 100.0 + over / way.area().max(1.0) * 50.0 + step as f32 * 0.01;
+        if cost < best.0 {
+            best = (cost, (tail, tip));
+        }
+    }
+    best.1
+}
+
+/// The line from a place to where it is shown larger.
+fn joined(picture: &mut RgbImage, from: &Place, to: &Place, pen: f32, color: [u8; 3]) {
+    let (a, b) = (from.middle(), to.middle());
+    let around = Place::new(a.0.min(b.0), a.1.min(b.1), (a.0 - b.0).abs(), (a.1 - b.1).abs());
+    edged(picture, &around, pen, color, |x, y| {
+        // Not over the place itself.
+        let line = segment(x, y, a, b) - pen / 2.0;
+        line.max(-rectangle(x, y, from, 0.0))
+    });
+}
+
+/// Words on a ground of their own, near a place.
+#[allow(clippy::too_many_arguments)]
+fn label(picture: &mut RgbImage, letters: &Letters, text: &str, size: f32, near: &Place, taken: &[Place], canvas: &Place, color: [u8; 3]) -> Place {
+    let pad = size * 0.4;
+    let lines = letters.lines(text, size, (canvas.w * 0.42).max(size * 10.0).min(canvas.w - 2.0 * pad));
+    let wide = lines.iter().map(|l| letters.width(l, size)).fold(0.0, f32::max);
+    let high = size * 1.25;
+    let to = spot(wide + 2.0 * pad, high * lines.len() as f32 + 1.4 * pad, near, taken, canvas, size * 0.35);
+    edged(picture, &to, size * 0.12, DARK, |x, y| rectangle(x, y, &to, size * 0.25));
+    // A bar in the color of what it belongs to.
+    solid(picture, &Place::new(to.x, to.y + size * 0.25, size * 0.16, to.h - size * 0.5), color);
+    for (i, line) in lines.iter().enumerate() {
+        letters.write(picture, line, to.x + pad, to.y + pad * 0.7 + high * i as f32, size, WHITE);
+    }
+    to
+}
+
+/// The fonts that together have every letter that is needed.
+struct Letters {
+    fonts: Vec<FontVec>,
+}
+
+/// The letters of these are joined or run from right to left: set one beside
+/// the other they would be wrong.
+fn joins(c: char) -> bool {
+    matches!(u32::from(c), 0x0590..=0x0DFF | 0x0F00..=0x109F | 0x1780..=0x18AF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF)
+}
+
+/// Whether this font draws the letter.
+fn has(font: &impl Font, c: char) -> bool {
+    let id = font.glyph_id(c);
+    id != GlyphId(0) && font.outline(id).is_some()
+}
+
+/// Letters that would each be named.
+fn listed(of: &[char]) -> String {
+    of.iter().take(12).collect()
+}
+
+impl Letters {
+    fn for_all(text: &str) -> Result<Self, String> {
+        let mut need: Vec<char> = text.chars().filter(|c| !c.is_whitespace() && !c.is_control()).collect();
+        need.sort_unstable();
+        need.dedup();
+        let joined: Vec<char> = need.iter().copied().filter(|c| joins(*c)).collect();
+        if !joined.is_empty() {
+            return Err(format!("words in this script cannot be written on a picture here ({}): mark the place with a number and say what it means in the text beside the picture", listed(&joined)));
+        }
+        let mut fonts = Vec::new();
+        for file in font_files() {
+            if need.is_empty() {
+                break;
+            }
+            // Of a file that holds several fonts the first one.
+            let Some(font) = std::fs::read(&file).ok().and_then(|bytes| FontVec::try_from_vec_and_index(bytes, 0).ok()) else { continue };
+            let before = need.len();
+            need.retain(|c| !has(&font, *c));
+            if need.len() < before {
+                fonts.push(font);
+            }
+        }
+        if !need.is_empty() {
+            // The one Meccha brings along has the letters of English.
+            let own = include_bytes!("../../browser/src/capture/aileron_subset.ttf");
+            if let Some(font) = FontRef::try_from_slice(own).ok().filter(|font| need.iter().any(|c| has(font, *c))) {
+                need.retain(|c| !has(&font, *c));
+                fonts.extend(FontVec::try_from_vec(own.to_vec()));
+            }
+        }
+        if !need.is_empty() {
+            return Err(format!("no font on this computer has these letters: {}. Write it with others, or mark the place with a number and say what it means in the text beside the picture", listed(&need)));
+        }
+        Ok(Self { fonts })
+    }
+
+    fn font(&self, c: char) -> Option<&FontVec> {
+        self.fonts.iter().find(|f| has(*f, c)).or(self.fonts.first())
+    }
+
+    fn step(&self, c: char, size: f32) -> f32 {
+        self.font(c).map_or(0.0, |f| f.as_scaled(PxScale::from(size)).h_advance(f.glyph_id(c)))
+    }
+
+    fn width(&self, line: &str, size: f32) -> f32 {
+        line.chars().map(|c| self.step(c, size)).sum()
+    }
+
+    /// Broken between words, or where one is too long, between letters.
+    fn lines(&self, text: &str, size: f32, most: f32) -> Vec<String> {
+        let mut out = Vec::new();
+        for given in text.lines() {
+            let mut line = String::new();
+            for word in given.split_whitespace() {
+                let joined = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+                if self.width(&joined, size) <= most {
+                    line = joined;
+                    continue;
+                }
+                if !line.is_empty() {
+                    out.push(std::mem::take(&mut line));
+                }
+                for c in word.chars() {
+                    if !line.is_empty() && self.width(&line, size) + self.step(c, size) > most {
+                        out.push(std::mem::take(&mut line));
+                    }
+                    line.push(c);
+                }
+            }
+            out.push(line);
+        }
+        out
+    }
+
+    /// `y` is the upper edge of the line.
+    fn write(&self, picture: &mut RgbImage, line: &str, x: f32, y: f32, size: f32, color: [u8; 3]) {
+        let mut pen = x;
+        for c in line.chars() {
+            let Some(font) = self.font(c) else { continue };
+            let scaled = font.as_scaled(PxScale::from(size));
+            // Fonts beside each other stand on one line.
+            let base = y + size * 0.8;
+            let glyph = font.glyph_id(c).with_scale_and_position(PxScale::from(size), point(pen, base));
+            if let Some(drawn) = font.outline_glyph(glyph) {
+                let from = drawn.px_bounds().min;
+                drawn.draw(|gx, gy, share| {
+                    let (px, py) = (from.x as i64 + i64::from(gx), from.y as i64 + i64::from(gy));
+                    if px >= 0 && py >= 0 && px < i64::from(picture.width()) && py < i64::from(picture.height()) {
+                        blend(picture.get_pixel_mut(px as u32, py as u32), color, share.clamp(0.0, 1.0));
+                    }
+                });
+            }
+            pen += scaled.h_advance(font.glyph_id(c));
+        }
+    }
+}
+
+/// The fonts of this system: those for most languages first, then those for
+/// Chinese, Japanese and Korean, then every other one.
+fn font_files() -> Vec<PathBuf> {
+    let from = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    let mut folders: Vec<PathBuf> = Vec::new();
+    if cfg!(windows) {
+        folders.extend(from("WINDIR").or_else(|| from("SystemRoot")).map(|w| w.join("Fonts")));
+        folders.extend(from("LOCALAPPDATA").map(|l| l.join("Microsoft/Windows/Fonts")));
+    } else if cfg!(target_os = "macos") {
+        folders.extend(["/System/Library/Fonts", "/Library/Fonts"].map(PathBuf::from));
+        folders.extend(from("HOME").map(|h| h.join("Library/Fonts")));
+    } else {
+        folders.extend(["/usr/share/fonts", "/usr/local/share/fonts", "/run/current-system/sw/share/X11/fonts"].map(PathBuf::from));
+        folders.extend(from("HOME").map(|h| h.join(".local/share/fonts")));
+    }
+    let mut files = Vec::new();
+    let mut depth = 0;
+    while !folders.is_empty() && depth < 6 {
+        let mut next = Vec::new();
+        for entry in folders.iter().filter_map(|f| std::fs::read_dir(f).ok()).flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                next.push(path);
+            } else if path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("LastResort")) {
+                // It draws a box for every letter there is.
+            } else if path.extension().is_some_and(|e| ["ttf", "ttc", "otf", "otc"].iter().any(|k| e.eq_ignore_ascii_case(k))) {
+                files.push(path);
+            }
+        }
+        folders = next;
+        depth += 1;
+    }
+    let rank = |path: &PathBuf| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        const FIRST: &[&str] = &["segoeui.ttf", "helveticaneue.ttc", "helvetica.ttc", "arial.ttf", "notosans-regular.ttf", "dejavusans.ttf", "liberationsans-regular.ttf", "ubuntu-r.ttf", "arial unicode.ttf", "yugothm.ttc", "meiryo.ttc", "msyh.ttc", "malgun.ttf", "hiragino sans gb.ttc", "applesdgothicneo.ttc", "pingfang.ttc"];
+        let known = FIRST.iter().position(|f| *f == name);
+        let wide = ["cjk", "wqy", "droidsansfallback", "gothic", "nanum", "unifont"].iter().any(|k| name.contains(k));
+        let plain = !["bold", "italic", "oblique", "black", "light", "thin", "mono", "serif", "emoji", "symbol"].iter().any(|k| name.contains(k));
+        (known.unwrap_or(FIRST.len() + if wide { 0 } else if plain { 1 } else { 2 }), name)
+    };
+    files.sort_by_cached_key(rank);
+    files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mark(kind: Kind, at: [f32; 4], text: &str) -> Mark {
+        Mark { kind, at: Place::new(at[0], at[1], at[2], at[3]), text: text.into(), color: None, times: None }
+    }
+
+    /// Stripes, so that every pixel that stays can be told from one that is covered.
+    fn ground(w: u32, h: u32, light: bool) -> RgbImage {
+        RgbImage::from_fn(w, h, |x, y| {
+            let v = if light { 235 } else { 25 } + ((x + y) % 9) as u8;
+            Rgb([v, v, v])
+        })
+    }
+
+    #[test]
+    fn what_is_covered_is_gone_and_no_larger_part_shows_it() {
+        let secret = [122, 63, 196];
+        let mut p = ground(900, 600, true);
+        solid(&mut p, &Place::new(300.0, 200.0, 180.0, 14.0), secret);
+        let near = |p: &RgbImage| p.pixels().filter(|c| c.0.iter().zip(secret).all(|(a, b)| a.abs_diff(b) < 30)).count();
+        assert!(near(&p) > 2_000);
+        // The order they are given in does not matter.
+        let marks = [mark(Kind::Inset, [280.0, 180.0, 240.0, 60.0], ""), mark(Kind::Box, [280.0, 180.0, 240.0, 60.0], ""), mark(Kind::Cover, [300.0, 200.0, 180.0, 14.0], "")];
+        let lies = draw(&mut p, &marks).unwrap();
+        assert_eq!(near(&p), 0);
+        for (x, y) in [(300, 200), (479, 213), (390, 207)] {
+            assert_eq!(p.get_pixel(x, y).0, [0, 0, 0]);
+        }
+        // The larger part lies beside the place and shows the black.
+        assert_eq!(lies[0].within(&marks[0].at).area(), 0.0, "{lies:?}");
+        let (x, y) = lies[0].middle();
+        assert_eq!(p.get_pixel(x as u32, y as u32).0, [0, 0, 0]);
+    }
+
+    #[test]
+    fn a_line_can_be_seen_on_light_and_on_dark() {
+        for light in [true, false] {
+            for kind in [Kind::Box, Kind::Circle, Kind::Arrow] {
+                let before = ground(1_200, 800, light);
+                let mut p = before.clone();
+                let at = Place::new(500.0, 300.0, 120.0, 60.0);
+                draw(&mut p, &[mark(kind, [at.x, at.y, at.w, at.h], "")]).unwrap();
+                let seen = |c: [u8; 3]| p.pixels().filter(|q| q.0 == c).count();
+                assert!(seen(RED) > 200 && seen(WHITE) > 50, "{kind:?} {light}");
+                // What is meant stays as it was.
+                for y in 302..358 {
+                    for x in 502..618 {
+                        assert_eq!(p.get_pixel(x, y), before.get_pixel(x, y), "{kind:?} at {x}, {y}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn marks_go_by_the_size_of_the_picture() {
+        let red = |w: u32, h: u32| {
+            let mut p = ground(w, h, true);
+            let (w, h) = (w as f32, h as f32);
+            draw(&mut p, &[mark(Kind::Box, [w * 0.4, h * 0.4, w * 0.1, h * 0.1], "")]).unwrap();
+            // How thick the line is, in the middle of its left side.
+            (0..p.width()).filter(|x| p.get_pixel(*x, (h * 0.45) as u32).0 == RED).count() / 2
+        };
+        let (small, large) = (red(960, 540), red(3_840, 2_160));
+        assert!(large >= small * 3 && small >= 2, "{small} {large}");
+    }
+
+    #[test]
+    fn a_place_at_the_edge_is_marked_in_the_picture() {
+        for at in [[0.0, 0.0, 40.0, 30.0], [760.0, 570.0, 40.0, 30.0], [790.0, 0.0, 400.0, 900.0]] {
+            for kind in [Kind::Box, Kind::Circle, Kind::Arrow, Kind::Number, Kind::Label, Kind::Inset] {
+                let mut p = ground(800, 600, true);
+                let lies = draw(&mut p, &[mark(kind, at, "7")]).unwrap();
+                assert!(p.pixels().any(|c| c.0 == RED), "{kind:?} {at:?} {lies:?}");
+            }
+        }
+        let e = draw(&mut ground(800, 600, true), &[mark(Kind::Box, [900.0, 10.0, 20.0, 20.0], "")]).unwrap_err();
+        assert!(e.contains("is not in the picture (800 by 600)"), "{e}");
+    }
+
+    /// Points of a dark label that are more light than dark: a thin letter has
+    /// few that are white through and through.
+    fn lit(p: &RgbImage, at: &Place) -> usize {
+        p.enumerate_pixels().filter(|(x, y, c)| (at.x..at.right()).contains(&(*x as f32)) && (at.y..at.bottom()).contains(&(*y as f32)) && c.0.iter().all(|v| *v > 128)).count()
+    }
+
+    #[test]
+    fn words_keep_clear_of_the_places() {
+        let mut p = ground(1_000, 700, true);
+        let marks = [mark(Kind::Label, [100.0, 300.0, 200.0, 40.0], "Press here first"), mark(Kind::Box, [100.0, 250.0, 200.0, 40.0], "This one is wrong"), mark(Kind::Number, [320.0, 300.0, 60.0, 40.0], "2")];
+        let lies = draw(&mut p, &marks).unwrap();
+        for m in &marks {
+            assert!(lies[0].within(&m.at).area() < 1.0 && lies[2].within(&m.at).area() < 1.0, "{lies:?}");
+        }
+        assert!(lit(&p, &lies[0]) > 150);
+    }
+
+    #[test]
+    fn a_letter_that_is_missing_is_said() {
+        let mut p = ground(400, 300, true);
+        let before = p.clone();
+        let e = draw(&mut p, &[mark(Kind::Label, [10.0, 10.0, 50.0, 20.0], "Hier \u{10FFFD}")]).unwrap_err();
+        assert!(e.contains('\u{10FFFD}') && !e.contains('H'), "{e}");
+        let e = draw(&mut p, &[mark(Kind::Label, [10.0, 10.0, 50.0, 20.0], "\u{0633}\u{0644}\u{0627}\u{0645}")]).unwrap_err();
+        assert!(e.contains("mark the place with a number"), "{e}");
+        assert_eq!(p, before, "nothing was drawn");
+    }
+
+    /// Of the languages this system has fonts for.
+    #[test]
+    fn words_of_other_languages_are_written_with_the_fonts_there_are() {
+        for text in ["Größe, déjà vu", "Zażółć gęślą", "Нажмите сюда", "ここを押す"] {
+            let mut p = ground(900, 400, true);
+            match draw(&mut p, &[mark(Kind::Label, [40.0, 40.0, 80.0, 30.0], text)]) {
+                Ok(lies) => assert!(lit(&p, &lies[0]) > 150, "{text}"),
+                Err(e) => {
+                    println!("{text}: {e}");
+                    assert!(e.contains("no font on this computer has these letters"), "{e}");
+                }
+            }
+        }
+    }
+}

@@ -330,24 +330,21 @@ agent decides, nothing has been decided, and the person can still answer.
    carries no weight. Their models are drawn from `collectiveModels` by
    track record (Thompson sampling; with one model, always it); one after
    another when the pool has 1–2 slots.
-3. *Divergence audit.* If the advisers agree, that is the advice.
-   Otherwise the confirmed claims on which the groups differ (no
-   near-duplicate in another group) go to one fresh auditor (the consult
-   model when one is configured) with no labels and no counts: it never
-   sees who made a claim, what it argues for or how anyone voted, and
-   finds each true or false with evidence Meccha re-checks. The choice
-   whose contested claims survive leads. The auditor is a trait
-   (`collective::Auditor`), so a stronger audit can replace the built-in
-   one.
-4. *Measured weights.* If the audit does not separate them, votes are
-   weighted by each adviser model's track record against later ground
-   truth (the human confirming or overruling decisions), `(s+2)/(n+4)`,
-   so equal while there is little history; a weighted strict majority
-   leads.
-5. *Residue.* A tie left after that is recombined by recursive
-   self-aggregation over the advisers' answers
-   (`missions.aggregateTies`, default on). A tie that stays is said as one,
-   with the option easiest to undo. No judge reads the votes.
+3. *Divergence audit.* The confirmed claims on which the answers differ (no
+   near-duplicate under another answer; said twice for one answer, still one
+   claim) go to one fresh auditor (the consult model when one is configured)
+   with no labels and no counts: it never sees who made a claim, what it
+   argues for or how anyone voted, and finds each true or false with
+   evidence Meccha re-checks. The answer whose contested claims survive
+   leads. The auditor is a trait (`collective::Auditor`), so a stronger
+   audit can replace the built-in one.
+4. *What is left stays open.* Where nothing that was run separates the
+   answers, none leads, however many advisers gave it. Copies of one model
+   go wrong together, so that they agree shows nothing: in 12 runs of three
+   questions with a catch in them, a model at home gave the nearest wrong
+   answer in 11. The agent gets each answer with its reasons and what
+   its claims came to (`decide::by_answer`), the models behind it when they
+   were different ones, and the option easiest to undo, and decides.
 
 Right before the agent's decision is recorded, `snapshot::take` checkpoints the
 workspace in a shadow git repo (`<session>/snapshots.git`, its own index,
@@ -521,7 +518,7 @@ Questions and `/mission config`): `questionDeadlineSecs` 300 (while you
 are present), `unattendedDeadlineSecs` 0 (away or unattended),
 `awayAfterSecs` 600, `collectiveSize` 3 (3–5),
 `collectiveModels` [] (session model), `maxInlineWaitSecs` 3600,
-`distinguishers` 2 (0–4), `aggregateTies` true. A stronger model to
+`distinguishers` 2 (0–4). A stronger model to
 consult (`"models": {"consult": "…"}`) is described under Organization.
 
 **API.** `mission::steer(cwd, to, text)` and `mission::answer(key, id,

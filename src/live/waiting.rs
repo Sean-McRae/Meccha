@@ -25,6 +25,8 @@ struct Item {
 enum Busy {
     Message,
     Line,
+    /// Settings are taken over, which nobody would stop.
+    Settings,
 }
 
 struct Waiting {
@@ -38,6 +40,9 @@ struct Waiting {
     busy: Option<Busy>,
     /// What runs has been told to stop.
     stop: bool,
+    /// Told to stop when nothing ran yet: what had come by then, up to this
+    /// count, is stopped as it begins.
+    early: u64,
     /// The person stopped the turn: messages that waited then wait until
     /// they write again.
     held: bool,
@@ -45,7 +50,7 @@ struct Waiting {
 }
 
 static WAITING: Mutex<Waiting> =
-    Mutex::new(Waiting { count: 0, now: Vec::new(), next: Vec::new(), lines: Vec::new(), busy: None, stop: false, held: false, told: Vec::new() });
+    Mutex::new(Waiting { count: 0, now: Vec::new(), next: Vec::new(), lines: Vec::new(), busy: None, stop: false, early: 0, held: false, told: Vec::new() });
 static CHANGED: Condvar = Condvar::new();
 
 /// What to do next.
@@ -206,6 +211,10 @@ pub(crate) fn line_taken(line: &str) -> Option<String> {
 pub(crate) fn stop() {
     let mut waiting = lock(&WAITING);
     waiting.stop = waiting.busy.is_some();
+    // Those an earlier stop holds wait for the person as before.
+    if !waiting.held && matches!(waiting.busy, None | Some(Busy::Settings)) {
+        waiting.early = waiting.count;
+    }
     waiting.held |= waiting.busy == Some(Busy::Message) || super::turn_open();
 }
 
@@ -221,7 +230,7 @@ pub(crate) fn next() -> Option<Next> {
     }
     let mut waiting = lock(&WAITING);
     if state::set_waits() {
-        waiting.busy = Some(Busy::Line);
+        waiting.busy = Some(Busy::Settings);
         return Some(Next::Settings);
     }
     const NEVER: u64 = u64::MAX;
@@ -235,7 +244,9 @@ pub(crate) fn next() -> Option<Next> {
     if earliest == NEVER {
         return None;
     }
-    waiting.stop = false;
+    let early = waiting.early;
+    let stopped = |at: u64| (1..=early).contains(&at);
+    waiting.stop = stopped(earliest);
     if earliest == line {
         waiting.busy = Some(Busy::Line);
         drop(waiting);
@@ -246,9 +257,16 @@ pub(crate) fn next() -> Option<Next> {
     let items: Vec<Item> = if earliest == next {
         vec![waiting.next.remove(0)]
     } else {
-        // All that wait to be taken in are one prompt.
+        // All that wait to be taken in are one prompt; what came after a stop
+        // is none with what came before it.
         let texts = crate::input::take_messages();
-        texts.into_iter().map(|text| take(&mut waiting.now, &text).unwrap_or(Item { at: 0, id: None, text, fresh: false })).collect()
+        let items = texts.into_iter().map(|text| take(&mut waiting.now, &text).unwrap_or(Item { at: 0, id: None, text, fresh: false }));
+        let (items, later): (Vec<Item>, Vec<Item>) = items.collect::<Vec<_>>().into_iter().partition(|item| !waiting.stop || stopped(item.at));
+        for item in later {
+            crate::input::put_message(&item.text);
+            waiting.now.push(item);
+        }
+        items
     };
     let mut ids = items.iter().filter_map(|item| item.id.as_deref());
     super::turn(ids.next(), "A message was left");

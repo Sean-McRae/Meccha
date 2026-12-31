@@ -204,7 +204,7 @@ fn heard(line: &str) {
     let text = |key: &str| said[key].as_str().unwrap_or("");
     let kind = text("type");
     // Whoever sends one of these is there.
-    if matches!(kind, "user" | "unqueue" | "interrupt" | "answer" | "command" | "dictate" | "talk" | "typing" | "set" | "stop" | "tell" | "show_window") {
+    if matches!(kind, "user" | "unqueue" | "interrupt" | "answer" | "command" | "dictate" | "talk" | "typing" | "set" | "stop" | "tell" | "show_window" | "camera" | "unwatch") {
         crate::presence::note_key();
     }
     // What was being written is here now.
@@ -227,6 +227,7 @@ fn heard(line: &str) {
             // A turn that is stopped lets go of what it hears itself.
             if !turn_open() {
                 crate::tools::listen::stop(&session());
+                crate::tools::watch::stop(&session());
             }
             interrupt();
         }
@@ -240,6 +241,15 @@ fn heard(line: &str) {
         }
         "talk" => talk::heard(id, &said),
         "typing" => crate::presence::types(true),
+        // Only their own click sends it: it is their yes for the session.
+        "camera" => match said["on"].as_bool() {
+            Some(on) => state::camera(on),
+            None => notice("\"camera\" needs \"on\": true or false"),
+        },
+        "unwatch" => match said["id"].as_u64() {
+            Some(id) => _ = crate::tools::watch::stop_one(&session(), id as usize),
+            None => notice("\"unwatch\" needs the \"id\" of something in \"watching\""),
+        },
         "set" => state::set(&said),
         "get" => state::get(said["id"].clone(), &said),
         "stop" => state::stop(text("task_id")),

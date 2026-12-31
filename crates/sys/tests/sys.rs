@@ -51,6 +51,25 @@ fn a_lock_keeps_out_who_asks_for_it_and_nobody_else() {
 }
 
 #[test]
+fn any_number_share_a_lock_and_one_alone_is_kept_out_until_all_have_let_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shared");
+    let open = || std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).unwrap();
+    let (one, two) = (open(), open());
+    fs::try_share(&one).unwrap();
+    fs::try_share(&two).unwrap();
+    drop(one);
+    assert!(fs::try_lock(&open()).is_err());
+    drop(two);
+    let (alone, started) = (open(), Instant::now());
+    while let Err(e) = fs::try_lock(&alone) {
+        assert!(started.elapsed() < Duration::from_secs(10), "{e}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(fs::try_share(&open()).is_err());
+}
+
+#[test]
 fn a_private_folder_stays_usable_and_what_is_made_in_it_is_private() {
     let dir = tempfile::tempdir().unwrap();
     let private = dir.path().join("private");
@@ -136,9 +155,9 @@ fn a_detached_process_is_known_by_its_start_and_stopped_by_its_id() {
     let mut child = sleeper().env("MECCHA_SYS_TEST", "a value").spawn_detached().unwrap();
     let pid = child.id() as i32;
     assert!(proc::alive(pid));
+    assert!(proc::start_time(pid).is_some());
+    assert_eq!(proc::start_time(pid), proc::start_time(pid));
     if cfg!(any(windows, target_os = "linux")) {
-        assert_eq!(proc::start_time(pid), proc::start_time(pid));
-        assert!(proc::start_time(pid).is_some());
         assert_eq!(proc::parent(pid), Some(std::process::id() as i32));
         assert!(proc::program(pid).is_some());
         assert_eq!(proc::variable(pid, "MECCHA_SYS_TEST").as_deref(), Some("a value"));

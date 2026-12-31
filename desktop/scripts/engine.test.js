@@ -492,6 +492,18 @@ test('how a background command ended stays with its step when the program is gon
   assert.deepStrictEqual(jobs(), [['error', 2, 5000], ['ended', null, null]]);
 });
 
+test('a background command that is over before its step has a result says at once how it ended', async () => {
+  const { store, engine } = await parts;
+  const chat = store.createChat();
+  await engine.send('hi', { chatId: chat.id });
+  const task = { id: 'bg_1', command: 'one', status: 'exited 2', started_at: '2026-03-04T10:00:00Z', ended_at: '2026-03-04T10:00:01Z', tail: '' };
+  event(chat, { type: 'ready', protocol: 1, session_id: 's' }, use('a', 'Bash', { command: 'one', run_in_background: true }), { type: 'state', tasks: [task] });
+  const step = () => chat.messages.at(-1).blocks.find((b) => b.type === 'tool');
+  assert.strictEqual(step().job, undefined);
+  event(chat, back('a', 'Started in the background: bg_1'));
+  assert.deepStrictEqual(step().job, { status: 'error', exit: 2, ms: 1000 });
+});
+
 test('state: what the session says of itself, and what the person chose', async () => {
   const { store, engine } = await parts;
   store.setPermissionMode('default');
@@ -918,6 +930,12 @@ test('a message that never reached the model is a draft again, and no part of th
     delete store.state.chats[chatId];
     store.state.activeChat = {};
   }
+  // Two that had become one prompt come back as one.
+  const { chatId } = await engine.send('some words');
+  const chat = store.state.chats[chatId];
+  await engine.send('and more', { chatId, when: 'next' });
+  event(chat, { type: 'turn', id: chat.messages[0].id }, { type: 'steered', id: chat.queue[0].id }, { type: 'draft', text: 'some words\n\nand more' }, result({ subtype: 'not_sent', result: '' }));
+  assert.deepStrictEqual([chat.messages, chat.queue], [[], []]);
   off();
-  assert.deepStrictEqual(drafts, ['clearer words', 'some words']);
+  assert.deepStrictEqual(drafts, ['clearer words', 'some words', 'some words\n\nand more']);
 });

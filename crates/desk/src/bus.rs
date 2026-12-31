@@ -296,6 +296,8 @@ impl Call {
 pub struct Bus {
     stream: UnixStream,
     serial: u32,
+    /// Asked, and not answered in time: to whom, by number.
+    owed: HashMap<u32, String>,
 }
 
 impl Bus {
@@ -344,7 +346,7 @@ impl Bus {
             return Err("it does not let us in".into());
         }
         stream.write_all(b"BEGIN\r\n").map_err(bad)?;
-        let mut bus = Bus { stream, serial: 0 };
+        let mut bus = Bus { stream, serial: 0, owed: HashMap::new() };
         bus.ask(Call::new("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello"))?;
         Ok(bus)
     }
@@ -383,10 +385,35 @@ impl Bus {
                 let Ok((to, answer)) = self.message() else { break };
                 if let Some(i) = open.remove(&to) {
                     out[i] = answer;
+                } else {
+                    self.owed.remove(&to);
                 }
             }
+            let first = out.len() - some.len();
+            self.owed.extend(open.into_iter().map(|(n, i)| (n, some[i - first].to.clone())));
         }
         out
+    }
+
+    /// Whether this program still has questions of ours before it, after
+    /// waiting for that so long. It answers all of them in the end, also those
+    /// nobody waits for any more, and each new one only after them.
+    pub fn behind(&mut self, who: &str, most: Duration) -> bool {
+        let end = Instant::now() + most;
+        while self.owed.values().any(|to| to == who) {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            let _ = self.stream.set_read_timeout(Some(left));
+            match self.message() {
+                Ok((to, _)) => {
+                    self.owed.remove(&to);
+                }
+                Err(_) => return true,
+            }
+        }
+        false
     }
 
     /// The next message: which question it answers, and how.

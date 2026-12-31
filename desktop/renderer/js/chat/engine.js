@@ -250,8 +250,11 @@ export function stop(chatId = (currentChat() || {}).id) {
   call('liveInterrupt', { chat: chatId });
 }
 
-/** Hear no more of what the computer plays. It goes on between replies, and ends with the one that runs. */
+/** End what is heard, watched along and filmed. It goes on between replies, and ends with the one that runs. */
 export const stopListening = (chatId) => (isRunning(chatId) ? stop(chatId) : call('liveInterrupt', { chat: chatId }));
+
+/** The person's own click, and nothing else: it opens their camera, or closes it. */
+export const setCamera = (chatId, on) => call('liveCamera', { chat: chatId, on: !!on });
 
 export const stopTask = (chatId, taskId) => call('liveStopTask', { chat: chatId, id: taskId });
 
@@ -815,6 +818,8 @@ function takeState(chat, event) {
   const waits = needs !== live.needs;
   if (has('brain')) live.brain = event.brain || null;
   if (has('listening')) live.listening = (Array.isArray(event.listening) ? event.listening : []).filter((name) => typeof name === 'string' && name);
+  for (const name of ['watching', 'recording']) if (has(name)) live[name] = (Array.isArray(event[name]) ? event[name] : []).filter((w) => w && typeof w === 'object');
+  if (has('camera')) live.camera = event.camera ? { on: event.camera.on === true, asked: event.camera.asked === true } : null;
   live.needs = needs;
   if (Array.isArray(event.tasks)) {
     live.tasks = event.tasks.map((t) => ({ ...t, tail: Array.isArray(t.tail) ? t.tail : String(t.tail || '').split('\n').filter(Boolean) }));
@@ -902,6 +907,8 @@ function handle(chat, event) {
   }
   if (event.type === 'result') endTurn(chat, ctx, event);
   else write(ctx, chat, event);
+  // A background command can be over before its step has said which one it is.
+  if (event.type === 'user') keepEnds(chat);
 }
 
 /** A line of the model's work goes into the reply of `ctx`: { msg, subagents }. */
@@ -1101,7 +1108,7 @@ function letGo(chat, { lost = () => true, text = '' } = {}) {
   }
   for (const entry of openCommands(chat)) if (lost(entry.id)) endCommand(chat, entry, { ok: false, markdown: text });
   keepEnds(chat, true);
-  chat.live = { ...chat.live, status: 'closed', needs: 0, tasks: [], agents: chat.live.agents.map((a) => ({ ...a, running: false, doing: '' })) };
+  chat.live = { ...chat.live, status: 'closed', needs: 0, tasks: [], listening: [], watching: [], recording: [], camera: null, agents: chat.live.agents.map((a) => ({ ...a, running: false, doing: '' })) };
   if (chat.asks.length) {
     chat.asks = [];
     emit('ask', chat.id);

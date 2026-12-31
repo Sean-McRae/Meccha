@@ -1,5 +1,5 @@
 //! Advice on a question nobody answered: evidence first, independent
-//! evidence per adviser, a divergence audit, measured weights.
+//! evidence per adviser, a divergence audit, and no count of heads.
 //!
 //! It never decides. When a question's deadline passes with no answer, this
 //! gathers what can be said for each option, and the agent that asked decides
@@ -19,20 +19,18 @@
 //!    answers `CHOICE`, `WHY` and up to three `CLAIM … | EVIDENCE …` lines;
 //!    Meccha checks every claim's evidence itself, and an unconfirmed claim
 //!    carries no weight.
-//! 3. **Divergence audit.** If the advisers agree, that is the advice.
-//!    Otherwise the confirmed claims on which the groups differ (no
+//! 3. **Divergence audit.** The confirmed claims on which the answers differ (no
 //!    near-duplicate in another group) go to one fresh auditor with no
 //!    labels and no counts: it sees the claims, never who made them, what
 //!    they argue for or how many advisers chose what, and finds each true
 //!    or false with evidence Meccha then re-checks. The choice whose
 //!    contested claims survive leads.
-//! 4. **Measured weights.** If the audit does not separate them, votes are
-//!    weighted by each adviser model's track record against later ground
-//!    truth (the human confirming or overruling decisions), shrunk toward
-//!    equal while there is little history; a weighted strict majority leads.
-//! 5. **Residue.** A tie left after that is recombined by recursive
-//!    self-aggregation over the advisers' answers (`missions.aggregateTies`).
-//!    A tie that stays is said as one, with the option easiest to undo.
+//! 4. **What is left stays open.** Where nothing that was run separates the
+//!    answers, none of them leads, however many advisers gave it: copies of
+//!    one model go wrong together, so that they agree shows nothing. The
+//!    agent gets each answer with its reasons and what its claims came to
+//!    ([`super::decide::by_answer`]), which different models named it when
+//!    they were different ones, and the option easiest to undo.
 
 use super::{most_reversible, parse_vote, DecisionRecord, PendingQuestion, Vote};
 use crate::org::readout::{self, Candidate, ProbeBudget};
@@ -265,8 +263,11 @@ pub fn contested(votes: &[Vote]) -> Vec<ContestedClaim> {
     }
     let mut out = Vec::new();
     for (vi, ci, s) in &all {
-        let shared = all.iter().any(|(vj, _, t)| votes[*vj].choice != votes[*vi].choice && crate::org::discovery::similarity(s, t) >= 0.5);
-        if !shared {
+        let same = |t: &[u64]| crate::org::discovery::similarity(s, t) >= 0.5;
+        let shared = all.iter().any(|(vj, _, t)| votes[*vj].choice != votes[*vi].choice && same(t));
+        // Said twice for one answer, it is still one claim.
+        let again = all.iter().take_while(|(vj, cj, _)| (vj, cj) != (vi, ci)).any(|(vj, _, t)| votes[*vj].choice == votes[*vi].choice && same(t));
+        if !shared && !again {
             let c = &votes[*vi].claims[*ci];
             out.push(ContestedClaim { id: String::new(), text: c.text.clone(), cite: c.cite.clone(), check: c.check.clone(), from: (*vi, *ci) });
         }
@@ -280,66 +281,43 @@ pub fn contested(votes: &[Vote]) -> Vec<ContestedClaim> {
     out
 }
 
-/// How the advisers' answers settle, before any residue step.
+/// What the advisers' answers come to.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settled {
+    /// The answer whose claims held up where the answers differ.
     pub choice: Option<String>,
     pub note: String,
-    /// Choices left tied (for the residue step).
-    pub tied: Vec<String>,
+    /// The different answers, when none leads.
+    pub open: Vec<String>,
 }
 
-/// Settle from the votes (each with its claims' audit verdicts and its
-/// weight): unanimity, then the audit (upheld minus rejected contested
-/// claims per choice), then a weighted strict majority; otherwise tied.
+/// Settle from the audit of the claims the answers differ on (upheld minus
+/// rejected, per answer). How many advisers gave an answer decides nothing.
 pub fn settle(votes: &[Vote]) -> Settled {
-    let valid: Vec<&Vote> = votes.iter().filter(|v| !v.choice.is_empty()).collect();
-    if valid.is_empty() {
-        return Settled { choice: None, note: "no adviser gave a valid choice".into(), tied: Vec::new() };
-    }
     let mut choices: Vec<String> = Vec::new();
-    for v in &valid {
+    for v in votes.iter().filter(|v| !v.choice.is_empty()) {
         if !choices.contains(&v.choice) {
             choices.push(v.choice.clone());
         }
     }
-    if choices.len() == 1 {
-        return Settled { choice: Some(choices[0].clone()), note: format!("all {} advisers chose it", valid.len()), tied: Vec::new() };
+    match choices.as_slice() {
+        [] => return Settled { choice: None, note: "no adviser gave a valid choice".into(), open: choices },
+        [one] => return Settled { choice: None, note: format!("the advisers do not differ (\"{one}\")"), open: choices },
+        _ => {}
     }
-    // The audit.
     let score = |c: &str| -> (i64, usize, usize) {
-        let mut up = 0;
-        let mut down = 0;
-        for v in valid.iter().filter(|v| v.choice == c) {
-            up += v.claims.iter().filter(|k| k.verdict == "upheld").count();
-            down += v.claims.iter().filter(|k| k.verdict == "rejected").count();
-        }
+        let found = |verdict: &str| votes.iter().filter(|v| v.choice == c).flat_map(|v| &v.claims).filter(|k| k.verdict == verdict).count();
+        let (up, down) = (found("upheld"), found("rejected"));
         (up as i64 - down as i64, up, down)
     };
-    let audited = valid.iter().any(|v| v.claims.iter().any(|k| k.verdict == "upheld" || k.verdict == "rejected"));
-    if audited {
-        let mut ranked: Vec<(String, (i64, usize, usize))> = choices.iter().map(|c| (c.clone(), score(c))).collect();
-        ranked.sort_by_key(|r| std::cmp::Reverse(r.1 .0));
-        if ranked[0].1 .0 > ranked[1].1 .0 {
-            let rows: Vec<String> = ranked.iter().map(|(c, (_, up, down))| format!("{c} {up} upheld/{down} rejected")).collect();
-            return Settled { choice: Some(ranked[0].0.clone()), note: format!("the divergence audit settled it: contested claims {}", rows.join(", ")), tied: Vec::new() };
-        }
+    let mut ranked: Vec<(String, (i64, usize, usize))> = choices.iter().map(|c| (c.clone(), score(c))).collect();
+    ranked.sort_by_key(|r| std::cmp::Reverse(r.1 .0));
+    if ranked[0].1 .0 > ranked[1].1 .0 {
+        let rows: Vec<String> = ranked.iter().map(|(c, (_, up, down))| format!("{c} {up} upheld/{down} rejected")).collect();
+        return Settled { choice: Some(ranked[0].0.clone()), note: format!("the divergence audit settled it: contested claims {}", rows.join(", ")), open: Vec::new() };
     }
-    // Measured weights.
-    let total: f64 = valid.iter().map(|v| v.weight.max(0.0)).sum();
-    let mut mass: Vec<(String, f64)> = choices.iter().map(|c| (c.clone(), valid.iter().filter(|v| &v.choice == c).map(|v| v.weight.max(0.0)).sum())).collect();
-    mass.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    if total > 0.0 && mass[0].1 * 2.0 > total + 1e-9 {
-        return Settled {
-            choice: Some(mass[0].0.clone()),
-            note: format!("a weighted majority chose it ({:.2} of {:.2}, weights from the advisers' track records)", mass[0].1, total),
-            tied: Vec::new(),
-        };
-    }
-    let top = mass[0].1;
-    let tied: Vec<String> = mass.iter().filter(|(_, m)| (top - m).abs() < 1e-9 || top <= 0.0).map(|(c, _)| c.clone()).collect();
-    let spread: Vec<String> = choices.iter().map(|c| format!("{c} {}", valid.iter().filter(|v| &v.choice == c).count())).collect();
-    Settled { choice: None, note: format!("the advisers split ({})", spread.join(", ")), tied: if tied.len() >= 2 { tied } else { choices } }
+    let named: Vec<String> = choices.iter().map(|c| format!("\"{c}\"")).collect();
+    Settled { choice: None, note: format!("the advisers differ ({})", named.join(", ")), open: choices }
 }
 
 // ───────────────────────────── the advice ─────────────────────────────
@@ -384,7 +362,6 @@ async fn weigh_unboxed(ctx: &ToolContext, q: &PendingQuestion, auditor: &dyn Aud
     let models = crate::org::dispatch::models_for(ctx, track::role::ADVISER, n, &[]);
     let prompts: Vec<String> = (0..n).map(|i| super::adviser_prompt(q, i + 1, n, &lenses[i % lenses.len()].instructions())).collect();
     let replies = crate::org::dispatch::run_many(ctx, "Adviser", prompts, 12, &models, false).await;
-    let outcomes = track::load(&ctx.cwd);
     let mut votes: Vec<Vote> = Vec::new();
     for (i, reply) in replies.iter().enumerate() {
         let model = crate::org::dispatch::resolved_model(ctx, models.get(i).map(String::as_str).unwrap_or(""));
@@ -394,7 +371,6 @@ async fn weigh_unboxed(ctx: &ToolContext, q: &PendingQuestion, auditor: &dyn Aud
             parse_vote(q, &model, reply)
         };
         vote.lens = lenses[i % lenses.len()].name();
-        vote.weight = track::weight(&outcomes, &model, track::role::ADVISER);
         for claim in vote.claims.iter_mut() {
             match crate::evidence::parse_cited(&claim.cite) {
                 Some(cited) => match readout::verify(ctx, &ctx.cwd, &cited).await {
@@ -429,7 +405,7 @@ async fn weigh_unboxed(ctx: &ToolContext, q: &PendingQuestion, auditor: &dyn Aud
         }
     }
 
-    // 4. Measured weights, then 5. the residue.
+    // 4. What was looked up decides; the rest stays open.
     let settled = settle(&votes);
     record.votes = votes;
     match settled.choice {
@@ -438,49 +414,11 @@ async fn weigh_unboxed(ctx: &ToolContext, q: &PendingQuestion, auditor: &dyn Aud
             record.advice = settled.note;
         }
         None => {
-            let mut pick = None;
-            if settings.aggregate_on() && !settled.tied.is_empty() {
-                pick = recombine(ctx, q, &record.votes, &settled.tied).await;
-            }
-            match pick {
-                Some(choice) => {
-                    record.advice = format!("{}: recombining the advisers' answers settled it", settled.note);
-                    record.pick = choice;
-                }
-                None => {
-                    let easiest = most_reversible(q, &settled.tied).map(|o| format!("; of these \"{o}\" is the easiest to undo")).unwrap_or_default();
-                    record.advice = format!("{}{easiest}", settled.note);
-                }
-            }
+            let easiest = most_reversible(q, &settled.open).filter(|_| settled.open.len() > 1).map(|o| format!("; of these \"{o}\" is the easiest to undo")).unwrap_or_default();
+            record.advice = format!("{}{easiest}", settled.note);
         }
     }
     record
-}
-
-/// Recursive self-aggregation over the advisers' answers, among the tied
-/// choices: the recombined answer most consistent with the others names
-/// the choice.
-async fn recombine(ctx: &ToolContext, q: &PendingQuestion, votes: &[Vote], tied: &[String]) -> Option<String> {
-    let drafts: Vec<String> = votes
-        .iter()
-        .filter(|v| tied.contains(&v.choice))
-        .map(|v| {
-            let claims: Vec<String> = v.claims.iter().filter(|c| c.verified).map(|c| format!("CLAIM: {} | EVIDENCE: {}", c.text, c.cite)).collect();
-            format!("CHOICE: {}\nWHY: {}\n{}", v.choice, v.why, claims.join("\n"))
-        })
-        .collect();
-    if drafts.len() < 2 {
-        return None;
-    }
-    let options = tied.join(", ");
-    let task = format!("Question ({}): {}\nThe choice must be one of: {options}.\nAnswer in the form: CHOICE: <option>, WHY: <reason>.", q.header, q.question);
-    let model = crate::org::dispatch::models_for(ctx, track::role::AGGREGATOR, 1, &[]).remove(0);
-    let plan = crate::org::aggregate::PopulationPlan { n: drafts.len().min(3), k: 2, steps: 1 };
-    let mut rng = track::Rng::from_text(&format!("{}{}", q.id, q.asked_at));
-    let population = crate::org::aggregate::refine(ctx, &task, drafts, plan, &model, &mut rng).await;
-    let (_, answer) = crate::org::aggregate::pick_consistent(ctx, &task, &population, &model).await?;
-    let choice = parse_vote(q, "", &answer).choice;
-    tied.contains(&choice).then_some(choice)
 }
 
 /// What independent read-only advisers would try next on a mission that
@@ -546,49 +484,46 @@ mod tests {
         }
     }
 
-    fn vote(choice: &str, weight: f64, claims: &[(&str, bool, &str)]) -> Vote {
+    fn vote(choice: &str, claims: &[(&str, bool, &str)]) -> Vote {
         Vote {
             model: "m".into(),
             choice: choice.into(),
             why: "w".into(),
-            weight,
             claims: claims.iter().map(|(t, verified, verdict)| VoteClaim { text: t.to_string(), verified: *verified, verdict: verdict.to_string(), ..Default::default() }).collect(),
             ..Default::default()
         }
     }
 
     #[test]
-    fn evidence_in_the_audit_beats_a_plurality_and_weights_break_what_it_leaves() {
+    fn what_was_looked_up_decides_and_never_how_many_said_it() {
         let q = question();
         // Two advisers for Postgres without surviving claims, one for SQLite
-        // whose contested claim the audit upheld: SQLite wins.
-        let votes = vec![vote("Postgres", 0.5, &[("prod runs postgres", true, "rejected")]), vote("Postgres", 0.5, &[]), vote("SQLite", 0.5, &[("the cache is a local file", true, "upheld")])];
+        // whose contested claim the audit upheld: SQLite leads.
+        let votes = vec![vote("Postgres", &[("prod runs postgres", true, "rejected")]), vote("Postgres", &[]), vote("SQLite", &[("the cache is a local file", true, "upheld")])];
         let s = settle(&votes);
         assert_eq!(s.choice.as_deref(), Some("SQLite"), "{}", s.note);
         assert!(s.note.contains("divergence audit"), "{}", s.note);
-        // No audit verdicts: the weighted majority.
-        let votes = vec![vote("Postgres", 0.8, &[]), vote("SQLite", 0.3, &[]), vote("SQLite", 0.3, &[])];
-        let s = settle(&votes);
-        assert_eq!(s.choice.as_deref(), Some("Postgres"), "{}", s.note);
-        assert!(s.note.contains("weighted majority"), "{}", s.note);
-        // Equal weights split three ways: tied, for the residue step.
-        let votes = vec![vote("Postgres", 0.5, &[]), vote("SQLite", 0.5, &[]), vote("Memory", 0.5, &[])];
-        let s = settle(&votes);
-        assert!(s.choice.is_none());
-        assert_eq!(s.tied.len(), 3);
-        assert!(s.note.contains("split"), "{}", s.note);
-        assert_eq!(most_reversible(&q, &s.tied).as_deref(), Some("SQLite"));
-        // Unanimity and no valid votes.
-        assert_eq!(settle(&[vote("Memory", 0.5, &[]), vote("Memory", 0.5, &[])]).choice.as_deref(), Some("Memory"));
-        let none = settle(&[vote("", 0.5, &[])]);
-        assert!(none.choice.is_none() && none.tied.is_empty(), "nothing is chosen in the advisers' place: {none:?}");
+        // Two against one, and nothing looked up: nobody leads, both are
+        // named, and no number is.
+        let s = settle(&[vote("Postgres", &[]), vote("SQLite", &[]), vote("SQLite", &[])]);
+        assert_eq!((s.choice, s.open.as_slice()), (None, &["Postgres".to_string(), "SQLite".to_string()][..]), "{}", s.note);
+        assert!(s.note.contains("\"Postgres\", \"SQLite\"") && !s.note.contains(|c: char| c.is_ascii_digit()), "{}", s.note);
+        assert_eq!(most_reversible(&q, &s.open).as_deref(), Some("SQLite"));
+        // The same answer from every copy is an answer, not a proof.
+        let s = settle(&[vote("Memory", &[]), vote("Memory", &[]), vote("Memory", &[])]);
+        assert!(s.choice.is_none() && s.note.contains("do not differ (\"Memory\")"), "{s:?}");
+        let none = settle(&[vote("", &[])]);
+        assert!(none.choice.is_none() && none.open.is_empty(), "nothing is chosen in the advisers' place: {none:?}");
+        // A claim two of them make for one answer is looked at once.
+        let twice = [vote("Postgres", &[("production already runs postgres 15", true, "")]), vote("Postgres", &[("production already runs postgres 15", true, "")]), vote("SQLite", &[])];
+        assert_eq!(contested(&twice).len(), 1);
     }
 
     #[test]
     fn only_confirmed_claims_the_groups_differ_on_are_contested_and_the_prompt_hides_who_said_what() {
         let votes = vec![
-            vote("Postgres", 0.5, &[("production already runs postgres 15", true, ""), ("the team knows sql well", true, ""), ("unverified hunch about scale", false, "")]),
-            vote("SQLite", 0.5, &[("the team knows SQL well", true, ""), ("the cache is rebuilt on every start", true, "")]),
+            vote("Postgres", &[("production already runs postgres 15", true, ""), ("the team knows sql well", true, ""), ("unverified hunch about scale", false, "")]),
+            vote("SQLite", &[("the team knows SQL well", true, ""), ("the cache is rebuilt on every start", true, "")]),
         ];
         let claims = contested(&votes);
         let texts: Vec<&str> = claims.iter().map(|c| c.text.as_str()).collect();

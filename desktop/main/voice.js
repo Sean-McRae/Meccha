@@ -10,7 +10,7 @@ const { handle, send, errorText } = require('./ipc.js');
 const { configFile } = require('./provider.js');
 
 const voices = new Map(); // voice request id -> { say(word), stop() }
-const downloads = new Map(); // running `meccha voice --download` process -> cancelled
+const downloads = new Map(); // running download process -> { what, cancelled }
 
 function lastJsonLine(text) {
   const lines = String(text || '')
@@ -51,23 +51,24 @@ async function status() {
   };
 }
 
-async function download() {
+/** `what`: 'voice' for the one that speaks, else the model that hears. */
+async function download({ what } = {}) {
   return new Promise((resolve) => {
     let proc;
     try {
-      proc = startCli(['voice', '--download', '--json', '--enable'], 'ignore');
+      proc = startCli(what === 'voice' ? ['voice', '--download-voice', '--json'] : ['voice', '--download', '--json', '--enable'], 'ignore');
     } catch (err) {
       resolve({ ok: false, error: errorText(err) });
       return;
     }
-    downloads.set(proc, false);
+    downloads.set(proc, { what, cancelled: false });
     let settled = false;
     let failure = null;
     let errOut = '';
     const finish = (result) => {
       if (settled) return;
       settled = true;
-      const cancelled = downloads.get(proc);
+      const { cancelled } = downloads.get(proc);
       downloads.delete(proc);
       resolve(cancelled ? { ok: false, cancelled: true, error: 'The download was stopped.' } : result);
     };
@@ -80,7 +81,7 @@ async function download() {
         return;
       }
       if (ev.type === 'error') failure = [ev.message, ev.fix].filter(Boolean).join(' · ') || 'The download failed.';
-      send('voice:progress', ev);
+      send('voice:progress', { ...ev, what });
     });
     cli.eachLine(proc.stderr, (line) => { errOut += `${line}\n`; });
     proc.on('error', (err) => finish({ ok: false, error: errorText(err) }));
@@ -92,9 +93,10 @@ async function download() {
 }
 
 /** What has arrived is kept: the next download goes on from there. */
-function cancelDownload() {
-  for (const proc of downloads.keys()) {
-    downloads.set(proc, true);
+function cancelDownload({ what } = {}) {
+  for (const [proc, one] of downloads) {
+    if (one.what !== what) continue;
+    one.cancelled = true;
     try { proc.kill(); } catch {}
   }
   return { ok: true };
@@ -174,12 +176,20 @@ async function setMicrophone({ id }) {
   return { ok: false, error: res.error || 'The microphone could not be saved.' };
 }
 
+/** { voice } or { speed }: who speaks, and how fast. */
+async function set({ voice, speed }) {
+  const res = await cli.runCli(['voice', '--json', ...(voice === undefined ? ['--set-speed', String(speed)] : ['--set-voice', String(voice)])], 15000);
+  const parsed = lastJsonLine(res.stdout);
+  if (parsed && parsed.ok === true) return { ok: true };
+  return { ok: false, error: parsed && parsed.message ? [parsed.message, parsed.fix].filter(Boolean).join('. ') : res.error || 'This could not be saved.' };
+}
+
 // ── Reading aloud ────────────────────────────────────────────────────────
 
 // One process answers all questions of how a text is spoken; it goes when
 // nothing has been read for a while.
 const REST = 5 * 60e3;
-let reader = null; // { proc, asked: request id -> answer function, timer }
+let reader = null; // { proc, asked: request id -> answer function, says: ids of sentences, timer }
 let asks = 0;
 
 function endReader() {
@@ -191,18 +201,25 @@ function endReader() {
 }
 
 function startReader() {
-  const one = { proc: startCli(['voice', '--aloud'], 'pipe'), asked: new Map(), timer: null };
+  const one = { proc: startCli(['voice', '--aloud'], 'pipe'), asked: new Map(), says: new Set(), timer: null };
   const over = (error) => {
     if (reader === one) reader = null;
     clearTimeout(one.timer);
     for (const answer of one.asked.values()) answer({ error });
     one.asked.clear();
+    for (const id of one.says) send('voice:sound', { type: 'error', id, message: error });
+    one.says.clear();
   };
   cli.eachLine(one.proc.stdout, (line) => {
     let said;
     try {
       said = JSON.parse(line);
     } catch {
+      return;
+    }
+    if (one.says.has(said.id)) {
+      if (said.type !== 'sound') one.says.delete(said.id);
+      send('voice:sound', said);
       return;
     }
     const answer = one.asked.get(said.id);
@@ -217,12 +234,17 @@ function startReader() {
   return one;
 }
 
-/** { blocks, chosen } as js/aloud/pieces.js finds them → { sentences } or { error } */
-async function sentences({ blocks, chosen }) {
+function theReader() {
   reader = reader || startReader();
   const one = reader;
   clearTimeout(one.timer);
   one.timer = setTimeout(() => reader === one && endReader(), REST);
+  return one;
+}
+
+/** { blocks, chosen } as js/aloud/pieces.js finds them → { sentences, own } or { error } */
+async function sentences({ blocks, chosen }) {
+  const one = theReader();
   const id = (asks += 1);
   return new Promise((resolve) => {
     one.asked.set(id, resolve);
@@ -230,7 +252,26 @@ async function sentences({ blocks, chosen }) {
   });
 }
 
+/** One sentence in Meccha's voice: its sound comes as `voice:sound`, piece by piece. */
+async function sound({ id, text, language, voice, speed }) {
+  const one = theReader();
+  one.says.add(id);
+  one.proc.stdin.write(`${JSON.stringify({ type: 'say', id, text, language, voice, speed })}\n`);
+  return { ok: true };
+}
+
+/** What was to be said is not said any more. */
+async function hush() {
+  if (!reader) return { ok: true };
+  reader.says.clear();
+  reader.proc.stdin.write('{"type":"hush"}\n');
+  return { ok: true };
+}
+
 function installVoice() {
+  handle('voice:set', set);
+  handle('voice:say', sound);
+  handle('voice:hush', hush);
   handle('voice:sentences', sentences);
   handle('voice:status', status);
   handle('voice:download', download);

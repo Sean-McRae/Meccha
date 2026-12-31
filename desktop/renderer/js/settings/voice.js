@@ -7,6 +7,7 @@ import { keysEl } from '../ui/keys.js';
 import { getAction } from '../actions.js';
 import { prefs, setPref } from '../state.js';
 import { setSpeed } from '../aloud.js';
+import { own, lookUp, setOwn, offerFacts, downloadOwn, cancelOwn, speakOwn, hushOwn } from '../aloud/own.js';
 import { SPEEDS, readyVoices, systemVoices, languageOf, voiceFor, chooseVoice, speak, hush } from '../aloud/voices.js';
 import { section, row, select, notice, waiting, errorText } from './kit.js';
 import { runLine, facts } from './session.js';
@@ -34,7 +35,78 @@ const SAMPLES = {
   zh: '你好，我就是这样朗读的。',
 };
 
-/** Which voice reads, how fast, and what it sounds like. */
+/** Who speaks for Meccha, how fast, and what it sounds like. */
+function ownVoice(ctx) {
+  const COMPUTER = { value: 'system', label: 'This computer’s own voice', detail: 'Needs no download' };
+  const options = () => [...own.voices.map((v) => ({ value: v.name, label: v.name, detail: `${v.woman ? 'Woman' : 'Man'}, ${v.accent}` })), COMPUTER];
+  const box = h('div', waiting('Looking for voices'));
+  const state = h('div', { role: 'status' });
+  const problem = h('div.form-error', { role: 'alert' });
+  const save = async (change) => {
+    clear(problem);
+    const error = await setOwn(change);
+    if (error && ctx.alive()) problem.append(icon('circle-alert', 14), h('span', error));
+    return !error;
+  };
+  let playing = null;
+  const silent = () => {
+    hush();
+    hushOwn();
+    playing = null;
+  };
+  const listen = () => {
+    silent();
+    const [say, speed, end] = [SAMPLES.en, own.speed, { started() {}, done() { playing = null; } }];
+    const voice = own.voice === 'system' ? voiceFor('en') : own.voice;
+    if (own.voice !== 'system') playing = speakOwn({ say: `Hello, I am ${voice}. This is how I read to you.`, voice, speed, ...end });
+    else if (voice) playing = speak({ say, voice, speed, ...end });
+  };
+  const who = select({ label: 'Who speaks', value: own.voice, options: options(), width: 300, onchange: async (voice) => { if ((await save({ voice })) && !sample.disabled) listen(); } });
+  const sample = h('button.btn', { type: 'button', onclick: () => (playing ? silent() : listen()) }, icon('volume-2', 14), 'Listen');
+  const speed = select({ label: 'Speed', value: own.speed, options: SPEEDS.map((s) => ({ value: s, label: `${s}×` })), onchange: setSpeed });
+  let bar = null;
+  const draw = () => {
+    if (!ctx.alive() || !own.known) return;
+    if (!who.isConnected) {
+      clear(box).append(
+        row({ id: 'speaker', label: 'Voice', detail: 'It speaks English in voice mode, when it reads to you and in recordings. Every other language is spoken by this computer’s own voice. While it is in use it takes about 300 MB of memory, and gives it back when nothing was said for a while.', control: h('div.set-group', who, sample) }),
+        state, problem,
+        row({ label: 'Speed', control: speed })
+      );
+    }
+    who.set(own.voice, options());
+    speed.set(own.speed);
+    const missing = own.voice !== 'system' && !own.downloaded;
+    sample.disabled = missing;
+    if (own.loading) {
+      if (!bar) {
+        bar = { fill: h('i'), words: h('span.tnum') };
+        bar.el = h('div.progress-block.grow', { role: 'progressbar', 'aria-label': 'Download of the voice', 'aria-valuemin': '0', 'aria-valuemax': '100' }, bar.words, h('div.progress', bar.fill));
+        clear(state).append(h('div.state-line', bar.el, h('button.btn.sm', { type: 'button', onclick: cancelOwn }, 'Cancel')));
+      }
+      const percent = own.progress || 0;
+      bar.words.textContent = `Downloading the voice… ${percent}%`;
+      bar.fill.style.transform = `scaleX(${percent / 100})`;
+      bar.el.setAttribute('aria-valuenow', String(percent));
+      return;
+    }
+    bar = null;
+    clear(state);
+    if (!missing) return;
+    state.append(
+      h('div.state-line', icon('download'),
+        h('div.grow', h('strong', `${own.voice} sounds like a person and has to be downloaded once.`), h('p.selectable', `${offerFacts()}. Until then this computer’s own voice speaks.`), own.offer.folder ? h('p.selectable', `It is kept in ${shortPath(own.offer.folder)} and works without the internet.`) : null, own.error ? h('p', { role: 'alert' }, own.error) : null),
+        h('button.btn.primary', { type: 'button', onclick: downloadOwn }, Number(own.offer.done) ? 'Continue download' : 'Download'))
+    );
+  };
+  ctx.on('own-voice', draw);
+  lookUp().then(() => {
+    if (ctx.alive() && !own.known) clear(box).append(notice('warn', 'volume-2', 'This version of the program has no voice of its own. This computer’s voice speaks.'));
+  });
+  return section('Meccha’s voice', box);
+}
+
+/** Which voice of this computer reads a language, and what it sounds like. */
 function readingAloud(ctx) {
   const box = h('div', waiting('Looking for voices'));
   let playing = null;
@@ -63,11 +135,10 @@ function readingAloud(ctx) {
     };
     const sample = h('button.btn', { type: 'button', onclick: () => (playing ? (hush(), (playing = null)) : listen()) }, icon('volume-2', 14), 'Listen');
     clear(box).append(
-      row({ id: 'aloud', label: 'Voice', detail: 'One for each language. The language of a text is found by itself.', control: h('div.set-group', which, who, sample) }),
-      row({ label: 'Speed', control: select({ label: 'Speed', value: prefs().aloudSpeed || 1, options: SPEEDS.map((s) => ({ value: s, label: `${s}×` })), onchange: setSpeed }) })
+      row({ id: 'aloud', label: 'Voice of this computer', detail: 'One for each language that Meccha’s voice does not speak. The language of a text is found by itself.', control: h('div.set-group', which, who, sample) })
     );
   });
-  return section('Reading aloud', h('p.set-detail', 'The speaker under a reply reads it to you, and so does the one beside text you have marked. The voices are those of this computer, and no text leaves it. Space or Esc stops.'), box);
+  return section('Reading aloud', h('p.set-detail', 'The speaker under a reply reads it to you, and so does the one beside text you have marked. No text leaves this computer. Space or Esc stops.'), box);
 }
 
 const HANDS = [
@@ -90,6 +161,7 @@ export default {
     { id: 'microphone', label: 'Microphone', words: 'voice input headset sound device' },
     { id: 'language', label: 'Spoken language', words: 'voice speech english detect' },
     { id: 'talk', label: 'Voice mode', words: 'talk conversation hands free hold key push to talk' },
+    { id: 'speaker', label: 'Meccha’s voice', words: 'who speaks human natural realistic female male everly text to speech download speed fast slow' },
     { id: 'aloud', label: 'Reading aloud', words: 'text to speech voice speaker listen speed fast slow' },
   ],
   build(ctx) {
@@ -217,6 +289,7 @@ export default {
       h('p.set-lead', 'Say a message instead of typing it. Your words land in the message box, and nothing is sent until you send it.'),
       section('Speech', ready, row({ id: 'microphone', label: 'Microphone', control: h('div.set-group', again, microphone) }), muted, problem,
         row({ id: 'language', label: 'Spoken language', detail: 'Meccha hears by itself which language you speak. Choose one when it gets that wrong.', control: language }), said),
+      ownVoice(ctx),
       voiceMode(),
       readingAloud(ctx),
       keys.length ? section('Shortcuts', keys.map(([label, k]) => row({ label, control: keysEl(k) }))) : null,

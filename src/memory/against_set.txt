@@ -1,0 +1,53 @@
+# Pairs that look like a contradiction, from two fields far apart. Written
+# before any model was asked about them. One pair a line:
+# what is said | both can never be true (!), or both can be true (~)
+# A choir
+The spring concert is in the town hall | ! The spring concert is in the school gym
+Mira sings a solo in the second piece | ! Nobody sings a solo in the second piece
+The choir has 34 members | ! The choir has 29 members
+Rehearsal begins at 19:30 on Wednesdays | ! On Wednesdays rehearsal begins at 20:00
+Guests may record the concert | ! Guests are not allowed to record the concert
+The piano in the hall was tuned last week | ! The piano in the hall has not been tuned for two years
+The town pays all the rent for the hall | ! The choir itself pays all the rent for the hall
+The tenors stand on the left of the stage | ! The tenors stand on the right of the stage
+All scores must be given back after the concert | ! Everybody may keep the scores after the concert
+The oldest piece in the programme is from 1587 | ! No piece in the programme is older than 1650
+The altos are too loud in the first piece | ~ The basses are too quiet in the first piece
+Tickets cost 12 euros at the door | ~ Tickets cost 9 euros in advance
+The bus to the contest leaves at 8:15 | ~ The bus back from the contest leaves at 18:40
+Jonas plays the organ at Easter | ~ Jonas plays the cello at Christmas
+The concert began late because the lights failed | ~ The concert began late because the bus got stuck
+The summer tour goes to Norway | ~ The autumn tour goes to Portugal
+Members pay 15 euros a month | ~ New members pay nothing in the first month
+The sopranos practise in room 4 | ~ The sopranos change clothes in room 6
+The programme is printed on cream paper | ~ The posters are printed on yellow paper
+Half of the choir cannot read music | ~ All section leaders of the choir can read music
+The microphone hums when the heating is on | ~ The microphone hums when two phones lie beside it
+The second verse is sung softly | ~ The last verse is sung loudly
+The jury praised the rhythm | ~ The jury criticised the pronunciation
+In 2023 the choir came third in the contest | ~ In 2024 the choir came first in the contest
+# A database cluster
+Writes are confirmed after two replicas have them | ! Writes are confirmed before any replica has them
+The orders table has no index on the date | ! The orders table has an index on the date
+The whole cluster runs in a single data centre | ! The cluster is spread over three data centres
+A deleted row is gone for good after 10 days | ! A deleted row is kept forever
+On Tuesday the replica lag never went above 2 seconds | ! On Tuesday the replica lag reached 45 seconds
+Version 14 supports online resizing | ! Online resizing is not possible in version 14
+The outage on 3 May was caused by a full disk alone | ! The disk had plenty of room all through the outage on 3 May
+Every connection goes through the pooler | ! The connections of the report jobs go past the pooler
+The password of the monitor user never expires | ! The password of the monitor user expires every 90 days
+Shard 12 has three copies | ! Shard 12 has only one copy
+Node 3 ran out of memory during the nightly load | ~ Node 7 ran out of disk during the nightly load
+Queries on the archive take 9 seconds | ~ Queries on the live table take 40 milliseconds
+The primary keeps logs for 7 days | ~ The replicas keep logs for 2 days
+Compression halved the size of the events table | ~ Compression changed nothing in the size of the images table
+Failover takes 20 seconds when it is planned | ~ Failover takes 3 minutes when a node dies
+The test cluster has 3 nodes | ~ The production cluster has 9 nodes
+The slow query came from a missing index | ~ The slow query came from outdated statistics
+Backups go to the storage in Frankfurt | ~ A copy of the backups goes to the storage in Dublin
+The application user may read and write | ~ The report user may only read
+Reads from a replica may be stale | ~ Reads from the primary are always fresh
+In June the cluster served 2,100 queries a second | ~ In November the cluster served 5,600 queries a second
+The upgrade to version 14 took 40 minutes on staging | ~ The upgrade to version 14 took 3 hours in production
+Vacuum runs at night on the big tables | ~ Vacuum runs every hour on the small tables
+Adding a node made writes faster | ~ Adding a node did not make reads faster

@@ -70,7 +70,7 @@ async function begins({ js, call, check, wait, model }) {
 }
 
 async function walk(t) {
-  const { js, call, get, until, shot, check, wait, project, model } = t;
+  const { js, call, get, until, shot, check, wait, project, model, standIn } = t;
   const dir = project();
   const chatId = () => get('chat.id');
   const answer = async (given, n = 0) => call('engine.answer', await chatId(), await get(`chat.asks[${n}].id`), given);
@@ -161,6 +161,28 @@ async function walk(t) {
   await js(`(() => { const el = ${listens}; if (el) el.querySelector('button').click(); })()`);
   check('its Stop ends it, without a reply that runs', idle && (await until(`!chat.live.listening.length && !${listens}`, 5000)), [idle, await get('chat.live.listening')]);
   console.log(`Listening ended ${Date.now() - stopped} ms after Stop`);
+
+  // The same for a film. A program without Record, or a system that gives out no picture of a window, says so in the reply.
+  const films = `[...document.querySelectorAll('.control-line:not(.hidden)')].find((el) => /^Recording /.test(el.textContent))`;
+  await call('createChat');
+  await call('engine.send', 'PLAY: film');
+  await until('m.idle() || chat.asks.length', 20000);
+  if (await get('chat.asks.length')) await answer({ choice: 'allow' });
+  await until('m.idle()', 20000);
+  if (await until('chat.live.recording.length === 1', 3000)) {
+    check('a film has its sign, also after the reply', await until(`m.idle() && !!${films} && ${films}.textContent.includes('walk.mp4')`, 3000), await get('chat.live.recording'));
+    const film = await get('chat.live.recording[0].to');
+    await call('createChat');
+    check('and in every other chat', await until(`!!${films}`, 3000));
+    await shot('28-recording');
+    await js(`(() => { const el = ${films}; if (el) el.querySelector('button').click(); })()`);
+    check('its Stop there ends it', await until(`!${films} && !Object.values(m.state.chats).some((c) => (c.live.recording || []).length)`, 8000), await js(`[...document.querySelectorAll('.control-line:not(.hidden)')].map((el) => el.textContent)`));
+    if (!standIn) {
+      const size = () => (fs.existsSync(film) ? fs.statSync(film).size : 0);
+      for (let i = 0; i < 80 && size() < 1000; i += 1) await wait(100);
+      check('and the film is there', size() >= 1000, [film, size()]);
+    }
+  } else console.log(`No film was made: ${(await get('m.replyText()')).slice(0, 300)}`);
 
   // Two helpers, each with a question of its own, answered the other way round.
   await call('setPermissionMode', 'default');

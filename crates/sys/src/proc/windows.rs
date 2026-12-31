@@ -302,6 +302,17 @@ pub fn in_front(pid: i32) -> Option<String> {
     }
 }
 
+/// How long nobody has touched the keyboard or the mouse. None where the
+/// system does not say.
+pub fn untouched() -> Option<std::time::Duration> {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    // SAFETY: a place of the size it says; the other takes nothing.
+    let (known, now) = unsafe { (GetLastInputInfo(&mut last) != 0, GetTickCount()) };
+    known.then(|| std::time::Duration::from_millis(now.wrapping_sub(last.dwTime) as u64))
+}
+
 /// Put the window a program works in over the others. Windows lets no program
 /// take the keyboard from the one the person is in, so they keep it there.
 pub fn bring_forward(pid: i32) {

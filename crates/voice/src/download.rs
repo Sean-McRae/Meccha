@@ -174,7 +174,7 @@ impl Package {
             let need = size_text(missing);
             return Err(VoiceError::new(
                 ErrorKind::NoRoom,
-                format!("The speech model needs {need}, and {} is free", size_text(free)),
+                format!("The download needs {need}, and {} is free", size_text(free)),
                 format!("Free some space on the disk of {}, then try again", folder.display()),
             ));
         }
@@ -359,7 +359,7 @@ async fn get(client: &reqwest::Client, file: &ModelFile, path: &Path, report: &m
 fn lock(folder: &Path) -> Result<std::fs::File, VoiceError> {
     let file = std::fs::File::create(folder.join(".lock")).map_err(|e| disk(folder, &e))?;
     if meccha_sys::fs::try_lock(&file).is_err() {
-        return Err(VoiceError::new(ErrorKind::Download, "Another Meccha session is downloading the speech model", "Wait for it to finish"));
+        return Err(VoiceError::new(ErrorKind::Download, "Another Meccha session is downloading it already", "Wait for it to finish"));
     }
     Ok(file)
 }

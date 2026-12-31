@@ -14,36 +14,28 @@ use crate::live::web::Web;
 use crate::browser::launch::{self, LaunchConfig, ProfileMode};
 use crate::browser::session::{Browser, NavigateOptions, Page, WaitUntil};
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 use tokio::time::Instant;
 
-/// One search page. `own` is what the addresses of its results look like
-/// when they are pages of the site itself.
+/// One search page.
 #[derive(Debug)]
 pub struct Site {
     pub name: &'static str,
     host: &'static str,
     address: &'static str,
-    own: Option<&'static str>,
     busy: AtomicBool,
 }
 
-static GENERAL: [Site; 5] = [
-    Site { name: "bing page", host: "bing.com", address: "https://www.bing.com/search?q=", own: None, busy: AtomicBool::new(false) },
-    Site { name: "duckduckgo page", host: "duckduckgo.com", address: "https://html.duckduckgo.com/html/?q=", own: None, busy: AtomicBool::new(false) },
-    Site { name: "brave page", host: "search.brave.com", address: "https://search.brave.com/search?q=", own: None, busy: AtomicBool::new(false) },
-    Site { name: "google page", host: "google.com", address: "https://www.google.com/search?q=", own: None, busy: AtomicBool::new(false) },
-    Site { name: "mojeek page", host: "mojeek.com", address: "https://www.mojeek.com/search?q=", own: None, busy: AtomicBool::new(false) },
-];
-
-/// Sites that search themselves: asked when the search names them.
-static THEMSELVES: [Site; 2] = [
-    Site { name: "youtube page", host: "youtube.com", address: "https://www.youtube.com/results?search_query=", own: Some(r"^/watch\?"), busy: AtomicBool::new(false) },
-    Site { name: "github page", host: "github.com", address: "https://github.com/search?type=repositories&q=", own: Some(r"^/(?!search|topics|sponsors|orgs|marketplace|features)[^/?]+/[^/?]+$"), busy: AtomicBool::new(false) },
+static PAGES: [Site; 5] = [
+    Site { name: "bing page", host: "bing.com", address: "https://www.bing.com/search?q=", busy: AtomicBool::new(false) },
+    Site { name: "duckduckgo page", host: "duckduckgo.com", address: "https://html.duckduckgo.com/html/?q=", busy: AtomicBool::new(false) },
+    Site { name: "brave page", host: "search.brave.com", address: "https://search.brave.com/search?q=", busy: AtomicBool::new(false) },
+    Site { name: "google page", host: "google.com", address: "https://www.google.com/search?q=", busy: AtomicBool::new(false) },
+    Site { name: "mojeek page", host: "mojeek.com", address: "https://www.mojeek.com/search?q=", busy: AtomicBool::new(false) },
 ];
 
 const DEADLINE: Duration = Duration::from_secs(28);
@@ -93,15 +85,6 @@ fn close_later() {
             let _ = browser().shutdown().await;
         }
     });
-}
-
-/// The pages to ask, in order: the named sites' own, else the general ones.
-fn sites_for(search: &SearchQuery) -> Vec<(&'static Site, String)> {
-    let is = |site: &Site, d: &str| d == site.host || d.ends_with(&format!(".{}", site.host));
-    let mut out: Vec<(&'static Site, String)> = THEMSELVES.iter().filter(|s| search.allowed.iter().any(|d| is(s, d))).map(|s| (s, search.text.clone())).collect();
-    let words = search.with_sites();
-    out.extend(GENERAL.iter().map(|s| (s, words.clone())));
-    out
 }
 
 /// A site in use by one search; free again when dropped. The mark is the
@@ -191,7 +174,7 @@ async fn ask(site: &'static Site, words: &str) -> Seen {
     }
     // From here on there is something to see.
     tab.2 = crate::live::web::now();
-    let read = format!("{}({})", READ.trim().trim_end_matches(';'), json!(site.own));
+    let read = format!("{}()", READ.trim().trim_end_matches(';'));
     let mut last = 0;
     while began.elapsed() < ONE_PAGE {
         // The results are waited for, not the page.
@@ -224,11 +207,12 @@ fn about(found: &[SearchHit], terms: &[String]) -> bool {
 pub async fn look(search: &SearchQuery) -> Answer {
     let mut answer = Answer::default();
     let now = SystemTime::now();
-    let mut queue: VecDeque<(&'static Site, String)> = VecDeque::new();
-    for (site, words) in sites_for(search) {
+    let words = search.with_sites();
+    let mut queue: VecDeque<&'static Site> = VecDeque::new();
+    for site in &PAGES {
         match with_health(|h| h.page_rest(site.name, now)) {
             Some((left, why)) => answer.problems.push(format!("{} skipped ({why}; asked again in {})", site.name, short_duration(left))),
-            None => queue.push_back((site, words)),
+            None => queue.push_back(site),
         }
     }
     let terms = rank::content_terms(&search.text);
@@ -238,11 +222,11 @@ pub async fn look(search: &SearchQuery) -> Answer {
     while began.elapsed() < DEADLINE && !(queue.is_empty() && running.is_empty()) {
         if running.is_empty() || last_start.elapsed() >= HEDGE {
             // A page another search is using is not waited for if one is free.
-            if let Some((i, claim)) = (0..queue.len()).find_map(|i| Some((i, Claim::of(queue[i].0)?))) {
-                let (site, words) = queue.remove(i).expect("in the queue");
+            if let Some((i, claim)) = (0..queue.len()).find_map(|i| Some((i, Claim::of(queue[i])?))) {
+                let (site, words) = (queue.remove(i).expect("in the queue"), &words);
                 last_start = Instant::now();
                 running.push(async move {
-                    let seen = ask(site, &words).await;
+                    let seen = ask(site, words).await;
                     drop(claim);
                     (site, seen)
                 });
@@ -259,7 +243,7 @@ pub async fn look(search: &SearchQuery) -> Answer {
             Seen::Results(found) => {
                 let found: Vec<SearchHit> = found.into_iter().filter(|h| search.admits(&h.url)).collect();
                 crate::live::web::found(site.host, &found);
-                let good = !found.is_empty() && (site.own.is_some() || about(&found, &terms));
+                let good = !found.is_empty() && about(&found, &terms);
                 answer.used.push(format!("{} ({}{})", site.name, found.len(), if good { "" } else { ", off topic" }));
                 if good {
                     answer.lists = vec![found];
@@ -288,18 +272,7 @@ pub async fn look(search: &SearchQuery) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_search_goes_to_the_named_site_or_to_the_general_ones() {
-        let ask = |allowed: &[&str]| {
-            let allowed: Vec<String> = allowed.iter().map(|s| s.to_string()).collect();
-            sites_for(&SearchQuery::parse("wheel truing", &allowed, &[])).into_iter().map(|(s, w)| format!("{}: {w}", s.name)).collect::<Vec<_>>()
-        };
-        assert_eq!(ask(&["youtube.com"])[..2], ["youtube page: wheel truing", "bing page: wheel truing site:youtube.com"]);
-        assert_eq!(ask(&["sheldonbrown.com"])[0], "bing page: wheel truing site:sheldonbrown.com");
-        let all = ask(&[]);
-        assert_eq!((all.len(), all[0].as_str()), (GENERAL.len(), "bing page: wheel truing"));
-    }
+    use serde_json::json;
 
     #[test]
     fn a_check_is_a_refusal_and_not_an_answer() {
@@ -312,10 +285,10 @@ mod tests {
         let terms = rank::content_terms("lime mortar mix ratio");
         assert!(!about(&[hit("Lime scooters"), hit("Lime (fruit)"), hit("How to mix lime mortar")], &terms));
         assert!(about(&[hit("Lime mortar mix"), hit("Lime"), hit("The ratio of a lime mortar")], &terms));
-        let one = Claim::of(&THEMSELVES[0]).unwrap();
-        assert!(Claim::of(&THEMSELVES[0]).is_none(), "one search at a time per site");
+        let one = Claim::of(&PAGES[0]).unwrap();
+        assert!(Claim::of(&PAGES[0]).is_none(), "one search at a time per site");
         drop(one);
-        assert!(Claim::of(&THEMSELVES[0]).is_some());
+        assert!(Claim::of(&PAGES[0]).is_some());
         assert!(config().plain && config().headless == Some(true));
     }
 }

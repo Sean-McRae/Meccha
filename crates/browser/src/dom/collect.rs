@@ -501,6 +501,7 @@ mod tests {
             parent_session_id: None,
             ready: true,
             crashed: false,
+            listed: true,
         }
     }
 

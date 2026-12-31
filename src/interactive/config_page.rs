@@ -42,6 +42,7 @@ enum What {
     Model,
     Effort,
     LookFirst,
+    Camera,
     Permissions,
     Sandbox,
     Review,
@@ -65,6 +66,8 @@ enum What {
     Memory,
     OwnCursor,
     SharedMouse,
+    Pictures,
+    PicturesLimit,
     Autonomy,
 }
 
@@ -86,6 +89,7 @@ const SETTINGS: &[Setting] = &[
         about: "How long the model thinks before it acts, from the next session on",
     },
     Setting { section: "Work", label: "Look first", what: What::LookFirst, saved: Saved::Config(&["lookFirst"]), options: ON_OFF, opens: None, about: "Look at the real thing on the web before starting work that rests on it" },
+    Setting { section: "Work", label: "Camera", what: What::Camera, saved: Saved::Config(&["camera"]), options: OFF_ON, opens: None, about: "New: see you through your camera when you ask for it. Small pictures go to your model's server, and none is kept unless you say so" },
     Setting { section: "Work", label: "Second opinion", what: What::Review, saved: Saved::Either(&["autoVerify"], &["auto_verify"]), options: ON_OFF, opens: None, about: "Have larger changes reviewed by a separate agent" },
     Setting {
         section: "Work",
@@ -153,6 +157,24 @@ const SETTINGS: &[Setting] = &[
         options: &[Opt("\"ask\"", "ask me", ""), Opt("\"idle\"", "when I am idle", "In a pause of yours, for a moment"), Opt("\"never\"", "never", "Meccha says what it could not do")],
         opens: None,
         about: "Use my mouse and keyboard when a program listens to nothing else",
+    },
+    Setting {
+        section: "Computer",
+        label: "Pictures it saw",
+        what: What::Pictures,
+        saved: Saved::Config(&["computer", "pictures"]),
+        options: &[Opt("\"keep\"", "keep", "Until you delete them"), Opt("30", "30 days", "After the chat was last used"), Opt("90", "90 days", "After the chat was last used")],
+        opens: None,
+        about: "How long the pictures of programs and pages stay with the chat, for reports and guides; only you can read them, and what a report uses stays",
+    },
+    Setting {
+        section: "Computer",
+        label: "Pictures per chat",
+        what: What::PicturesLimit,
+        saved: Saved::Config(&["computer", "pictures_limit"]),
+        options: &[Opt("null", "no limit", ""), Opt("500", "500 MB", ""), Opt("2000", "2 GB", "")],
+        opens: None,
+        about: "When the pictures of one chat take more, the oldest go; what a report uses stays",
     },
     Setting { section: "Look", label: "Theme", what: What::Theme, saved: Saved::ByCommand, options: &[], opens: Some(("/appearance", true)), about: "Colours, light or dark, and the background, with a live preview" },
     Setting {
@@ -280,6 +302,7 @@ fn now(agent: &Agent, setting: &Setting, files: &Files) -> Value {
         What::Sandbox => json!(settings.sandbox.mode.as_deref().unwrap_or("off")),
         What::Review => json!(agent.runtime.auto_verify),
         What::LookFirst => json!(agent.runtime.app_config.look_first.unwrap_or(true)),
+        What::Camera => json!(agent.runtime.app_config.camera.unwrap_or(false)),
         What::Agents => crate::swarm::limit().to_value(),
         What::Logins => json!(crate::browser::kept::logins_kept_in().is_some()),
         What::Questions => json!(settings.missions.deadline_secs(false)),
@@ -297,6 +320,8 @@ fn now(agent: &Agent, setting: &Setting, files: &Files) -> Value {
         What::Recheck => json!(settings.memory.limits().verify_when_idle),
         What::OwnCursor => json!(crate::tools::computer::own_cursor(&agent.runtime.app_config)),
         What::SharedMouse => json!(crate::tools::computer::shared_mouse(&agent.runtime.app_config)),
+        What::Pictures => crate::kept::days(&agent.runtime.app_config).map_or(json!("keep"), |d| json!(d)),
+        What::PicturesLimit => json!(crate::kept::limit(&agent.runtime.app_config)),
         What::Autonomy => json!(if agent.permissions.chose_full_autonomy() { "full" } else { "ask" }),
         // Fixed when the session starts: what is saved is what comes.
         What::Effort => files.decided(setting.saved).map(|(v, _)| v).unwrap_or(Value::Null),
@@ -367,10 +392,13 @@ fn apply(agent: &mut Agent, what: What, value: &Value) -> Option<String> {
         What::Sandbox => settings.sandbox.mode = text(),
         What::Review => runtime.auto_verify = value.as_bool().unwrap_or(true),
         What::LookFirst => runtime.app_config.look_first = value.as_bool(),
-        What::OwnCursor | What::SharedMouse | What::Autonomy => {
+        What::Camera => runtime.app_config.camera = value.as_bool(),
+        What::OwnCursor | What::SharedMouse | What::Pictures | What::PicturesLimit | What::Autonomy => {
             let key = match what {
                 What::OwnCursor => "own_cursor",
                 What::SharedMouse => "shared_mouse",
+                What::Pictures => "pictures",
+                What::PicturesLimit => "pictures_limit",
                 _ => "autonomy",
             };
             let _ = crate::config::set_json_key(runtime.app_config.computer.get_or_insert(Value::Null), &[key], Some(value.clone()));
@@ -395,6 +423,8 @@ fn apply(agent: &mut Agent, what: What, value: &Value) -> Option<String> {
             }
         }
         What::Notify | What::Desktop | What::Title => supervise::configure_notices(agent),
+        // One that is open is shut with it.
+        What::Camera if value != true => crate::tools::watch::stop_camera(&agent.session_id),
         _ => {}
     }
     None

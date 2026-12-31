@@ -71,8 +71,16 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 //   answers   the plain answer of any call, by its name
 const chats = new Map(); // chat id -> { run, turn, waiting, asks }
 const speed = Number(scene.speed || 1);
-let downloading = false; // the speech model
+let downloading = false; // the speech model, or the voice
+/** Who speaks for Meccha, as `meccha voice --status` tells it. */
+const speaks = {
+  voice: 'Everly', speed: 1, language: 'en', downloaded: true, asked: true,
+  offer: { name: 'Phonon, with 30 English voices', credit: 'Gradium · Apache 2.0', bytes: 72e6, done: 0, host: 'models.example.com', folder: 'C:\\Users\\Robin\\AppData\\Roaming\\meccha\\speaker' },
+  voices: [['Everly', 'American', true], ['Maeve', 'British', true], ['Teddy', 'British', false]].map(([name, accent, woman]) => ({ name, accent, woman })),
+  ...(scene.speaks || {}),
+};
 let talking = null; // voice mode: { chat, id }
+let kept = { pictures: 4312, bytes: 2.6e9, in_use: 0, working: 0, shown: 3.1e8 };
 let everywhere = (scene.answers && scene.answers.autonomyGet && scene.answers.autonomyGet.autonomy) || 'ask';
 let runs = 0;
 let steps = 0;
@@ -250,12 +258,17 @@ const live = {
     else if (/mute$/.test(opts.do)) say(talking.chat, { type: 'talk', id: talking.id, event: { type: 'state', state: opts.do === 'mute' ? 'muted' : 'listening' } });
     return { ok: true, full: true };
   },
+  liveCamera: async ({ chat, on: open }) => {
+    say(chat, { type: 'state', camera: { on: open, allowed: true, asked: false }, watching: open ? [{ name: 'the camera', camera: true, for: [], company: false, unseen: null, to: 'api.example.com', tokens_a_minute: 9000 }] : [] });
+    return { ok: true };
+  },
   talkSign: async (shows) => { fire('mock:sign', shows); return true; },
   onTalkAct: on('talk:act'),
   liveInterrupt: async ({ chat }) => {
     const c = chats.get(chat);
     if (!c) return { error: 'Nothing is running in this chat.' };
     if (c.turn) c.turn.stopped = true;
+    else say(chat, { type: 'state', listening: [], watching: [], recording: [] });
     for (const [id, resolve] of c.asks) {
       say(chat, { type: 'ask_closed', id, why: 'stopped' });
       resolve({ choice: 'deny' });
@@ -459,6 +472,14 @@ contextBridge.exposeInMainWorld('meccha', {
   onSessionsChanged: on('sessions:changed'),
   sessionsShow: answer('sessionsShow', { ok: true, whole: true, session: { meta: { id: 's-1', title: 'Terminal session', model: 'sonata-large' }, messages: [{ role: 'user', content: 'What does this repo do?' }, { role: 'assistant', content: [{ type: 'text', text: 'It imports travel bookings.' }] }] } }),
   folderTrust: answer('folderTrust', { ok: true }),
+  keptPictures: async ({ id } = {}) => later((scene.answers && scene.answers.keptPictures) || (id ? { ok: true, pictures: 132, bytes: 41e6, in_use: 3, working: 0, id, session_bytes: 48e6 } : { ok: true, ...kept })),
+  keptClear: async () => {
+    const gone = { pictures: kept.pictures - 12, bytes: kept.bytes - 9e6, in_use: 12, working: 1 };
+    kept = { pictures: 12, bytes: 9e6, in_use: 0, working: 0, shown: 3.1e8 };
+    return later({ ok: true, ...gone });
+  },
+  keptDeleteChat: answer('keptDeleteChat', { ok: true }),
+  keptRoom: answer('keptRoom', { ok: true, pictures: 4312, bytes: 4e8, in_use: 0, working: 0, free: 3e11, size: 1e12 }),
 
   folderTrusted: answer('folderTrusted', { ok: true, folders: [{ folder: 'C:\\code\\atlas', at: '2026-03-02 09:14' }, { folder: 'C:\\code\\harbor-site', at: '2026-02-11 17:40' }] }),
   folderRevoke: answer('folderRevoke', { ok: true }),
@@ -480,22 +501,34 @@ contextBridge.exposeInMainWorld('meccha', {
   onUpdateProgress: on('update:progress'),
   onCliUpdated: on('cli:updated'),
 
-  voiceStatus: answer('voiceStatus', { ready: true, on: true, state: 'ready', microphone: '', microphones: [{ id: 'm1', name: 'Headset microphone', default: true, muted: false }, { id: 'm2', name: 'Laptop microphone', default: false, muted: false }] }),
-  voiceDownload: async () => {
+  voiceStatus: async () => ({ ...(await answer('voiceStatus', { ready: true, on: true, state: 'ready', microphone: '', microphones: [{ id: 'm1', name: 'Headset microphone', default: true, muted: false }, { id: 'm2', name: 'Laptop microphone', default: false, muted: false }] })()), speaks: { ...speaks } }),
+  voiceSet: async (change) => { Object.assign(speaks, change); return { ok: true }; },
+  // Meccha's own voice, silent: 0.2 s for a sentence.
+  voiceSay: async ({ id }) => {
+    setTimeout(() => {
+      fire('voice:sound', { type: 'sound', id, rate: 24000, samples: Buffer.alloc(9600).toString('base64') });
+      fire('voice:sound', { type: 'said', id, who: speaks.voice });
+    }, 20);
+    return { ok: true };
+  },
+  voiceHush: async () => ({ ok: true }),
+  onVoiceSound: on('voice:sound'),
+  voiceDownload: async ({ what } = {}) => {
     if (scene.answers && 'voiceDownload' in scene.answers) return later(scene.answers.voiceDownload);
-    const total = 482e6;
+    const total = what === 'voice' ? speaks.offer.bytes : 482e6;
     downloading = true;
     for (let done = 0; done <= total && downloading; done += total / 60) {
-      fire('voice:progress', { type: 'progress', done: Math.round(done), total });
+      fire('voice:progress', { type: 'progress', done: Math.round(done), total, what });
       await wait(120 / speed);
     }
     if (!downloading) return { ok: false, cancelled: true, error: 'The download was stopped.' };
-    fire('voice:progress', { type: 'checking' });
+    fire('voice:progress', { type: 'checking', what });
     await wait(400 / speed);
     downloading = false;
+    if (what === 'voice') speaks.downloaded = true;
     return { ok: true };
   },
-  voiceSentences: async ({ blocks }) => ({ sentences: blocks.map((b, block) => { const say = b.runs.map((r) => r.text).join(''); return { block, from: 0, to: say.length, say, language: 'en' }; }) }),
+  voiceSentences: async ({ blocks }) => ({ sentences: blocks.map((b, block) => { const say = b.runs.map((r) => r.text).join(''); return { block, from: 0, to: say.length, say, language: 'en' }; }), own: speaks.downloaded && speaks.voice !== 'system' ? 'en' : null }),
   voiceDownloadCancel: async () => { downloading = false; return { ok: true }; },
   voiceStart: async ({ id }) => {
     const { state, offer } = (scene.answers || {}).voiceStatus || {};
@@ -532,6 +565,6 @@ contextBridge.exposeInMainWorld('mock', {
   /** Answers too large to travel with the scene. */
   /** What happens in voice mode; { message, text } begins a turn with it as well. */
   talk: (event) => say(talking.chat, { type: 'talk', id: talking.id, event }),
-  line: (event) => say(talking.chat, event),
+  line: (event, chat = talking.chat) => say(chat, event),
   commands: (more) => { scene.commands = { ...scene.commands, ...more }; },
 });

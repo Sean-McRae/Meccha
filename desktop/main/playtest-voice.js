@@ -31,7 +31,6 @@ async function readsAloud({ js, check, wait, numbers }) {
     return from;
   };
   const marked = `!!CSS.highlights.get('aloud') && [...CSS.highlights.get('aloud')].join('|')`;
-  if (!(await js('speechSynthesis.getVoices().filter((v) => v.localService).length'))) return;
   let from = await begin();
   check('it reads the last reply aloud', from > 0, await read('aloud'));
   numbers.aloudSentenceMs = (await holds('!aloud.on || aloud.at === 1', 30000)) - from;
@@ -66,9 +65,16 @@ async function voice({ js, call, get, until, shot, check, wait, project, numbers
 
   await call('openWorkspace', project());
   await call('createChat');
-  await call('runAction', 'talk.start');
+  await js(`window.__meccha.runAction('talk.start'); 1`);
+  const yes = `[...document.querySelectorAll('dialog[open] button')].find((b) => /^Download \\d+ MB$/.test(b.textContent.trim()))`;
+  check('it asks once whether a voice is to be downloaded', await until(`!!(${yes})`), (await page()).slice(-400));
+  await shot('voice-0-asks');
+  await js(`(${yes} || { click() {} }).click(); 1`);
   check('the button opens it', await holds('talk.on && talk.state === "listening"', 60000), await talk('talk'));
   await shot('voice-1-listens');
+  const own = (expr) => js(`import('./js/aloud/own.js').then(({ own }) => ${expr})`).catch(() => null);
+  for (const end = Date.now() + 240000; Date.now() < end && (await own('own.loading')); await wait(200));
+  check('the voice they said yes to is there', await own('own.downloaded'), await own('own'));
   await wait(4000);
 
   play(question(1));

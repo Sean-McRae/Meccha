@@ -141,7 +141,7 @@ timed! {
     screens() -> Got<Vec<Screen>>;
     windows() -> Got<Vec<Window>>;
     tree(window: u64, most: usize) -> Got<Tree>;
-    again(window: u64, most: usize) -> Got<Option<Tree>>;
+    more(window: u64, most: std::time::Duration) -> Got<usize>;
     node(id: &str) -> Got<Option<Node>>;
     under(window: u64, x: i32, y: i32, until: &str) -> Got<Option<Vec<Node>>>;
     focus() -> Got<Focus>;
@@ -196,6 +196,15 @@ impl Session {
         let r = self.0.run(&ask(input.clone()), &mut All);
         println!("\n>>> {input}\n    {} ms{} ({})\n{}", began.elapsed().as_millis(), if r.error { ", an error" } else { "" }, laps(), r.text);
         r
+    }
+
+    /// The same without a word: how long it took, what it took that long
+    /// for, and what was told.
+    pub fn quiet(&mut self, input: Value) -> (u128, String, String) {
+        laps();
+        let began = Instant::now();
+        let r = self.0.run(&ask(input), &mut All);
+        (began.elapsed().as_millis(), laps(), r.text)
     }
 
     pub fn ok(&mut self, input: Value) -> Reply {

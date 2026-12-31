@@ -7,7 +7,8 @@ use crate::dictate;
 use crate::{pace, presence};
 use crate::voice::aloud::{markdown::Reading, Sentence};
 use crate::voice::talk::hears::{self, Heard};
-use crate::voice::talk::mouth::{Mouth, System};
+use crate::voice::talk::mouth::{self, Mouth};
+use crate::voice::talk::natural;
 use crate::voice::talk::own_voice::{Covered, OwnVoice};
 use crate::voice::talk::says::{Opens, Says, Told};
 use crate::voice::{capture::echo::Played, features::RATE, sound::Resampler};
@@ -128,6 +129,8 @@ struct Talk<'a> {
     /// Silent while the person speaks; the line waits.
     held: bool,
     loud: f32,
+    /// When it last had something to say.
+    spoke: Instant,
     /// The voice does not work, and it was said.
     failed: bool,
     /// It was said that this turn did not work.
@@ -152,7 +155,7 @@ fn voice() -> (Box<dyn Mouth>, Opens) {
     if cfg!(debug_assertions) && std::env::var_os("MECCHA_VOICE_SCRIPT").is_some() {
         return (Box::new(talk::mouth::Silent), Box::new(|rate| Ok(Box::new(play::Nowhere::new(rate)))));
     }
-    (Box::new(System::new()), Box::new(play::own))
+    (mouth::chosen(), Box::new(play::own))
 }
 
 /// Holds it until the end, whose event is returned.
@@ -198,6 +201,7 @@ pub(super) async fn hold(hands: Hands, port: &dyn Port, mut news: UnboundedRecei
         last: String::new(),
         held: false,
         loud: 0.0,
+        spoke: Instant::now(),
         failed: false,
         broke: false,
         reading: Reading::default(),
@@ -292,6 +296,7 @@ impl Talk<'_> {
                 if self.speech {
                     presence::types(true);
                     self.since.get_or_insert_with(Instant::now);
+                    self.wakes();
                     // Over its own voice it may be that itself: `CutsIn`.
                     if self.sounds.is_none() {
                         self.wait();
@@ -490,9 +495,26 @@ impl Talk<'_> {
             return;
         }
         self.count += 1;
+        self.spoke = Instant::now();
         pace::mark("to say");
         self.says.say(self.count, &text, language);
         self.line.push_back(Line { n: self.count, text, language: language.to_string(), whose });
+    }
+
+    /// The voice gives its memory back when nothing was said for a while. It
+    /// is loaded again while they speak: the answer does not wait for it.
+    fn wakes(&mut self) {
+        if !self.line.is_empty() || self.spoke.elapsed() < natural::KEEP_SHORT {
+            return;
+        }
+        self.spoke = Instant::now();
+        tokio::task::spawn_blocking(|| {
+            let settings = crate::voice::settings::Settings::load().unwrap_or_default();
+            let english = settings.language.as_deref().is_none_or(|l| l == natural::LANGUAGE);
+            if let Some(speaker) = mouth::speaker(&settings).filter(|_| english && mouth::is_natural(&settings, natural::LANGUAGE)) {
+                natural::warm_up(speaker);
+            }
+        });
     }
 
     fn reply(&mut self, sentences: Vec<Sentence>) {

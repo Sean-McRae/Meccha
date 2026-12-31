@@ -56,6 +56,7 @@ pub mod tool;
 pub mod usage;
 pub mod verify;
 pub mod view;
+pub mod works;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -500,6 +501,8 @@ struct SessionInner {
     tainted: bool,
     /// Next episode sequence number, once known.
     next_seq: Option<u64>,
+    /// The session whose helpers share this state with it.
+    lead: Option<String>,
     /// Last outcome per normalized command: (succeeded, event id).
     commands: HashMap<String, (bool, String)>,
     /// Background tasks whose exit was already recorded.
@@ -522,11 +525,24 @@ struct SessionInner {
     /// Whether the history this process started from is known to hold no
     /// third-party content (`None` until the first turn).
     clean_start: Option<bool>,
+    /// Codes and passwords an agent (by session) was asked about when it first
+    /// wanted to put them down, with the call that was answered so until the
+    /// agent has read it.
+    asked_about: HashMap<(String, String), Option<String>>,
     /// Lessons that changed while a turn ran: before and after.
     later: Vec<(Option<crate::evolve::Lesson>, Option<crate::evolve::Lesson>)>,
 }
 
 impl SessionMemory {
+    /// `session` hands out work: what its helpers do belongs to it.
+    pub fn leads(&self, session: &str) {
+        self.inner.lock().unwrap().lead = Some(session.to_string());
+    }
+
+    pub fn lead(&self) -> Option<String> {
+        self.inner.lock().unwrap().lead.clone()
+    }
+
     /// The open chat's prompt takes this over before its next turn.
     pub fn later(&self, old: Option<crate::evolve::Lesson>, new: Option<crate::evolve::Lesson>) {
         self.inner.lock().unwrap().later.push((old, new));
@@ -534,6 +550,38 @@ impl SessionMemory {
 
     pub fn take_later(&self) -> Vec<(Option<crate::evolve::Lesson>, Option<crate::evolve::Lesson>)> {
         std::mem::take(&mut self.inner.lock().unwrap().later)
+    }
+
+    /// Whether `session` has yet to be asked about one of `codes`: it was not,
+    /// or it has not read the question. A second call of the same step was
+    /// written before anybody asked, so it is no answer, and until then the
+    /// code counts as one in whatever `words` it stands. A `call` without an id
+    /// is no step of an agent's; the next one is the answer to it.
+    pub fn must_ask(&self, session: &str, call: &str, mut codes: Vec<String>, words: &[&str]) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let unread = inner.asked_about.iter().filter(|((of, _), call)| of == session && call.is_some()).map(|((_, code), _)| code);
+        codes.extend(unread.filter(|code| words.iter().any(|text| codes::stands_in(text, code))).cloned());
+        let mut ask = false;
+        for code in codes {
+            let about = (session.to_string(), code);
+            if !matches!(inner.asked_about.get(&about), Some(None)) {
+                inner.asked_about.insert(about, Some(call).filter(|call| !call.is_empty()).map(str::to_string));
+                ask = true;
+            }
+        }
+        ask
+    }
+
+    /// The model of `session` is asked with these messages: a question in them
+    /// is read, and what it writes next is the answer.
+    pub fn has_read(&self, session: &str, messages: &[crate::provider::Message]) {
+        let mut inner = self.inner.lock().unwrap();
+        for ((_, _), call) in inner.asked_about.iter_mut().filter(|((of, _), call)| of == session && call.is_some()) {
+            let read = messages.iter().rev().flat_map(|m| &m.content).any(|b| matches!(b, crate::provider::Block::ToolResult { tool_use_id, .. } if Some(tool_use_id) == call.as_ref()));
+            if read {
+                *call = None;
+            }
+        }
     }
 
     pub fn taint(&self) {

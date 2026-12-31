@@ -247,6 +247,25 @@ command to run; never ask for secrets in chat.
   without their words: the answer says both. Whoever leads a live session gets
   `{"type":"watching","source":"computer","on":true}`. `tests/eye.rs` prints
   how soon a notice is known, which flashes are seen and what it costs.
+- A window is read from what is in view on (`crates/desk/src/sweep.rs`, the
+  same for every system): level by level, in a long list by halving until the
+  part in view is found, for 220 ms at most. The rest is known by its number
+  (`Tree::rest`) and read on in slices of 25 ms between the calls
+  (`Desk::more`), a third of the time at most, so that the program keeps its
+  own; `find` and a name that fits only in part wait for it, up to 6 s. What is
+  out of view is told from memory and asked again right before it is used.
+  UI Automation cannot be told to stop, and takes a millisecond and more for
+  every control when all of a long list is asked for at once. So on Windows
+  (`win/reads.rs`) the places of small windows come from Windows itself, and a
+  long list without them is gone through one by one from a control that lies in
+  view. A small window whose program is too busy to answer is told as Windows
+  knows it: its kind, its label and its place. `tests/many.rs` counts what
+  the window itself knows to be in view against what a look at 3,000 controls,
+  and at a list that grows without end, told of it: what is missing without a
+  word is a fault, however quick the look was. Nothing is put to a program that
+  holds it up for more than 250 ms in a window of a thousand rows, as no time
+  limit of ours ends that: `tests/hold.rs` puts each question alone, and the
+  numbers stand in `win/reads.rs`.
 - `crates/desk`: the trait `Desk` has few plain primitives, one backend per
   system; everything clever is in `hands.rs` and the same everywhere: a
   control is found again when it moved, does its work through its own
@@ -430,6 +449,41 @@ command to run; never ask for secrets in chat.
   picture. What waits for its player needs no order: the model looks, judges
   and acts. `crates/desk/tests/five.rs` plays five kinds that differ in this.
 - What the screen says marks the session as a web page does.
+
+## Mark and the pictures seen earlier (`src/tools/mark.rs`, `src/kept.rs`, `crates/pixels/src/mark.rs`)
+
+Evidence has to be there before anybody knows that it is needed: when a report
+is written, the state it speaks of is gone. So nobody has to think of it. Every
+picture `Computer` and `Browser` give the agent is kept with its number or
+path, every pixel, the program or page, what was done just before, and the
+words in it with their places. They are written while the answer is packed, and
+the answer waits for that; the same picture is one file. An agent and its
+helpers share one row of numbers, so a number in a helper's report means the
+same picture to whoever reads it.
+
+- `keep` with `screenshot` and `shot` saves one under a name at once. `Mark`
+  does the same later, by number, and marks: `box`, `circle`, `arrow`,
+  `highlight`, `number`, `label`, `inset`, `cover`.
+- A place is said in the pixels of the picture **as the agent saw it**. The
+  store knows that size, so it holds for a window that was made smaller, a part
+  that was shown larger and a screen of any scaling. In a picture of our own the
+  words on a control do as well: a field and the label beside it are one thing,
+  and several that fit are listed with their places.
+- Sizes go by the picture's: a pen of a 320th of its longer side, letters of a
+  52nd. Every line has a light and a dark edge, so that it is seen on both.
+  Labels keep clear of the places that are marked.
+- Letters come from a font of the system. One that no font has is named, and
+  nothing is drawn; scripts whose letters join or run from the right are not
+  drawn yet, and the answer says to use a number with the words in the text.
+- Covers are painted first, solid, and enlarged parts are cut from the covered
+  picture. The answer names words that look like a key and are still open, by
+  their first letters.
+- The marked picture is a new file and is shown to the agent: whether a mark
+  lies where it should is for it to see.
+- The words of a page are asked for right after its picture, before anything
+  else can be done to it, and no answer waits for them (50 to 130 ms on a cold
+  page of an encyclopedia or a handbook, 6 to 30 ms later). Of a page that moves,
+  or a picture taken of a copy, none are kept: they would be of another moment.
 
 ## ContextStatus and Handoff (`src/tools/context_tools.rs`)
 

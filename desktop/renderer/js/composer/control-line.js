@@ -1,7 +1,7 @@
 // Meccha works beside the person, in a window of its own choice and with a
 // cursor of its own. A calm line above the message box says where, and asks
 // there when it needs the mouse they share. Stop is in the message box, once.
-import { currentChat } from '../state.js';
+import { state, currentChat } from '../state.js';
 import { on } from '../bus.js';
 import { runAction } from '../actions.js';
 import { answer, isRunning, stopListening } from '../chat/engine.js';
@@ -9,7 +9,7 @@ import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { toast } from '../ui/toast.js';
 import { worksElsewhere } from '../sessions.js';
-import { controlOf, controlWords, isMouseAsk, listeningOf } from '../activity.js';
+import { controlOf, controlWords, isMouseAsk, listeningOf, recordingOf, watchingOf } from '../activity.js';
 
 export function createControlLine() {
   const where = h('strong');
@@ -58,24 +58,48 @@ export function createElsewhereLine() {
 
 const list = new Intl.ListFormat('en');
 
-/** The line that says whose sound Meccha hears, for as long as it does. */
-export function createListenLine() {
+/** The chats a line speaks of, with what `of` says of each: { names, what }. The one on the screen, or `everywhere` all in which it goes on. */
+export function chatsOf(of, everywhere = false) {
+  const here = currentChat();
+  const all = everywhere ? [here, ...Object.values(state.chats).filter((c) => c !== here)] : [here];
+  return all.flatMap((chat) => {
+    const now = of(chat);
+    return now ? [{ chat, now: chat === here ? now : { ...now, what: [now.what, chat.title].filter(Boolean).join(' · ') } }] : [];
+  });
+}
+
+/** What a stop ends in these chats: one ends all that goes on beside the work. */
+export function endsWhat(chats) {
+  const ends = [['listening', listeningOf], ['watching', (c) => watchingOf(c) || watchingOf(c, true)], ['recording', recordingOf]].filter(([, of]) => chats.some(of)).map(([word]) => word);
+  return `Stop ${list.format(ends)}`;
+}
+
+/** A line that names what goes on beside the work, for as long as it does, with a Stop. `of` says what of a chat: { names, what } or null. */
+function createBesideLine({ label, sign, says, of, whole = false, everywhere = false }) {
   const whose = h('strong', { role: 'status' });
-  const what = h('span.control-what.truncate.tnum', { dir: 'auto' });
-  const end = h('button.btn.quiet.sm', { type: 'button', onclick: () => stopListening(currentChat().id) }, 'Stop');
-  const el = h('div.control-line.hidden', { role: 'group', 'aria-label': 'What Meccha listens to' }, h('span.control-mark', icon('volume-2', 16)), h('span.grow', whose, what), end);
+  const what = h(`span.control-what.tnum${whole ? '' : '.truncate'}`, { dir: 'auto' });
+  const end = h('button.btn.quiet.sm', { type: 'button', onclick: () => chatsOf(of, everywhere).forEach(({ chat }) => stopListening(chat.id)) }, 'Stop');
+  const el = h('div.control-line.hidden', { role: 'group', 'aria-label': label }, h('span.control-mark', icon(sign, 16)), h('span.grow', whose, what), end);
   const draw = () => {
-    const chat = currentChat();
-    const now = listeningOf(chat);
-    el.classList.toggle('hidden', !now);
-    if (!now) return;
-    const words = `Listening to ${list.format(now.names)}`;
+    const all = chatsOf(of, everywhere);
+    el.classList.toggle('hidden', !all.length);
+    if (!all.length) return;
+    const words = `${says} ${list.format([...new Set(all.flatMap(({ now }) => now.names))])}`;
     if (whose.textContent !== words) whose.textContent = words;
-    if (what.textContent !== now.what) what.textContent = now.what;
-    end.dataset.tip = isRunning(chat.id) ? 'Stop listening, and this reply' : 'Stop listening';
+    const more = all.map(({ now }) => now.what).filter(Boolean).join(' · ');
+    if (what.textContent !== more) what.textContent = more;
+    const chats = all.map(({ chat }) => chat);
+    end.dataset.tip = `${endsWhat(chats)}${chats.some((c) => isRunning(c.id)) ? ', and the reply that runs' : ''}`;
   };
-  for (const name of ['message', 'busy', 'live', 'progress']) on(name, (it) => (it && it.chatId ? it.chatId : it) === (currentChat() || {}).id && draw());
+  for (const name of ['message', 'busy', 'live', 'progress']) on(name, (it) => (everywhere || (it && it.chatId ? it.chatId : it) === (currentChat() || {}).id) && draw());
   on('chat', draw);
   draw();
   return { el };
 }
+
+/** Whose sound Meccha hears. */
+export const createListenLine = () => createBesideLine({ label: 'What Meccha listens to', sign: 'volume-2', says: 'Listening to', of: listeningOf });
+/** What it watches along. */
+export const createWatchLine = () => createBesideLine({ label: 'What Meccha watches', sign: 'eye', says: 'Watching', whole: true, of: (chat) => watchingOf(chat) });
+/** What it films. In every chat: a film may show whatever the person does meanwhile. */
+export const createRecordLine = () => createBesideLine({ label: 'What Meccha records', sign: 'circle-dot', says: 'Recording', everywhere: true, of: recordingOf });

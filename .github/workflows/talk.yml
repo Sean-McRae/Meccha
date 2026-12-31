@@ -69,6 +69,10 @@ jobs:
           cache-directories: ~/.local/share/meccha/voice
           cache-on-failure: true
       - run: cargo test --locked -p meccha --test live_cli --no-run
+      # She speaks in all that follows, as for a person who said yes to her.
+      - name: Everly
+        shell: bash
+        run: MECCHA_CONFIG_DIR="$RUNNER_TEMP/settings" target/debug/meccha voice --download-voice
       - run: cargo test --locked -p meccha-voice --test whole_way --no-run
       - run: cargo test --locked -p meccha-voice --lib --no-run
       # The machines differ, and the speech model with them by more than half.
@@ -104,6 +108,8 @@ jobs:
           timeout -k 10 600 cargo test --locked -p meccha --test live_cli a_spoken_question -- --nocapture || failed=1
           timeout -k 10 1200 cargo test --locked -p meccha --test live_cli who_stops_to_think -- --nocapture || failed=1
           export MECCHA_BIN="$PWD/target/debug/meccha"
+          # The app asks for her itself.
+          rm -rf ~/.local/share/meccha/voice/phonon-*
           cd desktop
           timeout -k 10 600 xvfb-run -a node_modules/electron/dist/electron . --no-sandbox --playtest="$PWD/playtest-out" --part=voice || failed=1
           exit ${failed:-0}
@@ -181,6 +187,10 @@ jobs:
           cache-directories: ~/AppData/Local/meccha/voice
           cache-on-failure: true
       - run: cargo test --locked -p meccha --test live_cli --no-run
+      # She speaks in all that follows, as for a person who said yes to her.
+      - name: Everly
+        shell: bash
+        run: MECCHA_CONFIG_DIR="$RUNNER_TEMP/settings" target/debug/meccha voice --download-voice
       - run: (Get-CimInstance Win32_Processor).Name
         shell: pwsh
       - run: cargo test --locked -p meccha-voice --test whole_way -- --nocapture
@@ -190,6 +200,8 @@ jobs:
         working-directory: desktop
         run: |
           export MECCHA_BIN="$(cygpath -w "$GITHUB_WORKSPACE/target/debug/meccha.exe")"
+          # The app asks for her itself.
+          rm -rf "$(cygpath "$LOCALAPPDATA")"/meccha/voice/phonon-*
           node_modules/electron/dist/electron.exe . --playtest="$(cygpath -w "$PWD/playtest-out")" --part=voice | cat
           exit ${PIPESTATUS[0]}
       - if: ${{ !cancelled() }}

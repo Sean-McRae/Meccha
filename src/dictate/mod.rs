@@ -71,11 +71,13 @@ pub(crate) struct Settings {
     pub send: bool,
     /// The moving waveform.
     pub animation: bool,
+    /// They were asked once whether Meccha's own voice should be downloaded.
+    pub asked_voice: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { on: false, microphone: None, language: None, send: false, animation: true }
+        Self { on: false, microphone: None, language: None, send: false, animation: true, asked_voice: false }
     }
 }
 
@@ -91,6 +93,7 @@ impl Settings {
             language: text("language"),
             send: flag("send", base.send),
             animation: flag("animation", base.animation),
+            asked_voice: flag("asked_voice", base.asked_voice),
         }
     }
 }

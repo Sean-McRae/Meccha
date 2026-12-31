@@ -182,12 +182,32 @@ pub fn render(root: &Path, scope: Scope, limits: &Limits, now: DateTime<Utc>) ->
     Some(format!("{}\n{}", header(root, scope), out.join("\n\n")))
 }
 
+/// Before what was recorded elsewhere after the person's word.
+const SINCE: &str = " · recorded since from elsewhere: ";
+
 /// Room for what the person said, in bytes.
 const TOLD: usize = 4_000;
 
 /// What the person said, newest first, one line each.
 pub fn told_lines(root: &Path) -> Vec<String> {
     told_shown(root).0
+}
+
+/// The same without what others recorded since: only the person speaks.
+pub fn their_words(root: &Path) -> Vec<String> {
+    told_lines(root).into_iter().map(|line| line.split(SINCE).next().unwrap_or("").to_string()).collect()
+}
+
+/// What of a store an agent that judges alone is given: what the person told
+/// Meccha to keep in mind and the lessons they gave, nothing concluded.
+pub fn theirs(root: &Path, scope: Scope, limits: &Limits) -> Option<String> {
+    let mut out: Vec<String> = Vec::new();
+    let told = their_words(root);
+    if !told.is_empty() {
+        out.push(format!("### What the user told you to keep in mind\n{}", told.join("\n")));
+    }
+    out.extend(feedback_section(root, &notes::note_states(root, scope), limits));
+    (!out.is_empty()).then(|| out.join("\n\n"))
 }
 
 /// The same, with the keys that found room.
@@ -204,7 +224,7 @@ pub fn told_shown(root: &Path) -> (Vec<String>, std::collections::HashSet<String
             Some(said) if claim.trust == Trust::Untrusted => format!("they said \"{said}\""),
             _ => format!("{}: {}", claim.key, claim.value),
         };
-        let since = since.as_ref().map(|c| format!(" · recorded since from elsewhere: {} ({})", c.value, c.ts.get(..10).unwrap_or(""))).unwrap_or_default();
+        let since = since.as_ref().map(|c| format!("{SINCE}{} ({})", c.value, c.ts.get(..10).unwrap_or(""))).unwrap_or_default();
         let line = format!("- {} ({day}){since}", text.split_whitespace().collect::<Vec<_>>().join(" "));
         if out.contains(&line) {
             keys.insert(claim.key.clone());
