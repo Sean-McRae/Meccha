@@ -701,7 +701,7 @@ pub(crate) async fn attend_item(agent: &mut Agent, item: Item, verbose: bool, co
 
 /// `ctrl+g` in the live composer (a turn is running): the dialog opens over
 /// the live region. Answers to this session's questions reach the agent at
-/// its next step; held approvals run after the turn.
+/// its next step; the agent does what was approved after the turn.
 pub(crate) fn attend_live(color: bool) {
     attend_live_item(None, color);
 }

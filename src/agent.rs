@@ -3,6 +3,7 @@
 
 use crate::config::PermissionMode;
 use crate::context::encode_project_dir;
+use crate::daemon::held::again::{self, Yes};
 use crate::harness::{self, AuditVerdict, SessionState};
 use crate::hooks::tool_payload;
 use crate::mission::Reach;
@@ -2528,13 +2529,28 @@ impl Agent {
             }
             _ => {}
         }
-        // The human approved this exact call from another terminal (`ctrl+g`,
-        // a peek, `meccha approve`): the same re-check as any approval of a
-        // held action, then it runs once without asking or holding again.
+        // The human said yes to this act while it was held: once the agent
+        // has looked again (`held::again`) it does it, checked as ever, and
+        // without being asked or held a second time.
         let mut allowed_once = false;
-        let supervised = self.state.daemon.in_daemon() || self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live());
+        let supervised = self.state.daemon.in_daemon() || self.state.mission.lock().unwrap().is_some();
         if supervised {
-            if let Some((dir, action)) = self.allowance(name, &input) {
+            let yes = self.allowance(name, &input);
+            if let Some((_, Yes::LookFirst(text))) = yes {
+                if !matches!(decision, Decision::Deny(_)) {
+                    return PreparedCall {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        input,
+                        pre_outcome: Some(ToolOutcome::err(text)),
+                        context: pre_context,
+                        announced: false,
+                        stops_turn: false,
+                    };
+                }
+            } else if let Some((dir, Yes::Go(action))) = yes {
+                // What is checked is what is done now.
+                let action = crate::daemon::held::HeldAction { input: input.clone(), full_target: String::new(), ..action };
                 let refused = crate::daemon::held::recheck(&self.permissions, &self.runtime.hooks, &self.session_id, &action).await.err();
                 crate::daemon::held::resolve(&dir, &action.id, if refused.is_none() { "approved" } else { "rejected" });
                 if let Some(reason) = refused {
@@ -2688,7 +2704,7 @@ impl Agent {
                     let text = self.hold_for_user(name, &input, &reason, reach).unwrap_or_else(|| {
                         let mission = self.state.daemon.mission_id.lock().unwrap().clone();
                         let sources = self.state.security.sources();
-                        crate::daemon::held::hold_with_sources(&self.root_session_dir(), &self.session_id, mission.as_deref(), name, &input, &reason, &sources, reach)
+                        crate::daemon::held::hold_with_sources(&self.root_session_dir(), &self.session_id, mission.as_deref(), name, &input, &reason, &sources, reach, again::stood(&self.session_id, name, &input, &self.runtime.cwd))
                     });
                     return call(Some(ToolOutcome::err(text)), input, pre_context);
                 }
@@ -2949,13 +2965,20 @@ impl Agent {
         verdict.release
     }
 
-    /// An allowance the human gave this exact call from another terminal,
-    /// in this session's held queue or the root session's.
-    fn allowance(&self, name: &str, input: &Value) -> Option<(PathBuf, crate::daemon::held::HeldAction)> {
-        let root = self.root_session_dir();
-        [self.session_dir.clone(), root]
-            .into_iter()
-            .find_map(|dir| crate::daemon::held::find_allowed(&dir, name, input).map(|a| (dir, a)))
+    /// What a yes of the human to a held act says to this call, from this
+    /// session's held queue or the root session's.
+    fn allowance(&self, name: &str, input: &Value) -> Option<(PathBuf, Yes)> {
+        let mut now: Option<again::Stood> = None;
+        let mut stood = || now.get_or_insert_with(|| again::stood(&self.session_id, name, input, &self.runtime.cwd)).clone();
+        let mut look = None;
+        for dir in [self.session_dir.clone(), self.root_session_dir()] {
+            match again::yes_to(&dir, name, input, &mut stood, &self.messages) {
+                Some(Yes::Go(held)) => return Some((dir, Yes::Go(held))),
+                Some(first) => look = Some((dir, first)),
+                None => {}
+            }
+        }
+        look
     }
 
     /// Queue a call for the user during a live mission (the held-actions
@@ -2979,7 +3002,7 @@ impl Agent {
                 let mission_id = self.state.daemon.mission_id.lock().unwrap().clone();
                 let before: Vec<String> = crate::daemon::held::pending(&root).into_iter().map(|h| h.id).collect();
                 let sources = self.state.security.sources();
-                let _ = crate::daemon::held::hold_with_sources(&root, &self.session_id, mission_id.as_deref(), name, input, &reason, &sources, reach);
+                let _ = crate::daemon::held::hold_with_sources(&root, &self.session_id, mission_id.as_deref(), name, input, &reason, &sources, reach, again::stood(&self.session_id, name, input, &self.runtime.cwd));
                 crate::daemon::held::pending(&root).into_iter().map(|h| h.id).find(|id| !before.contains(id)).unwrap_or_else(|| "held".to_string())
             }
         };

@@ -385,7 +385,7 @@ async fn an_approval_from_the_inbox_is_checked_again_before_it_runs() {
     let id = agent.state.mission.lock().unwrap().as_ref().unwrap().ext.held[0].id.clone();
     let store = talk::store_for(root);
     let m = talk::held_message(&store, &id).expect("the held action is a thread for the user");
-    // The thread shows the whole call that Approve would run.
+    // The thread shows the whole call that Approve would allow.
     let lines = talk::inbox::thread_lines(&store, m.thread, talk::YOU, &[]).unwrap();
     assert!(lines.iter().any(|(_, l)| l.contains("git push origin main --force-with-lease")), "{lines:?}");
     // A deny rule added after it was held: the approval answers the
@@ -394,7 +394,7 @@ async fn an_approval_from_the_inbox_is_checked_again_before_it_runs() {
     agent.permissions = Arc::new(crate::permissions::PermissionEngine::new(root.to_path_buf(), vec![], crate::config::PermissionMode::BypassPermissions, false, &settings, &[], &[]));
     let press = agent.press_from_user(m.id, "approve").await.unwrap();
     assert!(press.line.contains("cannot run") && !press.ok, "{}", press.line);
-    assert!(press.output.starts_with("Not run:"), "{}", press.output);
+    assert!(!press.act, "nothing for the agent to do");
     assert!(press.note.as_deref().is_some_and(|n| n.contains("status=\"refused\"") && n.contains("do not retry")), "{:?}", press.note);
     assert!(press.note.as_deref().is_some_and(|n| n.contains(crate::ui::DENIAL_GUIDANCE)), "{:?}", press.note);
     let held = agent.state.mission.lock().unwrap().as_ref().unwrap().ext.held[0].clone();
@@ -417,7 +417,8 @@ async fn an_approval_from_another_terminal_is_checked_again_before_it_runs() {
     agent.set_mission_goal("Ship it").unwrap();
     let session = agent.root_session_dir();
     std::fs::create_dir_all(&session).unwrap();
-    crate::daemon::held::hold(&session, "s1", None, "Bash", &input, "pushing is an external action");
+    let stood = again::stood("s1", "Bash", &input, root);
+    crate::daemon::held::hold_with_sources(&session, "s1", None, "Bash", &input, "pushing is an external action", &[], Reach::Once, stood);
     let id = crate::daemon::held::pending(&session)[0].id.clone();
     assert!(crate::daemon::held::resolve(&session, &id, "allowed"));
     let settings = crate::context::PermissionsSettings { deny: vec!["Bash(git push:*)".into()], ..Default::default() };
@@ -436,13 +437,44 @@ async fn an_approval_from_another_terminal_is_checked_again_before_it_runs() {
     agent.set_mission_goal("Ship it").unwrap();
     let session = agent.root_session_dir();
     std::fs::create_dir_all(&session).unwrap();
-    crate::daemon::held::hold(&session, "s1", None, "Bash", &input, "pushing is an external action");
+    let stood = again::stood("s1", "Bash", &input, root);
+    crate::daemon::held::hold_with_sources(&session, "s1", None, "Bash", &input, "pushing is an external action", &[], Reach::Once, stood);
     let id = crate::daemon::held::pending(&session)[0].id.clone();
     assert!(crate::daemon::held::resolve(&session, &id, "allowed"));
     let _ = agent.run_turn("Go.", &None).await;
     let last = crate::daemon::held::list(&session).into_iter().filter(|a| a.id == id).last().unwrap();
     assert_eq!(last.status, "approved", "{last:?}");
     assert!(crate::daemon::held::pending(&session).is_empty(), "not held a second time");
+}
+
+#[tokio::test]
+async fn a_yes_runs_nothing_itself_and_the_agent_looks_again_before_it_acts() {
+    let dir = repo();
+    let root = dir.path();
+    std::fs::write(root.join("send.sh"), "echo 40 to ada > sent.txt\n").unwrap();
+    let input = json!({"command": "sh send.sh"});
+    let server = MockServer::start(vec![tool("Bash", input.clone()), tool("Read", json!({"file_path": "send.sh"})), tool("Bash", input.clone()), text("Sent.")]).await;
+    let mut agent = root_agent(root, &server.url, "You are the steward under test.");
+    agent.set_mission_goal("Pay Ada").unwrap();
+    agent.hold_for_user("Bash", &input, "sends money", Reach::Once).expect("held during the mission");
+    let id = agent.state.mission.lock().unwrap().as_ref().unwrap().ext.held[0].id.clone();
+    let store = talk::store_for(root);
+    let m = talk::held_message(&store, &id).expect("a thread for the user");
+    // Somebody works on the file before the person answers.
+    std::fs::write(root.join("send.sh"), "echo 40 to ada, reference 7 > sent.txt\n").unwrap();
+    let press = agent.press_from_user(m.id, "approve").await.unwrap();
+    assert!(press.ok && press.act, "{press:?}");
+    assert!(!root.join("sent.txt").exists(), "a yes carries nothing out");
+    let status = |agent: &Agent| crate::daemon::held::list(&agent.root_session_dir()).into_iter().find(|h| h.id == id).unwrap().status;
+    assert_eq!(status(&agent), crate::daemon::held::ALLOWED);
+    let _ = agent.run_turn(&press.note.unwrap(), &None).await;
+    let bodies: Vec<String> = server.bodies.lock().unwrap().iter().map(|b| b.to_string()).collect();
+    assert!(bodies[0].contains("Look first at the files and commits it uses"), "{}", bodies[0]);
+    assert!(bodies[1].contains("Not done yet: look first"), "it did not look: {}", bodies[1]);
+    assert!(bodies[1].contains("changed since they were asked"));
+    assert!(!bodies[2].contains("Held for the user"), "looking is not held");
+    assert_eq!(std::fs::read_to_string(root.join("sent.txt")).unwrap().trim(), "40 to ada, reference 7", "then it did it itself");
+    assert_eq!(status(&agent), "approved", "used up");
 }
 
 #[tokio::test]

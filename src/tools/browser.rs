@@ -623,13 +623,20 @@ impl Hub {
         inst.registry().get(&tab).map(|t| t.url.clone())
     }
 
-    /// See [`shown`].
-    pub(crate) async fn shown(&self, client: &Client, mut placed: Value) -> Value {
+    /// `placed` with the page's own names for the elements it points at.
+    fn named(&self, client: &Client, mut placed: Value) -> Value {
         let Ok(call) = parse_call(&placed) else { return placed };
         let names = self.tab_of(&client.id).map(|tab| crate::pilot::hide::names(self.state(), &tab, &call)).unwrap_or_default();
         if let (false, Some(o)) = (names.is_empty(), placed.as_object_mut()) {
             o.entry(PAGE).or_insert_with(|| json!({}))["names"] = json!(names);
         }
+        placed
+    }
+
+    /// See [`shown`].
+    pub(crate) async fn shown(&self, client: &Client, placed: Value) -> Value {
+        let placed = self.named(client, placed);
+        let Ok(call) = parse_call(&placed) else { return placed };
         if !crate::pilot::hide::types(&call) {
             return placed;
         }
@@ -869,6 +876,20 @@ pub async fn shown(session_id: &str, tool: &str, input: &Value) -> Value {
         Some(hub) => hub.shown(&Client::for_session(session_id), out).await,
         None => out,
     }
+}
+
+/// What a call acts on as Meccha knows it now: the sites, and the page's own
+/// names for what it points at (`names`); on the desktop the `program`.
+pub fn acts_on(session_id: &str, tool: &str, input: &Value) -> Value {
+    let placed = placed(session_id, tool, input);
+    if tool != TOOL_NAME {
+        return placed.get("program").map(|p| json!({"program": p})).unwrap_or_default();
+    }
+    let named = match open_hub(session_id) {
+        Some(hub) => hub.named(&Client::for_session(session_id), placed),
+        None => placed,
+    };
+    named.get(PAGE).cloned().unwrap_or_default()
 }
 
 /// Whether a page at rest may stay so: it is left, only looked at, or not

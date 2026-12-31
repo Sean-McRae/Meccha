@@ -2356,7 +2356,7 @@ killing one requires a reason.
 | `/mission pause` · `resume` · `stop` · `tighten` | Mid-turn too: applied before the next model call. Tighten finishes in-flight work, starts nothing new, and ends with the final report |
 | `/mission decisions` | Review decisions made without you; overrule one |
 | `/mission overrule <D1> <answer>` | Roll back to its checkpoint and redo with your answer |
-| `/mission held` · `approve <id>` · `always <id>` · `deny <id>` | Actions held for you; approve runs it now as you, always also allows calls like it for this mission |
+| `/mission held` · `approve <id>` · `always <id>` · `deny <id>` | Actions held for you; after an approval Meccha looks again and does it itself, once; always also allows calls like it for this mission |
 | `/mission commands on\|off` | Whether commands inside this project run without asking while you are away |
 | `/mission config` | Question deadlines and the collective |
 | `/answer [Q1 answer]` | Answer waiting questions (a dialog, or inline); mid-turn too |

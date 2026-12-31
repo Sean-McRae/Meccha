@@ -130,7 +130,7 @@ fn mission_facts(mission: &crate::harness::Mission) -> Value {
 }
 
 fn held_facts(h: &crate::daemon::held::HeldAction) -> Value {
-    let mut actions = vec![page::action("Approve and run it now", format!("/mission approve {}", h.id))];
+    let mut actions = vec![page::action("Approve", format!("/mission approve {}", h.id))];
     if !h.reach.is_once() {
         actions.push(page::action("Approve calls like it for this mission", format!("/mission always {}", h.id)));
     }
@@ -256,7 +256,7 @@ pub(crate) async fn mission_command(agent: &mut Agent, args: &str, verbose: bool
                 overrule_and_redo(agent, id, answer, verbose, color).await?;
             }
         }
-        "held" => held_command(agent, color).await?,
+        "held" => held_command(agent, verbose, color).await?,
         "approve" | "deny" | m::ALWAYS => {
             if head.eq_ignore_ascii_case(m::ALWAYS) {
                 agent.allow_like_held(rest);
@@ -264,7 +264,7 @@ pub(crate) async fn mission_command(agent: &mut Agent, args: &str, verbose: bool
             if rest.is_empty() {
                 out_usage("/mission approve <id> · /mission deny <id>", color);
             } else {
-                resolve_held(agent, rest, !head.eq_ignore_ascii_case("deny"), color).await?;
+                resolve_held(agent, rest, !head.eq_ignore_ascii_case("deny"), verbose, color).await?;
             }
         }
         "seal" if rest.is_empty() => out_usage("/mission seal <command> · a check Meccha runs itself at the audit, hidden from agents", color),
@@ -431,7 +431,7 @@ async fn overrule_and_redo(agent: &mut Agent, id: &str, answer: &str, verbose: b
     Ok(())
 }
 
-async fn held_command(agent: &mut Agent, color: bool) -> Result<()> {
+async fn held_command(agent: &mut Agent, verbose: bool, color: bool) -> Result<()> {
     let pending = crate::daemon::held::pending(&agent.session_dir);
     if pending.is_empty() {
         out_note("No actions are held for you", color);
@@ -444,7 +444,7 @@ async fn held_command(agent: &mut Agent, color: bool) -> Result<()> {
     match browse("Held for you", Some("Which action?"), &rows, None, color) {
         Picked::Chosen(index) => {
             let h = pending[index].clone();
-            let choices = vec![("Approve and run it now".to_string(), String::new()), ("Deny".to_string(), String::new()), ("Decide later".to_string(), String::new())];
+            let choices = vec![("Approve".to_string(), "Meccha looks again and does it".to_string()), ("Deny".to_string(), String::new()), ("Decide later".to_string(), String::new())];
             // The whole command, not the list's shortened line (V10), and
             // what the session had read when it was held.
             let mut question = h.whole_target();
@@ -452,8 +452,8 @@ async fn held_command(agent: &mut Agent, color: bool) -> Result<()> {
                 question.push_str(&format!("\n(held after reading {})", h.sources.join(", ")));
             }
             match pick_with(&format!("{} {}", h.id, h.tool), Some(&question), &choices, None, color) {
-                Picked::Chosen(0) => resolve_held(agent, &h.id, true, color).await?,
-                Picked::Chosen(1) => resolve_held(agent, &h.id, false, color).await?,
+                Picked::Chosen(0) => resolve_held(agent, &h.id, true, verbose, color).await?,
+                Picked::Chosen(1) => resolve_held(agent, &h.id, false, verbose, color).await?,
                 _ => {}
             }
         }
@@ -466,7 +466,7 @@ async fn held_command(agent: &mut Agent, color: bool) -> Result<()> {
                     page::note(&format!("Held after reading {}", h.sources.join(", ")));
                 }
             }
-            page::note("/mission approve <id> runs it · /mission deny <id> drops it");
+            page::note("/mission approve <id> lets Meccha do it · /mission deny <id> drops it");
             page::data("held", json!({"held": pending.iter().map(held_facts).collect::<Vec<_>>()}));
         }
         Picked::Unavailable => {
@@ -475,39 +475,35 @@ async fn held_command(agent: &mut Agent, color: bool) -> Result<()> {
                 dot_row(&format!("{} {}({}) · {}", h.id, h.tool, h.target, h.reason), color);
             }
             write_out("\n");
-            out_note("/mission approve <id> runs it · /mission deny <id> drops it", color);
+            out_note("/mission approve <id> lets Meccha do it · /mission deny <id> drops it", color);
         }
     }
     Ok(())
 }
 
-/// Approve (run it now, as the user) or deny a held action; the agent is
-/// told either way. The same as pressing it in `/inbox`.
-async fn resolve_held(agent: &mut Agent, id: &str, approve: bool, color: bool) -> Result<()> {
+/// Approve or deny a held action; the agent is told either way, and after a
+/// yes looks again and does it. The same as pressing it in `/inbox`.
+async fn resolve_held(agent: &mut Agent, id: &str, approve: bool, verbose: bool, color: bool) -> Result<()> {
     // Named by what it does; its id is for the shell.
     let what = agent.state.mission.lock().unwrap().as_ref().and_then(|mi| mi.ext.held.iter().find(|h| h.id.starts_with(id)).map(|h| h.summary.trim_matches('`').to_string()));
     let what = theme::truncate_visible(&what.unwrap_or_else(|| id.to_string()), out_width().saturating_sub(24).max(20));
-    let Some((note, result, ok)) = agent.resolve_held_action(id, approve).await else {
+    let Some(answered) = agent.resolve_held_action(id, approve) else {
         out_note(&format!("No held action {id} · /inbox lists them"), color);
         return Ok(());
     };
-    agent.add_context_message(note);
-    if let Some(refused) = result.strip_prefix("Not run: ").filter(|_| approve && !ok) {
-        out_err(&format!("Not run · {what} · {refused}"), color);
-    } else if approve {
-        if ok {
-            out_ok(&format!("Allowed · ran {what}"), color);
-        } else {
-            out_err(&format!("Allowed, but it failed · {what}"), color);
+    match (answered.refused, approve) {
+        (Some(refused), _) => {
+            agent.add_context_message(answered.note);
+            out_err(&format!("Not run · {what} · {refused}"), color);
         }
-        if live::on() {
-            page::say(&page::code("", &result));
+        (None, true) => {
+            out_ok_hint(&format!("Approved · {what}"), "Meccha looks again and does it", color);
+            run_command_turn(agent, "", &answered.note, verbose, color).await;
         }
-        for line in crate::tools::truncate_text(&result, 800).lines().take(12).filter(|_| !live::on()) {
-            write_out(&format!("    {}\n", theme::paint_hex(theme::MUTED, line, color)));
+        (None, false) => {
+            agent.add_context_message(answered.note);
+            out_ok(&format!("Denied · {what}"), color);
         }
-    } else {
-        out_ok(&format!("Denied · {what}"), color);
     }
     Ok(())
 }

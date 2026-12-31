@@ -541,8 +541,8 @@ fn thread_choices(agent: &Agent, store: &talk::Store, thread: MsgId) -> Vec<Choi
         }
         for a in &m.actions {
             let detail = match (&m.data, a.id.as_str()) {
-                (Some(Data::Held { .. }), "approve") => "runs it now, as you".to_string(),
-                (Some(Data::Held { .. }), crate::mission::ALWAYS) => "runs it now, and calls like it without asking".to_string(),
+                (Some(Data::Held { .. }), "approve") => "Meccha looks again and does it".to_string(),
+                (Some(Data::Held { .. }), crate::mission::ALWAYS) => "Meccha does it, and calls like it without asking".to_string(),
                 (Some(Data::Decision { .. }), "keep") => "it stays".to_string(),
                 (Some(Data::Decision { .. }), _) => "rolls back to its checkpoint and redoes the work".to_string(),
                 _ => String::new(),
@@ -570,15 +570,9 @@ async fn press(agent: &mut Agent, msg: MsgId, action: &str, verbose: bool, color
             } else {
                 out_err(&done.line, color);
             }
-            if live::on() && !done.output.trim().is_empty() {
-                page::say(&page::code("", &done.output));
-            }
-            for line in crate::tools::truncate_text(if live::on() { "" } else { &done.output }, 800).lines().take(12) {
-                write_out(&format!("    {}\n", theme::paint_hex(theme::MUTED, line, color)));
-            }
             if let Some(note) = done.note {
-                if done.redo {
-                    run_one_interactive_turn(agent, &note, verbose, color).await;
+                if done.act {
+                    run_command_turn(agent, "", &note, verbose, color).await;
                 } else {
                     agent.add_context_message(note);
                 }
