@@ -34,7 +34,7 @@ fn memory_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "Memory",
-            "Record structured memory that outlives the session. Actions: question (open one with text, or update by id: state open|under_test|supported|refuted|dormant; supported/refuted need evidence ids), dead_end (tried, why, evidence), decide (a decision record: title, context, decision, consequences; supersedes=N replaces decision N), claim (key, value, sources; what the user asks you to remember or tells you about themselves or their work, also in passing (\"I always want metric units\"), is a claim with from_user, and is at hand in every later session: about=person when it is about them, their taste, way of working or computer and so holds in every folder; a different value from a subagent becomes a CONFLICT entry), forget (key), resolve (id of a conflict, value, evidence), merge_inbox (what subagents proposed: without ids it lists them; ids takes those, leave with why turns those down), unmerge (id=ep:…), adopt_skill (name), list. Subagents' writes go to the inbox as proposals; propose (text, sources) suggests a note.",
+            "Record structured memory that outlives the session. Actions: question (open one with text, or update by id: state open|under_test|supported|refuted|dormant; supported/refuted need evidence ids), dead_end (tried, why, evidence), decide (a decision record: title, context, decision, consequences; supersedes=N replaces decision N), claim (key, value, sources; what the user asks you to remember or tells you about themselves or their work, also in passing (\"I always want metric units\"), is a claim with from_user, and is at hand in every later session: about=person when it is about them, their taste, way of working or computer and so holds in every folder; a different value from a subagent becomes a CONFLICT entry), forget (key), resolve (id of a conflict, value, evidence), merge_inbox (what subagents proposed: without ids it lists them; ids takes those, leave with why turns those down), unmerge (id=ep:…), adopt_skill (name), list. Subagents write into the open brain like you; their other writes go to the inbox as proposals; propose (text, sources) suggests a note.",
             json!({
                 "type": "object",
                 "properties": {
@@ -131,6 +131,14 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let trust = ctx.state.memory.trust();
     let by = who(ctx);
     let evidence = list_of(input, "evidence");
+    let blind = ctx.depth > 0 && ctx.state.org.is_blind(&ctx.session_id);
+    // While a brain is open, what is asked and what failed are entries of it,
+    // a helper's too.
+    if matches!(action.as_str(), "question" | "dead_end") && !blind && (ctx.depth == 0 || ctx.state.brain.path().is_some()) {
+        if let Some(done) = crate::brain::tool::register(ctx, &action, input) {
+            return done.map(ToolOutcome::ok).unwrap_or_else(|err| ToolOutcome::err(format!("{err:#}")));
+        }
+    }
     if ctx.depth > 0 {
         return match action.as_str() {
             "question" | "dead_end" | "decide" | "claim" | "propose" => {
@@ -146,12 +154,6 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             "list" => ToolOutcome::ok(list(&root)),
             _ => ToolOutcome::err(format!("Subagents cannot {action}; only the main agent decides about and resolves shared memory. Report it instead.")),
         };
-    }
-    // While a brain is open, what is asked and what failed are entries of it.
-    if matches!(action.as_str(), "question" | "dead_end") {
-        if let Some(done) = crate::brain::tool::register(ctx, &action, input) {
-            return done.map(ToolOutcome::ok).unwrap_or_else(|err| ToolOutcome::err(format!("{err:#}")));
-        }
     }
     let result: anyhow::Result<String> = (|| match action.as_str() {
         "question" => {

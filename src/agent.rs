@@ -324,6 +324,9 @@ const MILESTONE_SHIFT_MIN_TOKENS: usize = 6_000;
 /// The margin keeps masking from running again a few calls later (each run
 /// rewrites old messages, so the server re-reads the prompt from there).
 const MASK_TARGET_PERCENT: usize = 60;
+/// Of the room for what is carried along, a helper's first view of the brain
+/// takes one part in so many.
+const HELPERS_SHARE: usize = 4;
 /// Said once, when the window is filling up: what is written down stays.
 const OUTPUTS_GO_SOON: &str = "\n\nRoom: this conversation is close to full, and the older tool outputs in it are cleared next. Whatever you found in them and still need stays only if you write it down now: finished parts into their file, the rest as notes.";
 
@@ -1301,12 +1304,18 @@ impl Agent {
         if let Some(aside) = crate::in_view::aside_for(&self.session_id, &about) {
             // What changed since is news, in view or not.
             return match &brain {
-                Some(brain) => aside.ids.into_iter().filter(|id| brain.at(id).is_none_or(|i| brain.entries[i].updated <= aside.at)).collect(),
+                Some(brain) => {
+                    let turned = brain.turned_since(&aside.at);
+                    aside.ids.into_iter().filter(|id| brain.at(id).is_none_or(|i| brain.entries[i].updated <= aside.at && !turned.contains(&i))).collect()
+                }
                 None => aside.ids,
             };
         }
         let room = crate::compaction::notes_room(self.window().max(8_000), self.runtime.provider.models.token_ratio(&self.model));
         let summary = self.messages.iter().find(|m| crate::compaction::is_summary(m)).map_or(0, |m| crate::compaction::carried_chars(&m.text()));
+        // A helper has one part of the work to do: it starts from what bears
+        // on that, and keeps its window for doing it.
+        let room = if self.depth > 0 { room / HELPERS_SHARE } else { room };
         let left = room.saturating_sub(summary + Self::ledger_chars(state)).max(room / 5);
         let hidden = self.settle_aside(state, brain.as_deref(), &self.words_of_work(state), left);
         crate::in_view::set_aside(&self.session_id, &about, facts, hidden.clone(), None);
@@ -1340,7 +1349,8 @@ impl Agent {
     /// What the work is at: what is open, and the last that was said and
     /// done.
     fn words_of_work(&self, state: &SessionState) -> String {
-        let mut out = state.open_work_lines().join("\n");
+        // What is open in all of the work is not a helper's order.
+        let mut out = if self.depth > 0 { String::new() } else { state.open_work_lines().join("\n") };
         let last = self.messages.len().saturating_sub(12);
         for block in self.messages[last..].iter().filter(|m| !crate::compaction::is_summary(m)).flat_map(|m| &m.content) {
             match block {
@@ -8043,6 +8053,9 @@ async fn run_subagent_inner(
         emit_optional(&ctx.event_tx, AgentEvent::Notice(message.clone()));
     }
     let resume_hint = format!("\n\n[agent_id: {}]", child_session_id);
+    if !turn.is_error {
+        crate::brain::tool::reported(ctx, &child_session_id, &description, &turn.result);
+    }
     if turn.is_error {
         return Ok((
             format!(

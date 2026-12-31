@@ -249,7 +249,12 @@ function build(first) {
     field.value = value;
     const done = () => { const words = field.value.trim(); if (!words) { field.focus(); return false; } if (words !== value || confirm === 'Merge') save(words); return true; };
     const dialog = openDialog({ title, body: h('div.mem-form', field, extra), actions: [{ label: 'Cancel' }, { label: confirm, kind: 'primary', run: done }] });
-    field.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey) && done()) dialog.closeWith(); });
+    field.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Enter' || !(ev.ctrlKey || ev.metaKey)) return;
+      // Or the same press goes on to the button that gets the focus back.
+      ev.preventDefault();
+      if (done()) dialog.closeWith();
+    });
     field.focus();
     field.setSelectionRange(field.value.length, field.value.length);
   }

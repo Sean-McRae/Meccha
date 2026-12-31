@@ -48,6 +48,7 @@ module.exports = [
     console.log(JSON.stringify(await js('({ ...window.__memory.pic.stats, with: window.__memory.pic.drawnWith, resting: window.__memory.pic.resting })')));
     await shot();
   }),
+  { ...scene('memory-small', 300, async ({ shot }) => shot()), size: '820x620' },
   scene('memory-brain', 5, async ({ shot, js, wait }) => {
     await shot('1');
     await js(`window.__memory.choose(window.__memory.model.byId.get('E9'), true)`);
