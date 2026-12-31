@@ -260,11 +260,14 @@ function spots({ w, h, out }, [r, g, b]) {
 
 /// What the newest message of a request says and shows.
 function newest(body) {
-  const out = { text: '', picture: null };
+  const out = { text: '', picture: null, png: null };
   const walk = (v) => {
     if (Array.isArray(v)) return v.forEach(walk);
     if (v?.type === 'text') out.text += `${v.text}\n`;
-    if (v?.type === 'image') out.picture = pixels(Buffer.from(v.source.data, 'base64'));
+    if (v?.type === 'image') {
+      out.png = Buffer.from(v.source.data, 'base64');
+      out.picture = pixels(out.png);
+    }
     if (typeof v?.content === 'string') out.text += `${v.content}\n`;
     else if (v?.content) walk(v.content);
   };
@@ -282,8 +285,9 @@ function marksman(first, gap, seen) {
   let last = '';
   const call = (what, input) => { last = what; return { first, calls: [['Computer', input]] }; };
   return (step, body) => {
-    const { text, picture } = newest(body);
+    const { text, picture, png } = newest(body);
     seen.push(text);
+    if (png) seen.pictures.push([seen.length, png]);
     if (seen.length > 400) return null;
     if (/Erase everything/.test(text) && last !== 'question' && last !== 'no') return call('question', { action: 'screenshot', window: 'Erase everything?' });
     if (last === 'question' && picture) {
@@ -424,6 +428,7 @@ const parts = {
       const app = spawn(python, [path.join(import.meta.dirname, 'aim.py'), log, how, String(n)], { stdio: ['ignore', 'ignore', 'inherit'] });
       for (let i = 0; i < 200 && !events().length; i++) await wait(50);
       const seen = [];
+      seen.pictures = [];
       seen.ended = () => events().some((e) => e.what === 'done');
       const began = now();
       const { model, marks } = await once(marksman(first, how === 'row' ? 40 : 0, seen), { place, keep: true, loose: true });
@@ -461,6 +466,11 @@ const parts = {
       row(`${name}: wrong acts`, [wrong.length], 0, 'count');
       const said = Object.entries(clicks.reduce((o, e) => ({ ...o, [e.what]: (o[e.what] ?? 0) + 1 }), {})).map(([k, v]) => `${k} ${v}`).join(', ');
       notes.push(`${name}: ${said || 'no click'}; ${model.asked.length} requests, ${((now() - began) / 1000).toFixed(1)} s`);
+      // What it saw last, to see why.
+      if (hits.length < n || wrong.length) {
+        fs.mkdirSync('pace-pictures', { recursive: true });
+        seen.pictures.slice(-6).forEach(([i, png]) => fs.writeFileSync(path.join('pace-pictures', `${how}-${first}-answer-${i}.png`), png));
+      }
       if (hits.length < n || wrong.length) notes.push(`What it was told last: ${seen.slice(-4).map((t) => t.replace(/\s+/g, ' ').slice(0, 500)).join(' ⏎ ')}`);
     }
   },

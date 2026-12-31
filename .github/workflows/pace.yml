@@ -72,6 +72,7 @@ jobs:
           name: meccha-pace-${{ matrix.name }}
           path: |
             pace.json
+            pace-pictures
             target/release/meccha
             target/release/meccha.exe
           retention-days: 3
