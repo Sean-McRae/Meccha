@@ -2295,7 +2295,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
                             "type": "object",
                             "properties": {
                                 "place": {"type": "string", "description": "The site (mail.example.com) or the program (Mail)."},
-                                "to": {"type": "string", "description": "Who gets it, as it will stand there, with commas between several. Leave out for a post to everybody."},
+                                "recipient": {"type": "string", "description": "Who gets it, as it will stand there, with commas between several. Leave out for a post to everybody."},
                                 "what": {"type": "string", "description": "What goes out, in a few words."}
                             },
                             "required": ["place"]

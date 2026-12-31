@@ -1141,7 +1141,7 @@ mod tests {
     /// recipient, and a no does not stop the work.
     #[test]
     fn sending_beforehand_is_asked_with_place_and_recipient() {
-        let input = json!({"sends": [{"place": "mail.example", "to": "Anna", "what": "the weekly report"}, {"place": "blog.example", "to": "", "what": ""}]});
+        let input = json!({"sends": [{"place": "mail.example", "recipient": "Anna", "what": "the weekly report"}, {"place": "blog.example", "recipient": "", "what": ""}]});
         let words = PermissionWords::new(None, "GoalUpdate", &input, grants::SENDS_NOTE);
         assert_eq!((words.title().as_str(), words.no_label()), (grants::SENDS_QUESTION, grants::SENDS_NO));
         assert_eq!(words.approvals.iter().map(|a| a.1.as_str()).collect::<Vec<_>>(), ["Yes"]);

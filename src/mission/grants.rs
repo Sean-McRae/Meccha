@@ -90,6 +90,7 @@ pub fn carried(mission: &Mission, session_dir: &Path) -> Vec<Allowed> {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ToSend {
     pub place: String,
+    #[serde(rename = "recipient")]
     pub to: String,
     pub what: String,
 }
@@ -100,7 +101,7 @@ pub const SENDS_NOTE: &str = "yes counts for every message there until this miss
 pub const SENDS_NO: &str = "No, ask me each time";
 
 pub fn to_send(input: &Value) -> Result<Vec<ToSend>> {
-    const HOW: &str = "'sends' is a list like [{\"place\": \"mail.example\", \"to\": \"anna@example.com\", \"what\": \"the weekly report\"}]";
+    const HOW: &str = "'sends' is a list like [{\"place\": \"mail.example\", \"recipient\": \"anna@example.com\", \"what\": \"the weekly report\"}]";
     let all = match input.get("sends") {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(all)) => all.as_slice(),
@@ -110,7 +111,7 @@ pub fn to_send(input: &Value) -> Result<Vec<ToSend>> {
     let text = |v: &Value| v.as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out: Vec<ToSend> = Vec::new();
     for item in all {
-        let to = match &item["to"] {
+        let to = match &item["recipient"] {
             Value::Array(people) => people.iter().map(text).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(", "),
             one => text(one),
         };
@@ -251,11 +252,11 @@ mod tests {
     fn a_yes_to_sending_is_for_this_place_and_these_people() {
         let dir = tempfile::tempdir().unwrap();
         let mut m = Mission::new("Send Anna the report every Friday");
-        let named = to_send(&json!({"sends": [{"place": "https://mail.example/compose?x=1", "to": ["Anna", "ben@example.com"], "what": "the\nreport"}, {"place": "Mail", "to": "Anna"}, {"place": "blog.example"}]})).unwrap();
+        let named = to_send(&json!({"sends": [{"place": "https://mail.example/compose?x=1", "recipient": ["Anna", "ben@example.com"], "what": "the\nreport"}, {"place": "Mail", "recipient": "Anna"}, {"place": "blog.example"}]})).unwrap();
         assert_eq!(named.iter().map(ToSend::goes).collect::<Vec<_>>(), ["send to Anna, ben@example.com on mail.example", "send to Anna in Mail", "send or publish on blog.example"]);
         assert_eq!(named[0].sentence(), "Sends to Anna, ben@example.com on mail.example: “the report”");
         assert_eq!((named[0].as_call().0, named[1].as_call().0), ("Browser", "Computer"));
-        assert!(to_send(&json!({"sends": [{"to": "Anna"}]})).is_err() && to_send(&json!({"sends": "Anna"})).is_err());
+        assert!(to_send(&json!({"sends": [{"recipient": "Anna"}]})).is_err() && to_send(&json!({"sends": "Anna"})).is_err());
 
         for one in &named {
             assert!(!may_send(&m, dir.path(), one));

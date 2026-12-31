@@ -202,7 +202,7 @@ async fn sending_is_allowed_beforehand_once_for_a_place_and_its_people() {
         let mut agent = on_a_mission(dir.path(), PermissionMode::Default, false, true);
         let person = Arc::new(Says(answer.clone(), Default::default()));
         agent.prompter = person.clone();
-        let named = json!({"sends": [{"place": "Mail", "to": "Anna", "what": "the weekly report"}]});
+        let named = json!({"sends": [{"place": "Mail", "recipient": "Anna", "what": "the weekly report"}]});
         let told = crate::tools::execute_tool(&agent.tool_context(), "GoalUpdate", &named).await;
         assert!(!told.is_error && told.output.contains("send to Anna in Mail"), "{answer:?}: {}", told.output);
         assert_eq!(told.output.contains("The person allows it"), may, "{answer:?}: {}", told.output);

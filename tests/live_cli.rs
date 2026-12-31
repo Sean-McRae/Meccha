@@ -1127,7 +1127,7 @@ fn an_answer_does_not_wait_for_a_helper_it_goes_without() {
 /// and recipient.
 #[test]
 fn what_a_mission_will_send_is_asked_at_its_start() {
-    let sends = json!([{"place": "Mail", "to": "Anna", "what": "the weekly report"}]);
+    let sends = json!([{"place": "Mail", "recipient": "Anna", "what": "the weekly report"}]);
     let goal = json!({"goal": "Send Anna the weekly report", "criteria": [{"text": "It is sent"}], "sends": sends});
     let (url, asked) = model(vec![tool("GoalUpdate", goal), tool("Bash", json!({"command": LONG}))]);
     let folders = folders(&url);
