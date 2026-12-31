@@ -129,6 +129,8 @@ jobs:
           # Some kernels have the system's part for cameras in a package of its own.
           modinfo videodev >/dev/null 2>&1 || sudo apt-get install -yq --no-install-recommends "linux-modules-extra-$(uname -r)" >/dev/null
           sudo modprobe v4l2loopback devices=1 exclusive_caps=1
+          # The system sets the rights itself, a moment later.
+          sudo udevadm settle
           sudo chmod a+rw /dev/video*
           nohup ffmpeg -nostdin -v error -re -f lavfi -i "color=red:s=640x480:r=30,drawbox=y=240:h=240:color=green:t=fill" -pix_fmt yuyv422 -f v4l2 /dev/video0 > ffmpeg.log 2>&1 &
           sleep 3; ls -l /dev/video*; cat ffmpeg.log
