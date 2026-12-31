@@ -1732,6 +1732,37 @@ tool result tells the model exactly how to get more.
   one of them rare), it comes along with that call's result, once
   (`in_view::touched`, at most three; a test keeps its delay). A list that
   grows is told by its new lines only (`live_state::news_of`).
+
+  Measured on Windows, 31 Dec 2026: 1,200 steps of one mission, the program
+  before this change and the one with it, given the same work. It records
+  110, 440 and 1,320 facts at 32k, 64k and 200k.
+
+  | | 32k before | 32k after | 64k before | 64k after | 200k before | 200k after |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | Mean steps between two compactions, steps 1-300 | 8.0 | 13.4 | 17.6 | 29.1 | 83.0 | one compaction only |
+  | 301-600 | 4.4 | 11.8 | 16.5 | 27.0 | 90.2 | 104.7 |
+  | 601-900 | 4.7 | 11.8 | 14.2 | 28.0 | 91.7 | 80.0 |
+  | 901-1,200 | 4.8 | 11.6 | 12.1 | 26.8 | 84.7 | 78.5 |
+  | Compactions before step 1,200 | 228 | 96 | 78 | 41 | 12 | 12 |
+  | Notes at the end, share of the window | 46% | 26% | 27% | 25% | 9% | 25% |
+  | Facts out of view when asked for | 73 | 92 | 396 | 297 | 1,152 | 456 |
+  | Of ten of those, found by a word with their source | 10 | 10 | 10 | 10 | 5 | 10 |
+  | Of three met by a call, came along by themselves | 0 | 3 | 0 | 3 | 0 | 3 |
+  | Of five things that failed, in view at the end | 3 | 5 | 3 | 5 | 5 | 5 |
+
+  What it does not show:
+  - The model was a script that asks when it is told to. Whether a real model
+    looks for what is out of view, and when, is not measured.
+  - Each column is one run. At 200k a mean stands on three or four
+    compactions.
+  - At 32k more facts are out of view than before (92, not 73): the steady
+    room for the work is paid for with them.
+  - At 200k the steps between two compactions fall by a quarter while the
+    notes fill their share, and end slightly below the program before (78.5,
+    not 84.7). The room goes to facts: 864 of 1,320 were in view when they
+    were asked for, before it 168.
+  - The searches and calls named the invoice number that stands in the fact.
+    A question in other words is harder, and was not tried.
 - **Truncation footers.** Cut-off output always ends with what was shown
   and the exact next call: `[Meccha: showing lines 1–400 of 2,310; use offset=401
   to continue]` (Read), `[Meccha: showing matching lines 1–200 of 3,140; use
