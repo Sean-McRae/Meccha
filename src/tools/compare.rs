@@ -40,7 +40,7 @@ fn references(input: &Value) -> Vec<String> {
 }
 
 /// One path or a list of them, also when a model sends the list as text.
-pub(super) fn paths_in(value: &Value) -> Vec<String> {
+pub(crate) fn paths_in(value: &Value) -> Vec<String> {
     let one = |v: &Value| v.as_str().filter(|p| !p.trim().is_empty()).map(str::to_string);
     match value {
         Value::Array(many) => many.iter().filter_map(one).collect(),

@@ -22,7 +22,7 @@ waited for up to 2.5 s. If several match, nothing is done and you get the list.
   the ones mouse_click {x, y} takes.
 - Act: click, input {text, clear?}, fill {fields: {"Email": "a@b.c", "Country": "Canada", "I agree": true},
   submit?: "Create account"} (any kind of field, in one call), select_dropdown {text} (native or custom),
-  upload_file {path} (after a click on the page's own upload button, or with target), send_keys {keys: "Enter" | "Control+a" | "Tab ArrowDown Enter"}, mouse_move (hover: menus stay open for the
+  upload_file {path: one or a list} (after a click on the page's own upload button, or with target), send_keys {keys: "Enter" | "Control+a" | "Tab ArrowDown Enter"}, mouse_move (hover: menus stay open for the
   next click), mouse_drag / drag_native {target, to} (sliders and canvas / draggable cards),
   scroll {down?, pages?, index?}, find_text {text} (scrolls to it).
 - Several steps at once: batch {steps: [{action, params}, ...]}. It stops at the first step that fails.

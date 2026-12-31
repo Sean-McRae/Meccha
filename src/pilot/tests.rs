@@ -505,7 +505,8 @@ async fn a_file_dialog_is_answered_with_a_file() {
     let button = format!("<button onclick=\"{pick}\">Attach</button><p id=o>-</p>");
     let hidden = "<input id=f type=file style=\"display:none\" onchange=\"o.textContent='kept '+this.files[0].name\"><button onclick=\"f.click()\">Choose</button><p id=o>-</p>";
     let framed = "<iframe src=/loose width=400 height=150></iframe>";
-    let Some(a) = Agent::on(&[("/loose", &button), ("/hidden", hidden), ("/framed", framed), ("/none", "<p>Nothing here</p>")]).await else {
+    let many = "<label>Receipts <input type=file multiple onchange=\"o.textContent='got '+[...this.files].map(f=>f.name).join(', ')\"></label><p id=o>-</p>";
+    let Some(a) = Agent::on(&[("/many", many), ("/loose", &button), ("/hidden", hidden), ("/framed", framed), ("/none", "<p>Nothing here</p>")]).await else {
         return;
     };
     let file = a._data.path().join("bill.txt");
@@ -524,6 +525,19 @@ async fn a_file_dialog_is_answered_with_a_file() {
     a.ok("click", json!({"target": "Attach"})).await;
     let out = a.ok("upload_file", json!({"path": file})).await;
     assert!(out.contains("got bill.txt"), "{out}");
+    // Several at once, where the field takes several, and by name in a form.
+    let more = a._data.path().join("bill two.txt");
+    std::fs::write(&more, "y").unwrap();
+    a.go("/many").await;
+    let out = a.ok("upload_file", json!({"target": "Receipts", "path": [&file, &more]})).await;
+    assert!(out.contains("got bill.txt, bill two.txt"), "{out}");
+    let out = a.ok("fill", json!({"fields": {"Receipts": [&more, &file]}})).await;
+    assert!(out.contains("got bill two.txt, bill.txt"), "{out}");
+    a.go("/hidden").await;
+    a.ok("click", json!({"target": "Choose"})).await;
+    let out = a.no("upload_file", json!({"path": [&file, &more]})).await;
+    assert!(out.contains("takes one file and 2 were given"), "{out}");
+    a.go("/framed").await;
     // What was asked for on a page that is left is not asked for any more.
     a.ok("click", json!({"target": "Attach"})).await;
     a.go("/none").await;

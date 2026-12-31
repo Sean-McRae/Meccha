@@ -18,6 +18,7 @@ use super::super::traits::{
 use super::bounded::{best_effort_stop_loading, bound, raised, run_bounded};
 use super::lock::lenient_json;
 use super::signals::{log_latency, record_history};
+use crate::actions::builtin::upload::files_named;
 use crate::input::secret;
 use super::{with_stealth, ActionSource, ControlState, Wiring};
 use futures_util::future::BoxFuture;
@@ -442,24 +443,39 @@ pub fn available_file_paths(state: &DaemonState, name: &str, params: &Map<String
         glob_tree(&p, &mut allowed);
     }
     if name == "upload_file" {
-        if let Some(path) = params.get("path").filter(|p| truthy(p)) {
-            allowed.push(meccha_sys::path::spelled(&abspath(&expand_user(&meccha_sys::path::spelled(&py_str(path)))).to_string_lossy()));
+        for path in params.get("path").map(files_named).unwrap_or_default() {
+            allowed.push(meccha_sys::path::spelled(&abspath(&expand_user(&meccha_sys::path::spelled(&path))).to_string_lossy()));
         }
     }
     allowed
 }
 
-/// The file an `upload_file` names, by its whole path: one that is not whole
-/// is read from the working folder. If nothing is there it stays as written,
-/// for it may be a file of the browser's own.
+/// The files an `upload_file` names, by their whole paths: one that is not
+/// whole is read from the working folder. If nothing is there it stays as
+/// written, for it may be a file of the browser's own.
 fn whole_path(state: &DaemonState, params: &mut Map<String, Value>) {
-    let Some(asked) = params.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()) else { return };
-    let path = expand_user(&meccha_sys::path::spelled(asked));
-    let folder = state.ext::<ControlState>().project_dir.lock().unwrap().clone();
-    let whole = abspath(&folder.unwrap_or_default().join(&path));
-    if path.is_absolute() || whole.is_file() {
-        let whole = meccha_sys::path::spelled(&whole.to_string_lossy());
-        params.insert("path".into(), json!(whole));
+    // Several files invite the plural.
+    for other in ["paths", "files", "file"] {
+        if let Some(named) = params.shift_remove(other) {
+            params.entry("path").or_insert(named);
+        }
+    }
+    let folder = state.ext::<ControlState>().project_dir.lock().unwrap().clone().unwrap_or_default();
+    let mut all: Vec<Value> = params
+        .get("path")
+        .map(files_named)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|asked| {
+            let path = expand_user(&meccha_sys::path::spelled(&asked));
+            let whole = abspath(&folder.join(&path));
+            json!(if path.is_absolute() || whole.is_file() { meccha_sys::path::spelled(&whole.to_string_lossy()) } else { asked })
+        })
+        .collect();
+    match all.len() {
+        0 => {}
+        1 => drop(params.insert("path".into(), all.remove(0))),
+        _ => drop(params.insert("path".into(), Value::Array(all))),
     }
 }
 

@@ -806,17 +806,21 @@ fn sites_of(call: &Call, here: Option<String>) -> Vec<String> {
     out
 }
 
-/// `input` with the sites it is for, as the permission engine and the
-/// approval box take it. Whatever a caller wrote there itself is dropped.
+/// `input` with the sites it is for and what it does there that cannot be
+/// taken back, as the permission engine and the approval box take it. Whatever a caller wrote there itself is dropped.
 pub fn placed(session_id: &str, tool: &str, input: &Value) -> Value {
     let mut out = input.clone();
     let (true, Some(o)) = (tool == TOOL_NAME, out.as_object_mut()) else { return out };
     o.shift_remove(PAGE);
     if let Ok(call) = parse_call(input) {
-        let here = open_hub(session_id).and_then(|h| h.address(&client_id_for(session_id)));
+        let (hub, client) = (open_hub(session_id), client_id_for(session_id));
+        let here = hub.and_then(|h| h.address(&client));
         let sites = sites_of(&call, here.as_deref().and_then(site_of));
         if !sites.is_empty() {
-            o.insert(PAGE.into(), json!({"sites": sites}));
+            // A page that is being made here buys and sends nothing.
+            let away = sites.iter().any(|s| !crate::permissions::acts::own_machine(s));
+            let acts = if away { crate::pilot::hide::acts(hub.and_then(|h| Some((&**h.state(), h.tab_of(&client)?))), &call) } else { Vec::new() };
+            o.insert(PAGE.into(), if acts.is_empty() { json!({"sites": sites}) } else { json!({"sites": sites, "acts": acts}) });
         }
     }
     out

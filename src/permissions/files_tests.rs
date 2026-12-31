@@ -62,6 +62,21 @@ fn a_file_that_may_not_be_read_is_not_uploaded_however_the_call_is_written() {
 }
 
 #[test]
+fn a_command_started_in_another_folder_reads_from_there() {
+    let (_dir, cwd) = project();
+    std::fs::write(cwd.join("show.py"), "").unwrap();
+    let e = engine(&cwd, PermissionMode::BypassPermissions, json!({"deny": ["Read(private/**)"]}));
+    for (tool, call) in [
+        ("Terminal", json!({"action": "start", "command": "cat pay.txt", "cwd": "private"})),
+        ("Terminal", json!({"action": "start", "command": "cat pay.txt", "cwd": cwd.join("private")})),
+        ("Debug", json!({"action": "launch", "program": "show.py", "args": ["pay.txt"], "cwd": "private"})),
+    ] {
+        assert!(matches!(e.check(tool, &call), Decision::Deny(_)), "{tool} {call}");
+    }
+    assert_eq!(e.check("Terminal", &json!({"action": "start", "command": "cat ../open.txt", "cwd": "src"})), Decision::Allow);
+}
+
+#[test]
 fn sealed_checks_stay_sealed_in_a_batch_too() {
     let (_dir, cwd) = project();
     let sealed = cwd.join("sealed-checks");
@@ -84,7 +99,31 @@ fn sealed_checks_stay_sealed_in_a_batch_too() {
 
 /// What sounds like a file in a tool's own words and is none, or is one that
 /// is judged elsewhere: why it needs no rule here.
-const NOT_HERE: &[(&str, &str, &str)] = &[];
+const NOT_HERE: &[(&str, &str, &str)] = &[
+    ("Read", "part", "a name in the file that is read"),
+    ("Read", "from", "a point in space"),
+    ("Write", "content", "the text itself"),
+    ("NotebookEdit", "new_source", "the text itself"),
+    ("Grep", "type", "a kind of file"),
+    ("AskUserQuestion", "questions.blast_radius", "a word on what is at stake"),
+    ("GoalUpdate", "artifacts", "names kept in the ledger; nothing is read"),
+    ("Memory", "evidence", "names kept beside a note; nothing is read"),
+    ("Memory", "sources", "names kept beside a note; nothing is read"),
+    ("FieldNotes", "sources", "names kept beside a note; nothing is read"),
+    ("CodeMap", "focus", "ranks what the rules let into the map"),
+    ("Board", "result", "a text"),
+    ("Talk", "reply_to", "a message"),
+    ("Talk", "to", "somebody"),
+    ("Monitor", "socket", "a connection"),
+    ("Handoff", "summary", "the text itself"),
+    ("Handoff", "keep_files", "the model is told to read them, with Read"),
+    ("AstGrep", "lang", "a language"),
+    ("Debug", "cwd", "judged with the command that a launch is"),
+    ("Debug", "breakpoints", "places in what the program itself runs"),
+    ("Debug", "name", "a variable"),
+    ("DepSource", "name", "a package"),
+    ("Browser", "to", "an element, or somebody"),
+];
 
 /// Every field of every tool that sounds as if it took a file, tried with
 /// one: the rules must see it.
@@ -92,6 +131,7 @@ const NOT_HERE: &[(&str, &str, &str)] = &[];
 fn no_tool_takes_a_file_the_rules_do_not_see() {
     let (_dir, cwd) = project();
     let file = "private/pay.txt";
+    let address = reqwest::Url::from_file_path(cwd.join(file)).unwrap().to_string();
     let names = regex::Regex::new(r"(?i)(^|_)(path|paths|file|files|folder|dir|cwd|image|img|shot|picture|to|from|source|sources|trace|like|scene|reference|result|against|program|watch|url|uri|har|destination|input|fields|artifacts|focus)($|_)").unwrap();
     let says = regex::Regex::new(r"(?i)\b(files?|folders?|paths?|director(y|ies))\b").unwrap();
     /// Every field with the way to it, and whether a list stands there.
@@ -113,7 +153,31 @@ fn no_tool_takes_a_file_the_rules_do_not_see() {
             if !names.is_match(name) && !says.is_match(about["description"].as_str().unwrap_or("")) {
                 continue;
             }
-            let values = vec![json!(file), json!([file]), json!({"a": file}), json!([{"path": file}])];
+            // Only what the field can hold: a number names no file.
+            let kinds = |about: &Value| -> Vec<String> {
+                match &about["type"] {
+                    Value::String(one) => vec![one.clone()],
+                    Value::Array(some) => some.iter().filter_map(|k| k.as_str().map(str::to_string)).collect(),
+                    _ => ["string", "array", "object"].map(str::to_string).to_vec(),
+                }
+            };
+            let text = if matches!(name.as_str(), "url" | "uri") { address.as_str() } else { file };
+            let mut values = Vec::new();
+            for kind in kinds(&about).iter().filter(|_| about.get("enum").is_none()) {
+                match kind.as_str() {
+                    "string" => values.push(json!(text)),
+                    "object" => values.extend([json!({"path": file}), json!({"a": file})]),
+                    "array" => values.extend(kinds(&about["items"]).iter().filter_map(|k| match k.as_str() {
+                        "string" => Some(json!([text])),
+                        "object" => Some(json!([{"path": file}])),
+                        _ => None,
+                    })),
+                    _ => {}
+                }
+            }
+            if values.is_empty() {
+                continue;
+            }
             asked.push((def.name.clone(), way, values, actions.clone()));
         }
     }
@@ -122,7 +186,7 @@ fn no_tool_takes_a_file_the_rules_do_not_see() {
     let own = crate::pilot::OWN.iter().map(|(a, p, _)| (*a, *p));
     for (action, params) in BROWSER_ACTIONS.iter().copied().chain(ENDPOINTS.iter().map(|(a, p, _)| (*a, *p))).chain(own) {
         for name in params.split([',', '|', ' ', '?', '&']).map(str::trim).filter(|n| names.is_match(n)) {
-            asked.push(("Browser".into(), vec![name.to_string()], vec![json!(file), json!({"Receipt": file})], vec![action.to_string()]));
+            asked.push(("Browser".into(), vec![name.to_string()], if name == "url" { vec![json!(address)] } else { vec![json!(file), json!({"Receipt": file})] }, vec![action.to_string()]));
         }
     }
     let mut wrong = Vec::new();
