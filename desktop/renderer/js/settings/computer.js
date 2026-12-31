@@ -80,7 +80,7 @@ export default {
             drawMore(value === 'full');
           },
         });
-        how = section('In every chat', group, only, h('div.autonomy-covers', h('h4', 'What full autonomy covers'), coversEl(), still));
+        how = section('In every chat', group, only, h('div.autonomy-covers', h('h4', 'What full autonomy covers'), coversEl(), still, h('p.set-text', 'In the terminal, files and commands keep the mode chosen there.')));
         how.dataset.setting = SETTING;
         drawOnly();
       }
