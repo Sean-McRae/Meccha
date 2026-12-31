@@ -7285,6 +7285,9 @@ fn subagent_system_prompt(
     prompt.push_str("- Translate vague assignments into a concrete intended outcome. Infer from the workspace, make safe assumptions, and state assumptions in your report.\n");
     prompt.push_str(crate::context::SUBAGENT_DIRECT_NOTE);
     prompt.push_str(crate::context::SUBAGENT_RESEARCH_NOTE);
+    if !alone {
+        prompt.push_str(crate::context::SUBAGENT_TEAM_NOTE);
+    }
     if crate::permissions::only_looks(def) {
         prompt.push_str(crate::context::LOOKS_ONLY_NOTE);
     }
@@ -10557,7 +10560,10 @@ pub(crate) mod tests {
         assert!(researcher.contains("find where the prior work stops") && researcher.contains(note), "{researcher}");
         // Org workers, brainstorm generators and investigators are subagents too.
         for name in ["general-purpose", "Explore", "security-auditor"] {
-            assert!(subagent_system_prompt(&runtime, &def(name), "task", &[], false).contains(note), "{name}");
+            let brief = |alone: bool| subagent_system_prompt(&runtime, &def(name), "task", &[], alone);
+            assert!(brief(false).contains(note), "{name}");
+            // It knows that others are there to be told; who judges has none.
+            assert!(brief(false).contains(crate::context::SUBAGENT_TEAM_NOTE) && !brief(true).contains(crate::context::SUBAGENT_TEAM_NOTE), "{name}");
         }
     }
 
