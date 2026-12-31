@@ -7,9 +7,12 @@
 mod common;
 
 use common::*;
+use meccha_desk::hands::{heard, listens};
 use meccha_desk::Picture;
+use meccha_ears::{Listening, Options, Step, Target};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const THINKS: Duration = Duration::from_secs(5);
@@ -31,8 +34,8 @@ static KINDS: [Kind; 4] = [
         order: || {
             json!({"order": "fall through the rings, keep clear of the red discs", "keys": "left right up down",
             "see": {"me": "teal", "ring*": "orange", "disc*": "red"},
-            "code": "const near = (l) => l.sort((a, b) => b.w - a.w)[0], r = near(ring), d = near(disc);
-if (d && (!r || d.w > r.w)) { away(me, d, 'left', 'right'); away(me, d, 'up', 'down'); }
+            "code": "const r = first(ring), d = first(disc);
+if (d && (!r || d.in < r.in)) { away(me, d, 'left', 'right'); away(me, d, 'up', 'down'); }
 else { follow(me, r, 'left', 'right'); follow(me, r, 'up', 'down'); }"})
         },
         good: |s| s[0] >= 0.85 * (s[0] + s[1]) && s[2] <= 1.0,
@@ -42,8 +45,7 @@ else { follow(me, r, 'left', 'right'); follow(me, r, 'up', 'down'); }"})
         says: "jumped, run into",
         order: || {
             json!({"order": "jump over each block", "keys": "space", "see": {"me": "teal", "block*": "orange"},
-            "code": "const next = block.filter((b) => b.left + b.w > me.left && b.vx < 0).sort((a, b) => a.x - b.x)[0];
-if (next && (next.left - me.left - me.w) / -next.vx < 0.1) press('space');"})
+            "code": "const b = first(block, me); if (b && b.in < 0.1) press('space');"})
         },
         good: |s| s[0] >= 32.0,
     },
@@ -52,7 +54,7 @@ if (next && (next.left - me.left - me.w) / -next.vx < 0.1) press('space');"})
         says: "hit, missed, blue hit, clicks beside",
         order: || {
             json!({"order": "click each orange disc, never a blue one", "clicks": true, "see": {"disc*": "orange"},
-            "code": "const d = disc[0]; if (d && !(state.x === d.x && state.y === d.y && t - state.at < 0.3)) { click(d); state.x = d.x; state.y = d.y; state.at = t; }"})
+            "code": "const d = disc[0]; if (d && d.id !== state.last) { click(d); state.last = d.id; }"})
         },
         good: |s| s[0] >= 0.9 * (s[0] + s[1]) && s[2] == 0.0 && s[3] <= 3.0,
     },
@@ -183,6 +185,22 @@ fn thinks(over: &Over) -> Result<Vec<f64>, String> {
     Err("not solved in 20 turns".into())
 }
 
+/// Meccha listens to what this machine plays, as `listen` does, and an order
+/// hears it. No microphone, and only on a machine nobody works on.
+fn listen() -> Result<Listening, String> {
+    let options = Options { words: false, keep: None, scratch: std::env::temp_dir() };
+    let ears = Listening::start(Target::Everything, options, Box::new(|| unreachable!()))?;
+    ears.follow(Some(Arc::new(|step: &Step| {
+        for m in step.moments {
+            println!("    heard {:?}, {:.0} ms after it was played", m.what, (step.at - m.at) * 1_000.0 + step.taken.elapsed().as_secs_f64() * 1_000.0);
+            let ago = Duration::from_secs_f64((step.at - m.at).clamp(0.0, 60.0));
+            heard("model", &m.what, step.taken.checked_sub(ago).unwrap_or(step.taken));
+        }
+    })));
+    listens("model", true);
+    Ok(ears)
+}
+
 /// Every kind in turn; what failed is told together at the end.
 fn all(place: &str, open: &dyn Fn(&str) -> (Option<App>, Over)) {
     let only = std::env::var("MECCHA_DESK_KIND").ok();
@@ -190,6 +208,10 @@ fn all(place: &str, open: &dyn Fn(&str) -> (Option<App>, Over)) {
     let slide = Kind { name: "slide", says: "moves, solved", order: || Value::Null, good: |s| s[0] <= 40.0 };
     for kind in KINDS.iter().chain([&slide]).filter(|k| only.as_ref().is_none_or(|o| o == k.name)) {
         println!("\n=================== {} {place}", kind.name);
+        let ears = (kind.name == "ears").then(listen);
+        if let Some(Err(e)) = &ears {
+            println!("nothing is heard here: {e}");
+        }
         let (app, over) = open(kind.name);
         let r = call("model", json!({"action": "wait", "window": TITLE, "seconds": 60}));
         std::thread::sleep(Duration::from_millis(800));
@@ -203,6 +225,8 @@ fn all(place: &str, open: &dyn Fn(&str) -> (Option<App>, Over)) {
         call("model", json!({"action": "play", "stop": true}));
         call("model", json!({"action": "window", "window": TITLE, "do": "close"}));
         drop(app);
+        drop(ears);
+        listens("model", false);
         std::thread::sleep(Duration::from_secs(2));
         let ok = got.as_ref().is_ok_and(|s| (kind.good)(s));
         bad += usize::from(!ok);

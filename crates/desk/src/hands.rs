@@ -4551,7 +4551,7 @@ mod tests {
         h.run(&said(order(json!({"code": "if (heard('beep')) done('it beeped')", "look": 0.1}))), &mut all);
         assert!(h.playing_on());
         let began = Instant::now();
-        heard("hears", "beep", Some(880.0), began);
+        heard("hears", &meccha_watch::moments::What::Tone { hz: vec![880.0] }, began);
         while h.playing_on() && began.elapsed() < Duration::from_secs(3) {
             h.tick();
         }

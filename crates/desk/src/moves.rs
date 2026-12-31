@@ -30,6 +30,8 @@ pub struct Mover {
     pub n: usize,
     /// Pixels a second to the right and down; none where it has just come.
     pub speed: Option<(f64, f64)>,
+    /// By which part of its size it grows in a second: it comes nearer.
+    pub grow: f64,
 }
 
 /// What a few pictures of the same place tell.
@@ -143,6 +145,14 @@ fn same(a: &Patch, b: &Patch) -> bool {
     apart(&a.color, &b.color) < 60 && a.n * 2 >= b.n && b.n * 2 >= a.n
 }
 
+/// By which part of its size it grew in a second, if it did so in width and
+/// height alike: what comes out from behind another grows in one of them.
+fn grown(a: &Rect, b: &Rect, time: f64) -> f64 {
+    let (w, h) = ((b.w - a.w) as f64 / a.w.max(1) as f64, (b.h - a.h) as f64 / a.h.max(1) as f64);
+    let sure = (b.w - a.w).abs().min((b.h - a.h).abs()) >= 2 && w * h > 0.0 && w.abs().min(h.abs()) * 2.5 > w.abs().max(h.abs());
+    if sure { (w + h) / 2.0 / time.max(0.001) } else { 0.0 }
+}
+
 /// Tell what happens in `area` of these pictures, each with its time in
 /// seconds. They are of one size; the last is how it is now.
 pub fn seen(frames: &[(f64, &Picture)], area: Rect) -> Moves {
@@ -199,12 +209,13 @@ pub fn seen(frames: &[(f64, &Picture)], area: Rect) -> Moves {
         let (a, b) = (at.rect, thing.rect);
         let edges = |a: i32, long: i32, b: i32, wide: i32| (b - a) * (b + wide - a - long) > 0;
         let whole = edges(a.x, a.w, b.x, b.w) || edges(a.y, a.h, b.y, b.h);
+        let grow = grown(&a, &b, now - t);
         if line.len() == 1 {
-            parts.push(Mover { rect: thing.rect, color: thing.color, n: thing.n, speed: None });
-        } else if went >= STIRS && !whole {
+            parts.push(Mover { rect: thing.rect, color: thing.color, n: thing.n, speed: None, grow: 0.0 });
+        } else if went >= STIRS && !whole && grow == 0.0 {
             continue;
-        } else if went >= STIRS {
-            parts.push(Mover { rect: thing.rect, color: thing.color, n: thing.n, speed });
+        } else if went >= STIRS || grow != 0.0 {
+            parts.push(Mover { rect: thing.rect, color: thing.color, n: thing.n, speed, grow });
         } else {
             resting.push(thing);
         }
@@ -246,7 +257,7 @@ pub fn seen(frames: &[(f64, &Picture)], area: Rect) -> Moves {
     // Letters and patterns are many of one color; a thing to act with is not.
     let many = |p: &&Patch| resting.iter().filter(|o| apart(&o.color, &p.color) < 30).count() > 4;
     let solid = |p: &&Patch| p.n >= 60 && p.rect.w >= 4 && p.rect.h >= 4 && p.n as i64 * 20 >= p.rect.area() * 11 && p.n as i64 * 25 < area.area();
-    let mut still: Vec<Mover> = resting.iter().copied().filter(solid).filter(|p| !many(p)).map(|p| Mover { rect: p.rect, color: p.color, n: p.n, speed: Some((0.0, 0.0)) }).collect();
+    let mut still: Vec<Mover> = resting.iter().copied().filter(solid).filter(|p| !many(p)).map(|p| Mover { rect: p.rect, color: p.color, n: p.n, speed: Some((0.0, 0.0)), grow: 0.0 }).collect();
     still.sort_by_key(|m| std::cmp::Reverse(m.n));
     still.truncate(6);
     out.still = still;
@@ -292,6 +303,14 @@ fn way((vx, vy): (f64, f64)) -> String {
     if all.is_empty() { "slowly".into() } else { all.join(" ") }
 }
 
+/// In words, how it grows or shrinks.
+pub fn growing(grow: f64) -> String {
+    match (grow.abs() * 100.0).round() {
+        by if by < 5.0 => String::new(),
+        by => format!(" {} {by:.0}%/s", if grow > 0.0 { "growing" } else { "shrinking" }),
+    }
+}
+
 /// Of each color and shape one entry, with all its places.
 fn listed(all: &[Mover], most: usize) -> String {
     let mut kinds: Vec<Vec<&Mover>> = Vec::new();
@@ -310,9 +329,10 @@ fn listed(all: &[Mover], most: usize) -> String {
             let how = match m.speed {
                 None => ", just there".into(),
                 Some((0.0, 0.0)) => String::new(),
+                Some(s) if m.grow != 0.0 && s.0.hypot(s.1) < 8.0 => String::new(),
                 Some(s) => format!(" {}", way(s)),
             };
-            format!("at ({x},{y}){how}")
+            format!("at ({x},{y}){how}{}", growing(m.grow))
         }).collect();
         let more = if k.len() > 4 { format!(" and {} more", k.len() - 4) } else { String::new() };
         format!("{} #{r:02x}{g:02x}{b:02x} {}x{} {}{more}", shape(m), m.rect.w, m.rect.h, places.join(", "))
@@ -427,6 +447,19 @@ mod tests {
         assert!(said.contains("round #878799") && said.contains("at (300,2") && !said.contains("#ff8c1a"), "{said}");
         let all: Vec<Rect> = m.movers.iter().map(|m| m.rect).collect();
         assert!(m.others(&all, (0, 0)).is_empty());
+    }
+
+    /// What comes straight on goes nowhere and yet is the one to mind.
+    #[test]
+    fn what_comes_nearer_grows() {
+        let m = of(&[0.0, 0.05, 0.1, 0.16], |t| {
+            let mut p = Picture::new(600, 460);
+            disc(&mut p, 300.0, 200.0, 40.0 / (1.0 - t), [255, 140, 26]);
+            p
+        });
+        let said = m.said();
+        // Here in a second: it grows by its size in that time.
+        assert!(m.movers.len() == 1 && (0.9..1.5).contains(&m.movers[0].grow) && said.contains("at (300,200) growing 1"), "{said} {m:?}");
     }
 
     /// A ball that passes over the catcher does not move it.
