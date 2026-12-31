@@ -56,6 +56,7 @@ pub(crate) fn also(event: &AgentEvent) {
             emit(json!({"type": "progress", "tool_use_id": call, "tail": tail}));
         }
         AgentEvent::Reading(far) => emit(json!({"type": "reading", "read": far.map(|f| f.0), "of": far.map(|f| f.1)})),
+        AgentEvent::Looking { id, why, what, lines, over } => emit(json!({"type": "looking", "id": id, "why": why, "what": what, "lines": lines, "over": over})),
         AgentEvent::View(view) => {
             let mut event = json!({"type": "view"});
             if let (Some(event), Ok(Value::Object(view))) = (event.as_object_mut(), serde_json::to_value(view)) {

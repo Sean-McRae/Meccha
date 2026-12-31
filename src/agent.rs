@@ -68,6 +68,10 @@ pub enum AgentEvent {
     /// What Meccha itself is at while it checks a finished goal: one line
     /// that changes in place where the output is live, a notice elsewhere.
     Checking(String),
+    /// Meccha looks something up by itself: `why` (the request, a part of the
+    /// work, a version, an error), what for, and the last things it searched
+    /// or opened. `over` with the last of them.
+    Looking { id: String, why: String, what: String, lines: Vec<String>, over: bool },
     /// The context window filled up: older history is being summarized.
     Compacting,
     /// Automatic compaction ended; `summarized` earlier messages were replaced
@@ -393,6 +397,8 @@ pub struct Agent {
     /// The answer the last turn gave the person, and how many messages there
     /// were then: the newest message may be an OK to a review instead.
     pub(crate) last_word: Option<(usize, String)>,
+    /// What the session has shown and what was looked up for its work.
+    moments: Arc<std::sync::Mutex<crate::first_look::moments::Moments>>,
     /// Set when the saved ledger had to be recovered on load; shown once at
     /// the start of the next turn.
     state_notice: Option<String>,
@@ -1040,6 +1046,7 @@ impl Agent {
             wanted_again: 1.0,
             streamed_reply: Default::default(),
             last_word: None,
+            moments: Default::default(),
             state_notice: None,
             agent_tool_note: std::sync::OnceLock::new(),
             opening: None,
@@ -1289,6 +1296,7 @@ impl Agent {
             slot.rewritten.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         self.live.forget();
+        self.moments.lock().unwrap().rewritten();
         self.outputs_go_soon = false;
         self.carried = 0.0;
         let before = crate::provider::picture_keys(&self.messages);
@@ -2648,6 +2656,11 @@ impl Agent {
             None => crate::scope::not_a_lookers(&self.tool_context(), name, &input).await,
             some => some,
         };
+        // What is sent cannot be taken back: from memory it does not go.
+        let refused = refused.or_else(|| {
+            let looks = crate::first_look::enabled(&self.runtime.app_config) && crate::first_look::may_search(&self.permissions);
+            looks.then(|| self.moments.lock().unwrap().before_sending(name, &input)).flatten()
+        });
         if let Some(refused) = refused {
             return PreparedCall {
                 id: id.to_string(),
@@ -3729,6 +3742,21 @@ impl Agent {
         true
     }
 
+    /// What the newest messages show that has to be looked up.
+    fn moments_due(&self) -> Vec<crate::first_look::moments::Moment> {
+        let tasks = self.state.tasks.lock().unwrap().clone();
+        self.moments.lock().unwrap().step(&self.messages, &tasks)
+    }
+
+    /// Look for `moments` beside the work on `prompt`.
+    fn look_beside(&self, beside: &mut crate::first_look::moments::Beside, prompt: &str, moments: Vec<crate::first_look::moments::Moment>) {
+        if moments.is_empty() {
+            return;
+        }
+        let on = crate::first_look::moments::For { ctx: self.tool_context(), model: &self.model, prompt, recent: &self.messages, asks: self.runtime.provider.at_once(&self.model) };
+        beside.begin(&on, moments, &mut self.moments.lock().unwrap());
+    }
+
     /// What the first look found, given to the work that is under way.
     fn push_found(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, message: Message) {
         self.emit_tx(tx, AgentEvent::Notice("What Meccha looked up meanwhile is in front of the model now".into()));
@@ -4308,6 +4336,8 @@ impl Agent {
             }
             crate::pace::mark("remembered");
             if crate::first_look::enabled(&self.runtime.app_config) {
+                let again = self.moments.lock().unwrap().wrong_again();
+                user_message.content.extend(again.map(|text| Block::Text { text }));
                 if let Some(files) = crate::first_look::handed(&self.tool_context(), prompt).await {
                     user_message.content.push(Block::Text { text: files });
                 }
@@ -4432,6 +4462,15 @@ impl Agent {
         let mut review_after = false;
         let mut citations_checked = false;
         let turn_start = self.messages.len();
+        // What has to be looked up on the way, and what goes on for it.
+        let looks_on = crate::first_look::enabled(&self.runtime.app_config) && crate::first_look::may_search(&self.permissions);
+        let mut on_the_way = crate::first_look::moments::Beside::default();
+        self.moments.lock().unwrap().begin(&self.messages);
+        if looks_on && self.depth > 0 && self.may_use("Write") {
+            // A helper's whole task is a part of the work.
+            let name: String = request.split_whitespace().take(60).collect::<Vec<_>>().join(" ");
+            self.look_beside(&mut on_the_way, prompt, vec![crate::first_look::moments::Moment::Part { name, search: None, now: true }]);
+        }
         let mut mission_nudges = 0usize;
         if self.depth == 0 {
             if let Some(m) = self.state.mission.lock().unwrap().as_mut() {
@@ -4566,6 +4605,23 @@ impl Agent {
                 }
                 if look.over() {
                     looking = None;
+                }
+            }
+            // What came up on the way: a part that begins, a version, an error.
+            if looks_on && turns > 0 {
+                let moments = self.moments_due();
+                self.look_beside(&mut on_the_way, prompt, moments);
+                if !on_the_way.is_empty() {
+                    in_time!(self, self.unless_steered(on_the_way.ready()), None);
+                    came_between |= self.inject_steered_messages(tx) && mid_work;
+                }
+                let news = on_the_way.news(&self.tool_context(), &mut self.moments.lock().unwrap());
+                if let Some(news) = news {
+                    self.push_found(tx, news);
+                }
+                let told = self.moments.lock().unwrap().before_next(!self.runtime.provider.at_once(&self.model));
+                if let Some(told) = told {
+                    self.push_harness_message(tx, told);
                 }
             }
             // Skills it named after the start.
@@ -4987,6 +5043,10 @@ impl Agent {
             let assistant_message = Message::assistant_blocks(response.content.clone());
             self.messages.push(assistant_message.clone());
             self.persist_message(&assistant_message);
+            if looks_on {
+                let moments = self.moments_due();
+                self.look_beside(&mut on_the_way, prompt, moments);
+            }
             self.streamed_reply.lock().unwrap().clear();
             // All the person has been told, should the turn go on from here.
             let so_far = {
@@ -5128,6 +5188,27 @@ impl Agent {
                     heard = told_them(std::mem::take(&mut final_text));
                     self.push_harness_message(tx, left);
                     continue;
+                }
+                // What was still being looked up for it, and what it says that
+                // nothing opened says: the person has the answer, and hears
+                // in the same reply what came of the check.
+                if looks_on && !response.cut_off() {
+                    let failed = self.moments.lock().unwrap().failed_last();
+                    in_time!(self, self.unless_steered(on_the_way.last(failed)), None);
+                    let news = on_the_way.news(&self.tool_context(), &mut self.moments.lock().unwrap());
+                    if let Some(news) = news {
+                        self.push_found(tx, news);
+                        heard = crate::last_word::Said::answer(std::mem::take(&mut final_text));
+                        continue;
+                    }
+                    let open = self.steps_left(&final_text, turn_start).is_some();
+                    let check = if self.depth == 0 && self.output_schema.is_none() { self.moments.lock().unwrap().at_the_end(&final_text, open) } else { None };
+                    if let Some((shown, text)) = check {
+                        self.emit_tx(tx, AgentEvent::Checking(shown));
+                        self.push_harness_message(tx, text);
+                        heard = crate::last_word::Said::answer(std::mem::take(&mut final_text));
+                        continue;
+                    }
                 }
                 stop_reason = Some(response.stop_reason.clone());
                 if response.cut_off() {

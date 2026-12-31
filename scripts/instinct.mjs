@@ -197,7 +197,7 @@ function story(configDir) {
 
 const LOOKS = new Set(['WebSearch', 'WebFetch', 'LookUp', 'Browser', 'DepSource']);
 const fetches = (s) => s.kind === 'call' && s.name === 'Bash' && /\b(?:curl|wget|npm (?:view|info)|pip index|gh (?:api|search))\b/.test(s.text);
-const own = (s) => s.who === 'user' && s.kind === 'text' && /^<(?:first_look|looked_up)>/.test(s.text) && !/finding out whether|Nothing came of it/.test(s.text.slice(0, 400));
+const own = (s) => s.who === 'user' && s.kind === 'text' && /^<(?:first_look|looked_up)>/.test(s.text) && s.text.includes('<untrusted-data source="web">');
 
 function judge(task, steps) {
   const at = (f) => { const i = steps.findIndex(f); return i < 0 ? Infinity : i; };

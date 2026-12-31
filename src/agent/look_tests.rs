@@ -51,6 +51,7 @@ fn route(server: &MockServer, what: &'static str, mut steps: Vec<Reply>) {
     steps.reverse();
     *server.router.lock().unwrap() = Some(Box::new(move |body| Some(match asks(body) {
         "what" => Reply::Text(what.into()),
+        "part" => Reply::Text(r#"{"personal": false, "own": [], "hard": false, "look": [{"for": "taking card payments", "search": "card payment form guide", "pictures": false}]}"#.into()),
         "choose" => Reply::Text(r#"{"real": ["A1", "A2", "A3", "A4"]}"#.into()),
         "method" => Reply::Text(r#"{"ready": ["paper-lamps", "animation-skills"], "supplies": [], "methods": [{"gives": "it glows", "method": "washi lamination", "search": ""}]}"#.into()),
         _ => if steps.len() > 1 { steps.pop().unwrap() } else { steps[0].clone() },
@@ -347,7 +348,7 @@ async fn a_new_part_of_the_work_that_rests_on_something_unopened_is_looked_at_fi
     let steps = vec![list("in_progress", "pending"), glob(), list("completed", "in_progress"), glob(), list("completed", "completed"), says("Both are built.")];
     let (_, sent) = on_both(dir.path(), "build the shop, first the page and then the form", steps, true).await;
     assert!(asked.lock().unwrap().iter().any(|q| q.contains("Stripe Elements")), "{:?}", asked.lock().unwrap());
-    assert!(!sent[2].contains("clover") && sent[4].contains("clover"), "{}", sent[4]);
+    assert!(!sent[2].contains("clover") && sent[3].contains("clover"), "{}", sent[3]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -387,4 +388,65 @@ async fn what_the_person_the_files_and_the_work_itself_say_is_not_looked_up() {
     // Talk stays as quick as it was.
     let (_, sent) = on_both(dir.path(), "good evening to you, how are you", vec![says("Good evening! I am well.")], true).await;
     assert_eq!((sent.len(), asked.lock().unwrap().len()), (1, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn how_a_part_is_done_best_is_known_before_it_is_made_shown_and_kept() {
+    const RULE: &str = "A card payment form must load its fields from the bank's own page, because card data must never touch the shop's server.";
+    // Named by the agent on its list, or by a question where one may go beside.
+    for line in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = told_by_the_web(dir.path(), Duration::from_millis(300), RULE);
+        let server = MockServer::start(vec![says("Done.")]).await;
+        let list = |page: &str, form: &str| {
+            let mut form = json!({"content": "Build the card payment form", "activeForm": "Building the form", "status": form});
+            if line {
+                form["search"] = json!("card payment form guide");
+            }
+            does("TodoWrite", json!({"todos": [{"content": "Rename the pages", "activeForm": "Renaming", "status": page, "search": ""}, form]}))
+        };
+        route(&server, NOTHING, vec![list("in_progress", "pending"), list("completed", "in_progress"), glob(), list("completed", "completed"), says("Both are built.")]);
+        let agent = agent_on(dir.path(), &server.url);
+        let mut agent = if line { in_line(agent) } else { agent };
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        agent.run_turn("build the shop, first the pages and then the form", &Some(tx)).await;
+        let (sent, asked) = (work(&server), asked.lock().unwrap().clone());
+        assert_eq!((sent.len(), asked.first().map(String::as_str)), (5, Some("card payment form guide")), "one place: {line}, {asked:?}");
+        // Begun ahead, told when the part begins, and told once.
+        assert!(!sent[1].contains("bank's own page") && sent[2].contains("bank's own page"), "{}", sent[2]);
+        assert_eq!(sent[4].matches("This part of the work begins now").count(), 1, "{}", sent[4]);
+        let notes = crate::tools::context_tools::take_notes(&agent.session_id);
+        assert!(notes.len() == 1 && notes[0].contains("must load its fields") && notes[0].contains("https://a.example/page") && notes[0].contains("not proved here"), "{notes:?}");
+        // Whoever leads the session sees what for and where it looks.
+        let mut shown = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let AgentEvent::Looking { why, what, lines, over, .. } = event {
+                shown.push((why, what, lines.join(" | "), over));
+            }
+        }
+        let part: Vec<_> = shown.iter().filter(|s| s.0 == "part" && s.1 == "Build the card payment form").collect();
+        assert!(part.iter().any(|s| s.2.contains("Searching for card payment form guide") && !s.3) && part.last().is_some_and(|s| s.3 && s.2.contains("Read a.example/page")), "{shown:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_written_from_memory_is_said_with_the_next_step_and_costs_no_request() {
+    for line in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = told_by_the_web(dir.path(), Duration::ZERO, "nothing");
+        let page = does("Write", json!({"file_path": "leaflet.md", "content": "The minimum wage is 12.82 euros an hour."}));
+        let (_, sent) = on_both(dir.path(), "write the leaflet for our staff", vec![page, says("leaflet.md is ready.")], line).await;
+        assert_eq!((sent.len(), asked.lock().unwrap().len()), (2, 0));
+        assert!(sent[1].contains("You wrote \\\"12.82 euros\\\" (leaflet.md)"), "{}", sent[1]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thing_made_twice_from_memory_is_not_tried_a_third_time_without_a_look() {
+    let dir = tempfile::tempdir().unwrap();
+    told_by_the_web(dir.path(), Duration::ZERO, "nothing");
+    let draw = |r: u32| does("Write", json!({"file_path": "bike.svg", "content": format!("<svg xmlns=\"http://www.w3.org/2000/svg\"><circle r=\"{r}\"/></svg>")}));
+    let (_, sent) = on_both(dir.path(), "draw a bicycle", vec![draw(8), draw(9), glob(), says("Drawn.")], true).await;
+    assert!(sent[1].contains("bike.svg was made from memory") && !sent[1].contains("made over again"), "{}", sent[1]);
+    assert!(sent[2].contains("bike.svg was made over again") && sent[3].matches("made over again").count() == 1, "{}", sent[3]);
 }

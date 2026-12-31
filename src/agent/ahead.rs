@@ -292,6 +292,7 @@ impl Agent {
             wanted_again: 1.0,
             streamed_reply: self.streamed_reply.clone(),
             last_word: None,
+            moments: self.moments.clone(),
             state_notice: None,
             agent_tool_note: self.agent_tool_note.clone(),
             opening: None,

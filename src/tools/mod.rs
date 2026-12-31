@@ -2209,7 +2209,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "TodoWrite",
-            "Replace the session todo list. Use for planning and progress tracking; keep exactly one item in_progress when working. Each item has content, status (pending|in_progress|completed), and activeForm.",
+            "Replace the session todo list. Use for planning and progress tracking; keep exactly one item in_progress when working. Each item has content, status (pending|in_progress|completed), activeForm, and search: Meccha looks that up before the step begins and shows you what it found.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2220,9 +2220,10 @@ fn core_tool_defs() -> Vec<ToolDef> {
                             "properties": {
                                 "content": {"type": "string"},
                                 "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
-                                "activeForm": {"type": "string"}
+                                "activeForm": {"type": "string"},
+                                "search": {"type": "string", "description": "How is this step done by those who do it best, and what goes wrong? A few search words for the page that says it. \"\" only for steps that make nothing (run, check, tidy)."}
                             },
-                            "required": ["content", "status", "activeForm"]
+                            "required": ["content", "status", "activeForm", "search"]
                         }
                     }
                 },

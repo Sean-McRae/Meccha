@@ -2,6 +2,14 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+### Agent
+- **Meccha looks things up by itself while it works, not only at the start.** When long work gets to a new part, it looks first for how those who do exactly this best do it and what goes wrong, and keeps the few things worth knowing with their source. A version written from memory is held against who publishes it, and an error it has not met is searched beside the work.
+- **What it only remembers is checked.** You have the answer at once, see what is being checked, and the same reply ends with "confirmed", what was wrong, or that it could not be checked. What would be sent is checked before it goes.
+- **It does not give up without having looked**, and what was not right twice is not tried a third time from memory.
+- **Where a search does not hold the answer, it looks elsewhere by itself**: source code and issues, forums, papers, encyclopedias and archives.
+
 ## v0.24.0 (2026-12-31)
 
 ### Desktop
