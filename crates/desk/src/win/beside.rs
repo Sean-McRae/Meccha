@@ -4,7 +4,6 @@
 
 use super::*;
 use crate::{Person, Sent};
-use windows::Win32::Foundation::VARIANT_BOOL;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL};
 
@@ -120,17 +119,6 @@ fn general(vk: u16) -> Option<u16> {
     })
 }
 
-/// "True", as UI Automation takes it.
-fn yes() -> VARIANT {
-    let mut v = VARIANT::default();
-    unsafe {
-        let inner = &mut *v.Anonymous.Anonymous;
-        inner.vt = VT_BOOL;
-        inner.Anonymous.boolVal = VARIANT_BOOL(-1);
-    }
-    v
-}
-
 impl Windows {
     /// Where the window is covered, only controls that are windows themselves
     /// can be told.
@@ -221,17 +209,22 @@ impl Windows {
         }
     }
 
+    /// Whether a password field is in this window, by what was read of it: its
+    /// program is not told to search all of itself, which would hold it up.
+    /// One that is not read to its end may have one.
     fn has_secrets(&mut self, top: HWND) -> bool {
         let id = top.0 as usize as u64;
         if let Some((_, is)) = self.handed.secrets.get(&id).filter(|s| s.0.elapsed() < Duration::from_secs(5)) {
             return *is;
         }
-        let is = unsafe {
-            let root = self.uia.ElementFromHandle(top);
-            let want = self.uia.CreatePropertyCondition(UIA_IsPasswordPropertyId, &yes());
-            // An empty answer is an error here.
-            root.and_then(|r| r.FindFirst(TreeScope_Subtree, &want?)).is_ok()
-        };
+        // Letters come one after the other: it is not read for each of them.
+        let read = |s: &Self| s.sweeps.get(&id).is_some_and(|s| s.fresh(Duration::from_secs(1)));
+        if !read(self) && self.tree(id, usize::MAX).is_err() {
+            return true;
+        }
+        let end = Instant::now() + Duration::from_millis(300);
+        while self.more(id, Duration::from_millis(100)).is_ok_and(|left| left > 0) && Instant::now() < end {}
+        let is = self.sweeps.get(&id).is_none_or(|s| s.left() > 0 || s.any(|n| n.secret));
         self.handed.secrets.insert(id, (Instant::now(), is));
         is
     }

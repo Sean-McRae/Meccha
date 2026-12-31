@@ -8,6 +8,7 @@
 pub mod cursor;
 
 use crate::patience::{runs, Patience};
+use crate::sweep::{Ask, Is, Kid, Sweep, SOON};
 use crate::{run_in, run_out, Act, Button, Can, Desk, Focus, Node, Person, Picture, Pointer, Rect, Result, Screen, Sent, Step, Tree, Window, WindowDo};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void, CString};
@@ -127,7 +128,7 @@ const DOUBLE: isize = 13;
 const BUSY: i32 = -25_204;
 
 /// Something of CoreFoundation's, counted.
-struct Cf(Ptr);
+pub struct Cf(Ptr);
 
 impl Drop for Cf {
     fn drop(&mut self) {
@@ -314,6 +315,12 @@ fn rect(at: Point, size: Point) -> Rect {
     Rect::new(at.x.round() as i32, at.y.round() as i32, size.x.round() as i32, size.y.round() as i32)
 }
 
+/// Of what holds more than this only what is in view is taken.
+const KIDS: usize = 5_000;
+/// How long one question to a program may take, and while a window is read.
+const ANSWER: f32 = 3.0;
+const QUICK: f32 = 0.5;
+
 const ASKED: &[&str] = &[
     "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXHelp", "AXIdentifier", "AXEnabled", "AXFocused", "AXSelected", "AXExpanded", "AXPosition", "AXSize", "AXChildren", "AXPlaceholderValue", "AXTitleUIElement",
     "AXMinValue", "AXMaxValue", "AXVisibleRows",
@@ -398,6 +405,11 @@ pub struct Mac {
     /// Programs that did not answer: they show a question of
     /// their own and say nothing before it is answered.
     deaf: HashSet<u32>,
+    /// The windows as far as they were read, and what lies in the controls
+    /// that were read last.
+    sweeps: HashMap<u64, (u32, Sweep<Cf>)>,
+    bars: HashMap<u32, Bar>,
+    kids: HashMap<String, Vec<Cf>>,
     /// When macOS last took long and did not say which program is in front.
     unsaid: Option<Instant>,
     /// The program in front that last let itself be waited for, and when.
@@ -560,6 +572,21 @@ fn file_of(pid: u32) -> String {
     path_of(pid).rsplit('/').next().unwrap_or("").to_string()
 }
 
+/// How long every question to a program may take from here on.
+fn patient(seconds: f32) {
+    if let Some(all) = Cf::own(unsafe { AXUIElementCreateSystemWide() }) {
+        unsafe { AXUIElementSetMessagingTimeout(all.0, seconds) };
+    }
+}
+
+/// The menus of a program that are still to be read, by name, and what those
+/// held that are read.
+#[derive(Default)]
+struct Bar {
+    left: Vec<(String, Cf)>,
+    got: Vec<Node>,
+}
+
 /// The processes this one runs in: its shell and its terminal.
 fn own() -> Vec<u32> {
     let all: HashMap<u32, u32> = run_out(Command::new("/bin/ps").args(["-axo", "pid=,ppid="])).map(|o| String::from_utf8_lossy(&o).lines().filter_map(|l| l.trim().split_once(char::is_whitespace).and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?)))).collect()).unwrap_or_default();
@@ -575,6 +602,52 @@ fn own() -> Vec<u32> {
 /// The program the person has to allow: the terminal, or Meccha itself.
 fn who(own: &[u32]) -> String {
     own.iter().rev().find_map(|p| path_of(*p).split(".app/").next().filter(|s| s.starts_with('/') && !s.ends_with(&file_of(*p))).and_then(|s| s.rsplit('/').next().map(str::to_string))).unwrap_or_else(|| "the terminal Meccha runs in".into())
+}
+
+/// A control tells what lies in it along with what it is.
+impl Ask for Mac {
+    type El = Cf;
+
+    fn each(&mut self, els: &[Cf], until: Instant) -> Vec<Option<Node>> {
+        els.iter()
+            .map(|e| {
+                if Instant::now() >= until {
+                    return None;
+                }
+                let (n, kids) = self.read(e, 0)?;
+                self.kids.insert(n.id.clone(), kids);
+                Some(n)
+            })
+            .collect()
+    }
+
+    fn below(&mut self, of: &[(Cf, Node)], until: Instant) -> Vec<Option<Vec<Kid<Cf>>>> {
+        of.iter()
+            .map(|(e, n)| {
+                let kids = match self.kids.remove(&n.id) {
+                    Some(k) => k,
+                    None if Instant::now() < until => self.read(e, 0)?.1,
+                    None => return None,
+                };
+                Some(kids.into_iter().map(|k| Kid { id: self.number(&k).to_string(), el: k, is: Is::There }).collect())
+            })
+            .collect()
+    }
+
+    fn shut(&self, n: &Node, _: bool) -> bool {
+        n.role == "scroll bar" || n.role == "menu" && n.rect.empty()
+    }
+
+    fn clips(&self, n: &Node) -> bool {
+        matches!(n.role.as_str(), "table" | "tree" | "list" | "pane")
+    }
+
+    /// What a web page's list holds is no menu.
+    fn fit(&self, n: &mut Node, parent: Option<&Node>, _: Option<Rect>) {
+        if n.role == "menu item" && parent.is_some_and(|p| matches!(p.role.as_str(), "list" | "combo box")) {
+            n.role = "list item".into();
+        }
+    }
 }
 
 impl Mac {
@@ -598,11 +671,9 @@ impl Mac {
     }
 
     pub fn open() -> Result<Mac> {
-        if let Some(all) = Cf::own(unsafe { AXUIElementCreateSystemWide() }) {
-            unsafe { AXUIElementSetMessagingTimeout(all.0, 3.0) };
-        }
+        patient(ANSWER);
         let names: Vec<Cf> = ASKED.iter().map(|n| Cf::string(n)).collect();
-        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), mine: Default::default(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), folds: HashMap::new(), unfolded: HashMap::new(), mute: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), hints: Vec::new(), deaf: HashSet::new(), unsaid: None, slow: None, posted: Default::default(), dragged: false, woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
+        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), mine: Default::default(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), folds: HashMap::new(), unfolded: HashMap::new(), mute: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), hints: Vec::new(), deaf: HashSet::new(), sweeps: HashMap::new(), bars: HashMap::new(), kids: HashMap::new(), unsaid: None, slow: None, posted: Default::default(), dragged: false, woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
     }
 
     /// Whether macOS lets us act; else what the person has to turn on.
@@ -714,14 +785,14 @@ impl Mac {
             n.open = Some(number == Some(1.0));
         }
         n.can.push(Can::Show);
-        // A table's rows are its children; what is not in view of thousands
-        // of them is not read.
+        // A table's rows are its children; of very many only those in view
+        // are taken.
         let mut kids = get("AXChildren").map(Cf::list).unwrap_or_default();
-        if kids.len() > 300 {
+        if kids.len() > KIDS {
             if let Some(seen) = get("AXVisibleRows").map(Cf::list).filter(|v| !v.is_empty()) {
                 kids = seen;
             }
-            kids.truncate(300);
+            kids.truncate(KIDS);
         }
         // Entries of web pages carry their words as a value, or in a text of
         // their own.
@@ -729,30 +800,6 @@ impl Mac {
             n.name = value.and_then(Cf::text).filter(|v| !v.is_empty()).or_else(|| kids.iter().take(3).find_map(|k| attribute(k, "AXValue").or_else(|| attribute(k, "AXTitle"))?.text().filter(|t| !t.is_empty()))).unwrap_or_default();
         }
         Some((n, kids))
-    }
-
-    fn collect(&mut self, e: &Cf, depth: usize, clip: Rect, most: usize, end: Instant, out: &mut Tree) {
-        if out.nodes.len() >= most || Instant::now() > end {
-            out.cut = true;
-            return;
-        }
-        let Some((mut n, kids)) = self.read(e, depth) else { return };
-        // What a web page's list holds is no menu.
-        if n.role == "menu item" && out.nodes.iter().rev().find(|p| p.depth < depth).is_some_and(|p| matches!(p.role.as_str(), "list" | "combo box")) {
-            n.role = "list item".into();
-        }
-        // Menus lie over the window, wherever they open.
-        let over = matches!(n.role.as_str(), "menu" | "menu item" | "menu bar");
-        n.away = !over && !n.rect.empty() && n.rect.meet(&clip).empty();
-        let scrolls = !n.rect.empty() && (n.role == "table" || n.role == "tree" || n.role == "list" || n.role == "pane");
-        let inner = if scrolls { clip.meet(&n.rect) } else { clip };
-        let shut = n.role == "scroll bar" || n.role == "menu" && n.rect.empty();
-        out.nodes.push(n);
-        if !shut {
-            for k in kids {
-                self.collect(&k, depth + 1, if over { clip } else { inner }, most, end, out);
-            }
-        }
     }
 
     /// Whether a program did not answer just now.
@@ -1227,16 +1274,24 @@ impl Desk for Mac {
 
     fn tree(&mut self, window: u64, most: usize) -> Result<Tree> {
         let (w, e) = self.found(window)?;
-        if self.next > 60_000 {
+        if self.by_id.len() > 60_000 {
             self.els.clear();
             self.by_id.clear();
+            self.sweeps.clear();
+            self.kids.clear();
+            self.bars.clear();
             self.folds.clear();
             self.unfolded.clear();
             self.menus.clear();
         }
-        let end = Instant::now() + Duration::from_millis(3_000);
-        let mut out = Tree::default();
-        self.collect(&e, 0, w.rect, most, end, &mut out);
+        if self.sweeps.len() > 12 {
+            self.sweeps.clear();
+        }
+        let root = self.number(&e);
+        let mut sweep = self.sweeps.remove(&window).map(|s| s.1).filter(|s| s.root() == root.to_string()).unwrap_or_else(|| Sweep::new(root.to_string(), e));
+        patient(QUICK);
+        let mut out = if sweep.look(self, w.rect, Instant::now() + SOON) { sweep.tree(self, most) } else { Tree { cut: true, ..Tree::default() } };
+        self.sweeps.insert(window, (w.pid, sweep));
         // The menus of its program are at the top of the screen.
         let mut closed = Vec::new();
         if let Some(bar) = app(w.pid).and_then(|a| attribute(&a, "AXMenuBar")) {
@@ -1249,7 +1304,11 @@ impl Desk for Mac {
                     if open {
                         out.nodes.push(n);
                         for m in menus {
-                            self.collect(&m, 2, w.rect, most, end, &mut out);
+                            // An open one is all in view.
+                            let mut below = Sweep::new(self.number(&m).to_string(), m);
+                            if below.look(self, Rect::default(), Instant::now() + SOON) {
+                                out.nodes.extend(below.tree(self, most).nodes.into_iter().map(|n| Node { depth: n.depth + 2, ..n }));
+                            }
                         }
                     } else {
                         closed.push((n.name.clone(), menus));
@@ -1259,24 +1318,44 @@ impl Desk for Mac {
             }
         }
         // They seldom change; whether one can be used is asked when it is.
-        let known = self.menus.get(&w.pid).filter(|(t, _)| t.elapsed() < Duration::from_secs(20)).map(|(_, all)| all.clone());
-        let all = match known {
-            Some(all) => all,
-            None => {
-                let mut all = Vec::new();
-                let end = Instant::now() + Duration::from_millis(1_200);
-                for (name, menus) in closed {
-                    for m in menus {
-                        self.below(&m, w.pid, &name, end, &mut all);
-                    }
-                }
-                self.menus.insert(w.pid, (Instant::now(), all.clone()));
-                all
-            }
-        };
-        out.nodes.extend(all);
+        // That takes a second in some, so it is done between the calls.
+        patient(ANSWER);
+        if self.menus.get(&w.pid).is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(20)) && !self.bars.contains_key(&w.pid) {
+            let left = closed.into_iter().rev().flat_map(|(name, menus)| menus.into_iter().map(move |m| (name.clone(), m))).collect();
+            self.bars.insert(w.pid, Bar { left, got: Vec::new() });
+        }
+        match self.menus.get(&w.pid) {
+            Some((_, all)) => out.nodes.extend(all.iter().cloned()),
+            None => out.rest += self.bars.get(&w.pid).map_or(0, |b| b.left.len()),
+        }
         out.nodes.extend(self.unfolded.iter().filter(|((pid, _), _)| *pid == w.pid).flat_map(|(_, all)| all.iter().cloned()));
         Ok(out)
+    }
+
+    fn more(&mut self, window: u64, most: Duration) -> Result<usize> {
+        let end = Instant::now() + most;
+        let Some((pid, mut sweep)) = self.sweeps.remove(&window) else { return Ok(0) };
+        patient(QUICK);
+        // The menus first: they are few, and everything is in them.
+        let mut left = 0;
+        if let Some(mut bar) = self.bars.remove(&pid) {
+            while Instant::now() < end {
+                let Some((name, menu)) = bar.left.pop() else { break };
+                self.below(&menu, pid, &name, end + Duration::from_millis(300), &mut bar.got);
+            }
+            left = bar.left.len();
+            if left > 0 {
+                self.bars.insert(pid, bar);
+            } else {
+                self.menus.insert(pid, (Instant::now(), bar.got));
+            }
+        }
+        if left == 0 {
+            left = sweep.more(self, end);
+        }
+        patient(ANSWER);
+        self.sweeps.insert(window, (pid, sweep));
+        Ok(left)
     }
 
     fn unfold(&mut self, id: &str) -> Result<bool> {
