@@ -12,7 +12,7 @@ const path = require('node:path');
 const chat = require('./chat.js');
 
 /** Every way to begin a message is told to the program once, and none of the words. */
-async function begins({ js, call, check, wait }) {
+async function begins({ js, call, check, wait, model }) {
   const told = [];
   const { write } = net.Socket.prototype;
   net.Socket.prototype.write = function (chunk, ...rest) {
@@ -29,9 +29,12 @@ async function begins({ js, call, check, wait }) {
   const empty = () => js(`(() => { const i = document.getElementById('input'); i.focus(); i.select(); document.execCommand('delete'); for (const b of [...document.querySelectorAll('.composer-box .file-remove')]) b.click(); return 1; })()`);
   const transfer = (type, add) => js(`(() => { const data = new DataTransfer(); ${add}; const on = document.getElementById('input'); on.focus(); on.dispatchEvent(new ${type === 'paste' ? "ClipboardEvent('paste', { clipboardData" : "DragEvent('drop', { dataTransfer"}: data, bubbles: true, cancelable: true })); return 1; })()`);
   const seen = {};
+  const ahead = { before: model.readAhead.length };
   try {
     await call('runAction', 'chat.new');
     await empty();
+    await wait(1500);
+    ahead.waiting = model.readAhead.length - ahead.before;
     seen.letters = await since(async () => { for (const c of 'abc') await letters(c); });
     seen.again = await since(async () => { await empty(); await letters('d'); });
     await empty();
@@ -58,6 +61,9 @@ async function begins({ js, call, check, wait }) {
   } finally {
     net.Socket.prototype.write = write;
   }
+  ahead.typed = model.readAhead.length - ahead.before - ahead.waiting;
+  // Not every program reads ahead, and none has to say when: numbers, no check.
+  console.log(`Read ahead: ${ahead.waiting} before anything is written, ${ahead.typed} in all these beginnings`);
   const { tenDrafts, ...ways } = seen;
   check('however a message begins, it is told once', Object.values(ways).every((n) => n === 1) && tenDrafts >= 1 && tenDrafts <= 10, seen);
   check('and nothing of it', told.every((line) => line === '{"type":"typing"}\n'), told);
