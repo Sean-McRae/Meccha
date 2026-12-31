@@ -252,7 +252,7 @@ module.exports = [
   scene('keyboard', fixedDates.slice(0, 2), {
     async run({ js, key, shot, wait, win }) {
       // A window nobody sees has no focus: tell the page that it does.
-      win.webContents.debugger.attach();
+      if (!win.webContents.debugger.isAttached()) win.webContents.debugger.attach();
       await win.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
       await js(`document.querySelectorAll('.work-line')[1].focus()`);
       await key('Tab');
@@ -272,7 +272,7 @@ module.exports = [
   ], { chat: { title: 'Publish the package' } }),
   scene('denied-allow', [
     user('Tag it and send it.'),
-    reply([tool('Bash', { command: 'git tag v2.4.0' }, 'Permission denied', { status: 'denied' }), text('Both steps need your yes.')], {
+    reply([tool('Bash', { command: 'git tag v2.4.0' }, 'Permission denied', { status: 'denied' }), text('These steps need your yes.')], {
       denials: [
         { tool: 'Bash', input: { command: 'git tag v2.4.0' }, reason: 'Bash requires approval', summary: 'git tag v2.4.0', toolUseId: 'a' },
         { tool: 'Bash', input: { command: `cd ${ATLAS.replace(/\\/g, '/')} && git push origin v2.4.0\ngit push origin main` }, reason: 'Bash requires approval', summary: 'git push origin v2.4.0', toolUseId: 'b' },

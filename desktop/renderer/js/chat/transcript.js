@@ -365,13 +365,15 @@ function wholeCall({ tool, input }) {
 }
 
 function denialsEl(denials, chat) {
+  const excluded = new Map(); // denial -> the line that says a yes does not cover it
   const row = (d) => {
     const step = describeStep({ type: 'tool', name: d.tool, input: d.input, summary: d.summary, status: 'denied', result: '' }, chat.workspace);
     const whole = wholeCall(d);
     const short = whole && whole.length <= 80 && !/[\r\n]/.test(whole);
     const target = step.kind === 'command' ? (short ? whole : '') : step.target;
-    return h('li', icon(step.icon, 14), h('div.refused', h('div.refused-what', h('span', step.kind === 'command' && !short ? 'Run this command' : REFUSED[step.kind] || step.live.replace(/^Using/, 'Use')), target ? h('span.target', { class: step.mono ? 'mono' : '', dir: step.mono ? 'ltr' : 'auto' }, target) : null), whole && !short ? h('pre.refused-call', { dir: 'ltr', tabindex: '0' }, whole) : null, d.reason ? h('div.refused-why', d.reason) : null));
+    return h('li', icon(step.icon, 14), h('div.refused', h('div.refused-what', h('span', step.kind === 'command' && !short ? 'Run this command' : REFUSED[step.kind] || step.live.replace(/^Using/, 'Use')), target ? h('span.target', { class: step.mono ? 'mono' : '', dir: step.mono ? 'ltr' : 'auto' }, target) : null), whole && !short ? h('pre.refused-call', { dir: 'ltr', tabindex: '0' }, whole) : null, d.reason && !/ requires approval$/.test(d.reason) ? h('div.refused-why', d.reason) : null, excluded.get(d)));
   };
+  for (const d of denials) excluded.set(d, h('div.refused-why', { hidden: true }, 'Not covered by "Allow and continue"'));
   const actions = h('div.refusal-actions');
   const hint = h('p.refusal-hint');
   const list = h('ul.selectable', denials.slice(0, 6).map(row));
@@ -395,6 +397,7 @@ function denialsEl(denials, chat) {
       return;
     }
     const all = allowed.length === denials.length;
+    denials.forEach((d, i) => (excluded.get(d).hidden = !!rules[i]));
     hint.textContent = all ? 'Allowing it counts for the next reply only.' : `${plural(allowed.length, 'of these can', 'of these can')} be allowed for the next reply. The rest needs other permissions.`;
     actions.replaceChildren(
       button('Allow and continue', async (ev) => {
