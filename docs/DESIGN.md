@@ -4646,8 +4646,24 @@ command to run; never ask for secrets in chat.
   program really acted in is checked again. Text for a terminal is judged as
   a command too.
 - Password fields, password managers, the system's security questions,
-  Meccha's own windows and its terminal are never acted on. When the person
-  moves the mouse or presses Esc, the call ends; held keys are always let go.
+  Meccha's own windows and its terminal are never acted on.
+- Meccha works beside the person. An act is done the first way that shows an
+  effect: by the control itself; by input handed to that window alone, also
+  where it is covered (posted messages, a second pointer on X11, events for
+  one process on macOS); last, and only with the person's yes, by their own
+  mouse and keyboard in a pause of theirs, after which pointer, focus and
+  order of the windows are put back. A window they are working in is left
+  alone until they leave it. Its own pointer is a small window that is in no
+  picture; `/config` has `Own cursor` and `Shared mouse`. Ctrl+Alt+Shift+Esc
+  stops it from anywhere. Held keys are always let go.
+- Steps written ahead go on only while the screen is as the model knows it:
+  a window that came up unseen ends them.
+- `play` is an order the model gives its hands about what it has just seen,
+  never a player of its own: it names its things, keys and place, runs a few
+  lines of script in QuickJS for every new picture (`order.rs`, no files, no
+  network), and ends when a thing is gone, another screen comes up, its acts
+  have no effect or the model has not looked for a few seconds. `watch` shows
+  a stretch of time as one sheet of pictures.
 - What the screen says marks the session as a web page does.
 
 ### ContextStatus and Handoff (`src/tools/context_tools.rs`)
