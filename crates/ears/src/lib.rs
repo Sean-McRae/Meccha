@@ -123,7 +123,7 @@ pub fn open(target: &Target) -> Result<Box<dyn Played>> {
     if in_wsl() && !matches!(target, Target::Own { .. }) {
         return Ok(Box::new(remote::Remote::open(target)?));
     }
-    here(target)
+    steps::step("open the sound", || here(target))
 }
 
 /// By the system this runs on.
