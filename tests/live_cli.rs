@@ -1074,7 +1074,8 @@ fn a_command_of_theirs_asks_and_hears_the_answer() {
     assert!(said.contains("Interrupted") && !said.contains("went") && done["ok"] == false, "{said}");
     // What it prints is seen while it runs.
     live.send(json!({"type": "command", "id": "c4", "line": "!for i in 1 2 3 4 5 6 7; do echo line $i; done; sleep 1; echo end"}));
-    let seen = live.until(|e| e["type"] == "progress" && e["id"] == "c4");
+    // On a busy machine the first look may come before the last line.
+    let seen = live.until(|e| e["type"] == "progress" && e["id"] == "c4" && e["tail"].as_array().is_some_and(|tail| tail.last() == Some(&json!("line 7"))));
     assert_eq!(seen["tail"], json!(["line 3", "line 4", "line 5", "line 6", "line 7"]));
     assert!(live.output("c4").0.contains("line 1\nline 2"));
     // One that goes on by itself no longer asks.
