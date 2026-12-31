@@ -57,10 +57,15 @@ fn the_hands_stop_when_the_person_writes() {
         let (said, error, last, answer) = held(&mut s, json!({"action": "type", "window": "Desk test", "target": "Notes", "text": text}), 400 + i * 53);
         println!("{}", said.lines().next().unwrap_or(""));
         assert!(!error, "{said}");
-        let Some((typed, _)) = said.split_once("Typed ").and_then(|(_, r)| r.split_once(" of ")) else { continue };
-        let typed: usize = typed.parse().unwrap();
+        // "Typed 48 of 4400 characters"; without a number it was all of it.
+        let typed = said.split_once("Typed ").and_then(|(_, r)| r.split_once(" of ")?.0.parse::<usize>().ok());
         std::thread::sleep(Duration::from_millis(400));
         let has = notes(&mut s).1.value.unwrap_or_default().trim_end_matches('\n').chars().count();
+        let Some(typed) = typed else {
+            assert!(said.contains("Typed \"") && has.abs_diff(text.len()) <= 1, "it says all was typed, and {has} are there: {said}");
+            assert!(last < 100.0, "it went on for {last:.0} ms after the person wrote");
+            continue;
+        };
         assert!(has.abs_diff(typed) <= 1, "it says {typed}, and {has} are there");
         all.push((last, answer));
     }

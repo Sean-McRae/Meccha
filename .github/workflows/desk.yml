@@ -42,12 +42,22 @@ jobs:
       - run: cargo test --locked -p meccha-desk --no-run
       - run: cargo test --locked -p meccha-desk --lib
       - run: cargo build --locked -p meccha-desk --example test_window --example test_game --example keeper
+        if: ${{ !cancelled() }}
       - name: A real window
         if: ${{ !cancelled() }}
+        timeout-minutes: 30
         shell: bash
         env:
           MECCHA_DESK_TEST: "1"
-        run: cargo test --locked -p meccha-desk --no-fail-fast --test press --test point --test moving --test real_window --test beside --test held --test games -- --nocapture --test-threads=1
+        run: cargo test --locked -p meccha-desk --no-fail-fast --test press --test point --test real_window --test beside --test held --test games -- --nocapture --test-threads=1
+      # Hundreds of presses, so it takes longest of all: a step of its own.
+      - name: Lists that move
+        if: ${{ !cancelled() }}
+        timeout-minutes: 50
+        shell: bash
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: cargo test --locked -p meccha-desk --test moving -- --nocapture --test-threads=1
       - name: The eye on the whole desktop
         if: ${{ !cancelled() }}
         shell: bash
@@ -290,7 +300,13 @@ jobs:
           export MECCHA_DESK_GAME="python3|$GITHUB_WORKSPACE/crates/desk/tests/game.py"
           exec cargo test --locked -p meccha-desk --no-fail-fast "$@" --test-threads=1
           EOF
-          xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test press --test point --test moving --test real_window --test bookings --test beside --test held --test games -- --nocapture
+          xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test press --test point --test real_window --test bookings --test beside --test held --test games -- --nocapture
+      - name: Lists that move
+        if: ${{ !cancelled() }}
+        timeout-minutes: 50
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test moving -- --nocapture
       - name: The eye on the whole desktop
         if: ${{ !cancelled() }}
         env:
