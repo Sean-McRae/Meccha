@@ -136,7 +136,17 @@ fn nothing_stays_behind_when_it_is_killed() {
         let at = if round % 4 == 3 { "holding" } else { "moving" };
         let mut child = Command::new(std::env::current_exe().unwrap()).args(["--exact", "one_that_is_killed", "--nocapture"]).env("MECCHA_DESK_KILLED", at).stdout(Stdio::piped()).spawn().unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok);
-        assert!(lines.any(|l| l.contains("AT WORK")), "it did not begin");
+        // What it does until then is told, with its time: on macOS that took
+        // minutes, and nobody saw why.
+        let (began, mut begun) = (Instant::now(), false);
+        for l in lines.by_ref() {
+            println!("  {} ms, the one to be killed: {l}", began.elapsed().as_millis());
+            begun = l.contains("AT WORK");
+            if begun {
+                break;
+            }
+        }
+        assert!(begun, "it did not begin");
         let heard = std::thread::spawn(move || lines.collect::<Vec<_>>());
         std::thread::sleep(Duration::from_millis(300 + round * 137));
         let mut before = left();

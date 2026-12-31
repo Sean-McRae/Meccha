@@ -175,7 +175,8 @@ jobs:
           MECCHA_DESK_TEST: "1"
         run: |
           export MECCHA_DESK_APP="$RUNNER_TEMP/DeskTest" MECCHA_DESK_POINTER="$PWD/target/debug/examples/pointer" MECCHA_DESK_KEEPER="$PWD/target/debug/examples/keeper"
-          cargo test --locked -p meccha-desk --test ends -- --nocapture --test-threads=1
+          export MECCHA_DESK_GAME="$RUNNER_TEMP/DeskGame"
+          cargo test --locked -p meccha-desk --no-fail-fast --test still --test ends -- --nocapture --test-threads=1
       - name: A form in a browser
         if: ${{ !cancelled() }}
         # Chrome itself hangs on this machine and answers nobody; Electron below
