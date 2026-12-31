@@ -82,9 +82,16 @@ jobs:
           export XDG_RUNTIME_DIR="$RUNNER_TEMP/run"
           mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
           pulseaudio --start --exit-idle-time=-1
+          # The loudspeaker, and the room that the microphone hears: the
+          # person's voice, and whatever the loudspeaker plays into it. The
+          # person must not come out of the loudspeaker, or Meccha takes them
+          # out of what it hears, as it should.
           pactl load-module module-null-sink sink_name=booth
+          pactl load-module module-null-sink sink_name=room
+          pactl load-module module-loopback source=booth.monitor sink=room latency_msec=20
           pactl set-default-sink booth
-          pactl load-module module-remap-source master=booth.monitor source_name=speaker_booth
+          pactl load-module module-remap-source master=room.monitor source_name=speaker_booth
+          export MECCHA_TALK_MOUTH=room
           pactl set-default-source speaker_booth
           cargo test --locked -p meccha-voice --test whole_way -- --nocapture || failed=1
           cargo test --locked -p meccha --test live_cli a_spoken_question -- --nocapture || failed=1
@@ -109,6 +116,9 @@ jobs:
     timeout-minutes: 90
     env:
       MECCHA_VOICE_TEST: CABLE Output
+      # One cable is loudspeaker and microphone at once. The person comes out
+      # of the loudspeaker here, so what is played is not taken out.
+      MECCHA_VOICE_ALONE: "1"
     steps:
       - uses: actions/checkout@v7.0.1
         with:

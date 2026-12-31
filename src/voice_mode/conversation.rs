@@ -9,7 +9,7 @@ use crate::voice::aloud::{markdown::Reading, Sentence};
 use crate::voice::talk::hears::{self, Heard};
 use crate::voice::talk::mouth::{Mouth, System};
 use crate::voice::talk::says::{Opens, Says, Told};
-use crate::voice::{features::RATE, sound::Resampler};
+use crate::voice::{capture::echo::Played, features::RATE, sound::Resampler};
 use crate::voice::{play, talk, Beside, Event, Listen, Session, State, VoiceError};
 use crate::voice_cli::{error_json, not_ready};
 use serde_json::{json, Value};
@@ -236,7 +236,11 @@ impl Talk<'_> {
         // While a key is held, no pause is the end.
         let goes_on: Option<fn(&str) -> Duration> = (self.hands == Hands::Free).then_some(talk::turn::pause);
         self.opening = true;
-        self.session = Some(dictate::engine().start(Listen { goes_on, played: Some(played), ..dictate::listen(&self.settings) }));
+        // A made-up machine may have one way for both, the loudspeaker and
+        // the person (`.github/workflows/talk.yml`).
+        let alone = cfg!(debug_assertions) && std::env::var_os("MECCHA_VOICE_ALONE").is_some();
+        let played: Option<Played> = (!alone).then_some(played);
+        self.session = Some(dictate::engine().start(Listen { goes_on, played, ..dictate::listen(&self.settings) }));
     }
 
     /// Dropping the session closes the microphone and forgets what was said.

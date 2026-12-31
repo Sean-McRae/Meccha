@@ -14,7 +14,7 @@ function play(file) {
   const windows = process.platform === 'win32';
   const child = windows
     ? spawn('powershell', ['-NoProfile', '-Command', `(New-Object Media.SoundPlayer '${file}').PlaySync()`], { stdio: 'ignore', windowsHide: true })
-    : spawn('paplay', [file], { stdio: 'ignore' });
+    : spawn('paplay', [...(process.env.MECCHA_TALK_MOUTH ? [`--device=${process.env.MECCHA_TALK_MOUTH}`] : []), file], { stdio: 'ignore' });
   return new Promise((resolve) => child.once('exit', resolve).once('error', resolve));
 }
 

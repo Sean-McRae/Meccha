@@ -1252,15 +1252,41 @@ fn since_1970() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() * 1000.0
 }
 
+/// Where the person's voice sounds, when that is not the loudspeaker.
+fn mouth() -> Option<String> {
+    std::env::var("MECCHA_TALK_MOUTH").ok()
+}
+
+/// What can be heard in the room, in stereo at [`meccha_ears::RATE`].
+fn room() -> Box<dyn FnMut() -> Vec<f32>> {
+    let Some(room) = mouth() else {
+        let mut ears = meccha_ears::open(&meccha_ears::Target::Everything).unwrap();
+        return Box::new(move || ears.read().unwrap());
+    };
+    let rate = format!("--rate={}", meccha_ears::RATE);
+    let mut hears = Command::new("parec")
+        .args([&format!("--device={room}.monitor"), &rate, "--channels=2", "--format=float32le", "--latency-msec=20"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut sound = hears.stdout.take().unwrap();
+    Box::new(move || {
+        let _running = &hears;
+        let mut part = vec![0; meccha_ears::RATE as usize / 50 * 8];
+        sound.read_exact(&mut part).unwrap();
+        part.chunks_exact(4).map(|s| f32::from_le_bytes(s.try_into().unwrap())).collect()
+    })
+}
+
 impl Recording {
     fn start() -> Recording {
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let end = done.clone();
         let thread = std::thread::spawn(move || {
-            let mut ears = meccha_ears::open(&meccha_ears::Target::Everything).unwrap();
+            let mut hears = room();
             let (mut sound, mut began) = (Vec::new(), f64::MAX);
             while !end.load(Ordering::SeqCst) {
-                sound.extend(ears.read().unwrap());
+                sound.extend(hears());
                 // The read that waited least tells best when it began.
                 began = began.min(since_1970() - sound.len() as f64 / 2.0 / f64::from(meccha_ears::RATE) * 1000.0);
             }
@@ -1292,12 +1318,13 @@ fn with_made_up_microphone(speech: &str) -> Option<String> {
     Some(speech)
 }
 
-/// The program that plays a sound file into it.
+/// The program that plays a sound file into it, as the person's voice: not
+/// out of the loudspeaker, where the machine has another way.
 fn plays(file: &Path) -> std::process::Child {
     if cfg!(windows) {
         Command::new("powershell").args(["-NoProfile", "-Command", &format!("(New-Object Media.SoundPlayer '{}').PlaySync()", file.display())]).spawn().unwrap()
     } else {
-        Command::new("paplay").arg(file).spawn().unwrap()
+        Command::new("paplay").args(mouth().map(|room| format!("--device={room}"))).arg(file).spawn().unwrap()
     }
 }
 
