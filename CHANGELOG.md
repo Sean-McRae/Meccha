@@ -20,6 +20,8 @@ All notable changes to Meccha, newest first.
 - **A command after `!` can ask you in the app** for a line or a password, and shows what it prints while it runs. A password stays between you and the program.
 
 ### Computer
+- **Games that do not wait.** The agent hears at once what moves on the screen, in which color, where and how fast. It can give its hands an order before a game starts, let the order start it, and replace it with a better one while the hands go on. The answer says what came of it: how many were caught, lost or never seen.
+- **Hands that hear.** While the agent listens to a program, an order can act on a beep at once.
 - **Places in one reply are all of the picture seen before it.** Several calls in one reply no longer read their numbers in each other's new pictures; `"picture": 5` names another one.
 - **Enter in a field no longer presses the button used last** in classic Windows programs.
 
