@@ -36,6 +36,21 @@ const frame = { url: pathToFileURL(ipc.PAGE).href };
 const ask = async (channel, payload) => handlers[channel]({ sender: webContents, senderFrame: frame }, payload);
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Every line that goes to a program: [process id, line].
+const lines = [];
+const processes = require('node:child_process');
+const { spawn } = processes;
+processes.spawn = (...args) => {
+  const proc = spawn(...args);
+  if (proc.stdin) {
+    const { write } = proc.stdin;
+    proc.stdin.write = function (chunk, ...rest) {
+      for (const line of String(chunk).split('\n').filter(Boolean)) lines.push([proc.pid, line]);
+      return write.call(this, chunk, ...rest);
+    };
+  }
+  return proc;
+};
 const live = require('../main/chat.js');
 const { startModelServer } = require('../main/playtest-server.js');
 const fake = { file: process.execPath, args: [path.join(__dirname, 'fake-live.js')] };
@@ -302,6 +317,52 @@ test('while the person writes the program starts, unseen, and the message finds 
   assert.notStrictEqual((await say('other', 'x', { mode: 'default' })).run, run);
   await until(() => events('other', 'result').length === 1);
   assert.strictEqual(events('other', 'state').at(-1).mode, 'default');
+});
+
+test('the beginning of a message is told once, without a word of it, also to a session that only starts', async () => {
+  script = () => [{ text: 'ok' }];
+  const typed = () => lines.filter(([, line]) => JSON.parse(line).type === 'typing');
+  const from = typed().length;
+  const now = live.running();
+  await ask('live:ahead', { cwd: dir, mode: 'plan', effort: 'low', first: true });
+  assert.strictEqual(typed().length, from + 1);
+  await ask('live:ahead', { cwd: dir, mode: 'plan', effort: 'low', first: false });
+  assert.strictEqual(typed().length, from + 1, 'the next letters say nothing');
+  await ask('live:ahead', { cwd: dir, mode: 'plan', effort: 'low', first: true });
+  assert.strictEqual(typed().length, from + 2, 'the box was empty in between');
+  // Another mode is another session, which has not heard of it.
+  await ask('live:ahead', { cwd: dir, mode: 'plan', effort: 'high', first: false });
+  assert.strictEqual(typed().length, from + 3);
+  assert.notStrictEqual(typed().at(-1)[0], typed().at(-2)[0]);
+  const { run } = await say('typed', 'one', { mode: 'plan', effort: 'high' });
+  await until(() => events('typed', 'result').length === 1);
+  await ask('live:ahead', { chat: 'typed', cwd: dir, mode: 'plan', effort: 'high', first: true });
+  assert.strictEqual(typed().length, from + 4);
+  assert.strictEqual(typed().at(-1)[0], typed().at(-2)[0], 'the session of the chat hears it');
+  assert.strictEqual((await say('typed', 'two', { mode: 'plan', effort: 'high' })).run, run);
+  await until(() => events('typed', 'result').length === 2);
+  for (const [, line] of typed()) assert.strictEqual(line, '{"type":"typing"}');
+  assert.ok(live.running() <= now + 1);
+});
+
+test('what is written after a message is told after it, also while the program still starts', async () => {
+  script = () => [{ text: 'ok' }];
+  const from = lines.length;
+  await Promise.all([say('at-once', 'one', { mode: 'dontAsk' }), ask('live:ahead', { chat: 'at-once', cwd: dir, mode: 'dontAsk', first: true })]);
+  assert.deepStrictEqual(lines.slice(from).map(([, line]) => JSON.parse(line).type), ['user', 'typing']);
+  await until(() => events('at-once', 'result').length === 1);
+});
+
+test('looking through many drafts starts one program, for the last of them', async () => {
+  const typed = () => lines.filter(([, line]) => line === '{"type":"typing"}').length;
+  const before = new Set(lines.map(([pid]) => pid));
+  const from = typed();
+  const now = live.running();
+  const all = Array.from({ length: 10 }, (_, i) => ask('live:ahead', { chat: `draft-${i}`, cwd: dir, sessionId: `draft-${i}`, mode: 'plan', first: true }));
+  await Promise.all(all);
+  assert.ok(live.running() <= now + 1);
+  assert.strictEqual(typed(), from + 1);
+  assert.strictEqual(new Set(lines.map(([pid]) => pid).filter((pid) => !before.has(pid))).size, 1);
 });
 
 test('speaking is heard by the session of the chat, or by the one that starts for it', async () => {
