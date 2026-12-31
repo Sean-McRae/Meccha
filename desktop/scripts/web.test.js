@@ -42,6 +42,10 @@ test('what goes on belongs to a step that runs in the reply that runs', () => {
   assert.equal(web.webOf(null), null);
   const beside = { messages: [{ role: 'assistant', done: false, blocks: [], web: say([], 'b', 'asked') }] };
   assert.deepEqual([web.webOf(beside).items[0].id, web.webOf(beside).live], ['b', true], 'looked up beside the steps');
+  const helper = (running, later = []) => ({ live: { agents: [{ id: 'h', running }] }, messages: [{ role: 'assistant', done: true, blocks: [{ type: 'tool', id: 't', status: 'ok', web: [{ ...say([], 'x', 'asked')[0], agentId: 'h', begun: 1 }] }] }, ...later] });
+  assert.deepEqual([web.webOf(helper(true)).live, web.webOf(helper(false)).live], [true, false], 'a helper goes on after the reply');
+  const later = [{ role: 'assistant', done: true, blocks: [{ type: 'tool', id: 'u', status: 'ok', web: say([], 'y', 'done') }] }];
+  assert.deepEqual([web.webOf(helper(true, later)).items.map((it) => it.id), web.webOf(helper(false, later)).items.map((it) => it.id)], [['x', 'y'], ['y']]);
   assert.notEqual(web.webSignature(web.webOf(chat('running', false))), web.webSignature(web.webOf(chat('ok', false))));
 });
 
@@ -53,6 +57,18 @@ test('the newest is in front, long enough to be read', () => {
   assert.deepEqual(web.inFront(items, new Map([['c', 900]]), 1000, 4).ids, ['c', 'b', 'a'], 'side by side');
   assert.deepEqual(web.inFront(items, new Map(), 1000, 1).ids, ['b']);
   assert.deepEqual(web.inFront([{ id: 'x' }, { id: 'y' }], new Map(), 0, 3).ids, ['y'], 'at the end the last one');
+});
+
+test('why something failed in a word, and what came instead', () => {
+  const page = (id, fields = {}) => ({ id, kind: 'page', url: `https://${id}.example`, state: 'done', page: `${id}.json`, changed: 5, results: [], ...fields });
+  const failed = (note, kind = 'page') => web.whyFailed({ kind, note }).word;
+  assert.deepEqual(['WebFetch got HTTP 403 for x.', 'WebFetch got HTTP 404 for x. The page does not exist.', 'WebFetch timed out fetching x.', 'WebFetch got HTTP 503 for x.', 'broken', ''].map((note) => failed(note)), ['Blocked', 'Not there', 'Too slow', 'Site is down', 'Failed', 'Failed']);
+  assert.equal(web.whyFailed({ kind: 'search', note: 'The search took too long.' }).sentence, 'The search took too long.');
+  const bad = page('bad', { state: 'failed', page: '', changed: 7 });
+  assert.equal(web.wentOn(bad, [bad, page('b', { state: 'failed' }), page('c')]).id, 'c');
+  assert.equal(web.wentOn(bad, [page('before', { changed: 3 }), bad]), null, 'what was read before came not instead');
+  assert.equal(web.wentOn(bad, [page('beside', { changed: 9 }), bad]).id, 'beside');
+  assert.equal(web.wentOn(bad, [bad, page('c', { agentId: 'h' })]), null, 'what a helper read is its own');
 });
 
 test('a page is called as it calls itself, else as the search did', () => {

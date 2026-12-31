@@ -35,19 +35,26 @@ export function webWith(list, event, more = {}) {
   return before ? list.map((one) => (one === before ? it : one)) : [...list, it];
 }
 
-/** What the last reply that was on the web did there: { items, live }, or null. An item is live while its step runs. */
+/**
+ * What the last reply that was on the web did there, and what helpers sent out
+ * before it still do: { items, live }, or null. An item is live while its step
+ * runs, that of a helper while the helper does, whatever the reply says.
+ */
 export function webOf(chat) {
   const messages = (chat && chat.messages) || [];
+  const helpers = new Set((((chat && chat.live) || {}).agents || []).filter((a) => a.running).map((a) => a.id));
+  let items = [];
+  let last = true; // until the last reply with any was there
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const msg = messages[i];
     const running = !msg.done && i === messages.length - 1;
-    const items = [
-      ...(msg.web || []).map((it) => ({ ...it, live: running && !OVER.includes(it.state) })),
-      ...(msg.blocks || []).flatMap((b) => (b.type === 'tool' && b.web ? b.web.map((it) => ({ ...it, live: running && b.status === 'running' && !OVER.includes(it.state) })) : [])),
-    ].sort((a, b) => a.begun - b.begun);
-    if (items.length) return { items, live: running && items.some((it) => it.live) };
+    const of = (list, runs) => (list || []).map((it) => ({ ...it, live: !OVER.includes(it.state) && (it.agentId ? helpers.has(it.agentId) : runs) }));
+    const here = [...of(msg.web, running), ...(msg.blocks || []).flatMap((b) => (b.type === 'tool' ? of(b.web, running && b.status === 'running') : []))];
+    items = items.concat(last ? here : here.filter((it) => it.live));
+    if (here.length) last = false;
+    if (!last && !helpers.size) break;
   }
-  return null;
+  return items.length ? { items: items.sort((a, b) => a.begun - b.begun), live: items.some((it) => it.live) } : null;
 }
 
 /** Changes when something was said of any of them. */
@@ -73,6 +80,25 @@ export function inFront(items, shown, now, many = 1) {
 export const webPicture = (it, blockId = it.id) => ({ ...it.picture, file: it.picture.path, source: 'browser', pointer: null, click: false, at: it.changed, blockId, words: `Searched for ${it.query} in the browser` });
 
 const bare = (url) => text(url).replace(/#.*$/, '').replace(/\/$/, '');
+
+// The program explains a failure to the model. For people: a word, and a sentence.
+const WHY = [
+  [/\b(401|403|407|429|451)\b|robot|refused|turned .*away|blocked|person is there/i, 'Blocked', 'The site does not let Meccha read this page.'],
+  [/\b(404|410)\b|does not exist/i, 'Not there', 'The site has no page at this address.'],
+  [/timed out|too long|slow/i, 'Too slow', 'The site took too long to answer.'],
+  [/HTTP 5\d\d/i, 'Site is down', 'The site could not answer.'],
+];
+/** { word, sentence } for something that failed. */
+export function whyFailed(item) {
+  const known = item.kind === 'page' && WHY.find(([is]) => is.test(item.note || ''));
+  return known ? { word: known[1], sentence: known[2] } : { word: 'Failed', sentence: item.note || (item.kind === 'page' ? 'The page could not be read.' : 'The search failed.') };
+}
+
+/** What Meccha did after one failed: the next thing it began, or read, that went well. null when there is none. */
+export function wentOn(item, items) {
+  const after = items.slice(items.indexOf(item) + 1).filter((it) => it.state !== 'failed' && (it.agentId || '') === (item.agentId || ''));
+  return after[0] || items.find((it) => it !== item && it.kind === 'page' && it.page && it.changed >= item.changed && (it.agentId || '') === (item.agentId || '')) || null;
+}
 
 /** What the search that found a page said of it. */
 export const foundAs = (item, items) => items.flatMap((it) => it.results).find((r) => bare(r.url) === bare(item.url)) || null;
