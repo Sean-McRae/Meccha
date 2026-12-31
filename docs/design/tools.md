@@ -452,7 +452,13 @@ same picture to whoever reads it.
   and several that fit are listed with their places.
 - Sizes go by the picture's: a pen of a 320th of its longer side, letters of a
   52nd. Every line has a light and a dark edge, so that it is seen on both.
-  Labels keep clear of the places that are marked.
+- What is written goes where the picture is empty: beside its place, over
+  nothing else and not into another field, and an arrow comes from a side where
+  nothing stands. This is seen from the edges in the picture, so it holds on
+  light ground and on dark, in a program and on a page. Where there is no such
+  room a line joins the words and their place.
+- A control named by its words is marked as far as it is seen: a box to tick is
+  often as wide as its row, and the ring goes round the box and its words.
 - Letters come from a font of the system. One that no font has is named, and
   nothing is drawn; scripts whose letters join or run from the right are not
   drawn yet, and the answer says to use a number with the words in the text.
@@ -487,14 +493,20 @@ its own.
 - The hands are quicker than an eye. In the film, what they are about to do
   waits until the sentence of the chapter is over, then the pointer goes there
   (0.3 to 0.8 s) and its ring is seen, and only then comes the result, for 1.5 s
-  at least. A small thing that changed by it lights up for a second. With
-  `real_time` none of this is added. A page brings its own pointer, so there only
+  at least. The thing that changed by it lights up for a second: things that
+  changed apart are told apart, and the one nearest to where it was pressed is
+  meant, first of all in the same line. A caret alone is nothing, and of a new
+  page nothing lights up. With `real_time` none of this is added. A page brings its own pointer, so there only
   the sentence is waited for.
 - Who speaks is chosen where Meccha's voice is chosen, not here. A sentence is as
   long as the sound that was made of it, never an estimate. The answer to `end`
   says whose voice it was; nothing is fetched for a film.
-- `close` shows one place near for a chapter, at most three times as large,
-  `marks` are those of Mark. The agent names both; nothing is shown close by
+- `close` shows one place near for a chapter, at most three times as large and
+  never less than 440 points across, together with what names it: the words to
+  the left of a field or right above it. With `marks` that say something it is
+  as close as leaves room for them. `marks` are those of Mark, with letters that
+  fit the larger picture. One that lies over something new is not drawn as long
+  as that is there: the result is to be seen. The agent names both; nothing is shown close by
   itself. Places are said in the newest whole picture it was shown of what is
   filmed, or by the words on a control there. One that cannot be shown begins no
   chapter and says why, and what was pressed outside of a close picture is told

@@ -5,10 +5,12 @@
 //!   done, so no part that is shown larger can hold it.
 //! - Lines have a light and a dark edge, so they can be seen on any ground.
 //!   How thick they are, and how large the letters, goes by the picture.
-//! - What is written keeps clear of the places that are marked.
+//! - What is written keeps clear of the places that are marked, and goes where
+//!   the picture is empty. Is that not right beside its place, a line joins them.
 //! - Letters come from the fonts of the system. A letter that none has is
 //!   said, never drawn as an empty box.
 
+use crate::ink::Ink;
 use ab_glyph::{point, Font, FontRef, FontVec, GlyphId, PxScale, ScaleFont};
 use image::{imageops, DynamicImage, Rgb, RgbImage};
 use std::path::PathBuf;
@@ -26,6 +28,19 @@ pub struct Place {
 impl Place {
     pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
         Self { x, y, w, h }
+    }
+
+    /// Around both.
+    pub fn and(&self, other: &Self) -> Self {
+        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
+        Self::new(x, y, self.right().max(other.right()) - x, self.bottom().max(other.bottom()) - y)
+    }
+
+    /// How far apart they are, from edge to edge.
+    fn away(&self, other: &Self) -> f32 {
+        let x = (other.x - self.right()).max(self.x - other.right()).max(0.0);
+        let y = (other.y - self.bottom()).max(self.y - other.bottom()).max(0.0);
+        x.hypot(y)
     }
 
     fn right(&self) -> f32 {
@@ -78,6 +93,8 @@ pub struct Mark {
     pub color: Option<[u8; 3]>,
     /// Of an inset: how many times as large.
     pub times: Option<f32>,
+    /// The place is that of a whole control: only what is seen of it is meant.
+    pub snug: bool,
 }
 
 pub const RED: [u8; 3] = [226, 38, 48];
@@ -88,95 +105,225 @@ const DARK: [u8; 3] = [24, 24, 28];
 /// Draws them all. Where each one lies afterwards, in the order given, with
 /// its words. An error means that nothing was drawn.
 pub fn draw(picture: &mut RgbImage, marks: &[Mark]) -> Result<Vec<Place>, String> {
-    let (w, h) = (picture.width() as f32, picture.height() as f32);
-    let canvas = Place::new(0.0, 0.0, w, h);
-    if let Some(m) = marks.iter().find(|m| m.at.within(&canvas).area() <= 0.0) {
-        return Err(format!("[{:.0},{:.0},{:.0},{:.0}] is not in the picture ({w} by {h})", m.at.x, m.at.y, m.at.w, m.at.h));
-    }
-    let letters = Letters::for_all(&marks.iter().map(|m| m.text.as_str()).collect::<String>())?;
-    let long = w.max(h);
-    // As thick and as large as somebody needs who sees all of it at once.
-    let pen = (long / 320.0).clamp(2.5, 24.0);
-    let size = (long / 52.0).clamp(15.0, 140.0);
-    let mut lies: Vec<Place> = marks.iter().map(|m| m.at.within(&canvas)).collect();
+    let all = Place::new(0.0, 0.0, picture.width() as f32, picture.height() as f32);
+    let plan = Plan::new(picture, &Ink::of(picture), &all, marks, 1.0)?;
+    plan.paint(picture, |_| true);
+    Ok(plan.lies())
+}
 
-    for m in marks.iter().filter(|m| m.kind == Kind::Cover) {
-        cover(picture, &m.at);
+/// Marks that have their place: they can be drawn on one picture after the
+/// other, all or some, and stay where they are.
+pub struct Plan {
+    letters: Letters,
+    canvas: Place,
+    pen: f32,
+    size: f32,
+    laid: Vec<Laid>,
+    /// How well what is written lies: less is better.
+    pub cost: f32,
+    /// All of it lies beside its place, and over nothing.
+    pub clear: bool,
+}
+
+/// What stands where in a picture, of which `view` is shown in `canvas`.
+struct Ground<'a> {
+    ink: &'a Ink,
+    view: Place,
+    canvas: Place,
+}
+
+impl Ground<'_> {
+    fn times(&self) -> (f32, f32) {
+        (self.canvas.w / self.view.w, self.canvas.h / self.view.h)
     }
-    // Cut now, after what is covered and before anything is drawn on it.
-    let larger: Vec<Option<RgbImage>> = marks.iter().map(|m| (m.kind == Kind::Inset).then(|| enlarged(picture, &m.at.within(&canvas), m.times, long))).collect();
-    for m in marks.iter().filter(|m| m.kind == Kind::Highlight) {
-        highlight(picture, &m.at.within(&canvas), m.color.unwrap_or(YELLOW));
+
+    /// A place of the picture where it is shown.
+    fn on(&self, at: &Place) -> Place {
+        let (kx, ky) = self.times();
+        Place::new((at.x - self.view.x) * kx, (at.y - self.view.y) * ky, at.w * kx, at.h * ky)
     }
-    // What is written or shown larger keeps clear of every place that is meant.
-    let mut taken = lies.clone();
-    for (i, part) in larger.iter().enumerate() {
-        let Some(part) = part else { continue };
-        let (from, color) = (lies[i], marks[i].color.unwrap_or(RED));
-        let edge = pen * 0.8;
-        let (pw, ph) = (part.width() as f32 + 2.0 * edge, part.height() as f32 + 2.0 * edge);
-        let to = spot(pw, ph, &from, &taken, &canvas, pen * 3.0);
-        joined(picture, &from.grown(pen), &to, pen * 0.6, color);
-        solid(picture, &to, color);
-        imageops::replace(picture, part, (to.x + edge) as i64, (to.y + edge) as i64);
-        outline(picture, &from.grown(pen).within(&canvas), pen * 0.6, color);
-        taken.push(to);
-        lies[i] = to;
+
+    fn of(&self, at: &Place) -> Place {
+        let (kx, ky) = self.times();
+        Place::new(at.x / kx + self.view.x, at.y / ky + self.view.y, at.w / kx, at.h / ky)
     }
-    for (i, m) in marks.iter().enumerate() {
-        let color = m.color.unwrap_or(RED);
-        match m.kind {
-            Kind::Box => {
-                // The line lies around the thing, and in the picture.
-                let around = m.at.grown(pen * 1.6).within(&canvas.grown(-pen));
-                outline(picture, &around, pen, color);
-                lies[i] = around.grown(pen / 2.0);
-            }
-            Kind::Circle => {
-                let (cx, cy) = m.at.middle();
-                let (rx, ry) = ((m.at.w * 0.71 + pen).max(pen * 4.0), (m.at.h * 0.71 + pen).max(pen * 4.0));
-                let around = Place::new(cx - rx, cy - ry, 2.0 * rx, 2.0 * ry);
-                edged(picture, &around.grown(pen), pen, color, |x, y| ellipse(x - cx, y - cy, rx, ry).abs() - pen / 2.0);
-                lies[i] = around.grown(pen / 2.0);
-            }
-            Kind::Arrow => {
-                let (tail, tip) = arrow(&m.at, &canvas, pen, &taken);
-                let shaft = pen * 1.2;
-                let around = Place::new(tail.0.min(tip.0), tail.1.min(tip.1), (tail.0 - tip.0).abs(), (tail.1 - tip.1).abs()).grown(pen * 5.0);
-                edged(picture, &around, pen, color, |x, y| pointer(x, y, tail, tip, shaft));
-                lies[i] = around;
-                if !m.text.is_empty() {
-                    let end = Place::new(tail.0, tail.1, 1.0, 1.0);
-                    taken.push(around.within(&canvas));
-                    let to = label(picture, &letters, &m.text, size, &end, &taken, &canvas, color);
-                    taken.push(to);
-                }
-            }
-            Kind::Number => {
-                let r = size * 0.85;
-                let to = spot(2.0 * r, 2.0 * r, &m.at, &taken, &canvas, pen);
-                let (cx, cy) = to.middle();
-                edged(picture, &to.grown(pen * 2.0), pen, color, |x, y| (x - cx).hypot(y - cy) - r);
-                // Two digits have to go into the same disc.
-                let fits = size * (1.7 * r / letters.width(&m.text, size).max(1.0)).min(1.0);
-                let wide = letters.width(&m.text, fits);
-                letters.write(picture, &m.text, cx - wide / 2.0, cy - fits * 0.5, fits, light_or_dark(color));
-                lies[i] = to;
-                taken.push(to);
-            }
-            Kind::Highlight | Kind::Label | Kind::Inset | Kind::Cover => {}
+
+    fn share(&self, at: &Place) -> f32 {
+        self.ink.share(&self.of(at))
+    }
+
+    fn framed(&self, at: &Place) -> bool {
+        self.ink.framed(&self.of(at))
+    }
+}
+
+struct Laid {
+    mark: Mark,
+    color: [u8; 3],
+    lies: Place,
+    how: How,
+    words: Option<Words>,
+}
+
+enum How {
+    /// By its place alone.
+    Plain,
+    Circle { middle: (f32, f32), r: (f32, f32) },
+    Arrow { tail: (f32, f32), tip: (f32, f32) },
+    /// The size of its figures.
+    Number { size: f32 },
+    /// How many points the larger part has, and how they are made.
+    Inset { w: u32, h: u32, by: imageops::FilterType },
+}
+
+struct Words {
+    at: Place,
+    lines: Vec<String>,
+    /// From here, where they are not right beside it.
+    joined: Option<Place>,
+}
+
+impl Plan {
+    /// For a picture that is as large as this one and shows only `view` of it.
+    /// The marks are given in this one. `letters`: so many times as large as
+    /// usual.
+    pub fn new(picture: &RgbImage, ink: &Ink, view: &Place, marks: &[Mark], letters: f32) -> Result<Plan, String> {
+        let (w, h) = (picture.width() as f32, picture.height() as f32);
+        let canvas = Place::new(0.0, 0.0, w, h);
+        if let Some(m) = marks.iter().find(|m| m.at.within(view).area() <= 0.0) {
+            return Err(format!("[{:.0},{:.0},{:.0},{:.0}] is not in the picture ({w} by {h})", m.at.x, m.at.y, m.at.w, m.at.h));
         }
-        if !m.text.is_empty() && !matches!(m.kind, Kind::Arrow | Kind::Number) {
-            taken.push(lies[i].within(&canvas));
-            let near = lies[i];
-            let to = label(picture, &letters, &m.text, size, &near, &taken, &canvas, color);
+        let long = w.max(h);
+        // As thick and as large as somebody needs who sees all of it at once.
+        let pen = (long / 320.0).clamp(2.5, 24.0);
+        let size = (long / 52.0).clamp(15.0, 140.0) * letters;
+        let letters = Letters::for_all(&marks.iter().map(|m| m.text.as_str()).collect::<String>())?;
+        if marks.is_empty() {
+            return Ok(Plan { letters, canvas, pen, size, laid: Vec::new(), cost: 0.0, clear: true });
+        }
+        let ground = Ground { ink, view: *view, canvas };
+        let (mut cost, mut clear) = (0.0, true);
+        let mut laid: Vec<Laid> = marks.iter().map(|m| {
+            let mut mark = m.clone();
+            if m.snug && m.kind != Kind::Cover {
+                mark.at = ink.snug(&m.at);
+            }
+            mark.at = ground.on(&mark.at);
+            let usual = if m.kind == Kind::Highlight { YELLOW } else { RED };
+            Laid { color: m.color.unwrap_or(usual), lies: mark.at.within(&canvas), mark, how: How::Plain, words: None }
+        }).collect();
+        // What is written or shown larger keeps clear of every place that is meant.
+        let mut taken: Vec<Place> = laid.iter().map(|l| l.lies).collect();
+        for l in laid.iter_mut().filter(|l| l.mark.kind == Kind::Inset) {
+            let (w, h, by) = enlarged_to(picture, &ground.of(&l.lies), l.mark.times, long, ground.times().0);
+            let edge = pen * 0.8;
+            let to = spot(w as f32 + 2.0 * edge, h as f32 + 2.0 * edge, &l.lies, &taken, &ground, pen * 3.0).at;
             taken.push(to);
-            if m.kind == Kind::Label {
-                lies[i] = to;
+            (l.how, l.lies) = (How::Inset { w, h, by }, to);
+        }
+        for l in &mut laid {
+            let at = l.mark.at;
+            let mut near = l.lies;
+            match l.mark.kind {
+                // The line lies around the thing, and in the picture.
+                Kind::Box => l.lies = at.grown(pen * 1.6).within(&canvas.grown(-pen)).grown(pen / 2.0),
+                Kind::Circle => {
+                    let r = ((at.w * 0.71 + pen).max(pen * 4.0), (at.h * 0.71 + pen).max(pen * 4.0));
+                    let middle = at.middle();
+                    l.how = How::Circle { middle, r };
+                    l.lies = Place::new(middle.0 - r.0, middle.1 - r.1, 2.0 * r.0, 2.0 * r.1).grown(pen / 2.0);
+                }
+                Kind::Arrow => {
+                    let (tail, tip) = arrow(&at, pen, &taken, &ground);
+                    l.how = How::Arrow { tail, tip };
+                    l.lies = Place::new(tail.0.min(tip.0), tail.1.min(tip.1), (tail.0 - tip.0).abs(), (tail.1 - tip.1).abs()).grown(pen * 5.0);
+                    near = Place::new(tail.0, tail.1, 1.0, 1.0);
+                }
+                Kind::Number => {
+                    let r = size * 0.85;
+                    let to = spot(2.0 * r, 2.0 * r, &at, &taken, &ground, pen);
+                    (cost, clear) = (cost + to.cost, clear && to.free);
+                    l.lies = to.at;
+                    // Two digits have to go into the same disc.
+                    l.how = How::Number { size: size * (1.7 * r / letters.width(&l.mark.text, size).max(1.0)).min(1.0) };
+                    taken.push(l.lies);
+                }
+                Kind::Highlight | Kind::Label | Kind::Inset | Kind::Cover => {}
+            }
+            if l.mark.text.is_empty() || l.mark.kind == Kind::Number {
+                continue;
+            }
+            taken.push(l.lies.within(&canvas));
+            if l.mark.kind != Kind::Arrow {
+                near = l.lies;
+            }
+            let (lines, wide, high) = letters.block(&l.mark.text, size, &canvas);
+            let to = spot(wide, high, &near, &taken, &ground, size * 0.35);
+            let beside = near.away(&to.at) <= size * 0.6;
+            (cost, clear) = (cost + to.cost, clear && to.free && beside);
+            let to = to.at;
+            taken.push(to);
+            l.words = Some(Words { at: to, lines, joined: (!beside).then_some(near) });
+            if l.mark.kind == Kind::Label {
+                l.lies = to;
             }
         }
+        Ok(Plan { letters, canvas, pen, size, laid, cost, clear })
     }
-    Ok(lies)
+
+    /// Where each one lies, with its words.
+    pub fn lies(&self) -> Vec<Place> {
+        self.laid.iter().map(|l| l.lies).collect()
+    }
+
+    /// Draws those that are wanted, by their number. The picture has the size
+    /// of the one they were laid out for.
+    pub fn paint(&self, picture: &mut RgbImage, wanted: impl Fn(usize) -> bool) {
+        let (pen, canvas) = (self.pen, &self.canvas);
+        let some: Vec<&Laid> = self.laid.iter().enumerate().filter(|(i, _)| wanted(*i)).map(|(_, l)| l).collect();
+        for l in some.iter().filter(|l| l.mark.kind == Kind::Cover) {
+            cover(picture, &l.mark.at);
+        }
+        // Cut now, after what is covered and before anything is drawn on it.
+        let larger: Vec<Option<RgbImage>> = some.iter().map(|l| match l.how {
+            How::Inset { w, h, by } => Some(imageops::resize(&around_of(picture, &l.mark.at.within(canvas)), w, h, by)),
+            _ => None,
+        }).collect();
+        for l in some.iter().filter(|l| l.mark.kind == Kind::Highlight) {
+            highlight(picture, &l.lies, l.color);
+        }
+        for (l, part) in some.iter().zip(&larger) {
+            let Some(part) = part else { continue };
+            let (from, to, edge) = (l.mark.at.within(canvas), l.lies, pen * 0.8);
+            joined(picture, &from.grown(pen), &to, pen * 0.6, l.color);
+            solid(picture, &to, l.color);
+            imageops::replace(picture, part, (to.x + edge) as i64, (to.y + edge) as i64);
+            outline(picture, &from.grown(pen).within(canvas), pen * 0.6, l.color);
+        }
+        for l in &some {
+            match l.how {
+                How::Circle { middle: (cx, cy), r: (rx, ry) } => edged(picture, &l.lies.grown(pen / 2.0), pen, l.color, |x, y| ellipse(x - cx, y - cy, rx, ry).abs() - pen / 2.0),
+                How::Arrow { tail, tip } => edged(picture, &l.lies, pen, l.color, |x, y| pointer(x, y, tail, tip, pen * 1.2)),
+                How::Number { size } => {
+                    let ((cx, cy), r) = (l.lies.middle(), l.lies.w / 2.0);
+                    edged(picture, &l.lies.grown(pen * 2.0), pen, l.color, |x, y| (x - cx).hypot(y - cy) - r);
+                    let wide = self.letters.width(&l.mark.text, size);
+                    self.letters.write(picture, &l.mark.text, cx - wide / 2.0, cy - size * 0.5, size, light_or_dark(l.color));
+                }
+                How::Plain if l.mark.kind == Kind::Box => outline(picture, &l.lies.grown(-pen / 2.0), pen, l.color),
+                How::Plain | How::Inset { .. } => {}
+            }
+            let Some(words) = &l.words else { continue };
+            if let Some(from) = &words.joined {
+                // Which place they are about is not plain by itself then.
+                if l.mark.kind == Kind::Label {
+                    outline(picture, &from.grown(pen).within(&canvas.grown(-pen)), pen * 0.6, l.color);
+                }
+                joined(picture, &from.grown(pen), &words.at, pen * 0.6, l.color);
+            }
+            label(picture, &self.letters, words, self.size, l.color);
+        }
+    }
 }
 
 /// Black, every pixel that is touched, and one more around it: letters are
@@ -302,63 +449,86 @@ fn highlight(picture: &mut RgbImage, at: &Place, color: [u8; 3]) {
     }
 }
 
-/// The place once more, larger: with a little around it, a third of the
-/// picture's long side unless it was said.
-fn enlarged(picture: &RgbImage, at: &Place, times: Option<f32>, long: f32) -> RgbImage {
-    let around = at.grown(at.w.max(at.h) * 0.08);
-    let (x0, y0, x1, y1) = pixels_of(&around, picture);
-    let (w, h) = ((x1 - x0).max(1), (y1 - y0).max(1));
-    let part = imageops::crop_imm(picture, x0, y0, w, h).to_image();
-    let most = (picture.width() as f32 * 0.7 / w as f32).min(picture.height() as f32 * 0.7 / h as f32);
-    let times = times.unwrap_or(long / 3.0 / w.max(h) as f32).clamp(1.0, 12.0).min(most.max(0.1));
-    let edges = super::Picture::of(DynamicImage::ImageRgb8(part.clone())).hard_edges();
+/// The place with a little around it.
+fn around_of(picture: &RgbImage, at: &Place) -> RgbImage {
+    let (x0, y0, x1, y1) = pixels_of(&at.grown(at.w.max(at.h) * 0.08), picture);
+    imageops::crop_imm(picture, x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)).to_image()
+}
+
+/// How large a place is shown once more, and how: a third of the picture's
+/// long side unless it was said. `shown`: so many times as large it is already.
+fn enlarged_to(picture: &RgbImage, at: &Place, times: Option<f32>, long: f32, shown: f32) -> (u32, u32, imageops::FilterType) {
+    let part = around_of(picture, at);
+    let (w, h) = (part.width() as f32 * shown, part.height() as f32 * shown);
+    let most = (picture.width() as f32 * 0.7 / w).min(picture.height() as f32 * 0.7 / h);
+    let times = times.unwrap_or(long / 3.0 / w.max(h)).clamp(1.0, 12.0).min(most.max(0.1));
+    let edges = shown == 1.0 && super::Picture::of(DynamicImage::ImageRgb8(part)).hard_edges();
     // Letters and lines stay as sharp as they are.
     let (times, by) = if edges && times >= 2.0 { (times.floor(), imageops::FilterType::Nearest) } else { (times, imageops::FilterType::CatmullRom) };
-    imageops::resize(&part, ((w as f32 * times) as u32).max(1), ((h as f32 * times) as u32).max(1), by)
+    (((w * times) as u32).max(1), ((h * times) as u32).max(1), by)
+}
+
+/// Where something is written.
+struct Spot {
+    at: Place,
+    cost: f32,
+    /// Over nothing that stands there.
+    free: bool,
 }
 
 /// Where something of this size goes: near the place it belongs to, over
-/// nothing that is meant, whole in the picture.
-fn spot(w: f32, h: f32, near: &Place, taken: &[Place], canvas: &Place, gap: f32) -> Place {
-    let (cx, cy) = near.middle();
-    let mut all = vec![
-        (near.x, near.y - h - gap),
-        (near.x, near.bottom() + gap),
-        (near.right() + gap, cy - h / 2.0),
-        (near.x - w - gap, cy - h / 2.0),
-        (near.right() - w, near.y - h - gap),
-        (near.right() - w, near.bottom() + gap),
-        (near.right() + gap, near.bottom() + gap),
-        (near.x - w - gap, near.y - h - gap),
-    ];
+/// nothing that is meant, where the picture is empty, whole in it.
+fn spot(w: f32, h: f32, near: &Place, taken: &[Place], ground: &Ground, gap: f32) -> Spot {
+    let canvas = &ground.canvas;
+    let mut all = Vec::new();
+    for gap in [gap, gap + h / 2.0, gap + h, gap + 2.0 * h] {
+        for x in [near.x, near.middle().0 - w / 2.0, near.right() - w] {
+            all.extend([(x, near.y - h - gap), (x, near.bottom() + gap)]);
+        }
+        for y in [near.middle().1 - h / 2.0, near.y, near.bottom() - h] {
+            all.extend([(near.right() + gap, y), (near.x - w - gap, y)]);
+        }
+    }
     for i in 0..=12 {
         for j in 0..=12 {
             all.push(((canvas.w - w) * i as f32 / 12.0, (canvas.h - h) * j as f32 / 12.0));
         }
     }
-    let mut best = (f32::MAX, Place::default());
+    let mut best = Spot { at: Place::default(), cost: f32::MAX, free: false };
     for (x, y) in all {
-        let p = Place::new(x.min(canvas.w - w).max(0.0), y.min(canvas.h - h).max(0.0), w, h);
-        let over: f32 = taken.iter().map(|t| t.within(&p).area() / t.area().min(p.area()).max(1.0)).sum();
-        // From edge to edge, so that a large one is not kept away.
-        let far = (cx - p.x.max(cx.min(p.right()))).hypot(cy - p.y.max(cy.min(p.bottom()))) / canvas.w.max(canvas.h);
-        let cost = over * 100.0 + far;
-        if cost < best.0 {
-            best = (cost, p);
+        let at = Place::new(x.min(canvas.w - w).max(0.0), y.min(canvas.h - h).max(0.0), w, h);
+        let over: f32 = taken.iter().map(|t| t.within(&at).area() / t.area().min(at.area()).max(1.0)).sum();
+        let on = ground.share(&at.grown(3.0));
+        let cost = over * 100.0 + on * 40.0 + near.away(&at) / canvas.w.max(canvas.h) * 3.0;
+        // Of two that are as good the first one.
+        if cost >= best.cost - 1e-4 {
+            continue;
+        }
+        // In a field of something else it would be read as what stands there.
+        let framed = ground.framed(&at);
+        // And in one line with the next thing as if it were about that. Above
+        // the place it stands beside its name.
+        let side = Place::new(canvas.x, at.y, canvas.w, h);
+        let shared = at.y >= near.bottom() && ground.share(&side) > 0.0;
+        let cost = cost + if framed { 4.0 } else { 0.0 } + if shared { 1.0 } else { 0.0 };
+        if cost < best.cost - 1e-4 {
+            best = Spot { at, cost, free: over == 0.0 && on < 0.01 && !framed && !shared };
         }
     }
-    best.1
+    best
 }
 
 /// Where an arrow begins and ends: it comes from where the picture has room,
 /// its point just outside the place.
-fn arrow(at: &Place, canvas: &Place, pen: f32, taken: &[Place]) -> ((f32, f32), (f32, f32)) {
+fn arrow(at: &Place, pen: f32, taken: &[Place], ground: &Ground) -> ((f32, f32), (f32, f32)) {
+    let canvas = &ground.canvas;
     let (cx, cy) = at.middle();
-    let long = (canvas.w.max(canvas.h) / 9.0).max(pen * 12.0);
+    let full = (canvas.w.max(canvas.h) / 9.0).max(pen * 12.0);
     let mut best = (f32::MAX, ((cx, cy), (cx, cy)));
-    for step in 0..8 {
-        // Slanting ones first: they lie along no line of a table or page.
-        let turn = std::f32::consts::FRAC_PI_4 * ((step * 2 + 1) % 8 + step / 4) as f32;
+    for (step, long) in [full, full * 0.6].into_iter().flat_map(|long| (0..16).map(move |step| (step, long))) {
+        // Slanting ones first: they lie along no line of a table or page. And
+        // from above: what comes of a thing mostly appears under it.
+        let turn = -std::f32::consts::FRAC_PI_8 * ((step * 2 + 1) % 16 + step / 8) as f32;
         let (ux, uy) = (turn.cos(), turn.sin());
         // To the edge of the place, seen from its middle.
         let edge = (at.w / 2.0 / ux.abs().max(1e-3)).min(at.h / 2.0 / uy.abs().max(1e-3));
@@ -367,7 +537,13 @@ fn arrow(at: &Place, canvas: &Place, pen: f32, taken: &[Place]) -> ((f32, f32), 
         let out = |p: (f32, f32)| (canvas.x - p.0).max(p.0 - canvas.right()).max(canvas.y - p.1).max(p.1 - canvas.bottom()).max(-pen * 2.0) + pen * 2.0;
         let way = Place::new(tail.0.min(tip.0), tail.1.min(tip.1), (tail.0 - tip.0).abs(), (tail.1 - tip.1).abs());
         let over: f32 = taken.iter().map(|t| t.within(&way).area()).sum();
-        let cost = out(tail) * 10.0 + out(tip) * 100.0 + over / way.area().max(1.0) * 50.0 + step as f32 * 0.01;
+        // What stands along it, from its point to a little behind its end.
+        let on: f32 = (0..=10).map(|n| {
+            let part = n as f32 / 8.0;
+            let (x, y) = (tip.0 + (tail.0 - tip.0) * part, tip.1 + (tail.1 - tip.1) * part);
+            ground.share(&Place::new(x, y, 0.0, 0.0).grown(pen * 2.0))
+        }).sum::<f32>() / 11.0;
+        let cost = out(tail) * 10.0 + out(tip) * 100.0 + over / way.area().max(1.0) * 50.0 + on * 60.0 + step as f32 * 0.01 + if long < full { 0.2 } else { 0.0 };
         if cost < best.0 {
             best = (cost, (tail, tip));
         }
@@ -386,21 +562,15 @@ fn joined(picture: &mut RgbImage, from: &Place, to: &Place, pen: f32, color: [u8
     });
 }
 
-/// Words on a ground of their own, near a place.
-#[allow(clippy::too_many_arguments)]
-fn label(picture: &mut RgbImage, letters: &Letters, text: &str, size: f32, near: &Place, taken: &[Place], canvas: &Place, color: [u8; 3]) -> Place {
-    let pad = size * 0.4;
-    let lines = letters.lines(text, size, (canvas.w * 0.42).max(size * 10.0).min(canvas.w - 2.0 * pad));
-    let wide = lines.iter().map(|l| letters.width(l, size)).fold(0.0, f32::max);
-    let high = size * 1.25;
-    let to = spot(wide + 2.0 * pad, high * lines.len() as f32 + 1.4 * pad, near, taken, canvas, size * 0.35);
-    edged(picture, &to, size * 0.12, DARK, |x, y| rectangle(x, y, &to, size * 0.25));
+/// Words on a ground of their own.
+fn label(picture: &mut RgbImage, letters: &Letters, words: &Words, size: f32, color: [u8; 3]) {
+    let (to, pad) = (&words.at, size * 0.4);
+    edged(picture, to, size * 0.12, DARK, |x, y| rectangle(x, y, to, size * 0.25));
     // A bar in the color of what it belongs to.
     solid(picture, &Place::new(to.x, to.y + size * 0.25, size * 0.16, to.h - size * 0.5), color);
-    for (i, line) in lines.iter().enumerate() {
-        letters.write(picture, line, to.x + pad, to.y + pad * 0.7 + high * i as f32, size, WHITE);
+    for (i, line) in words.lines.iter().enumerate() {
+        letters.write(picture, line, to.x + pad, to.y + pad * 0.7 + size * 1.25 * i as f32, size, WHITE);
     }
-    to
 }
 
 /// Words on a dark strip of this size, in one line or two and as large as
@@ -514,6 +684,15 @@ impl Letters {
         line.chars().map(|c| self.step(c, size)).sum()
     }
 
+    /// The lines of a label, and how wide and high it is.
+    fn block(&self, text: &str, size: f32, canvas: &Place) -> (Vec<String>, f32, f32) {
+        let pad = size * 0.4;
+        let lines = self.lines(text, size, (canvas.w * 0.42).max(size * 10.0).min(canvas.w - 2.0 * pad));
+        let wide = lines.iter().map(|l| self.width(l, size)).fold(0.0, f32::max);
+        let high = size * 1.25 * lines.len() as f32;
+        (lines, wide + 2.0 * pad, high + 1.4 * pad)
+    }
+
     /// Broken between words, or where one is too long, between letters.
     fn lines(&self, text: &str, size: f32, most: f32) -> Vec<String> {
         let mut out = Vec::new();
@@ -612,7 +791,7 @@ mod tests {
     use super::*;
 
     fn mark(kind: Kind, at: [f32; 4], text: &str) -> Mark {
-        Mark { kind, at: Place::new(at[0], at[1], at[2], at[3]), text: text.into(), color: None, times: None }
+        Mark { kind, at: Place::new(at[0], at[1], at[2], at[3]), text: text.into(), color: None, times: None, snug: false }
     }
 
     /// Stripes, so that every pixel that stays can be told from one that is covered.
@@ -704,6 +883,38 @@ mod tests {
             assert!(lies[0].within(&m.at).area() < 1.0 && lies[2].within(&m.at).area() < 1.0, "{lies:?}");
         }
         assert!(lit(&p, &lies[0]) > 150);
+    }
+
+    // A form: what is written goes beside it, where nothing stands, and an
+    // arrow comes from there. On dark ground it is the same.
+    #[test]
+    fn words_and_arrows_come_where_the_picture_is_empty() {
+        for light in [true, false] {
+            let mut p = ground(1_000, 600, light);
+            let ink = if light { [90; 3] } else { [150; 3] };
+            // Rows close to each other on the left, and text below.
+            for y in (20..260).step_by(40) {
+                outline(&mut p, &Place::new(150.0, y as f32, 300.0, 32.0), 1.0, ink);
+            }
+            for x in (150..450).step_by(6) {
+                solid(&mut p, &Place::new(x as f32, 270.0, 3.0, 120.0), ink);
+            }
+            let before = p.clone();
+            let marks = [mark(Kind::Label, [150.0, 100.0, 300.0, 32.0], "Here"), mark(Kind::Arrow, [150.0, 220.0, 300.0, 32.0], "")];
+            let plan = Plan::new(&p, &Ink::of(&p), &Place::new(0.0, 0.0, 1_000.0, 600.0), &marks, 1.5).unwrap();
+            let lies = plan.lies();
+            assert_eq!(Ink::of(&before).share(&lies[0]), 0.0, "{light} {lies:?}");
+            assert!(lies[0].away(&marks[0].at) < 40.0, "{light} {lies:?}");
+            assert!(plan.clear);
+            let How::Arrow { tail, .. } = plan.laid[1].how else { panic!() };
+            assert!(!(150.0..450.0).contains(&tail.0), "{light} {tail:?}");
+            // One alone is drawn where it would be with the others.
+            let mut one = before.clone();
+            plan.paint(&mut one, |i| i == 0);
+            plan.paint(&mut p, |_| true);
+            let (x, y) = lies[0].middle();
+            assert!(one != before && one != p && one.get_pixel(x as u32, y as u32) == p.get_pixel(x as u32, y as u32));
+        }
     }
 
     #[test]

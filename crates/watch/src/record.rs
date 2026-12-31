@@ -14,7 +14,8 @@ use crate::stream::{ffmpeg, last_words, not_started, Look, Views};
 use crate::source::Source;
 use image::{imageops, Rgb, RgbImage};
 pub use meccha_pixels::mark::{Mark, Place};
-use meccha_pixels::mark::{draw, strip};
+use meccha_pixels::ink::Ink;
+use meccha_pixels::mark::{strip, Plan};
 use std::collections::VecDeque;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -61,6 +62,9 @@ const READS_MARKS: f64 = 1.2;
 /// A picture is shown so many times as large, and no more: it has no more
 /// points than it has.
 const CLOSEST: f32 = 3.0;
+/// And so many points across are always shown: what is around a place tells
+/// where it is.
+const ACROSS: f32 = 440.0;
 /// Pictures that wait to be written. The hands may be quicker for a moment.
 const WAITING: usize = 6;
 /// Around a picture that has another shape than the first.
@@ -93,8 +97,10 @@ pub struct Step {
     pub sound: Option<(u32, Vec<f32>)>,
     /// Seconds it is to be seen at least.
     pub least: f64,
-    /// Shown close until the next chapter.
+    /// Shown close until the next chapter, with what names it.
     pub close: Option<Place>,
+    /// That is the place of a whole control: only what is seen of it is meant.
+    pub snug: bool,
     /// Drawn on the picture until the next chapter.
     pub marks: Vec<Mark>,
     /// The size of the picture the places are said in; without it they are
@@ -363,7 +369,7 @@ fn makes(seen: &Receiver<Result<Seen, String>>, mut clock: Instant, mut film: Ma
             let went = match waiting.pop_front() {
                 Some((_, Order::Chapter { step, tell })) => {
                     let begun = match film.fits(&step) {
-                        Ok(()) => film.chapter(step),
+                        Ok(shows) => film.chapter(step, shows),
                         // Only this one does not begin.
                         Err(why) => {
                             let _ = tell.send(Err(why));
@@ -402,7 +408,7 @@ struct Making {
     /// The size it came in.
     came: (u32, u32),
     view: Close,
-    marks: Vec<Mark>,
+    marks: Option<Laid>,
     /// The picture as it is written, until something in it is another.
     ready: Option<RgbImage>,
     pointer: Option<Pointer>,
@@ -441,7 +447,7 @@ impl Making {
         let writer = Writer::start(&part(path, "mkv"), how, whole, rate)?;
         let image = shaped(first, size);
         Ok(Making {
-            path: path.to_path_buf(), size, strip, rate, how, writer, still, came: first.dimensions(), view: Close::all(size), marks: Vec::new(), ready: None, pointer: None, before: None, lit: None,
+            path: path.to_path_buf(), size, strip, rate, how, writer, still, came: first.dimensions(), view: Close::all(size), marks: None, ready: None, pointer: None, before: None, lit: None,
             mark: image.clone(), image, still_for: 0.0, written: 0, credit: 0.0, chapters: Vec::new(), spoken: Vec::new(),
             speaks_until: 0.0, acts_from: 0.0, left_out: 0.0, held: 0.0, unseen: Vec::new(), outside: Vec::new(), seen_for: 0.0, pictures: 1,
         })
@@ -488,13 +494,12 @@ impl Making {
     fn drawn(&self, at: f64, moves: bool, light: f32) -> RgbImage {
         let view = self.view.at(at);
         let mut out = if view == all(self.size) { self.image.clone() } else { larger(&self.image, &view, moves) };
+        let marks = self.marks.as_ref().filter(|_| !moves).map(|laid| (laid, laid.still(&out)));
         if let Some(lit) = self.lit.as_ref().filter(|_| light > 0.0) {
             lights(&mut out, &on(&lit.at, &view, self.size), light);
         }
-        if !moves {
-            let marks: Vec<Mark> = self.marks.iter().map(|m| Mark { at: on(&m.at, &view, self.size), ..m.clone() }).filter(|m| shown(&m.at, self.size)).collect();
-            // Whether they can be drawn was known when the chapter began.
-            let _ = draw(&mut out, &marks);
+        if let Some((laid, still)) = marks {
+            laid.plan.paint(&mut out, |n| still[n]);
         }
         out
     }
@@ -580,11 +585,12 @@ impl Making {
             self.still_for = 0.0;
         }
         let at = self.at();
-        match &self.before {
+        match (&self.before, &self.pointer) {
             // What comes of it may come in parts, letter by letter.
-            Some((before, since)) if at - since < RESULT => {
-                if let Some(place) = differs(before, &self.image) {
-                    let since = self.lit.as_ref().map_or(at, |lit| lit.since);
+            (Some((before, since)), Some(pointer)) if at - since < RESULT => {
+                if let Some(place) = came_of(before, &self.image, pointer.to) {
+                    // Something else than until now: it has its own time.
+                    let since = self.lit.as_ref().filter(|lit| shares(&lit.at, &place)).map_or(at, |lit| lit.since);
                     self.lit = Some(Lit { at: place, since });
                     self.ready = None;
                 }
@@ -611,10 +617,11 @@ impl Making {
         Place::new(from.0, from.1, to.0 - from.0, to.1 - from.1)
     }
 
-    /// Whether all that is asked for can be shown. Nothing has begun yet.
-    fn fits(&self, step: &Step) -> Result<(), String> {
+    /// How all that is asked for is shown, or why it cannot be. Nothing has
+    /// begun yet.
+    fn fits(&self, step: &Step) -> Result<Shows, String> {
         if step.close.is_none() && step.marks.is_empty() {
-            return Ok(());
+            return Ok(Shows { view: all(self.size), marks: None });
         }
         if let Some((w, h)) = step.seen {
             let (is, was) = (self.came.0 as f32 / self.came.1.max(1) as f32, w as f32 / h.max(1) as f32);
@@ -622,15 +629,39 @@ impl Making {
                 return Err(format!("The picture the places are from ({w}x{h}) shows another part, or it has another shape now ({}x{}): look at the whole of what is filmed once more, and say them from that.", self.came.0, self.came.1));
             }
         }
-        let place = step.close.iter().map(|at| self.put(at, step.seen)).find(|at| !shown(at, self.size));
-        if let Some(at) = place {
+        let ink = Ink::of(&self.image);
+        let marks: Vec<Mark> = step.marks.iter().map(|m| Mark { at: self.put(&m.at, step.seen), ..m.clone() }).collect();
+        let close = step.close.as_ref().map(|at| self.put(at, step.seen));
+        if let Some(at) = close.iter().chain(marks.iter().map(|m| &m.at)).find(|at| !shown(at, self.size)) {
             return Err(format!("[{:.0},{:.0},{:.0},{:.0}] is not in the picture ({}x{}).", at.x, at.y, at.w, at.h, self.size.0, self.size.1));
         }
-        let marks: Vec<Mark> = step.marks.iter().map(|m| Mark { at: self.put(&m.at, step.seen), ..m.clone() }).collect();
-        draw(&mut self.image.clone(), &marks).map(drop).map_err(|why| format!("{why}."))
+        let views = close.map_or(vec![all(self.size)], |at| {
+            let at = if step.snug { ink.snug(&at) } else { at };
+            views(&ink.name_of(&at).map_or(at, |name| at.and(&name)), self.size)
+        });
+        if marks.is_empty() {
+            return Ok(Shows { view: views[0], marks: None });
+        }
+        // As close as it can be with room for what is written.
+        let mut best: Option<(Place, Plan)> = None;
+        for view in views {
+            let there: Vec<Mark> = marks.iter().filter(|m| m.at.within(&view).w > 0.0 && m.at.within(&view).h > 0.0).cloned().collect();
+            let times = self.size.0 as f32 / view.w;
+            let plan = Plan::new(&self.image, &ink, &view, &there, (times * 0.85).clamp(1.0, 2.0)).map_err(|why| format!("{why}."))?;
+            let clear = plan.clear;
+            if clear || best.as_ref().is_none_or(|(_, last)| plan.cost < last.cost) {
+                best = Some((view, plan));
+            }
+            if clear {
+                break;
+            }
+        }
+        let Some((view, plan)) = best else { return Err("The marks have no place in the picture.".into()) };
+        let bare = if view == all(self.size) { self.image.clone() } else { larger(&self.image, &view, false) };
+        Ok(Shows { view, marks: Some(Laid::new(plan, bare)) })
     }
 
-    fn chapter(&mut self, step: Step) -> Result<Begun, String> {
+    fn chapter(&mut self, step: Step, shows: Shows) -> Result<Begun, String> {
         self.holds_until(self.speaks_until)?;
         let at = self.at();
         // What is said right after the beginning is for the beginning.
@@ -657,14 +688,14 @@ impl Making {
             self.speaks_until = self.speaks_until.max(self.acts_from + BREATH);
             self.spoken.push(((at * f64::from(SOUND)).round() as u64, samples));
         }
-        let to = step.close.as_ref().map_or(all(self.size), |place| around(&self.put(place, step.seen), self.size));
+        let to = shows.view;
         let from = self.view.at(at);
         // The first picture of a film is close already.
         let goes = from != to && at > 0.0;
         self.view = Close { from, to, since: at, until: if goes { at + CLOSER } else { at } };
-        self.marks = step.marks.iter().map(|m| Mark { at: self.put(&m.at, step.seen), ..m.clone() }).collect();
-        if goes || !self.marks.is_empty() {
-            self.acts_from = self.acts_from.max(self.view.until + if self.marks.is_empty() { LOOKS } else { READS_MARKS });
+        self.marks = shows.marks;
+        if goes || self.marks.is_some() {
+            self.acts_from = self.acts_from.max(self.view.until + if self.marks.is_some() { READS_MARKS } else { LOOKS });
             self.speaks_until = self.speaks_until.max(self.acts_from);
         }
         (self.still_for, self.ready) = (0.0, None);
@@ -754,14 +785,68 @@ fn shown(at: &Place, size: (u32, u32)) -> bool {
     part.w > 0.0 && part.h > 0.0
 }
 
-/// What is shown of the picture so that this place is close: all of it with a
-/// little around, in the shape of the film.
-fn around(at: &Place, size: (u32, u32)) -> Place {
+/// The parts of the picture that show this place close, in the shape of the
+/// film: the closest first, with the place in the middle, then with more room
+/// on one side of it, then less close.
+fn views(at: &Place, size: (u32, u32)) -> Vec<Place> {
     let whole = all(size);
     let at = at.within(&whole);
-    let part = (at.w / whole.w * 1.2).max(at.h / whole.h * 1.2).clamp(1.0 / CLOSEST, 1.0);
-    let (w, h, (x, y)) = (whole.w * part, whole.h * part, at.middle());
-    Place::new((x - w / 2.0).clamp(0.0, whole.w - w), (y - h / 2.0).clamp(0.0, whole.h - h), w, h)
+    let least = (at.w / whole.w * 1.15).max(at.h / whole.h * 1.15).max(1.0 / CLOSEST).max(ACROSS / whole.w).min(1.0);
+    let mut out: Vec<Place> = Vec::new();
+    for less in [1.0, 1.12, 1.25, 1.4, 1.6, 1.8] {
+        let part = (least * less).min(1.0);
+        let (w, h, (x, y)) = (whole.w * part, whole.h * part, at.middle());
+        let (x, y) = (x - w / 2.0, y - h / 2.0);
+        // A little stays around it on the narrow side, too.
+        let (mx, my) = (((w - at.w) / 2.0).min(w * 0.04), ((h - at.h) / 2.0).min(h * 0.04));
+        for (x, y) in [(x, y), (at.x - mx, y), (at.x + at.w + mx - w, y), (x, at.y - my), (x, at.y + at.h + my - h)] {
+            let view = Place::new(x.clamp(0.0, whole.w - w), y.clamp(0.0, whole.h - h), w, h);
+            if !out.contains(&view) {
+                out.push(view);
+            }
+        }
+    }
+    out
+}
+
+/// How a chapter is shown.
+struct Shows {
+    view: Place,
+    marks: Option<Laid>,
+}
+
+/// The marks of a chapter where they lie.
+struct Laid {
+    plan: Plan,
+    /// What was there when they were put there.
+    bare: RgbImage,
+    /// The points each one is drawn on.
+    over: Vec<Vec<u32>>,
+}
+
+impl Laid {
+    fn new(plan: Plan, bare: RgbImage) -> Laid {
+        let over = (0..plan.lies().len()).map(|n| {
+            let mut with = bare.clone();
+            plan.paint(&mut with, |m| m == n);
+            bare.as_raw().chunks_exact(3).zip(with.as_raw().chunks_exact(3)).enumerate().filter(|(_, (a, b))| a != b).map(|(at, _)| at as u32).collect()
+        }).collect();
+        Laid { plan, bare, over }
+    }
+
+    /// Which of them are still to be seen: one that lies over something new
+    /// would hide it.
+    fn still(&self, now: &RgbImage) -> Vec<bool> {
+        let (bare, now) = (self.bare.as_raw(), now.as_raw());
+        self.over.iter().map(|over| {
+            let new = over.iter().filter(|at| {
+                let at = **at as usize * 3;
+                other(&bare[at..at + 3], &now[at..at + 3])
+            }).count();
+            // A caret that blinks is nothing new.
+            new <= (over.len() / 100).max(40)
+        }).collect()
+    }
 }
 
 /// Where a place of the picture is while only `view` of it is shown.
@@ -857,21 +942,85 @@ fn lights(image: &mut RgbImage, at: &Place, share: f32) {
     }
 }
 
-/// Around all that is another between two pictures, if that is one small
-/// thing: of a whole new page there is nothing to point out.
-fn differs(before: &RgbImage, now: &RgbImage) -> Option<Place> {
-    let (w, h) = now.dimensions();
-    let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
-    let wide = w as usize * 3;
-    for (y, (a, b)) in before.as_raw().chunks_exact(wide).zip(now.as_raw().chunks_exact(wide)).enumerate().filter(|(_, (a, b))| a != b) {
-        for (x, (a, b)) in a.chunks_exact(3).zip(b.chunks_exact(3)).enumerate() {
-            if a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > 24) {
-                (left, right, top, bottom) = (left.min(x as u32), right.max(x as u32 + 1), top.min(y as u32), bottom.max(y as u32 + 1));
-            }
+/// Whether a point is plainly another one.
+fn other(a: &[u8], b: &[u8]) -> bool {
+    a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > 24)
+}
+
+fn shares(a: &Place, b: &Place) -> bool {
+    let both = a.within(b);
+    both.w > 0.0 && both.h > 0.0
+}
+
+/// Something that is another in one picture than in the one before.
+#[derive(Debug, PartialEq)]
+struct Part {
+    at: Place,
+    /// Only a line around something: it is chosen now, or no longer.
+    frame: bool,
+}
+
+/// All that is another between two pictures, each thing by itself: what is
+/// close together is one. A caret alone is nothing.
+fn parts(before: &RgbImage, now: &RgbImage) -> Vec<Part> {
+    /// Points along a side of the squares that are looked at.
+    const SIDE: usize = 8;
+    let (w, h) = (now.width() as usize, now.height() as usize);
+    let (across, down) = (w.div_ceil(SIDE), h.div_ceil(SIDE));
+    // In each square: left, top, right, bottom of what is another.
+    let mut squares: Vec<Option<[usize; 4]>> = vec![None; across * down];
+    for (y, (a, b)) in before.as_raw().chunks_exact(w * 3).zip(now.as_raw().chunks_exact(w * 3)).enumerate().filter(|(_, (a, b))| a != b) {
+        for (x, _) in a.chunks_exact(3).zip(b.chunks_exact(3)).enumerate().filter(|(_, (a, b))| other(a, b)) {
+            let is = squares[y / SIDE * across + x / SIDE].get_or_insert([x, y, x + 1, y + 1]);
+            *is = [is[0].min(x), is[1].min(y), is[2].max(x + 1), is[3].max(y + 1)];
         }
     }
-    let place = (right > left).then(|| Place::new(left as f32, top as f32, (right - left) as f32, (bottom - top) as f32))?;
-    (place.w * place.h <= w as f32 * h as f32 / 6.0).then(|| place.grown(3.0))
+    let caret = (h / 250).max(3);
+    let mut out = Vec::new();
+    for first in 0..squares.len() {
+        let Some(mut all) = squares[first].take() else { continue };
+        let (mut next, mut had) = (vec![first], vec![all]);
+        while let Some(at) = next.pop() {
+            let (x, y) = (at % across, at / across);
+            for y in y.saturating_sub(1)..(y + 2).min(down) {
+                // Between words is more room than between lines.
+                for x in x.saturating_sub(2)..(x + 3).min(across) {
+                    if let Some(one) = squares[y * across + x].take() {
+                        all = [all[0].min(one[0]), all[1].min(one[1]), all[2].max(one[2]), all[3].max(one[3])];
+                        next.push(y * across + x);
+                        had.push(one);
+                    }
+                }
+            }
+        }
+        let (wide, high) = (all[2] - all[0], all[3] - all[1]);
+        if wide <= caret && high > 2 * wide {
+            continue;
+        }
+        let edge = (high / 5).max(4);
+        let inside = |[left, top, right, bottom]: &[usize; 4]| *left < all[2].saturating_sub(edge) && *right > all[0] + edge && *top < all[3].saturating_sub(edge) && *bottom > all[1] + edge;
+        let frame = high > 2 * edge && wide > 2 * edge && !had.iter().any(inside);
+        out.push(Part { at: Place::new(all[0] as f32, all[1] as f32, wide as f32, high as f32), frame });
+    }
+    out
+}
+
+/// What came of an action at this place: of all that is another now the one
+/// nearest to it, first of all in the same line. Of a whole new page there is
+/// nothing to point out.
+fn came_of(before: &RgbImage, now: &RgbImage, (x, y): (f32, f32)) -> Option<Place> {
+    const PAGE: usize = 12;
+    let all = parts(before, now);
+    let area: f32 = all.iter().filter(|p| !p.frame).map(|p| p.at.w * p.at.h).sum();
+    if all.len() > PAGE || area > now.width() as f32 * now.height() as f32 / 6.0 {
+        return None;
+    }
+    let far = |p: &&Part| {
+        let (dx, dy) = ((p.at.x - x).max(x - p.at.x - p.at.w).max(0.0), (p.at.y - y).max(y - p.at.y - p.at.h).max(0.0));
+        (dx / 4.0).hypot(dy)
+    };
+    let nearest = |frames: bool| all.iter().filter(|p| p.frame == frames).min_by(|a, b| far(a).total_cmp(&far(b)));
+    nearest(false).or_else(|| nearest(true)).map(|p| p.at.grown(3.0))
 }
 
 struct Pointer {
@@ -1420,24 +1569,24 @@ mod tests {
         assert_eq!(film.size(), (640, 408), "with the strip under it");
         // Said in a picture of half the size.
         let place = Place::new(50.0, 20.0, 40.0, 40.0);
-        let ring = |at: Place, text: &str| Mark { kind: meccha_pixels::mark::Kind::Box, at, text: text.into(), color: None, times: None };
+        let ring = |at: Place, text: &str| Mark { kind: meccha_pixels::mark::Kind::Box, at, text: text.into(), color: None, times: None, snug: false };
         let close = Step { least: 3.0, close: Some(place), marks: vec![ring(place, "")], seen: Some((320, 180)), ..step("Close") };
         // What cannot be shown does not begin, and the film goes on.
         for (seen, at, why) in [((180, 320), place, "another part"), ((320, 180), Place::new(400.0, 20.0, 40.0, 40.0), "not in the picture")] {
             assert!(film.chapter(Step { seen: Some(seen), close: Some(at), ..close.clone() }).is_err_and(|e| e.contains(why)));
         }
         let begun = film.chapter(close).unwrap();
-        assert!((begun.times - CLOSEST).abs() < 0.01, "{}", begun.times);
+        assert!((begun.times - 640.0 / ACROSS).abs() < 0.01, "{}", begun.times);
         film.pointer(600, 300, true);
         let back = film.chapter(Step { least: 2.0, ..step("Back") }).unwrap();
         assert_eq!(back.times, 1.0);
         let done = film.end().unwrap();
         println!("{begun:?} {back:?} {done:?}");
-        // 220, 180 is in the square only while it is close, and 194, 180 on
+        // 220, 140 is in the square only while it is close, and 141, 140 on
         // the line around it.
         let (near_it, away) = (begun.at + 2.0, back.at + 1.5);
-        assert!(near(color(&path, near_it, 220, 180), [30, 30, 200]) && near(color(&path, away, 220, 180), [240; 3]));
-        let row: Vec<[u8; 3]> = (180..200).map(|x| color(&path, near_it, x, 180)).collect();
+        assert!(near(color(&path, near_it, 220, 140), [30, 30, 200]) && near(color(&path, away, 220, 140), [240; 3]));
+        let row: Vec<[u8; 3]> = (130..150).map(|x| color(&path, near_it, x, 140)).collect();
         assert!(row.iter().any(|c| c[0] > c[1].saturating_add(50) && c[0] > c[2].saturating_add(30)), "{row:?}");
         assert_eq!(done.outside.len(), 1, "what was pressed was not to be seen");
         assert_eq!(done.chapters.len(), 2);
@@ -1455,9 +1604,13 @@ mod tests {
         Pointer { ring: Some(((2.0, 2.0), 1.0)), ..Pointer::there((195.0, 95.0)) }.draw(&mut image, 0.0, &all((200, 100)));
         assert!(image.pixels().any(|p| p.0 == [20, 20, 20]) && image.pixels().any(|p| p.0 == [235, 90, 30]));
         // Close, and never beyond the edge.
-        let view = around(&Place::new(560.0, 10.0, 80.0, 40.0), (640, 360));
-        assert!(view.x + view.w <= 640.0 && view.y == 0.0 && (view.w * CLOSEST - 640.0).abs() < 0.1, "{view:?}");
-        assert_eq!(around(&Place::new(0.0, 100.0, 640.0, 20.0), (640, 360)), all((640, 360)));
+        let place = Place::new(1_840.0, 10.0, 80.0, 40.0);
+        let some = views(&place, (1920, 1080));
+        assert!(some[0].y == 0.0 && (some[0].w * CLOSEST - 1920.0).abs() < 0.1, "{some:?}");
+        for view in &some {
+            assert!(view.x + view.w <= 1920.1 && view.y + view.h <= 1080.1 && (place.within(view).w - place.w).abs() < 0.1 && (place.within(view).h - place.h).abs() < 0.1, "{view:?}");
+        }
+        assert_eq!(views(&Place::new(0.0, 100.0, 640.0, 20.0), (640, 360)), [all((640, 360))]);
     }
 
     #[test]
@@ -1472,16 +1625,112 @@ mod tests {
         assert!(larger(&image, &all((640, 360)), true) == image);
     }
 
+    /// A form as a program or a page draws it: fields with a word in them, on
+    /// light ground or dark.
+    struct Form(RgbImage, bool);
+
+    impl Form {
+        fn new(dark: bool) -> Form {
+            Form(RgbImage::from_pixel(760, 520, Rgb(if dark { [52; 3] } else { [246; 3] })), dark)
+        }
+
+        fn block(mut self, x: u32, y: u32, w: u32, h: u32) -> Form {
+            imageops::replace(&mut self.0, &RgbImage::from_pixel(w, h, Rgb(if self.1 { [225; 3] } else { [30; 3] })), i64::from(x), i64::from(y));
+            self
+        }
+
+        fn words(self, x: u32, y: u32, letters: u32) -> Form {
+            (0..letters).fold(self, |form, n| form.block(x + n * 7, y, 2, 10))
+        }
+
+        fn frame(self, x: u32, y: u32, w: u32, h: u32) -> Form {
+            self.block(x, y, w, 1).block(x, y + h - 1, w, 1).block(x, y, 1, h).block(x + w - 1, y, 1, h)
+        }
+
+        /// Three fields, each named to its left, and a button.
+        fn fields(dark: bool) -> Form {
+            [(24, 16), (66, 7), (108, 12)].into_iter().fold(Form::new(dark), |form, (y, letters)| form.words(14, y, letters).frame(146, y - 10, 304, 34)).frame(14, 212, 122, 34).words(30, 224, 12)
+        }
+    }
+
     #[test]
-    fn only_a_small_change_is_pointed_out() {
-        let empty = RgbImage::from_pixel(640, 360, Rgb([250; 3]));
-        let with = |x: u32, y: u32, w: u32, h: u32| {
-            let mut image = empty.clone();
-            imageops::replace(&mut image, &RgbImage::from_pixel(w, h, Rgb([20; 3])), i64::from(x), i64::from(y));
-            image
-        };
-        assert_eq!(differs(&empty, &with(100, 50, 40, 20)), Some(Place::new(97.0, 47.0, 46.0, 26.0)));
-        assert!(differs(&empty, &empty).is_none() && differs(&empty, &with(0, 0, 400, 300)).is_none());
+    fn what_changed_apart_stays_apart_and_only_what_belongs_to_the_act_lights_up() {
+        for dark in [false, true] {
+            let form = || Form::fields(dark);
+            let (before, box_at) = (form().block(155, 22, 1, 17).0, (298.0, 193.0));
+            // A caret goes in the first field while a box is ticked below: the
+            // pointer is in the middle of its row, far to the right of it.
+            let ticked = form().block(150, 185, 16, 16);
+            assert_eq!(came_of(&before, &ticked.0, box_at), Some(Place::new(147.0, 182.0, 22.0, 22.0)), "{dark}");
+            // The line around the field above, that is no longer chosen, is nearer.
+            let framed = form().block(150, 185, 16, 16).frame(142, 138, 312, 34);
+            assert_eq!(came_of(&before, &framed.0, box_at), Some(Place::new(147.0, 182.0, 22.0, 22.0)), "{dark}");
+            // A caret alone is nothing, and so is nothing.
+            assert_eq!((came_of(&before, &form().0, box_at), came_of(&before, &before, box_at)), (None, None));
+            // Of all that a button changes, what appears nearest to it.
+            let filled = form().words(155, 20, 3).words(155, 62, 10).0;
+            let saved = form().words(15, 256, 10).words(14, 290, 30).0;
+            let place = came_of(&filled, &saved, (75.0, 229.0)).unwrap();
+            assert!(place.y > 250.0 && place.y + place.h < 285.0 && place.w < 90.0, "{dark} {place:?}");
+            // A whole new page has nothing to point out.
+            let page = (0..30).fold(Form::new(dark), |form, n| form.words(20, 20 + n * 16, 60)).0;
+            let blocks = (0..5).flat_map(|x| (0..4).map(move |y| (x, y))).fold(Form::new(dark), |form, (x, y)| form.words(20 + x * 150, 20 + y * 120, 6)).0;
+            assert_eq!((came_of(&before, &page, box_at), came_of(&before, &blocks, box_at)), (None, None), "{dark}");
+        }
+    }
+
+    /// A film that has begun with this picture.
+    fn making(dir: &Path, first: &RgbImage) -> Making {
+        Making::new(&dir.join("form.mp4"), Encoder::find().unwrap(), first, Some(STILL), false).unwrap()
+    }
+
+    #[test]
+    fn a_field_is_shown_with_its_name_and_what_is_written_lies_free_beside_it() {
+        let Some(dir) = folder("form") else { return };
+        for dark in [false, true] {
+            let form = Form::fields(dark).0;
+            let film = making(&dir, &form);
+            let field = Place::new(146.0, 56.0, 304.0, 34.0);
+            let label = |kind, at, text: &str| Mark { kind, at, text: text.into(), color: None, times: None, snug: false };
+            let shows = film.fits(&Step { close: Some(field), marks: vec![label(meccha_pixels::mark::Kind::Label, field, "DD.MM.YYYY")], ..step("Arrival") });
+            film.throw_away();
+            let shows = match shows {
+                Err(why) if why.contains("font") => return println!("skipped: {why}"),
+                shows => shows.unwrap(),
+            };
+            let times = 760.0 / shows.view.w;
+            assert!(shows.view.x <= 14.0 && shows.view.x + shows.view.w >= 450.0 && (1.15..2.0).contains(&times), "{dark} {:?}", shows.view);
+            let laid = shows.marks.unwrap();
+            let lies = laid.plan.lies()[0];
+            println!("{dark}: {times:.2} times, {lies:?}");
+            assert!(laid.plan.clear, "{dark} {lies:?}");
+            // Nothing stands where it is written.
+            assert_eq!(Ink::of(&laid.bare).share(&lies), 0.0, "{dark} {lies:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_mark_goes_when_something_new_appears_under_it_and_the_others_stay() {
+        let Some(dir) = folder("goes") else { return };
+        for dark in [false, true] {
+            let film = making(&dir, &Form::fields(dark).0);
+            let mark = |kind, at| Mark { kind, at, text: String::new(), color: None, times: None, snug: false };
+            let (row, button) = (Place::new(146.0, 98.0, 304.0, 34.0), Place::new(14.0, 212.0, 122.0, 34.0));
+            let shows = film.fits(&Step { marks: vec![mark(meccha_pixels::mark::Kind::Arrow, button), mark(meccha_pixels::mark::Kind::Box, row)], ..step("Save") }).unwrap();
+            film.throw_away();
+            let laid = shows.marks.unwrap();
+            let arrow = laid.plan.lies()[0];
+            assert!(arrow.y + arrow.h / 2.0 < button.y, "what comes of it appears below: {arrow:?}");
+            // A caret where the arrow is, and words in the field inside the box.
+            let (x, y) = (arrow.x + arrow.w / 2.0, arrow.y + arrow.h / 2.0);
+            let typed = Form::fields(dark).words(155, 104, 5).block(x as u32, y as u32 - 8, 1, 17).0;
+            assert_eq!(laid.still(&typed), [true, true], "{dark}");
+            let under = Form::fields(dark).block(arrow.x as u32, arrow.y as u32, arrow.w as u32, arrow.h as u32).0;
+            assert_eq!(laid.still(&under), [false, true], "{dark}");
+            assert_eq!(laid.still(&Form::fields(dark).0), [true, true]);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

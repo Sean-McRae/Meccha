@@ -163,6 +163,12 @@ fn color(said: &str) -> Result<[u8; 3], String> {
     }
 }
 
+/// Whether a place is that of a control named by its words, and not measured
+/// in the picture.
+pub(super) fn by_name(at: &Value) -> bool {
+    numbers(at).is_none()
+}
+
 /// One place, in the pixels of the picture as it was seen.
 pub(super) fn place(at: &Value, shown: Option<&Shown>) -> Result<[f32; 4], String> {
     let place = match numbers(at) {
@@ -209,7 +215,8 @@ pub(super) fn marks(input: &Value, shown: Option<&Shown>, scale: (f32, f32)) -> 
         let Some((_, kind)) = KINDS.iter().find(|(n, _)| *n == known) else {
             return Err(bad(format!("do is one of {}", KINDS.iter().map(|k| k.0).collect::<Vec<_>>().join(", "))));
         };
-        let place = place(if m["at"].is_null() { m } else { &m["at"] }, shown).map_err(bad)?;
+        let said = if m["at"].is_null() { m } else { &m["at"] };
+        let place = place(said, shown).map_err(bad)?;
         let mut text = match &m["text"] {
             Value::String(s) => s.trim().to_string(),
             Value::Number(n) => n.to_string(),
@@ -227,7 +234,7 @@ pub(super) fn marks(input: &Value, shown: Option<&Shown>, scale: (f32, f32)) -> 
         }
         let color = m["color"].as_str().map(color).transpose().map_err(bad)?;
         let at = Place::new(place[0] * scale.0, place[1] * scale.1, place[2] * scale.0, place[3] * scale.1);
-        out.push(Mark { kind: *kind, at, text, color, times: m["times"].as_f64().map(|t| t as f32) });
+        out.push(Mark { kind: *kind, at, text, color, times: m["times"].as_f64().map(|t| t as f32), snug: by_name(said) });
     }
     Ok(out)
 }

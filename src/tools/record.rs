@@ -326,7 +326,7 @@ fn looks(input: &Value, session_dir: &Path, of: Of, name: &str) -> Result<Step, 
     if marks.iter().any(|m| m.kind == meccha_pixels::mark::Kind::Cover) {
         return Err(no("A mark covers nothing for good in a film: cover is a call of its own, once the film is there".into()));
     }
-    Ok(Step { close: close.map(|[x, y, w, h]| Place::new(x, y, w, h)), marks, seen: shown.map(|s| s.seen).filter(|s| s.0 > 0 && s.1 > 0), ..Step::default() })
+    Ok(Step { close: close.map(|[x, y, w, h]| Place::new(x, y, w, h)), marks, snug: mark::by_name(&input["close"]), seen: shown.map(|s| s.seen).filter(|s| s.0 > 0 && s.1 > 0), ..Step::default() })
 }
 
 /// The words of a chapter, and how long it is to be seen: a sentence alone
