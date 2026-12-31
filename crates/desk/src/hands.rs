@@ -1683,18 +1683,49 @@ impl Hands {
                     Can::Select => Act::Select,
                     _ => Act::Open(n.open != Some(true)),
                 };
+                let was = if act == Act::Select && n.selected == Some(false) {
+                    let all = self.desk.windows()?;
+                    self.window_picture(&place.window, &all).ok().map(|p| p.0)
+                } else {
+                    None
+                };
                 if self.desk.act(&line.node, &act)? {
                     if !n.rect.empty() {
                         let (x, y) = n.rect.center();
                         self.point(run, x, y);
                     }
-                    return Ok(what);
+                    let done = match &was {
+                        Some(was) => self.selected(run, &line.node, &place.window, was)?,
+                        None => true,
+                    };
+                    if done {
+                        return Ok(what);
+                    }
                 }
             }
         }
         let (x, y) = self.reach(run, &mut place)?;
         self.click_at(run, x, y, button, times, &with)?;
         Ok(what)
+    }
+
+    /// Whether being told to select it did something: it is selected, it is
+    /// gone, or the window looks different. Some say yes and do nothing.
+    fn selected(&mut self, run: &mut Run, id: &str, w: &Window, was: &Picture) -> Result<bool> {
+        let end = Instant::now() + Duration::from_millis(300);
+        loop {
+            if self.desk.node(id)?.is_none_or(|n| n.selected != Some(false)) {
+                return Ok(true);
+            }
+            let all = self.desk.windows()?;
+            if self.window_picture(w, &all).map_or(true, |p| p.0.differs(was)) {
+                return Ok(true);
+            }
+            if Instant::now() >= end {
+                return Ok(false);
+            }
+            self.pause(run, 20)?;
+        }
     }
 
     fn brief(&self, line: &Line) -> String {
@@ -1864,7 +1895,7 @@ impl Hands {
         if !over && !self.filled(run, &text, clear)? {
             self.aimed(run)?;
             if clear {
-                let field = if run.shared { self.desk.focus()?.node.map(|n| n.id) } else { run.field.clone() };
+                let field = if run.shared { self.held(run)? } else { run.field.clone() };
                 self.emptied(run, field.as_deref())?;
             }
             if yes(step, "paste") && run.shared {
@@ -1979,6 +2010,19 @@ impl Hands {
             self.pause(run, 30)?;
         }
         Ok(false)
+    }
+
+    /// The control that has the real keyboard. Some programs say so a moment
+    /// after a click only.
+    fn held(&mut self, run: &mut Run) -> Result<Option<String>> {
+        let end = Instant::now() + Duration::from_millis(400);
+        loop {
+            let node = self.keyboard()?.node.map(|n| n.id);
+            if node.is_some() || Instant::now() >= end {
+                return Ok(node);
+            }
+            self.pause(run, 30)?;
+        }
     }
 
     /// Take everything out of the field: by itself, or with the keyboard. Not
@@ -2152,6 +2196,8 @@ impl Hands {
     fn choose(&mut self, run: &mut Run, place: &mut Place, text: &str) -> Result<()> {
         let session = run.ask.session.clone();
         let line = place.line.clone().unwrap_or_default();
+        let shows = |hands: &mut Self| -> Result<String> { Ok(hands.desk.node(&line.node)?.and_then(|n| n.value).map(|v| squash(&v.replace('\u{fffc}', ""))).unwrap_or_default()) };
+        let had = shows(self)?;
         self.front(run, &place.window)?;
         if !run.shared && self.desk.grabs(&line.node)? {
             self.lull(run, &format!("{} takes the keyboard for a moment to be chosen from", self.brief(&line)))?;
@@ -2183,7 +2229,7 @@ impl Hands {
                     done = self.desk.act(&hit.node, &Act::Press)?;
                 }
                 if !done {
-                    let mut at = Place { window: place.window.clone(), line: Some(hit), point: None };
+                    let mut at = Place { window: place.window.clone(), line: Some(hit.clone()), point: None };
                     let (x, y) = self.reach(run, &mut at)?;
                     self.click_at(run, x, y, Button::Left, 1, &[])?;
                 }
@@ -2191,7 +2237,27 @@ impl Hands {
                 // Some lists stay open until they are told.
                 for close in 0..3 {
                     if self.desk.node(&line.node)?.is_none_or(|n| n.open != Some(true)) {
-                        return Ok(());
+                        // Some say yes to a choice and keep what they had: they
+                        // take its name from the keyboard.
+                        let end = Instant::now() + Duration::from_millis(250);
+                        let mut now = shows(self)?;
+                        while !had.is_empty() && now == had && squash(&hit.name) != had && Instant::now() < end {
+                            self.pause(run, 30)?;
+                            now = shows(self)?;
+                        }
+                        if had.is_empty() || now != had || squash(&hit.name) == had {
+                            return Ok(());
+                        }
+                        run.field = Some(line.node.clone());
+                        self.desk.act(&line.node, &Act::Open(true))?;
+                        self.pause(run, 80)?;
+                        self.send(run, &[Step::Text { text: hit.name.clone() }])?;
+                        self.press(run, &["enter".into()], 5)?;
+                        self.pause(run, 100)?;
+                        if shows(self)? != had {
+                            return Ok(());
+                        }
+                        return Err(if run.shared { format!("{} keeps \"{had}\": nothing was chosen", self.brief(&line)) } else { SHARED.into() });
                     }
                     if close == 1 && !self.desk.act(&line.node, &Act::Open(false))? {
                         self.press(run, &["enter".into()], 5)?;

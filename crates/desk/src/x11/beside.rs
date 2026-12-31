@@ -42,7 +42,7 @@ pub(super) struct Second {
     /// Where it was shown last.
     shown: Option<(i32, i32)>,
     /// Where it last clicked, and in which window.
-    clicked: Option<(u32, i32, i32)>,
+    pub(super) clicked: Option<(u32, i32, i32)>,
     /// Who takes this pointer for the person's now, by a window of theirs and
     /// with what they had before, and since when.
     guests: Vec<(u32, u16)>,
