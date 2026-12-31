@@ -154,9 +154,10 @@ fn similar(a: &str, b: &str) -> f64 {
 
 /// The recall line for a failure with this signature, if the log holds an
 /// earlier one that was resolved.
-pub fn recall_line(root: &Path, sig: &Signature, threshold: f64) -> Option<String> {
+pub fn recall_line(root: &Path, sig: &Signature, threshold: f64, of_brain: Vec<registers::DeadEnd>) -> Option<String> {
     let index = index(root);
-    let dead_ends = registers::dead_ends(root);
+    let mut dead_ends = registers::dead_ends(root);
+    dead_ends.extend(of_brain);
     let matches: Vec<&Failure> = index.failures.iter().filter(|f| f.hash == sig.hash || similar(&f.text, &sig.text) >= threshold).collect();
     // The most recent resolved match.
     for failure in matches.iter().rev() {
@@ -200,7 +201,7 @@ pub fn error_recall(ctx: &ToolContext, name: &str, input: &Value, outcome: &Tool
     }
     let sig = signature(&outcome.output)?;
     let threshold = ctx.runtime.loaded.settings.memory.limits().recall_similarity;
-    let line = recall_line(&super::project_root(&ctx.cwd), &sig, threshold)?;
+    let line = recall_line(&super::project_root(&ctx.cwd), &sig, threshold, crate::brain::tool::dead_ends(ctx))?;
     ctx.state.memory.deliver_once(&ctx.session_id, &format!("sig:{}", sig.hash)).then_some(line)
 }
 
@@ -262,7 +263,7 @@ mod tests {
         let id = episodes::append_at(&root, "s1", &mem, event).unwrap();
         registers::dead_end(&root, "static linking", "libfoo has no static build", &[format!("ep:{id}")], "main", crate::memory::Trust::Trusted).unwrap();
         let near = Signature { hash: "other".into(), text: sig.text.clone() };
-        let line = recall_line(&root, &near, 0.8).unwrap();
+        let line = recall_line(&root, &near, 0.8, Vec::new()).unwrap();
         assert!(line.contains(&format!("ep:{id} failed the same way")) && line.contains("dead end d1 cites it: tried static linking"), "{line}");
     }
 }

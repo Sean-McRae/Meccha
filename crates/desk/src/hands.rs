@@ -3958,8 +3958,12 @@ impl Hands {
         }
         reply.beside = run.beside;
         // What its own acts still change in there is no news of others.
+        let acted = self.did.is_some_and(|d| d >= self.began);
         let s = self.session(&ask.session);
         s.told.done = s.window.map(|w| (w, Instant::now()));
+        if acted {
+            s.told.acted = Some(Instant::now());
+        }
         self.last = Some(Instant::now());
         reply
     }
@@ -5687,8 +5691,32 @@ mod tests {
         let before = clicks();
         fake.0.borrow_mut().new = Some(Rect::new(480, 380, 60, 40));
         let r = call(&mut h, json!({"action": "play", "look": 0.2}));
-        assert!(before > 0 && r.text.contains("its click at 500, 400 was not made: what lies there came up only now") && r.text.contains("Before each click it looks once more"), "{}", r.text);
+        assert!(before > 0 && r.text.contains("its click at 500, 400 was not made: what lies there came up only now") && r.text.contains("Before each click or key it looks once more"), "{}", r.text);
         assert_eq!(clicks(), before);
+    }
+
+    /// A field or a button that takes the keyboard while an order runs gets
+    /// none of its keys.
+    #[test]
+    fn what_takes_the_keyboard_in_the_middle_of_an_order_gets_no_key() {
+        for (key, role, name, says) in [("a", "text box", "Chat", "text box \"Chat\""), ("a", "password box", "Password", "password box \"Password\""), ("space", "button", "Buy now", "button \"Buy now\"")] {
+            let (mut h, fake) = desk();
+            fake.0.borrow_mut().takes = Some(Sent::Yes);
+            fake.0.borrow_mut().game = Some((400, 300));
+            let node = |id: &str, role: &str, name: &str| Node { id: id.into(), depth: 1, role: role.into(), name: name.into(), rect: Rect::new(480, 380, 60, 40), focused: true, ..Node::default() };
+            fake.0.borrow_mut().nodes.iter_mut().for_each(|n| n.focused = false);
+            fake.0.borrow_mut().nodes.push(node("game", "group", ""));
+            call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+            let r = call(&mut h, order(json!({"keys": key, "code": format!("press('{key}')"), "look": 0.05})));
+            assert!(!r.error && r.text.contains(" runs, "), "{}", r.text);
+            let presses = || fake.0.borrow().handed.iter().filter(|s| matches!(s, Step::Press { .. })).count();
+            let before = presses();
+            fake.0.borrow_mut().nodes.iter_mut().for_each(|n| n.focused = false);
+            fake.0.borrow_mut().nodes.push(node("new", role, name));
+            let r = call(&mut h, json!({"action": "play", "look": 1}));
+            assert!(before > 0 && r.text.contains("the keys would go to") && r.text.contains(says), "{}", r.text);
+            assert_eq!(presses(), before, "{role}");
+        }
     }
 
     #[test]

@@ -250,7 +250,7 @@ fn ensure_specialists(ctx: &ToolContext, me: &Binding, to: &[String]) {
             if me.store.identity(candidate).is_some() {
                 break;
             }
-            if let Some(def) = ctx.runtime.agents.get(candidate) {
+            if let Some(def) = ctx.runtime.kinds().get(candidate) {
                 let mut ident = Identity::agent(candidate, &def.description, &me.name);
                 ident.specialist = def.name.clone();
                 ident.roles = if def.role.is_empty() { Vec::new() } else { vec![def.role.clone()] };

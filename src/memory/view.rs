@@ -93,7 +93,8 @@ pub fn render(root: &Path, scope: Scope, limits: &Limits, now: DateTime<Utc>) ->
     // folder does not speak for them.
     let told = told_lines(root);
     if !told.is_empty() {
-        out.push(format!("### What the user told you to keep in mind\nIt holds for your work here. What they say now wins over it, and of two that disagree the newer one counts. Memory forget (key) drops one.\n{}", told.join("\n")));
+        let holds = if scope == Scope::Global { "It holds in every folder." } else { "It holds for your work here." };
+        out.push(format!("### What the user told you to keep in mind\n{holds} What they say now wins over it, and of two that disagree the newer one counts. Memory forget (key) drops one.\n{}", told.join("\n")));
     }
 
     // Pinned: open items always show (up to the per-kind limit).

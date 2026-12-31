@@ -322,7 +322,7 @@ async fn run_task(ctx: &ToolContext, org: &OrgState, task: board::Task, settings
             }
         }
     }
-    let def = role.clone().or_else(|| (!task.specialist.is_empty()).then(|| ctx.runtime.agents.get(&task.specialist).cloned()).flatten());
+    let def = role.clone().or_else(|| (!task.specialist.is_empty()).then(|| ctx.runtime.kinds().remove(&task.specialist)).flatten());
     let agent_type = def.as_ref().map(|d| d.name.clone()).unwrap_or_else(|| "general-purpose".to_string());
     let scope_globs: Vec<String> = if !task.scope.is_empty() { task.scope.clone() } else { def.as_ref().map(|d| d.scope.clone()).unwrap_or_default() };
     let handoffs = super::handoff_dir(&dir);
@@ -1180,7 +1180,10 @@ async fn investigate_unboxed(ctx: &ToolContext, org: &OrgState, input: &Value) -
     let root = crate::memory::project_root(&ctx.cwd);
     for a in &dead {
         let why = a.refutations.iter().map(|r| r.check.label()).collect::<Vec<_>>().join("; ");
-        let _ = crate::memory::registers::dead_end(&root, &a.hypothesis, &format!("every prediction failed or was refuted (checks Meccha ran: {why})"), &[], "falsification", crate::evidence::Trust::Trusted);
+        let failed = format!("every prediction failed or was refuted (checks Meccha ran: {why})");
+        if crate::brain::tool::note(ctx, "hypothesis", &a.hypothesis, "refuted", &failed, Vec::new(), crate::evidence::Trust::Trusted).is_none() {
+            let _ = crate::memory::registers::dead_end(&root, &a.hypothesis, &failed, &[], "falsification", crate::evidence::Trust::Trusted);
+        }
         let _ = crate::daemon::append_jsonl_synced(&org.path().join("refuted.jsonl"), &json!({"hypothesis": a.hypothesis, "cycle": org.cycle, "at": crate::daemon::now_iso(), "refutations": why}));
     }
     out.push_str("Read the files for the evidence. Open lines for hypotheses whose predictions held (Board open_line); refuted ones are recorded as dead ends.");

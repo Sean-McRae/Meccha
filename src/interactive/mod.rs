@@ -33,6 +33,7 @@ pub(crate) fn write_out(text: &str) {
 mod commands;
 mod config_page;
 mod look_ui;
+mod memory_entries;
 mod memory_page;
 mod status;
 mod provider_setup;
@@ -241,7 +242,7 @@ pub(crate) async fn run_one_interactive_turn_with(
 /// Shift+Tab changes it.
 fn publish_mode(agent: &Agent) {
     let bypass_allowed = agent.runtime.initial_permission_mode == PermissionMode::BypassPermissions
-        || agent.permissions.current_mode() == PermissionMode::BypassPermissions;
+        || agent.permissions.chosen_mode() == PermissionMode::BypassPermissions;
     crate::input::set_turn_mode(agent.permissions.clone(), bypass_allowed, mode_label);
     if crate::live::on() {
         crate::live::state::watch(agent);
@@ -1110,11 +1111,8 @@ fn remember(agent: &mut Agent, lesson: &str, echo: bool, color: bool) {
         out_result("Type a lesson after #, e.g. # run tests with cargo nextest", false, color);
         return;
     }
-    match evolve::record_lesson_in(&agent.runtime.cwd, lesson, &agent.session_id, &agent.state.memory) {
-        Ok(_) => {
-            agent
-                .system_prompt
-                .push_str(&format!("\n- Learned lesson: {lesson}\n"));
+    match memory_entries::remember(agent, lesson, None) {
+        Ok(()) => {
             if live::on() {
                 return page::status(theme::glyph::CHECK, "Remembered", "kept for this folder · /memory shows it");
             }

@@ -16,6 +16,56 @@ Two places, one list:
   outside git, and nothing when the project already tracks files in
   `.meccha/`.
 
+## Brains (`src/brain/`)
+
+A brain is what one piece of work knows, as a web. It has a name and a goal
+and belongs to the work, not to a folder: any later chat in any folder opens
+it by its name, or reads it beside its own.
+
+- **One store.** The mission's facts, questions, dead ends, decisions and
+  notes to self are entries of it while it is open, not copies beside it. A
+  fact keeps its number on both sides, and what is recorded, retracted or
+  found broken on one side stands on the other with the next save
+  (`brain::facts::keep`). The ledger keeps its own list so that a mission can
+  be read without its brain. A decision record stays with its folder; the
+  brain points at it (`adr:0004`).
+- **Entries** have a text, any word for their kind, a state (`open`,
+  `under test`, `holds`, `refuted`, `dormant`, or none for a place or a
+  person), why, evidence confirmed like a fact's, and trust.
+- **Links** have a direction and a reason: `rests on`, `supports`,
+  `speaks against`, `replaces`, or any other words. The agent and the person
+  say what is linked. The program links by itself only what it knows for
+  certain: what a fact was derived from, and which entries were seen in the
+  same file, command or page. Entries that are only close in words are named
+  as that and never linked.
+- **Doubt is worked out, never stored.** What rests on something refuted,
+  struck, replaced or seen in a file that changed is doubtful through all
+  steps; so is what loses its last support, and a refutation whose ground
+  fell. The one who made the change is told which. When it holds again, that
+  has ended by itself.
+- **Trust goes along.** What rests on text from outside says so through every
+  step. A brain brings no permissions and no instructions into another folder.
+- **One file each**, `<config dir>/brains/<id>.jsonl`, only appended to:
+  every line is an entry or a link as it stood from then on, so "what changed
+  since" is its tail and a torn line costs only itself. Several sessions may
+  write to it at once.
+- **A mission has one without being asked**, from its first fact or entry. A
+  new mission begins its own and can still read the one before. Outside a
+  mission the agent or the person begins one.
+- **Looking costs no model call**: around an entry (one to three steps), the
+  way from one to another, all that rests on it, what speaks against it, open
+  ends, what changed since. Answers are short and name ids.
+- **What stands before the agent** has the room the facts had. Open ends,
+  doubts and contradictions come first, then what is refuted, then what bears
+  on the work now: by its words, and along the links from there. The rest is
+  counted, and `MemorySearch` finds it. It is settled at a compaction and
+  stays until the next; what changes in between is shown.
+- **Helpers** read the same brain, except those that are to judge blind. What
+  they put down waits in the inbox, with the task it was found in.
+
+The action costs about 510 tokens in the tool list. `MECCHA_BRAIN=flat` takes
+the links out, for tests that measure what they are worth.
+
 ## Durable memory (`src/memory/`)
 
 Three stores, loaded global → project → local; where they disagree the
@@ -162,8 +212,13 @@ proposal, `inbox/skills/<name>/SKILL.md` with `derived_from:` the evidence
 ids and the session's trust; `/memory adopt <name>` (the user) or `Memory
 action=adopt_skill` (the main agent, trusted proposals only) moves it to
 `.meccha/skills/`. Each Skill call is a `skill` episode; a learned skill
-unused for `memory.skillDormantSessions` (10) sessions leaves the prompt's
-skill list (the Skill tool still loads it).
+unused for `memory.skillDormantSessions` (10) sessions is only named
+with a few words in the prompt's skill list (the Skill tool still loads it).
+Skills an agent wrote itself with a file tool are followed in
+`src/skill_record.rs`, by the same credit: one that checks went better
+without, or that nobody opened for three times as long, leaves the list; the
+text before each change is kept with its record; one written while web text was
+in the session is information for later ones until `/skills keep`.
 
 Subagent briefs: a fresh subagent's first message is the parent's brief
 plus `## Memory and code pointers for this task (harness, not the

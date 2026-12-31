@@ -97,6 +97,26 @@ fn a_reply_cut_off_by_a_kill_is_there_afterwards_as_far_as_it_got() {
 }
 
 #[tokio::test]
+async fn words_before_a_silence_are_saved_without_waiting_for_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SessionStore::create(dir.path(), "m", None, None, None).unwrap();
+    store.append_message(&Message::from_person("tell me all", "tell me all")).unwrap();
+    let log = crate::sessions::ReplyLog::start(store.path.clone());
+    log.lock().unwrap().push("The first ");
+    log.lock().unwrap().push("half");
+    tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+    let (_, messages) = SessionStore::open(dir.path(), store.id()).unwrap();
+    assert!(messages.last().unwrap().text().starts_with("The first half\n"), "{messages:?}");
+    // Once the reply is whole nothing more of it is added.
+    log.lock().unwrap().push(" and more");
+    drop(log);
+    store.append_message(&Message::assistant_text("The whole.")).unwrap();
+    let long = std::fs::metadata(&store.path).unwrap().len();
+    tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+    assert_eq!(std::fs::metadata(&store.path).unwrap().len(), long);
+}
+
+#[tokio::test]
 async fn what_the_person_writes_wakes_everyone_who_waits_for_it() {
     let dir = tempfile::tempdir().unwrap();
     let mut agent = mock_agent(dir.path(), "http://127.0.0.1:9", 100_000);

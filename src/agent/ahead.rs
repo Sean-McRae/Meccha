@@ -199,6 +199,11 @@ impl Mending {
         self.state.loaded_tools.lock().unwrap().extend(unwrapped);
         if let Block::ToolUse { name, input, .. } = block {
             if let Some(def) = self.usable.iter().find(|t| &t.name == name) {
+                // One that came later was called straight: it goes back to
+                // the server the way the list it was sent allows.
+                if crate::mcp::McpManager::is_mcp_tool(name) && !self.offered.contains(name) {
+                    self.state.loaded_tools.lock().unwrap().insert(name.clone());
+                }
                 crate::tools::coerce_to_schema(input, &def.input_schema);
             }
         }
@@ -270,6 +275,7 @@ impl Agent {
             asked_at: self.asked_at,
             listed_tools: self.listed_tools.clone(),
             late_listed: self.late_listed.clone(),
+            knows_since: self.knows_since,
             prompter: self.prompter.clone(),
             interactive: self.interactive,
             depth: self.depth,
@@ -300,6 +306,7 @@ impl Agent {
             wanted_again: 1.0,
             streamed_reply: self.streamed_reply.clone(),
             last_word: None,
+            moments: self.moments.clone(),
             state_notice: None,
             agent_tool_note: self.agent_tool_note.clone(),
             opening: None,

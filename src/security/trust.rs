@@ -204,15 +204,33 @@ pub fn ignored_summary(cwd: &Path) -> Vec<String> {
 /// nothing to trust) stays so, instead of being distrusted for Meccha's own
 /// file. Anything else that changed meanwhile still asks.
 pub fn keeping<T>(config_dir: &Path, cwd: &Path, place: &str, write: impl FnOnce() -> T) -> T {
-    let others = |files: &[(String, String)]| files.iter().filter(|(path, _)| !path.starts_with(place)).cloned().collect::<Vec<_>>();
-    let restricted = state(config_dir, cwd).restricted();
-    let before = control_files(cwd);
+    let kept = Kept::before(config_dir, cwd, place);
     let out = write();
-    let after = control_files(cwd);
-    if !restricted && before != after && others(&before) == others(&after) {
-        let _ = trust_seen(config_dir, cwd, &after);
-    }
+    kept.after();
     out
+}
+
+/// The two halves of [`keeping`], for a write that takes a while.
+pub struct Kept {
+    config_dir: PathBuf,
+    cwd: PathBuf,
+    place: String,
+    restricted: bool,
+    before: Vec<(String, String)>,
+}
+
+impl Kept {
+    pub fn before(config_dir: &Path, cwd: &Path, place: &str) -> Self {
+        Self { config_dir: config_dir.into(), cwd: cwd.into(), place: place.into(), restricted: state(config_dir, cwd).restricted(), before: control_files(cwd) }
+    }
+
+    pub fn after(self) {
+        let others = |files: &[(String, String)]| files.iter().filter(|(path, _)| !path.starts_with(&self.place)).cloned().collect::<Vec<_>>();
+        let after = control_files(&self.cwd);
+        if !self.restricted && self.before != after && others(&self.before) == others(&after) {
+            let _ = trust_seen(&self.config_dir, &self.cwd, &after);
+        }
+    }
 }
 
 /// One thing a folder's own files do once it is trusted.

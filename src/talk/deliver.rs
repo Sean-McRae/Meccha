@@ -191,7 +191,7 @@ pub fn spawn_wanted(ctx: &ToolContext, store: &Store) -> Vec<String> {
     for ident in wanted(store) {
         let def = [ident.specialist.as_str(), "general-purpose"]
             .iter()
-            .find(|n| !n.is_empty() && ctx.runtime.agents.contains_key(**n))
+            .find(|n| !n.is_empty() && ctx.runtime.kinds().contains_key(**n))
             .map(|n| n.to_string());
         let Some(agent_type) = def else { continue };
         spawn_one(ctx, store, &ident, &agent_type);

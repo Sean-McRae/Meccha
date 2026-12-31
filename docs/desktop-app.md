@@ -45,6 +45,8 @@ The same modes in detail: [Permissions](permissions.md).
 
 Ctrl+Shift+M, or the microphone in the message box. Words land at the cursor while you speak; Enter keeps them for you to send, Esc takes them away. The first use offers the speech model with its size and source. Speech becomes text on this computer, unless your own configuration names a voice server.
 
+The speaker under a reply reads it aloud, and so does the one that appears beside marked text (Ctrl+Shift+L does either). The sentence being read is marked, Space or Esc stops, and pause and speed stand above the message box. Paths, addresses and commands are said as a person says them; long code and long tables are named and passed over, unless they are what you marked. The voices are those of your computer that work without the internet. Settings, Voice picks one for each language.
+
 ## Where things are kept
 
 Chats and preferences are in the app's own folder (Settings, About and updates, shows where). Deleting a chat in the app leaves the copy that `meccha` keeps for `/resume`.

@@ -710,7 +710,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 }
                 _ => {}
             },
-            AgentEvent::SubagentTokens { .. } | AgentEvent::ToolProgress { .. } | AgentEvent::ToolInputDelta(_) | AgentEvent::Reading(_) | AgentEvent::View(_) => {}
+            AgentEvent::SubagentTokens { .. } | AgentEvent::ToolProgress { .. } | AgentEvent::ToolInputDelta(_) | AgentEvent::Reading(_) | AgentEvent::View(_) | AgentEvent::Looking { .. } => {}
             AgentEvent::Retrying { attempt, max_retries, delay_ms, reason, error, status, discarded_partial } => {
                 match opts.format {
                     // Always shown: otherwise a print run waiting out an
@@ -1456,6 +1456,7 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
             settled.map(|row| theme::paint_hex(theme::TEXT, &row, ctx.color)).collect()
         }
         // These outputs are instructions to the model; the user sees what changed.
+        "EnterPlanMode" if out.starts_with(crate::account::UNASKED) => vec![ctx.muted("Full autonomy · it plans and goes on")],
         "EnterPlanMode" => vec![ctx.muted("Plan mode on · no edits until the plan is approved")],
         // The plan stays readable: the work is checked against it.
         "ExitPlanMode" if out.starts_with("Plan approved") => {
@@ -5114,7 +5115,7 @@ impl InteractiveUi {
             }
             AgentEvent::SubagentState { id, state } => self.subagent_state(&id, state),
             // Drawn by a program that leads the session, not here.
-            AgentEvent::View(_) => {}
+            AgentEvent::View(_) | AgentEvent::Looking { .. } => {}
             AgentEvent::Reading(far) => {
                 self.last_activity = self.now();
                 self.reading = Some(far);
@@ -5477,6 +5478,7 @@ mod tests {
         let ctx = |name| ResultCtx { name, input: &input, cwd: Path::new("/w"), width: 80, verbose: false, color: false };
         let rows = tool_result_rows(&ctx("EnterPlanMode"), "Plan mode is now on. Explore and produce a concrete plan. Do not edit files.", false);
         assert_eq!(rows, vec!["  ⎿  Plan mode on · no edits until the plan is approved"]);
+        assert_eq!(tool_result_rows(&ctx("EnterPlanMode"), crate::account::UNASKED, false), vec!["  ⎿  Full autonomy · it plans and goes on"]);
         let approved = "Plan approved. Plan mode is off and file edits are auto-accepted. Implement the plan.";
         assert_eq!(tool_result_rows(&ctx("ExitPlanMode"), approved, false), vec!["  ⎿  Plan approved · edits run without asking"]);
         // The plan stays, and nothing is called approved that nobody was asked about.

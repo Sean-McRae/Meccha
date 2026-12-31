@@ -46,10 +46,17 @@ pub(crate) fn told() -> Option<(Filling, usize)> {
 /// conversation than [`told`] knows.
 fn only_looks(command: &str, args: &str) -> bool {
     let first = args.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    // What is done to memory by hand changes files, each under its own guard,
+    // and the open chat takes it over before its next turn: nobody waits
+    // hours for a long turn to have something forgotten.
+    let by_hand = ["graph", "brain", "add", "forget", "reach", "move", "change", "link", "unlink", "join", "keep", "undo"];
+    if command == "memory" && by_hand.contains(&first.as_str()) {
+        return true;
+    }
     match command {
         "" | "?" | "help" | "diff" | "subagents" => true,
-        "status" | "context" | "cost" | "doctor" | "todos" | "skills" | "agents" | "mcp" | "hooks" | "sessions" | "workflow" => true,
-        "model" | "permissions" | "browser" | "notify" | "polish" | "appearance" | "swarm" | "plugins" | "catchup" => first.is_empty(),
+        "status" | "context" | "cost" | "doctor" | "todos" | "agents" | "mcp" | "hooks" | "sessions" | "workflow" => true,
+        "model" | "permissions" | "browser" | "notify" | "polish" | "appearance" | "swarm" | "plugins" | "catchup" | "skills" => first.is_empty(),
         "config" => first != "set",
         "digest" => matches!(first.as_str(), "" | "all"),
         "tasks" => matches!(first.as_str(), "" | "list"),
@@ -72,7 +79,7 @@ pub(super) fn answer(id: &Option<String>, line: &str) -> bool {
     let raw = line.trim_start_matches('/');
     let (name, args) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
     // A command or a skill of the person's own may do anything.
-    let loaded = &seen.ctx.runtime.loaded;
+    let loaded = seen.ctx.runtime.now();
     let own = |name: &str| loaded.commands.contains_key(name) || loaded.skills.contains_key(name);
     if own(&name.to_ascii_lowercase()) || !only_looks(&crate::interactive::complete::canonical_command(name), args) {
         return false;
@@ -124,11 +131,11 @@ mod tests {
 
     #[test]
     fn what_changes_something_waits_for_the_turn() {
-        for (command, args) in [("status", ""), ("help", "mission"), ("tasks", ""), ("memory", "search port"), ("mission", "status"), ("config", "voice"), ("inbox", "who")] {
+        for (command, args) in [("status", ""), ("help", "mission"), ("tasks", ""), ("memory", "search port"), ("memory", "graph all"), ("memory", "forget 1a2b"), ("mission", "status"), ("config", "voice"), ("inbox", "who")] {
             assert!(only_looks(command, args), "/{command} {args}");
         }
         for (command, args) in [
-            ("tasks", "stop bg_1"), ("memory", "forget 1a2b"), ("memory", "accept all"), ("memory", "consolidate"), ("mission", "ship it"), ("mission", "clear"), ("mission", "approve H1"),
+            ("tasks", "stop bg_1"), ("memory", "sort"), ("memory", "accept all"), ("memory", "consolidate"), ("mission", "ship it"), ("mission", "clear"), ("mission", "approve H1"),
             ("config", "set motion off"), ("permissions", "bypassPermissions"), ("model", "other"), ("inbox", "settle H1 approve"), ("security", "trust"), ("browser", "forget"),
             ("plugins", "add x"), ("swarm", "bench"), ("polish", "plain"), ("rewind", ""), ("undo", ""), ("clear", ""), ("compact", ""), ("review", ""), ("copy", ""), ("exit", ""), ("rules", ""),
         ] {

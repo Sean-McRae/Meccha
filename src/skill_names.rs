@@ -1,8 +1,8 @@
 //! Which skill a name means. Everything that is here opens by name: what
-//! stands in the list, what lies inside another skill's folder, what a
-//! marketplace left out of its list, and what was installed since the
-//! session began. A plugin's name before it (`plugin:skill`) always says
-//! which one is meant, and a part of a name does when only one fits.
+//! stands in the list (`abilities`), what lies inside another skill's
+//! folder, and what a marketplace left out of its list. A plugin's name
+//! before it (`plugin:skill`) always says which one is meant, and a part of
+//! a name does when only one fits.
 
 use crate::context::{opens_by, plugin_skill, Skill};
 use crate::runtime::Runtime;
@@ -27,16 +27,9 @@ fn there(skill: &Skill) -> bool {
     skill.plugin.as_ref().is_none_or(|p| p.root.is_dir())
 }
 
-/// The plugins in use, and those installed since; what was replaced or
-/// taken away since is not among them.
+/// The plugins in use.
 pub fn packs(rt: &Runtime) -> Vec<Plugin> {
-    let mut out: Vec<Plugin> = rt.loaded.plugins.iter().map(|b| b.pack.clone()).filter(|p| p.root.is_dir()).collect();
-    for plugin in crate::plugins::store(&rt.config_dir).plugins().unwrap_or_default() {
-        if !out.iter().any(|p| p.root == plugin.root) {
-            out.push(plugin);
-        }
-    }
-    out
+    rt.now().plugins.iter().map(|b| b.pack.clone()).filter(|p| p.root.is_dir()).collect()
 }
 
 fn add(out: &mut Vec<One>, plugin: &Plugin, paths: &[PathBuf]) {
@@ -50,9 +43,9 @@ fn add(out: &mut Vec<One>, plugin: &Plugin, paths: &[PathBuf]) {
     }
 }
 
-/// Every skill there is. The names the session began with stay as they are.
+/// Every skill there is, those in the list first, by their names there.
 fn all(rt: &Runtime) -> Vec<One> {
-    let mut out: Vec<One> = rt.loaded.skills.iter().filter(|(_, s)| there(s)).map(|(n, s)| One { opens: n.clone(), skill: s.clone() }).collect();
+    let mut out: Vec<One> = rt.now().skills.iter().filter(|(_, s)| there(s)).map(|(n, s)| One { opens: n.clone(), skill: s.clone() }).collect();
     let packs = packs(rt);
     packs.iter().for_each(|p| add(&mut out, p, &p.skills));
     packs.iter().for_each(|p| add(&mut out, p, &p.more()));
@@ -96,7 +89,7 @@ fn pick(among: Vec<One>, said: &str) -> Hit {
 /// a part of a name that fits only one.
 pub fn find(rt: &Runtime, said: &str) -> Hit {
     let said = said.trim().trim_start_matches('/').trim();
-    if let Some(skill) = rt.loaded.skills.get(said).filter(|s| there(s)) {
+    if let Some(skill) = rt.now().skills.get(said).filter(|s| there(s)) {
         return Hit::Skill(Box::new(skill.clone()));
     }
     let all = all(rt);
@@ -150,21 +143,6 @@ pub fn of(rt: &Runtime, plugin: &str) -> Vec<Skill> {
     // One replaced since the session began is there twice: the newer counts.
     let Some(pack) = packs.iter().rev().find(|p| p.name.eq_ignore_ascii_case(plugin)) else { return Vec::new() };
     all(rt).into_iter().filter(|o| pack.skills.contains(&o.skill.path)).map(|o| o.skill).collect()
-}
-
-/// What is inside a plugin that came since the session began, for whoever
-/// opens it by its name.
-pub fn contents(rt: &Runtime, plugin: &str) -> Option<String> {
-    let pack = packs(rt).into_iter().find(|p| p.name == plugin)?;
-    let skills: String = of(rt, plugin).iter().map(|s| format!("- {}: {}\n", s.name, s.description)).collect();
-    let mut out = format!("{}: {}\n", pack.name, if pack.description.is_empty() { pack.brings() } else { pack.description.clone() });
-    if !skills.is_empty() {
-        out.push_str(&format!("\nSkills (open one with the Skill tool before you use it):\n{skills}"));
-    }
-    if let Some(later) = crate::plugins::when(&pack) {
-        out.push_str(&format!("\n{later}\n"));
-    }
-    Some(out)
 }
 
 /// `text` has `name` in it as a name: one that is a plain word (`light`)

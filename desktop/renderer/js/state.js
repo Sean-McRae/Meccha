@@ -30,6 +30,8 @@ export const DEFAULT_PREFS = {
   sidebarWidth: 272,
   sidebarCollapsed: false,
   panelWidth: 380,
+  aloudSpeed: 1, // how fast texts are read aloud
+  aloudVoices: {}, // language -> the voice chosen for it
   onboarded: false,
 };
 
@@ -268,7 +270,7 @@ export function setPref(key, value) {
 export function setPermissionMode(mode) {
   if (!PERMISSION_MODES.some((m) => m.value === mode) || state.permissionMode === mode) return;
   // Whoever picks a mode that asks wants to be asked.
-  const ends = autonomyFull(currentChat()) && !HOLDS.includes(mode);
+  const ends = autonomyFull(currentChat()) && asks(mode);
   if (ends) setChatAutonomy(currentChat(), 'ask');
   choose({ mode });
   if (ends) emit('autonomy-ends');
@@ -313,13 +315,15 @@ export function autonomyFull(chat) {
   return live ? live === 'full' : own ? own === 'full' : everywhere;
 }
 
-const HOLDS = ['plan', 'dontAsk']; // nothing is done in them that would have to ask
+/** Nothing is done in them that would have to ask: full autonomy rests there. */
+export const holdsBack = (mode) => mode === 'plan' || mode === 'dontAsk';
+/** The others, but for the one that lets everything through. A session that is given one of these ends its full autonomy. */
+export const asks = (mode) => !holdsBack(mode) && mode !== 'bypassPermissions';
 
-/** The mode a chat works in: with full autonomy files and commands do not ask either. What was chosen is kept for later. */
-export function workingMode(chat) {
+/** The mode the window shows: with full autonomy nothing asks, whatever was chosen. The session is told only what was chosen. */
+function shownMode(chat) {
   const { mode } = settingsOf(chat);
-  const open = autonomyFull(chat) && !HOLDS.includes(mode) && !chat?.live?.refused;
-  return open ? 'bypassPermissions' : mode;
+  return autonomyFull(chat) && asks(mode) ? 'bypassPermissions' : mode;
 }
 
 /** A running session changed them itself, by a command or an approved plan. */
@@ -332,7 +336,7 @@ export function takeSettings(chat, fields) {
 /** The pickers show the chat on screen. */
 function showSettings() {
   const { model, effort } = settingsOf(currentChat());
-  const mode = workingMode(currentChat());
+  const mode = shownMode(currentChat());
   const [a, b] = [state.permissionMode !== mode, state.model !== model || state.effort !== effort];
   Object.assign(state, { permissionMode: mode, model, effort });
   if (a) emit('mode', mode);

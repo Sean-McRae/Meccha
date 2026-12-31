@@ -21,7 +21,9 @@ pub struct Runtime {
     pub context_window: usize,
     pub cwd: PathBuf,
     pub config_dir: PathBuf,
+    /// What the start found; what there is now is `now()`.
     pub loaded: LoadedContext,
+    pub abilities: Arc<crate::abilities::Abilities>,
     pub system_prompt: String,
     pub permissions: Arc<PermissionEngine>,
     pub hooks: Arc<HookEngine>,
@@ -139,6 +141,7 @@ impl Runtime {
             cwd: self.cwd.clone(),
             config_dir: self.config_dir.clone(),
             loaded: self.loaded.clone(),
+            abilities: self.abilities.clone(),
             system_prompt: self.system_prompt.clone(),
             permissions: self.permissions.clone(),
             hooks: self.hooks.clone(),
@@ -178,6 +181,7 @@ impl Runtime {
             cwd,
             config_dir: self.config_dir.clone(),
             loaded: self.loaded.clone(),
+            abilities: self.abilities.clone(),
             system_prompt: self.system_prompt.clone(),
             permissions: self.permissions.clone(),
             hooks: self.hooks.clone(),
@@ -198,12 +202,8 @@ impl Runtime {
         }
     }
 
-    pub fn skill(&self, name: &str) -> Option<&Skill> {
-        self.loaded.skills.get(name)
-    }
-
     /// The skill `name` means: its own name, `plugin:skill`, a part of a
-    /// name that fits only one, also of what was installed since the start.
+    /// name that fits only one.
     pub fn find_skill(&self, name: &str) -> Option<Skill> {
         match crate::skill_names::find(self, name) {
             crate::skill_names::Hit::Skill(skill) => Some(*skill),

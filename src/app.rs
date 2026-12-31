@@ -203,7 +203,7 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
     });
     let mcp = Arc::new(mcp);
     crate::pace::mark("servers");
-    loaded.warnings.extend(mcp.warnings.clone());
+    loaded.warnings.extend(mcp.warnings());
     let small_model = cli
         .small_model
         .clone()
@@ -423,6 +423,7 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         cwd: cwd.clone(),
         config_dir: config_dir(),
         loaded,
+        abilities: Default::default(),
         system_prompt,
         permissions: permissions.clone(),
         hooks,
@@ -1251,13 +1252,13 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
             }
         }
     }
-    for warning in &runtime.mcp.warnings {
+    for warning in &runtime.mcp.warnings() {
         if !warnings.contains(warning) {
             warnings.push(warning.clone());
         }
     }
     let mcp_statuses = runtime.mcp.statuses();
-    let mcp_ok = runtime.mcp.warnings.is_empty();
+    let mcp_ok = runtime.mcp.warnings().is_empty();
     for status in &mcp_statuses {
         let good = status.error.is_none();
         let detail = format!("{} tool{}", status.tools, if status.tools == 1 { "" } else { "s" });
@@ -1265,19 +1266,11 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
             if good { cli_out::Check::Ok } else { cli_out::Check::Fail },
             &format!("MCP {}", status.name),
             None,
-            &if good { detail.clone() } else { status.status.clone() },
-            &if good { detail } else { status.status.clone() },
+            &if good { detail.clone() } else { "not connected".to_string() },
+            &if good { detail } else { "not connected".to_string() },
         );
         if let (Some(err), false) = (&status.error, json_out) {
             cli_out::put(&cli_out::check_detail(err, true, color));
-        }
-    }
-    for warning in &runtime.mcp.warnings {
-        if let Some((name, reason)) = mcp_failure(warning) {
-            row(cli_out::Check::Fail, &format!("MCP {name}"), None, "not connected", "not connected");
-            if !json_out {
-                cli_out::put(&cli_out::check_detail(&reason, true, color));
-            }
         }
     }
     let ok = model_list_ok
@@ -1485,11 +1478,10 @@ async fn run_mcp_list(prepared: &Prepared, json_out: bool, color: bool) -> Resul
         .map(|tool| json!({"name": tool.name, "description": tool.description}))
         .collect();
     if json_out {
-        print_json(&json!({"servers": statuses, "tools": tools, "warnings": prepared.runtime.mcp.warnings}));
+        print_json(&json!({"servers": statuses, "tools": tools, "warnings": prepared.runtime.mcp.warnings()}));
         return Ok(());
     }
-    let failures: Vec<(String, String)> = prepared.runtime.mcp.warnings.iter().filter_map(|w| mcp_failure(w)).collect();
-    if statuses.is_empty() && failures.is_empty() {
+    if statuses.is_empty() {
         cli_out::put("  No MCP servers configured\n");
         let global = theme::short_path(&config_dir().join("mcp.json"));
         cli_out::put(&cli_out::next_step(&format!("Add servers to .meccha/mcp.json or {global}, or pass --mcp-config <FILE>"), 2, color));
@@ -1503,7 +1495,7 @@ async fn run_mcp_list(prepared: &Prepared, json_out: bool, color: bool) -> Resul
         match &status.error {
             None => cli_out::put(&theme::status_ok(&line, color)),
             Some(err) => {
-                cli_out::put(&theme::status_err(&status.name, color));
+                cli_out::put(&theme::status_err(&format!("{} {}", status.name, cli_out::muted("· not connected", color)), color));
                 cli_out::put(&cli_out::check_detail(err, true, color));
             }
         }
@@ -1516,14 +1508,7 @@ async fn run_mcp_list(prepared: &Prepared, json_out: bool, color: bool) -> Resul
             .collect();
         cli_out::put(&cli_out::name_list(&rows, color));
     }
-    for (name, reason) in &failures {
-        if !statuses.is_empty() {
-            cli_out::put("\n");
-        }
-        cli_out::put(&theme::status_err(&format!("{name} {}", cli_out::muted("· not connected", color)), color));
-        cli_out::put(&cli_out::check_detail(&reason, true, color));
-    }
-    for warning in &prepared.runtime.mcp.warnings {
+    for warning in &prepared.runtime.mcp.warnings() {
         if mcp_failure(warning).is_none() {
             cli_out::warn(warning);
         }
@@ -2010,7 +1995,7 @@ fn run_mission(cwd: &Path, goal: String, model: Option<String>, mode: Option<Per
     }
     let state_dir = crate::daemon::state_dir();
     // Asked once, before anything starts; a script says it with the flag.
-    let asks = !allow_commands && crate::interactive::allow::worth_asking(mode.unwrap_or_else(crate::daemon::DaemonConfig::configured_mode));
+    let asks = !allow_commands && !full && crate::interactive::allow::worth_asking(mode.unwrap_or_else(crate::daemon::DaemonConfig::configured_mode));
     let here = asks && !json_out && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && crate::security::daemon_guard::own_agent_session().is_none();
     let allow_commands = allow_commands || here && crate::interactive::allow::ask_commands(color).unwrap_or(false);
     let (_, started) = client::start(&state_dir)?;
@@ -2030,7 +2015,7 @@ fn run_mission(cwd: &Path, goal: String, model: Option<String>, mode: Option<Per
     let detail = if started { "daemon started" } else { "" };
     cli_out::put(&cli_out::check_row(cli_out::Check::Ok, &format!("Mission {id} started"), None, detail, color));
     let waits = match (asks, allow_commands) {
-        _ if full => "Programs and the browser are worked without asking · commands go by the mode · what is left for you is named at the end",
+        _ if full => "Nothing asks and nothing waits · what is left for you is named at the end",
         (false, false) => "Pushes, deploys and messages wait for you",
         (_, true) => "Commands in this project run without asking · pushes, deploys and messages wait for you",
         (true, false) => "Commands wait for you, tests and builds too · meccha inbox shows them · --allow-commands lets them run",
@@ -2055,7 +2040,7 @@ fn apply_main_agent_option(agent: &mut Agent, cli: &Cli) -> Result<()> {
             .get(name)
             .cloned()
             .ok_or_else(|| {
-                let names: Vec<String> = agent.runtime.agents.keys().cloned().collect();
+                let names: Vec<String> = agent.runtime.kinds().into_keys().collect();
                 anyhow!(
                     "unknown --agent '{}'. Available agents: {}",
                     name,

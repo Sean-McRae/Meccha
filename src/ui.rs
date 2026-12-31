@@ -18,6 +18,9 @@ pub enum PermissionChoice {
     DenyWithFeedback(String),
     /// Nobody answered and the user is away (`ask_permission_while_there`).
     Away,
+    /// The user switched on full autonomy meanwhile: it is no yes to this
+    /// call; it is judged again, as any other now.
+    Freed,
     /// Deny and stop the running turn so the user can say what to do
     /// instead (Esc, Ctrl+C, or the deny row with no note).
     Interrupt,
@@ -93,7 +96,7 @@ pub struct Asker<'a> {
 }
 
 /// One call that needs the person's word.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct PermissionAsk<'a> {
     pub asker: Asker<'a>,
     pub tool: &'a str,
@@ -101,6 +104,9 @@ pub struct PermissionAsk<'a> {
     pub reason: &'a str,
     /// Give up once they have been away for the away limit.
     pub while_there: bool,
+    /// Who judges the call, and whether it goes ahead when full autonomy is
+    /// switched on while this is open. `None`: it stays open then.
+    pub judge: Option<(&'a crate::permissions::PermissionEngine, bool)>,
 }
 
 pub trait Prompter: Send + Sync {
@@ -129,14 +135,17 @@ pub trait Prompter: Send + Sync {
     /// the rest: two helpers may ask side by side. A terminal has one
     /// keyboard and asks one after the other.
     fn permission<'a>(&'a self, ask: PermissionAsk<'a>) -> BoxFuture<'a, PermissionChoice> {
-        Box::pin(async move {
-            let agent = ask.asker.helper.map(|(kind, _)| kind);
-            match agent {
-                _ if ask.while_there => self.ask_permission_while_there(agent, ask.tool, ask.input, ask.reason),
-                Some(agent) => self.ask_subagent_permission(agent, ask.tool, ask.input, ask.reason),
-                None => self.ask_permission(ask.tool, ask.input, ask.reason),
-            }
-        })
+        Box::pin(async move { self.permission_now(ask) })
+    }
+
+    /// The same on this thread.
+    fn permission_now(&self, ask: PermissionAsk<'_>) -> PermissionChoice {
+        let agent = ask.asker.helper.map(|(kind, _)| kind);
+        match agent {
+            _ if ask.while_there => self.ask_permission_while_there(agent, ask.tool, ask.input, ask.reason),
+            Some(agent) => self.ask_subagent_permission(agent, ask.tool, ask.input, ask.reason),
+            None => self.ask_permission(ask.tool, ask.input, ask.reason),
+        }
     }
 
     /// [`Prompter::ask_question_unless`] in the same way.

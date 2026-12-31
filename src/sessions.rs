@@ -154,6 +154,9 @@ pub struct ReplyLog {
     unsaved: String,
     over: bool,
     saved: std::time::Instant,
+    /// Itself, for the save that comes when no more words do.
+    me: std::sync::Weak<std::sync::Mutex<ReplyLog>>,
+    due: bool,
 }
 
 /// Every reply being written now, for the exit signal.
@@ -162,7 +165,7 @@ const REPLY_SAVED_EVERY: std::time::Duration = std::time::Duration::from_secs(1)
 
 impl ReplyLog {
     pub fn start(path: PathBuf) -> std::sync::Arc<std::sync::Mutex<Self>> {
-        let log = std::sync::Arc::new(std::sync::Mutex::new(Self { path, unsaved: String::new(), over: false, saved: std::time::Instant::now() }));
+        let log = std::sync::Arc::new_cyclic(|me| std::sync::Mutex::new(Self { path, unsaved: String::new(), over: false, saved: std::time::Instant::now(), me: me.clone(), due: false }));
         let mut all = REPLIES.lock().unwrap_or_else(|p| p.into_inner());
         all.retain(|one| one.strong_count() > 0);
         all.push(std::sync::Arc::downgrade(&log));
@@ -171,8 +174,23 @@ impl ReplyLog {
 
     pub fn push(&mut self, text: &str) {
         self.unsaved.push_str(text);
-        if self.saved.elapsed() >= REPLY_SAVED_EVERY {
+        let since = self.saved.elapsed();
+        if since >= REPLY_SAVED_EVERY {
             self.save();
+        } else if !self.due {
+            // The model may fall silent now: what stands on the screen is in
+            // the log all the same, as long as this reply is being written.
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+            self.due = true;
+            let me = self.me.clone();
+            runtime.spawn(async move {
+                tokio::time::sleep(REPLY_SAVED_EVERY.saturating_sub(since)).await;
+                if let Some(log) = me.upgrade() {
+                    let mut log = log.lock().unwrap_or_else(|p| p.into_inner());
+                    log.due = false;
+                    log.save();
+                }
+            });
         }
     }
 
@@ -781,6 +799,8 @@ impl SessionStore {
             let _ = fs::copy(&source_state, target_dir.join(crate::harness::STATE_FILE));
         }
         crate::in_view::Kept::load(&self.files_dir()).save(&store.files_dir());
+        // Both work on with the same brain.
+        let _ = fs::copy(self.files_dir().join(crate::brain::facts::FILE), store.files_dir().join(crate::brain::facts::FILE));
         Ok(store)
     }
 

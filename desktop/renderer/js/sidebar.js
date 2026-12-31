@@ -10,7 +10,7 @@ import { allSessionsIn, reading, sessionFolders, sessionsIn, refreshSessions } f
 import { update, advanceUpdate } from './updates.js';
 import { listModel, chatOrder, cutEntries, neighbour, nextLimit, briefTime, PAGE } from './chat-list.js';
 import {
-  tryAction, goToChat, goToSession, renameChat, togglePin, exportChat, deleteChat, hiddenSessions, hideFromList, chatMenu, sessionMenu,
+  tryAction, goToChat, goToSession, renameChat, togglePin, exportChat, deleteChat, goOnInCopy, hiddenSessions, hideFromList, chatMenu, sessionMenu,
   newChatIn, openFolder, renameFolder, moveFolder, removeFolder, folderMenu, editInPlace,
 } from './chat-actions.js';
 import { foxMark } from './brand.js';
@@ -762,6 +762,7 @@ function installSidebarActions() {
     run: (id) => togglePin(here(id)),
   });
   action({ id: 'chat.export', title: 'Export chat as Markdown', group: 'Chat', icon: 'download', when: () => has() && currentChat().messages.length > 0, run: (id) => exportChat(here(id)) });
+  action({ id: 'chat.copy', title: 'Go on in a copy', group: 'Chat', icon: 'copy', when: () => has() && !!currentChat().sessionId && !isRunning(currentChat().id), run: (id) => goOnInCopy(here(id)) });
   action({ id: 'chat.delete', title: 'Remove chat from the list', group: 'Chat', icon: 'x', when: has, run: (id) => deleteChat(here(id)) });
   action({ id: 'folder.open', title: 'Open folder', group: 'Folder', icon: 'folder-plus', keys: 'mod+o', run: () => openFolder() });
   action({ id: 'sidebar.toggle', title: 'Show or hide the sidebar', group: 'View', icon: 'panel-left', keys: 'mod+b', run: toggleSidebar });

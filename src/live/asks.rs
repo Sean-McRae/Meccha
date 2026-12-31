@@ -1,6 +1,7 @@
 //! The questions that are open. Each has an id of its own, and only an
 //! `answer` line with that id answers it: not a message, not a text a model
-//! or a tool wrote, not time that passes, and not the end of the input.
+//! or a tool wrote, not time that passes, and not the end of the input. The
+//! person's switch to full autonomy closes it unanswered ([`End::Freed`]).
 
 use super::{closed, lock};
 use serde_json::{json, Value};
@@ -15,6 +16,9 @@ pub(crate) enum End {
     Answered(Value),
     /// Nobody is there.
     Away,
+    /// The person switched on full autonomy: nothing waits for them now. No
+    /// yes: a permission is judged again, a question is the agent's.
+    Freed,
     /// What asked was stopped.
     Stopped,
 }
@@ -70,8 +74,8 @@ impl Ask {
         Ask(open)
     }
 
-    /// Wait on this thread. `gone`: nobody will answer.
-    pub(crate) fn wait(&self, gone: Option<&dyn Fn() -> bool>) -> End {
+    /// Wait on this thread. `ends`: how it ends without an answer, once it does.
+    pub(crate) fn wait(&self, ends: Option<&dyn Fn() -> Option<End>>) -> End {
         let wait = || {
             let mut end = lock(&self.0.end);
             loop {
@@ -79,9 +83,9 @@ impl Ask {
                     return end.clone();
                 }
                 end = self.0.ended.wait_timeout(end, LOOK).unwrap_or_else(|p| p.into_inner()).0;
-                if end.is_none() && gone.is_some_and(|gone| gone()) {
+                if let Some(so) = ends.filter(|_| end.is_none()).and_then(|ends| ends()) {
                     drop(end);
-                    close(&self.0, End::Away);
+                    close(&self.0, so);
                     end = lock(&self.0.end);
                 }
             }
@@ -93,15 +97,16 @@ impl Ask {
     }
 
     /// The same without holding up anything else.
-    pub(crate) async fn answered(&self, gone: Option<&(dyn Fn() -> bool + Send + Sync)>) -> End {
+    pub(crate) async fn answered(&self, ends: Option<&(dyn Fn() -> Option<End> + Send + Sync)>) -> End {
         loop {
             if let Some(end) = lock(&self.0.end).as_ref() {
                 return end.clone();
             }
             // One permit is kept, so an answer between the two is not missed.
             let _ = tokio::time::timeout(LOOK, self.0.told.notified()).await;
-            if lock(&self.0.end).is_none() && gone.is_some_and(|gone| gone()) {
-                close(&self.0, End::Away);
+            let open = lock(&self.0.end).is_none();
+            if let Some(so) = ends.filter(|_| open).and_then(|ends| ends()) {
+                close(&self.0, so);
             }
         }
     }
@@ -123,6 +128,7 @@ fn close(open: &Arc<Open>, end: End) -> bool {
     let why = match &end {
         End::Answered(_) => "answered",
         End::Away => "away",
+        End::Freed => "autonomy",
         End::Stopped => "stopped",
     };
     super::emit(json!({"type": "ask_closed", "id": open.id, "why": why}));
@@ -183,7 +189,7 @@ mod tests {
         assert!(matches!(two.wait(None), End::Answered(line) if line["note"] == "n"));
         assert!(lock(&one.0.end).is_none());
         // Nobody there is no yes, and what comes later changes nothing.
-        assert!(matches!(one.wait(Some(&|| true)), End::Away));
+        assert!(matches!(one.wait(Some(&|| Some(End::Away))), End::Away));
         answer(&one.0.id, &json!({"choice": "allow"}));
         assert!(matches!(one.wait(None), End::Away));
     }

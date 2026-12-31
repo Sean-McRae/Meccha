@@ -190,6 +190,14 @@ impl Book {
         }
     }
 
+    /// What would still be a question in full autonomy (an ask rule of the
+    /// person's, a hook, a break-in) is left. What the agent hears.
+    pub fn not_done(&self, tool: &str, what: &str, reason: &str) -> String {
+        self.left(&format!("{tool}: {what}"), reason);
+        crate::security::audit::record("unasked-refused", tool, what, reason);
+        format!("Not done: {reason}. {UNASKED} So this one is not done either, and it is no question to wait for: do not try the same another way round. Reach the goal by a way that does not need it; where there is none, leave this part and say so at the end.")
+    }
+
     pub fn decided(&self, question: &str) {
         let one = Decided { question: line(question) };
         let mut now = open(&self.now);

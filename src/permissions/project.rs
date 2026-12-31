@@ -53,7 +53,7 @@ impl PermissionEngine {
                 grant => all.push(grant),
             }
         }
-        let mut with = self.child(self.current_mode());
+        let mut with = self.child(self.chosen_mode());
         with.session_allowed = Arc::new(Mutex::new(all));
         with.check(tool, input)
     }

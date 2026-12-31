@@ -19,8 +19,9 @@ renderer/js/actions.js  everything a person can do, with its shortcut
 renderer/js/ui/       component kit: dom, icon, menu, dialog, toast, tooltip, keys
 renderer/js/chat/     engine (running replies), transcript, tools, markdown, describe
 renderer/js/*.js      one file per part: sidebar, topbar, palette, home, composer, panel,
-                      settings, onboarding, updates, voice, sessions, theme, brand
+                      settings, onboarding, updates, voice, aloud, sessions, theme, brand
                       chat-list, chat-actions, chat-export, palette-search: helpers of the sidebar and palette
+renderer/js/aloud/     reading aloud: pieces (the page as blocks, and a sentence back to its place), voices (those of the system)
 scripts/shots.js      pictures of scenes with a mock engine (scripts/mock-preload.js)
 scripts/fake-live.js  speaks the contract of `meccha live` from a script, for tests and the playtest
 scripts/record-live.js  leads the real program through sessions and keeps what it said, in scripts/fixtures/live
@@ -78,10 +79,11 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 | `view` | `{ chatId, msg, toolId, view }` | Meccha looked at the screen or a page; the picture is also in `tool.views` |
 | `draft` | `{ chatId, text }` | put this in that chat's message box (a rewound prompt) |
 | `workspace` | path | another folder is current |
+| `aloud` | `aloud` (js/aloud.js) | reading aloud began, went on to a sentence, paused or ended |
 | `sessions` | | the CLI's saved sessions were read, of all folders at once, or could not be (`reading` in sessions.js) |
 | `joined` | `{ chatId, before }` | a chat got messages only the program had; `before` of them stand in front |
 | `mode`, `model` | | what the pickers show changed: another choice, another chat on screen, or the session changed it itself |
-| `autonomy` | | full autonomy went on or off, here or for every chat; `autonomy-refused`: the session said no; `autonomy-ends`: a mode that asks was chosen |
+| `autonomy` | | full autonomy went on or off, here or for every chat; `autonomy-refused`: the session said no; `autonomy-ended` (chat id): the session ended it by itself; `autonomy-ends`: a mode that asks was chosen |
 | `prefs` | `{ key, value }` | a preference changed |
 | `theme` | dark? | light became dark or the reverse |
 | `voice` | voice | microphone state or its line of text changed |
@@ -242,10 +244,16 @@ as `chat.context`, for a chat that is opened again before its session runs.
 
 ## Full autonomy (`autonomy.js`)
 
-Meccha asks nothing. While it is on, a chat works in Full access: `workingMode(chat)`
-in `state.js` is what its session is told and what the pickers show, and the mode
-that was chosen comes back when it is off. Choosing a mode that asks turns it off
-in that chat; Plan only and “Refuse, don’t ask” hold it back. The sign is in the
+Meccha asks nothing. While it is on, the pickers show Full access (`shownMode` in
+`state.js`). The session is only told `autonomy`, never another mode: it keeps the
+one that was chosen, which counts again when it is off. A mode that asks, sent to
+a session, ends its full autonomy there, so one is sent only when the person picks
+it; Plan only and “Refuse, don’t ask” hold it back. A session that ends it by
+itself says so (`autonomy-ended`), and it does not come back with the next start.
+Switching it on settles what is open, as `ask.autonomy` says (`runs`, `left`,
+`decided`). `agreeToAutonomy` names these each time, also when it was explained
+before, and keeps the lines true while they are read. An ask without the field, or
+with `waits`, stays open and is not named. The sign is in the
 top bar and at the message box. For every chat it is the setting `autonomy` of `/config` (kept as
 `computer.autonomy`, which `autonomyGet` reads before any session runs). For one
 chat it is `chat.settings.autonomy` (`full`, `ask` or null: as for every chat),

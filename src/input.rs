@@ -1754,11 +1754,14 @@ mod live_tests {
         // A change made elsewhere (a plan dialog) shows on the next frame.
         engine.set_mode(PermissionMode::Plan);
         assert_eq!(turn_mode().unwrap().0, PermissionMode::Plan.to_string());
-        // Full autonomy stands beside it, where it counts.
+        // Full autonomy stands there instead, where it counts, and one key
+        // press brings back the mode from before.
         engine.put_full_autonomy(true, "test");
         assert_eq!(turn_mode().unwrap().0, PermissionMode::Plan.to_string());
         engine.set_mode(PermissionMode::AcceptEdits);
-        assert_eq!(turn_mode().unwrap().0, format!("{} · full autonomy", PermissionMode::AcceptEdits));
+        assert_eq!(turn_mode().unwrap().0, "full autonomy");
+        type_keys(&session, &[Key::BackTab]);
+        assert_eq!((engine.current_mode(), engine.chose_full_autonomy()), (PermissionMode::AcceptEdits, false));
     }
 }
 
@@ -1950,18 +1953,20 @@ pub fn set_turn_mode(permissions: Arc<crate::permissions::PermissionEngine>, byp
 pub fn turn_mode() -> Option<(String, &'static str)> {
     let guard = TURN_MODE.lock().unwrap();
     let mode = guard.as_ref()?;
-    let label = (mode.label)(mode.permissions.current_mode());
-    if !mode.permissions.full_autonomy() {
-        return label;
+    if mode.permissions.full_autonomy() {
+        return Some(("full autonomy".to_string(), crate::theme::MODE_BYPASS));
     }
-    let text = label.map_or_else(|| "full autonomy".to_string(), |(text, _)| format!("{text} · full autonomy"));
-    Some((text, crate::theme::MODE_BYPASS))
+    (mode.label)(mode.permissions.current_mode())
 }
 
-/// Shift+Tab: switch the agent to the next mode.
+/// Shift+Tab: switch the agent to the next mode; out of full autonomy, back
+/// to the one from before.
 pub(crate) fn cycle_turn_mode() {
     let guard = TURN_MODE.lock().unwrap();
     if let Some(mode) = guard.as_ref() {
+        if mode.permissions.full_autonomy() {
+            return mode.permissions.put_full_autonomy(false, "with Shift+Tab");
+        }
         let next = mode.permissions.current_mode().next(mode.bypass_allowed, || mode.permissions.sandbox_available());
         mode.permissions.set_users_mode(next);
     }
