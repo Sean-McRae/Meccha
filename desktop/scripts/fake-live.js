@@ -27,13 +27,14 @@ for (let i = 2; i < process.argv.length; i += 1) {
 }
 
 const configDir = process.env.MECCHA_CONFIG_DIR || path.join(os.tmpdir(), 'fake-live');
-const provider = () => {
+const settings = () => {
   try {
-    return JSON.parse(fs.readFileSync(path.join(configDir, 'config.json'), 'utf8')).provider || {};
+    return JSON.parse(fs.readFileSync(path.join(configDir, 'config.json'), 'utf8'));
   } catch {
     return {};
   }
 };
+const provider = () => settings().provider || {};
 if (!options.model) options.model = provider().model || 'play-large';
 
 const say = (event) => process.stdout.write(`${JSON.stringify(event)}\n`);
@@ -185,6 +186,12 @@ const lastLines = (text) => text.trimEnd().split(/\r?\n/).slice(-5);
 // The smallest picture there is, for what "the screen" shows.
 const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
+/** Says how far a search or a page is: the `web` line. */
+function web(id, about) {
+  const line = { type: 'web', id: `web_${randomUUID()}`, tool_use_id: id, agent_id: null, in_call: null, ...about };
+  return (state, fields = {}) => say({ ...line, state, ...fields });
+}
+
 const watched = new Set(); // helpers and background commands somebody looks at
 
 /** What a background command printed, whole lines, from `from` on. */
@@ -199,7 +206,42 @@ function printed(task, from = task.told || 0) {
 let allowed = Promise.resolve(); // the last helper to ask whether it may start
 const TOOLS = {
   async Read({ file_path: name }) {
+    if (/\.png$/i.test(name)) {
+      const bytes = fs.readFileSync(path.resolve(options.cwd, name));
+      return `Image ${path.basename(name)}: PNG, ${bytes.readUInt32BE(16)}x${bytes.readUInt32BE(20)} pixels, ${bytes.length} bytes. Shown below.`;
+    }
     return fs.readFileSync(path.resolve(options.cwd, name), 'utf8').split('\n').map((l, i) => `${String(i + 1).padStart(6)}\t${l}`).join('\n');
+  },
+  /** Only what a playtest set up on this computer: main/playtest-sites.js. */
+  async WebSearch({ query }, id) {
+    const tell = web(id, { kind: 'search', query });
+    tell('asked');
+    const { results } = await (await fetch(`${settings().research.searxng_url}/search?q=${encodeURIComponent(query)}&format=json`)).json();
+    const list = results.map((r) => ({ title: r.title, url: r.url, text: r.content }));
+    tell('found', { place: 'searxng', results: list });
+    tell('done', { results: list });
+    return `Search results for: ${query}\nSources: searxng (${list.length})\n\n${list.map((r, i) => `${i + 1}. ${r.title}\n   ${r.url}\n   ${r.text}\n   via searxng`).join('\n\n')}`;
+  },
+  async WebFetch({ url, prompt }, id) {
+    const tell = web(id, { kind: 'page', url, wanted: prompt || '' });
+    tell('opening');
+    const res = await fetch(url);
+    if (!res.ok) {
+      const note = `WebFetch got HTTP ${res.status} for ${url}.`;
+      tell('failed', { note });
+      throw new Error(note);
+    }
+    const html = await res.text();
+    const text = html.replace(/^[\s\S]*<body>/, '').replace(/<h(\d)>/g, (_, n) => `\n\n${'#'.repeat(n)} `).replace(/<\/h\d>/g, '\n\n').replace(/<[^>]+>/g, '');
+    const taken = text.split('\n').find((l) => /holidays and/.test(l)) || '';
+    const at = text.indexOf(taken);
+    const page = path.join(folder, `${session}.files`, 'views', `web_${randomUUID()}.json`);
+    const title = (/<title>(.*?)<\/title>/.exec(html) || ['', ''])[1];
+    fs.mkdirSync(path.dirname(page), { recursive: true });
+    fs.writeFileSync(page, JSON.stringify({ url, title, parts: [[text.slice(0, at), false], [taken, true], [text.slice(at + taken.length), false]].filter(([t]) => t).map(([t, is]) => ({ text: t, taken: is })) }));
+    tell('read', { title, at: url, page });
+    tell('done');
+    return taken;
   },
   async Write(input, id, who) {
     const no = await mayI('Write', input, id, who);
