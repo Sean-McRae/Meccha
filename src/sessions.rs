@@ -764,6 +764,21 @@ impl SessionStore {
         append_log_record(&self.path, record)
     }
 
+    /// Remove the file of a session in which nothing was ever said.
+    pub fn remove_unused(&self) {
+        let small = fs::metadata(&self.path).is_ok_and(|m| m.len() < 64 * 1024);
+        let Some(text) = small.then(|| fs::read_to_string(&self.path).ok()).flatten() else { return };
+        let used = |line: &str| match serde_json::from_str::<SessionRecord>(line) {
+            Ok(SessionRecord::Meta { .. }) => false,
+            Ok(SessionRecord::Snapshot { messages }) => !messages.is_empty(),
+            _ => true,
+        };
+        if !text.lines().filter(|line| !line.trim().is_empty()).any(used) && fs::remove_file(&self.path).is_ok() {
+            // It stays when something is in it.
+            let _ = fs::remove_dir(self.files_dir());
+        }
+    }
+
     pub fn files_dir(&self) -> PathBuf {
         self.path.with_extension("files")
     }

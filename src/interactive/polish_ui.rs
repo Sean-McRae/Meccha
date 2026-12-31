@@ -36,14 +36,14 @@ pub(crate) async fn polish_prompt(
         return PolishDecision::Send { prompt: expanded, original: None };
     }
     let Some(outcome) = polish_with_spinner(agent, shown).await else {
-        write_out(&result_block(&[theme::paint_hex(theme::MUTED, "Sent as typed", color)], color));
+        under("Sent as typed", color);
         return PolishDecision::Send { prompt: expanded, original: None };
     };
     let polished = match &outcome {
         PolishOutcome::Polished { polished } => polished.clone(),
         other => {
             if let Some(note) = polish::sent_as_typed_note(other) {
-                write_out(&result_block(&[theme::paint_hex(theme::MUTED, &note, color)], color));
+                under(&note, color);
             }
             return PolishDecision::Send { prompt: expanded, original: None };
         }
@@ -83,9 +83,22 @@ pub(crate) async fn polish_prompt(
             }
         };
     }
-    write_out(&polish::polished_rows(&crate::composer::paste::shown(&polished), width, color).join("\n"));
-    write_out("\n");
+    if live::on() {
+        // What was sent stands in the `turn` it began.
+        page::note(&format!("Polished · {}", crate::composer::paste::shown(&polished)));
+    } else {
+        write_out(&polish::polished_rows(&crate::composer::paste::shown(&polished), width, color).join("\n"));
+        write_out("\n");
+    }
     PolishDecision::Send { prompt: expand_pastes(&polished), original: Some(expanded) }
+}
+
+/// One line under the echo of what was sent.
+fn under(text: &str, color: bool) {
+    if live::on() {
+        return page::note(text);
+    }
+    write_out(&result_block(&[theme::paint_hex(theme::MUTED, text, color)], color));
 }
 
 /// Every row of the polished text under `⎿`, for the preview.
@@ -152,6 +165,15 @@ pub(crate) async fn polish_command(agent: &mut Agent, args: &str, color: bool) -
                     (label[..1].to_uppercase() + &label[1..], detail.to_string())
                 })
                 .collect();
+            if live::on() {
+                page::heading("Prompt polish", "Translates what you type into a clear prompt.");
+                let word = |mode: PolishMode| if mode == current { "in use" } else { "" }.to_string();
+                page::table(&["Mode", "What it does", ""], &modes.iter().zip(&rows).map(|(mode, (name, about))| vec![name.clone(), about.clone(), word(*mode)]).collect::<Vec<_>>());
+                page::note("/polish on, /polish preview or /polish off changes it. /polish plain rewrites the last answer in plain words.");
+                let mode = |mode: &PolishMode, (name, about): &(String, String)| json!({"mode": mode.name(), "name": name, "about": about, "current": *mode == current, "actions": [page::action("Use", format!("/polish {}", mode.name()))]});
+                page::data("polish", json!({"mode": current.name(), "modes": modes.iter().zip(&rows).map(|(m, r)| mode(m, r)).collect::<Vec<_>>(), "actions": [page::action("Last answer in plain words", "/polish plain")]}));
+                return Ok(());
+            }
             let at = modes.iter().position(|m| *m == current);
             match pick_with("Prompt polish", Some("Translate what you type into a clear prompt?"), &rows, at, color) {
                 Picked::Chosen(index) => modes[index],
@@ -176,6 +198,7 @@ pub(crate) async fn polish_command(agent: &mut Agent, args: &str, color: bool) -
     };
     polish::set_mode(chosen)?;
     let hint = match chosen {
+        PolishMode::On if live::on() => "",
         PolishMode::On => "esc while polishing sends as typed",
         PolishMode::Preview => "each polished prompt waits for you",
         PolishMode::Off => "/polish on to turn it back on",
@@ -201,6 +224,10 @@ async fn plain_summary(agent: &mut Agent, color: bool) -> Result<()> {
     match outcome {
         PolishOutcome::Polished { polished } => {
             out_heading("Plain summary", color);
+            if live::on() {
+                page::prose(&polished, true);
+                return Ok(());
+            }
             for line in theme::wrap_plain(&polished, out_width().saturating_sub(4)) {
                 write_out(&format!("{}{line}\n", theme::INDENT));
             }

@@ -42,8 +42,13 @@ fn report_revert(agent: &mut Agent, command: &str, headline: &str, undone: &crat
     let files = &undone.files();
     let cwd = agent.runtime.cwd.clone();
     out_ok(headline, color);
+    if list && live::on() {
+        let done = |removed: bool| if removed { "removed" } else { "restored" };
+        page::items(&files.iter().map(|(path, removed)| (String::new(), nice_path(path, &cwd), done(*removed).to_string())).collect::<Vec<_>>());
+        page::data("restored", json!({"files": files.iter().map(|(path, removed)| json!({"path": path, "state": done(*removed)})).collect::<Vec<_>>()}));
+    }
     let width = out_width().saturating_sub(14);
-    for (path, removed) in files.iter().filter(|_| list) {
+    for (path, removed) in files.iter().filter(|_| list && !live::on()) {
         let verb = if *removed { "removed " } else { "restored" };
         write_out(&format!(
             "    {}  {}\n",
@@ -102,6 +107,9 @@ pub(super) fn memory_kind(path: &Path, cwd: &Path) -> &'static str {
 /// Plain text from the memory module, one wrapped line at a time:
 /// `##`/`###` lines as bold headings, `>` quotes muted.
 fn out_memory_text(text: &str, color: bool) {
+    if live::on() {
+        return page::prose(text, true);
+    }
     let width = out_width().saturating_sub(6).max(20);
     let mut blank = true;
     for line in text.lines() {
@@ -219,6 +227,16 @@ fn security_subcommand(agent: &Agent, args: &str, color: bool) {
             ];
             out_kv(&rows, color);
             write_out("\n");
+            if live::on() {
+                page::note("/security secrets lists what is hidden from the model, /security audit what the safeguards did.");
+                let mut actions = vec![page::action("Hidden secrets", "/security secrets"), page::action("What the safeguards did", "/security audit")];
+                if !agent.runtime.loaded.restricted.is_empty() {
+                    actions.insert(0, page::action("Trust this folder", "/security trust"));
+                }
+                let facts: Vec<Value> = rows.iter().map(|(name, value)| json!({"name": name, "value": value})).collect();
+                page::data("security", json!({"facts": facts, "sources": sources, "hosts": hosts, "secrets": secrets, "restricted": agent.runtime.loaded.restricted, "actions": actions}));
+                return;
+            }
             out_note(&crate::cli_out::as_typed("Audit log: meccha audit · settings under security in your settings.json"), color);
         }
         "trust" => {
@@ -254,6 +272,8 @@ fn security_subcommand(agent: &Agent, args: &str, color: bool) {
             out_list(&rows, color);
             write_out("\n");
             out_note("The model sees stand-ins; tools that act get the real value", color);
+            // Names only: a value is never told.
+            page::data("secrets", json!({"secrets": secrets.iter().map(|s| json!({"name": s.name, "source": s.source, "hosts": s.hosts})).collect::<Vec<_>>()}));
         }
         "audit" => {
             let dir = config.join("audit");
@@ -263,8 +283,13 @@ fn security_subcommand(agent: &Agent, args: &str, color: bool) {
                 return;
             }
             out_heading("Security events", color);
-            for (when, line) in events.iter().map(security::audit::line) {
-                let row = format!("{}  {line}", theme::paint_hex(theme::MUTED, &when, color));
+            let events: Vec<(String, String)> = events.iter().map(security::audit::line).collect();
+            if live::on() {
+                page::table(&["When", "What"], &events.iter().map(|(when, what)| vec![when.clone(), what.clone()]).collect::<Vec<_>>());
+                page::data("audit", json!({"events": events.iter().map(|(when, what)| json!({"when": when, "what": what})).collect::<Vec<_>>(), "intact": security::audit::verify(&dir).is_ok()}));
+            }
+            for (when, line) in events.iter().filter(|_| !live::on()) {
+                let row = format!("{}  {line}", theme::paint_hex(theme::MUTED, when, color));
                 write_out(&format!("  {}\n", theme::truncate_visible(&row, out_width().saturating_sub(4))));
             }
             write_out("\n");
@@ -286,6 +311,7 @@ async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
     let root = memory::project_root(&cwd);
     match sub.to_ascii_lowercase().as_str() {
         "" => memory_page::memory_command(agent, color),
+        act @ ("read" | "forget" | "move" | "change" | "undo") => memory_page::memory_act(agent, act, rest, color),
         "index" | "view" => {
             let limits = agent.runtime.loaded.settings.memory.limits();
             let now = chrono::Utc::now();
@@ -335,9 +361,7 @@ async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
                 }
                 Ok(report) => {
                     out_ok(&format!("Memory consolidated · {}", report.summary()), color);
-                    for line in report.learnings.iter().chain(report.merged.conflicts.iter()) {
-                        write_out(&format!("    {}\n", theme::paint_hex(theme::MUTED, &shorten(line, out_width().saturating_sub(6)), color)));
-                    }
+                    out_small(&report.learnings.iter().chain(report.merged.conflicts.iter()).cloned().collect::<Vec<_>>(), color);
                 }
                 Err(err) => out_err(&format!("Could not consolidate memory: {err:#}"), color),
             }
@@ -388,7 +412,7 @@ pub(super) fn adopt_skill(agent: &Agent, name: &str) -> Result<PathBuf> {
 /// wait for it; without one, say where the file is.
 pub(super) fn open_in_editor(path: &Path, cwd: &Path, color: bool) {
     let shown = nice_path(path, cwd);
-    if crate::live::on() {
+    if live::on() {
         // The editor of a terminal has nowhere to draw.
         return out_note(&format!("{shown} · open it in your editor; changes load in the next session"), color);
     }
@@ -402,6 +426,20 @@ pub(super) fn open_in_editor(path: &Path, cwd: &Path, color: bool) {
         Ok(_) => out_err(&format!("The editor exited with an error · {shown} is unchanged unless you saved it"), color),
         Err(err) => out_err(&format!("Could not start the editor: {err}"), color),
     }
+}
+
+/// What can be done about the plugins a list names.
+fn say_plugins(title: &str, rows: &[(String, String, String)], installed: bool, to_install: bool) {
+    let plugins = rows.iter().map(|(name, fact, about)| {
+        let act = |label: &str, word: &str| page::action(label, format!("/plugins {word} {name}"));
+        let actions = match (installed, to_install) {
+            (true, _) => vec![if fact.ends_with(", off") { act("Switch on", "on") } else { act("Switch off", "off") }, act("Update", "update"), act("Remove", "remove")],
+            (_, true) if fact != "installed" => vec![act("Install", "add")],
+            _ => Vec::new(),
+        };
+        json!({"name": name, "fact": fact, "about": about, "actions": actions})
+    });
+    page::data("plugins", json!({"title": title, "plugins": plugins.collect::<Vec<_>>()}));
 }
 
 /// Text for the idle composer after a command (a rewound prompt), taken by
@@ -490,6 +528,54 @@ pub(crate) fn rewind_points(agent: &Agent) -> Vec<RewindPoint> {
     points
 }
 
+fn say_checkpoints(agent: &Agent, groups: &[CheckpointGroup]) {
+    let cwd = &agent.runtime.cwd;
+    let prompt = |g: &CheckpointGroup| g.prompt.as_deref().unwrap_or("Before the first prompt").lines().next().unwrap_or("").to_string();
+    page::table(&["Prompt", "Sent", "Files"], &groups.iter().rev().map(|g| vec![prompt(g), clock_time(&g.time), files_summary(&g.files, cwd, live::COLUMNS)]).collect::<Vec<_>>());
+    page::note("/rewind goes back to before a prompt, /undo takes back the last change.");
+    let all = agent.state.checkpoints.lock().unwrap().iter().filter(|c| !c.aside).count();
+    let rows = groups.iter().rev().map(|g| {
+        // `/rewind <n>` counts the newest ones.
+        let since = all.saturating_sub(g.first);
+        let files = g.files.iter().map(|(path, created)| json!({"path": path, "name": nice_path(path, cwd), "created": created}));
+        json!({"prompt": g.prompt, "time": g.time, "files": files.collect::<Vec<_>>(), "actions": [page::action("Undo the changes from here on", format!("/rewind {since}"))]})
+    });
+    page::data("checkpoints", json!({"prompts": rows.collect::<Vec<_>>()}));
+}
+
+/// The name of a point in a command line.
+fn point_id(point: &RewindPoint) -> String {
+    format!("p{}", page::id(&[&point.index.to_string(), &point.prompt, &point.time.map(|t| t.to_rfc3339()).unwrap_or_default()]))
+}
+
+fn say_rewind(agent: &Agent, points: &[RewindPoint]) {
+    let cwd = &agent.runtime.cwd;
+    page::heading("Rewind", "Go back to before one of your messages: the conversation, the files, or both.");
+    let first = |p: &RewindPoint| p.prompt.lines().next().unwrap_or("").to_string();
+    let files = |p: &RewindPoint| match (p.files.is_empty(), p.changes) {
+        (true, 0) => "none".to_string(),
+        (true, _) => "changes that cannot be undone".to_string(),
+        _ => files_summary(&p.files, cwd, live::COLUMNS),
+    };
+    page::table(
+        &["Before", "Sent", "Files changed since", "Point"],
+        &points.iter().rev().map(|p| vec![first(p), p.time.as_ref().map(clock_time).unwrap_or_default(), files(p), point_id(p)]).collect::<Vec<_>>(),
+    );
+    page::note("/rewind <point> all takes back the conversation and the files, /rewind <point> conversation or code only one of them, /rewind <point> diff shows what changed since.");
+    let rows = points.iter().rev().map(|p| {
+        let id = point_id(p);
+        let act = |label: &str, scope: &str| page::action(label, format!("/rewind {id} {scope}"));
+        let mut actions = Vec::new();
+        if !p.files.is_empty() {
+            actions.extend([act("Conversation and files", "all"), act("Files only", "code"), act("Show what changed", "diff")]);
+        }
+        actions.push(act("Conversation only", "conversation"));
+        let files = p.files.iter().map(|(path, created)| json!({"path": path, "name": nice_path(path, cwd), "created": created}));
+        json!({"id": id, "prompt": p.prompt, "time": p.time, "changes": p.changes, "files": files.collect::<Vec<_>>(), "actions": actions})
+    });
+    page::data("rewind", json!({"points": rows.collect::<Vec<_>>()}));
+}
+
 pub(crate) fn mode_name(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Default => "default",
@@ -517,7 +603,13 @@ pub(super) fn mode_about(mode: PermissionMode) -> &'static str {
 
 /// True when arrow-key pickers can run (both ends are terminals).
 pub(crate) fn picker_available() -> bool {
-    crate::live::on() || !crate::bottom::plain() && std::io::stdin().is_terminal()
+    live::on() || !crate::bottom::plain() && std::io::stdin().is_terminal()
+}
+
+/// True when a page one looks around in can be a picker. A program gets the
+/// list, with the lines that act on it.
+pub(crate) fn page_picker() -> bool {
+    picker_available() && !live::on()
 }
 
 fn model_details(model: &crate::provider::ModelInfo) -> String {
@@ -530,6 +622,22 @@ fn model_details(model: &crate::provider::ModelInfo) -> String {
         (Some(c), None) => format!("{} context", theme::format_tokens(c as usize)),
         _ => String::new(),
     }
+}
+
+fn say_models(models: &[crate::provider::ModelInfo], current: &str) {
+    page::heading("Models", &format!("{current} is in use. /model <name> takes another, also one that is not in this list."));
+    let size = |n: Option<usize>| n.map(theme::format_tokens).unwrap_or_default();
+    page::table(
+        &["Model", "Context", "Longest answer", ""],
+        &models.iter().map(|m| vec![m.id.clone(), size(m.context_window), size(m.max_output.map(|n| n as usize)), if m.id == current { "in use" } else { "" }.to_string()]).collect::<Vec<_>>(),
+    );
+    let rows = models.iter().map(|m| {
+        let mut row = serde_json::to_value(m).unwrap_or_default();
+        row["current"] = json!(m.id == current);
+        row["actions"] = json!([page::action("Use", format!("/model {}", m.id))]);
+        row
+    });
+    page::data("models", json!({"models": rows.collect::<Vec<_>>(), "current": current}));
 }
 
 async fn switch_model(agent: &mut Agent, id: &str, color: bool) {
@@ -618,6 +726,57 @@ fn task_label(task: &crate::tools::BackgroundTask, cwd: &std::path::Path) -> Str
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// `running · 12s`, or how it ended.
+fn task_state(task: &crate::tools::BackgroundTask) -> String {
+    let status = task.status.lock().unwrap().clone();
+    if status != "running" {
+        return status;
+    }
+    let started = chrono::DateTime::parse_from_rfc3339(&task.started_at).map(|start| start.with_timezone(&chrono::Utc));
+    let secs = started.map(|start| (chrono::Utc::now() - start).num_seconds().max(0) as u64).unwrap_or(0);
+    format!("running · {}", crate::render::short_elapsed(secs))
+}
+
+fn say_tasks(background: &[crate::tools::BackgroundTask], tasks: &[Value], cwd: &Path) {
+    let runs = |task: &crate::tools::BackgroundTask| task.status.lock().unwrap().as_str() == "running";
+    if !background.is_empty() {
+        page::heading("Background tasks", "");
+        page::table(
+            &["Id", "Task", "State", "Last line"],
+            &background.iter().map(|t| vec![t.id.clone(), task_label(t, cwd), task_state(t), last_log_line(&t.output_path).unwrap_or_default()]).collect::<Vec<_>>(),
+        );
+        if background.iter().any(runs) {
+            page::note("/tasks stop <id> stops one.");
+        }
+    }
+    if !tasks.is_empty() {
+        page::heading("Tasks", "");
+        say_steps(tasks, "subject");
+    }
+    let rows: Vec<Value> = background
+        .iter()
+        .map(|t| {
+            let actions: Vec<Value> = runs(t).then(|| page::action("Stop", format!("/tasks stop {}", t.id))).into_iter().collect();
+            json!({"id": t.id, "command": t.command, "description": t.description, "status": t.status.lock().unwrap().clone(), "started_at": t.started_at, "output": t.output_path, "last_line": last_log_line(&t.output_path), "actions": actions})
+        })
+        .collect();
+    page::data("tasks", json!({"background": rows, "tasks": tasks}));
+}
+
+/// Steps with a box each, ticked when done.
+fn say_steps(steps: &[Value], text: &str) {
+    let rows = steps.iter().map(|step| {
+        let what = page::line(step[text].as_str().unwrap_or(""));
+        match step["status"].as_str().unwrap_or("pending") {
+            "completed" => format!("- [x] {what}\n"),
+            "in_progress" | "running" => format!("- [ ] **{what}** · now\n"),
+            "stopped" => format!("- [ ] {what} · stopped\n"),
+            _ => format!("- [ ] {what}\n"),
+        }
+    });
+    page::say(&rows.collect::<String>());
+}
+
 /// `/tasks`: background commands (status, age, last output line) and the
 /// managed task list.
 fn print_tasks(agent: &Agent, color: bool) {
@@ -627,6 +786,9 @@ fn print_tasks(agent: &Agent, color: bool) {
     if background.is_empty() && tasks.is_empty() {
         out_note("No background tasks · Meccha starts one when a command should keep running while it works", color);
         return;
+    }
+    if live::on() {
+        return say_tasks(&background, &tasks, &agent.runtime.cwd);
     }
     let width = out_width().saturating_sub(6);
     if !background.is_empty() {
@@ -640,14 +802,7 @@ fn print_tasks(agent: &Agent, color: bool) {
                 "stopped" => (theme::glyph::BULLET, theme::MUTED),
                 _ => (theme::glyph::CROSS, theme::ERROR),
             };
-            let state = if status == "running" {
-                let secs = chrono::DateTime::parse_from_rfc3339(&task.started_at)
-                    .map(|start| (chrono::Utc::now() - start.with_timezone(&chrono::Utc)).num_seconds().max(0) as u64)
-                    .unwrap_or(0);
-                format!("running · {}", crate::render::short_elapsed(secs))
-            } else {
-                status.clone()
-            };
+            let state = task_state(task);
             let lead = 2 + id_w + 2;
             let room = width.saturating_sub(lead + theme::str_width(&state) + 3).max(12);
             write_out(&format!(
@@ -777,7 +932,7 @@ async fn compact_with_spinner(agent: &mut Agent, color: bool) {
             if let Some(chars) = chars {
                 line.push_str(&format!(" · summary {} chars", theme::format_tokens(chars)));
             }
-            out_ok_hint(&line, "ctrl+o shows the summary", color);
+            out_ok_hint(&line, if live::on() { "" } else { "ctrl+o shows the summary" }, color);
         }
         Some(Err(err)) => out_err(&format!("{err:#}"), color),
     }
@@ -824,6 +979,14 @@ async fn swarm_command(agent: &mut Agent, args: &str, color: bool) -> Result<()>
             out_kv(&rows, color);
             write_out("\n");
             out_note("/swarm bench re-measures · /swarm <N|auto> sets how many agents work at once", color);
+            let fixed = match snap.limit {
+                Limit::Fixed(n) => Some(n),
+                Limit::Auto => None,
+            };
+            page::data("swarm", json!({
+                "in_use": stats.in_use, "slots": stats.capacity, "queued": stats.queued, "fixed": fixed, "model": agent.model,
+                "actions": [page::action("Measure again", "/swarm bench"), page::action("Set it by measurement", "/swarm auto")],
+            }));
         }
         "bench" | "measure" | "probe" => {
             let step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -893,7 +1056,12 @@ async fn rules_command(agent: &mut Agent, args: &str, color: bool) {
     }
     let read = register.bring_up_to_date(&agent.runtime, &agent.state, &agent.model).await;
     let rules = register.all();
-    for (i, rule) in rules.iter().enumerate() {
+    if live::on() {
+        page::say(&rules.iter().enumerate().map(|(i, rule)| format!("{}. {}\n", i + 1, page::line(&rule.text))).collect::<String>());
+        let rows = rules.iter().enumerate().map(|(i, rule)| json!({"number": i + 1, "text": rule.text, "actions": [page::action("Strike", format!("/rules remove {}", i + 1))]}));
+        page::data("rules", json!({"rules": rows.collect::<Vec<_>>()}));
+    }
+    for (i, rule) in rules.iter().enumerate().filter(|_| !live::on()) {
         out_note(&format!("{}. {}", i + 1, rule.text), color);
     }
     out_note(match (rules.is_empty(), read) {
@@ -935,6 +1103,11 @@ pub(crate) async fn handle_slash(
             let entries = all_slash_entries(agent);
             let width = out_width();
             match args {
+                about if live::on() => {
+                    if !say_help(&entries, about) {
+                        out_note(&format!("No command named {about} · /help all lists them"), color);
+                    }
+                }
                 "" => print_lines(&help_lines(width, color)),
                 "all" => print_lines(&help_all_lines(&entries, width, color)),
                 about => match help_about(&entries, about, width, color) {
@@ -969,7 +1142,7 @@ pub(crate) async fn handle_slash(
             } else if std::io::stdout().is_terminal() {
                 write_out("\x1b[2J\x1b[3J\x1b[H");
             }
-            if !crate::live::on() {
+            if !live::on() {
                 print_banner_compact(agent, color);
             }
             *agent.state.usage.lock().unwrap() = Default::default();
@@ -985,7 +1158,7 @@ pub(crate) async fn handle_slash(
             }
             if verbose {
                 for warning in end.warnings.iter().chain(start.warnings.iter()) {
-                    write_out(&theme::status_warn(&format!("Hook: {warning}"), color));
+                    out_warn(&format!("Hook: {warning}"), color);
                 }
             }
         }
@@ -993,6 +1166,7 @@ pub(crate) async fn handle_slash(
         "model" => {
             if args.is_empty() {
                 match agent.runtime.provider.list_models().await {
+                    Ok(list) if live::on() && !list.models.is_empty() => say_models(&list.models, &agent.model),
                     // One model: nothing to pick, say how to use another.
                     Ok(list) if list.models.len() == 1 => {
                         let only = &list.models[0];
@@ -1120,6 +1294,8 @@ pub(crate) async fn handle_slash(
                     Some(entry) => remove_permission_entry(agent, &entry, color),
                     None => out_note(&format!("No rule or session grant named {rule} · /permissions lists them"), color),
                 }
+            } else if let Some(rule) = args.strip_prefix("allow ").map(str::trim).filter(|rule| !rule.is_empty()) {
+                allow_rule(agent, rule, color);
             } else {
                 let mode: PermissionMode = args.parse()?;
                 if mode == PermissionMode::Sandbox && !agent.permissions.sandbox_available() {
@@ -1263,6 +1439,11 @@ pub(crate) async fn handle_slash(
                     .map(|s| (String::new(), theme::paint_hex(theme::TEXT, &s.name, color), s.description.clone()))
                     .collect();
                 out_list(&rows, color);
+                let rows = skills.iter().map(|s| {
+                    let actions: Vec<Value> = s.user_invocable.then(|| page::action("Use", format!("/{}", s.name))).into_iter().collect();
+                    json!({"name": s.name, "description": s.description, "path": (!s.builtin).then_some(&s.path), "builtin": s.builtin, "arguments": s.arguments, "actions": actions})
+                });
+                page::data("skills", json!({"skills": rows.collect::<Vec<_>>()}));
             }
         }
         "agents" => {
@@ -1289,18 +1470,15 @@ pub(crate) async fn handle_slash(
             out_list(&rows, color);
             write_out("\n");
             out_note("/subagents browses the ones spawned in this session", color);
+            let rows = defs.iter().map(|d| json!({"name": d.name, "description": d.description, "builtin": d.builtin, "model": d.model, "tools": d.tools, "skills": d.skills}));
+            page::data("agents", json!({"agents": rows.collect::<Vec<_>>()}));
         }
         "subagents" => {
             let records = agent.state.subagents.lock().unwrap().clone();
             let query = args.trim();
             if records.is_empty() {
-                write_out(&format!(
-                    "\n{}",
-                    theme::status_note(
-                        "No subagents yet · ask Meccha to delegate (\"use an Explore subagent to…\") and they will show up here",
-                        color
-                    )
-                ));
+                write_out("\n");
+                out_note("No subagents yet · ask Meccha to delegate (\"use an Explore subagent to…\") and they will show up here", color);
             } else {
                 let focus = if query.is_empty() {
                     None
@@ -1308,10 +1486,7 @@ pub(crate) async fn handle_slash(
                     match pick_subagent(&records, query) {
                         Some(found) => records.iter().position(|r| r.id == found.id),
                         None => {
-                            write_out(&theme::status_err(
-                                &format!("No subagent matches '{query}' · /subagents lists them"),
-                                color,
-                            ));
+                            out_err(&format!("No subagent matches '{query}' · /subagents lists them"), color);
                             return Ok(false);
                         }
                     }
@@ -1333,10 +1508,10 @@ pub(crate) async fn handle_slash(
             let log = agent.session.as_ref().map(|s| s.path.as_path());
             let cwd = agent.runtime.cwd.clone();
             if agent.messages.is_empty() {
-                write_out(&format!(
-                    "\n{}",
-                    theme::status_note("Nothing to show yet · the transcript fills in as you chat", color)
-                ));
+                write_out("\n");
+                out_note("Nothing to show yet · the transcript fills in as you chat", color);
+            } else if live::on() {
+                page::say(&export_markdown(&agent.messages, agent.session_meta()));
             } else if !crate::viewer::open_transcript(&agent.messages, log, records.clone(), &cwd, color) {
                 let width = theme::content_width();
                 write_out("\n");
@@ -1349,11 +1524,12 @@ pub(crate) async fn handle_slash(
             let act = match crate::plugins::parse(args) {
                 Ok(act) => act,
                 Err(why) => {
-                    write_out(&theme::status_err(&why, color));
+                    out_err(&why, color);
                     return Ok(false);
                 }
             };
             let listing = act == crate::plugins::Act::List;
+            let searching = matches!(act, crate::plugins::Act::Search { .. });
             let prompter = agent.prompter.clone();
             let ask = move |title: &str, runs: &[String]| {
                 let asked = serde_json::json!([{"header": "Plugin", "question": format!("{title}:\n{}\nInstall it?", runs.join("\n")), "options": [{"label": "Install", "description": "It may start these."}, {"label": "Leave it", "description": "Nothing is installed."}]}]);
@@ -1374,6 +1550,9 @@ pub(crate) async fn handle_slash(
                         out_ok(&done.title, color);
                     } else {
                         out_heading(&done.title, color);
+                        if live::on() {
+                            say_plugins(&done.title, &done.rows, listing, searching);
+                        }
                         let rows: Vec<(String, String, String)> = done.rows.into_iter().map(|(name, fact, about)| (String::new(), theme::paint_hex(theme::TEXT, &name, color), if fact.is_empty() { about } else { format!("{fact} · {about}") })).collect();
                         out_list(&rows, color);
                     }
@@ -1384,7 +1563,7 @@ pub(crate) async fn handle_slash(
                         out_note("/plugins search shows what there is · or just say what you need", color);
                     }
                 }
-                Err(why) => write_out(&theme::status_err(&why, color)),
+                Err(why) => out_err(&why, color),
             }
         }
         "mcp" => {
@@ -1393,15 +1572,18 @@ pub(crate) async fn handle_slash(
                 out_note("No MCP servers · configure them in .meccha/mcp.json", color);
             } else {
                 out_heading("MCP servers", color);
+                let facts = json!({"servers": statuses.iter().map(|s| json!({"name": s.name, "status": s.status, "tools": s.tools, "error": s.error})).collect::<Vec<_>>()});
                 let rows: Vec<(String, String, String)> = statuses
                     .into_iter()
                     .map(|status| {
                         let ok = status.error.is_none();
-                        let marker = theme::paint_hex(
-                            if ok { theme::SUCCESS } else { theme::ERROR },
-                            theme::glyph::BULLET,
-                            color,
-                        );
+                        // A dot's color says nothing in Markdown.
+                        let glyph = match (live::on(), ok) {
+                            (false, _) => theme::glyph::BULLET,
+                            (true, true) => theme::glyph::CHECK,
+                            (true, false) => theme::glyph::CROSS,
+                        };
+                        let marker = theme::paint_hex(if ok { theme::SUCCESS } else { theme::ERROR }, glyph, color);
                         let desc = match status.error {
                             Some(err) => format!("{} · {err}", status.status),
                             None => format!(
@@ -1415,6 +1597,7 @@ pub(crate) async fn handle_slash(
                     })
                     .collect();
                 out_list(&rows, color);
+                page::data("mcp", facts);
             }
         }
         "security" => security_subcommand(agent, args, color),
@@ -1433,6 +1616,7 @@ pub(crate) async fn handle_slash(
                     })
                     .collect();
                 out_kv(&rows, color);
+                page::data("hooks", json!({"hooks": agent.runtime.hooks.hooks}));
             }
         }
         "todos" => {
@@ -1445,6 +1629,11 @@ pub(crate) async fn handle_slash(
                     .filter(|t| t.get("status").and_then(|v| v.as_str()) == Some("completed"))
                     .count();
                 out_heading_with("Todos", &format!("{done} of {} done", todos.len()), color);
+                if live::on() {
+                    say_steps(&todos, "content");
+                    page::data("todos", json!({"todos": todos}));
+                    return Ok(false);
+                }
                 let width = out_width().saturating_sub(8);
                 for todo in todos {
                     let status = todo.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
@@ -1528,11 +1717,19 @@ pub(crate) async fn handle_slash(
                 }
                 return Ok(false);
             }
-            if !args.trim().is_empty() {
-                out_usage("/rewind [n]", color);
+            // `/rewind <point> [all|conversation|code|diff]`, as the list of a
+            // live session names them.
+            let (wanted, scope) = args.trim().split_once(char::is_whitespace).map_or((args.trim(), ""), |(id, scope)| (id, scope.trim()));
+            if !matches!(scope, "" | "all" | "conversation" | "code" | "diff") {
+                out_usage("/rewind [<n>|<point> [all|conversation|code|diff]]", color);
                 return Ok(false);
             }
             let points = rewind_points(agent);
+            let named = points.iter().position(|p| point_id(p) == wanted);
+            if !wanted.is_empty() && named.is_none() {
+                out_err(&format!("There is no point {wanted} to rewind to · /rewind lists them"), color);
+                return Ok(false);
+            }
             if points.is_empty() {
                 let has_changes = !agent.state.checkpoints.lock().unwrap().is_empty();
                 out_note(
@@ -1545,7 +1742,16 @@ pub(crate) async fn handle_slash(
                 );
                 return Ok(false);
             }
-            if !picker_available() {
+            if live::on() && named.is_none() {
+                say_rewind(agent, &points);
+                return Ok(false);
+            }
+            if scope == "diff" {
+                let point = &points[named.unwrap_or_default()];
+                print_changes_since(agent, point.changes, color);
+                return Ok(false);
+            }
+            if named.is_none() && !picker_available() {
                 out_usage("/rewind <n> restores the last n file changes · /checkpoints lists them", color);
                 return Ok(false);
             }
@@ -1567,9 +1773,12 @@ pub(crate) async fn handle_slash(
                     (format!("{lead}{}", shorten(point.prompt.lines().next().unwrap_or(""), room)), files)
                 })
                 .collect();
-            let index = match pick("Rewind to before…", &rows, None, color) {
-                Picked::Chosen(index) => points.len() - 1 - index,
-                _ => return Ok(false),
+            let index = match named {
+                Some(index) => index,
+                None => match pick("Rewind to before…", &rows, None, color) {
+                    Picked::Chosen(index) => points.len() - 1 - index,
+                    _ => return Ok(false),
+                },
             };
             let point = &points[index];
             let first_line = point.prompt.lines().next().unwrap_or("").to_string();
@@ -1590,9 +1799,14 @@ pub(crate) async fn handle_slash(
             }
             options.push(("Never mind".into(), String::new(), false, false));
             let confirm: Vec<(String, String)> = options.iter().map(|(a, b, _, _)| (a.clone(), b.clone())).collect();
-            let (conversation, code) = match pick_with("Rewind", Some(&question), &confirm, None, color) {
-                Picked::Chosen(choice) => (options[choice].2, options[choice].3),
-                _ => (false, false),
+            let (conversation, code) = match scope {
+                "all" => (true, !point.files.is_empty()),
+                "conversation" => (true, false),
+                "code" => (false, true),
+                _ => match pick_with("Rewind", Some(&question), &confirm, None, color) {
+                    Picked::Chosen(choice) => (options[choice].2, options[choice].3),
+                    _ => (false, false),
+                },
             };
             if !conversation && !code {
                 return Ok(false);
@@ -1677,6 +1891,10 @@ pub(crate) async fn handle_slash(
                     color,
                 );
                 let cwd = agent.runtime.cwd.clone();
+                if live::on() {
+                    say_checkpoints(agent, &groups);
+                    return Ok(false);
+                }
                 let number_w = groups.len().to_string().len();
                 let width = out_width();
                 for (n, group) in groups.iter().rev().enumerate() {
@@ -1734,6 +1952,10 @@ pub(crate) async fn handle_slash(
                     .filter(|info| info.id != current)
                     .filter(|info| words.split_whitespace().all(|w| info.title.to_lowercase().contains(w) || info.id.starts_with(w)))
                     .collect();
+                if live::on() && !sessions.is_empty() {
+                    say_sessions("Resume a session", &agent.runtime.cwd, &sessions, &current);
+                    return Ok(false);
+                }
                 if sessions.is_empty() {
                     let none = if words.is_empty() { "No other saved sessions in this directory".to_string() } else { format!("No saved session here matches \"{}\"", args.trim()) };
                     out_note(&none, color);
@@ -2030,6 +2252,9 @@ fn permissions_menu(agent: &Agent, color: bool) {
     let habits: Vec<crate::approvals::Habit> =
         crate::approvals::approved_most().into_iter().filter(|h| !entries.iter().any(|e| e.rule == h.rule)).take(5).collect();
     rows.extend(habits.iter().map(|h| (format!("Approved most: {}", h.rule), format!("{} · enter to allow in this project", crate::approvals::describe(h)))));
+    if live::on() {
+        return say_permissions(agent, &entries, &habits);
+    }
     match pick("Permissions", &rows, None, color) {
         Picked::Chosen(0) => pick_permission_mode(agent, color),
         Picked::Chosen(index) if index > entries.len() => {
@@ -2040,16 +2265,7 @@ fn permissions_menu(agent: &Agent, color: bool) {
                 ("No".to_string(), String::new()),
             ];
             if let Picked::Chosen(0) = pick_with("Allow rule", Some(&question), &options, None, color) {
-                let saved = crate::security::trust::keeping(&crate::config::config_dir(), &agent.runtime.cwd, ".meccha/settings.local.json", || {
-                    crate::approvals::allow_in_project(&agent.runtime.cwd, &habit.rule)
-                });
-                match saved {
-                    Ok(path) => {
-                        agent.permissions.add_rule(crate::permissions::RuleKind::Allow, &habit.rule);
-                        out_ok(&format!("Allowed {} · saved to {}", habit.rule, theme::display_path(&path.to_string_lossy(), &agent.runtime.cwd)), color);
-                    }
-                    Err(err) => out_err(&format!("Could not save the rule: {err:#}"), color),
-                }
+                allow_rule(agent, &habit.rule, color);
             }
         }
         Picked::Chosen(index) => {
@@ -2069,6 +2285,54 @@ fn permissions_menu(agent: &Agent, color: bool) {
         Picked::Cancelled => {}
         Picked::Unavailable => print_permissions(agent, &entries, color),
     }
+}
+
+/// `/permissions allow <rule>`: from now on in this project, without asking.
+fn allow_rule(agent: &Agent, rule: &str, color: bool) {
+    let saved = crate::security::trust::keeping(&crate::config::config_dir(), &agent.runtime.cwd, ".meccha/settings.local.json", || {
+        crate::approvals::allow_in_project(&agent.runtime.cwd, rule)
+    });
+    match saved {
+        Ok(path) => {
+            agent.permissions.add_rule(crate::permissions::RuleKind::Allow, rule);
+            out_ok(&format!("Allowed {rule} · saved to {}", theme::display_path(&path.to_string_lossy(), &agent.runtime.cwd)), color);
+        }
+        Err(err) => out_err(&format!("Could not save the rule: {err:#}"), color),
+    }
+}
+
+/// The page in a live session.
+fn say_permissions(agent: &Agent, entries: &[PermissionEntry], habits: &[crate::approvals::Habit]) {
+    let current = agent.permissions.current_mode();
+    let modes = modes_here(&agent.permissions);
+    page::heading("Permissions", &format!("Now: {}. {}.", mode_name(current), mode_about(current)));
+    page::say("### Modes");
+    let word = |mode: PermissionMode| if mode == current { "in use" } else { "" }.to_string();
+    page::table(&["Mode", "What it means", ""], &modes.iter().map(|(mode, about)| vec![mode_name(*mode).to_string(), about.to_string(), word(*mode)]).collect::<Vec<_>>());
+    page::say("### Rules");
+    if entries.is_empty() {
+        page::note("No rules yet, and nothing allowed for this session.");
+    }
+    let shown = |text: &str| theme::reveal_controls(text);
+    page::table(&["Rule", "What it does"], &entries.iter().map(|e| vec![shown(&e.name), shown(&e.detail)]).collect::<Vec<_>>());
+    if !habits.is_empty() {
+        page::say("### Approved most often");
+        page::table(&["Rule", "This session"], &habits.iter().map(|h| vec![h.rule.clone(), crate::approvals::describe(h)]).collect::<Vec<_>>());
+    }
+    page::note("/permissions <mode> changes the mode, /permissions allow <rule> allows something in this project, /permissions remove <rule> takes a rule away.");
+    let modes: Vec<Value> = modes.iter().map(|(mode, about)| json!({"mode": mode.to_string(), "name": mode_name(*mode), "about": about, "current": *mode == current, "actions": [page::action("Use", format!("/permissions {mode}"))]})).collect();
+    let rules: Vec<Value> = entries
+        .iter()
+        .map(|e| {
+            let from = match e.source {
+                EntrySource::Session(_) => "session",
+                EntrySource::Configured(_) => "settings",
+            };
+            json!({"rule": e.rule, "name": shown(&e.name), "about": shown(&e.detail), "from": from, "actions": [page::action("Remove", format!("/permissions remove {}", e.rule))]})
+        })
+        .collect();
+    let often: Vec<Value> = habits.iter().map(|h| json!({"rule": h.rule, "asked": h.asked, "approved": h.approved, "actions": [page::action("Allow in this project", format!("/permissions allow {}", h.rule))]})).collect();
+    page::data("permissions", json!({"mode": current.to_string(), "modes": modes, "rules": rules, "approved_most": often}));
 }
 
 /// The modes this system can hold to, and what each means.

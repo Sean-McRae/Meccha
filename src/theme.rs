@@ -353,6 +353,9 @@ pub const MAX_CONTENT_WIDTH: usize = 120;
 /// Width for boxes, rules, and wrapped prose: the terminal width capped at
 /// [`MAX_CONTENT_WIDTH`]. Use this instead of `terminal_width()` for layout.
 pub fn content_width() -> usize {
+    if crate::live::on() {
+        return crate::live::COLUMNS;
+    }
     terminal_width().min(MAX_CONTENT_WIDTH)
 }
 

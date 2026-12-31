@@ -8,6 +8,7 @@ use crate::permissions::permission_target;
 use crate::render::{render_events, OutputFormat, RenderOptions};
 use crate::sessions::{export_markdown, list_sessions, SessionStore};
 use crate::input::expand_pastes;
+use crate::live::{self, page};
 use crate::line::{State, Working};
 use crate::theme;
 use crate::tools::{rewind_checkpoints, undo_last_checkpoint, SubagentRecord};
@@ -171,7 +172,8 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
             crate::input::clear_bottom_line();
         }
     }
-    if interrupted {
+    // A live session's `result` says it.
+    if interrupted && !live::on() {
         write_out(&crate::render::interrupted_line(color));
     }
     after_turn(agent, started, failed, interrupted, color)
@@ -339,6 +341,14 @@ pub(crate) fn result_block(lines: &[String], color: bool) -> String {
         }
     }
     out
+}
+
+/// One line under what was typed: what came of it.
+pub(crate) fn out_result(text: &str, failed: bool, color: bool) {
+    if live::on() {
+        return if failed { out_err(text, color) } else { page::note(text) };
+    }
+    write_out(&result_block(&[theme::paint_hex(if failed { theme::ERROR } else { theme::MUTED }, text, color)], color));
 }
 
 /// `@path` mentions in a prompt that name nothing on disk. Only words that
@@ -646,6 +656,10 @@ pub async fn run_repl(agent: Agent, verbose: bool, color: bool, mut initial: Opt
     // Say how to come back: sessions persist, which a new user can't know.
     crate::input::set_exit_note(None);
     agent.save_unsaved();
+    if let Some(session) = agent.session.as_ref().filter(|_| live::on()) {
+        // A program may open one only to ask what there is.
+        session.remove_unused();
+    }
     if let Some(line) = session_saved_line(&agent, false, color).filter(|_| !crate::live::on()) {
         write_out(&format!("\n{line}\n"));
     }
@@ -743,7 +757,7 @@ impl Repl {
             };
             crate::composer::show(false);
             if let Err(err) = handle_slash(&mut self.agent, command, color, verbose).await {
-                write_out(&theme::status_err(&format!("{err:#}"), color));
+                out_err(&format!("{err:#}"), color);
             }
         }
     }
@@ -862,7 +876,11 @@ impl Repl {
         }
         if text == "?" {
             echo(line);
-            print_lines(&help_lines(out_width(), color));
+            if live::on() {
+                say_help(&all_slash_entries(&self.agent), "");
+            } else {
+                print_lines(&help_lines(out_width(), color));
+            }
             return false;
         }
         if let Some(lesson) = text.strip_prefix('#') {
@@ -931,7 +949,7 @@ impl Repl {
             if !missing.is_empty() {
                 let names: Vec<String> = missing.iter().map(|m| format!("@{m}")).collect();
                 let line = format!("Not found: {} · sent as written", names.join(", "));
-                write_out(&result_block(&[theme::paint_hex(theme::MUTED, &line, color)], color));
+                out_result(&line, false, color);
             }
         }
         // Translate it into a clear prompt (`crate::polish`). What was typed
@@ -1023,7 +1041,7 @@ fn remember(agent: &mut Agent, lesson: &str, echo: bool, color: bool) {
         write_out(&user_echo(lesson, "#", theme::MODE_MEMORY, color));
     }
     if lesson.is_empty() {
-        write_out(&result_block(&[theme::paint_hex(theme::MUTED, "Type a lesson after #, e.g. # run tests with cargo nextest", color)], color));
+        out_result("Type a lesson after #, e.g. # run tests with cargo nextest", false, color);
         return;
     }
     match evolve::record_lesson_in(&agent.runtime.cwd, lesson, &agent.session_id, &agent.state.memory) {
@@ -1031,6 +1049,9 @@ fn remember(agent: &mut Agent, lesson: &str, echo: bool, color: bool) {
             agent
                 .system_prompt
                 .push_str(&format!("\n- Learned lesson: {lesson}\n"));
+            if live::on() {
+                return page::status(theme::glyph::CHECK, "Remembered", "kept for this folder · /memory shows it");
+            }
             write_out(&result_block(
                 &[format!(
                     "{} {}",
@@ -1040,20 +1061,15 @@ fn remember(agent: &mut Agent, lesson: &str, echo: bool, color: bool) {
                 color,
             ));
         }
-        Err(err) => write_out(&result_block(
-            &[theme::paint_hex(theme::ERROR, &format!("Could not save lesson: {err:#}"), color)],
-            color,
-        )),
+        Err(err) => out_result(&format!("Could not save lesson: {err:#}"), true, color),
     }
 }
 
 /// Lines of `!` output shown before `… +N lines`.
 const SHELL_PREVIEW_LINES: usize = 10;
 
-/// All of it for a program, which has room and no key to see the rest.
-fn shell_preview_lines() -> usize {
-    if crate::live::on() { usize::MAX } else { SHELL_PREVIEW_LINES }
-}
+/// The end of a `!` command's output that a program is given.
+const SHELL_LIVE_BYTES: usize = 1_000_000;
 
 /// Output larger than this is also saved to a file whose path is shown.
 const SHELL_SAVE_CHARS: usize = 30_000;
@@ -1065,7 +1081,7 @@ async fn run_shell(agent: &mut Agent, command: &str, echo: bool, color: bool) {
         write_out(&user_echo(command, "!", theme::MODE_SHELL, color));
     }
     if command.is_empty() {
-        write_out(&result_block(&[theme::paint_hex(theme::MUTED, "Type a command after !, e.g. ! git status", color)], color));
+        out_result("Type a command after !, e.g. ! git status", false, color);
         return;
     }
     let ctx = agent.tool_context();
@@ -1081,7 +1097,7 @@ async fn run_shell(agent: &mut Agent, command: &str, echo: bool, color: bool) {
     let child = match child {
         Ok(child) => child,
         Err(err) => {
-            write_out(&result_block(&[theme::paint_hex(theme::ERROR, &format!("Could not start {}: {err}", meccha_sys::shell::name()), color)], color));
+            out_result(&format!("Could not start {}: {err}", meccha_sys::shell::name()), true, color);
             return;
         }
     };
@@ -1089,7 +1105,7 @@ async fn run_shell(agent: &mut Agent, command: &str, echo: bool, color: bool) {
     let mut group = crate::tools::shell::GroupGuard::new(child.id());
     let outcome = while_working(child.wait_with_output(), Working::new("Running your command", "esc to stop"), |_| {}).await;
     let Some(outcome) = outcome else {
-        write_out(&result_block(&[theme::paint_hex(theme::ERROR, "Interrupted", color)], color));
+        out_result("Interrupted", true, color);
         agent.add_context_message(shell_context(command, "", "", None, true));
         return;
     };
@@ -1097,7 +1113,7 @@ async fn run_shell(agent: &mut Agent, command: &str, echo: bool, color: bool) {
     let output = match outcome {
         Ok(output) => output,
         Err(err) => {
-            write_out(&result_block(&[theme::paint_hex(theme::ERROR, &format!("Command failed: {err}"), color)], color));
+            out_result(&format!("Command failed: {err}"), true, color);
             return;
         }
     };
@@ -1108,9 +1124,13 @@ async fn run_shell(agent: &mut Agent, command: &str, echo: bool, color: bool) {
     } else {
         None
     };
-    let width = theme::content_width().saturating_sub(5).max(20);
-    let lines = shell_result_lines(&stdout, &stderr, output.status.code(), saved.as_deref(), width, color);
-    write_out(&result_block(&lines, color));
+    if live::on() {
+        say_shell_result(command, &stdout, &stderr, output.status.code(), saved.as_deref());
+    } else {
+        let width = theme::content_width().saturating_sub(5).max(20);
+        let lines = shell_result_lines(&stdout, &stderr, output.status.code(), saved.as_deref(), width, color);
+        write_out(&result_block(&lines, color));
+    }
     agent.add_context_message(shell_context(command, &stdout, &stderr, output.status.code(), false));
 }
 
@@ -1186,6 +1206,32 @@ fn save_shell_output(session_dir: &Path, cwd: &Path, command: &str, stdout: &str
     Some(theme::display_path(&path.display().to_string(), cwd))
 }
 
+/// What came of a `!` command in a live session: all of it, up to where it
+/// is kept in a file as well.
+fn say_shell_result(command: &str, stdout: &str, stderr: &str, code: Option<i32>, saved: Option<&str>) {
+    let shown = |text: &str| {
+        let text = text.trim_end();
+        let from = text.len().saturating_sub(SHELL_LIVE_BYTES);
+        let from = (from..=text.len()).find(|at| text.is_char_boundary(*at)).unwrap_or(0);
+        if from == 0 { text.to_string() } else { format!("[…]\n{}", &text[from..]) }
+    };
+    for text in [stdout, stderr].map(shown).iter().filter(|text| !text.trim().is_empty()) {
+        page::say(&page::code("", text));
+    }
+    if stdout.trim().is_empty() && stderr.trim().is_empty() {
+        page::note("No output");
+    }
+    match code {
+        Some(0) => {}
+        Some(code) => out_err(&format!("Exit code {code}"), false),
+        None => out_err("Killed by a signal", false),
+    }
+    if let Some(path) = saved {
+        page::note(&format!("Full output: {path}"));
+    }
+    page::data("shell", json!({"command": command, "exit_code": code, "saved": saved}));
+}
+
 /// The rows shown under a `!` command: the first lines of output (stderr
 /// muted), `… +N lines`, a non-zero exit code, and where the full output went.
 pub(crate) fn shell_result_lines(
@@ -1201,7 +1247,7 @@ pub(crate) fn shell_result_lines(
     let (out, err) = (lines_of(stdout), lines_of(stderr));
     // Errors usually come last and matter most: keep the tail of stderr and
     // give stdout the rest of the preview.
-    let most = shell_preview_lines();
+    let most = SHELL_PREVIEW_LINES;
     let err_show = err.len().min(if out.is_empty() { most } else { (most - 6).max(4) });
     let out_show = out.len().min(most - err_show);
     let more = |n: usize| theme::paint_hex(theme::MUTED, &theme::more_lines(n), color);
@@ -1239,7 +1285,12 @@ pub(crate) fn shell_result_lines(
 
 fn print_config_warnings(agent: &Agent, color: bool, fox: &mut Option<WelcomeFox>) {
     for warning in &agent.runtime.loaded.warnings {
-        let text = theme::status_warn(&crate::render::capitalize(&crate::cli_out::as_typed(warning)), color);
+        let warning = crate::render::capitalize(&crate::cli_out::as_typed(warning));
+        if live::on() {
+            out_warn(&warning, color);
+            continue;
+        }
+        let text = theme::status_warn(&warning, color);
         write_out(&text);
         if let Some(fox) = fox {
             fox.printed(&text);

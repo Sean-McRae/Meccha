@@ -108,7 +108,7 @@ pub(crate) fn message(id: Option<String>, text: String, after: bool) {
 pub(crate) fn command(id: Option<String>, line: &str) {
     let done = |ok: bool| {
         if let Some(id) = &id {
-            super::command_done(id, "", ok, false);
+            super::command_done(id, ok);
         }
     };
     if line.is_empty() {
@@ -151,7 +151,7 @@ pub(crate) fn take_back(id: &str) {
         let item = waiting.lines.remove(at);
         let place = waiting.lines[..at].iter().filter(|other| other.text == item.text).count();
         if crate::input::take_command(&item.text, place) {
-            super::command_done(id, "", false, false);
+            super::command_done(id, false);
         }
     } else {
         waiting.next.retain(|item| !is(item));

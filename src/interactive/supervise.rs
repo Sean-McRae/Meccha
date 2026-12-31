@@ -168,6 +168,10 @@ pub(crate) fn mission_ending(agent: &Agent, color: bool) -> Option<String> {
         return None;
     }
     let review = crate::review::mission_base(&agent.runtime.cwd, &mission).and_then(|base| crate::review::collect(&agent.runtime.cwd, &base, "the mission's base").ok());
+    if live::on() {
+        crate::finish::say(&mission, review.as_ref());
+        return None;
+    }
     let rows = crate::finish::card(&mission, review.as_ref(), out_width(), color);
     Some(rows.into_iter().map(|r| format!("{r}\n")).collect())
 }
@@ -192,10 +196,19 @@ pub(crate) fn turn_ended(agent: &Agent, took: Duration, failed: bool) {
 pub(crate) fn catchup_block(agent: &Agent, color: bool) -> Option<String> {
     crate::finish::play_missed(color);
     let (rows, away) = crate::catchup::take_ready()?;
-    let text = crate::catchup::render(&rows, away, composer_width(), color);
     let mission = agent.state.mission.lock().unwrap().clone();
     crate::catchup::mark_seen(mission.as_ref());
-    Some(text)
+    if live::on() {
+        say_catchup("While you were away", &rows, away);
+        return None;
+    }
+    Some(crate::catchup::render(&rows, away, composer_width(), color))
+}
+
+/// What changed meanwhile, in a live session.
+fn say_catchup(title: &str, rows: &[crate::catchup::Row], away: Duration) {
+    page::heading(title, &crate::mission::short_duration(away.as_secs() as i64));
+    page::facts(&rows.iter().map(|row| (row.label, row.text.clone())).collect::<Vec<_>>());
 }
 
 /// On open: the catch-up for daemon missions changed since you last looked,
@@ -203,8 +216,12 @@ pub(crate) fn catchup_block(agent: &Agent, color: bool) -> Option<String> {
 pub(crate) fn opening_note(agent: &Agent, color: bool) -> Option<String> {
     let mission = agent.state.mission.lock().unwrap().clone();
     if let Some((rows, away)) = crate::catchup::opening_rows(mission.as_ref()) {
-        let text = crate::catchup::render(&rows, away, composer_width(), color);
         crate::catchup::mark_seen(mission.as_ref());
+        if live::on() {
+            say_catchup("While you were away", &rows, away);
+            return None;
+        }
+        let text = crate::catchup::render(&rows, away, composer_width(), color);
         return Some(format!("\n{text}"));
     }
     crate::daemon::digest::unseen(&crate::daemon::state_dir())
@@ -230,6 +247,17 @@ pub(crate) fn catchup_command(agent: &Agent, args: &str, color: bool) {
     let away = crate::catchup::seen_age().unwrap_or_default();
     let mut rows = rows;
     rows.retain(|r| !r.label.is_empty());
+    if live::on() {
+        if !rows.is_empty() {
+            say_catchup("Since you last looked", &rows, away);
+        }
+        if !timeline.is_empty() {
+            page::heading("Timeline", &pluralize(timeline.len(), "event"));
+            page::items(&timeline.iter().map(|line| (String::new(), String::new(), line.clone())).collect::<Vec<_>>());
+        }
+        page::data("catchup", json!({"changed": rows.iter().map(|row| json!({"label": row.label, "text": row.text})).collect::<Vec<_>>(), "timeline": timeline}));
+        return crate::catchup::mark_seen(mission.as_ref());
+    }
     if !rows.is_empty() {
         write_out(&crate::catchup::render_titled("Since you last looked", &rows, away, out_width(), color));
     }
@@ -273,7 +301,9 @@ pub(crate) fn notify_command(args: &str, color: bool) {
     if terminal.progress {
         how.push("taskbar progress".into());
     }
-    rows.push(("terminal", how.join(" · ")));
+    if !live::on() {
+        rows.push(("terminal", how.join(" · ")));
+    }
     rows.push(("presence", if crate::presence::reporting() { "focus reports".to_string() } else { "keystrokes (no focus reports)".to_string() }));
     out_kv(&rows, color);
     write_out("\n");
@@ -291,6 +321,9 @@ pub(crate) fn digest_command(args: &str, color: bool) {
         return;
     }
     let all = args.trim() == "all";
+    if live::on() {
+        return say_digest(all);
+    }
     let Some((title, lines)) = digest_lines(all, out_width(), color) else {
         out_note(&crate::cli_out::as_typed("No digest yet · the daemon's missions appear here (meccha daemon start)"), color);
         return;
@@ -308,6 +341,48 @@ pub(crate) fn digest_command(args: &str, color: bool) {
 
 /// The digest's title and rows; `None` before the first background mission.
 pub(crate) fn digest_lines(all: bool, width: usize, color: bool) -> Option<(String, Vec<String>)> {
+    let Digest { title, view, detail } = digest(all)?;
+    let mut lines = view.render(width, color);
+    if all {
+        lines.push(String::new());
+        if let Some(detail) = detail {
+            lines.extend(crate::viewer::lines::markdown(&detail, width.saturating_sub(2), color).iter().map(|l| format!("  {l}")));
+        } else {
+            lines.push(format!("  {}", theme::paint_hex(theme::MUTED, "No mission changed since you last read it", color)));
+        }
+    }
+    Some((title, lines))
+}
+
+fn say_digest(all: bool) {
+    let Some(Digest { title, view, detail }) = digest(all) else {
+        return page::note(&crate::cli_out::as_typed("No digest yet · the daemon's missions appear here (meccha daemon start)"));
+    };
+    page::heading(&title, &view.summary);
+    for (title, rows) in [("Needs you", &view.needs), ("Ready for review", &view.review), ("At risk", &view.at_risk)] {
+        if !rows.is_empty() {
+            page::say(&format!("### {title}"));
+            page::items(rows);
+        }
+    }
+    match detail {
+        Some(detail) => page::say(&detail),
+        None if all => page::note("No mission changed since you last read it"),
+        None => page::note("/digest all adds the detail of each mission."),
+    }
+    let rows = |rows: &[(String, String, String)]| rows.iter().map(|(_, name, text)| json!({"mission": name, "text": text})).collect::<Vec<_>>();
+    page::data("digest", json!({"summary": view.summary, "needs_you": rows(&view.needs), "review": rows(&view.review), "at_risk": rows(&view.at_risk)}));
+    digest_read();
+}
+
+struct Digest {
+    title: String,
+    view: crate::catchup::ForYou,
+    /// Each mission, in Markdown, when it was asked for.
+    detail: Option<String>,
+}
+
+fn digest(all: bool) -> Option<Digest> {
     let state_dir = crate::daemon::state_dir();
     let missions = crate::daemon::mission::load_all(&state_dir);
     if missions.is_empty() {
@@ -328,17 +403,9 @@ pub(crate) fn digest_lines(all: bool, width: usize, color: bool) -> Option<(Stri
     let view = crate::catchup::for_you(&missions, &ledgers, usd, now);
     let ago = crate::mission::short_duration((now - since).num_seconds().max(0));
     let window = if read.is_some() { format!("since you last read it ({ago})") } else { "the last 24h".to_string() };
-    let mut lines = view.render(width, color);
-    if all {
-        lines.push(String::new());
-        if let Some(detail) = crate::daemon::digest::build(&state_dir, &missions, since, local) {
-            let detail = detail.split_once("\n## Missions\n").map(|(_, rest)| rest.to_string()).unwrap_or(detail);
-            lines.extend(crate::viewer::lines::markdown(&detail, width.saturating_sub(2), color).iter().map(|l| format!("  {l}")));
-        } else {
-            lines.push(format!("  {}", theme::paint_hex(theme::MUTED, "No mission changed since you last read it", color)));
-        }
-    }
-    Some((format!("Digest · {} · {window}", local.format("%a %-d %b")), lines))
+    let detail = all.then(|| crate::daemon::digest::build(&state_dir, &missions, since, local)).flatten();
+    let detail = detail.map(|text| text.split_once("\n## Missions\n").map(|(_, rest)| rest.to_string()).unwrap_or(text));
+    Some(Digest { title: format!("Digest · {} · {window}", local.format("%a %-d %b")), view, detail })
 }
 
 fn digest_read_path(state_dir: &std::path::Path) -> std::path::PathBuf {
@@ -421,6 +488,20 @@ pub(crate) fn diff_review(agent: &Agent, args: &str, color: bool) {
     }
     if review.files.is_empty() {
         out_note(&format!("No changes since {label}"), color);
+        return;
+    }
+    if live::on() {
+        let files: Vec<FileDiff> = review
+            .files
+            .iter()
+            .map(|f| FileDiff { path: f.path.clone(), status: f.status, adds: f.adds, dels: f.dels, body: if f.noise { String::new() } else { f.body.clone() }, binary: f.binary })
+            .collect();
+        let hidden = (review.hidden > 0).then(|| format!("{} not shown (binary or cache)", pluralize(review.hidden, "untracked file")));
+        let guarded: Vec<String> = review.files.iter().filter_map(|f| f.protected.map(|kind| format!("{} is a {kind} file", f.path))).collect();
+        say_files(&files, hidden.as_deref(), &format!("Changes since {label}"), files.iter().map(|f| f.adds).sum(), files.iter().map(|f| f.dels).sum(), true);
+        for line in guarded {
+            out_warn(&line, color);
+        }
         return;
     }
     let width = out_width();
@@ -527,7 +608,7 @@ fn clip_title(item: &Item) -> String {
 }
 
 /// The one-line outcome of acting on an item.
-fn outcome_text(item: &Item, resolution: &Resolution, routed: &Routed) -> String {
+pub(super) fn outcome_text(item: &Item, resolution: &Resolution, routed: &Routed) -> String {
     let to = if item.agent.is_empty() || item.agent == attention::MAIN { String::new() } else { format!(" · sent to {}", item.agent) };
     match (resolution, routed) {
         (_, Routed::Command(command)) if item.kind == Kind::Talk => format!("{command} opens after this turn"),
@@ -655,11 +736,12 @@ fn act(item: &Item, resolution: &Resolution, color: bool) {
         }
         Ok(routed) => outcome_text(item, resolution, &routed),
         Err(err) => {
-            crate::input::write_stdout(&format!("\n{}", theme::status_err(&format!("{err:#}"), color)));
-            return;
+            write_out("\n");
+            return out_err(&format!("{err:#}"), color);
         }
     };
-    crate::input::write_stdout(&format!("\n{}", theme::status_ok(&line, color)));
+    write_out("\n");
+    out_ok(&line, color);
 }
 
 /// A digit in an open question peek: answer with that option.

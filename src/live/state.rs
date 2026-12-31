@@ -141,8 +141,9 @@ fn now() -> Option<Value> {
 /// A model or an effort that is to be used from the next call on.
 #[derive(Default)]
 struct Wanted {
-    model: Option<String>,
-    effort: Option<Effort>,
+    /// None inside: the one of the configuration.
+    model: Option<Option<String>>,
+    effort: Option<Option<Effort>>,
 }
 
 static WANTED: Mutex<Wanted> = Mutex::new(Wanted { model: None, effort: None });
@@ -155,7 +156,11 @@ pub(crate) fn set_waits() -> bool {
 /// Change what is given. The mode counts for the very next check; a model
 /// and an effort for the next call, which the turn makes at once when the
 /// one it waits for has brought nothing yet.
-pub(super) fn set(mode: &str, model: &str, effort: &str) {
+pub(super) fn set(said: &Value) {
+    let text = |key: &str| said[key].as_str().unwrap_or("").trim();
+    // `null` means the default; a key that is not there, nothing.
+    let default = |key: &str| said.get(key).is_some_and(Value::is_null);
+    let (mode, model, effort) = (text("mode"), text("model"), text("effort"));
     if !mode.is_empty() {
         let permissions = lock(&SEEN).as_ref().map(|seen| seen.ctx.permissions.clone());
         match (mode.parse::<PermissionMode>(), permissions) {
@@ -165,19 +170,17 @@ pub(super) fn set(mode: &str, model: &str, effort: &str) {
             _ => {}
         }
     }
-    let level = Effort::parse(effort);
+    let level = if default("effort") { Some(None) } else { Effort::parse(effort).map(Some) };
     if !effort.is_empty() && level.is_none() {
         super::notice(&format!("The effort is unchanged: '{effort}' is none of off, low, medium, high, max"));
     }
-    let model = model.trim();
-    if model.is_empty() && level.is_none() {
+    let model = if default("model") { Some(None) } else { (!model.is_empty()).then(|| Some(model.to_string())) };
+    if model.is_none() && level.is_none() {
         return ask();
     }
     {
         let mut wanted = lock(&WANTED);
-        if !model.is_empty() {
-            wanted.model = Some(model.to_string());
-        }
+        wanted.model = model.or(wanted.model.take());
         wanted.effort = level.or(wanted.effort);
     }
     crate::input::look_again();
@@ -193,13 +196,22 @@ pub(crate) async fn apply(agent: &mut Agent) -> bool {
     if let Some(effort) = effort {
         agent.runtime.provider.models.set_effort(effort);
     }
-    let changed = model.is_some();
+    let before = agent.model.clone();
     if let Some(model) = model {
-        crate::interactive::use_model(agent, &model).await;
+        if let Some(model) = model.or_else(|| usual_model(agent)) {
+            crate::interactive::use_model(agent, &model).await;
+        }
     }
+    let changed = agent.model != before;
     watch(agent);
     ask();
     changed
+}
+
+/// The model a session begins with when none is asked for.
+fn usual_model(agent: &Agent) -> Option<String> {
+    let saved = || crate::config::resolve_provider(&Default::default()).ok().map(|resolved| resolved.config.model);
+    agent.runtime.loaded.settings.model.clone().or_else(saved).filter(|model| !model.trim().is_empty())
 }
 
 // ── `get` and `stop` ────────────────────────────────────────────────────
@@ -223,7 +235,7 @@ pub(super) fn get(id: Value, what: &str, agent_id: &str) {
     });
 }
 
-fn commands() -> Value {
+pub(crate) fn commands() -> Value {
     let all = crate::interactive::complete::published();
     all.iter()
         .map(|entry| {

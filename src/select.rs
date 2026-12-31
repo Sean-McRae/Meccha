@@ -350,7 +350,8 @@ impl Dialog {
     /// and height now.
     pub(crate) fn draw(&mut self, frame: impl FnOnce(usize, usize) -> Vec<String>) {
         if self.reader.is_none() {
-            return crate::live::needs_terminal();
+            // Its caller asked in another way.
+            return;
         }
         let (width, height) = screen_size();
         self.painter.draw(frame(width, height));

@@ -3,13 +3,14 @@
 //!
 //! It is the terminal's own session (`interactive::run_repl`) with other
 //! hands and eyes: [`waiting`] is what was sent and waits to be done,
-//! [`asks`] are the questions that are open, [`state`] tells how things
-//! stand. Standard input and output belong to this module alone (see
+//! [`asks`] are the questions that are open, [`page`] is what commands say,
+//! [`state`] tells how things stand. Standard input and output belong to this module alone (see
 //! `meccha_sys::term::take_streams`), so nothing else that prints can get
 //! between two lines.
 
 pub(crate) mod asks;
 pub(crate) mod events;
+pub(crate) mod page;
 pub(crate) mod prompter;
 pub(crate) mod state;
 pub(crate) mod view;
@@ -28,8 +29,8 @@ use std::time::Duration;
 /// a line.
 const PROTOCOL: u32 = 1;
 
-/// Columns of what commands print.
-pub(crate) const COLUMNS: usize = 100;
+/// Nothing has a width here: no line is broken or cut for one.
+pub(crate) const COLUMNS: usize = 4000;
 
 enum Out {
     Line(String),
@@ -115,11 +116,16 @@ pub(crate) fn emit_ref(event: &Value) {
 /// Something worth a line that belongs to no command: as the `notice` of
 /// stream-json.
 pub(crate) fn notice(text: &str) {
-    let text = crate::input::strip_terminal_sequences(text);
+    let text = keys_as_commands(&crate::input::strip_terminal_sequences(text));
     let text = text.trim();
     if !text.is_empty() {
         emit(json!({"type": "system", "subtype": "status", "status": "notice", "message": text, "session_id": session()}));
     }
+}
+
+/// A key of the terminal has a command that does the same.
+fn keys_as_commands(text: &str) -> String {
+    text.replace("ctrl+g", "/inbox")
 }
 
 /// The session's id, as the events carry it.
@@ -181,7 +187,8 @@ fn heard(line: &str) {
         return;
     }
     let Ok(said) = serde_json::from_str::<Value>(line) else {
-        return notice(&format!("A line that is not JSON was ignored: {}", crate::theme::truncate_visible(line, 80)));
+        // Not what it says: it may be a password.
+        return notice("A line that is not JSON was ignored");
     };
     let id = id_of(&said["id"]);
     let text = |key: &str| said[key].as_str().unwrap_or("");
@@ -203,7 +210,7 @@ fn heard(line: &str) {
         "interrupt" => interrupt(),
         "answer" => asks::answer(id.as_deref().unwrap_or(""), &said),
         "command" => waiting::command(id, text("line").trim()),
-        "set" => state::set(text("mode"), text("model"), text("effort")),
+        "set" => state::set(&said),
         "get" => state::get(said["id"].clone(), text("what"), text("agent_id")),
         "stop" => state::stop(text("task_id")),
         "presence" => {
@@ -273,7 +280,6 @@ pub(crate) fn finish() {
 struct Running {
     id: Option<String>,
     ok: bool,
-    needs_terminal: bool,
 }
 
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
@@ -284,24 +290,20 @@ pub(crate) struct Command {
 }
 
 pub(crate) fn command_begins(id: Option<String>) -> Command {
-    Command { before: lock(&RUNNING).replace(Running { id, ok: true, needs_terminal: false }) }
+    Command { before: lock(&RUNNING).replace(Running { id, ok: true }) }
 }
 
 impl Command {
     pub(crate) fn end(self) {
         let ended = std::mem::replace(&mut *lock(&RUNNING), self.before);
-        if let Some(Running { id: Some(id), ok, needs_terminal }) = ended {
-            command_done(&id, "", ok, needs_terminal);
+        if let Some(Running { id: Some(id), ok }) = ended {
+            command_done(&id, ok);
         }
     }
 }
 
-pub(crate) fn command_done(id: &str, text: &str, ok: bool, needs_terminal: bool) {
-    let mut event = json!({"type": "output", "id": id, "text": text, "done": true, "ok": ok});
-    if needs_terminal {
-        event["needs_terminal"] = json!(true);
-    }
-    emit(event);
+pub(crate) fn command_done(id: &str, ok: bool) {
+    emit(json!({"type": "output", "id": id, "markdown": "", "done": true, "ok": ok}));
 }
 
 /// The command that runs did not do what was asked.
@@ -311,23 +313,11 @@ pub(crate) fn command_failed() {
     }
 }
 
-/// The command that runs is a page that only a terminal can show.
-pub(crate) fn needs_terminal() {
-    if let Some(running) = lock(&RUNNING).as_mut() {
-        running.needs_terminal = true;
-        running.ok = false;
-    }
-}
-
-/// What would stand in the terminal's scrollback.
+/// Lines someone drew for a terminal: shown as they are. What says something
+/// goes through [`page`].
 pub(crate) fn print(text: &str) {
-    if text.is_empty() {
-        return;
-    }
-    let id = lock(&RUNNING).as_ref().and_then(|running| running.id.clone());
-    match id {
-        Some(id) => emit(json!({"type": "output", "id": id, "text": text, "done": false})),
-        None => notice(text),
+    if !crate::input::strip_terminal_sequences(text).trim().is_empty() {
+        page::say(&page::code("", text));
     }
 }
 

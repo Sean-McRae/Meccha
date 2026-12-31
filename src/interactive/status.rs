@@ -26,6 +26,10 @@ impl Filling {
         (self.total as f64 / self.window as f64 * 100.0).round() as usize
     }
 
+    fn facts(&self) -> Value {
+        json!({"used": self.total, "window": self.window, "conversation": self.conversation, "memory": self.memory, "tools": self.tools, "own": self.own})
+    }
+
     fn of_window(&self) -> String {
         format!("{} of {}", theme::format_tokens(self.total), theme::format_tokens(self.window))
     }
@@ -62,7 +66,7 @@ pub(crate) fn print_status(agent: &Agent, color: bool) {
     let short: String = agent.session_id.chars().take(8).collect();
     let name = agent.session_meta().and_then(|m| m.title.clone()).unwrap_or_else(|| "new session".to_string());
     let muted = |text: &str| theme::paint_hex(theme::MUTED, text, color);
-    write_out(&format!("{}\n\n", sheet_title("Status", &meccha_stage::clean::clean(&name), out_width(), color)));
+    out_sheet("Status", &meccha_stage::clean::clean(&name), color);
 
     let model = crate::setup::shown_model(&agent.model).unwrap_or("not set");
     let host = provider_host(agent);
@@ -95,11 +99,23 @@ pub(crate) fn print_status(agent: &Agent, color: bool) {
         rows.push(("agents", format!("{agents} so far · /subagents shows their work")));
     }
     // Two groups in one column: who and where, then how much.
+    let bar = if live::on() { String::new() } else { format!("{}  ", context_bar(filling.total, filling.window, color)) };
     let more = vec![
-        ("context", format!("{}  {}% · {} tokens", context_bar(filling.total, filling.window, color), filling.percent(), filling.of_window())),
+        ("context", format!("{bar}{}% · {} tokens", filling.percent(), filling.of_window())),
         ("", muted(&format!("conversation {} · memory {} · tools {} · Meccha {}", theme::format_tokens(filling.conversation), theme::format_tokens(filling.memory), theme::format_tokens(filling.tools), theme::format_tokens(filling.own)))),
         ("used", used(agent).unwrap_or_else(|| "nothing yet".to_string())),
     ];
+    if live::on() {
+        rows.extend(more);
+        page::facts(&rows);
+        page::note("/model, /permissions, /config for every setting, /compact to free context.");
+        return page::data("status", json!({
+            "session_id": agent.session_id, "title": name, "model": agent.model, "server": host, "mode": mode.to_string(),
+            "folder": agent.runtime.cwd, "messages": agent.messages.len(), "agents": agents, "context": filling.facts(),
+            "usage": agent.state.total_usage(),
+            "actions": [page::action("Free context", "/compact"), page::action("Settings", "/config")],
+        }));
+    }
     let width = rows.iter().chain(&more).map(|(k, _)| k.len()).max().unwrap_or(0);
     let aligned = |rows: Vec<(&str, String)>| rows.into_iter().map(|(k, v)| (format!("{k:<width$}"), v)).collect::<Vec<_>>();
     for (at, group) in [aligned(rows), aligned(more)].iter().enumerate() {
@@ -114,10 +130,15 @@ pub(crate) fn print_status(agent: &Agent, color: bool) {
 /// `/context`: what fills the window, and what a person can do about each.
 pub(crate) fn print_context(agent: &Agent, color: bool) {
     let filling = Filling::of(agent);
-    write_out(&format!("{}\n\n", sheet_title("Context", &format!("{} tokens · {}%", filling.of_window(), filling.percent()), out_width(), color)));
-    write_out(&format!("    {}\n\n", context_bar(filling.total, filling.window, color)));
+    out_sheet("Context", &format!("{} tokens · {}%", filling.of_window(), filling.percent()), color);
+    if !live::on() {
+        write_out(&format!("    {}\n\n", context_bar(filling.total, filling.window, color)));
+    }
     let tokens = theme::format_tokens;
-    let about = |n: usize, what: String| format!("{:<7}{}", tokens(n), theme::paint_hex(theme::MUTED, &what, color));
+    let about = |n: usize, what: String| match live::on() {
+        true => format!("{} · {what}", tokens(n)),
+        false => format!("{:<7}{}", tokens(n), theme::paint_hex(theme::MUTED, &what, color)),
+    };
     let mcp = agent.runtime.mcp.tool_defs().len();
     let tools = pluralize(agent.tool_definitions().len(), "tool");
     out_kv(
@@ -130,6 +151,9 @@ pub(crate) fn print_context(agent: &Agent, color: bool) {
         color,
     );
     next_steps("Summarized by itself at 80% · /compact does it now", color);
+    let mut facts = filling.facts();
+    facts["actions"] = json!([page::action("Summarize now", "/compact")]);
+    page::data("context", facts);
 }
 
 /// `/cost`: tokens used in this session.
@@ -137,7 +161,12 @@ pub(crate) fn print_usage(agent: &Agent, color: bool) {
     let Some(used) = used(agent) else {
         return out_note(if was_resumed() { "No tokens used since you resumed this session" } else { "No tokens used yet in this session" }, color);
     };
-    write_out(&format!("{}\n", sheet_title("Tokens", &used, out_width(), color)));
+    if live::on() {
+        page::heading("Tokens", &used);
+        page::data("usage", json!({"usage": agent.state.total_usage()}));
+    } else {
+        write_out(&format!("{}\n", sheet_title("Tokens", &used, out_width(), color)));
+    }
     if let Some(line) = agent.runtime.provider.models.call_totals().line() {
         out_note(&line, color);
     }

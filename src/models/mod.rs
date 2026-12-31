@@ -347,9 +347,12 @@ impl Registry {
     }
 
     /// The effort from the next call on, for every model of this session.
-    pub fn set_effort(&self, effort: Effort) {
-        *self.chosen.lock().unwrap() = Some(effort);
-        for resolved in self.resolved.lock().unwrap().values_mut() {
+    /// None: the one of the configuration, or of the model itself.
+    pub fn set_effort(&self, effort: Option<Effort>) {
+        *self.chosen.lock().unwrap() = effort;
+        let mut all = self.resolved.lock().unwrap();
+        let Some(effort) = effort else { return all.clear() };
+        for resolved in all.values_mut() {
             Arc::make_mut(resolved).choose(effort);
         }
     }

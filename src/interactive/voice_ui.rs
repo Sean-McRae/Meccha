@@ -49,6 +49,7 @@ pub(crate) async fn voice_command(args: &str, color: bool) -> Result<()> {
     match args.trim() {
         "" => start(color).await,
         "settings" | "config" => settings_menu(color).await,
+        words if words.starts_with("set ") => set_voice(&words[4..], color).await,
         "off" => {
             dictate::save("on", json!(false))?;
             out_ok_hint("Voice is off", "/voice to turn it back on", color);
@@ -63,10 +64,7 @@ pub(crate) async fn voice_command(args: &str, color: bool) -> Result<()> {
 }
 
 async fn start(color: bool) -> Result<()> {
-    if crate::live::on() {
-        crate::live::needs_terminal();
-    }
-    if !picker_available() || crate::live::on() {
+    if !picker_available() {
         out_note("Voice needs an interactive terminal", color);
         return Ok(());
     }
@@ -77,6 +75,9 @@ async fn start(color: bool) -> Result<()> {
         }
         Readiness::Ready => {
             dictate::save("on", json!(true))?;
+            if live::on() {
+                return say_voice().await;
+            }
             TALK_NEXT.store(true, std::sync::atomic::Ordering::SeqCst);
             return Ok(());
         }
@@ -91,7 +92,7 @@ async fn start(color: bool) -> Result<()> {
         dictate::downloaded();
         dictate::save("on", json!(true))?;
         dictate::engine().warm_up();
-        out_ok_hint("Voice is ready", "ctrl+t to talk, ctrl+t to finish · /voice settings", color);
+        out_ok_hint("Voice is ready", if live::on() { "/voice settings" } else { "ctrl+t to talk, ctrl+t to finish · /voice settings" }, color);
     }
     Ok(())
 }
@@ -267,11 +268,77 @@ pub(crate) fn voice_setting_line() -> String {
     if settings.on { format!("on · {}", settings.language.as_deref().map(language_name).unwrap_or_else(|| "any language".into())) } else { "off".to_string() }
 }
 
+/// `/voice set <setting> <value>`: what the settings dialog changes.
+async fn set_voice(words: &str, color: bool) -> Result<()> {
+    let (setting, value) = words.trim().split_once(char::is_whitespace).map(|(s, v)| (s, v.trim())).unwrap_or((words.trim(), ""));
+    let switch = match value {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    };
+    let done = match (setting, switch) {
+        ("send", Some(on)) => dictate::save("send", json!(on))?,
+        ("waveform", Some(on)) => dictate::save("animation", json!(on))?,
+        ("language", _) if value == "auto" => dictate::save("language", Value::Null)?,
+        ("language", _) if language_code(value).is_some() => dictate::save("language", json!(language_code(value)))?,
+        ("microphone", _) if value == "default" => dictate::save("microphone", Value::Null)?,
+        ("microphone", _) if !value.is_empty() => {
+            let found = dictate::engine().microphones().await.unwrap_or_default();
+            let Some(mic) = found.iter().find(|m| page::id(&[&m.id]) == value || m.name.eq_ignore_ascii_case(value)) else {
+                out_err_hint(&format!("No microphone {value}"), "/voice settings lists them", color);
+                return Ok(());
+            };
+            dictate::save("microphone", json!(mic.id))?
+        }
+        _ => {
+            out_usage("/voice set microphone <name>|default · language <name>|auto · send on|off · waveform on|off", color);
+            return Ok(());
+        }
+    };
+    let () = done;
+    out_ok(&format!("Voice: {setting} is {value}"), color);
+    Ok(())
+}
+
+/// The settings of a live session.
+async fn say_voice() -> Result<()> {
+    let settings = dictate::settings();
+    let found = dictate::engine().microphones().await.unwrap_or_default();
+    let on = |on: bool| if on { "on" } else { "off" };
+    let language = settings.language.as_deref().map(language_name).unwrap_or_else(|| "Detect automatically".into());
+    page::heading("Voice", if settings.on { "On. Speech is recognized on this machine and no sound leaves it." } else { "Off. /voice turns it on." });
+    page::facts(&[
+        ("Microphone", microphone_line(settings.microphone.as_deref(), &found)),
+        ("Language", language.clone()),
+        ("When you finish", if settings.send { "Send it" } else { "Leave it in the prompt to review" }.to_string()),
+        ("Waveform", if settings.animation { "Moving" } else { "Off" }.to_string()),
+    ]);
+    page::note("/voice set microphone <name>, /voice set language <name>, /voice set send on and /voice set waveform off change them.");
+    let set = |label: &str, line: String| page::action(label, format!("/voice set {line}"));
+    let mut microphones = vec![json!({"name": "System default", "current": settings.microphone.is_none(), "actions": [set("Use", "microphone default".into())]})];
+    microphones.extend(found.iter().map(|m| json!({"name": m.name, "muted": m.muted, "current": settings.microphone.as_deref() == Some(m.id.as_str()), "actions": [set("Use", format!("microphone {}", page::id(&[&m.id])))]})));
+    let mut languages = vec![json!({"name": "Detect automatically", "current": settings.language.is_none(), "actions": [set("Use", "language auto".into())]})];
+    languages.extend(LANGUAGES.iter().map(|(code, name)| json!({"name": name, "code": code, "current": settings.language.as_deref() == Some(*code), "actions": [set("Use", format!("language {code}"))]})));
+    page::data("voice", json!({
+        "on": settings.on, "language": settings.language, "send": settings.send, "waveform": settings.animation,
+        "microphones": microphones, "languages": languages,
+        "actions": [
+            if settings.on { page::action("Turn voice off", "/voice off") } else { page::action("Turn voice on", "/voice on") },
+            set(if settings.send { "Leave it in the prompt" } else { "Send it when you finish" }, format!("send {}", on(!settings.send))),
+            set(if settings.animation { "No waveform" } else { "Show the waveform" }, format!("waveform {}", on(!settings.animation))),
+        ],
+    }));
+    Ok(())
+}
+
 async fn settings_menu(color: bool) -> Result<()> {
     let engine = dictate::engine();
     if let Readiness::Unavailable(error) = engine.readiness() {
         out_err_hint(&error.message, &error.fix, color);
         return Ok(());
+    }
+    if live::on() {
+        return say_voice().await;
     }
     let mut at = 0;
     loop {

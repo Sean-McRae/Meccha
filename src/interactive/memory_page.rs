@@ -202,6 +202,114 @@ fn reading(item: &Item, cwd: &Path, width: usize, color: bool) -> (String, Vec<S
     (match item.section { FILES => item.text.clone(), WAITING => "A skill to look at".into(), section => section.to_string() }, lines)
 }
 
+/// The same in a live session.
+fn say_item(item: &Item, cwd: &Path) {
+    use crate::live::page as md;
+    let path = item.what.path();
+    match &item.what {
+        What::Method(path) => {
+            let Some(method) = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<memory::methods::Method>(&t).ok()) else { return md::note("It is gone.") };
+            md::heading("What worked", &method.request);
+            for (title, rows) in [("What was done", &method.steps), ("What did not work", &method.dead_ends), ("What proved it", &method.proof)] {
+                if !rows.is_empty() {
+                    md::say(&format!("### {title}"));
+                    md::items(&rows.iter().map(|row| (String::new(), String::new(), row.clone())).collect::<Vec<_>>());
+                }
+            }
+        }
+        What::Lesson(_, lesson) => md::heading(item.section, &lesson.lesson),
+        _ => {
+            md::heading(&item.text, "");
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            md::prose(&memory::notes::parse_frontmatter(&text).1, true);
+        }
+    }
+    md::note(&joined(&[&item.detail, &nice_path(&path, cwd)]));
+}
+
+/// The name of an item in a command line.
+fn item_id(item: &Item) -> String {
+    crate::live::page::id(&[&item.what.path().to_string_lossy(), &item.text])
+}
+
+/// The list in a live session, with what can be done about each.
+fn say_memory(page: &MemoryPage) {
+    use crate::live::page as md;
+    let tokens = page.agent.runtime.loaded.memory.len() / 4;
+    let about = if tokens > 0 { format!("{} tokens of it load with every session.", theme::format_tokens(tokens)) } else { "Kept on this machine.".to_string() };
+    md::heading("Memory", &about);
+    let mut sections: Vec<&str> = page.items.iter().map(|i| i.section).collect();
+    sections.dedup();
+    for section in sections {
+        md::say(&format!("### {section}"));
+        let cells = |i: &Item| vec![i.text.clone(), format!("{}{}", if i.look { "⚠ " } else { "" }, i.detail), item_id(i)];
+        md::table(&["What", "About it", "Id"], &page.items.iter().filter(|i| i.section == section).map(cells).collect::<Vec<_>>());
+    }
+    md::note("/memory read <id> shows one, /memory forget <id> forgets it, /memory change <id> <words> says it anew, /memory undo takes the last change back. A line that begins with # is remembered.");
+    let items = page.items.iter().map(|i| {
+        let id = item_id(i);
+        let mut actions = vec![md::action("Read", format!("/memory read {id}"))];
+        if let What::Skill(name, _) = &i.what {
+            actions.push(md::action("Take it up", format!("/memory adopt {name}")));
+        }
+        if let What::Lesson(path, _) = &i.what {
+            let all = *path == everywhere(page.agent);
+            actions.push(md::action(if all { "Only in this project" } else { "Everywhere" }, format!("/memory move {id}")));
+        }
+        if !matches!(i.what, What::File(_)) {
+            actions.push(md::action("Forget", format!("/memory forget {id}")));
+        }
+        json!({"id": id, "section": i.section, "text": i.text, "about": i.detail, "look": i.look, "path": i.what.path(), "change": matches!(i.what, What::Lesson(..)).then(|| format!("/memory change {id} ")), "actions": actions})
+    });
+    md::data("memory", json!({"items": items.collect::<Vec<_>>()}));
+}
+
+/// What `/memory undo` takes back.
+static LAST: std::sync::Mutex<Option<Undo>> = std::sync::Mutex::new(None);
+
+/// `/memory read|forget|move <id>`, `/memory change <id> <words>` and
+/// `/memory undo`: what the keys of the page do.
+pub(super) fn memory_act(agent: &mut Agent, act: &str, words: &str, color: bool) {
+    let mut page = MemoryPage::new(agent, 0, color);
+    if act == "undo" {
+        page.undo = LAST.lock().unwrap().take();
+        page.take_back();
+        return match page.notice.as_str() {
+            "Taken back" => out_ok("Taken back", color),
+            why => out_note(why, color),
+        };
+    }
+    let (id, words) = words.split_once(char::is_whitespace).unwrap_or((words, ""));
+    let Some(at) = page.items.iter().position(|i| item_id(i) == id) else {
+        return out_err(&format!("Nothing is remembered under the id {id} · /memory lists what is"), color);
+    };
+    page.at = at;
+    match act {
+        "read" if live::on() => return say_item(&page.items[at], &page.agent.runtime.cwd),
+        "read" => {
+            let (title, lines) = reading(&page.items[at], &page.agent.runtime.cwd, out_width(), color);
+            out_heading(&title, color);
+            return print_lines(&lines);
+        }
+        "forget" => page.forget(),
+        "move" => page.move_lesson(),
+        _ if words.trim().is_empty() => return out_usage("/memory change <id> <words>", color),
+        _ if !matches!(page.items[at].what, What::Lesson(..)) => {
+            let path = page.items[at].what.path();
+            return commands::open_in_editor(&path, &page.agent.runtime.cwd.clone(), color);
+        }
+        _ => page.rewrite(words.to_string()),
+    }
+    match (page.done.pop(), page.undo.take()) {
+        (Some(said), undo @ Some(_)) => {
+            *LAST.lock().unwrap() = undo;
+            out_ok_hint(&said, "/memory undo takes it back", color);
+        }
+        _ if page.notice.is_empty() => out_note("It says that already", color),
+        _ => out_err(&page.notice, color),
+    }
+}
+
 /// Files as they were before a change and after it.
 struct Undo {
     said: String,
@@ -578,6 +686,12 @@ impl Page for MemoryPage<'_> {
 
 /// Bare `/memory`.
 pub(crate) fn memory_command(agent: &mut Agent, color: bool) {
+    if live::on() {
+        let page = MemoryPage::new(agent, 0, color);
+        if !page.items.is_empty() {
+            return say_memory(&page);
+        }
+    }
     let mut at = 0;
     let mut done: Vec<String> = Vec::new();
     loop {

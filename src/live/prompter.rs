@@ -3,10 +3,12 @@
 //! terminal's dialogs, from the same code.
 
 use super::asks::{Ask, End};
+use super::lock;
 use crate::attention::PermissionWait;
 use crate::interactive::{format_answers, PermissionWords, Question, DISMISSED};
 use crate::select::{Choice, SelectOutcome, SelectSpec};
 use crate::theme;
+use crate::tools::ToolContext;
 use crate::ui::{Asker, PermissionAsk, PermissionChoice, Prompter};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
@@ -218,6 +220,62 @@ impl Prompter for LivePrompter {
     }
 }
 
+// ── What a program wants typed ──────────────────────────────────────────
+
+pub(crate) enum Typed {
+    Text(String),
+    /// Named keys, as the Terminal tool takes them.
+    Keys(Vec<String>),
+    /// They closed it.
+    Closed,
+    Stopped,
+}
+
+fn typed(line: &Value) -> Option<Typed> {
+    let keys = || line["keys"].as_array()?.iter().map(|key| key.as_str().map(str::to_string)).collect::<Option<Vec<_>>>();
+    match choice(line) {
+        "deny" => Some(Typed::Closed),
+        "stop" => Some(Typed::Stopped),
+        _ => line["text"].as_str().map(|text| Typed::Text(text.to_string())).or_else(|| keys().filter(|keys| !keys.is_empty()).map(Typed::Keys)),
+    }
+}
+
+/// `program` waits for something typed. `screen` is what it shows; `secret`:
+/// what is typed is not to be seen. The answer goes to the caller alone.
+pub(crate) async fn type_in(ctx: &ToolContext, program: &str, prompt: &str, screen: &str, secret: bool) -> Typed {
+    let helper = (ctx.depth > 0).then(|| {
+        let helpers = lock(&ctx.state.subagents);
+        helpers.iter().find(|a| a.id == ctx.session_id).map(|a| a.agent_type.clone()).unwrap_or_default()
+    });
+    let event = json!({
+        "kind": "input",
+        "agent": helper,
+        "agent_id": helper.as_ref().map(|_| &ctx.session_id),
+        "tool": "Terminal",
+        "tool_use_id": (!ctx.call.is_empty()).then_some(&ctx.call),
+        "title": format!("{} waits for you", plain(program)),
+        "prompt": plain(prompt),
+        "text": plain(screen),
+        "secret": secret,
+    });
+    let _waiting = crate::attention::question_waiting(prompt);
+    let known = |keys: &[String]| keys.iter().all(|key| crate::tools::terminal::encode_key(key, false).is_some());
+    let ask = Ask::open(event, helper.is_some(), move |line| match typed(line) {
+        Some(Typed::Keys(keys)) => known(&keys),
+        typed => typed.is_some(),
+    });
+    match ask.answered(None).await {
+        End::Answered(line) => match typed(&line) {
+            Some(Typed::Stopped) | None => {
+                super::interrupt();
+                Typed::Stopped
+            }
+            Some(typed) => typed,
+        },
+        _ => Typed::Stopped,
+    }
+}
+
 // ── The choices of commands ─────────────────────────────────────────────
 
 /// The name each row is answered by: its label, with more where two rows
@@ -243,8 +301,13 @@ fn names(choices: &[Choice]) -> Vec<String> {
     names
 }
 
-/// A list to choose from, as a question.
+/// A list to choose from, as a question; one line to fill in, as an input.
 pub(crate) fn pick(spec: &SelectSpec) -> SelectOutcome {
+    if let ([only], false) = (spec.choices.as_slice(), spec.multi) {
+        if let Some(input) = &only.input {
+            return fill_in(spec, only, input);
+        }
+    }
     let names = names(&spec.choices);
     let options: Vec<Value> = spec
         .choices
@@ -303,9 +366,47 @@ pub(crate) fn pick(spec: &SelectSpec) -> SelectOutcome {
     }
 }
 
+fn fill_in(spec: &SelectSpec, only: &Choice, input: &crate::select::ChoiceInput) -> SelectOutcome {
+    let title = spec.title.as_deref().map(plain).unwrap_or_default();
+    let mut event = json!({
+        "kind": "input",
+        "agent": null,
+        "title": title,
+        "prompt": spec.question.as_deref().map_or_else(|| title.clone(), plain),
+        "said": only.description.as_deref().map(plain).unwrap_or_default(),
+        "placeholder": input.placeholder,
+        "secret": input.secret,
+    });
+    if let Some(body) = &spec.body {
+        let text: Vec<String> = body(super::COLUMNS).iter().map(|line| plain(line)).collect();
+        event["text"] = json!(text.join("\n"));
+    }
+    let ask = Ask::open(event, false, |line| turned_down(line) || line["text"].is_string());
+    match ask.wait(spec.give_up) {
+        End::Away => SelectOutcome::GaveUp,
+        End::Stopped => SelectOutcome::Interrupted,
+        End::Answered(line) if choice(&line) == "stop" => {
+            super::interrupt();
+            SelectOutcome::Interrupted
+        }
+        End::Answered(line) if turned_down(&line) => SelectOutcome::Cancelled,
+        End::Answered(line) => SelectOutcome::Chosen { index: 0, text: line["text"].as_str().unwrap_or("").to_string() },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_is_what_an_answer_says_and_nothing_else() {
+        assert!(matches!(typed(&json!({"text": ""})), Some(Typed::Text(text)) if text.is_empty()));
+        assert!(matches!(typed(&json!({"keys": ["ctrl+c"]})), Some(Typed::Keys(keys)) if keys == ["ctrl+c"]));
+        assert!(matches!(typed(&json!({"choice": "deny", "text": "x"})), Some(Typed::Closed)));
+        for nothing in [json!({}), json!({"keys": []}), json!({"keys": [1]}), json!({"choice": "allow"})] {
+            assert!(typed(&nothing).is_none(), "{nothing}");
+        }
+    }
 
     #[test]
     fn rows_with_one_label_have_two_names() {

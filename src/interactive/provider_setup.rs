@@ -460,10 +460,14 @@ pub(crate) async fn connect_provider(agent: &mut Agent, reason: Option<&str>, co
 async fn finish(agent: &mut Agent, mut config: ProviderConfig, color: bool) -> bool {
     let name = display_name(&config);
     let host = url_host(&config.base_url);
-    write_out(&theme::status_note(&format!("Connecting to {host}…"), color));
+    if live::on() {
+        page::note(&format!("Connecting to {host}…"));
+    } else {
+        write_out(&theme::status_note(&format!("Connecting to {host}…"), color));
+    }
     let checked = probe(&config, Duration::from_secs(20)).await;
     // Take the "Connecting" line back.
-    if std::io::stdout().is_terminal() {
+    if !live::on() && std::io::stdout().is_terminal() {
         write_out("\x1b[1A\x1b[2K");
     }
     let mut unreachable: Option<String> = None;

@@ -32,7 +32,166 @@ fn mission_live(agent: &Agent) -> bool {
     agent.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live())
 }
 
+/// A thread's lines in a live session: who wrote in bold, what a card says
+/// below, what would run in a fence.
+fn say_lines(lines: &[view::Line]) {
+    let mut block: Vec<String> = Vec::new();
+    let mut code: Vec<&str> = Vec::new();
+    let flush = |block: &mut Vec<String>| page::say(&std::mem::take(block).join("\n"));
+    for (tone, text) in lines {
+        let indent = text.len() - text.trim_start().len();
+        if *tone == view::Tone::Code {
+            code.push(text.get(10..).unwrap_or_default());
+            continue;
+        }
+        if !code.is_empty() {
+            flush(&mut block);
+            page::say(&page::code("", &std::mem::take(&mut code).join("\n")));
+        }
+        let said = page::line(text);
+        match tone {
+            _ if said.is_empty() => flush(&mut block),
+            view::Tone::Heading => {
+                flush(&mut block);
+                page::say(&format!("## {said}"));
+            }
+            // A message's head, or a section's.
+            _ if (1..4).contains(&indent) => {
+                flush(&mut block);
+                page::say(&format!("**{said}**"));
+            }
+            _ if indent >= 6 => block.push(format!("- {said}")),
+            _ => {
+                if let Some(last) = block.last_mut() {
+                    last.push_str(if last.starts_with("- ") { "\n" } else { "\\" });
+                }
+                block.push(said);
+            }
+        }
+    }
+    if !code.is_empty() {
+        flush(&mut block);
+        page::say(&page::code("", &code.join("\n")));
+    }
+    flush(&mut block);
+}
+
+/// Everything that waits, of every mission, and with `all` the threads too.
+fn say_inbox(agent: &Agent, store: &talk::Store, all: bool) {
+    use crate::attention::{self, rows, Kind};
+    let now = chrono::Utc::now();
+    let items = attention::items();
+    let (groups, finished) = rows::groups(&items, &attention::faces(), now);
+    let o = view::overview(store, talk::YOU, &live_questions(agent));
+    let waiting: usize = groups.iter().map(|g| g.rows.len()).sum();
+    page::heading("Inbox", &match waiting {
+        0 => "Nothing waits for you.".to_string(),
+        1 => "One thing waits for you.".to_string(),
+        n => format!("{n} things wait for you."),
+    });
+    let when = |item: &attention::Item| item.since_time().map(|t| clock_time(&t)).unwrap_or_default();
+    let how = |item: &attention::Item| match item.kind {
+        Kind::Permission => "answer it in the running turn".to_string(),
+        Kind::Review => "/diff mission".to_string(),
+        Kind::Talk => item.slash_command(),
+        Kind::Question => format!("/inbox settle {} <answer>", item.id),
+        Kind::Held => format!("/inbox settle {} approve", item.id),
+        Kind::Escalation | Kind::Budget => format!("/inbox settle {} resume", item.id),
+    };
+    for (title, rows) in groups.iter().map(|g| (g.title.as_str(), &g.rows)).chain((!finished.is_empty()).then_some(("Finished", &finished))) {
+        page::say(&format!("### {}", page::line(title)));
+        page::table(&["What", "About it", "Since", "Settle it with"], &rows.iter().map(|r| vec![r.action.clone(), r.consequence.clone(), when(&r.item), how(&r.item)]).collect::<Vec<_>>());
+    }
+    let rows: Vec<&rows::Row> = groups.iter().flat_map(|g| &g.rows).chain(&finished).collect();
+    for row in rows.iter().filter(|r| !r.item.options.is_empty()) {
+        page::say(&format!("**{}**", page::line(&row.action)));
+        page::items(&row.item.options.iter().map(|o| (String::new(), o.label.clone(), String::new())).collect::<Vec<_>>());
+    }
+    let threads = |rows: &[&view::Row]| page::table(&["Thread", "About", "State"], &rows.iter().map(|r| vec![format!("t{}", r.thread), r.title.clone(), r.detail.clone()]).collect::<Vec<_>>());
+    if all && !o.rows().is_empty() {
+        page::say("### Threads");
+        threads(&o.rows());
+        page::note("/inbox <t12> opens a thread, /inbox reply <t12> <text> replies in it.");
+    }
+    if all && !o.agents.is_empty() {
+        page::say("### Agents");
+        page::table(&["Agent", "State", "Waits on"], &o.agents.iter().map(|(name, p, on)| vec![format!("@{name}"), p.label().to_string(), on.clone()]).collect::<Vec<_>>());
+    }
+    if all {
+        say_lines(&view::unverified_lines(&o));
+        note_unverified_shown(agent, &o);
+    } else {
+        page::note("/inbox history shows every thread between you and the agents.");
+    }
+    let facts = rows.iter().map(|row| {
+        let item = &row.item;
+        let settle = |label: &str, how: &str| page::action(label, format!("/inbox settle {} {how}", item.id));
+        let actions = match item.kind {
+            Kind::Question => item.options.iter().map(|o| settle(&o.label, &o.label)).collect(),
+            Kind::Held if item.reach.is_once() => vec![settle("Allow", "approve"), settle("Deny", "deny")],
+            Kind::Held => vec![settle("Allow", "approve"), settle("Always allow", crate::mission::ALWAYS), settle("Deny", "deny")],
+            Kind::Escalation | Kind::Budget => vec![settle("Go on", "resume")],
+            Kind::Talk => vec![page::action("Open", item.slash_command())],
+            Kind::Review => vec![page::action("Show the changes", "/diff mission")],
+            Kind::Permission => Vec::new(),
+        };
+        let mut facts = json!(item);
+        facts["action"] = json!(row.action);
+        facts["about"] = json!(row.consequence);
+        facts["actions"] = json!(actions);
+        // What a typed answer goes behind.
+        facts["answer"] = json!((item.kind == Kind::Question).then(|| format!("/inbox settle {} ", item.id)));
+        facts
+    });
+    let mut data = json!({"items": facts.collect::<Vec<_>>(), "missions": attention::faces()});
+    if all {
+        let thread = |r: &&view::Row| json!({"thread": format!("t{}", r.thread), "title": r.title, "about": r.detail, "unread": r.unread, "needs_you": r.needs_you, "actions": [page::action("Open", format!("/inbox t{}", r.thread))]});
+        data["threads"] = json!(o.rows().iter().map(thread).collect::<Vec<_>>());
+        data["agents"] = json!(o.agents.iter().map(|(name, p, on)| json!({"name": name, "state": p, "waits_on": on})).collect::<Vec<_>>());
+        data["unverified"] = json!(o.unverified.iter().map(view::unverified_line).collect::<Vec<_>>());
+        if !o.unverified.is_empty() {
+            data["actions"] = json!([page::action("Adopt the unsigned records", "/inbox adopt")]);
+        }
+    }
+    page::data("inbox", crate::security::secrets::redact_value(&data));
+}
+
+/// `/inbox settle <id> <answer>`: anything that waits, wherever it was asked.
+async fn settle(agent: &mut Agent, id: &str, how: &str, verbose: bool, color: bool) -> Result<()> {
+    use crate::attention::{self, Kind, Resolution, Routed};
+    let Some(item) = attention::find(id) else {
+        out_note(&format!("{id} is not waiting any more · /inbox lists what does"), color);
+        return Ok(());
+    };
+    let resolution = match (item.kind, how) {
+        (Kind::Question, "") => return Box::pin(super::supervise::attend_item(agent, item, verbose, color)).await.map(|_| ()),
+        (Kind::Question, answer) => Resolution::Answer(item.chosen(answer)),
+        (Kind::Held, "approve") | (Kind::Escalation | Kind::Budget, _) => Resolution::Approve,
+        (Kind::Held, crate::mission::ALWAYS) => Resolution::ApproveAlways,
+        (Kind::Held, "deny") => Resolution::Deny,
+        (Kind::Talk | Kind::Review, _) => return Box::pin(super::supervise::attend_item(agent, item, verbose, color)).await.map(|_| ()),
+        _ => {
+            out_usage(&format!("/inbox settle {id} approve|always|deny"), color);
+            return Ok(());
+        }
+    };
+    match attention::resolve(&item, &resolution, false) {
+        Ok(Routed::Command(command)) => Box::pin(handle_slash(agent, &command, color, verbose)).await.map(|_| ()),
+        Ok(routed) => {
+            out_ok(&super::supervise::outcome_text(&item, &resolution, &routed), color);
+            Ok(())
+        }
+        Err(err) => {
+            out_failure(&err, color);
+            Ok(())
+        }
+    }
+}
+
 fn print_lines(lines: &[view::Line], color: bool) {
+    if live::on() {
+        return say_lines(lines);
+    }
     for line in view::paint(lines, out_width().saturating_sub(2), color).lines() {
         write_out(&if line.is_empty() { "\n".to_string() } else { format!("  {line}\n") });
     }
@@ -62,6 +221,18 @@ pub(crate) async fn inbox_command(agent: &mut Agent, args: &str, verbose: bool, 
     let (sub, rest) = args.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((args, ""));
     match sub {
         "" => waiting(agent, &store, verbose, color).await,
+        "" | "history" | "all" if live::on() => {
+            say_inbox(agent, &store, !sub.is_empty());
+            Ok(())
+        }
+        "settle" => {
+            let (id, how) = rest.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((rest, ""));
+            if id.is_empty() {
+                out_usage("/inbox settle <id> <answer>|approve|always|deny|resume", color);
+                return Ok(());
+            }
+            settle(agent, id, how, verbose, color).await
+        }
         "history" | "all" => overview(agent, &store, verbose, color).await,
         "reply" => {
             let (id, text) = rest.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((rest, ""));
@@ -165,6 +336,12 @@ pub(crate) async fn inbox_command(agent: &mut Agent, args: &str, verbose: bool, 
                 return Ok(());
             }
             out_heading("On Talk", color);
+            if live::on() {
+                page::table(&["Name", "State", "What it does"], &rows.iter().map(|(i, p)| vec![format!("@{}", i.name), p.label().to_string(), i.description.clone()]).collect::<Vec<_>>());
+                let people = rows.iter().map(|(i, p)| json!({"name": i.name, "state": p, "description": i.description, "scope": i.scope, "ask": format!("/inbox post @{} ", i.name)}));
+                page::data("talk", json!({"people": people.collect::<Vec<_>>()}));
+                return Ok(());
+            }
             for (i, p) in rows {
                 let what = if i.description.is_empty() { String::new() } else { format!(" · {}", i.description) };
                 write_out(&format!("    {} {}{}\n", theme::paint_hex(theme::MUTED, p.glyph(), color), theme::paint_hex(theme::TEXT, &format!("@{}", i.name), color), theme::paint_hex(theme::MUTED, &format!(" {}{what}", p.label()), color)));
@@ -272,6 +449,24 @@ async fn open_thread(agent: &mut Agent, store: &talk::Store, thread: MsgId, verb
         let _ = agent.persist_harness_state();
     }
     let choices = thread_choices(agent, store, thread);
+    if live::on() {
+        let mut actions = Vec::new();
+        for choice in &choices {
+            match &choice.act {
+                Act::Press(msg, action) => actions.push(page::action(&choice.label, format!("/inbox press m{msg} {action}"))),
+                Act::Answer(q) => actions.extend(q.options.iter().map(|o| page::action(&o.label, format!("/inbox reply t{thread} {}", o.label)))),
+                Act::Close => actions.push(page::action(&choice.label, format!("/inbox close t{thread}"))),
+                Act::Reopen => actions.push(page::action(&choice.label, format!("/inbox reopen t{thread}"))),
+                Act::Back => {}
+            }
+        }
+        page::note(&format!("/inbox reply t{thread} <text> replies."));
+        if let Some((t, messages)) = store.thread(thread) {
+            let facts = json!({"thread": format!("t{thread}"), "title": t.title, "open": t.is_open(), "messages": messages, "reply": format!("/inbox reply t{thread} "), "actions": actions});
+            page::data("thread", crate::security::secrets::redact_value(&facts));
+        }
+        return Ok(());
+    }
     if choices.is_empty() || !picker_available() {
         write_out("\n");
         out_note(&format!("/inbox reply t{thread} <text> replies · /inbox {} t{thread}", if store.thread(thread).is_some_and(|(t, _)| t.is_open()) { "close" } else { "reopen" }), color);
@@ -375,7 +570,10 @@ async fn press(agent: &mut Agent, msg: MsgId, action: &str, verbose: bool, color
             } else {
                 out_err(&done.line, color);
             }
-            for line in crate::tools::truncate_text(&done.output, 800).lines().take(12) {
+            if live::on() && !done.output.trim().is_empty() {
+                page::say(&page::code("", &done.output));
+            }
+            for line in crate::tools::truncate_text(if live::on() { "" } else { &done.output }, 800).lines().take(12) {
                 write_out(&format!("    {}\n", theme::paint_hex(theme::MUTED, line, color)));
             }
             if let Some(note) = done.note {

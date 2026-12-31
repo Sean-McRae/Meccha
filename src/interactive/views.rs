@@ -626,6 +626,17 @@ pub(crate) fn replay_lines(messages: &[Message], records: &[SubagentRecord], cwd
 /// the session.
 pub(crate) fn print_resumed(agent: &Agent, color: bool) {
     set_resumed(true);
+    let title = agent
+        .session_meta()
+        .and_then(|m| m.title.clone())
+        .unwrap_or_else(|| agent.session_id.chars().take(8).collect());
+    let active = agent.session_meta().map(|meta| relative_time(&meta.updated_at)).filter(|when| when != "just now");
+    if live::on() {
+        // Who draws the session has its messages from the session's file.
+        let when = active.map(|when| format!(" · last active {when}")).unwrap_or_default();
+        page::status(theme::glyph::CHECK, &format!("Resumed \"{title}\""), &format!("{}{when}", pluralize(agent.messages.len(), "message")));
+        return page::data("resumed", json!({"session_id": agent.session_id, "title": title, "messages": agent.messages.len(), "path": agent.session.as_ref().map(|s| s.path.display().to_string())}));
+    }
     let mut records = agent.state.subagents.lock().unwrap().clone();
     for saved in crate::agent::saved_subagent_records(&agent.session_dir) {
         if !records.iter().any(|r| r.id == saved.id) {
@@ -648,20 +659,13 @@ pub(crate) fn print_resumed(agent: &Agent, color: bool) {
     for line in lines {
         write_out(&format!("{line}\n"));
     }
-    let title = agent
-        .session_meta()
-        .and_then(|m| m.title.clone())
-        .unwrap_or_else(|| agent.session_id.chars().take(8).collect());
     let count = agent.messages.len();
     write_out("\n");
     // One line: the title gives way to the width.
     let mut tail = format!("\" · {count} message{}", if count == 1 { "" } else { "s" });
     // Work picked up after hours or days says how long it rested.
-    if let Some(meta) = agent.session_meta() {
-        let when = relative_time(&meta.updated_at);
-        if when != "just now" {
-            tail.push_str(&format!(" · last active {when}"));
-        }
+    if let Some(when) = active {
+        tail.push_str(&format!(" · last active {when}"));
     }
     let room = crate::render::block_width().saturating_sub(2 + "Resumed \"".len() + theme::str_width(&tail)).max(12);
     out_note(&format!("Resumed \"{}{tail}", shorten(&title, room - 1)), color);
@@ -778,6 +782,52 @@ pub(crate) fn help_about(entries: &[SlashEntry], about: &str, width: usize, colo
     (!rows.is_empty()).then_some(rows)
 }
 
+/// `/help`, `/help all` and `/help <name>` in a live session. False when
+/// there is no such command.
+pub(crate) fn say_help(entries: &[SlashEntry], about: &str) -> bool {
+    let table = |rows: Vec<Vec<String>>| page::table(&["Command", "What it does"], &rows);
+    match about {
+        "" => {
+            page::heading("Help", "Type what you want, or start with one of these.");
+            for (group, rows) in ESSENTIALS {
+                page::say(&format!("### {group}"));
+                table(rows.iter().map(|(name, what)| vec![name.to_string(), what.to_string()]).collect());
+            }
+            page::note("A line that begins with ! runs in your shell, and one that begins with # is remembered. /help all lists every command.");
+        }
+        "all" => {
+            page::heading("Help", &format!("{} commands. /help <name> says more about one.", entries.len()));
+            let mut groups: Vec<&str> = Vec::new();
+            for entry in entries {
+                if !groups.contains(&entry.group.as_str()) {
+                    groups.push(&entry.group);
+                }
+            }
+            for group in groups {
+                page::say(&format!("### {}", page::line(group)));
+                table(entries.iter().filter(|e| e.group == group).map(|e| vec![e.name.trim_end().to_string(), theme::first_sentence(&e.description)]).collect());
+            }
+        }
+        about => {
+            let name = command_named(about.trim_start_matches('/'), |own| entries.iter().any(|e| e.command_plain().eq_ignore_ascii_case(own)));
+            let Some(entry) = entries.iter().find(|e| e.command_plain().eq_ignore_ascii_case(&name)) else { return false };
+            page::heading(entry.command(), &entry.description);
+            let rows: Vec<Vec<String>> = entry.subcommands.iter().map(|(usage, what)| vec![format!("{} {usage}", entry.command()), what.to_string()]).collect();
+            if rows.is_empty() && !entry.args().is_empty() {
+                page::note(&format!("Usage: {}", entry.name));
+            }
+            table(rows);
+            let others = other_names(entry.command_plain());
+            if !others.is_empty() {
+                page::note(&format!("Also {}", others.join(", ")));
+            }
+            return true;
+        }
+    }
+    page::data("help", json!({"commands": live::state::commands()}));
+    true
+}
+
 pub(crate) fn print_lines(lines: &[String]) {
     write_out(&lines.iter().map(|line| format!("{line}\n")).collect::<String>());
 }
@@ -807,6 +857,12 @@ pub(crate) fn pick_with(
     color: bool,
 ) -> Picked {
     pick_full(title, question, rows, &[], current, color)
+}
+
+/// `pick_with` for a page one opens to look around in: a program gets the
+/// list instead, with the lines that act on it.
+pub(crate) fn browse(title: &str, question: Option<&str>, rows: &[(String, String)], current: Option<usize>, color: bool) -> Picked {
+    if live::on() { Picked::Unavailable } else { pick_with(title, question, rows, current, color) }
 }
 
 /// `pick` with a styled sample after each label (`samples[i]`, when set).
@@ -1021,6 +1077,9 @@ fn strip_text(goal: Option<&StripGoal>, todos: Option<&(usize, usize, Option<Str
 }
 
 pub(crate) fn print_subagent_list(records: &[SubagentRecord], color: bool) {
+    if live::on() {
+        return say_subagents(records);
+    }
     let width = theme::content_width();
     write_out(&format!(
         "\n  {} {}\n\n",
@@ -1036,7 +1095,47 @@ pub(crate) fn print_subagent_list(records: &[SubagentRecord], color: bool) {
     ));
 }
 
+fn say_subagents(records: &[SubagentRecord]) {
+    page::heading("Subagents", &format!("{} in this session", records.len()));
+    page::table(
+        &["#", "Task", "Type", "State", "Tool calls"],
+        &records
+            .iter()
+            .enumerate()
+            .map(|(at, r)| vec![(at + 1).to_string(), r.description.clone(), r.agent_type.clone(), r.status.clone(), r.tool_calls.to_string()])
+            .collect::<Vec<_>>(),
+    );
+    page::note("/subagents <number or id> shows one with its report.");
+    let rows: Vec<Value> = records.iter().map(say_subagent_row).collect();
+    page::data("subagents", json!({"subagents": rows}));
+}
+
+fn say_subagent_row(r: &SubagentRecord) -> Value {
+    json!({
+        "id": r.id, "parent_id": r.parent_id, "agent_type": r.agent_type, "description": r.description, "model": r.model, "status": r.status,
+        "started_at": r.started_at, "tool_calls": r.tool_calls, "actions": [page::action("Show", format!("/subagents {}", r.id))],
+    })
+}
+
 pub(crate) fn print_subagent_detail(record: &SubagentRecord, records: &[SubagentRecord], cwd: &Path, color: bool) {
+    if live::on() {
+        page::heading(&record.description, "");
+        page::facts(&[
+            ("type", record.agent_type.clone()),
+            ("model", record.model.clone()),
+            ("state", record.status.clone()),
+            ("tool calls", record.tool_calls.to_string()),
+        ]);
+        if !record.prompt.trim().is_empty() {
+            page::say(&format!("### Task\n\n{}", page::words(&record.prompt)));
+        }
+        // The helper wrote it, in Markdown.
+        let report = crate::input::strip_terminal_sequences(&record.report);
+        if !report.trim().is_empty() {
+            page::say(&format!("### Report\n\n{}", report.trim()));
+        }
+        return page::data("subagent", say_subagent_row(record));
+    }
     let width = theme::content_width().saturating_sub(2);
     write_out("\n");
     for line in crate::viewer::subagent_lines(record, records, cwd, width, color) {
@@ -1336,6 +1435,52 @@ pub(crate) fn print_diff(agent: &Agent, path: &str, color: bool) {
     print_files(&files, 0, path, "What Meccha changed", "Meccha has changed nothing here in this session", color);
 }
 
+/// What the newest `count` changes made of the files.
+pub(crate) fn print_changes_since(agent: &Agent, count: usize, color: bool) {
+    let changes = agent.state.checkpoints.lock().unwrap().clone();
+    let files = checkpoint_diff(&changes[changes.len().saturating_sub(count)..], &agent.runtime.cwd, "");
+    print_files(&files, 0, "", "What changed since", "No file is another than it was then", color);
+}
+
+/// Rows of a diff a program is given at once, with the rest named.
+const DIFF_LIVE_ROWS: usize = 4000;
+
+/// The files of a diff in a live session: a table, then each as a diff.
+pub(crate) fn say_files(files: &[FileDiff], hidden: Option<&str>, title: &str, adds: usize, dels: usize, all: bool) {
+    let counts = |adds, dels, binary| diff_counts(adds, dels, binary, false);
+    page::heading(title, &format!("{} · {}", pluralize(files.len(), "file"), counts(adds, dels, false)));
+    let state = |status| match status {
+        'A' => "added",
+        'D' => "deleted",
+        'R' => "renamed",
+        '?' => "new, not in git yet",
+        _ => "changed",
+    };
+    page::table(&["File", "State", "Lines"], &files.iter().map(|f| vec![f.path.clone(), state(f.status).to_string(), counts(f.adds, f.dels, f.binary)]).collect::<Vec<_>>());
+    let mut room = if all { DIFF_LIVE_ROWS } else { usize::MAX };
+    let mut left: Vec<&str> = Vec::new();
+    for file in files.iter().filter(|f| !f.body.is_empty()) {
+        let rows = file.body.lines().count();
+        if rows > room {
+            left.push(&file.path);
+            continue;
+        }
+        room -= rows;
+        page::say(&format!("### {}\n\n{}", page::line(&file.path), page::code("diff", &file.body)));
+    }
+    if let Some(first) = left.first() {
+        page::note(&format!("Not shown: {} · /diff {first} shows a file in full", left.join(", ")));
+    }
+    if let Some(hidden) = hidden {
+        page::note(hidden);
+    }
+    let rows: Vec<serde_json::Value> = files
+        .iter()
+        .map(|f| json!({"path": f.path, "state": state(f.status), "added": f.adds, "removed": f.dels, "binary": f.binary, "actions": [page::action("Show", format!("/diff {}", f.path))]}))
+        .collect();
+    page::data("diff", json!({"files": rows, "added": adds, "removed": dels}));
+}
+
 fn print_files(files: &[FileDiff], hidden: usize, path: &str, title: &str, none: &str, color: bool) {
     let hidden_note = (hidden > 0).then(|| {
         format!("{} not shown (binary or cache)", pluralize(hidden, "untracked file"))
@@ -1355,6 +1500,9 @@ fn print_files(files: &[FileDiff], hidden: usize, path: &str, title: &str, none:
     let width = out_width();
     let adds: usize = files.iter().map(|f| f.adds).sum();
     let dels: usize = files.iter().map(|f| f.dels).sum();
+    if live::on() {
+        return say_files(files, hidden_note.as_deref(), title, adds, dels, path.is_empty());
+    }
     out_heading_with(
         title,
         &format!(
@@ -1553,7 +1701,7 @@ pub(crate) async fn print_doctor(agent: &Agent, color: bool) {
     if !warnings.is_empty() {
         write_out("\n");
         for warning in warnings {
-            write_out(&theme::status_warn(warning, color));
+            out_warn(warning, color);
         }
     }
 }
@@ -1658,9 +1806,34 @@ pub(crate) fn pluralize(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }
 
+/// Sessions with what opens each.
+pub(crate) fn say_sessions(title: &str, cwd: &Path, infos: &[crate::sessions::SessionInfo], current: &str) {
+    page::heading(title, &format!("{} in {}", pluralize(infos.len(), "session"), theme::short_path(cwd)));
+    let short = |id: &str| id.chars().take(8).collect::<String>();
+    page::table(
+        &["Session", "Last active", "Messages", "Id"],
+        &infos
+            .iter()
+            .map(|info| vec![format!("{}{}", info.title, if info.id == current { " (this one)" } else { "" }), relative_time(&info.updated_at), info.message_count.to_string(), short(&info.id)])
+            .collect::<Vec<_>>(),
+    );
+    page::note("/resume <id> goes on with one.");
+    let rows: Vec<Value> = infos
+        .iter()
+        .map(|info| {
+            let mut row = serde_json::to_value(info).unwrap_or_default();
+            row["current"] = json!(info.id == current);
+            row["actions"] = json!([page::action("Resume", format!("/resume {}", info.id))]);
+            row
+        })
+        .collect();
+    page::data("sessions", json!({"sessions": rows}));
+}
+
 pub(crate) fn print_sessions(cwd: &Path, current: &str, color: bool) {
     match list_sessions(Some(cwd)) {
         Ok(infos) if infos.is_empty() => out_note("No saved sessions in this directory", color),
+        Ok(infos) if live::on() => say_sessions("Sessions", cwd, &infos, current),
         Ok(infos) => {
             out_heading("Sessions", color);
             let rows: Vec<(String, String, String)> = infos
@@ -1727,11 +1900,17 @@ pub(crate) fn out_width() -> usize {
 }
 
 pub(crate) fn out_heading(title: &str, color: bool) {
+    if live::on() {
+        return page::heading(title, "");
+    }
     write_out(&theme::heading(title, color));
 }
 
 /// Like `out_heading`, with a muted suffix: `Models  from config.json`.
 pub(crate) fn out_heading_with(title: &str, detail: &str, color: bool) {
+    if live::on() {
+        return page::heading(title, detail);
+    }
     write_out(&format!(
         "{}{}  {}\n",
         theme::INDENT,
@@ -1740,10 +1919,21 @@ pub(crate) fn out_heading_with(title: &str, detail: &str, color: bool) {
     ));
 }
 
+/// The title of a sheet with what it is about, and room under it.
+pub(crate) fn out_sheet(title: &str, about: &str, color: bool) {
+    if live::on() {
+        return page::heading(title, about);
+    }
+    write_out(&format!("{}\n\n", sheet_title(title, about, out_width(), color)));
+}
+
 /// Key/value rows. Values wrap with a hanging indent at the value column
 /// (styled ones keep their colors across the break); single tokens such as
 /// paths are shortened in the middle instead.
 pub(crate) fn out_kv(rows: &[(&str, String)], color: bool) {
+    if live::on() {
+        return page::facts(rows);
+    }
     let key_w = rows.iter().map(|(k, _)| theme::str_width(k)).max().unwrap_or(0);
     let value_col = 4 + key_w + 2;
     let avail = out_width().saturating_sub(value_col).max(16);
@@ -1828,6 +2018,9 @@ const WRAP_DESC_BELOW: usize = 40;
 /// one-column prefix (e.g. `●`). Descriptions are cut to one line, or, on
 /// narrow terminals, wrapped on their own indented lines under the name.
 pub(crate) fn out_list(rows: &[(String, String, String)], color: bool) {
+    if live::on() {
+        return page::items(rows);
+    }
     write_out(&list_rows(rows, out_width(), color));
 }
 
@@ -1892,18 +2085,44 @@ fn list_rows(rows: &[(String, String, String)], width: usize, color: bool) -> St
 
 /// A muted note, wrapped, two-space indent.
 pub(crate) fn out_note(text: &str, color: bool) {
+    if live::on() {
+        return page::note(text);
+    }
     for part in theme::wrap_plain(text, out_width().saturating_sub(4)) {
         write_out(&theme::status_note(&part, color));
     }
 }
 
+/// Muted lines of their own, each in full.
+pub(crate) fn out_small(lines: &[String], color: bool) {
+    if live::on() {
+        return page::items(&lines.iter().map(|line| (String::new(), String::new(), line.clone())).collect::<Vec<_>>());
+    }
+    for line in lines {
+        write_out(&format!("    {}\n", theme::paint_hex(theme::MUTED, &shorten(line, out_width().saturating_sub(6)), color)));
+    }
+}
+
 pub(crate) fn out_ok(text: &str, color: bool) {
+    if live::on() {
+        return page::status(theme::glyph::CHECK, text, "");
+    }
     write_out(&theme::status_ok(text, color));
+}
+
+pub(crate) fn out_warn(text: &str, color: bool) {
+    if live::on() {
+        return page::status(theme::glyph::WARN, text, "");
+    }
+    write_out(&theme::status_warn(text, color));
 }
 
 /// `✓ text · hint` with the hint muted, or the hint on its own muted line
 /// under the check when both do not fit on one line.
 pub(crate) fn out_ok_hint(text: &str, hint: &str, color: bool) {
+    if live::on() {
+        return page::status(theme::glyph::CHECK, text, hint);
+    }
     let room = out_width().saturating_sub(4);
     if theme::str_width(text) + 3 + theme::str_width(hint) <= room {
         out_ok(&format!("{text} {}", theme::paint_hex(theme::MUTED, &format!("· {hint}"), color)), color);
@@ -1917,12 +2136,11 @@ pub(crate) fn out_ok_hint(text: &str, hint: &str, color: bool) {
 
 /// `✗ Text`: failures start with a capital, whatever produced them.
 pub(crate) fn out_err(text: &str, color: bool) {
-    crate::live::command_failed();
-    let mut chars = text.chars();
-    let text = match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
-    };
+    let text = crate::render::capitalize(text);
+    if live::on() {
+        live::command_failed();
+        return page::status(theme::glyph::CROSS, &text, "");
+    }
     write_out(&theme::status_err(&text, color));
 }
 
@@ -1938,6 +2156,10 @@ pub(crate) fn out_failure(err: &anyhow::Error, color: bool) {
 
 /// `✗ What happened` with what to do next on a muted line under it.
 pub(crate) fn out_err_hint(text: &str, hint: &str, color: bool) {
+    if live::on() {
+        live::command_failed();
+        return page::status(theme::glyph::CROSS, &crate::render::capitalize(text), hint);
+    }
     out_err(text, color);
     for part in theme::wrap_plain(hint, out_width().saturating_sub(6)) {
         write_out(&format!("    {}\n", theme::paint_hex(theme::MUTED, &part, color)));
@@ -1945,6 +2167,10 @@ pub(crate) fn out_err_hint(text: &str, hint: &str, color: bool) {
 }
 
 pub(crate) fn out_usage(usage: &str, color: bool) {
+    if live::on() {
+        live::command_failed();
+        return page::note(&format!("Usage: {usage}"));
+    }
     write_out(&theme::status_note(&format!("Usage: {usage}"), color));
 }
 

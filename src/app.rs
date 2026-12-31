@@ -113,14 +113,19 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         .collect();
 
     let mut resolved = resolve_provider(&provider_overrides(cli))?;
+    let mut effort_now = None;
     if let Some(effort) = &cli.effort {
         let Some(level) = crate::models::Effort::parse(effort) else {
             return Err(anyhow!("--effort takes off, low, medium, high or max, not '{effort}'"));
         };
+        effort_now = Some(level);
         // As a profile patch: it outranks MECCHA_EFFORT and the config file.
-        let mut patch = resolved.config.profile.take().filter(|p| p.is_object()).unwrap_or_else(|| json!({}));
-        patch["effort"]["default"] = json!(level.as_str());
-        resolved.config.profile = Some(patch);
+        // A live session may go back to those, so it is told after them.
+        if !crate::live::on() {
+            let mut patch = resolved.config.profile.take().filter(|p| p.is_object()).unwrap_or_else(|| json!({}));
+            patch["effort"]["default"] = json!(level.as_str());
+            resolved.config.profile = Some(patch);
+        }
     }
     crate::render::set_key_env(resolved.config.key_env_name());
     let app: AppConfigFile = load_app_config().unwrap_or_default();
@@ -172,6 +177,9 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         .or_else(|| loaded.settings.model.clone())
         .unwrap_or_else(|| resolved.config.model.clone());
     let mut provider = ProviderClient::new(resolved.config.clone())?;
+    if crate::live::on() && effort_now.is_some() {
+        provider.models.set_effort(effort_now);
+    }
     if start_session && !interactive && provider.retry.max_retries.is_none() {
         provider.retry.max_retry_time = max_retry_time(cli)?;
     }

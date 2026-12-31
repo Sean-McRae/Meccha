@@ -4,11 +4,28 @@
 use super::*;
 
 fn section(title: &str, detail: &str, color: bool) {
+    if live::on() {
+        page::say(&format!("### {}", page::line(title)));
+        return page::note(detail);
+    }
     write_out("\n");
     if detail.is_empty() {
         out_heading(title, color);
     } else {
         out_heading_with(title, detail, color);
+    }
+}
+
+fn small(text: &str, color: bool) {
+    if live::on() {
+        return page::note(text);
+    }
+    write_out(&format!("    {}\n", theme::paint_hex(theme::MUTED, text, color)));
+}
+
+fn gap() {
+    if !live::on() {
+        write_out("\n");
     }
 }
 
@@ -61,6 +78,10 @@ pub(crate) fn org_command(agent: &mut Agent, args: &str, color: bool) -> Result<
                 return Ok(());
             };
             match crate::org::last_journal(&org.path()) {
+                Some(path) if live::on() => {
+                    page::prose(&std::fs::read_to_string(&path).unwrap_or_default(), true);
+                    out_note(&format!("Saved at {}", theme::display_path(&path.to_string_lossy(), &agent.runtime.cwd)), color);
+                }
                 Some(path) => {
                     let width = out_width().saturating_sub(8).max(20);
                     let mut out = String::new();
@@ -105,6 +126,10 @@ fn print_org(agent: &Agent, color: bool) {
         return;
     };
     let org = &summary.org;
+    page::data("org", json!({
+        "org": org, "tasks": summary.tasks, "entries": summary.entries.len(), "pending": summary.pending, "lines": summary.lines,
+        "actions": [page::action("Read the journal", "/org journal"), page::action("Agents", "/subagents")],
+    }));
     let (open, ready, claimed, done, failed) = crate::org::board::counts(&summary.tasks);
     out_heading_with("Organization", &format!("{} · cycle {} · {}", org.mode, org.cycle, org.id), color);
     let mut rows: Vec<(&str, String)> = vec![("board", format!("{done} done · {claimed} running · {open} open ({ready} ready) · {failed} failed"))];
@@ -120,11 +145,16 @@ fn print_org(agent: &Agent, color: bool) {
     // The cycle: the last verdict and what comes next.
     if let Some(v) = org.verdicts.last() {
         section("Cycle", &format!("c{} {}", v.cycle, v.verdict), color);
-        let width = out_width().saturating_sub(6);
-        for part in theme::wrap_plain(&v.note, width) {
-            write_out(&format!("    {}\n", theme::paint_hex(theme::TEXT, &part, color)));
+        if live::on() {
+            page::note(&v.note);
+            page::note("/org journal to read it");
+        } else {
+            let width = out_width().saturating_sub(6);
+            for part in theme::wrap_plain(&v.note, width) {
+                write_out(&format!("    {}\n", theme::paint_hex(theme::TEXT, &part, color)));
+            }
+            write_out(&format!("    {}\n", theme::paint_hex(theme::MUTED, "/org journal to read it", color)));
         }
-        write_out(&format!("    {}\n", theme::paint_hex(theme::MUTED, "/org journal to read it", color)));
     }
 
     // The board, newest last; finished work collapses to a count.
@@ -187,7 +217,7 @@ fn print_org(agent: &Agent, color: bool) {
         let dead = summary.lines.iter().filter(|l| l.status != "active").count();
         section("Lines", &format!("{} open{}", active.len(), if dead > 0 { format!(" · {dead} closed") } else { String::new() }), color);
         if active.is_empty() {
-            write_out(&format!("    {}\n", theme::paint_hex(theme::MUTED, "No open lines · the steward opens them with a prediction, budget and kill condition", color)));
+            small("No open lines · the steward opens them with a prediction, budget and kill condition", color);
         } else {
             let list: Vec<(String, String, String)> = active
                 .iter()
@@ -219,8 +249,8 @@ fn print_org(agent: &Agent, color: bool) {
         }
         section("Control arm", "plain resampling, measured by Meccha", color);
         if !summary.has_metric {
-            write_out(&format!("    {}\n", theme::paint_hex(theme::MUTED, "Needs a metric to compare the arms · /mission edit metric <command>", color)));
-            write_out("\n");
+            small("Needs a metric to compare the arms · /mission edit metric <command>", color);
+            gap();
             out_note("Agents of the organization appear in the agent panel and /subagents · /org journal reads the last cycle", color);
             return;
         }
@@ -235,6 +265,6 @@ fn print_org(agent: &Agent, color: bool) {
         }
         out_kv(&rows, color);
     }
-    write_out("\n");
+    gap();
     out_note("Agents of the organization appear in the agent panel and /subagents · /org journal reads the last cycle", color);
 }

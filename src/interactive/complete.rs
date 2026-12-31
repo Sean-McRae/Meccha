@@ -691,6 +691,9 @@ pub(crate) fn real_cols() -> usize {
 /// with the next one when the terminal reflows it after a resize, which
 /// strands blank rows and stale frames.
 pub(crate) fn composer_width() -> usize {
+    if crate::live::on() {
+        return crate::live::COLUMNS;
+    }
     real_cols().saturating_sub(1).clamp(1, theme::MAX_CONTENT_WIDTH)
 }
 

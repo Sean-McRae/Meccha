@@ -26,8 +26,36 @@ const LABEL: usize = 11;
 pub fn card(mission: &Mission, review: Option<&Review>, width: usize, color: bool) -> Vec<String> {
     let face = Face::of(mission, "", "");
     let mut out = head(&face, None, width, color);
-    let mut rows: Vec<(&str, String, &str)> = Vec::new();
-    let mut next: Vec<&str> = Vec::new();
+    let (rows, next) = facts(mission, &face, review);
+    if !rows.is_empty() {
+        out.push(String::new());
+    }
+    for (label, text, hex) in rows {
+        let room = width.saturating_sub(2 + LABEL).max(12);
+        let text = theme::truncate_visible(&crate::attention::rows::visible(&text), room);
+        out.push(format!("  {}{}", theme::pad_visible(&theme::paint_hex(theme::MUTED, label, color), LABEL), theme::paint_hex(hex, &text, color)));
+    }
+    if !next.is_empty() {
+        let text = theme::truncate_visible(&next.join(" · "), width.saturating_sub(4));
+        out.push(format!("  {} {}", theme::paint_hex(theme::BRAND, "→", color), theme::paint_hex(theme::MUTED, &text, color)));
+    }
+    out
+}
+
+/// The same for a program that draws it itself.
+pub(crate) fn say(mission: &Mission, review: Option<&Review>) {
+    use crate::live::page;
+    let face = Face::of(mission, "", "");
+    let (rows, next) = facts(mission, &face, review);
+    page::heading(&face.goal, &how_it_ended(&face).0);
+    page::facts(&rows.into_iter().map(|(label, text, _)| (label, text)).collect::<Vec<_>>());
+    page::note(&next.join(" · "));
+}
+
+/// What a finished mission did, and the commands that go on from it.
+fn facts(mission: &Mission, face: &Face, review: Option<&Review>) -> (Vec<(&'static str, String, &'static str)>, Vec<&'static str>) {
+    let mut rows: Vec<(&'static str, String, &'static str)> = Vec::new();
+    let mut next: Vec<&'static str> = Vec::new();
     if mission.status == "impossible" && !mission.outcome.trim().is_empty() {
         rows.push(("Why", mission.outcome.trim().to_string(), theme::TEXT));
     }
@@ -64,19 +92,16 @@ pub fn card(mission: &Mission, review: Option<&Review>, width: usize, color: boo
     if let Some(more) = review::report_line(&mission.outcome, "Next: ").map(str::to_string).or_else(|| review::next_step(&mission.outcome)) {
         rows.push(("Could do", more, theme::MUTED));
     }
-    if !rows.is_empty() {
-        out.push(String::new());
+    (rows, next)
+}
+
+/// `done in 2h`, and its color.
+fn how_it_ended(face: &Face) -> (String, &'static str) {
+    let took = crate::mission::short_duration(face.secs(chrono::Utc::now()));
+    match face.stage {
+        Stage::Done => (format!("done in {took}"), theme::SUCCESS),
+        _ => (format!("stopped after {took}"), theme::WARNING),
     }
-    for (label, text, hex) in rows {
-        let room = width.saturating_sub(2 + LABEL).max(12);
-        let text = theme::truncate_visible(&crate::attention::rows::visible(&text), room);
-        out.push(format!("  {}{}", theme::pad_visible(&theme::paint_hex(theme::MUTED, label, color), LABEL), theme::paint_hex(hex, &text, color)));
-    }
-    if !next.is_empty() {
-        let text = theme::truncate_visible(&next.join(" · "), width.saturating_sub(4));
-        out.push(format!("  {} {}", theme::paint_hex(theme::BRAND, "→", color), theme::paint_hex(theme::MUTED, &text, color)));
-    }
-    out
 }
 
 /// Trail, goal and how it ended, ribbon.
@@ -87,11 +112,7 @@ fn head(face: &Face, moment: Option<Moment>, width: usize, color: bool) -> Vec<S
     if !trail.is_empty() {
         out.push(format!("  {trail}"));
     }
-    let took = crate::mission::short_duration(face.secs(chrono::Utc::now()));
-    let (end, hex) = match face.stage {
-        Stage::Done => (format!("done in {took}"), theme::SUCCESS),
-        _ => (format!("stopped after {took}"), theme::WARNING),
-    };
+    let (end, hex) = how_it_ended(face);
     let room = width.saturating_sub(2 + 3 + theme::str_width(&end)).max(8);
     let goal = theme::truncate_visible(&crate::attention::rows::visible(&face.goal), room);
     out.push(format!("  {} {} {}", theme::paint_bold(theme::TEXT, &goal, color), theme::paint_hex(theme::SUBTLE, "·", color), theme::paint_hex(hex, &end, color)));

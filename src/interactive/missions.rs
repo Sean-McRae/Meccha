@@ -6,6 +6,9 @@ use super::*;
 use crate::mission::{self as m, Control};
 
 fn dot_row(text: &str, color: bool) {
+    if live::on() {
+        return page::items(&[(String::new(), String::new(), text.to_string())]);
+    }
     let width = out_width().saturating_sub(8);
     for (index, part) in theme::wrap_plain(text, width).iter().enumerate() {
         let bullet = if index == 0 { theme::paint_hex(theme::MUTED, theme::glyph::DOT, color) } else { " ".to_string() };
@@ -23,6 +26,15 @@ fn print_background(agent: &Agent, color: bool) {
     let now = chrono::Utc::now();
     let items = crate::attention::items();
     out_heading_with("Missions", "in the background", color);
+    if live::on() {
+        let waits = |face: &crate::trail::Face| items.iter().filter(|i| i.needs_you() && i.mission == face.mission).count();
+        page::table(
+            &["Mission", "Goals", "Time", "State", "Needs you"],
+            &here.iter().map(|f| vec![f.goal.clone(), f.count().unwrap_or_default(), f.time(now), f.stage.word().to_string(), waits(f).to_string()]).collect::<Vec<_>>(),
+        );
+        page::note("/inbox shows what waits for you.");
+        return page::data("missions", json!({"missions": here.iter().map(|f| json!({"id": f.mission, "goal": f.goal, "state": f.stage, "started_at": f.started_at, "needs_you": waits(f)})).collect::<Vec<_>>()}));
+    }
     for face in &here {
         let waiting = items.iter().filter(|i| i.needs_you() && i.mission == face.mission).count();
         let mut facts: Vec<String> = [face.count(), Some(face.time(now))].into_iter().flatten().collect();
@@ -59,18 +71,24 @@ async fn show_mission(agent: &mut Agent, verbose: bool, color: bool) -> Result<(
 
 /// `/mission status`: the page's lines, in the transcript.
 pub(crate) fn print_mission(agent: &Agent, color: bool) {
-    use super::mission_page as page;
+    use super::mission_page as shows;
     let state = agent.harness_state();
     let Some(mission) = &state.mission else {
         print_background(agent, color);
         return;
     };
     crate::attention::set_session_dir(&agent.session_dir);
-    let shown = page::Shown { mission, face: crate::trail::Face::of(mission, "", &agent.runtime.cwd.display().to_string()).at_rest(true), items: page::own_items(), now: None, at: chrono::Utc::now() };
+    let shown = shows::Shown { mission, face: crate::trail::Face::of(mission, "", &agent.runtime.cwd.display().to_string()).at_rest(true), items: shows::own_items(), now: None, at: chrono::Utc::now() };
+    if live::on() {
+        shows::say(&shown);
+        let mut facts = mission_facts(mission);
+        facts["phase"] = json!(shown.face.stage);
+        return page::data("mission", facts);
+    }
     let width = out_width();
-    let mut lines = page::head(&shown, None, width, color);
+    let mut lines = shows::head(&shown, None, width, color);
     lines.push(String::new());
-    lines.extend(page::body(&shown, width, color));
+    lines.extend(shows::body(&shown, width, color));
     for line in lines {
         write_out(&format!("{line}\n"));
     }
@@ -82,6 +100,49 @@ pub(crate) fn print_mission(agent: &Agent, color: bool) {
     } else {
         out_note("/mission <goal> starts a new one · /mission clear removes this one", color);
     }
+}
+
+/// A mission, with what can be done about it now.
+fn mission_facts(mission: &crate::harness::Mission) -> Value {
+    let mut actions = Vec::new();
+    if mission.is_live() {
+        actions.extend([page::action("Pause", "/mission pause"), page::action("Tighten", "/mission tighten")]);
+    }
+    if mission.status == "paused" {
+        actions.push(page::action("Resume", "/mission resume"));
+    }
+    if mission.is_live() || mission.status == "paused" {
+        actions.push(page::action("Stop", "/mission stop"));
+    } else {
+        actions.push(page::action("Clear", "/mission clear"));
+    }
+    if !mission.base_commit.is_empty() {
+        actions.push(page::action("Changes", "/diff mission"));
+    }
+    json!({
+        "goal": mission.goal, "status": mission.status, "started_at": mission.created_at, "criteria": mission.criteria,
+        "next": mission.next_steps, "blockers": mission.blockers, "outcome": mission.outcome, "charter": mission.ext.charter,
+        "decisions": mission.ext.decisions.iter().map(decision_facts).collect::<Vec<_>>(),
+        "questions": mission.ext.pending_questions(), "held": mission.ext.pending_held().into_iter().map(held_facts).collect::<Vec<_>>(),
+        "actions": actions,
+    })
+}
+
+fn held_facts(h: &m::HeldAction) -> Value {
+    let mut actions = vec![page::action("Approve and run it now", format!("/mission approve {}", h.id))];
+    if !h.reach.is_once() {
+        actions.push(page::action("Approve calls like it for this mission", format!("/mission always {}", h.id)));
+    }
+    actions.push(page::action("Deny", format!("/mission deny {}", h.id)));
+    json!({"id": h.id, "tool": h.tool, "target": theme::reveal_controls(&h.whole_target()), "reason": h.reason, "at": h.at, "sources": h.sources, "actions": actions})
+}
+
+fn decision_facts(d: &m::DecisionRecord) -> Value {
+    let others = d.options.iter().filter(|o| d.overruled.is_empty() && **o != d.decision);
+    let actions: Vec<Value> = others.map(|o| page::action(&format!("Overrule: {o}"), format!("/mission overrule {} {o}", d.id))).collect();
+    let mut facts = serde_json::to_value(d).unwrap_or_default();
+    facts["actions"] = json!(actions);
+    facts
 }
 
 /// `/mission` subcommands (name and arguments, description): the usage line
@@ -154,8 +215,12 @@ pub(crate) async fn mission_command(agent: &mut Agent, args: &str, verbose: bool
             Some(report) => {
                 out_ok("Mission stopped", color);
                 write_out("\n");
-                for line in report.lines() {
-                    write_out(&format!("  {}\n", theme::paint_hex(theme::TEXT, line, color)));
+                if live::on() {
+                    page::prose(&report, false);
+                } else {
+                    for line in report.lines() {
+                        write_out(&format!("  {}\n", theme::paint_hex(theme::TEXT, line, color)));
+                    }
                 }
             }
             None => out_note("The mission is not running", color),
@@ -255,7 +320,7 @@ fn edit_command(agent: &mut Agent, rest: &str, color: bool) -> Result<()> {
         let mission = guard.as_mut().expect("checked above");
         let change = m::edit_charter(mission, field, value)?;
         if let Some(notice) = crate::org::ensure(mission, &agent.runtime.cwd, &agent.runtime.loaded.settings.org) {
-            write_out(&theme::status_note(&notice, color));
+            out_note(&notice, color);
         }
         change
     };
@@ -311,7 +376,7 @@ async fn decisions_command(agent: &mut Agent, verbose: bool, color: bool) -> Res
         })
         .collect();
     let open: Vec<&m::DecisionRecord> = decisions.iter().rev().collect();
-    match pick_with("Decided without you", Some("Overrule one?"), &rows, None, color) {
+    match browse("Decided without you", Some("Overrule one?"), &rows, None, color) {
         Picked::Chosen(index) => {
             let d = open[index].clone();
             if !d.overruled.is_empty() {
@@ -351,6 +416,7 @@ async fn decisions_command(agent: &mut Agent, verbose: bool, color: bool) -> Res
             }
             write_out("\n");
             out_note("/mission overrule <D1> <answer> rolls back to its checkpoint and redoes the work", color);
+            page::data("decisions", json!({"decisions": decisions.iter().map(decision_facts).collect::<Vec<_>>()}));
         }
     }
     Ok(())
@@ -374,7 +440,7 @@ async fn held_command(agent: &mut Agent, color: bool) -> Result<()> {
         .iter()
         .map(|h| (format!("{} {}", h.id, if h.target.is_empty() { h.tool.clone() } else { h.target.clone() }), format!("{} · {}", h.reason, m::clock(&h.at))))
         .collect();
-    match pick_with("Held for you", Some("Which action?"), &rows, None, color) {
+    match browse("Held for you", Some("Which action?"), &rows, None, color) {
         Picked::Chosen(index) => {
             let h = pending[index].clone();
             let choices = vec![("Approve and run it now".to_string(), String::new()), ("Deny".to_string(), String::new()), ("Decide later".to_string(), String::new())];
@@ -391,6 +457,17 @@ async fn held_command(agent: &mut Agent, color: bool) -> Result<()> {
             }
         }
         Picked::Cancelled => {}
+        Picked::Unavailable if live::on() => {
+            page::heading("Held for you", &pluralize(pending.len(), "action"));
+            for h in &pending {
+                page::say(&format!("### {} · {}\n\n{}\n\n{}", page::line(&h.id), page::line(&h.tool), page::code("", &theme::reveal_controls(&h.whole_target())), page::line(&h.reason)));
+                if !h.sources.is_empty() {
+                    page::note(&format!("Held after reading {}", h.sources.join(", ")));
+                }
+            }
+            page::note("/mission approve <id> runs it · /mission deny <id> drops it");
+            page::data("held", json!({"held": pending.iter().map(held_facts).collect::<Vec<_>>()}));
+        }
         Picked::Unavailable => {
             out_heading("Held for you", color);
             for h in &pending {
@@ -422,7 +499,10 @@ async fn resolve_held(agent: &mut Agent, id: &str, approve: bool, color: bool) -
         } else {
             out_err(&format!("Allowed, but it failed · {what}"), color);
         }
-        for line in crate::tools::truncate_text(&result, 800).lines().take(12) {
+        if live::on() {
+            page::say(&page::code("", &result));
+        }
+        for line in crate::tools::truncate_text(&result, 800).lines().take(12).filter(|_| !live::on()) {
             write_out(&format!("    {}\n", theme::paint_hex(theme::MUTED, line, color)));
         }
     } else {
