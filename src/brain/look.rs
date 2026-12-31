@@ -586,7 +586,12 @@ pub fn documents(brain: &Brain, prefix: &str, skip: &dyn Fn(&Entry) -> bool) -> 
             let links = joins(brain, i);
             let doubt = brain.doubt[i].as_ref().map(|why| format!(" doubtful: {why}")).unwrap_or_default();
             let rest = brain.elsewhere.as_ref().filter(|_| doc.text.contains(crate::memory::codes::LEFT_OUT)).map(|home| format!("; what is left out stands only in {home}")).unwrap_or_default();
-            doc.flags = format!("({} {}{doubt}{}{rest})", entry.kind, entry.state, if links.is_empty() { String::new() } else { format!("; {links}") });
+            // Whose it is and what was run or read for it, for who meets it
+            // here without having seen it done.
+            let by = if entry.by.is_empty() { String::new() } else { format!("; by {}{}", entry.by, if entry.unchecked { ", not checked" } else { "" }) };
+            let shown: Vec<String> = entry.evidence.iter().map(|e| e.label()).collect();
+            let shown = if !shown.is_empty() { format!("; behind it: {}", shown.join(", ")) } else if entry.state == "holds" && !brain.observed(i) { "; concluded, nothing was run or looked at for it".into() } else { String::new() };
+            doc.flags = format!("({} {}{doubt}{by}{shown}{}{rest})", entry.kind, entry.state, if links.is_empty() { String::new() } else { format!("; {links}") });
             doc.superseded = entry.state == "refuted" || brain.doubt[i].is_some();
             doc
         })

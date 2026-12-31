@@ -1,20 +1,15 @@
-//! Population aggregation for questions no probe can settle (recursive
-//! self-aggregation, Self-MoA).
+//! Several drafts of one answer: told apart, or recombined.
 //!
 //! When nothing can run (a design choice, a root-cause narrative, a
-//! synthesis), the best verifier-free way to combine independent drafts is
-//! to aggregate *one* model's own samples: a population of `n` drafts; each
-//! step, `n` fresh agents each see a random subset of `k` drafts and write
-//! one improved answer, using what is right in each and noting what
-//! conflicts; after `steps` steps one fresh agent picks the answer most
-//! consistent with the others (universal self-consistency). Mixing in a
-//! weaker model hurts, so every call uses the same model.
+//! synthesis), `Board aggregate` asks `n` agents that do not see each other
+//! and gives the caller what each wrote, with one more look at what the
+//! drafts differ in and what would show who is right. None is picked, and
+//! nobody counts which one the others resemble: copies of one model go wrong
+//! together, so the answer most of them share is no better known for it.
 //!
-//! Used for `Board aggregate` (an explicit question), to recombine a
-//! brainstorm's ideas into new ones before the tournament, and for the
-//! residue of a collective decision that evidence, the audit and the
-//! weighted vote left tied. Cost: `n · steps + 1` short calls without
-//! tools; run one after another on a one- or two-slot pool.
+//! To recombine a brainstorm's ideas into new ones before the tournament,
+//! `n` fresh agents each see a random subset of `k` drafts and write one
+//! improved answer, all with one model.
 
 use super::track::Rng;
 use crate::tools::ToolContext;
@@ -62,40 +57,21 @@ pub fn aggregation_prompt(task: &str, drafts: &[&str]) -> String {
     out
 }
 
-pub fn pick_prompt(task: &str, answers: &[String]) -> String {
-    let mut out = format!("Several independent answers to one question follow. Pick the answer that is most consistent with the others (the one whose substance the rest agree with most).\n\n{task}\n");
-    for (i, a) in answers.iter().enumerate() {
-        out.push_str(&format!("\n--- Answer {} ---\n{}\n", i + 1, crate::tools::truncate_text(a.trim(), 2500)));
+/// What the drafts differ in: the caller is told, and decides.
+pub fn difference_prompt(task: &str, drafts: &[String]) -> String {
+    let mut out = format!("Several answers to one question were written without sight of each other.\n\n{task}\n");
+    for (i, d) in drafts.iter().enumerate() {
+        out.push_str(&format!("\n--- Draft {} ---\n{}\n", i + 1, d.trim()));
     }
-    out.push_str("\nReply in exactly this form:\nPICK: <answer number>\nWHY: <one sentence>");
+    out.push_str("\nSay what they differ in, one line for each point: what each of them says about it, and what could be run, read or looked up that shows which is so. Leave out what they share, and do not say which is best or how many say a thing. When they differ in nothing that matters, say that in one line.");
     out
 }
 
-/// The answer number a pick names (0-based), if valid.
-pub fn parse_pick(reply: &str, n: usize) -> Option<usize> {
-    for line in reply.lines() {
-        let up = line.trim().trim_start_matches(['*', '#', ' ']).to_ascii_uppercase();
-        if let Some(rest) = up.strip_prefix("PICK") {
-            let digits: String = rest.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(k) = digits.parse::<usize>() {
-                if (1..=n).contains(&k) {
-                    return Some(k - 1);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Refine a population: from `initial` drafts (or `plan.n` blind drafts
-/// when empty), `plan.steps` aggregation steps. Every call uses `model`.
+/// Refine a population: from `initial` drafts, `plan.steps` aggregation
+/// steps. Every call uses `model`.
 pub async fn refine(ctx: &ToolContext, task: &str, initial: Vec<String>, plan: PopulationPlan, model: &str, rng: &mut Rng) -> Vec<String> {
     let models = vec![model.to_string()];
     let mut population = initial;
-    if population.is_empty() {
-        let prompts = (1..=plan.n).map(|i| draft_prompt(task, i, plan.n)).collect();
-        population = super::dispatch::run_blind(ctx, "Draft", prompts, 8, &models).await;
-    }
     population.retain(|d| !d.trim().is_empty());
     for _ in 0..plan.steps {
         if population.len() < 2 {
@@ -112,24 +88,9 @@ pub async fn refine(ctx: &ToolContext, task: &str, initial: Vec<String>, plan: P
     population
 }
 
-/// The population's most consistent answer (index and text), picked by one
-/// fresh agent; the first when it names none.
-pub async fn pick_consistent(ctx: &ToolContext, task: &str, population: &[String], model: &str) -> Option<(usize, String)> {
-    match population.len() {
-        0 => None,
-        1 => Some((0, population[0].clone())),
-        n => {
-            let reply = super::dispatch::run_blind(ctx, "Consistency pick", vec![pick_prompt(task, population)], 2, &[model.to_string()]).await;
-            let k = reply.first().and_then(|r| parse_pick(r, n)).unwrap_or(0);
-            Some((k, population[k].clone()))
-        }
-    }
-}
-
-/// `Board action=aggregate`: a question no command can settle, answered
-/// by a small population of independent drafts recombined, with the
-/// answer most consistent with the others returned. Saved beside the
-/// handoffs.
+/// `Board action=aggregate`: a question no command can settle, answered by
+/// a few independent drafts. The caller gets them all, and what they differ
+/// in. Saved beside the handoffs.
 pub async fn board_aggregate(ctx: &ToolContext, org: &super::OrgState, input: &serde_json::Value) -> anyhow::Result<String> {
     super::dispatch::planner_task(ctx)?;
     let question = input.get("question").or_else(|| input.get("text")).and_then(serde_json::Value::as_str).map(str::trim).unwrap_or("").to_string();
@@ -137,24 +98,39 @@ pub async fn board_aggregate(ctx: &ToolContext, org: &super::OrgState, input: &s
         anyhow::bail!("aggregate needs 'question': what the drafts should answer");
     }
     let n = input.get("n").and_then(serde_json::Value::as_u64).map(|n| n as usize).unwrap_or(3).clamp(2, 5);
-    let plan = PopulationPlan { n, k: 2, steps: 1 };
-    let model = super::dispatch::models_for(ctx, super::track::role::AGGREGATOR, 1, &[]).remove(0);
-    let mut rng = Rng::from_text(&format!("{}{question}", org.id));
+    let models = super::dispatch::models_for(ctx, super::track::role::AGGREGATOR, n, &[]);
     let goal = ctx.state.mission.lock().unwrap().as_ref().map(|m| m.goal.clone()).unwrap_or_default();
     let task = format!("Mission goal (context): {goal}\nQuestion: {question}");
-    let population = refine(ctx, &task, Vec::new(), plan, &model, &mut rng).await;
-    let Some((k, answer)) = pick_consistent(ctx, &task, &population, &model).await else {
+    let prompts = (1..=n).map(|i| draft_prompt(&task, i, n)).collect();
+    let replies = super::dispatch::run_blind(ctx, "Draft", prompts, 8, &models).await;
+    let several = models.iter().any(|m| *m != models[0]);
+    let mut drafts: Vec<String> = Vec::new();
+    let mut by: Vec<String> = Vec::new();
+    for (i, reply) in replies.iter().enumerate() {
+        let reply = reply.trim().to_string();
+        if reply.is_empty() || drafts.contains(&reply) {
+            continue;
+        }
+        drafts.push(reply);
+        by.push(if several { format!(" (from {})", super::dispatch::resolved_model(ctx, &models[i % models.len()])) } else { String::new() });
+    }
+    if drafts.is_empty() {
         anyhow::bail!("no draft came back");
+    }
+    let differ = if drafts.len() < 2 {
+        "Nothing: they are the same.".to_string()
+    } else {
+        super::dispatch::run_blind(ctx, "Differences between drafts", vec![difference_prompt(&task, &drafts)], 4, &models[..1]).await.pop().unwrap_or_default()
     };
+    let mut out = format!("What they differ in:\n{}\n", differ.trim());
+    for (i, (draft, by)) in drafts.iter().zip(&by).enumerate() {
+        out.push_str(&format!("\n## Draft {}{by}\n{draft}\n", i + 1));
+    }
     let hdir = super::handoff_dir(&org.path());
     let _ = std::fs::create_dir_all(&hdir);
     let path = hdir.join(format!("A{}.md", chrono::Utc::now().format("%Y%m%dT%H%M%S")));
-    let mut file = format!("# Aggregate · {question}\n\n{n} drafts, one aggregation step, the most consistent answer picked ({}).\n\n## Answer\n{answer}\n", k + 1);
-    for (i, d) in population.iter().enumerate() {
-        file.push_str(&format!("\n## Recombined {}\n{d}\n", i + 1));
-    }
-    let _ = std::fs::write(&path, file);
-    Ok(format!("Aggregated from {n} independent drafts (one recombination step; same model throughout). Answer:\n{}\nAll versions: {}", answer.trim(), meccha_sys::path::shown(&path)))
+    let _ = std::fs::write(&path, format!("# Drafts · {question}\n\n{out}"));
+    Ok(format!("Drafts written without sight of each other. That they agree on something does not show it; the answer is yours.\n{out}\nSaved in {}", meccha_sys::path::shown(&path)))
 }
 
 #[cfg(test)]
@@ -173,9 +149,5 @@ mod tests {
         assert!(s.windows(2).all(|w| w[0] != w[1]), "{s:?}");
         let p = aggregation_prompt("Why is the build slow?", &["the linker", "debug info"]);
         assert!(p.contains("the linker") && p.contains("debug info") && p.contains("ONE improved answer"));
-        assert_eq!(parse_pick("PICK: 2\nWHY: most agree", 3), Some(1));
-        assert_eq!(parse_pick("**PICK:** answer 3", 3), Some(2));
-        assert_eq!(parse_pick("PICK: 9", 3), None);
-        assert_eq!(parse_pick("none", 3), None);
     }
 }

@@ -325,16 +325,11 @@ async fn advice(ctx: &ToolContext, q: &PendingQuestion) -> Option<String> {
         record = weighed => record,
     };
     let mut out = match record.pick.as_str() {
-        "" => format!("The advice settles nothing: {}.", record.advice),
+        "" => format!("Nothing that was run decides it: {}.", record.advice),
         pick => format!("The advice is \"{pick}\": {}.", record.advice),
     };
-    // One reason for each choice they made.
-    let mut said: Vec<&str> = Vec::new();
-    for v in record.votes.iter().filter(|v| !v.choice.is_empty() && !v.why.is_empty()) {
-        if !said.contains(&v.choice.as_str()) {
-            said.push(&v.choice);
-            out.push_str(&format!(" For \"{}\": {}.", v.choice, v.why.trim_end_matches('.')));
-        }
+    for row in crate::mission::decide::by_answer(&record.votes) {
+        out.push_str(&format!(" {}.", row.trim_end_matches('.')));
     }
     if !q.default.is_empty() {
         out.push_str(&format!(" You lean to \"{}\".", q.default));

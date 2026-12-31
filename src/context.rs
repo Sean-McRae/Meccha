@@ -379,6 +379,12 @@ pub struct AgentDef {
 }
 
 impl AgentDef {
+    /// Built in to judge what others made: it finds out for itself, and is
+    /// told what the person wants, never what was concluded before it.
+    pub fn judges(&self) -> bool {
+        self.builtin && matches!(self.name.as_str(), "critic" | "code-reviewer" | "ux-reviewer")
+    }
+
     /// What it may use at all, and what it has at hand from the start (the
     /// rest waits behind ToolSearch). A person's own definition says what
     /// it may use; the list of a built-in one only says what it needs first.
@@ -408,6 +414,9 @@ pub struct LoadOptions {
 pub struct LoadedContext {
     pub settings: Settings,
     pub memory: String,
+    /// Of `memory`, the instruction files and what the person said, nothing
+    /// anybody concluded: for a helper that judges ([`AgentDef::judges`]).
+    pub theirs: String,
     pub memory_files: Vec<String>,
     pub skills: BTreeMap<String, Skill>,
     pub commands: BTreeMap<String, CommandDef>,
@@ -1707,8 +1716,12 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
     // Load order is global, project, local; the view says project wins.
     let memory_limits = settings.memory.limits();
     let view_now = chrono::Utc::now();
-    let push_view = |root: PathBuf, scope: crate::memory::Scope, memory_files: &mut Vec<String>, memory_sections: &mut Vec<String>| {
+    // Sections with things that agents concluded, and what of each the
+    // person said themselves.
+    let mut concluded: BTreeMap<usize, Option<String>> = BTreeMap::new();
+    let push_view = |root: PathBuf, scope: crate::memory::Scope, memory_files: &mut Vec<String>, memory_sections: &mut Vec<String>, concluded: &mut BTreeMap<usize, Option<String>>| {
         if let Some(view) = crate::memory::view::render(&root, scope, &memory_limits, view_now) {
+            concluded.insert(memory_sections.len(), crate::memory::view::theirs(&root, scope, &memory_limits));
             let index = root.join("INDEX.md");
             memory_files.push(if index.is_file() { index } else { root }.display().to_string());
             memory_sections.push(view);
@@ -1728,10 +1741,11 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
                     push_memory(path, &mut memory_files, &mut memory_sections);
                 }
             }
-            push_view(crate::memory::global_root(&cfg_dir), crate::memory::Scope::Global, &mut memory_files, &mut memory_sections);
+            push_view(crate::memory::global_root(&cfg_dir), crate::memory::Scope::Global, &mut memory_files, &mut memory_sections, &mut concluded);
             let fieldnotes = crate::fieldnotes::root(&cfg_dir);
             if let Some(map) = crate::fieldnotes::prompt_section(&fieldnotes) {
                 memory_files.push(fieldnotes.display().to_string());
+                concluded.insert(memory_sections.len(), None);
                 memory_sections.push(map);
             }
         }
@@ -1742,7 +1756,7 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
                 }
                 push_memory(dir.join(".meccha/MECCHA.md"), &mut memory_files, &mut memory_sections);
                 for root in crate::memory::own::stores(&dir) {
-                    push_view(root, crate::memory::Scope::Project, &mut memory_files, &mut memory_sections);
+                    push_view(root, crate::memory::Scope::Project, &mut memory_files, &mut memory_sections, &mut concluded);
                 }
                 for path in collect_markdown_files(&dir.join(".meccha/rules"), None, ".md") {
                     if !crate::memory::jit::is_path_scoped_file(&path) {
@@ -1761,20 +1775,26 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
                 push_memory(dir.join("MECCHA.local.md"), &mut memory_files, &mut memory_sections);
             }
             for (root, scope) in crate::memory::roots(&options.cwd).into_iter().filter(|(_, scope)| *scope == crate::memory::Scope::Local) {
-                push_view(root, scope, &mut memory_files, &mut memory_sections);
+                push_view(root, scope, &mut memory_files, &mut memory_sections, &mut concluded);
             }
         }
     }
-    let mut memory = memory_sections.join("\n\n");
-    if memory.len() > 160_000 {
-        memory.truncate(160_000);
-        memory.push_str("\n[... project memory truncated ...]");
-    }
+    let whole = |sections: Vec<&str>| {
+        let mut memory = sections.join("\n\n");
+        if memory.len() > 160_000 {
+            memory.truncate(160_000);
+            memory.push_str("\n[... project memory truncated ...]");
+        }
+        memory
+    };
+    let memory = whole(memory_sections.iter().map(String::as_str).collect());
+    let theirs = whole(memory_sections.iter().enumerate().filter_map(|(i, section)| concluded.get(&i).map_or(Some(section.as_str()), |said| said.as_deref())).collect());
 
     LoadedContext {
         plugins: brought,
         settings,
         memory,
+        theirs,
         memory_files,
         skills,
         commands,
@@ -2308,6 +2328,33 @@ mod tests {
         assert!(loaded.skills.values().all(|s| s.builtin), "no skill files load under --bare");
         assert!(loaded.skills.contains_key("research"));
         assert!(loaded.commands.is_empty());
+    }
+
+    #[test]
+    fn who_judges_gets_the_instructions_and_the_persons_word_but_no_conclusion() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".meccha/memory")).unwrap();
+        fs::write(root.join("MECCHA.md"), "Every date is written 31 Dec 2026.\n").unwrap();
+        fs::write(root.join(".meccha/memory/INDEX.md"), "- auth: the token rotation is right\n").unwrap();
+        crate::evolve::record_lesson(root, "Ask before a file is deleted").unwrap();
+        let loaded = load_context(&LoadOptions {
+            cwd: root.to_path_buf(),
+            add_dirs: vec![],
+            sources: SettingSources { user: false, project: true, local: false },
+            settings_override: None,
+            agents_json: None,
+            plugin_dirs: vec![],
+            mcp_configs: vec![],
+            bare: false,
+            trust: Some(true),
+        });
+        for theirs in ["Every date is written", "Ask before a file is deleted"] {
+            assert!(loaded.memory.contains(theirs) && loaded.theirs.contains(theirs), "{theirs}: {}", loaded.theirs);
+        }
+        assert!(loaded.memory.contains("token rotation") && !loaded.theirs.contains("token rotation"), "{}", loaded.theirs);
+        let judges: Vec<String> = builtin_agents().into_iter().filter(|a| a.judges()).map(|a| a.name).collect();
+        assert_eq!(judges, ["code-reviewer", "ux-reviewer", "critic"]);
     }
 
     #[test]

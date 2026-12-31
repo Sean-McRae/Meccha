@@ -261,8 +261,13 @@ pub fn attachments(ctx: &ToolContext, name: &str, input: &Value, outcome: &ToolO
         let paths = touched_paths(&ctx.cwd, name, input);
         if !paths.is_empty() {
             parts.extend(instructions(ctx, &paths));
-            parts.extend(note_pointers(ctx, name, &paths));
+            if !ctx.judges_alone() {
+                parts.extend(note_pointers(ctx, name, &paths));
+            }
         }
+    }
+    if ctx.judges_alone() {
+        return (!parts.is_empty()).then(|| format!("\n\n{}", parts.join("\n\n")));
     }
     parts.extend(super::recall::error_recall(ctx, name, input, outcome));
     // Keeping books and searching turn to nothing.

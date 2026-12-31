@@ -125,7 +125,7 @@ pub fn here(ctx: &ToolContext) -> PathBuf {
 /// The brain `ctx`'s agent may see, as it sees it: none for one that is to
 /// judge blind.
 pub fn seen(ctx: &ToolContext) -> Option<Arc<Brain>> {
-    if ctx.depth > 0 && ctx.state.org.is_blind(&ctx.session_id) {
+    if ctx.judges_alone() {
         return None;
     }
     ctx.state.brain.brain().map(|brain| super::seen_from(brain, &here(ctx)))
