@@ -455,12 +455,35 @@ pub fn block(brain: &Brain, aside: &HashSet<String>, skip: &dyn Fn(&Entry) -> bo
     part("In the brain, holds", &|i| matches!(state(i), "holds" | ""));
     part("In the brain, refuted", &|i| state(i) == "refuted");
     part("In the brain, laid aside", &|i| state(i) == "dormant");
+    out.push_str(&by_hand(brain));
     if !hidden.is_empty() {
         let texts: Vec<&str> = hidden.iter().map(|i| brain.entries[*i].text.as_str()).collect();
         let about = crate::in_view::topics(&texts);
         out.push_str(&format!("In the brain, not shown here: {} more entries{}. MemorySearch(query=\"a word of it\") finds them\n", texts.len(), if about.is_empty() { String::new() } else { format!(", on {about}") }));
     }
     out
+}
+
+/// What the person did to it by hand of late, so that whoever works with it
+/// hears of it. Newest first.
+fn by_hand(brain: &Brain) -> String {
+    let stands = |e: &Entry| if e.gone { "struck".to_string() } else if e.state.is_empty() { "there".to_string() } else { e.state.clone() };
+    let did = |mark: &Mark| match mark {
+        Mark::Entry(i, None) => format!("put down {}", brain.entries[*i].id),
+        Mark::Entry(i, Some(old)) => {
+            let now = &brain.entries[*i];
+            match (stands(old), stands(now)) {
+                (before, after) if before != after => format!("{}: {before} → {after}", now.id),
+                _ => format!("said {} anew", now.id),
+            }
+        }
+        Mark::Link(i) => {
+            let l = &brain.links[*i];
+            format!("{} {} {} {}", if l.gone { "unlinked" } else { "linked" }, l.from, l.how, l.to)
+        }
+    };
+    let all: Vec<String> = brain.history.iter().rev().filter(|(_, by, _)| by == "you").take(8).map(|(at, _, mark)| format!("{} {}", at.get(..16).unwrap_or(at).replace('T', " "), did(mark))).collect();
+    if all.is_empty() { String::new() } else { format!("Changed by the person by hand, which counts before your own view: {}\n", all.join("; ")) }
 }
 
 /// Entries whose words are close to those of `i` and that are not linked with

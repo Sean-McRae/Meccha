@@ -4366,6 +4366,9 @@ impl Agent {
             }
             self.state.security.note_user(request);
             self.open_rules();
+            for (old, new) in self.state.memory.take_later() {
+                crate::memory::edit::in_prompt(&mut self.system_prompt, old.as_ref(), new.as_ref());
+            }
             self.state.rules.hear(&said);
         }
         let mut effective_prompt = request.to_string();

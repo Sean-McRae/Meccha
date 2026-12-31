@@ -166,6 +166,8 @@ fn now() -> Option<Value> {
         "tasks": tasks,
         "agents": agents,
         "mission": mission,
+        // Which brain this chat works with; `rev` grows with every change.
+        "brain": state.brain.brain().map(|b| json!({"id": b.about.id, "name": b.about.name, "rev": b.rows})),
         "needs": needs(),
         "title": seen.title,
         "trust": seen.trust,

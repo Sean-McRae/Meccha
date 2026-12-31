@@ -67,6 +67,9 @@ pub struct QuestionEvent {
     pub by: String,
     #[serde(default, skip_serializing_if = "is_trusted")]
     pub trust: Trust,
+    /// Taken back: it is a question no more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retracted: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -80,6 +83,7 @@ pub struct Question {
     pub updated: String,
     /// `(time, state)` for every change, oldest first.
     pub history: Vec<(String, String)>,
+    retracted: bool,
 }
 
 impl Question {
@@ -90,6 +94,10 @@ impl Question {
 }
 
 pub fn questions(root: &Path) -> Vec<Question> {
+    every_question(root).into_iter().filter(|q| !q.retracted).collect()
+}
+
+fn every_question(root: &Path) -> Vec<Question> {
     let mut folded: BTreeMap<String, Question> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
     for event in read_jsonl::<QuestionEvent>(&root.join(QUESTIONS)) {
@@ -112,6 +120,7 @@ pub fn questions(root: &Path) -> Vec<Question> {
         if event.trust == Trust::Untrusted {
             entry.trust = Trust::Untrusted;
         }
+        entry.retracted = event.retracted;
         entry.updated = event.ts.clone();
         entry.history.push((event.ts, event.state));
     }
@@ -144,7 +153,7 @@ pub fn question(root: &Path, id: Option<&str>, text: &str, state: Option<&str>, 
             if let Some(same) = existing.iter().find(|q| normalize(&q.text) == normalize(text)) {
                 bail!("this question is already recorded as {} [{}]; pass id={} to update it", same.id, same.state, same.id);
             }
-            (format!("q{}", existing.len() + 1), state.unwrap_or_else(|| "open".to_string()))
+            (format!("q{}", every_question(root).len() + 1), state.unwrap_or_else(|| "open".to_string()))
         }
     };
     if matches!(state.as_str(), "supported" | "refuted") && evidence.is_empty() {
@@ -159,12 +168,38 @@ pub fn question(root: &Path, id: Option<&str>, text: &str, state: Option<&str>, 
         note: note.trim().to_string(),
         by: by.to_string(),
         trust,
+        retracted: false,
     };
     append_json(&root.join(QUESTIONS), &event)?;
     questions(root).into_iter().find(|q| q.id == id).ok_or_else(|| anyhow!("question vanished after writing"))
 }
 
+/// Take a question back: it leaves the list, its lines stay.
+pub fn drop_question(root: &Path, id: &str, by: &str) -> Result<()> {
+    if !questions(root).iter().any(|q| q.id == id) {
+        bail!("no question with id '{id}'");
+    }
+    append_json(&root.join(QUESTIONS), &QuestionEvent { id: id.to_string(), ts: now(), text: String::new(), state: "dormant".into(), evidence: Vec::new(), note: String::new(), by: by.to_string(), trust: Trust::Trusted, retracted: true })
+}
+
 // ---------------------------------------------------------------- dead ends
+
+/// Take a dead end back, saying why. False when there is none.
+pub fn drop_dead_end(root: &Path, id: &str, why: &str) -> Result<bool> {
+    let Some(d) = dead_ends(root).into_iter().find(|d| d.id == id) else { return Ok(false) };
+    append_json(&root.join(DEAD_ENDS), &DeadEnd { retracted: why.to_string(), ts: now(), ..d })?;
+    Ok(true)
+}
+
+/// Mark a decision record as taken back. False when there is none.
+pub fn retract_decision(root: &Path, number: u32, why: &str) -> Result<bool> {
+    let Some(d) = decisions(root).into_iter().find(|d| d.number == number) else { return Ok(false) };
+    let path = root.join(&d.rel);
+    let body = std::fs::read_to_string(&path)?;
+    let updated: Vec<String> = body.lines().map(|l| if l.trim().starts_with("- Status:") { format!("- Status: retracted ({why})") } else { l.to_string() }).collect();
+    std::fs::write(&path, updated.join("\n") + "\n")?;
+    Ok(true)
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct DeadEnd {
@@ -863,18 +898,13 @@ pub fn unmerge(root: &Path, inputs: &[String], outputs: &[Value], by: &str) -> R
             }
             "dead_end" => {
                 let id = str_of(output, "id");
-                if let Some(d) = dead_ends(root).into_iter().find(|d| d.id == id) {
-                    append_json(&root.join(DEAD_ENDS), &DeadEnd { retracted: note.clone(), ts: now(), ..d })?;
+                if drop_dead_end(root, &id, &note)? {
                     lines.push(format!("dead end {id} withdrawn"));
                 }
             }
             "decision" => {
                 let number = output.get("number").and_then(Value::as_u64).unwrap_or(0) as u32;
-                if let Some(d) = decisions(root).into_iter().find(|d| d.number == number) {
-                    let path = root.join(&d.rel);
-                    let body = std::fs::read_to_string(&path)?;
-                    let updated: Vec<String> = body.lines().map(|l| if l.trim().starts_with("- Status:") { format!("- Status: retracted ({note})") } else { l.to_string() }).collect();
-                    std::fs::write(&path, updated.join("\n") + "\n")?;
+                if retract_decision(root, number, &note)? {
                     lines.push(format!("decision {number:04} retracted"));
                 }
             }

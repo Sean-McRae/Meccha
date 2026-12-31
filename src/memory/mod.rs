@@ -29,7 +29,10 @@
 pub mod codemap;
 pub mod consolidate;
 pub mod credit;
+pub mod edit;
 pub mod entries;
+pub mod graph;
+pub mod reach;
 pub mod episodes;
 pub mod history;
 pub mod jit;
@@ -495,9 +498,20 @@ struct SessionInner {
     /// Whether the history this process started from is known to hold no
     /// third-party content (`None` until the first turn).
     clean_start: Option<bool>,
+    /// Lessons that changed while a turn ran: before and after.
+    later: Vec<(Option<crate::evolve::Lesson>, Option<crate::evolve::Lesson>)>,
 }
 
 impl SessionMemory {
+    /// The open chat's prompt takes this over before its next turn.
+    pub fn later(&self, old: Option<crate::evolve::Lesson>, new: Option<crate::evolve::Lesson>) {
+        self.inner.lock().unwrap().later.push((old, new));
+    }
+
+    pub fn take_later(&self) -> Vec<(Option<crate::evolve::Lesson>, Option<crate::evolve::Lesson>)> {
+        std::mem::take(&mut self.inner.lock().unwrap().later)
+    }
+
     pub fn taint(&self) {
         self.inner.lock().unwrap().tainted = true;
     }

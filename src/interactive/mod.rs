@@ -33,6 +33,7 @@ pub(crate) fn write_out(text: &str) {
 mod commands;
 mod config_page;
 mod look_ui;
+mod memory_entries;
 mod memory_page;
 mod status;
 mod provider_setup;
@@ -1110,11 +1111,8 @@ fn remember(agent: &mut Agent, lesson: &str, echo: bool, color: bool) {
         out_result("Type a lesson after #, e.g. # run tests with cargo nextest", false, color);
         return;
     }
-    match evolve::record_lesson_in(&agent.runtime.cwd, lesson, &agent.session_id, &agent.state.memory) {
-        Ok(_) => {
-            agent
-                .system_prompt
-                .push_str(&format!("\n- Learned lesson: {lesson}\n"));
+    match memory_entries::remember(agent, lesson, None) {
+        Ok(()) => {
             if live::on() {
                 return page::status(theme::glyph::CHECK, "Remembered", "kept for this folder · /memory shows it");
             }

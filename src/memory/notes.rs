@@ -132,6 +132,12 @@ pub fn stamp(new_text: &str, old_text: Option<&str>, base: &Path, trust: Trust, 
             out.push_str(&format!("{key}: {value}\n"));
         }
     }
+    // What the person linked it with goes on, whoever writes it anew.
+    if field(&new_fields, "links").is_none() {
+        if let Some(links) = field(&old_fields, "links") {
+            out.push_str(&format!("links: {links}\n"));
+        }
+    }
     out.push_str(&format!("updated: {}\n", now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)));
     out.push_str(&format!("sources: {}\n", format_list(&sources)));
     out.push_str(&format!("derived_from: {}\n", format_list(&derived)));

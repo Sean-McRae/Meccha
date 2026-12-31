@@ -576,6 +576,9 @@ impl Reader<'_> {
         }
         let title = text.lines().find_map(|l| l.strip_prefix("# ")).map(|t| t.split_once(". ").map_or(t, |(_, t)| t).trim().to_string()).unwrap_or_else(|| found.rel.clone());
         let status = line("Status");
+        if status.starts_with("retracted") {
+            return;
+        }
         let mut refs = Vec::new();
         let old = line("Supersedes");
         if !old.is_empty() {
@@ -591,7 +594,7 @@ impl Reader<'_> {
             file: found.path.clone(),
             trust: if line("Trust") == "untrusted" { "outside" } else { "own" },
             created: if day.is_empty() { String::new() } else { format!("{day}T00:00:00Z") },
-            doubtful: if status.starts_with("superseded") { "a later decision took its place".into() } else if status.starts_with("retracted") { "it was taken back".into() } else { String::new() },
+            doubtful: if status.starts_with("superseded") { "a later decision took its place".into() } else { String::new() },
             refs,
             ..Entry::default()
         });
