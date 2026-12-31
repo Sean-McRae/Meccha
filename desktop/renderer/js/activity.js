@@ -581,7 +581,7 @@ const WAITS = { pause: 'Waiting until you pause', window: 'Waiting: you are in t
 
 /** What the line above the message box says of Meccha's work beside the person. */
 export function controlWords({ app = '', wait = '', ask = null } = {}) {
-  if (ask) return 'Needs your mouse for a moment';
+  if (ask) return 'May Meccha use your mouse for a moment?';
   return WAITS[wait] || `Working in ${app || 'another window'}`;
 }
 

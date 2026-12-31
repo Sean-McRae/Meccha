@@ -17,7 +17,7 @@ import { toast } from '../ui/toast.js';
 import { voice } from '../voice.js';
 import { isMouseAsk } from '../activity.js';
 import { askBody, warningsEl } from './ask-body.js';
-import { LONE_MS, SEEN_MS, answersOf, askWords, canClose, choicesOf, inputOption, isAnswered, isRisky, loneLetter, openAsks, pick, revealHidden, takesWords } from './ask-rules.js';
+import { LONE_MS, SEEN_MS, answersOf, askWords, canClose, choicesOf, inputOption, isAnswered, isRisky, loneLetter, openAsks, optionsOf, pick, revealHidden, takesWords } from './ask-rules.js';
 
 const given = new Map(); // ask id → what is filled in so far: { note, noteOpen, at, picked }
 const fill = (ask) => {
@@ -141,7 +141,7 @@ export function createAsks({ input, type }) {
     const next = h('button.btn.primary', { type: 'button', onclick: go }, last ? 'Send' : 'Next');
     const own = h('input.field.ask-own', { type: q.secret ? 'password' : 'text', dir: 'auto', autocomplete: 'off', placeholder: (q.options || []).length ? 'Something else' : 'Your answer', 'aria-label': (q.options || []).length ? 'Something else, in your own words' : 'Your answer' });
     own.value = now().other;
-    const rows = (q.options || []).map((o, i) =>
+    const rows = optionsOf(ask, q).map((o, i) =>
       h(
         'button.ask-option',
         { type: 'button', role: q.multi ? 'checkbox' : 'radio', dataset: { label: o.label }, onclick: () => take(o.label) },

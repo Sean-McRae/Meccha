@@ -258,7 +258,7 @@ test('the computer is in use only while the running reply uses it', async () => 
   assert.equal(controlWords(inExcel), 'Waiting: you are in this window');
   assert.equal(controlWords({ app: 'Excel', wait: '' }), 'Working in Excel');
   assert.equal(controlWords({ app: 'Excel', wait: 'pause' }), 'Waiting until you pause');
-  assert.equal(controlWords({ app: 'Excel', ask: { about: 'mouse' } }), 'Needs your mouse for a moment');
+  assert.equal(controlWords({ app: 'Excel', ask: { about: 'mouse' } }), 'May Meccha use your mouse for a moment?');
   assert.equal(controlOf(chat([click], true)), null);
   assert.equal(controlOf(chat([click, other('2'), other('3'), other('4')])), null);
   assert.equal(controlOf(chat([{ ...click, name: 'Browser', views: [{ ...view, source: 'browser' }] }])), null);

@@ -27,7 +27,7 @@ function readRequest(body) {
       }
     }
   }
-  return { ask, results, model: body.model, tools: (body.tools || []).length, all: JSON.stringify(messages), whole: JSON.stringify(body) };
+  return { ask, results, model: body.model, system: [body.system].flat().map((s) => (s && s.text) || s || '').join(' ').slice(0, 90), tools: (body.tools || []).length, all: JSON.stringify(messages), whole: JSON.stringify(body) };
 }
 
 // What the CLI asks a model on the side before a reply, without tools

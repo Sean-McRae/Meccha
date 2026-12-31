@@ -323,7 +323,7 @@ module.exports = [
     await line('Waiting until you pause', 'It should say that it waits for a pause');
     await says({ wait: '' });
     await give(s, { asks: [ask({ id: 'm1', about: 'mouse', tool: 'Computer', title: 'Use your mouse', app: 'Calendar', reason: 'To drag the booking to Monday' })] });
-    await line('Needs your mouse for a moment', 'It should ask for the mouse in the line');
+    await line('May Meccha use your mouse for a moment?', 'It should ask for the mouse in the line');
     await must(s, 'document.querySelector(".ask").classList.contains("hidden") && !document.querySelector(".control-allow").classList.contains("hidden")', 'The line asks, and nothing else');
     await s.shot('mouse');
     await give(s, { asks: [] });

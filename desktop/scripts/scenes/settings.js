@@ -113,7 +113,7 @@ module.exports = [
     await shot('markets');
   } }),
   settings('plugins-asks', 'capabilities', {
-    commands: { '/plugins add': { markdown: '✓ **Installed map-maker** · 1 skill, 1 tool server', ask: { kind: 'question', title: 'map-maker starts programs on this computer by itself', text: 'node C:\\Users\\Robin\\map-maker\\server.js', questions: [{ header: 'Plugin', question: 'Install it?', other: false, options: [{ label: 'Install', description: 'It may start these.' }, { label: 'Leave it', description: 'Nothing is installed.' }] }] } } },
+    commands: { '/plugins add': { markdown: '✓ **Installed map-maker** · 1 skill, 1 tool server', ask: { kind: 'question', title: 'map-maker starts programs on this computer by itself', text: 'node C:\\Users\\Robin\\map-maker\\server.js', questions: [{ header: 'Plugin', question: 'Install it?', other: false, options: [{ label: 'Install', description: 'It may start these.' }, { label: 'Leave it', description: 'Nothing is installed.', closes: true }] }] } } },
     async act({ js, wait, shot }) {
       await js(press('Plugins'));
       await wait(300);
@@ -132,7 +132,7 @@ module.exports = [
   settings('hooks', 'capabilities', { async act({ js, wait, shot }) { await js(press('Hooks')); await wait(350); await shot(); } }),
   settings('security-restricted', 'security', {
     trust: 'restricted',
-    commands: { '/security trust': { markdown: '✓ **Trusted this folder** · its own setup loads from the next session', ask: { kind: 'question', title: 'Trust this folder?', text: 'It brings its own setup, which can act without asking you:\n\nruns npm test at the end of every turn\nstarts the tool server issues', questions: [{ header: '', question: '', other: false, options: [{ label: 'Open without it', description: 'Nothing above takes effect' }, { label: 'Trust it', description: 'Asks again when these files change' }] }] } } },
+    commands: { '/security trust': { markdown: '✓ **Trusted this folder** · its own setup loads from the next session', ask: { kind: 'question', title: 'Trust this folder?', text: 'It brings its own setup, which can act without asking you:\n\nruns npm test at the end of every turn\nstarts the tool server issues', questions: [{ header: '', question: '', other: false, options: [{ label: 'Open without it', description: 'Nothing above takes effect', closes: true }, { label: 'Trust it', description: 'Asks again when these files change' }] }] } } },
     async act({ js, wait, shot }) {
       await shot();
       await js(press('See what it brings'));

@@ -19,8 +19,8 @@ export function createControlLine() {
     const res = await answer(currentChat().id, ask.id, { choice });
     if (res && res.error) toast(res.error, { tone: 'error' });
   };
-  const allow = h('button.btn.sm.control-allow', { type: 'button', onclick: () => say('allow') }, 'Allow');
-  const later = h('button.btn.quiet.sm', { type: 'button', onclick: () => say('deny') }, 'Not now');
+  const allow = h('button.btn.sm.control-allow', { type: 'button', onclick: () => say('allow') }, 'Yes');
+  const later = h('button.btn.quiet.sm', { type: 'button', onclick: () => say('deny') }, 'No');
   const watch = h('button.btn.quiet.sm', { type: 'button', onclick: () => runAction('panel.show', 'screen', { wide: true }) }, 'Watch');
   const el = h('div.control-line.hidden', { role: 'group', 'aria-label': 'What Meccha does on this computer' }, h('span.control-mark', icon('app-window', 16)), h('span.grow', { role: 'status' }, where, what), later, allow, watch);
 

@@ -306,7 +306,7 @@ export function installComposer() {
   // What the first sign makes of the line: a command, the shell, a lesson.
   const lineMark = h('span.line-mark');
   const lineText = h('span.line-text.truncate');
-  const lineUsage = h('span.line-usage.mono');
+  const lineUsage = h('span.line-usage');
   const here = h('button.btn.quiet.sm.hidden', { type: 'button', onclick: () => { runHere = true; submit(); } }, 'Run it here');
   const line = h('div.composer-line.hidden', lineMark, lineUsage, lineText, h('span.grow'), here, h('button.btn.quiet.sm', { type: 'button', onclick: () => { asWritten = true; redraw(); focusComposer(); } }, 'Send as a message'));
   const box = h('div.composer-box', line, editor.el, files.el, input, tools, listening.el);
