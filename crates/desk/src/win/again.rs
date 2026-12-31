@@ -82,9 +82,14 @@ impl Windows {
     /// Note how a window was just read, if that took long and Windows shows
     /// the same in it, one after the other. `first`: how it was before that.
     pub(super) fn note_tree(&mut self, w: HWND, tree: &Tree, first: Vec<(isize, Stand)>, took: Duration) {
+        // Only its beginning was wanted: what is known of all of it stays good,
+        // as everything Windows does not tell is asked anew anyway.
+        if tree.cut {
+            return;
+        }
         let id = w.0 as usize as u64;
         self.kept.remove(&id);
-        if took < SLOW || tree.cut {
+        if took < SLOW {
             return;
         }
         if let Some(k) = self.keep(w, &tree.nodes, &first.into_iter().collect()) {
