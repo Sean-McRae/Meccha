@@ -258,6 +258,15 @@ test('after the folder is trusted a session starts anew, when it has nothing to 
   assert.strictEqual((await until(() => closed('trust')[0])).why, 'idle');
 });
 
+test('a window is brought forward by the session that works in it', async () => {
+  assert.strictEqual((await ask('live:showWindow', { chat: 'nobody', window: 'w7' })).ok, false);
+  await ask('live:open', { chat: 'windows', cwd: dir });
+  assert.deepStrictEqual(await ask('live:showWindow', { chat: 'windows', window: 'w7' }), { ok: true });
+  assert.match((await ask('live:showWindow', { chat: 'windows', window: 'w8' })).error, /no longer there/);
+  assert.ok((await ask('live:showWindow', { chat: 'windows', window: '' })).error);
+  await ask('live:close', { chat: 'windows' });
+});
+
 test('changed settings begin the chats anew, but not the session that changed them', async () => {
   for (const chat of ['settings-1', 'open-1']) await ask('live:command', { chat, cwd: dir, id: `c-${chat}`, line: '/learn Short sentences' });
   await until(() => ['settings-1', 'open-1'].every((chat) => events(chat, 'output').some((e) => e.done)));

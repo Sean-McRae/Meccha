@@ -225,6 +225,7 @@ const live = {
     const data = { commands: COMMANDS, models: [{ id: 'sonata-large' }, { id: 'sonata-mini' }], state: (chats.get(chat) || {}).state, agent: { prompt: 'Find every place that reads a date.', entries: [{ kind: 'tool', name: 'Grep', text: 'parseDate', input: { pattern: 'parseDate' } }, { kind: 'tool_result', name: 'Grep', text: 'src/dates.ts:12' }], report: 'Two places read dates.' } }[what];
     return later(data ? { ok: true, data } : { ok: false, error: 'Nothing is running in this chat.' });
   },
+  liveShowWindow: answer('liveShowWindow', { ok: true }),
   liveStopTask: async ({ chat, id }) => {
     const c = chats.get(chat);
     if (!c) return { error: 'Nothing is running in this chat.' };
@@ -307,6 +308,14 @@ contextBridge.exposeInMainWorld('meccha', {
   showItem: answer('showItem', true),
   gitInfo: answer('gitInfo', { ok: true, repo: true, branch: 'fix/import-dates', changed: 3 }),
 
+  draftEdit: async ({ text }) => {
+    if (scene.saved) setTimeout(() => fire('draft:saved', { id: 'd1', text: scene.saved }), 400);
+    fire('mock:draft', text);
+    return { ok: true, id: 'd1' };
+  },
+  draftDone: answer('draftDone', { ok: true, text: null }),
+  onDraftSaved: on('draft:saved'),
+  terminalOpen: answer('terminalOpen', { ok: true }),
   storeLoad: async () => later(state),
   storeAside: answer('storeAside', ''),
   storeSave: answer('storeSave', true),

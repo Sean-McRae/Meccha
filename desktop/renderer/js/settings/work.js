@@ -1,17 +1,16 @@
 import { h, clear } from '../ui/dom.js';
 import { runAction } from '../actions.js';
 import { formOf } from '../command-forms.js';
-import { section, row, select, segmented } from './kit.js';
+import { section, row } from './kit.js';
 import { runLine, facts } from './session.js';
 import { place, trouble, words, fold } from './facts.js';
-import { configSections, configPlace } from './config.js';
+import { configSections, configPlace, configControl, sentence } from './config.js';
 
 // These have a page of their own here, or belong to a terminal.
-const ELSEWHERE = new Set(['provider', 'model', 'reasoning', 'permissions', 'trust-and-secrets', 'theme', 'motion', 'screen-reader', 'voice', 'window-title', 'memory']);
+const ELSEWHERE = new Set(['provider', 'model', 'reasoning', 'permissions', 'trust-and-secrets', 'theme', 'motion', 'screen-reader', 'voice', 'window-title', 'memory', 'sandbox']);
 const SECTIONS = { Input: 'Writing', Notices: 'Notices of the background service' };
 const FROM = { 'this folder': 'Set by this folder.', 'this session': 'Set for now only.' };
 
-const sentence = (text) => (text ? text[0].toUpperCase() + text.slice(1) : '');
 
 /** The settings of the program that this page shows, by section. */
 export const workSections = (settings) =>
@@ -27,24 +26,12 @@ export default {
     { id: 'agents-at-once', label: 'Helpers at once', words: 'parallel swarm agents how many' },
     { id: 'questions', label: 'Questions of a mission', words: 'wait deadline answer' },
     { id: 'advisers', label: 'Advisers', words: 'mission decide' },
-    { id: 'sandbox', label: 'Sandbox', words: 'commands folder network safe' },
     { id: 'prompt-polish', label: 'Prompt polish', words: 'clearer rewrite improve' },
     { id: 'keep-what-worked', label: 'Keep what worked', words: 'memory methods steps' },
     { id: 'recheck-notes', label: 'Recheck notes', words: 'memory verify idle' },
   ],
   build(ctx) {
     const LABELS = { 'agents-at-once': 'Helpers at once' };
-    function control(one, put) {
-      const options = one.options.map((o) => ({ value: o.label, label: sentence(o.label) }));
-      const known = options.some((o) => o.value === one.value);
-      const label = LABELS[one.name] || one.label;
-      const pick = (value) => put(one, value, () => choose.set(one.value));
-      const onOff = options.length === 2 && options.every((o) => ['on', 'off'].includes(o.value));
-      const choose = onOff && known
-        ? segmented({ label, options, value: one.value, onchange: pick })
-        : select({ label, options: known ? options : [{ value: one.value, label: sentence(one.value) }, ...options], value: one.value, onchange: (value) => (one.options.some((o) => o.label === value) ? pick(value) : null) });
-      return choose;
-    }
     const about = (one) => [sentence(one.about || '').replace(/([^.!?])$/, '$1.').replace(/\bagents?\b/g, (w) => (w === 'agent' ? 'helper' : 'helpers')).replace(/through this terminal/, 'through your system'), FROM[one.from] ? ` ${FROM[one.from]}` : ''].join('');
     const list = configPlace(ctx, (settings, put) =>
       workSections(settings).map(({ title, rows }) =>
@@ -52,7 +39,7 @@ export default {
           id: one.name,
           label: LABELS[one.name] || one.label,
           detail: about(one),
-          control: one.options.length ? control(one, put) : h('button.btn', { type: 'button', onclick: () => open(one) }, sentence(one.value) || 'Open'),
+          control: one.options.length ? configControl(one, put, LABELS[one.name] || one.label) : h('button.btn', { type: 'button', onclick: () => open(one) }, sentence(one.value) || 'Open'),
         })))), (one) => LABELS[one.name] || one.label);
     /** What another command settles has a form in this window. */
     function open(one) {

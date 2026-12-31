@@ -283,6 +283,19 @@ async function run(message) {
   const started = Date.now();
   say({ type: 'turn', id: message.id, ...(message.why ? { why: message.why } : {}) });
   say({ type: 'system', subtype: 'init', session_id: session, model: options.model, cwd: options.cwd, tools: Object.keys(TOOLS), mcp_servers: [], permissionMode: options.mode, meccha_version: '0.0.0-fake' });
+  if (/^PLAY: polish/.test(message.text)) {
+    // As with "ask me" in the settings: the clearer prompt is shown before anything goes to the model.
+    const clear = 'PLAY: polished words';
+    const answer = await ask({ kind: 'question', title: 'Polished prompt', text: clear, questions: [{ header: '', question: 'Send the polished prompt?', other: false, options: [{ label: 'Send polished' }, { label: 'Edit polished' }, { label: 'Send as typed' }] }] });
+    const choice = answer.answers ? answer.answers[0].labels[0] : '';
+    if (!choice || choice === 'Edit polished') {
+      say({ type: 'draft', text: choice ? clear : message.text });
+      turn = null;
+      say({ type: 'result', subtype: 'not_sent', is_error: false, duration_ms: 1, num_turns: 0, result: '', session_id: session, permission_denials: [] });
+      return state();
+    }
+    if (choice === 'Send polished') message.text = clear;
+  }
   if (message.text) {
     remember({ role: 'user', content: [{ type: 'text', text: words(message) }], said: words(message) });
     say({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: words(message) }] }, session_id: session, parent_tool_use_id: null });
@@ -499,6 +512,8 @@ function hear(line) {
       agent: () => agents.get(msg.agent_id),
     }[msg.what];
     say({ type: 'got', id: msg.id, what: msg.what, ...(value && value() ? { value: value() } : { error: `there is no ${msg.what} ${msg.agent_id || ''}`.trim() }) });
+  } else if (msg.type === 'show_window') {
+    say({ type: 'got', id: msg.id, what: 'show_window', ...(msg.window === 'w7' ? { value: true } : { error: 'This window is no longer there.' }) });
   } else if (msg.type === 'stop') {
     const task = tasks.get(msg.task_id);
     if (task) {

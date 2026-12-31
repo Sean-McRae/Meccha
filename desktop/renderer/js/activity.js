@@ -579,6 +579,12 @@ export function screenOf(chat) {
   return null;
 }
 
+/**
+ * What waits for the person, in all chats. Each session counts what waits
+ * anywhere (`live.needs`), its own questions too, so the counts are not added.
+ */
+export const needsCount = (chats) => Math.max(chats.reduce((n, c) => n + (c.asks || []).length, 0), ...chats.map((c) => Number((c.live || {}).needs) || 0));
+
 /** Meccha asks for the one mouse there is: an ask that the line above the message box holds. */
 export const isMouseAsk = (ask) => !!ask && ask.about === 'mouse';
 

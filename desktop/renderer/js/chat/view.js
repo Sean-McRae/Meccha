@@ -82,7 +82,7 @@ export function showWindowButton(view, chatId) {
   if (!view.window || !chatId || !window.meccha.liveShowWindow) return null;
   return h('button.btn.sm', { type: 'button', onclick: async () => {
     const res = await window.meccha.liveShowWindow({ chat: chatId, window: view.window }).catch(() => null);
-    if (!res || !res.ok) toast('This window is no longer there.', { tone: 'error' });
+    if (!res || !res.ok) toast((res && res.error) || 'This window is no longer there.', { tone: 'error' });
   } }, 'Show window');
 }
 

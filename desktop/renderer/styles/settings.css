@@ -66,6 +66,22 @@ dialog.settings {
   overflow-y: auto;
 }
 
+.nav-group {
+  display: grid;
+  gap: 2px;
+}
+
+.nav-group + .nav-group {
+  margin-top: var(--s3);
+}
+
+.nav-group h3 {
+  padding: 0 10px 3px;
+  color: var(--text-3);
+  font-size: var(--fs-micro);
+  font-weight: 500;
+}
+
 .nav-item {
   display: flex;
   align-items: center;

@@ -87,6 +87,27 @@ export function commandAt(value, caret) {
   return { start: 0, end: caret + rest.length, query: hit[1] };
 }
 
+// They draw over the whole terminal, or wait for whoever sits at it.
+const FILLS = new Set('vi vim nvim nano pico emacs micro hx helix kak joe top htop btop atop nmon mc ranger nnn lf vifm tmux screen lazygit lazydocker tig gitui k9s fzf watch dialog whiptail alsamixer cfdisk ncdu telnet ftp sftp mutt neomutt irssi weechat lynx w3m visidata'.split(' '));
+// Without anything behind them they wait for lines of the person.
+const TALKS = new Set('python python3 node irb ghci lua julia sqlite3 psql mysql redis-cli mongosh bash sh zsh fish pwsh powershell cmd'.split(' '));
+
+/** Whether a command line starts a program that needs a terminal of its own. */
+export function needsTerminal(line) {
+  return String(line || '').split(/&&|\|\|?|;|\n/).some((part) => {
+    const words = part.trim().split(/\s+/).filter((w, i, all) => !(/^\w+=/.test(w) && all.slice(0, i).every((b) => /^\w+=/.test(b))));
+    if (words[0] === 'sudo') words.shift();
+    const name = (words[0] || '').replace(/^.*[\\/]/, '').replace(/\.exe$/i, '').toLowerCase();
+    const rest = words.slice(1);
+    if (FILLS.has(name)) return !rest.some((w) => /^(-b|--?(batch|version|help))$/.test(w));
+    if (name === 'ssh') return rest.length > 0 && rest.every((w, i) => /^-/.test(w) || i === rest.length - 1 || /^-[bcDEeFIiJLlmOopQRSWw]$/.test(rest[i - 1] || ''));
+    return TALKS.has(name) && !rest.length && !/[|<]/.test(line);
+  });
+}
+
+/** What programs say that were started without one. */
+export const missedTerminal = (output) => /\b(not a (tty|terminal)|input device is not a tty|not from a terminal|inappropriate ioctl for device|open terminal failed|terminal is dumb|error opening terminal|no tty present|a terminal is required)\b/i.test(String(output || ''));
+
 /**
  * What a message is: { kind: 'message' | 'command' | 'shell' | 'lesson', name?, args?, known? }.
  * `known`: false when the session lists no command of that name; null when the
@@ -94,7 +115,10 @@ export function commandAt(value, caret) {
  */
 export function lineKind(text, list = null) {
   const line = String(text || '').trim();
-  if (/^![^!\s=]/.test(line) || /^! \S/.test(line)) return { kind: 'shell', args: line.slice(1).trim() };
+  if (/^![^!\s=]/.test(line) || /^! \S/.test(line)) {
+    const args = line.slice(1).trim();
+    return { kind: 'shell', args, terminal: needsTerminal(args) };
+  }
   // "# Title" with a text under it is a heading.
   if (/^#[^#\s!]/.test(line) || /^# \S/.test(line)) return line.includes('\n') ? { kind: 'message' } : { kind: 'lesson', args: line.slice(1).trim() };
   const call = /^\/([\p{L}\p{N}][^\s/]*)(?:\s+([\s\S]*))?$/u.exec(line);
@@ -130,7 +154,8 @@ export function commandPlaces() {
 }
 
 /** What the box says it will do with the line: { icon, text }, or null for a message. */
-export function lineWords({ kind, args, command, known }, folder) {
+export function lineWords({ kind, args, command, known, terminal }, folder) {
+  if (kind === 'shell' && terminal) return { icon: 'square-terminal', text: `Needs a terminal of its own. Enter opens it there, in ${folder}.` };
   if (kind === 'shell') return { icon: 'terminal', text: `Runs in ${folder}, not sent to Meccha as a message` };
   if (kind === 'lesson') return { icon: 'notebook-pen', text: 'Kept as a lesson Meccha follows from now on' };
   if (kind !== 'command' || known === false) return null;

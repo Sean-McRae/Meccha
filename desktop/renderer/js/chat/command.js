@@ -6,7 +6,8 @@ import { foxWorking } from '../brand.js';
 import { h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { fillComposer } from '../composer.js';
-import { titleOfLine } from '../composer/lines.js';
+import { missedTerminal, titleOfLine } from '../composer/lines.js';
+import { terminalOffer } from './own-terminal.js';
 import { copyButton } from './highlight.js';
 import { markdownView } from './markdown.js';
 import { cleanOutput, workGroup } from './tools.js';
@@ -43,6 +44,7 @@ const closed = new WeakSet(); // finished commands whose output the person put a
 
 function shellView(msg, root) {
   let group = null;
+  let offered = false;
   const el = h('article.msg.command', { 'aria-label': 'Command' });
   return {
     el,
@@ -55,6 +57,10 @@ function shellView(msg, root) {
       const live = !msg.done;
       group.update([shellStep(msg)], { live });
       if (!live && !closed.has(msg)) group.open();
+      if (!live && !offered && missedTerminal(commandText(msg))) {
+        offered = true;
+        el.append(terminalOffer(shellStep(msg).input.command, root));
+      }
     },
     tick: (now) => group && !msg.done && group.tick(now),
   };
