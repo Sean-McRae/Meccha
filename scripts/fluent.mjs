@@ -236,6 +236,8 @@ async function standin(answer) {
     const body = JSON.parse(raw);
     state[body.tools?.length ? 'asked' : 'aside'] += 1;
     state.bytes += raw.length;
+    // No model answers at once; what starts beside the work has that long.
+    await new Promise((done) => setTimeout(done, 400));
     const out = answer(body, state);
     reply(r, typeof out === 'string' ? { type: 'text', text: out } : { type: 'tool_use', id: `toolu_${state.asked}_${state.aside}`, name: out[0], input: out[1] });
   });
@@ -251,7 +253,7 @@ const fits = (task, name) => (SERVERS[task.right] ? name.startsWith('mcp__') && 
 const attentive = (task, at) => (body, state) => {
   const list = typeof body.system === 'string' ? body.system : (body.system ?? []).map((b) => b.text).join('\n');
   if (!body.tools?.length) {
-    const offered = task.kind !== 'none' && list.split(/The installed skills:\n|What is ready:\n/)[1]?.includes(task.right);
+    const offered = typeof task.right === 'string' && list.split(/The installed skills:\n|What is ready:\n/)[1]?.includes(task.right);
     if (/"skills"/.test(list) || /"skills\\?"/.test(JSON.stringify(body.messages.at(-1)))) return JSON.stringify({ ...NOTHING, skills: offered ? [{ skill: task.right, for: 'all of it' }] : [] });
     return JSON.stringify(NOTHING);
   }
@@ -475,7 +477,9 @@ async function tryReach() {
     let live = await session(dir, cfg);
     await live.say('hello');
     await way.bring(dir, cfg, live, pack);
-    await live.say('something else');
+    // A server starts beside the work: it is there a moment later.
+    const next = async (words) => { await live.say(words); await new Promise((done) => setTimeout(done, 1500)); await live.say(`${words}, please`); };
+    await next('something else');
     row.told = shows();
     await live.command('/compact');
     await live.say('go on');
@@ -489,7 +493,7 @@ async function tryReach() {
     row.helper = helper ? shown(helper, way.use[0] === 'TOOL' ? toolName() : way.name, true) !== 'no' : null;
     await live.close();
     live = await session(dir, cfg, ['--continue']);
-    await live.say('go on again');
+    await next('go on again');
     row['next session'] = shows() && (await ask());
     await live.close();
     console.log([what, ...moments.map((m) => (row[m] === undefined || row[m] === null ? '-' : row[m] ? 'yes' : 'NO'))].map((t, i) => t.padEnd(i ? 16 : 40)).join(''));
