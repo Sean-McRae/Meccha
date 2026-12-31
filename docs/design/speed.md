@@ -58,10 +58,14 @@ tool result tells the model exactly how to get more.
   none from then on; `provider.prompt_cache: false` leaves them out).
 - **Cache metrics.** Usage is stored Anthropic-style (`input_tokens`
   excludes cache reads): OpenAI `prompt_tokens_details.cached_tokens` and
-  llama.cpp `timings.cache_n` are both read. `--verbose` prints a muted
-  `· prompt cache: 38k of 41k input tokens reused (92%)` line per call and
-  adds `· 38k read from the prompt cache` to the closing line; `/cost`
+  llama.cpp `timings.cache_n` are both read. `--verbose` adds `· 38k read from the prompt cache` to the closing line; `/cost`
   shows `cache read` and `cache write` separately.
+- **Where a step's time goes.** `--verbose` prints a line per model call of the
+  main conversation: `step 7: model 12.4 s (first token 0.5, thinking 9.1 for
+  ~3100 tokens, writing 2.8 for 280) · read 31.0k, 96% known · 2 pictures ·
+  210 KB · 0.3 s since the step before`. The same numbers, never any content,
+  are in `calls.jsonl` beside the session, and `/cost` has their sum. The
+  tokens thought are told from the share of characters (`models/calls.rs`).
 - **Environment snapshot.** The first prompt of a session gets one
   `<environment>` block (cwd, git branch and changes, manifests and likely
   build/test commands, toolchain versions, top-level entries), probed in

@@ -310,7 +310,7 @@ fn sheet(moments: Vec<(f64, Arc<String>)>) -> Option<(bool, Vec<u8>)> {
     Some((still, meccha_watch::film(frames).ok()?))
 }
 
-fn stored(png: &[u8]) -> Option<std::path::PathBuf> {
+pub(super) fn stored(png: &[u8]) -> Option<std::path::PathBuf> {
     let dir = crate::permissions::scratch_dir().map(|d| d.to_path_buf()).unwrap_or_else(std::env::temp_dir).join("films");
     std::fs::create_dir_all(&dir).ok()?;
     let path = dir.join(format!("film-{}.png", (clock() * 1000.0) as u64));
@@ -806,6 +806,16 @@ impl Drive<'_> {
                 said.push_str(&format!(". The page's code also names these keys, not pressed in this run: {}", left.join(", ")));
             }
         }
+        // What it is that moves, and an order for it. What a held key moved
+        // does not go on by itself.
+        let held = steps.iter().any(|s| matches!(s.action.as_str(), "key_hold" | "key_down"));
+        let begun = steps.iter().find(|s| matches!(s.action.as_str(), "key_press" | "send_keys")).and_then(|s| s.params.get("key").or(s.params.get("keys"))).and_then(Value::as_str).and_then(|k| meccha_desk::keys::key(k).ok());
+        let text = self.tab(page.target_id()).latest.map(|v| (v.pictures && v.takes_keys && !held, v.lines.iter().map(|l| l.show() + "\n").collect::<String>()));
+        let pictures = kept.clone();
+        let goes = tokio::task::spawn_blocking(move || {
+            let keys = text.filter(|t| t.0).map(|t| super::goes::keys_named(&t.1));
+            super::goes::told(&pictures, "What moved:", keys.as_deref(), begun.as_deref(), "")
+        }).await.ok().flatten();
         let moments: Vec<(f64, Arc<String>)> = shown.iter().map(|i| (kept[*i].0.max(0.0), kept[*i].1.clone())).collect();
         let list = listed(&moments, &done);
         let sheet = tokio::task::spawn_blocking(move || sheet(moments)).await.ok().flatten();
@@ -822,6 +832,7 @@ impl Drive<'_> {
             outcome.body.insert("path".into(), json!(path.display().to_string()));
             notes.insert(0, format!("pictures: {list}"));
         }
+        notes.extend(goes);
         outcome
     }
 }

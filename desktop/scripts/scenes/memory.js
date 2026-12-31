@@ -38,7 +38,7 @@ module.exports = [
     await shot('4-list');
   }),
   scene('memory-layouts', 300, async ({ shot, js, wait }) => {
-    for (const name of ['Flat', 'Sphere', 'Rings']) {
+    for (const name of ['3D', 'Flat', 'Sphere', 'Rings']) {
       await js(`[...document.querySelectorAll('.mem-bottom .segmented button')].find((b) => b.textContent === '${name}').click()`);
       await wait(2600);
       await shot(name.toLowerCase());

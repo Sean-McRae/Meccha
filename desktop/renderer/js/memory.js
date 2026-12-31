@@ -21,7 +21,7 @@ import { card } from './memory/card.js';
 import { list } from './memory/list.js';
 import { act as run, brains as readBrains, leave, read, sort } from './memory/talk.js';
 
-const LAYOUTS = [{ value: 'space', label: '3D' }, { value: 'flat', label: 'Flat' }, { value: 'sphere', label: 'Sphere' }, { value: 'radial', label: 'Rings' }];
+const LAYOUTS = [{ value: 'brain', label: 'Brain' }, { value: 'space', label: '3D' }, { value: 'flat', label: 'Flat' }, { value: 'sphere', label: 'Sphere' }, { value: 'radial', label: 'Rings' }];
 const SCOPES = [{ value: 'long', label: 'Long-term' }, { value: 'chat', label: 'This chat' }, { value: 'brain', label: 'Brains' }];
 
 let view = null;
@@ -59,9 +59,9 @@ function build(first) {
     h('button.icon-btn', { type: 'button', 'aria-label': 'Nearer', dataset: { tip: 'Nearer', keys: '+' }, onclick: () => pic.zoom(1.35) }, icon('plus')),
     h('button.icon-btn', { type: 'button', 'aria-label': 'Farther', dataset: { tip: 'Farther', keys: '-' }, onclick: () => pic.zoom(1 / 1.35) }, icon('minus')),
     h('button.icon-btn', { type: 'button', 'aria-label': 'Everything in sight', dataset: { tip: 'Everything in sight', keys: '0' }, onclick: () => { choose(null); pic.fit(); } }, icon('maximize-2')));
-  const turning = h('button.icon-btn', { type: 'button', 'aria-pressed': 'false', 'aria-label': 'Turn slowly', dataset: { tip: 'Turn slowly' }, onclick: () => { pic.turn(!pic.turning); turning.setAttribute('aria-pressed', String(pic.turning)); } }, icon('rotate-cw'));
+  const turning = h('button.icon-btn', { type: 'button', 'aria-pressed': 'true', 'aria-label': 'Turn slowly', dataset: { tip: 'Turn slowly' }, onclick: () => { pic.turn(!pic.turning); turning.setAttribute('aria-pressed', String(pic.turning)); } }, icon('rotate-cw'));
   tools.append(turning);
-  const layouts = segmented({ label: 'How it stands', options: LAYOUTS, value: 'space', onchange: (to) => { pic.arrange(to); turning.hidden = to === 'flat' || to === 'radial'; setPref('memoryView', { shape, layout: to }); } });
+  const layouts = segmented({ label: 'How it stands', options: LAYOUTS, value: 'brain', onchange: (to) => { pic.arrange(to); turning.hidden = to === 'flat' || to === 'radial'; turning.setAttribute('aria-pressed', String(pic.turning)); setPref('memoryView', { shape, layout: to }); } });
   const forms = segmented({ label: 'Picture or list', options: [{ value: 'graph', label: 'Picture' }, { value: 'list', label: 'List' }], value: shape, onchange: (to) => { shape = to; setPref('memoryView', { shape, layout: pic.layout }); reshape(); } });
   const scopes = segmented({ label: 'Which memory', options: SCOPES, value: scope, onchange: (to) => { scope = to; choose(null); reset(); load(); } });
   const add = h('button.btn.sm', { type: 'button', onclick: () => remember() }, icon('plus', 14), 'Add');

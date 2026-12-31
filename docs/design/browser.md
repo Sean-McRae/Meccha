@@ -72,7 +72,17 @@ was pressed: "Accept" (Request 40) is there now, not "Accept" (Request 39)". The
 same for every letter of `input` and `fill`: one that would go to another field
 goes nowhere, also where the page moved between the key and its letter. One that
 is drawn anew before the press is followed in the page itself, where exactly one
-has the same kind, words and texts beside it. The keyboard may move on where the
+has the same kind, words and texts beside it. Between finding a thing and acting
+on it lie a good dozen questions to Chrome, and on a busy machine a page may have
+drawn itself anew by each answer, and have thrown away what the last one spoke
+of. So what goes along is what the thing is, not its node (`live` in `aim.rs`,
+`mark`, `here`): finding is one step in the page, and so is what acts, which
+looks it up by that, compares it, brings it into view and writes, all between
+two drawings. How long the answers take no longer matters. A click is the
+mouse's: its place is found in one step, press and release are sent together
+where the page draws itself anew, and the listener compares at the event. Where
+two would fit, nothing is done. `answers_that_come_after_the_next_drawing_lose_nothing`
+makes every answer late on purpose. The keyboard may move on where the
 typing itself led it: from a box that is full, into an editor a key opened. Where
 the call named the element, it is looked for again for 2.5 s, since nothing was
 done, and a text that was interrupted goes into a plain field in one turn of the
@@ -192,3 +202,32 @@ Decisions worth keeping:
 - `tests/browser_tasks.rs` drives the tool through 30 tuning and 15 held-out
   local tasks and judges them by what the page reports to its server. The
   held-out set prints totals only.
+
+## What goes on by itself
+
+- A page's text does not say that something moves in it. So at the first look
+  at a document that has a canvas or a video, or that does not come to rest, a
+  few pictures over a quarter of a second are looked at (`goes.rs`, by the
+  desktop's `moves.rs`), and the answer says what moves and gives one call that
+  is ready to send. Where the page draws and takes keys that call is an order;
+  at rest it is a press of a key the page speaks of; else it shows more
+  pictures. It costs that time once a document. The order is a first try made
+  out of colors and places, and no plan.
+- `play` with `code` is an order, and it is Computer's own player
+  (`tools.md`): `order.rs` makes one tab a desk with one window, whose pictures
+  are the live ones the page draws and whose keys and mouse are the browser's
+  trusted ones. So words, reports and what ends an order are the same in both.
+  `play` with steps, or with only `seconds`, films as before.
+- An order has a session of its own with the page, so that a picture taken
+  meanwhile does not get between it and what it sees. Its keys go out in a row
+  and no answer is waited for.
+- It presses no control and writes nowhere. The controls are read before it
+  begins and before each click, and what has the keyboard is asked right before
+  each key that writes or presses. A part of the page from another site cannot
+  be read, so a click there ends the order; keys do go there, unread.
+- It ends when the page goes elsewhere, a dialog opens, the agent acts in that
+  tab in another way, the turn is broken off, or nobody looks at it for
+  `seconds` (30). Looking, and a script, which needs neither keys nor mouse,
+  let it go on. That it ended is said with the next answer.
+- Places are pixels of the page, or of the page shown at 1568 pixels at most
+  where it is larger; then the answer says so.

@@ -9,6 +9,7 @@
   background: var(--bg);
 
   /* One colour for each kind; what they mean stands in the legend. */
+  --mem-hull: #0b6f64;
   --mem-goal: #33403f;
   --mem-you: #0c8b7d;
   --mem-note: #3a72b8;
@@ -23,6 +24,7 @@
 }
 
 :root[data-theme='dark'] #memory-view {
+  --mem-hull: #63d2c3;
   --mem-goal: #e6eeed;
   --mem-you: #45bfae;
   --mem-note: #6fa6e4;
