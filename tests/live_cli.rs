@@ -518,9 +518,10 @@ fn full_autonomy_is_the_persons_to_switch_and_told_in_the_state_and_the_result()
     let ask = live.of("ask");
     assert_eq!(ask["autonomy"], "decided", "{ask}");
     live.send(json!({"type": "set", "autonomy": "full"}));
-    live.until(|e| e["type"] == "state" && e["autonomy"] == "full");
     // The open question is the agent's to decide now, and there is no second.
+    // The state is told five times a second at most: the turn may end first.
     let end = live.until(|e| e["type"] == "ask" || e["type"] == "result");
+    assert_eq!(live.get("state")["autonomy"], "full");
     assert!(live.said.iter().any(|e| e["type"] == "ask_closed" && e["id"] == ask["id"] && e["why"] == "autonomy"));
     assert_eq!(end["account"]["decided"], json!([{"question": "Which colour?"}, {"question": "Which shade?"}]), "{end}");
     assert_eq!(end["result"], "I took a dark blue.", "the app shows the account itself");
