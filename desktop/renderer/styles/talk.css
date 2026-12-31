@@ -161,6 +161,11 @@
   font-weight: 500;
 }
 
+.talk-stage > .control-line {
+  width: min(100%, 520px);
+  text-align: start;
+}
+
 .talk-screen {
   flex: 0 1 460px;
   min-width: 0;

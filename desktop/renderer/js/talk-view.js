@@ -16,6 +16,7 @@ import { icon } from './ui/icon.js';
 import { toast } from './ui/toast.js';
 import { createWave } from './composer/wave.js';
 import { cameraButton, cameraSign } from './camera.js';
+import { createListenLine, createWatchLine } from './composer/control-line.js';
 
 const STATES = { preparing: 'One moment', listening: 'Listening', hearing: 'Listening to you', thinking: 'Working', speaking: 'Speaking', muted: 'Your microphone is off' };
 /** What is going on, in words. */
@@ -159,7 +160,12 @@ function installSign() {
 
 // ── The view ─────────────────────────────────────────────────────────────
 
+// What is heard or watched along has its line here too, each with its Stop:
+// a spoken "stop" is not heard while a film plays.
+let along = [];
+
 function build() {
+  if (!along.length) along = [createListenLine().el, createWatchLine().el];
   const fox = h('button.talk-fox', { type: 'button', onclick: () => tellTalk('hush') });
   const status = h('p.talk-state', { role: 'status' });
   const theirs = h('p.talk-theirs.selectable', { dir: 'auto' });
@@ -176,7 +182,7 @@ function build() {
   const end = h('button.btn', { type: 'button', onclick: () => tellTalk('stop') }, icon('x'), h('span', 'End'));
   return {
     fox, status, theirs, own, work, ask, notice, screen, mute, camera, sees, halt, end,
-    page: [h('div.talk-main', h('div.talk-stage', fox, status, sees.el, notice, h('div.talk-words', theirs, own, ask), work), screen), h('div.talk-bar', { role: 'group', 'aria-label': 'Voice mode' }, mute.button, camera.button, halt, small, end)],
+    page: [h('div.talk-main', h('div.talk-stage', fox, status, sees.el, notice, h('div.talk-words', theirs, own, ask), work, along), screen), h('div.talk-bar', { role: 'group', 'aria-label': 'Voice mode' }, mute.button, camera.button, halt, small, end)],
   };
 }
 

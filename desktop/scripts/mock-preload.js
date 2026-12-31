@@ -260,6 +260,7 @@ const live = {
     const c = chats.get(chat);
     if (!c) return { error: 'Nothing is running in this chat.' };
     if (c.turn) c.turn.stopped = true;
+    else say(chat, { type: 'state', listening: [], watching: [] });
     for (const [id, resolve] of c.asks) {
       say(chat, { type: 'ask_closed', id, why: 'stopped' });
       resolve({ choice: 'deny' });
