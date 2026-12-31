@@ -73,9 +73,13 @@ test('files: the name first, then the folders', () => {
   assert.strictEqual(find('')[0], 'README.md');
   assert.strictEqual(score('a.ts', 'b'), -1);
   const many = Array.from({ length: 60000 }, (_, i) => ({ rel: `pkg${i % 300}/lib/module-${i}.ts`, kind: 'file' }));
-  const started = Date.now();
-  best(many, 'mod599', 30);
-  assert.ok(Date.now() - started < 400, `${Date.now() - started} ms`);
+  // The best of three: how long it takes, not what else the machine does.
+  const times = [1, 2, 3].map(() => {
+    const started = performance.now();
+    best(many, 'mod599', 30);
+    return performance.now() - started;
+  });
+  assert.ok(Math.min(...times) < 400, `${times.map(Math.round)} ms`);
 });
 
 test('search leaves out what git ignores', async () => {

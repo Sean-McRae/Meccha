@@ -648,7 +648,7 @@ Meccha's built-in tools are listed below. The core set is always offered; the he
 | `Repl` (deferred) | Persistent Python and Node sessions |
 | `Worktree`, `BestOf` (deferred) | Isolated git worktrees for subagents, with diff and checked merge; run N attempts and keep the one that passes |
 | `ContextStatus`, `Handoff` (deferred) | How full the context is; hand off to a fresh context with a written summary |
-| `Computer` (opt-in) | Desktop screenshots, mouse and keyboard (X11, Wayland, WSL/Windows, macOS) |
+| `Computer` (deferred; where there is a desktop) | Works any program on the desktop: screenshots, mouse and keyboard (X11, Wayland, WSL/Windows, macOS) |
 
 Safety behavior:
 

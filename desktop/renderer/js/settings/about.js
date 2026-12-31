@@ -116,7 +116,7 @@ export default {
         h('p.set-text', { dataset: { setting: 'data' } }, 'Chats, preferences and configuration stay in your user folder on this computer. What you write, and the files Meccha reads for it, go to the model server you connected. Web searches, web pages and connectors receive what Meccha asks them.'),
         data),
       section('Help', row({ id: 'diagnostics', label: 'Diagnostics for a bug report', detail: 'Versions and the kind of system. No keys, no paths, nothing from your chats.', control: copy })),
-      section('Licences', h('p.set-text', { dataset: { setting: 'licences' } }, 'Meccha is open source under the Apache License 2.0. It includes the Geist and JetBrains Mono typefaces (SIL Open Font License), Lucide icons (ISC), and xterm.js, highlight.js, Electron and parts of browser-use (MIT and BSD).')),
+      section('Licences', h('p.set-text', { dataset: { setting: 'licences' } }, 'Meccha is open source under the Apache License 2.0. It includes the Geist and JetBrains Mono typefaces (SIL Open Font License), Lucide icons (ISC), and highlight.js, Electron and parts of browser-use (MIT and BSD).')),
     ];
   },
 };

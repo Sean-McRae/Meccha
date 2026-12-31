@@ -1,9 +1,9 @@
 //! Restart policy (no model involved). A crashed agent restarts from its
 //! journal (warm). If it crashes again within the window it restarts from
 //! its brief alone (cold): a fresh context throws away whatever confused it.
-//! A third crash within the window escalates: a subagent's parent gets it as
-//! the tool result; a mission root goes to the human (held for attention,
-//! notified, in the digest).
+//! A third crash within the window ends the quick restarts: a subagent's
+//! parent gets it as the tool result; a mission root pauses, longer each
+//! time, and starts again from its brief (the human is told once).
 
 use crate::tools::{ToolContext, ToolOutcome};
 use futures_util::future::BoxFuture;
@@ -20,7 +20,7 @@ pub enum Restart {
     Warm,
     /// From the brief alone, in a fresh context.
     Cold,
-    /// Stop restarting; report up.
+    /// No more quick restarts; report up.
     Escalate,
 }
 

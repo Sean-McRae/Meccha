@@ -5,11 +5,16 @@
 # sidecar, packages the installers with electron-builder, and uploads them to
 # the GitHub release for the tag, creating the release if it is missing.
 # The Linux, Windows and macOS installers upload independently.
+#
+# On a branch try/desktop** it is a trial: the same installers, and the app
+# itself tested on each system. Nothing is tagged, released or uploaded to a
+# release.
 name: Desktop
 
 on:
   push:
     tags: ["v*"]
+    branches: ["try/desktop**"]
   workflow_dispatch:
     inputs:
       tag:
@@ -29,7 +34,9 @@ jobs:
     name: Resolve the tag
     runs-on: ubuntu-latest
     outputs:
+      # Empty in a trial, and without a tag nothing is uploaded.
       tag: ${{ steps.tag.outputs.tag }}
+      ref: ${{ steps.tag.outputs.ref }}
       version: ${{ steps.version.outputs.version }}
     steps:
       - name: Read the tag
@@ -38,14 +45,19 @@ jobs:
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          if [[ "$GITHUB_REF" == refs/heads/try/desktop* ]]; then
+            echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           case "$TAG" in
             v[0-9]*) ;;
             *) echo "::error::'$TAG' is not a v<version> tag"; exit 1 ;;
           esac
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "ref=refs/tags/$TAG" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7.0.1
         with:
-          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          ref: ${{ steps.tag.outputs.ref }}
           persist-credentials: false
       - name: Check that Cargo.toml matches the tag
         id: version
@@ -54,7 +66,7 @@ jobs:
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
           crate=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          if [ "v$crate" != "$TAG" ]; then
+          if [ -n "$TAG" ] && [ "v$crate" != "$TAG" ]; then
             echo "::error::Cargo.toml has version $crate but the tag is $TAG"
             exit 1
           fi
@@ -88,8 +100,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
-          ref: refs/tags/${{ needs.meta.outputs.tag }}
+          ref: ${{ needs.meta.outputs.ref }}
           persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm ci
+      - name: Test the parts
+        working-directory: desktop
+        run: npm test
       - name: Install Rust
         shell: bash
         run: |
@@ -117,14 +140,6 @@ jobs:
             cp target/release/meccha desktop/vendor/meccha
           fi
           ./desktop/vendor/meccha --version || ./desktop/vendor/meccha.exe --version
-      - uses: actions/setup-node@v7.2.0
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: desktop/package-lock.json
-      - name: Install desktop dependencies
-        working-directory: desktop
-        run: npm ci
       - name: Package
         working-directory: desktop
         shell: bash
@@ -148,7 +163,25 @@ jobs:
             desktop/dist/*.dmg
           if-no-files-found: error
           retention-days: 7
+      - name: Test the app
+        if: needs.meta.outputs.tag == ''
+        working-directory: desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Linux) xvfb-run -a dist/linux-unpacked/meccha-desktop --no-sandbox --playtest="$PWD/playtest-out" ;;
+            Windows) ./dist/win-unpacked/Meccha.exe --playtest="$PWD/playtest-out" | cat ;;
+            macOS) dist/mac/Meccha.app/Contents/MacOS/Meccha --playtest="$PWD/playtest-out" ;;
+          esac
+      - uses: actions/upload-artifact@v7.0.2
+        if: always() && needs.meta.outputs.tag == ''
+        with:
+          name: playtest-${{ matrix.name }}
+          path: desktop/playtest-out
+          retention-days: 7
       - name: Upload to the release
+        if: needs.meta.outputs.tag != ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
