@@ -24,10 +24,11 @@ fn s(input: &Value, key: &str) -> String {
     input.get(key).and_then(Value::as_str).unwrap_or("").trim().to_string()
 }
 
-/// What the Memory tool says of its action `brain`.
+/// What the Memory tool says of its action `brain`. Without links it invites
+/// just as much; only what the links do is left out.
 pub fn describe() -> &'static str {
     if super::flat() {
-        return " Action brain keeps what this work knows, for anything long: put down ideas, experiments, results, places as they come, several in one call, and say so when one is refuted. It is there again after a compaction and in later chats. name with goal begins one, name alone opens one, a mission has its own.";
+        return " Action brain is all that this work knows, for anything long (research, invention, a hard proof, a game): entries, each with how it stands. Put down ideas, experiments, results, places as they come, several in one call, and say so when one is refuted. Look at it with do before you choose the next step. It is there again after a compaction and in later chats. name with goal begins one, name alone opens one, a mission has its own.";
     }
     " Action brain is the web of what this work knows, for anything long (research, invention, a hard proof, a game): entries, and links that say what rests on what. Put down ideas, experiments, results, places as they come, several in one call with their links, and say so when one is refuted: what rests on it turns doubtful by itself, through all steps. Look at it with do before you choose the next step. It is there again after a compaction and in later chats. name with goal begins one, name alone opens one, a mission has its own."
 }
@@ -718,7 +719,8 @@ pub fn state_lines(ctx: &ToolContext, aside: &HashSet<String>) -> String {
     let root = super::root(&ctx.config_dir);
     let Some(brain) = facts::seen(ctx) else {
         if live && ctx.depth == 0 {
-            return "The brain of this mission begins with its first entry: ideas, experiments, results, what failed, and how they hang together (Memory action=brain). It outlives this conversation.".into();
+            let links = if super::flat() { "" } else { ", and how they hang together" };
+            return format!("The brain of this mission begins with its first entry: ideas, experiments, results, what failed{links} (Memory action=brain). It outlives this conversation.");
         }
         // Only those of this folder: a chat elsewhere is about something else.
         let here = ctx.cwd.display().to_string();

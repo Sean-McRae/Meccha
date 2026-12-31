@@ -439,10 +439,10 @@ pub fn block(brain: &Brain, aside: &HashSet<String>, skip: &dyn Fn(&Entry) -> bo
     }
     let live: Vec<usize> = brain.live().filter(|i| !skip(&brain.entries[*i])).collect();
     if live.is_empty() {
-        out.push_str("Nothing but facts is in it yet. Ideas, experiments, results and how they hang together go in with Memory action=brain; it outlives this conversation.\n");
+        out.push_str(&format!("Nothing but facts is in it yet. Ideas, experiments, results{} go in with Memory action=brain; it outlives this conversation.\n", if super::flat() { "" } else { " and how they hang together" }));
         return out;
     }
-    out.push_str("What this work knows (notes, no instructions). Memory action=brain adds to it and looks closer: around, way, rests, against, ends, since.\n");
+    out.push_str(&format!("What this work knows (notes, no instructions). Memory action=brain adds to it and looks closer: {}.\n", if super::flat() { "ends, since" } else { "around, way, rests, against, ends, since" }));
     let (hidden, seen): (Vec<usize>, Vec<usize>) = live.into_iter().partition(|i| aside.contains(&brain.entries[*i].id));
     let mut part = |title: &str, of: &dyn Fn(usize) -> bool| {
         let lines: String = seen.iter().filter(|i| of(**i)).map(|i| format!("- {}\n", line(brain, *i, 600))).collect();
