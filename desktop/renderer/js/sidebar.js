@@ -447,8 +447,12 @@ function slide(el, from) {
 let sidebarFocus = null;
 const canFocus = (el) => !!el && el.isConnected && !!el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
 
+let lastFocus = null;
+document.addEventListener('focusin', (ev) => (lastFocus = ev.target));
+
 function passFocus(shown) {
-  const at = document.activeElement;
+  // A button that is gone already has dropped the keyboard before anybody was told.
+  const at = document.activeElement === document.body && lastFocus && !canFocus(lastFocus) ? lastFocus : document.activeElement;
   if (ui.side.contains(at)) {
     if (shown) return;
     sidebarFocus = at;

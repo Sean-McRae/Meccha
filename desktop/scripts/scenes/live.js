@@ -39,6 +39,7 @@ const COMMANDS = { commands: [
   { usage: '/tasks', group: 'Long runs', description: 'Commands and helpers in the background' },
   { usage: '/model [name]', group: 'Setup', description: 'Choose the model' },
   { usage: '/memory', group: 'Setup', description: 'What Meccha knows about this folder' },
+  { usage: '/doctor', group: 'Setup', description: 'Look for what is not right' },
   { usage: '/permissions', group: 'Setup', description: 'What Meccha may do on its own' },
   { usage: '/release [version]', group: 'Yours', description: 'Write the notes and tag the release' },
   { usage: '/spreadsheets', group: 'Skills', description: 'Read, write and check spreadsheets' },
@@ -234,12 +235,61 @@ module.exports = [
     { wait: 60000 },
   ] }),
   {
+    // A helper's own conversation, from its row.
+    name: 'live-helper',
+    state: withChat(fixedDates),
+    sessions,
+    answers: { 'get:agent': { ok: true, data: { id: 's-2', messages: [
+      { role: 'user', content: 'Check every row of the February import. Say which are a day early and why.' },
+      { role: 'assistant', content: [{ type: 'text', text: 'I will compare the file with the table.' }, { type: 'tool_use', id: 'h1', name: 'Bash', input: { command: 'node scripts/compare.js february' } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'h1', content: '311 of 1204 differ by one day' }] },
+      { role: 'assistant', content: [{ type: 'text', text: '**311 of 1,204 rows** are a day early. All of them came from the plain date format.' }] },
+    ] } } },
+    async run(s) {
+      await s.wait(400);
+      await give(s, { live: BUSY });
+      await s.js('window.__meccha.runAction("panel.show", "agents")');
+      await s.wait(300);
+      await s.js('document.querySelector("[data-id=\\"s-2\\"] .act-main").click()');
+      await s.wait(200);
+      await s.shot('row');
+      await s.js('document.querySelector("[data-id=\\"s-2\\"] .act-foot .btn").click()');
+      await s.wait(500);
+      await must(s, 'document.querySelector("dialog.helper").textContent.includes("compare the file")', 'What the helper said is not shown');
+      await s.shot('talk');
+    },
+  },
+  {
+    // A command that runs, and a page that only the terminal has.
+    name: 'live-command',
+    state: withChat(fixedDates),
+    sessions,
+    speed: 1,
+    commands: { '!node': { pieces: Array.from({ length: 40 }, (_, i) => `${E}32mok${E}0m  row ${1200 + i} imported\n`), text: 'done\n', ms: 60 }, '/doctor': { text: '', needs_terminal: true } },
+    async run(s) {
+      const box = async (words) => { await s.js('document.getElementById("input").focus()'); await s.type(words); await s.key('Enter'); };
+      await s.wait(400);
+      await commands(s);
+      await box('!node scripts/import.js');
+      await s.wait(2000);
+      await must(s, 'document.querySelector(".cmd-state").textContent === "Running"', 'A running command does not say so');
+      await s.shot('1-running');
+      await s.waitFor('window.__meccha.idle()', 6000);
+      await box('/doctor');
+      await s.waitFor('!!document.querySelector(".cmd-page:not([hidden])")', 3000);
+      await s.js('document.querySelector(".cmd-page:not([hidden]) .btn").click()');
+      await s.wait(1200);
+      await must(s, 'window.__meccha.terminal.activeTerminalText().includes("/doctor")', 'The command was not typed in the terminal');
+      await s.shot('2-page');
+    },
+  },
+  {
     name: 'live-waiting',
     state: withChat(fixedDates),
     sessions,
     async run(s) {
       await s.wait(400);
-      await s.js(`(() => { const m = window.__meccha; const c = m.state.chats.c4; c.asks = [${JSON.stringify(PUSH)}]; m.emit('ask', 'c4'); })()`);
+      await s.js(`(() => { const m = window.__meccha; const c = m.state.chats.c4; c.asks = [${JSON.stringify(PUSH)}]; c.unread = true; m.emit('ask', 'c4'); })()`);
       await s.wait(300);
       await must(s, `!!document.querySelector('[data-mark="asks"]')`, 'A chat that asks should say so in the list');
       await s.shot();
