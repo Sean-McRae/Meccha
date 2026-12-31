@@ -2095,7 +2095,7 @@ fn pick_permission_mode(agent: &Agent, color: bool) {
 fn print_permissions(agent: &Agent, entries: &[PermissionEntry], color: bool) {
     let current = agent.permissions.current_mode();
     out_heading("Permission mode", color);
-    let rows: Vec<(String, String, String)> = permission_modes(agent)
+    let rows: Vec<(String, String, String)> = modes_here(&agent.permissions)
         .iter()
         .map(|(mode, desc)| {
             let active = *mode == current;
