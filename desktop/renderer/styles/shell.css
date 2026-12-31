@@ -55,7 +55,7 @@
 
 /* Without the sidebar the macOS traffic lights lie over the top bar. */
 :root[data-platform='darwin'][data-sidebar='collapsed']:not([data-fullscreen]) #topbar {
-  padding-left: 76px;
+  padding-left: 86px;
 }
 
 #content {
@@ -147,6 +147,6 @@
   }
 
   :root[data-platform='darwin']:not([data-fullscreen]) #topbar {
-    padding-left: 76px;
+    padding-left: 86px;
   }
 }
