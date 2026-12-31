@@ -412,6 +412,8 @@ pub struct Hands {
     did: Option<Instant>,
     /// An act whose outcome was not waited for: its window, its place, when.
     quick: Option<(u64, Option<(i32, i32)>, Instant)>,
+    /// Where something was last seen to move, and when.
+    alive: Option<(Option<u64>, Instant)>,
     /// How long the last presses took from the last look on: those handed to
     /// the control itself, and those with the mouse.
     needed: [VecDeque<Duration>; 2],
@@ -683,7 +685,7 @@ fn is_document(name: &str) -> bool {
 
 impl Hands {
     pub fn new(desk: Box<dyn Desk>) -> Hands {
-        Hands { desk, sessions: HashMap::new(), heeds: HashMap::new(), ours: None, theirs: None, owed: None, hung: None, later: Vec::new(), acted: false, own: (0, 0), drawn: None, moved: false, halted: false, last: None, began: Instant::now(), sight: eye::Sight::default(), wrote: None, lively: HashSet::new(), went: false, partly: false, odd: HashSet::new(), paces: HashMap::new(), did: None, quick: None, needed: Default::default(), playing: None }
+        Hands { desk, sessions: HashMap::new(), heeds: HashMap::new(), ours: None, theirs: None, owed: None, hung: None, later: Vec::new(), acted: false, own: (0, 0), drawn: None, moved: false, halted: false, last: None, began: Instant::now(), sight: eye::Sight::default(), wrote: None, lively: HashSet::new(), went: false, partly: false, odd: HashSet::new(), paces: HashMap::new(), did: None, alive: None, quick: None, needed: Default::default(), playing: None }
     }
 
     pub fn desk(&mut self) -> &mut dyn Desk {
@@ -3585,13 +3587,20 @@ impl Hands {
             };
             let taken = Instant::now();
             self.desk.next(Duration::from_millis(35));
-            if again(self)? != pic {
-                let (last, moves) = self.motion(run, (taken, pic), |p| if times > 1 { p.larger(times) } else { p.within(SIDE) }, &mut again)?;
+            let (at, now) = (Instant::now(), again(self)?);
+            if now != pic {
+                // One change right after an act is what the act did, and
+                // nobody waits for it to go on. Where things are known to
+                // move, or nothing was done, it is looked at for longer.
+                let of = window.as_ref().map(|w| w.id);
+                let once = self.did.is_some_and(|d| d.elapsed() < Duration::from_secs(1)) && !self.alive.is_some_and(|(w, when)| w == of && when.elapsed() < Duration::from_secs(10));
+                let (last, moves) = self.motion(run, (taken, pic), Some((at, now)), once, |p| if times > 1 { p.larger(times) } else { p.within(SIDE) }, &mut again)?;
                 pic = last;
                 let moves = moves.said();
                 if !moves.is_empty() {
                     facts.push_str(&format!("\n{moves}"));
                     self.session(&session).moved = Some(Instant::now());
+                    self.alive = Some((of, Instant::now()));
                 }
             }
         }
@@ -4202,7 +4211,7 @@ impl Hands {
                         if let Ok((mut p, area)) = self.window_picture(&w, &all) {
                             if moving {
                                 let first = (Instant::now(), p.clone());
-                                match self.motion(run, first, |p| p.within(SIDE), &mut |h: &mut Self| h.window_picture(&w, &all).map(|p| p.0)) {
+                                match self.motion(run, first, None, false, |p| p.within(SIDE), &mut |h: &mut Self| h.window_picture(&w, &all).map(|p| p.0)) {
                                     Ok((last, moves)) => (p, facts) = (last, moves.said()),
                                     Err(e) if e == STOPPED => return Reply { error: true, ..fine(text) },
                                     // It is gone meanwhile: the last picture tells.
@@ -4212,6 +4221,7 @@ impl Hands {
                                 text.push_str(&facts);
                                 if !facts.is_empty() {
                                     self.session(&session).moved = Some(Instant::now());
+                                    self.alive = Some((Some(w.id), Instant::now()));
                                 }
                             }
                             if !run.ask.sees {
@@ -4442,6 +4452,8 @@ mod tests {
         drawn: Option<(Instant, (Rect, [u8; 3]))>,
         /// How often a window was read.
         reads: u32,
+        /// From then on the picture is another one.
+        turns: Option<Instant>,
     }
 
     impl State {
@@ -4586,6 +4598,9 @@ mod tests {
                         p.rgb[at..at + 3].copy_from_slice(c);
                     }
                 }
+            }
+            if s.turns.is_some_and(|t| Instant::now() >= t) {
+                p.rgb.iter_mut().take(3_000).for_each(|b| *b = 200);
             }
             // Of the eighty rows each looks different.
             for t in s.nodes.iter().filter(|n| s.crowd.is_some() && n.id.starts_with('t')) {
@@ -5703,6 +5718,34 @@ mod tests {
         h.session("a").moved = Instant::now().checked_sub(Duration::from_secs(5));
         assert!(call(&mut h, json!({"action": "state"})).text.starts_with("5 s went by since your last picture; it went on without you.\n"));
         assert!(!call(&mut h, json!({"action": "state"})).text.contains("went by"), "said once");
+    }
+
+    #[test]
+    fn one_change_after_an_act_is_not_waited_for_as_if_it_were_motion() {
+        let look = |acted: bool| {
+            let (mut h, d) = desk();
+            call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+            h.did = acted.then(Instant::now);
+            // It is drawn a moment after the look has begun.
+            d.0.borrow_mut().turns = Some(Instant::now() + Duration::from_millis(15));
+            let began = Instant::now();
+            let r = call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+            assert!(!r.error && !r.text.contains("Moving") && r.shown.picture.unwrap().rgb.contains(&200), "the new picture is given: {}", r.text);
+            began.elapsed()
+        };
+        let took = look(true);
+        assert!(took < Duration::from_millis(250), "{took:?}");
+        // Nobody did it: something may be about to move, slowly.
+        let took = look(false);
+        assert!(took >= Duration::from_millis(280), "{took:?}");
+        // What goes on after the act is told as ever.
+        let (mut h, fake) = desk();
+        fake.0.borrow_mut().game = Some((400, 100));
+        fake.0.borrow_mut().handed.push(Step::Press { key: "right".into() });
+        h.did = Some(Instant::now());
+        let r = call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+        assert!(r.text.contains("Moving"), "{}", r.text);
+        assert!(h.alive.is_some());
     }
 
     #[test]
