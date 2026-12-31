@@ -110,12 +110,14 @@ pub async fn since(state: &Arc<DaemonState>) -> Option<String> {
     let page = inst.focused_page().await.ok()?;
     let url = super::focused_url(&inst);
     let ours = super::super::capture::still::local(&url).is_some();
-    if ours && follow(state, &page) {
+    // Behind an open dialog the page answers nothing; what it said is known.
+    let answers = super::super::input::pending_dialog(state, &inst).is_none();
+    if ours && answers && follow(state, &page) {
         // What it said so far comes again.
         let _ = tokio::time::timeout(Duration::from_secs(1), page.send("Runtime.enable", Value::Null)).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    if ours {
+    if ours && answers {
         let errors = state.ext::<Errors>();
         let known = errors.0.lock().unwrap().get(page.session_id()).map(|tab| (tab.document, tab.drawing.clone()));
         if let Some((document, mut seen)) = known {
