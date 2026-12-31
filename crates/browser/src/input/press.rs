@@ -247,7 +247,7 @@ impl Gates {
 fn keyed(params: &Value) -> Option<How> {
     let with = params["modifiers"].as_i64().unwrap_or(0);
     match (params["key"].as_str().unwrap_or(""), params["code"].as_str().unwrap_or("")) {
-        ("Enter", _) | (_, "Enter" | "NumpadEnter") => Some(if with & (2 | 4) != 0 { How::SendKeys } else { How::Enter }),
+        ("Enter" | "\n" | "\r", _) | (_, "Enter" | "NumpadEnter") => Some(if with & (2 | 4) != 0 { How::SendKeys } else { How::Enter }),
         (" ", _) | (_, "Space") => Some(How::Space),
         _ => None,
     }

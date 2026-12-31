@@ -49,7 +49,8 @@ fn what_a_call_does_is_told_by_the_names_on_the_page() {
     // A new line in an address orders nothing; one that ends the text may.
     assert!(of(json!({"action": "input", "index": 3, "text": "Main St 1\nSpringfield"})).is_empty());
     assert_eq!(of(json!({"action": "input", "index": 3, "text": "Main St 1\n"})), [SPENDS]);
-    assert_eq!(of(json!({"action": "fetch", "url": "https://x.example/a", "method": "POST"})), [POSTS]);
+    // It only ever reads.
+    assert!(of(json!({"action": "fetch", "url": "https://x.example/a"})).is_empty());
     assert_eq!(of(json!({"action": "resolve_dialog", "accept": true})), [DELETES]);
     assert!(of(json!({"action": "resolve_dialog", "accept": false})).is_empty());
     // Of a page nobody has looked at, the call's own words tell.
@@ -288,7 +289,9 @@ async fn on_a_drawing_page_nobody_is_asked_for_each_press() {
     let mut took = press::took(&s.a.hub.state().instance().unwrap());
     took.sort_by(f64::total_cmp);
     let (typical, worst) = (took[took.len() / 2], took[took.len() - 1]);
-    println!("the look before a press: typical {typical:.1} ms, worst {worst:.1} ms, {} of them", took.len());
+    // Not kept back by the test harness: the number is wanted of every run.
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "the look before a press: typical {typical:.1} ms, worst {worst:.1} ms, {} of them", took.len());
     assert!(typical < 60.0, "{took:?}");
     s.a.stop().await;
 }

@@ -35,7 +35,6 @@ pub enum Does {
     Swipes,
     Chooses,
     Answers,
-    Fetches,
     /// A script of the agent's.
     Runs,
     /// Presses nothing on a page.
@@ -60,9 +59,8 @@ pub fn does(action: &str) -> Option<Does> {
         "touch_swipe" => Does::Swipes,
         "select_dropdown" => Does::Chooses,
         "resolve_dialog" => Does::Answers,
-        "fetch" => Does::Fetches,
         "js" | "evaluate" => Does::Runs,
-        "key_up" | "upload_file" | "save_as_pdf" | "done" | "show_window" | "stop_loading" | "dialog_mode" | "memory" | "handoff" | "observer_note" | "stop" | "read_file" | "write_file" | "replace_file" => Does::Other,
+        "fetch" | "key_up" | "upload_file" | "save_as_pdf" | "done" | "show_window" | "stop_loading" | "dialog_mode" | "memory" | "handoff" | "observer_note" | "stop" | "read_file" | "write_file" | "replace_file" => Does::Other,
         "batch" | "play" | "act" => Does::Steps,
         _ => return None,
     })
@@ -431,7 +429,7 @@ pub async fn judge(known: &Known, eye: Option<&Eye>, call: &Call, here: Option<S
         }
         // A page that is being made here buys and sends nothing.
         let place = site.clone().unwrap_or_default();
-        if own_machine(&place) && c.action != "fetch" {
+        if own_machine(&place) {
             (acted, changed, out.alone) = (true, true, false);
             continue;
         }
@@ -562,13 +560,6 @@ pub async fn judge(known: &Known, eye: Option<&Eye>, call: &Call, here: Option<S
                         let sends = (effect == POSTS).then(|| sending("", &place, &known.asked, &[], &[]));
                         out.presses.push(Pressed { effects: vec![effect], sends, ..Pressed::default() });
                     }
-                }
-            }
-            Some(Does::Fetches) => {
-                let method = c.params.get("method").and_then(Value::as_str).unwrap_or("").to_ascii_uppercase();
-                let to = c.params.get("url").and_then(Value::as_str).and_then(site_of).unwrap_or_default();
-                if !matches!(method.as_str(), "" | "GET" | "HEAD" | "OPTIONS") && !own_machine(&to) {
-                    out.presses.push(Pressed { effects: vec![POSTS], sends: Some(Sending { place: to, ..Sending::default() }), ..Pressed::default() });
                 }
             }
             Some(Does::Runs) => {
