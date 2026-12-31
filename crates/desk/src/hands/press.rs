@@ -40,8 +40,13 @@ pub struct Press {
     pub near: Vec<(String, String)>,
     /// What the window's fields hold, by their names; no secrets.
     pub fields: Vec<(String, String)>,
+    /// What stands in such a field as a piece of its own: the recipients in
+    /// many a mail program, each as `"Name" <address>`.
+    pub pieces: Vec<(String, String)>,
     /// The control itself.
     pub node: String,
+    /// The row it stands in, where others in the window are called the same.
+    pub row: String,
 }
 
 /// Whether a press does something that is asked about.
@@ -65,7 +70,7 @@ pub(super) enum At<'a> {
 
 /// A window as it is right now, without giving its controls indexes.
 pub(super) struct Seen {
-    view: View,
+    pub(super) view: View,
     nodes: Vec<Node>,
 }
 
@@ -138,6 +143,72 @@ fn left(step: &Value) -> bool {
     matches!(action(step).as_str(), "click" | "double") && raw != "middle_click" && word(step, "button").is_none_or(|b| b.eq_ignore_ascii_case("left"))
 }
 
+/// Who a piece of a field is, as it can be read again: `"Name" <address>`.
+/// Often only its help text has the address.
+fn piece(n: &Node) -> Option<String> {
+    let name = squash(&n.name);
+    let address = |text: &str| text.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '(' | ')' | ',' | ';' | '"')).find(|w| w.trim_matches('@').contains('@')).map(str::to_string);
+    let known = address(&name).or_else(|| address(&n.help));
+    let kind = n.role == "list item" || known.is_some() && matches!(n.role.as_str(), "button" | "link" | "text" | "group" | "custom");
+    if name.is_empty() || !kind {
+        return None;
+    }
+    let Some(address) = known else { return Some(format!("\"{}\"", name.replace('"', "'"))) };
+    let called = name.split('<').next().unwrap_or("").replace(&address, "").replace('"', "'");
+    let called = called.trim_matches(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '\''));
+    Some(if called.is_empty() { address } else { format!("\"{called}\" <{address}>") })
+}
+
+/// The pieces that stand in the fields of a window: within a field, before it
+/// in the same place, on its line or on those above it, or behind it.
+fn pieces(nodes: &[Node]) -> Vec<(String, String)> {
+    let is_field = |n: &Node| !n.secret && !n.fixed && matches!(n.role.as_str(), "text box" | "combo box" | "document");
+    let below = |i: usize| nodes[i + 1..].iter().position(|n| n.depth <= nodes[i].depth).map_or(nodes.len(), |k| i + 1 + k);
+    let mut out = Vec::new();
+    for (i, f) in nodes.iter().enumerate().filter(|(_, n)| is_field(n) && !n.name.trim().is_empty()) {
+        // The place that holds more than the field and its label.
+        let up = |i: usize| nodes[..i].iter().rposition(|n| n.depth < nodes[i].depth);
+        let mut around = up(i);
+        while let Some(p) = around.filter(|p| !(p + 1..below(*p)).any(|k| k != i && !(i..below(i)).contains(&k) && (is_field(&nodes[k]) || piece(&nodes[k]).is_some()))) {
+            around = up(p);
+        }
+        let Some(p) = around else { continue };
+        let name = squash(&f.name);
+        let mut add = |all: &[Node], fits: &mut dyn FnMut(&Node) -> bool| {
+            let mut within = None;
+            for n in all {
+                if within.is_some_and(|d| n.depth > d) {
+                    continue;
+                }
+                within = None;
+                if let Some(who) = piece(n) {
+                    // What stands in a piece, as its cross, is none.
+                    within = Some(n.depth);
+                    if fits(n) {
+                        out.push((name.clone(), who));
+                    }
+                }
+            }
+        };
+        let end = below(i);
+        // What a list offers is not what was chosen.
+        if f.role != "combo box" {
+            add(&nodes[i + 1..end], &mut |_| true);
+        }
+        let from = nodes[p + 1..i].iter().rposition(is_field).map_or(p + 1, |k| below(p + 1 + k).min(i));
+        let mut top = f.rect.y;
+        for n in nodes[from..i].iter().rev().filter(|n| piece(n).is_some() && !n.rect.empty()) {
+            if n.rect.y + n.rect.h + f.rect.h >= top && n.rect.y < f.rect.y + f.rect.h {
+                top = top.min(n.rect.y);
+            }
+        }
+        add(&nodes[from..i], &mut |n| n.rect.empty() || n.rect.y >= top && n.rect.y < f.rect.y + f.rect.h);
+        let to = nodes[end..below(p)].iter().position(is_field).map_or(below(p), |k| end + k);
+        add(&nodes[end..to], &mut |n| !n.rect.empty() && n.rect.y < f.rect.y + f.rect.h && f.rect.y < n.rect.y + n.rect.h);
+    }
+    out
+}
+
 impl Hands {
     fn seen(&mut self, w: &Window) -> Result<Seen> {
         let tree = self.read(w)?;
@@ -163,6 +234,7 @@ impl Hands {
                 }
                 let now = self.desk.node(&line.node)?.map(|n| (squash(&n.name), squash(&n.help))).unwrap_or_default();
                 out.node = line.node.clone();
+                out.row = line.with.first().filter(|_| line.alike).cloned().unwrap_or_default();
                 out.names = match now {
                     // It has no name of its own: the words in it.
                     (name, _) if name.is_empty() => self.seen_in(w, known)?.view.lines.iter().find(|l| l.node == line.node).map_or_else(|| words_on(line), words_on),
@@ -196,6 +268,7 @@ impl Hands {
                     }
                     Some(top) => {
                         out.node = top.node.clone();
+                        out.row = top.with.first().filter(|_| top.alike).cloned().unwrap_or_default();
                         out.names = words_on(top);
                         let more = works[1..].iter().filter(|l| !QUIET.contains(&l.role.as_str()) && !TAKEN.contains(&l.role.as_str()));
                         out.names.extend(more.flat_map(|l| words_on(l)));
@@ -264,7 +337,9 @@ impl Hands {
         let end = lines.iter().position(|l| l.node == out.node).map_or(lines.len(), |i| if out.field.is_some() { i + 1 } else { i });
         out.near = lines[..end].iter().rev().filter(|l| l.index.is_some()).take(12).map(|l| (l.role.clone(), l.name.clone())).collect();
         let holds = |n: &&Node| !n.secret && !n.fixed && matches!(n.role.as_str(), "text box" | "combo box" | "document") && n.value.as_deref().is_some_and(|v| !v.trim().is_empty());
-        out.fields = seen.nodes.iter().filter(holds).take(40).map(|n| (squash(&n.name), cap(&squash(n.value.as_deref().unwrap_or("")), 300))).collect();
+        // Whole: somebody at the end of a long list gets it too.
+        out.fields = seen.nodes.iter().filter(holds).map(|n| (squash(&n.name), squash(n.value.as_deref().unwrap_or("")))).collect();
+        out.pieces = pieces(&seen.nodes);
         Ok(())
     }
 
@@ -372,7 +447,7 @@ impl Hands {
         for (target, value) in all {
             let Some((_, line)) = self.there(session, step, &target, Want::Field, opened) else { continue };
             if matches!(line.role.as_str(), "text box" | "combo box" | "document") {
-                let text = cap(&squash(&text_of(&value)), 300);
+                let text = squash(&text_of(&value));
                 match out.iter_mut().find(|(name, ..)| *name == line.name) {
                     Some(had) if over => *had = (line.name, text, true),
                     Some(had) => had.1.push_str(&text),
@@ -454,8 +529,14 @@ impl Hands {
     /// scrolled to.
     fn there(&mut self, session: &str, step: &Value, v: &Value, want: Want, opened: bool) -> Option<(Window, Line)> {
         if let Some(i) = as_index(v) {
-            let (window, line) = self.session(session).seen.get(&i).cloned()?;
-            return Some((self.windows(session).ok()?.into_iter().find(|w| w.id == window)?, line));
+            let s = self.session(session);
+            let (window, line) = s.meant.get(&i).or(s.seen.get(&i)).cloned()?;
+            let w = self.windows(session).ok()?.into_iter().find(|w| w.id == window)?;
+            if self.stands(&line).ok().flatten().is_some() {
+                return Some((w, line));
+            }
+            let now = same::resolve(&line, &self.seen(&w).ok()?.view).map(|l| Line { index: line.index, ..l });
+            return Some((w, now.unwrap_or(line)));
         }
         let q = squash(v.as_str()?);
         let w = match get(step, &["window"]) {
@@ -474,5 +555,40 @@ impl Hands {
             Picked::One(l) => Some((w, l.clone())),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recipients_beside_a_field_are_read_with_it() {
+        let n = |depth: usize, role: &str, name: &str, x: i32, y: i32| Node { id: format!("{role}{x}.{y}"), depth, role: role.into(), name: name.into(), rect: Rect::new(x, y, 80, 20), ..Node::default() };
+        let tall = |n: Node| Node { rect: Rect { h: 400, ..n.rect }, ..n };
+        let nodes = [
+            n(0, "window", "Letter", 0, 0),
+            tall(n(1, "list", "Folders", 0, 40)),
+            n(2, "list item", "Inbox", 0, 40),
+            n(2, "list item", "Drafts", 0, 60),
+            n(1, "group", "", 100, 40),
+            // Two lines of them, and the field after the last.
+            n(2, "list", "", 100, 40),
+            n(3, "list item", "Smith, Anna <anna@x.example>", 100, 40),
+            n(4, "button", "Remove anna@x.example", 170, 40),
+            Node { help: "bob@x.example".into(), ..n(3, "list item", "Bob", 100, 60) },
+            n(2, "pane", "", 200, 60),
+            n(3, "text box", "To", 200, 60),
+            n(1, "group", "", 100, 90),
+            n(2, "text box", "Cc", 100, 90),
+            n(2, "button", "eve@x.example", 200, 90),
+            // What it offers for what is typed.
+            n(2, "list item", "Carl", 100, 120),
+            n(1, "text box", "Subject", 100, 150),
+        ];
+        let all = pieces(&nodes);
+        let of = |name: &str| all.iter().filter(|p| p.0 == name).map(|p| p.1.as_str()).collect::<Vec<_>>();
+        assert_eq!(of("To"), ["\"Smith, Anna\" <anna@x.example>", "\"Bob\" <bob@x.example>"]);
+        assert_eq!(of("Cc"), ["eve@x.example"]);
     }
 }

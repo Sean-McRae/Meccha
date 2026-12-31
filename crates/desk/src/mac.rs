@@ -141,7 +141,7 @@ impl Clone for Cf {
 impl Cf {
     /// What a function gave us to keep.
     fn own(p: Ptr) -> Option<Cf> {
-        (!p.is_null()).then_some(Cf(p))
+        (!p.is_null()).then(|| Cf(p))
     }
 
     /// What belongs to somebody else.
@@ -1234,7 +1234,7 @@ impl Desk for Mac {
             }
             Act::Select => put(&e, "AXSelected", &truth(true)) == 0,
             Act::Show => perform(&e, "AXScrollToVisible") == 0 || self.bring(&e),
-            Act::Mark | Act::Write(_) => false,
+            Act::Mark | Act::Write(_) | Act::Bring(_) => false,
             Act::Scroll { down, right } => self.scroll(&e, *down, *right),
             Act::Focus => put(&e, "AXFocused", &truth(true)) == 0,
             Act::Set(text) => {
@@ -1302,6 +1302,12 @@ impl Desk for Mac {
     fn grabs(&mut self, id: &str) -> Result<bool> {
         let kind = id.parse().ok().and_then(|id: u64| self.by_id.get(&id)).and_then(|e| attribute(e, "AXRole")).and_then(|r| r.text());
         Ok(matches!(kind.as_deref(), Some("AXPopUpButton" | "AXMenuButton")))
+    }
+
+    /// An event posted to a program is lost without a word when it does not
+    /// like it.
+    fn sure(&self) -> bool {
+        false
     }
 
     fn takes(&mut self, window: u64, node: Option<&str>, step: &Step) -> Result<Sent> {

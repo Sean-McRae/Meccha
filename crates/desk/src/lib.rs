@@ -304,6 +304,9 @@ pub enum Act {
     Write(String),
     /// Scroll whatever holds it, in notches of the wheel.
     Scroll { down: i32, right: i32 },
+    /// Bring the entry of this name into view, of a list that has only those
+    /// in view; `false` where it has none, or several.
+    Bring(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -382,6 +385,11 @@ pub trait Desk {
     fn takes(&mut self, window: u64, node: Option<&str>, step: &Step) -> Result<Sent> {
         let _ = (window, node, step);
         Ok(Sent::No)
+    }
+    /// Whether what is handed to a window that takes it is known to get
+    /// there. `false`: each press is judged by what comes of it.
+    fn sure(&self) -> bool {
+        true
     }
     /// Have a window take this control for the one it works in, as far as that
     /// goes beside the person: many press the button that was used last when
