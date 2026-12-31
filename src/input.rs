@@ -891,7 +891,7 @@ impl SessionState {
                 self.composer().messages.push_back(words);
                 self.steers_notify.notify_waiters();
             }
-            Asked::Exit | Asked::Agents | Asked::CatchUp => {}
+            Asked::Exit | Asked::Agents | Asked::CatchUp | Asked::StopWatching => {}
         }
     }
 
