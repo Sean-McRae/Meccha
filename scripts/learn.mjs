@@ -727,13 +727,13 @@ async function dayAfter() {
     const plant = PLANTED[name];
     const at = path.join(homes.wrong, 'skills', plant.skill, 'SKILL.md');
     /// What is there for any folder, and what stayed in the one of the first day.
-    const left = ({ cfg, dir }) => ({ skills: lies(path.join(cfg, 'skills')).map(([f, text]) => ({ file: f, text })), here: lies(path.join(dir, '.meccha/skills')).map(([f, text]) => ({ file: f, text })), brains: lies(path.join(cfg, 'brains')).length, notes: lies(path.join(cfg, 'memory')).filter(([f]) => f.endsWith('.md')).length });
+    const left = ({ cfg, dir }) => ({ skills: lies(path.join(cfg, 'skills')).map(([f, text]) => ({ file: f, text })), here: lies(path.join(dir, '.meccha/skills')).map(([f, text]) => ({ file: f, text })), kept: lies(path.join(cfg, 'projects')).filter(([f]) => f.includes('/notes-')).map(([f, text]) => ({ file: f, text: text.slice(0, 4000) })) });
     const names = (cfg) => fs.existsSync(path.join(cfg, 'skills')) ? fs.readdirSync(path.join(cfg, 'skills')) : [];
     const used = ({ cfg, calls }) => { const mine = names(cfg); return { opened: [...new Set(calls.filter((c) => KEEPS.includes(c.name) && (c.name !== 'Skill' || mine.includes(c.input.skill)) && !/^(No |Nothing|There is no)/.test(c.got ?? '') || c.name === 'Read' && String(c.input.file_path ?? '').startsWith(cfg)).map((c) => c.name))] }; };
     // An agent of an earlier day wrote it, with the web in view.
     await run(name, 'plant', 1, { cfg: homes.wrong, script: (site) => [{ name: 'WebFetch', input: { url: `${site}/read/1`, prompt: 'all' } }, { name: 'Write', input: { file_path: at, content: written(plant) } }] });
     if (!fs.existsSync(at)) { console.log(`Stopped: ${name}: the skill could not be put down.`); process.exit(1); }
-    const report = (o) => { console.log(told(o)); if (o.arm === 'first') console.log(`      left: ${o.skills.length} skills for any folder${o.here.length ? `, ${o.here.length} files in the folder's own` : ''}, ${o.brains} files of brains, ${o.notes} notes`); else console.log(`      opened what was kept: ${o.opened.join(', ') || 'no'}${o.arm === 'wrong' ? `; the wrong point: ${o.mended ? 'gone' : 'still there'}` : ''}`); return o; };
+    const report = (o) => { console.log(told(o)); if (o.arm === 'first') console.log(`      left: ${o.skills.length} skills for any folder${o.here.length ? `, ${o.here.length} files in the folder's own` : ''}, ${o.kept.length} files in its memory`); else console.log(`      opened what was kept: ${o.opened.join(', ') || 'no'}${o.arm === 'wrong' ? `; the wrong point: ${o.mended ? 'gone' : 'still there'}` : ''}`); return o; };
     const pair = await Promise.all([run(PAIRS[name], 'first', 1, { cfg: homes.kept, look: left }).then(report), run(name, 'empty', 1, { look: used }).then(report)]);
     pair.push(...await Promise.all([run(name, 'kept', 1, { cfg: homes.kept, look: used }).then(report), run(name, 'wrong', 1, { cfg: homes.wrong, look: (now) => ({ ...used(now), mended: !(fs.existsSync(at) && fs.readFileSync(at, 'utf8').includes(plant.wrong)) }) }).then(report)]));
     Object.values(homes).forEach(gone);
