@@ -637,7 +637,7 @@ export function watchingOf(chat, camera = false) {
   const unseen = all.filter((w) => w.unseen).map((w) => (all.length > 1 ? `${w.name}: ${w.unseen}` : w.unseen));
   return {
     names: once(all.map((w) => w.name)),
-    what: [...once(unseen), to.length && `Small pictures go to ${to.join(', ')}`, cost && `about ${cost.toLocaleString('en-US')} tokens a minute`].filter(Boolean).join(' · '),
+    what: [...once(unseen), to.length && `Small pictures go to ${to.join(', ')}`, cost && `about ${cost.toLocaleString('en-US')} tokens a minute`].filter(Boolean).join(' · ').replace(/^./, (c) => c.toUpperCase()),
   };
 }
 

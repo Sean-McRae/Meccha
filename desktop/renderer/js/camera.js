@@ -36,6 +36,24 @@ export function cameraButton(chatOf) {
   };
 }
 
+/** What the sign says beside "Your camera is open". */
+const openWords = (chat) => (watchingOf(chat, true) || {}).what || '';
+
+/** The sign in the large view of voice mode. */
+export function cameraSign(chatOf) {
+  const what = h('span');
+  const el = h('p.camera-sign.hidden', { role: 'status' }, icon('camera', 16), h('strong', 'Your camera is open'), what);
+  return {
+    el,
+    draw() {
+      const now = cameraOf(chatOf());
+      el.classList.toggle('hidden', !now || !now.on);
+      const more = now && now.on ? openWords(chatOf()) : '';
+      if (what.textContent !== more) what.textContent = more;
+    },
+  };
+}
+
 /** The chat whose camera is open, whichever is on the screen, else the one here that waits for the click. */
 export function cameraChat() {
   const open = Object.values(state.chats).find((chat) => (cameraOf(chat) || {}).on);
@@ -59,7 +77,7 @@ export function createCameraLine() {
     drawButton();
     const { on: open } = cameraOf(chat);
     const says = open ? 'Your camera is open' : 'Meccha may look once you open the camera';
-    const more = !open ? '' : [(watchingOf(chat, true) || {}).what, chat !== currentChat() && chat.title].filter(Boolean).join(' · ');
+    const more = !open ? '' : [openWords(chat), chat !== currentChat() && chat.title].filter(Boolean).join(' · ');
     if (title.textContent !== says) title.textContent = says;
     if (what.textContent !== more) what.textContent = more;
   };

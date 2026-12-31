@@ -78,6 +78,22 @@ module.exports = [
     },
   },
   {
+    name: 'watching', state: base(), sessions, size: small,
+    async run({ js, wait, waitFor, shot }) {
+      await js(`window.__meccha.runAction('talk.start'); 1`);
+      await waitFor(`${text('.talk-state')} === 'Listening'`);
+      await js(`window.__meccha.runAction('talk.end'); 1`);
+      await line(js, { type: 'state', camera: { on: true, allowed: true, asked: false }, watching: [{ name: 'the camera', camera: true, to: 'api.example.com', tokens_a_minute: 9000 }, { name: 'the film in Firefox', camera: false, unseen: 'its window is minimized', to: 'api.example.com', tokens_a_minute: 12000 }] });
+      await waitFor(`${text('.composer-above')}.includes('Watching the film in Firefox')`);
+      await wait(300);
+      await shot('1-both');
+      await js(`window.__meccha.runAction('settings.open', 'work', 'camera'); 1`);
+      await waitFor(`document.body.innerText.includes('Small pictures go to the server of your model')`);
+      await wait(600);
+      await shot('2-switch');
+    },
+  },
+  {
     name: 'talk-asks', state: base(), sessions, size: small,
     async run({ js, wait, waitFor, shot }) {
       await js(`window.__meccha.runAction('talk.start'); 1`);

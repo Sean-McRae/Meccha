@@ -15,7 +15,7 @@ import { $, h } from './ui/dom.js';
 import { icon } from './ui/icon.js';
 import { toast } from './ui/toast.js';
 import { createWave } from './composer/wave.js';
-import { cameraButton } from './camera.js';
+import { cameraButton, cameraSign } from './camera.js';
 
 const STATES = { preparing: 'One moment', listening: 'Listening', hearing: 'Listening to you', thinking: 'Working', speaking: 'Speaking', muted: 'Your microphone is off' };
 /** What is going on, in words. */
@@ -170,12 +170,13 @@ function build() {
   const screen = h('div.talk-screen.hidden');
   const mute = muteButton();
   const camera = cameraButton(talkChat);
+  const sees = cameraSign(talkChat);
   const halt = h('button.btn.quiet', { type: 'button', onclick: () => stop(talk.chatId) }, icon('square'), h('span', 'Stop the work'));
   const small = h('button.btn.quiet', { type: 'button', dataset: { keys: 'escape', tip: 'Read and write in the chat; the talk goes on', tipSide: 'top' }, onclick: () => showLarge(false) }, icon('minimize-2'), h('span', 'Show the chat'));
   const end = h('button.btn', { type: 'button', onclick: () => tellTalk('stop') }, icon('x'), h('span', 'End'));
   return {
-    fox, status, theirs, own, work, ask, notice, screen, mute, camera, halt, end,
-    page: [h('div.talk-main', h('div.talk-stage', fox, status, notice, h('div.talk-words', theirs, own, ask), work), screen), h('div.talk-bar', { role: 'group', 'aria-label': 'Voice mode' }, mute.button, camera.button, halt, small, end)],
+    fox, status, theirs, own, work, ask, notice, screen, mute, camera, sees, halt, end,
+    page: [h('div.talk-main', h('div.talk-stage', fox, status, sees.el, notice, h('div.talk-words', theirs, own, ask), work), screen), h('div.talk-bar', { role: 'group', 'aria-label': 'Voice mode' }, mute.button, camera.button, halt, small, end)],
   };
 }
 
@@ -256,6 +257,7 @@ export function installTalk() {
     set(ui.notice, talk.heard || talk.notice);
     ui.mute.draw();
     ui.camera.draw();
+    ui.sees.draw();
     ui.halt.classList.toggle('hidden', !reply());
     const quiet = talk.speaks;
     ui.fox.disabled = !quiet;

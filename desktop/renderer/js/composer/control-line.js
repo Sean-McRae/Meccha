@@ -59,9 +59,9 @@ export function createElsewhereLine() {
 const list = new Intl.ListFormat('en');
 
 /** A line that names what goes on beside the work in this chat, for as long as it does, with a Stop. `of` says what: { names, what } or null. */
-function createBesideLine({ label, sign, says, ends, of }) {
+function createBesideLine({ label, sign, says, ends, of, whole = false }) {
   const whose = h('strong', { role: 'status' });
-  const what = h('span.control-what.truncate.tnum', { dir: 'auto' });
+  const what = h(`span.control-what.tnum${whole ? '' : '.truncate'}`, { dir: 'auto' });
   const end = h('button.btn.quiet.sm', { type: 'button', onclick: () => stopListening(currentChat().id) }, 'Stop');
   const el = h('div.control-line.hidden', { role: 'group', 'aria-label': label }, h('span.control-mark', icon(sign, 16)), h('span.grow', whose, what), end);
   const draw = () => {
@@ -83,4 +83,4 @@ function createBesideLine({ label, sign, says, ends, of }) {
 /** Whose sound Meccha hears. */
 export const createListenLine = () => createBesideLine({ label: 'What Meccha listens to', sign: 'volume-2', says: 'Listening to', ends: 'Stop listening and watching', of: listeningOf });
 /** What it watches along. */
-export const createWatchLine = () => createBesideLine({ label: 'What Meccha watches', sign: 'eye', says: 'Watching', ends: 'Stop watching and listening', of: (chat) => watchingOf(chat) });
+export const createWatchLine = () => createBesideLine({ label: 'What Meccha watches', sign: 'eye', says: 'Watching', ends: 'Stop watching and listening', whole: true, of: (chat) => watchingOf(chat) });
