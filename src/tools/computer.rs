@@ -588,8 +588,8 @@ impl Watch for Guard {
             _ => None,
         };
         // Where nobody is asked about the program, what runs there is judged
-        // by itself, as the person chose for commands.
-        let free = self.ctx.permissions.frees(NAME) && !self.ctx.permissions.users_bypass();
+        // by itself.
+        let free = self.ctx.permissions.full_autonomy();
         // A file that Edit may not change without the person is not changed
         // by way of a program either.
         if free {
@@ -606,7 +606,7 @@ impl Watch for Guard {
             }
             match self.ctx.permissions.check("Bash", &as_command) {
                 Decision::Deny(why) => return Err(crate::ui::rule_denial_message(&why)),
-                Decision::Ask(why) if free && !only_shows(step) => return Err(format!("this runs a command, and commands are judged as ever, also in full autonomy ({why}). Nothing was done here. Give the command to Bash, or reach the goal in the program itself")),
+                Decision::Ask(why) if free && !only_shows(step) => return Err(self.ctx.state.account.not_done("Bash", command.trim(), &why)),
                 _ => {}
             }
         }
@@ -663,7 +663,7 @@ impl Watch for Guard {
             // Working there was allowed when the step was.
             (one[DESK]["sends"], one[DESK]["alone"]) = (json!([sent]), json!(true));
         }
-        let unasked = self.ctx.permissions.unasked(NAME);
+        let unasked = self.ctx.permissions.nothing_waits();
         let held = !unasked && self.ctx.state.mission.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|m| m.is_live());
         if !held && matches!(self.ctx.permissions.check(NAME, &one), Decision::Allow) {
             if unasked {
@@ -1330,7 +1330,7 @@ mod tests {
     }
 
     /// In full autonomy a program asks nothing, and what runs a command is
-    /// still a command.
+    /// still judged as one.
     #[test]
     fn what_runs_a_command_is_known_for_one() {
         let shell = |step: Value| runs(&step, true);

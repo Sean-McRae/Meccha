@@ -138,9 +138,9 @@ const SETTINGS: &[Setting] = &[
         label: "Autonomy",
         what: What::Autonomy,
         saved: Saved::Config(&["computer", "autonomy"]),
-        options: &[Opt("\"ask\"", "ask me", "Asks before it works in a program or on a site, and before it sends, deletes, shares or buys"), Opt("\"full\"", "full autonomy", "Never asks there: sends, deletes, shares and buys by itself. Commands and files go by Permissions")],
+        options: &[Opt("\"ask\"", "ask me", "Asks as Permissions says, and before it works in a program or on a site, sends, deletes, shares or buys"), Opt("\"full\"", "full autonomy", "Never asks: runs commands, changes files, works in your programs, sends, deletes, shares and buys by itself")],
         opens: None,
-        about: "In programs, in the browser and when listening",
+        about: "Whether the work stops for your yes",
     },
     Setting { section: "Computer", label: "Own cursor", what: What::OwnCursor, saved: Saved::Config(&["computer", "own_cursor"]), options: ON_OFF, opens: None, about: "Show where Meccha points and clicks on the desktop" },
     Setting {
@@ -272,7 +272,7 @@ impl Files {
 fn now(agent: &Agent, setting: &Setting, files: &Files) -> Value {
     let settings = &agent.runtime.loaded.settings;
     match setting.what {
-        What::Permissions => json!(agent.permissions.current_mode().to_string()),
+        What::Permissions => json!(agent.permissions.chosen_mode().to_string()),
         What::Sandbox => json!(settings.sandbox.mode.as_deref().unwrap_or("off")),
         What::Review => json!(agent.runtime.auto_verify),
         What::LookFirst => json!(agent.runtime.app_config.look_first.unwrap_or(true)),
@@ -440,7 +440,7 @@ fn row(agent: &Agent, setting: &'static Setting, files: &Files) -> Row {
     let option = setting.options.iter().find(|o| parsed(o.0) == value);
     let label = match (option, setting.what, &value) {
         (Some(option), _, _) => option.1.to_string(),
-        (None, What::Permissions, _) => mode_name(agent.permissions.current_mode()).to_string(),
+        (None, What::Permissions, _) => mode_name(agent.permissions.chosen_mode()).to_string(),
         (None, What::Questions, Value::Number(n)) => format!("wait {}", crate::mission::short_duration(n.as_i64().unwrap_or(0))),
         (None, _, Value::String(s)) => meccha_stage::clean::clean(s),
         (None, _, other) => other.to_string(),
@@ -451,7 +451,8 @@ fn row(agent: &Agent, setting: &'static Setting, files: &Files) -> Row {
         _ => Source::Session,
     };
     let means = match (setting.what, option) {
-        (What::Permissions, _) => commands::mode_about(agent.permissions.current_mode()),
+        (What::Permissions, _) if agent.permissions.full_autonomy() => "Comes back when full autonomy is switched off; choosing one that asks switches it off",
+        (What::Permissions, _) => commands::mode_about(agent.permissions.chosen_mode()),
         (What::SharedMouse, _) if agent.permissions.full_autonomy() => "In full autonomy it is used without asking, whatever is chosen here, and in a pause of yours",
         (What::SharedMouse, _) if agent.permissions.users_bypass() && value != "never" => "With bypass permissions it is used without asking, in a pause of yours",
         (_, Some(option)) => option.2,

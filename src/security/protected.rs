@@ -115,6 +115,19 @@ fn reason_with(path: &Path, cwd: &Path, hooks: Option<&Path>) -> Option<&'static
     None
 }
 
+/// What Meccha itself is allowed and what it starts: its settings, not the
+/// skills, agents, commands and rules beside them, which are work like other.
+/// Full autonomy holds by these, so it does not reach them.
+pub fn own_settings(path: &Path) -> bool {
+    let path = crate::config::normalize_path(path);
+    if let Some(rel) = inside(&path, &crate::config::config_dir()) {
+        return !rel.ends_with(".md") && !matches!(rel.split('/').next(), Some("projects" | "daemon" | "skills" | "agents" | "commands" | "rules"));
+    }
+    let path = path.to_string_lossy().replace('\\', "/");
+    let path = if meccha_sys::path::ANY_CASE { path.to_lowercase() } else { path };
+    path.rsplit_once("/.meccha/").is_some_and(|(_, name)| name == "mcp.json" || name.starts_with("settings") && name.ends_with(".json"))
+}
+
 /// A protected file that runs, or that names what runs, without anyone
 /// starting it. The rest (`.env`) only holds values: a build that writes
 /// one is not stopped for it.

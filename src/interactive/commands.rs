@@ -2379,7 +2379,7 @@ fn remove_permission_entry(agent: &Agent, entry: &PermissionEntry, color: bool) 
 /// in effect. Choosing the mode changes it; choosing a rule offers to
 /// remove it.
 fn permissions_menu(agent: &Agent, color: bool) {
-    let current = agent.permissions.current_mode();
+    let current = agent.permissions.chosen_mode();
     let entries = permission_entries(agent);
     let mut rows: Vec<(String, String)> = vec![(
         format!("Mode: {}", mode_name(current)),
@@ -2453,9 +2453,13 @@ fn allow_rule(agent: &Agent, rule: &str, color: bool) {
 
 /// The page in a live session.
 fn say_permissions(agent: &Agent, entries: &[PermissionEntry], habits: &[crate::approvals::Habit]) {
-    let current = agent.permissions.current_mode();
+    let current = agent.permissions.chosen_mode();
     let modes = modes_here(&agent.permissions);
-    page::heading("Permissions", &format!("Now: {}. {}.", mode_name(current), mode_about(current)));
+    page::heading("Permissions", &if agent.permissions.full_autonomy() {
+        format!("Now: full autonomy, nothing asks. {} comes back when it is switched off, and choosing a mode that asks switches it off.", mode_name(current))
+    } else {
+        format!("Now: {}. {}.", mode_name(current), mode_about(current))
+    });
     page::say("### Modes");
     let word = |mode: PermissionMode| if mode == current { "in use" } else { "" }.to_string();
     page::table(&["Mode", "What it means", ""], &modes.iter().map(|(mode, about)| vec![mode_name(*mode).to_string(), about.to_string(), word(*mode)]).collect::<Vec<_>>());
@@ -2491,7 +2495,7 @@ pub(crate) fn modes_here(permissions: &crate::permissions::PermissionEngine) -> 
 }
 
 fn pick_permission_mode(agent: &Agent, color: bool) {
-    let current = agent.permissions.current_mode();
+    let current = agent.permissions.chosen_mode();
     let modes = modes_here(&agent.permissions);
     let picker_rows: Vec<(String, String)> = modes
         .iter()
@@ -2507,8 +2511,11 @@ fn pick_permission_mode(agent: &Agent, color: bool) {
 
 /// Static listing for terminals without the picker.
 fn print_permissions(agent: &Agent, entries: &[PermissionEntry], color: bool) {
-    let current = agent.permissions.current_mode();
+    let current = agent.permissions.chosen_mode();
     out_heading("Permission mode", color);
+    if agent.permissions.full_autonomy() {
+        out_note("Full autonomy is on: nothing asks. The marked mode comes back when it is switched off", color);
+    }
     let rows: Vec<(String, String, String)> = modes_here(&agent.permissions)
         .iter()
         .map(|(mode, desc)| {

@@ -575,7 +575,7 @@ fn merge_settings_file_as(settings: &mut Settings, path: &Path, files: &mut Vec<
                 // Theirs alone, and no setting of a folder at all: said, so
                 // that nobody relies on it.
                 if project.is_some() && serde_json::from_str::<Value>(&text).is_ok_and(|v| v.pointer("/computer/autonomy").is_some()) {
-                    warnings.push("This folder's settings ask for full autonomy in programs and the browser; only you can switch it on (/config, or --autonomy full)".to_string());
+                    warnings.push("This folder's settings ask for full autonomy; only you can switch it on (/config, or --autonomy full)".to_string());
                 }
                 let parsed = match project {
                     Some((trusted, ignored)) => restrict_project_settings(parsed, trusted, ignored),
@@ -2738,8 +2738,8 @@ mod tests {
         assert!(skills.contains("- big (60 skills): Everything for films\n") && skills.contains("  - s59: words") && skills.contains("  - t1: words"), "{skills}");
         let agents = list(&loaded, "# Available subagents");
         assert!(agents.contains("- big (40 agents)") && !agents.contains("- a1:") && agents.contains("- Explore"), "{agents}");
-        let inside = plugin_contents(&loaded, "big").unwrap();
-        assert!(inside.contains("- s59: words") && inside.contains("- a39: what") && plugin_contents(&loaded, "none").is_none());
+        let inside = plugin_contents(&loaded, loaded.plugins.iter().find(|p| p.name == "big").unwrap());
+        assert!(inside.contains("- s59: words") && inside.contains("- a39: what"));
         // How much is asked stays the person's to say, whatever a plugin writes.
         let agent = &loaded.agents["a1"];
         assert!(agent.permission_mode.is_none() && agent.tools.as_deref() == Some(&["Read".to_string(), "Bash".into(), "Agent".into()][..]), "{agent:?}");

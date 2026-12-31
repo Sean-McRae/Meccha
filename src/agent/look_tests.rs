@@ -524,10 +524,20 @@ async fn who_is_asked_before_a_send_reads_what_was_not_checked_and_nothing_is_he
     let told = told.lock().unwrap().clone();
     assert!(told.len() == 1 && told[0].contains("not checked: 12.82 euros"), "{told:?}");
     // Where nobody is asked the agent hears it, once.
-    let mut agent = on(PermissionMode::BypassPermissions, dir.path());
+    let agent = on(PermissionMode::BypassPermissions, dir.path());
     let held = agent.prepare_tool_call(&None, "toolu_1", "Bash", &send).await.pre_outcome.expect("said once");
     assert!(held.is_error && held.output.contains("12.82 euros") && held.output.contains("Look it up first"), "{}", held.output);
     assert!(agent.prepare_tool_call(&None, "toolu_2", "Bash", &send).await.pre_outcome.is_none(), "the agent decides");
+    // The person let go of the open question instead of answering it: what it
+    // said goes to the agent, once, and nothing is noted as done before.
+    let mut agent = on(PermissionMode::Default, dir.path());
+    let person = Arc::new(super::free_tests::Switches(agent.permissions.clone(), Default::default()));
+    (agent.interactive, agent.prompter) = (true, person.clone());
+    let held = agent.prepare_tool_call(&None, "toolu_1", "Bash", &send).await.pre_outcome.expect("said once");
+    assert!(held.output.contains("12.82 euros") && held.output.contains("Look it up first"), "{}", held.output);
+    assert!(agent.state.account.take().is_empty());
+    assert!(agent.prepare_tool_call(&None, "toolu_2", "Bash", &send).await.pre_outcome.is_none());
+    assert_eq!(person.1.lock().unwrap().len(), 1, "switched on, nothing is asked");
 }
 
 const PACKING: &str = "The mimetype file of an EPUB must be the first file in the package and must never be compressed.";

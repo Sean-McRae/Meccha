@@ -48,8 +48,23 @@ struct Permission {
     _waiting: PermissionWait,
 }
 
-fn nobody() -> bool {
-    !crate::presence::local().attended()
+/// How a permission ends without an answer: judged again when the person
+/// switched on full autonomy, else given up when they are not there.
+fn unanswered(ask: &PermissionAsk) -> Option<End> {
+    if ask.judge.is_some_and(|(engine, _)| engine.full_autonomy()) {
+        return Some(End::Freed);
+    }
+    (ask.while_there && !crate::presence::local().attended()).then_some(End::Away)
+}
+
+/// What becomes of it when they switch it on now, for the app to say before.
+fn in_full_autonomy(ask: &PermissionAsk) -> &'static str {
+    match ask.judge {
+        Some((engine, _)) if !engine.as_if_free().full_autonomy() => "waits",
+        Some((_, true)) => "runs",
+        Some((_, false)) => "left",
+        None => "waits",
+    }
 }
 
 impl Permission {
@@ -75,6 +90,7 @@ impl Permission {
             "allow": label(PermissionChoice::Allow),
             "always": always,
             "deny": words.no_label(),
+            "autonomy": in_full_autonomy(ask),
         });
         let parts: Vec<Value> = warned.iter().enumerate().flat_map(|(at, (_, parts))| parts.iter().map(move |text| json!({"warning": at, "text": text}))).collect();
         if !parts.is_empty() {
@@ -100,6 +116,7 @@ impl Permission {
     fn settle(&self, end: End) -> PermissionChoice {
         let line = match end {
             End::Away => return PermissionChoice::Away,
+            End::Freed => return PermissionChoice::Freed,
             End::Stopped => return PermissionChoice::Interrupt,
             End::Answered(line) => line,
         };
@@ -124,7 +141,7 @@ impl Permission {
 
 fn permission_now(ask: PermissionAsk) -> PermissionChoice {
     let open = Permission::open(&ask);
-    open.settle(open.ask.wait(ask.while_there.then_some(&nobody as &dyn Fn() -> bool)))
+    open.settle(open.ask.wait(Some(&|| unanswered(&ask))))
 }
 
 // ── Questions ───────────────────────────────────────────────────────────
@@ -173,6 +190,7 @@ impl Questions {
             "agent_id": id,
             "tool_use_id": (!asker.call.is_empty()).then_some(asker.call),
             "questions": shown,
+            "autonomy": if asker.call.is_empty() || all.iter().any(|q| q.secret) { "waits" } else { "decided" },
         });
         let waiting = crate::attention::question_waiting(&first.question);
         let known: Vec<Vec<String>> = all.iter().map(|q| q.options.iter().map(|(label, _)| label.clone()).collect()).collect();
@@ -186,7 +204,7 @@ impl Questions {
     /// The answers, and how many questions they cover.
     fn settle(&self, end: End) -> Result<(String, usize), String> {
         let line = match end {
-            End::Away => return Ok((String::new(), 0)),
+            End::Away | End::Freed => return Ok((String::new(), 0)),
             End::Stopped => return Err("Interrupted by user.".to_string()),
             End::Answered(line) => line,
         };
@@ -221,15 +239,15 @@ impl Questions {
 
 impl Prompter for LivePrompter {
     fn ask_permission(&self, tool: &str, input: &Value, reason: &str) -> PermissionChoice {
-        permission_now(PermissionAsk { asker: Asker::default(), tool, input, reason, while_there: false })
+        permission_now(PermissionAsk { asker: Asker::default(), tool, input, reason, while_there: false, judge: None })
     }
 
     fn ask_subagent_permission(&self, agent: &str, tool: &str, input: &Value, reason: &str) -> PermissionChoice {
-        permission_now(PermissionAsk { asker: Asker { call: "", helper: Some((agent, "")) }, tool, input, reason, while_there: false })
+        permission_now(PermissionAsk { asker: Asker { call: "", helper: Some((agent, "")) }, tool, input, reason, while_there: false, judge: None })
     }
 
     fn ask_permission_while_there(&self, agent: Option<&str>, tool: &str, input: &Value, reason: &str) -> PermissionChoice {
-        permission_now(PermissionAsk { asker: Asker { call: "", helper: agent.map(|agent| (agent, "")) }, tool, input, reason, while_there: true })
+        permission_now(PermissionAsk { asker: Asker { call: "", helper: agent.map(|agent| (agent, "")) }, tool, input, reason, while_there: true, judge: None })
     }
 
     fn ask_question(&self, questions: &Value) -> Result<String, String> {
@@ -239,21 +257,26 @@ impl Prompter for LivePrompter {
 
     fn ask_question_unless(&self, questions: &Value, gone: &dyn Fn() -> bool) -> Result<(String, usize), String> {
         let open = Questions::open(Asker::default(), questions)?;
-        open.settle(open.ask.wait(Some(gone)))
+        open.settle(open.ask.wait(Some(&|| gone().then_some(End::Away))))
     }
 
     fn permission<'a>(&'a self, ask: PermissionAsk<'a>) -> BoxFuture<'a, PermissionChoice> {
         Box::pin(async move {
             let open = Permission::open(&ask);
-            let end = open.ask.answered(ask.while_there.then_some(&nobody as &(dyn Fn() -> bool + Send + Sync))).await;
+            let end = open.ask.answered(Some(&|| unanswered(&ask))).await;
             open.settle(end)
         })
+    }
+
+    fn permission_now(&self, ask: PermissionAsk<'_>) -> PermissionChoice {
+        permission_now(ask)
     }
 
     fn questions<'a>(&'a self, asker: Asker<'a>, questions: &'a Value, gone: &'a (dyn Fn() -> bool + Send + Sync)) -> BoxFuture<'a, Result<(String, usize), String>> {
         Box::pin(async move {
             let open = Questions::open(asker, questions)?;
-            let end = open.ask.answered(Some(gone)).await;
+            let ends = || gone().then(|| if super::state::nothing_waits() { End::Freed } else { End::Away });
+            let end = open.ask.answered(Some(&ends)).await;
             open.settle(end)
         })
     }
@@ -317,6 +340,10 @@ pub(crate) async fn type_in(ctx: &ToolContext, program: &str, prompt: &str, scre
 }
 
 // ── The choices of commands ─────────────────────────────────────────────
+
+fn given_up(spec: &SelectSpec) -> Option<End> {
+    spec.give_up.is_some_and(|gone| gone()).then_some(End::Away)
+}
 
 /// The name each row is answered by: its label, with more where two rows
 /// have the same.
@@ -396,8 +423,8 @@ pub(crate) fn pick(spec: &SelectSpec) -> SelectOutcome {
     let read = std::sync::Arc::new(read);
     let fits = read.clone();
     let ask = Ask::open(event, false, move |line| turned_down(line) || fits(line).is_some());
-    match ask.wait(spec.give_up) {
-        End::Away => SelectOutcome::GaveUp,
+    match ask.wait(Some(&|| given_up(spec))) {
+        End::Away | End::Freed => SelectOutcome::GaveUp,
         End::Stopped => SelectOutcome::Interrupted,
         End::Answered(line) if choice(&line) == "stop" => {
             super::interrupt();
@@ -450,8 +477,8 @@ fn fill_in(spec: &SelectSpec, only: &Choice, input: &crate::select::ChoiceInput)
         event["text"] = json!(page::words(&body(super::COLUMNS).join("\n")));
     }
     let ask = Ask::open(event, false, |line| turned_down(line) || line["text"].is_string());
-    match ask.wait(spec.give_up) {
-        End::Away => SelectOutcome::GaveUp,
+    match ask.wait(Some(&|| given_up(spec))) {
+        End::Away | End::Freed => SelectOutcome::GaveUp,
         End::Stopped => SelectOutcome::Interrupted,
         End::Answered(line) if choice(&line) == "stop" => {
             super::interrupt();

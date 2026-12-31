@@ -1338,6 +1338,8 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "Board" => crate::org::board_tool(ctx, &value).await,
         "Talk" => crate::talk::tool::talk_tool(ctx, &value).await,
         "Consult" => crate::org::consult::consult_tool(ctx, &value).await,
+        // The plan would wait for a yes.
+        "EnterPlanMode" if ctx.permissions.full_autonomy() => ToolOutcome::ok(format!("{} So no plan waits for a yes: look around as far as you need, decide the plan yourself and carry it out.", crate::account::UNASKED)),
         "EnterPlanMode" => {
             ctx.permissions.enter_plan();
             ToolOutcome::ok(

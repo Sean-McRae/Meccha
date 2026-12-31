@@ -161,7 +161,7 @@ Auxiliary paths such as `--add-dir`, `--plugin-dir`, and `--mcp-config` resolve 
 | --- | --- |
 | `--permission-mode <default\|acceptEdits\|sandbox\|plan\|bypassPermissions\|dontAsk>` | Permission mode (aliases like `accept-edits`, `dont_ask` are accepted) |
 | `--dangerously-skip-permissions` | Shortcut for `bypassPermissions` |
-| `--autonomy <ask\|full>` | `full`: programs, the browser and listening work without a question in this run (see [Full autonomy](permissions.md#full-autonomy)); wins over the setting |
+| `--autonomy <ask\|full>` | `full`: nothing asks in this run, neither files and commands nor programs, the browser and listening (see [Full autonomy](permissions.md#full-autonomy)); wins over the setting |
 | `--allowed-tools <LIST>` | Comma/space-separated allow rules, repeatable; parentheses are preserved, e.g. `"Bash(git *),Read"` |
 | `--disallowed-tools <LIST>` | Deny rules, repeatable; also removes built-in tools from the model's tool list |
 | `--tools <LIST>` | Restrict built-in tools to this list (MCP tools are still appended) |
