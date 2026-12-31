@@ -5,6 +5,9 @@
 
 const { ATLAS, fixedDates, now, sessions, withChat } = require('./fixtures.js');
 
+// A page as a helper sees it.
+const SEEN = 'C:\\Users\\Robin\\AppData\\helper-1.png';
+const PAGE = '<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000"><rect width="1600" height="1000" fill="#fff"/><rect width="1600" height="90" fill="#33506b"/><g fill="#c9d2da"><rect x="200" y="200" width="700" height="44" rx="8"/><rect x="200" y="300" width="1200" height="20" rx="6"/><rect x="200" y="350" width="1100" height="20" rx="6"/><rect x="200" y="400" width="1160" height="20" rx="6"/></g></svg>';
 const SIZES = ['1320x860', '900x700', '720x520'];
 const must = async (s, code, else_) => {
   if (!(await s.js(code))) throw new Error(`${else_}; the focus is on ${await s.js('document.activeElement.outerHTML.slice(0, 160)')}`);
@@ -133,6 +136,22 @@ module.exports = [
     await must(s, 'document.querySelector(".look-waiting").classList.contains("hidden")', 'It was read');
     await s.shot('said');
   }),
+  // What a helper sees and reads stands beside its own step.
+  scene('crew-sees', three, async (s) => {
+    await panel(s);
+    await s.js(`document.querySelector('${row('h-1')}').click()`);
+    await s.waitFor('document.querySelector("#transcript .msg.user .bubble-text")?.textContent.startsWith("Find every place in src")', 4000);
+    const own = { agent_id: 'h-1', in_call: 'started-it' };
+    const lines = [
+      { type: 'helper', agent_id: 'h-1', event: { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'eye', name: 'Browser', input: { action: 'open', url: 'https://docs.example.org/dates' } }] } } },
+      { type: 'view', source: 'browser', tool_use_id: 'eye', path: SEEN, width: 1600, height: 1000, pointer: [300, 400], what: 'Open the page', ...own },
+      { type: 'web', id: 'w1', tool_use_id: 'eye', kind: 'page', url: 'https://docs.example.org/dates', wanted: 'how dates are written', state: 'asked', ...own },
+    ];
+    await s.js(`window.mock.say(window.__meccha.currentChat().id, ${lines.map((l) => JSON.stringify(l)).join(', ')})`);
+    await s.waitFor('!!document.querySelector("#transcript .pic")', 4000);
+    await s.wait(500);
+    await s.shot();
+  }, { thumbnail: { ok: true, dataUrl: `data:image/svg+xml;utf8,${encodeURIComponent(PAGE)}` }, pictures: { [SEEN]: PAGE } }),
   scene('crew-keys', three, async (s) => {
     await s.js(`document.querySelector(${JSON.stringify(COUNT)}).focus()`);
     await s.key('Space');
