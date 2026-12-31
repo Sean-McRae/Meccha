@@ -332,7 +332,7 @@ fn out_memory(text: &str, color: bool) {
 // ── This chat's memory ──────────────────────────────────────────────────
 
 /// What only this chat knows: kind, id, text, when.
-fn chat_items(agent: &Agent) -> Vec<(&'static str, String, String, String)> {
+pub(super) fn chat_items(agent: &Agent) -> Vec<(&'static str, String, String, String)> {
     let mut out: Vec<(&'static str, String, String)> = agent.state.rules.all().into_iter().map(|r| ("rule", r.text, r.since)).collect();
     if let Some(mission) = agent.state.mission.lock().unwrap().as_ref() {
         let holds = |f: &&crate::evidence::Belief| f.status != crate::evidence::BeliefStatus::Superseded;

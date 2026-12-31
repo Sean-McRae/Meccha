@@ -1,11 +1,13 @@
 //! `/memory`: what Meccha remembers, why, and one key to change or forget
 //! it. What the person asked for comes first, then what Meccha noted by
-//! itself and what worked before, then the files that load with them.
+//! itself and what worked before, then the files that load with them. What
+//! only the open chat knows stands apart at the end.
 
 use super::*;
 use crate::composer::editor::{composer_edit, LineEditor};
 use crate::evolve::Lesson;
 use crate::input::Key;
+use crate::memory::entries::Entry;
 use crate::memory::{self, edit, Scope};
 use crate::page::{self, Page};
 use std::time::Duration;
@@ -14,6 +16,9 @@ use std::time::Duration;
 enum What {
     /// Something the person asked for, in the feedback note at this path.
     Lesson(PathBuf, Lesson),
+    /// Something they said about themselves or their work: its id, the file it
+    /// stands in, their words, and whether it holds everywhere.
+    Told(String, PathBuf, String, bool),
     /// A note: its store, and its name inside it.
     Note(PathBuf, String),
     /// How something was done that a check proved.
@@ -22,13 +27,17 @@ enum What {
     Skill(String, PathBuf),
     /// A file of instructions.
     File(PathBuf),
+    /// What only this chat knows.
+    Chat(String),
 }
 
 impl What {
     fn path(&self) -> PathBuf {
         match self {
             What::Lesson(path, _) | What::Method(path) | What::Skill(_, path) | What::File(path) => path.clone(),
+            What::Told(_, path, ..) => path.clone(),
             What::Note(root, rel) => root.join(rel),
+            What::Chat(_) => PathBuf::new(),
         }
     }
 }
@@ -45,9 +54,11 @@ struct Item {
 
 const WAITING: &str = "Waiting for you";
 const ASKED: &str = "You asked me to";
+const TOLD: &str = "You told me";
 const NOTED: &str = "I noted";
 const WORKED: &str = "What worked before";
 const FILES: &str = "Files";
+const CHAT: &str = "Only this chat knows";
 
 fn clean(text: &str) -> String {
     meccha_stage::clean::clean(text).split_whitespace().collect::<Vec<_>>().join(" ")
@@ -70,6 +81,23 @@ fn joined(parts: &[&str]) -> String {
 
 fn everywhere(agent: &Agent) -> PathBuf {
     memory::global_root(&agent.runtime.config_dir).join("notes/feedback.md")
+}
+
+/// What is remembered in this folder and everywhere, as entries.
+fn remembered(agent: &Agent) -> Vec<Entry> {
+    let (config_dir, cwd) = (&agent.runtime.config_dir, &agent.runtime.cwd);
+    memory::entries::collect(config_dir, &memory::entries::folders(config_dir, cwd, false))
+}
+
+/// Do `act` to the entry with this id, and what it may write to.
+fn told_act(agent: &Agent, id: &str, act: &edit::Act<'_>) -> Result<()> {
+    let entry = remembered(agent).into_iter().find(|e| e.id == id).ok_or_else(|| anyhow::anyhow!("It was already gone"))?;
+    edit::run(&edit::Place::of(&agent.runtime.config_dir, &agent.runtime.cwd), &entry, act).map(drop)
+}
+
+fn told_files(agent: &Agent) -> Vec<PathBuf> {
+    let stores = [memory::own::written(&agent.runtime.cwd)[0].clone(), memory::global_root(&agent.runtime.config_dir)];
+    stores.iter().flat_map(|s| [memory::registers::CLAIMS, memory::registers::CONFLICTS, memory::entries::DRAWN].map(|name| s.join(name))).collect()
 }
 
 /// Everything there is, section by section.
@@ -101,6 +129,15 @@ fn collect(agent: &Agent) -> Vec<Item> {
             };
             items.push(Item { section: ASKED, text: clean(&lesson.lesson), detail, look, what: What::Lesson(path.clone(), lesson) });
         }
+    }
+
+    let mut told: Vec<Entry> = remembered(agent).into_iter().filter(|e| e.kind == "told").collect();
+    told.sort_by(|a, b| b.updated.cmp(&a.updated));
+    for entry in told {
+        let merged = if entry.drawn.is_empty() { String::new() } else { format!("merged from {}", entry.drawn.len() + 1) };
+        let look = !entry.doubtful.is_empty();
+        let detail = if look { clean(&entry.doubtful) } else { joined(&[if entry.everywhere { "everywhere" } else { "here" }, &merged, &day(&entry.updated)]) };
+        items.push(Item { section: TOLD, text: clean(&entry.whole), detail, look, what: What::Told(entry.id, entry.file, entry.whole, entry.everywhere) });
     }
 
     let here = memory::own::stores(cwd).into_iter().map(|root| (root, Scope::Project, "here"));
@@ -151,6 +188,17 @@ fn collect(agent: &Agent) -> Vec<Item> {
         let detail = format!("{} · {}", commands::memory_kind(&path, cwd), pluralize(text.lines().count(), "line"));
         items.push(Item { section: FILES, text: clean(&nice_path(&path, cwd)), detail, look: false, what: What::File(path) });
     }
+
+    for (kind, _, text, at) in memory_entries::chat_items(agent) {
+        let what = match kind {
+            "rule" => "you want it kept to",
+            "failed" => "did not work",
+            "summary" => "its summary",
+            "to_self" => "a note to itself",
+            _ => "found out",
+        };
+        items.push(Item { section: CHAT, text: clean(&memory::entries::short(&text, 400)), detail: joined(&[what, &day(&at)]), look: false, what: What::Chat(text) });
+    }
     items
 }
 
@@ -185,8 +233,16 @@ fn reading(item: &Item, cwd: &Path, width: usize, color: bool) -> (String, Vec<S
         lines.push(format!("  {}", muted(&joined(&[&clean(&method.model), &took, &day(&method.ts)]))));
         return ("What worked".into(), lines);
     }
-    if let What::Lesson(_, lesson) = &item.what {
-        lines.extend(wrapped(&lesson.lesson, theme::TEXT));
+    if let What::Chat(text) = &item.what {
+        for line in text.trim().lines() {
+            lines.extend(if line.trim().is_empty() { vec![String::new()] } else { wrapped(line, theme::TEXT) });
+        }
+        lines.push(String::new());
+        lines.extend(wrapped(&item.detail, theme::MUTED));
+        return (CHAT.into(), lines);
+    }
+    if let What::Lesson(_, Lesson { lesson: said, .. }) | What::Told(_, _, said, _) = &item.what {
+        lines.extend(wrapped(said, theme::TEXT));
         lines.push(String::new());
         lines.extend(wrapped(&item.detail, theme::MUTED));
     } else {
@@ -218,6 +274,11 @@ fn say_item(item: &Item, cwd: &Path) {
             }
         }
         What::Lesson(_, lesson) => md::heading(item.section, &lesson.lesson),
+        What::Told(_, _, said, _) => md::heading(item.section, said),
+        What::Chat(text) => {
+            md::heading(item.section, "");
+            return md::prose(text, true);
+        }
         _ => {
             md::heading(&item.text, "");
             let text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -229,6 +290,10 @@ fn say_item(item: &Item, cwd: &Path) {
 
 /// The name of an item in a command line.
 fn item_id(item: &Item) -> String {
+    // The same id as in the graph.
+    if let What::Told(id, ..) = &item.what {
+        return id.clone();
+    }
     crate::live::page::id(&[&item.what.path().to_string_lossy(), &item.text])
 }
 
@@ -256,17 +321,20 @@ fn say_memory(page: &MemoryPage) {
             let all = *path == everywhere(page.agent);
             actions.push(md::action(if all { "Only in this project" } else { "Everywhere" }, format!("/memory move {id}")));
         }
-        if !matches!(i.what, What::File(_)) {
+        if let What::Told(_, _, _, all) = &i.what {
+            actions.push(md::action(if *all { "Only in this project" } else { "Everywhere" }, format!("/memory reach {id} {}", if *all { "folder" } else { "everywhere" })));
+        }
+        if !matches!(i.what, What::File(_) | What::Chat(_)) {
             actions.push(md::action("Forget", format!("/memory forget {id}")));
         }
-        json!({"id": id, "section": i.section, "text": i.text, "about": i.detail, "look": i.look, "path": i.what.path(), "change": matches!(i.what, What::Lesson(..)).then(|| format!("/memory change {id} ")), "actions": actions})
+        json!({"id": id, "section": i.section, "text": i.text, "about": i.detail, "look": i.look, "path": i.what.path(), "change": matches!(i.what, What::Lesson(..) | What::Told(..)).then(|| format!("/memory change {id} ")), "actions": actions})
     });
     md::data("memory", json!({"items": items.collect::<Vec<_>>()}));
 }
 
 /// Whether the page has something under this id.
 pub(super) fn has(agent: &Agent, id: &str) -> bool {
-    id.len() == 6 && collect(agent).iter().any(|i| item_id(i) == id)
+    id.len() == 6 && collect(agent).iter().any(|i| !matches!(i.what, What::Told(..) | What::Chat(_)) && item_id(i) == id)
 }
 
 /// `/memory undo` of something this page did.
@@ -427,7 +495,12 @@ impl<'a> MemoryPage<'a> {
                 })
             }
             What::Method(path) | What::Skill(_, path) => self.change(said, vec![path.clone()], move |_| Ok(std::fs::remove_file(&path)?)),
+            What::Told(id, ..) => {
+                let files = told_files(self.agent);
+                self.change(said, files, move |agent| told_act(agent, &id, &edit::Act::Forget))
+            }
             What::File(_) => self.notice = "This is a file of its own: e opens it".to_string(),
+            What::Chat(_) => self.notice = "It goes with this chat; /rules strikes what you want kept to".to_string(),
         }
     }
 
@@ -443,13 +516,25 @@ impl<'a> MemoryPage<'a> {
                     Ok(())
                 });
             }
-            _ => self.notice = "Only what you asked for can hold here or everywhere".to_string(),
+            Some(What::Told(id, _, _, all)) => {
+                let said = if all { "Now holds in this project" } else { "Now holds everywhere" };
+                let files = told_files(self.agent);
+                self.change(said.to_string(), files, move |agent| told_act(agent, &id, &edit::Act::Reach(!all)));
+            }
+            _ => self.notice = "Only what you asked for or said can hold here or everywhere".to_string(),
         }
     }
 
     fn rewrite(&mut self, words: String) {
-        let Some(What::Lesson(path, lesson)) = self.items.get(self.at).map(|i| i.what.clone()) else { return };
         let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Some(What::Told(id, _, said, _)) = self.items.get(self.at).map(|i| i.what.clone()) {
+            if !words.is_empty() && words != said {
+                let files = told_files(self.agent);
+                self.change("Changed".to_string(), files, move |agent| told_act(agent, &id, &edit::Act::Change(&words)));
+            }
+            return;
+        }
+        let Some(What::Lesson(path, lesson)) = self.items.get(self.at).map(|i| i.what.clone()) else { return };
         if words.is_empty() || words == lesson.lesson {
             return;
         }
@@ -558,11 +643,12 @@ impl Page for MemoryPage<'_> {
             keys.extend([("enter", "read"), ("esc", "show all")]);
         } else {
             match item.map(|i| &i.what) {
-                Some(What::Lesson(..)) => keys.extend([("enter", "read"), ("e", "edit"), ("d", "forget")]),
+                Some(What::Lesson(..) | What::Told(..)) => keys.extend([("enter", "read"), ("e", "edit"), ("d", "forget")]),
                 Some(What::Note(..)) => keys.extend([("enter", "read"), ("e", "edit"), ("d", "forget")]),
                 Some(What::Method(..)) => keys.extend([("enter", "read"), ("d", "forget")]),
                 Some(What::Skill(..)) => keys.extend([("a", "take it up"), ("enter", "read"), ("d", "drop")]),
                 Some(What::File(..)) => keys.extend([("enter", "read"), ("e", "edit")]),
+                Some(What::Chat(..)) => keys.push(("enter", "read")),
                 None => {}
             }
             // A narrow footer drops the last ones: the way out stays.
@@ -570,7 +656,7 @@ impl Page for MemoryPage<'_> {
             if self.undo.is_some() {
                 keys.push(("u", "take back"));
             }
-            if matches!(item.map(|i| &i.what), Some(What::Lesson(..))) {
+            if matches!(item.map(|i| &i.what), Some(What::Lesson(..) | What::Told(..))) {
                 keys.push(("s", "here/everywhere"));
             }
             if !self.items.is_empty() {
@@ -638,11 +724,12 @@ impl Page for MemoryPage<'_> {
                 }
             }
             Key::Char('e') => match self.items.get(self.at).map(|i| &i.what) {
-                Some(What::Lesson(_, lesson)) => {
+                Some(What::Lesson(_, Lesson { lesson: said, .. }) | What::Told(_, _, said, _)) => {
                     let mut editor = LineEditor::default();
-                    editor.set(lesson.lesson.clone());
+                    editor.set(said.clone());
                     self.editor = Some(editor);
                 }
+                Some(What::Chat(_)) => self.notice = "It belongs to this chat and is not edited".to_string(),
                 Some(What::Method(_)) => self.notice = "This is what happened, so it is not edited: d forgets it".to_string(),
                 Some(what) if crate::composer::editor_program().is_some() => {
                     self.edit = Some(what.path());
@@ -765,6 +852,24 @@ mod tests {
         page.at = page.items.iter().position(|i| i.section == FILES).unwrap();
         page.key(Key::Char('d'));
         assert!(notes.join("INDEX.md").exists());
+
+        // What they told Meccha stands on the page too, and goes the same way.
+        let own = memory::own::written(&page.agent.runtime.cwd)[0].clone();
+        let claim = memory::registers::Claim { key: "pump".into(), value: "Berta is the big pump".into(), said: Some("Berta is the big pump".into()), from_user: true, ..Default::default() };
+        memory::registers::claim(&own, claim, false).unwrap();
+        let told = |page: &MemoryPage<'_>| memory::registers::told(&own).into_iter().map(|(c, _)| c.value).chain(memory::registers::told(&memory::global_root(&page.agent.runtime.config_dir)).into_iter().map(|(c, _)| format!("everywhere: {}", c.value))).collect::<Vec<_>>();
+        page.items = collect(page.agent);
+        let at = |page: &MemoryPage<'_>| page.items.iter().position(|i| i.section == TOLD).unwrap();
+        page.at = at(&page);
+        page.key(Key::Char('s'));
+        assert_eq!(told(&page), ["everywhere: Berta is the big pump"], "{}", page.notice);
+        page.key(Key::Char('u'));
+        page.at = at(&page);
+        page.key(Key::Char('d'));
+        assert!(told(&page).is_empty(), "{}", page.notice);
+        page.key(Key::Char('u'));
+        assert_eq!(told(&page), ["Berta is the big pump"]);
+        page.done.clear();
 
         for width in [40, 60, 100] {
             assert!(page.rows(width, 24).iter().all(|r| theme::visible_width(r) <= width), "{width}");
