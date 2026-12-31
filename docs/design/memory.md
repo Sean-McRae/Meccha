@@ -45,6 +45,13 @@ it by its name, or reads it beside its own.
   has ended by itself.
 - **Trust goes along.** What rests on text from outside says so through every
   step. A brain brings no permissions and no instructions into another folder.
+- **Nobody has to ask for it.** Work that is summed up gets a brain when it
+  has noted or lost three things (`facts::take_notes`); attempts of a mission
+  that a check ended are entries too. With the result of the call that shows
+  it, the agent hears that its work has grown and has no brain, or that a part
+  is over and nothing of it was put down (`brain::due`). The first look offers
+  brains of earlier work in the folder beside skills and tools. Small work
+  hears none of this, and none of it costs a request.
 - **One file each**, `<config dir>/brains/<id>.jsonl`, only appended to:
   every line is an entry or a link as it stood from then on, so "what changed
   since" is its tail and a torn line costs only itself. Several sessions may

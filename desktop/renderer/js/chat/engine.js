@@ -2,7 +2,7 @@
 // by the main process: this turns its lines into messages, blocks, questions
 // and state, and what the person does into calls. Nothing here touches the
 // DOM; the parts listen to 'message', 'ask', 'live' and 'view'.
-import { state, noLive, persist, persistSoon, createChat, currentChat, newId, settingsOf, takeSettings, chatAutonomy, setChatAutonomy, autonomyFull, asks, holdsBack } from '../state.js';
+import { state, noLive, persist, persistSoon, createChat, currentChat, newId, settingsOf, takeSettings, chatAutonomy, setChatAutonomy, autonomyFull, asks } from '../state.js';
 import { emit, on } from '../bus.js';
 import { describeTool } from './describe.js';
 import { explainFailure } from './failures.js';
@@ -594,10 +594,19 @@ const LIVE_LINES = {
   ask(chat, event) {
     const { type, tool_use_id: toolUseId = null, ...rest } = event;
     for (const name of Object.keys(rest)) if (rest[name] === null && name !== 'always' && name !== 'agent') delete rest[name];
-    const ask = { agent: null, tool: '', input: {}, title: '', warnings: [], said: '', reason: '', always: null, text: '', questions: [], prompt: '', secret: false, ...rest, id: String(event.id), run: chat.run, toolUseId, at: Date.now(), answering: false, held: holdsBack(settingsOf(chat).mode) };
+    const ask = { agent: null, tool: '', input: {}, title: '', warnings: [], said: '', reason: '', always: null, text: '', questions: [], prompt: '', secret: false, ...rest, id: String(event.id), run: chat.run, toolUseId, at: Date.now(), answering: false };
     // Helpers of one kind are told apart by what they do.
     const helper = ask.agent_id && chat.live.agents.find((a) => a.id === ask.agent_id);
     if (helper && helper.description) ask.agent = { type: ask.agent, description: helper.description };
+    // Said again, as when another mode changes what would become of it: the same
+    // ask, with its place, and with the answer that may be on its way.
+    const before = chat.asks.find((a) => a.id === ask.id && a.run === ask.run);
+    if (before) {
+      const { at, answering } = before;
+      Object.assign(before, ask, { at, answering, autonomy: ask.autonomy });
+      emit('ask', chat.id);
+      return;
+    }
     chat.asks = [...chat.asks.filter((a) => a.id !== ask.id), ask];
     if (currentChat() !== chat) chat.unread = true;
     emit('ask', chat.id);
@@ -745,6 +754,7 @@ function takeState(chat, event) {
   if (has('autonomy')) life.told = event.autonomy;
   const needs = has('needs') ? Number(event.needs) || 0 : live.needs;
   const waits = needs !== live.needs;
+  if (has('brain')) live.brain = event.brain || null;
   if (has('listening')) live.listening = (Array.isArray(event.listening) ? event.listening : []).filter((name) => typeof name === 'string' && name);
   live.needs = needs;
   if (Array.isArray(event.tasks)) live.tasks = event.tasks.map((t) => ({ ...t, tail: Array.isArray(t.tail) ? t.tail : String(t.tail || '').split('\n').filter(Boolean) }));

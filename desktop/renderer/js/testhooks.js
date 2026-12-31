@@ -8,6 +8,7 @@ import * as notify from './notify.js';
 import { voice } from './voice.js';
 import { emit } from './bus.js';
 import { runAction, allActions } from './actions.js';
+import { openMemory } from './memory.js';
 import { showMenu, closeMenu } from './ui/menu.js';
 import { toast } from './ui/toast.js';
 
@@ -27,6 +28,7 @@ export function installTestHooks() {
     showMenu,
     closeMenu,
     toast,
+    openMemory,
     idle: () => engine.runningChats().length === 0,
     replyText: () => blocks('text').map((b) => b.text).join('\n'),
     toolResultText: () => blocks('tool').map((b) => b.result).join('\n'),
