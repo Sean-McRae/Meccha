@@ -69,6 +69,20 @@ fn does(words: &str) -> Option<&'static str> {
     WORDS.iter().flat_map(|(effect, all)| all.iter().map(move |w| (w.len(), *effect, *w))).filter(|(_, _, w)| begins(w)).max_by_key(|(len, ..)| *len).map(|(_, effect, _)| effect)
 }
 
+/// Whether a control only says yes: to what, stands elsewhere.
+pub fn agrees(name: &str) -> bool {
+    AGREES.contains(&plain(name).as_str())
+}
+
+/// What a caller itself says that an act does: "sends the message",
+/// "publishes it", "for deleting the list".
+pub fn said(words: &str) -> Option<&'static str> {
+    let words = plain(words);
+    let without = |end: &str, more: &str| words.split(' ').map(|w| w.strip_suffix(end).filter(|w| w.len() > 2).map_or_else(|| w.to_string(), |w| format!("{w}{more}"))).collect::<Vec<_>>().join(" ");
+    let ways = [words.clone(), without("s", ""), without("es", ""), without("ing", ""), without("ing", "e")];
+    ways.iter().find_map(|w| pressed(w, "").or_else(|| does(w.split(' ').next()?)).or_else(|| agreed(w)))
+}
+
 /// What pressing the control called `name` does, in a window or on a page
 /// titled `place`.
 pub fn pressed(name: &str, place: &str) -> Option<&'static str> {
@@ -119,6 +133,9 @@ pub(super) fn of_call(tool: &str, input: &Value) -> Vec<String> {
             Value::Array(all) => all.iter().for_each(|v| walk(v, out)),
             Value::Object(o) => {
                 let action = o.get("action").and_then(Value::as_str).unwrap_or("").to_lowercase();
+                if let Some(effect) = o.get("does").and_then(Value::as_str).and_then(said).filter(|e| !out.iter().any(|o| o == e)) {
+                    out.push(effect.to_string());
+                }
                 if ["click", "press", "tap", "double"].iter().any(|a| action.contains(a)) {
                     let named = ["target", "element", "on"].iter().find_map(|k| o.get(*k)?.as_str());
                     if let Some(effect) = named.and_then(|n| pressed(n, "")).filter(|e| !out.iter().any(|o| o == e)) {
@@ -251,6 +268,11 @@ mod tests {
         assert_eq!(effects("Browser", json!({"action": "click", "params": {"target": "x"}, "@page": {"sites": ["shop.example"], "acts": [SPENDS]}})), [SPENDS]);
         assert!(effects("Browser", json!({"action": "click", "target": "Buy", "@page": {"sites": ["localhost:3000"]}})).is_empty());
         assert!(effects("Computer", json!({"action": "find", "target": "Send"})).is_empty());
+        assert_eq!(effects("Computer", json!({"action": "click", "x": 1, "y": 2, "@desk": {"acts": [DELETES], "names": {"1, 2": "Delete all"}}})), [DELETES]);
+        assert_eq!(effects("Computer", json!({"action": "click", "x": 1, "y": 2, "does": "sends the message"})), [POSTS]);
+        assert_eq!(effects("Computer", json!({"action": "click", "x": 1, "y": 2, "does": "publishes the page"})), [POSTS]);
+        assert_eq!(effects("Computer", json!({"action": "batch", "steps": [{"action": "click", "x": 1, "y": 2, "does": "for deleting the draft"}]})), [DELETES]);
+        assert!(effects("Computer", json!({"action": "click", "x": 1, "y": 2, "does": "fires at the ship"})).is_empty());
         assert!(effects("Read", json!({"action": "click", "target": "Send"})).is_empty());
     }
 

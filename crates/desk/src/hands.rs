@@ -22,7 +22,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod play;
+mod press;
 pub use play::{events, Event};
+pub use press::Press;
+use press::At;
 
 /// Characters of a whole window, of a new one, of what changed.
 const WHOLE: usize = 16_000;
@@ -111,6 +114,11 @@ pub enum Next {
 pub trait Watch {
     /// Whether Meccha may do this step in this program; else why not.
     fn may(&mut self, program: &str, step: &Value) -> Result<()>;
+    /// Whether this may be pressed: asked right before it is, with what the
+    /// control is called then. Else why not.
+    fn press(&mut self, _press: &Press) -> Result<()> {
+        Ok(())
+    }
     /// What was just done, and where.
     fn shown(&mut self, shown: &Shown);
 }
@@ -192,6 +200,8 @@ struct Session {
     met: HashSet<u64>,
     /// It was told how an order is written.
     taught: bool,
+    /// The programs of which it was told that they name no controls.
+    unnamed: HashSet<String>,
 }
 
 struct Shot {
@@ -246,6 +256,8 @@ struct Run<'a> {
     notes: Vec<String>,
     /// No control matched what a step named.
     missed: bool,
+    /// Nothing was done before this step.
+    first: bool,
     /// Something is there that the model has not seen: this ends the call.
     surprised: bool,
     /// Where the last step acted.
@@ -651,8 +663,8 @@ impl Hands {
         if list.is_empty() { "No window is open.".into() } else { format!("Open are: {}", list.join(", ")) }
     }
 
-    /// Read a window: its controls, those of its open menus first.
-    fn look(&mut self, session: &str, w: &Window) -> Result<View> {
+    /// Its controls and those of its menus, unless it is the person's own.
+    fn read(&mut self, w: &Window) -> Result<Tree> {
         if let Some(why) = guard::persons(w) {
             return Err(why);
         }
@@ -669,6 +681,12 @@ impl Hands {
             }
         }
         tree.nodes.extend(main.nodes);
+        Ok(tree)
+    }
+
+    /// Read a window: its controls, those of its open menus first.
+    fn look(&mut self, session: &str, w: &Window) -> Result<View> {
+        let tree = self.read(w)?;
         let s = self.session(session);
         let mut next = s.numbers.len() as u32;
         let numbers = &mut s.numbers;
@@ -1535,6 +1553,11 @@ impl Hands {
             };
             return Ok(Some(Place { window, line: Some(line), point: None }));
         }
+        self.point_of(&session, step, slot)
+    }
+
+    /// The point a step names, and the window it is in.
+    fn point_of(&mut self, session: &str, step: &Value, slot: (&[&str], &str, &str)) -> Result<Option<Place>> {
         // {"to":[10,20]}, {"to":{"x":10,"y":20}}, {"coordinate":[10,20]}.
         let pair = get(step, slot.0).or_else(|| if slot.1 == "x" { get(step, &["coordinate", "point", "position"]) } else { None });
         let xy = match pair {
@@ -1543,19 +1566,19 @@ impl Hands {
             _ => num(step, slot.1).zip(num(step, slot.2)),
         };
         let Some((x, y)) = xy else { return Ok(None) };
-        let (px, py) = self.on_screen(&session, x, y)?;
+        let (px, py) = self.on_screen(session, x, y)?;
         // Where no window is, there is the desktop itself.
-        let of = self.session(&session).frame.as_ref().and_then(|f| f.window).map(|w| w.0);
+        let of = self.session(session).frame.as_ref().and_then(|f| f.window).map(|w| w.0);
         let window = match of {
             // A point of a window's picture is in that window, whatever lies
             // over it, or in a menu it has open.
             Some(id) => {
-                let all = self.windows(&session)?;
+                let all = self.windows(session)?;
                 let w = all.iter().find(|w| w.id == id).cloned();
                 let menu = w.as_ref().and_then(|w| all.iter().find(|p| p.popup && p.pid == w.pid && p.rect.holds(px, py)).cloned());
                 menu.or(w)
             }
-            None => self.window_at(&session, px, py)?,
+            None => self.window_at(session, px, py)?,
         };
         let window = window.unwrap_or_else(|| Window { program: DESKTOP.into(), shell: true, rect: Rect::new(px, py, 1, 1), ..Window::default() });
         Ok(Some(Place { window, line: None, point: Some((px, py)) }))
@@ -1723,6 +1746,9 @@ impl Hands {
         };
         let Some(line) = place.line.clone() else {
             let (x, y) = self.reach(run, &mut place)?;
+            if button == Button::Left {
+                self.pressing(run, &place.window, step, At::Point(x, y), true)?;
+            }
             self.click_at(run, x, y, button, times, &with)?;
             return Ok(format!("{how} in {}", place.window.program));
         };
@@ -1763,6 +1789,7 @@ impl Hands {
                 } else {
                     None
                 };
+                self.pressing(run, &place.window, step, At::Line(&line), true)?;
                 if self.desk.act(&line.node, &act)? {
                     if !n.rect.empty() {
                         let (x, y) = n.rect.center();
@@ -1779,6 +1806,9 @@ impl Hands {
             }
         }
         let (x, y) = self.reach(run, &mut place)?;
+        if button == Button::Left {
+            self.pressing(run, &place.window, step, At::Line(&line), true)?;
+        }
         self.click_at(run, x, y, button, times, &with)?;
         Ok(what)
     }
@@ -1976,6 +2006,10 @@ impl Hands {
             if yes(step, "paste") && run.shared {
                 self.paste(run, &text)?;
             } else {
+                if let Some(key) = press::typed(&text) {
+                    let field = run.field.clone().or_else(|| named.clone());
+                    self.pressing(run, &window, step, At::Keys(&key, field.as_deref()), true)?;
+                }
                 self.write(run, &window, &text)?;
             }
         }
@@ -2014,6 +2048,7 @@ impl Hands {
                     }
                     hands.keyboard()?;
                 }
+                hands.pressing(run, &window, step, At::Keys(&["enter".to_string()], field.as_deref().or(named.as_deref())), true)?;
                 hands.press(run, &["enter".into()], 8).map(|()| String::new())
             })?;
         }
@@ -2206,6 +2241,9 @@ impl Hands {
             self.point(run, x, y);
         }
         let text = text_of(&value);
+        if line.role != "combo box" {
+            self.pressing(run, &place.window, step, At::Line(&line), true)?;
+        }
         // On or off.
         if node.checked.is_some() || node.can(Can::Toggle) {
             let want = on_off(&value).ok_or_else(|| format!("{brief} is on or off: set it to true or false"))?;
@@ -2230,6 +2268,7 @@ impl Hands {
             if same(&node.value) {
                 return Ok(format!("{brief} is \"{}\"", cap(&text, 60)));
             }
+            self.pressing(run, &place.window, step, At::Words(&text), true)?;
             // The list need not be opened where it takes a choice by itself.
             if self.desk.act(&line.node, &Act::Set(text.clone()))? {
                 self.pause(run, 40)?;
@@ -2261,6 +2300,9 @@ impl Hands {
         }
         self.aimed(run)?;
         self.emptied(run, Some(&line.node))?;
+        if text.contains('\n') {
+            self.pressing(run, &place.window, step, At::Keys(&["enter".to_string()], Some(&line.node)), true)?;
+        }
         if !text.is_empty() {
             self.write(run, &place.window.clone(), &text)?;
         }
@@ -2292,6 +2334,7 @@ impl Hands {
         }
         let end = Instant::now() + Duration::from_millis(1_500);
         let want = squash(text).to_lowercase();
+        let nothing = Value::Null;
         loop {
             self.pause(run, 80)?;
             let view = self.look(&session, &place.window)?;
@@ -2299,6 +2342,9 @@ impl Hands {
             let fits = |f: &dyn Fn(&str) -> bool| options.iter().find(|l| f(&l.name.to_lowercase())).map(|l| (*l).clone());
             let hit = fits(&|n| n == want).or_else(|| fits(&|n| n.starts_with(&want))).or_else(|| fits(&|n| n.contains(&want)));
             if let Some(hit) = hit {
+                if squash(&hit.name).to_lowercase() != want {
+                    self.pressing(run, &place.window, &nothing, At::Words(&hit.name), false)?;
+                }
                 let can = self.desk.node(&hit.node)?;
                 let mut done = false;
                 // Some that can do neither by their word can be chosen all the same.
@@ -2369,8 +2415,12 @@ impl Hands {
             self.keyboard()?;
         }
         let marked = self.marked(run, &all)?;
+        let (field, nothing) = (run.field.clone(), Value::Null);
         for i in 0..if marked { 0 } else { times } {
-            for combo in &all {
+            for (n, combo) in all.iter().enumerate() {
+                if let Some(w) = &program {
+                    self.pressing(run, w, if n == 0 { step } else { &nothing }, At::Keys(combo, field.as_deref()), i == 0 && n == 0)?;
+                }
                 self.press(run, combo, ms)?;
                 self.pause(run, 15)?;
             }
@@ -2434,9 +2484,13 @@ impl Hands {
         let keys = get(step, &["keys", "key"]).map(|_| keys_of(step)).transpose()?.map(|k| k.concat());
         let said = match &keys {
             Some(k) => {
-                self.for_keys(run, step, std::slice::from_ref(k), &session)?;
+                let w = self.for_keys(run, step, std::slice::from_ref(k), &session)?;
                 if run.shared {
                     self.keyboard()?;
+                }
+                if let Some(w) = &w {
+                    let field = run.field.clone();
+                    self.pressing(run, w, step, At::Keys(k, field.as_deref()), true)?;
                 }
                 for k in k {
                     self.send(run, &[Step::Press { key: k.clone() }])?;
@@ -2450,6 +2504,10 @@ impl Hands {
                 let (x, y) = self.reach(run, &mut place)?;
                 self.glide(run, x, y, 6, 2)?;
                 let button = if word(step, "button").as_deref() == Some("right") { Button::Right } else { Button::Left };
+                if button == Button::Left {
+                    let line = place.line.clone();
+                    self.pressing(run, &place.window, step, line.as_ref().map_or(At::Point(x, y), At::Line), true)?;
+                }
                 self.send(run, &[Step::Down { button, count: 1 }])?;
                 run.dragging = true;
                 "the mouse button".into()
@@ -2457,6 +2515,7 @@ impl Hands {
         };
         let mut done = Vec::new();
         let mut went = Ok(());
+        run.first = false;
         for s in &steps {
             if action(s) == "hold" || action(s) == "batch" {
                 went = Err("steps of a hold are single steps".into());
@@ -3175,7 +3234,7 @@ impl Hands {
     }
 
     pub fn run(&mut self, ask: &Ask, watch: &mut dyn Watch) -> Reply {
-        let mut run = Run { ask, watch, window: 0, program: String::new(), field: None, shared: false, turn: None, unsure: None, was: None, dragging: false, theirs: 0, known: None, at: None, own_esc: false, notes: Vec::new(), missed: false, surprised: false, pointer: None, opened: Vec::new(), come: VecDeque::new(), looked: None, glimpse: None };
+        let mut run = Run { ask, watch, window: 0, program: String::new(), field: None, shared: false, turn: None, unsure: None, was: None, dragging: false, theirs: 0, known: None, at: None, own_esc: false, notes: Vec::new(), missed: false, first: true, surprised: false, pointer: None, opened: Vec::new(), come: VecDeque::new(), looked: None, glimpse: None };
         self.last = Some(Instant::now());
         // An order goes on only while it is looked at: hands cannot do two
         // things.
@@ -3325,6 +3384,7 @@ impl Hands {
                 }
             }
             let step = &steps[i].clone();
+            run.first = steps.iter().position(|s| !only_looks(s)) == Some(i);
             let name = action(step);
             crate::mark("step");
             let waits = |s: Option<&Value>| s.is_some_and(|s| action(s) == "wait");
@@ -3930,6 +3990,80 @@ mod tests {
         assert_eq!(h.programs("a", &json!({"action": "batch", "steps": [{"action": "click", "target": "Save"}, {"action": "open", "name": "paint"}, {"action": "type", "text": "x"}, {"action": "key", "keys": "win+tab"}]}), Shared::Idle), [Some("Mail".into()), Some("Paint".into()), Some(DESKTOP.into())]);
         assert_eq!(h.programs("a", &json!({"action": "click", "target": 99}), Shared::Ask), [None]);
         assert_eq!(h.programs("a", &json!({"action": "click", "target": "Save", "by": "shared"}), Shared::Ask), [Some("Mail".into()), Some(MOUSE.into())]);
+    }
+
+    /// Remembers what was to be pressed, and refuses these.
+    struct Keeper(Vec<Press>, &'static [&'static str]);
+
+    impl Watch for Keeper {
+        fn may(&mut self, _: &str, _: &Value) -> Result<()> {
+            Ok(())
+        }
+        fn press(&mut self, press: &Press) -> Result<()> {
+            self.0.push(press.clone());
+            match press.names.iter().find(|n| self.1.contains(&n.as_str())) {
+                Some(n) => Err(format!("not \"{n}\"")),
+                None => Ok(()),
+            }
+        }
+        fn shown(&mut self, _: &Shown) {}
+    }
+
+    #[test]
+    fn what_is_pressed_is_known_before_and_looked_at_again() {
+        let (mut h, d) = desk();
+        let run = |h: &mut Hands, input: Value| {
+            let mut keeper = Keeper(Vec::new(), &["Send"]);
+            let r = h.run(&Ask { session: "a".into(), input, sees: true, pointer: false, shared: Shared::Idle, stop: Arc::default(), more: None }, &mut keeper);
+            (r, keeper.0)
+        };
+        d.0.borrow_mut().nodes[4].disabled = false;
+        // By its words, its index and its place: the same name.
+        run(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+        let index = h.session("a").numbers.get("d").copied().or_else(|| {
+            run(&mut h, json!({"action": "state"}));
+            h.session("a").numbers.get("d").copied()
+        });
+        for (input, at) in [(json!({"action": "click", "target": "Send"}), "Send".to_string()), (json!({"action": "click", "target": index}), index.unwrap().to_string()), (json!({"action": "click", "x": 60, "y": 140}), "60, 140".into())] {
+            let all = h.presses("a", &input);
+            assert!(matches!(all.as_slice(), [p] if p.names == ["Send"] && p.first && !p.guess && !p.unnamed && p.program == "Writer" && p.title == "Letter" && p.at == at), "{all:?}");
+            let (r, asked) = run(&mut h, input.clone());
+            assert!(r.error && r.text.contains("Not \"Send\"") && asked.len() == 1 && asked[0].names == ["Send"] && asked[0].first, "{} {asked:?}", r.text);
+        }
+        assert!(d.0.borrow().acts.iter().all(|a| !a.contains("Press")) && d.0.borrow().steps.is_empty(), "nothing was pressed");
+        // Every step of a list, written long or short; what is not there yet
+        // goes by the call's words.
+        let all = h.presses("a", &json!({"action": "batch", "steps": ["type \"Title\": hello", "click \"Save\"", {"action": "click", "target": "Delete all"}]}));
+        assert!(matches!(all.as_slice(), [a, b] if a.names == ["Save"] && !a.first && b.names == ["Delete all"] && b.guess), "{all:?}");
+        // Enter goes to the field, and what follows it may be pressed.
+        for input in [json!({"action": "key", "target": "Title", "keys": "enter"}), json!({"action": "type", "target": "Title", "text": "x", "enter": true}), json!({"action": "type", "target": "Title", "text": "x\ny"})] {
+            let all = h.presses("a", &input);
+            assert!(matches!(all.as_slice(), [p] if p.field.as_deref() == Some("Title") && p.after.iter().map(|a| a.1.as_str()).eq(["Save", "Send"])), "{all:?}");
+        }
+        d.0.borrow_mut().nodes.iter_mut().for_each(|n| n.focused = n.id == "d");
+        assert_eq!(h.presses("a", &json!({"action": "key", "keys": "space"}))[0].names, ["Send"]);
+        assert!(h.presses("a", &json!({"action": "key", "keys": "ctrl+enter"}))[0].sends);
+        assert!(h.presses("a", &json!({"action": "key", "keys": "shift+delete"}))[0].deletes);
+        // A letter alone answers a question, and the keys a control names are it.
+        d.0.borrow_mut().nodes[4].keys = "Alt+S".into();
+        assert_eq!(h.presses("a", &json!({"action": "key", "keys": "alt+s"}))[0].names, ["Send"]);
+        assert_eq!(h.presses("a", &json!({"action": "type", "text": "s"})), []);
+        d.0.borrow_mut().windows[0].rect = Rect::new(0, 0, 400, 300);
+        assert_eq!(h.presses("a", &json!({"action": "type", "text": "s"}))[0].names, ["Send"]);
+        d.0.borrow_mut().windows[0].rect = Rect::new(0, 0, 800, 600);
+        for quiet in [json!({"action": "key", "keys": "delete"}), json!({"action": "key", "keys": "ctrl+c down"}), json!({"action": "click", "target": "Title"}), json!({"action": "right", "target": "Send"}), json!({"action": "scroll", "target": "Send"}), json!({"action": "state"})] {
+            assert_eq!(h.presses("a", &quiet), [], "{quiet}");
+        }
+        d.0.borrow_mut().windows[0].file = "explorer".into();
+        assert!(h.presses("a", &json!({"action": "key", "keys": "delete"}))[0].deletes);
+        // Where nothing has a name, the call may say what it does.
+        d.0.borrow_mut().nodes.clear();
+        let all = h.presses("a", &json!({"action": "click", "x": 60, "y": 140, "does": "sends the letter"}));
+        assert!(matches!(all.as_slice(), [p] if p.unnamed && p.does == "sends the letter"), "{all:?}");
+        d.0.borrow_mut().heeds = true;
+        d.0.borrow_mut().takes = Some(Sent::Yes);
+        let told: Vec<bool> = (0..2).map(|_| run(&mut h, json!({"action": "click", "x": 60, "y": 140})).0.text.contains("names no control")).collect();
+        assert_eq!(told, [true, false], "said once");
     }
 
     /// An order for the game: a name for each of its things, and lines.

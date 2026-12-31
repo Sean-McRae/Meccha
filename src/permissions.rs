@@ -2193,7 +2193,8 @@ fn usual_grant(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Path>) ->
             }
         }
         "Computer" => match crate::tools::computer::programs(input) {
-            programs if programs.is_empty() => SessionGrant::Exact { tool: tool.to_string(), target: input.to_string() },
+            // With the names of what it presses: another control is another act.
+            programs if programs.is_empty() || acts::asks_each_time(tool, input) => SessionGrant::Exact { tool: tool.to_string(), target: input.to_string() },
             programs => SessionGrant::Programs(programs),
         },
         "Agent" => {

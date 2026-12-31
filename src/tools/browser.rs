@@ -911,7 +911,7 @@ pub async fn shown(session_id: &str, tool: &str, input: &Value) -> Value {
 pub fn acts_on(session_id: &str, tool: &str, input: &Value) -> Value {
     let placed = placed(session_id, tool, input);
     if tool != TOOL_NAME {
-        return placed.get("program").map(|p| json!({"program": p})).unwrap_or_default();
+        return super::computer::acts_on(&placed);
     }
     let named = match open_hub(session_id) {
         Some(hub) => hub.named(&Client::for_session(session_id), placed),

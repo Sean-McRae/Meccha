@@ -1,0 +1,366 @@
+//! What a step presses, as the program itself names it: whether that sends,
+//! buys, deletes or gives access is told from the words on the control. It is
+//! looked up when the person is asked, and again right before it happens
+//! ([`Watch::press`]): in between it may have become another.
+
+use super::*;
+
+/// What a step presses.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Press {
+    pub program: String,
+    /// The title of its window and, of a small one, the words in it: what an
+    /// "OK" agrees to.
+    pub title: String,
+    pub says: String,
+    /// How the call points at it: an index, words, a place.
+    pub at: String,
+    /// The words on the control, the first is its name, and on what else can
+    /// be pressed at the same place.
+    pub names: Vec<String>,
+    /// Enter in the field called so, "" where none is known.
+    pub field: Option<String>,
+    /// The controls that Enter may press: role and name.
+    pub after: Vec<(String, String)>,
+    /// Keys that send, or that delete what is chosen, whatever the names say.
+    pub sends: bool,
+    pub deletes: bool,
+    /// What the call itself says that this does.
+    pub does: String,
+    /// The program names nothing there.
+    pub unnamed: bool,
+    /// Only the call's own words: the control is not there yet.
+    pub guess: bool,
+    /// The call does nothing before it.
+    pub first: bool,
+}
+
+/// What is pressed, before its name is known.
+#[derive(Clone, Copy)]
+pub(super) enum At<'a> {
+    Line(&'a Line),
+    Point(i32, i32),
+    /// A combination, and the control it goes to where that is known.
+    Keys(&'a [String], Option<&'a str>),
+    Words(&'a str),
+}
+
+/// A window as it is right now, without giving its controls indexes.
+pub(super) struct Seen {
+    view: View,
+    nodes: Vec<Node>,
+}
+
+/// A press there writes, chooses or marks, and does nothing else.
+const QUIET: &[&str] = &["text box", "password box", "combo box", "slider", "spinner", "calendar", "column header", "document"];
+/// Pressing one of these is taking it.
+const TAKEN: &[&str] = &["row", "list item", "tree item"];
+/// With Ctrl or Cmd these mark, copy, find or move, wherever one is.
+const HARMLESS: &[&str] = &["a", "c", "x", "v", "z", "y", "f", "b", "i", "u", "tab", "home", "end", "left", "right", "up", "down", "pageup", "pagedown", "insert"];
+
+/// `Edit > Delete`: the entry itself.
+fn entry(name: &str) -> String {
+    name.rsplit(" > ").next().unwrap_or(name).to_string()
+}
+
+fn words_on(l: &Line) -> Vec<String> {
+    let mut all: Vec<String> = std::iter::once(&l.name).chain(&l.also).map(|n| entry(n)).filter(|n| !n.trim().is_empty()).collect();
+    // A row's cells tell what it holds, not what it does.
+    if TAKEN.contains(&l.role.as_str()) {
+        all.truncate(1);
+    }
+    all
+}
+
+/// The words in a window that holds little else: a question.
+fn question(view: &View) -> String {
+    if view.lines.iter().filter(|l| l.index.is_some()).count() > 8 {
+        return String::new();
+    }
+    let said: Vec<&str> = view.lines.iter().filter(|l| l.index.is_none()).map(|l| l.text.as_str()).collect();
+    cap(&said.join(" "), 400)
+}
+
+/// Whether these keys may press something, so that it is worth a look.
+fn may_press(combo: &[String], w: &Window) -> bool {
+    let Some((last, with)) = combo.split_last() else { return false };
+    let held = |k: &str| with.iter().any(|w| w == k);
+    match last.as_str() {
+        "enter" | "space" | "delete" => true,
+        "backspace" => held("win"),
+        k if keys::is_modifier(k) => false,
+        k if with.is_empty() => k.chars().count() == 1 && asks(w),
+        k => held("alt") || (held("ctrl") || held("rightctrl") || held("win")) && !HARMLESS.contains(&k),
+    }
+}
+
+/// The key among what is typed that may press something: Enter, or the one
+/// letter that answers a question.
+pub(super) fn typed(text: &str) -> Option<Vec<String>> {
+    if text.contains('\n') {
+        return Some(vec!["enter".into()]);
+    }
+    (text.chars().count() == 1).then(|| keys::key(text).ok()).flatten().map(|k| vec![k])
+}
+
+/// A window as small as a question, where a letter alone may answer.
+fn asks(w: &Window) -> bool {
+    w.rect.w <= 700 && w.rect.h <= 450
+}
+
+/// `<Alt>s`, `Alt+S`: the keys a control says it goes by.
+fn goes_by(node: &Node, combo: &[String]) -> bool {
+    let said = node.keys.replace('<', "").replace('>', "+");
+    !said.trim().is_empty() && keys::sequence(&said).is_ok_and(|all| matches!(all.as_slice(), [one] if one == combo))
+}
+
+/// Whether a step presses the left mouse button.
+fn left(step: &Value) -> bool {
+    let raw = step.get("action").and_then(Value::as_str).unwrap_or("");
+    matches!(action(step).as_str(), "click" | "double") && raw != "middle_click" && word(step, "button").is_none_or(|b| b.eq_ignore_ascii_case("left"))
+}
+
+impl Hands {
+    fn seen(&mut self, w: &Window) -> Result<Seen> {
+        let tree = self.read(w)?;
+        Ok(Seen { view: View::of(w.id, &tree, &mut |_| 0), nodes: tree.nodes })
+    }
+
+    fn seen_in<'k>(&mut self, w: &Window, known: &'k mut Option<Seen>) -> Result<&'k Seen> {
+        if known.as_ref().is_none_or(|s| s.view.window != w.id) {
+            *known = Some(self.seen(w)?);
+        }
+        known.as_ref().ok_or_else(|| "nothing was read".into())
+    }
+
+    /// What that presses in this window as it is now; none where nothing is
+    /// pressed. `known`: a look at a window that is fresh enough.
+    fn press_of(&mut self, session: &str, w: &Window, at: At, known: &mut Option<Seen>) -> Result<Option<Press>> {
+        let mut out = Press { program: if w.shell { DESKTOP.into() } else { w.program.clone() }, title: w.title.clone(), ..Press::default() };
+        match at {
+            At::Words(said) => (out.names, out.guess) = (vec![entry(said)], true),
+            At::Line(line) => {
+                if QUIET.contains(&line.role.as_str()) {
+                    return Ok(None);
+                }
+                let now = self.desk.node(&line.node)?.map(|n| (squash(&n.name), squash(&n.help))).unwrap_or_default();
+                out.names = match now {
+                    // It has no name of its own: the words in it.
+                    (name, _) if name.is_empty() => self.seen_in(w, known)?.view.lines.iter().find(|l| l.node == line.node).map_or_else(|| words_on(line), words_on),
+                    (name, _) if entry(&line.name) == name || line.name == name => words_on(line),
+                    (name, help) => [name, help].into_iter().filter(|n| !n.is_empty()).collect(),
+                };
+                let had = self.session(session).view.as_ref().filter(|v| v.window == w.id).map(question);
+                out.says = match had {
+                    Some(says) => says,
+                    None => question(&self.seen_in(w, known)?.view),
+                };
+                out.unnamed = out.names.is_empty();
+            }
+            At::Point(x, y) => {
+                if w.id == 0 {
+                    return Ok(None);
+                }
+                let seen = self.seen_in(w, known)?;
+                let mut here: Vec<&Line> = seen.view.lines.iter().rev().filter(|l| l.rect.holds(x, y)).collect();
+                here.sort_by_key(|l| l.rect.area());
+                let (works, texts): (Vec<&Line>, Vec<&Line>) = here.into_iter().partition(|l| l.index.is_some());
+                let said = || texts.iter().find(|l| !l.name.is_empty() && matches!(l.role.as_str(), "text" | "label" | "paragraph" | "heading" | "image" | "static")).map(|l| vec![l.name.clone()]).unwrap_or_default();
+                out.says = question(&seen.view);
+                match works.first() {
+                    Some(top) if QUIET.contains(&top.role.as_str()) => {
+                        // A page is more than a field, unless it is written in.
+                        if top.role != "document" || seen.nodes.iter().any(|n| n.id == top.node && !n.fixed && n.can(Can::Set)) {
+                            return Ok(None);
+                        }
+                        out.names = said();
+                    }
+                    Some(top) => {
+                        out.names = words_on(top);
+                        let more = works[1..].iter().filter(|l| !QUIET.contains(&l.role.as_str()) && !TAKEN.contains(&l.role.as_str()));
+                        out.names.extend(more.flat_map(|l| words_on(l)));
+                    }
+                    None => out.names = said(),
+                }
+                out.unnamed = out.names.is_empty();
+            }
+            At::Keys(combo, field) => {
+                // What is typed into a terminal is judged as a command.
+                if w.id == 0 || !may_press(combo, w) || guard::runs_commands(w) {
+                    return Ok(None);
+                }
+                let wrote = self.wrote.clone().filter(|(at, _)| *at == w.id).map(|(_, id)| id);
+                let seen = self.seen_in(w, known)?;
+                let lines = &seen.view.lines;
+                let focused = || seen.nodes.iter().rev().find(|n| n.focused && n.role != "window").map(|n| n.id.clone());
+                let id = field.map(str::to_string).or_else(focused).or(wrote);
+                let place = id.and_then(|id| lines.iter().position(|l| l.node == id));
+                let on = place.map(|i| &lines[i]);
+                let writes = on.is_some_and(|l| matches!(l.role.as_str(), "text box" | "password box" | "combo box" | "document" | "spinner"));
+                let from = |i: usize| -> Vec<(String, String)> { lines[i..].iter().filter(|l| l.index.is_some() && !l.field).map(|l| (l.role.clone(), words_on(l).into_iter().next().unwrap_or_default())).collect() };
+                let (last, with) = combo.split_last().unwrap();
+                let held = |k: &str| with.iter().any(|w| w == k);
+                let plain = with.iter().all(|k| k.contains("shift"));
+                let command = held("ctrl") || held("rightctrl") || held("win");
+                out.says = question(&seen.view);
+                if let Some(n) = seen.nodes.iter().find(|n| !n.disabled && (goes_by(n, combo) || !writes && with.is_empty() && goes_by(n, &["alt".to_string(), last.clone()]))) {
+                    out.names = vec![entry(&squash(&n.name))];
+                } else if last == "enter" && plain {
+                    match on {
+                        Some(l) if TAKEN.contains(&l.role.as_str()) && !w.popup => return Ok(None),
+                        Some(l) if !l.field => out.names = words_on(l),
+                        _ => (out.field, out.after) = (Some(on.map(|l| l.name.clone()).unwrap_or_default()), from(place.map_or(0, |i| i + 1))),
+                    }
+                } else if last == "space" && plain {
+                    match on.filter(|l| !QUIET.contains(&l.role.as_str()) && !TAKEN.contains(&l.role.as_str())) {
+                        Some(l) => out.names = words_on(l),
+                        None => return Ok(None),
+                    }
+                } else if last == "enter" && command {
+                    (out.sends, out.after) = (true, from(0));
+                } else if !writes && (last == "delete" && !with.is_empty() && plain || (last == "delete" || last == "backspace" && held("win")) && !held("alt") && (w.shell || guard::holds_files(w))) {
+                    out.deletes = true;
+                } else {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Right before something is pressed: whether it still is what was
+    /// allowed. If not, nothing is done, and the model sees how it is now.
+    pub(super) fn pressing(&mut self, run: &mut Run, w: &Window, step: &Value, at: At, first: bool) -> Result<()> {
+        let session = run.ask.session.clone();
+        let does = word(step, "does").unwrap_or_default();
+        let found = self.press_of(&session, w, at, &mut None)?;
+        if found.is_none() && does.is_empty() {
+            return Ok(());
+        }
+        let program = if w.shell { DESKTOP.to_string() } else { w.program.clone() };
+        let press = Press { does, first: first && run.first, ..found.unwrap_or_else(|| Press { program: program.clone(), title: w.title.clone(), ..Press::default() }) };
+        if let Err(why) = run.watch.press(&press) {
+            run.surprised = true;
+            return Err(why);
+        }
+        if press.unnamed && press.does.is_empty() && self.session(&session).unnamed.insert(program.clone()) {
+            run.notes.push(format!("{program} names no control at that place. Where a press there sends, buys, deletes, publishes or gives access, say so in the call, for example \"does\":\"sends the message\""));
+        }
+        Ok(())
+    }
+
+    /// What a call presses, as far as that is known before it begins.
+    pub fn presses(&mut self, session: &str, input: &Value) -> Vec<Press> {
+        let steps = if action(input) == "batch" { steps_of(input) } else { vec![input.clone()] };
+        let (mut out, mut known) = (Vec::new(), None);
+        // In a program that the call itself opens nothing is known yet.
+        let (mut first, mut opened) = (true, false);
+        for step in steps.iter().filter(|s| !only_looks(s)) {
+            let had = out.len();
+            self.presses_of(session, step, opened, &mut known, &mut out);
+            let does = word(step, "does").unwrap_or_default();
+            if out.len() == had && !does.is_empty() {
+                out.push(Press { program: self.program_of(session, step).unwrap_or_default(), ..Press::default() });
+            }
+            for (i, p) in out[had..].iter_mut().enumerate() {
+                (p.does, p.first) = (does.clone(), first && i == 0);
+            }
+            (first, opened) = (false, opened || action(step) == "open");
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add(&mut self, session: &str, w: &Window, at: At, said: String, known: &mut Option<Seen>, out: &mut Vec<Press>) {
+        if let Ok(Some(p)) = self.press_of(session, w, at, known) {
+            out.push(Press { at: said, ..p });
+        }
+    }
+
+    fn presses_of(&mut self, session: &str, step: &Value, opened: bool, known: &mut Option<Seen>, out: &mut Vec<Press>) {
+        let act = action(step);
+        let keys = match act.as_str() {
+            "key" => keys_of(step).unwrap_or_default(),
+            "hold" if get(step, &["keys", "key"]).is_some() => keys_of(step).map(|k| vec![k.concat()]).unwrap_or_default(),
+            "type" if yes(step, "enter") || yes(step, "submit") => vec![vec!["enter".to_string()]],
+            "type" => get(step, &["text", "value"]).and_then(|t| typed(&text_of(t))).into_iter().collect(),
+            _ => Vec::new(),
+        };
+        let steps = if act == "hold" { steps_of(step) } else { Vec::new() };
+        if act == "set" {
+            let one = step.get("fields").and_then(Value::as_object).map(|f| f.iter().map(|(k, v)| (json!(k), v.clone())).collect::<Vec<_>>());
+            let all = one.unwrap_or_else(|| target_of(step).cloned().zip(get(step, &["value", "text", "option", "checked", "to"]).cloned()).into_iter().collect());
+            for (target, value) in all {
+                let Some((w, line)) = self.there(session, step, &target, Want::Field, opened) else { continue };
+                let (at, text) = (text_of(&target), text_of(&value));
+                match line.role.as_str() {
+                    "combo box" => self.add(session, &w, At::Words(&text), at, known, out),
+                    _ if text.contains('\n') => self.add(session, &w, At::Keys(&["enter".to_string()], Some(&line.node)), at, known, out),
+                    _ => self.add(session, &w, At::Line(&line), at, known, out),
+                }
+            }
+            return;
+        }
+        if keys.is_empty() && !(left(step) || act == "hold" && word(step, "button").is_none_or(|b| b != "right")) {
+            return;
+        }
+        // Where: by its index or words, by place, or the window itself.
+        let want = if act == "type" { Want::Field } else { Want::Any };
+        let target = target_of(step).or_else(|| step.get("into")).filter(|v| !v.is_array() && !v.is_object()).cloned();
+        let spot = match &target {
+            Some(t) => self.there(session, step, t, want, opened).map(|(window, line)| Place { window, line: Some(line), point: None }),
+            None if opened && get(step, &["window"]).is_none() => None,
+            None => self.point_of(session, step, (&["target", "index", "element", "on"], "x", "y")).ok().flatten(),
+        };
+        let window = match (&spot, get(step, &["window"])) {
+            (Some(p), _) => Some(p.window.clone()),
+            (None, Some(w)) => self.named(session, w).ok(),
+            (None, None) if opened => None,
+            (None, None) => self.current(session).ok(),
+        };
+        let line = spot.as_ref().and_then(|p| p.line.as_ref());
+        let at = target.as_ref().map(text_of).or_else(|| Some(format!("{}, {}", num(step, "x")?, num(step, "y")?))).unwrap_or_default();
+        if !keys.is_empty() {
+            for combo in keys.iter().filter(|k| !global(std::slice::from_ref(*k))) {
+                if let Some(w) = &window {
+                    self.add(session, w, At::Keys(combo, line.map(|l| l.node.as_str())), keys::said(combo), known, out);
+                }
+            }
+        } else if let Some(l) = line {
+            self.add(session, &spot.as_ref().unwrap().window, At::Line(l), at, known, out);
+        } else if let Some((w, (x, y))) = spot.as_ref().and_then(|p| Some((&p.window, p.point?))) {
+            self.add(session, w, At::Point(x, y), at, known, out);
+        } else if let Some(t) = target.as_ref().filter(|t| as_index(t).is_none()) {
+            self.add(session, &window.unwrap_or_default(), At::Words(&text_of(t)), at, known, out);
+        }
+        for s in &steps {
+            self.presses_of(session, s, opened, known, out);
+        }
+    }
+
+    /// The control a step means, if it is there now: nothing is waited for or
+    /// scrolled to.
+    fn there(&mut self, session: &str, step: &Value, v: &Value, want: Want, opened: bool) -> Option<(Window, Line)> {
+        if let Some(i) = as_index(v) {
+            let (window, line) = self.session(session).seen.get(&i).cloned()?;
+            return Some((self.windows(session).ok()?.into_iter().find(|w| w.id == window)?, line));
+        }
+        let q = squash(v.as_str()?);
+        let w = match get(step, &["window"]) {
+            Some(name) => self.named(session, name).ok()?,
+            None if opened => return None,
+            None => self.current(session).ok()?,
+        };
+        if let Some(view) = self.session(session).view.clone().filter(|v| v.window == w.id) {
+            if let Picked::One(l) = view.pick(&q, want) {
+                if self.desk.node(&l.node).ok().flatten().is_some_and(|n| squash(&n.name) == l.name || l.name.is_empty()) {
+                    return Some((w, l.clone()));
+                }
+            }
+        }
+        match self.seen(&w).ok()?.view.pick(&q, want) {
+            Picked::One(l) => Some((w, l.clone())),
+            _ => None,
+        }
+    }
+}

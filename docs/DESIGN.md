@@ -4748,6 +4748,18 @@ command to run; never ask for secrets in chat.
   a call acts in, a grant is `Computer(Notepad)`, and at each step the
   program really acted in is checked again. Text for a terminal is judged as
   a command too.
+- What a press does is told from the control, by the judge the browser's
+  pages have (`permissions/acts.rs`). When a call is asked about, every step
+  of it is looked up: the name of the control at the index, the words or the
+  point, for Enter the buttons that follow the field, for a shortcut the
+  control that goes by it (`hands/press.rs`). `computer::placed` writes it on
+  the call as `@desk` (whatever a caller wrote there is dropped), so that
+  buying, deleting and giving access are asked each time, also where the
+  program is allowed. Right before the press it is looked at again
+  (`Watch::press`): under another name, or with an effect nobody was asked
+  about, nothing is pressed. Where the program names nothing, the question
+  says so, and `does` in the call says what the press does. An order of
+  `play` ends when a control comes up where it clicks.
 - Password fields, password managers, the system's security questions,
   Meccha's own windows and its terminal are never acted on.
 - Meccha works beside the person. An act is done the first way that shows an
