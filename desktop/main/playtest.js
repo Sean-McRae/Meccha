@@ -265,7 +265,7 @@ async function run(win) {
       else await withScriptedModel(t);
       await updateFlow(t);
     }
-    if (!realModel && part('walk')) await walk(t);
+    if (!realModel && part('walk')) await walk({ ...t, standIn });
     if (!realModel && part('measure')) await measure(t);
     if (!realModel && part('long')) await long(t);
     if (!realModel && part('saved')) await saved(t);

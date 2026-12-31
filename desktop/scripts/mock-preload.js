@@ -260,7 +260,7 @@ const live = {
     const c = chats.get(chat);
     if (!c) return { error: 'Nothing is running in this chat.' };
     if (c.turn) c.turn.stopped = true;
-    else say(chat, { type: 'state', listening: [], watching: [] });
+    else say(chat, { type: 'state', listening: [], watching: [], recording: [] });
     for (const [id, resolve] of c.asks) {
       say(chat, { type: 'ask_closed', id, why: 'stopped' });
       resolve({ choice: 'deny' });
@@ -537,6 +537,6 @@ contextBridge.exposeInMainWorld('mock', {
   /** Answers too large to travel with the scene. */
   /** What happens in voice mode; { message, text } begins a turn with it as well. */
   talk: (event) => say(talking.chat, { type: 'talk', id: talking.id, event }),
-  line: (event) => say(talking.chat, event),
+  line: (event, chat = talking.chat) => say(chat, event),
   commands: (more) => { scene.commands = { ...scene.commands, ...more }; },
 });

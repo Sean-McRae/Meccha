@@ -334,6 +334,22 @@ test('an idle session is closed and resumed; one that has something to do is not
   await until(() => events('idle', 'result').length === 2);
 });
 
+test('a session that films is not idle, however long nothing is said', async () => {
+  script = ({ results }) => (results.length ? [{ text: 'Go ahead.' }] : [{ tool: 'Record', input: { do: 'begin', of: 'Harbor', to: 'guide.mp4', goes_on: true } }]);
+  await say('films', 'film what I do', { mode: 'bypassPermissions' });
+  await until(() => events('films', 'result').length === 1);
+  const films = () => events('films', 'state').at(-1).recording || [];
+  await until(() => films().length);
+  assert.deepStrictEqual(films().map((r) => [r.name, r.goes_on]), [['Harbor', true]]);
+  live.closeIdle(Date.now() + live.timing.idle + 1000);
+  await wait(150);
+  assert.strictEqual(closed('films').length, 0);
+  await ask('live:interrupt', { chat: 'films' });
+  await until(() => !films().length);
+  live.closeIdle(Date.now() + live.timing.idle + 1000);
+  assert.strictEqual((await until(() => closed('films')[0])).why, 'idle');
+});
+
 test('after the folder is trusted a session starts anew, when it has nothing to do', async () => {
   script = ({ results }) => (results.length ? [{ text: 'ok' }] : [{ tool: 'Bash', input: { command: 'echo a' } }]);
   const { run } = await say('trust', 'go');
