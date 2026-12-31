@@ -786,8 +786,12 @@ struct Sheet {
 /// does; and the more of one page are in, the better the next has to be.
 fn together(found: &[Brought], seen: &[Shown], search: &str, into: &Path) -> Option<Sheet> {
     use crate::research::rank::{content_terms, coverage, plain};
-    // Its name, and what kind of thing it is: other works of the same maker
-    // have the name alone.
+    // What speaks for a picture. IT: it goes by the name itself, or is one of
+    // a series that does, where this kind of thing is shown. LIKELY: only its
+    // page has the name. 1: the name without the kind, as other works of the
+    // same maker have it. 0: nothing.
+    const IT: u8 = 3;
+    const LIKELY: u8 = 2;
     let names: Vec<String> = names_in(search).iter().map(|n| plain(n)).collect();
     let terms = content_terms(&plain(search));
     let kind: Vec<String> = terms.iter().filter(|t| !names.contains(t)).cloned().collect();
@@ -796,36 +800,30 @@ fn together(found: &[Brought], seen: &[Shown], search: &str, into: &Path) -> Opt
     // Whether a text is about what a search asked for. A number in a name
     // tells the one meant from its kin.
     let about = |text: &str, by: &[String]| coverage(text, by) >= 0.5 && by.iter().filter(|n| n.chars().any(char::is_numeric)).all(|n| coverage(text, std::slice::from_ref(n)) > 0.0);
-    // One of several made alike for the same page, as whoever collects a kind
-    // of thing shows them.
-    let kin = |a: &Shown| {
-        let near = |x: f64, y: f64| (x - y).abs() <= 0.02 * x;
-        found.iter().any(|f| f.pictures.iter().filter(|b| b.page == a.page && (near(a.size.0, b.size.0) || near(a.size.1, b.size.1))).count() >= 4)
-    };
-    // 2: this kind of thing by this name, and the picture itself says so or
-    // has its like. 1: it says the name. 0: it only stands on a page that has
-    // the name, or not even that.
-    let grade = |s: &Shown, itself: &str, page: &str, asked: &[String]| {
-        let text = format!("{itself} {page}");
-        if !about(&text, by) && !about(&text, asked) {
-            0
-        } else if coverage(&text, &kind) > 0.0 && (coverage(itself, &terms) > 0.0 || kin(s)) {
-            2
-        } else {
-            u8::from(coverage(itself, by) > 0.0)
-        }
-    };
     let mut all: Vec<(Shown, f64, u8)> = Vec::new();
     for one in found {
         let asked = content_terms(&plain(&one.search));
-        for s in &one.pictures {
+        let itself: Vec<String> = one.pictures.iter().map(|s| plain(&format!("{} {}", s.about, s.path.file_stem().unwrap_or_default().to_string_lossy().replace(['-', '_'], " ")))).collect();
+        for (s, own) in one.pictures.iter().zip(&itself) {
             if seen.contains(s) {
                 continue;
             }
-            let itself = plain(&format!("{} {}", s.about, s.path.file_stem().unwrap_or_default().to_string_lossy().replace(['-', '_'], " ")));
             let title = one.pages.iter().find(|(_, url)| *url == s.page).map_or("", |(title, _)| title.as_str());
             let page = plain(&format!("{title} {}", crate::research::backends::percent_decode(&s.page)));
-            all.push((s.clone(), says(&itself) + says(&page) * 0.8, grade(s, &itself, &page, &asked)));
+            let text = format!("{own} {page}");
+            // Those made alike for the same page: whoever collects a kind of
+            // thing shows several, and may name only some of them in full.
+            let near = |x: f64, y: f64| (x - y).abs() <= 0.02 * x;
+            let kin: Vec<&String> = one.pictures.iter().zip(&itself).filter(|(b, _)| b.page == s.page && (near(s.size.0, b.size.0) || near(s.size.1, b.size.1))).map(|(_, own)| own).collect();
+            let named = about(own, by) || kin.len() >= 4 && kin.iter().filter(|k| about(k, by)).count() >= 2;
+            let grade = match (coverage(&text, &kind) > 0.0, named) {
+                _ if !about(&text, by) && !about(&text, &asked) => 0,
+                (true, true) => IT,
+                (true, false) if coverage(own, &terms) > 0.0 || kin.len() >= 4 => LIKELY,
+                (false, true) => 1,
+                _ => 0,
+            };
+            all.push((s.clone(), f64::from(grade) + says(own) + says(&page) * 0.8, grade));
         }
     }
     let mut picked: Vec<(Shown, u8)> = Vec::new();
@@ -843,14 +841,14 @@ fn together(found: &[Brought], seen: &[Shown], search: &str, into: &Path) -> Opt
     let stands = meccha_compare::originals(&seen.iter().chain(picked.iter().map(|p| &p.0)).map(|s| s.path.clone()).collect::<Vec<_>>());
     let mut had: std::collections::HashSet<usize> = stands.iter().take(seen.len()).copied().collect();
     let mut new: Vec<(Shown, u8)> = stands.iter().skip(seen.len()).filter(|at| had.insert(**at)).filter_map(|at| picked.get(at.checked_sub(seen.len())?).cloned()).collect();
-    let called = new.iter().filter(|p| p.1 == 2).count();
-    // With enough of the thing itself, none that does not say its name.
-    if called + seen.len() >= SEVERAL {
+    let called = new.iter().filter(|p| p.1 == IT).count();
+    // With enough that may be it, none that nothing speaks for.
+    if new.iter().filter(|p| p.1 >= LIKELY).count() + seen.len() >= SEVERAL {
         new.retain(|p| p.1 > 0);
     }
     new.sort_by_key(|p| std::cmp::Reverse(p.1));
     new.truncate(ON_ONE);
-    let places: std::collections::HashSet<String> = new.iter().filter(|p| p.1 == 2).map(|p| crate::research::host_of(&p.0.page)).collect();
+    let places: std::collections::HashSet<String> = new.iter().filter(|p| p.1 == IT).map(|p| crate::research::host_of(&p.0.page)).collect();
     let enough = called >= SEVERAL && places.len() >= 2;
     // One that cannot be opened again has no place on the sheet.
     let (pictures, opened): (Vec<Shown>, Vec<image::RgbaImage>) = new.into_iter().filter_map(|(s, _)| { let img = image::load_from_memory(&std::fs::read(&s.path).ok()?).ok()?.to_rgba8(); Some((s, img)) }).unzip();
@@ -2385,19 +2383,22 @@ pub(crate) mod tests {
     #[test]
     fn enough_is_counted_in_pictures_of_the_thing() {
         let dir = tempfile::tempdir().unwrap();
-        let on = |page: &str, from: u32, count: u32| Brought {
+        let on = |page: &str, name: &str, from: u32, count: u32| Brought {
             search: "Pokemon Red Blue front sprites".into(),
             said: String::new(),
-            pictures: (from..from + count).map(|n| put(&dir.path().join(from.to_string()), &format!("dp{n}.png"), &scene(300, 200, n), page)).collect(),
+            pictures: (from..from + count).map(|n| put(&dir.path().join(from.to_string()), &format!("{name}{n}.png"), &scene(300, 200, n), page)).collect(),
             pages: Vec::new(),
         };
-        // What a wiki has besides, and one page of the thing itself.
-        let mut found = vec![on("https://w.example/", 1, 9), on("https://b.example/pokemon-red-blue-sprites", 21, 4)];
+        // What a wiki has besides, and two pages with the name that do not say
+        // of any picture what it is.
+        let mut found = vec![on("https://w.example/", "dp", 1, 9), on("https://b.example/pokemon-red-blue-sprites", "", 21, 4), on("https://c.example/Pok%C3%A9mon_Red_Sprites", "", 31, 4)];
         let sheet = together(&found, &[], "Pokemon Red Blue front sprites", dir.path()).unwrap();
-        assert!(!sheet.enough && sheet.pictures.len() == 13 && sheet.pictures[0].page.starts_with("https://b.example"), "{}", sheet.text);
-        found.push(on("https://c.example/Pok%C3%A9mon_Red_Sprites", 31, 4));
+        assert!(!sheet.enough && sheet.pictures.len() == 8 && !sheet.text.contains("dp1"), "{}", sheet.text);
+        found.push(on("https://d.example/sprites", "pokemon-red-", 41, 9));
+        assert!(!together(&found, &[], "Pokemon Red Blue front sprites", dir.path()).unwrap().enough, "from one place");
+        found.push(on("https://e.example/sprites", "pokemon-blue-", 61, 3));
         let sheet = together(&found, &[], "Pokemon Red Blue front sprites", dir.path()).unwrap();
-        assert!(sheet.enough && sheet.pictures.len() == 8, "{}", sheet.text);
+        assert!(sheet.enough && sheet.pictures.len() == 20 && sheet.pictures[..12].iter().all(|p| p.path.to_string_lossy().contains("pokemon-")), "{}", sheet.text);
     }
 
     #[test]
