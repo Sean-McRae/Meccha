@@ -5791,6 +5791,28 @@ mod tests {
         assert_eq!((count(&press), count(&lets)), (1, 1), "what it may not use it lets go");
     }
 
+    /// Two agents, one pair of hands: the one whose order has to give way
+    /// hears of it, once and at once; the other is told nothing.
+    #[test]
+    fn an_agent_hears_that_another_took_the_hands() {
+        static TOLD: std::sync::Mutex<Vec<(String, String, bool)>> = std::sync::Mutex::new(Vec::new());
+        super::on_events(|e| if e.order.starts_with("two hands") { TOLD.lock().unwrap().push((e.session.clone(), e.what.clone(), e.over)) });
+        let (mut h, fake) = desk();
+        fake.0.borrow_mut().takes = Some(Sent::Yes);
+        fake.0.borrow_mut().game = Some((100, 300));
+        let mut call = |session: &str, input: Value| h.run(&Ask { session: session.into(), input, sees: true, pointer: true, shared: Shared::Idle, stop: Arc::default(), hold: Arc::default(), more: None }, &mut Only(&["Writer", "Paint"]));
+        for who in ["fire", "water"] {
+            call(who, json!({"action": "screenshot", "window": "Letter"}));
+            let r = call(who, order(json!({"order": format!("two hands {who}"), "look": 0.05})));
+            assert!(!r.error, "{}", r.text);
+        }
+        let told = TOLD.lock().unwrap().clone();
+        assert!(matches!(told.as_slice(), [(who, what, true)] if who == "fire" && what.contains("another agent")), "{told:?}");
+        // Its own next order ends the one before without a word.
+        call("water", order(json!({"order": "two hands again", "look": 0.05})));
+        assert_eq!(TOLD.lock().unwrap().len(), 1);
+    }
+
     /// Three rounds of a game that stops: the first two are told, each once and
     /// at once, and the next begins with one word; the third begins by itself,
     /// as the order said.

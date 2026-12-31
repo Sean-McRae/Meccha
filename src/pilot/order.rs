@@ -452,7 +452,7 @@ impl Follows for Settled {
 }
 
 impl Player {
-    async fn of(state: &Arc<DaemonState>, inst: &Arc<BrowserInstance>, page: &Page) -> Result<Arc<Player>, String> {
+    async fn of(state: &Arc<DaemonState>, inst: &Arc<BrowserInstance>, page: &Page, who: &str) -> Result<Arc<Player>, String> {
         let players = state.ext::<Players>();
         let (pid, target) = (inst.pid(), page.target_id().to_string());
         let there = players.0.lock().unwrap().clone().filter(|p| p.pid == pid && p.target == target && !p.cast.live.now().over);
@@ -469,7 +469,11 @@ impl Player {
         std::thread::Builder::new().name("play".into()).spawn(move || at_work(tab, at, work)).map_err(|e| e.to_string())?;
         let new = Arc::new(Player { pid, target, jobs: Arc::new(jobs), cast });
         ALL.lock().unwrap_or_else(|p| p.into_inner()).push(Arc::downgrade(&new.jobs));
-        *players.0.lock().unwrap() = Some(new.clone());
+        let before = players.0.lock().unwrap().replace(new.clone());
+        if let Some(before) = before {
+            let session = session_of(who);
+            before.does(move |h| h.gives_way(&session)).await;
+        }
         Ok(new)
     }
 
@@ -510,7 +514,7 @@ pub(super) async fn ended(state: &DaemonState, who: &str) -> Option<String> {
 /// Give an order, look at the one that runs, change or end it.
 pub(super) async fn play(state: &Arc<DaemonState>, inst: &Arc<BrowserInstance>, page: &Page, who: &str, params: &Map<String, Value>) -> Result<Told, String> {
     crate::tools::order_news::follow();
-    let player = Player::of(state, inst, page).await?;
+    let player = Player::of(state, inst, page, who).await?;
     let session = session_of(who);
     let mut input = Value::Object(params.clone());
     input["action"] = json!("play");
