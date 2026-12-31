@@ -288,6 +288,12 @@
   font-size: var(--fs-small);
 }
 
+/* A skill's name is read whole; what it does takes the room that is left. */
+.mention.skills .mention-name {
+  flex: none;
+  max-width: 60%;
+}
+
 /* The list has one highlight, moved by the keys and the mouse alike. */
 .mention .menu-item:hover:not(.active) {
   background: none;
