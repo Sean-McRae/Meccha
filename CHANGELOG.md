@@ -15,6 +15,7 @@ All notable changes to Meccha, newest first.
 - **It knows everything it has when it begins.** The first look chooses from skills, tool servers and the tools that wait, not only from installed skills, and has them open when the work gets to that part.
 - **A tool server that does not run says why**, in the words of the program, in `/mcp`, `meccha mcp list` and to the agent.
 - **A skill file that comes with a download instructs nobody.** Only what you installed, what lies in a folder you trust from the start, or what Meccha wrote itself is used.
+- **A model with a small window gets the part of a page it asked for.** A page a little too long for it was cut in the middle, also where the answer stood. Now Meccha picks the parts that fit the question and the window, and the app marks exactly those.
 
 ### Reading aloud
 - **A speaker under every reply reads it to you**, and one appears beside text you mark in a chat. The sentence being read is marked; pause, speed and stop stand above the message box, and Space or Esc makes it silent. File names, addresses and commands are said as a person would say them, and long code or a long table is named and passed over, unless you marked it. The voices are those of your computer, chosen per language in the settings under Voice, and no text leaves it.
@@ -22,6 +23,7 @@ All notable changes to Meccha, newest first.
 ### Desktop
 - **A small picture beside every step that brought one.** Click it and it grows out of its place, large over the chat: wheel and drag for its real pixels, arrow keys for all pictures of the chat, copy, and open the file. Old chats have them too.
 - **You see Meccha on the web.** The activity panel shows each search as it is asked, the results as they come in, and the page it reads, with what it takes from it marked. Several go side by side when you make it large.
+- **The window no longer waits for the program behind it.** After an update Windows checks that program before it runs, and the window stood still meanwhile. Now it is there first and can be written in.
 
 ### Memory
 - **Long work gets a brain.** Meccha keeps ideas, experiments, results, dead ends and decisions of one piece of work as a web: what rests on what, what supports it, what speaks against it. It looks at that web before it chooses the next step. When something is refuted, everything that rests on it turns doubtful at once, through all steps, and Meccha is told which. A mission gets a brain without being asked, and you open it by its name in any later chat and any folder.
@@ -50,6 +52,8 @@ All notable changes to Meccha, newest first.
 ### Browser
 - **A page that moves by itself says so at the first look.** The answer names what moves, how fast and where, and gives one call that begins to do something about it: for a game an order with its key, for a live chart a few pictures over time. Before, the agent was told only that there is a canvas, and went on to read the page's code.
 - **Orders work in the browser too.** `play` takes the same short order there as it does for programs: the hands follow it at every new picture while the agent thinks, a better one takes over without a gap, and the last moments are shown when a round is over. It presses no button and writes in no field, and it ends when the agent does something else there.
+- **The end of a round reaches the agent at once.** When all that moved stands still, it is told, with how long the round went on and pictures of its last moments, also while it thinks about something else. One word begins the next round with the same order, and an order may be told beforehand to do that by itself. Before, what an order told was heard only at the next look.
+- **Hands keep time on a slow computer.** An order can act "when it is due" by the pace at which pictures really come, where a fixed number of tenths of a second was too late with seven pictures a second.
 
 ### Agent
 - **It tries first and studies later.** What can be tried without harm is tried at once, and each result shapes the next try.

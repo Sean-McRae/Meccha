@@ -34,6 +34,7 @@ let model = null;
 let updates = null;
 let copied = '';
 let standIn = false; // for `meccha live`
+let ownTime = 0; // ms this run took for itself before the window
 
 const clipboard = { writeText: (text) => { copied = text; }, readText: () => copied, writeImage: (image) => { copied = `picture ${Object.values(image.getSize()).join('x')}`; } };
 const project = () => path.join(work, 'project');
@@ -58,6 +59,12 @@ function filesWith(words) {
 
 /** A place of its own for everything, set before Electron asks where files go. */
 function prepare() {
+  const from = Date.now();
+  prepareFiles();
+  ownTime += Date.now() - from;
+}
+
+function prepareFiles() {
   // A window that another one covers draws nothing, and then nothing could be measured.
   app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
   // What earlier runs could not remove while they still had it open.
@@ -119,6 +126,12 @@ function configure(provider, more = {}) {
 const scripted = (fields = {}) => ({ protocol: 'anthropic', base_url: model.url, model: 'play-large', small_model: 'play-small', auth: 'x-api-key', api_key: 'play-key-0001', ...fields });
 
 async function servers() {
+  const from = Date.now();
+  await startServers();
+  ownTime += Date.now() - from;
+}
+
+async function startServers() {
   // The memory part has a memory of its own, as large as it asks for.
   if (playtestPart === 'memory') process.env.MECCHA_PLAY_MEMORY = '5';
   if (!realModel && (playtestPart === 'memory' || !(await chat.hasLive()))) {
@@ -238,6 +251,13 @@ async function run(win) {
   const part = (name) => !playtestPart || playtestPart === name;
   try {
     check('the window starts', await until(`document.documentElement.dataset.ready !== undefined`, 30000), problems);
+    // From the start of the program, as a click on its icon makes one, without what only a playtest does.
+    const zero = process.getCreationTime() + ownTime;
+    await until(`performance.getEntriesByName('first-contentful-paint').length`, 5000);
+    const page = await js(`({ from: performance.timeOrigin, ready: performance.getEntriesByName('ready')[0].startTime, seen: (performance.getEntriesByName('first-contentful-paint')[0] || {}).startTime || null })`);
+    t.numbers.start = { pageMs: Math.round(page.from - zero), usableMs: Math.round(page.from + page.ready - zero), seenMs: page.seen ? Math.round(page.from + page.seen - zero) : null };
+    console.log('Start (ms):', JSON.stringify(t.numbers.start));
+    check('it can be used soon after the click on its icon', t.numbers.start.usableMs < 6000, t.numbers.start);
     if (part('talk')) {
       await basics(t);
       if (realModel) await withRealModel(t);
@@ -275,7 +295,9 @@ async function run(win) {
 
 async function basics({ js, call, get, check, shot }) {
   if (process.platform === 'darwin' && app.isPackaged) madeForMac(path.join(path.dirname(app.getPath('exe')), '..', '..'), check);
-  const info = await js('window.meccha.info()');
+  // The window does not wait for the version: it may come a moment later.
+  let info = await js('window.meccha.info()');
+  for (let i = 0; i < 100 && info.binaryFound && !info.cliVersion; i += 1) info = await wait(100).then(() => js('window.meccha.info()'));
   check('the meccha program is found and says its version', info.binaryFound && !!info.cliVersion, info);
   check('the page has no way to the system', await js(`typeof require === 'undefined' && typeof process === 'undefined'`));
 
@@ -465,7 +487,7 @@ async function withScriptedModel(t) {
   await until('last.done');
   await call('engine.send', 'PLAY: polish this');
   await until(`last.role === 'assistant' && last.done`);
-  check('and what was sent beside it stands under it', await get(`chat.messages.at(-2).clearer === 'PLAY: polished words' && document.querySelector('.said-clearer').textContent.includes('PLAY: polished words') && !last.notes.length`), await get('chat.messages.slice(-2)'));
+  check('and what was sent beside it stands under it', await until(`chat.messages.at(-2).clearer === 'PLAY: polished words' && document.querySelector('.said-clearer').textContent.includes('PLAY: polished words') && !last.notes.length`, 3000), await get('chat.messages.slice(-2)'));
 
   // Writing while it works.
   await call('createChat');

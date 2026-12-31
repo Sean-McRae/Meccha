@@ -152,6 +152,14 @@ async function cliVersion() {
   return versionNow;
 }
 
+/** The version if it is known by now. */
+const cliVersionKnown = () => versionNow;
+
+/** The version, told to the window once it is known. */
+function sayVersion() {
+  cliVersion().then((version) => version && send('cli:updated', { cliVersion: version }), () => {});
+}
+
 /** Split a stream of bytes into lines. Only at \n: JSON may hold other line separators as they are. */
 function eachLine(stream, onLine) {
   let rest = '';
@@ -327,7 +335,7 @@ function syncCli(release = null) {
   return syncing;
 }
 
-/** At startup, beside everything else: chats start with the CLI that is there. */
+/** After the start, beside everything else: chats start with the CLI that is there. */
 function syncAtStart() {
   if (!app.isPackaged) return;
   syncCli().then((res) => {
@@ -347,6 +355,8 @@ module.exports = {
   runCli,
   cliJson,
   cliVersion,
+  cliVersionKnown,
+  sayVersion,
   firstError,
   eachLine,
   run,

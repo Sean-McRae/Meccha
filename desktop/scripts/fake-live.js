@@ -186,6 +186,12 @@ const lastLines = (text) => text.trimEnd().split(/\r?\n/).slice(-5);
 // The smallest picture there is, for what "the screen" shows.
 const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
+/** Says how far a search or a page is: the `web` line. */
+function web(id, about) {
+  const line = { type: 'web', id: `web_${randomUUID()}`, tool_use_id: id, agent_id: null, in_call: null, ...about };
+  return (state, fields = {}) => say({ ...line, state, ...fields });
+}
+
 const watched = new Set(); // helpers and background commands somebody looks at
 
 /** What a background command printed, whole lines, from `from` on. */
@@ -195,12 +201,6 @@ function printed(task, from = task.told || 0) {
   if (end <= from && task.status === 'running' && from) return;
   say({ type: 'job', task_id: task.id, text: all.slice(from, end), from, to: end, size: end, status: task.status });
   Object.defineProperty(task, 'told', { value: end, writable: true, configurable: true });
-}
-
-/** Says how far a search or a page is: the `web` line. */
-function web(id, about) {
-  const line = { type: 'web', id: `web_${randomUUID()}`, tool_use_id: id, agent_id: null, in_call: null, ...about };
-  return (state, fields = {}) => say({ ...line, state, ...fields });
 }
 
 let allowed = Promise.resolve(); // the last helper to ask whether it may start
