@@ -263,7 +263,7 @@ async function run(task, nth) {
     if (standIn === 'many') fs.writeFileSync(path.join(cfg, 'swarm.json'), JSON.stringify({ entries: { [`v2|${model.url}|m`]: { k: 4, tok_s: 40, samples: [[1, 10], [2, 20], [4, 40]], measured_at: '2026-12-31T00:00:00Z' } } }));
   } else fs.copyFileSync(config, path.join(cfg, 'config.json'));
   // Of this shell only what a program needs to run, and keys where a real model wants one.
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(MECCHA|CLAUDE)/i.test(k) && !(standIn && /^(ANTHROPIC|OPENAI)/i.test(k))));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^MECCHA/i.test(k) && !(standIn && /^(ANTHROPIC|OPENAI)/i.test(k))));
   const child = spawn(exe, ['live', '--permission-mode', standIn ? 'acceptEdits' : 'bypassPermissions'], { cwd: dir, env: { ...env, MECCHA_CONFIG_DIR: cfg }, windowsHide: true });
   const all = 1 + (task.then?.length ?? 0) + (task.onward ? 1 : 0);
   let [began, first, end, problem] = [0, null, null, ''];
