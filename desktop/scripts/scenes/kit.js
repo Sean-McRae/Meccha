@@ -31,7 +31,7 @@ module.exports = [
     sessions,
     async run(s) {
       const count = `document.querySelectorAll('.toast:not(.leaving)').length`;
-      await s.js(`document.querySelector('.side-foot button').focus(); 1`);
+      await s.js(`document.querySelector('.side-foot > button').focus(); 1`);
       await s.js(undoToast('Chat deleted', 60000));
       await s.shot('undo');
       await must(s, `${spoken}.includes('Chat deleted. ')`, 'The toast was not said');
@@ -48,7 +48,7 @@ module.exports = [
       await s.js(`document.querySelector('.toast button').click(); 1`);
 
       // It waits while it has the focus, and gives it back.
-      await s.js(`document.querySelector('.side-foot button').focus(); 1`);
+      await s.js(`document.querySelector('.side-foot > button').focus(); 1`);
       await s.js(undoToast('Folder removed', 500));
       await s.js(`document.querySelector('.toast button').focus(); 1`);
       await s.wait(900);
@@ -95,7 +95,7 @@ module.exports = [
     async run(s) {
       const items = `[{ label: 'Rename', detail: 'Only the name in this list', icon: 'pencil' }, { label: 'Export', detail: 'As Markdown, with the pictures beside it', icon: 'download' }, { label: 'Delete', icon: 'trash-2', danger: true }]`;
       const open = async () => {
-        await s.js(`{ const b = document.querySelector('.side-foot button'); b.focus(); window.__meccha.showMenu(b, ${items}, { side: 'top' }); } 1`);
+        await s.js(`{ const b = document.querySelector('.side-foot > button'); b.focus(); window.__meccha.showMenu(b, ${items}, { side: 'top' }); } 1`);
         await s.key('Down');
       };
       await open();
@@ -184,7 +184,7 @@ module.exports = [
       await s.key('Escape');
       await s.wait(100);
       await highContrast(s);
-      await s.js(`{ const b = document.querySelector('.side-foot button'); b.focus(); window.__meccha.showMenu(b, [{ label: 'Rename', icon: 'pencil' }, { label: 'Export', detail: 'As Markdown', icon: 'download', checked: true }], { side: 'top' }); } window.__meccha.toast('Chat deleted', { ms: 60000, action: { label: 'Undo', run() {} } }); 1`);
+      await s.js(`{ const b = document.querySelector('.side-foot > button'); b.focus(); window.__meccha.showMenu(b, [{ label: 'Rename', icon: 'pencil' }, { label: 'Export', detail: 'As Markdown', icon: 'download', checked: true }], { side: 'top' }); } window.__meccha.toast('Chat deleted', { ms: 60000, action: { label: 'Undo', run() {} } }); 1`);
       await s.key('Down');
       await s.wait(250);
       await s.shot('menu');

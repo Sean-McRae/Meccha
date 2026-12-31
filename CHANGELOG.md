@@ -2,6 +2,21 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.23.0 (2026-12-30)
+
+### Desktop
+- **The desktop app is new from end to end.** One design for every screen, in light and dark, with its own typefaces, icons and app icon. Your chats, folders and settings from 0.22 are taken over.
+- **Chat reads like a document and shows the work.** Prose, tables and highlighted code appear live. Everything Meccha did stands in one line that opens into its steps: commands with output, changes as diffs, searches with their hits. A failed reply says in plain words what is wrong and what helps.
+- **Several chats work at the same time.** Stopping one ends its commands and keeps the chat. A message written while Meccha works waits its turn. A notification says when a reply is ready and the window is not in front.
+- **What was refused can be allowed.** The whole command is shown, and "Allow and continue" lets exactly that through for the next reply only.
+- **Activity panel** (Ctrl+J): the plan, changed files with their diffs, commands, helpers and sources of the chat on screen.
+- **Search** over chats and commands (Ctrl+K), find in the open chat (Ctrl+F), pinned and renamed chats, delete with undo, export as Markdown.
+- **The message box** names files with `@`, picks skills with `/`, takes dropped and pasted files and pictures, and has model, thinking effort and permissions at hand.
+- **Settings and a first start.** The model connection is tested before it is saved, and a saved key never goes to another server. Settings also cover permissions, voice, skills, helpers, connectors, shortcuts and updates.
+- **Terminal** has readable colours in both themes, find, a right-click menu, and says plainly when it ended or could not start.
+- **Keyboard and screen readers.** Every screen works without a mouse, the focus is always visible and stays where it was, and high contrast and reduced motion are respected.
+- **Chats are saved more safely.** Saving no longer holds up the window, a damaged file is set aside and you are told where, and a failed save is said.
+
 ## v0.22.5 (2026-12-29)
 
 ### Desktop
