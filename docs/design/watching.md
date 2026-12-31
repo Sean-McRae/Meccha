@@ -71,8 +71,17 @@ the person itself the first time, and ends a process that asks where the
 program around it does not say what for: so a process of its own asks. Tests
 read a film or a made-up camera, or hand a picture over; none opens a real one.
 
-No picture of the camera is kept. The looks are made from memory and sent to the
-model, and none is put in the agent's conversation: that is written to a file.
-What was seen, in words, is part of the conversation like everything said.
+No picture of the camera is kept. The looker's sheets are made from memory. A
+picture the agent sees itself is not in its conversation, since that is written
+down in many ways (the session's file, helpers' files, a sum-up, an export):
+its block has a mark in place of the pixels, and the words "a camera picture,
+12:03, not kept". The pixels are in memory (`provider/unkept.rs`), are put in
+for each request to the server the camera was opened for, and are gone when it
+is shut; then the words stand there. `a_camera_picture_is_sent_and_never_written`
+in `tests/live_cli.rs` looks for them in every file. What was seen, in words, is
+part of the conversation like everything said.
+
+The person's own "keep this picture" saves one (`keep`): the picture of when
+they said it, in the file they want, once for each time they ask.
 
 A debug build takes the film in `MECCHA_CAMERA_FILM` for the camera.

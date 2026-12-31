@@ -63,6 +63,8 @@ const faults = [
   ["program", "src/tools/watch/along.rs", "Some(first) => self.on.contains_key(first),", "Some(_) => true,", "meccha", "only_what_can_have_happened_is_asked"],
   ["program", "src/tools/watch/along.rs", "self.stop.store(true, Ordering::SeqCst);", "", "meccha", "a_wave_is_answered_in_time_and_once"],
   ["program", "src/rules.rs", "            self.said.lock().unwrap().push(text.to_string());\n            self.take_up(text);", "            self.take_up(text);", "meccha", "the_camera_opens_only_for_the_persons_own_word_or_hand"],
+  ["program", "src/tools/watch/along.rs", "if !self.camera {", "if true {", "meccha", "the_camera_opens_only_for_the_persons_own_word_or_hand"],
+  ["program", "src/tools/watch/along.rs", "camera::may_keep(ctx).await?;", "", "meccha", "a_picture_of_the_camera_is_saved_when_the_person_says_so"],
   ["program", "src/tools/watch/camera.rs", "along::read_one(&answer).0 == Some(Plain::Yes)", "true", "meccha", "the_camera_opens_only_for_the_persons_own_word_or_hand"],
 ];
 

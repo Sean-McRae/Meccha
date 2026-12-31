@@ -39,6 +39,8 @@ pub fn tool_def() -> ToolDef {
                 "still": {"type": "number", "exclusiveMinimum": 0, "description": "It is that nothing moves for so many seconds: a film is paused, somebody has fallen asleep. Needs no when."}
             }}},
             "company": {"type": "string", "description": "With live: what remarks the person wants while you watch together, in their words."},
+            "keep": {"type": "string", "description": "With live: a .jpg or .png file to save one picture in, of the moment the person last said something. One of the camera is saved only if they asked for that; where they say."},
+            "now": {"type": "boolean", "description": "With keep: the picture of this moment instead."},
             "on": {"type": "boolean", "description": "With live: false ends it."}
         }
     }))
@@ -54,7 +56,7 @@ pub fn label(input: &Value) -> String {
     let part = |key: &str| input[key].as_str().unwrap_or("").trim().rsplit('/').next().unwrap_or("").to_string();
     if along::is(input) {
         let live = input["live"].as_str().unwrap_or("").trim();
-        let end = if along::ends(input) { "end" } else { "" };
+        let end = if along::ends(input) { "end" } else if along::keep(input).is_some() { "save a picture" } else { "" };
         return [live, end].iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join(" · ");
     }
     [part("file"), part("against")].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" with ")
@@ -134,7 +136,7 @@ pub async fn open(ctx: &ToolContext, path: &Path) -> ToolOutcome {
     seen
 }
 
-const DESCRIPTION: &str = "Lets you watch a video or animation and hear a sound, even if you can only see still pictures or only read text. Give file. You get facts first: length, cuts, when nothing moves or the screen is blank, what moves where, movements that repeat; for sound: loudness, silence, distortion, the beat, and when each sound starts with its pitch. Then one picture: numbered frames with their times, and the sound as a waveform and spectrum.\nLook twice. First the whole file. Then the moment that matters, with start and end (seconds), fps for more frames, crop for one part of the picture: short events show only up close. Trust what you see in the frames over a guess; the facts tell you where to look.\nGive against, a second file, to hold your result against the real thing: what differs comes first, biggest first, with times and places, and both are shown one above the other. Fix the biggest, record again, call again.\nUse it for anything that moves or sounds: a recording of your game, app or page, a render, a clip, a song, an effect you made. Reads mp4, webm, mov, mkv, gif, webp, mp3, wav, ogg, flac and more (ffmpeg needed for all but gif, webp, png, wav). It does not write down speech.\nTo watch along as something happens, give live instead of file: the person's camera, a window, the screen, a film, a stream, with its sound. It goes on beside everything else until on:false. for names what is waited for: the person hears of it within about a second and a half, you too. company asks for remarks while you watch together. Call again with the same live when they want something else. The camera opens only on the person's own word.";
+const DESCRIPTION: &str = "Lets you watch a video or animation and hear a sound, even if you can only see still pictures or only read text. Give file. You get facts first: length, cuts, when nothing moves or the screen is blank, what moves where, movements that repeat; for sound: loudness, silence, distortion, the beat, and when each sound starts with its pitch. Then one picture: numbered frames with their times, and the sound as a waveform and spectrum.\nLook twice. First the whole file. Then the moment that matters, with start and end (seconds), fps for more frames, crop for one part of the picture: short events show only up close. Trust what you see in the frames over a guess; the facts tell you where to look.\nGive against, a second file, to hold your result against the real thing: what differs comes first, biggest first, with times and places, and both are shown one above the other. Fix the biggest, record again, call again.\nUse it for anything that moves or sounds: a recording of your game, app or page, a render, a clip, a song, an effect you made. Reads mp4, webm, mov, mkv, gif, webp, mp3, wav, ogg, flac and more (ffmpeg needed for all but gif, webp, png, wav). It does not write down speech.\nTo watch along as something happens, give live instead of file: the person's camera, a window, the screen, a film, a stream, with its sound. It goes on beside everything else until on:false. for names what is waited for: the person hears of it within about a second and a half, you too. company asks for remarks while you watch together. Call again with the same live when they want something else, or with live alone to look at it yourself as it is now. The camera opens only on the person's own word.";
 
 #[cfg(test)]
 mod tests {

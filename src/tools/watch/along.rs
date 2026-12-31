@@ -14,7 +14,7 @@
 use super::super::{listen, registry, AppState, ToolContext, ToolOutcome};
 use super::{camera, shown, voice};
 use crate::models::{CallOptions, Effort};
-use crate::provider::{Block, ChatRequest, Delta, Message};
+use crate::provider::{unkept, Block, ChatRequest, Delta, Message};
 use crate::runtime::Runtime;
 use base64::Engine as _;
 use meccha_ears::{Listening, Options, Target};
@@ -85,6 +85,11 @@ pub(super) fn source(live: &str) -> Source {
     Source::Window(live.to_string())
 }
 
+/// The file one picture is to be saved in.
+pub(super) fn keep(input: &Value) -> Option<&str> {
+    input["keep"].as_str().map(str::trim).filter(|k| !k.is_empty())
+}
+
 fn live(input: &Value) -> Option<&str> {
     input["live"].as_str().map(str::trim).filter(|l| !l.is_empty())
 }
@@ -95,11 +100,15 @@ pub(super) fn ends(input: &Value) -> bool {
 
 /// Whether a call is for this file.
 pub(super) fn is(input: &Value) -> bool {
-    live(input).is_some() || ends(input)
+    live(input).is_some() || keep(input).is_some() || ends(input)
 }
 
 pub(super) fn access(input: &Value) -> registry::Access {
     use registry::Access;
+    if let Some(file) = keep(input).filter(|_| !ends(input)) {
+        // It takes from what is open already, and opens nothing.
+        return Access::Makes { file: file.to_string(), from: Vec::new() };
+    }
     match live(input).filter(|_| !ends(input)).map(source) {
         Some(Source::File(path)) => Access::Reads(vec![path]),
         Some(Source::Address(address)) => Access::Like("WebFetch".into(), json!({"url": address})),
@@ -404,6 +413,9 @@ struct Sees {
     eye: Eye,
     reel: Reel,
     pictures: u64,
+    /// The newest, whole, and the one of when the person last said something.
+    last: Option<image::RgbImage>,
+    spoke: Option<image::RgbImage>,
     /// Why it cannot be seen just now.
     unseen: Option<String>,
 }
@@ -418,6 +430,10 @@ pub(super) struct Along {
     helper: bool,
     /// The server the pictures go to, where that is not the person's own.
     to: Option<String>,
+    /// That server or the person's own: where pictures of the camera may go.
+    server: String,
+    /// Those the agent has been shown, which are held in memory only.
+    shown: Mutex<Vec<String>>,
     began: Instant,
     stop: AtomicBool,
     over: Mutex<Option<String>>,
@@ -457,13 +473,39 @@ impl Along {
         if let Some(ears) = lock(&self.ears).take() {
             ears.end();
         }
-        let mut sees = lock(&self.sees);
-        sees.reel.clear();
-        drop(sees);
-        lock(&self.notes).before = None;
+        self.forget();
         lock(&GOING).retain(|one| !std::ptr::eq(one.as_ref(), self));
         self.changed.notify_one();
         registry::bump();
+    }
+
+    fn forget(&self) {
+        let mut sees = lock(&self.sees);
+        sees.reel.clear();
+        (sees.last, sees.spoke) = (None, None);
+        drop(sees);
+        lock(&self.notes).before = None;
+        unkept::let_go(&std::mem::take(&mut *lock(&self.shown)));
+    }
+
+    /// What is there now, for the agent's own eyes. A picture of the camera
+    /// is only lent to it: what it is told is written down.
+    fn shows(&self) -> Option<Block> {
+        let sees = lock(&self.sees);
+        let last = sees.last.as_ref()?;
+        let leaf = leaf(&[(self.at(Instant::now()), last)], last.width().min(640), None).ok()?;
+        drop(sees);
+        if !self.camera {
+            return Some(picture(&leaf));
+        }
+        let mark = unkept::hold(&leaf.jpeg, &self.server);
+        lock(&self.shown).push(mark.clone());
+        // Shut in this very moment.
+        if !self.is_on() {
+            self.forget();
+        }
+        let source = format!("a camera picture, {}, not kept", chrono::Local::now().format("%H:%M"));
+        Some(Block::Image { media_type: "image/jpeg".into(), data: mark, source, width: leaf.w, height: leaf.h })
     }
 
     /// The source itself has ended.
@@ -568,6 +610,7 @@ fn watches(it: &Arc<Along>, mut views: Box<dyn Views>, jobs: &UnboundedSender<Jo
                 sees.unseen = None;
                 sees.eye.see(now, &image);
                 sees.reel.keep(now, &image);
+                sees.last = Some(image);
                 sees.pictures += 1;
                 if sees.pictures == 1 {
                     it.changed.notify_one();
@@ -576,7 +619,12 @@ fn watches(it: &Arc<Along>, mut views: Box<dyn Views>, jobs: &UnboundedSender<Jo
             }
             Look::Same(when) => it.at(when),
             Look::Unseen(when, why) => {
-                let known = lock(&it.sees).unseen.replace(why.clone());
+                let known = {
+                    let mut sees = lock(&it.sees);
+                    // An old picture must not pass for what is there now.
+                    sees.last = None;
+                    sees.unseen.replace(why.clone())
+                };
                 if known.as_ref() != Some(&why) {
                     it.changed.notify_one();
                     it.tells(when, &format!("it cannot be seen now: {why}. Watching goes on when it can."), false);
@@ -893,6 +941,11 @@ pub(crate) fn sign() -> Option<String> {
 /// The person's own message, before any model reads it: a plain "stop" ends
 /// the watching without waiting for one.
 pub(crate) fn heed(session: &str, said: &str) {
+    // "Keep this picture" means the one of now, not of when a model has read it.
+    for one in here(session) {
+        let mut sees = lock(&one.sees);
+        sees.spoke = sees.last.clone();
+    }
     let said = said.trim().trim_end_matches(['.', '!']).to_lowercase();
     match said.as_str() {
         "stop" | "stop watching" | "stop it" | "stop looking" | "watching off" => stop(session),
@@ -912,7 +965,10 @@ pub(super) fn stop_camera(session: &str) {
 
 pub(crate) fn close_all() {
     let all = std::mem::take(&mut *lock(&GOING));
-    all.iter().for_each(|one| one.stop.store(true, Ordering::SeqCst));
+    for one in all {
+        one.stop.store(true, Ordering::SeqCst);
+        one.forget();
+    }
 }
 
 // ── The call ────────────────────────────────────────────────────────────
@@ -956,12 +1012,26 @@ async fn run_or(ctx: &ToolContext, input: &Value) -> Result<ToolOutcome, String>
         voice::chat(format!("Watching {} has ended.", one.name));
         return Ok(ToolOutcome::ok(format!("Watching {} has ended.{rest}", one.name)));
     }
-    let wish = wish(input)?;
-    if wish == Wish::default() {
-        return Err("Say what it is watched for: for, a list of what is waited for, or company, what the person wants to hear about it, or both.".into());
+    if let Some(file) = keep(input) {
+        let one = going.ok_or("Nothing of that name is being watched, so there is no picture to save. Begin with for or company.")?;
+        return save(ctx, &one, file, input["now"] == json!(true)).await;
     }
     if !ctx.runtime.provider.images_allowed() {
         return Err("The model in use takes no pictures, so it cannot watch. Tell the person that a model that sees is needed.".into());
+    }
+    let wish = wish(input)?;
+    if wish == Wish::default() {
+        let Some(one) = going else {
+            return Err("Say what it is watched for: for, a list of what is waited for, or company, what the person wants to hear about it, or both.".into());
+        };
+        let Some(image) = one.shows() else {
+            let why = lock(&one.sees).unseen.clone().map(|why| format!(": {why}")).unwrap_or_default();
+            return Ok(ToolOutcome::ok(format!("{} cannot be seen just now{why}. It is still watched.", one.name)));
+        };
+        ctx.state.memory.taint();
+        let mut out = ToolOutcome::ok(format!("This is {} now. It is still watched as before.", one.name));
+        out.image = Some(image);
+        return Ok(out);
     }
     if let Some(one) = going {
         // Another wish: the source stays open and nobody is asked again.
@@ -979,20 +1049,51 @@ async fn run_or(ctx: &ToolContext, input: &Value) -> Result<ToolOutcome, String>
     if source == Source::Camera {
         camera::yes(ctx, input).await?;
     }
-    let private = source == Source::Camera;
     let one = begin(ctx, input, source, wish).await?;
     ctx.state.memory.taint();
     let mut out = ToolOutcome::ok(format!("Watching {} beside everything else. {}", one.name, goes_on(&one)));
-    // What stands in the conversation is written to its file, and no picture
-    // of the person's camera is kept.
-    if private {
-        out.output += " You hear in words what the camera shows, as you ask for it here: its pictures are not kept, so none comes to you.";
-        return Ok(out);
-    }
-    let sees = lock(&one.sees);
-    let frames = sees.reel.pick(0.0, f64::MAX, 1);
-    out.image = frames.last().and_then(|f| leaf(&[*f], 480, None).ok()).map(|l| picture(&l));
+    out.image = one.shows();
     Ok(out)
+}
+
+/// Saves one picture: that of when the person said so, or that of now.
+async fn save(ctx: &ToolContext, one: &Along, file: &str, now: bool) -> Result<ToolOutcome, String> {
+    use image::{codecs::jpeg::JpegEncoder, ImageFormat};
+    let path = crate::config::resolve_user_path(file, &ctx.cwd);
+    let ending = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+    if !matches!(ending.as_str(), "jpg" | "jpeg" | "png") {
+        return Err("keep names a file that ends in .jpg or .png.".into());
+    }
+    // Before anything is asked: the moment passes.
+    let (image, spoke) = {
+        let mut sees = lock(&one.sees);
+        let spoke = sees.spoke.take().filter(|_| !now);
+        let then = spoke.is_some();
+        (spoke.or_else(|| sees.last.clone()), then)
+    };
+    let image = image.ok_or_else(|| format!("{} cannot be seen just now, so there is no picture to save.", one.name))?;
+    if one.camera {
+        camera::may_keep(ctx).await?;
+    }
+    let (w, h) = image.dimensions();
+    let to = path.clone();
+    let done = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let mut bytes = Vec::new();
+        let made = if ending == "png" { image.write_to(&mut std::io::Cursor::new(&mut bytes), ImageFormat::Png) } else { JpegEncoder::new_with_quality(&mut bytes, 92).encode_image(&image) };
+        made.map_err(|e| e.to_string())?;
+        if let Some(folder) = to.parent() {
+            std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+        }
+        // Never in place of something that is there.
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&to).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { "there is a file of that name already, so take another one".to_string() } else { e.to_string() })?;
+        std::io::Write::write_all(&mut file, &bytes).map_err(|e| e.to_string())
+    }).await;
+    done.map_err(|e| e.to_string()).and_then(|done| done).map_err(|why| format!("The picture was not saved to {}: {why}.", path.display()))?;
+    if one.camera {
+        camera::kept(ctx);
+    }
+    let when = if spoke { "as it was when the person last said something; now:true saves the picture of that moment instead" } else { "as it is now" };
+    Ok(ToolOutcome::ok(format!("Saved to {}, {w}x{h}: {when}.", path.display())))
 }
 
 /// What the agent has to know of one that runs.
@@ -1055,6 +1156,8 @@ async fn over(ctx: &ToolContext, live: &str, name: String, camera: bool, sound: 
         camera,
         helper: ctx.depth > 0,
         to: to.clone(),
+        server: url.clone(),
+        shown: Mutex::default(),
         began: Instant::now(),
         stop: AtomicBool::new(false),
         over: Mutex::default(),
@@ -1355,11 +1458,20 @@ pub(super) mod tests {
         ctx.state.rules.hear("Please open my webcam and tell me when I wave.");
         let out = run(&ctx, &call).await;
         assert!(!out.is_error && camera_is_on("along-camera"), "{}", out.output);
-        // A picture in the conversation would be written to its file.
-        assert!(out.image.is_none() && out.output.contains("not kept"), "{}", out.output);
+        // The model sees it while the camera is on; what is written down has
+        // a line in its place.
+        let shown = Message::user_blocks(vec![Block::ToolResult { tool_use_id: "t".into(), content: out.output, is_error: false }, out.image.expect("a picture")]);
+        let sent = |ctx: &ToolContext| ctx.runtime.provider.request_body(&ChatRequest::new("test", "", vec![shown.clone()], Vec::new(), 10)).to_string();
+        let written = serde_json::to_string(&shown).unwrap();
+        assert!(written.contains("a camera picture, ") && written.contains("not kept") && !written.contains("/9j/"), "{written}");
+        assert!(sent(&ctx).contains("/9j/4AAQ"));
+        // It looks again whenever it wants to.
+        assert!(run(&ctx, &json!({"live": "camera"})).await.image.is_some());
         // Closed and opened again without another word.
         let out = run(&ctx, &json!({"live": "camera", "on": false})).await;
         assert!(!out.is_error && !camera_is_on("along-camera"), "{}", out.output);
+        let after = sent(&ctx);
+        assert!(!after.contains("/9j/") && after.contains("not kept]"), "{after}");
         assert!(!run(&ctx, &call).await.is_error);
         heed("along-camera", "Camera off.");
         assert!(!camera_is_on("along-camera"));
@@ -1371,6 +1483,38 @@ pub(super) mod tests {
         assert_eq!(camera::state(&ctx.state, "along-click"), json!({"on": true, "allowed": true, "asked": false}));
         camera::click(&ctx, false);
         assert!(!camera_is_on("along-click"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_picture_of_the_camera_is_saved_when_the_person_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _server) = at(dir.path(), "along-keep", |body| {
+            // Asked for, and not done since.
+            let wants = body.rfind("Keep this picture").is_some_and(|at| !body[at..].contains(r"\n(a picture was saved)"));
+            answer(Duration::ZERO, if body.contains("camera to be opened") || wants { "yes" } else { "no" })
+        }).await;
+        ctx.state.rules.hear("Open my camera.");
+        let out = run(&ctx, &json!({"live": "camera", "for": [{"when": "a wave"}]})).await;
+        assert!(!out.is_error, "{}", out.output);
+        let call = |name: &str| json!({"live": "camera", "keep": name});
+        let there = |name: &str| ctx.cwd.join(name).exists();
+        let out = run(&ctx, &call("me.jpg")).await;
+        assert!(out.is_error && out.output.contains("has not asked") && !there("me.jpg"), "{}", out.output);
+        ctx.state.rules.hear("Keep this picture in photos, please.");
+        heed("along-keep", "Keep this picture in photos, please.");
+        let out = run(&ctx, &call("photos/me.jpg")).await;
+        assert!(!out.is_error && out.output.contains("when the person last said something"), "{}", out.output);
+        assert_eq!(image::open(ctx.cwd.join("photos/me.jpg")).unwrap().to_rgb8().dimensions(), (320, 240));
+        // One wish is one picture.
+        let out = run(&ctx, &call("photos/more.png")).await;
+        assert!(out.is_error && !there("photos/more.png"), "{}", out.output);
+        ctx.state.rules.hear("Keep this picture too.");
+        let out = run(&ctx, &call("photos/me.jpg")).await;
+        assert!(out.is_error && out.output.contains("already"), "{}", out.output);
+        let out = run(&ctx, &call("photos/more.png")).await;
+        assert!(!out.is_error && out.output.contains("as it is now") && image::open(ctx.cwd.join("photos/more.png")).is_ok(), "{}", out.output);
+        assert!(matches!(access(&call("me.jpg")), registry::Access::Makes { file, .. } if file == "me.jpg"));
+        stop("along-keep");
     }
 
     #[test]
