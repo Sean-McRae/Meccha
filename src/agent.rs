@@ -6684,10 +6684,25 @@ pub fn person_waits(ctx: &ToolContext) -> bool {
     theirs(crate::agent_control::queued(&ctx.session_id)) || (ctx.depth == 0 && theirs(crate::input::queued_steers()))
 }
 
-/// Resolves once [`person_waits`].
+/// Resolves once [`person_waits`], at once if it does already.
 pub async fn person_wrote(ctx: &ToolContext) {
-    while !person_waits(ctx) {
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    written_to(&ctx.session_id, ctx.depth == 0, || person_waits(ctx)).await
+}
+
+/// Until `come`, asked again with every message for the agent of `session`
+/// (`main`: also with what is typed under the turn).
+async fn written_to(session: &str, main: bool, come: impl Fn() -> bool) {
+    let (its, typed, nothing) = (crate::agent_control::steers(session), main.then(crate::input::active_session).flatten(), tokio::sync::Notify::new());
+    loop {
+        // Made before it is asked: what comes in between is heard.
+        let (its, typed) = (its.notified(), typed.as_ref().map_or(&nothing, |session| session.steers()).notified());
+        if come() {
+            return;
+        }
+        tokio::select! {
+            _ = its => {}
+            _ = typed => {}
+        }
     }
 }
 

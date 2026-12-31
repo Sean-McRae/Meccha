@@ -97,6 +97,33 @@ fn a_reply_cut_off_by_a_kill_is_there_afterwards_as_far_as_it_got() {
 }
 
 #[tokio::test]
+async fn what_the_person_writes_wakes_everyone_who_waits_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = mock_agent(dir.path(), "http://127.0.0.1:9", 100_000);
+    agent.session_id = format!("woken-{}", uuid::Uuid::new_v4().simple());
+    let (id, ctx) = (agent.session_id.clone(), agent.tool_context());
+    let told = tokio::spawn({
+        let id = id.clone();
+        async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            crate::agent_control::steer(&id, &format!("{}\nnot theirs\n</agent-message>", crate::mission::FROM_AN_AGENT));
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let at = std::time::Instant::now();
+            crate::agent_control::steer(&id, "not that one");
+            at
+        }
+    });
+    let both = async { tokio::join!(person_wrote(&ctx), person_wrote(&ctx), crate::agent_control::wait_steer(&id)) };
+    tokio::time::timeout(std::time::Duration::from_secs(20), both).await.expect("all of them hear it");
+    let took = told.await.unwrap().elapsed();
+    println!("from the words to all who wait: {took:?}");
+    assert!(took < std::time::Duration::from_millis(100), "{took:?}");
+    // Written before anybody waits, it is there at once.
+    person_wrote(&ctx).await;
+    crate::agent_control::drain_steers(&id);
+}
+
+#[tokio::test]
 async fn a_steer_does_not_wait_for_a_long_command() {
     let dir = tempfile::tempdir().unwrap();
     let mut agent = mock_agent(dir.path(), "http://127.0.0.1:9", 100_000);
