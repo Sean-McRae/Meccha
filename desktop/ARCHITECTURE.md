@@ -18,6 +18,7 @@ renderer/js/ui/       component kit: dom, icon, menu, dialog, toast, tooltip, ke
 renderer/js/chat/     engine (running replies), transcript, tools, markdown, describe
 renderer/js/*.js      one file per part: sidebar, topbar, palette, home, composer, panel,
                       terminal, settings, onboarding, updates, voice, sessions, theme, brand
+                      chat-list, chat-actions, chat-export, palette-search: helpers of the sidebar and palette
 scripts/shots.js      pictures of scenes with a mock engine (scripts/mock-preload.js)
 ```
 
@@ -61,11 +62,15 @@ scripts/shots.js      pictures of scenes with a mock engine (scripts/mock-preloa
 ## Shapes
 
 `state` is saved as `desktop-state.json` (see `defaults()` and
-`DEFAULT_PREFS` in `state.js`). Files written by older versions load.
+`DEFAULT_PREFS` in `state.js`). `state.hiddenSessions` holds ids of CLI
+sessions whose chat was deleted here; `prefs.paletteUsed` counts chosen actions,
+`state.homeDrafts` keeps what was typed on each folder's home screen, and
+`prefs.fullAccessExplained` that full access was explained once.
+`#home-below` is added by home.js after `#composer`. Files written by older versions load.
 
 ```
-chat    { id, workspace, title, sessionId, model, messages[], queue[], untrusted, pinned,
-          unread, draft, fromCli?, createdAt, updatedAt }
+chat    { id, workspace, title, sessionId, model, messages[], queue[], untrusted, pinned, pinnedAt?,
+          unread, draft, draftFiles[], fromCli?, createdAt, updatedAt }
 user    { role: 'user', text, attachments: [{ path, name, kind: image|file|folder }], at }
 reply   { role: 'assistant', blocks[], done, error, stopped, status, notes[], model, agents?,
           failure?: { title, detail }, denials?: [{ tool, input, reason, summary, toolUseId }],
@@ -91,7 +96,7 @@ its own with exactly these ids, which other parts call:
 | `panel.toggle` | panel | mod+j |
 | `terminal.restart`, `terminal.find` | terminal | |
 | `settings.open` (argument: page id) | settings | mod+comma |
-| `update.next` | settings | |
+| `update.next`, `setup.open` | settings | |
 | `folder.trust` | transcript | |
 
 ## The bridge (`window.meccha`, preload.js)
@@ -118,6 +123,7 @@ something that can happen in normal use.
 | `gitInfo({ cwd })` | `{ ok, repo, branch, changed }` |
 | `providerGet()` | `{ ok, configured, protocol, baseUrl, model, smallModel, auth, hasKey, keyEnv, configPath }`; never the key itself |
 | `providerSet({ protocol, baseUrl, model, smallModel, auth, apiKey, apiKeyEnv })` | given fields only |
+| `providerTest(draft?)`, `modelsList(draft?)` | an unsaved draft (same fields as `providerSet`) is tried without saving it |
 | `providerTest()` | `{ ok, model, ms, checks: [{ name, ok, detail }], error }` |
 | `modelsList()` | `{ ok, current, models: [{ id }] }` from the server |
 | `skillsList(cwd)`, `agentsList(cwd)` | `{ ok, items: [{ name, description, builtin }] }` |

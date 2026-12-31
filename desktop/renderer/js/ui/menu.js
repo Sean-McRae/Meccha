@@ -35,7 +35,7 @@ export function showMenu(anchor, items, options = {}) {
   closeMenu();
   const isElement = anchor instanceof Element;
   const el = h('div.menu', { role: 'menu', tabindex: '-1' });
-  if (options.width) el.style.width = `${options.width}px`;
+  if (options.width) Object.assign(el.style, { width: `${options.width}px`, maxWidth: 'none' });
   const list = h('div');
 
   const draw = (query = '') => {

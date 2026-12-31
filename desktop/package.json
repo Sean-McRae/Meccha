@@ -13,6 +13,7 @@
     "shots": "electron scripts/shots.js",
     "playtest": "electron . --playtest=playtest-out",
     "icons": "node scripts/build-icons.js",
+    "brand": "electron scripts/build-brand.js",
     "postinstall": "node scripts/copy-vendor.js && electron-builder install-app-deps",
     "dist": "electron-builder --publish never",
     "dist:linux": "electron-builder --linux --publish never",
@@ -63,14 +64,14 @@
     ],
     "mac": {
       "category": "public.app-category.developer-tools",
-      "icon": "build/icon.png",
+      "icon": "build/icon-mac.png",
       "target": [
         "dmg",
         "zip"
       ]
     },
     "win": {
-      "icon": "build/icon.png",
+      "icon": "build/icon.ico",
       "target": [
         "nsis",
         "zip"
@@ -78,12 +79,15 @@
     },
     "linux": {
       "category": "Development",
-      "icon": "build/icon.png",
+      "icon": "build/icons",
       "syncDesktopName": true,
       "target": [
         "AppImage",
         "tar.gz"
       ]
+    },
+    "nsis": {
+      "installerHeaderIcon": "build/icon.ico"
     }
   }
 }

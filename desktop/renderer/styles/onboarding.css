@@ -1,1 +1,298 @@
-/* onboarding */
+/* The first run: one calm page over the whole window. What the settings pages
+   have too (choices, the connection form) is styled in settings.css. */
+
+dialog.first-run {
+  width: 100vw;
+  height: 100vh;
+  max-width: none;
+  max-height: none;
+  border: none;
+  border-radius: 0;
+  background: var(--bg);
+  box-shadow: none;
+  overflow: hidden;
+}
+
+dialog.first-run[open] {
+  animation: fade-in var(--t-slow) var(--ease);
+}
+
+.first-run > .dialog-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+  color: var(--text);
+  line-height: 1.45;
+}
+
+.first-frame {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+
+.first-top {
+  height: var(--topbar);
+  flex: none;
+}
+
+.first-stage {
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  padding: 0 var(--s6);
+  overflow-y: auto;
+  scrollbar-gutter: stable both-edges;
+}
+
+.first-screen {
+  width: min(520px, 100%);
+  /* Every step starts at the same height, and nothing jumps when one grows. */
+  margin: 0 auto;
+  padding: clamp(var(--s2), 11vh - 40px, 80px) 0 var(--s10);
+  animation: first-next var(--t-slow) var(--ease-out);
+}
+
+.first-screen.back {
+  animation-name: first-back;
+}
+
+@keyframes first-next {
+  from {
+    opacity: 0;
+    transform: translateX(14px);
+  }
+}
+
+@keyframes first-back {
+  from {
+    opacity: 0;
+    transform: translateX(-14px);
+  }
+}
+
+.first-screen h1 {
+  font-size: var(--fs-display);
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+  text-wrap: balance;
+}
+
+.first-screen h1:focus-visible {
+  outline: none;
+}
+
+.first-head {
+  margin-bottom: var(--s6);
+}
+
+.first-head p,
+.first-lead {
+  margin-top: var(--s2);
+  color: var(--text-2);
+  font-size: var(--fs-body);
+  line-height: 1.55;
+  text-wrap: pretty;
+}
+
+.first-screen:is(.welcome, .missing) {
+  width: min(460px, 100%);
+  margin: auto;
+  padding-top: var(--s4);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  /* The title bar above is empty: optically centred without it. */
+  padding-bottom: calc(var(--topbar) + var(--s6));
+  text-align: center;
+  animation: none;
+}
+
+.first-screen:is(.welcome, .missing) > p {
+  text-wrap: balance;
+}
+
+.first-screen:is(.welcome, .missing) > * {
+  animation: first-rise 520ms var(--ease-out) backwards;
+}
+
+.first-screen:is(.welcome, .missing) > :nth-child(2) {
+  animation-delay: 60ms;
+}
+
+.first-screen:is(.welcome, .missing) > :nth-child(3) {
+  animation-delay: 110ms;
+}
+
+.first-screen:is(.welcome, .missing) > :nth-child(n + 4) {
+  animation-delay: 160ms;
+}
+
+:root[data-motion='reduced'] .first-screen > * {
+  animation-delay: 0s !important;
+}
+
+@keyframes first-rise {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+}
+
+.first-fox {
+  margin-bottom: var(--s6);
+}
+
+.first-connected {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: var(--s4);
+  color: var(--text-2);
+}
+
+.first-connected > svg {
+  color: var(--ok);
+}
+
+.first-start {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  margin-top: var(--s8);
+}
+
+.first-start .btn {
+  height: 36px;
+  padding: 0 16px;
+}
+
+.first-small {
+  margin-top: var(--s4);
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+
+.first-screen.welcome > .first-small {
+  margin-top: var(--s8);
+}
+
+.first-fix {
+  margin-top: var(--s5);
+  padding-left: 20px;
+  color: var(--text);
+  line-height: 1.55;
+  text-align: left;
+}
+
+.first-fix li + li {
+  margin-top: var(--s2);
+}
+
+.first-screen.missing > .set-more {
+  margin-top: var(--s4);
+}
+
+.first-folder {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  padding: var(--s4);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+}
+
+.first-folder > svg {
+  color: var(--text-2);
+}
+
+.first-folder > .grow {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+
+.first-folder strong {
+  font-size: var(--fs-body);
+  font-weight: 500;
+}
+
+.first-path {
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.first-run .presets {
+  margin-bottom: var(--s2);
+}
+
+.other-server {
+  margin-left: -12px;
+}
+
+.form-rest {
+  margin-top: var(--s6);
+}
+
+.show-all {
+  margin: calc(-1 * var(--s2)) 0 var(--s4) -9px;
+}
+
+.first-run .form-rest {
+  animation: fade-in var(--t-slow) var(--ease);
+}
+
+.first-foot {
+  flex: none;
+  padding: var(--s3) var(--s6) var(--s4);
+  border-top: 1px solid var(--line);
+}
+
+.first-foot-in {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  width: min(520px, 100%);
+  margin: 0 auto;
+}
+
+.first-foot-in > .btn {
+  justify-self: start;
+  margin-left: -10px;
+  padding: 0 10px;
+}
+
+.first-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--s2);
+}
+
+.first-dots {
+  display: flex;
+  gap: 6px;
+}
+
+.first-dots i {
+  width: 6px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--line-strong);
+}
+
+.first-dots i.past {
+  background: var(--text-3);
+}
+
+.first-dots i.on {
+  width: 18px;
+  background: var(--text-2);
+}

@@ -113,6 +113,9 @@ async function shoot(scene, theme) {
   try {
     await win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'), { query: { mock: '1' } });
     win.webContents.focus();
+    // An offscreen window never counts as focused, and focus rings need that.
+    win.webContents.debugger.attach('1.3');
+    await win.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
     await waitFor(`'ready' in document.documentElement.dataset`);
     await wait(250);
     if (scene.run) await scene.run({ js, wait, waitFor, shot, click, hover, key, type, win, theme });

@@ -1,0 +1,294 @@
+// What can be done to a chat, a terminal session or a folder. The sidebar,
+// the top bar and the palette offer the same things through these.
+import { state, appInfo, persist, currentChat, updateChat, removeChat, restoreChat, removeWorkspace, openWorkspace, openChat, startNewChat, setView, baseName, shortPath } from './state.js';
+import { emit, on } from './bus.js';
+import { getAction, runAction } from './actions.js';
+import { focusComposer } from './composer.js';
+import { isRunning, stop } from './chat/engine.js';
+import { openSession } from './sessions.js';
+import { chatToMarkdown, exportName } from './chat-export.js';
+import { fullTime, moveItem } from './chat-list.js';
+import { confirmDialog, openDialog } from './ui/dialog.js';
+import { toast } from './ui/toast.js';
+import { h } from './ui/dom.js';
+
+/** Run another part's action if that part has it. */
+export function tryAction(id, ...args) {
+  if (getAction(id)) runAction(id, ...args);
+}
+
+export const canRun = (id) => {
+  const a = getAction(id);
+  return !!a && (!a.when || !!a.when());
+};
+
+export const folderOf = (path) => state.workspaces.find((w) => w.path === path) || null;
+export const folderName = (path) => (folderOf(path) || {}).name || baseName(path);
+
+const FILES_APP = { darwin: 'Finder', win32: 'Explorer' };
+const showLabel = () => `Show in ${FILES_APP[appInfo.platform || document.documentElement.dataset.platform] || 'Files'}`;
+
+// ── Chats ────────────────────────────────────────────────────────────────
+
+export function goToChat(id) {
+  openChat(id);
+  focusComposer();
+}
+
+/** Shows a conversation the terminal saved. Resolves to true when it is open. */
+export async function goToSession(id, path) {
+  const error = await openSession(id, path).catch((err) => String((err && err.message) || err));
+  if (error) {
+    toast(error, { tone: 'error' });
+    return false;
+  }
+  focusComposer();
+  return true;
+}
+
+export function renameChat(id, title) {
+  const chat = state.chats[id];
+  const next = String(title || '').replace(/\s+/g, ' ').trim();
+  if (chat && next && next !== chat.title) updateChat(id, { title: next });
+}
+
+export function togglePin(id) {
+  const chat = state.chats[id];
+  if (chat) updateChat(id, { pinned: !chat.pinned, pinnedAt: chat.pinned ? null : Date.now() });
+}
+
+export async function exportChat(id) {
+  const chat = state.chats[id];
+  if (!chat) return;
+  const res = await window.meccha.saveText({ text: chatToMarkdown(chat), name: exportName(chat.title) }).catch((err) => ({ ok: false, error: String((err && err.message) || err) }));
+  if (res && res.ok) toast('Chat saved', { tone: 'ok', action: { label: showLabel(), run: () => window.meccha.showItem(res.path) } });
+  else if (!res || !res.cancelled) toast((res && res.error) || 'The chat could not be saved.', { tone: 'error' });
+}
+
+const stopped = (id) =>
+  new Promise((resolve) => {
+    if (!isRunning(id)) return resolve();
+    const done = () => {
+      off();
+      clearTimeout(timer);
+      resolve();
+    };
+    const off = on('finished', ({ chatId }) => chatId === id && done());
+    const timer = setTimeout(done, 3000);
+    return stop(id);
+  });
+
+// Deleting a chat here leaves the CLI's own file alone; without this list it
+// would come straight back as a terminal session.
+export const hiddenSessions = () => state.hiddenSessions || [];
+
+function hideSession(id) {
+  if (id && !hiddenSessions().includes(id)) state.hiddenSessions = [...hiddenSessions(), id];
+}
+
+function unhideSession(id) {
+  state.hiddenSessions = hiddenSessions().filter((x) => x !== id);
+}
+
+export async function deleteChat(id) {
+  const chat = state.chats[id];
+  if (!chat) return;
+  if (isRunning(id)) {
+    const yes = await confirmDialog({
+      title: 'Stop the reply and delete this chat?',
+      body: `Meccha is still working in “${chat.title}”. What it has changed so far stays changed.`,
+      confirm: 'Stop and delete',
+      danger: true,
+    });
+    if (!yes) return;
+    await stopped(id);
+    if (state.chats[id] !== chat) return;
+  }
+  const wasOpen = currentChat() === chat;
+  hideSession(chat.sessionId);
+  removeChat(id);
+  toast('Chat deleted', {
+    action: {
+      label: 'Undo',
+      run: () => {
+        unhideSession(chat.sessionId);
+        restoreChat(chat);
+        if (wasOpen && !currentChat() && state.activeWorkspace === chat.workspace) openChat(chat.id);
+      },
+    },
+  });
+}
+
+export function hideFromList(session, path) {
+  hideSession(session.id);
+  persist();
+  emit('sessions', path);
+  toast('Session removed from the list', {
+    action: {
+      label: 'Undo',
+      run: () => {
+        unhideSession(session.id);
+        persist();
+        emit('sessions', path);
+      },
+    },
+  });
+}
+
+const copy = (text, said) => window.meccha.clipboardWrite(text).then(() => toast(said)).catch(() => toast('Could not copy.', { tone: 'error' }));
+
+export function showDetails(id) {
+  const chat = state.chats[id];
+  if (!chat) return;
+  const asked = chat.messages.filter((m) => m.role === 'user').length;
+  const row = (name, value, mono = false) => value && [h('dt', name), h('dd.selectable', { class: mono ? 'mono' : '' }, value)];
+  openDialog({
+    title: 'Chat details',
+    className: 'details-dialog',
+    body: h(
+      'dl.details',
+      row('Title', chat.title),
+      row('Folder', shortPath(chat.workspace), true),
+      row('Started', fullTime(chat.createdAt)),
+      row('Last used', fullTime(chat.updatedAt)),
+      row('Messages', `${asked} from you`),
+      row('Model', chat.model, true),
+      row('Session', chat.sessionId, true),
+      chat.sessionId && [h('dt'), h('dd.details-note', 'To go on in a terminal, run ', h('span.mono.selectable', 'meccha --resume'), ' with this id in the chat’s folder.')]
+    ),
+    actions: [chat.sessionId && { label: 'Copy session id', run: () => { copy(chat.sessionId, 'Session id copied'); return false; } }, { label: 'Close', autofocus: true }].filter(Boolean),
+  });
+}
+
+/** Menu entries for a chat. `rename` starts editing where the menu was. */
+export function chatMenu(chat, { rename }) {
+  return [
+    { label: 'Rename', icon: 'pencil', keys: 'F2', run: rename },
+    { label: chat.pinned ? 'Unpin' : 'Pin', icon: chat.pinned ? 'pin-off' : 'pin', run: () => togglePin(chat.id) },
+    { label: 'Export as Markdown', icon: 'download', disabled: !chat.messages.length, run: () => exportChat(chat.id) },
+    { label: 'Details', icon: 'info', run: () => showDetails(chat.id) },
+    { separator: true },
+    { label: 'Delete', icon: 'trash-2', danger: true, keys: 'Del', run: () => deleteChat(chat.id) },
+  ];
+}
+
+export function sessionMenu(session, path) {
+  return [
+    { label: 'Open', icon: 'message-square', run: () => goToSession(session.id, path) },
+    { label: 'Copy session id', icon: 'copy', run: () => copy(session.id, 'Session id copied') },
+    { separator: true },
+    { label: 'Remove from list', icon: 'x', keys: 'Del', run: () => hideFromList(session, path) },
+  ];
+}
+
+// ── Folders ──────────────────────────────────────────────────────────────
+
+export function newChatIn(path) {
+  startNewChat(path);
+  focusComposer();
+}
+
+export async function openFolder() {
+  const path = await window.meccha.pickFolder().catch(() => null);
+  if (!path) return;
+  const known = folderOf(path);
+  if (known) known.collapsed = false;
+  openWorkspace(path);
+  setView('chat');
+  focusComposer();
+}
+
+export function renameFolder(ws, name) {
+  const next = String(name || '').replace(/\s+/g, ' ').trim() || baseName(ws.path);
+  if (next === ws.name) return;
+  ws.name = next;
+  persist();
+  emit('chats');
+}
+
+export function moveFolder(ws, to) {
+  const from = state.workspaces.indexOf(ws);
+  if (from < 0 || to === from || to === from + 1) return;
+  state.workspaces = moveItem(state.workspaces, from, to);
+  persist();
+  emit('chats');
+}
+
+const busyIn = (path) => Object.values(state.chats).some((c) => c.workspace === path && isRunning(c.id));
+
+export function removeFolder(ws) {
+  const before = [...state.workspaces];
+  const active = state.activeWorkspace;
+  removeWorkspace(ws.path);
+  toast(`“${ws.name}” removed from the list`, {
+    action: {
+      label: 'Undo',
+      run: () => {
+        // Folders opened since then stay; the home folder that stood in for
+        // an empty list goes.
+        const since = state.workspaces.filter((w) => !before.some((b) => b.path === w.path) && before.length > 1);
+        state.workspaces = [...before, ...since];
+        if (active === ws.path || !folderOf(state.activeWorkspace)) openWorkspace(ws.path);
+        else {
+          persist();
+          emit('chats');
+        }
+      },
+    },
+  });
+}
+
+/** Menu entries for a folder; `move` adds the ones that only fit the list. */
+export function folderMenu(ws, { rename, move = false }) {
+  const at = state.workspaces.indexOf(ws);
+  const last = state.workspaces.length - 1;
+  const busy = busyIn(ws.path);
+  return [
+    { label: 'New chat here', icon: 'square-pen', run: () => newChatIn(ws.path) },
+    { label: showLabel(), icon: 'folder-open', run: () => window.meccha.showItem(ws.path) },
+    { label: 'Copy path', icon: 'copy', run: () => copy(ws.path, 'Path copied') },
+    { separator: true },
+    { label: 'Rename in list', icon: 'pencil', keys: 'F2', run: rename },
+    move && at > 0 && { label: 'Move up', icon: 'arrow-up', run: () => moveFolder(ws, at - 1) },
+    move && at < last && { label: 'Move down', icon: 'arrow-down', run: () => moveFolder(ws, at + 2) },
+    { separator: true },
+    {
+      label: 'Remove from list',
+      icon: 'folder-x',
+      keys: move ? 'Del' : null,
+      detail: busy ? 'Meccha is still working here' : 'Its chats and files stay',
+      disabled: busy || (last === 0 && ws.path === appInfo.home),
+      run: () => removeFolder(ws),
+    },
+  ].filter(Boolean);
+}
+
+// ── Editing a name where it stands ───────────────────────────────────────
+
+/** Puts a field in place of `label`. Enter and leaving save, Esc does not. */
+export function editInPlace(label, value, save, done) {
+  let over = false;
+  const field = h('input.rename-field', { type: 'text', spellcheck: 'false', 'aria-label': 'New name', maxlength: '200' });
+  field.value = value;
+  const end = (keep, byKey) => {
+    if (over) return;
+    over = true;
+    field.replaceWith(label);
+    if (keep) save(field.value);
+    if (done) done(byKey);
+  };
+  field.addEventListener('keydown', (ev) => {
+    ev.stopPropagation();
+    if (ev.isComposing) return;
+    if (ev.key === 'Enter' || ev.key === 'Escape') {
+      ev.preventDefault();
+      end(ev.key === 'Enter', true);
+    }
+  });
+  field.addEventListener('blur', () => end(true, false));
+  for (const name of ['click', 'dblclick', 'pointerdown', 'contextmenu']) field.addEventListener(name, (ev) => ev.stopPropagation());
+  label.replaceWith(field);
+  field.focus();
+  field.select();
+  return field;
+}

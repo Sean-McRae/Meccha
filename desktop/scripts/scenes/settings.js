@@ -1,0 +1,169 @@
+'use strict';
+
+const { base, sessions } = require('./fixtures.js');
+
+const PAGES = ['general', 'appearance', 'model', 'permissions', 'voice', 'capabilities', 'keyboard', 'about'];
+const SMALL = { '900': '900x700', '720': '720x520' };
+
+const open = (page) => `window.__meccha.runAction('settings.open', ${JSON.stringify(page)}); 1`;
+const settings = (name, page, extra = {}) => ({
+  name: `settings-${name}`,
+  state: base(extra.fields),
+  sessions,
+  ...extra,
+  async run(tools) {
+    await tools.js(open(page));
+    await tools.wait(extra.settle || 450);
+    if (extra.act) await extra.act(tools);
+    else await tools.shot();
+  },
+});
+const bottom = `document.querySelector('.settings-scroll').scrollTop = 1e5; 1`;
+const press = (words) => `(() => { const b = [...document.querySelectorAll('dialog[open] button')].find((b) => b.offsetParent && b.textContent.trim() === ${JSON.stringify(words)}); if (!b) throw new Error('no button ' + ${JSON.stringify(words)}); b.click(); return 1; })()`;
+
+const answers = {
+  none: { providerGet: { ok: true, configured: false, protocol: 'anthropic', baseUrl: 'https://api.anthropic.com', model: 'default', hasKey: false, keyEnv: null } },
+  pasted: { providerGet: { ok: true, configured: true, protocol: 'openai', baseUrl: 'https://models.example.com/v1', model: 'sonata-large', smallModel: null, auth: 'bearer', hasKey: true, keyEnv: null } },
+};
+// The scene travels on a command line, which Windows ends at 32,000 characters.
+const many = Array.from({ length: 120 }, (_, i) => ({ name: `${['review', 'release', 'import', 'chart', 'letter'][i % 5]}-${i + 1}`, description: i !== 2 ? 'Checks a change with care' : 'A longer description that goes on for a while, to see how a row looks when the words need more than one line and somebody wrote down every detail they could think of', builtin: i > 90 }));
+const release = { current: '0.23.0', latest: '0.24.0', updateAvailable: true, versionIsNewer: true, htmlUrl: 'https://github.com/example/releases/tag/v0.24.0', asset: { name: 'Meccha-0.24.0-win-x64.exe' } };
+
+module.exports = [
+  ...PAGES.map((page) => settings(page, page, { async act({ js, wait, shot }) { await shot(); if (await js(`document.querySelector('.settings-scroll').scrollHeight > document.querySelector('.settings-scroll').clientHeight + 40`)) { await js(bottom); await wait(80); await shot('end'); } } })),
+  ...Object.entries(SMALL).flatMap(([name, size]) => PAGES.map((page) => settings(`${name}-${page}`, page, { size }))),
+
+  settings('search', 'general', { async act({ js, shot, type, key, wait }) {
+    await js(`document.querySelector('.settings-side input').focus(); 1`);
+    await type('size');
+    await shot();
+    await key('Return');
+    await wait(250);
+    await shot('found');
+    await js(`document.querySelector('.settings-side input').select(); 1`);
+    await type('nothing like this');
+    await shot('none');
+  } }),
+  settings('focus', 'general', { async act({ win, js, wait, shot, key }) {
+    // Several windows cannot all have the focus, and without it no ring shows.
+    win.webContents.debugger.attach();
+    await win.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
+    await key('Down');
+    await wait(300);
+    await shot('nav');
+    await key('Tab');
+    await key('Tab');
+    await wait(200);
+    if (!(await js(`document.activeElement.name.startsWith('theme')`))) throw new Error('Tab goes from the list past Close to the page');
+    await shot('theme');
+    await js(`document.querySelector('.segmented [aria-checked=true]').focus(); 1`);
+    await key('Right');
+    await shot('control');
+    await js(`window.__meccha.runAction('settings.open', 'permissions'); 1`);
+    await js(`document.querySelector('.choice input:checked').focus(); 1`);
+    await key('Down');
+    await shot('choice');
+    await key('Escape');
+    await wait(150);
+    if (await js(`!!document.querySelector('dialog[open]')`)) throw new Error('Esc did not close Settings');
+  } }),
+  settings('model-none', 'model', { answers: answers.none }),
+  settings('model-key', 'model', { answers: { ...answers.pasted, providerTest: { ok: false, model: 'sonata-large', ms: 180, checks: [{ name: 'Server answers', ok: true }, { name: 'Key accepted', ok: false }], error: 'HTTP 401 Unauthorized: {"error":{"message":"Incorrect API key provided","type":"invalid_request_error"}}' } }, async act({ js, shot, wait, waitFor }) {
+    await shot();
+    await js(press('Test connection'));
+    await wait(250);
+    await shot('testing');
+    await waitFor(`!!document.querySelector('.form-problem')`);
+    await js(`document.querySelector('.form-problem details').open = true; 1`);
+    await wait(200);
+    await shot('refused');
+  } }),
+  settings('model-variable', 'model', { answers: { providerGet: { ok: true, configured: true, protocol: 'openai', baseUrl: 'https://openrouter.ai/api/v1', model: 'sonata-large', smallModel: '', auth: 'bearer', hasKey: false, keyEnv: 'OPENROUTER_API_KEY' } }, async act({ js, shot }) { await js(`document.querySelector('.set-lead').scrollIntoView(); document.querySelector('.settings-scroll').scrollTop = 200; 1`); await shot(); } }),
+  settings('model-pass', 'model', { async act({ js, shot, wait, waitFor }) {
+    await js(press('Test connection'));
+    await waitFor(`!!document.querySelector('.form-success')`);
+    await wait(150);
+    await shot();
+  } }),
+  settings('model-move', 'model', { answers: { ...answers.pasted }, async act({ js, shot, wait, waitFor, click }) {
+    await click('.preset[data-preset="ollama"]');
+    await js(`document.querySelector('.replaces').scrollIntoView({ block: 'center' }); 1`);
+    await shot('ollama');
+    await js(press('Save and test'));
+    await waitFor(`!!document.querySelector('.menu')`);
+    await wait(250);
+    await shot('choose');
+    await js(`document.querySelectorAll('.menu .menu-item')[3].click(); 1`);
+    await waitFor(`!!document.querySelector('.form-success')`);
+    await wait(150);
+    await shot('done');
+  } }),
+  settings('model-errors', 'model', { answers: { ...answers.pasted, providerSet: { ok: false, error: 'The configuration file could not be written: access is denied.' } }, async act({ js, shot, wait, waitFor, click, type }) {
+    await click('.preset[data-preset="openrouter"]');
+    await js(press('Save and test'));
+    await wait(200);
+    await shot('missing-key');
+    await click('.form-rest [role="radio"]:nth-child(3)');
+    await js(press('Environment variable'));
+    await js(`document.querySelector('[id$="-env"]').select(); 1`);
+    await type('sk-or-v1-0000000000');
+    await js(press('Save and test'));
+    await wait(150);
+    await shot('key-as-variable');
+    await js(`document.querySelector('[id$="-address"]').select(); 1`);
+    await type('http://10.0.0.5:99999/v1');
+    await js(press('Save and test'));
+    await wait(150);
+    await shot('address');
+    await js(`document.querySelector('[id$="-address"]').select(); 1`);
+    await type('http://10.0.0.5:8000/v1');
+    await js(`document.querySelector('[id$="-env"]').select(); 1`);
+    await type('ROUTER_KEY');
+    await shot('unencrypted');
+    await js(press('Save and test'));
+    await waitFor(`!!document.querySelector('.form-problem')`);
+    await shot('not-saved');
+  } }),
+  settings('model-override', 'model', { fields: { model: 'etude-code-32b', effort: 'high' }, async act({ js, shot, click, wait }) { await shot(); await js(bottom); await click('.set-select'); await wait(250); await shot('effort'); } }),
+  settings('model-unreadable', 'model', { answers: { providerGet: { ok: false, error: 'config.json is not valid JSON: expected a comma at line 7.' } } }),
+  settings('permissions-full', 'permissions', { fields: { permissionMode: 'bypassPermissions' }, async act({ shot, hover }) { await hover('.choice'); await shot(); } }),
+  settings('permissions-sandbox', 'permissions', { fields: { permissionMode: 'sandbox' } }),
+  settings('voice-model', 'voice', { answers: { voiceStatus: { ready: false, state: 'needs_model', microphone: 'gone', microphones: [{ id: 'm1', name: 'Headset microphone with a remarkably long name, USB', default: true, muted: true }], offer: { name: 'Speech model, small', credit: 'Example Lab', bytes: 482e6, host: 'models.example.com', folder: 'C:\\Users\\Robin\\AppData\\Roaming\\meccha\\voice' } } }, async act({ js, shot, wait, click }) {
+    await shot();
+    await click('.set-select');
+    await wait(250);
+    await shot('microphones');
+    await js(`window.__meccha.closeMenu(); 1`);
+    await js(press('Download'));
+    await wait(350);
+    await shot('ask');
+    await js(`[...document.querySelectorAll('dialog[open]')].pop().querySelector('.btn.primary').click(); 1`);
+    await wait(100);
+    await js(`mock.fire('voice:progress', { type: 'progress', done: 190e6, total: 482e6 }); 1`);
+    await wait(250);
+    await shot('downloading');
+  } }),
+  settings('voice-none', 'voice', { answers: { voiceStatus: { ready: false, state: 'unavailable', microphones: [], error: { message: 'No sound system was found.', fix: 'Start PulseAudio or PipeWire, then check again.' } } } }),
+  settings('cap-many', 'capabilities', { answers: { skillsList: { ok: true, items: many } }, async act({ js, shot, type }) {
+    await shot();
+    await js(`document.querySelector('.settings-main input[type=search]').focus(); 1`);
+    await type('chart-1');
+    await shot('filtered');
+    await type('xyz');
+    await shot('nothing');
+  } }),
+  settings('cap-connectors', 'capabilities', { answers: { connectorsList: { ok: true, items: [{ name: 'issues', status: 'connected', tools: 14, detail: '' }, { name: 'design', status: 'error', tools: 0, detail: 'The server closed the connection before it said anything. It was started with: design-server --stdio' }, { name: 'calendar', status: 'off', tools: 0, detail: '' }] } }, async act({ js, shot, wait }) { await js(press('Connectors')); await wait(200); await shot(); } }),
+  settings('cap-empty', 'capabilities', { answers: { connectorsList: { ok: true, items: [] }, skillsList: { ok: false, error: 'meccha exited with code 1: settings.json: unknown field `skilz` at line 3' } }, async act({ js, shot, wait }) { await shot('error'); await js(press('Connectors')); await wait(200); await shot(); } }),
+  settings('about-data', 'about', { answers: { info: { appVersion: '0.23.0', cliVersion: '0.22.5', platform: 'win32', arch: 'x64', binary: '', binaryFound: true, home: 'C:\\Users\\Robin', cwd: 'C:\\code\\atlas', pty: true, isPackaged: true, userData: 'C:\\Users\\Robin\\AppData\\Roaming\\Meccha' } }, async act({ js, wait, shot }) { await js(press('Copy')); await wait(150); await shot(); } }),
+  settings('update', 'about', { answers: { updateCheck: release }, speed: 0.6, async act({ js, shot, wait, waitFor }) {
+    await waitFor(`document.querySelector('.update-line').textContent.includes('is out')`);
+    await shot('available');
+    await js(press('Download'));
+    await waitFor(`parseInt((document.querySelector('.update-percent') || {}).textContent) >= 40`);
+    await shot('downloading');
+    await waitFor(`document.querySelector('.update-line').textContent.includes('is ready')`);
+    await shot('ready');
+  } }),
+  settings('update-error', 'about', { answers: { updateCheck: { error: 'getaddrinfo ENOTFOUND api.github.com' } } }),
+  { name: 'settings-update-toast', state: base(), sessions, async run({ js, wait, shot }) { await wait(1500); await js(`window.__meccha.runAction('update.next'); 1`); await wait(400); await shot(); } },
+];
