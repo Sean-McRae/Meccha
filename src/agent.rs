@@ -4155,7 +4155,7 @@ impl Agent {
             self.meet_late_tools(tx);
             self.inject_talk(tx).await;
             // The human's mission controls and answers, and questions whose
-            // deadline passed (decided by the collective), before the next
+            // deadline passed (the agent is woken to decide them), before the next
             // model call.
             if self.depth == 0 {
                 if let Some(text) = self.apply_mission_input(tx).await {
@@ -5136,7 +5136,7 @@ impl Agent {
             let mission = guard.as_mut().ok_or_else(|| anyhow!("no mission"))?;
             let decided = mission.ext.questions.iter().find(|q| q.id.eq_ignore_ascii_case(id) && q.status == "decided").map(|q| q.id.clone());
             let (text, overrules) = crate::mission::record_answer(mission, id, answer)?;
-            // The human confirmed what the collective decided.
+            // The human confirmed what was decided without them.
             let confirmed = decided.filter(|_| overrules.is_none()).and_then(|qid| {
                 let q = mission.ext.questions.iter().find(|q| q.id == qid)?;
                 mission.ext.decisions.iter().rev().find(|d| d.question_id == qid).map(|d| (d.clone(), q.answer.clone()))
@@ -5214,95 +5214,40 @@ impl Agent {
         ))
     }
 
-    /// Questions whose deadline passed: independent advisers decide each
-    /// (the collective), a checkpoint is taken right before acting, and the
-    /// decision is logged in the ledger and the decision register.
-    async fn resolve_due_questions(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
+    /// Questions whose deadline passed: what the checks and independent
+    /// advisers say is gathered, and the agent is woken to decide
+    /// (`mission::decide`). Nothing takes effect here.
+    async fn resolve_due_questions(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) {
         let due = match self.state.mission.lock().unwrap().as_ref().filter(|m| m.is_live()) {
             Some(mission) => crate::mission::due_questions(mission),
-            None => return false,
+            None => return,
         };
-        if due.is_empty() {
-            return false;
-        }
         for q in due {
-            let mut record = self.decide_collectively(tx, &q).await;
-            match crate::snapshot::take(&self.session_dir, &self.runtime.cwd, &format!("{}-{}", q.id, &self.session_id)) {
-                Ok(commit) => record.checkpoint = commit,
-                Err(err) => record.checkpoint_note = format!("{err:#}"),
-            }
-            record.complete_from(&q);
-            let mut context = format!("{}\n\nOptions: {}\n", record.question, record.options.join(" · "));
-            for row in &record.readout {
-                context.push_str(&format!("\nCheck: {row}"));
-            }
-            for (i, vote) in record.votes.iter().enumerate() {
-                context.push_str(&format!("\nAdviser {} ({}): {} — {}", i + 1, vote.model, if vote.choice.is_empty() { "(no valid choice)" } else { &vote.choice }, vote.why));
-            }
-            for row in &record.audit {
-                context.push_str(&format!("\nAudit: {row}"));
-            }
-            let consequences = format!(
-                "Made while the user was away, in-project and reversible. {} Overrule with /mission decisions.",
-                if record.checkpoint.is_empty() { "No checkpoint.".to_string() } else { format!("Rollback checkpoint {}.", &record.checkpoint[..record.checkpoint.len().min(10)]) }
-            );
-            let decision_text = format!("{} ({})", record.decision, record.judge);
-            if let Ok(reg) = crate::memory::registers::decide(
-                &crate::memory::project_root(&self.runtime.cwd),
-                crate::memory::registers::NewDecision {
-                    title: &format!("{} {}", q.id, q.header),
-                    context: &context,
-                    decision: &decision_text,
-                    consequences: &consequences,
-                    supersedes: None,
-                    status: "accepted",
-                    by: "collective",
-                    trust: crate::evidence::Trust::Trusted,
-                    door: &record.door,
-                    blast_radius: &record.blast_radius,
-                    rejected: &record.rejected,
-                },
-            ) {
-                record.register = reg.rel;
-            }
-            if !q.worktrees.is_empty() {
-                crate::mission::remove_unchosen_worktrees(&self.runtime.cwd, &q.worktrees, &record.decision);
-            }
-            let decision = record.decision.clone();
-            let (text, posted) = {
+            let record = self.weigh_question(tx, &q).await;
+            {
                 let mut guard = self.state.mission.lock().unwrap();
-                match guard.as_mut() {
-                    Some(mission) => {
-                        let text = crate::mission::record_decision(mission, record);
-                        (text, mission.ext.decisions.last().cloned())
-                    }
-                    None => continue,
-                }
-            };
-            if let (Some(record), Some(me)) = (posted, self.talk_binding()) {
-                let _ = crate::talk::post_decision(&me.store, &record, &q.asked_at);
+                // Answered while the advisers read: that is the answer.
+                let still = guard.as_mut().and_then(|m| m.ext.questions.iter_mut().find(|x| x.id == q.id && x.status == "pending"));
+                let Some(open) = still else { continue };
+                open.status = "with_agent".into();
+                open.weighed = Some(Box::new(record.clone()));
             }
             let _ = self.persist_harness_state();
-            self.emit_tx(
-                tx,
-                AgentEvent::Notice(format!("Decided {} without you · {decision} · /mission decisions to review or overrule", q.id)),
-            );
-            self.push_harness_message(tx, text);
+            self.push_harness_message(tx, crate::mission::decide::wake(&q, &record));
         }
-        true
     }
 
-    /// The collective decides `q` (`mission::collective`): evidence over the
+    /// What can be said on `q` (`mission::collective`): evidence over the
     /// prepared options first, then lens-partitioned advisers whose claims
     /// Meccha checks, a divergence audit and measured weights. Runs while
     /// this agent's slot is lent to its advisers.
-    async fn decide_collectively(&self, tx: &Option<UnboundedSender<AgentEvent>>, q: &crate::mission::PendingQuestion) -> crate::mission::DecisionRecord {
-        self.emit_tx(tx, AgentEvent::Notice(format!("No answer to {} by its deadline · the collective decides it (checks first, then independent advisers)", q.id)));
+    async fn weigh_question(&self, tx: &Option<UnboundedSender<AgentEvent>>, q: &crate::mission::PendingQuestion) -> crate::mission::DecisionRecord {
+        self.emit_tx(tx, AgentEvent::Notice(format!("No answer to {} in time · Meccha hears its advisers and decides · write any time to decide it yourself", q.id)));
         let ctx = self.tool_context();
         let strong = !ctx.runtime.loaded.settings.autonomy.audit_models.is_empty();
         let auditor: &dyn crate::mission::collective::Auditor =
             if strong { &crate::autonomy::audit::StrongAuditor } else { &crate::mission::collective::FreshAuditor };
-        let run = crate::mission::collective::decide(&ctx, q, auditor);
+        let run = crate::mission::collective::weigh(&ctx, q, auditor);
         match &self.slot {
             Some(slot) => slot.lend(run).await,
             None => run.await,
@@ -5603,7 +5548,7 @@ impl Agent {
             if let Some(secs) = crate::mission::next_deadline_secs(mission) {
                 let cap = self.runtime.loaded.settings.missions.max_inline_wait() as i64;
                 if secs <= cap {
-                    self.emit_tx(tx, AgentEvent::Notice(format!("Waiting for an answer · decided in {} if none comes · /answer to reply", crate::mission::short_duration(secs.max(0)))));
+                    self.emit_tx(tx, AgentEvent::Notice(format!("Waiting for an answer · Meccha decides in {} if none comes · /answer to reply", crate::mission::short_duration(secs.max(0)))));
                     self.wait_for_deadline(std::time::Duration::from_secs(secs.max(0) as u64)).await;
                     *nudges = 0;
                     return MissionGateAction::Continue(state.continuation_prompt(&open));

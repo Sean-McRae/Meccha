@@ -871,7 +871,7 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
     ];
     if !has_any_field(input, &fields) && !has_any_field(input, crate::mission::GOAL_FIELDS) {
         return Err(anyhow!(
-            "GoalUpdate needs at least one field: goal, status, criteria, facts, artifacts, nextSteps, blockers, or retract"
+            "GoalUpdate needs at least one field: goal, status, criteria, facts, artifacts, nextSteps, blockers, retract, or decide"
         ));
     }
     if input.get("goal").is_some()

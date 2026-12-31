@@ -392,7 +392,7 @@ fn the_inbox_shows_cards_for_questions_decisions_and_held_actions() {
     let text = inbox::plain(&inbox::overview_lines(&o));
     assert!(text.starts_with("Inbox · 2 need you · 1 to review\n"), "{text}");
     assert!(text.find("  Needs you").unwrap() < text.find("  To review").unwrap() && text.find("  To review").unwrap() < text.find("D1 SQLite").unwrap(), "{text}");
-    assert!(text.contains("? t1 Q1 Database") && text.contains("default SQLite in"), "{text}");
+    assert!(text.contains("? t1 Q1 Database") && text.contains("likely SQLite in"), "{text}");
     assert!(text.contains("D1 SQLite (collective) · [Keep] [Overrule]"), "{text}");
     assert!(text.contains("! t") && text.contains("H1 git push origin main") && text.contains("[Approve] [Deny]"), "{text}");
     assert!(text.contains("Activity") && text.contains("can I touch Config?"), "{text}");
@@ -446,7 +446,7 @@ fn a_question_answered_anywhere_stops_needing_you_everywhere() {
     for live in [vec![], vec![q.clone()]] {
         let o = inbox::overview(&s, YOU, &live);
         let text = inbox::plain(&inbox::overview_lines(&o));
-        assert!(text.contains("answered: Postgres") && !text.contains("default SQLite in"), "{text}");
+        assert!(text.contains("answered: Postgres") && !text.contains("likely SQLite in"), "{text}");
         assert_eq!(o.needs_you(), 0, "{text}");
     }
 }

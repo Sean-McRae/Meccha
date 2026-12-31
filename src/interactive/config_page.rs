@@ -98,9 +98,9 @@ const SETTINGS: &[Setting] = &[
         saved: Saved::Settings(&["missions", "questionDeadlineSecs"]),
         options: &[Opt("300", "wait 5 minutes", ""), Opt("900", "wait 15 minutes", ""), Opt("3600", "wait an hour", ""), Opt("0", "do not wait", "Decided at once, and you can overrule it"), Opt("60", "wait a minute", "")],
         opens: None,
-        about: "How long a mission's question waits for you before advisers decide it",
+        about: "How long a mission's question waits for you before Meccha decides it",
     },
-    Setting { section: "Work", label: "Advisers", what: What::Advisers, saved: Saved::Settings(&["missions", "collectiveSize"]), options: &[Opt("3", "3", ""), Opt("4", "4", ""), Opt("5", "5", "")], opens: None, about: "How many decide a question that you did not answer in time" },
+    Setting { section: "Work", label: "Advisers", what: What::Advisers, saved: Saved::Settings(&["missions", "collectiveSize"]), options: &[Opt("3", "3", ""), Opt("4", "4", ""), Opt("5", "5", "")], opens: None, about: "How many independent advisers Meccha hears before it decides a question you did not answer in time" },
     Setting {
         section: "Safety",
         label: "Permissions",

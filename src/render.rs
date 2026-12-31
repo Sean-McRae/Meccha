@@ -1473,7 +1473,7 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
 }
 
 /// A mission's questions, asked without waiting: each one with what
-/// becomes of it (`Q1 Which store? · default SQLite in 5m`).
+/// becomes of it (`Q1 Which store? · likely SQLite in 5m`).
 fn question_rows(ctx: &ResultCtx, out: &str) -> Vec<String> {
     let asked = ctx.input.get("questions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     asked
@@ -2201,6 +2201,11 @@ fn goal_rows(ctx: &ResultCtx) -> Vec<String> {
         if criteria.len() > max {
             rows.push(ctx.muted(&format!("… +{} more criteria (ctrl+o to expand)", criteria.len() - max)));
         }
+    }
+    // Questions nobody answered, decided or left for the user.
+    for item in input.get("decide").and_then(|v| v.as_array()).into_iter().flatten() {
+        let end = if item["leave"] == true { "waits for you".to_string() } else { format!("{} · {}", flat(input_str(item, "answer")), flat(input_str(item, "why"))) };
+        rows.push(theme::paint_hex(theme::TEXT, &clip(&format!("{} → {end}", input_str(item, "question")), ctx.width), color));
     }
     let list_len = |key: &str| input.get(key).and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
     match input_str(input, "status") {
@@ -5838,12 +5843,12 @@ mod tests {
     #[test]
     fn mission_questions_and_held_calls_read_as_what_they_are_for_the_user() {
         let mut mission = crate::harness::Mission::new("Cache");
-        let input = serde_json::json!({"questions": [{"question": "Which store should the cache use?", "header": "Store", "options": [{"label": "SQLite"}, {"label": "Postgres"}]}]});
+        let input = serde_json::json!({"questions": [{"question": "Which store should the cache use?", "header": "Store", "default": "SQLite", "options": [{"label": "SQLite"}, {"label": "Postgres"}]}]});
         let asked = crate::mission::ask(&mut mission, crate::mission::parse_questions(&input).unwrap(), 300, false);
         let rows = finished_tool_block("AskUserQuestion", &input, &asked, false, false, Path::new("/w"), 80, false);
-        assert_eq!(rows, ["● Question", "  ⎿  Q1 Which store should the cache use? · default SQLite in 5m"]);
+        assert_eq!(rows, ["● Question", "  ⎿  Q1 Which store should the cache use? · likely SQLite in 5m"]);
         let narrow = tool_result_block_rows("AskUserQuestion", &input, &asked, false, Path::new("/w"), 50, false, false);
-        assert!(narrow[0].contains("default SQLite in 5m"), "the subject is cut, not the time: {narrow:?}");
+        assert!(narrow[0].contains("likely SQLite in 5m"), "the subject is cut, not the time: {narrow:?}");
         let push = serde_json::json!({"command": "git push"});
         let held = crate::mission::hold(&mut mission, "h1a2", "Bash", &push, "pushes to a remote", Default::default());
         let rows = finished_tool_block("Bash", &push, &held, true, false, Path::new("/w"), 80, false);

@@ -26,7 +26,7 @@
 //!   structured data only, and only the identities they name can press
 //!   them, once.
 //!
-//! Decisions stay independent: the collective's advisers never read a
+//! Decisions stay independent: the advisers never read a
 //! question's thread. Nothing here adds prompt text, tools or calls without
 //! a live mission or organization.
 
@@ -427,7 +427,8 @@ pub fn post_question(store: &Store, author: &str, q: &crate::mission::PendingQue
     let when = if q.status == "awaiting_human" {
         "It needs you: no one decides it in your absence.".to_string()
     } else {
-        format!("If you have not answered by {}, independent advisers decide it (default \"{}\").", crate::mission::clock(&q.deadline_at), q.default)
+        let lean = if q.default.is_empty() { String::new() } else { format!(" It leans to \"{}\".", q.default) };
+        format!("If you have not answered by {}, Meccha decides it, hearing independent advisers.{lean}", crate::mission::clock(&q.deadline_at))
     };
     let options: Vec<String> = q.options.iter().enumerate().map(|(i, o)| format!("{}. {}", i + 1, o.label)).collect();
     let posted = store.post(Post {
@@ -465,9 +466,10 @@ pub fn post_decision(store: &Store, record: &crate::mission::DecisionRecord, ask
         actions.push(Action { id: o.clone(), label: format!("Overrule → {o}"), for_: vec![YOU.into()] });
     }
     let door = if record.door.is_empty() { String::new() } else { format!(" · {} door", record.door) };
+    let undo = if record.undo.is_empty() { String::new() } else { format!(" To undo it: {}.", record.undo.trim_end_matches('.')) };
     let posted = store.post(Post {
         author: HARNESS.into(),
-        text: format!("Decided without you ({}): {} — {}{door}. Overrule rolls back to its checkpoint and redoes the work.", record.method, record.decision, record.judge),
+        text: format!("Decided without you ({}): {} — {}{door}.{undo} Overrule rolls back to its checkpoint and redoes the work.", record.method, record.decision, record.judge.trim_end_matches('.')),
         to: vec![YOU.into()],
         reply_to: Some(thread),
         data: Some(Data::Decision { record: record.clone() }),
@@ -634,7 +636,7 @@ pub fn conduct_lines(name: &str) -> String {
 - Search before you ask. Reply in the thread you were asked in. Link threads, files, handoffs and commits rather than pasting them.\n\
 - Ack what you handled. If a reply is refused because the thread moved, read the new replies before deciding whether to post at all.\n\
 - Close a thread with your final reply as soon as its ask is met. Keep one open only for a named pending item, and set waiting_on.\n\
-- A decision you can't make alone goes to the user as an ask with options and a default (AskUserQuestion). If they don't answer in time, the collective decides it. Never argue it out in a thread.\n"
+- A decision you can't make alone goes to the user as an ask with options (AskUserQuestion). If they don't answer in time, the main agent decides it. Never argue it out in a thread.\n"
     )
 }
 
