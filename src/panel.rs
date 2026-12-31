@@ -1458,7 +1458,7 @@ mod tests {
 
     #[test]
     fn attention_states_sort_first_and_peeks_show_the_question() {
-        let mut needs = agent("q1", "perf", Phase::NeedsYou("Q3 Store: SQLite or Postgres · default SQLite in 2m".into()));
+        let mut needs = agent("q1", "perf", Phase::NeedsYou("Q3 Store: SQLite or Postgres · likely SQLite in 2m".into()));
         needs.unread = true;
         let review = agent("r1", "docs", Phase::Review("Ready for review · /diff mission".into()));
         let paused = agent("p1", "port", Phase::Paused("Paused by you · /resume all".into()));

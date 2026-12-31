@@ -19,14 +19,17 @@ export const commandText = (msg) => cleanOutput(msg.markdown).trimEnd();
 
 const isShell = (msg) => String(msg.line || '')[0] === '!';
 
-// Output may come as one code block: the box around it is ours.
-const unfenced = (text) => (/^(`{3,}|~{3,})[^\n]*\n([\s\S]*?)(?:\n\1)?\s*$/.exec(text) || [0, 0, text])[2];
+/** What a command printed stands in code blocks, one for each stream: the box around it is ours. */
+export const unfenced = (text) => text.replace(/^(`{3,}|~{3,})[^\n]*\n([\s\S]*?)(?:\n\1[ \t]*(?:\n+|$)|$(?![\s\S]))/gm, (all, fence, inside) => `${inside}\n`).trimEnd();
 
 const status = (msg) => (!msg.done ? 'running' : msg.ok === false ? 'error' : 'ok');
 
 /** The same as a step of a reply. */
 export function shellStep(msg) {
-  const out = unfenced(commandText(msg));
+  // What the program adds in words is shown in the way of a step.
+  const { kind, exit_code: exit } = msg.data || {};
+  const said = commandText(msg);
+  const out = kind === 'shell' ? unfenced(said.replace(/(^|\n)(No output|✗ (Exit code -?\d+|Killed by a signal))(?=\n|$)/g, '$1').trimStart()) + (exit ? `\n\nExit code: ${exit}` : '') : unfenced(said);
   return {
     type: 'tool',
     id: msg.id,
@@ -34,7 +37,7 @@ export function shellStep(msg) {
     input: { command: String(msg.line).slice(1).trim() },
     status: status(msg),
     result: msg.done ? out : '',
-    tail: msg.done || !out ? [] : out.split('\n'),
+    tail: msg.done ? [] : msg.tail || (out ? out.split('\n') : []),
     startedAt: msg.at,
     endedAt: msg.endedAt || null,
   };
@@ -100,7 +103,7 @@ function pageView(msg) {
     },
     update() {
       const text = commandText(msg);
-      const next = `${text.length}:${msg.done}:${msg.ok}`;
+      const next = `${text.length}:${msg.done}:${msg.ok}:${msg.tail || ''}`;
       if (next === key) return;
       key = next;
       const failed = msg.done && msg.ok === false;
@@ -117,7 +120,7 @@ function pageView(msg) {
       if (msg.done && !text && !failed) note.append(h('p.cmd-quiet', QUIET[line[0]] || 'Done.'));
       if (msg.done) offerCommands();
       foot.className = `reply-foot ${msg.done ? 'msg-foot' : 'working'}`;
-      clear(foot).append(...(msg.done ? (text ? [copyButton(() => commandText(msg), { tip: 'Copy' })] : []) : [h('span.work-mark', foxWorking(18)), h('span.work-words', 'One moment')]));
+      clear(foot).append(...(msg.done ? (text ? [copyButton(() => commandText(msg), { tip: 'Copy' })] : []) : [h('span.work-mark', foxWorking(18)), h('span.work-words.tnum', (msg.tail || []).at(-1) || 'One moment')]));
     },
     tick() {},
   };

@@ -712,10 +712,6 @@
   color: var(--accent);
 }
 
-.control-line .btn > svg {
-  fill: currentColor;
-}
-
 .control-what {
   color: var(--text-2);
   font-size: var(--fs-small);
@@ -955,7 +951,8 @@
 }
 
 .ask-no > .field,
-.ask-foot > .field {
+.ask-foot > .field,
+.ask-foot > .with-button {
   flex: 1;
   min-width: 0;
   height: var(--control);

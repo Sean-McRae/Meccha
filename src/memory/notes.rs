@@ -352,7 +352,7 @@ pub fn guard_write(writer: &Writer<'_>, path: &Path, old: Option<&str>, new: &st
     }
     if writer.depth > 0 {
         return Verdict::Refuse(
-            "Subagents do not write shared memory. Propose it instead: Memory with action=propose (or question, dead_end, decide, claim); the main agent merges proposals from the inbox. Or put the finding in your report."
+            "Subagents do not write shared memory. Propose it instead: Memory with action=propose (or question, dead_end, decide, claim); the main agent decides what of the inbox is kept. Or put the finding in your report."
                 .to_string(),
         );
     }

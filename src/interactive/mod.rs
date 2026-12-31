@@ -837,6 +837,10 @@ impl Repl {
         publish_mode(agent);
         publish_commands(&all_slash_entries(agent));
         if crate::live::on() {
+            if self.vocabulary_due && crate::dictate::settings().on {
+                self.vocabulary_due = false;
+                refresh_vocabulary(agent, &gather_files(&agent.runtime.cwd));
+            }
             return;
         }
         let files = gather_files(&agent.runtime.cwd);
@@ -1101,6 +1105,9 @@ async fn run_shell(agent: &mut Agent, command: &str, echo: bool, color: bool) {
         return;
     }
     let ctx = agent.tool_context();
+    if live::on() {
+        return run_shell_live(agent, &ctx, command).await;
+    }
     let child = tokio::process::Command::from(meccha_sys::shell::command(&meccha_sys::shell::run(command)))
         .current_dir(&ctx.cwd)
         .env("MECCHA", "1")
@@ -1140,14 +1147,28 @@ async fn run_shell(agent: &mut Agent, command: &str, echo: bool, color: bool) {
     } else {
         None
     };
-    if live::on() {
-        say_shell_result(command, &stdout, &stderr, output.status.code(), saved.as_deref());
-    } else {
-        let width = theme::content_width().saturating_sub(5).max(20);
-        let lines = shell_result_lines(&stdout, &stderr, output.status.code(), saved.as_deref(), width, color);
-        write_out(&result_block(&lines, color));
-    }
+    let width = theme::content_width().saturating_sub(5).max(20);
+    let lines = shell_result_lines(&stdout, &stderr, output.status.code(), saved.as_deref(), width, color);
+    write_out(&result_block(&lines, color));
     agent.add_context_message(shell_context(command, &stdout, &stderr, output.status.code(), false));
+}
+
+/// The same for a live session, where the command can ask.
+async fn run_shell_live(agent: &mut Agent, ctx: &crate::tools::ToolContext, command: &str) {
+    let ran = while_working(live::command::run(ctx, command), Working::new("Running your command", "esc to stop"), |_| {}).await;
+    let ran = match ran {
+        Some(Err(err)) => return out_result(&format!("Could not run it with {}: {err}", meccha_sys::shell::name()), true, false),
+        Some(Ok(Some(ran))) => ran,
+        Some(Ok(None)) | None => {
+            out_result("Interrupted", true, false);
+            agent.add_context_message(shell_context(command, "", "", None, true));
+            return;
+        }
+    };
+    let long = ran.stdout.len() + ran.stderr.len() > SHELL_SAVE_CHARS;
+    let saved = long.then(|| save_shell_output(&ctx.session_dir, &ctx.cwd, command, &ran.stdout, &ran.stderr)).flatten();
+    say_shell_result(command, &ran.stdout, &ran.stderr, ran.code, saved.as_deref());
+    agent.add_context_message(shell_context(command, &ran.stdout, &ran.stderr, ran.code, false));
 }
 
 /// Most of a `!` command's output the model sees; the rest is elided from the

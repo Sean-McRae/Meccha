@@ -35,6 +35,8 @@ pub fn tool_def() -> ToolDef {
          type (text; target; clear:true replaces, enter:true sends, paste:true for long text). set (target, value: text, true/false, a choice or a number; or fields {\"Name\":\"Ada\",\"Wrap lines\":true} for many at once).\n\
          key (keys: \"ctrl+s\", \"win\", or several: \"down down enter\"; times). hold (keys, seconds, or steps to do meanwhile).\n\
          open (name: a program, file or address; args). window (window, do: focus, front, move, resize, minimise, maximise, restore, close; x, y, w, h). clipboard (text to fill it, none to read it).\n\
+         listen (program or window; seconds; until: \"quiet\", \"sound\" or words to wait for): what is played, as timed words and facts, never the microphone. program \"browser\" is Meccha's own; without one everything is heard.\n\
+         With on:true it goes on beside other actions; listen again gives what was heard since, on:false ends it. keep: a WAV file.\n\
          wait (text, gone or window to wait for; or change, still; seconds). batch (steps: several actions in one call, ends at the first that fails or when something unseen comes up; short lines do: click \"Save\", click 511,413, type hello, key ctrl+s, drag 10,10 200,80, scroll down 3, wait change): use it whenever the next steps are known.\n\
          watch (window, seconds): what moves meanwhile, as one sheet of pictures. play (order, see, keys, clicks, code): for games and what moves only: a short order to your hands about what you have just seen, which they follow at every new picture while you look on; {\"action\":\"play\"} tells how.\n\
          You work beside the person with a pointer of your own: windows need not be in front, and theirs are left alone.\n\
@@ -95,8 +97,8 @@ const SAID: &[(&str, &str, &str)] = &[
 fn schema() -> Value {
     let list = |of: &str, what: &str| json!({"type": "array", "items": {"type": of}, "description": what});
     let mut all = serde_json::Map::new();
-    all.insert("action".into(), json!({"type": "string", "enum": hands::ACTIONS}));
-    for (name, kind, what) in SAID {
+    all.insert("action".into(), json!({"type": "string", "enum": hands::ACTIONS.iter().chain(&["listen"]).collect::<Vec<_>>()}));
+    for (name, kind, what) in SAID.iter().chain(super::listen::SAID) {
         let mut one = match (kind.strip_prefix('='), kind.contains('|')) {
             (Some(words), _) => json!({"type": "string", "enum": words.split('|').collect::<Vec<_>>()}),
             (None, true) => json!({"type": kind.split('|').collect::<Vec<_>>()}),
@@ -114,7 +116,7 @@ fn schema() -> Value {
 }
 
 pub fn only_looks(input: &Value) -> bool {
-    hands::only_looks(input)
+    super::listen::is(input) || hands::only_looks(input)
 }
 
 /// Whether a tool does a list of steps one by one, so that each can be done
@@ -130,11 +132,15 @@ pub fn as_act(input: &Value) -> Option<Value> {
 }
 
 pub fn access(input: &Value) -> Access {
-    if only_looks(input) { Access::ReadOnly } else { Access::Ask }
+    let free = if super::listen::is(input) { super::listen::is_free(input) } else { only_looks(input) };
+    if free { Access::ReadOnly } else { Access::Ask }
 }
 
 /// A call in one line.
 pub fn call_label(input: &Value) -> String {
+    if super::listen::is(input) {
+        return super::listen::label(input);
+    }
     let at = |k: &str| input.get(k).and_then(Value::as_f64);
     let action = input.get("action").and_then(Value::as_str).unwrap_or("");
     let line = match (at("x"), at("y")) {
@@ -204,6 +210,9 @@ fn asked_for(session_id: &str, input: &Value) -> Vec<String> {
 /// `input` with the programs it acts in, as the permission engine and the
 /// approval box take it. Whatever a caller wrote there itself is dropped.
 pub fn placed(session_id: &str, input: &Value) -> Value {
+    if super::listen::is(input) {
+        return super::listen::placed(session_id, input, &desktop(session_id, input));
+    }
     let mut out = input.clone();
     if cfg!(test) && input["display"] == "test" {
         return out;
@@ -246,6 +255,16 @@ pub fn placed(session_id: &str, input: &Value) -> Value {
     out
 }
 
+/// What `listen` needs to know of the desktop.
+fn desktop(session_id: &str, input: &Value) -> super::listen::Desktop {
+    let Ok(backend) = pick(input) else { return Default::default() };
+    let named = input.get("window").filter(|w| !w.is_null()).map(|w| json!({"action": "window", "window": w, "do": "focus"}));
+    super::listen::Desktop {
+        program: named.and_then(|w| worker::programs(&backend, session_id, &w, Shared::Never).into_iter().flatten().next()),
+        windows: worker::windows(&backend).into_iter().filter(|w| !w.shell && !w.popup).map(|w| (w.program, w.title)).collect(),
+    }
+}
+
 /// The programs [`placed`] put on a call.
 pub fn programs(input: &Value) -> Vec<String> {
     match input.get(PROGRAM) {
@@ -274,7 +293,7 @@ impl Watch for Guard {
         let window = meccha_desk::Window { program: program.into(), file: program.into(), ..Default::default() };
         let command = match words.and_then(Value::as_str) {
             Some(t) if guard::runs_commands(&window) => Some(t.to_string()),
-            _ if hands::action(step) == "open" && step.get("args").or_else(|| step.get("arguments")).is_some() => Some(program.to_string()),
+            _ if hands::action(step) == "open" && step.get("args").is_some() => Some(program.to_string()),
             _ => None,
         };
         if let Some(command) = command {
@@ -308,13 +327,11 @@ impl Watch for Guard {
     }
 }
 
-/// What was just done on the desktop, for whoever follows along: the
-/// `picture` as the model gets it, the `pointer` in its pixels (on the
-/// desktop where there is none) and `what` in words. Called after every step
-/// of a batch, while it waits for the person (`wait`: "pause" or "window")
-/// and at the end. `app` and `window` are where it works.
+/// What was just done on the desktop, for whoever follows along: called after
+/// every step of a batch, while it waits for the person and at the end, with
+/// the `picture` as the model gets it.
 fn show(ctx: &ToolContext, picture: Option<&Block>, shown: &hands::Shown) {
-    let _ = (ctx, picture, shown.pointer, &shown.what, &shown.app, shown.window, shown.wait);
+    ctx.look("computer", crate::live::view::Look { picture, pointer: shown.pointer, click: shown.click, what: &shown.what, app: &shown.app, window: shown.window, wait: shown.wait });
 }
 
 /// Whether a call asks for the person's own mouse and keyboard.
@@ -322,12 +339,10 @@ pub fn asks_for_the_mouse(input: &Value) -> bool {
     programs(input).iter().any(|p| p == hands::MOUSE)
 }
 
-/// Bring a window forward that Meccha works in: the `window` of a `view`, by
-/// its number or its name (`"w3"`). Only for a click of the person.
-pub async fn show_window(session_id: &str, window: &Value) -> Result<(), String> {
-    let backend = pick(&json!({}))?;
-    let (session, window) = (session_id.to_string(), window.clone());
-    tokio::task::spawn_blocking(move || worker::come_forward(&backend, &session, &window)).await.unwrap_or_else(|e| Err(e.to_string()))
+/// Bring a window forward that Meccha works in: the `window` of a `view`.
+/// Only for a click of the person; blocks until it is done.
+pub fn show_window(window: u64) -> Result<(), String> {
+    worker::come_forward(window)
 }
 
 // ── The call ────────────────────────────────────────────────────────────
@@ -408,6 +423,10 @@ async fn stand_in(ctx: ToolContext, input: Value) -> ToolOutcome {
 }
 
 async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    if super::listen::is(input) {
+        let desktop = desktop(&ctx.session_id, input);
+        return super::listen::run(ctx, input, desktop).await;
+    }
     #[cfg(test)]
     if input["display"] == "test" {
         return stand_in(ctx.clone(), input.clone()).await;
@@ -494,6 +513,7 @@ pub fn let_go(session_id: &str) {
 
 /// Meccha ends: every key and button is let go.
 pub fn release_all() {
+    super::listen::close_all();
     worker::close();
 }
 
@@ -550,6 +570,28 @@ mod tests {
         engine.remember_session(NAME, &call(json!(["Notepad", "Paint"])));
         assert!(allows(json!("Notepad")) && allows(json!(["Paint", "Notepad"])));
         assert!(!allows(json!("Calculator")) && !allows(json!(["Notepad", "Calculator"])));
+    }
+
+    /// Hearing a program is asked by itself, once; a call each time.
+    #[test]
+    fn sound_is_asked_for_apart_from_the_hands() {
+        let cwd = std::env::temp_dir();
+        let engine = crate::tools::tests::test_context(&cwd).permissions;
+        engine.set_mode(crate::config::PermissionMode::Default);
+        let session = "computer-sound";
+        let listen = |program: &str| placed(session, &json!({"action": "listen", "program": program}));
+        let allows = |input: &Value| matches!(engine.check(NAME, input), crate::permissions::Decision::Allow);
+        engine.remember_session(NAME, &json!({"action": "click", "target": "Play", "program": "Some Player"}));
+        let player = listen("Some Player");
+        assert!(!allows(&player), "hands on it are not ears on it: {player}");
+        assert_eq!(session_grant(NAME, &player, &cwd).option_label(), "Yes, and don't ask again for listening to Some Player in this session");
+        engine.remember_session(NAME, &player);
+        assert!(allows(&player) && allows(&listen("Some Player")) && !allows(&listen("Another Player")));
+        let call = listen("Zoom");
+        engine.remember_session(NAME, &call);
+        assert!(!allows(&call), "others are heard: asked each time");
+        // Nobody can write themselves free.
+        assert!(!allows(&placed(session, &json!({"action": "listen", "program": "Another Player", "heard": true}))));
     }
 
     #[test]

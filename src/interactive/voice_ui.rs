@@ -152,9 +152,15 @@ fn downloading(done: u64, total: u64, started: std::time::Instant) -> (Working, 
 async fn download(color: bool) -> bool {
     let input = crate::input::TurnInput::start(true);
     let session = input.as_ref().map(|input| input.session());
+    if live::on() {
+        page::note("Downloading the speech model.");
+    }
     let mut download = dictate::engine().download();
     let started = std::time::Instant::now();
     let show = |(working, state): (Working, State)| {
+        if live::on() {
+            return;
+        }
         crate::composer::work(working, state);
         crate::input::draw_bottom_line();
     };
@@ -172,6 +178,7 @@ async fn download(color: bool) -> bool {
                 event = download.next() => match event {
                     Some(DownloadEvent::Progress { done, total }) => {
                         got = (done, total);
+                        live::dictation::downloading(done, total);
                         show(downloading(done, total, started));
                     }
                     Some(DownloadEvent::Checking) => show((Working { started, ..Working::new("Checking the download", "") }, State::Working { since: started })),

@@ -213,9 +213,9 @@ test('the signature changes with what happens and not with words', async () => {
 });
 
 test('words for time and numbers', async () => {
-  const { duration, summaryOf } = await load();
+  const { duration, count } = await load();
   assert.deepEqual([0, 420, 1000, 48200, 60000, 125000, 3600000, 3900000].map(duration), ['0.1 s', '0.4 s', '1 s', '48 s', '1 min', '2 min 5 s', '1 h', '1 h 5 min']);
-  assert.equal(summaryOf({ files: [1], commands: [1, 2], agents: [], sources: [] }), '1 file · 2 commands');
+  assert.deepEqual([count(1, 'file'), count(2, 'command')], ['1 file', '2 commands']);
 });
 
 test('a long chat is read quickly', async () => {
@@ -246,6 +246,20 @@ test('a live session: background commands, helpers, mission and how full it is',
   assert.deepEqual([950, 1000, 12400, 1250000].map(a.tokens), ['950', '1k', '12k', '1.3M']);
 });
 
+test('what Meccha hears is named by the session, and by the step that listens', async () => {
+  const { listeningOf, controlOf } = await load();
+  const step = (tail, status = 'running') => ({ type: 'tool', id: '1', name: 'Computer', input: { action: 'listen', program: 'Firefox' }, status, tail });
+  const chat = (listening, blocks = [], done = false) => ({ live: { listening }, messages: [{ role: 'assistant', done, blocks }] });
+  assert.equal(listeningOf(chat([])), null);
+  assert.equal(listeningOf(null), null);
+  assert.deepEqual(listeningOf(chat(['Firefox', 'VLC'], [], true)), { names: ['Firefox', 'VLC'], what: '' }, 'it goes on after the reply');
+  const hears = chat([], [step(['Listening to Firefox · 0:12 · and the tide · turns'])]);
+  assert.deepEqual(listeningOf(hears), { names: ['Firefox'], what: '0:12 · and the tide · turns' });
+  assert.deepEqual(listeningOf(chat(['Firefox'], [step(['Listening to Firefox · 0:12'])])), { names: ['Firefox'], what: '0:12' });
+  assert.equal(listeningOf(chat([], [step(['Listening to Firefox · 0:12'], 'ok')])), null);
+  assert.equal(controlOf(hears), null, 'it works in no window');
+});
+
 test('the computer is in use only while the running reply uses it', async () => {
   const { controlOf, controlWords, screenOf } = await load();
   const view = { source: 'computer', path: 'a.png', width: 10, height: 10, pointer: [1, 2], what: 'Click “Save”' };
@@ -258,7 +272,7 @@ test('the computer is in use only while the running reply uses it', async () => 
   assert.equal(controlWords(inExcel), 'Waiting: you are in this window');
   assert.equal(controlWords({ app: 'Excel', wait: '' }), 'Working in Excel');
   assert.equal(controlWords({ app: 'Excel', wait: 'pause' }), 'Waiting until you pause');
-  assert.equal(controlWords({ app: 'Excel', ask: { about: 'mouse' } }), 'Needs your mouse for a moment');
+  assert.equal(controlWords({ app: 'Excel', ask: { about: 'mouse' } }), 'May Meccha use your mouse for a moment?');
   assert.equal(controlOf(chat([click], true)), null);
   assert.equal(controlOf(chat([click, other('2'), other('3'), other('4')])), null);
   assert.equal(controlOf(chat([{ ...click, name: 'Browser', views: [{ ...view, source: 'browser' }] }])), null);

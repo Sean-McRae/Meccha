@@ -23,6 +23,8 @@ renderer/js/*.js      one file per part: sidebar, topbar, palette, home, compose
                       chat-list, chat-actions, chat-export, palette-search: helpers of the sidebar and palette
 scripts/shots.js      pictures of scenes with a mock engine (scripts/mock-preload.js)
 scripts/fake-live.js  speaks the contract of `meccha live` from a script, for tests and the playtest
+scripts/record-live.js  leads the real program through sessions and keeps what it said, in scripts/fixtures/live
+main/playtest*.js     the real app led by a script (talk, walk, measure) with a small model server
 ```
 
 ## The main process (`main/`)
@@ -30,6 +32,7 @@ scripts/fake-live.js  speaks the contract of `meccha live` from a script, for te
 | File | What it holds |
 | --- | --- |
 | `chat.js` | the live sessions, one per chat; `cli.js` finds and starts the program |
+| | Its start ahead: while the person writes, `live:ahead` starts the program unseen, and the first message takes that session over when folder, session, mode, model and effort are the same |
 | `trust.js` | which folders the person trusted. Read from the program's own `trust.json` and never written; whoever would start something of a folder asks here first |
 | `git.js` | `git` and `findRepo`. Git runs only in a trusted folder, because a repository can name programs git then starts; elsewhere the branch is read from the files |
 | `gitignore.js` | what `.gitignore` files say, for folders where git is not started. No regular expressions: the patterns come from strangers |
@@ -71,6 +74,7 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 | `trust` | chatId | `chat.untrusted` changed |
 | `ask` | chatId | `chat.asks` changed: a question came, is being answered or is closed |
 | `live` | chatId | `chat.live` changed (at most 5 times a second per chat) |
+| `progress` | chatId | a running step said how far it is (`tool.tail`) |
 | `view` | `{ chatId, msg, toolId, view }` | Meccha looked at the screen or a page; the picture is also in `tool.views` |
 | `draft` | `{ chatId, text }` | put this in that chat's message box (a rewound prompt) |
 | `workspace` | path | another folder is current |
@@ -79,6 +83,7 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 | `prefs` | `{ key, value }` | a preference changed |
 | `theme` | dark? | light became dark or the reverse |
 | `voice` | voice | microphone state or its line of text changed |
+| `voice-levels` | voice | how loud it was: 0 to 1, one for every 20 ms since the last ones |
 | `update` | update | update state changed |
 | `provider` | | the model connection was changed in settings or onboarding |
 | `panel` | `{ open, focus? }` | the activity panel opened, closed or should show something |
@@ -201,7 +206,8 @@ kind; their `actions` are lines to run. Where a command has no `data`, its words
 are shown as they are. `inChat` asks the session of the chat on screen, for what
 only that one knows. What the program asks on the way (install this? trust
 that?) is a dialog of `settings/ask.js`: only a press on an answer answers it.
-`scripts/mock-answers.js` holds what the pictures show.
+`scripts/mock-answers.js` holds what the pictures show; `fixtures.test.js` lets
+it show only facts the program gives.
 
 `settings/config.js` draws what `/config` names: a page takes the settings it
 wants and changes one with `put(one, label)`. The Computer page takes the
@@ -271,10 +277,50 @@ something that can happen in normal use.
 | `voiceDownloadCancel()` | stops the download of the speech model |
 | `storeSaveNow(state)` | synchronous, only while the window closes |
 
-The rest (sessions, trust, updates, voice) is as it was.
+`voiceStart({ id, chat, cwd, sessionId, mode, model, effort })` lets the session of
+that chat listen (`dictate` in docs/LIVE.md), or the one that is started ahead for
+it; without a folder or a model the program listens by itself. `levels` in its
+answer says whether it tells how loud it is.
+
+The rest (sessions, trust, updates) is as it was.
 
 ## Looking at it
 
 `npm run shots -- --only=NAME[,NAME*] --theme=light,dark --size=1320x860 --out=DIR`
 draws scenes from `scripts/scenes/*.js` with the mock engine, in seconds, and
 fails on console errors. Each part keeps its scenes in its own file there.
+
+## What the real program says
+
+The stand-in may say nothing the real `meccha live` does not. When the program
+changes, record it again and mend what then fails:
+
+    node scripts/record-live.js <meccha program> [session names]
+    node --test scripts/fixtures.test.js
+
+The recorder leads the program through the sessions in `SESSIONS`, with the
+model of the playtest, in folders of its own, and takes out paths, ids, times
+and what belongs to this computer. The test then plays every recording into the
+engine, leads the stand-in through the same sessions, and compares both what
+happens and the fields of each line.
+
+`npm run playtest` with `MECCHA_BIN=<meccha program>` leads the whole app with
+that program; `--part=talk`, `walk`, `measure` or `long` runs one part. `measure`
+puts into `report.json` (`numbers`) the time from Enter to the first sign of
+work, to the model and from its first word to the screen, how long a long chat
+takes to open, and the memory before and after it. From Enter to the first sign
+of work, and from the first word to the screen, it fails above 80 ms (half of
+the messages) or 300 ms (any of them): `LIMIT` in `main/playtest-measure.js`.
+`long` opens a chat of 2,000 messages (`MECCHA_PLAYTEST_MESSAGES`), scrolls it,
+writes, copies and searches in it, and fails when memory grows, a frame takes
+too long or a place stays empty.
+
+`first` (run with `--part=first` only) starts with nothing saved and an empty
+home folder, and goes from the welcome to the first permission.
+
+The transcript builds only what is near the screen. Every other message is an
+empty element of the height it had or is likely to have, and what is far away
+goes back to that once scrolling rests. Whoever needs all of a chat reads the
+messages themselves (find works their text out, copy writes them down) and builds
+the one it wants with `page.fill()`; nothing may count on a message being in the
+page.

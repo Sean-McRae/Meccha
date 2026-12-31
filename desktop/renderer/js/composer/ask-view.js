@@ -8,6 +8,7 @@ import { action } from '../actions.js';
 import * as engine from '../chat/engine.js';
 import { h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
+import { revealButton } from '../ui/reveal.js';
 import { keysEl } from '../ui/keys.js';
 import { focusHome } from '../ui/focus.js';
 import { menuIsOpen } from '../ui/menu.js';
@@ -17,7 +18,7 @@ import { toast } from '../ui/toast.js';
 import { voice } from '../voice.js';
 import { isMouseAsk } from '../activity.js';
 import { askBody, warningsEl } from './ask-body.js';
-import { LONE_MS, SEEN_MS, answersOf, askWords, canClose, choicesOf, inputOption, isAnswered, isRisky, loneLetter, openAsks, pick, revealHidden, takesWords } from './ask-rules.js';
+import { LONE_MS, SEEN_MS, answersOf, askWords, canClose, choicesOf, inputOption, isAnswered, isRisky, loneLetter, openAsks, optionsOf, pick, revealHidden, takesWords } from './ask-rules.js';
 
 const given = new Map(); // ask id → what is filled in so far: { note, noteOpen, at, picked }
 const fill = (ask) => {
@@ -110,11 +111,13 @@ export function createAsks({ input, type }) {
     if (!line || line.id !== ask.id) {
       line = {
         id: ask.id,
-        el: h('input.field.ask-line', { type: ask.secret ? 'password' : 'text', dir: 'auto', autocomplete: 'off', spellcheck: 'false', placeholder: ask.secret ? 'Password or key' : 'Your answer', 'aria-labelledby': 'ask-title ask-prompt' }),
+        el: h('input.field.ask-line', { type: ask.secret ? 'password' : 'text', dir: 'auto', autocomplete: 'off', spellcheck: 'false', placeholder: 'Your answer', 'aria-labelledby': 'ask-title ask-prompt' }),
       };
+      // Dots also where the program cannot tell whether it is a secret: a name can be seen while it is typed.
+      line.box = ask.secret ? h('div.with-button', line.el, revealButton(line.el, 'what you type')) : line.el;
     }
     return [
-      h('div.ask-foot', line.el, h('button.btn.primary', { type: 'button', onclick: () => send({ text: line.el.value }) }, 'Send')),
+      h('div.ask-foot', line.box, h('button.btn.primary', { type: 'button', onclick: () => send({ text: line.el.value }) }, 'Send')),
       ask.secret ? h('p.ask-by.ask-kept', icon('lock', 12), 'Goes straight to the program. It is not kept here.') : null,
     ];
   }
@@ -141,7 +144,7 @@ export function createAsks({ input, type }) {
     const next = h('button.btn.primary', { type: 'button', onclick: go }, last ? 'Send' : 'Next');
     const own = h('input.field.ask-own', { type: q.secret ? 'password' : 'text', dir: 'auto', autocomplete: 'off', placeholder: (q.options || []).length ? 'Something else' : 'Your answer', 'aria-label': (q.options || []).length ? 'Something else, in your own words' : 'Your answer' });
     own.value = now().other;
-    const rows = (q.options || []).map((o, i) =>
+    const rows = optionsOf(ask, q).map((o, i) =>
       h(
         'button.ask-option',
         { type: 'button', role: q.multi ? 'checkbox' : 'radio', dataset: { label: o.label }, onclick: () => take(o.label) },
@@ -222,7 +225,8 @@ export function createAsks({ input, type }) {
         q && q.aside ? h('span.ask-aside', q.aside) : null,
         h('span.grow'),
         waiting.length > 1 ? h('span.badge.tnum', { 'aria-label': `The first of ${waiting.length} that wait` }, `1 of ${waiting.length}`) : null,
-        h('button.btn.quiet.sm', { type: 'button', dataset: { tip: canClose(ask) ? 'Close without an answer' : 'Say no and stop the reply', keys: 'escape', tipSide: 'top' }, onclick: halt }, canClose(ask) ? 'Close' : 'Stop')
+        // While a reply is written Stop is in the message box, once. A helper in the background may ask when none is.
+        canClose(ask) || !engine.isRunning(chat().id) ? h('button.btn.quiet.sm', { type: 'button', dataset: { tip: canClose(ask) ? 'Close without an answer' : 'Say no and stop', keys: 'escape', tipSide: 'top' }, onclick: halt }, canClose(ask) ? 'Close' : 'Stop') : null
       ),
       scroll,
       h('div.ask-answers', { class: ask.kind }, (text ? typed(ask) : q ? q.choices : yesNo(ask)).filter(Boolean))
@@ -246,7 +250,7 @@ export function createAsks({ input, type }) {
   /** Whether the question may take the keyboard: nobody is in the middle of something. */
   const free = () => {
     const at = document.activeElement;
-    if (menuIsOpen() || document.querySelector('dialog[open]') || voice.active || voice.busy) return false;
+    if (menuIsOpen() || document.querySelector('dialog[open]') || voice.active) return false;
     if (at === input) return !input.value;
     return !at || at === document.body || el.contains(at);
   };

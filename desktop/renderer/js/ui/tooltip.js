@@ -59,8 +59,9 @@ export function installTooltips() {
     (el.hasAttribute('aria-label') && el.getAttribute('aria-label') !== given.get(el)) ||
     el.hasAttribute('aria-labelledby') ||
     !!el.textContent.trim() ||
-    !!(el.labels && el.labels.length) ||
-    !!el.querySelector('img[alt]:not([alt=""])');
+    !!el.querySelector('img[alt]:not([alt=""])') ||
+    // Last: to answer, the browser goes through the whole page.
+    (!(el instanceof HTMLButtonElement) && !!(el.labels && el.labels.length));
   const name = (root) => {
     for (const el of root.querySelectorAll ? [root, ...root.querySelectorAll('[data-tip]')] : []) {
       if (!el.dataset || !el.dataset.tip || hasName(el)) continue;

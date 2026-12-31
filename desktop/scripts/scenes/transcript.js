@@ -412,7 +412,8 @@ module.exports = [
       // Switch away and back, and take the time of it.
       const open = await js(`(async () => { const m = window.__meccha; m.openChat('c2'); await new Promise((r) => setTimeout(r, 200)); const t = performance.now(); m.openChat('x1'); const built = performance.now() - t; document.querySelector('.transcript-scroll').getBoundingClientRect(); const laid = performance.now() - t; return { built, laid }; })()`);
       console.log(`  600 messages: built in ${open.built.toFixed(0)} ms, laid out after ${open.laid.toFixed(0)} ms`);
-      await waitFor(`![...document.querySelectorAll('.msg')].some((e) => e.style.height)`);
+      // Only what is near is built; the last of it is what one sees.
+      await waitFor(`document.querySelector('.msg:last-child').childElementCount > 0`);
       const end = await js(`(() => { const s = document.querySelector('.transcript-scroll'); return s.scrollHeight - s.scrollTop - s.clientHeight; })()`);
       if (Math.abs(end) > 2) console.error(`  PROBLEM: ${end} px away from the end after filling`);
       await js(`document.querySelector('.transcript-scroll').scrollTop = 24000`);
@@ -514,6 +515,9 @@ module.exports = [
       await shot();
       const took = await js(`(async () => { const f = document.querySelector('.find-bar input'); const out = {}; for (const w of ['e', 'er', 'importer', '']) { f.value = w; const t = performance.now(); f.dispatchEvent(new Event('input')); const own = performance.now() - t; await new Promise((r) => requestAnimationFrame(() => setTimeout(r))); out[w] = [Math.round(own), Math.round(performance.now() - t), document.querySelector('.find-total').textContent]; } return JSON.stringify(out); })()`);
       console.log(`  find in 600 messages [ms, ms to the picture, total]: ${took}`);
+      // What the messages say has to be what the page says once it is built.
+      const both = await js(`(async () => { const { page } = await import('./js/chat/transcript.js'); const f = document.querySelector('.find-bar input'); const total = async (w) => { f.value = w; f.dispatchEvent(new Event('input')); do await new Promise((r) => setTimeout(r, 200)); while (document.querySelector('.find-total').ariaBusy === 'true'); return document.querySelector('.find-total').textContent.split(' of ')[1]; }; const words = ['er', 'e', 'importer', 'read']; const before = []; for (const w of words) before.push(await total(w)); for (const v of page.views()) page.fill(v); const after = []; for (const w of words) after.push(await total(w)); return [before.join(' '), after.join(' ')]; })()`);
+      if (both[0] !== both[1]) await js(`console.error(${JSON.stringify(`find: ${both[0]} in the messages, ${both[1]} on the page`)})`);
       await js(`document.querySelector('.find-bar input').value = 'column'; document.querySelector('.find-bar input').dispatchEvent(new Event('input')); 0`);
       for (let i = 0; i < 6; i += 1) {
         await key('Enter', i > 3 ? ['shift'] : []);

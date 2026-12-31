@@ -1,15 +1,16 @@
 'use strict';
 
-// Speaks the contract of `meccha live` (docs/LIVE.md) without being Meccha:
-// a small session with a few simple tools, for the unit tests and for the
-// playtest while the real program has no `live`. What the model says comes
+// Speaks the contract of `meccha live` (docs/LIVE.md) without being Meccha: a
+// small session with a few simple tools, for the unit tests, and for the
+// playtest where there is no Meccha program yet. What the model says comes
 // from the scripted server (main/playtest-server.js, POST /play), so the same
-// script drives this and the real thing. Sessions are written as the CLI
-// writes them: `meccha sessions` and `--resume` in a terminal read them.
+// script drives this and the real thing. What the real one says is recorded in
+// fixtures/live (record-live.js): commands that only look are answered from
+// there word for word, and fixtures.test.js holds the rest to it. Sessions are
+// written as the CLI writes them: `meccha sessions` reads them.
 //
 // Steps the script may give beside the server's own: { state }, { view },
-// { crash: code }. Commands: /memory, /learn, /plugins (asks), /key (asks for a secret), /clear,
-// /rewind, /compact, /crash, /skill words (a turn), !shell, #lesson.
+// { crash: code }. Commands of its own: /key (asks for a secret), /skill words.
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -98,7 +99,8 @@ const stateNow = () => ({
   context: { used: 1200 + JSON.stringify(messages).length, window: 200000 },
   tasks: [...tasks.values()].map(({ proc, ...t }) => t),
   agents: [...agents.values()].map(({ id, parent_id, agent_type, description, model, status, started_at }) => ({ id, parent_id, agent_type, description, model, status, started_at, tool_calls: 0 })),
-  title: options.title || null,
+  needs: asks.size,
+  title: options.title || (messages.find((m) => m.said) || { said: null }).said,
   trust: trusted() ? 'trusted' : 'restricted',
   ...more,
 });
@@ -115,7 +117,7 @@ let asked = 0;
 function ask(fields) {
   asked += 1;
   const id = `a${asked}`;
-  say({ type: 'ask', id, agent: null, warnings: [], said: '', reason: '', always: null, ...fields });
+  say({ agent: null, ...(fields.about ? {} : { agent_id: null }), ...fields, type: 'ask', id });
   return new Promise((resolve) => asks.set(id, resolve));
 }
 function closeAsk(id, answer, why = 'answered') {
@@ -127,21 +129,25 @@ function closeAsk(id, answer, why = 'answered') {
 }
 
 /** null: go on; else why not. */
-async function mayI(tool, input, id) {
+/** `who`: the helper that asks, { agent, agent_id }; nobody for the session itself. */
+async function mayI(tool, input, id, who) {
   const { mode } = options;
   const inside = input.file_path && !path.relative(options.cwd, path.resolve(options.cwd, input.file_path)).startsWith('..');
-  const rule = `${tool}(${input.command || input.file_path || ''})`;
+  const rule = `${tool}(${tool === 'Agent' ? '' : input.command || input.file_path || ''})`;
   if (mode === 'bypassPermissions' || rules.has(rule) || (mode === 'acceptEdits' && tool === 'Write' && inside)) return null;
-  if (mode === 'plan' || mode === 'dontAsk') return 'This is not allowed in this mode.';
+  if (mode === 'plan' || mode === 'dontAsk') return `${tool} is not allowed in this mode.`;
   const answer = await ask({
-    kind: 'permission', tool, tool_use_id: id, input,
-    title: tool === 'Bash' ? 'Run a command' : 'Write a file',
-    said: input.description || '',
-    always: "Yes, and don't ask again for this exact command",
+    ...who, kind: 'permission', tool, tool_use_id: id, input,
+    title: tool === 'Bash' ? 'Run a command' : tool === 'Write' ? `Create ${path.basename(input.file_path)}` : 'Start another agent',
+    warnings: [], said: input.command ? input.description || null : null, reason: `${tool} requires approval`,
+    allow: 'Yes', always: tool === 'Write' ? 'Yes, allow all edits this session' : "Yes, and don't ask again for this exact command", deny: 'No, and tell Meccha what to do instead',
   });
   if (answer.choice === 'always') rules.add(rule);
-  if (answer.choice === 'stop') turn.stop();
-  return answer.choice === 'allow' || answer.choice === 'always' ? null : `The person said no.${answer.note ? ` ${answer.note}` : ''}`;
+  if (answer.choice === 'stop') {
+    turn.stop();
+    return `User denied ${tool}: the user rejected this tool call and stopped the turn. The tool did not run.`;
+  }
+  return answer.choice === 'allow' || answer.choice === 'always' ? null : `User denied ${tool}: the tool did not run.${answer.note ? ` The user said: ${answer.note}` : ''}`;
 }
 
 // ── Tools ──────────────────────────────────────────────────────────────────
@@ -174,21 +180,22 @@ const lastLines = (text) => text.trimEnd().split(/\r?\n/).slice(-5);
 // The smallest picture there is, for what "the screen" shows.
 const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
+let allowed = Promise.resolve(); // the last helper to ask whether it may start
 const TOOLS = {
   async Read({ file_path: name }) {
     return fs.readFileSync(path.resolve(options.cwd, name), 'utf8').split('\n').map((l, i) => `${String(i + 1).padStart(6)}\t${l}`).join('\n');
   },
-  async Write(input, id) {
-    const no = await mayI('Write', input, id);
+  async Write(input, id, who) {
+    const no = await mayI('Write', input, id, who);
     if (no) throw new Error(no);
     fs.writeFileSync(path.resolve(options.cwd, input.file_path), input.content);
-    return `Wrote ${input.file_path}`;
+    return `Created ${path.basename(input.file_path)} (${input.content.length} bytes).`;
   },
-  async Bash(input, id) {
-    const no = await mayI('Bash', input, id);
+  async Bash(input, id, who) {
+    const no = await mayI('Bash', input, id, who);
     if (no) throw new Error(no);
     if (input.run_in_background) {
-      const task = { id: `bash_${tasks.size + 1}`, command: input.command, status: 'running', tail: [] };
+      const task = { id: `bg_${tasks.size + 1}`, command: input.command, description: input.description || '', status: 'running', started_at: new Date().toISOString(), tail: [] };
       const run = shell(input.command, { onLine: (out) => { task.tail = lastLines(out); state(); } });
       Object.defineProperty(task, 'kill', { value: run.kill });
       tasks.set(task.id, task);
@@ -197,42 +204,78 @@ const TOOLS = {
         if (task.status === 'running') task.status = code === 0 ? 'completed' : 'failed';
         state();
       });
-      return `Started background command ${task.id}`;
+      return `Command started in the background.\nTask ID: ${task.id}`;
     }
     const run = shell(input.command, { onLine: (out) => say({ type: 'progress', tool_use_id: id, tail: lastLines(out) }) });
     turn.onStop(run.kill);
     const { code, out } = await run.done;
-    if (code !== 0) throw new Error(out || `Exit code ${code}`);
-    return out;
+    const said = `${out.trim() || '(no output)'}\n\nExit code: ${code}`;
+    if (code !== 0) throw new Error(said);
+    return said;
   },
   async Agent(input, id) {
-    const agent = { id: `${session}-sub-${agents.size + 1}`, parent_id: null, agent_type: input.subagent_type || 'general-purpose', description: input.description, model: options.model, status: 'running', started_at: new Date().toISOString() };
+    // One question at a time: an "always" to the first is one to the next.
+    allowed = allowed.then(() => mayI('Agent', input, id));
+    const no = await allowed;
+    if (no) throw new Error(no);
+    const agent = { id: `${session}-sub-${agents.size + 1}-${randomUUID().slice(0, 6)}`, parent_id: session, agent_type: input.subagent_type || 'general-purpose', description: input.description, model: options.model, status: 'running', started_at: new Date().toISOString() };
     agents.set(agent.id, agent);
-    const tell = (kind, fields = {}) => say({ type: 'agent', id: agent.id, parent_id: null, kind, agent_type: agent.agent_type, ...fields });
+    const tell = (kind, fields = {}) => say({ type: 'agent', id: agent.id, parent_id: session, kind, ...fields });
+    const doing = (what, fields = {}) => tell('activity', { agent_type: agent.agent_type, what, name: null, now: '', is_error: false, ...fields });
     const started = Date.now();
-    tell('start', { description: agent.description, model: agent.model });
-    say({ type: 'system', subtype: 'subagent_state', agent_id: agent.id, state: 'running', session_id: session });
-    const steps = await model({ ask: input.prompt, results: [] });
-    tell('activity', { what: 'tool_start', name: 'Read', now: 'notes.txt', is_error: false });
-    tell('activity', { tokens: 1240 });
+    tell('start', { agent_type: agent.agent_type, description: agent.description, model: agent.model });
+    say({ type: 'system', subtype: 'subagent_state', agent_id: agent.id, session_id: session, state: 'running' });
+    const results = [];
+    let steps = await model({ ask: input.prompt, results });
+    for (let use = steps.find((s) => s.tool); use && !turn.stopped; use = steps.find((s) => s.tool)) {
+      doing('tool_start', { name: use.tool, now: use.input.description || '' });
+      results.push(await TOOLS[use.tool](use.input, `toolu_${randomUUID().slice(0, 8)}`, { agent: agent.agent_type, agent_id: agent.id }).catch((err) => err.message));
+      doing('tool_result', { name: use.tool, now: results.at(-1) });
+      steps = await model({ ask: input.prompt, results });
+    }
+    tell('activity', { tokens: 21 });
+    doing('writing');
     const text = steps.map((s) => s.text || '').join('');
     for (let i = 0; i < 10 && !turn.stopped; i += 1) await wait(60);
-    Object.assign(agent, { status: 'done', duration_ms: Date.now() - started, prompt: input.prompt, report: text, entries: [{ kind: 'text', text }] });
-    tell('end', { description: agent.description, status: 'done', summary: text.slice(0, 120), duration_ms: agent.duration_ms, turns: 1, tool_calls: 0 });
+    Object.assign(agent, { status: 'done', duration_ms: Date.now() - started, turns: 1, tool_calls: results.length, thinking: '', report: text, entries: [{ kind: 'text', text }] });
+    tell('end', { agent_type: agent.agent_type, description: agent.description, status: 'done', summary: text, duration_ms: agent.duration_ms, turns: 1, tool_calls: results.length });
     state();
     return `${text}\n\n[agent_id: ${agent.id}]`;
   },
   async AskUserQuestion({ questions }, id) {
-    const answer = await ask({ kind: 'question', tool: 'AskUserQuestion', tool_use_id: id, title: 'Meccha asks', questions });
-    if (!answer.answers) throw new Error('No answer came.');
-    return questions.map((q, i) => `${q.question}: ${[...(answer.answers[i].labels || []), answer.answers[i].other].filter(Boolean).join(', ')}`).join('\n');
+    const answer = await ask({ kind: 'question', tool_use_id: id, questions: questions.map((q) => ({ header: q.header || '', question: q.question, options: q.options.map((o) => ({ label: o.label, description: o.description || '' })), multi: !!(q.multiSelect || q.multi), other: q.other !== false, secret: false })) });
+    if (!answer.answers) throw new Error('Could not get user answers: The user dismissed the question without answering.');
+    return `User answers:\n${questions.map((q, i) => `${q.header ? `${q.header} — ` : ''}${q.question}\nAnswer: ${[...(answer.answers[i].labels || []), answer.answers[i].other].filter(Boolean).join(', ')}`).join('\n')}`;
   },
-  async ExitPlanMode({ plan }, id) {
-    const answer = await ask({ kind: 'plan', tool: 'ExitPlanMode', tool_use_id: id, title: 'Read the plan', text: plan });
-    if (answer.choice !== 'allow' && answer.choice !== 'always') throw new Error(`Not yet.${answer.note ? ` ${answer.note}` : ''}`);
-    options.mode = 'acceptEdits';
+  async ExitPlanMode(input, id) {
+    if (options.mode !== 'plan') return 'Plan mode is not active. Continue with implementation.';
+    const answer = await ask({
+      kind: 'plan', tool: 'ExitPlanMode', tool_use_id: id, input, title: 'Start on this plan?', warnings: [], said: null, reason: 'approve the plan and leave plan mode',
+      allow: 'Yes, and ask me about each edit', always: 'Yes, and accept its edits without asking', deny: 'No, keep planning', text: input.plan,
+    });
+    if (answer.choice !== 'allow' && answer.choice !== 'always') throw new Error(`User denied ExitPlanMode: the plan was not approved and plan mode stays on. Refine the plan.${answer.note ? ` The user said: ${answer.note}` : ''}`);
+    options.mode = answer.choice === 'always' ? 'acceptEdits' : 'default';
     state();
-    return 'The plan is approved.';
+    return 'Plan approved. Plan mode is off. You can now implement the plan.';
+  },
+  /** The one program it knows is sign-in.js of the playtest, and it only plays that. */
+  async Terminal({ action, command }, id) {
+    if (action === 'start') {
+      const no = await mayI('Bash', { command }, id);
+      if (no) throw new Error(no);
+      return `Started terminal session term_1 running \`${command}\`\n[term_1 · running]\nPassword:`;
+    }
+    const type = (prompt, text, secret) => ask({ kind: 'input', tool: 'Terminal', tool_use_id: id, title: 'node waits for you', prompt, text: `\`\`\`\n${text}\n\`\`\``, secret });
+    const word = await type('Password:', 'Password:', true);
+    const name = word.text ? await type('Name:', 'Password:\nName:', false) : {};
+    if (!name.text) throw new Error('The user ended the handover.');
+    return `The program exited during the handover (exited 0). They typed 2 lines; what it was is not recorded.\nPassword:\nName: ${name.text}\nfor ${name.text}: ${word.text.length} letters`;
+  },
+  async GoalUpdate({ goal, criteria = [], status = 'active' }) {
+    const before = more.mission || { goal: '', criteria: [] };
+    more.mission = { goal: goal || before.goal, criteria: criteria.map((c, i) => ({ id: `C${i + 1}`, text: c.text, status: c.status })), phase: status, next: [], blockers: [] };
+    state();
+    return `Mission: ${more.mission.goal}\nStatus: ${status}`;
   },
   async TodoWrite({ todos }) {
     more.todos = todos;
@@ -271,21 +314,36 @@ const waiting = []; // { id, text, files, when, why? }
 const tellQueue = () => say({ type: 'queue', ids: waiting.map((m) => m.id) });
 const words = (m) => [m.text, ...(m.files || []).map((f) => `@${f}`)].filter(Boolean).join('\n');
 
-/** As with "ask me" in the settings: the clearer prompt is shown before anything goes to the model. false: not sent. */
+let polish = 'on'; // as /polish set it
+/** A clearer wording is sent beside the message, or shown first (/polish preview). false: not sent. */
 async function polished(message) {
   const clear = 'PLAY: polished words';
-  const answer = await ask({ kind: 'question', title: 'Polished prompt', text: clear, questions: [{ header: '', question: 'Send the polished prompt?', other: false, options: [{ label: 'Send polished' }, { label: 'Edit polished' }, { label: 'Send as typed' }] }] });
+  if (polish === 'off') return true;
+  if (polish === 'on') {
+    notice(`Polished · ${clear}`);
+    return true;
+  }
+  const answer = await ask({
+    kind: 'question', about: 'polish', text: clear, polished: clear, original: message.text,
+    questions: [{ header: 'Polished prompt', question: 'Send the polished prompt?', options: [{ label: 'Send polished', description: '' }, { label: 'Edit polished', description: 'open it in the composer' }, { label: 'Send as typed', description: '' }], multi: false, other: false }],
+  });
   const choice = answer.answers ? answer.answers[0].labels[0] : '';
   if (!choice || choice === 'Edit polished') {
+    notice(choice ? 'Edit the polished prompt, then press enter to send it' : 'Not sent · the prompt is back in the composer');
     say({ type: 'draft', text: choice ? clear : message.text });
     return false;
   }
-  if (choice === 'Send polished') message.text = clear;
+  notice(choice === 'Send polished' ? `Polished · ${clear}` : 'Sent as typed');
   return true;
 }
+const notice = (message) => say({ type: 'system', subtype: 'status', status: 'notice', message, session_id: session });
+
+let introduced = ''; // the session whose `init` was said
+const spent = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }; // by all replies
 
 async function run(message) {
   const stops = [];
+  const denials = []; // of the mode: what the person said no to is not one
   const now = { id: message.id, stopped: false, onStop: (fn) => stops.push(fn) };
   now.stop = () => {
     now.stopped = true;
@@ -295,29 +353,51 @@ async function run(message) {
   turn = now;
   const started = Date.now();
   say({ type: 'turn', id: message.id, ...(message.why ? { why: message.why } : {}) });
-  say({ type: 'system', subtype: 'init', session_id: session, model: options.model, cwd: options.cwd, tools: Object.keys(TOOLS), mcp_servers: [], permissionMode: options.mode, meccha_version: '0.0.0-fake' });
+  if (introduced !== session) say({ type: 'system', subtype: 'init', session_id: session, model: options.model, cwd: options.cwd, tools: Object.keys(TOOLS), mcp_servers: [], permissionMode: options.mode, apiKeySource: 'configured', output_style: 'default', meccha_version: '0.0.0-fake' });
+  introduced = session;
+  let rounds = 0;
+  const resultOf = (subtype, result, bad = false) => ({
+    type: 'result', subtype, is_error: bad, duration_ms: Date.now() - started, duration_api_ms: 1, num_turns: rounds, result, session_id: session, total_cost_usd: 0,
+    usage: rounds ? { ...spent } : { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    modelUsage: rounds ? { [options.model]: { inputTokens: 1200 * rounds, outputTokens: 40 * rounds, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, webSearchRequests: 0, costUSD: 0 } } : {},
+    ...(subtype === 'success' ? { stop_reason: 'end_turn' } : {}), permission_denials: denials,
+  });
   if (/^PLAY: polish/.test(message.text) && !(await polished(message))) {
     turn = null;
-    say({ type: 'result', subtype: 'not_sent', is_error: false, duration_ms: 1, num_turns: 0, result: '', session_id: session, permission_denials: [] });
+    say(resultOf('not_sent', ''));
     return state();
   }
   if (message.text) {
     remember({ role: 'user', content: [{ type: 'text', text: words(message) }], said: words(message) });
     say({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: words(message) }] }, session_id: session, parent_tool_use_id: null });
   }
-  const end = (subtype, result) => ({ type: 'result', subtype, is_error: subtype.startsWith('error'), duration_ms: Date.now() - started, num_turns: rounds, result, session_id: session, total_cost_usd: 0, usage: { input_tokens: 1200, output_tokens: 40 }, permission_denials: denials });
-  const denials = [];
-  let rounds = 0;
   let ask = words(message);
   let results = [];
   let last = '';
   let outcome = null;
+  /** What waits for this turn is no longer waiting. */
+  const takeIn = () => {
+    const steers = waiting.filter((m) => m.when !== 'next');
+    for (const steer of steers) {
+      waiting.splice(waiting.indexOf(steer), 1);
+      say({ type: 'steered', id: steer.id });
+    }
+    if (steers.length) tellQueue();
+    return steers;
+  };
+  const steerBy = (steer) => {
+    remember({ role: 'user', content: [{ type: 'text', text: words(steer) }], said: words(steer) });
+    notice(`Steer ▸ ${words(steer)}`);
+    say({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: `<steer>\n${words(steer)}\n</steer>` }] }, session_id: session, parent_tool_use_id: null });
+    ask = words(steer);
+    results = [];
+  };
   while (!outcome) {
-    rounds += 1;
+    takeIn().forEach(steerBy);
     const steps = await model({ ask, results });
     const refusal = steps.find((s) => s.status !== undefined);
     if (refusal) {
-      outcome = end('error_during_execution', `[Provider error: ${refusal.status ? `HTTP ${refusal.status}: ` : ''}${refusal.body}]`);
+      outcome = resultOf('error_during_execution', `[Provider error: ${refusal.status ? `HTTP ${refusal.status}: ` : ''}${refusal.body}]`, true);
       break;
     }
     const content = [];
@@ -336,21 +416,35 @@ async function run(message) {
         for (const piece of all.match(/[\s\S]{1,12}/g)) {
           if (now.stopped) break;
           said += piece;
-          say({ type: 'stream_event', event: { type: 'content_block_delta', index: content.length, delta: { type: `${kind}_delta`, [kind]: piece } }, session_id: session, parent_tool_use_id: null });
-          await wait(step.pace == null ? 4 : step.pace);
+          say({ type: 'stream_event', event: { type: 'content_block_delta', index: content.length, delta: { type: `${kind}_delta`, [kind]: piece } }, session_id: session });
+          // A thought comes at once: the playtest counts from the request to the first word.
+          if (kind === 'text' || step.pace != null) await wait(step.pace == null ? 4 : step.pace);
         }
         content.push({ type: kind, [kind]: said });
         if (kind === 'text') last = said;
       }
       if (step.tool) content.push({ type: 'tool_use', id: `toolu_${randomUUID().slice(0, 8)}`, name: step.tool, input: step.input || {} });
     }
+    // Stopped while it wrote: what was written so far is not said again.
+    if (now.stopped) {
+      if (content.length) remember({ role: 'assistant', content });
+      rounds = 0;
+      outcome = resultOf('interrupted', '');
+      break;
+    }
+    // What was said meanwhile is taken in here, and said to the model with the next request.
+    const steers = takeIn();
+    rounds += 1;
+    spent.input_tokens += 1200;
+    spent.output_tokens += 40;
     if (content.length) {
       remember({ role: 'assistant', content });
-      say({ type: 'assistant', message: { type: 'message', role: 'assistant', content, model: options.model }, session_id: session, parent_tool_use_id: null });
+      const usage = { input_tokens: 1200, output_tokens: 40, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+      say({ type: 'assistant', message: { type: 'message', role: 'assistant', content, model: options.model, stop_reason: content.some((c) => c.type === 'tool_use') ? 'tool_use' : 'end_turn', usage }, session_id: session, parent_tool_use_id: null });
     }
     const uses = content.filter((c) => c.type === 'tool_use');
     const back = [];
-    for (const use of uses) {
+    const run = async (use) => {
       let result;
       let bad = false;
       try {
@@ -360,29 +454,27 @@ async function run(message) {
       } catch (err) {
         result = err.message;
         bad = true;
-        if (/^(The person said no|This is not allowed|Not yet)/.test(result)) denials.push({ tool_name: use.name, tool_use_id: use.id, tool_input: use.input, reason: result });
+        if (/not allowed in this mode/.test(result)) denials.push({ tool_name: use.name, tool_use_id: use.id, tool_input: use.input, reason: result });
       }
-      back.push({ type: 'tool_result', tool_use_id: use.id, content: result, is_error: bad });
-    }
-    if (back.length) {
+      return { type: 'tool_result', tool_use_id: use.id, content: result, is_error: bad };
+    };
+    // Helpers work side by side, all else one after the other.
+    if (uses.every((use) => use.name === 'Agent')) back.push(...(await Promise.all(uses.map(run))));
+    else for (const use of uses) back.push(await run(use));
+    // Stopped by the person's answer: that call has its result. By Esc: none has.
+    const byAnswer = back.some((b) => /stopped the turn/.test(b.content));
+    if (back.length && (!now.stopped || byAnswer)) {
       remember({ role: 'user', content: back });
       say({ type: 'user', message: { role: 'user', content: back }, session_id: session, parent_tool_use_id: null });
       results.push(...back.map((b) => String(b.content)));
     }
     if (now.stopped) {
-      outcome = end('interrupted', last);
+      if (!byAnswer) rounds = 0;
+      outcome = resultOf('interrupted', byAnswer ? last : '');
       break;
     }
-    const steers = waiting.filter((m) => m.when !== 'next');
-    for (const steer of steers) {
-      waiting.splice(waiting.indexOf(steer), 1);
-      say({ type: 'steered', id: steer.id });
-      remember({ role: 'user', content: [{ type: 'text', text: words(steer) }], said: words(steer) });
-      ask = words(steer);
-      results = [];
-    }
-    if (steers.length) tellQueue();
-    else if (!uses.length) outcome = end('success', last);
+    steers.forEach(steerBy);
+    if (!steers.length && !uses.length) outcome = resultOf('success', more.mission && more.mission.phase === 'done' ? `${last}\n\nMission report · goal met, confirmed by an independent audit` : last);
   }
   turn = null;
   say(outcome);
@@ -408,84 +500,164 @@ function take(message) {
 
 // ── Commands ───────────────────────────────────────────────────────────────
 
+// What the real program said to each line, once: { line: [its output lines] }.
+const recorded = (() => {
+  const out = { answers: {}, commands: [] };
+  const dir = path.join(__dirname, 'fixtures', 'live');
+  for (const name of fs.readdirSync(dir)) {
+    const lines = new Map(); // id -> line
+    for (const text of fs.readFileSync(path.join(dir, name), 'utf8').split('\n').filter(Boolean)) {
+      const { in: to, out: from } = JSON.parse(text);
+      if (to && to.type === 'command' && !out.answers[to.line]) lines.set(to.id, to.line);
+      if (from && from.type === 'output' && lines.has(from.id)) (out.answers[lines.get(from.id)] ||= []).push(from);
+      if (from && from.type === 'got' && from.what === 'commands' && from.value) out.commands = from.value;
+    }
+  }
+  return out;
+})();
 const COMMANDS = [
-  { name: 'memory', description: 'What Meccha remembers here', kind: 'command' },
-  { name: 'compact', description: 'Summarize the chat to make room', kind: 'command' },
-  { name: 'clear', description: 'Start over with an empty chat', kind: 'command' },
-  { name: 'rewind', description: 'Go back to before a message', kind: 'command' },
-  { name: 'key', description: 'Change the key of the model server', kind: 'command' },
-  { name: 'skill', description: 'A skill of this folder', kind: 'skill', argument_hint: '[words]' },
+  ...recorded.commands,
+  { name: '/key', description: 'Change the key of the model server', group: 'Setup', subcommands: [] },
+  { name: '/skill [words]', description: 'A skill of this folder', group: 'Skills', subcommands: [] },
 ];
 
-const lessons = []; // [{ id, text }]
-let forgotten = null;
+let lessons = []; // [{ id, text }]
+let before = null; // the lessons before the last change
+const lessonOf = (text) => ({ id: require('node:crypto').createHash('sha256').update(text).digest('hex').slice(0, 6), text });
+
 async function command({ id, line }) {
-  const done = (markdown, extra = {}) => say({ type: 'output', id, markdown, done: true, ok: true, ...extra });
+  // As the program does: words, then the facts, then that it is done.
+  const tell = (markdown) => say({ type: 'output', id, markdown: `${markdown}\n\n`, done: false });
+  const facts = (data) => say({ type: 'output', id, markdown: '', data, done: false });
+  const done = (ok = true) => say({ type: 'output', id, markdown: '', done: true, ok });
+  const good = (words) => { tell(`✓ ${words}`); done(); };
+  const bad = (words) => { tell(`✗ ${words}`); done(false); };
+  const learn = (text) => {
+    before = lessons;
+    lessons = [lessonOf(text), ...lessons];
+    good('Remembered · kept for this folder · /memory shows it');
+  };
   if (line.startsWith('!')) {
-    let told = 0;
-    say({ type: 'output', id, markdown: '```text\n', done: false });
-    const running = shell(line.slice(1), { onLine: (out) => { say({ type: 'output', id, markdown: out.slice(told), done: false }); told = out.length; } });
+    const running = shell(line.slice(1));
     commands.set(id, running.kill);
     const { code, out } = await running.done;
     commands.delete(id);
-    done(`${out.slice(told)}\n\`\`\``, { ok: code === 0 });
-    return;
+    tell(out.trim() ? `\`\`\`\n${out.trimEnd()}\n\`\`\`` : 'No output');
+    if (code) tell(`✗ Exit code ${code}`);
+    facts({ command: line.slice(1), exit_code: code, saved: null, kind: 'shell' });
+    return done(code === 0);
   }
-  if (line.startsWith('#')) return done(`Noted: ${line.slice(1).trim()}`);
+  if (line.startsWith('#')) return learn(line.slice(1).trim());
   const [, name, rest = ''] = /^\/(\S+)\s*([\s\S]*)$/.exec(line) || [];
-  if (name === 'learn') {
-    lessons.push({ id: `n${lessons.length + 1}`, text: rest });
-    return done('Remembered.');
-  }
-  if (name === 'memory') {
-    const [, act, of] = /^(forget|undo)\s*(\S*)$/.exec(rest) || [];
-    if (act === 'undo' && forgotten) lessons.push(forgotten);
-    if (act === 'forget') {
-      forgotten = lessons.find((l) => l.id === of) || null;
-      if (!forgotten) return done(`Nothing is remembered under the id ${of}`, { ok: false });
-      lessons.splice(lessons.indexOf(forgotten), 1);
+  if (name === 'learn') return learn(rest);
+  if (name === 'memory' && /^(forget|change|undo)\b|^$/.test(rest)) {
+    const [act, of, ...words] = rest.split(' ');
+    const known = lessons.some((l) => l.id === of);
+    if (act === 'undo') {
+      [lessons, before] = [before || lessons, null];
+      return good('Taken back');
     }
-    if (act) return done(act === 'undo' ? 'Taken back.' : 'Forgotten.');
-    const items = lessons.map((l) => ({ id: l.id, section: 'You asked for', text: l.text, about: 'just now', look: false, change: `/memory change ${l.id} `, actions: [{ label: 'Forget', line: `/memory forget ${l.id}` }] }));
-    // As the program does: the facts first, then its words.
-    say({ type: 'output', id, markdown: '', data: { kind: 'memory', items }, done: false });
-    return done(items.length ? items.map((i) => `- ${i.text}`).join('\n') : '**Memory**\n\nNothing is remembered for this folder yet.');
-  }
-  if (name === 'plugins') {
-    const answer = await ask({ kind: 'question', title: 'It starts a program', questions: [{ header: 'Plugin', question: 'Install it?', other: false, options: [{ label: 'Install' }, { label: 'Leave it' }] }] });
-    return done(answer.answers && answer.answers[0].labels[0] === 'Install' ? 'Installed.' : 'Nothing was installed.', { ok: !!answer.answers });
+    if (act && !known) return bad(`Nothing is remembered under the id ${of} · /memory lists what is`);
+    if (act) before = lessons;
+    if (act === 'forget') {
+      lessons = lessons.filter((l) => l.id !== of);
+      return good('Forgot it · /memory undo takes it back');
+    }
+    if (act === 'change') {
+      lessons = lessons.map((l) => (l.id === of ? lessonOf(words.join(' ')) : l));
+      return good('Changed · /memory undo takes it back');
+    }
+    if (lessons.length) {
+      tell('## Memory\n\nKept on this machine.');
+      tell(lessons.map((l) => `- ${l.text}`).join('\n'));
+      facts({
+        items: lessons.map((l) => ({ id: l.id, section: 'You asked me to', text: l.text, about: 'here · today', look: false, path: path.join(folder, 'memory', 'feedback.md'), change: `/memory change ${l.id} `, actions: [{ label: 'Read', line: `/memory read ${l.id}` }, { label: 'Everywhere', line: `/memory move ${l.id}` }, { label: 'Forget', line: `/memory forget ${l.id}` }] })),
+        kind: 'memory',
+      });
+      return done();
+    }
   }
   if (name === 'key') {
     const answer = await ask({ kind: 'input', prompt: 'The key of your model server', secret: true });
-    return answer.text ? done(`A key of ${answer.text.length} characters came.`) : done('Nothing was changed.', { ok: false });
+    return answer.text ? good(`A key of ${answer.text.length} characters came.`) : bad('Nothing was changed.');
   }
-  if (name === 'crash') process.exit(Number(rest) || 3);
+  if (name === 'polish' && /^(on|preview|off)$/.test(rest)) {
+    polish = rest;
+    return good(`Prompt polish ${rest}`);
+  }
   if (name === 'clear') {
+    const old = session;
     session = randomUUID();
     messages = [];
     titled = false;
-    say({ type: 'system', subtype: 'init', session_id: session, model: options.model, cwd: options.cwd });
-    return done('A new chat.\n');
+    good(`New session · previous saved as ${old.slice(0, 8)}`);
+    return state();
   }
-  if (name === 'rewind') {
-    const at = messages.findLastIndex((m) => m.said);
-    if (at < 0) return done('There is nothing to go back to.\n', { ok: false });
-    const { said } = messages[at];
-    messages = messages.slice(0, at);
-    say({ type: 'draft', text: said });
-    return done('Back to before that message.\n');
+  if (name === 'rewind' && messages.some((m) => m.said)) {
+    const points = messages.filter((m) => m.said).map((m) => ({ m, id: `p${lessonOf(m.said + messages.indexOf(m)).id}` })).reverse();
+    const [of, what] = rest.split(' ');
+    const point = points.find((p) => p.id === of);
+    if (of && !point) return bad(`There is no point ${of}`);
+    if (!of) {
+      tell('## Rewind\n\nGo back to before one of your messages: the conversation, the files, or both.');
+      facts({ points: points.map((p) => ({ id: p.id, prompt: p.m.said, time: new Date().toISOString(), changes: 0, files: [], actions: [{ label: 'Conversation only', line: `/rewind ${p.id} conversation` }] })), kind: 'rewind' });
+      return done();
+    }
+    if (what !== 'conversation') return bad('Only the conversation can go back here');
+    messages = messages.slice(0, messages.indexOf(point.m));
+    tell(`✓ Rewound to before "${point.m.said}" · conversation`);
+    say({ type: 'draft', text: point.m.said });
+    return done();
   }
   if (name === 'compact') {
-    say({ type: 'system', subtype: 'compact_boundary', session_id: session });
-    return done('The chat is summarized.\n');
+    tell(`✓ Compacted ${messages.length} earlier messages`);
+    facts({ messages: messages.length, summary_chars: null, used: 2356, window: 32768, kind: 'compact' });
+    return done();
+  }
+  if (name === 'mission' && /^PLAY: /.test(rest)) {
+    tell('✓ Mission started · Meccha works until an audit confirms the goal is met');
+    more.mission = { goal: rest, criteria: [], phase: 'active', next: [], blockers: [] };
+    await take({ id, text: rest, when: 'next' });
+    return done();
+  }
+  if (name === 'mission' && rest === 'clear' && more.mission) {
+    more.mission = null;
+    good('Mission cleared · todos and tasks remain');
+    return state();
   }
   if (name === 'skill') {
-    done('');
-    return take({ id, text: rest, when: 'next' });
+    await take({ id, text: rest, when: 'next' });
+    return done();
   }
-  done(`Unknown command: /${name}\n`, { ok: false });
+  const [answers] = [recorded.answers[line]];
+  if (answers) return answers.forEach((event) => say({ ...event, id }));
+  bad(`Unknown command /${name} · /help lists commands`);
 }
 const commands = new Map(); // id -> kill
+
+// Speaking: invented words, at the pace of speech.
+let speech = null;
+function dictate({ id, do: what }) {
+  const tell = (event) => say({ type: 'dictation', id, event });
+  if (what === 'start') {
+    if (speech) return tell({ type: 'error', kind: 'busy', message: 'Meccha is listening already', fix: 'Finish that first', text: '' });
+    const words = 'look at the tide tables'.split(' ');
+    speech = { id, heard: '' };
+    tell({ type: 'state', state: 'preparing' });
+    tell({ type: 'state', state: 'listening' });
+    speech.timer = setInterval(() => {
+      tell({ type: 'levels', levels: [0.2, 0.6, 0.4] });
+      if (words.length) speech.heard = `${speech.heard} ${words.shift()}`.trim();
+      tell({ type: 'text', settled: speech.heard, changing: '', text: speech.heard });
+    }, 50);
+    return;
+  }
+  if (!speech || speech.id !== id) return;
+  clearInterval(speech.timer);
+  const { heard } = speech;
+  speech = null;
+  tell(what === 'cancel' ? { type: 'cancelled', text: heard } : { type: 'final', text: heard, doubts: [], send: false });
+}
 
 // ── Lines in ───────────────────────────────────────────────────────────────
 
@@ -504,10 +676,11 @@ function hear(line) {
   } else if (msg.type === 'interrupt') {
     if (turn) turn.stop();
     for (const kill of commands.values()) kill();
-  } else if (msg.type === 'answer') closeAsk(msg.id, msg);
+  } else if (msg.type === 'dictate') dictate(msg);
+  else if (msg.type === 'answer') closeAsk(msg.id, msg);
   else if (msg.type === 'command') command(msg);
   else if (msg.type === 'set') {
-    for (const name of ['mode', 'model', 'effort']) if (msg[name] !== undefined) options[name] = msg[name];
+    for (const name of ['mode', 'model', 'effort']) if (msg[name] !== undefined) options[name] = msg[name] === null && name === 'model' ? provider().model || 'play-large' : msg[name];
     say(stateNow());
   } else if (msg.type === 'get') {
     const value = {
@@ -516,9 +689,9 @@ function hear(line) {
       models: () => [{ id: 'play-large' }, { id: 'play-small' }],
       agent: () => agents.get(msg.agent_id),
     }[msg.what];
-    say({ type: 'got', id: msg.id, what: msg.what, ...(value && value() ? { value: value() } : { error: `there is no ${msg.what} ${msg.agent_id || ''}`.trim() }) });
+    say({ type: 'got', id: msg.id, what: msg.what, ...(value && value() ? { value: value() } : { error: `there is no helper ${msg.agent_id || ''}` }) });
   } else if (msg.type === 'show_window') {
-    say({ type: 'got', id: msg.id, what: 'show_window', ...(msg.window === 'w7' ? { value: true } : { error: 'This window is no longer there.' }) });
+    say({ type: 'got', id: msg.id, what: 'show_window', ...(msg.window === 7 ? { value: true } : { error: 'Meccha has not worked in this window' }) });
   } else if (msg.type === 'stop') {
     const task = tasks.get(msg.task_id);
     if (task) {

@@ -8,14 +8,19 @@
 // A program that has no `meccha live` yet is stood in for by
 // scripts/fake-live.js, which asks the same server.
 
-const { app } = require('electron');
+const { app, dialog } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
 const http = require('node:http');
 
-const { playtestDir, realModel } = require('./flags.js');
+const { playtestDir, realModel, playtestPart } = require('./flags.js');
 const { startModelServer } = require('./playtest-server.js');
+const { scriptFor, SIGN_IN } = require('./playtest-script.js');
+const { walk } = require('./playtest-walk.js');
+const { measure } = require('./playtest-measure.js');
+const { long } = require('./playtest-long.js');
+const { first } = require('./playtest-first.js');
 const chat = require('./chat.js');
 
 let work = null; // everything this run writes, removed at the end
@@ -26,45 +31,21 @@ let standIn = false; // for `meccha live`
 
 const clipboard = { writeText: (text) => { copied = text; }, readText: () => copied };
 const project = () => path.join(work, 'project');
+const answer = (request) => scriptFor(project())(request);
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// ── What the scripted model says ───────────────────────────────────────────
-
-const BEAT = 'node beat.js';
-const LONG = Array.from({ length: 400 }, (_, i) => `Line ${i + 1} of a long reply.`).join('\n');
-
-function answer({ ask, results }) {
-  const said = (name) => ask.includes(`PLAY: ${name}`);
-  if (/Read the file word\.txt/.test(ask)) return results.length ? [{ text: `It says ${/harbor-\w+/.exec(results[0])}.` }] : [{ tool: 'Read', input: { file_path: 'word.txt' } }];
-  if (said('hello')) return [{ think: 'A greeting. Short is right.' }, { text: 'HELLO-OK. **Bold**, `code` and a list:\n\n- one\n- two' }];
-  if (said('long prompt')) return [{ text: `LENGTH-${ask.length}-${ask.trimEnd().endsWith('END') ? 'WHOLE' : 'CUT'}` }];
-  if (said('work')) {
-    if (!results.length) return [{ text: 'I will read the notes first.' }, { tool: 'Read', input: { file_path: path.join(project(), 'notes.txt') } }];
-    if (results.length === 1) return [{ tool: 'Write', input: { file_path: path.join(project(), 'answer.txt'), content: 'forty-two\n' } }];
-    return [{ text: /harbor/.test(results[0]) ? 'WORK-DONE: the notes speak of a harbor.' : `The notes were not there: ${results[0]}` }];
-  }
-  if (said('needs a yes')) {
-    if (!results.length) return [{ text: 'This needs a folder.' }, { tool: 'Bash', input: { command: 'node make.js made-by-playtest', description: 'Make a folder' } }];
-    return [{ text: /said no|not allowed|denied/i.test(results[0]) ? 'WAS-REFUSED' : 'WAS-ALLOWED' }];
-  }
-  if (said('question')) {
-    if (results.length) return [{ text: `CHOSEN: ${/(Red|Blue|The old one)/.exec(results[0])[1]}` }];
-    return [{ tool: 'AskUserQuestion', input: { questions: [{ header: 'Boat', question: 'Which boat goes first?', multiSelect: false, options: [{ label: 'Red', description: 'The fast one' }, { label: 'Blue', description: 'The big one' }] }] } }];
-  }
-  if (said('plan')) return results.length ? [{ text: 'PLAN-GOES' }] : [{ tool: 'ExitPlanMode', input: { plan: '# Paint the boats\n\n1. Sand\n2. Paint' } }];
-  if (said('see')) return results.length ? [{ text: 'SEEN-OK' }] : [{ tool: 'Computer', input: { what: 'Look at the harbor' } }];
-  if (said('steered')) return [{ text: 'STEERED-OK' }];
-  if (said('next one')) return [{ text: 'NEXT-OK' }];
-  if (said('crash')) return [{ text: 'CRASH-START and then' }, { crash: 9 }];
-  if (said('helper')) {
-    if (!results.length) return [{ tool: 'Agent', input: { description: 'Count the boats', prompt: 'PLAY: slow HELP', subagent_type: 'general-purpose' } }];
-    return [{ text: `HELPER-BACK ${'and so on '.repeat(20)}`, pace: 60 }];
-  }
-  if (said('slow')) return [{ text: `${/slow (\w+)/.exec(ask)[1]}-START ${'and on it goes '.repeat(30)}${/slow (\w+)/.exec(ask)[1]}-END`, pace: 40 }];
-  if (said('endless')) return results.length ? [{ text: LONG, pace: 60 }] : [{ text: 'STOP-ME: starting a command that runs for a minute.' }, { tool: 'Bash', input: { command: BEAT } }];
-  if (said('after the stop')) return [{ text: 'AFTER-STOP-OK' }];
-  if (said('no key')) return [{ status: 401, body: '{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}' }];
-  return null;
+/** The files of this run that hold these words: settings, sessions, logs, the state of the app. */
+function filesWith(words) {
+  return fs.readdirSync(work, { recursive: true, withFileTypes: true })
+    .filter((f) => f.isFile())
+    .map((f) => path.join(f.parentPath, f.name))
+    .filter((f) => {
+      try {
+        return fs.statSync(f).size < 20e6 && fs.readFileSync(f).includes(words);
+      } catch {
+        return false;
+      }
+    });
 }
 
 // ── Before the app starts ──────────────────────────────────────────────────
@@ -94,8 +75,19 @@ function prepare() {
   fs.writeFileSync(path.join(dir, 'notes.txt'), 'The boats leave the harbor at six.\n');
   fs.writeFileSync(path.join(dir, 'src', 'tide tables.js'), '// high at six\n');
   fs.writeFileSync(path.join(dir, 'beat.js'), "const fs = require('fs');\nsetInterval(() => fs.appendFileSync('beat.txt', '.'), 100);\nsetTimeout(() => process.exit(), 60000);\n");
+  fs.writeFileSync(path.join(dir, 'sign-in.js'), SIGN_IN);
   // Not one of the commands that need no yes when edits are accepted.
   fs.writeFileSync(path.join(dir, 'make.js'), "require('fs').mkdirSync(process.argv[2]);\n");
+  if (playtestPart === 'first') {
+    // Nobody was ever here: nothing is saved, and home is an empty folder.
+    const home = path.join(work, 'home');
+    fs.mkdirSync(home);
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    app.setPath('home', home);
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [dir] });
+    return;
+  }
   // A window that was closed under version 0.22.5.
   fs.writeFileSync(
     path.join(app.getPath('userData'), 'desktop-state.json'),
@@ -125,7 +117,7 @@ async function servers() {
   }
   if (!realModel) {
     model = await startModelServer(answer);
-    configure(scripted());
+    if (playtestPart !== 'first') configure(scripted());
   }
   if (!process.env.MECCHA_PLAYTEST_REAL_UPDATE) {
     updates = await startFakeUpdateServer();
@@ -232,19 +224,27 @@ async function run(win) {
     if (!image) return void console.log(`no picture: ${name}`);
     if (!image.isEmpty()) fs.writeFileSync(path.join(dir, `${name}.png`), image.toPNG());
   };
-  const t = { win, dir, js, call, get, until, shot, check, wait };
+  const t = { win, dir, js, call, get, until, shot, check, wait, project, model, numbers: {} };
+  const part = (name) => !playtestPart || playtestPart === name;
   try {
     check('the window starts', await until(`document.documentElement.dataset.ready !== undefined`, 30000), problems);
-    await basics(t);
-    if (realModel) await withRealModel(t);
-    else await withScriptedModel(t);
-    await updateFlow(t);
+    if (part('talk')) {
+      await basics(t);
+      if (realModel) await withRealModel(t);
+      else await withScriptedModel(t);
+      await updateFlow(t);
+    }
+    if (!realModel && part('walk')) await walk(t);
+    if (!realModel && part('measure')) await measure(t);
+    if (!realModel && part('long')) await long(t);
+    // Needs a start of its own, with nothing saved.
+    if (!realModel && playtestPart === 'first') await first(t);
   } catch (err) {
     check('the playtest ran to its end', false, String((err && err.stack) || err));
   }
   check('nothing went wrong in the page', problems.length === 0, problems.join('\n'));
   const seconds = Math.round((Date.now() - started) / 1000);
-  fs.writeFileSync(path.join(dir, 'report.json'), JSON.stringify({ checks, seconds, realModel, at: new Date().toISOString(), platform: process.platform }, null, 2));
+  fs.writeFileSync(path.join(dir, 'report.json'), JSON.stringify({ checks, numbers: t.numbers, seconds, realModel, at: new Date().toISOString(), platform: process.platform }, null, 2));
   const failed = checks.filter((c) => !c.ok).length;
   console.log(`${checks.length - failed} of ${checks.length} checks passed in ${seconds} s${standIn ? ', with the stand-in for `meccha live`' : ''}. Report and pictures: ${dir}`);
   chat.stopAll();
@@ -258,7 +258,17 @@ async function run(win) {
   app.exit(failed ? 1 : 0);
 }
 
+/** What the built app says of itself to macOS, which shows it when it asks the person. */
+function madeForMac(check) {
+  const { execFileSync } = require('node:child_process');
+  const file = path.join(path.dirname(app.getPath('exe')), '..', 'Info.plist');
+  const said = JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', file], { encoding: 'utf8' }));
+  const wanted = require('../package.json').build?.mac.extendInfo;
+  for (const [name, words] of Object.entries(wanted || { NSMicrophoneUsageDescription: 'Meccha ', NSAudioCaptureUsageDescription: 'Meccha ' })) check(`the app has its ${name}`, String(said[name]).startsWith(words), said[name]);
+}
+
 async function basics({ js, call, get, check, shot }) {
+  if (process.platform === 'darwin' && app.isPackaged) madeForMac(check);
   const info = await js('window.meccha.info()');
   check('the meccha program is found and says its version', info.binaryFound && !!info.cliVersion, info);
   check('the page has no way to the system', await js(`typeof require === 'undefined' && typeof process === 'undefined'`));
@@ -342,17 +352,50 @@ async function withScriptedModel(t) {
   check('and the yes was for once', await asking(), await get('last'));
   await call('engine.stop');
   check('stop ends a question too', await until('last.done && last.stopped && chat.asks.length === 0', 8000), await get('last'));
+  // The card itself has no Stop while a reply is written: the one in the message box has to be in sight, and to work.
+  const stopInBox = async () => {
+    await wait(250);
+    const at = await js(`(() => {
+      const b = [...document.querySelectorAll('#composer button')].filter((x) => x.dataset.tip === 'Stop the reply' && x.getBoundingClientRect().width > 0);
+      if (b.length !== 1 || !document.querySelector('.ask-head') || [...document.querySelectorAll('.ask-head button')].some((x) => x.textContent === 'Stop')) return { buttons: b.length };
+      const r = b[0].getBoundingClientRect();
+      const [x, y] = [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)];
+      return b[0].contains(document.elementFromPoint(x, y)) && !b[0].disabled ? { x, y } : { covered: true };
+    })()`);
+    if (!at.x) return at;
+    for (const type of ['mouseDown', 'mouseUp']) win.webContents.sendInputEvent({ type, x: at.x, y: at.y, button: 'left', clickCount: 1 });
+    return (await until('last.done && last.stopped && chat.asks.length === 0', 8000)) || (await get('last'));
+  };
+  const write = (text) => js(`(() => { const box = document.querySelector('#composer textarea'); box.value = ${JSON.stringify(text)}; box.dispatchEvent(new Event('input', { bubbles: true })); return 1; })()`);
+  for (const [what, line, text] of [['a permission', 'needs a yes', ''], ['a question', 'question', ''], ['a question, with words in the box,', 'question', 'Half a thought']]) {
+    await call('engine.send', `PLAY: ${line}`);
+    await asking();
+    if (text) await write(text);
+    const done = await stopInBox();
+    check(`the Stop in the message box is in sight at ${what} and ends it`, done === true, done);
+    if (text) {
+      check('and the words stay', (await js(`document.querySelector('#composer textarea').value`)) === text);
+      await write('');
+    }
+  }
   await call('engine.send', 'PLAY: question');
   await asking();
   check('a question has its options', (await get(`chat.asks[0].kind === 'question' && chat.asks[0].questions[0].options.map((o) => o.label).join()`)) === 'Red,Blue', await get('chat.asks'));
   await answerIt({ answers: [{ labels: ['Blue'] }] });
   check('and the answer arrives', await until(`last.done && m.replyText().includes('CHOSEN: Blue')`), await get('last'));
 
+  await call('setPermissionMode', 'plan');
   await call('engine.send', 'PLAY: plan');
   await asking();
   check('a plan is there to read', (await get('chat.asks[0].kind')) === 'plan' && (await get('chat.asks[0].text')).includes('2. Paint'), await get('chat.asks'));
+  await answerIt({ choice: 'deny', note: 'Sand twice' });
+  await until('last.done');
+  await call('engine.send', 'PLAY: plan');
+  await asking();
   await answerIt({ choice: 'allow' });
   check('and is worked on after a yes', await until(`last.done && m.replyText().includes('PLAN-GOES')`), await get('last'));
+  check('which ends planning, here too', await until(`m.state.permissionMode !== 'plan'`, 4000), await get('[m.state.permissionMode, chat.settings, chat.live.mode]'));
+  await call('setPermissionMode', 'acceptEdits');
   await call('createChat');
   await call('engine.send', 'PLAY: needs a yes');
   await asking();
@@ -364,17 +407,19 @@ async function withScriptedModel(t) {
   fs.rmdirSync(made);
   await call('engine.send', 'PLAY: needs a yes');
   check('always means always', (await until(`last.done && last.blocks.at(-1).text === 'WAS-ALLOWED'`)) && fs.existsSync(made), await get('last'));
-  if (standIn) {
-    await call('engine.send', 'PLAY: see');
-    await until('last.done');
-    const view = await get(`(last.blocks.find((b) => b.type === 'tool').views || [])[0]`);
-    check('what Meccha sees is kept with the step', !!view && view.source === 'computer' && fs.existsSync(view.path), await get('last'));
-    // A key that was typed is nowhere but in the process.
-    await call('engine.send', '/key');
-    check('a command asks for a key', (await until('chat.asks.length === 1')) && (await get(`chat.asks[0].kind === 'input' && chat.asks[0].secret === true`)), await get('chat.asks'));
-    await answerIt({ text: 'very-secret-0815' });
-    check('and it stays out of the chat', (await until(`last.done && last.markdown.includes('16 characters')`)) && !(await get('JSON.stringify(m.state)')).includes('very-secret'), await get('last'));
-  }
+  // A program of the shell asks for a password and a name; what is typed is nowhere but in it.
+  await call('engine.send', 'PLAY: password');
+  await asking();
+  await answerIt({ choice: 'allow' }); // to start it
+  check('a program asks for a password', (await until('chat.asks.length === 1 && chat.asks[0].kind === "input"', 30000)) && (await get(` chat.asks[0].secret === true && chat.asks[0].prompt`)) === 'Password:', await get('chat.asks'));
+  await shot('05-password');
+  await answerIt({ text: 'very-secret-0815' });
+  check('and then for a name', await until(`chat.asks.length === 1 && chat.asks[0].prompt === 'Name:'`), await get('chat.asks'));
+  // On Windows the program cannot tell whether what is typed is shown.
+  check('which can be seen while it is typed', (await until(`document.querySelector('.ask-line')`, 3000)) && (await js(`(() => { const reveal = document.querySelector('.ask-foot .icon-btn'); if (reveal) reveal.click(); return document.querySelector('.ask-line').type === 'text'; })()`)), await get('chat.asks'));
+  await answerIt({ text: 'Robin' });
+  check('it goes on with both', await until(`last.done && m.replyText().includes('SIGNED-IN: Robin: 16 letters')`), await get('last'));
+  check('and the password is nowhere', !(await get('JSON.stringify(m.state)')).includes('very-secret') && !model.requests.some((r) => r.whole.includes('very-secret')) && !filesWith('very-secret').length, filesWith('very-secret'));
 
   // Commands.
   await call('engine.send', '/memory');
@@ -382,21 +427,29 @@ async function withScriptedModel(t) {
   await call('engine.send', '!echo SHELL-$((40 + 2))-OK');
   check('and one for the shell', await until(`last.role === 'command' && last.done && last.markdown.includes('SHELL-')`), await get('last'));
   const known = await call('engine.get', null, 'commands', { cwd: dir });
-  check('the commands are known', known.ok && known.data.some((c) => (c.name || c) === 'memory'), known);
+  check('the commands are known', known.ok && known.data.some((c) => /^\/memory\b/.test(c.name)), known);
 
   // The clearer prompt is shown first: changed, it is a draft again; sent, it is the message.
-  if (standIn) {
-    await call('createChat');
-    await call('engine.send', 'PLAY: polish this');
-    await until('chat.asks.length === 1');
-    await call('engine.answer', await get('chat.id'), await get('chat.asks[0].id'), { answers: [{ labels: ['Edit polished'] }] });
-    check('a polished prompt can be changed before it is sent', await until(`m.idle() && chat.messages.length === 0 && document.getElementById('input').value === 'PLAY: polished words'`), await get('chat'));
-    await js(`(() => { const i = document.getElementById('input'); i.value = ''; i.dispatchEvent(new Event('input')); return 1; })()`);
-    await call('engine.send', 'PLAY: polish this');
-    await until('chat.asks.length === 1');
-    await call('engine.answer', await get('chat.id'), await get('chat.asks[0].id'), { answers: [{ labels: ['Send as typed'] }] });
-    check('and what was typed can go as it is', await until(`last.done && !last.error && chat.messages[0].text === 'PLAY: polish this'`), await get('chat'));
-  }
+  await call('createChat');
+  await call('engine.send', '/polish preview');
+  await until('last.done');
+  await call('engine.send', 'PLAY: polish this');
+  await until('chat.asks.length === 1');
+  await shot('05-polish');
+  await answerIt({ answers: [{ labels: ['Edit polished'] }] });
+  check('a polished prompt can be changed before it is sent', await until(`m.idle() && !chat.messages.some((x) => x.role === 'user') && document.getElementById('input').value === 'PLAY: polished words'`), await get('chat'));
+  await js(`(() => { const i = document.getElementById('input'); i.value = ''; i.dispatchEvent(new Event('input')); return 1; })()`);
+  await call('engine.send', 'PLAY: hello');
+  await until(`last.role === 'assistant' && last.done`);
+  await call('engine.send', 'PLAY: polish this');
+  await until('chat.asks.length === 1');
+  await answerIt({ answers: [{ labels: ['Send as typed'] }] });
+  check('and what was typed can go as it is', await until(`last.done && !last.error && m.replyText().includes('POLISH-OK: PLAY: polish this')`), await get('chat'));
+  await call('engine.send', '/polish on');
+  await until('last.done');
+  await call('engine.send', 'PLAY: polish this');
+  await until(`last.role === 'assistant' && last.done`);
+  check('and what was sent beside it stands under it', await get(`chat.messages.at(-2).clearer === 'PLAY: polished words' && document.querySelector('.said-clearer').textContent.includes('PLAY: polished words') && !last.notes.length`), await get('chat.messages.slice(-2)'));
 
   // Writing while it works.
   await call('createChat');
@@ -424,16 +477,16 @@ async function withScriptedModel(t) {
   const { told } = require('./notify.js');
   check('a notification says that it is ready', win.isFocused() || told.some((n) => n.chatId === one && /ONE-/.test(n.body)), told);
 
-  if (standIn) {
-    // The program breaks down in the middle of a reply.
-    await call('createChat');
-    await call('engine.send', 'PLAY: crash');
-    check('a crash is said in the reply', (await until('last.done', 8000)) && (await get('last.failure.title')) === 'Meccha stopped unexpectedly' && (await get(`m.replyText().includes('CRASH-START')`)), await get('last'));
-    await call('engine.send', 'PLAY: hello');
-    check('and the next message goes on', await until(`last.done && !last.error && m.replyText().includes('HELLO-OK')`), await get('last'));
-    const resumed = model.requests.filter((r) => r.ask.includes('PLAY: hello')).pop();
-    check('with what was said before', resumed.all.includes('PLAY: crash'), resumed.all.slice(0, 800));
-  }
+  // The program breaks down in the middle of a reply.
+  await call('createChat');
+  await call('engine.send', 'PLAY: slow CRASH');
+  await until(`m.replyText().includes('CRASH-START')`);
+  chat.breakDown(await get('chat.id'));
+  check('a crash is said in the reply', (await until('last.done', 8000)) && (await get('last.failure.title')) === 'Meccha stopped unexpectedly' && (await get(`m.replyText().includes('CRASH-START')`)), await get('last'));
+  await call('engine.send', 'PLAY: hello');
+  check('and the next message goes on', await until(`last.done && !last.error && m.replyText().includes('HELLO-OK')`), await get('last'));
+  const resumed = model.requests.filter((r) => r.ask.includes('PLAY: hello')).pop();
+  check('with what was said before', resumed.all.includes('PLAY: slow CRASH'), resumed.all.slice(0, 800));
 
   // Stop: the command ends, the session keeps what was said.
   await call('setPermissionMode', 'bypassPermissions');

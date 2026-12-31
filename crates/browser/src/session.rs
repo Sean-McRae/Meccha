@@ -1051,7 +1051,15 @@ impl BrowserInstance {
             // Where the person works nothing comes over it, nor takes the
             // keyboard.
             opens = match place {
-                Some(place) => !self.registry.snapshot().iter().any(|t| t.is_page() && t.browser_context_id.as_deref() == Some(place)),
+                Some(place) => {
+                    let there = |t: &TargetInfo| (t.is_page() || t.kind == "resting") && t.browser_context_id.as_deref() == Some(place);
+                    if !self.registry.snapshot().iter().any(there) {
+                        let rests = json!({"url": super::beside::resting(), "browserContextId": place, "background": true, "newWindow": true});
+                        self.cdp.send("Target.createTarget", rests, None).await.map_err(|e| self.dead_or(e.into()))?;
+                        super::beside::behind(self.pid);
+                    }
+                    false
+                }
                 None => !beside.room(self).await && !self.registry.snapshot().iter().any(TargetInfo::is_page),
             };
             tab["background"] = json!(true);

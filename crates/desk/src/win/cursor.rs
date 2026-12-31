@@ -59,8 +59,15 @@ fn draw(rx: Receiver<Option<(i32, i32, u64)>>) {
         RegisterClassW(&class);
         let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
         let Ok(w) = CreateWindowExW(style, name, name, WS_POPUP, 0, 0, 1, 1, None, None, None, None) else { return };
-        let _ = SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE);
-        let (mut drawn, mut size) = (0.0f64, 0usize);
+        if !sprite::filmed() {
+            let _ = SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE);
+        }
+        // It at the scale of the screen it is on, and how much of the fox is
+        // shown.
+        let mut drawn: Option<(f64, sprite::Sprite)> = None;
+        let mut fox = 0.0;
+        // Since when it is still.
+        let mut rest = Instant::now();
         // Where it is, where it began, where it goes and since when.
         let mut at: Option<(f64, f64)> = None;
         let mut way: Option<((f64, f64), (f64, f64), Instant, u64)> = None;
@@ -75,7 +82,7 @@ fn draw(rx: Receiver<Option<(i32, i32, u64)>>) {
                     return;
                 }
                 Err(TryRecvError::Empty) => {
-                    MsgWaitForMultipleObjects(None, false, if way.is_some() { 12 } else { 200 }, QS_ALLINPUT);
+                    MsgWaitForMultipleObjects(None, false, if way.is_some() { 12 } else if at.is_some() && fox > 0.0 { 25 } else { 200 }, QS_ALLINPUT);
                 }
                 Ok(None) => {
                     (at, way) = (None, None);
@@ -83,15 +90,23 @@ fn draw(rx: Receiver<Option<(i32, i32, u64)>>) {
                 }
                 Ok(Some((x, y, over))) => {
                     let to = (x as f64, y as f64);
-                    let scale = scale_at(x, y);
-                    if scale != drawn {
-                        let (s, bits) = sprite::draw(scale);
-                        paint(w, s, &bits);
-                        (drawn, size) = (scale, s);
+                    let scale = scale_at(x, y) * sprite::larger();
+                    if drawn.as_ref().is_none_or(|d| d.0 != scale) {
+                        drawn = Some((scale, sprite::Sprite::new(scale)));
+                        fox = 0.0;
                     }
                     let began = if calm() { Instant::now().checked_sub(GLIDE).unwrap_or_else(Instant::now) } else { Instant::now() };
+                    if at != Some(to) {
+                        rest = began + GLIDE;
+                    }
                     way = Some((at.unwrap_or(to), to, began, over));
                 }
+            }
+            let Some((scale, sprite)) = &drawn else { continue };
+            let much = sprite::fox(rest.elapsed(), calm());
+            if at.is_some() && much != fox || way.is_some() && fox == 0.0 {
+                paint(w, sprite.size, &sprite.with(much));
+                fox = much;
             }
             if let Some((from, to, began, over)) = way {
                 let t = (began.elapsed().as_secs_f64() / GLIDE.as_secs_f64()).min(1.0);
@@ -99,11 +114,11 @@ fn draw(rx: Receiver<Option<(i32, i32, u64)>>) {
                 let k = 1.0 - (1.0 - t).powi(3);
                 let now = (from.0 + (to.0 - from.0) * k, from.1 + (to.1 - from.1) * k);
                 at = Some(now);
-                let tip = sprite::TIP * drawn;
+                let tip = sprite::TIP * scale;
                 // Right over the window worked in, under whatever covers it.
                 let above = GetWindow(hwnd(over), GW_HWNDPREV).ok().filter(|p| *p != w);
                 let order = if GetWindow(hwnd(over), GW_HWNDPREV).is_ok_and(|p| p == w) { SWP_NOZORDER } else { SET_WINDOW_POS_FLAGS(0) };
-                let _ = SetWindowPos(w, Some(above.unwrap_or(HWND_TOP)), (now.0 - tip).round() as i32, (now.1 - tip).round() as i32, size as i32, size as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW | order);
+                let _ = SetWindowPos(w, Some(above.unwrap_or(HWND_TOP)), (now.0 - tip).round() as i32, (now.1 - tip).round() as i32, sprite.size as i32, sprite.size as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW | order);
                 if t >= 1.0 {
                     way = None;
                 }

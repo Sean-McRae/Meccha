@@ -7,6 +7,7 @@
 pub mod clock;
 pub mod fs;
 pub mod ipc;
+pub mod keyboard;
 pub mod machine;
 pub mod path;
 pub mod proc;

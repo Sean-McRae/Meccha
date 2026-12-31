@@ -18,7 +18,7 @@ globalThis.window = {
   addEventListener() {},
   meccha: {
     initial: { platform: 'linux', prefs: {} },
-    ...Object.fromEntries(['liveOpen', 'liveSend', 'liveUnqueue', 'liveInterrupt', 'liveAnswer', 'liveCommand', 'liveSet', 'liveGet', 'liveStopTask', 'liveClose'].map((name) => [name, live(name)])),
+    ...Object.fromEntries(['liveOpen', 'liveAhead', 'liveSend', 'liveUnqueue', 'liveInterrupt', 'liveAnswer', 'liveCommand', 'liveSet', 'liveGet', 'liveStopTask', 'liveClose'].map((name) => [name, live(name)])),
     onLiveEvent: hear('event'),
     onLiveStderr: hear('stderr'),
     onLiveClosed: hear('closed'),
@@ -166,6 +166,8 @@ test('commands are entries of the chat, with what they print', async () => {
   assert.deepStrictEqual([entry.role, entry.line, chat.title], ['command', '/memory', '/memory']);
   assert.ok(engine.isRunning(chat.id));
   event(chat, { type: 'output', id: entry.id, markdown: '**a', done: false });
+  event(chat, { type: 'progress', id: entry.id, tail: ['one', 'two'] });
+  assert.deepStrictEqual(entry.tail, ['one', 'two']);
   event(chat, { type: 'output', id: entry.id, markdown: '**', data: { rows: 1 }, done: true, ok: true });
   assert.deepStrictEqual([entry.markdown, entry.data, entry.done, entry.ok], ['**a**', { rows: 1 }, true, true]);
   assert.ok(!engine.isRunning(chat.id));

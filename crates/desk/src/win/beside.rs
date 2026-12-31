@@ -91,6 +91,15 @@ fn aim(top: HWND, x: i32, y: i32) -> HWND {
     w
 }
 
+/// The window the person is in. The system at times names a control of it.
+pub(super) fn front() -> HWND {
+    unsafe {
+        let w = GetForegroundWindow();
+        let root = GetAncestor(w, GA_ROOT);
+        if root.is_invalid() { w } else { root }
+    }
+}
+
 /// The control that has the keyboard as far as the window's own program knows.
 fn focused(top: HWND) -> HWND {
     let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
@@ -125,8 +134,8 @@ impl Windows {
         let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
         let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
         let known = unsafe { GetLastInputInfo(&mut last) }.as_bool();
-        let front = unsafe { GetForegroundWindow() };
-        Person { window: front.0 as usize as u64, idle: known.then(|| unsafe { GetTickCount() }.wrapping_sub(last.dwTime) as u64), stop: down(0x1b) && down(0x11) && down(0x12) && down(0x10) }
+        let front = front();
+        Person { window: front.0 as usize as u64, idle: known.then(|| unsafe { GetTickCount() }.wrapping_sub(last.dwTime) as u64), pressed: None, stop: down(0x1b) && down(0x11) && down(0x12) && down(0x10) }
     }
 
     /// The control keys go to, and what it makes of them.
@@ -429,6 +438,36 @@ impl Windows {
         }
         tell_parent(w, CBN_SELCHANGE);
         true
+    }
+
+    /// Choose the entry of this name that a list knows of itself. What it shows
+    /// in a window of its own may be a mere picture of it (WPF).
+    pub(super) fn pick(&self, el: &IUIAutomationElement, text: &str) -> bool {
+        unsafe {
+            if el.CurrentControlType().ok() != Some(UIA_ComboBoxControlTypeId) {
+                return false;
+            }
+            let Ok(all) = self.uia.CreateTrueCondition().and_then(|any| el.FindAll(TreeScope_Descendants, &any)) else { return false };
+            (0..all.Length().unwrap_or(0)).filter_map(|i| all.GetElement(i).ok()).filter(|e| e.CurrentName().is_ok_and(|n| n.to_string().trim() == text.trim())).any(|e| e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).is_ok_and(|p| p.Select().is_ok()))
+        }
+    }
+
+    /// Put words in place of the marked ones, through the field's own value.
+    pub(super) fn write_over(&self, el: &IUIAutomationElement, words: &str) -> Option<windows::core::Result<()>> {
+        unsafe {
+            let p = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
+            let value = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?;
+            let marked = p.GetSelection().ok()?.GetElement(0).ok()?;
+            if marked.GetText(-1).ok()?.is_empty() {
+                return None;
+            }
+            // What stands before it and after it stays.
+            let (before, after) = (p.DocumentRange().ok()?, p.DocumentRange().ok()?);
+            before.MoveEndpointByRange(TextPatternRangeEndpoint_End, &marked, TextPatternRangeEndpoint_Start).ok()?;
+            after.MoveEndpointByRange(TextPatternRangeEndpoint_Start, &marked, TextPatternRangeEndpoint_End).ok()?;
+            let whole = format!("{}{words}{}", before.GetText(-1).ok()?, after.GetText(-1).ok()?);
+            Some(value.SetValue(&BSTR::from(whole.as_str())))
+        }
     }
 
     /// Scroll the nearest thing around a control that scrolls.

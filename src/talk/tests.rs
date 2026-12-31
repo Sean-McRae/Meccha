@@ -392,13 +392,13 @@ fn the_inbox_shows_cards_for_questions_decisions_and_held_actions() {
     let text = inbox::plain(&inbox::overview_lines(&o));
     assert!(text.starts_with("Inbox · 2 need you · 1 to review\n"), "{text}");
     assert!(text.find("  Needs you").unwrap() < text.find("  To review").unwrap() && text.find("  To review").unwrap() < text.find("D1 SQLite").unwrap(), "{text}");
-    assert!(text.contains("? t1 Q1 Database") && text.contains("default SQLite in"), "{text}");
+    assert!(text.contains("? t1 Q1 Database") && text.contains("likely SQLite in"), "{text}");
     assert!(text.contains("D1 SQLite (collective) · [Keep] [Overrule]"), "{text}");
     assert!(text.contains("! t") && text.contains("H1 git push origin main") && text.contains("[Approve] [Deny]"), "{text}");
     assert!(text.contains("Activity") && text.contains("can I touch Config?"), "{text}");
     // The decision card: votes, rejected options, door, blast radius.
     let card = inbox::plain(&inbox::thread_lines(&s, t2, YOU, &[]).unwrap());
-    for want in ["Q2 Which store?", "1. Postgres — server · hard to undo", "2. SQLite — file  (default)", "adviser 2 (m2): Postgres — scales", "Rejected:", "Postgres — chosen by 1 of 3", "two-way door", "blast radius module", "checkpoint abcdef1234", "[Keep SQLite] [Overrule → Postgres]", "/inbox press m"] {
+    for want in ["Q2 Which store?", "1. Postgres — server · hard to undo", "2. SQLite — file  (Meccha leans to this)", "adviser 2 (m2): Postgres — scales", "Rejected:", "Postgres — 1 of 3 advisers were for it", "two-way door", "blast radius module", "checkpoint abcdef1234", "[Keep SQLite] [Overrule → Postgres]", "/inbox press m"] {
         assert!(card.contains(want), "missing {want:?} in\n{card}");
     }
     // Held: approve and deny, only for you.
@@ -446,7 +446,7 @@ fn a_question_answered_anywhere_stops_needing_you_everywhere() {
     for live in [vec![], vec![q.clone()]] {
         let o = inbox::overview(&s, YOU, &live);
         let text = inbox::plain(&inbox::overview_lines(&o));
-        assert!(text.contains("answered: Postgres") && !text.contains("default SQLite in"), "{text}");
+        assert!(text.contains("answered: Postgres") && !text.contains("likely SQLite in"), "{text}");
         assert_eq!(o.needs_you(), 0, "{text}");
     }
 }

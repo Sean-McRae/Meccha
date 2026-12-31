@@ -7,6 +7,7 @@ import { emit, on } from '../bus.js';
 import { describeTool } from './describe.js';
 import { explainFailure } from './failures.js';
 import { messagesFromCli } from '../sessions.js';
+import { megabytes } from '../composer/words.js';
 
 export { ruleFor, rulesFor } from './rules.js';
 
@@ -59,10 +60,30 @@ const call = async (name, payload) => {
   }
 };
 
+let started = ''; // what was started ahead last
+
+/** The session of the chat on the screen, or of the new one that would be made. */
+export function sessionHere() {
+  const chat = currentChat();
+  const { mode, model, effort } = settingsOf(chat);
+  return { chat: chat ? chat.id : null, cwd: chat ? chat.workspace : state.activeWorkspace, sessionId: chat ? chat.sessionId : null, mode, model, effort };
+}
+
+/** The person writes: the program starts meanwhile, so that Enter finds it there. */
+export function startAhead() {
+  const chat = currentChat();
+  if (chat ? !['none', 'closed'].includes(chat.live.status) : !state.activeWorkspace) return;
+  const start = sessionHere();
+  if (started === JSON.stringify(start)) return;
+  started = JSON.stringify(start);
+  call('liveAhead', start);
+}
+
 /** Something is sent to a chat's session: from now on it has these settings. */
 export async function toSession(name, chat, payload) {
   const life = lifeOf(chat.id);
   life.chat = chat;
+  started = '';
   const start = startOf(chat);
   if (chat.live.status === 'none' || chat.live.status === 'closed') {
     life.sent = { mode: start.mode, model: start.model, effort: start.effort };
@@ -145,6 +166,7 @@ export async function command(text, { chatId } = {}) {
 }
 
 function endCommand(chat, entry, { ok, markdown = '', data = null }) {
+  delete entry.tail;
   entry.markdown += markdown;
   if (data !== null) entry.data = data;
   Object.assign(entry, { done: true, ok, endedAt: Date.now() });
@@ -186,6 +208,9 @@ export function stop(chatId = (currentChat() || {}).id) {
   }
   call('liveInterrupt', { chat: chatId });
 }
+
+/** Hear no more of what the computer plays. It goes on between replies, and ends with the one that runs. */
+export const stopListening = (chatId) => (isRunning(chatId) ? stop(chatId) : call('liveInterrupt', { chat: chatId }));
 
 export const stopTask = (chatId, taskId) => call('liveStopTask', { chat: chatId, id: taskId });
 
@@ -259,6 +284,22 @@ function beginTurn(chat, said, { id = said && said.id, why = null } = {}) {
   emit('busy', chat.id);
   emit('message', { chatId: chat.id, msg, added: true });
   return ctx;
+}
+
+/** The turn drawn for the message just sent is that of one that waited. */
+function giveWay(chat, ctx, id) {
+  const at = chat.messages.findIndex((m) => m.role === 'user' && m.id === ctx.id);
+  const said = takeWaiting(chat, id);
+  const now = Date.now();
+  const message = { role: 'user', id, text: said.text, attachments: said.attachments || [], at: now };
+  if (at >= 0) {
+    const [own] = chat.messages.splice(at, 1, message);
+    chat.queue = [...queued(chat.id), { id: own.id, text: own.text, attachments: own.attachments, when: 'now', sent: true }];
+  } else chat.messages.splice(chat.messages.indexOf(ctx.msg), 0, message);
+  Object.assign(ctx, { id, begun: true });
+  persist(chat.id);
+  emit('chat', currentChat());
+  emit('queue', chat.id);
 }
 
 function finish(chatId, { failed = false, stopped = false } = {}) {
@@ -379,6 +420,14 @@ const LIVE_LINES = {
     // Before anything was said there is nothing to go on with.
     chat.sessionId = lifeOf(chat.id).session || chat.sessionId;
     const now = turns.get(chat.id);
+    const entry = event.id && chat.messages.find((m) => m.role === 'command' && m.id === event.id && !m.done);
+    // What the command had to say is said: the rest is a reply, for hours perhaps.
+    if (entry) endCommand(chat, entry, { ok: true });
+    if (now && !now.begun && now.id !== event.id && queued(chat.id).some((q) => q.id === event.id)) {
+      // One that waited since a stop goes first, and the one just sent goes into its reply.
+      giveWay(chat, now, event.id);
+      return;
+    }
     if (now && !now.begun && (now.id === event.id || !now.msg.blocks.length)) {
       // The second: Meccha had just begun by itself, and takes the message into that.
       now.begun = true;
@@ -415,6 +464,9 @@ const LIVE_LINES = {
     const { type, tool_use_id: toolUseId = null, ...rest } = event;
     for (const name of Object.keys(rest)) if (rest[name] === null && name !== 'always' && name !== 'agent') delete rest[name];
     const ask = { agent: null, tool: '', input: {}, title: '', warnings: [], said: '', reason: '', always: null, text: '', questions: [], prompt: '', secret: false, ...rest, id: String(event.id), run: chat.run, toolUseId, at: Date.now(), answering: false };
+    // Helpers of one kind are told apart by what they do.
+    const helper = ask.agent_id && chat.live.agents.find((a) => a.id === ask.agent_id);
+    if (helper && helper.description) ask.agent = { type: ask.agent, description: helper.description };
     chat.asks = [...chat.asks.filter((a) => a.id !== ask.id), ask];
     if (currentChat() !== chat) chat.unread = true;
     emit('ask', chat.id);
@@ -431,7 +483,12 @@ const LIVE_LINES = {
   },
   output(chat, event) {
     const entry = chat.messages.find((m) => m.role === 'command' && m.id === event.id);
-    if (!entry || entry.done) return;
+    if (!entry) return;
+    if (entry.done) {
+      // It began a turn, which had its own end.
+      if (event.done && event.ok === false && entry.ok) endCommand(chat, entry, { ok: false, markdown: event.markdown || '' });
+      return;
+    }
     if (event.done) endCommand(chat, entry, { ok: event.ok !== false, markdown: event.markdown || '', data: event.data ?? null });
     else {
       entry.markdown += event.markdown || '';
@@ -441,12 +498,26 @@ const LIVE_LINES = {
     }
   },
   progress(chat, event) {
+    if (event.id) {
+      const entry = chat.messages.find((m) => m.role === 'command' && m.id === event.id && !m.done);
+      if (!entry) return;
+      entry.tail = Array.isArray(event.tail) ? event.tail : [];
+      return void emit('message', { chatId: chat.id, msg: entry });
+    }
     const tool = toolOf(chat, event.tool_use_id);
     if (tool && tool.status === 'running') tool.tail = Array.isArray(event.tail) ? event.tail : [];
+    emit('progress', chat.id);
+  },
+  /** The speech model that `/voice` fetches. What is spoken goes to the message box, not here. */
+  dictation(chat, { event }) {
+    const entry = chat.messages.findLast((m) => m.role === 'command' && !m.done && /^\/voice\b/.test(m.line));
+    if (!entry || !event || event.type !== 'progress' || !event.total) return;
+    entry.tail = [`Downloading the speech model: ${Math.floor(event.done / 1e6)} of ${megabytes(event.total)}`];
+    emit('message', { chatId: chat.id, msg: entry });
   },
   agent(chat, event) {
     const before = chat.live.agents.find((a) => a.id === event.id);
-    const agent = agentOf({ ...event, running: event.kind !== 'end' }, before);
+    const agent = agentOf(ofSession(chat, { ...event, running: event.kind !== 'end' }), before);
     chat.live.agents = before ? chat.live.agents.map((a) => (a === before ? agent : a)) : [...chat.live.agents, agent];
     emit('live', chat.id);
   },
@@ -488,6 +559,9 @@ const toolOf = (chat, id) => {
   return null;
 };
 
+/** The helpers of the chat itself name its session as what they belong to. */
+const ofSession = (chat, agent) => (agent.parent_id && agent.parent_id === lifeOf(chat.id).session ? { ...agent, parent_id: null } : agent);
+
 /** A helper as the window keeps it. Lines about it may leave out what was said before. */
 function agentOf(from, before = {}) {
   const pick = (...names) => names.map((n) => from[n]).find((v) => v !== undefined && v !== null);
@@ -528,11 +602,12 @@ function takeState(chat, event) {
   for (const name of ['mode', 'modes', 'model', 'effort', 'context', 'todos', 'mission', 'trust']) if (has(name)) live[name] = event[name] ?? noLive()[name];
   const needs = has('needs') ? Number(event.needs) || 0 : live.needs;
   const waits = needs !== live.needs;
+  if (has('listening')) live.listening = (Array.isArray(event.listening) ? event.listening : []).filter((name) => typeof name === 'string' && name);
   live.needs = needs;
   if (Array.isArray(event.tasks)) live.tasks = event.tasks.map((t) => ({ ...t, tail: Array.isArray(t.tail) ? t.tail : String(t.tail || '').split('\n').filter(Boolean) }));
   if (Array.isArray(event.agents)) {
     const listed = new Set(event.agents.map((a) => a.id));
-    live.agents = [...live.agents.filter((a) => !listed.has(a.id)), ...event.agents.map((a) => agentOf(a, live.agents.find((b) => b.id === a.id)))];
+    live.agents = [...live.agents.filter((a) => !listed.has(a.id)), ...event.agents.map((a) => agentOf(ofSession(chat, a), live.agents.find((b) => b.id === a.id)))];
   }
   if (Object.keys(own).length) {
     Object.assign(life.sent, own);
@@ -584,6 +659,7 @@ function handle(chat, event) {
     ctx = beginTurn(chat, null);
   }
   const { msg } = ctx;
+  if (event.type === 'assistant' && event.message && event.message.model) msg.model = event.message.model;
   if (event.type === 'system') handleSystem(ctx, chat, msg, event);
   else if (event.type === 'stream_event') {
     const delta = event.event && event.event.delta;
@@ -638,16 +714,36 @@ function takeBack(chat, ctx) {
   if (said && !ctx.drafted) emit('draft', { chatId: chat.id, text: said.text });
 }
 
+/** What a result says beyond what was written: the report of a mission stands only there. */
+function addRest(msg, result) {
+  const written = msg.blocks.findLast((b) => b.type === 'text');
+  const said = written ? written.text.trim() : '';
+  if (written && !result.startsWith(said)) return;
+  const rest = result.slice(said.length).trim();
+  if (rest) msg.blocks.push({ type: 'text', text: rest });
+}
+
+/** What this reply took: the totals of a session count every reply before it too. */
+function spent(event) {
+  const models = Object.values(event.modelUsage || {});
+  if (!models.length) return { usage: event.usage, costUsd: event.total_cost_usd };
+  const sum = (name) => models.reduce((all, m) => all + (Number(m[name]) || 0), 0);
+  return {
+    usage: { input_tokens: sum('inputTokens'), output_tokens: sum('outputTokens'), cache_read_input_tokens: sum('cacheReadInputTokens'), cache_creation_input_tokens: sum('cacheCreationInputTokens') },
+    costUsd: sum('costUSD'),
+  };
+}
+
 function takeResult(msg, event) {
-  msg.error = !!event.is_error;
+  // One that was stopped has not failed, whatever stopped it.
+  msg.error = !!event.is_error && !['interrupted', 'not_sent'].includes(event.subtype);
   if (msg.error) msg.failure = explainFailure(event.result || (event.subtype === 'error_max_turns' ? 'max turns' : ''));
-  else if (event.result && !msg.blocks.some((b) => b.type === 'text')) msg.blocks.push({ type: 'text', text: String(event.result) });
+  else addRest(msg, String(event.result || ''));
   msg.meta = {
     durationMs: event.duration_ms,
     turns: event.num_turns,
-    usage: event.usage,
+    ...spent(event),
     subtype: event.subtype,
-    costUsd: event.total_cost_usd,
   };
   msg.denials = (Array.isArray(event.permission_denials) ? event.permission_denials : []).map((d) => ({
     tool: d.tool_name,
@@ -778,11 +874,24 @@ function note({ chat: chatId, line: raw }) {
 /** Something worth a line, under the reply that runs or the last one. */
 function addNote(chat, text) {
   const line = String(text || '').trim();
+  if (/^Steer [▸·] /.test(line)) return; // it stands in the reply, where it was taken in
+  const [, clearer] = /^Polished [▸·] ([\s\S]+)$/.exec(line) || [];
+  if (clearer) return reworded(chat, clearer);
   const msg = chat.messages.findLast((m) => m.role === 'assistant');
   if (!msg || !line || msg.notes.includes(line)) return;
   msg.notes.push(line);
   if (msg.notes.length > 6) msg.notes.splice(0, msg.notes.length - 6);
   emit('message', { chatId: chat.id, msg });
+}
+
+/** What was sent beside the person's own words stands under them. */
+function reworded(chat, text) {
+  const ctx = turns.get(chat.id);
+  const said = ctx && ((ctx.msg.blocks || []).findLast((b) => b.type === 'user') || chat.messages.find((m) => m.role === 'user' && m.id === ctx.id));
+  if (!said) return;
+  said.clearer = text;
+  persist(chat.id);
+  emit('message', { chatId: chat.id, msg: said.role ? said : ctx.msg });
 }
 
 export function installEngine() {

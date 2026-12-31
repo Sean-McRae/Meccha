@@ -8,6 +8,11 @@ All notable changes to Meccha, newest first.
 - **On a server of your own the answer comes first.** A model on one graphics card does one thing at a time, and Meccha's own questions beside your message stood before the answer. Now your message goes out first and alone: the model decides itself whether something has to be looked up, and what Meccha still has to ask waits until nothing of yours needs the model.
 - **Your server reads ahead while you type.** What every request begins with is the same in every session and folder now, so it is read once.
 
+### Agent
+- **Nothing is decided by itself any more.** A mission's question nobody answered in time is decided by the agent, which hears its advisers, says what it chose and how to undo it. What only you may decide keeps waiting while the rest goes on.
+- **What helpers propose to remember is no longer merged into project memory by itself.** The agent sees each proposal with its evidence and keeps the ones it names, or you do with `/memory accept`. The others wait.
+- **A command after `!` can ask you in the app** for a line or a password, and shows what it prints while it runs. A password stays between you and the program.
+
 ### Browser
 - **It works behind your windows.** A visible browser opens in the background, takes neither your keyboard nor your pointer, keeps what it copies out of your clipboard, shows no notifications of sites, and runs at full speed there. It comes to the front when you ask to see it. While you are in one of its tabs, Meccha leaves that tab alone and looks at it again before it goes on there.
 - **What a page asks is no longer answered by itself.** Questions such as "Delete all?" or "Leave this page?" wait for the agent, and saying OK to one that deletes, buys or sends is asked about like pressing such a button.

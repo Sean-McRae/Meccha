@@ -25,7 +25,7 @@ const timing = {
   answer: 15000, // `get`
 };
 
-// chat id -> { chat, run, proc, full, quiet, opts, turn, asks, commands, gets, state, queue, connection, closing, stale, last, gone }
+// chat id -> { chat, run, proc, full, quiet, unheard, dictation, opts, turn, asks, commands, gets, state, queue, connection, closing, stale, last, gone }
 const sessions = new Map();
 const opening = new Map(); // chat id -> promise
 let runs = 0;
@@ -98,13 +98,45 @@ async function open(opts) {
   const now = sessions.get(chat);
   // Changed by hand, or by another program: nobody told this window.
   if (now && now.connection !== provider.connection()) now.stale = true;
-  if (now && !now.closing && !(now.stale && !working(now) && !now.asks.size)) return { session: now };
+  if (now && !now.closing && !(now.stale && !needed(now))) return { session: now };
   const starting = (async () => {
     if (now) await close(now, 'idle');
-    return begin(chat, opts);
+    return (await takeOver(chat, opts)) || begin(chat, opts);
   })().finally(() => opening.delete(chat));
   opening.set(chat, starting);
   return starting;
+}
+
+// While the person writes, the program starts already: out of sight, under this
+// name, for the one chat they write in. It does nothing until it is sent to.
+const AHEAD = 'the next one';
+const sameStart = (a, b) => ['cwd', 'sessionId', 'mode', 'model', 'effort'].every((name) => (a[name] || null) === (b[name] || null));
+
+async function ahead(opts) {
+  if (running(opts.chat) || opening.has(opts.chat)) return { ok: true };
+  if (opening.has(AHEAD)) await opening.get(AHEAD);
+  const now = sessions.get(AHEAD);
+  if (now && !now.closing && !now.stale && now.connection === provider.connection() && sameStart(now.opts, opts)) return { ok: true };
+  if (now && now.dictation && !now.closing) return { ok: true }; // the person is speaking to it
+  if (now) await close(now, 'idle');
+  // One process per message has nothing to start before there is one.
+  if (opening.has(AHEAD) || !(await program()).full) return { ok: true };
+  const starting = begin(AHEAD, opts, { quiet: true }).finally(() => opening.delete(AHEAD));
+  opening.set(AHEAD, starting);
+  await starting;
+  return { ok: true };
+}
+
+/** The session that was started ahead, when it is the one that is wanted now. */
+async function takeOver(chat, opts) {
+  if (opening.has(AHEAD)) await opening.get(AHEAD);
+  const s = sessions.get(AHEAD);
+  if (!s || s.closing || s.stale || s.connection !== provider.connection() || !sameStart(s.opts, opts)) return null;
+  sessions.delete(AHEAD);
+  sessions.set(chat, s);
+  Object.assign(s, { chat, quiet: false, out: batch(chat, s.run, false) });
+  for (const event of s.unheard) s.out.add(event);
+  return { session: s };
 }
 
 async function begin(chat, { cwd, sessionId, mode, model, effort }, { quiet = false } = {}) {
@@ -123,7 +155,7 @@ async function begin(chat, { cwd, sessionId, mode, model, effort }, { quiet = fa
   const s = {
     chat, run: runs, proc: null, file, args, full, quiet, opts: { cwd, sessionId, mode, model, effort },
     turn: false, asks: new Map(), commands: new Set(), gets: new Map(), state: {}, queue: [],
-    connection: provider.connection(), closing: null, stale: false, last: Date.now(), stopTimer: null, killing: null, later: [], out: batch(chat, runs, quiet),
+    connection: provider.connection(), closing: null, stale: false, last: Date.now(), stopTimer: null, killing: null, later: [], unheard: [], out: batch(chat, runs, quiet),
   };
   s.gone = new Promise((resolve) => { s.over = resolve; });
   if (full) {
@@ -149,10 +181,12 @@ const start = (file, args, cwd, env) => spawn(file, args, { cwd, env, stdio: ['p
 function batch(chat, run, quiet) {
   let pending = [];
   let timer = null;
+  let last = 0; // when something was sent
   const flush = () => {
     clearTimeout(timer);
     timer = null;
     if (!pending.length) return;
+    last = performance.now();
     const events = joinDeltas(pending);
     pending = [];
     if (!quiet) send('live:event', { chat, run, events });
@@ -161,7 +195,8 @@ function batch(chat, run, quiet) {
     flush,
     add(event) {
       pending.push(event);
-      if (event.type !== 'stream_event' && event.type !== 'progress') flush();
+      // The first word goes at once; what follows it closely goes together.
+      if ((event.type !== 'stream_event' && event.type !== 'progress') || performance.now() - last > timing.frame) flush();
       else if (!timer) timer = setTimeout(flush, timing.frame);
     },
     stderr(line) {
@@ -211,6 +246,13 @@ function heard(s, event) {
     if (answer) answer(event);
     return;
   }
+  if (event.type === 'dictation' && event.id !== null) {
+    if (s.dictation && event.id === s.dictation.id) s.dictation.tell(event.event || {});
+    if (s.stale && !needed(s)) close(s, 'idle');
+    return;
+  }
+  // Said before anybody listened: told when a chat takes it over.
+  if (s.quiet) s.unheard = [...s.unheard.filter((e) => e.type !== event.type || e.type !== 'state'), event];
   if (event.type === 'turn') s.turn = true;
   else if (event.type === 'result') {
     s.turn = false;
@@ -223,7 +265,7 @@ function heard(s, event) {
   else if (event.type === 'queue') s.queue = Array.isArray(event.ids) ? event.ids : [];
   else if (event.type === 'output' && event.done) s.commands.delete(event.id);
   s.out.add(event);
-  if (s.stale && !working(s) && !s.asks.size) close(s, 'idle');
+  if (s.stale && !needed(s)) close(s, 'idle');
 }
 
 function ended(s, { code = null, signal = null, error = null } = {}) {
@@ -233,6 +275,7 @@ function ended(s, { code = null, signal = null, error = null } = {}) {
   if (sessions.get(s.chat) === s) sessions.delete(s.chat);
   for (const answer of s.gets.values()) answer(null);
   s.gets.clear();
+  if (s.dictation) s.dictation.over(1);
   // By itself, with nothing to do: it was told to leave (/exit).
   const why = s.closing || (code === 0 && !working(s) ? 'idle' : 'crash');
   if (!s.quiet) send('live:closed', { chat: s.chat, run: s.run, why, code, signal, error });
@@ -313,9 +356,12 @@ function working(s) {
   return s.turn || s.commands.size > 0 || (s.queue.length > 0 && !s.held) || runs(s.state.tasks) || runs(s.state.agents);
 }
 
+/** It has something to do, listens to a program, or has something open with the person: a question, or their voice. */
+const needed = (s) => working(s) || s.asks.size > 0 || !!s.dictation || (Array.isArray(s.state.listening) && s.state.listening.length > 0);
+
 /** Long idle ones go. A mission goes on by itself, and a question waits for the person. */
 function closeIdle(now = Date.now()) {
-  for (const s of sessions.values()) if (!working(s) && !s.asks.size && !s.state.mission && now - s.last > timing.idle) close(s, 'idle');
+  for (const s of sessions.values()) if (!needed(s) && !s.state.mission && now - s.last > timing.idle) close(s, 'idle');
 }
 setInterval(closeIdle, 60000).unref();
 
@@ -325,7 +371,7 @@ function refresh(cwd = null, except = null) {
     if (s.chat === except) continue;
     if (cwd && path.resolve(s.opts.cwd) !== path.resolve(cwd)) continue;
     s.stale = true;
-    if (!working(s) && !s.asks.size) close(s, 'idle');
+    if (!needed(s)) close(s, 'idle');
   }
 }
 
@@ -448,6 +494,46 @@ async function runCommand(opts) {
   return outcome(opened);
 }
 
+/**
+ * Speaking: the session of the chat listens, or the one that is started ahead
+ * for it. `tell` gets each event, `over` is called once when nothing more can
+ * come. Answers { say(word) }, or null when there is no session to be had.
+ */
+async function dictate(opts, id, { tell, over }) {
+  let s = running(opts.chat);
+  if (!s && cli.isDir(opts.cwd) && provider.isConfigured() && (standIn || cli.binaryFound().found)) {
+    await ahead(opts);
+    s = sessions.get(AHEAD);
+    if (s && !sameStart(s.opts, opts)) s = null;
+  }
+  if (!s || s.closing || !s.full) return null;
+  const end = (code = 0) => {
+    if (!s.dictation || s.dictation.id !== id) return;
+    s.dictation = null;
+    over(code);
+  };
+  let heardOf = false;
+  s.dictation = {
+    id,
+    tell(event) {
+      heardOf = true;
+      tell(event);
+      if (/^(final|cancelled|needs_model|error)$/.test(event.type)) end();
+    },
+    over: end,
+  };
+  write(s, { type: 'dictate', id, do: 'start' });
+  return {
+    say(word) {
+      if (s.dictation && s.dictation.id === id) write(s, { type: 'dictate', id, do: word });
+      if (heardOf) return;
+      // A program that does not know the word never answers it.
+      tell({ type: 'cancelled', text: '' });
+      end();
+    },
+  };
+}
+
 function interrupt({ chat }) {
   const s = running(chat);
   if (!s) return NOT_RUNNING;
@@ -503,16 +589,13 @@ function set({ chat, mode, model, effort }) {
   const line = { type: 'set' };
   if (cli.MODES.has(mode)) line.mode = mode;
   if (typeof model === 'string' && model.trim()) line.model = model.trim();
-  if (model === null) line.model = provider.resolve().model || 'default';
-  if (cli.EFFORTS.has(effort)) line.effort = effort;
-  // The default is what it starts with: anew, once it has nothing to do.
-  if (effort === null && s.full && s.opts.effort) s.stale = true;
+  if (model === null) line.model = null;
+  if (effort === null || cli.EFFORTS.has(effort)) line.effort = effort;
   // For the next start too.
   if (line.mode) s.opts.mode = line.mode;
   if (model === null || line.model) s.opts.model = model;
   if (effort === null || line.effort) s.opts.effort = effort;
   if (Object.keys(line).length > 1 && s.full) write(s, line);
-  if (s.stale && !working(s) && !s.asks.size) close(s, 'idle');
   return { ok: true };
 }
 
@@ -545,6 +628,8 @@ async function get({ chat, cwd, what, agent }) {
   if (!['commands', 'state', 'models', 'agent'].includes(what)) return { ok: false, error: 'Meccha does not know this.' };
   let s = running(chat);
   let own = false;
+  const next = sessions.get(AHEAD);
+  if (!s && what === 'commands' && next && !next.closing && next.opts.cwd === cwd) s = next;
   if (!s && what === 'commands') {
     const before = lists.get(cwd);
     if (before && Date.now() - before.at < 60000) return before.answer;
@@ -602,6 +687,7 @@ function installChat() {
   app.on('browser-window-focus', () => presence(true));
   app.on('browser-window-blur', () => presence(false));
   handle('live:open', async (opts) => outcome(await open(opts)));
+  handle('live:ahead', ahead);
   handle('live:send', sendMessage);
   handle('live:command', runCommand);
   handle('live:interrupt', interrupt);
@@ -624,6 +710,7 @@ function installChat() {
 
 module.exports = {
   installChat,
+  dictate,
   stopAll,
   settled,
   refresh,
@@ -631,6 +718,8 @@ module.exports = {
   /** How many chats have something to do. */
   working: () => [...sessions.values()].filter((s) => !s.closing && !s.quiet && working(s)).length,
   running: () => sessions.size,
+  /** For the playtest: the process of a chat is gone from one moment to the next. */
+  breakDown: (chat) => { killTree(sessions.get(chat).proc); },
   /** Nothing is started any more: the app ends. */
   end: () => { ending = true; },
   useStandIn: (program) => { standIn = program; },

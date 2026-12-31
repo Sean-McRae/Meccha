@@ -14,7 +14,7 @@ import { draftKey, homeKey, moveDraft, readDraft, writeDraft } from './composer/
 import { createFiles, installDrop } from './composer/files.js';
 import { createMention } from './composer/mention.js';
 import { createAsks } from './composer/ask-view.js';
-import { createControlLine } from './composer/control-line.js';
+import { createControlLine, createListenLine } from './composer/control-line.js';
 import { controlOf } from './activity.js';
 import { countUse, knownCommands, loadCommands } from './composer/commands.js';
 import { installHelp } from './composer/help.js';
@@ -299,6 +299,7 @@ export function installComposer() {
   const card = createVoiceCard((what) => (what === 'microphone' ? mic.open() : focusComposer()));
   const asks = createAsks({ input, type: (text) => replaceText(input.selectionStart, input.selectionEnd, text) });
   const control = createControlLine();
+  const listen = createListenLine();
   const queue = createQueue({ edit: (text, attachments) => fillComposer(text, attachments.length || files.list().length ? attachments : null) });
   const buttons = sendButtons();
   const attach = h('button.icon-btn', { type: 'button', dataset: { tip: 'Attach files or pictures', tipSide: 'top' }, onclick: () => runAction('composer.attach') }, icon('paperclip'));
@@ -306,12 +307,12 @@ export function installComposer() {
   // What the first sign makes of the line: a command, the shell, a lesson.
   const lineMark = h('span.line-mark');
   const lineText = h('span.line-text.truncate');
-  const lineUsage = h('span.line-usage.mono');
+  const lineUsage = h('span.line-usage');
   const here = h('button.btn.quiet.sm.hidden', { type: 'button', onclick: () => { runHere = true; submit(); } }, 'Run it here');
   const line = h('div.composer-line.hidden', lineMark, lineUsage, lineText, h('span.grow'), here, h('button.btn.quiet.sm', { type: 'button', onclick: () => { asWritten = true; redraw(); focusComposer(); } }, 'Send as a message'));
   const box = h('div.composer-box', line, editor.el, files.el, input, tools, listening.el);
   const hint = h('div.composer-hint', { role: 'status' });
-  $('composer').append(h('div.composer-above', card.el, control.el, asks.el, queue.el), box, hint);
+  $('composer').append(h('div.composer-above', card.el, control.el, listen.el, asks.el, queue.el), box, hint);
 
   installHelp((text) => fillComposer(text));
 
@@ -368,6 +369,7 @@ export function installComposer() {
       marking = false;
     }
     writeDraft(key, { text: input.value });
+    if (input.value.trim()) engine.startAhead();
     if (voice.tone === 'info') voice.tone = ''; // the hint has done its work
     redraw();
     if (!voice.active) mention.update();
@@ -404,7 +406,7 @@ export function installComposer() {
   document.addEventListener(
     'keydown',
     (ev) => {
-      if (ev.key !== 'Escape' || ev.isComposing || !(voice.active || voice.busy)) return;
+      if (ev.key !== 'Escape' || ev.isComposing || !voice.active) return;
       if (menuIsOpen() || mention.isOpen() || document.querySelector('dialog[open]')) return;
       ev.preventDefault();
       ev.stopPropagation();
@@ -422,8 +424,8 @@ export function installComposer() {
       return;
     }
     const free = document.activeElement === document.body;
-    if (voice.active || voice.busy) {
-      if (!voice.active || ev.key !== 'Enter' || ev.shiftKey || document.activeElement.tagName === 'BUTTON') return;
+    if (voice.active) {
+      if (ev.key !== 'Enter' || ev.shiftKey || document.activeElement.tagName === 'BUTTON') return;
       if (!free && !$('composer').contains(document.activeElement)) return;
       stopVoice();
       ev.preventDefault();
@@ -480,7 +482,7 @@ export function installComposer() {
 
   // ── Voice ──
   setVoiceBox({
-    read: () => ({ key, value: input.value, start: input.selectionStart, end: input.selectionEnd }),
+    read: () => ({ key, value: input.value, start: input.selectionStart, end: input.selectionEnd, session: engine.sessionHere() }),
     write(where, value, start, end) {
       writeDraft(where, { text: value });
       if (where !== key) return;
@@ -490,6 +492,8 @@ export function installComposer() {
       redraw();
     },
     focus: (where) => where === key && focusComposer(),
+    // Only what the person sees goes out, and never a command.
+    send: (where) => where === key && lineNow().kind === 'message' && submit(),
     discarded: ({ key: where, value, end }) =>
       toast('Your spoken words were removed', {
         action: {

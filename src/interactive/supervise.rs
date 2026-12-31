@@ -362,7 +362,7 @@ pub(crate) fn digest_lines(all: bool, width: usize, color: bool) -> Option<(Stri
 
 fn say_digest(all: bool) {
     let Some(Digest { title, view, detail }) = digest(all) else {
-        return page::note(&crate::cli_out::as_typed("No digest yet · the daemon's missions appear here (meccha daemon start)"));
+        return page::note("No digest yet · missions that run in the background appear here.");
     };
     page::heading(&title, &view.summary);
     for (title, rows) in [("Needs you", &view.needs), ("Ready for review", &view.review), ("At risk", &view.at_risk)] {

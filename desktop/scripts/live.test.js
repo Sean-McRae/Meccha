@@ -40,6 +40,7 @@ const live = require('../main/chat.js');
 const { startModelServer } = require('../main/playtest-server.js');
 const fake = { file: process.execPath, args: [path.join(__dirname, 'fake-live.js')] };
 live.installChat();
+require('../main/voice.js').installVoice();
 
 let model;
 let script = () => null;
@@ -102,7 +103,7 @@ test('only the process that asked is answered, once, with what it offered', asyn
   assert.ok((await ask('live:answer', good)).ok);
   assert.match((await ask('live:answer', good)).error, /no longer open/);
   const { result } = await until(() => events('asks', 'result')[0]);
-  assert.strictEqual(result, 'Then: yes-it-ran');
+  assert.strictEqual(result, 'Then: yes-it-ran\n\nExit code: 0');
 });
 
 test('questions: every one answered, from the options or in own words', async () => {
@@ -116,7 +117,7 @@ test('questions: every one answered, from the options or in own words', async ()
   assert.match((await reply([{ labels: ['Red', 'Blue'] }, { labels: ['Mon'] }])).error, /one/);
   assert.ok((await reply([{ labels: [], other: 'The old one' }, { labels: ['Mon', 'Tue'] }])).ok);
   const { result } = await until(() => events('questions', 'result')[0]);
-  assert.strictEqual(result, 'Which boat?: The old one\nWhen?: Mon, Tue');
+  assert.strictEqual(result, 'User answers:\nBoat — Which boat?\nAnswer: The old one\nDay — When?\nAnswer: Mon, Tue');
 });
 
 test('a question may be closed without an answer', async () => {
@@ -197,15 +198,14 @@ test('commands answer, run in the shell, and ask for a key', async () => {
   assert.ok((await type('k-0815')).ok);
   await until(() => events('commands', 'output').filter((e) => e.done).length === 3);
   const of = (id) => events('commands', 'output').filter((e) => e.id === id);
-  assert.match(of('c1').map((e) => e.markdown).join(''), /\*\*Memory/);
-  assert.ok(of('c1').some((e) => e.data));
-  assert.match(of('c2').map((e) => e.markdown).join(''), /^```[^]*from the shell[^]*```$/);
+  assert.match(of('c1').map((e) => e.markdown).join(''), /^Nothing remembered yet/);
+  assert.match(of('c2').map((e) => e.markdown).join(''), /^```[^]*from the shell[^]*```\n\n$/);
   assert.match(of('c3')[0].markdown, /6 characters/);
   assert.ok(!JSON.stringify(sent).includes('k-0815'), 'the key went to the process only');
   const list = await ask('live:get', { chat: 'commands', what: 'commands' });
-  assert.ok(list.ok && list.data.some((c) => c.name === 'memory'));
+  assert.ok(list.ok && list.data.some((c) => c.name.startsWith('/memory ')));
   await ask('live:open', { chat: 'gets', cwd: dir });
-  assert.match((await ask('live:get', { chat: 'gets', what: 'agent', agent: 'nobody' })).error, /no agent/);
+  assert.match((await ask('live:get', { chat: 'gets', what: 'agent', agent: 'nobody' })).error, /no helper/);
   assert.ok(!(await ask('live:get', { chat: 'commands', what: 'secrets' })).ok);
 });
 
@@ -224,11 +224,9 @@ test('mode, model and effort change in a running session', async () => {
   await ask('live:set', { chat: 'set', mode: 'root', model: null });
   const back = await until(() => events('set', 'state').filter((e) => e.model === 'play-large' && e.effort === 'high').pop());
   assert.strictEqual(back.mode, 'plan');
-  // The default effort again: a session cannot be told, so it starts anew.
   await ask('live:set', { chat: 'set', effort: null });
-  assert.strictEqual((await until(() => closed('set')[0])).why, 'idle');
-  await ask('live:open', { chat: 'set', cwd: dir, mode: 'plan', effort: null });
   await until(() => events('set', 'state').pop().effort === null);
+  assert.strictEqual(closed('set').length, 0, 'it need not start anew for that');
 });
 
 test('an idle session is closed and resumed; one that has something to do is not', async () => {
@@ -259,10 +257,10 @@ test('after the folder is trusted a session starts anew, when it has nothing to 
 });
 
 test('a window is brought forward by the session that works in it', async () => {
-  assert.strictEqual((await ask('live:showWindow', { chat: 'nobody', window: 'w7' })).ok, false);
+  assert.strictEqual((await ask('live:showWindow', { chat: 'nobody', window: 7 })).ok, false);
   await ask('live:open', { chat: 'windows', cwd: dir });
-  assert.deepStrictEqual(await ask('live:showWindow', { chat: 'windows', window: 'w7' }), { ok: true });
-  assert.match((await ask('live:showWindow', { chat: 'windows', window: 'w8' })).error, /no longer there/);
+  assert.deepStrictEqual(await ask('live:showWindow', { chat: 'windows', window: 7 }), { ok: true });
+  assert.match((await ask('live:showWindow', { chat: 'windows', window: 8 })).error, /not worked in this window/);
   assert.ok((await ask('live:showWindow', { chat: 'windows', window: '' })).error);
   await ask('live:close', { chat: 'windows' });
 });
@@ -277,6 +275,80 @@ test('changed settings begin the chats anew, but not the session that changed th
   await ask('live:close', { chat: 'settings-1' });
   await until(() => closed('settings-1').length);
   assert.strictEqual(fs.readdirSync(path.join(config, 'projects'), { recursive: true }).length, folder, 'asking leaves no chat behind');
+});
+
+test('while the person writes the program starts, unseen, and the message finds it there', async () => {
+  script = () => [{ text: 'ok' }];
+  const now = live.running();
+  await ask('live:ahead', { cwd: dir, mode: 'acceptEdits' });
+  await ask('live:ahead', { cwd: dir, mode: 'acceptEdits' });
+  assert.strictEqual(live.running(), now + 1, 'one, however long they write');
+  await ask('live:ahead', { cwd: dir, mode: 'plan' });
+  assert.strictEqual(live.running(), now + 1, 'and another one instead when it is to be another');
+  await wait(600);
+  assert.strictEqual(live.working(), 0);
+  const folder = () => fs.readdirSync(path.join(config, 'projects'), { recursive: true }).length;
+  const files = folder();
+  const { run } = await say('ahead', 'one', { mode: 'plan' });
+  await until(() => events('ahead', 'result').length === 1);
+  assert.strictEqual(live.running(), now + 1, 'no second one was started');
+  assert.strictEqual(events('ahead', 'ready').length, 1);
+  assert.ok(events('ahead', 'state').every((e) => e.mode === 'plan'));
+  assert.ok(folder() > files, 'it is saved from the first message on');
+  assert.strictEqual((await say('ahead', 'two', { mode: 'plan' })).run, run);
+  await until(() => events('ahead', 'result').length === 2);
+  // Written, and thought better of: another chat does not get it.
+  await ask('live:ahead', { cwd: dir, mode: 'plan' });
+  assert.notStrictEqual((await say('other', 'x', { mode: 'default' })).run, run);
+  await until(() => events('other', 'result').length === 1);
+  assert.strictEqual(events('other', 'state').at(-1).mode, 'default');
+});
+
+test('speaking is heard by the session of the chat, or by the one that starts for it', async () => {
+  script = () => [{ text: 'ok' }];
+  const told = (id, type) => sent.filter(([channel, p]) => channel === 'voice:event' && p.id === id && p.event.type === type).map(([, p]) => p.event);
+  const over = (id) => sent.filter(([channel, p]) => channel === 'voice:done' && p.id === id).length;
+  // Nothing is sent yet: the one that is started ahead listens, and is not put away meanwhile.
+  const now = live.running();
+  assert.ok((await ask('voice:start', { id: 'v1', chat: null, cwd: dir, mode: 'plan' })).levels);
+  await until(() => told('v1', 'text').length > 1);
+  await ask('live:ahead', { cwd: dir, mode: 'default' });
+  await ask('live:refresh', { cwd: dir, except: null });
+  assert.strictEqual(over('v1'), 0);
+  assert.ok(told('v1', 'levels').length);
+  await ask('voice:stop', { id: 'v1' });
+  await until(() => over('v1') === 1);
+  assert.match(told('v1', 'final')[0].text, /^look at/);
+  await until(() => live.running() <= now); // it was to start anew, and could not before
+
+  // In a chat, while it stays usable; what was said goes to nobody.
+  const { run } = await say('spoken', 'one', { mode: 'plan' });
+  await until(() => events('spoken', 'result').length === 1);
+  const from = performance.now();
+  await ask('voice:start', { id: 'v2', chat: 'spoken', cwd: dir, mode: 'plan' });
+  await until(() => told('v2', 'state').some((e) => e.state === 'listening'));
+  const open = performance.now() - from;
+  assert.ok(open < 150, `a running session listens at once, not after ${open} ms`);
+  assert.strictEqual((await say('spoken', 'two', { mode: 'plan' })).run, run);
+  await until(() => events('spoken', 'result').length === 2);
+  await ask('voice:cancel', { id: 'v2' });
+  await until(() => over('v2') === 1);
+  assert.strictEqual(told('v2', 'cancelled').length, 1);
+  assert.strictEqual(events('spoken', 'dictation').length, 0);
+
+  // The session ends while someone speaks: the box hears of it.
+  await ask('voice:start', { id: 'v3', chat: 'spoken', cwd: dir, mode: 'plan' });
+  await until(() => told('v3', 'text').length);
+  await ask('live:close', { chat: 'spoken' });
+  await until(() => over('v3') === 1);
+  assert.strictEqual(sent.find(([channel, p]) => channel === 'voice:done' && p.id === 'v3')[1].code, 1);
+
+  // Taken back before anything could listen.
+  const starting = ask('voice:start', { id: 'v4', chat: null, cwd: dir, mode: 'acceptEdits' });
+  await ask('voice:cancel', { id: 'v4' });
+  await starting;
+  await until(() => over('v4') === 1);
+  assert.strictEqual(told('v4', 'cancelled').length, 1);
 });
 
 test('a connection changed by hand: the next message goes to the new one', async () => {

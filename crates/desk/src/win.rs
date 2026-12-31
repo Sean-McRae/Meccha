@@ -882,7 +882,7 @@ impl Desk for Windows {
         }
         let mut all: Vec<HWND> = Vec::new();
         unsafe { EnumWindows(Some(each), LPARAM(&mut all as *mut _ as isize)) }.map_err(bad("the windows cannot be listed"))?;
-        let front = unsafe { GetForegroundWindow() };
+        let front = beside::front();
         let mut out = Vec::new();
         for w in all {
             if !unsafe { IsWindowVisible(w) }.as_bool() {
@@ -977,7 +977,7 @@ impl Desk for Windows {
     }
 
     fn focus(&mut self) -> Result<Focus> {
-        let front = unsafe { GetForegroundWindow() };
+        let front = beside::front();
         let node = unsafe { self.uia.GetFocusedElementBuildCache(&self.one) }.ok().map(|el| {
             let id = runtime_id(&el).unwrap_or_else(|| "focus".into());
             let mut n = node(&el, id.clone(), 0);
@@ -1017,6 +1017,8 @@ impl Desk for Windows {
                 Act::Open(open) => el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId).is_ok_and(|p| done(if *open { p.Expand() } else { p.Collapse() })),
                 Act::Show => el.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId).is_ok_and(|p| done(p.ScrollIntoView())),
                 Act::Focus => el.SetFocus().is_ok(),
+                Act::Mark => el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).and_then(|p| p.DocumentRange()).is_ok_and(|all| done(all.Select())),
+                Act::Write(text) => self.write_over(&el, text).is_some_and(done),
                 Act::Set(text) => {
                     if self.choose(&el, text) {
                         return Ok(true);
@@ -1025,6 +1027,9 @@ impl Desk for Windows {
                         if done(p.SetValue(&BSTR::from(text.as_str()))) {
                             return Ok(true);
                         }
+                    }
+                    if self.pick(&el, text) {
+                        return Ok(true);
                     }
                     match (el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId), text.trim().parse::<f64>()) {
                         (Ok(p), Ok(n)) => done(p.SetValue(n)),

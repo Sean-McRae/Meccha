@@ -2,13 +2,20 @@
 // "/name" is a command, "!" runs in the shell, "#" keeps a lesson. No page
 // here; scripts/lines.test.js checks it.
 
-import { FORMS, formOf } from '../command-forms.js';
+import { FORMS, TAKES, formOf, inWords } from '../command-forms.js';
 
 const str = (v) => (typeof v === 'string' ? v.trim() : '');
 
+/** What comes after a command, in words, and an example: the window's own words where it knows the command. */
+function takesOf(name, args, known) {
+  const own = known && /[[<]/.test(args) && Object.hasOwn(TAKES, name) && TAKES[name];
+  return own ? { takes: own[0], example: own[1] } : { takes: inWords(args), example: '' };
+}
+
 /**
- * One shape for what the session lists: [{ name, args, what, group, subs:
- * [{ name, what }], quiet, skill }]. `name` without its slash.
+ * One shape for what the session lists: [{ name, args, takes, example, what,
+ * group, subs: [{ name, what, word, takes, example }], quiet, skill }]. `name`
+ * without its slash; `args` as the program writes them, `takes` for people.
  */
 export function commandList(data) {
   const raw = Array.isArray(data) ? data : (data && (data.commands || data.items)) || [];
@@ -20,8 +27,12 @@ export function commandList(data) {
     if (!name) continue;
     const skill = item.kind === 'skill' || /^skills$/i.test(str(item.group));
     const group = str(item.group) || (skill ? 'Skills' : 'Commands');
-    const subs = (item.subcommands || item.subs || []).map((s) => (Array.isArray(s) ? { name: str(s[0]), what: str(s[1]) } : { name: str(s.name) || str(s.usage), what: str(s.description) || str(s.what) })).filter((s) => s.name);
-    out.push({ name, args: str(item.args) || str(item.argument_hint) || rest, what: (str(item.description) || str(item.what)).replace(/\s+/g, ' '), group, subs, quiet: !!item.quiet, aliases: (item.aliases || []).map((a) => str(a).replace(/^\//, '')), skill });
+    const subs = (item.subcommands || item.subs || []).map((s) => (Array.isArray(s) ? { name: str(s[0]), what: str(s[1]) } : { name: str(s.name) || str(s.usage), what: str(s.description) || str(s.what) })).filter((s) => s.name).map((s) => {
+      const [, word, args] = /^(\S+)\s*(.*)$/.exec(s.name);
+      return { ...s, word, ...takesOf(`${name} ${word}`, args, !skill) };
+    });
+    const args = str(item.args) || str(item.argument_hint) || rest;
+    out.push({ name, args, ...takesOf(name, args, !skill && !/^yours$/i.test(group)), what: (str(item.description) || str(item.what)).replace(/\s+/g, ' '), group, subs, quiet: !!item.quiet, aliases: (item.aliases || []).map((a) => str(a).replace(/^\//, '')), skill });
   }
   return out;
 }
@@ -160,5 +171,5 @@ export function lineWords({ kind, args, command, known, terminal }, folder) {
   if (kind === 'lesson') return { icon: 'notebook-pen', text: 'Kept as a lesson Meccha follows from now on' };
   if (kind !== 'command' || known === false) return null;
   if (!command) return { icon: 'command', text: 'A command' };
-  return { icon: command.skill ? 'blocks' : 'command', text: command.what || 'A command', usage: args ? '' : command.args };
+  return { icon: command.skill ? 'blocks' : 'command', text: command.what || 'A command', usage: args || !command.takes ? '' : command.example ? `Add ${command.takes}. Example: ${command.example}` : `Add ${command.takes}` };
 }

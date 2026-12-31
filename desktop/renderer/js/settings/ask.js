@@ -4,6 +4,7 @@
 import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { openDialog } from '../ui/dialog.js';
+import { asQuestion, optionsOf, yesWord } from '../composer/ask-rules.js';
 
 const NO = { choice: 'deny' };
 const paragraphs = (text) => String(text || '').split(/\n{2,}/).map((p) => p.trim()).filter(Boolean).map((p) => h('p.selectable.q-words', p));
@@ -30,12 +31,12 @@ export function askDialog(ask) {
 function permission(ask, shown) {
   const { command, file_path: file } = ask.input || {};
   return shown(() => ({
-    title: ask.title || 'Meccha asks',
+    title: ask.title ? asQuestion(ask.title) : 'Meccha asks',
     body: [...paragraphs(ask.reason), ...paragraphs(ask.text), command || file ? h('pre.selectable.q-code', String(command || file)) : null, ...(ask.warnings || []).map((w) => h('p.q-warning', icon('triangle-alert', 14), w))].filter(Boolean),
     actions: [
-      { label: ask.deny || 'No', value: NO, autofocus: true },
+      { label: 'No', value: NO, autofocus: true },
       ask.always ? { label: ask.always, value: { choice: 'always' } } : null,
-      { label: ask.allow || 'Allow', kind: 'primary', value: { choice: 'allow' } },
+      { label: yesWord(ask.warnings), kind: 'primary', value: { choice: 'allow' } },
     ].filter(Boolean),
   }));
 }
@@ -97,18 +98,22 @@ function question(ask, q, close) {
     return button;
   };
   const free = q.other === undefined || q.other === true;
+  const options = optionsOf({ kind: 'question' }, q);
+  // Only one thing to say to it: that is its button.
+  const only = options.length === 1 && !q.multi && !free && !options[0].input ? options[0] : null;
   return {
     title: ask.title || q.question || 'Meccha asks',
     body: [
       ...paragraphs(ask.text),
       ...(ask.title ? paragraphs(q.question) : []),
-      h('div.q-choices', { role: 'group', 'aria-label': q.question || ask.title }, (q.options || []).map(option)),
+      only ? (only.description ? h('p.q-words', only.description) : null) : h('div.q-choices', { role: 'group', 'aria-label': q.question || ask.title }, options.map(option)),
       free ? h('button.btn.sm.quiet', { type: 'button', onclick: () => askOwn('') }, 'Something else') : null,
       ownRow,
     ].filter(Boolean),
     actions: [
       { label: 'Cancel', value: NO, autofocus: true },
       q.multi ? { label: 'OK', kind: 'primary', run: () => { if (chosen.size) close({ labels: [...chosen] }); return false; } } : null,
+      only ? { label: only.label, kind: 'primary', value: { labels: [only.label] } } : null,
     ].filter(Boolean),
   };
 }

@@ -1,0 +1,80 @@
+'use strict';
+
+// What the scripted model of the playtest says. The same words drive the real
+// program, the stand-in (scripts/fake-live.js) and the recordings
+// (scripts/record-live.js).
+
+const path = require('node:path');
+
+const BEAT = 'node beat.js';
+const LONG = Array.from({ length: 400 }, (_, i) => `Line ${i + 1} of a long reply.`).join('\n');
+
+/** A program that asks for a password, which it does not show, and for a name. */
+const SIGN_IN = `const ask = (words, then) => { process.stdout.write(words); let got = ''; const take = (data) => { for (const c of String(data)) { if (c === '\\r' || c === '\\n') { process.stdin.off('data', take); process.stdout.write('\\n'); return then(got); } got += c; if (words !== 'Password: ') process.stdout.write(c); } }; process.stdin.on('data', take); };
+process.stdin.setRawMode(true);
+ask('Password: ', (word) => ask('Name: ', (name) => { console.log('for ' + name + ': ' + word.length + ' letters'); process.exit(0); }));
+`;
+
+/** What the model says to a message, for a session that works in `dir`. */
+const scriptFor = (dir) => ({ ask, results }) => {
+  // The first one: what Meccha adds below may quote earlier messages.
+  const said = (name) => ask.slice(ask.indexOf('PLAY: ')).startsWith(`PLAY: ${name}`);
+  // `meccha doctor` tries whether the model uses tools at all.
+  if (/^Call the ping tool/.test(ask)) return [{ tool: 'ping', input: { value: 7 } }];
+  if (/Read the file word\.txt/.test(ask)) return results.length ? [{ text: `It says ${/harbor-\w+/.exec(results[0])}.` }] : [{ tool: 'Read', input: { file_path: 'word.txt' } }];
+  if (/^You are an independent auditor/.test(ask)) return [{ text: 'AUDIT: MET\nVerified: all' }];
+  if (said('hello')) return [{ think: 'A greeting. Short is right.' }, { text: 'HELLO-OK. **Bold**, `code` and a list:\n\n- one\n- two' }];
+  if (said('long prompt')) return [{ text: `LENGTH-${ask.length}-${ask.trimEnd().endsWith('END') ? 'WHOLE' : 'CUT'}` }];
+  if (said('work')) {
+    if (!results.length) return [{ text: 'I will read the notes first.' }, { tool: 'Read', input: { file_path: path.join(dir, 'notes.txt') } }];
+    if (results.length === 1) return [{ tool: 'Write', input: { file_path: path.join(dir, 'answer.txt'), content: 'forty-two\n' } }];
+    return [{ text: /harbor/.test(results[0]) ? 'WORK-DONE: the notes speak of a harbor.' : `The notes were not there: ${results[0]}` }];
+  }
+  if (said('needs a yes')) {
+    if (!results.length) return [{ text: 'This needs a folder.' }, { tool: 'Bash', input: { command: 'node make.js made-by-playtest', description: 'Make a folder' } }];
+    return [{ text: /said no|not allowed|denied/i.test(results[0]) ? 'WAS-REFUSED' : 'WAS-ALLOWED' }];
+  }
+  if (said('question')) {
+    if (results.length) return [{ text: `CHOSEN: ${(/Red|Blue|The old one/.exec(results[0]) || ['nothing'])[0]}` }];
+    return [{ tool: 'AskUserQuestion', input: { questions: [{ header: 'Boat', question: 'Which boat goes first?', multiSelect: false, options: [{ label: 'Red', description: 'The fast one' }, { label: 'Blue', description: 'The big one' }] }] } }];
+  }
+  if (said('plan')) return results.length ? [{ text: 'PLAN-GOES' }] : [{ tool: 'ExitPlanMode', input: { plan: '# Paint the boats\n\n1. Sand\n2. Paint' } }];
+  if (said('steered')) return [{ text: 'STEERED-OK' }];
+  if (said('next one')) return [{ text: 'NEXT-OK' }];
+  if (said('helper')) {
+    if (!results.length) return [{ tool: 'Agent', input: { description: 'Count the boats', prompt: 'PLAY: slow HELP', subagent_type: 'general-purpose' } }];
+    return [{ text: `HELPER-BACK ${'and so on '.repeat(20)}`, pace: 60 }];
+  }
+  if (said('background')) return results.length ? [{ text: 'BACKGROUND-ON' }] : [{ tool: 'Bash', input: { command: BEAT, description: 'Beat on', run_in_background: true } }];
+  if (said('todos')) return results.length ? [{ text: 'TODOS-OK' }] : [{ tool: 'TodoWrite', input: { todos: [{ content: 'Sand the boats', status: 'in_progress', activeForm: 'Sanding the boats' }, { content: 'Paint them', status: 'pending', activeForm: 'Painting them' }] } }];
+  if (said('password')) {
+    // A program that asks for a password and a name: the person types both.
+    if (!results.length) return [{ tool: 'Terminal', input: { action: 'start', command: 'node sign-in.js', wait_for: 'Password', wait_seconds: 20 } }];
+    if (results.length === 1) return [{ tool: 'Terminal', input: { action: 'handover', id: (/terminal session (\S+)/.exec(results[0]) || [])[1] } }];
+    return [{ text: `SIGNED-IN: ${(/for (.*)/.exec(results[1]) || ['', 'nobody'])[1].trim()}` }];
+  }
+  if (said('polish')) return [{ text: `POLISH-OK: ${/PLAY: polish\w* \w+/.exec(ask)[0]}` }];
+  if (said('two helpers')) {
+    // Each asks on its own, at the same time.
+    if (results.length) return [{ text: 'BOTH-BACK' }];
+    return ['one', 'two'].map((name) => ({ tool: 'Agent', input: { description: `Helper ${name}`, prompt: `PLAY: folder ${name}`, subagent_type: 'general-purpose' } }));
+  }
+  if (said('folder')) {
+    const [, name] = /PLAY: folder (\w+)/.exec(ask);
+    return results.length ? [{ text: `FOLDER-${name}` }] : [{ tool: 'Bash', input: { command: `node make.js of-${name}`, description: `Make a folder for ${name}` } }];
+  }
+  if (said('mission')) {
+    const criteria = (status) => [{ text: 'answer.txt holds the answer', status, ...(status === 'done' ? { proof: [{ file: 'answer.txt', quote: 'forty-two' }] } : {}) }];
+    if (!results.length) return [{ text: 'First what done means.' }, { tool: 'GoalUpdate', input: { goal: 'Write the answer down', criteria: criteria('in_progress'), next: ['Write answer.txt'] } }];
+    if (results.length === 1) return [{ tool: 'Write', input: { file_path: path.join(dir, 'answer.txt'), content: 'forty-two\n' }, wait: 1500 }];
+    if (results.length === 2) return [{ tool: 'GoalUpdate', input: { criteria: criteria('done'), status: 'done' }, wait: 1500 }];
+    return [{ text: 'MISSION-DONE' }];
+  }
+  if (said('slow')) return [{ text: `${/slow (\w+)/.exec(ask)[1]}-START ${'and on it goes '.repeat(30)}${/slow (\w+)/.exec(ask)[1]}-END`, pace: 40 }];
+  if (said('endless')) return results.length ? [{ text: LONG, pace: 60 }] : [{ text: 'STOP-ME: starting a command that runs for a minute.' }, { tool: 'Bash', input: { command: BEAT } }];
+  if (said('after the stop')) return [{ text: 'AFTER-STOP-OK' }];
+  if (said('no key')) return [{ status: 401, body: '{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}' }];
+  return null;
+};
+
+module.exports = { scriptFor, SIGN_IN };

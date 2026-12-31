@@ -143,7 +143,7 @@ fn store_question(worktrees: Vec<(String, String)>) -> crate::mission::PendingQu
 }
 
 #[tokio::test]
-async fn prepared_options_are_decided_by_the_charters_checks_before_any_adviser_is_asked() {
+async fn the_charters_checks_weigh_prepared_options_before_any_adviser_is_asked() {
     let dir = tempfile::tempdir().unwrap();
     let (a, b) = (dir.path().join("opt-1"), dir.path().join("opt-2"));
     repo_at(&a, &[("ok.txt", "ready\n")]);
@@ -151,12 +151,12 @@ async fn prepared_options_are_decided_by_the_charters_checks_before_any_adviser_
     let server = MockServer::start(vec![text("CHOICE: SQLite\nWHY: never asked")]).await;
     let ctx = ctx_with_mission(dir.path(), &server.url, &["test -e ok.txt"]);
     let q = store_question(vec![("Postgres".into(), a.to_string_lossy().to_string()), ("SQLite".into(), b.to_string_lossy().to_string())]);
-    let record = crate::mission::collective::decide(&ctx, &q, &crate::mission::collective::FreshAuditor).await;
-    assert_eq!((record.method.as_str(), record.decision.as_str()), ("evidence", "Postgres"), "{}", record.judge);
+    let record = crate::mission::collective::weigh(&ctx, &q, &crate::mission::collective::FreshAuditor).await;
+    assert_eq!((record.pick.as_str(), record.decision.as_str()), ("Postgres", ""), "advice, no decision: {}", record.advice);
     assert!(record.votes.is_empty(), "no adviser ran");
     assert_eq!(server.hits.load(std::sync::atomic::Ordering::SeqCst), 0, "no model call at all");
     assert_eq!(record.readout, vec!["oracle `test -e ok.txt`: Postgres pass · SQLite FAIL".to_string()]);
-    assert!(record.judge.contains("Postgres beat SQLite"), "{}", record.judge);
+    assert!(record.advice.contains("Postgres beat SQLite"), "{}", record.advice);
 }
 
 #[tokio::test]
@@ -177,8 +177,8 @@ async fn when_the_checks_tie_blind_distinguishers_propose_a_command_meccha_runs_
     // Only plain read-only commands may run without asking.
     ctx.permissions.set_mode(crate::config::PermissionMode::Default);
     let q = store_question(vec![("Postgres".into(), a.to_string_lossy().to_string()), ("SQLite".into(), b.to_string_lossy().to_string())]);
-    let record = crate::mission::collective::decide(&ctx, &q, &crate::mission::collective::FreshAuditor).await;
-    assert_eq!((record.method.as_str(), record.decision.as_str()), ("evidence", "SQLite"), "{} {:?}", record.judge, record.readout);
+    let record = crate::mission::collective::weigh(&ctx, &q, &crate::mission::collective::FreshAuditor).await;
+    assert_eq!(record.pick, "SQLite", "{} {:?}", record.advice, record.readout);
     assert!(record.readout.iter().any(|r| r.contains("(same everywhere: dropped)")), "the oracle could not split them: {:?}", record.readout);
     assert!(record.readout.iter().any(|r| r.starts_with("distinguishing command `grep -c fast impl.txt`")), "{:?}", record.readout);
     assert!(!record.readout.iter().any(|r| r.contains("rm -rf")), "an unsafe proposal is never run");

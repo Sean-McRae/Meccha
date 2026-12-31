@@ -284,6 +284,9 @@ async fn models() -> Result<Value, String> {
 
 fn helper(id: &str) -> Result<Value, String> {
     let state = lock(&SEEN).as_ref().map(|seen| seen.ctx.state.clone()).ok_or("the session has not begun")?;
+    if id.is_empty() {
+        return Err("say which helper in agent_id".into());
+    }
     let records = lock(&state.subagents);
     let record = records.iter().find(|record| record.id == id).ok_or_else(|| format!("there is no helper {id}"))?;
     serde_json::to_value(record).map_err(|err| err.to_string())

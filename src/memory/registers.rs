@@ -654,14 +654,10 @@ pub fn list_of(input: &Value, key: &str) -> Vec<String> {
     }
 }
 
-/// Merge every pending proposal (oldest first). Claims that disagree with
-/// what is recorded become CONFLICT entries; free-text proposals are
-/// appended to `notes/proposals.md`. Merged files move to `inbox/merged/`.
-pub fn merge_inbox(root: &Path) -> MergeReport {
-    merge_chosen(root, &|_| true)
-}
-
-/// [`merge_inbox`] of the proposals whose files are `chosen`.
+/// Merge the pending proposals whose files are `chosen`, by the agent or the
+/// person (oldest first). Claims that disagree with what is recorded become
+/// CONFLICT entries; free-text proposals are appended to
+/// `notes/proposals.md`. Merged files move to `inbox/merged/`.
 pub fn merge_chosen(root: &Path, chosen: &dyn Fn(&Path) -> bool) -> MergeReport {
     let mut report = MergeReport::default();
     for (path, p) in pending(root).into_iter().filter(|(path, _)| chosen(path)) {
@@ -754,6 +750,42 @@ pub fn leave(root: &Path, proposal: &Path) -> Result<()> {
     std::fs::create_dir_all(&left)?;
     std::fs::rename(proposal, left.join(proposal.file_name().unwrap_or_default()))?;
     Ok(())
+}
+
+/// The name of a proposal in a call or a command line.
+pub fn proposal_id(path: &Path) -> String {
+    super::content_hash(path.file_name().unwrap_or_default().to_string_lossy().as_bytes()).chars().filter(char::is_ascii_hexdigit).take(6).collect()
+}
+
+/// What waits in the inbox, for the agent that decides about it: each with
+/// who proposes it, on what evidence, and what it would contradict.
+pub fn waiting(root: &Path) -> Vec<String> {
+    let known = claims(root);
+    let line = |(path, p): &(PathBuf, Proposal)| {
+        let mut line = format!("{} · {} by {}: {}", proposal_id(path), if p.action == "propose" { "note".to_string() } else { p.action.replace('_', " ") }, p.by, proposed(p));
+        if let Some(now) = (p.action == "claim").then(|| known.get(str_of(&p.input, "key").trim())).flatten() {
+            if normalize(&now.value) != normalize(&str_of(&p.input, "value")) {
+                line.push_str(&format!(" · contradicts what is kept now: \"{}\" ({})", now.value, now.by));
+            }
+        }
+        let evidence: Vec<String> = ["evidence", "sources"].iter().flat_map(|key| list_of(&p.input, key)).collect();
+        line.push_str(&if evidence.is_empty() { " · no evidence named".to_string() } else { format!(" · evidence {}", evidence.join(", ")) });
+        if p.trust == Trust::Untrusted {
+            line.push_str(" · from something not trusted");
+        }
+        line
+    };
+    pending(root).iter().map(line).collect()
+}
+
+/// How many proposals wait, for the agent. `None` when none does.
+pub fn waiting_note(root: &Path) -> Option<String> {
+    let (count, them) = match pending(root).len() {
+        0 => return None,
+        1 => ("1 proposal of a helper waits".to_string(), "it"),
+        n => (format!("{n} proposals of helpers wait"), "them"),
+    };
+    Some(format!("{count} for project memory: look at {them} when it suits the work (Memory action=merge_inbox)"))
 }
 
 /// What a proposal would record, in a line.
@@ -866,6 +898,10 @@ fn append_proposal_note(root: &Path, p: &Proposal) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn merge_inbox(root: &Path) -> MergeReport {
+        merge_chosen(root, &|_| true)
+    }
 
     #[test]
     fn questions_fold_events_and_need_evidence_to_settle() {

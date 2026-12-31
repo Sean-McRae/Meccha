@@ -22,7 +22,7 @@ export default {
   title: 'Model',
   icon: 'brain',
   entries: [
-    { id: 'model-server', label: 'Model server', words: 'ollama lm studio llama.cpp anthropic openai openrouter local provider connection' },
+    { id: 'model-server', label: 'Where the model runs', words: 'ollama lm studio llama.cpp anthropic openai openrouter local provider connection' },
     { id: 'model-address', label: 'Address', words: 'url base server host port endpoint' },
     { id: 'model-protocol', label: 'API style', words: 'protocol api openai anthropic compatible' },
     { id: 'model-key', label: 'Key', words: 'api key token secret environment variable password' },
@@ -47,7 +47,7 @@ export default {
       const model = shownModel(saved.model);
       summary.textContent = saved.configured
         ? `Meccha thinks with ${model || 'the server’s own choice of model'} at ${hostOf(saved.baseUrl)}.`
-        : 'Meccha needs a model to think with: one on this computer, or one from a service you have a key for.';
+        : 'Meccha needs a model to think with. Choose where it runs.';
     };
 
     const load = async () => {
@@ -64,6 +64,7 @@ export default {
       const unsaved = h('span.unsaved', 'Not saved yet');
       const onview = (view) => {
         const working = view.phase === 'working';
+        test.classList.toggle('hidden', !view.started);
         test.classList.toggle('primary', view.dirty || working || !view.saved.configured);
         test.classList.toggle('busy', working);
         test.setAttribute('aria-disabled', String(working));

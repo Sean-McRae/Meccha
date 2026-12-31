@@ -77,7 +77,7 @@ fn results(agent: &Agent) -> Vec<(String, bool)> {
 }
 
 #[tokio::test]
-async fn an_unanswered_question_is_decided_and_the_work_goes_on() {
+async fn an_unanswered_question_is_the_agents_to_decide_and_the_work_goes_on() {
     let dir = tempfile::tempdir().unwrap();
     let server = MockServer::start(vec![
         Reply::Tool { name: "AskUserQuestion".into(), input: json!({"questions": [store()]}) },
@@ -91,7 +91,9 @@ async fn an_unanswered_question_is_decided_and_the_work_goes_on() {
     assert_eq!(result.result, "Kept them in a database.");
     let (said, failed) = results(&agent).remove(0);
     assert!(!failed && said.starts_with(crate::tools::UNANSWERED), "{said}");
-    // The choice, why, and that the person can still change it.
+    // The advice and why, whose decision it is, and that the person can
+    // still change it.
+    assert!(said.contains("yours to decide now") && said.contains("You lean to \"File\""), "{said}");
     assert!(said.contains("\"Database\"") && said.contains("one file is slow to search"), "{said}");
     assert!(said.contains("their word wins"), "{said}");
     let asked = asked.lock().unwrap();
@@ -118,7 +120,7 @@ async fn what_cannot_be_undone_waits_for_the_person_and_small_things_take_no_adv
     agent.run_turn("Tidy the app.", &None).await;
     let (said, _) = results(&agent).remove(0);
     assert!(said.contains("Delete the old records? It cannot be undone, so it stays theirs"), "{said}");
-    assert!(said.contains("Which accent? \"Blue\": the default you gave."), "{said}");
+    assert!(said.contains("Which accent? A small thing: you lean to \"Blue\"."), "{said}");
     assert!(asked.lock().unwrap().is_empty());
 }
 
@@ -137,7 +139,7 @@ async fn answers_given_before_they_left_are_kept() {
     agent.run_turn("Build a notes app.", &None).await;
     let (said, _) = results(&agent).remove(0);
     assert!(said.contains("Where should notes be kept?\nAnswer: theirs"), "{said}");
-    assert!(said.contains("- Which format? \"File\"") && !said.contains("- Where should"), "{said}");
+    assert!(said.contains("- Which format? A small thing: you lean to \"File\"") && !said.contains("- Where should"), "{said}");
 }
 
 #[tokio::test]

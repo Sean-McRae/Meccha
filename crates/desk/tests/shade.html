@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Desk shade</title>
+<style>
+  body { font: 13px sans-serif; margin: 0; display: flex; height: 100vh; overflow: hidden; line-height: 1.9 }
+  div { flex: 1; padding: 20px }
+  .light { background: #fafafa; color: #222 }
+  .dark { background: #1b1b1f; color: #ddd }
+</style>
+<div class="light"></div><div class="dark"></div>
+<script>
+  for (const d of document.querySelectorAll("div")) d.textContent = "Some lines of text, as in any window. ".repeat(40)
+</script>

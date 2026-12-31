@@ -111,6 +111,7 @@ test('without its model voice offers the download, and a failed one stays visibl
   const { voice, startVoice, downloadVoiceModel } = await load;
   status = { ready: false, state: 'needs_model', offer: { name: 'Model', bytes: 5 } };
   await startVoice();
+  events({ id: voice.id, event: { type: 'needs_model', offer: status.offer } });
   assert.equal(voice.active, false);
   assert.equal(voice.model, 'offer');
   assert.equal(await downloadVoiceModel(), false);
@@ -118,14 +119,30 @@ test('without its model voice offers the download, and a failed one stays visibl
   assert.deepEqual(voice.modelError, { message: 'The connection was lost', fix: 'Try again' });
 });
 
-test('Esc while voice is still being checked opens no microphone', async () => {
+test('Esc at once reaches the program, also before it said that it listens', async () => {
   const { voice, startVoice, cancelVoice } = await load;
-  status = ready;
+  calls.length = 0;
   const starting = startVoice();
   cancelVoice();
+  assert.deepEqual(calls, ['cancel']);
+  events({ id: voice.id, event: { type: 'cancelled', text: '' } });
   await starting;
   assert.equal(voice.active, false);
-  assert.equal(voice.busy, false);
+  assert.equal(voice.problem, null);
+});
+
+test('words it was unsure of are named, and it is sent only when the person set that', async () => {
+  const { voice, say, doubted } = await listen('');
+  const sent = [];
+  (await load).setVoiceBox({ read() {}, write() {}, focus() {}, discarded() {}, send: (key) => sent.push(key) });
+  say({ type: 'final', text: 'the 🌊 tide table', doubts: [[7, 11]], send: false });
+  assert.equal(voice.text, '4 words added, please check “tide”');
+  assert.deepEqual(sent, []);
+  assert.deepEqual(doubted('a b a', [[0, 1], [4, 5], 'x']), ['a']);
+  const again = await listen('');
+  (await load).setVoiceBox({ read() {}, write() {}, focus() {}, discarded() {}, send: (key) => sent.push(key) });
+  again.say({ type: 'final', text: 'go on', doubts: [], send: true });
+  assert.deepEqual(sent, ['chat:1']);
 });
 
 test('a download that ends, fails or is stopped leaves no progress behind', async () => {
