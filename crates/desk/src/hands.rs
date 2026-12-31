@@ -3798,6 +3798,9 @@ impl Hands {
             if view.rest > 0 {
                 unread.push_str(&format!("{} more controls of {} are still being read: find again in a moment for those.\n", view.rest, self.label(&session, w)));
             }
+            if view.mute > 0 {
+                unread.push_str(&view.mutes());
+            }
             let hits = view.find(&q);
             // Of a single one all is told, however long it is.
             if let [l] = hits.as_slice() {

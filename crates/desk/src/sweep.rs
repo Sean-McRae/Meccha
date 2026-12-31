@@ -20,12 +20,14 @@ const CHUNK: usize = 16;
 pub(crate) const SOON: Duration = Duration::from_millis(220);
 const FIRST: Duration = Duration::from_millis(600);
 /// So much longer where the look before did not get to all that is in view.
-const LONGER: Duration = Duration::from_millis(230);
+const LONGER: Duration = Duration::from_millis(180);
 /// Whether it stood still is asked after the look, of so many, and so long.
 const STILL: usize = 6;
 const GLANCE: Duration = Duration::from_millis(40);
 /// What was read longer ago than this is read again when there is time.
 const OLD: Duration = Duration::from_secs(20);
+/// With less time left than this nothing more is asked.
+pub(crate) const HASTE: Duration = Duration::from_millis(8);
 /// One that does not answer is asked again so often.
 const TRIES: u8 = 4;
 
@@ -259,7 +261,8 @@ impl<E: Clone> Sweep<E> {
         self.down(ask, vec![root], until);
         self.short |= ask.short();
         self.whole = !self.short && self.late.is_empty();
-        self.went = until > now && self.moved(ask, until.max(Instant::now()) + GLANCE);
+        // One that did not get to all of it says so already.
+        self.went = until > now && self.whole && self.moved(ask, until.max(Instant::now()) + GLANCE);
         ask.short();
         self.forget(ask);
         true
@@ -402,14 +405,12 @@ impl<E: Clone> Sweep<E> {
             let Some(p) = self.parts.get_mut(id) else { continue };
             match n {
                 Some(n) => (p.node, p.read, p.plain, p.tries) = (Some(n), now, false, 0),
-                None if now >= until => {
-                    if p.node.is_none() || p.plain {
-                        match ask.plain(&p.el) {
-                            Some(n) => (p.node, p.plain) = (Some(n), true),
-                            None => self.short = true,
-                        }
-                    }
-                }
+                // Its program did not say it: then what the system knows of it,
+                // so that what lies in it is not lost with it.
+                None if p.node.is_none() || p.plain => match ask.plain(&p.el) {
+                    Some(n) => (p.node, p.plain) = (Some(n), true),
+                    None => self.short |= now >= until,
+                },
                 None => {}
             }
         }
@@ -565,7 +566,7 @@ impl<E: Clone> Sweep<E> {
             let time = Instant::now() < until;
             self.read(ask, &blank, until);
             // Only the first was surely asked, where the time ran out.
-            let asked = if Instant::now() < until { blank.len() } else { usize::from(time) };
+            let asked = if Instant::now() + HASTE < until { blank.len() } else { usize::from(time) };
             for (i, id) in blank.iter().enumerate() {
                 let Some(p) = self.parts.get_mut(id).filter(|p| p.plain && p.tries < TRIES) else { continue };
                 p.tries += u8::from(i < asked);
@@ -599,8 +600,11 @@ impl<E: Clone> Sweep<E> {
             let told = ask.below(&of, until);
             for (id, kids) in open.iter().zip(told) {
                 let Some(kids) = kids else {
-                    // Once more, after all the others.
-                    self.later.push_back(id.clone());
+                    match self.parts.get_mut(id) {
+                        Some(p) if p.plain && p.tries >= TRIES => p.below = Below::Read(Instant::now()),
+                        // Once more, after all the others.
+                        _ => self.later.push_back(id.clone()),
+                    }
                     continue;
                 };
                 self.take(ask, id, kids);
@@ -639,7 +643,8 @@ impl<E: Clone> Sweep<E> {
 
     /// How many were asked in vain so often that they are let be.
     fn mute(&self) -> usize {
-        self.parts.values().filter(|p| p.tries >= TRIES && (p.plain || p.node.is_none())).count()
+        let says = |p: &Part<E>, n: &Node| !n.name.is_empty() || !p.kids.is_empty() || n.role == "text";
+        self.parts.values().filter(|p| p.tries >= TRIES && p.node.as_ref().is_none_or(|n| p.plain && !says(p, n))).count()
     }
 
     /// The window as it is known, parents before children.

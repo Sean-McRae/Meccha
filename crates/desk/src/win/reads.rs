@@ -9,9 +9,34 @@
 //! control in a long list when all of it is asked for at once, and cannot be
 //! interrupted. There one is found that lies in view, and from it one goes to
 //! its neighbours; the others follow one by one when there is time.
+//!
+//! What a question costs the program it is put to, and with it the person who
+//! works there, as `tests/hold.rs` measured it: each alone, in a window of a
+//! thousand rows (a text, a field, a button) opened for it. How long until the
+//! answer, and how long the program stood still, in ms:
+//!
+//! | question                          | WinForms       | WPF         | Edge      |
+//! |-----------------------------------|----------------|-------------|-----------|
+//! | a window, a control by its number | 16, 6          | 8, 3        | 2, 0      |
+//! | a control asked again             | 1, 0           | 1, 0        | 0, 0      |
+//! | what lies at a place              | 8, 0           | 154, 149    | 11, 11    |
+//! | what it is in                     | 2, 0           | 2, 0        | 1, 0      |
+//! | the first in it                   | 2, 0           | 3, 0        | 1, 0      |
+//! | the next one                      | 2, 0           | 9, 5        | 1, 0      |
+//! | the one before                    | 4, 0           | 9, 2        | 16, 0     |
+//! | the words of a page               | -              | -           | 49, 44    |
+//! | **the last in it**                | none, 100,001+ | 2, 0        | 1, 1      |
+//! | all directly in it                | 1343, 275      | 5821, 101   | 1114, 64  |
+//! | the window with all in it         | 1914, 8        | 3135+, 103  | 236, 136  |
+//! | a search through the window       | 1686, 14       | 3149+, 102  | 69, 44    |
+//!
+//! So nobody asks for the last one: WinForms stood still for as long as was
+//! measured, and a time limit of ours ends only our waiting. The three under
+//! it take too long for a look; "+" is where the answer was given up. A new
+//! question gets in with its numbers only.
 
 use super::*;
-use crate::sweep::{lies, Ask, Is, Kid, Lies};
+use crate::sweep::{lies, Ask, Is, Kid, Lies, HASTE};
 
 /// These hold nothing when they are a window of their own.
 const SIMPLE: &[&str] = &["button", "toggle button", "text", "text box", "password box", "checkbox", "radio button", "link", "image", "progress bar", "slider", "spinner"];
@@ -474,7 +499,7 @@ impl Windows {
         let time = self.at_most(until);
         let el = self.els.get(&n.id).cloned();
         let kid = |(id, el): (String, IUIAutomationElement)| Kid { id, el: At::Is(el), is: Is::There };
-        if let Some(w) = own.filter(|w| !windows.is_empty() && (!time || windows.len() > FEW || self.loose.get(w).is_some_and(|(at, _)| at.elapsed() < AGAIN))) {
+        if let Some(w) = own.filter(|w| !windows.is_empty() && (!time || el.is_none() || windows.len() > FEW || self.loose.get(w).is_some_and(|(at, _)| at.elapsed() < AGAIN))) {
             let clip = n.rect.meet(&Self::frame(self.reading));
             let l = match &el {
                 Some(el) if time => self.loose(w, el, &clip, until),
@@ -513,7 +538,7 @@ impl Ask for Windows {
     fn each(&mut self, els: &[At], until: Instant) -> Vec<Option<Node>> {
         els.iter()
             .map(|e| {
-                if !self.at_most(until) {
+                if !self.at_most(until) || Instant::now() + HASTE > until {
                     return None;
                 }
                 let (el, id) = match e {

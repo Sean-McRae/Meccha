@@ -94,7 +94,7 @@ pub struct Windows {
     handed: beside::Handed,
     cursor: Option<cursor::Cursor>,
     /// Browser windows that have been asked for their page before.
-    woken: Vec<u64>,
+    woken: HashMap<u64, u8>,
     /// The entries of menus handed out: what leads there, by id.
     entries: HashMap<String, String>,
     /// It is asked what is new: how the windows stood then, and when that was.
@@ -382,7 +382,7 @@ impl Windows {
                 Ok(r)
             };
             let one = request().map_err(bad("UI Automation"))?;
-            Ok(Windows { uia, two, one, els: HashMap::new(), sweeps: HashMap::new(), reading: HWND::default(), stands: Default::default(), stood: Instant::now(), loose: HashMap::new(), waits: Default::default(), chains: HashMap::new(), bare: HashSet::new(), short: false, programs: HashMap::new(), own: own(), raised: raised(None), held: Vec::new(), mine: Default::default(), keeper: None, handed: beside::Handed::new(), cursor: None, entries: HashMap::new(), woken: Vec::new(), watches: None, last: Default::default(), hints: Vec::new() })
+            Ok(Windows { uia, two, one, els: HashMap::new(), sweeps: HashMap::new(), reading: HWND::default(), stands: Default::default(), stood: Instant::now(), loose: HashMap::new(), waits: Default::default(), chains: HashMap::new(), bare: HashSet::new(), short: false, programs: HashMap::new(), own: own(), raised: raised(None), held: Vec::new(), mine: Default::default(), keeper: None, handed: beside::Handed::new(), cursor: None, entries: HashMap::new(), woken: HashMap::new(), watches: None, last: Default::default(), hints: Vec::new() })
         }
     }
 
@@ -987,9 +987,9 @@ impl Desk for Windows {
             self.chains.clear();
             self.bare.clear();
         }
-        let browser = class(w).starts_with("Chrome_WidgetWin") && !self.woken.contains(&window);
+        let browser = class(w).starts_with("Chrome_WidgetWin") && self.woken.get(&window).is_none_or(|n| *n < 4);
         let mut sweep = self.sweeps.remove(&window).unwrap_or_else(|| Sweep::new(reads::name_of(w.0 as isize), reads::At::Window(w.0 as isize)));
-        let mut tries = 0;
+        let first = Instant::now();
         loop {
             (self.reading, self.stands, self.stood) = (w, reads::stands(w), Instant::now());
             self.patient(QUICK);
@@ -1018,10 +1018,13 @@ impl Desk for Windows {
                 println!("    tree: {} ms before it, look {} ms, all {} ms, {} controls, busy: {hung}", (began - self.stood).as_millis(), looked.as_millis(), began.elapsed().as_millis(), out.nodes.len());
             }
             // A browser makes its page readable only when it is first asked.
-            tries += 1;
-            if !browser || hung || tries > 5 || out.nodes.iter().any(|n| n.role == "document") && out.nodes.len() + out.rest > 25 {
+            let page = out.nodes.windows(2).any(|p| p[0].role == "document" && p[1].depth > p[0].depth);
+            let told = !browser || page && (out.nodes.len() + out.rest > 25 || first.elapsed() > Duration::from_millis(300));
+            if told || hung || first.elapsed() > Duration::from_millis(500) {
+                out.cut |= !told;
                 if browser {
-                    self.woken.push(window);
+                    // One that never does is not waited for at every look.
+                    *self.woken.entry(window).or_default() += if told { 4 } else { 1 };
                 }
                 self.sweeps.insert(window, sweep);
                 self.menus(w, &mut out);
