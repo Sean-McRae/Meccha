@@ -22,7 +22,7 @@ export function installHelp(take) {
       take(`/${command.name} `);
     };
     const row = (command) =>
-      h('button.help-row', { type: 'button', onclick: () => choose(command) }, h('span.help-name', `/${command.name}`, command.args ? h('span.help-args', ` ${command.args}`) : null), h('span.help-what', command.what));
+      h('button.help-row', { type: 'button', onclick: () => choose(command) }, h('span.help-name', `/${command.name}`, command.takes ? h('span.help-args', ` ${command.takes}`) : null), h('span.help-what', command.what, command.example ? h('span.help-example', `Example: ${command.example}`) : null));
     const draw = () => {
       const words = search.value.trim().toLowerCase().replace(/^\//, '').split(/\s+/).filter(Boolean);
       const found = findCommands(list, '')

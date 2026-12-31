@@ -112,12 +112,44 @@ async function long({ win, js, call, get, until, check, wait, project, numbers }
   await wait(1000);
   check('and is put away again', (await js(`document.querySelectorAll('.transcript-column *').length`)) < 25000);
   await js(`window.__meccha.runAction('chat.find'); 1`);
-  const from = Date.now();
+  /** From the letter in the field: ms to the first match on the screen, the count, and ms until all is counted. */
+  const find = (words) => js(`new Promise((resolve) => {
+    const f = document.querySelector('.find-bar input');
+    const total = document.querySelector('.find-total');
+    f.value = '';
+    f.dispatchEvent(new Event('input'));
+    requestAnimationFrame(() => setTimeout(() => {
+      const from = performance.now();
+      let shown = 0;
+      let worst = 0;
+      let last = from;
+      f.value = ${JSON.stringify(words)};
+      f.dispatchEvent(new Event('input'));
+      const look = () => {
+        const now = performance.now();
+        worst = Math.max(worst, now - last);
+        last = now;
+        const range = [...(CSS.highlights.get('find-current') || [])][0];
+        if (!shown && range) {
+          const r = range.getBoundingClientRect();
+          const s = document.querySelector('.transcript-scroll').getBoundingClientRect();
+          if (r.height > 0 && r.top >= s.top && r.bottom <= s.bottom) shown = now - from;
+        }
+        if ((shown && total.getAttribute('aria-busy') !== 'true') || now - from > 20000) return resolve({ shown: Math.round(shown), all: Math.round(now - from), frame: Math.round(worst), total: total.textContent });
+        requestAnimationFrame(look);
+      };
+      look();
+    }));
+  })`);
+  // At once, before anything was read ahead; then a word that is nearly everywhere, and one that is far away again.
+  at.find = [await find('about harbor 3?')];
+  await js(`(() => { const s = document.querySelector('.transcript-scroll'); s.scrollTop = s.scrollHeight; })()`);
+  for (const words of ['e', 'harbor', 'about harbor 7?']) at.find.push(await find(words));
+  console.log('Finding in it (ms):', JSON.stringify(at.find));
+  check('a word is found and shown in under 100 ms, wherever it is', at.find.every((f) => f.shown > 0 && f.shown < 100), at.find);
   await js(`(() => { const f = document.querySelector('.find-bar input'); f.value = 'about harbor 3?'; f.dispatchEvent(new Event('input')); return 1; })()`);
   const hit = `(() => { const h = CSS.highlights.get('find-current'); const r = h && [...h][0]; if (!r) return false; const b = r.getBoundingClientRect(); const s = document.querySelector('.transcript-scroll').getBoundingClientRect(); return b.height > 0 && b.top > s.top && b.bottom < s.bottom; })()`;
   check('a word at the beginning is found, and shown', await until(hit, 20000), await js(`document.querySelector('.find-total').textContent`));
-  at.find = Date.now() - from;
-  console.log('Finding in it (ms):', at.find);
   await js(`document.querySelector('.find-bar [data-tip=Close]').click(); 1`);
   // Opened by hand: it is still open after a walk to the end and back.
   const fold = `[...document.querySelectorAll('.msg.user .unfold')].find((b) => { const r = b.getBoundingClientRect(); return r.top > 0 && r.bottom < innerHeight; })`;

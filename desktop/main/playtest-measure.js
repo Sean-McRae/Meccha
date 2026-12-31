@@ -53,7 +53,7 @@ async function measure({ win, js, call, get, until, check, wait, project, model,
     await until('m.idle() && last.done');
     const asked = model.requests.slice(before);
     const main = asked.find((r) => r.wrote && r.tools) || {};
-    return { said: seen.said - seen.enter, working: seen.working - seen.enter, toModel: main.at - seen.enter, first: (asked[0] || {}).at - seen.enter, toScreen: seen.word - main.wrote, side: asked.length - 1, total: Date.now() - seen.enter };
+    return { said: seen.said - seen.enter, working: seen.working - seen.enter, toModel: main.at - seen.enter, first: (asked[0] || {}).at - seen.enter, toScreen: seen.word - main.wrote, side: asked.length - 1, total: Date.now() - seen.enter, asked: asked.map((r) => ({ at: r.at - seen.enter, answered: r.wrote ? r.wrote - seen.enter : null, tools: r.tools, kb: Math.round(r.whole.length / 1024), begins: r.system || '' })) };
   };
 
   /** A few letters, and the time a person takes to write the rest. */
@@ -72,7 +72,9 @@ async function measure({ win, js, call, get, until, check, wait, project, model,
   for (let i = 0; i < 10; i += 1) warm.push(await enter('PLAY: hello', 'HELLO-OK'));
   const of = (list, name) => both(list.map((r) => r[name]));
   numbers.enter = Object.fromEntries(['said', 'working', 'first', 'toModel', 'toScreen', 'total'].map((name) => [name, { cold: of(cold, name), warm: of(warm, name) }]));
+  numbers.asked = { cold: cold[1].asked, warm: warm[5].asked }; // every request of one message, for whoever looks for the time between them
   console.log('Enter (ms):', JSON.stringify(numbers.enter));
+  console.log('Requests of one message (ms after Enter):', JSON.stringify(numbers.asked));
   // What a person feels as at once is a tenth of a second. These are the limits, not the aim: usual are 10 and 30.
   const within = ({ typical, worst }) => typical < LIMIT.typical && worst < LIMIT.worst;
   check('Enter shows the first sign of work at once', within(numbers.enter.working.cold) && within(numbers.enter.working.warm), numbers.enter.working);

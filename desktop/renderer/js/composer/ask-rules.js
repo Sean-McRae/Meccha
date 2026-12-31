@@ -65,11 +65,33 @@ export function askWords(ask) {
   const why = !reason || /requires approval$/i.test(reason) || /^approve the plan/i.test(reason) || known(reason) ? '' : reason[0].toUpperCase() + reason.slice(1);
   const icon = ask.kind === 'plan' ? 'list-checks' : ask.kind === 'question' ? 'circle-help' : ask.kind === 'input' ? (ask.secret ? 'key-round' : 'keyboard') : (ICONS.find(([is]) => is.test(ask.tool || '')) || [0, 'hand'])[1];
   const agent = ask.agent && typeof ask.agent === 'object' ? ask.agent.description || ask.agent.type || ask.agent.name : ask.agent;
-  return { icon, title: flat(ask.title) || (ask.kind === 'plan' ? 'Start on this plan?' : ask.kind === 'question' ? 'Meccha asks' : ask.kind === 'input' ? 'A running command waits for you' : flat(ask.tool) || 'Allow this?'), by: agent ? `Asked by the helper “${flat(agent)}”` : '', warnings, why, said: flat(ask.said) };
+  const asked = ask.kind !== 'question' && ask.kind !== 'input';
+  const title = flat(ask.title) || flat(asked && ask.kind !== 'plan' && ask.tool);
+  return { icon, title: (asked && title ? asQuestion(title) : title) || (ask.kind === 'plan' ? 'Start on this plan?' : ask.kind === 'question' ? 'Meccha asks' : ask.kind === 'input' ? 'A running command waits for you' : 'Allow this?'), by: agent ? `Asked by the helper “${flat(agent)}”` : '', warnings, why, said: flat(ask.said) };
 }
 
 /** It says what cannot be taken back: nothing is chosen until the person chooses. */
 export const isRisky = (ask) => (ask.warnings || []).some((w) => flat(w));
+
+const ACTS = [
+  [/^spends\b/i, 'Buy'],
+  [/^(sends|pushes)\b/i, 'Send'],
+  [/^publishes\b/i, 'Publish'],
+  [/^deletes\b/i, 'Delete'],
+];
+
+/**
+ * The word that agrees: "Yes", and for what is bought, sent or deleted the act
+ * itself. `effects` are the program's words for what a yes would do; several
+ * different acts have no one name.
+ */
+export function yesWord(effects) {
+  const acts = new Set((effects || []).map((e) => (ACTS.find(([is]) => is.test(flat(e))) || [])[1]).filter(Boolean));
+  return acts.size === 1 ? [...acts][0] : 'Yes';
+}
+
+/** A title that is answered with yes or no is a question. */
+export const asQuestion = (title) => (/[?!.:…]$/.test(title) ? title : `${title}?`);
 
 /** The ways to answer, in order: [{ choice, key, label }]. */
 export function choicesOf(ask) {
@@ -77,11 +99,11 @@ export function choicesOf(ask) {
   if (ask.kind === 'plan') {
     return [
       always && { choice: 'always', key: 'a', label: always },
-      { choice: 'allow', key: 'y', label: always ? 'Yes, and ask me about each edit' : 'Yes, start' },
-      { choice: 'deny', key: 'n', label: 'No, keep planning' },
+      { choice: 'allow', key: 'y', label: always ? 'Yes, and ask me about each edit' : 'Yes' },
+      { choice: 'deny', key: 'n', label: 'No' },
     ].filter(Boolean);
   }
-  const [yes, more, no] = [{ choice: 'allow', key: 'y', label: 'Yes' }, always && { choice: 'always', key: 'a', label: always }, { choice: 'deny', key: 'n', label: 'No' }];
+  const [yes, more, no] = [{ choice: 'allow', key: 'y', label: yesWord(ask.warnings) }, always && { choice: 'always', key: 'a', label: always }, { choice: 'deny', key: 'n', label: 'No' }];
   // Not asking again about what cannot be taken back is no equal of the other two.
   return (isRisky(ask) ? [yes, no, more && { ...more, quiet: true }] : [yes, more, no]).filter(Boolean);
 }
@@ -118,6 +140,9 @@ export const isAnswered = (answer, q = null) => !!answer && (!!answer.other || (
  * Meccha asks in the middle of its work is ended by stopping that work.
  */
 export const canClose = (ask) => ask.kind === 'input' || (ask.kind === 'question' && !ask.toolUseId);
+
+/** The options that say something: one that only closes the question is the button that closes it. */
+export const optionsOf = (ask, q) => ((q && q.options) || []).filter((o) => !(o.closes && canClose(ask)));
 
 /** Pick or unpick an option. With one allowed, own words give way and the reverse. */
 export function pick({ labels = [], other = '' } = {}, label, multi) {

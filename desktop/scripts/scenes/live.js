@@ -208,6 +208,8 @@ module.exports = [
     await s.wait(200);
     await must(s, 'document.querySelector(".ask-line").value === "not a real one" && !JSON.stringify(window.__meccha.state).includes("not a real one")', 'What is typed should stay in the field alone');
     await s.shot('2-secret');
+    await s.js(`document.querySelector('.ask-foot .icon-btn').click()`);
+    await must(s, 'document.querySelector(".ask-line").type === "text" && document.querySelector(".ask-line").value === "not a real one"', 'What is typed can be seen');
   }),
   {
     name: 'live-choose',
@@ -306,6 +308,15 @@ module.exports = [
       await s.shot();
     },
   },
+  ...each('live-listen', withChat(fixedDates), async (s) => {
+    await give(s, { live: { ...BUSY, listening: ['Firefox'] } });
+    await s.wait(300);
+    const says = '[...document.querySelectorAll(".control-line")].filter((e) => e.offsetParent).map((e) => e.querySelector("strong").textContent).join()';
+    await must(s, `${says} === 'Listening to Firefox'`, 'The line should name whose sound is heard');
+    await s.shot();
+    await give(s, { live: { ...BUSY, listening: [] } });
+    await must(s, `${says} === ''`, 'The line should go when nothing is heard');
+  }),
   ...each('live-screen', withChat([]), async (s) => {
     await s.js('window.__meccha.engine.send("Enter the corrected bookings in the calendar app.")');
     await s.waitFor('!document.querySelector(".control-line").classList.contains("hidden")', 5000);
@@ -323,7 +334,7 @@ module.exports = [
     await line('Waiting until you pause', 'It should say that it waits for a pause');
     await says({ wait: '' });
     await give(s, { asks: [ask({ id: 'm1', about: 'mouse', tool: 'Computer', title: 'Use your mouse', app: 'Calendar', reason: 'To drag the booking to Monday' })] });
-    await line('Needs your mouse for a moment', 'It should ask for the mouse in the line');
+    await line('May Meccha use your mouse for a moment?', 'It should ask for the mouse in the line');
     await must(s, 'document.querySelector(".ask").classList.contains("hidden") && !document.querySelector(".control-allow").classList.contains("hidden")', 'The line asks, and nothing else');
     await s.shot('mouse');
     await give(s, { asks: [] });

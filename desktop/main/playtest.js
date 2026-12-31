@@ -8,7 +8,7 @@
 // A program that has no `meccha live` yet is stood in for by
 // scripts/fake-live.js, which asks the same server.
 
-const { app } = require('electron');
+const { app, dialog } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -20,6 +20,7 @@ const { scriptFor, SIGN_IN } = require('./playtest-script.js');
 const { walk } = require('./playtest-walk.js');
 const { measure } = require('./playtest-measure.js');
 const { long } = require('./playtest-long.js');
+const { first } = require('./playtest-first.js');
 const chat = require('./chat.js');
 
 let work = null; // everything this run writes, removed at the end
@@ -77,6 +78,16 @@ function prepare() {
   fs.writeFileSync(path.join(dir, 'sign-in.js'), SIGN_IN);
   // Not one of the commands that need no yes when edits are accepted.
   fs.writeFileSync(path.join(dir, 'make.js'), "require('fs').mkdirSync(process.argv[2]);\n");
+  if (playtestPart === 'first') {
+    // Nobody was ever here: nothing is saved, and home is an empty folder.
+    const home = path.join(work, 'home');
+    fs.mkdirSync(home);
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    app.setPath('home', home);
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [dir] });
+    return;
+  }
   // A window that was closed under version 0.22.5.
   fs.writeFileSync(
     path.join(app.getPath('userData'), 'desktop-state.json'),
@@ -106,7 +117,7 @@ async function servers() {
   }
   if (!realModel) {
     model = await startModelServer(answer);
-    configure(scripted());
+    if (playtestPart !== 'first') configure(scripted());
   }
   if (!process.env.MECCHA_PLAYTEST_REAL_UPDATE) {
     updates = await startFakeUpdateServer();
@@ -226,6 +237,8 @@ async function run(win) {
     if (!realModel && part('walk')) await walk(t);
     if (!realModel && part('measure')) await measure(t);
     if (!realModel && part('long')) await long(t);
+    // Needs a start of its own, with nothing saved.
+    if (!realModel && playtestPart === 'first') await first(t);
   } catch (err) {
     check('the playtest ran to its end', false, String((err && err.stack) || err));
   }
@@ -245,7 +258,17 @@ async function run(win) {
   app.exit(failed ? 1 : 0);
 }
 
+/** What the built app says of itself to macOS, which shows it when it asks the person. */
+function madeForMac(check) {
+  const { execFileSync } = require('node:child_process');
+  const file = path.join(path.dirname(app.getPath('exe')), '..', 'Info.plist');
+  const said = JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', file], { encoding: 'utf8' }));
+  const wanted = require('../package.json').build?.mac.extendInfo;
+  for (const [name, words] of Object.entries(wanted || { NSMicrophoneUsageDescription: 'Meccha ', NSAudioCaptureUsageDescription: 'Meccha ' })) check(`the app has its ${name}`, String(said[name]).startsWith(words), said[name]);
+}
+
 async function basics({ js, call, get, check, shot }) {
+  if (process.platform === 'darwin' && app.isPackaged) madeForMac(check);
   const info = await js('window.meccha.info()');
   check('the meccha program is found and says its version', info.binaryFound && !!info.cliVersion, info);
   check('the page has no way to the system', await js(`typeof require === 'undefined' && typeof process === 'undefined'`));
@@ -391,7 +414,9 @@ async function withScriptedModel(t) {
   check('a program asks for a password', (await until('chat.asks.length === 1 && chat.asks[0].kind === "input"', 30000)) && (await get(` chat.asks[0].secret === true && chat.asks[0].prompt`)) === 'Password:', await get('chat.asks'));
   await shot('05-password');
   await answerIt({ text: 'very-secret-0815' });
-  check('and then for a name, which may be seen', (await until(`chat.asks.length === 1 && chat.asks[0].prompt === 'Name:'`)) && (await get('chat.asks[0].secret')) === false, await get('chat.asks'));
+  check('and then for a name', await until(`chat.asks.length === 1 && chat.asks[0].prompt === 'Name:'`), await get('chat.asks'));
+  // On Windows the program cannot tell whether what is typed is shown.
+  check('which can be seen while it is typed', (await until(`document.querySelector('.ask-line')`, 3000)) && (await js(`(() => { const reveal = document.querySelector('.ask-foot .icon-btn'); if (reveal) reveal.click(); return document.querySelector('.ask-line').type === 'text'; })()`)), await get('chat.asks'));
   await answerIt({ text: 'Robin' });
   check('it goes on with both', await until(`last.done && m.replyText().includes('SIGNED-IN: Robin: 16 letters')`), await get('last'));
   check('and the password is nowhere', !(await get('JSON.stringify(m.state)')).includes('very-secret') && !model.requests.some((r) => r.whole.includes('very-secret')) && !filesWith('very-secret').length, filesWith('very-secret'));
