@@ -21,9 +21,17 @@ pub struct Sending {
     /// What the page or the window is called then: a chat's often says it.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub title: String,
+    /// All that is written there, up to [`WHOLE`] characters.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub what: String,
+    /// `what` is only the beginning of it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
 }
+
+/// So much of a text is handed on to whoever is asked. A part is never
+/// handed on as if it were all.
+const WHOLE: usize = 100_000;
 
 /// A field that only looks for something.
 const SEEKS: &[&str] = &["search", "searching", "find", "filter", "query", "suche", "suchen", "suchbegriff", "filtern", "rechercher", "recherche", "filtrer", "buscar", "búsqueda", "filtrar", "cerca", "ricerca", "filtra", "zoeken", "pesquisar", "搜索", "查找", "検索", "검색"];
@@ -151,8 +159,11 @@ pub fn sending(name: &str, place: &str, title: &str, near: &[(&str, &str)], fiel
     let mut to: Vec<String> = Vec::new();
     filled().filter(|(name, _)| receives(name)).flat_map(|(_, value)| each(value)).for_each(|one| if !to.iter().any(|had| known(had) == known(&one)) { to.push(one) });
     let mut out = Sending { place: place.into(), to: to.join(", "), ..Sending::default() };
-    let written: Vec<&str> = filled().filter(|(name, _)| !receives(name) && !seeks(name)).map(|(_, value)| value.as_str()).collect();
-    out.what = cap(&written.join(" · "), 200);
+    let written: Vec<&str> = filled().filter(|(name, _)| !receives(name) && !seeks(name)).map(|(_, value)| value.trim()).collect();
+    let written = written.join(" · ");
+    let mut text = written.chars();
+    out.what = text.by_ref().take(WHOLE).collect();
+    out.cut = text.next().is_some();
     if out.to.is_empty() && (name.is_empty() || to_somebody(name)) {
         // The field it is written in may say it, else perhaps the title.
         match near.iter().find(|(role, _)| writes(role)).and_then(|(_, field)| whom(field)) {
@@ -179,7 +190,7 @@ impl Sending {
         let place = crate::tools::browser::site_name(&self.place);
         let place = if place.is_empty() { "a place Meccha does not know".to_string() } else { place.to_string() };
         let at = if place.contains('.') || place.contains(':') { "on" } else { "in" };
-        let what = if self.what.is_empty() { String::new() } else { format!(": “{}”", self.what) };
+        let what = if self.what.is_empty() { String::new() } else { format!(": “{}”", cap(&self.what, 200)) };
         match (self.to.is_empty(), self.unsure, self.title.is_empty()) {
             (false, ..) => format!("Sends to {} {at} {place}{what}", shown(&self.to)),
             (true, true, false) => format!("Sends something {at} {place}. Meccha cannot read to whom, only what is open there: “{}”{what}", cap(&self.title, 300)),
@@ -254,6 +265,13 @@ mod tests {
         let s = sending("Send", "Mail", "", &[], &fields(&[("To", "anna@x.example"), ("Search", "x"), ("Subject", "Lunch"), ("Body", "At one?")]));
         assert_eq!(s.what, "Lunch · At one?");
         assert_eq!(s.sentence(), "Sends to anna@x.example in Mail: “Lunch · At one?”");
+        // All of it is handed on, with its lines; what is left out is said.
+        let long = |n: usize| sending("Send", "Mail", "", &[], &fields(&[("To", "anna@x.example"), ("Body", &format!("Hi\n\n{}\n", "ü".repeat(n - 4)))]));
+        let s = long(100_000);
+        assert!(s.what.starts_with("Hi\n\nü") && s.what.chars().count() == 100_000 && !s.cut);
+        assert!(serde_json::to_value(&s).unwrap().get("cut").is_none() && s.sentence().chars().count() < 300, "{}", s.sentence());
+        let s = long(100_001);
+        assert!(s.what.chars().count() == 100_000 && serde_json::to_value(&s).unwrap()["cut"] == true);
         assert!(sending("Send", "Mail", "Mail", &[], &[]).sentence().contains("cannot read to whom"));
         assert_eq!(sending("Submit", "forms.example", "Step 1", &[], &[]).sentence(), "Sends or publishes something on forms.example");
     }

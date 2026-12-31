@@ -95,6 +95,8 @@ pub struct Pressed {
     beside: Vec<String>,
     row: String,
     among: bool,
+    /// The number of its step, counted from 0, where the call has steps.
+    step: Option<usize>,
 }
 
 /// What a call presses, and whether it does nothing beside writing and
@@ -112,7 +114,19 @@ impl Judged {
         self.presses.iter().flat_map(|p| &p.effects).for_each(|e| if !effects.contains(e) { effects.push(e) });
         let mut sends: Vec<&Sending> = Vec::new();
         self.presses.iter().filter_map(|p| p.sends.as_ref()).for_each(|s| if !sends.contains(&s) { sends.push(s) });
-        let names: serde_json::Map<String, Value> = self.presses.iter().filter(|p| !p.guess && !p.name.is_empty() && !p.at.is_empty()).map(|p| (p.at.clone(), json!(p.name))).collect();
+        // What it is called, and what it stands with if others are called so.
+        let (mut names, mut of) = (serde_json::Map::new(), serde_json::Map::new());
+        for p in self.presses.iter().filter(|p| !p.guess && !p.name.is_empty() && !p.at.is_empty()) {
+            names.insert(p.at.clone(), json!(p.name));
+            if p.row.is_empty() { of.remove(&p.at) } else { of.insert(p.at.clone(), json!(p.row)) };
+        }
+        let steps: Vec<Value> = self.presses.iter().filter(|p| !p.effects.is_empty()).filter_map(|p| {
+            let mut step = json!({"at": p.step?, "acts": p.effects});
+            if !p.at.is_empty() {
+                step["key"] = json!(p.at);
+            }
+            Some(step)
+        }).collect();
         if !effects.is_empty() {
             page.insert("acts".into(), json!(effects));
         }
@@ -124,6 +138,12 @@ impl Judged {
         }
         if !names.is_empty() {
             page.insert("names".into(), Value::Object(names));
+        }
+        if !of.is_empty() {
+            page.insert("of".into(), Value::Object(of));
+        }
+        if !steps.is_empty() {
+            page.insert("steps".into(), Value::Array(steps));
         }
         if self.presses.iter().any(|p| p.unnamed) {
             page.insert("unnamed".into(), json!(true));
@@ -422,6 +442,15 @@ fn typed(c: &Call) -> Typed {
     out
 }
 
+/// The steps of a call, each with the number of the one it stands in.
+fn numbered(call: &Call) -> Vec<(Option<usize>, Call)> {
+    let steps = call.params.get("steps").and_then(Value::as_array).filter(|_| matches!(call.action.as_str(), "batch" | "play"));
+    match steps.and_then(|s| s.iter().map(|s| crate::tools::browser::parse_call(s).ok()).collect::<Option<Vec<_>>>()) {
+        Some(steps) => steps.iter().enumerate().flat_map(|(n, s)| steps_of(s).into_iter().map(move |c| (Some(n), c))).collect(),
+        None => steps_of(call).into_iter().map(|c| (None, c)).collect(),
+    }
+}
+
 /// Where the keyboard is, as far as the steps so far say.
 enum Focus {
     AsItIs,
@@ -438,7 +467,7 @@ pub async fn judge(known: &Known, eye: Option<&Eye>, call: &Call, here: Option<S
     let (mut acted, mut changed) = (false, false);
     let mut focus = Focus::AsItIs;
     let mut wrote: Vec<(String, String)> = Vec::new();
-    for c in steps_of(call) {
+    for (step, c) in numbered(call) {
         let kind = does(&c.action);
         if kind == Some(Does::Looks) {
             continue;
@@ -611,6 +640,7 @@ pub async fn judge(known: &Known, eye: Option<&Eye>, call: &Call, here: Option<S
             }
         }
         for p in &mut out.presses[had..] {
+            p.step = step;
             if p.effects.contains(&POSTS) && p.sends.is_none() {
                 p.sends = Some(sending(&word, &place, "", &[], &wrote));
             }

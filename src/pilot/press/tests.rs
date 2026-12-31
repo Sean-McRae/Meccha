@@ -298,6 +298,39 @@ async fn nobody_gets_it_who_was_not_among_those_that_were_allowed() {
     s.a.stop().await;
 }
 
+const FILES: &str = "<title>Files</title><p>March <button>Delete</button></p><p>April <button>Delete</button></p><textarea aria-label=Text></textarea><button>Send</button>";
+
+/// Whoever is asked can be told which step does what, to which of several,
+/// and reads all that is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_tells_the_step_the_row_and_the_whole_text() {
+    let Some(s) = Shop::with(FILES, true).await else { return };
+    let batch = json!({"action": "batch", "steps": [{"action": "input", "target": "Text", "text": "hi"}, {"action": "click", "target": "Delete April"}, {"action": "click", "target": "Send"}]});
+    let (page, _) = s.judge(&batch);
+    assert!(page["names"]["Delete April"] == "Delete" && page["of"] == json!({"Delete April": "April"}), "{page}");
+    assert_eq!(page["steps"], json!([{"at": 1, "key": "Delete April", "acts": [DELETES]}, {"at": 2, "key": "Send", "acts": [POSTS]}]), "{page}");
+    assert_eq!(page["acts"], json!([DELETES, POSTS]), "{page}");
+    // Of one alone nothing more is said.
+    let send = json!({"action": "click", "target": "Send"});
+    let (page, _) = s.judge(&send);
+    assert!(page.get("of").is_none() && page.get("steps").is_none(), "{page}");
+    // Long, in lines, with characters of two units each.
+    let write = async |code: &str| {
+        s.page(&format!("document.querySelector('textarea').value = {code}; 1")).await;
+        // One look serves whoever asks at once.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    write("'First\\n' + '\u{1f600}'.repeat(50000) + '\\nlast'").await;
+    let (page, _) = s.judge(&send);
+    let what = page["sends"][0]["what"].as_str().unwrap_or_default().to_string();
+    assert!(what.starts_with("First\n\u{1f600}") && what.ends_with("\nlast") && what.chars().count() == 50_011 && page["sends"][0].get("cut").is_none(), "{} characters", what.chars().count());
+    write("'\u{1f600}'.repeat(200000)").await;
+    let (page, _) = s.judge(&send);
+    let what = page["sends"][0]["what"].as_str().unwrap_or_default().to_string();
+    assert!(what.chars().count() == 100_000 && what.chars().all(|c| c == '\u{1f600}') && page["sends"][0]["cut"] == true, "{} characters", what.chars().count());
+    s.a.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn another_control_than_the_one_that_was_judged_is_left_alone() {
     let Some(s) = Shop::open(true).await else { return };

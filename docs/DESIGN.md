@@ -5037,6 +5037,16 @@ Not seen: a field of type `hidden`, ticked names in a list, a site's own number
 behind a name without an address, those behind "+2", and recipients a page
 shows with no field beside them.
 
+**What a question says of a press** (`@page`, written by Meccha alone):
+`names` what each thing the call points at is called, `of` what it stands with
+where others are called the same ("Request 39"), `acts` what the call does that
+is asked about, `steps` which step of a batch does it (`at`, from 0, `key` as in
+`names`, `acts`), and `sends` what goes where, to whom, and `what`: the text as
+it is written there, whole. Only beyond 100,000 characters is it cut, and then
+`cut` says so. Not in it: what is written in another frame than the button's,
+pictures and attached files. A yes that comes later is for the same words, the
+same row and the same recipients.
+
 **Another row under the pointer** (`who.js`, `heard.js`). Chrome presses a
 place, and a row pushed in above puts another "Accept" there. What is meant is
 therefore marked when the action begins: its kind, its words, and what it

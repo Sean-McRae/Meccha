@@ -55,13 +55,15 @@
   const all = (root) => [...root.querySelectorAll(PRESSABLE)].filter((e) => { const r = role(e); return (FIELD.test(r) || PRESSED.test(r)) && shown(e); });
   const said = (e) => [role(e), name(e)];
   const secret = (e) => e.type === 'password' || /(^|\s)(current|new)-password(\s|$)/i.test(attr(e, 'autocomplete'));
-  // Of a very long text the first part, and a sign that tells it from others.
+  // A text as it stands there, with its lines. Of one longer than anybody is
+  // shown (100,000 characters, of up to two units each) more than that, so that
+  // it is known to go on, and a sign that tells it from others.
   const long = (s) => {
-    s = cut(s, Infinity);
-    if (s.length <= 4000) return s;
+    s = String(s == null ? '' : s).replace(/\u00a0/g, ' ').trim();
+    if (s.length <= 200002) return s;
     let h = 0;
     for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
-    return s.slice(0, 4000) + '\u2026' + (h >>> 0).toString(16);
+    return s.slice(0, 200002) + '\u2026' + (h >>> 0).toString(16);
   };
   // One name, also with a comma in it.
   const whole = (s) => /[,;"\u201c\u201d()<>]/.test(s) ? '"' + cut(s.replace(/["\u201c\u201d<>]/g, ' '), 400) + '"' : s;
@@ -150,8 +152,8 @@
     }
     if (forms) for (const f of document.forms) add(f);
     // What is written in those forms tells a search from a message.
-    const written = [...in_].flatMap((f) => all(f)).filter((e) => /^(textbox|searchbox|combobox)$/.test(role(e))).slice(0, 40);
-    const near = written.map(said);
+    const written = [...in_].flatMap((f) => all(f)).filter((e) => /^(textbox|searchbox|combobox)$/.test(role(e)));
+    const near = written.slice(0, 40).map(said);
     const fields = written.filter((e) => !secret(e)).map((e) => [name(e), value(e)]).filter((f) => f[1]);
     return { near, fields, names: [...got].map((e) => [role(e), tag(e) === 'form' ? '' : name(e)]).filter((n) => n[1]).slice(0, 60), title: cut(document.title, 300), pieces: given(document, true) };
   }
@@ -221,7 +223,6 @@
     out.among = w.twin;
   }
   for (const e of list) {
-    if (out.fields.length >= 200) break;
     if (!/^(textbox|searchbox|combobox)$/.test(role(e))) continue;
     if (secret(e)) continue;
     const v = value(e);
