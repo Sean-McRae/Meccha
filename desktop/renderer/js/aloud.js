@@ -25,7 +25,7 @@ let run = 0; // each reading has a number: what an ended one still says is not h
 let places = [];
 let again = null; // finds the text on the page once more, after it was drawn anew
 let held = []; // the sentences given to the voice
-const shownIn = new WeakMap(); // message → its element
+const shownIn = new WeakMap(); // message → its element, held weakly: messages stay, and what is far from the screen has to go
 const changed = () => emit('aloud', aloud);
 
 // ── The sentence on the page ─────────────────────────────────────────────
@@ -193,7 +193,7 @@ export function readReply(msg) {
     return;
   }
   const find = () => {
-    const el = shownIn.get(msg);
+    const el = shownIn.get(msg)?.deref();
     const there = pieces(el ? el.querySelectorAll('.reply-body > .md') : []);
     // Far off the screen a reply is not built: read it all the same.
     return there.blocks.length ? there : pieces(msg.blocks.filter((b) => b.type === 'text').map((b) => renderMarkdown(b.text)));
@@ -239,7 +239,7 @@ function drawButton(button) {
 
 /** The icon under a reply; `el` is where the reply stands. */
 export function aloudButton(msg, el) {
-  shownIn.set(msg, el);
+  shownIn.set(msg, new WeakRef(el));
   const button = h('button.icon-btn.sm.aloud-btn', { type: 'button', onclick: () => readReply(msg) });
   button.message = msg;
   drawButton(button);
