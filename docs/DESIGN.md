@@ -4071,7 +4071,9 @@ and are photographed at full speed. `show_window` is the one action that brings
 the window to the front. A tab the person is in is left alone, and looked at
 again before it is taken up. A link to a new tab opens it behind
 (`beside/links.js`); a window a page's script opens (`window.open`) Chrome still
-puts in front.
+puts in front. Tabs with logins of their own (`new_place`) rest in the same way,
+but the extension does not see them, so links there open as Chrome opens them
+and nobody notices the person in one.
 Copy, cut and paste by key use a clipboard of the browser's own there
 (`beside/clipboard.rs`), and pages may neither read nor write the system's nor
 show notifications; without a window Chrome has its own clipboard. A "Copy"

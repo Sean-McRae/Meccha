@@ -199,6 +199,18 @@ async fn nothing_the_browser_does_disturbs_the_person() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     wrong.push(("a link to a new tab", person.met_with("a link to a new tab")));
 
+    // Tabs with logins of their own have a window of their own.
+    let place = desk.inst().new_place().await.unwrap();
+    let apart = desk.inst().new_page_in(Some(&place), Some(&format!("{}/beside.html", desk.base))).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    apart.bring_to_front().await.unwrap();
+    for kind in ["mousePressed", "mouseReleased"] {
+        apart.send("Input.dispatchMouseEvent", json!({"type": kind, "x": 100, "y": 100, "button": "left", "clickCount": 1})).await.unwrap();
+    }
+    assert_eq!(apart.evaluate("seen.clicks").await.unwrap(), 1);
+    wrong.push(("a place of its own", person.met_with("a place of its own")));
+    desk.inst().close_place(&place).await;
+
     // What the two questions to the extension cost.
     let (inst, page) = (desk.inst(), desk.page().await);
     let (mut picks, mut looks) = (Vec::new(), Vec::new());

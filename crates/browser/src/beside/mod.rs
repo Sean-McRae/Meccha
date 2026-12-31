@@ -88,9 +88,17 @@ pub(crate) fn run() -> (&'static str, Value) {
     ("Page.startScreencast", json!({"format": "jpeg", "quality": 1, "maxWidth": 16, "maxHeight": 16, "everyNthFrame": i32::MAX}))
 }
 
+/// How the tab that rests begins where the extension has none: in a place of
+/// its own ([`BrowserInstance::new_place`]).
+const RESTS: &str = "data:text/html;meccha=rests;charset=utf-8,";
+
+pub(crate) fn resting() -> String {
+    format!("{RESTS}{}", RESTING.replace('%', "%25").replace('#', "%23"))
+}
+
 /// Whether this is the tab that rests, which is nobody's page.
 pub(crate) fn rests(url: &str) -> bool {
-    url.starts_with("chrome-extension://") && url.ends_with("/resting.html")
+    url.starts_with(RESTS) || url.starts_with("chrome-extension://") && url.ends_with("/resting.html")
 }
 
 impl Beside {
