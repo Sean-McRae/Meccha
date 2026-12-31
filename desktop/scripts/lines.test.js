@@ -1,0 +1,78 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const load = () => import('../renderer/js/composer/lines.js');
+const LISTED = [
+  { group: 'Start', usage: '/model [id]', description: 'Choose the model' },
+  { group: 'Work', usage: '/review [focus]', description: 'Get a second opinion' },
+  { group: 'Session', name: '/rename <name>', description: 'Name this session' },
+  { group: 'Setup', name: '/memory', description: 'What Meccha remembers', aliases: ['mem'], subcommands: [['open', 'Open it'], ['search <words>', 'Look for something']] },
+  { group: 'Session', name: '/exit', description: 'Leave Meccha' },
+  { group: 'Yours', name: '/tasks', description: 'My own list' },
+  { group: 'Skills', name: '/release-notes', description: 'Writes notes' },
+];
+
+test('the list of a session is read in either form', async () => {
+  const { commandList } = await load();
+  const list = commandList({ commands: LISTED });
+  assert.deepEqual([list[0].name, list[0].args, list[0].what], ['model', '[id]', 'Choose the model']);
+  assert.deepEqual(list[3].subs[1], { name: 'search <words>', what: 'Look for something' });
+  assert.equal(list[6].skill, true);
+  assert.deepEqual(commandList(null), []);
+});
+
+test('a list without groups still tells commands and skills apart', async () => {
+  const { commandList } = await import('../renderer/js/composer/lines.js');
+  const list = commandList([{ name: 'compact', kind: 'command', argument_hint: '[what to keep]' }, { name: 'notes', kind: 'skill' }]);
+  assert.deepEqual(list.map((c) => [c.name, c.args, c.group, c.skill]), [['compact', '[what to keep]', 'Commands', false], ['notes', '', 'Skills', true]]);
+});
+
+test('"/" offers all of them by group, words narrow them', async () => {
+  const { commandList, findCommands } = await load();
+  const list = commandList(LISTED);
+  const names = (q) => findCommands(list, q).map(({ command, sub }) => (sub ? `${command.name} ${sub.name}` : command.name));
+  assert.deepEqual(names(''), ['model', 'review', 'rename', 'memory', 'tasks', 'release-notes']);
+  assert.deepEqual(names('re'), ['review', 'rename', 'release-notes']);
+  assert.deepEqual(names('mem'), ['memory']);
+  assert.deepEqual(names('opinion'), ['review']);
+  assert.deepEqual(names('memory s'), ['memory search <words>']);
+  assert.deepEqual(names('memory '), ['memory open', 'memory search <words>']);
+});
+
+test('only a command at the start is one; paths, headings and cries are not', async () => {
+  const { commandAt, commandList, lineKind } = await load();
+  const list = commandList(LISTED);
+  const kind = (t) => lineKind(t, list).kind;
+  assert.equal(kind('/model'), 'command');
+  assert.equal(lineKind('/usr is full', list).known, false);
+  assert.equal(kind('/usr/bin is missing'), 'message');
+  assert.equal(kind('!npm test'), 'shell');
+  assert.equal(kind('!!!'), 'message');
+  assert.equal(kind('!= is wrong here'), 'message');
+  assert.equal(kind('# Use tabs in this project'), 'lesson');
+  assert.equal(kind('#12 is still open'), 'lesson');
+  assert.equal(kind('# Title\nand a text'), 'message');
+  assert.equal(kind('## Title'), 'message');
+  assert.equal(commandAt('/usr/', 4), null);
+  assert.deepEqual(commandAt('/mem', 4), { start: 0, end: 4, query: 'mem' });
+  assert.deepEqual(commandAt('/memory op', 10), { start: 0, end: 10, query: 'memory op' });
+});
+
+test('commands with a place of their own open it, those with words run', async () => {
+  const { commandList, lineKind, placeOf } = await load();
+  const list = commandList(LISTED);
+  const place = (t) => placeOf(lineKind(t, list));
+  assert.deepEqual(place('/model'), { action: 'model.pick', arg: undefined });
+  assert.equal(place('/model sonata'), null);
+  assert.equal(place('/tasks'), null, 'the person has their own command of that name');
+  assert.deepEqual(placeOf(lineKind('/tasks', [])), { action: 'panel.show', arg: 'tasks' });
+  assert.equal(place('/constructor'), null);
+});
+
+test('one thing under two names, and the help of this window', async () => {
+  const { lineKind, placeOf } = await import('../renderer/js/composer/lines.js');
+  assert.deepEqual(placeOf(lineKind('/checkpoints')), { line: '/rewind' });
+  assert.deepEqual(placeOf(lineKind('/help')), { action: 'help.show', arg: undefined });
+  assert.equal(placeOf(lineKind('/help undo')), null);
+  assert.equal(placeOf(lineKind('/memory')), null);
+});

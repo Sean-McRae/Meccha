@@ -162,7 +162,7 @@ export function explainProblem(text, { address = '', model = '', env = '' } = {}
   const status = (code) => new RegExp(`\\b${code}\\b`).test(t);
   if (/(key|variable)\b.{0,60}(not set|is missing|no value|is empty)|no api key|needs a key|given no key/.test(t) || (env && t.includes(env.toLowerCase()) && /not set|missing|empty/.test(t))) {
     return env
-      ? { title: `The variable ${env} has no value here.`, hint: 'Set it for your account, not only in a terminal, then restart Meccha.', field: 'env' }
+      ? { title: `The variable ${env} has no value here.`, hint: 'Set it for your whole account, then restart Meccha.', field: 'env' }
       : { title: `${host} wants a key.`, hint: 'Add the key above, then try again.', field: 'key' };
   }
   if (/refused access|key works, but not/.test(t)) return { title: `${host} does not let this key use ${model || 'this model'}.`, hint: 'Choose another model, or ask whoever runs the server.', field: 'model' };

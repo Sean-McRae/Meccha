@@ -4,6 +4,9 @@ All notable changes to Meccha, newest first.
 
 ## v0.23.0 (2026-12-30)
 
+### Security
+- **A rule that allows one tool no longer allows shell commands.** In 0.5.0 to 0.22.5 any allow rule without a command of its own, such as `Read` or `Read(*)` in your settings or after `--allowed-tools`, also let every shell command run without asking. Deny and ask rules were not affected. If you have such rules, update.
+
 ### Desktop
 - **The desktop app is new from end to end.** One design for every screen, in light and dark, with its own typefaces, icons and app icon. Your chats, folders and settings from 0.22 are taken over.
 - **Chat reads like a document and shows the work.** Prose, tables and highlighted code appear live. Everything Meccha did stands in one line that opens into its steps: commands with output, changes as diffs, searches with their hits. A failed reply says in plain words what is wrong and what helps.

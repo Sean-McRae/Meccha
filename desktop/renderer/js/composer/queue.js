@@ -1,4 +1,5 @@
-// Messages that wait for the reply that is being written, above the box.
+// Messages on their way into the running work, and those that wait for its
+// end, above the box.
 import { state, currentChat, persist } from '../state.js';
 import { on, emit } from '../bus.js';
 import { isRunning, queued, sendQueued, unqueue } from '../chat/engine.js';
@@ -14,7 +15,7 @@ export function createQueue({ edit }) {
   const say = h('span.grow');
   const next = h('button.btn.sm', { type: 'button', onclick: () => sendNext() }, 'Send now');
   const head = h('div.queue-head', say, next);
-  const el = h('section.queue.hidden', { 'aria-label': 'Messages that wait' }, head, rows);
+  const el = h('section.queue.hidden', { 'aria-label': 'Messages on their way' }, head, rows);
 
   const chat = () => currentChat() || {};
   const sendNext = () => {
@@ -37,14 +38,18 @@ export function createQueue({ edit }) {
     if (unqueue(chatId, item.id)) toast('Message removed', { action: { label: 'Undo', run: () => back(chatId, item, at) } });
   };
 
-  const row = (chatId, item) => {
+  const row = (chatId, item, running) => {
+    // Into the work at its next step, or after it; nothing to say about one that lies still.
+    const goes = !running || item.sent === false ? '' : item.when === 'next' ? 'After this reply' : 'Goes in at the next step';
     const files = item.attachments || [];
     const text = item.text || files.map((f) => f.name).join(', ');
     return h(
       'li.queue-row',
-      icon('corner-down-left', 14),
+      icon(goes && item.when === 'next' ? 'clock' : 'corner-down-left', 14),
       h('button.queue-text', { type: 'button', dir: 'auto', dataset: { focusKey: `text ${item.id}` }, 'aria-label': `Edit: ${text}`, onclick: () => { if (unqueue(chatId, item.id)) edit(item.text, files); } }, mentionParts(text).map((p) => (p.file ? h('bdi', { dir: 'ltr' }, p.text) : p.text))),
       item.text && files.length ? h('span.queue-files', icon('paperclip', 12), String(files.length)) : null,
+      goes ? h('span.queue-goes', goes) : null,
+      goes && item.when === 'next' ? h('button.icon-btn.sm', { type: 'button', dataset: { focusKey: `now ${item.id}`, tip: 'Send into the running work', tipSide: 'top' }, onclick: () => sendQueued(chatId, item.id) }, icon('arrow-up', 14)) : null,
       h('button.icon-btn.sm', { type: 'button', dataset: { focusKey: `edit ${item.id}`, tip: 'Edit', tipSide: 'top' }, onclick: () => { if (unqueue(chatId, item.id)) edit(item.text, files); } }, icon('pencil', 14)),
       h('button.icon-btn.sm', { type: 'button', dataset: { focusKey: `remove ${item.id}`, tip: 'Remove', tipSide: 'top' }, onclick: () => remove(chatId, item) }, icon('x', 14))
     );
@@ -60,7 +65,7 @@ export function createQueue({ edit }) {
     say.textContent = list.length === 1 ? 'Not sent: the last reply did not finish' : `${list.length} messages not sent: the last reply did not finish`;
     next.textContent = list.length === 1 ? 'Send now' : 'Send the first';
     // Removing one leaves the keyboard on the next, and after the last on the box.
-    keepFocus(el, () => rows.replaceChildren(...list.map((item) => row(id, item))));
+    keepFocus(el, () => rows.replaceChildren(...list.map((item) => row(id, item, waiting))));
   };
   on('queue', (id) => id === chat().id && draw());
   on('busy', (id) => id === chat().id && draw());

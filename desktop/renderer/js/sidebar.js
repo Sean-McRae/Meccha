@@ -19,6 +19,7 @@ import { keysEl } from './ui/keys.js';
 import { icon } from './ui/icon.js';
 import { focusHome } from './ui/focus.js';
 import { $, h } from './ui/dom.js';
+import { openAsks } from './composer/ask-rules.js';
 
 const MIN = 220;
 const MAX = 420;
@@ -60,6 +61,7 @@ function makeRow(entry) {
 
 function markOf(entry, open) {
   if (entry.kind === 'session') return 'session';
+  if (openAsks(entry.chat.asks).length) return 'asks';
   if (isRunning(entry.id)) return open ? 'here' : 'running';
   if (entry.chat.unread && !open) {
     const last = entry.chat.messages[entry.chat.messages.length - 1];
@@ -69,13 +71,14 @@ function markOf(entry, open) {
 }
 
 const MARKS = {
-  session: () => icon('square-terminal', 14),
+  asks: () => icon('circle-help', 14, 2),
+  session: () => icon('history', 14),
   running: () => icon('circle-dashed', 14, 2),
   here: () => icon('circle-dashed', 14, 2),
   unread: () => h('span.side-dot'),
   failed: () => icon('triangle-alert', 14, 2),
 };
-const MARK_WORDS = { session: 'From the terminal', running: 'Meccha is working', here: 'Meccha is working', unread: 'New reply', failed: 'The reply ended with an error' };
+const MARK_WORDS = { asks: 'Meccha asks you something', session: 'Saved chat', running: 'Meccha is working', here: 'Meccha is working', unread: 'New reply', failed: 'The reply ended with an error' };
 
 function drawMark(el, mark) {
   el.dataset.mark = mark;
@@ -188,7 +191,7 @@ function render() {
 function draw() {
   const now = Date.now();
   const chat = currentChat();
-  const currentId = state.view === 'chat' && chat ? chat.id : null;
+  const currentId = chat ? chat.id : null;
   model = listModel({ workspaces: state.workspaces, chats: state.chats, sessionsIn, hidden: hiddenSessions(), limits, currentId: chat && chat.id });
 
   ui.pinned.classList.toggle('hidden', !model.pinned.length);
@@ -444,8 +447,12 @@ function slide(el, from) {
 let sidebarFocus = null;
 const canFocus = (el) => !!el && el.isConnected && !!el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
 
+let lastFocus = null;
+document.addEventListener('focusin', (ev) => (lastFocus = ev.target));
+
 function passFocus(shown) {
-  const at = document.activeElement;
+  // A button that is gone already has dropped the keyboard before anybody was told.
+  const at = document.activeElement === document.body && lastFocus && !canFocus(lastFocus) ? lastFocus : document.activeElement;
   if (ui.side.contains(at)) {
     if (shown) return;
     sidebarFocus = at;
@@ -464,7 +471,7 @@ function applyCollapsed(collapsed, animate) {
   // The sidebar slides over the page (shell.css). The page gets its new width
   // at once and only glides to its new middle, so nothing reflows on the way.
   const by = (collapsed ? 1 : -1) * ui.side.offsetWidth;
-  slide($(state.view === 'terminal' ? 'terminal-view' : 'chat-view'), by / 2);
+  slide($('chat-view'), by / 2);
   slide(document.querySelector('.topbar-lead'), by);
 }
 
@@ -578,7 +585,7 @@ function restartToUpdate() {
 function explainMissing() {
   openDialog({
     title: 'A part of Meccha is missing',
-    body: ['The program that does the work was not found, so chats and the terminal cannot start. Installing Meccha again puts it back. Your chats are kept.', appInfo.binary ? h('p.missing-path', 'Expected at ', h('span.mono.selectable', appInfo.binary)) : null].filter(Boolean),
+    body: ['The program that does the work was not found, so chats cannot start. Installing Meccha again puts it back. Your chats are kept.', appInfo.binary ? h('p.missing-path', 'Expected at ', h('span.mono.selectable', appInfo.binary)) : null].filter(Boolean),
     actions: [{ label: 'Close', autofocus: true }],
   });
 }
@@ -737,7 +744,7 @@ export function installSidebar() {
   renderStatus();
   lastChat = currentChat();
 
-  for (const name of ['chats', 'busy', 'view', 'sessions', 'workspace']) on(name, renderSoon);
+  for (const name of ['chats', 'busy', 'ask', 'sessions', 'workspace']) on(name, renderSoon);
   on('sessions', (path) => readAt.set(path, Date.now()));
   on('chat', (chat) => {
     // Where the person is has to be visible in the list.

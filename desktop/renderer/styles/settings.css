@@ -506,8 +506,7 @@ dialog:is(.settings, .first-run) > .menu {
   background: var(--accent);
 }
 
-.text-sample,
-.terminal-sample {
+.text-sample {
   margin-bottom: 14px;
   padding: 12px 14px;
   border-radius: var(--r-md);
@@ -521,34 +520,6 @@ dialog:is(.settings, .first-run) > .menu {
 
 .text-sample code {
   font-size: var(--code-size);
-}
-
-.terminal-sample {
-  background: var(--term-bg);
-  outline: 1px solid var(--line);
-  outline-offset: -1px;
-  color: var(--term-text);
-  font-family: var(--mono);
-  line-height: 1.4;
-}
-
-.terminal-sample .prompt {
-  color: var(--accent);
-}
-
-.terminal-sample .dim {
-  color: var(--text-3);
-}
-
-.stepper {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-}
-
-.stepper output {
-  min-width: 48px;
-  text-align: center;
 }
 
 /* ── Choices with a sentence each ─────────────────────────────────────── */

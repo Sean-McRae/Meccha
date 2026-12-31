@@ -155,7 +155,7 @@ test('.gitignore without git', () => {
 
 test('the page is known wherever Meccha is installed', () => {
   const root = process.platform === 'win32' ? 'D:\\' : '/opt/';
-  for (const folder of ['Sean~1', '[Tools]', '100%', 'a^b', '#1', "Bob's {x}", 'Jürgen Ö', 'a b']) {
+  for (const folder of ['Robin~1', '[Tools]', '100%', 'a^b', '#1', "Bob's {x}", 'Jürgen Ö', 'a b']) {
     const page = path.join(root, folder, 'index.html');
     // Some signs are written out by one side and not by the other.
     const asLoaded = new URL(pathToFileURL(page).href.replace(/%(7E|5B|5D|5E|7B|7D)/gi, (c) => decodeURIComponent(c))).href;

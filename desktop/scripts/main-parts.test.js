@@ -28,7 +28,7 @@ const load = Module._load;
 Module._load = (name, ...rest) => (name === 'electron' ? electron : load(name, ...rest));
 
 const { score, best } = require('../main/fuzzy.js');
-const { chatArgs, joinDeltas } = require('../main/chat.js');
+const { onceArgs, joinDeltas } = require('../main/chat.js');
 const { COLORS } = require('../main/window.js');
 const { isPage } = require('../main/ipc.js');
 const provider = require('../main/provider.js');
@@ -50,10 +50,10 @@ test('only the app page may call', () => {
 });
 
 test('a prompt is never an argument, and no value can become an option', () => {
-  const args = chatArgs({ cwd: '--evil', sessionId: 'abc-1', permissionMode: 'plan', model: '--dangerous', effort: 'high', allowedTools: ['Bash(npm test)', '', 4], prompt: '-x' });
-  assert.deepStrictEqual(args.slice(5), ['--permission-mode=plan', '--model=--dangerous', '--effort=high', '--allowed-tools=Bash(npm test)', '--cwd=--evil', '--resume=abc-1']);
+  const args = onceArgs({ cwd: '--evil', sessionId: 'abc-1', mode: 'plan', model: '--dangerous', effort: 'high', prompt: '-x' });
+  assert.deepStrictEqual(args.slice(5), ['--permission-mode=plan', '--model=--dangerous', '--effort=high', '--cwd=--evil', '--resume=abc-1']);
   assert.ok(!args.includes('-x'));
-  assert.deepStrictEqual(chatArgs({ cwd: '/a', sessionId: '../x y', permissionMode: 'root', effort: 'huge' }).slice(5), ['--cwd=/a']);
+  assert.deepStrictEqual(onceArgs({ cwd: '/a', sessionId: '../x y', mode: 'root', effort: 'huge' }).slice(5), ['--cwd=/a']);
 });
 
 test('text of one frame travels as one event, in order', () => {
@@ -73,9 +73,13 @@ test('files: the name first, then the folders', () => {
   assert.strictEqual(find('')[0], 'README.md');
   assert.strictEqual(score('a.ts', 'b'), -1);
   const many = Array.from({ length: 60000 }, (_, i) => ({ rel: `pkg${i % 300}/lib/module-${i}.ts`, kind: 'file' }));
-  const started = Date.now();
-  best(many, 'mod599', 30);
-  assert.ok(Date.now() - started < 400, `${Date.now() - started} ms`);
+  // The best of three: how long it takes, not what else the machine does.
+  const times = [1, 2, 3].map(() => {
+    const started = performance.now();
+    best(many, 'mod599', 30);
+    return performance.now() - started;
+  });
+  assert.ok(Math.min(...times) < 400, `${times.map(Math.round)} ms`);
 });
 
 test('search leaves out what git ignores', async () => {

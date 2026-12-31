@@ -458,8 +458,7 @@ pub async fn drag_native(ctx: &ActionCtx, from: &TargetArgs, to: &TargetArgs, st
 }
 
 /// Approach on the same curve, press, hold dead still
-/// for `min(max(seconds, 0), 30)` seconds (no jitter: a periodic jiggle is
-/// what Press & Hold challenges read as non-human), release. Reports and
+/// for `min(max(seconds, 0), 30)` seconds, release. Reports and
 /// stealth-accounts the MEASURED hold.
 pub async fn mouse_hold(
     ctx: &ActionCtx,

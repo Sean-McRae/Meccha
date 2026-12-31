@@ -63,26 +63,22 @@ pub struct Budgets {
 }
 
 impl Budgets {
-    /// Local servers: tokens cost nothing but time, so budgets are in hours
-    /// (one or two agents share the server). Hosted with pricing: dollars.
-    /// Hosted without pricing: tokens.
+    /// Local servers cost nothing but time, and how much of it a mission may
+    /// take is the person's to say: no limit unless they set one. Hosted
+    /// with pricing: dollars. Hosted without pricing: tokens.
     pub fn defaults(local: bool, priced: bool, settings: Option<&BudgetSettings>) -> Self {
         let (agent, mission, day) = if local {
-            (
-                Limit { hours: Some(20.0), ..Default::default() },
-                Limit { hours: Some(100.0), ..Default::default() },
-                Limit { hours: Some(40.0), ..Default::default() },
-            )
+            Default::default()
         } else if priced {
             (
                 Limit { usd: Some(10.0), ..Default::default() },
-                Limit { usd: Some(50.0), hours: Some(200.0), ..Default::default() },
+                Limit { usd: Some(50.0), ..Default::default() },
                 Limit { usd: Some(25.0), ..Default::default() },
             )
         } else {
             (
                 Limit { tokens: Some(20_000_000), ..Default::default() },
-                Limit { tokens: Some(100_000_000), hours: Some(200.0), ..Default::default() },
+                Limit { tokens: Some(100_000_000), ..Default::default() },
                 Limit { tokens: Some(50_000_000), ..Default::default() },
             )
         };
@@ -254,9 +250,9 @@ mod tests {
     #[test]
     fn defaults_follow_the_provider_and_settings_override_per_field() {
         let local_b = Budgets::defaults(true, false, None);
-        assert!(local_b.mission.hours.is_some() && local_b.mission.usd.is_none());
+        assert!(!local_b.agent.is_set() && !local_b.mission.is_set() && !local_b.day.is_set(), "one's own machine costs nothing");
         let hosted = Budgets::defaults(false, true, None);
-        assert!(hosted.day.usd.is_some());
+        assert!(hosted.day.usd.is_some() && hosted.mission.hours.is_none(), "money is limited, not time");
         let unpriced = Budgets::defaults(false, false, None);
         assert!(unpriced.day.tokens.is_some() && unpriced.day.usd.is_none());
         let custom = BudgetSettings {
