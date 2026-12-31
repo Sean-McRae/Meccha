@@ -483,6 +483,8 @@ struct Sees {
 }
 
 pub(super) struct Along {
+    /// Its number, by which the person ends it alone.
+    id: usize,
     session: String,
     /// As the person knows it.
     pub(super) name: String,
@@ -1161,7 +1163,7 @@ pub(crate) fn now_here(session: &str) -> Vec<Value> {
     here(session).iter().map(|one| {
         let waits: Vec<String> = lock(&one.wish).1.events.iter().map(|e| e.name.clone()).collect();
         json!({
-            "name": one.name, "camera": one.camera, "to": one.to, "for": waits, "company": !lock(&one.wish).1.company.is_empty(),
+            "id": one.id, "name": one.name, "camera": one.camera, "to": one.to, "for": waits, "company": !lock(&one.wish).1.company.is_empty(),
             // To the thousand: a number that changes with every look is noise.
             "tokens_a_minute": one.a_minute().div_ceil(1_000) * 1_000,
             "unseen": lock(&one.sees).unseen.clone(),
@@ -1193,13 +1195,22 @@ pub(crate) fn stop(session: &str) {
     sessions.sort();
     sessions.dedup();
     for of in sessions {
-        for one in mine(&of) {
-            one.shut();
-            registry::drop_live(&of, &one.source_id());
-            registry::post_notice(&of, format!("<monitor-event id=\"watching {}\">\nThe person ended the watching.\n</monitor-event>", one.name.replace('"', "'")));
-            one.leaves();
-        }
+        mine(&of).iter().for_each(ended);
     }
+}
+
+/// The person's stop for this one alone. False: it is over already.
+pub(crate) fn stop_one(session: &str, id: usize) -> bool {
+    let one = here(session).into_iter().find(|one| one.id == id);
+    one.iter().for_each(ended);
+    one.is_some()
+}
+
+fn ended(one: &Arc<Along>) {
+    one.shut();
+    registry::drop_live(&one.session, &one.source_id());
+    registry::post_notice(&one.session, format!("<monitor-event id=\"watching {}\">\nThe person ended the watching.\n</monitor-event>", one.name.replace('"', "'")));
+    one.leaves();
 }
 
 /// What the footer of the terminal shows as long as something is watched.
@@ -1419,7 +1430,9 @@ async fn over(ctx: &ToolContext, live: &str, name: String, camera: bool, sound: 
         let more = (2..).map(|k| format!("{name} ({k})"));
         std::iter::once(name.clone()).chain(more).find(|n| !taken(n)).expect("endless")
     };
+    static NUMBERS: AtomicUsize = AtomicUsize::new(1);
     let one = Arc::new(Along {
+        id: NUMBERS.fetch_add(1, Ordering::SeqCst),
         session: ctx.session_id.clone(),
         name: name.clone(),
         live: live.trim().to_string(),
@@ -1816,6 +1829,27 @@ pub(super) mod tests {
         assert!(until(12.0, || said("What a big red bus!") > 0).await, "{:?}", lock(&voice::SAID));
         assert_eq!(said("That one sits well."), 0);
         one.end();
+    }
+
+    /// Of two that are watched the person ends one, and the other goes on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_of_two_is_ended_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let began = Instant::now();
+        let (ctx, _server) = at(dir.path(), "along-two", |_| answer(Duration::ZERO, "Line 1: A field.\nLine 2: no")).await;
+        for name in ["one.mp4", "two.mp4"] {
+            over(&ctx, name, name.into(), false, None, drawn(began, |t| Some(room(t, Some(1.0)))), wish(&json!({"for": [{"when": "a goal"}]})).unwrap()).await.unwrap();
+        }
+        let id = |name: &str| now_here("along-two").iter().find(|w| w["name"] == name).and_then(|w| w["id"].as_u64()).map(|id| id as usize);
+        let (one, two) = (id("one.mp4").unwrap(), id("two.mp4").unwrap());
+        assert!(one != two && stop_one("along-two", one));
+        assert!(id("one.mp4").is_none() && id("two.mp4") == Some(two) && awaits("along-two"));
+        let told = registry::take_notices("along-two").join("");
+        assert!(told.contains("watching one.mp4") && told.contains("The person ended the watching.") && !told.contains("two.mp4"), "{told}");
+        // It is over already, and another session's is not to be ended here.
+        assert!(!stop_one("along-two", one) && !stop_one("along-other", two));
+        stop("along-two");
+        assert!(now_here("along-two").is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
