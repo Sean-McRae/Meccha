@@ -332,7 +332,7 @@ something that can happen in normal use.
 | `auditLog({ lines })` | `{ ok, events: [{ ts, kind, subject, target, detail }], whole, problem }`, newest first; `whole` is null when nobody could check |
 | `checkUp({ cwd, full })` | `meccha doctor` as `{ ok, server, model, chat, tools, connectors, counts, warnings }`; `full` also asks the model something |
 | `liveTalk({ chat, cwd, …, talk, do, hands })` | voice mode in the session of that chat, `talk` in docs/LIVE.md. `talk` is its id, `do` start (starts the session too), stop, mute, unmute, hush, press or release |
-| `talkSign({ on, state, title, words, muted, speaks, levels, voice, dark, calm })` | what stands on the sign above other programs; `onTalkAct(word)`: which of its buttons was pressed (mute, unmute, hush, stop, show) |
+| `talkSign({ on, state, title, words, muted, speaks, levels, voice, dark, calm })` | what stands on the sign above other programs; `onTalkAct(word)`: which of its buttons was pressed (mute, unmute, press, release, hush, stop, show) |
 | `liveGet({ chat, cwd, what, agent })` | `{ ok, data }` |
 | `onLiveEvent({ chat, run, events })` | lines of `docs/LIVE.md`, those of one frame together |
 | `onLiveStderr({ chat, run, line })`, `onLiveClosed({ chat, run, why, code, signal, error })` | why: idle, stopped, crash |

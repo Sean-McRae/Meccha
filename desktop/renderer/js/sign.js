@@ -8,6 +8,18 @@ import { createWave } from './composer/wave.js';
 const act = (word) => () => window.sign.act(word);
 const button = (name, label, word) => h('button.icon-btn', { type: 'button', 'aria-label': label, title: label, onclick: act(word) }, icon(name));
 
+/** Listens for as long as it is held. */
+function holdButton() {
+  const el = button('mic', 'Hold to talk', 'release');
+  el.onclick = null;
+  el.addEventListener('pointerdown', (ev) => {
+    el.setPointerCapture(ev.pointerId);
+    act('press')();
+  });
+  for (const end of ['pointerup', 'pointercancel']) el.addEventListener(end, act('release'));
+  return el;
+}
+
 const fox = talkingFox(52);
 const wave = createWave();
 const title = h('strong');
@@ -36,12 +48,12 @@ window.sign.onShows((now) => {
   wave.speaking(does === 'hear');
   if (now.levels.length) wave.loud(now.levels);
   fox.loud(does === 'speak' ? now.voice : Math.max(0, ...now.levels));
-  const want = `${now.muted} ${now.speaks}`;
+  const want = `${now.holds || now.muted} ${now.holds} ${now.speaks}`;
   if (want === made) return;
   made = want;
   buttons.replaceChildren(
     ...(now.speaks ? [button('volume-x', 'Be quiet', 'hush')] : []),
-    now.muted ? button('mic-off', 'Turn the microphone on', 'unmute') : button('mic', 'Mute', 'mute'),
+    now.holds ? holdButton() : now.muted ? button('mic-off', 'Turn the microphone on', 'unmute') : button('mic', 'Mute', 'mute'),
     button('x', 'End voice mode', 'stop'),
   );
 });

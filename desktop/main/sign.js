@@ -15,7 +15,7 @@ const PAGE = path.join(__dirname, '..', 'renderer', 'sign.html');
 const WIDTH = 440;
 const HEIGHT = 76;
 const EDGE = 24; // from the end of the screen
-const ACTS = ['mute', 'unmute', 'hush', 'stop', 'show'];
+const ACTS = ['mute', 'unmute', 'press', 'release', 'hush', 'stop', 'show'];
 
 let sign = null;
 let ready = false;
@@ -28,7 +28,7 @@ function wanted(given) {
   const levels = Array.isArray(given.levels) ? given.levels.filter((l) => Number.isFinite(l)).slice(-100) : [];
   return {
     state: text(given.state, 20), title: text(given.title, 60), words: text(given.words, 300),
-    muted: given.muted === true, speaks: given.speaks === true, dark: given.dark === true, calm: given.calm === true,
+    muted: given.muted === true, holds: given.holds === true, speaks: given.speaks === true, dark: given.dark === true, calm: given.calm === true,
     voice: Number.isFinite(given.voice) ? given.voice : 0, levels,
   };
 }

@@ -1,7 +1,7 @@
 // How a talk looks: the button that begins it, the one calm view with the fox
 // that listens, thinks and speaks, and the small sign while the person reads
 // or writes in the chat meanwhile. talk.js knows what happens.
-import { talk, talksHere, talkChat, startTalk, tellTalk, showLarge, installTalkEvents } from './talk.js';
+import { talk, talksHere, talkChat, startTalk, tellTalk, holdTalk, showLarge, installTalkEvents } from './talk.js';
 import { currentChat, openChat } from './state.js';
 import { on } from './bus.js';
 import { action } from './actions.js';
@@ -17,6 +17,8 @@ import { toast } from './ui/toast.js';
 import { createWave } from './composer/wave.js';
 
 const STATES = { preparing: 'One moment', listening: 'Listening', hearing: 'Listening to you', thinking: 'Working', speaking: 'Speaking', muted: 'Your microphone is off' };
+/** What is going on, in words. */
+const stateWords = () => (talk.hands === 'key' && talk.state === 'muted' ? 'Hold Space and speak' : STATES[talk.state] || 'Voice mode');
 const FOX = { preparing: 'listen', listening: 'listen', hearing: 'hear', thinking: 'think', speaking: 'speak', muted: 'muted' };
 
 async function begin() {
@@ -52,13 +54,30 @@ function doing() {
 }
 
 const muteButton = () => {
-  const button = h('button.btn.quiet.talk-mute', { type: 'button', onclick: () => tellTalk(talk.state === 'muted' ? 'unmute' : 'mute') });
+  const holds = () => talk.hands === 'key';
+  const button = h('button.btn.quiet.talk-mute', {
+    type: 'button',
+    onclick: () => holds() || tellTalk(talk.state === 'muted' ? 'unmute' : 'mute'),
+    onpointerdown: (ev) => {
+      if (!holds()) return;
+      button.setPointerCapture(ev.pointerId);
+      holdTalk(true);
+    },
+    onpointerup: () => holdTalk(false),
+    onpointercancel: () => holdTalk(false),
+  });
   let muted = null;
   return {
     button,
     draw() {
-      if (muted === (talk.state === 'muted')) return;
-      muted = talk.state === 'muted';
+      const now = holds() ? 'key' : talk.state === 'muted';
+      if (muted === now) return;
+      muted = now;
+      if (now === 'key') {
+        button.removeAttribute('aria-pressed');
+        button.replaceChildren(icon('mic'), h('span', 'Hold to talk'));
+        return;
+      }
       button.setAttribute('aria-pressed', String(muted));
       button.replaceChildren(icon(muted ? 'mic-off' : 'mic'), h('span', muted ? 'Turn the microphone on' : 'Mute'));
     },
@@ -87,7 +106,7 @@ export function talkSign() {
       wave.run(now);
     }
     if (!now) return;
-    set(words, STATES[talk.state] || 'Voice mode');
+    set(words, stateWords());
     set(what, talk.live || (talk.speaks && talk.own) || doing() || (talksHere() ? '' : (talkChat() || {}).title || ''));
     wave.speaking(talk.state === 'hearing');
     mute.draw();
@@ -115,7 +134,7 @@ function installSign() {
     const look = document.documentElement.dataset; // theme.js sets it
     const { levels, voice } = loud;
     const now = {
-      on: true, state: stance(work), title: STATES[talk.state] || 'Voice mode',
+      on: true, state: stance(work), title: talk.hands === 'key' && talk.state === 'muted' ? 'Hold the microphone and speak' : stateWords(), holds: talk.hands === 'key',
       words: (talk.question && talk.question.say) || talk.live || (talk.speaks && talk.own) || work || talk.notice || talk.theirs,
       muted: talk.state === 'muted', speaks: talk.speaks, dark: look.theme === 'dark', calm: look.motion === 'reduced',
     };
@@ -130,6 +149,7 @@ function installSign() {
     tell();
   });
   window.meccha.onTalkAct((word) => {
+    if (word === 'press' || word === 'release') return holdTalk(word === 'press');
     if (word !== 'show') return tellTalk(word);
     if (!talksHere()) openChat(talk.chatId);
     return showLarge(true);
@@ -225,7 +245,7 @@ export function installTalk() {
       fox.does(now);
     }
     root.dataset.state = talk.state;
-    set(ui.status, STATES[talk.state] || '');
+    set(ui.status, stateWords());
     set(ui.theirs, talk.live || talk.theirs);
     ui.theirs.classList.toggle('live', !!talk.live);
     // A question stands in its own frame, once.
@@ -260,6 +280,21 @@ export function installTalk() {
     if (talk.speaks) tellTalk('hush');
     else showLarge(false);
   }, true);
+
+  // Space held anywhere but where it types.
+  const types = (el) => !!el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
+  document.addEventListener('keydown', (ev) => {
+    if (ev.code !== 'Space' || talk.hands !== 'key' || !ui || types(ev.target) || document.querySelector('dialog[open], .menu')) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    holdTalk(true);
+  }, true);
+  document.addEventListener('keyup', (ev) => {
+    if (ev.code !== 'Space' || !talk.held) return;
+    ev.preventDefault();
+    holdTalk(false);
+  }, true);
+  window.addEventListener('blur', () => holdTalk(false));
 
   action({ id: 'talk.start', title: 'Talk with Meccha', group: 'Chat', icon: 'audio-lines', keys: 'mod+shift+j', run: () => (talksHere() && talk.large ? showLarge(false) : begin()) });
   action({ id: 'talk.mute', title: 'Turn the microphone off or on in voice mode', group: 'Chat', icon: 'mic-off', when: () => talk.on, run: () => tellTalk(talk.state === 'muted' ? 'unmute' : 'mute') });

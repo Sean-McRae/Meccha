@@ -2,12 +2,12 @@
 // `talk`). Here is what is known of it; talk-view.js draws it. The
 // microphone and the voice belong to the program, never to this page.
 import { emit, on } from './bus.js';
-import { state, currentChat, createChat } from './state.js';
+import { state, currentChat, createChat, prefs } from './state.js';
 import { toSession } from './chat/engine.js';
 import { voice, cancelVoice, offerModel } from './voice.js';
 import { stopReading } from './aloud.js';
 
-const NONE = { on: false, id: null, chatId: null, state: '', large: true, live: '', theirs: '', own: '', speaks: false, heard: '', question: null, notice: '' };
+const NONE = { on: false, hands: 'free', held: false, id: null, chatId: null, state: '', large: true, live: '', theirs: '', own: '', speaks: false, heard: '', question: null, notice: '' };
 export const talk = { ...NONE };
 
 const changed = () => emit('talk', talk);
@@ -30,9 +30,9 @@ export async function startTalk() {
   const chat = currentChat() || createChat();
   count += 1;
   const id = `talk-${Date.now().toString(36)}-${count}`;
-  Object.assign(talk, NONE, { on: true, id, chatId: chat.id, state: 'preparing' });
+  Object.assign(talk, NONE, { on: true, id, chatId: chat.id, state: 'preparing', hands: prefs().talkHands === 'key' ? 'key' : 'free' });
   changed();
-  const res = await toSession('liveTalk', chat, { talk: id, do: 'start', hands: 'free' });
+  const res = await toSession('liveTalk', chat, { talk: id, do: 'start', hands: talk.hands });
   if (!res.error) return null;
   if (talk.id === id) over();
   return (res.failure && `${res.failure.title}. ${res.failure.detail}`) || res.error;
@@ -43,7 +43,14 @@ function over() {
   changed();
 }
 
-/** 'stop' | 'mute' | 'unmute' | 'hush' */
+/** Where it listens only while something is held: that went down, or up. */
+export function holdTalk(down) {
+  if (!talk.on || talk.hands !== 'key' || talk.held === down) return;
+  talk.held = down;
+  tellTalk(down ? 'press' : 'release');
+}
+
+/** 'stop' | 'mute' | 'unmute' | 'hush' | 'press' | 'release' */
 export function tellTalk(word) {
   if (!talk.on) return;
   const { id, chatId } = talk;

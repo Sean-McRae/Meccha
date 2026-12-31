@@ -105,3 +105,18 @@ test('a session that cannot be started ends it with the reason', async () => {
   assert.match(await startTalk(), /No model/);
   assert.strictEqual(talk.on, false);
 });
+
+test('held to talk: one press and one release, and nothing where it listens all the time', async () => {
+  const { store, holdTalk, talk, startTalk } = await parts;
+  store.state.prefs.talkHands = 'key';
+  await startTalk();
+  assert.strictEqual(calls.find(([n]) => n === 'liveTalk')[1].hands, 'key');
+  for (const down of [true, true, false, false]) holdTalk(down);
+  assert.deepStrictEqual(orders(), ['start', 'press', 'release']);
+  store.state.prefs.talkHands = 'free';
+  listeners.closed({ chat: talk.chatId, run: 1, why: 'crash', code: 1, signal: null, error: null });
+  calls.length = 0;
+  await startTalk();
+  holdTalk(true);
+  assert.deepStrictEqual(orders(), ['start']);
+});
