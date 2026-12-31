@@ -7641,6 +7641,7 @@ async fn run_subagent_inner(
         );
     }
     crate::agent_control::begin(&child_session_id);
+    crate::live::view::sent_out(&child_session_id, ctx);
     // Its session view: the main view's renderer, fed its own stream.
     let screen = crate::render::screen::start(&child_session_id, &prompt);
     emit_optional(

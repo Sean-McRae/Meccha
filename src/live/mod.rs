@@ -19,6 +19,7 @@ pub(crate) mod prompter;
 pub(crate) mod state;
 pub(crate) mod view;
 pub(crate) mod waiting;
+pub(crate) mod web;
 
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};

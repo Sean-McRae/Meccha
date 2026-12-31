@@ -740,7 +740,8 @@ fn run_sessions(action: SessionsAction, cwd: &Path, color: bool) -> Result<()> {
             if json {
                 let messages = if whole {
                     let said = crate::sessions::whole::whole(&store.path)?;
-                    json!(said.iter().map(crate::sessions::whole::Said::to_json).collect::<Vec<_>>())
+                    let files = store.files_dir();
+                    json!(said.iter().map(|one| one.to_json(&files)).collect::<Vec<_>>())
                 } else {
                     json!(messages)
                 };
