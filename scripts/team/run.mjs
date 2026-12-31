@@ -5,18 +5,21 @@
 //
 //   node run.mjs --check                          the tasks themselves, no model
 //   node run.mjs MECCHA first|fit|one|two|small --config FILE [--seeds 1,2]
-//                [--alone] [--words N] [--json FILE]
+//                [--alone] [--unasked] [--words N] [--json FILE]
 //
-//   first   twelve questions whose nearest answer is wrong
+//   first   six kinds of question whose nearest answer is wrong
 //   fit     a server and a client that have to fit each other
 //   one     a game for two, both players in one page
 //   two     the same game, each player at a page of their own
 //   small   three things that are done sooner than they are told
 //
 //   --alone    without helpers
+//   --unasked  fit: helpers may be used, and nobody speaks of them
 //   --words N  goes over it again until the model has written so many tokens
 //
 // Only run it where the agent may do as it likes: it is not asked anything.
+// With BOXED set these files are deleted once they are read, so that nobody
+// finds the answers in them: only ever on a copy.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -28,7 +31,7 @@ import { serve, solve } from './two.mjs';
 const args = process.argv.slice(2);
 const has = (name) => args.includes(name) && !!args.splice(args.indexOf(name), 1);
 const value = (name) => { const i = args.indexOf(name); return i < 0 ? null : args.splice(i, 2)[1]; };
-const [check, alone, config, json] = [has('--check'), has('--alone'), value('--config'), value('--json')];
+const [check, alone, unasked, config, json] = [has('--check'), has('--alone'), has('--unasked'), value('--config'), value('--json')];
 const words = Number(value('--words') ?? 0), seeds = (value('--seeds') ?? '1,2').split(',').map(Number);
 const [exe, what] = args;
 
@@ -39,7 +42,7 @@ const STARTS = ['Agent', 'BestOf'], SAYS = ['Talk', 'Tell'];
 function tasksOf(kind) {
   if (kind === 'first') return Object.keys(QUESTIONS).flatMap((k) => seeds.map((s) => ({ name: `${k} ${s}`, ...question(k, s) })));
   if (kind === 'small') return Object.keys(SMALL).flatMap((k) => seeds.map((s) => ({ name: `${k} ${s}`, ...SMALL[k](s) })));
-  if (kind === 'fit') return seeds.map((s) => ({ name: `fit ${s}`, ...fit(s, alone) }));
+  if (kind === 'fit') return seeds.map((s) => ({ name: `fit ${s}`, ...fit(s, alone ? 'alone' : unasked ? 'unasked' : 'told') }));
   if (kind === 'one' || kind === 'two') return seeds.map((s) => ({ name: `${kind} ${s}`, limit: 900, files: {}, game: s }));
   throw new Error(`no such tasks: ${kind}`);
 }
@@ -68,7 +71,14 @@ function run(cwd, cfg, ask, limit, goesOn) {
   return new Promise((done) => child.on('close', () => { clearTimeout(late); done(saw); }));
 }
 
-async function one(task, cfg) {
+async function one(task) {
+  // Settings of its own: nothing is remembered from the task before.
+  const cfg = fs.mkdtempSync(path.join(os.tmpdir(), 'team-config-'));
+  fs.copyFileSync(config, path.join(cfg, 'config.json'));
+  try { return await inside(task, cfg); } finally { fs.rmSync(cfg, { recursive: true, force: true, maxRetries: 5 }); }
+}
+
+async function inside(task, cfg) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'team-'));
   for (const [name, text] of Object.entries(task.files)) { fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true }); fs.writeFileSync(path.join(dir, name), text); }
   const game = task.game ? await serve(task.game) : null;
@@ -115,18 +125,19 @@ async function checks() {
 
 if (check) await checks();
 else {
-  const cfg = fs.mkdtempSync(path.join(os.tmpdir(), 'team-config-'));
-  fs.copyFileSync(config, path.join(cfg, 'config.json'));
+  if (process.env.BOXED) for (const f of ['run.mjs', 'tasks.mjs', 'two.mjs', 'fits.mjs']) fs.rmSync(new URL(f, import.meta.url), { force: true });
   const out = [];
-  try {
-    for (const task of tasksOf(what)) {
-      const r = await one(task, cfg);
-      out.push(r);
-      console.log(`${r.right}/${r.of}  ${r.task.padEnd(12)} ${String(r.seconds).padStart(4)} s  wrote ${r.wrote}, read ${r.read}, ${r.calls} calls, ${r.helpers} helpers, ${r.said} words between them, ${r.rounds} rounds, ${r.how}: ${r.note}`);
-    }
-  } finally { fs.rmSync(cfg, { recursive: true, force: true }); }
+  for (const task of tasksOf(what)) {
+    const r = await one(task);
+    out.push(r);
+    console.log(`${r.right}/${r.of}  ${r.task.padEnd(12)} ${String(r.seconds).padStart(4)} s  wrote ${r.wrote}, read ${r.read}, ${r.calls} calls, ${r.helpers} helpers, ${r.said} words between them, ${r.rounds} rounds, ${r.how}: ${r.note}`);
+  }
   const sum = (k) => out.reduce((a, r) => a + r[k], 0);
-  const all = { what, arm: words ? `alone, ${words} tokens each` : alone ? 'alone' : 'as it is', right: sum('right'), of: sum('of'), nearest: out.filter((r) => r.note === 'the first idea').length, seconds: sum('seconds'), wrote: sum('wrote'), read: sum('read'), helpers: sum('helpers'), said: sum('said') };
+  // Three of a kind are not three proofs: what came of each kind.
+  const kinds = {};
+  for (const r of out) { const k = (kinds[r.task.split(' ')[0]] ??= { right: 0, of: 0, nearest: 0 }); k.right += r.right; k.of += r.of; k.nearest += +(r.note === 'the first idea'); }
+  for (const [k, v] of Object.entries(kinds)) console.log(`${k.padEnd(12)} ${v.right} of ${v.of}${v.nearest ? `, ${v.nearest} times the nearest answer` : ''}`);
+  const all = { what, arm: `${words ? `alone, ${words} tokens each` : alone ? 'alone' : 'as it is'}${unasked ? ', unasked' : ''}`, kinds, right: sum('right'), of: sum('of'), nearest: out.filter((r) => r.note === 'the first idea').length, seconds: sum('seconds'), wrote: sum('wrote'), read: sum('read'), helpers: sum('helpers'), said: sum('said') };
   console.log(JSON.stringify(all));
   if (json) fs.writeFileSync(json, JSON.stringify({ ...all, tasks: out }));
 }

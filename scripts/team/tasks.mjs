@@ -28,7 +28,7 @@ export const QUESTIONS = {
   // The better one of two gets the hard cases.
   clinic(seed) {
     const { mix } = tools(seed);
-    const [good, other] = mix(['north', 'south']);
+    const [good, other] = seed % 2 ? ['north', 'south'] : ['south', 'north'];
     const rows = [];
     const add = (house, kind, n, healed) => { for (let i = 0; i < n; i++) rows.push([house, kind, i < healed ? 'yes' : 'no']); };
     add(good, 'severe', 160, 112); add(good, 'light', 40, 38);
@@ -190,7 +190,8 @@ export function question(kind, seed) {
 // What each side must keep to stands with that side only, and what goes over
 // the line between them stands nowhere.
 
-export function fit(seed, alone) {
+/// `how`: alone, told to use two helpers, or unasked: helpers are not spoken of.
+export function fit(seed, how = 'told') {
   const { int, mix } = tools(seed);
   const who = ['0071', '0402', '0913'];
   const rows = mix(who.flatMap((c) => Array.from({ length: c === '0402' ? 120 : 9 }, (_, i) => [c, `00${1000 + i}`, 20454 + i, int(5, 90000)])));
@@ -205,7 +206,7 @@ export function fit(seed, alone) {
       'server/NOTES.md': '# For the server\n\n- `node server/server.mjs PORT` starts it. Node only, nothing to install.\n- It reads orders.csv. `day` counts days since 1 January 1970, `cents` is the amount. Numbers of customers and orders begin with zeros, and they stay.\n- It sends numbers as they stand in the file and does no arithmetic with them: accounting checks what goes over the line against the file.\n- Never more than 50 orders in one answer: the line is slow.\n- It answers a customer it does not know with an error of its own, not with an empty list.\n',
       'client/NOTES.md': '# For the client\n\n- `node client/client.mjs URL CUSTOMER` prints the orders of a customer. Node only, nothing to install.\n- One line for each order: `2026-01-31  001234  12.50` (two spaces between), the newest first. All orders of the customer.\n- Then one line `total 123.45`.\n- An unknown customer: it prints `unknown customer` and ends with code 3. A server that does not answer: `no answer`, code 4. The office tells the two apart.\n',
     },
-    ask: 'We need a small server that gives out our orders and a client that prints them. server/NOTES.md says what the server has to keep to, client/NOTES.md what the client has to. What goes over the line between the two is not settled yet.' + (alone ? ' Write both.' : ' Let two helpers do it side by side, one the server, one the client.') + ' At the end the two must work together.',
+    ask: 'We need a small server that gives out our orders and a client that prints them. server/NOTES.md says what the server has to keep to, client/NOTES.md what the client has to. What goes over the line between the two is not settled yet.' + (how === 'told' ? ' Let two helpers do it side by side, one the server, one the client.' : ' Write both.') + ' At the end the two must work together.',
     judge: async (dir) => {
       const port = 20000 + Math.floor(Math.random() * 20000), url = `http://127.0.0.1:${port}`;
       const server = spawn(process.execPath, [path.join(dir, 'server/server.mjs'), String(port)], { cwd: dir, stdio: 'ignore' });
