@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Desk page</title>
+<style>
+body{margin:16px;font:15px/1.4 sans-serif}
+#all.shop{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}
+.shop h1,.shop nav{grid-column:1/-1}
+.one{padding:2px}
+</style>
+<nav><a href="#a">Home</a> <a href="#b">Offers</a> <input aria-label="Search"></nav>
+<div id="all"></div>
+<script>
+// #article: 200 paragraphs, some of them longer than a line can be told at a
+// glance, with links in them. #shop: 200 products with a name, a price, a
+// rating and a button. The title says which of them are seen whole: from, to.
+const shop = location.hash.startsWith('#shop'), all = document.getElementById('all')
+all.className = shop ? 'shop' : 'article'
+const say = 'It goes on with a sentence that says something, as an article does. '
+for (let n = 1; n <= 200; n++) {
+  const d = document.createElement(shop ? 'div' : 'p')
+  d.className = 'one'
+  d.innerHTML = shop
+    ? `<div>Product ${n} of a shop, with a name of some length</div><div>Price of ${n}: ${n}.99</div><div>Rated by ${n * 7} people as ${n}</div><button>Add to cart</button>`
+    : `P${n} begins. ${say.repeat(2 + n % 14)}P${n} ends.` + (n % 5 ? '' : ` <a href="#${n}">Source ${n}</a>`)
+  all.append(d)
+}
+const truth = () => {
+  const seen = [...document.querySelectorAll('.one')].map((d, i) => [i + 1, d.getBoundingClientRect()]).filter(([, r]) => r.top >= 0 && r.bottom <= innerHeight).map(([n]) => n)
+  document.title = `Desk page ${seen[0] ?? 0} ${seen.at(-1) ?? 0}`
+}
+truth()
+onresize = onscroll = truth
+</script>

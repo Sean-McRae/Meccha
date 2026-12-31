@@ -8,6 +8,7 @@ mod common;
 
 use common::*;
 use meccha_desk::hands::Ask;
+use meccha_desk::Tree;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -409,10 +410,10 @@ fn places_in_old_pictures_where_they_hand_them_on() {
     }
 }
 
-/// Asking only for what may have changed has to give the very same as reading
-/// all, and quickly.
+/// A window that was read before has to be told as one that never was, and
+/// quickly.
 #[test]
-fn a_long_list_read_again_is_the_same_as_read_whole() {
+fn a_long_list_read_again_is_the_same_as_read_anew() {
     if !asked() || !cfg!(windows) {
         return;
     }
@@ -420,7 +421,7 @@ fn a_long_list_read_again_is_the_same_as_read_whole() {
     let mut s = hands();
     s.ok(json!({"action": "wait", "window": LIST, "seconds": 60}));
     let id = window(s.0.desk(), LIST).id;
-    let (mut quick, mut whole) = (Vec::new(), Vec::new());
+    let (mut quick, mut anew) = (Vec::new(), Vec::new());
     for round in 0..8 {
         s.ok(json!({"action": "set", "target": "Pause", "value": false, "window": LIST}));
         std::thread::sleep(Duration::from_millis(1_800));
@@ -432,20 +433,33 @@ fn a_long_list_read_again_is_the_same_as_read_whole() {
         s.ok(json!({"action": "set", "target": "Pause", "value": true, "window": LIST}));
         std::thread::sleep(Duration::from_millis(300));
         let began = Instant::now();
-        let again = s.0.desk().again(id, 4_000).unwrap().expect("a list that was read before is read again");
+        let again = s.0.desk().tree(id, 4_000).unwrap();
         quick.push(began.elapsed().as_millis());
+        let mut other = hands();
         let began = Instant::now();
-        let all = s.0.desk().tree(id, 4_000).unwrap();
-        whole.push(began.elapsed().as_millis());
-        assert!(all.nodes.len() > 300, "{} controls", all.nodes.len());
-        assert_eq!(again.nodes.len(), all.nodes.len(), "round {round}");
-        for (a, b) in again.nodes.iter().zip(&all.nodes) {
+        let mut new = other.0.desk().tree(id, 4_000).unwrap();
+        anew.push(began.elapsed().as_millis());
+        while (new.cut || new.old > 0) && began.elapsed() < Duration::from_secs(5) {
+            new = other.0.desk().tree(id, 4_000).unwrap();
+        }
+        let seen = |t: &Tree| t.nodes.iter().filter(|n| !n.away).cloned().collect::<Vec<_>>();
+        let (again, new) = (seen(&again), seen(&new));
+        assert!(new.len() > 30, "{} controls", new.len());
+        assert_eq!(again.len(), new.len(), "round {round}");
+        for (a, b) in again.iter().zip(&new) {
             assert_eq!(a, b, "round {round}");
         }
+        // And all of it, once there was time for that.
+        let end = Instant::now() + Duration::from_secs(10);
+        while s.0.desk().more(id, Duration::from_millis(100)).unwrap() > 0 && Instant::now() < end {}
+        let all = s.0.desk().tree(id, 4_000).unwrap();
+        let many = |role: &str, name: &str| all.nodes.iter().filter(|n| n.role == role && n.name.starts_with(name)).count();
+        let (texts, fields, buttons) = (many("text", "Request "), many("text box", "Note"), many("button", "Accept"));
+        assert!(all.rest == 0 && texts >= 90 && fields == texts && buttons == texts, "{texts} texts, {fields} fields, {buttons} buttons, {} left", all.rest);
     }
     quick.sort_unstable();
-    whole.sort_unstable();
-    println!("\nAGAIN crowd, windows: {} ms as a rule, at worst {} ms; reading all {} ms, at worst {} ms", quick[quick.len() / 2], quick[quick.len() - 1], whole[whole.len() / 2], whole[whole.len() - 1]);
+    anew.sort_unstable();
+    println!("\nAGAIN crowd, windows: {} ms as a rule, at worst {} ms; the first time {} ms, at worst {} ms", quick[quick.len() / 2], quick[quick.len() - 1], anew[anew.len() / 2], anew[anew.len() - 1]);
     assert!(quick[quick.len() / 2] < 300, "{quick:?}");
 }
 
