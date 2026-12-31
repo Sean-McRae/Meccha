@@ -222,7 +222,8 @@ export function createAsks({ input, type }) {
         q && q.aside ? h('span.ask-aside', q.aside) : null,
         h('span.grow'),
         waiting.length > 1 ? h('span.badge.tnum', { 'aria-label': `The first of ${waiting.length} that wait` }, `1 of ${waiting.length}`) : null,
-        h('button.btn.quiet.sm', { type: 'button', dataset: { tip: canClose(ask) ? 'Close without an answer' : 'Say no and stop the reply', keys: 'escape', tipSide: 'top' }, onclick: halt }, canClose(ask) ? 'Close' : 'Stop')
+        // Stop is in the message box, once.
+        canClose(ask) ? h('button.btn.quiet.sm', { type: 'button', dataset: { tip: 'Close without an answer', keys: 'escape', tipSide: 'top' }, onclick: halt }, 'Close') : null
       ),
       scroll,
       h('div.ask-answers', { class: ask.kind }, (text ? typed(ask) : q ? q.choices : yesNo(ask)).filter(Boolean))

@@ -276,6 +276,33 @@ test('changed settings begin the chats anew, but not the session that changed th
   assert.strictEqual(fs.readdirSync(path.join(config, 'projects'), { recursive: true }).length, folder, 'asking leaves no chat behind');
 });
 
+test('while the person writes the program starts, unseen, and the message finds it there', async () => {
+  script = () => [{ text: 'ok' }];
+  const now = live.running();
+  await ask('live:ahead', { cwd: dir, mode: 'acceptEdits' });
+  await ask('live:ahead', { cwd: dir, mode: 'acceptEdits' });
+  assert.strictEqual(live.running(), now + 1, 'one, however long they write');
+  await ask('live:ahead', { cwd: dir, mode: 'plan' });
+  assert.strictEqual(live.running(), now + 1, 'and another one instead when it is to be another');
+  await wait(600);
+  assert.strictEqual(live.working(), 0);
+  const folder = () => fs.readdirSync(path.join(config, 'projects'), { recursive: true }).length;
+  const files = folder();
+  const { run } = await say('ahead', 'one', { mode: 'plan' });
+  await until(() => events('ahead', 'result').length === 1);
+  assert.strictEqual(live.running(), now + 1, 'no second one was started');
+  assert.strictEqual(events('ahead', 'ready').length, 1);
+  assert.ok(events('ahead', 'state').every((e) => e.mode === 'plan'));
+  assert.ok(folder() > files, 'it is saved from the first message on');
+  assert.strictEqual((await say('ahead', 'two', { mode: 'plan' })).run, run);
+  await until(() => events('ahead', 'result').length === 2);
+  // Written, and thought better of: another chat does not get it.
+  await ask('live:ahead', { cwd: dir, mode: 'plan' });
+  assert.notStrictEqual((await say('other', 'x', { mode: 'default' })).run, run);
+  await until(() => events('other', 'result').length === 1);
+  assert.strictEqual(events('other', 'state').at(-1).mode, 'default');
+});
+
 test('a connection changed by hand: the next message goes to the new one', async () => {
   script = () => [{ text: 'ok' }];
   const { run } = await say('changed', 'one');

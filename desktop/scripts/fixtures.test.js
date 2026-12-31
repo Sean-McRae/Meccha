@@ -107,7 +107,7 @@ globalThis.window = {
   addEventListener() {},
   meccha: {
     initial: { platform: 'win32', prefs: {} },
-    ...Object.fromEntries(['liveOpen', 'liveSend', 'liveUnqueue', 'liveInterrupt', 'liveAnswer', 'liveCommand', 'liveSet', 'liveGet', 'liveStopTask', 'liveClose'].map((name) => [name, async (p) => { went.push([name, p]); return { ok: true, run: 1, full: true }; }])),
+    ...Object.fromEntries(['liveOpen', 'liveAhead', 'liveSend', 'liveUnqueue', 'liveInterrupt', 'liveAnswer', 'liveCommand', 'liveSet', 'liveGet', 'liveStopTask', 'liveClose'].map((name) => [name, async (p) => { went.push([name, p]); return { ok: true, run: 1, full: true }; }])),
     onLiveEvent: (cb) => { hear = cb; },
     onLiveStderr() {},
     onLiveClosed() {},

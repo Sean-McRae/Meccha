@@ -14,9 +14,11 @@ const fs = require('node:fs');
 const os = require('node:os');
 const http = require('node:http');
 
-const { playtestDir, realModel } = require('./flags.js');
+const { playtestDir, realModel, playtestPart } = require('./flags.js');
 const { startModelServer } = require('./playtest-server.js');
 const { scriptFor, SIGN_IN } = require('./playtest-script.js');
+const { walk } = require('./playtest-walk.js');
+const { measure } = require('./playtest-measure.js');
 const chat = require('./chat.js');
 
 let work = null; // everything this run writes, removed at the end
@@ -210,19 +212,24 @@ async function run(win) {
     if (!image) return void console.log(`no picture: ${name}`);
     if (!image.isEmpty()) fs.writeFileSync(path.join(dir, `${name}.png`), image.toPNG());
   };
-  const t = { win, dir, js, call, get, until, shot, check, wait };
+  const t = { win, dir, js, call, get, until, shot, check, wait, project, model, numbers: {} };
+  const part = (name) => !playtestPart || playtestPart === name;
   try {
     check('the window starts', await until(`document.documentElement.dataset.ready !== undefined`, 30000), problems);
-    await basics(t);
-    if (realModel) await withRealModel(t);
-    else await withScriptedModel(t);
-    await updateFlow(t);
+    if (part('talk')) {
+      await basics(t);
+      if (realModel) await withRealModel(t);
+      else await withScriptedModel(t);
+      await updateFlow(t);
+    }
+    if (!realModel && part('walk')) await walk(t);
+    if (!realModel && part('measure')) await measure(t);
   } catch (err) {
     check('the playtest ran to its end', false, String((err && err.stack) || err));
   }
   check('nothing went wrong in the page', problems.length === 0, problems.join('\n'));
   const seconds = Math.round((Date.now() - started) / 1000);
-  fs.writeFileSync(path.join(dir, 'report.json'), JSON.stringify({ checks, seconds, realModel, at: new Date().toISOString(), platform: process.platform }, null, 2));
+  fs.writeFileSync(path.join(dir, 'report.json'), JSON.stringify({ checks, numbers: t.numbers, seconds, realModel, at: new Date().toISOString(), platform: process.platform }, null, 2));
   const failed = checks.filter((c) => !c.ok).length;
   console.log(`${checks.length - failed} of ${checks.length} checks passed in ${seconds} s${standIn ? ', with the stand-in for `meccha live`' : ''}. Report and pictures: ${dir}`);
   chat.stopAll();

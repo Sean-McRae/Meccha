@@ -59,10 +59,24 @@ const call = async (name, payload) => {
   }
 };
 
+let started = ''; // what was started ahead last
+
+/** The person writes: the program starts meanwhile, so that Enter finds it there. */
+export function startAhead() {
+  const chat = currentChat();
+  if (chat ? !['none', 'closed'].includes(chat.live.status) : !state.activeWorkspace) return;
+  const { mode, model, effort } = settingsOf(chat);
+  const start = { chat: chat ? chat.id : null, cwd: chat ? chat.workspace : state.activeWorkspace, sessionId: chat ? chat.sessionId : null, mode, model, effort };
+  if (started === JSON.stringify(start)) return;
+  started = JSON.stringify(start);
+  call('liveAhead', start);
+}
+
 /** Something is sent to a chat's session: from now on it has these settings. */
 export async function toSession(name, chat, payload) {
   const life = lifeOf(chat.id);
   life.chat = chat;
+  started = '';
   const start = startOf(chat);
   if (chat.live.status === 'none' || chat.live.status === 'closed') {
     life.sent = { mode: start.mode, model: start.model, effort: start.effort };
@@ -439,6 +453,9 @@ const LIVE_LINES = {
     const { type, tool_use_id: toolUseId = null, ...rest } = event;
     for (const name of Object.keys(rest)) if (rest[name] === null && name !== 'always' && name !== 'agent') delete rest[name];
     const ask = { agent: null, tool: '', input: {}, title: '', warnings: [], said: '', reason: '', always: null, text: '', questions: [], prompt: '', secret: false, ...rest, id: String(event.id), run: chat.run, toolUseId, at: Date.now(), answering: false };
+    // Helpers of one kind are told apart by what they do.
+    const helper = ask.agent_id && chat.live.agents.find((a) => a.id === ask.agent_id);
+    if (helper && helper.description) ask.agent = { type: ask.agent, description: helper.description };
     chat.asks = [...chat.asks.filter((a) => a.id !== ask.id), ask];
     if (currentChat() !== chat) chat.unread = true;
     emit('ask', chat.id);

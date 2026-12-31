@@ -20,7 +20,7 @@ function readRequest(body) {
     for (const part of parts) {
       if (part.type === 'tool_result') {
         results.push(typeof part.content === 'string' ? part.content : (part.content || []).map((p) => p.text || '').join('\n'));
-      } else if (part.type === 'text' && /^\s*(-+\s*|<steer>\s*)?PLAY:|^\s*I allow th(is|ese):|^\s*Read the file word\.txt/.test(part.text || '')) {
+      } else if (part.type === 'text' && /^\s*(-+\s*|<steer>\s*)?PLAY:|^\s*I allow th(is|ese):|^\s*Read the file word\.txt|^You are an independent auditor/.test(part.text || '')) {
         // At the start only: the CLI quotes earlier messages in its context.
         ask = part.text;
         results = [];
@@ -60,6 +60,7 @@ async function startModelServer(answer) {
     if (req.method === 'POST' && url.pathname === '/play') {
       // scripts/fake-live.js: the steps themselves, no protocol.
       const request = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      request.at = Date.now();
       requests.push(request);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(answer(request) || [{ text: 'Nothing is written for this.' }]));
@@ -76,8 +77,9 @@ async function startModelServer(answer) {
       body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     } catch {}
     const request = readRequest(body);
+    request.at = Date.now();
     requests.push(request);
-    const steps = request.tools ? answer(request) || [{ text: 'Nothing is written for this.' }] : [{ text: sideAnswer(request) }];
+    const steps = request.tools ? answer(request) || [{ text: 'Nothing is written for this.' }] : [{ text: sideAnswer(request), pace: 0 }];
     const refusal = steps.find((s) => s.status);
     if (refusal) {
       res.writeHead(refusal.status, { 'Content-Type': 'application/json' });
@@ -103,9 +105,10 @@ async function startModelServer(answer) {
         if (!openai) send({ type: 'content_block_start', index, content_block: { type: kind, [kind]: '' } });
         for (const piece of (step.text || step.think).match(/[\s\S]{1,12}/g)) {
           if (gone) return;
+          if (step.text && !request.wrote) request.wrote = Date.now();
           if (openai) chunk({ [step.think ? 'reasoning_content' : 'content']: piece });
           else send({ type: 'content_block_delta', index, delta: { type: `${kind}_delta`, [kind]: piece } });
-          await wait(step.pace == null ? 8 : step.pace);
+          if (step.pace !== 0) await wait(step.pace || 8);
         }
         if (!openai) send({ type: 'content_block_stop', index });
         index += 1;
@@ -130,6 +133,7 @@ async function startModelServer(answer) {
       send({ type: 'message_delta', delta: { stop_reason: tools ? 'tool_use' : 'end_turn' }, usage: { output_tokens: 40 } });
       send({ type: 'message_stop' });
     }
+    request.ended = Date.now();
     res.end();
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));

@@ -17,8 +17,10 @@ ask('Password: ', (word) => ask('Name: ', (name) => { console.log('for ' + name 
 
 /** What the model says to a message, for a session that works in `dir`. */
 const scriptFor = (dir) => ({ ask, results }) => {
-  const said = (name) => ask.includes(`PLAY: ${name}`);
+  // The first one: what Meccha adds below may quote earlier messages.
+  const said = (name) => ask.slice(ask.indexOf('PLAY: ')).startsWith(`PLAY: ${name}`);
   if (/Read the file word\.txt/.test(ask)) return results.length ? [{ text: `It says ${/harbor-\w+/.exec(results[0])}.` }] : [{ tool: 'Read', input: { file_path: 'word.txt' } }];
+  if (/^You are an independent auditor/.test(ask)) return [{ text: 'AUDIT: MET\nVerified: all' }];
   if (said('hello')) return [{ think: 'A greeting. Short is right.' }, { text: 'HELLO-OK. **Bold**, `code` and a list:\n\n- one\n- two' }];
   if (said('long prompt')) return [{ text: `LENGTH-${ask.length}-${ask.trimEnd().endsWith('END') ? 'WHOLE' : 'CUT'}` }];
   if (said('work')) {
@@ -66,7 +68,6 @@ const scriptFor = (dir) => ({ ask, results }) => {
     if (results.length === 2) return [{ tool: 'GoalUpdate', input: { criteria: criteria('done'), status: 'done' }, wait: 1500 }];
     return [{ text: 'MISSION-DONE' }];
   }
-  if (/AUDIT: /.test(ask)) return [{ text: 'AUDIT: MET\nVerified: all' }];
   if (said('slow')) return [{ text: `${/slow (\w+)/.exec(ask)[1]}-START ${'and on it goes '.repeat(30)}${/slow (\w+)/.exec(ask)[1]}-END`, pace: 40 }];
   if (said('endless')) return results.length ? [{ text: LONG, pace: 60 }] : [{ text: 'STOP-ME: starting a command that runs for a minute.' }, { tool: 'Bash', input: { command: BEAT } }];
   if (said('after the stop')) return [{ text: 'AFTER-STOP-OK' }];

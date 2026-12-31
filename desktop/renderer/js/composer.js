@@ -368,6 +368,7 @@ export function installComposer() {
       marking = false;
     }
     writeDraft(key, { text: input.value });
+    if (input.value.trim()) engine.startAhead();
     if (voice.tone === 'info') voice.tone = ''; // the hint has done its work
     redraw();
     if (!voice.active) mention.update();
