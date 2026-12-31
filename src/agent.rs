@@ -2182,8 +2182,7 @@ impl Agent {
                     notes.push(note);
                 }
             }
-            let over = notes.len().saturating_sub(40);
-            notes.drain(..over);
+            cmp::fit_notes(&mut notes, (context_window / 3).max(4_000));
             notes
         };
         if let Some(Block::Text { text }) = summary_message.content.first_mut() {

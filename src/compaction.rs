@@ -567,6 +567,23 @@ pub fn notes_in(messages: &[Message]) -> Vec<String> {
     carried(&summary.text(), NOTES_HEADING)
 }
 
+/// Keep the newest notes that `budget` characters hold, and say how many
+/// earlier ones there are. The summary has to leave room for the work: one
+/// that fills the window is written anew after every step, for ever.
+pub fn fit_notes(notes: &mut Vec<String>, budget: usize) {
+    let mut left_out = 0;
+    if let Some(before) = notes.first().and_then(|n| n.strip_prefix("… ")).and_then(|n| n.split(' ').next()?.parse::<usize>().ok()) {
+        left_out = before;
+        notes.remove(0);
+    }
+    let (kept, earlier) = crate::harness::newest(notes, budget, |note| note.clone());
+    *notes = kept;
+    left_out += earlier;
+    if left_out > 0 {
+        notes.insert(0, format!("… {left_out} earlier notes are not shown here; {}", crate::harness::FIND_THEM));
+    }
+}
+
 /// A path the output says the full text was saved to, if any.
 fn saved_output_path(content: &str) -> Option<String> {
     for marker in ["/tool-output/", "/background/"] {
@@ -1127,6 +1144,15 @@ mod work_tests {
         let summary = Message::from_meccha(format!("{SUMMARY_OPEN}\n{SUMMARY_CLOSE}\n\n{}\n\n{REHYDRATED_OPEN}\n- a line of a file\n{REHYDRATED_CLOSE}", notes_section(&notes).unwrap()));
         assert_eq!(notes_in(&[summary]), notes);
         assert!(notes_section(&[]).is_none());
+        // Over many compactions they stay within their room, counted.
+        let mut notes = Vec::new();
+        for i in 0..200 {
+            notes.push(format!("note {i} {}", "x".repeat(90)));
+            fit_notes(&mut notes, 1_000);
+            notes = notes_in(&[Message::from_meccha(format!("{SUMMARY_OPEN}\n{}\n{SUMMARY_CLOSE}", notes_section(&notes).unwrap()))]);
+        }
+        assert_eq!(notes.len(), 11, "{notes:?}");
+        assert!(notes[0].starts_with("… 190 earlier notes") && notes[10].starts_with("note 199"), "{notes:?}");
     }
 }
 
