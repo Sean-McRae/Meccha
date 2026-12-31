@@ -203,10 +203,14 @@ export function actOf(ask) {
 
   if (sends.length) {
     const spot = placed(sends.map((s) => s.place)) || where;
-    // Cut short by the program, it may stand whole in the call.
-    const whole = (what) => (what.length > 200 && what.endsWith('…') && steps.map((s) => s.value).find((v) => flat(v).startsWith(what.slice(0, -1)))) || what;
-    const messages = sends.map((s) => ({ to: flat(s.to), text: whole(String(s.what || '')) }));
-    messages.forEach((m) => { m.short = m.text.length > 200 && m.text.endsWith('…'); });
+    // Cut short by the program, it may stand whole in the call. One from before `cut` stops at 200 characters.
+    const isCut = (s, what) => s.cut === true || (s.cut === undefined && [...what].length === 201 && what.endsWith('…'));
+    const whole = (what) => (what && steps.map((s) => s.value).find((v) => flat(v).startsWith(flat(what.replace(/…$/, ''))))) || what;
+    const messages = sends.map((s) => {
+      const what = String(s.what || '');
+      const text = isCut(s, what) ? whole(what) : what;
+      return { to: flat(s.to), text, short: isCut(s, what) && text === what };
+    });
     const only = sends.length === 1 ? messages[0] : null;
     const said = only && only.to && only.to.length <= SHORT;
     const more = { messages: messages.map((m) => (said ? { ...m, to: '' } : m)), ...(put.alone === true ? { steps: [] } : { steps }) };
