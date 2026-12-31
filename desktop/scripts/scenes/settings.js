@@ -21,7 +21,7 @@ const settings = (name, page, extra = {}) => ({
 const bottom = `document.querySelector('.settings-scroll').scrollTop = 1e5; 1`;
 const press = (words) => `(() => { const b = [...document.querySelectorAll('dialog[open] button')].find((b) => b.offsetParent && b.textContent.trim() === ${JSON.stringify(words)}); if (!b) throw new Error('no button ' + ${JSON.stringify(words)}); b.click(); return 1; })()`;
 
-const more = (name) => `(() => { const b = [...document.querySelectorAll('.fact .icon-btn')].find((b) => b.getAttribute('aria-label').includes(${JSON.stringify(name)})); if (!b) throw new Error('no row ' + ${JSON.stringify(name)}); b.click(); return 1; })()`;
+const more = (name) => `(() => { const b = [...document.querySelectorAll('.known .icon-btn')].find((b) => b.getAttribute('aria-label').includes(${JSON.stringify(name)})); if (!b) throw new Error('no row ' + ${JSON.stringify(name)}); b.click(); return 1; })()`;
 const item = (words) => `(() => { const b = [...document.querySelectorAll('.menu [role^="menuitem"]')].find((b) => b.textContent.trim() === ${JSON.stringify(words)}); if (!b) throw new Error('no entry ' + ${JSON.stringify(words)}); b.click(); return 1; })()`;
 
 const answers = {
@@ -55,7 +55,7 @@ module.exports = [
     await shot('read');
   } }),
   settings('memory-search', 'memory', { async act({ js, wait, shot, type, key }) {
-    await js(`document.querySelector('.fact-search input').focus(); 1`);
+    await js(`document.querySelector('.known-search input').focus(); 1`);
     await type('dates');
     await key('Return');
     await wait(300);

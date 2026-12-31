@@ -164,7 +164,7 @@ export default {
       h('div', { dataset: { setting: 'secrets' } }, section('Secrets', h('p.set-text', 'Only their names stand here. The model gets a stand-in for each, and the tools that need one get the real value.'), secrets)),
       h('div', { dataset: { setting: 'browser' } }, section('Browser sign-ins',
         signIns,
-        h('div.fact-buttons',
+        h('div.known-buttons',
           h('button.btn', { type: 'button', disabled: !chat, onclick: forChat('/browser private', 'This chat’s browser keeps nothing now') }, 'Keep nothing in this chat'),
           h('button.btn', { type: 'button', disabled: !chat, onclick: forChat('/browser keep', 'This chat’s browser keeps sign-ins again') }, 'Keep sign-ins again'),
           h('button.btn.danger', { type: 'button', onclick: forget }, 'Delete all sign-ins')),

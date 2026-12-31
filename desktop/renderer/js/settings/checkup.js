@@ -71,7 +71,7 @@ export default {
         h('div.state-line.check-sum', { class: wrong ? 'bad' : 'ok' }, icon(wrong ? 'circle-alert' : 'circle-check', 18), h('div.grow', h('strong', wrong ? `${many(wrong, 'thing')} to look at` : 'Everything works.'), whole || wrong ? null : h('p', 'The model itself was not asked anything.'))),
         factList(rows.map((r) => {
           const el = factRow({ ...r, mark: r.ok === false ? 'circle-x' : r.ok ? 'circle-check' : 'circle-dashed', tone: r.ok === false ? 'bad' : r.ok ? 'ok' : '' });
-          if (r.more) el.querySelector('.fact-words').append(details(r.more));
+          if (r.more) el.querySelector('.known-words').append(details(r.more));
           return el;
         }))
       );
@@ -82,7 +82,7 @@ export default {
     return [
       h('p.set-lead', 'Looks at everything Meccha needs in this folder, and says what is wrong and where to put it right.'),
       result,
-      h('div.fact-buttons', again),
+      h('div.known-buttons', again),
       section('The model', h('div.set-row', { dataset: { setting: 'full' } }, h('div.set-words', h('div.set-label', 'Try the model too'), h('div.set-detail', 'Sends it a short message and asks it to use a tool. This uses a few tokens.')), full)),
     ];
   },

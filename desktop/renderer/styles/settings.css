@@ -1119,7 +1119,7 @@ dialog:is(.settings, .first-run) > .menu {
 
 /* ── What the Meccha program knows: rows of facts ─────────────────────── */
 
-.fact {
+.known {
   display: flex;
   align-items: flex-start;
   gap: var(--s3);
@@ -1129,94 +1129,94 @@ dialog:is(.settings, .first-run) > .menu {
   contain-intrinsic-size: auto 57px;
 }
 
-.fact + .fact {
+.known + .known {
   border-top: 1px solid var(--line);
 }
 
-.fact > svg {
+.known > svg {
   flex: none;
   margin-top: 2px;
   color: var(--text-3);
 }
 
-.fact.ok > svg {
+.known.ok > svg {
   color: var(--ok);
 }
 
-.fact.warn > svg {
+.known.warn > svg {
   color: var(--warn);
 }
 
-.fact.bad > svg {
+.known.bad > svg {
   color: var(--danger);
 }
 
-.fact-words {
+.known-words {
   flex: 1;
   min-width: 0;
 }
 
-.fact-name {
+.known-name {
   color: var(--text);
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
 
-.fact.code .fact-name {
+.known.code .known-name {
   font-family: var(--mono);
   font-size: var(--fs-small);
 }
 
-.fact-detail,
-.fact-state {
+.known-detail,
+.known-state {
   color: var(--text-2);
   font-size: var(--fs-small);
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
 
-.fact-state {
+.known-state {
   flex: none;
   max-width: 45%;
   margin-top: 2px;
   color: var(--text-3);
 }
 
-.fact-acts {
+.known-acts {
   display: flex;
   flex: none;
   align-items: center;
   gap: 2px;
 }
 
-.fact-buttons {
+.known-buttons {
   display: flex;
   flex-wrap: wrap;
   gap: var(--s2);
   margin-top: var(--s3);
 }
 
-.fact-none {
+.known-none {
   padding: var(--s8) var(--s6);
 }
 
-.fact-said {
+.known-said {
   margin: var(--s2) 0;
   font-size: var(--fs-ui);
   line-height: 1.55;
   overflow-wrap: anywhere;
 }
 
-.fact-said > * {
+.known-said > * {
   font-size: inherit;
   line-height: inherit;
 }
 
-.fact-said > * > :first-child {
+.known-said > * > :first-child {
   margin-top: 0;
 }
 
-.fact-said :is(h1, h2, h3) {
+.known-said :is(h1, h2, h3) {
   margin: var(--s4) 0 var(--s1);
   font-size: var(--fs-ui);
   font-weight: 600;
@@ -1233,11 +1233,11 @@ dialog:is(.settings, .first-run) > .menu {
   min-width: 0;
 }
 
-.fact-search {
+.known-search {
   margin-bottom: var(--s3);
 }
 
-.fact-more {
+.known-more {
   margin-bottom: var(--s4);
 }
 
@@ -1246,8 +1246,8 @@ dialog:is(.settings, .first-run) > .menu {
   margin-top: var(--s6);
 }
 
-.state-line + .facts,
-.check-sum + .facts {
+.state-line + .knowns,
+.check-sum + .knowns {
   margin-top: var(--s3);
 }
 
@@ -1261,7 +1261,7 @@ dialog:is(.settings, .first-run) > .menu {
 }
 
 /* The first list belongs to the search above it. */
-.settings-page > .fact-search ~ div > div > .set-section:first-child {
+.settings-page > .known-search ~ div > div > .set-section:first-child {
   margin-top: var(--s5);
 }
 

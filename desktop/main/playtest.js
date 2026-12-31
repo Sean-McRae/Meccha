@@ -518,7 +518,7 @@ async function withScriptedModel(t) {
   await js(`window.__meccha.runAction('settings.open', 'memory'); 1`);
   await until(`document.querySelector('.with-act input')`);
   await js(`(() => { const i = document.querySelector('.with-act input'); i.value = 'Say what the tide does'; i.nextElementSibling.click(); return 1; })()`);
-  check('something to remember is kept', await until(`[...document.querySelectorAll('.fact-name')].some((n) => n.textContent === 'Say what the tide does')`), await js(page));
+  check('something to remember is kept', await until(`[...document.querySelectorAll('.known-name')].some((n) => n.textContent === 'Say what the tide does')`), await js(page));
   await shot('settings-memory');
   await js(`window.__meccha.runAction('settings.open', 'security'); 1`);
   check('the security page is read', await until(`/The log is whole/.test(${page})`, 20000), await js(page));

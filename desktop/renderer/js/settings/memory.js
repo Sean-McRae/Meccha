@@ -64,7 +64,7 @@ export default {
     // ── What there is ──
     const search = h('input.field', { type: 'search', spellcheck: 'false', placeholder: 'Search what is remembered', 'aria-label': 'Search what is remembered', oninput: () => { clear(found); draw(); } });
     const everywhere = h('button.btn.sm', { type: 'button', onclick: () => searchAll() }, 'Search inside the notes too');
-    const more = h('div.fact-more.hidden', everywhere);
+    const more = h('div.known-more.hidden', everywhere);
     search.addEventListener('keydown', (ev) => ev.key === 'Enter' && search.value.trim() && searchAll());
     async function searchAll() {
       const query = search.value.trim();
@@ -201,7 +201,7 @@ export default {
       h('p.set-lead', 'What Meccha keeps from one chat to the next: what you asked it to remember, and what it learned while working. It stays on this computer.'),
       h('div.cap-folder', icon('folder', 14), folder),
       h('div.with-act', { dataset: { setting: 'add' } }, lesson, keep),
-      h('div.search-box.fact-search', { dataset: { setting: 'search' } }, icon('search', 14), search),
+      h('div.search-box.known-search', { dataset: { setting: 'search' } }, icon('search', 14), search),
       more,
       said,
       found,
