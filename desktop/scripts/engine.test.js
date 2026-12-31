@@ -11,14 +11,15 @@ const calls = []; // [name, payload] of everything the bridge was asked
 const saves = [];
 let answer = {};
 let run = 1;
+let takeBack = async ({ ids }) => ({ ok: true, free: ids, taken: [] });
 let stored = null;
 const hear = (name) => (cb) => { listeners[name] = cb; };
-const live = (name) => async (p) => { calls.push([name, p]); return { ok: true, run, full: true, ...answer }; };
+const live = (name) => async (p) => { calls.push([name, p]); if (name === 'liveTakeBack') return takeBack(p); return { ok: true, run, full: true, ...answer }; };
 globalThis.window = {
   addEventListener() {},
   meccha: {
     initial: { platform: 'linux', prefs: {} },
-    ...Object.fromEntries(['liveOpen', 'liveAhead', 'liveSend', 'liveUnqueue', 'liveInterrupt', 'liveAnswer', 'liveCommand', 'liveSet', 'liveGet', 'liveStopTask', 'liveClose'].map((name) => [name, live(name)])),
+    ...Object.fromEntries(['liveOpen', 'liveAhead', 'liveSend', 'liveUnqueue', 'liveTakeBack', 'liveInterrupt', 'liveAnswer', 'liveCommand', 'liveSet', 'liveGet', 'liveStopTask', 'liveClose'].map((name) => [name, live(name)])),
     onLiveEvent: hear('event'),
     onLiveStderr: hear('stderr'),
     onLiveClosed: hear('closed'),
@@ -133,6 +134,120 @@ test('a message that waits becomes a turn; one dropped after a stop stays for th
   await engine.sendQueued(chat.id, three);
   assert.strictEqual(asked('liveSend')[4].text, 'three');
   assert.strictEqual(asked('liveUnqueue').length, 0, 'nobody else has it');
+});
+
+test('one waiting message ends the reply and goes first, the others follow in their order', async () => {
+  const { store, engine } = await parts;
+  const chat = store.createChat();
+  await engine.send('one', { chatId: chat.id });
+  await engine.send('two', { chatId: chat.id });
+  await engine.send('three', { chatId: chat.id, when: 'next' });
+  await engine.send('four', { chatId: chat.id, when: 'next' });
+  const [, two, three, four] = asked('liveSend').map((p) => p.id);
+  event(chat, delta('So far'), { type: 'queue', ids: [two, three, four] });
+  await Promise.all([engine.interruptWith(chat.id, four), engine.interruptWith(chat.id, four)]);
+  assert.deepStrictEqual(asked('liveTakeBack'), [{ chat: chat.id, ids: [four, two, three] }]);
+  assert.strictEqual(asked('liveInterrupt').length, 1, 'two clicks are one');
+  assert.strictEqual(asked('liveSend').length, 4, 'nothing goes before the reply has ended');
+  await engine.send('five', { chatId: chat.id });
+  assert.strictEqual(asked('liveSend').length, 4, 'also not what is written meanwhile');
+  event(chat, { type: 'queue', ids: [] }, result({ subtype: 'interrupted', result: '' }));
+  await tick();
+  assert.deepStrictEqual([chat.messages[1].stopped, chat.messages[1].blocks[0].text], [true, 'So far']);
+  assert.deepStrictEqual(asked('liveSend').slice(4).map((p) => [p.id, p.text]), [[four, 'four']]);
+  event(chat, { type: 'turn', id: four });
+  await tick(20);
+  assert.deepStrictEqual(asked('liveSend').slice(5).map((p) => [p.text, p.when]), [['two', 'next'], ['three', 'next'], ['five', 'next']]);
+  assert.deepStrictEqual(engine.queued(chat.id).map((q) => q.text), ['two', 'three', 'five']);
+  event(chat, result());
+});
+
+test('a message the reply takes in at that moment is not sent twice, and the reply goes on', async () => {
+  const { store, engine } = await parts;
+  const chat = store.createChat();
+  await engine.send('one', { chatId: chat.id });
+  await engine.send('two', { chatId: chat.id });
+  const { id } = asked('liveSend')[1];
+  const usual = takeBack;
+  takeBack = async () => {
+    event(chat, { type: 'steered', id });
+    return { ok: true, free: [], taken: [id] };
+  };
+  await engine.interruptWith(chat.id, id);
+  takeBack = usual;
+  assert.deepStrictEqual([asked('liveInterrupt').length, engine.queued(chat.id).length], [0, 0]);
+  event(chat, result());
+  await tick();
+  assert.strictEqual(asked('liveSend').length, 2);
+});
+
+test('the program ended meanwhile, or does not answer: the message still goes, once', async () => {
+  const { store, engine } = await parts;
+  const usual = takeBack;
+  for (const how of ['ended', 'silent']) {
+    const chat = store.createChat();
+    calls.length = 0;
+    await engine.send('one', { chatId: chat.id });
+    await engine.send('two', { chatId: chat.id, when: 'next' });
+    const { id } = asked('liveSend')[1];
+    takeBack = async () => (how === 'ended' ? { error: 'Nothing is running in this chat.' } : { ok: true });
+    await engine.interruptWith(chat.id, id);
+    assert.strictEqual(asked('liveInterrupt').length, 1);
+    takeBack = usual;
+    if (how === 'ended') closed(chat);
+    else event(chat, result({ subtype: 'interrupted' }));
+    await tick(20);
+    assert.deepStrictEqual(asked('liveSend').map((p) => p.text), ['one', 'two', 'two'], how);
+    assert.deepStrictEqual(chat.messages.map((m) => m.text), ['one', undefined, 'two', undefined]);
+    assert.strictEqual(engine.queued(chat.id).length, 0);
+    event(chat, result());
+  }
+});
+
+test('after the answer: what goes on is said, can be skipped, and a new message does not wait', async () => {
+  const { store, engine } = await parts;
+  const chat = store.createChat();
+  const checking = { type: 'system', subtype: 'status', status: 'notice', checking: true, message: 'Checking the result before you see it · independent critic (round 1 of 2)' };
+  const answered = { type: 'assistant', message: { content: [{ type: 'text', text: 'Here it is.' }] } };
+  await engine.send('one', { chatId: chat.id });
+  event(chat, answered, checking);
+  const [, reply] = chat.messages;
+  assert.deepStrictEqual([reply.checking.what, reply.notes], ['Checking the result: a helper looks at it', []]);
+  event(chat, delta('It was '));
+  assert.ok(!reply.checking && !reply.answeredAt, 'it works on what was found');
+  event(chat, answered, checking);
+  engine.stop(chat.id);
+  assert.strictEqual(reply.status, 'Keeping the answer');
+  event(chat, result({ subtype: 'interrupted', result: '' }));
+  assert.deepStrictEqual([reply.done, reply.stopped, reply.error, reply.notes], [true, false, false, ['The check was skipped.']]);
+  await engine.send('two', { chatId: chat.id });
+  event(chat, answered, checking);
+  await engine.send('three', { chatId: chat.id });
+  assert.deepStrictEqual([asked('liveInterrupt').length, asked('liveSend').length], [2, 2]);
+  event(chat, result({ subtype: 'interrupted', result: '' }));
+  await tick();
+  assert.deepStrictEqual([chat.messages[3].stopped, chat.messages[4].text, asked('liveSend').at(-1).text], [false, 'three', 'three']);
+  event(chat, result());
+});
+
+test('the line under a reply: thinking is only the model, silence has a time', async () => {
+  const { workLine, checkWords } = await import('../renderer/js/chat/working.js');
+  const time = () => '14:03';
+  const now = 1e6;
+  const at = (fields, more) => workLine({ heardAt: now, ...fields }, { now, time, quiet: true, ...more });
+  assert.deepStrictEqual(at({}, { empty: true }), { words: 'Thinking', act: '' });
+  assert.deepStrictEqual(at({}, { inLine: true }), { words: '', act: '' });
+  assert.deepStrictEqual(at({ answeredAt: now }), { words: 'Finishing', act: '' });
+  assert.deepStrictEqual(at({ answeredAt: now }, { quiet: false }).words, '');
+  assert.match(at({ answeredAt: now }, { agents: [{ running: true, description: 'Read the diff' }] }).words, /A helper goes on: Read the diff/);
+  assert.deepStrictEqual(at({ answeredAt: now, checking: { what: 'Checking', at: now } }), { words: 'Checking', act: 'skip' });
+  assert.deepStrictEqual(at({ answeredAt: now, checking: { what: 'Checking', at: now - 61000 } }).words, 'Checking, since 14:03');
+  assert.deepStrictEqual(at({ slow: true, status: 'Stopping' }).act, 'force');
+  assert.deepStrictEqual(at({ heardAt: now - 61000 }), { words: 'Waiting for the model, nothing new since 14:03', act: 'stop' });
+  assert.deepStrictEqual(at({ heardAt: now - 61000 }, { inLine: true }), { words: 'Nothing new since 14:03', act: 'stop' });
+  assert.deepStrictEqual(at({ heardAt: now - 61000 }, { waits: true, inLine: true }), { words: '', act: '' });
+  assert.strictEqual(checkWords('Checking the goal is met · independent audit'), 'Checking that the goal is met: a helper looks at it');
+  assert.strictEqual(checkWords('Re-running cargo test before the audit'), 'Checking the result: cargo test runs again');
 });
 
 test('taking a message back, also when it was just begun with', async () => {
