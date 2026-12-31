@@ -89,6 +89,10 @@ const WHOLE: Duration = Duration::from_millis(15);
 /// A press gets so many times the room it needed at worst.
 const ROOM: u32 = 10;
 
+/// So long a program may take to draw what came of an act, and the screen to
+/// show it: three pictures of a slow one.
+const DRAWN: Duration = Duration::from_millis(100);
+
 /// Whether it can be read anew which of several alike this is.
 pub(super) fn row_known(l: &Line) -> bool {
     l.alike && !tells(l).is_empty() && (!l.head.is_empty() || ROWS.contains(&l.role.as_str()))
@@ -158,12 +162,40 @@ impl Hands {
         Some(!works && l.is_none_or(|l| l.role == "document" || !WORKS.contains(&l.role.as_str())))
     }
 
+    /// The control at a place right now, where the window was read before and
+    /// still says the same of it: only what lies there is asked, which takes
+    /// milliseconds where a long list takes seconds to read.
+    pub(super) fn lies_known(&mut self, session: &str, w: &Window, x: i32, y: i32) -> Result<Option<Line>> {
+        if self.odd.contains(&w.id) || self.desk.windows()?.iter().any(|p| p.popup && p.pid == w.pid && p.id != w.id && p.rect.holds(x, y)) {
+            return Ok(None);
+        }
+        let Some(all) = self.desk.under(w.id, x, y, "").ok().flatten() else { return Ok(None) };
+        let mut works = all.iter().filter(|n| n.role != "document" && WORKS.contains(&n.role.as_str()));
+        // One within another: which is meant takes more than this.
+        let (Some(n), None) = (works.next(), works.next()) else { return Ok(None) };
+        let name = squash(&n.name);
+        let known = self.session(session).view.as_ref().filter(|v| v.window == w.id).and_then(|v| v.lines.iter().find(|l| l.node == n.id));
+        let Some(l) = known.filter(|l| l.index.is_some() && !name.is_empty() && l.name == name && l.role == n.role && (!l.alike || row_known(l))).cloned() else { return Ok(None) };
+        Ok(self.stands(&l)?.filter(|n| !n.rect.empty() && n.rect.holds(x, y)).map(|n| Line { rect: n.rect, disabled: n.disabled, away: n.away, ..l }))
+    }
+
+    /// Whether something lies at a place that was not there when the window
+    /// was read last.
+    pub(super) fn came_since(&mut self, session: &str, w: &Window, x: i32, y: i32) -> bool {
+        let all = self.desk.under(w.id, x, y, "").ok().flatten().unwrap_or_default();
+        let Some(n) = all.iter().find(|n| n.role != "document" && WORKS.contains(&n.role.as_str())) else { return false };
+        self.session(session).view.as_ref().is_some_and(|v| v.window == w.id && !v.lines.iter().chain(&v.away).any(|l| l.node == n.id))
+    }
+
     /// The control at a place right now. A window that moves is read until
     /// it is certain what lies there: a button that is just on its way, or
     /// came while the window was read, must not pass for a place where nothing
     /// is.
     pub(super) fn lies_now(&mut self, run: &mut Run, w: &Window, x: i32, y: i32) -> Result<(Option<Line>, Option<Seen>)> {
         let session = run.ask.session.clone();
+        if let Some(l) = self.lies_known(&session, w, x, y)? {
+            return Ok((Some(l), None));
+        }
         let began = Instant::now();
         let (mut went, mut last) = (false, None);
         for turn in 0..4 {
@@ -307,6 +339,37 @@ impl Hands {
             None => (self.desk.capture(frame.area)?, frame.area),
         };
         Ok(Some((legible(now).within(SIDE), area)))
+    }
+
+    /// A picture right after an act that was not waited for may still be the
+    /// one from before it: the program has yet to draw, and the screen to show
+    /// that. Whoever judges by it does the same once more. So it is waited for
+    /// until something is new where the act was. When nothing comes: what to
+    /// say of it.
+    pub(super) fn drawn_since(&mut self, run: &mut Run, w: Option<&Window>) -> Result<Option<String>> {
+        let Some((id, at, when)) = self.quick.take().filter(|q| q.2.elapsed() < DRAWN && w.is_none_or(|w| w.id == q.0)) else { return Ok(None) };
+        let of = w.map(|_| id);
+        let session = run.ask.session.clone();
+        let Some((was, frame)) = self.session(&session).shots.iter().rev().find(|s| s.at < when && s.frame.window.map(|f| f.0) == of).map(|s| (s.picture.clone(), s.frame.clone())) else { return Ok(None) };
+        loop {
+            let Some((now, area)) = self.once_more(&frame)?.filter(|(p, _)| (p.w, p.h) == (was.w, was.h)) else { return Ok(None) };
+            let f = Frame { area, w: now.w, h: now.h, window: None };
+            let near = at.map(|(x, y)| (f.back(x - 32, y - 32), f.back(x + 32, y + 32))).map(|(a, b)| Rect::new(a.0, a.1, b.0 - a.0, b.1 - a.1));
+            if now.changes(&was).iter().any(|r| near.is_none_or(|n| !r.meet(&n).empty())) {
+                return Ok(None);
+            }
+            let left = DRAWN.saturating_sub(when.elapsed());
+            if left.is_zero() {
+                return Ok(Some(format!("\nNothing is new {} {} ms after it: it may take longer, or have done nothing.", if at.is_some() { "at the place of your last act" } else { "since your last act," }, when.elapsed().as_millis())));
+            }
+            self.check(run)?;
+            self.desk.next(left.min(Duration::from_millis(20)));
+        }
+    }
+
+    /// Whether a window was read after that moment.
+    pub(super) fn read_since(&self, window: u64, then: Instant) -> bool {
+        self.paces.get(&window).and_then(|p| p.read).is_some_and(|r| r > then)
     }
 
     pub(super) fn goes_on(&self, w: &Window) -> bool {

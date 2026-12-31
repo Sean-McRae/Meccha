@@ -8,6 +8,8 @@ All notable changes to Meccha, newest first.
 - **A key that you and Meccha hold at the same time stays yours.** Where Meccha uses your own keyboard, letting go of Shift or a letter took it out of your hand too. Now it stays down until you let go, and nothing is pressed while you hold a key yourself.
 - **Nothing stays pressed in a program when Meccha is killed.** A key or a drag handed to one window alone comes up as well now, on Windows and macOS.
 - **A press by its place in a picture means what the picture showed there.** When the list has gone on since, Meccha finds that row where it is now and presses it there. When it is gone, or is there twice, nothing is pressed and the agent hears why.
+- **A press by its place in a long list no longer reads the whole list first.** Only what lies there is asked, which takes milliseconds.
+- **A picture right after a quick click shows what came of it.** On Windows it could still be the screen from before the click, and the agent clicked the same place again. When nothing has changed there, the answer says so.
 
 ## v0.24.0 (2026-12-31)
 

@@ -22,7 +22,7 @@ pub(super) enum Meant {
 /// A picture the agent has seen, and the pixel of it that it named.
 pub(super) struct Then {
     number: u32,
-    age: Duration,
+    taken: Instant,
     picture: Picture,
     frame: Frame,
     at: (i32, i32),
@@ -72,6 +72,25 @@ fn alike_at(a: &Picture, part: Rect, b: &Picture, (x, y): (i32, i32)) -> bool {
     })
 }
 
+/// Where else, up or down, a picture shows what another shows at `part`, or
+/// that it does there too: so many pixels further down.
+fn lies_in(was: &Picture, part: Rect, now: &Picture) -> Vec<i32> {
+    (0..=now.h as i32 - part.h).filter(|to| alike_at(was, part, now, (part.x, *to))).map(|to| to - part.y).collect()
+}
+
+/// The line of a picture around a pixel, so far to both sides, without the
+/// frame and what scrolls at the edge. None: there is nothing to tell it by.
+fn line_at(p: &Picture, (x, y): (i32, i32), half: i32, k: f64) -> Option<Rect> {
+    let px = |n: i32| (n as f64 * k).round() as i32;
+    let (from, to) = ((x - px(half)).max(px(24)), x.saturating_add(px(half)).min(p.w as i32 - px(24)));
+    let part = Rect::new(from, y - px(8), to - from, px(16));
+    (part.y >= 0 && part.y + part.h <= p.h as i32 && !part.empty() && !p.cut(part).plain()).then_some(part)
+}
+
+/// How far to both sides: all across, then less of it, as beside a list there
+/// may be what does not go on.
+const ACROSS: [i32; 3] = [100_000, 300, 150];
+
 /// How a note begins that tells where the thing of a picture is now.
 const SHOWED: &str = "in picture";
 
@@ -110,7 +129,7 @@ impl Hands {
         let picture = shot.whole.as_ref().unwrap_or(&shot.picture).clone();
         let (kx, ky) = (picture.w as f64 / shot.frame.w.max(1) as f64, picture.h as f64 / shot.frame.h.max(1) as f64);
         let at = (((x + 0.5) * kx) as i32, ((y + 0.5) * ky) as i32);
-        Ok(Some(Then { number, age: shot.at.elapsed(), picture, frame: shot.frame.clone(), at }))
+        Ok(Some(Then { number, taken: shot.at, picture, frame: shot.frame.clone(), at }))
     }
 
     /// The same as it is now. None: they do not compare.
@@ -185,7 +204,10 @@ impl Hands {
     /// by itself. An error: it is not there any more, or cannot be told.
     pub(super) fn means(&mut self, run: &mut Run, step: &Value, w: &Window) -> Result<Meant> {
         let shifted = self.paces.get_mut(&w.id).is_some_and(|p| std::mem::take(&mut p.shifted));
-        if !shifted && !self.goes_on(w) {
+        let known = |h: &Self| -> Vec<Line> { h.paces.get(&w.id).map(|p| p.rows.iter().filter(|l| row_known(l) && !l.away).cloned().collect()).unwrap_or_default() };
+        let rows = known(&*self);
+        let goes = shifted || self.goes_on(w);
+        if !goes && rows.is_empty() {
             return Ok(Meant::Here);
         }
         let session = run.ask.session.clone();
@@ -193,12 +215,22 @@ impl Hands {
         // Those that are looked at once more, and whether it never stood
         // still for long enough.
         let (mut maybe, mut restless): (Vec<Hit>, bool) = (Vec::new(), false);
-        // First among the rows that were read last, which is quicker.
-        for read in [false, true] {
+        // First the one that lies where that line of the picture is now, then
+        // among the rows that were read last, and only then all is read.
+        let (near, off) = self.near(&then, w, &rows)?;
+        if !goes && (near.is_empty() || off == Some(0)) {
+            return Ok(Meant::Here);
+        }
+        // It is not to be seen, and all it can be was read since.
+        let gone = off.is_none() && self.read_since(w.id, then.taken);
+        for (first, read) in [(true, false), (false, false), (false, true)] {
             if read {
+                if gone {
+                    break;
+                }
                 self.look(&session, w)?;
             }
-            let rows: Vec<Line> = self.paces.get(&w.id).map(|p| p.rows.iter().filter(|l| row_known(l) && !l.away).cloned().collect()).unwrap_or_default();
+            let rows = if first { near.clone() } else { known(&*self) };
             if rows.is_empty() {
                 if read {
                     return Ok(Meant::Here);
@@ -242,7 +274,13 @@ impl Hands {
                 // Those of one name and with the same words cannot be told
                 // apart later on.
                 let like = |a: &Line, b: &Line| a.role == b.role && a.name == b.name && tells(a) == tells(b);
-                let twice = seen.len() > 1 || seen.iter().any(|h| there.iter().filter(|o| like(&o.0, &h.line)).count() > 1);
+                let mut twice = seen.len() > 1 || seen.iter().any(|h| there.iter().filter(|o| like(&o.0, &h.line)).count() > 1);
+                if let Some(h) = seen.first().filter(|_| first && !twice) {
+                    // Those that were like it when they were read are asked too.
+                    for o in known(&*self).iter().filter(|o| o.node != h.line.node && like(o, &h.line)) {
+                        twice |= self.placed(o)?.is_some_and(|(o, _)| like(&o, &h.line));
+                    }
+                }
                 maybe = seen;
                 if let Some(h) = maybe.first().filter(|h| h.whole && !twice) {
                     let l = h.line.clone();
@@ -250,6 +288,7 @@ impl Hands {
                         // It may be tried several times.
                         run.notes.retain(|n| !n.starts_with(SHOWED));
                         run.notes.push(format!("{SHOWED} {} it lay at that place; it is {}", then.number, further(h.down)));
+                        self.found_going(&session, step, w);
                     }
                     self.is_now(&session, w, &l);
                     return Ok(Meant::Line(Box::new(l)));
@@ -266,7 +305,13 @@ impl Hands {
                 Some(p) => p,
                 None => return Ok(Meant::Here),
             };
-            let here = self.lies_at(&session, w, x, y).0.filter(|l| l.role != "document");
+            let here = match self.lies_known(&session, w, x, y)? {
+                // What came since that reading was not in the picture.
+                None if gone && self.came_since(&session, w, x, y) => return Err(self.not_there(run, &then, &[])),
+                None => self.lies_at(&session, w, x, y).0,
+                known => known,
+            };
+            let here = here.filter(|l| l.role != "document");
             let Some(l) = here else { return Ok(Meant::Here) };
             if !l.alike {
                 let Some(now) = self.now_like(&then, w)? else { return Ok(Meant::Here) };
@@ -280,6 +325,31 @@ impl Hands {
             self.is_now(&session, w, &h.line);
         }
         Err(self.not_there(run, &then, &maybe))
+    }
+
+    /// The rows that lie where the line of the picture is now, by its look, of
+    /// those that were read last; and how far from its place that is. None:
+    /// that line is nowhere to be seen.
+    fn near(&mut self, then: &Then, w: &Window, rows: &[Line]) -> Result<(Vec<Line>, Option<i32>)> {
+        let Some(now) = self.now_like(then, w)?.filter(|n| (n.picture.w, n.picture.h, n.still) == (then.picture.w, then.picture.h, (0, 0))) else { return Ok((Vec::new(), Some(0))) };
+        let mut gone = false;
+        for half in ACROSS {
+            // Too little of it to tell.
+            let Some(part) = line_at(&then.picture, then.at, half, now.k) else {
+                gone = false;
+                continue;
+            };
+            match lies_in(&then.picture, part, &now.picture)[..] {
+                [] => gone = true,
+                [off] => {
+                    let Some((x, y)) = self.on_screen_now(then, w)? else { break };
+                    let there = self.desk.under(w.id, x, y + (off as f64 / now.k).round() as i32, "").ok().flatten().unwrap_or_default();
+                    return Ok((rows.iter().filter(|l| there.iter().any(|n| n.id == l.node)).cloned().collect(), Some(off)));
+                }
+                _ => return Ok((Vec::new(), Some(0))),
+            }
+        }
+        Ok((Vec::new(), (!gone).then_some(0)))
     }
 
     /// The desktop's point of a picture's pixel, where its window is now.
@@ -299,7 +369,10 @@ impl Hands {
 
     fn not_there(&mut self, run: &mut Run, then: &Then, maybe: &[Hit]) -> String {
         run.surprised = true;
-        let age = then.age.as_secs_f64();
+        // Its number, or the new picture, says enough.
+        run.knows = !maybe.is_empty() || run.ask.sees;
+        run.just_read = then.frame.window.is_some_and(|f| Instant::now().checked_sub(Duration::from_millis(500)).is_some_and(|t| self.read_since(f.0, t)));
+        let age = then.taken.elapsed().as_secs_f64();
         if let Some(h) = maybe.first() {
             let why = if h.whole || maybe.len() > 1 { "more than one looks like it" } else { "the rest of its row looks different now" };
             let all: Vec<String> = maybe.iter().take(3).map(|h| format!("{}, {}", self.brief(&h.line), further(h.down))).collect();
@@ -318,20 +391,13 @@ impl Hands {
         let Some(then) = self.then(&session, step)?.filter(|t| t.frame.window.is_some_and(|f| f.0 == w.id)) else { return Ok(Meant::Here) };
         let Some(now) = self.now_like(&then, w)?.filter(|n| (n.picture.w, n.picture.h, n.still) == (then.picture.w, then.picture.h, (0, 0))) else { return Ok(Meant::Here) };
         let px = |n: i32| (n as f64 * now.k).round() as i32;
-        let (was, mid) = (&then.picture, then.at.1);
+        let (was, (x, mid)) = (&then.picture, then.at);
         let mut found = None;
-        // All across, without the frame and what scrolls at the edge, then
-        // less of it: beside a list there may be what does not go on.
-        for half in [i32::MAX / 4, 300, 150] {
-            let (from, to) = ((then.at.0 - px(half)).max(px(24)), then.at.0.saturating_add(px(half)).min(was.w as i32 - px(24)));
-            let line = |mid: i32| Rect::new(from, mid - px(8), to - from, px(16));
+        for half in ACROSS {
             // None: it is as it was, or empty.
             let moved = |mid: i32| -> Option<Vec<i32>> {
-                let part = line(mid);
-                if part.y < 0 || part.y + part.h > was.h as i32 || part.empty() || was.cut(part).plain() || alike_at(was, part, &now.picture, (part.x, part.y)) {
-                    return None;
-                }
-                Some((0..=now.picture.h as i32 - part.h).filter(|to| alike_at(was, part, &now.picture, (part.x, *to))).map(|to| to - part.y).collect())
+                let part = line_at(was, (x, mid), half, now.k)?;
+                (!alike_at(was, part, &now.picture, (part.x, part.y))).then(|| lies_in(was, part, &now.picture))
             };
             let Some(at) = moved(mid) else { continue };
             // A list that went on takes the lines around along; a ball or a
@@ -343,7 +409,7 @@ impl Hands {
                 }
             }
             if along.values().any(|n| *n >= 4) {
-                found = Some((line(mid), at));
+                found = line_at(was, (x, mid), half, now.k).map(|part| (part, at));
                 break;
             }
         }

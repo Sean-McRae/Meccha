@@ -107,6 +107,9 @@ fn the_agent_aims_call_by_call() {
     }
     let r = g.result().expect("30 targets within two minutes");
     println!("\nAGENT aim, {}: {} targets, {} misses; from one hit to the next {} ms, at worst {} ms (a look {} ms, an act {} ms; a real model's thinking comes on top)", std::env::consts::OS, r[0], r[1], r[2], r[3], mid(&looks), mid(&acts));
+    // A look right after a click shows what came of it: the same place is not
+    // clicked again.
+    assert!(cfg!(target_os = "macos") || r[1] <= 2.0, "{} misses", r[1]);
 }
 
 /// Give an order and look after it as a model does that takes so long to
