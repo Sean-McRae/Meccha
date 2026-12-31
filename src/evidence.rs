@@ -203,6 +203,9 @@ pub struct Belief {
     /// Why the belief is suspect or superseded.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// Written down in a call that never ran, and kept as it stood there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlooked: bool,
 }
 
 impl Belief {
@@ -236,6 +239,7 @@ impl Belief {
             created_at: now,
             source,
             note: String::new(),
+            unlooked: false,
         }
     }
 
@@ -281,6 +285,9 @@ impl Belief {
             BeliefStatus::Suspect if self.note.is_empty() => parts.push("suspect".into()),
             BeliefStatus::Suspect => parts.push(format!("suspect ({})", clip(&self.note, 100))),
             BeliefStatus::Superseded => parts.push("superseded".into()),
+        }
+        if self.unlooked {
+            parts.push("kept as it stood, not looked at again".into());
         }
         parts.join(" · ")
     }

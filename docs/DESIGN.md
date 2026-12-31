@@ -1418,8 +1418,8 @@ byte cap, with a count of older ones), then `### Notes not in the index
 feedback are not listed). Falling out of the view never deletes anything.
 
 Tools: `MemorySearch` (read-only, parallel-safe, given to the read-only
-built-in agents) runs BM25 (k1 1.2, b 0.75) over episodes, notes,
-registers, inbox and the research cache, plus the project's session logs
+built-in agents) runs BM25 (k1 1.2, b 0.75) over the mission's
+own facts, notes to self and failed ways, episodes, notes, registers, inbox and the research cache, plus the project's session logs
 with `scope: history`. Each file's documents and postings are cached by
 size and mtime (session logs are extended incrementally) and scoring walks
 the postings without copying the corpus. Long events and notes are indexed
@@ -1702,7 +1702,36 @@ tool result tells the model exactly how to get more.
   compaction the files the summarized part read or edited (up to 5,
   re-read now with a content hash, 20k characters each), the skills it
   invoked, instructions loaded on demand and a small code map are attached
-  once in `<rehydrated_context>`, within 40% of the window.
+  once in `<rehydrated_context>`, within a tenth of the window.
+- **Half the window stays for the work, and a quarter holds the notes.**
+  What is carried on (the person's words, notes, what failed, the ledger)
+  takes about a quarter of the window together, whatever its size and
+  however long the work goes on (`compaction::notes_room`), so the steps
+  between two compactions do not become fewer. The messages kept verbatim (a
+  fifth of the window at most, a sixteenth at least) and the files put back,
+  which can be read again, take what is left of the first half. In view in
+  any case are the person's wishes, the goal, the open criteria, open todos
+  and steps, and blockers. What is settled takes a line each: a request that
+  stands whole under "Still holds" is not said twice (`Said::settle`), calls
+  that failed alike but for a number are one line with their count
+  (`Tried::merge_alike`), of many criteria a met one is a short line and only
+  the last twelve stand there, of many todos the last five that are done, all
+  but the last 8 history lines are one, folders with many edited files are a
+  count, and the summarizer names notes that are settled (`notes settled: N1,
+  N4 -> one line`).
+- **Nothing noted is thrown away; what is out of view comes back.** Facts
+  (`state.json`), notes to self and what failed (`kept.json`) stay whole in
+  the session's files. When not all fit, `in_view::choose` shows in turn the
+  one that bears most on what is open and was done last (rare shared words),
+  and the newest; facts a later one sums up (`derivedFrom`) go first. One
+  line says what is not shown: `… 81 more facts in the mission's file:
+  prices, hosts, … MemorySearch(query="a word of it") shows them`, and
+  MemorySearch finds them with their ids and sources. The choice is made at a
+  compaction and stands until the next, so nothing the server has read
+  changes. When a call's words meet something out of view (two of its words,
+  one of them rare), it comes along with that call's result, once
+  (`in_view::touched`, at most three; a test keeps its delay). A list that
+  grows is told by its new lines only (`live_state::news_of`).
 - **Truncation footers.** Cut-off output always ends with what was shown
   and the exact next call: `[Meccha: showing lines 1–400 of 2,310; use offset=401
   to continue]` (Read), `[Meccha: showing matching lines 1–200 of 3,140; use
@@ -2317,9 +2346,14 @@ checks re-run, the measured line, and what more effort would buy (from the
 auditor). The "keep going" continuation is unchanged. A report without a
 verdict is no finding: another auditor is asked once, and then the
 harness's own checks decide, and the ending says that no independent audit
-confirmed it. After the last round a mission in an attended session begins
-another attempt with the gaps instead of ending; `-p` and daemon runs end
-with the report.
+confirmed it. There is no number of audits after which it ends: the gaps
+are counted (Meccha's own, and each point the auditor names), and the work
+goes on with them for as long as they get fewer. Where they do not, two
+audits in a row, that is standing still: another attempt begins with the
+gaps, and one audit judges each. In an attended session this goes on with
+growing pauses; a `-p` run and a daemon turn hand over after two further
+attempts and end with "not confirmed" and what is missing, as does every
+mission whose budget is used up.
 
 **Shifts.** A shift is a fresh start of the working context: at every
 compaction, when a criterion becomes met while others remain open (only
@@ -2623,7 +2657,13 @@ an adviser's, not silence. The yes (`Allowed::Sends`) is sealed for that
 mission. A press counts as covered (`grants::covers`) when all it does is
 send, and the place and the people read from the page or window itself are the
 ones named, in any order; where they cannot be read, or not to the end, it is
-asked or held as ever. After a no the same is not asked beforehand again.
+asked or held as ever. A command or a tool of an MCP server is read from the
+call itself (`permissions::sent`), and only where all of it is certain before
+it runs: `curl` posting to one https address (place: the site; who: the path,
+`/services/T1/B2`), `mail`, `mailx`, `sendmail` or `msmtp` with every address
+on the line, or a tool whose name says "send" and whose fields are all known
+(place: the server). A variable, a second command, an option that may lead it
+elsewhere, a secret or a file from outside the folder: asked each time. After a no the same is not asked beforehand again.
 `/mission sending off` counts at once (`grants::take_back`), beside a running
 turn too, and for a call that was allowed and has not begun.
 
@@ -2668,7 +2708,10 @@ goes when the same call later works or the model says so.
 
 **What goes wrong in days.** A request the server refuses (400, 413, 422)
 is not sent again: a live mission goes on from a summary of its work once,
-and after that with pauses. A helper without any sign for 10 minutes
+and after that with pauses. Where a call is held back unrun (a message of the
+person's came first, a stop), the facts and the note in it are kept all the
+same, marked "kept as it stood, not looked at again" until the agent records
+them itself (`Agent::not_run`). A helper without any sign for 10 minutes
 (`agent::quiet`) is told to whoever waits for it, who decides. A session
 that opens with an `active` mission says that it is not finished and how it
 goes on; it never goes on by itself.
@@ -4517,7 +4560,7 @@ here adds prompt text until the mission has something to show.
 ### Knobs
 
 Every tunable number lives in `autonomy::profile::Knobs`: continuations (3),
-audit rounds (2), attempt fan-out (`auto`), attempt summaries carried (3),
+audits in a row without fewer gaps before another way (2), attempt fan-out (`auto`), attempt summaries carried (3),
 and switches for differential proof, pre-registration, consensus challenge,
 rubrics, milestone re-validation, the calibration line, the audit reserve and
 strengthening on slack (all on). A value comes from the default, then the

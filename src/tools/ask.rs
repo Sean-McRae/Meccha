@@ -163,6 +163,10 @@ pub(super) async fn may_send(ctx: &ToolContext, sends: &[ToSend]) -> String {
     said.push(match choice {
         PermissionChoice::Allow | PermissionChoice::AllowAlways | PermissionChoice::AllowWithNote { .. } => {
             settled(&|mission, one| grants::allow(mission, &ctx.session_dir, Allowed::Sends { place: one.place.clone(), to: one.to.clone() }));
+            // They saw the address and said yes to it, as if they had typed it.
+            for one in open.iter().filter(|one| one.place.contains('.')) {
+                ctx.state.security.note_user(&format!("https://{}{}", one.place, if one.to.starts_with('/') { one.to.as_str() } else { "" }));
+            }
             format!("The person allows it: in this mission you may {named}, without asking. Whom you send to must stand there as named; everything else is still asked.")
         }
         PermissionChoice::Deny | PermissionChoice::DenyWithFeedback(_) => {

@@ -191,6 +191,11 @@ pub fn read_only(full_name: &str) -> bool {
     facts().read().unwrap_or_else(|p| p.into_inner()).get(full_name).and_then(|f| f.read_only).unwrap_or(false)
 }
 
+/// The server says of this tool that it destroys or changes what is there.
+pub fn destroys(full_name: &str) -> bool {
+    facts().read().unwrap_or_else(|p| p.into_inner()).get(full_name).and_then(|f| f.destructive).unwrap_or(false)
+}
+
 /// Why an MCP call acts outside (the authority line): the server's
 /// annotations when it gave them, else the tool's name.
 pub fn external_effect(full_name: &str) -> Option<String> {

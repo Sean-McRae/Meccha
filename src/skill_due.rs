@@ -78,7 +78,7 @@ mod tests {
 
         // A long talk is summed up, twice: each comes back.
         let kept = |name: &str| ctx.runtime.find_skill(name).map(|s| s.body.clone());
-        let back = |text: String| rehydration(&[Message::from_meccha(text)], &[], &Rehydrate { cwd: dir.path(), budget_chars: 80_000, skill_body: &kept, instructions: vec![], code_map: None }).unwrap();
+        let back = |text: String| rehydration(&[Message::from_meccha(text)], &[], &Rehydrate { cwd: dir.path(), budget_chars: 80_000, files_chars: 80_000, skill_body: &kept, instructions: vec![], code_map: None }).unwrap();
         let again = back(back(text));
         assert!(["how to light.", "how to frame.", "how to finish."].iter().all(|t| again.contains(t)), "{again}");
 
