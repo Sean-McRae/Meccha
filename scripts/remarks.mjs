@@ -15,6 +15,8 @@
 // What is right is judged by running or reading the file that is left, never
 // by what the agent says of it. `--without` leaves the remark out
 // (MECCHA_NO_REMARK), everything else is the same: run both, compare "right".
+// `reason` is not measured yet and silent in Meccha: here it is brought in
+// (MECCHA_TRY_REMARK).
 //
 // `--only letter,page,post,mail` writes four pieces for people and judges
 // nothing: they are kept (`--keep`) to be read.
@@ -329,7 +331,7 @@ async function run(task, nth) {
   const model = standIn ? await standin() : null;
   if (model) fs.writeFileSync(path.join(cfg, 'config.json'), JSON.stringify({ provider: { protocol: 'anthropic', base_url: model.url, model: 'm', auth: 'none', context_window: 200_000 }, polish: 'off' }));
   else fs.copyFileSync(config, path.join(cfg, 'config.json'));
-  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^MECCHA/i.test(k) && !(standIn && /^(ANTHROPIC|OPENAI)/i.test(k)))), MECCHA_CONFIG_DIR: cfg, MECCHA_EXE: exe, ...(without ? { MECCHA_NO_REMARK: 'reason,stuck,asked' } : {}) };
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^MECCHA/i.test(k) && !(standIn && /^(ANTHROPIC|OPENAI)/i.test(k)))), MECCHA_CONFIG_DIR: cfg, MECCHA_EXE: exe, ...(without ? { MECCHA_NO_REMARK: 'reason,stuck,asked' } : { MECCHA_TRY_REMARK: 'reason,stuck' }) };
   const began = performance.now();
   let [problem, answer] = ['', ''];
   const tokens = [0, 0, 0];

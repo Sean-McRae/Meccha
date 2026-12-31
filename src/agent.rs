@@ -4608,7 +4608,11 @@ impl Agent {
                 let (root, session, state, text) = (crate::memory::project_root(&self.runtime.cwd), self.session_id.clone(), self.state.clone(), request.to_string());
                 let (reaction, alone) = (!self.messages.is_empty(), self.permissions.nothing_waits());
                 let (cwd, config) = (self.runtime.cwd.clone(), self.runtime.config_dir.clone());
-                let before = tokio::task::spawn_blocking(move || crate::memory::asked::before(&root, &session, &state.memory, &crate::memory::asked::told(&cwd, &config), &text, reaction, alone)).await;
+                let before = tokio::task::spawn_blocking(move || {
+                    let known = |said: &str| crate::memory::heard::told_already(&config, &cwd, &session, said).is_some();
+                    crate::memory::asked::before(&root, &session, &state.memory, &crate::memory::asked::told(&cwd, &config), &known, &text, reaction, alone)
+                })
+                .await;
                 user_message.content.extend(before.ok().flatten().map(|text| Block::Text { text }));
             }
             crate::pace::mark("remembered");

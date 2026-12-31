@@ -33,10 +33,16 @@ struct Ran {
     acts: u64,
 }
 
+/// Remarks nobody has measured yet with a real model. They stay silent until
+/// a number says that they are worth their place.
+const UNMEASURED: &[&str] = &["reason", "stuck"];
+
 /// Whether a remark is left out, to measure what it is good for
-/// (`scripts/remarks.mjs`): `MECCHA_NO_REMARK=reason,asked`.
+/// (`scripts/remarks.mjs`): `MECCHA_NO_REMARK=asked` takes one away,
+/// `MECCHA_TRY_REMARK=reason,stuck` brings one that is not measured yet.
 pub fn left_out(remark: &str) -> bool {
-    std::env::var("MECCHA_NO_REMARK").is_ok_and(|all| all.split(',').any(|one| one.trim() == remark))
+    let names = |var: &str| std::env::var(var).is_ok_and(|all| all.split(',').any(|one| one.trim() == remark));
+    names("MECCHA_NO_REMARK") || (!cfg!(test) && UNMEASURED.contains(&remark) && !names("MECCHA_TRY_REMARK"))
 }
 
 #[derive(Default)]

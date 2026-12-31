@@ -77,10 +77,12 @@ fn is_reaction(event: &Event) -> bool {
     event.kind == "steer" || event.data["followup"].as_bool().unwrap_or(false)
 }
 
+/// Their words, without a code or a password they said in passing: those go
+/// into no other chat.
 fn quote(event: &Event) -> String {
     let text = event.text.split_whitespace().collect::<Vec<_>>().join(" ");
     let clipped: String = text.chars().take(QUOTE).collect();
-    format!("“{}{}”", clipped.trim_end(), if clipped.len() < text.len() { "…" } else { "" })
+    format!("“{}{}”", super::codes::without_in(&clipped, &text).trim_end(), if clipped.len() < text.len() { "…" } else { "" })
 }
 
 fn day(event: &Event) -> &str {
@@ -100,9 +102,11 @@ pub fn told(cwd: &Path, config_dir: &Path) -> Vec<String> {
 }
 
 /// What goes along with `text`, if the person said the like in other chats.
-/// `told`: what is in the prompt as theirs. `reaction`: it is about something
-/// that was done. `alone`: nobody is asked.
-pub fn before(root: &Path, session: &str, mem: &SessionMemory, told: &[String], text: &str, reaction: bool, alone: bool) -> Option<String> {
+/// `told`: what is in the prompt as theirs. `known`: whether a sentence is
+/// kept already or goes along with this chat anyway. `reaction`: it is about
+/// something that was done. `alone`: nobody is asked.
+#[allow(clippy::too_many_arguments)]
+pub fn before(root: &Path, session: &str, mem: &SessionMemory, told: &[String], known: &dyn Fn(&str) -> bool, text: &str, reaction: bool, alone: bool) -> Option<String> {
     let now = about(text);
     if now.len() < 2 || crate::again::left_out("asked") {
         return None;
@@ -119,7 +123,7 @@ pub fn before(root: &Path, session: &str, mem: &SessionMemory, told: &[String], 
         let Some(at) = chat.iter().position(|e| alike(&about(&e.text), &now, 3)) else { continue };
         days.push(day(&chat[at]));
         // What came right after the result; later it is about other things.
-        added.extend(chat[at + 1..].iter().take_while(|e| is_reaction(e)).filter(|e| !about(&e.text).is_empty() && !is_told(&told, &e.text)).take(2).map(|e| format!("- {}: {}", day(e), quote(e))));
+        added.extend(chat[at + 1..].iter().take_while(|e| is_reaction(e)).filter(|e| !about(&e.text).is_empty() && !is_told(&told, &e.text) && !known(&e.text)).take(2).map(|e| format!("- {}: {}", day(e), quote(e))));
     }
     let habit = days.len() + 1 >= HABIT;
     let offer = habit && !offers.iter().any(|o| alike(&about(&o.text), &now, 3));
@@ -168,7 +172,7 @@ mod tests {
     fn what_they_had_to_add_last_time_comes_with_the_same_request() {
         let dir = tempfile::tempdir().unwrap();
         let mem = SessionMemory::default();
-        let ask = |session: &str, text: &str, alone: bool| before(dir.path(), session, &mem, &[], text, false, alone);
+        let ask = |session: &str, text: &str, alone: bool| before(dir.path(), session, &mem, &[], &|_| false, text, false, alone);
         let weekly = "make the weekly plan for the kitchen from orders.csv and stock.csv, one page, with who cooks when";
         assert_eq!(ask("s1", weekly, false), None, "nothing was said yet");
         chat(dir.path(), "monday-1", "2026-12-07", &[weekly, "Sundays we are closed, leave them out", "thanks, great"]);
@@ -195,7 +199,7 @@ mod tests {
         for (session, day) in [("a", "2026-12-01"), ("b", "2026-12-08")] {
             chat(dir.path(), session, day, &[ask]);
         }
-        let said = before(dir.path(), "c", &SessionMemory::default(), &[], ask, false, true).unwrap();
+        let said = before(dir.path(), "c", &SessionMemory::default(), &[], &|_| false, ask, false, true).unwrap();
         assert!(said.contains("When it is done, make it a skill of their own") && !said.contains("offers"), "{said}");
     }
 
@@ -205,7 +209,7 @@ mod tests {
         let mem = SessionMemory::default();
         chat(dir.path(), "letter", "2026-12-03", &["write a letter to the landlord about the heating", "leave out the phone number"]);
         let told = ["- dates.format: write the dates the German way, 3. Mai (2026-12-03)".to_string()];
-        let react = |text: &str| before(dir.path(), "invoice", &mem, &told, text, true, false);
+        let react = |text: &str| before(dir.path(), "invoice", &mem, &told, &|_| false, text, true, false);
         let said = react("no, write the dates the German way").unwrap();
         assert!(said.contains("(dates.format), and that did not hold") && !said.contains("3. Mai"), "{said}");
         assert_eq!(react("the logo is too large"), None);
@@ -222,10 +226,24 @@ mod tests {
         let weekly = "make the weekly plan for the kitchen from orders.csv and stock.csv, one page, with who cooks when";
         chat(dir.path(), "monday-1", "2026-12-07", &[weekly, "Sundays we are closed, leave them out"]);
         let told = ["- kitchen days: Sundays closed, leave them out (2026-12-08)".to_string()];
-        assert_eq!(before(dir.path(), "monday-2", &mem, &told, weekly, false, false), None);
+        assert_eq!(before(dir.path(), "monday-2", &mem, &told, &|_| false, weekly, false, false), None);
         // Corrected all the same: then keeping it in mind was not enough.
-        let said = before(dir.path(), "monday-2", &mem, &told, "no, leave the Sundays out, we are closed", true, false).unwrap();
+        let said = before(dir.path(), "monday-2", &mem, &told, &|_| false, "no, leave the Sundays out, we are closed", true, false).unwrap();
         assert!(said.contains("(kitchen days), and that did not hold"), "{said}");
+    }
+
+    #[test]
+    fn what_comes_along_anyway_and_codes_said_in_passing_are_not_quoted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = SessionMemory::default();
+        let weekly = "make the weekly plan for the kitchen from orders.csv and stock.csv, one page, with who cooks when";
+        chat(dir.path(), "monday-1", "2026-12-07", &[weekly, "Sundays we are closed, leave them out", "put the cleaner in too, the door code is 4711"]);
+        let ask = |known: &dyn Fn(&str) -> bool| before(dir.path(), "monday-2", &mem, &[], known, weekly, false, false);
+        let all = ask(&|_| false).unwrap();
+        assert!(all.contains("Sundays we are closed") && all.contains("the cleaner") && !all.contains("4711"), "{all}");
+        let rest = ask(&|text| text.starts_with("Sundays")).unwrap();
+        assert!(!rest.contains("Sundays") && rest.contains("the cleaner"), "{rest}");
+        assert_eq!(ask(&|_| true), None);
     }
 
     #[test]
@@ -237,6 +255,6 @@ mod tests {
         assert_ne!(episodes_dir(&root), root.join("episodes"));
         std::fs::create_dir_all(&there).unwrap();
         std::fs::write(there.join("x.jsonl"), json!({"id": "x-1", "ts": "2026-12-01T00:00:00Z", "session": "x", "kind": "user", "text": ask}).to_string() + "\n" + &json!({"id": "x-2", "ts": "2026-12-01T00:00:01Z", "session": "x", "kind": "user", "text": "send the keys along", "data": {"followup": true}}).to_string()).unwrap();
-        assert_eq!(before(&root, "y", &SessionMemory::default(), &[], ask, false, false), None);
+        assert_eq!(before(&root, "y", &SessionMemory::default(), &[], &|_| false, ask, false, false), None);
     }
 }
