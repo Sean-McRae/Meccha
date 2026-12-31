@@ -10,8 +10,8 @@ import { sittingFox } from './fox.js';
 import { voice } from './voice.js';
 import { isRunning } from './chat/engine.js';
 import { carryDraft, fillComposer, focusComposer } from './composer.js';
-import { mergeEntries, shortTime } from './chat-list.js';
-import { goToSession, hiddenSessions } from './chat-actions.js';
+import { eachOnce, folderKey, mergeEntries, shortTime } from './chat-list.js';
+import { folderName, goToSession, hiddenSessions } from './chat-actions.js';
 import { sessionsIn, worksElsewhere } from './sessions.js';
 import { firstName, greeting, startingPoints } from './composer/words.js';
 
@@ -44,11 +44,11 @@ export function installHome() {
       folder,
       [
         { heading: 'Work in' },
-        ...state.workspaces.map((w) => ({
+        ...eachOnce(state.workspaces).map((w) => ({
           label: w.name || baseName(w.path),
           detail: shortPath(w.path) === '~' ? 'Your home folder' : shortPath(w.path),
           icon: 'folder',
-          checked: w.path === path(),
+          checked: folderKey(w.path) === folderKey(path()),
           run: () => {
             if (w.path !== path()) {
               carryDraft(w.path);
@@ -68,7 +68,7 @@ export function installHome() {
   let drawnFolder = '';
   const drawFolder = () => {
     const info = git.get(path());
-    const name = (state.workspaces.find((w) => w.path === path()) || {}).name || baseName(path());
+    const name = folderName(path());
     const now = JSON.stringify([path(), name, info && info.branch]);
     if (now === drawnFolder) return;
     drawnFolder = now;
