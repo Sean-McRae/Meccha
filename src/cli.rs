@@ -152,6 +152,11 @@ pub struct Cli {
     #[arg(global = true, long = "dangerously-skip-permissions", help_heading = H_PERMISSIONS)]
     pub dangerously_skip_permissions: bool,
 
+    /// ask, or full: programs, the browser and listening without a question
+    /// in this run, sending, deleting and buying included
+    #[arg(global = true, long = "autonomy", value_name = "WHAT", value_parser = ["ask", "full"], help_heading = H_PERMISSIONS)]
+    pub autonomy: Option<String>,
+
     /// Trust this folder's settings, hooks, MCP servers and agents (remembered)
     #[arg(global = true, long = "trust-project", help_heading = H_PERMISSIONS, hide_short_help = true)]
     pub trust_project: bool,

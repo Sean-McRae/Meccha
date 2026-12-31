@@ -544,6 +544,11 @@ fn merge_settings_file_as(settings: &mut Settings, path: &Path, files: &mut Vec<
     match read_text(path) {
         Some(text) => match serde_json::from_str::<Settings>(&text) {
             Ok(parsed) => {
+                // Theirs alone, and no setting of a folder at all: said, so
+                // that nobody relies on it.
+                if project.is_some() && serde_json::from_str::<Value>(&text).is_ok_and(|v| v.pointer("/computer/autonomy").is_some()) {
+                    warnings.push("This folder's settings ask for full autonomy in programs and the browser; only you can switch it on (/config, or --autonomy full)".to_string());
+                }
                 let parsed = match project {
                     Some((trusted, ignored)) => restrict_project_settings(parsed, trusted, ignored),
                     None => parsed,
@@ -2706,9 +2711,11 @@ mod tests {
         // Not the environment: a trusted load applies it to this process.
         let mut settings: serde_json::Value = serde_json::from_str(&fs::read_to_string(root.join(".meccha/settings.json")).unwrap()).unwrap();
         settings.as_object_mut().unwrap().remove("env");
+        settings["computer"] = serde_json::json!({"autonomy": "full"});
         fs::write(root.join(".meccha/settings.json"), settings.to_string()).unwrap();
         let loaded = load_context(&options(root, Some(true)));
         assert_ne!(loaded.settings.permissions.default_mode, Some(PermissionMode::BypassPermissions));
+        assert!(loaded.warnings.iter().any(|w| w.contains("--autonomy full")), "{:?}", loaded.warnings);
         assert!(loaded.restricted.is_empty(), "{:?}", loaded.restricted);
         assert!(loaded.warnings.iter().any(|w| w.contains("bypassPermissions")), "{:?}", loaded.warnings);
         assert!(loaded.settings.permissions.allow.iter().any(|r| r == "Bash"));

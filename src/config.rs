@@ -466,8 +466,10 @@ pub struct AppConfigFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<serde_json::Value>,
     /// The desktop (`crate::tools::computer`): `own_cursor` (false hides
-    /// Meccha's own pointer) and `shared_mouse` ("ask", "idle" or "never":
-    /// when the person's own mouse may be used). Kept as raw JSON.
+    /// Meccha's own pointer), `shared_mouse` ("ask", "idle" or "never":
+    /// when the person's own mouse may be used) and `autonomy` ("ask", or
+    /// "full": programs and the browser without a question). Kept as raw
+    /// JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub computer: Option<serde_json::Value>,
     /// Prompt polish (`crate::polish::PolishSettings`): a mode string or an

@@ -289,6 +289,15 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
     } else {
         mode
     };
+    // Full autonomy is the person's own word: the flag of this run, or their
+    // config file.
+    let full = cli.autonomy.as_deref().map_or_else(|| crate::tools::computer::full_autonomy(&app), |said| said == "full");
+    if full && start_session {
+        let how = if cli.autonomy.is_some() { "for this run, on the command line" } else { "in their settings" };
+        if let Err(why) = permissions.choose_full_autonomy(true, how) {
+            loaded.warnings.push(why);
+        }
+    }
     let hooks = Arc::new(HookEngine::new(
         loaded.settings.hooks.clone(),
         cwd.clone(),
@@ -1981,7 +1990,7 @@ async fn run_daemon(action: DaemonAction, color: bool) -> Result<i32> {
     }
 }
 
-fn run_mission(cwd: &Path, goal: String, model: Option<String>, mode: Option<PermissionMode>, allow_commands: bool, json_out: bool, color: bool) -> Result<i32> {
+fn run_mission(cwd: &Path, goal: String, model: Option<String>, mode: Option<PermissionMode>, autonomy: Option<bool>, allow_commands: bool, json_out: bool, color: bool) -> Result<i32> {
     use crate::daemon::client;
     if goal.trim().is_empty() {
         return Err(anyhow!("say what the mission is for: meccha mission \"port the renderer to wgpu\""));
@@ -1989,17 +1998,21 @@ fn run_mission(cwd: &Path, goal: String, model: Option<String>, mode: Option<Per
     if allow_commands {
         crate::security::daemon_guard::refuse_from_agent("allow a mission's commands").map_err(|e| anyhow!(e))?;
     }
+    let full = autonomy == Some(true);
+    if full {
+        crate::security::daemon_guard::refuse_from_agent("switch on full autonomy").map_err(|e| anyhow!(e))?;
+    }
     let state_dir = crate::daemon::state_dir();
     // Asked once, before anything starts; a script says it with the flag.
     let asks = !allow_commands && crate::interactive::allow::worth_asking(mode.unwrap_or_else(crate::daemon::DaemonConfig::configured_mode));
     let here = asks && !json_out && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && crate::security::daemon_guard::own_agent_session().is_none();
     let allow_commands = allow_commands || here && crate::interactive::allow::ask_commands(color).unwrap_or(false);
     let (_, started) = client::start(&state_dir)?;
-    let spec = crate::daemon::mission::MissionSpec { goal, cwd: cwd.to_path_buf(), model, permission_mode: mode, ledger: true, allow_commands };
-    // Bypass through the socket needs the user's say (U13): a one-time
+    let spec = crate::daemon::mission::MissionSpec { goal, cwd: cwd.to_path_buf(), model, permission_mode: mode, ledger: true, allow_commands, full_autonomy: autonomy };
+    // Bypass or full autonomy through the socket needs the user's say (U13): a one-time
     // token, minted only here at their own terminal, never from inside a
     // Meccha session's shell.
-    let token = (mode == Some(PermissionMode::BypassPermissions) && std::io::stdin().is_terminal() && crate::security::daemon_guard::own_agent_session().is_none())
+    let token = ((full || mode == Some(PermissionMode::BypassPermissions)) && std::io::stdin().is_terminal() && crate::security::daemon_guard::own_agent_session().is_none())
         .then(|| crate::security::daemon_guard::mint_token(&state_dir))
         .flatten();
     let mission = client::submit_with_token(&state_dir, &spec, token.as_deref())?;
@@ -2011,6 +2024,7 @@ fn run_mission(cwd: &Path, goal: String, model: Option<String>, mode: Option<Per
     let detail = if started { "daemon started" } else { "" };
     cli_out::put(&cli_out::check_row(cli_out::Check::Ok, &format!("Mission {id} started"), None, detail, color));
     let waits = match (asks, allow_commands) {
+        _ if full => "Programs and the browser are worked without asking · commands go by the mode · what is left for you is named at the end",
         (false, false) => "Pushes, deploys and messages wait for you",
         (_, true) => "Commands in this project run without asking · pushes, deploys and messages wait for you",
         (true, false) => "Commands wait for you, tests and builds too · meccha inbox shows them · --allow-commands lets them run",
@@ -2306,7 +2320,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
             return match command {
                 Some(CliCommand::Daemon { action }) => run_daemon(action, color).await,
                 Some(CliCommand::Mission { goal, mission_model, mission_mode, allow_commands, json }) => {
-                    run_mission(&resolve_cwd(&cli)?, goal.join(" "), mission_model, mission_mode, allow_commands, json, color)
+                    run_mission(&resolve_cwd(&cli)?, goal.join(" "), mission_model, mission_mode, cli.autonomy.as_deref().map(|said| said == "full"), allow_commands, json, color)
                 }
                 _ => unreachable!(),
             };
